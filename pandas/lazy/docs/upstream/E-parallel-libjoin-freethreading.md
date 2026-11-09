@@ -1,242 +1,330 @@
-# E — Parallelize `libjoin` without Rust (free-threading path)
+# E — Parallel sorted merge-join indexer (GH#51364), GIL vs free-threaded
 
-**Target:** pandas core, `pandas/_libs/join.pyx` — GH issue
-[#51364](https://github.com/pandas-dev/pandas/issues/51364) ("PERF: parallelize
-libjoin calls", open; labels *Multithreading / Performance / Reshaping*).
+**Target:** pandas core — `pandas/_libs/join.pyx` + `Index._inner_indexer`.
+GH issue [#51364](https://github.com/pandas-dev/pandas/issues/51364) ("PERF:
+parallelize libjoin calls"; open, no activity since 2023-02, no open PR).
 
-**One-line goal:** parallelize the numeric merge-join indexers by releasing the
-GIL and chunking, and evaluate whether **free-threaded CPython (PEP 703)** makes
-the chunk-in-Python / nogil-kernel-per-chunk pattern actually scale — i.e. get
-Polars-class join parallelism *in-tree*, no Rust, no OpenMP.
-
-> **Status: hand-off-ready, characterization done, nothing filed.** This is an
-> *implementation + measurement* task (a would-be PR to pandas), not a
-> bug-find. The parallelism premise is already proven by our own lazy-engine
-> kernels; the open question this hand-off answers is *how much free-threading
-> removes the composition tax that sank the naive approach* (and the issue
-> author's own prototype).
-
----
-
-## 0. Why this is tractable without Rust (read first)
-
-Our lazy-engine join probe (`../JOIN_KERNEL_REBUILD_PROBE.md`) already built
-GIL-releasing parallel join kernels **in Cython** and measured them end to end.
-Its headline "a Rust kernel beats Polars" is narrower than it reads: the
-bottleneck it named is the **Cython/no-OpenMP toolchain** (no in-kernel threads,
-no fused SIMD gather), not the language. Two facts drive this hand-off:
-
-1. **We already parallelize joins in pure Cython today.** `pandas/_libs/lazy_join.pyx`
-   has `with nogil` chunk kernels (`probe_count_chunk`, `probe_fill_chunk`,
-   `build_join_table_i8`, `partition_by_bucket`, `join_gather_bucket_rm`) driven
-   by a `ThreadPoolExecutor` (`pandas/lazy/backends/numpy/join.py:777`
-   `inner_join_indexers_i8`, `:882` `partitioned_join_gather`). `nogil` releases
-   the GIL, so those sections genuinely run concurrently **on a stock GIL build**.
-2. **The thing that erased the win is the "isolation trap"** — nogil chunks win
-   standalone, but the Python orchestration + the final concat give it back. This
-   is *exactly* the issue author's own result: their chunk+concat is **3.9 s vs
-   2.89 s monolithic** because "the concat is 1.05 s." Our probe named the fix:
-   avoid the concat (write disjoint output regions) and stop paying the Python
-   boundary per chunk.
-
-Free-threading attacks precisely that composition tax: on a GIL build the driver
-serializes, threads thrash re-acquiring the GIL on exit, and the assembly can't
-run in parallel from Python. On a free-threaded build all three run
-concurrently — the same "thread pool over nogil kernels" model Polars gets from
-rayon, but native to CPython.
+> **Status (2026-11-08): implemented and measured; the driver PR is waiting on
+> a human go-ahead to file.**
+> - **Step 1 shipped:** our PR **#66578** (merged 2026-08-02) releases the GIL in
+>   the numeric sorted merge-join indexers.
+> - **The driver is done:** local branch **`perf-parallel-join-driver`**, rebased
+>   onto `main` 2026-11-08 (HEAD `d9a97fd21b`). One commit, +1400 lines, tests
+>   green on both GIL and free-threaded builds. **Not pushed since the rebase**
+>   (`origin` still has the pre-rebase `b68708dde5`), **not filed.**
+> - **The free-threading question has an answer: it buys nothing for this
+>   kernel.** Free-threaded 3.14t scales no better than GIL 3.11, and trails it on
+>   some shapes at 8 workers (§3).
+>   The "isolation trap" was the per-chunk concat, and the count/fill split
+>   removes it on either interpreter.
+> - **Left over from the prototype:** `perf-parallel-libjoin` (2026-07-26) still
+>   holds three unsplit pieces: parallel payload gather, monotonic-intersection
+>   dedupe, and a doc page on built-in parallelism (§5).
 
 ---
 
 ## 1. The target, precisely
 
-`inner_join_indexer(ndarray[numeric_object_t] left, ndarray[numeric_object_t] right)`
-(`pandas/_libs/join.pyx:465`) is a **sorted merge-join** indexer: it assumes both
-inputs are sorted and walks them in lockstep, emitting `(left_indexer,
-right_indexer)`. Siblings: `left_join_indexer` (:354), `outer_join_indexer`
-(:565), and the `_unique` fast paths. All are fused over `numeric_object_t`
-(numeric **and** object).
+`inner_join_indexer(left, right)` (`join.pyx`, fused over `numeric_object_t`) is
+a **sorted merge-join** over two monotonic-increasing arrays. It returns **three**
+arrays: `(result, lindexer, rindexer)`, the joined key values plus both
+indexers. It is already a **two-pass** count-then-fill loop. Since #66578 both
+passes run under `with nogil(numeric_object_t is not object)`.
 
-The issue's proposal, restated:
-- For **non-object** dtypes the inner loop touches no Python objects, so it can
-  run under `nogil`.
-- Split the sorted `left` at its midpoint; `searchsorted` the split key in
-  `right` to get the matching `right` sub-range; join the two halves
-  independently; concatenate.
-- Author's numbers (10⁸ ⋈ 10⁸ sorted int64): monolithic **2.89 s**; two chunks
-  **1.47 s each**; concat **1.05 s** → naive total **3.9 s** (a regression).
+**Who calls it.** Only `Index._inner_indexer` (`indexes/base.py`), which is
+reached from:
+- `Index.join(how="inner")` via `_join_monotonic`, when both sides are
+  monotonic increasing, **at least one is unique**, they are not equal, and
+  both pass `_can_use_libjoin`;
+- `Index.intersection` via `_intersection`, when both pass `_can_use_libjoin`.
 
-So the algorithm parallelizes; the *packaging* is what loses. That is the whole
-problem to solve.
+`_can_use_libjoin` requires monotonic increasing and **excludes MultiIndex,
+RangeIndex and IntervalIndex**. User-facing routes are `DataFrame.join` and
+`merge(left_index=True, right_index=True)` on sorted indexes, plus
+intersection-driven alignment such as `concat(join="inner")`.
 
-> This is the **sorted-merge** indexer (used by `pd.merge` on already-sorted
-> keys, `MultiIndex` joins, and `merge_asof`-adjacent paths). It is a **different
-> algorithm** from our lazy hash join (`inner_join_indexers_i8`), but it shares
-> the nogil-chunk + thread-pool + avoid-concat pattern and every lesson below.
-
----
-
-## 2. Plan (no Rust; free-threading-first, GIL-build-compatible)
-
-Do the steps in order; each is independently measurable and independently
-shippable. Steps 1–3 help on **both** interpreters; step 5 is the free-threading
-payoff.
-
-**Step 1 — Release the GIL for the non-object path (the issue's ask).**
-Split `inner_join_indexer` so the numeric specializations run the merge loop in a
-`with nogil` block (object dtype keeps the current GIL-holding path). This is the
-enabling change; on its own it does not speed up a single call, but it lets a
-caller run several concurrently. Small, self-contained, upstreamable alone.
-
-**Step 2 — Parallelize the merge via searchsorted-split (the issue's sketch,
-done right).** A driver (Cython or Python) that: picks `k` split points in
-`left`, `searchsorted`s them in `right`, runs the `k` nogil sub-joins on a thread
-pool. Correctness: the sub-ranges must be **disjoint and gap-free** — a run of
-equal keys straddling a split must go to exactly one chunk (split on a *key
-boundary*, not a raw index; use `left`-value split points and
-`side='left'`/`'right'` consistently). Add a regression test for duplicate keys
-across a boundary.
-
-**Step 3 — Kill the concat (the 1.05 s).** Do **not** concatenate per-chunk
-outputs. Two passes with disjoint writes:
-  - a cheap `nogil` **count** pass per chunk → per-chunk output sizes → exclusive
-    prefix-sum → each chunk's output offset;
-  - allocate the two output indexers **once** at the total size;
-  - a `nogil` **fill** pass per chunk writing into its own `[offset:offset+size)`
-    slice — no locks, no merge.
-  This mirrors our `probe_count_chunk`/`probe_fill_chunk` split in
-  `lazy_join.pyx` and removes the author's dominant cost outright. (Two passes is
-  cheaper than one pass + a 1.05 s concat; our probe measured the same tradeoff.)
-
-**Step 4 — (if the gather is in scope) parallelize the payload take.** Not part
-of the indexer itself, but the real wide-payload sink downstream. `np.take(...,
-out=...)` over row-chunks in a thread pool already wins with zero Cython
-(`../JOIN_KERNEL_REBUILD_PROBE.md`, "Gather" section) — note it for the merge
-caller, don't fold it into `inner_join_indexer`.
-
-**Step 5 — Measure GIL vs free-threaded.** Same code, two interpreters. The
-hypothesis to confirm/refute: on the GIL build steps 1–3 give a *partial* win
-(nogil compute overlaps, but driver + allocation serialize and threads contend
-on GIL re-entry); on the free-threaded build the driver + disjoint-write assembly
-also run concurrently, so scaling approaches the ideal `monolithic / k` the
-author's per-chunk timings imply (~1.5 s at k=2, less at higher k until
-bandwidth-bound). **This measurement is the deliverable** — it tells pandas
-whether free-threading is the answer to #51364.
+**Not on this path:** `pd.merge` on columns (it factorizes and calls
+`libjoin.inner_join` on intp codes, which was already nogil), MultiIndex joins,
+`merge_asof` (`asof_join_*`), and non-unique joins (`_join_non_unique`, hash
+based). The original version of this doc claimed all of these; it was wrong.
 
 ---
 
-## 3. Environment
+## 2. What the driver does (`perf-parallel-join-driver`)
 
-Build/verify against **current pandas `main`** (not this repo's branch, and not
-an old release), on two interpreters:
+| Piece | Where |
+|---|---|
+| `inner_join_count_range`, `inner_join_fill_range`: numeric-only `nogil` kernels; fill writes **global** positions (`lbase + i`, `rbase + j`) into a caller-given slice and is hard-bounded by its length | `pandas/_libs/join.pyx` (+`.pyi`) |
+| Driver `inner_join_indexer`: eligibility → plan → count pass on a pool → prefix-sum offsets → **one** allocation of all three outputs → fill pass on the pool into disjoint slices → assert written == counted | `pandas/core/array_algos/join.py` (new) |
+| `available_cpus()` (affinity/cgroup-aware) and `max_workers(cap)` (honours `mode.max_threads`, WASM → 1) | `pandas/core/util/threading.py` (new) |
+| `Index._inner_indexer` routes through the driver | `pandas/core/indexes/base.py` (+3 lines) |
+| `mode.max_threads` docstring generalized beyond `read_csv` | `pandas/core/config_init.py` |
+| asv `join_merge.py`, whatsnew **v3.2.0**, tests (`test_join_parallel.py` 490 lines, `test_join.py` +70) | — |
+
+Design points a reviewer will ask about (the commit message has the full
+reasoning):
+- **Eligibility:** `len(left) ≥ 1_000_000`, same dtype, kind `iuf`, 1-D. Only
+  left is checked against the threshold because only left is divided; right is
+  clipped to each chunk's key span. Object dtype stays serial.
+- **Chunks** = `max(2, min(workers, isqrt(rows / 125k)))`. Workers default to
+  `min(available_cpus, 16)`.
+- **Split boundaries** never cut a run of equal keys. Two schemes are costed and
+  the better one taken: even division (tried first, kept if within 10% of ideal)
+  and Merge Path (Odeh et al. 2012, which handles skew). The planner declines
+  (serial) unless the estimated speedup is ≥ 1.05×.
+- **Cost model:** the kernel's *walk length*, which stops when either side runs
+  out, not `len(left) + len(right)`. Each chunk is floored at a dispatch cost of
+  65k iterations, so tiny clipped joins don't win a pool.
+- **Serial `libjoin.inner_join_indexer` is untouched**, so small joins are
+  bit-identical and no slower.
+
+**Changes made during the 2026-11-08 pickup:** rebase over 1235 commits (whatsnew
+entry moved from v3.1.0 to v3.2.0; `mode.max_threads` docstring merged with
+main's read_csv cap of 6); the new `test-imports` hook required `pd.Index`
+instead of `from pandas import Index`; type annotation added on the nested
+`score` helper (mypy `no-untyped-def`); the commit-message paragraph about the
+option default was reworded to match main.
+
+**Verified on the rebased branch:** `test_join_parallel.py` + `test_join.py`
+183 passed on both GIL 3.11 and free-threaded 3.14t; `pandas/tests/indexes`,
+`reshape/merge`, `frame/methods/test_join.py`, `test_cpu.py`, `config`:
+20 999 passed / 229 skipped / 45 xfailed (GIL). pre-commit clean on all touched
+files; mypy clean on the new modules. The concurrency stress (§3.3) passed on
+both builds.
+
+---
+
+## 3. Measurements (Apple M1, 4P+4E cores, 16 GiB; numpy 2.4.6)
+
+GIL build: CPython 3.11.14 (`pandas-dev` env). Free-threaded: CPython 3.14.5t,
+`sys._is_gil_enabled() == False` (`pandas-ft` env). Same source tree, same
+commit. Script: `pandas/lazy/benchmarks/bench_parallel_libjoin.py` (best of 5,
+warm; every configuration asserted bit-identical to the serial kernel before
+timing).
+
+### 3.1 Speedup over the serial kernel, by worker count (`mode.max_threads`)
+
+| shape | n | GIL serial ms | GIL ×2 / ×4 / ×8 | FT serial ms | FT ×2 / ×4 / ×8 |
+|---|---|---|---|---|---|
+| half_match | 10M | 101.5 | 1.96 / 3.27 / 3.22 | 85.5 | 1.89 / 2.73 / 3.31 |
+| all_match | 10M | 80.5 | 1.61 / 2.62 / 2.63 | 46.1 | 1.53 / 1.75 / 2.02 |
+| runs_10 | 10M | 68.1 | 1.74 / 1.94 / 2.23 | 48.8 | 1.69 / 2.25 / 2.30 |
+| no_match | 10M | 305.2 | 3.13 / 6.09 / 6.57 | 173.7 | 1.85 / 3.54 / 4.73 |
+| random | 10M | 245.3 | 2.22 / 3.80 / 4.93 | 189.3 | 1.92 / 3.43 / 5.25 |
+| half_match | 30M | 250.2 | 1.87 / 3.27 / 4.01 | 241.2 | 1.83 / 3.10 / 4.15 |
+| all_match | 30M | 132.1 | 1.36 / 2.26 / 2.41 | 130.2 | 1.72 / 2.39 / 2.23 |
+| runs_10 | 30M | 130.2 | 1.76 / 2.72 / 2.76 | 125.1 | 1.64 / 2.47 / 2.65 |
+| no_match | 30M | 502.9 | 1.88 / 3.38 / 5.25 | 503.8 | 1.96 / 3.73 / 4.15 |
+| random | 30M | 862.8 | 1.73 / 5.47 / 7.50 | 564.9 | 1.94 / 3.66 / 5.19 |
+
+Shapes: `half_match` = every second left key matches; `all_match` = identical
+key sets; `runs_10` = left has runs of 10 equal keys; `no_match` = evens vs
+odds; `random` = sorted uniform draws from `[0, 2n)`.
+
+Reading it:
+- **Free-threading does not scale better, and at ×8 it is sometimes worse.**
+  GIL leads on 6 of 10 rows, by 26–45% on four of them (`no_match` 10M/30M,
+  `all_match` 10M, `random` 30M); FT leads on 4, by at most ~8%, which is inside
+  the 8–16% run-to-run spread the original commit reported. Whether the GIL lead
+  at high thread counts is a real 3.14t tax (biased/atomic refcounting in the
+  driver, a different allocator) or noise is **not resolved** by best-of-5.
+  Re-run with the interleaved method before quoting it.
+- Serial times are **not** comparable across columns (3.11 vs 3.14 and
+  different interpreter builds), so compare speedups, not absolute ms.
+- The matching-heavy shapes (`all_match`, `runs_10`) taper at about 2.2–2.8×
+  past 4 workers: each emitted pair writes three outputs, so they are
+  bandwidth-bound. The branchy shapes (`no_match`, `random`) keep scaling to
+  5–7.5×.
+
+### 3.2 The 1M-row threshold is marginal on this machine
+
+The best-of-5 sweep above showed **0.65–0.85×** at 1M for `all_match`/`runs_10`
+(i.e. slower than serial). **That did not reproduce** under interleaved
+measurement (`bench_parallel_libjoin_threshold.py`: 300 alternating
+serial/parallel trials, first 20 dropped, default worker count):
+
+| shape | n | GIL median (p10) | FT median (p10) | FT trials slower |
+|---|---|---|---|---|
+| all_match | 1M | 1.29× (1.16) | 1.21× (**0.72**) | **17%** |
+| runs_10 | 1M | 1.33× (1.28) | 1.25× (1.19) | 0% |
+| half_match | 1M | 1.70× (1.57) | 1.59× (1.47) | 1% |
+| all_match | 2M | 1.63× (1.43) | 1.49× (1.40) | 0% |
+| runs_10 | 2M | 1.74× (1.23) | 1.60× (1.39) | 0% |
+| half_match | 2M | 3.00× (2.64) | 2.54× (2.14) | 1% |
+
+Decomposition at 1M all_match (GIL, best of 30): serial 3.88 ms vs driver
+2.99 ms. Planning is 0.03 ms; pool create + two maps is 0.12 ms. The biggest
+single cost is **first-touch page faulting of the three fresh output arrays
+(~1.5 ms at 1M)**, which is noisy and is what made best-of-5 unreliable. The
+median still wins at 1M, but with a fat tail on FT. At 2M every shape is solid.
+**Recommendation for the PR:** keep 1M (it was tuned on the machine the
+commit's numbers come from, which the commit does not name; it reports
+1.33× / 1.46× for all-match / runs-of-ten at 1M), but mention the M1 tail and
+invite reviewers on other hardware to check; raising it to 2M is the fallback.
+
+### 3.3 Concurrency
+
+`stress_parallel_libjoin.py`: 16 callers on an 8-thread outer pool, each doing
+10 rounds of (a) the driver on duplicate-heavy sorted keys and (b) `Index.join`
+on unique monotonic indexes, both 1–3M rows, so **nested pools**. All results
+are bit-identical to serial on both builds. No GIL re-enable warning on 3.14t.
+
+---
+
+## 4. The answer to the original question
+
+The original hypothesis was that free-threading would dissolve the "isolation
+trap" and let the chunked join approach `serial / k`. **Measured: free-threading
+is not needed here and buys no extra scaling (if anything it trails at 8
+workers, §3.1).**
+- The trap was the **concat** (the issue author's 1.05 s of 3.9 s). The count
+  pass plus disjoint-slice fill removes it, and that works the same on a GIL
+  build.
+- The driver's Python work is O(chunks), a handful of calls per join, so a GIL
+  build has almost no serialized Python left for free-threading to remove. The
+  kernels already released the GIL after #66578.
+- The ceiling that remains is **memory bandwidth and page faults** (§3.1–3.2),
+  which free-threading does not change.
+
+**This agrees with the earlier spike** (`../../benchmarks/spike_freethreaded_join.py`,
+2026-06). There, free-threading turned a partitioned `pd.merge` from slower than
+serial on 3.11 into 2.67× at 8 threads, because that hash join **holds** the GIL.
+The rule across both: free-threading pays when the per-chunk kernel holds the
+GIL; once the kernel releases it (as here, after #66578), a GIL build already
+gets the parallelism.
+
+For #51364 this means: **viable without Rust and without free-threading.** The
+same code runs and scales on both interpreters, and FT gets correctness under
+concurrent callers for free (§3.3). State the mechanism as a hypothesis to
+maintainers; state the numbers as measured.
+
+---
+
+## 5. Remaining work (in order)
+
+1. **[human go-ahead] Push and file the driver.** Push the rebased branch to
+   `origin` (force push: history was rewritten), then open the PR against
+   `pandas-dev/pandas` referencing #51364. The draft body is in the appendix.
+   Never file from the agent without explicit OK (§7).
+2. **Second-machine threshold check.** Re-run
+   `bench_parallel_libjoin_threshold.py` (and the §3.1 sweep, interleaved, to
+   settle the FT-at-×8 question) on x86 Linux (e.g. a cheap 8–16 vCPU
+   box). It decides whether `_PARALLEL_JOIN_MIN_ROWS` stays at 1M or moves to 2M.
+   Can be done during review.
+3. **Split the rest of `perf-parallel-libjoin` into separate PRs**, each rebased
+   on `main` after the driver lands:
+   - `PERF: split large payload gathers across threads` (`core/array_algos/take.py`).
+     This is the real wide-payload win downstream of the indexer;
+   - `PERF: drop duplicates from monotonic index intersections with a linear
+     scan` + `deduplicate ... before rewrapping extension dtypes` (+ its
+     review-fix commit);
+   - `DOC: document pandas' built-in parallelism and how to turn it off`, once
+     both the driver and gather are in.
+   That branch also contains pre-split copies of #66578 and the driver, so drop
+   those two commits when splitting.
+4. **Follow-up CLN (separate PR):** `io/parsers/readers.py::_default_n_workers`
+   duplicates `core/util/threading.max_workers(_MAX_DEFAULT_WORKERS)`. Deferred
+   on purpose: read_csv tests monkeypatch `readers.os.cpu_count` and
+   `readers.available_cpu_count`, so unifying it churns those tests.
+5. **Maybe later:** the same driver for `left_join_indexer` / `outer_join_indexer`
+   (outer needs a union-shaped count pass); only if a caller with numbers asks.
+
+---
+
+## 6. Environment / reproduce
 
 ```bash
-# GIL build (baseline)
-python -m venv /tmp/join-gil && . /tmp/join-gil/bin/activate
-pip install -U cython numpy meson-python ninja
-pip install -e . --no-build-isolation          # from a fresh pandas main checkout
-
-# Free-threaded build (the experiment)
-uv python install 3.13t                          # or 3.14t; a --disable-gil CPython
-uv venv --python 3.13t /tmp/join-ft && . /tmp/join-ft/bin/activate
-pip install -U 'cython>=3.1' numpy meson-python ninja
-pip install -e . --no-build-isolation
-python -c "import sys; print('gil_enabled=', sys._is_gil_enabled())"
+cd ~/Workspace/pandas-fangchenli && git checkout perf-parallel-join-driver
+# GIL build (editable; rebuilds on import)
+PATH=~/.local/share/mamba/envs/pandas-dev/bin:$PATH python -c "import pandas"
+# Free-threaded build: own build dir; ALWAYS run with the ft env first on PATH,
+# or the auto-rebuild mixes toolchains and import fails with
+# "_cyutility does not export expected C function ..."
+PATH=~/.local/share/mamba/envs/pandas-ft/bin:$PATH \
+  python -m pip install -e . --no-build-isolation --no-deps -Cbuilddir=build/cp314t
+# Measurements (scripts live on the lazy-pandas branch)
+B=<lazy-pandas checkout>/pandas/lazy/benchmarks
+for e in pandas-dev pandas-ft; do
+  ~/.local/share/mamba/envs/$e/bin/python -I $B/bench_parallel_libjoin.py
+  ~/.local/share/mamba/envs/$e/bin/python -I $B/bench_parallel_libjoin_threshold.py
+  ~/.local/share/mamba/envs/$e/bin/python -I $B/stress_parallel_libjoin.py
+done
 ```
 
-- **Cython free-threading:** the `_libs` module(s) touched must be marked
-  free-threading-compatible (`# cython: freethreading_compatible = True`) and the
-  nogil sections must not touch Python objects. Expect that pandas `_libs` may
-  not yet build/import cleanly free-threaded — **surfacing that is itself a
-  finding** (feeds the README "E–H" row / a pandas free-threading tracking
-  issue). Do not force it; record where it breaks.
-- Record `pandas`, `numpy`, `cython`, interpreter version + `gil_enabled` in
-  every result.
+`main` already builds every Cython module with `-Xfreethreading_compatible=true`
+(`meson.build`), so the original "pandas `_libs` may not build free-threaded"
+risk is gone.
 
 ---
 
-## 4. Reference implementation (steal the pattern, not the code)
+## 7. Guardrails (unchanged)
 
-Our kernels are lazy-engine-specific (int64 keys, **hash** join, unique-build
-assumption) and are **not** a drop-in for the general sorted-merge
-`inner_join_indexer` — but they are a working, measured template for every step:
+- **Never open an issue/PR, push to `upstream`, or comment on #51364 without
+  explicit human go-ahead.** Draft in chat; the human posts. Push only to
+  `origin`, and only with a per-action OK.
+- State measurements as fact and mechanism as hypothesis.
+- Keep the lazy engine's own join path out of this; it is an upstream-pandas
+  track.
 
-| Concept | Where |
+---
+
+## 8. Open risks
+
+- **Threshold portability** (§3.2): tuning machine unrecorded; marginal tail on M1 FT.
+- **Default thread use in a library call.** Joins ≥ 1M rows now spin up to 16
+  threads by default. `mode.max_threads=1` turns it off; expect a reviewer to
+  ask whether the default should be opt-in. `read_csv` set the precedent of
+  on-by-default.
+- **Count/fill kernels must stay in lockstep with each other.** They are fuzzed
+  against each other, and a disagreement raises rather than corrupting memory
+  (fill is bounded by its slice).
+- **Bandwidth ceiling:** matching-heavy joins top out at about 2.5× on M1; don't
+  promise linear scaling.
+
+---
+
+## 9. Corrections to the 2026-07-26 version of this doc
+
+| Old claim | Reality |
 |---|---|
-| nogil count / fill split (step 3) | `pandas/_libs/lazy_join.pyx` `probe_count_chunk` (:170), `probe_fill_chunk` (:184) |
-| thread-pool driver over nogil chunks | `pandas/lazy/backends/numpy/join.py` `inner_join_indexers_i8` (:777) |
-| disjoint-write partitioned gather | `join.py` `partitioned_join_gather` (:882); kernel `join_gather_bucket_rm` (`lazy_join.pyx:313`) |
-| full decomposition + measured numbers + the isolation trap | `../JOIN_KERNEL_REBUILD_PROBE.md` |
-| the parallel groupby precedent (same nogil+threadpool model, shipped) | `../PARALLEL_GROUPBY_SCOPE.md` |
+| "Step 1: release the GIL" is to-do | Shipped in #66578 (2026-08-02) |
+| Indexer returns `(left_indexer, right_indexer)` | Returns three arrays incl. joined values |
+| "Kill the concat" via a new two-pass scheme | The serial kernel was already two-pass; the new work is **bounded range kernels with global offsets** |
+| Used by `pd.merge` on sorted keys, MultiIndex joins, merge_asof-adjacent paths | Only `Index.join` (monotonic, one side unique) and `Index.intersection`; MultiIndex is excluded (§1) |
+| `_libs` may not build free-threaded | `main` builds all modules freethreading-compatible |
+| Free-threading is the payoff (step 5) | Measured: no extra scaling; GIL build equal or ahead (§3–4) |
+| Skew not mentioned | Handled by key-boundary snapping + Merge Path costing |
 
 ---
 
-## 5. Gates (all green before proposing anything upstream)
+## Appendix — draft PR body (for the human to review and post)
 
-1. **Reproduce the baseline on current pandas `main`** — confirm `inner_join_indexer`
-   is still single-threaded / GIL-held for numeric dtypes there (read
-   `join.pyx` on `main`; it may have changed since the 2023 issue).
-2. **Correctness**: the parallel indexer is **bit-identical** to the serial
-   `inner_join_indexer` output (same `(left_indexer, right_indexer)`), including
-   duplicate keys straddling chunk boundaries, empty side, no-match, and all
-   numeric dtypes. Use the serial function as the oracle.
-3. **Self-contained benchmark**: one script, synthetic sorted int64 (and a
-   couple of dtypes), best-of-N warm, prints the version/gil header; compares
-   serial vs parallel on GIL and free-threaded builds; sweeps `k`
-   (2/4/8/cores). Modest-machine runnable. Add an `asv` benchmark under
-   `asv_bench/benchmarks/join.py` for the eventual PR.
-4. **Duplicate/prior-art search** on pandas: the issue itself (#51364), plus any
-   PRs that touched `join.pyx` threading, plus the pandas free-threading tracking
-   issues (`gh api -X GET search/issues -f q="repo:pandas-dev/pandas libjoin
-   nogil parallel"` and `... free-threading join`). Record what you searched.
-
----
-
-## 6. Guardrails (non-negotiable — same as every hand-off)
-
-- **Never open an issue/PR or post a comment on #51364 without explicit human
-  go-ahead.** It is outward-facing and carries the human's GitHub identity.
-  Draft in chat; the human posts. (Project rule: no GitHub comments from the
-  agent.)
-- The deliverable is **measured evidence + a reviewable branch**, not a filed PR.
-- State measurements as fact; state mechanism (why free-threading helps) as a
-  hypothesis for maintainers to confirm.
-- Nothing here changes the lazy engine's own join path — it already routes
-  in-memory equi-joins to `pd.merge` and has its own kernels. This is an
-  upstream-pandas contribution track; keep the two separate.
-
----
-
-## 7. Definition of done
-
-Gates green → a branch on a pandas `main` checkout implementing steps 1–3 (step
-4/5 as scoped) → a results table contrasting **serial vs parallel × GIL vs
-free-threaded × k** with correctness asserted → a short write-up of whether
-free-threading dissolves the isolation trap (the answer to #51364's viability
-without Rust) → **draft PR/comment text prepared for the human to review and
-post.** Record the outcome back in this file, the README "E–H" row, and
-`../ARROW_GAPS.md` (rename that registry's scope note if needed — this is a
-pandas item, not an Arrow one).
-
----
-
-## 8. Open questions / known risks
-
-- **Memory bandwidth is the hard floor.** Free-threading gives cheap threads,
-  not more bandwidth. Our probe measured wide/string gather scaling only ~3.3×,
-  tapering after 4 threads. The **numeric indexer (this issue) benefits**; don't
-  promise wide-payload wins.
-- **Free-threaded pandas maturity.** `_libs` may not build/import free-threaded
-  yet; Cython 3.1 free-threading support is new. If it doesn't build, the
-  fallback is the **OpenMP-in-Cython** route (`prange`) — the *other* no-Rust
-  option (thread inside the kernel instead of via Python). Note the tradeoff:
-  free-threading keeps parallelism in Python where a scheduler can compose it;
-  OpenMP keeps it in C and needs a build-system change (pandas builds without
-  OpenMP today — the exact gap the probe named).
-- **Refcount tax.** Free-threaded CPython adds atomic refcounting overhead to
-  pure-Python hot loops. Keep the driver/assembly out of per-element Python (all
-  per-row work stays in the nogil kernel).
-- **Object dtype stays serial** by design (the loop touches Python objects) —
-  scope the change to the numeric specializations only.
-- **Callers.** `inner_join_indexer` feeds `pd.merge`/`MultiIndex` join paths;
-  a change must preserve their exact contract (row order within equal-key runs,
-  indexer values). The serial oracle in gate 2 covers this.
+> **PERF: run large monotonic inner index joins on a thread pool**
+>
+> - [x] closes #51364
+> - [x] Tests added and passed
+> - [x] whatsnew entry (v3.2.0)
+>
+> #66578 made the sorted merge-join indexers release the GIL. This PR uses that:
+> `Index._inner_indexer` (so `Index.join(how="inner")` on monotonic indexes and
+> `Index.intersection`) splits the left side at key boundaries and runs the merge
+> on a thread pool when the left side has at least 1M rows and is numeric.
+>
+> The approach in the issue (split, join halves, concatenate) was slower than
+> serial because of the concatenation. Here each chunk is counted first, the
+> output is allocated once, and each chunk fills its own disjoint slice. Split
+> points are costed two ways (even division and Merge Path) so skewed inputs
+> don't put all the work on one thread, and the planner falls back to serial
+> when the split wouldn't pay. The serial kernel is unchanged.
+>
+> `mode.max_threads` controls the worker count (`1` disables it).
+>
+> Speedup over serial, 10M rows, 8 workers (Apple M1): 2.2–6.6× depending on
+> match density; matching-heavy joins are bandwidth-bound at ~2.5×. A
+> free-threaded 3.14t build scales no better (no extra Python-level contention to
+> remove), and the parallel path is bit-identical under concurrent callers there.
+> Further numbers are in the commit message. At the 1M threshold the median gain on M1 is 1.2–1.3× for
+> fully matching keys; happy to raise the threshold if it looks marginal on
+> other hardware.
+>
+> 🤖 Generated with [Claude Code](https://claude.com/claude-code)
