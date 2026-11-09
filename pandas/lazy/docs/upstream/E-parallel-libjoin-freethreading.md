@@ -9,18 +9,18 @@ parallelize libjoin calls"; open, no activity since 2023-02, no open PR).
 > - **Step 1 shipped:** our PR **#66578** (merged 2026-08-02) releases the GIL in
 >   the numeric sorted merge-join indexers.
 > - **PR 1, `BUG`: local branch `bug-read-csv-interpreter-shutdown`**
->   (`1a7bd0fcdc`, off `main` `31d7aafccc`, standalone). Fixes a bug in every
+>   (`ac557a0915`, off `main` `31d7aafccc`, standalone). Fixes a bug in every
 >   release since 3.1.0: a large `read_csv` raises `RuntimeError` during
 >   interpreter shutdown. Two parts: a shutdown check in
 >   `readers._default_n_workers`, and a serial fallback when the pool refuses
 >   work mid-read (§2). **Never pushed, not filed.**
-> - **PR 2, `CLN`: local branch `cln-shared-worker-count`** (`5e535528fa`,
+> - **PR 2, `CLN`: local branch `cln-shared-worker-count`** (`170358bba3`,
 >   stacked on PR 1). Moves that resolver and the shutdown check into
 >   `pandas/core/util/parallel.py` (`max_workers(default_cap)`,
 >   `interpreter_shutting_down()`), so the driver doesn't add a second copy.
 >   **Never pushed, not filed.**
 > - **PR 3, `PERF`: the driver, local branch `perf-parallel-join-driver`**
->   (`6b70939f80`), stacked on PR 2. One commit, tests green on both GIL and
+>   (`edde3a017d`), stacked on PR 2. One commit, tests green on both GIL and
 >   free-threaded builds, findings from two `/code-review` passes applied (§2).
 >   **Not pushed since the rebase** (`origin` still has the pre-rebase
 >   `b68708dde5`), **not filed.**
@@ -154,6 +154,33 @@ serial; 10 findings):
     `RuntimeError` outside shutdown still raises. Each test was checked to fail
     with its part of the fix reverted.
   - The `mode.max_threads` docs now say the option is ignored during shutdown.
+- *Third `/code-review` pass (on PR 1), 2026-11-09, applied across all three
+  PRs:*
+  - The fallback re-read used to re-emit `ParserWarning`s: the parallel read
+    raised its collected warnings on the way out of the error, then the
+    serial read warned again. Now `_read_csv_chunks` returns `None` for the
+    refusal (the existing "read serially" contract), so it emits nothing.
+  - The catch was any `RuntimeError` during shutdown (including
+    `RecursionError`, `NotImplementedError`, real bugs). Now only the refusal
+    itself is caught: the submit wrapper records the exception, and the
+    handler matches it by identity. The driver's `executor.map` became the
+    same kind of wrapper. A private exception class was the first try, but the
+    `validate-errors-locations` hook only allows exceptions in `pandas/errors`.
+  - A refusal after some workers were accepted left them parsing the whole
+    file before the with-block exited, only for the serial re-read to parse it
+    again. The wrapper now sets `chunk_failed` first, so they stop at the next
+    chunk. (Not applicable to the driver: one kernel call per chunk.)
+  - `interpreter_shutting_down()` is now flag-first: it reads the futures
+    flag whenever it exists and uses `is_alive()` only if the private flag is
+    ever removed. `is_alive()` can misreport in embedded hosts, and the flag
+    alone covers all three triggers.
+  - Tests: subprocess calls have `timeout=60` and show stderr when stdout is
+    empty; the late-thread/busy-pool cases poll the futures flag instead of
+    `sleep(0.2)` and print whether shutdown had begun; the unit tests patch
+    the module's own references, not stdlib state. Declined: marking the
+    subprocess tests `slow` (they force `max_threads=4`, so they test the
+    path on any runner). Each new test was run against the pre-review code
+    and fails there.
 - *Fixed, in PR 2:* the `read_csv` tests' `sys.platform` parametrization was
   dead (the decision reads `compat.WASM`), so it was dropped.
 - *Fixed, in PR 3:* chunks whose right side clips to nothing are dropped
@@ -425,13 +452,18 @@ risk is gone.
 >   threads *before* it marks the main thread stopped (CPython 3.11–3.14), so a
 >   pool thread still running at exit sees the main thread alive.
 > - Shutdown can begin after that check, mid-read. If the pool then refuses
->   work, the `RuntimeError` falls back to the serial reader like the other
->   inputs the parallel path hands back. It is recognised by the shutdown flag
->   rather than by its message; any other `RuntimeError` still propagates.
+>   work, the parallel read returns `None`, the same "read serially" answer it
+>   gives for the inputs it cannot handle, so it neither raises nor emits the
+>   warnings it collected (the serial read emits them). Workers already
+>   running stop at their next chunk. Only the refusal itself is caught,
+>   matched by identity; any other `RuntimeError` still propagates, during
+>   shutdown too.
 >
-> Tests: all three triggers run `read_csv` in a real subprocess, a refusing
-> pool is injected at each stage of a read, and a `RuntimeError` outside
-> shutdown still raises. Each fails with its part of the fix reverted.
+> Tests: all three triggers run `read_csv` in a real subprocess, which waits
+> for shutdown to begin and checks that it had. A refusing pool is injected at
+> each stage of a read, and the refusal is checked not to warn twice, to stop
+> running workers, and to leave other `RuntimeError`s alone. Each fails
+> without its part of the fix.
 >
 > 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
