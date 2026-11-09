@@ -5,13 +5,18 @@ GH issue [#51364](https://github.com/pandas-dev/pandas/issues/51364) ("PERF:
 parallelize libjoin calls"; open, no activity since 2023-02, no open PR).
 
 > **Status (2026-11-08): implemented and measured; the driver PR is waiting on
-> a human go-ahead to file.**
+> a human go-ahead to file.** Two stacked PRs (updated 2026-11-09).
 > - **Step 1 shipped:** our PR **#66578** (merged 2026-08-02) releases the GIL in
 >   the numeric sorted merge-join indexers.
-> - **The driver is done:** local branch **`perf-parallel-join-driver`**, rebased
->   onto `main` 2026-11-08 (HEAD `d9a97fd21b`). One commit, +1400 lines, tests
->   green on both GIL and free-threaded builds. **Not pushed since the rebase**
->   (`origin` still has the pre-rebase `b68708dde5`), **not filed.**
+> - **PR 1, `CLN`: local branch `cln-shared-worker-count`** (`a17d334f94`, off
+>   `main` `31d7aafccc`). Moves read_csv's worker-count logic into
+>   `pandas/core/util/parallel.py::max_workers(default_cap)` so the driver
+>   doesn't add a second copy. **Never pushed, not filed.**
+> - **PR 2, `PERF`: the driver, local branch `perf-parallel-join-driver`**
+>   (`8b31e72b76`), stacked on PR 1. One commit, +1395 lines, tests green on
+>   both GIL and free-threaded builds, `/code-review` findings applied (§2).
+>   **Not pushed since the rebase** (`origin` still has the pre-rebase
+>   `b68708dde5`), **not filed.**
 > - **The free-threading question has an answer: it buys nothing for this
 >   kernel.** Free-threaded 3.14t scales no better than GIL 3.11, and trails it on
 >   some shapes at 8 workers (§3).
@@ -56,7 +61,7 @@ based). The original version of this doc claimed all of these; it was wrong.
 |---|---|
 | `inner_join_count_range`, `inner_join_fill_range`: numeric-only `nogil` kernels; fill writes **global** positions (`lbase + i`, `rbase + j`) into a caller-given slice and is hard-bounded by its length | `pandas/_libs/join.pyx` (+`.pyi`) |
 | Driver `inner_join_indexer`: eligibility → plan → count pass on a pool → prefix-sum offsets → **one** allocation of all three outputs → fill pass on the pool into disjoint slices → assert written == counted | `pandas/core/array_algos/join.py` (new) |
-| `available_cpus()` (affinity/cgroup-aware) and `max_workers(cap)` (honours `mode.max_threads`, WASM → 1) | `pandas/core/util/threading.py` (new) |
+| Worker count: `max_workers(16)` from **PR 1** (min of CPU count, cap and CPUs available to the process unless `mode.max_threads` is set; WASM → 1) | `pandas/core/util/parallel.py` (PR 1) |
 | `Index._inner_indexer` routes through the driver | `pandas/core/indexes/base.py` (+3 lines) |
 | `mode.max_threads` docstring generalized beyond `read_csv` | `pandas/core/config_init.py` |
 | asv `join_merge.py`, whatsnew **v3.2.0**, tests (`test_join_parallel.py` 490 lines, `test_join.py` +70) | — |
@@ -85,12 +90,38 @@ instead of `from pandas import Index`; type annotation added on the nested
 `score` helper (mypy `no-untyped-def`); the commit-message paragraph about the
 option default was reworded to match main.
 
-**Verified on the rebased branch:** `test_join_parallel.py` + `test_join.py`
-183 passed on both GIL 3.11 and free-threaded 3.14t; `pandas/tests/indexes`,
-`reshape/merge`, `frame/methods/test_join.py`, `test_cpu.py`, `config`:
-20 999 passed / 229 skipped / 45 xfailed (GIL). pre-commit clean on all touched
-files; mypy clean on the new modules. The concurrency stress (§3.3) passed on
-both builds.
+**2026-11-09, after `/code-review`** (no correctness bugs found; 8 findings):
+- *Fixed:* the stdlib-shadowing `core/util/threading.py` is gone; the driver
+  uses PR 1's `core/util/parallel.py`. Its two tests of the helper became one
+  driver-level `mode.max_threads` test with a control case (2 → chunks run,
+  1 → none), so it can't pass vacuously.
+- *Fixed:* the `assert_parallel_ran` fixture docstring named a nonexistent
+  `_n_workers()`.
+- *Fixed:* the early accept compared the even split against the chunk count
+  left **after** key snapping, so a split collapsed by runs of equal keys (16
+  requested → 2 near-perfect) skipped Merge Path. It now compares against
+  `n_chunks` requested. Regression test included.
+- *Fixed:* eligibility checks an exact dtype allowlist (`_KERNEL_DTYPES`: the
+  ten native-order `numeric_t` types) instead of dtype kind `iuf`, which let
+  float16 and byte-swapped arrays plan and start a pool before the kernel
+  raised. Defensive only: today float16 indexes are rejected at construction,
+  and a big-endian index never reaches libjoin (its monotonic check and
+  hash-table path are already broken, a separate pre-existing problem).
+- The three new tests were checked to **fail** with the fixes reverted.
+- *Not changed, left for review discussion:* the duplicated walk loop in the
+  count/fill kernels (removing it would mean touching the serial kernel; the
+  kernels are fuzzed against each other); on-by-default threads (§8); only the
+  left side is split (§5).
+
+**Verified on the final stack (2026-11-09):** the join, resolver and read_csv
+parallel tests (408) pass on both GIL 3.11 and free-threaded 3.14t;
+`pandas/tests/indexes`, `reshape/merge`, `frame/methods/test_join.py`,
+`io/parser`, `util`, `config`, `test_cpu.py`: 28 829 passed / 401 skipped /
+170 xfailed (GIL). pre-commit clean on all touched files; mypy clean on the
+new modules. The concurrency stress (§3.3) passed on both builds. The §3
+numbers were measured before the review fixes; none of the fixes changes the
+plan for any benchmarked shape (the early-accept change only matters when
+snapping collapses the even split, which none of them does).
 
 ---
 
@@ -202,10 +233,12 @@ maintainers; state the numbers as measured.
 
 ## 5. Remaining work (in order)
 
-1. **[human go-ahead] Push and file the driver.** Push the rebased branch to
-   `origin` (force push: history was rewritten), then open the PR against
-   `pandas-dev/pandas` referencing #51364. The draft body is in the appendix.
-   Never file from the agent without explicit OK (§7).
+1. **[human go-ahead] Push and file both PRs, CLN first.** Push
+   `cln-shared-worker-count` (new) and `perf-parallel-join-driver` (force push:
+   history was rewritten) to `origin`. Open the CLN PR, then the driver PR
+   marked as depending on it; pandas has no stacked-PR support, so the driver
+   PR shows both commits until the CLN one merges. Draft bodies are in the
+   appendix. Never file from the agent without explicit OK (§7).
 2. **Second-machine threshold check.** Re-run
    `bench_parallel_libjoin_threshold.py` (and the §3.1 sweep, interleaved, to
    settle the FT-at-×8 question) on x86 Linux (e.g. a cheap 8–16 vCPU
@@ -222,10 +255,9 @@ maintainers; state the numbers as measured.
      both the driver and gather are in.
    That branch also contains pre-split copies of #66578 and the driver, so drop
    those two commits when splitting.
-4. **Follow-up CLN (separate PR):** `io/parsers/readers.py::_default_n_workers`
-   duplicates `core/util/threading.max_workers(_MAX_DEFAULT_WORKERS)`. Deferred
-   on purpose: read_csv tests monkeypatch `readers.os.cpu_count` and
-   `readers.available_cpu_count`, so unifying it churns those tests.
+4. **Maybe later:** split the larger side rather than always the left. For
+   `Index.intersection`, where order doesn't matter, `small.intersection(huge)`
+   stays serial today while `huge.intersection(small)` runs in parallel.
 5. **Maybe later:** the same driver for `left_join_indexer` / `outer_join_indexer`
    (outer needs a union-shaped count pass); only if a caller with numbers asks.
 
@@ -234,7 +266,7 @@ maintainers; state the numbers as measured.
 ## 6. Environment / reproduce
 
 ```bash
-cd ~/Workspace/pandas-fangchenli && git checkout perf-parallel-join-driver
+cd ~/Workspace/pandas-fangchenli && git checkout perf-parallel-join-driver  # includes PR 1
 # GIL build (editable; rebuilds on import)
 PATH=~/.local/share/mamba/envs/pandas-dev/bin:$PATH python -c "import pandas"
 # Free-threaded build: own build dir; ALWAYS run with the ft env first on PATH,
@@ -297,9 +329,34 @@ risk is gone.
 
 ---
 
-## Appendix — draft PR body (for the human to review and post)
+## Appendix — draft PR bodies (for the human to review and post)
+
+### PR 1
+
+> **CLN: share read_csv's worker-count resolution with other thread pools**
+>
+> Precursor to the parallel inner join for #51364, which needs the same rule
+> for sizing its thread pool.
+>
+> Moves `read_csv`'s `_default_n_workers` to
+> `pandas.core.util.parallel.max_workers(default_cap)`. Behaviour is unchanged:
+> `min(os.cpu_count(), cap, CPUs available to the process)` unless
+> `mode.max_threads` is set, in which case that value wins. The only difference
+> is the WebAssembly check, which now uses `pandas.compat.WASM` (Emscripten or a
+> wasm32/wasm64 machine, so WASI is covered too) instead of
+> `sys.platform == "emscripten"`.
+>
+> The resolver's unit tests move to `pandas/tests/util/test_parallel.py`. The
+> `read_csv` tests that pin the default now patch the shared module, and patch
+> `WASM` explicitly, since it is computed at import time.
+>
+> 🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+### PR 2
 
 > **PERF: run large monotonic inner index joins on a thread pool**
+>
+> Depends on #<PR 1>; only the second commit is new here.
 >
 > - [x] closes #51364
 > - [x] Tests added and passed
