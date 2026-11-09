@@ -9,16 +9,18 @@ parallelize libjoin calls"; open, no activity since 2023-02, no open PR).
 > - **Step 1 shipped:** our PR **#66578** (merged 2026-08-02) releases the GIL in
 >   the numeric sorted merge-join indexers.
 > - **PR 1, `BUG`: local branch `bug-read-csv-interpreter-shutdown`**
->   (`337610f3b9`, off `main` `31d7aafccc`, standalone). Fixes a bug already on
->   `main`: a large `read_csv` raises `RuntimeError` during interpreter
->   shutdown. A three-line guard in `readers._default_n_workers`. **Never
->   pushed, not filed.**
-> - **PR 2, `CLN`: local branch `cln-shared-worker-count`** (`4680976df0`,
->   stacked on PR 1). Moves that resolver, guard included, into
->   `pandas/core/util/parallel.py::max_workers(default_cap)`, so the driver
->   doesn't add a second copy. **Never pushed, not filed.**
+>   (`1a7bd0fcdc`, off `main` `31d7aafccc`, standalone). Fixes a bug in every
+>   release since 3.1.0: a large `read_csv` raises `RuntimeError` during
+>   interpreter shutdown. Two parts: a shutdown check in
+>   `readers._default_n_workers`, and a serial fallback when the pool refuses
+>   work mid-read (§2). **Never pushed, not filed.**
+> - **PR 2, `CLN`: local branch `cln-shared-worker-count`** (`5e535528fa`,
+>   stacked on PR 1). Moves that resolver and the shutdown check into
+>   `pandas/core/util/parallel.py` (`max_workers(default_cap)`,
+>   `interpreter_shutting_down()`), so the driver doesn't add a second copy.
+>   **Never pushed, not filed.**
 > - **PR 3, `PERF`: the driver, local branch `perf-parallel-join-driver`**
->   (`c24d79dd75`), stacked on PR 2. One commit, tests green on both GIL and
+>   (`6b70939f80`), stacked on PR 2. One commit, tests green on both GIL and
 >   free-threaded builds, findings from two `/code-review` passes applied (§2).
 >   **Not pushed since the rebase** (`origin` still has the pre-rebase
 >   `b68708dde5`), **not filed.**
@@ -121,21 +123,37 @@ option default was reworded to match main.
 **Second `/code-review` pass, 2026-11-09** (no correctness bugs: 4,000
 random inputs across dtypes, duplicates, -0.0 and uint64 > 2**63 all matched
 serial; 10 findings):
-- *Fixed, in PR 1 (carried into PR 2's shared resolver):* **the one regression.** A pool started during interpreter
-  shutdown raises `RuntimeError: cannot schedule new futures after interpreter
-  shutdown`, because concurrent.futures stops accepting work before `atexit`
-  handlers run. **This bug is already on `main` for `read_csv`** (reproduced),
-  so it is fixed in the resolver: `_default_n_workers` (PR 1), then the shared
-  `max_workers` (PR 2), returns 1 once
-  `threading.main_thread().is_alive()` is False. That flag flips in the same
-  shutdown step that concurrent.futures stops accepting work. I verified on
-  CPython 3.11, 3.12, 3.13 and 3.14t that the two always agree, both in
-  `atexit` handlers and in a non-daemon thread still running after the main
-  thread exits (a second trigger the review missed). Catching the
-  `RuntimeError` instead would mean matching an undocumented message. Tested
-  in real subprocesses for both triggers, for `read_csv` (PR 1), `max_workers` (PR 2) and
-  `Index.intersection` (PR 3); every one of those tests fails without the fix.
-  The `mode.max_threads` docs now say the option is ignored during shutdown.
+- *Fixed, in PR 1 (carried into PR 2's shared resolver):* **the one regression.**
+  A pool started during interpreter shutdown raises `RuntimeError: cannot
+  schedule new futures after interpreter shutdown`. **This bug is already on
+  `main` for `read_csv`, in every release since 3.1.0** (reproduced). There are
+  three triggers: an `atexit` handler; a thread still running after the main
+  thread exits (the review missed this one); and work still running in a
+  `ThreadPoolExecutor` when the script ends, the most realistic of the three
+  (fire-and-forget submits; boto3/s3transfer and APScheduler have the same bug
+  report).
+  - **Check before starting a pool.** The resolver returns 1 when
+    `interpreter_shutting_down()` is true. That reads concurrent.futures'
+    private `thread._shutdown` flag via `getattr`, with
+    `threading.main_thread().is_alive()` as the public fallback. The flag is
+    needed: `threading._shutdown` (3.11 and 3.14 source) runs the
+    concurrent.futures exit hook, which sets the flag and then **waits for busy
+    pool threads**, before it marks the main thread stopped. A pool thread
+    still running at exit therefore sees the main thread alive. *The first
+    version checked `is_alive()` alone and claimed the two flip together; that
+    was wrong, tested only with no pool busy at exit. Found 2026-11-09 by
+    reproducing the fire-and-forget case.*
+  - **Fall back if the pool refuses work mid-operation.** Shutdown can start
+    after the check. `read_csv` and the driver now catch the `RuntimeError`.
+    If `interpreter_shutting_down()` is true they redo the work serially;
+    otherwise they re-raise, so this doesn't rely on the error message.
+    Leaving the pool's `with` block has already waited for accepted work.
+  - **Tests.** Subprocess tests cover all three triggers for `read_csv`
+    (PR 1), `max_workers` (PR 2) and `Index.intersection` (atexit + busy pool,
+    PR 3). A refusing executor is injected at each stage of a read or join. A
+    `RuntimeError` outside shutdown still raises. Each test was checked to fail
+    with its part of the fix reverted.
+  - The `mode.max_threads` docs now say the option is ignored during shutdown.
 - *Fixed, in PR 2:* the `read_csv` tests' `sys.platform` parametrization was
   dead (the decision reads `compat.WASM`), so it was dropped.
 - *Fixed, in PR 3:* chunks whose right side clips to nothing are dropped
@@ -383,21 +401,37 @@ risk is gone.
 > - [x] Tests added and passed
 > - [x] whatsnew entry (v3.2.0)
 >
-> A `read_csv` large enough for the parallel reader raises
+> A `read_csv` large enough for the parallel reader (3.1.0+) raises
 > `RuntimeError: cannot schedule new futures after interpreter shutdown` when
-> called from an `atexit` handler, or from a non-daemon thread still running
-> after the main thread has exited, because `concurrent.futures` refuses new
-> work once shutdown begins. It now reads serially.
+> it runs after shutdown has begun, because `concurrent.futures` refuses new
+> work from then on. That happens in an `atexit` handler, in a thread still
+> running after the main thread has exited, and in work still running in a
+> `ThreadPoolExecutor` when the script ends, e.g. loads submitted to a pool
+> without waiting for them:
 >
-> The check is `threading.main_thread().is_alive()`, in `_default_n_workers`.
-> The main thread is marked stopped in the same shutdown step in which
-> `concurrent.futures` stops accepting work, and both happen before either case
-> can run. I checked that they agree on CPython 3.11 through 3.14, including
-> free-threaded. That avoids catching the `RuntimeError` by its message.
+> ```python
+> from concurrent.futures import ThreadPoolExecutor
+> import pandas as pd
 >
-> Tests: both cases run `read_csv` in a real subprocess, plus a unit test of
-> `_default_n_workers` with a stopped main thread. All three fail without the
-> fix.
+> ThreadPoolExecutor().submit(pd.read_csv, "big.csv")  # script ends here
+> ```
+>
+> The read now goes serial in all three cases. The fix has two parts:
+>
+> - `_default_n_workers` returns 1 once shutdown has begun. The check reads
+>   `concurrent.futures.thread._shutdown` (private, so via `getattr`), with
+>   `threading.main_thread().is_alive()` as the public fallback. The main-thread
+>   check alone is not enough: `threading._shutdown` waits for busy pool
+>   threads *before* it marks the main thread stopped (CPython 3.11–3.14), so a
+>   pool thread still running at exit sees the main thread alive.
+> - Shutdown can begin after that check, mid-read. If the pool then refuses
+>   work, the `RuntimeError` falls back to the serial reader like the other
+>   inputs the parallel path hands back. It is recognised by the shutdown flag
+>   rather than by its message; any other `RuntimeError` still propagates.
+>
+> Tests: all three triggers run `read_csv` in a real subprocess, a refusing
+> pool is injected at each stage of a read, and a `RuntimeError` outside
+> shutdown still raises. Each fails with its part of the fix reverted.
 >
 > 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
@@ -409,16 +443,16 @@ risk is gone.
 >
 > - [x] Tests added and passed
 >
-> `read_csv`'s `_default_n_workers` moves to
-> `pandas.core.util.parallel.max_workers(default_cap)`, so the parallel inner
-> join for #51364 resolves its worker count the same way, shutdown guard
-> included, instead of copying it. The rule is unchanged; `read_csv` passes its
+> `read_csv`'s `_default_n_workers` and `_interpreter_shutting_down` move to
+> `pandas.core.util.parallel` as `max_workers(default_cap)` and
+> `interpreter_shutting_down()`, so the parallel inner join for #51364 resolves
+> its worker count and detects shutdown the same way instead of copying both. The rule is unchanged; `read_csv` passes its
 > existing cap of 6. The only other difference is the WebAssembly check, which
 > now uses `pandas.compat.WASM` (so WASI is covered too) instead of
 > `sys.platform == "emscripten"`.
 >
 > Tests: the resolver's unit tests move to `pandas/tests/util/test_parallel.py`,
-> which also checks the shutdown cases against a real interpreter. The
+> which also checks all three shutdown triggers against a real interpreter. The
 > `read_csv` default tests patch the shared module and `WASM` (it is computed at
 > import time) instead of `sys.platform`, which no longer affects the decision.
 >
