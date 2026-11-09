@@ -5,17 +5,20 @@ GH issue [#51364](https://github.com/pandas-dev/pandas/issues/51364) ("PERF:
 parallelize libjoin calls"; open, no activity since 2023-02, no open PR).
 
 > **Status (2026-11-08): implemented and measured; the driver PR is waiting on
-> a human go-ahead to file.** Two stacked PRs (updated 2026-11-09).
+> a human go-ahead to file.** Three stacked PRs (updated 2026-11-09).
 > - **Step 1 shipped:** our PR **#66578** (merged 2026-08-02) releases the GIL in
 >   the numeric sorted merge-join indexers.
-> - **PR 1, `BUG`: local branch `cln-shared-worker-count`** (`17a884c02e`, off
->   `main` `31d7aafccc`). Fixes a bug already on `main`: a large `read_csv`
->   raises `RuntimeError` during interpreter shutdown. It also moves read_csv's
->   worker-count logic into `pandas/core/util/parallel.py::max_workers(default_cap)`,
->   so the fix lands once and the driver doesn't add a second copy. **Never
->   pushed, not filed.** (The branch name predates folding the bug fix in.)
-> - **PR 2, `PERF`: the driver, local branch `perf-parallel-join-driver`**
->   (`8859bd7eda`), stacked on PR 1. One commit, tests green on both GIL and
+> - **PR 1, `BUG`: local branch `bug-read-csv-interpreter-shutdown`**
+>   (`337610f3b9`, off `main` `31d7aafccc`, standalone). Fixes a bug already on
+>   `main`: a large `read_csv` raises `RuntimeError` during interpreter
+>   shutdown. A three-line guard in `readers._default_n_workers`. **Never
+>   pushed, not filed.**
+> - **PR 2, `CLN`: local branch `cln-shared-worker-count`** (`4680976df0`,
+>   stacked on PR 1). Moves that resolver, guard included, into
+>   `pandas/core/util/parallel.py::max_workers(default_cap)`, so the driver
+>   doesn't add a second copy. **Never pushed, not filed.**
+> - **PR 3, `PERF`: the driver, local branch `perf-parallel-join-driver`**
+>   (`c24d79dd75`), stacked on PR 2. One commit, tests green on both GIL and
 >   free-threaded builds, findings from two `/code-review` passes applied (§2).
 >   **Not pushed since the rebase** (`origin` still has the pre-rebase
 >   `b68708dde5`), **not filed.**
@@ -63,7 +66,7 @@ based). The original version of this doc claimed all of these; it was wrong.
 |---|---|
 | `inner_join_count_range`, `inner_join_fill_range`: numeric-only `nogil` kernels; fill writes **global** positions (`lbase + i`, `rbase + j`) into a caller-given slice and is hard-bounded by its length | `pandas/_libs/join.pyx` (+`.pyi`) |
 | Driver `inner_join_indexer`: eligibility → plan → count pass on a pool → prefix-sum offsets → **one** allocation of all three outputs → fill pass on the pool into disjoint slices → assert written == counted | `pandas/core/array_algos/join.py` (new) |
-| Worker count: `max_workers(16)` from **PR 1** (min of CPU count, cap and CPUs available to the process unless `mode.max_threads` is set; WASM → 1) | `pandas/core/util/parallel.py` (PR 1) |
+| Worker count: `max_workers(16)` from **PR 2** (min of CPU count, cap and CPUs available to the process unless `mode.max_threads` is set; WASM → 1) | `pandas/core/util/parallel.py` (PR 2) |
 | `Index._inner_indexer` routes through the driver | `pandas/core/indexes/base.py` (+3 lines) |
 | `mode.max_threads` docstring generalized beyond `read_csv` | `pandas/core/config_init.py` |
 | asv `join_merge.py`, whatsnew **v3.2.0**, tests (`test_join_parallel.py` 490 lines, `test_join.py` +70) | — |
@@ -94,7 +97,7 @@ option default was reworded to match main.
 
 **2026-11-09, after `/code-review`** (no correctness bugs found; 8 findings):
 - *Fixed:* the stdlib-shadowing `core/util/threading.py` is gone; the driver
-  uses PR 1's `core/util/parallel.py`. Its two tests of the helper became one
+  uses PR 2's `core/util/parallel.py`. Its two tests of the helper became one
   driver-level `mode.max_threads` test with a control case (2 → chunks run,
   1 → none), so it can't pass vacuously.
 - *Fixed:* the `assert_parallel_ran` fixture docstring named a nonexistent
@@ -118,28 +121,29 @@ option default was reworded to match main.
 **Second `/code-review` pass, 2026-11-09** (no correctness bugs: 4,000
 random inputs across dtypes, duplicates, -0.0 and uint64 > 2**63 all matched
 serial; 10 findings):
-- *Fixed, in PR 1:* **the one regression.** A pool started during interpreter
+- *Fixed, in PR 1 (carried into PR 2's shared resolver):* **the one regression.** A pool started during interpreter
   shutdown raises `RuntimeError: cannot schedule new futures after interpreter
   shutdown`, because concurrent.futures stops accepting work before `atexit`
   handlers run. **This bug is already on `main` for `read_csv`** (reproduced),
-  so it is fixed in the shared resolver: `max_workers` returns 1 once
+  so it is fixed in the resolver: `_default_n_workers` (PR 1), then the shared
+  `max_workers` (PR 2), returns 1 once
   `threading.main_thread().is_alive()` is False. That flag flips in the same
   shutdown step that concurrent.futures stops accepting work. I verified on
   CPython 3.11, 3.12, 3.13 and 3.14t that the two always agree, both in
   `atexit` handlers and in a non-daemon thread still running after the main
   thread exits (a second trigger the review missed). Catching the
   `RuntimeError` instead would mean matching an undocumented message. Tested
-  in real subprocesses for both triggers, for `read_csv` (PR 1) and
-  `Index.intersection` (PR 2); every one of those tests fails without the fix.
+  in real subprocesses for both triggers, for `read_csv` (PR 1), `max_workers` (PR 2) and
+  `Index.intersection` (PR 3); every one of those tests fails without the fix.
   The `mode.max_threads` docs now say the option is ignored during shutdown.
-- *Fixed, in PR 1:* the `read_csv` tests' `sys.platform` parametrization was
+- *Fixed, in PR 2:* the `read_csv` tests' `sys.platform` parametrization was
   dead (the decision reads `compat.WASM`), so it was dropped.
-- *Fixed, in PR 2:* chunks whose right side clips to nothing are dropped
+- *Fixed, in PR 3:* chunks whose right side clips to nothing are dropped
   before dispatch. If none remain, the empty result comes back without a pool
   (the disjoint case); if one remains, it runs inline with no pool. The
   count/fill logic is factored into `_count_and_fill(mapper, ...)` so the
   inline and pooled paths share it.
-- *Fixed, in PR 2:* no-op `astype(np.intp)` copies now use `copy=False`. The
+- *Fixed, in PR 3:* no-op `astype(np.intp)` copies now use `copy=False`. The
   option docs name the join's cap of 16, and the `_cpu.py` and `test_cpu.py`
   comments name the join callers.
 - *Not changed:* the four copies of the walk loop (now flagged by both
@@ -270,11 +274,13 @@ maintainers; state the numbers as measured.
 
 ## 5. Remaining work (in order)
 
-1. **[human go-ahead] Push and file both PRs, PR 1 first.** Push
-   `cln-shared-worker-count` (new) and `perf-parallel-join-driver` (force push:
-   history was rewritten) to `origin`. Open PR 1, then the driver PR marked as
-   depending on it; pandas has no stacked-PR support, so the driver PR shows
-   both commits until PR 1 merges. PR 1's whatsnew entry has an `XXXXX`
+1. **[human go-ahead] Push and file the three PRs, in order.** Push
+   `bug-read-csv-interpreter-shutdown` and `cln-shared-worker-count` (both new)
+   and `perf-parallel-join-driver` (force push: history was rewritten) to
+   `origin`. PR 1 stands alone off `main` and can merge first. Open PR 2 marked
+   as depending on PR 1, and PR 3 on PR 2; pandas has no stacked-PR support, so
+   each later PR shows the earlier commits until they merge. PR 1's whatsnew
+   entry has an `XXXXX`
    placeholder: replace it with the PR number once filed, or open an issue
    first. Draft bodies are in the
    appendix. Never file from the agent without explicit OK (§7).
@@ -305,7 +311,7 @@ maintainers; state the numbers as measured.
 ## 6. Environment / reproduce
 
 ```bash
-cd ~/Workspace/pandas-fangchenli && git checkout perf-parallel-join-driver  # includes PR 1
+cd ~/Workspace/pandas-fangchenli && git checkout perf-parallel-join-driver  # includes PRs 1 and 2
 # GIL build (editable; rebuilds on import)
 PATH=~/.local/share/mamba/envs/pandas-dev/bin:$PATH python -c "import pandas"
 # Free-threaded build: own build dir; ALWAYS run with the ft env first on PATH,
@@ -383,30 +389,46 @@ risk is gone.
 > after the main thread has exited, because `concurrent.futures` refuses new
 > work once shutdown begins. It now reads serially.
 >
-> The check is `threading.main_thread().is_alive()`. The main thread is marked
-> stopped in the same shutdown step in which `concurrent.futures` stops
-> accepting work, and both happen before either case can run. I checked that
-> they agree on CPython 3.11 through 3.14, including free-threaded. That avoids
-> catching the `RuntimeError` by its message.
+> The check is `threading.main_thread().is_alive()`, in `_default_n_workers`.
+> The main thread is marked stopped in the same shutdown step in which
+> `concurrent.futures` stops accepting work, and both happen before either case
+> can run. I checked that they agree on CPython 3.11 through 3.14, including
+> free-threaded. That avoids catching the `RuntimeError` by its message.
 >
-> To make the fix in one place, `read_csv`'s `_default_n_workers` moves to
-> `pandas.core.util.parallel.max_workers(default_cap)`; the parallel inner join
-> for #51364 will need the same rule. The rule is otherwise unchanged. The only
-> other difference is the WebAssembly check, which now uses `pandas.compat.WASM`
-> (so WASI is covered too) instead of `sys.platform == "emscripten"`.
->
-> Tests: the shutdown cases run in a real subprocess. The resolver's unit
-> tests move to `pandas/tests/util/test_parallel.py`, and the `read_csv`
-> default tests patch the shared module and `WASM` (it is computed at import
-> time) instead of `sys.platform`, which no longer affects the decision.
+> Tests: both cases run `read_csv` in a real subprocess, plus a unit test of
+> `_default_n_workers` with a stopped main thread. All three fail without the
+> fix.
 >
 > 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
 ### PR 2
 
-> **PERF: run large monotonic inner index joins on a thread pool**
+> **CLN: share read_csv's worker-count resolver for pandas' thread pools**
 >
 > Depends on #<PR 1>; only the second commit is new here.
+>
+> - [x] Tests added and passed
+>
+> `read_csv`'s `_default_n_workers` moves to
+> `pandas.core.util.parallel.max_workers(default_cap)`, so the parallel inner
+> join for #51364 resolves its worker count the same way, shutdown guard
+> included, instead of copying it. The rule is unchanged; `read_csv` passes its
+> existing cap of 6. The only other difference is the WebAssembly check, which
+> now uses `pandas.compat.WASM` (so WASI is covered too) instead of
+> `sys.platform == "emscripten"`.
+>
+> Tests: the resolver's unit tests move to `pandas/tests/util/test_parallel.py`,
+> which also checks the shutdown cases against a real interpreter. The
+> `read_csv` default tests patch the shared module and `WASM` (it is computed at
+> import time) instead of `sys.platform`, which no longer affects the decision.
+>
+> 🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+### PR 3
+
+> **PERF: run large monotonic inner index joins on a thread pool**
+>
+> Depends on #<PR 2> (itself on #<PR 1>); only the third commit is new here.
 >
 > Note for review: the chunked count/fill kernels copy the serial kernel's
 > merge-walk loop rather than share it, to leave the serial kernel untouched;
