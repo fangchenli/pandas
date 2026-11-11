@@ -4,25 +4,29 @@
 GH issue [#51364](https://github.com/pandas-dev/pandas/issues/51364) ("PERF:
 parallelize libjoin calls"; open, no activity since 2023-02, no open PR).
 
-> **Status (2026-11-08): implemented and measured; the driver PR is waiting on
-> a human go-ahead to file.** Three stacked PRs (updated 2026-11-09).
+> **Status (2026-11-10): implemented and measured; all three PRs are waiting
+> on a human go-ahead to file.** Three stacked PRs, rebuilt 2026-11-10 after an
+> ultrareview (§2).
 > - **Step 1 shipped:** our PR **#66578** (merged 2026-08-02) releases the GIL in
 >   the numeric sorted merge-join indexers.
 > - **PR 1, `BUG`: local branch `bug-read-csv-interpreter-shutdown`**
->   (`ac557a0915`, off `main` `31d7aafccc`, standalone). Fixes a bug in every
->   release since 3.1.0: a large `read_csv` raises `RuntimeError` during
->   interpreter shutdown. Two parts: a shutdown check in
->   `readers._default_n_workers`, and a serial fallback when the pool refuses
->   work mid-read (§2). **Never pushed, not filed.**
-> - **PR 2, `CLN`: local branch `cln-shared-worker-count`** (`170358bba3`,
->   stacked on PR 1). Moves that resolver and the shutdown check into
->   `pandas/core/util/parallel.py` (`max_workers(default_cap)`,
->   `interpreter_shutting_down()`), so the driver doesn't add a second copy.
->   **Never pushed, not filed.**
-> - **PR 3, `PERF`: the driver, local branch `perf-parallel-join-driver`**
->   (`edde3a017d`), stacked on PR 2. One commit, tests green on both GIL and
->   free-threaded builds, findings from two `/code-review` passes applied (§2).
->   **Not pushed since the rebase** (`origin` still has the pre-rebase
+>   (`ac557a0915` → `e3af0f40ef`, off `main` `31d7aafccc`, standalone). Fixes a
+>   bug in every release since 3.1.0: a large `read_csv` raises `RuntimeError`
+>   during interpreter shutdown, and also when the pool cannot start a thread
+>   (pids limit, `TasksMax`, `ulimit -u`). Two parts: a shutdown check in
+>   `readers._default_n_workers`, and a serial fallback whenever our pool's
+>   `submit` refuses work (§2). **Never pushed, not filed.**
+> - **PR 2, `CLN`: local branch `cln-shared-worker-count`** (`e9084e8c45` →
+>   `43d64043b0`, stacked on PR 1). Moves that resolver and the shutdown check
+>   into `pandas/core/util/parallel.py` (`max_workers(default_cap)`,
+>   `interpreter_shutting_down()`), then the refusal handling as `PoolRefusal`,
+>   so the driver doesn't add a second copy of either. **Never pushed, not
+>   filed.**
+> - **PR 3, `PERF`: the driver, branch `perf-parallel-join-driver`**
+>   (`114878de62` → `cd3131c490` → `4309756f2a`), stacked on PR 2. The driver,
+>   the thread-start fallback, and one shared numeric merge walk for the serial
+>   and chunked kernels. Tests green on both GIL and free-threaded builds
+>   (GIL re-run 2026-11-10). **Force-pushed to `origin` 2026-11-10** (was
 >   `b68708dde5`), **not filed.**
 > - **The free-threading question has an answer: it buys nothing for this
 >   kernel.** Free-threaded 3.14t scales no better than GIL 3.11, and trails it on
@@ -66,7 +70,7 @@ based). The original version of this doc claimed all of these; it was wrong.
 
 | Piece | Where |
 |---|---|
-| `inner_join_count_range`, `inner_join_fill_range`: numeric-only `nogil` kernels; fill writes **global** positions (`lbase + i`, `rbase + j`) into a caller-given slice and is hard-bounded by its length | `pandas/_libs/join.pyx` (+`.pyi`) |
+| `inner_join_count_range`, `inner_join_fill_range`: numeric-only `nogil` kernels; fill writes **global** positions (`lbase + i`, `rbase + j`) into a caller-given slice and is hard-bounded by its length. Both run the same `cdef` merge walk as the serial kernel (`4309756f2a`) | `pandas/_libs/join.pyx` (+`.pyi`) |
 | Driver `inner_join_indexer`: eligibility → plan → count pass on a pool → prefix-sum offsets → **one** allocation of all three outputs → fill pass on the pool into disjoint slices → assert written == counted | `pandas/core/array_algos/join.py` (new) |
 | Worker count: `max_workers(16)` from **PR 2** (min of CPU count, cap and CPUs available to the process unless `mode.max_threads` is set; WASM → 1) | `pandas/core/util/parallel.py` (PR 2) |
 | `Index._inner_indexer` routes through the driver | `pandas/core/indexes/base.py` (+3 lines) |
@@ -87,8 +91,9 @@ reasoning):
 - **Cost model:** the kernel's *walk length*, which stops when either side runs
   out, not `len(left) + len(right)`. Each chunk is floored at a dispatch cost of
   65k iterations, so tiny clipped joins don't win a pool.
-- **Serial `libjoin.inner_join_indexer` is untouched**, so small joins are
-  bit-identical and no slower.
+- **Serial `libjoin.inner_join_indexer` keeps its behaviour**, so small joins
+  are bit-identical. Its numeric walk moved into the shared helpers in
+  `4309756f2a` (int64 +2.7%, float64 −6%, uint8 +1%, object unchanged; §2).
 
 **Changes made during the 2026-11-08 pickup:** rebase over 1235 commits (whatsnew
 entry moved from v3.1.0 to v3.2.0; `mode.max_threads` docstring merged with
@@ -147,6 +152,9 @@ serial; 10 findings):
     after the check. `read_csv` and the driver now catch the `RuntimeError`.
     If `interpreter_shutting_down()` is true they redo the work serially;
     otherwise they re-raise, so this doesn't rely on the error message.
+    *(Superseded 2026-11-10: any refusal by our own pool's `submit` now goes
+    serial, shutdown or not, which covers thread-start failure; see the
+    ultrareview below.)*
     Leaving the pool's `with` block has already waited for accepted work.
   - **Tests.** Subprocess tests cover all three triggers for `read_csv`
     (PR 1), `max_workers` (PR 2) and `Index.intersection` (atexit + busy pool,
@@ -192,10 +200,49 @@ serial; 10 findings):
   option docs name the join's cap of 16, and the `_cpu.py` and `test_cpu.py`
   comments name the join callers.
 - *Not changed:* the four copies of the walk loop (now flagged by both
-  reviews; raise it in the PR description and let maintainers decide);
+  reviews; **since done, see the ultrareview below**);
   splitting only the left side (§5); oversubscription under threaded
   schedulers, and one global option for every operation (§8); Merge Path's
   Python-loop binary search (all of planning measures 0.03–0.04 ms).
+
+**Ultrareview, 2026-11-10** (run on `perf-parallel-join-driver`; four
+findings, three fixed as new commits on top of each PR rather than squashed,
+so each PR's history shows the review):
+- *Fixed, PR 1 (`e3af0f40ef`):* **thread-start failure.** `submit` also raises
+  `RuntimeError("can't start new thread")` when the pool cannot start a
+  thread (a container's pids limit, systemd `TasksMax`, `ulimit -u`).
+  `read_csv` re-raised it because only a refusal *during shutdown* fell back.
+  Shutdown and thread-start are the only `RuntimeError`s `submit` raises for
+  our own pool, so any of them is now a refusal and the read goes serial;
+  `RuntimeError`s from the work itself still propagate. The test
+  `test_pool_unable_to_start_threads_reads_serially` (pools allowed 0, 1 or 2
+  threads, via an `_adjust_thread_count` override) replaces
+  `test_runtime_error_outside_shutdown_propagates`, whose premise this
+  reverses. The whatsnew entry now names the process/thread limit too.
+- *Fixed, PR 2 (`43d64043b0`):* the closure-held `refused` list and the
+  identity-match handler were copied per pool. They are now
+  `PoolRefusal` in `pandas/core/util/parallel.py` (`submit(pool, fn, *args)`,
+  `is_refusal(err)`), with a doctest and `TestPoolRefusal`. Rebasing PR 2 over
+  the new PR 1 also dropped `readers.py`'s now-unused shutdown import and two
+  dead monkeypatches in the tests.
+- *Fixed, PR 3 (`cd3131c490`):* the join had the same shutdown-only fallback,
+  which is worse there: `Index.join`/`Index.intersection` never started
+  threads before, so they would newly fail in thread-limited processes. It
+  now uses `PoolRefusal`. Tests: `test_pool_unable_to_start_threads_runs_serially`
+  (0, 1 or 3 threads) and `test_runtime_error_from_a_chunk_propagates`.
+- *Fixed, PR 3 (`4309756f2a`):* **the duplicated merge walk.** The numeric
+  walk now lives in two `cdef ... noexcept` helpers, `_inner_join_count` and
+  `_inner_join_fill` (each takes `nogil` inside), run by the serial
+  `inner_join_indexer` and by both range kernels, so the parallel and serial
+  paths cannot drift. Object keeps its own GIL-holding walk: routing it
+  through the fused memoryview helpers made object joins 5–10% slower.
+  Serial kernel, interleaved against the old build (2M × 1M rows): int64
+  25.2 → 25.9 ms, float64 31.7 → 29.8 ms, uint8 7.2 → 7.3 ms, object
+  unchanged. (The `[::1]` output memoryviews are what kept int64/uint8 fill
+  at par.)
+- *Not fixed:* the whatsnew `:issue:\`XXXXX\`` placeholder; it needs a real
+  issue or PR number from the human.
+- Verified after the fixes: 31,411 passed across the suites listed below (GIL).
 
 **Verified on the final stack (2026-11-09):** the join, resolver and read_csv
 parallel tests (398) pass on both GIL 3.11 and free-threaded 3.14t;
@@ -319,10 +366,10 @@ maintainers; state the numbers as measured.
 
 ## 5. Remaining work (in order)
 
-1. **[human go-ahead] Push and file the three PRs, in order.** Push
-   `bug-read-csv-interpreter-shutdown` and `cln-shared-worker-count` (both new)
-   and `perf-parallel-join-driver` (force push: history was rewritten) to
-   `origin`. PR 1 stands alone off `main` and can merge first. Open PR 2 marked
+1. **[human go-ahead] Push and file the three PRs, in order.**
+   `perf-parallel-join-driver` is already on `origin` (force-pushed
+   2026-11-10); push `bug-read-csv-interpreter-shutdown` and
+   `cln-shared-worker-count` (both new) to `origin`. PR 1 stands alone off `main` and can merge first. Open PR 2 marked
    as depending on PR 1, and PR 3 on PR 2; pandas has no stacked-PR support, so
    each later PR shows the earlier commits until they merge. PR 1's whatsnew
    entry has an `XXXXX`
@@ -397,9 +444,12 @@ risk is gone.
   threads by default. `mode.max_threads=1` turns it off; expect a reviewer to
   ask whether the default should be opt-in. `read_csv` set the precedent of
   on-by-default.
-- **Count/fill kernels must stay in lockstep with each other.** They are fuzzed
-  against each other, and a disagreement raises rather than corrupting memory
-  (fill is bounded by its slice).
+- **Count/fill passes must stay in lockstep.** Since `4309756f2a` the numeric
+  walk is written once (`_inner_join_count` / `_inner_join_fill`, shared by the
+  serial and chunked kernels), so only those two helpers have to agree. They
+  are fuzzed against each other, and a disagreement raises rather than
+  corrupting memory (fill is bounded by its slice). Object data keeps a
+  separate walk, but never takes the parallel path.
 - **Bandwidth ceiling:** matching-heavy joins top out at about 2.5× on M1; don't
   promise linear scaling.
 
@@ -443,7 +493,11 @@ risk is gone.
 > ThreadPoolExecutor().submit(pd.read_csv, "big.csv")  # script ends here
 > ```
 >
-> The read now goes serial in all three cases. The fix has two parts:
+> The same `RuntimeError` (as `can't start new thread`) comes from a process
+> that cannot start another thread, e.g. under a container's pids limit,
+> systemd `TasksMax` or `ulimit -u`.
+>
+> The read now goes serial in all of these cases. The fix has two parts:
 >
 > - `_default_n_workers` returns 1 once shutdown has begun. The check reads
 >   `concurrent.futures.thread._shutdown` (private, so via `getattr`), with
@@ -451,19 +505,24 @@ risk is gone.
 >   check alone is not enough: `threading._shutdown` waits for busy pool
 >   threads *before* it marks the main thread stopped (CPython 3.11–3.14), so a
 >   pool thread still running at exit sees the main thread alive.
-> - Shutdown can begin after that check, mid-read. If the pool then refuses
->   work, the parallel read returns `None`, the same "read serially" answer it
->   gives for the inputs it cannot handle, so it neither raises nor emits the
->   warnings it collected (the serial read emits them). Workers already
->   running stop at their next chunk. Only the refusal itself is caught,
->   matched by identity; any other `RuntimeError` still propagates, during
->   shutdown too.
+> - Shutdown can begin after that check, mid-read, and a thread can fail to
+>   start at any point. If the pool's `submit` refuses work, the parallel read
+>   returns `None`, the same "read serially" answer it gives for the inputs it
+>   cannot handle, so it neither raises nor emits the warnings it collected
+>   (the serial read emits them). Workers already running stop at their next
+>   chunk. Shutdown and thread-start failure are the only `RuntimeError`s
+>   `submit` raises for our own pool, so any of them counts as a refusal. Only
+>   the error `submit` raised is caught, matched by identity; a `RuntimeError`
+>   raised while parsing still propagates.
 >
-> Tests: all three triggers run `read_csv` in a real subprocess, which waits
-> for shutdown to begin and checks that it had. A refusing pool is injected at
-> each stage of a read, and the refusal is checked not to warn twice, to stop
-> running workers, and to leave other `RuntimeError`s alone. Each fails
-> without its part of the fix.
+> Tests: all three shutdown triggers run `read_csv` in a real subprocess, which
+> waits for shutdown to begin and checks that it had. A pool that can start
+> only 0, 1 or 2 threads reads serially with the same result. A refusing pool
+> is injected at each stage of a read, and the refusal is checked not to warn
+> twice, to stop running workers, and to leave a `RuntimeError` from the parse
+> alone. Each fails without its part of the fix.
+>
+> Two commits: the shutdown fix, then the thread-start case found in review.
 >
 > 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
@@ -471,22 +530,29 @@ risk is gone.
 
 > **CLN: share read_csv's worker-count resolver for pandas' thread pools**
 >
-> Depends on #<PR 1>; only the second commit is new here.
+> Depends on #<PR 1>; only the last two commits are new here.
 >
 > - [x] Tests added and passed
 >
-> `read_csv`'s `_default_n_workers` and `_interpreter_shutting_down` move to
-> `pandas.core.util.parallel` as `max_workers(default_cap)` and
-> `interpreter_shutting_down()`, so the parallel inner join for #51364 resolves
-> its worker count and detects shutdown the same way instead of copying both. The rule is unchanged; `read_csv` passes its
-> existing cap of 6. The only other difference is the WebAssembly check, which
-> now uses `pandas.compat.WASM` (so WASI is covered too) instead of
-> `sys.platform == "emscripten"`.
+> Moves `read_csv`'s thread-pool plumbing into `pandas.core.util.parallel`, so
+> the parallel inner join for #51364 uses the same rules instead of copying
+> them. No behaviour change for `read_csv`.
+>
+> - `_default_n_workers` and `_interpreter_shutting_down` become
+>   `max_workers(default_cap)` and `interpreter_shutting_down()`. The rule is
+>   unchanged; `read_csv` passes its existing cap of 6. The only other
+>   difference is the WebAssembly check, which now uses `pandas.compat.WASM`
+>   (so WASI is covered too) instead of `sys.platform == "emscripten"`.
+> - The refusal handling from #<PR 1> (record the `RuntimeError` our pool's
+>   `submit` raised, fall back to serial only for that exact error) becomes
+>   `PoolRefusal`, with `submit(pool, fn, *args)` and `is_refusal(err)`.
 >
 > Tests: the resolver's unit tests move to `pandas/tests/util/test_parallel.py`,
-> which also checks all three shutdown triggers against a real interpreter. The
-> `read_csv` default tests patch the shared module and `WASM` (it is computed at
-> import time) instead of `sys.platform`, which no longer affects the decision.
+> which also checks all three shutdown triggers against a real interpreter, and
+> `TestPoolRefusal` covers a refusing pool, an error from the work (not a
+> refusal) and argument passing. The `read_csv` default tests patch the shared
+> module and `WASM` (it is computed at import time) instead of `sys.platform`,
+> which no longer affects the decision.
 >
 > 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
@@ -494,12 +560,8 @@ risk is gone.
 
 > **PERF: run large monotonic inner index joins on a thread pool**
 >
-> Depends on #<PR 2> (itself on #<PR 1>); only the third commit is new here.
->
-> Note for review: the chunked count/fill kernels copy the serial kernel's
-> merge-walk loop rather than share it, to leave the serial kernel untouched;
-> the copies are fuzzed against each other and against the serial kernel.
-> Happy to move the walk into one shared `cdef inline` helper if preferred.
+> Depends on #<PR 2> (itself on #<PR 1>); only the last three commits are new
+> here.
 >
 > - [x] closes #51364
 > - [x] Tests added and passed
@@ -515,9 +577,20 @@ risk is gone.
 > output is allocated once, and each chunk fills its own disjoint slice. Split
 > points are costed two ways (even division and Merge Path) so skewed inputs
 > don't put all the work on one thread, and the planner falls back to serial
-> when the split wouldn't pay. The serial kernel is unchanged.
+> when the split wouldn't pay.
 >
-> `mode.max_threads` controls the worker count (`1` disables it).
+> `mode.max_threads` controls the worker count (`1` disables it). If the pool
+> refuses work (interpreter shutdown, or a thread that cannot start under a
+> process limit) the join runs serially, using `PoolRefusal` from #<PR 2>;
+> `Index.join` never started threads before, so it must not start failing in
+> thread-limited processes.
+>
+> The numeric merge walk is written once, in two `cdef` helpers that the
+> serial `inner_join_indexer` and the chunked count/fill kernels all run, so
+> the results can't drift apart above and below the threshold. Object data
+> keeps its own walk (sharing it made object joins 5–10% slower). Serial
+> kernel, interleaved against `main` (2M × 1M rows): int64 25.2 → 25.9 ms,
+> float64 31.7 → 29.8 ms, uint8 7.2 → 7.3 ms, object unchanged.
 >
 > Speedup over serial, 10M rows, 8 workers (Apple M1): 2.2–6.6× depending on
 > match density; matching-heavy joins are bandwidth-bound at ~2.5×. A
