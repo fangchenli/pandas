@@ -20,6 +20,7 @@ from typing import (
 import numpy as np
 import pyarrow as pa
 
+from pandas.lazy.backends.convert import concat_parts
 from pandas.lazy.backends.spill import (
     SpillConfig,
     SpillManager,
@@ -30,6 +31,18 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.types import Schema
+
+
+def empty_schema_arrays(schema: Schema) -> ArrayDict:
+    """Zero-row arrays, each in its column's schema storage."""
+    arrays: ArrayDict = {}
+    for col_name, dt in schema.fields.items():
+        if dt.arrow_type is not None:
+            arrays[col_name] = pa.array([], type=dt.arrow_type)
+        else:
+            dtype = dt.numpy_dtype if dt.numpy_dtype is not None else object
+            arrays[col_name] = np.array([], dtype=dtype)
+    return arrays
 
 
 def get_ordered_columns(batches: list) -> list[str]:
@@ -502,23 +515,10 @@ class PhysicalMaterialize(PhysicalPlan):
             if not arrays_to_concat:
                 continue
 
-            first = arrays_to_concat[0]
-            if isinstance(first, (pa.Array, pa.ChunkedArray)):
-                # Arrow concat as a ChunkedArray: concat_arrays/combine_chunks
-                # on string columns overflows int32 offsets past 2 GB (TPC-H
-                # q13's o_comment at SF-100 — "offset overflow while
-                # concatenating arrays"). Chunked output avoids the copy AND
-                # the overflow; downstream kernels accept ChunkedArray.
-                chunks: list = []
-                for arr in arrays_to_concat:
-                    if isinstance(arr, pa.ChunkedArray):
-                        chunks.extend(arr.chunks)
-                    else:
-                        chunks.append(arr)
-                result[col] = pa.chunked_array(chunks)
-            else:
-                # NumPy concat
-                result[col] = np.concatenate(arrays_to_concat)
+            # Arrow parts stay a ChunkedArray: combine_chunks on string
+            # columns overflows int32 offsets past 2 GB (TPC-H q13's
+            # o_comment at SF-100), and downstream kernels accept chunks.
+            result[col] = concat_parts(arrays_to_concat, "materialize")
 
         return result
 

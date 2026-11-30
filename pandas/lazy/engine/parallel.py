@@ -28,10 +28,6 @@ import os
 import threading
 from typing import TYPE_CHECKING
 
-import numpy as np
-import pyarrow as pa
-
-from pandas.lazy.backends.convert import ensure_backend
 from pandas.lazy.cost import get_morsel_size
 from pandas.lazy.ir import (
     Alias,
@@ -39,7 +35,6 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.physical import (
     ExecutionContext,
-    PhysicalConvert,
     PhysicalFilter,
     PhysicalFusedPipeline,
     PhysicalMaterialize,
@@ -101,8 +96,6 @@ def _op_is_morsel_safe(op) -> bool:
         return _expr_is_morsel_safe(op.predicate._ir)
     if isinstance(op, PhysicalProject):
         return all(_expr_is_morsel_safe(e._ir) for e in op.exprs)
-    if isinstance(op, PhysicalConvert):
-        return True
     if isinstance(op, PhysicalFusedPipeline):
         for fop in op.operations:
             if fop.op_type == "limit":
@@ -226,16 +219,6 @@ def compile_chain(pipeline: Pipeline):
             appliers.append(op._project_batch)
         elif isinstance(op, PhysicalFilter):
             appliers.append(op._filter_batch)
-        elif isinstance(op, PhysicalConvert):
-
-            def convert(arrays, ctx, _op=op):
-
-                return {
-                    name: ensure_backend(arr, _op.target_backend)
-                    for name, arr in arrays.items()
-                }
-
-            appliers.append(convert)
         else:  # pragma: no cover - classifier admits only the above
             raise TypeError(f"non-morsel operator: {type(op).__name__}")
     return appliers
@@ -246,24 +229,10 @@ def _slice_arrays(arrays: ArrayDict, start: int, end: int) -> ArrayDict:
 
 
 def _concat_column(parts: list):
-    """Concatenate one column's morsel results, backend-preserving.
+    """Concatenate one column's morsel results, storage-preserving."""
+    from pandas.lazy.backends.convert import concat_parts
 
-    Backends can differ across morsels for the same column (runtime
-    thresholds may route a small tail morsel differently), so normalize:
-    if any part is Arrow, all parts merge as Arrow chunks.
-    """
-
-    if any(isinstance(p, (pa.Array, pa.ChunkedArray)) for p in parts):
-        chunks = []
-        for p in parts:
-            if isinstance(p, pa.ChunkedArray):
-                chunks.extend(p.chunks)
-            elif isinstance(p, pa.Array):
-                chunks.append(p)
-            else:
-                chunks.append(pa.array(p, from_pandas=True))
-        return pa.chunked_array(chunks)
-    return np.concatenate(parts)
+    return concat_parts(parts, "morsel_concat")
 
 
 def concat_morsel_results(results: list[ArrayDict]) -> ArrayDict:

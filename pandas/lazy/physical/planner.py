@@ -47,7 +47,6 @@ from pandas.lazy.physical.project_filter import (
 from pandas.lazy.physical.reshape import (
     PhysicalCachedSubplan,
     PhysicalConcat,
-    PhysicalConvert,
     PhysicalResetIndex,
     PhysicalSetIndex,
 )
@@ -66,7 +65,6 @@ from pandas.lazy.physical.sort_limit import (
 from pandas.lazy.plan import (
     Aggregate,
     Concat,
-    Convert,
     CSVSource,
     DataFrameSource,
     Distinct,
@@ -335,11 +333,14 @@ class PhysicalPlanner:
             spec = self._translate_fused_agg(prefix, shim)
             if spec is None:
                 return plan
+            # a projection of aggregates broadcasts them to the filtered rows
+            # (the eager select and the fallback pipeline both do)
             return PhysicalFusedFilterAgg(
                 scan=plan.input,
                 spec=spec,
                 fallback=plan,
                 schema=plan.output_schema,
+                broadcast=True,
             )
 
         return plan
@@ -827,9 +828,6 @@ class PhysicalPlanner:
         elif isinstance(logical_plan, Join):
             return self._plan_join(logical_plan)
 
-        elif isinstance(logical_plan, Convert):
-            return self._plan_convert(logical_plan)
-
         elif isinstance(logical_plan, SetIndex):
             return self._plan_set_index(logical_plan)
 
@@ -859,6 +857,7 @@ class PhysicalPlanner:
             columns=node.columns,
             predicate=node.predicate,
             limit=node.limit,
+            dtype_backend=node.dtype_backend,
         )
 
     def _plan_csv_scan(self, node) -> PhysicalPlan:
@@ -876,6 +875,7 @@ class PhysicalPlanner:
             header=node.header,
             skip_rows=node.skip_rows,
             n_rows=node.n_rows,
+            dtype_backend=node.dtype_backend,
         )
 
         # If there's a predicate, add a filter step after scanning
@@ -992,14 +992,6 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
             left_rows_estimate=left_rows,
             right_rows_estimate=right_rows,
-        )
-
-    def _plan_convert(self, node) -> PhysicalConvert:
-        """Plan a Convert (backend conversion)."""
-        return PhysicalConvert(
-            input=self._plan_recursive(node.input),
-            target_backend=node.target_backend,
-            schema=node.resolve_schema(),
         )
 
     def _plan_set_index(self, node) -> PhysicalSetIndex:

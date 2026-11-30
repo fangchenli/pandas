@@ -11,13 +11,13 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from pandas.lazy.backends import dispatch_kernel
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
     get_array_backend,
-    to_arrow,
+    selection_to_arrow,
+    selection_to_numpy,
 )
 from pandas.lazy.backends.memory_pool import PoolingStrategy
 from pandas.lazy.backends.types import (
@@ -222,11 +222,6 @@ class PhysicalFilter(PhysicalPlan):
     predicate: Expr
     schema: Schema
     backend: Literal["auto", "arrow", "numpy"] = "auto"
-    # Set by the engine's decision layer when the choice is decidable
-    # from the schema alone (all data columns Arrow-backed). Mixed
-    # backends stay a runtime threshold decision (actual row count is
-    # strictly better information there).
-    planned_backend: str | None = None
 
     @property
     def supports_streaming(self) -> bool:
@@ -260,103 +255,49 @@ class PhysicalFilter(PhysicalPlan):
 
         # Separate data columns from index columns
         data_arrays = {k: v for k, v in input_arrays.items() if not is_index_col(k)}
-        index_arrays = {k: v for k, v in input_arrays.items() if is_index_col(k)}
 
         if not data_arrays:
             return input_arrays
 
-        # Get row count for statistics
         first_arr = next(iter(data_arrays.values()))
         n_rows = len(first_arr)
-
-        # Check if all data arrays are Arrow-backed
-        all_data_arrow = all(
-            isinstance(arr, (pa.Array, pa.ChunkedArray)) for arr in data_arrays.values()
-        )
-
-        # For streaming, prefer Arrow path as data is typically Arrow from scan.
-        # The decision layer may have planned this from the schema already.
-        use_arrow_filter = all_data_arrow or self.planned_backend == "arrow"
-        if not use_arrow_filter:
-            # Use threshold config to determine if Arrow filter is beneficial
-            threshold = context.threshold_config.filter_arrow_threshold
-            if n_rows > threshold:
-                use_arrow_filter = True
-                data_arrays = {
-                    k: to_arrow(v) if isinstance(v, np.ndarray) else v
-                    for k, v in data_arrays.items()
-                }
-
         start_time = time.perf_counter()
 
-        if use_arrow_filter:
-            table = pa.table(data_arrays)
-            evaluator = ArrayEvaluator(dict(data_arrays), preferred_backend="arrow")
-            mask = evaluator.evaluate(self.predicate._ir)
+        # Storage decides: the predicate runs on its inputs' own format, and
+        # each column is filtered in the format it is stored in. Only the
+        # mask (a selection vector) is reformatted for the other format.
+        mask = ArrayEvaluator(input_arrays).evaluate(self.predicate._ir)
+        if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
+            mask = np.full(n_rows, bool(mask))
 
-            if isinstance(mask, np.ndarray):
-                pa_mask = pa.array(mask)
-            elif isinstance(mask, (pa.Array, pa.ChunkedArray)):
-                pa_mask = mask
-            else:
-                pa_mask = pa.array(np.asarray(mask))
-
-            filtered_table = table.filter(pa_mask)
-
-            result: ArrayDict = {}
-            for name in data_arrays.keys():
-                # Keep as ChunkedArray - PyArrow ops work on ChunkedArray directly
-                # This avoids expensive memory consolidation when there are many chunks
-                result[name] = filtered_table.column(name)
-
-            for name, arr in index_arrays.items():
-                if isinstance(arr, np.ndarray):
-                    result[name] = pc.filter(pa.array(arr), pa_mask)
-                elif isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                    result[name] = pc.filter(arr, pa_mask)
-                else:
-                    backend = get_array_backend(arr)
-                    mask_np = pa_mask.to_numpy(zero_copy_only=False)
-                    result[name] = dispatch_kernel("filter", backend, arr, mask_np)
-
-            # Record execution statistics for adaptive thresholds
-            elapsed_ms = (time.perf_counter() - start_time) * 1000
-            context.record_execution("filter", "arrow", n_rows, elapsed_ms)
-
-            return result
-
-        # NumPy path
-        evaluator = ArrayEvaluator(input_arrays, preferred_backend=self.backend)
-        mask = evaluator.evaluate(self.predicate._ir)
-
-        if isinstance(mask, (pa.Array, pa.ChunkedArray)):
-            mask_arr = mask.to_numpy(zero_copy_only=False)
-        elif isinstance(mask, np.ndarray):
-            mask_arr = mask
-        else:
-            mask_arr = np.asarray(mask)
-
-        indices = np.nonzero(mask_arr)[0]
-
+        arrow_cols = {
+            k: v
+            for k, v in input_arrays.items()
+            if isinstance(v, (pa.Array, pa.ChunkedArray))
+        }
         result: ArrayDict = {}
-        for name, arr in data_arrays.items():
-            if isinstance(arr, np.ndarray):
+        if arrow_cols:
+            pa_mask = selection_to_arrow(mask)
+            # One Table.filter over every Arrow column (chunked arrays stay
+            # chunked; no consolidation copy).
+            filtered = pa.table(arrow_cols).filter(pa_mask)
+            arrow_out = {name: filtered.column(name) for name in arrow_cols}
+        else:
+            arrow_out = {}
+        if len(arrow_cols) < len(input_arrays):
+            indices = np.flatnonzero(selection_to_numpy(mask))
+        for name, arr in input_arrays.items():
+            if name in arrow_out:
+                result[name] = arrow_out[name]
+            elif isinstance(arr, np.ndarray):
                 result[name] = arr.take(indices)
             else:
-                backend = get_array_backend(arr)
-                result[name] = dispatch_kernel("filter", backend, arr, mask_arr)
+                result[name] = dispatch_kernel(
+                    "filter", get_array_backend(arr), arr, selection_to_numpy(mask)
+                )
 
-        for name, arr in index_arrays.items():
-            if isinstance(arr, np.ndarray):
-                result[name] = arr.take(indices)
-            else:
-                backend = get_array_backend(arr)
-                result[name] = dispatch_kernel("filter", backend, arr, mask_arr)
-
-        # Record execution statistics for adaptive thresholds
         elapsed_ms = (time.perf_counter() - start_time) * 1000
-        context.record_execution("filter", "numpy", n_rows, elapsed_ms)
-
+        context.record_execution("filter", "storage", n_rows, elapsed_ms)
         return result
 
     def execute(self, context: ExecutionContext) -> ArrayDict:

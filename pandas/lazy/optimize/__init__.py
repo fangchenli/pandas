@@ -11,20 +11,15 @@ Pass Ordering (critical for correctness):
 4. ProjectionPruning - Remove unused columns
 5. LimitPushdown - Push limits toward sources
 6. SortLimitToTopK - Combine Sort+Limit into TopK
-7. EngineSelection - Insert Convert nodes for backend decisions
-8. ConversionElimination - Remove redundant conversions
+
+There is no backend-selection pass: storage decides which kernels run, so the
+plan never converts columns between NumPy and Arrow.
 """
 
 from pandas.lazy.optimize.base import (
     OptimizationPass,
     Optimizer,
     PlanVisitor,
-)
-from pandas.lazy.optimize.engine import (
-    BackendRequirements,
-    ConversionElimination,
-    EngineSelection,
-    analyze_backend_requirements,
 )
 from pandas.lazy.optimize.passes import (
     AggregatePushdown,
@@ -54,12 +49,9 @@ from pandas.lazy.optimize.utils import (
 
 __all__ = [
     "AggregatePushdown",
-    "BackendRequirements",
     "CommonSubexpressionElimination",
     "ConstantFolding",
-    "ConversionElimination",
     "DeadCodeElimination",
-    "EngineSelection",
     "ExpressionSimplification",
     "FilterFusion",
     "JoinColumnMapping",
@@ -70,7 +62,6 @@ __all__ = [
     "PredicatePushdown",
     "ProjectionPruning",
     "SortLimitToTopK",
-    "analyze_backend_requirements",
     "build_join_column_mapping",
     "build_project_lineage",
     "can_push_predicate_through_join",

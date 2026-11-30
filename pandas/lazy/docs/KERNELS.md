@@ -186,33 +186,37 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 
 ## Backend Routing
 
-The backend router (`pandas/lazy/backends/router.py`) decides which backend to use:
+**Storage decides** (see [STORAGE_DECIDES.md](STORAGE_DECIDES.md)). Each
+operation runs on the kernels of the format its inputs are stored in. No column
+is converted to reach a kernel, and there are no Arrow-preferred operations.
+The router (`backends/router.py`) returns:
 
-### Arrow-Preferred Operations
-These operations are **always** routed to Arrow when available (2-10x faster):
-```python
-ARROW_PREFERRED_OPS = {
-    "str_lower", "str_upper", "str_len", "str_strip",
-    "str_lstrip", "str_rstrip", "str_contains",
-    "str_startswith", "str_endswith", "str_replace", "str_slice",
-    "is_null", "is_not_null", "fill_null", "coalesce",
-}
-```
+- `arrow` when every array input is Arrow;
+- `numpy` when every input is NumPy, or every input is a scalar;
+- `eager` when inputs mix the two formats. Eager pandas then runs the
+  operation on the columns as stored, as a recorded `LazyFallbackWarning`.
 
-### Neutral Operations
-These operations follow the input data format:
-- Arithmetic: `add`, `subtract`, `multiply`, `divide`, etc.
-- Comparison: `equal`, `less`, `greater`, etc.
-- Logical: `and_`, `or_`, `invert`
-- Aggregations: `sum`, `mean`, `min`, `max`, etc.
+A kernel that cannot serve an input raises `KernelUnavailable` and the call
+goes to eager. Examples: Arrow `ffill`/`bfill` with `limit`, and `str_find`
+needing character offsets. Arrow `diff`, `pct_change` and
+`interpolate_linear` were removed, because they ran through `.to_numpy()`;
+on Arrow input they now run in eager.
 
 ### Backend routing for group-by
-`groupby_prefers_arrow` routes a hash aggregation to Arrow/acero when every
-aggregation has an Arrow groupby kernel **and** (a relevant column is
-Arrow-backed **or** all relevant columns are numeric). So numeric-keyed
-group-by goes to acero (NumPy→Arrow numeric conversion is zero-copy), not the
-pandas NumPy path. The exception is `median`, which has no Arrow kernel and is
-therefore forced to the exact NumPy `groupby_median`.
+The path is decided by the storage of the group keys and aggregated values
+only:
+
+- **All Arrow:** acero, the hybrid nunique path, and the parallel string-hash
+  path.
+- **All NumPy:** the direct-address `np.bincount` kernel for a dense
+  single-int key.
+- **NumPy values, keys in either format:** the coded group-by. Each key is
+  factorized in its own storage into first-appearance codes; sum/count/mean
+  are taken with `np.bincount`, and nunique from (group, value-code) pairs.
+- **All Arrow with nunique:** the same group codes, computed in Arrow, with the
+  other aggregations in acero keyed by the group id.
+- **Anything else:** pandas' groupby on a zero-copy frame, a recorded
+  `LazyFallbackWarning` (e.g. min/max/median on NumPy values).
 
 ### Bottleneck-Accelerated Operations
 When Bottleneck is installed (`pip install bottleneck`) and enabled:

@@ -21,13 +21,21 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
+
+from pandas._config import is_nan_na
 
 from pandas.lazy.backends import (
+    KernelUnavailable,
     get_kernel,
 )
 from pandas.lazy.backends.convert import (
-    ensure_backend,
+    array_to_pandas,
+    extract_array,
     is_arrow_backed,
+    record_fallback,
+    selection_to_arrow,
+    selection_to_numpy,
 )
 from pandas.lazy.backends.memory_pool import (
     ArrowPoolBackend,
@@ -57,9 +65,9 @@ def _condition_to_bool_array(condition) -> np.ndarray:
     pandas semantics and avoiding ``bool(NA)`` errors in ``np.where``.
     """
     if isinstance(condition, (pa.Array, pa.ChunkedArray)):
-        import pyarrow.compute as pc
-
-        condition = pc.fill_null(condition, False).to_numpy(zero_copy_only=False)
+        # A condition is a selection vector, not a column: applying it to
+        # NumPy values reformats the mask only (nulls -> False).
+        condition = selection_to_numpy(condition)
     elif hasattr(condition, "fillna"):  # pandas Series / masked ExtensionArray
         condition = condition.fillna(False)
         condition = (
@@ -98,6 +106,74 @@ def _coerce_temporal_scalar(arg):
     return arg
 
 
+_MASK_COMBINATORS = frozenset({"and_", "or_", "xor"})
+_ARITHMETIC = frozenset(
+    {"add", "subtract", "multiply", "divide", "floor_divide", "modulo", "power"}
+)
+
+
+def _arrow_bool_scalars(args: list) -> list:
+    """Box a Python bool operand as the numeric Arrow operand's type.
+
+    Arrow has no ``add(int16, bool)`` kernel; eager pandas boxes the scalar
+    to the array's type (``int16[pyarrow] + True`` is int16).
+    """
+    numeric = next(
+        (
+            a.type
+            for a in args
+            if isinstance(a, (pa.Array, pa.ChunkedArray))
+            and (pa.types.is_integer(a.type) or pa.types.is_floating(a.type))
+        ),
+        None,
+    )
+    if numeric is None:
+        return args
+    return [
+        pa.scalar(int(a), type=numeric) if isinstance(a, (bool, np.bool_)) else a
+        for a in args
+    ]
+
+
+def _eager_string_column(arr) -> bool:
+    """An object or categorical column, whose string methods eager runs."""
+    if isinstance(arr, np.ndarray):
+        return arr.dtype == object
+    return isinstance(arr, (pa.Array, pa.ChunkedArray)) and pa.types.is_dictionary(
+        arr.type
+    )
+
+
+def _arrow_nan_to_null(result):
+    """Make a float NaN in an Arrow arithmetic result null.
+
+    With NaN treated as NA (the default), ``ArrowExtensionArray`` arithmetic
+    replaces the NaNs it produces (``0 / 0``, ``inf - inf``) by nulls.
+    """
+    if (
+        not isinstance(result, (pa.Array, pa.ChunkedArray))
+        or not pa.types.is_floating(result.type)
+        or not is_nan_na()
+    ):
+        return result
+    nan = pc.is_nan(result)
+    if not pc.any(nan).as_py():
+        return result
+    return pc.if_else(nan, pa.scalar(None, type=result.type), result)
+
+
+def _all_boolean(args: list) -> bool:
+    """Whether every array argument is a boolean NumPy or Arrow array."""
+    for a in args:
+        if isinstance(a, np.ndarray):
+            if a.dtype != np.bool_:
+                return False
+        elif isinstance(a, (pa.Array, pa.ChunkedArray)):
+            if not pa.types.is_boolean(a.type):
+                return False
+    return True
+
+
 class ArrayEvaluator:
     """
     Evaluates IR expressions directly on arrays.
@@ -122,7 +198,8 @@ class ArrayEvaluator:
         arrays : ArrayDict
             Dictionary mapping column names to arrays.
         preferred_backend : {"auto", "arrow", "numpy"}
-            Preferred execution backend.
+            Accepted for compatibility and ignored: storage decides which
+            kernels run, and no column is converted to reach a kernel.
         use_numexpr : bool, default True
             Whether to use NumExpr for expression fusion when beneficial.
         pooling_strategy : PoolingStrategy or str, default SCRATCH
@@ -209,30 +286,110 @@ class ArrayEvaluator:
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")
 
-    def _get_backend_for_func(
-        self, func: str, input_arrays: list[ArrayLike]
-    ) -> Literal["arrow", "numpy"]:
-        """Determine which backend to use for a function."""
-        # Find first array input to determine backend
-        input_backend: Literal["arrow", "numpy"] = "numpy"
+    @staticmethod
+    def _input_storage(
+        input_arrays: list[ArrayLike],
+    ) -> Literal["arrow", "numpy", "mixed", "none"]:
+        """Storage of the array inputs: one format, a mix, or none (scalars)."""
+        seen: set[str] = set()
         for a in input_arrays:
             if isinstance(a, (pa.Array, pa.ChunkedArray)):
-                input_backend = "arrow"
-                break
+                seen.add("arrow")
             elif isinstance(a, np.ndarray):
-                input_backend = "numpy"
-                break
-        # If no array inputs found, input_backend stays "numpy"
+                seen.add("numpy")
+        if not seen:
+            return "none"
+        if len(seen) > 1:
+            return "mixed"
+        return seen.pop()  # type: ignore[return-value]
 
-        return decide_expr_backend(func, input_backend, self._preferred_backend)
+    def _get_backend_for_func(
+        self, func: str, input_arrays: list[ArrayLike]
+    ) -> Literal["arrow", "numpy", "eager"]:
+        """Storage decides: the kernels of the inputs' format, or eager."""
+        return decide_expr_backend(self._input_storage(input_arrays))
+
+    def _eager_call(self, node, args: list, reason: str) -> ArrayLike:
+        """
+        Evaluate ``node`` with eager pandas over its already-evaluated args.
+
+        The array arguments are wrapped zero-copy (NumPy stays NumPy, Arrow
+        stays Arrow); pandas' own semantics decide the result's format, and
+        the result is taken back without conversion.
+        """
+        import pandas as pd
+        from pandas.lazy.eval import Evaluator
+        from pandas.lazy.ir import (
+            Call,
+            FieldRef,
+            Literal as IRLiteral,
+        )
+
+        record_fallback(node.function, reason)
+        columns = {}
+        new_args = []
+        for i, arg in enumerate(args):
+            if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray)):
+                name = f"__eager_arg_{i}__"
+                columns[name] = array_to_pandas(arg)
+                new_args.append(FieldRef(name))
+            else:
+                if isinstance(arg, pa.Scalar):
+                    arg = arg.as_py()
+                new_args.append(IRLiteral(arg))
+        if columns:
+            df = pd.DataFrame(columns, copy=False)
+        else:
+            df = pd.DataFrame(index=pd.RangeIndex(self._array_size))
+        call = Call(
+            node.function,
+            tuple(new_args),
+            node.kwargs,
+            is_aggregate=node.is_aggregate,
+        )
+        result = Evaluator(df).evaluate(call)
+        if isinstance(result, (pd.Series, pd.Index)) or hasattr(result, "dtype"):
+            return extract_array(result)
+        return result
 
     def _evaluate_call(self, node) -> Any:
         """Evaluate a Call node using kernel dispatch."""
         func = node.function
+        if func == "window":
+            # Eager pandas evaluates the inner expression per partition, so
+            # evaluating it over the whole column first is wasted work.
+            return self._evaluate_window(node)
         args = [self.evaluate(arg) for arg in node.args]
+        if func in ("lag", "lead"):
+            # The lag/lead kernels shift, but eager's lag/lead also make the
+            # result masked (Int64/Float64) or fill it with ``default`` (a
+            # float when the input was int). The type model cannot express
+            # masked Float64, so eager pandas evaluates them.
+            return self._eager_call(node, args, "no lag/lead kernel")
 
-        # Determine backend
+        # Storage decides the backend; mixed NumPy/Arrow inputs go to eager.
         backend = self._get_backend_for_func(func, args)
+        if (
+            backend == "eager"
+            and func in _MASK_COMBINATORS
+            and _all_boolean(args)
+            and not any(
+                a.null_count for a in args if isinstance(a, (pa.Array, pa.ChunkedArray))
+            )
+        ):
+            # Null-free boolean masks are selection vectors: combining a NumPy
+            # mask with an Arrow one (``(f > 3) & (s == "a")``) reformats the
+            # Arrow mask. A mask with nulls needs Kleene logic (``NA & True``
+            # is NA), so it goes to eager pandas.
+            args = [
+                selection_to_numpy(a)
+                if isinstance(a, (pa.Array, pa.ChunkedArray))
+                else a
+                for a in args
+            ]
+            backend = "numpy"
+        if backend == "eager":
+            return self._eager_call(node, args, "mixed NumPy/Arrow inputs")
 
         # Some functions have special kwargs structure and need custom handling
         # rather than direct kernel dispatch
@@ -244,7 +401,7 @@ class ArrayEvaluator:
         if backend == "arrow":
             result = self._try_arrow_cached_call(func, args, node.kwargs)
             if result is not None:
-                return result
+                return _arrow_nan_to_null(result) if func in _ARITHMETIC else result
 
         # For NumPy backend with pooling, reuse an ephemeral intermediate as the
         # output buffer to save an allocation. Only a freshly-computed
@@ -260,44 +417,36 @@ class ArrayEvaluator:
             if result is not None:
                 return result
 
+        if func.startswith("str_") and args and _eager_string_column(args[0]):
+            # np.strings has no object loops, and Arrow's string kernels take
+            # no dictionary: eager runs an object column's string methods
+            # element-wise, and a categorical's on its categories
+            return self._eager_call(node, args, "object or categorical strings")
+
         # Get kernel directly (single lookup instead of has_kernel + dispatch_kernel)
         kernel = get_kernel(func, backend)
         if kernel is not None:
-            # Convert inputs to target backend if needed
-            converted_args = []
-            for arg in args:
-                if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray)):
-                    converted_args.append(ensure_backend(arg, backend))
-                else:
-                    # Scalar - keep as is, but coerce pandas temporal scalars
-                    # to NumPy: np.greater_equal(datetime64_array, pd.Timestamp)
-                    # falls to a ~1000x-slower element-wise object comparison,
-                    # where the same against a np.datetime64 is vectorized.
-                    converted_args.append(_coerce_temporal_scalar(arg))
+            # Arrays already share the kernel's format (storage decides).
+            # Scalars: coerce pandas temporal scalars to NumPy, since
+            # np.greater_equal(datetime64_array, pd.Timestamp) falls to a
+            # ~1000x-slower element-wise object comparison, where the same
+            # against a np.datetime64 is vectorized.
+            converted_args = [
+                arg
+                if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray))
+                else _coerce_temporal_scalar(arg)
+                for arg in args
+            ]
+            arrow_arith = backend == "arrow" and func in _ARITHMETIC
+            if arrow_arith:
+                converted_args = _arrow_bool_scalars(converted_args)
+            try:
+                result = kernel(*converted_args, **node.kwargs)
+            except KernelUnavailable as err:
+                return self._eager_call(node, args, f"{backend} kernel: {err}")
+            return _arrow_nan_to_null(result) if arrow_arith else result
 
-            # Call kernel directly
-            return kernel(*converted_args, **node.kwargs)
-
-        # If Arrow backend doesn't have kernel, try NumPy kernel with conversion
-        if backend == "arrow":
-            numpy_kernel = get_kernel(func, "numpy")
-            if numpy_kernel is not None:
-                # Convert Arrow inputs to NumPy, call kernel, convert back to Arrow
-                converted_args = []
-                for arg in args:
-                    if isinstance(arg, (pa.Array, pa.ChunkedArray)):
-                        converted_args.append(ensure_backend(arg, "numpy"))
-                    elif isinstance(arg, np.ndarray):
-                        converted_args.append(arg)
-                    else:
-                        # Scalar - keep as is
-                        converted_args.append(arg)
-
-                result = numpy_kernel(*converted_args, **node.kwargs)
-                # Convert result back to Arrow
-                return pa.array(result)
-
-        # Fall back to manual implementation for unsupported operations
+        # No kernel for this storage: the special-cased operations, else eager.
         return self._fallback_evaluate_call(node, args, backend)
 
     def _fallback_evaluate_call(
@@ -319,27 +468,9 @@ class ArrayEvaluator:
         elif func == "case_when":
             return self._evaluate_case_when(node)
 
-        # Window functions
-        elif func == "window":
-            return self._evaluate_window(node)
-
-        # Rank functions (outside window context)
-        elif func == "rank":
-            return self._evaluate_rank(args[0], method="min")
-        elif func == "dense_rank":
-            return self._evaluate_rank(args[0], method="dense")
+        # rank and dense_rank have registered kernels for both storages
         elif func == "row_number":
             return self._evaluate_row_number(args[0])
-
-        # Shift operations
-        elif func == "lag":
-            return self._evaluate_shift(
-                args[0], node.kwargs.get("n", 1), node.kwargs.get("default")
-            )
-        elif func == "lead":
-            return self._evaluate_shift(
-                args[0], -node.kwargs.get("n", 1), node.kwargs.get("default")
-            )
 
         # Cumulative operations
         elif func == "cum_sum":
@@ -358,10 +489,7 @@ class ArrayEvaluator:
             return self._evaluate_row_index(node.kwargs.get("offset", 0), backend)
 
         else:
-            raise NotImplementedError(
-                f"Function '{func}' not implemented for array evaluation. "
-                f"Available kernels: {backend}"
-            )
+            return self._eager_call(node, args, f"no {backend} kernel")
 
     def _cast_array(self, arr: ArrayLike, target_dtype) -> ArrayLike:
         """Cast array to target dtype."""
@@ -460,27 +588,35 @@ class ArrayEvaluator:
         # Get array length from first array in context
         arr_len = len(next(iter(self._arrays.values())))
 
-        # Evaluate otherwise
         otherwise = self.evaluate(otherwise_node)
+        evaluated = [(self.evaluate(c), self.evaluate(v)) for c, v in reversed(cases)]
+
+        # Storage decides on the *values* (otherwise + branch values); the
+        # conditions are selection vectors and adapt to the values' format.
+        # Values built only from scalars become a new NumPy column, as eager
+        # builds them. Values mixing formats go to eager pandas.
+        value_storage = self._input_storage([otherwise] + [v for _, v in evaluated])
+        if value_storage == "mixed":
+            return self._eager_node(node, "mixed NumPy/Arrow inputs")
+        backend = "arrow" if value_storage == "arrow" else "numpy"
+
         if not isinstance(otherwise, (np.ndarray, pa.Array, pa.ChunkedArray)):
             # Scalar - broadcast
-            otherwise = np.full(arr_len, otherwise)
-
-        # Determine backend
-        backend = self._get_backend_for_func("case_when", [otherwise])
-        result = ensure_backend(otherwise, backend)
+            if backend == "arrow":
+                otherwise = pa.repeat(pa.scalar(otherwise), arr_len)
+            else:
+                otherwise = np.full(arr_len, otherwise)
+        result = otherwise
 
         # Apply cases in reverse order
-        for condition_node, value_node in reversed(cases):
-            condition = self.evaluate(condition_node)
-            value = self.evaluate(value_node)
-
+        for condition, value in evaluated:
             if backend == "arrow":
                 import pyarrow.compute as pc
 
                 # A null condition must fall through to the otherwise branch
                 # (treat null as False), matching pandas when() semantics.
-                if isinstance(condition, (pa.Array, pa.ChunkedArray)):
+                condition = selection_to_arrow(condition)
+                if condition.null_count:
                     condition = pc.fill_null(condition, False)
                 # Arrow if_else: if_else(condition, if_true, if_false)
                 if not isinstance(value, (pa.Array, pa.ChunkedArray)):
@@ -504,97 +640,41 @@ class ArrayEvaluator:
         Window functions are complex and currently fall back to pandas.
         Future: implement native Arrow/NumPy window operations.
         """
-        # For now, fall back to pandas-based evaluation
-        # This is a complex operation that requires groupby + transform
+        return self._eager_node(node, "window functions run in eager pandas")
+
+    def _eager_node(self, node, reason: str) -> ArrayLike:
+        """Evaluate a whole IR subtree with eager pandas over the input columns.
+
+        Columns are wrapped zero-copy (no storage change); the result is taken
+        back in whatever format pandas produced.
+        """
         import pandas as pd
-        from pandas.lazy.backends.convert import (
-            arrays_to_dataframe,
-            extract_array,
-        )
         from pandas.lazy.eval import Evaluator
 
-        # Convert arrays to DataFrame for window evaluation
-        df = arrays_to_dataframe(self._arrays)
-        evaluator = Evaluator(df)
-        result = evaluator.evaluate(node)
-
-        # Extract array from result
+        record_fallback(getattr(node, "function", type(node).__name__), reason)
+        df = pd.DataFrame(
+            {name: array_to_pandas(arr) for name, arr in self._arrays.items()},
+            copy=False,
+        )
+        result = Evaluator(df).evaluate(node)
         if isinstance(result, pd.Series):
             return extract_array(result)
         return result
 
-    def _evaluate_rank(self, arr: ArrayLike, method: str) -> ArrayLike:
-        """Evaluate rank operation."""
-        if is_arrow_backed(arr):
-            # Arrow doesn't have rank - fall back to numpy
-            np_arr = arr.to_numpy(zero_copy_only=False)
-            from scipy.stats import rankdata
-
-            if method == "min":
-                return pa.array(rankdata(np_arr, method="min"))
-            elif method == "dense":
-                return pa.array(rankdata(np_arr, method="dense"))
-            else:
-                return pa.array(rankdata(np_arr, method=method))
-        else:
-            from scipy.stats import rankdata
-
-            return rankdata(arr, method=method)
-
-    def _evaluate_row_number(self, arr: ArrayLike) -> ArrayLike:
-        """Evaluate row_number operation."""
-        length = len(arr)
-        result = np.arange(1, length + 1)
-        if is_arrow_backed(arr):
-            return pa.array(result)
-        return result
+    def _evaluate_row_number(self, arr: ArrayLike) -> np.ndarray:
+        """Evaluate row_number: a new int64 column (NumPy, as eager builds it)."""
+        return np.arange(1, len(arr) + 1)
 
     def _evaluate_row_index(
         self, offset: int, backend: Literal["arrow", "numpy"]
-    ) -> ArrayLike:
-        """Evaluate row_index operation - generates sequence from offset."""
-        # Get length from first array in the dict
+    ) -> np.ndarray:
+        """Evaluate row_index: a new int64 column (NumPy, as eager builds it)."""
         if not self._arrays:
             return np.array([], dtype=np.int64)
 
         first_arr = next(iter(self._arrays.values()))
         length = len(first_arr)
-        result = np.arange(offset, offset + length, dtype=np.int64)
-
-        if backend == "arrow":
-            return pa.array(result)
-        return result
-
-    def _evaluate_shift(self, arr: ArrayLike, n: int, default_node) -> ArrayLike:
-        """Evaluate lag/lead (shift) operation."""
-        if is_arrow_backed(arr):
-            # Arrow doesn't have shift - use numpy
-            np_arr = arr.to_numpy(zero_copy_only=False)
-            result = np.roll(np_arr, n)
-            if n > 0:
-                result[:n] = np.nan
-            elif n < 0:
-                result[n:] = np.nan
-
-            if default_node is not None:
-                default_val = self.evaluate(default_node)
-                mask = np.isnan(result)
-                result[mask] = default_val
-
-            return pa.array(result)
-        else:
-            result = np.roll(arr, n)
-            if n > 0:
-                result[:n] = np.nan
-            elif n < 0:
-                result[n:] = np.nan
-
-            if default_node is not None:
-                default_val = self.evaluate(default_node)
-                mask = np.isnan(result)
-                result[mask] = default_val
-
-            return result
+        return np.arange(offset, offset + length, dtype=np.int64)
 
     def _evaluate_cumulative(self, arr: ArrayLike, agg: str) -> ArrayLike:
         """Evaluate cumulative operation (cumsum, cummin, cummax, cummean, cumprod).
@@ -649,30 +729,8 @@ class ArrayEvaluator:
         if kwargs:
             return None
 
-        # is_null / is_not_null need nan_is_null=True to match pandas (where a
-        # float NaN is null); the bare cached pc.is_null does not, so route them
-        # to the registered kernels (arrow/core.py) which set that option.
-        if func in ("is_null", "is_not_null"):
-            return None
-
-        # Reducing aggregates must skip NaN to match pandas: a bare Arrow
-        # count/sum/mean treats a float NaN as a present value (count = len -
-        # null_count, sum propagates NaN), so a column mixing nulls and NaNs
-        # gives wrong, hash-routing-dependent results. Route these to the
-        # registered kernels (arrow/core.py) which apply _skipna.
-        if func in (
-            "count",
-            "sum",
-            "mean",
-            "min",
-            "max",
-            "std",
-            "var",
-            "median",
-            "product",
-        ):
-            return None
-
+        # Only allowlisted functions (arrow/cache.py ARROW_FUNC_MAP) are
+        # served here; every other name goes to its registered kernel.
         fn = get_arrow_function(func)
         if fn is None:
             return None
@@ -698,21 +756,10 @@ class ArrayEvaluator:
         if self._array_size < _NUMEXPR_MIN_ELEMENTS:
             return False
 
-        # Check if preferred backend is numpy (or auto with numpy data)
-        if self._preferred_backend == "arrow":
-            return False
-
-        # Check if arrays are NumPy (not Arrow)
-        has_numpy = False
-        for arr in self._arrays.values():
-            if isinstance(arr, np.ndarray):
-                has_numpy = True
-                break
-            elif isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                # Has Arrow data - NumExpr won't help
-                return False
-
-        return has_numpy
+        # Storage decides: NumExpr only ever sees NumPy columns. A mixed frame
+        # can still fuse an expression over its NumPy columns;
+        # can_fuse_expression rejects any FieldRef that is not NumPy.
+        return any(isinstance(arr, np.ndarray) for arr in self._arrays.values())
 
     def _try_numexpr_fusion(self, node) -> ArrayLike | None:
         """

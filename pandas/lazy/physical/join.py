@@ -13,14 +13,17 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends import (
+    KernelUnavailable,
     dispatch_kernel,
     has_kernel,
 )
 from pandas.lazy.backends.convert import (
-    arrays_to_dataframe,
+    array_to_pandas,
     dataframe_to_arrays,
     get_array_backend,
-    to_arrow,
+    record_fallback,
+    selection_to_arrow,
+    selection_to_numpy,
 )
 from pandas.lazy.backends.spill import (
     GraceHashJoiner,
@@ -115,6 +118,42 @@ class _CompositeJoin:
         return {n: per_base[b][n] for n, b in self.col_map.items()}
 
 
+def _is_arrow(arr) -> bool:
+    return isinstance(arr, (pa.Array, pa.ChunkedArray))
+
+
+def _data_storage(*sides: ArrayDict) -> str:
+    """'arrow' / 'numpy' / 'mixed' over the data (non-index) columns."""
+    kinds = {
+        "arrow" if _is_arrow(arr) else "numpy"
+        for side in sides
+        for name, arr in side.items()
+        if not is_index_col(name)
+    }
+    if len(kinds) == 1:
+        return kinds.pop()
+    return "mixed" if kinds else "numpy"
+
+
+def _key_sort_indices(key):
+    """Stable ascending order of one join key, computed in its storage."""
+    if _is_arrow(key):
+        import pyarrow.compute as pc
+
+        return pc.sort_indices(key)
+    return np.argsort(key, kind="stable")
+
+
+def zero_copy_frame(arrays: ArrayDict) -> DataFrame:
+    """Data columns as a DataFrame, each wrapped zero-copy in its storage."""
+    from pandas import DataFrame
+
+    return DataFrame(
+        {n: array_to_pandas(a) for n, a in arrays.items() if not is_index_col(n)},
+        copy=False,
+    )
+
+
 def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
     """
     Apply gather indices to every column, in parallel for large data.
@@ -126,20 +165,20 @@ def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
     import os
 
     backends = {name: get_array_backend(arr) for name, arr in input_arrays.items()}
-    np_indices = indices
-    if not isinstance(indices, np.ndarray) and any(
-        b == "numpy" for b in backends.values()
-    ):
-        np_indices = indices.to_numpy(zero_copy_only=False)
+    np_indices = pa_indices = indices
+    if not isinstance(indices, np.ndarray) and "numpy" in backends.values():
+        np_indices = selection_to_numpy(indices)
         if np_indices.dtype == np.uint64:
             # Arrow sort_indices yields uint64; np.take requires a
             # safe-castable (signed) index dtype
             np_indices = np_indices.astype(np.int64)
+    if isinstance(indices, np.ndarray) and "arrow" in backends.values():
+        pa_indices = selection_to_arrow(indices)
 
     def take_one(item):
         name, arr = item
         backend = backends[name]
-        idx = np_indices if backend == "numpy" else indices
+        idx = np_indices if backend == "numpy" else pa_indices
         return name, dispatch_kernel("take", backend, arr, idx)
 
     items = list(input_arrays.items())
@@ -277,6 +316,7 @@ class PhysicalHashJoin(PhysicalPlan):
             self.planned_acero
             and not context.preserve_index
             and not context.user_set_index
+            and _data_storage(left_arrays, right_arrays) == "arrow"
         ):
             return self._execute_acero_join(left_arrays, right_arrays)
 
@@ -289,19 +329,17 @@ class PhysicalHashJoin(PhysicalPlan):
         # This allows index preservation when preserve_index=True is used
         left_data_with_index = {**left_data, **left_index_cols}
 
-        # Determine backend
-        first_col = next(iter(left_data.values()))
-        backend = get_array_backend(first_col)
+        # Storage over every data column of both sides: the Arrow kernel
+        # builds tables, so it only runs when nothing is NumPy.
+        backend = _data_storage(left_data, right_data)
 
         # Cross join requires special handling (no kernel, use DataFrame)
         if self.how == "cross":
-            return self._execute_cross_join(left_data_with_index, right_data, context)
+            return self._execute_cross_join(left_data_with_index, right_data)
 
         # Semi and anti joins
         if self.how in ("semi", "anti"):
-            return self._execute_semi_anti_join(
-                left_data_with_index, right_data, backend
-            )
+            return self._execute_semi_anti_join(left_data_with_index, right_data)
 
         # For inner joins, apply build/probe optimization
         # Build hash table on smaller side for better performance
@@ -334,12 +372,17 @@ class PhysicalHashJoin(PhysicalPlan):
             )
             return self._reorder_columns(result)
 
-        # Try NumPy kernel for NumPy backend
-        if backend == "numpy" and has_kernel("hash_join", "numpy"):
-            result = self._execute_numpy_join(
-                join_left_data, join_right_data, swapped=swapped
-            )
-            return self._reorder_columns(result)
+        # The indexer kernel factorizes keys through pandas and gathers every
+        # payload column in its own storage, so it serves NumPy and mixed.
+        if has_kernel("hash_join", "numpy"):
+            try:
+                result = self._execute_numpy_join(
+                    join_left_data, join_right_data, swapped=swapped
+                )
+            except KernelUnavailable as err:
+                record_fallback("join", f"indexer kernel: {err}")
+            else:
+                return self._reorder_columns(result)
 
         # Fallback to DataFrame-based join
         return self._execute_dataframe_join(left_arrays, right_arrays, context)
@@ -403,56 +446,64 @@ class PhysicalHashJoin(PhysicalPlan):
         self,
         left_data: ArrayDict,
         right_data: ArrayDict,
-        backend: str,
     ) -> ArrayDict:
         """Execute semi or anti join."""
 
         kernel_name = "semi_join" if self.how == "semi" else "anti_join"
-
-        # Determine keys
         if self.on is not None:
-            keys = list(self.on)
-            left_keys = None
-            right_keys = None
+            lkeys = rkeys = list(self.on)
         else:
-            keys = None
-            left_keys = list(self.left_on) if self.left_on else None
-            right_keys = list(self.right_on) if self.right_on else None
+            lkeys = list(self.left_on or ())
+            rkeys = list(self.right_on or ())
 
-        # Try Arrow kernel
-        if backend == "arrow" and has_kernel(kernel_name, "arrow"):
-            left_table = pa.table(left_data)
-            right_table = pa.table(right_data)
-
-            result_table = dispatch_kernel(
-                kernel_name,
-                "arrow",
-                left_table,
-                right_table,
-                keys=keys,
-                left_keys=left_keys,
-                right_keys=right_keys,
+        # Keep-positions are computed from the key columns only, in their
+        # storage; every left column is then gathered in its own storage.
+        pos = "__semi_pos__"
+        n_left = len(next(iter(left_data.values()))) if left_data else 0
+        positions = np.arange(n_left, dtype=np.int64)
+        lk = {k: left_data[k] for k in lkeys}
+        rk = {k: right_data[k] for k in rkeys}
+        key_storage = _data_storage(lk, rk)
+        on = {"keys": lkeys} if lkeys == rkeys else {}
+        if not on:
+            on = {"left_keys": lkeys, "right_keys": rkeys}
+        if key_storage == "arrow":
+            left_table = pa.table({**lk, pos: selection_to_arrow(positions)})
+            # the kernel joins on shared names: label the right keys with the
+            # left key names (a rename, not a copy)
+            right_table = pa.table(
+                {lname: rk[rname] for lname, rname in zip(lkeys, rkeys, strict=True)}
             )
-
-            return {col: result_table.column(col) for col in result_table.column_names}
-
-        # Try NumPy kernel
-        if has_kernel(kernel_name, "numpy"):
-            left_arrays = {k: np.asarray(v) for k, v in left_data.items()}
-            right_arrays = {k: np.asarray(v) for k, v in right_data.items()}
-
-            return dispatch_kernel(
+            out = dispatch_kernel(
+                kernel_name, "arrow", left_table, right_table, keys=lkeys
+            )
+            keep = np.sort(selection_to_numpy(out.column(pos)))
+        elif key_storage == "numpy" and has_kernel(kernel_name, "numpy"):
+            out = dispatch_kernel(
                 kernel_name,
                 "numpy",
-                left_arrays,
-                right_arrays,
-                keys=keys,
-                left_keys=left_keys,
-                right_keys=right_keys,
+                {**lk, pos: positions},
+                rk,
+                keys=on.get("keys"),
+                left_keys=on.get("left_keys"),
+                right_keys=on.get("right_keys"),
             )
+            keep = out[pos]
+        else:
+            # mixed key storage: eager pandas membership (``isin``)
+            record_fallback(self.how + "_join", f"{key_storage} key storage")
+            import pandas as pd
 
-        # Fallback: simulate with inner join and filter
-        raise NotImplementedError(f"{kernel_name} not available for backend {backend}")
+            lser = [array_to_pandas(lk[k]) for k in lkeys]
+            rser = [array_to_pandas(rk[k]) for k in rkeys]
+            if len(lser) == 1:
+                member = pd.Series(lser[0], copy=False).isin(rser[0]).to_numpy()
+            else:
+                member = pd.MultiIndex.from_arrays(lser).isin(
+                    pd.MultiIndex.from_arrays(rser)
+                )
+            keep = np.flatnonzero(member if self.how == "semi" else ~member)
+        return take_all_columns(left_data, keep)
 
     def _execute_acero_join(
         self,
@@ -472,10 +523,7 @@ class PhysicalHashJoin(PhysicalPlan):
             for name, arr in arrays.items():
                 if is_index_col(name):
                     continue
-                if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                    cols[name] = arr
-                else:
-                    cols[name] = to_arrow(arr)
+                cols[name] = arr  # all-Arrow (gated by the caller)
             return pa.table(cols)
 
         left_table = to_table(left_arrays)
@@ -729,7 +777,7 @@ class PhysicalHashJoin(PhysicalPlan):
             for name, arr in arrays.items():
                 if is_index_col(name):
                     continue
-                if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+                if _is_arrow(arr):
                     ca = (
                         arr
                         if isinstance(arr, pa.ChunkedArray)
@@ -779,9 +827,26 @@ class PhysicalHashJoin(PhysicalPlan):
     ) -> ArrayDict:
         """Execute join using Arrow's native join."""
 
-        # Build Arrow tables
-        left_table = pa.table(left_data)
-        right_table = pa.table(right_data)
+        # Build Arrow tables. Storage is decided over the data columns, so the
+        # only NumPy columns here are the int64 row-index columns that
+        # preserve_index adds: those cross as selection data, both ways.
+        index_cols = {
+            name
+            for data in (left_data, right_data)
+            for name, arr in data.items()
+            if isinstance(arr, np.ndarray)
+        }
+
+        def _as_table(data):
+            return pa.table(
+                {
+                    name: selection_to_arrow(arr) if name in index_cols else arr
+                    for name, arr in data.items()
+                }
+            )
+
+        left_table = _as_table(left_data)
+        right_table = _as_table(right_data)
 
         # Determine keys
         if self.on is not None:
@@ -820,7 +885,12 @@ class PhysicalHashJoin(PhysicalPlan):
         # Convert result table to ArrayDict
         result: ArrayDict = {}
         for col_name in result_table.column_names:
-            result[col_name] = result_table.column(col_name)
+            column = result_table.column(col_name)
+            if col_name in index_cols and not column.null_count:
+                # an outer join's unmatched rows leave a null index, which
+                # stays Arrow for the index rebuild
+                column = selection_to_numpy(column)
+            result[col_name] = column
 
         return result
 
@@ -996,14 +1066,7 @@ class PhysicalHashJoin(PhysicalPlan):
         def sort_by_keys(arrays: ArrayDict, keys: list[str]) -> ArrayDict:
             if not keys:
                 return arrays
-            key_arr = arrays[keys[0]]
-            backend = get_array_backend(key_arr)
-            sort_indices = dispatch_kernel("argsort", backend, key_arr)
-            result: ArrayDict = {}
-            for name, arr in arrays.items():
-                arr_backend = get_array_backend(arr)
-                result[name] = dispatch_kernel("take", arr_backend, arr, sort_indices)
-            return result
+            return take_all_columns(arrays, _key_sort_indices(arrays[keys[0]]))
 
         left_sorted = sort_by_keys(left_data, left_keys)
         right_sorted = sort_by_keys(right_data, right_keys)
@@ -1031,18 +1094,10 @@ class PhysicalHashJoin(PhysicalPlan):
         right_arrays: ArrayDict,
         context: ExecutionContext,
     ) -> ArrayDict:
-        """Fallback to DataFrame-based join."""
+        """Fallback: eager ``DataFrame.merge`` over zero-copy frames."""
 
-        left_df = arrays_to_dataframe(
-            left_arrays,
-            index_names=context.index_names,
-            index_is_multi=context.index_is_multi,
-        )
-        right_df = arrays_to_dataframe(
-            right_arrays,
-            index_names=context.index_names,
-            index_is_multi=context.index_is_multi,
-        )
+        left_df = zero_copy_frame(left_arrays)
+        right_df = zero_copy_frame(right_arrays)
 
         if self.on is not None:
             result_df = left_df.merge(
@@ -1067,20 +1122,11 @@ class PhysicalHashJoin(PhysicalPlan):
         self,
         left_data: ArrayDict,
         right_data: ArrayDict,
-        context: ExecutionContext,
     ) -> ArrayDict:
         """Execute cross join (Cartesian product)."""
 
-        left_df = arrays_to_dataframe(
-            left_data,
-            index_names=context.index_names,
-            index_is_multi=context.index_is_multi,
-        )
-        right_df = arrays_to_dataframe(
-            right_data,
-            index_names=context.index_names,
-            index_is_multi=context.index_is_multi,
-        )
+        left_df = zero_copy_frame(left_data)
+        right_df = zero_copy_frame(right_data)
 
         result_df = left_df.merge(right_df, how="cross", suffixes=self.suffix)
         arrays, _, _ = dataframe_to_arrays(result_df)
@@ -1322,20 +1368,7 @@ class PhysicalSortMergeJoin(PhysicalPlan):
         if not keys:
             return arrays
 
-        # Get sort key array
-        key_arr = arrays[keys[0]]
-        backend = get_array_backend(key_arr)
-
-        # Get sort indices
-        sort_indices = dispatch_kernel("argsort", backend, key_arr)
-
-        # Apply sort indices to all arrays
-        result: ArrayDict = {}
-        for name, arr in arrays.items():
-            arr_backend = get_array_backend(arr)
-            result[name] = dispatch_kernel("take", arr_backend, arr, sort_indices)
-
-        return result
+        return take_all_columns(arrays, _key_sort_indices(arrays[keys[0]]))
 
     def _merge_sorted(
         self,
@@ -1345,173 +1378,26 @@ class PhysicalSortMergeJoin(PhysicalPlan):
         right_keys: list[str],
         context: ExecutionContext,
     ) -> ArrayDict:
-        """Merge two sorted arrays on join keys."""
+        """Join two key-sorted inputs: eager ``pd.merge(sort=True)``.
 
-        # Get key arrays (use first key for now)
-        left_key = left[left_keys[0]]
-        right_key = right[right_keys[0]]
+        Only the pathological-grace fallback (a partition that will not fit
+        even after repartitioning) lands here. pandas' merge matches every key
+        column and NaN keys as eager does, keeping each column's storage.
+        """
+        import pandas as pd
 
-        # Convert to numpy for merge logic
-        if hasattr(left_key, "to_numpy"):
-            left_key_np = left_key.to_numpy()
-        else:
-            left_key_np = np.asarray(left_key)
-
-        if hasattr(right_key, "to_numpy"):
-            right_key_np = right_key.to_numpy()
-        else:
-            right_key_np = np.asarray(right_key)
-
-        # Perform merge to get matching indices
-        left_indices, right_indices = self._merge_indices(
-            left_key_np, right_key_np, self.how
+        record_fallback("sort_merge_join", "no sort-merge kernel")
+        merged = pd.merge(
+            zero_copy_frame(left),
+            zero_copy_frame(right),
+            left_on=left_keys,
+            right_on=right_keys,
+            how=self.how,
+            suffixes=self.suffix,
+            sort=True,
         )
-
-        # Build result arrays
-        result: ArrayDict = {}
-
-        # Add left columns
-        for name, arr in left.items():
-            if is_index_col(name):
-                continue
-            # Handle null indices (-1) for outer joins
-            if hasattr(arr, "to_numpy"):
-                arr_np = arr.to_numpy()
-            else:
-                arr_np = np.asarray(arr)
-
-            # Create result array
-            out_name = name
-            if name in right and name not in left_keys:
-                out_name = name + self.suffix[0]
-
-            result[out_name] = self._take_with_nulls(arr_np, left_indices)
-
-        # Add right columns
-        for name, arr in right.items():
-            if is_index_col(name):
-                continue
-            if name in right_keys and name in left_keys:
-                # Join key already added from left
-                continue
-
-            if hasattr(arr, "to_numpy"):
-                arr_np = arr.to_numpy()
-            else:
-                arr_np = np.asarray(arr)
-
-            out_name = name
-            if name in left and name not in right_keys:
-                out_name = name + self.suffix[1]
-
-            result[out_name] = self._take_with_nulls(arr_np, right_indices)
-
-        return result
-
-    def _merge_indices(
-        self,
-        left_key: np.ndarray,
-        right_key: np.ndarray,
-        how: str,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """
-        Compute matching indices for sorted arrays using merge algorithm.
-
-        Returns (left_indices, right_indices) where -1 indicates null (no match).
-        """
-
-        left_idx = []
-        right_idx = []
-
-        i, j = 0, 0
-        n_left, n_right = len(left_key), len(right_key)
-
-        while i < n_left and j < n_right:
-            left_val = left_key[i]
-            right_val = right_key[j]
-
-            # Handle NaN comparison
-            left_is_nan = left_val != left_val  # NaN check
-            right_is_nan = right_val != right_val
-
-            if left_is_nan and right_is_nan:
-                # Both NaN - don't match (SQL semantics)
-                if how in ("left", "outer"):
-                    left_idx.append(i)
-                    right_idx.append(-1)
-                i += 1
-                if how in ("right", "outer"):
-                    left_idx.append(-1)
-                    right_idx.append(j)
-                j += 1
-            elif left_is_nan or left_val < right_val:
-                # Left value is smaller or NaN
-                if how in ("left", "outer"):
-                    left_idx.append(i)
-                    right_idx.append(-1)
-                i += 1
-            elif right_is_nan or left_val > right_val:
-                # Right value is smaller or NaN
-                if how in ("right", "outer"):
-                    left_idx.append(-1)
-                    right_idx.append(j)
-                j += 1
-            else:
-                # Equal values - find all matches
-                # Count duplicates on both sides
-                left_start = i
-                while i < n_left and left_key[i] == left_val:
-                    i += 1
-                left_end = i
-
-                right_start = j
-                while j < n_right and right_key[j] == right_val:
-                    j += 1
-                right_end = j
-
-                # Cross product of matching rows
-                for li in range(left_start, left_end):
-                    for ri in range(right_start, right_end):
-                        left_idx.append(li)
-                        right_idx.append(ri)
-
-        # Handle remaining left rows
-        while i < n_left:
-            if how in ("left", "outer"):
-                left_idx.append(i)
-                right_idx.append(-1)
-            i += 1
-
-        # Handle remaining right rows
-        while j < n_right:
-            if how in ("right", "outer"):
-                left_idx.append(-1)
-                right_idx.append(j)
-            j += 1
-
-        return np.array(left_idx, dtype=np.intp), np.array(right_idx, dtype=np.intp)
-
-    def _take_with_nulls(self, arr: np.ndarray, indices: np.ndarray) -> np.ndarray:
-        """Take from array, handling -1 as null."""
-
-        # Create output array
-        if np.issubdtype(arr.dtype, np.floating):
-            result = np.empty(len(indices), dtype=arr.dtype)
-            result[:] = np.nan
-        elif np.issubdtype(arr.dtype, np.integer):
-            # Convert to float to support NaN
-            result = np.empty(len(indices), dtype=np.float64)
-            result[:] = np.nan
-        else:
-            # Object dtype for strings etc
-            result = np.empty(len(indices), dtype=object)
-            result[:] = None
-
-        # Fill valid indices
-        valid = indices >= 0
-        result[valid] = arr[indices[valid]]
-
-        return result
+        out, _, _ = dataframe_to_arrays(merged)
+        return {k: v for k, v in out.items() if not is_index_col(k)}
 
     def children(self) -> list[PhysicalPlan]:
         return [self.left, self.right]

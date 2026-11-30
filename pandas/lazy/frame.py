@@ -7,6 +7,7 @@ query that can be optimized and executed.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -36,7 +37,6 @@ from pandas.lazy.ir import (
 from pandas.lazy.plan import (
     Aggregate,
     Concat,
-    Convert,
     CSVSource,
     DataFrameSource,
     Distinct,
@@ -59,6 +59,31 @@ def _is_bare_group_key(g: Expr) -> bool:
     column (so both engines can group by it directly, no projection needed)."""
     ir = g._ir.arg if isinstance(g._ir, Alias) else g._ir
     return isinstance(ir, FieldRef) and ir.name == extract_output_name(g)
+
+
+@contextmanager
+def _strict_scope(strict: bool) -> Iterator[None]:
+    """Raise ``StrictModeError`` for any eager fallback or data conversion
+    the enclosed execution makes (``collect(strict=True)``)."""
+    if not strict:
+        yield
+        return
+    from pandas.lazy.backends.convert import (
+        StrictModeError,
+        conversion_ledger,
+    )
+
+    with conversion_ledger(raise_on_fallback=True) as ledger:
+        yield
+    # The first fallback raises; this catches one a kernel path swallowed.
+    if ledger.fallbacks:
+        op, reason = ledger.fallbacks[0]
+        raise StrictModeError(f"lazy: {op!r} evaluated by eager pandas ({reason})")
+    if ledger.data:
+        event = ledger.data[0]
+        raise StrictModeError(
+            f"lazy: {event.direction} data conversion at {event.site}"
+        )
 
 
 class LazyDataFrame:
@@ -966,9 +991,11 @@ class LazyDataFrame:
             If True, apply query optimization passes before execution.
             Set to False for debugging or when optimization causes issues.
         strict : bool, default False
-            If True, error if any engine fallback or implicit conversion
-            is required. All operations must run in their preferred engine
-            without crossing boundaries.
+            If True, raise ``StrictModeError`` when an operation has no kernel
+            for its inputs' storage (an eager pandas fallback, otherwise a
+            ``LazyFallbackWarning``) or a column would change between NumPy
+            and Arrow. Applies to the physical planner; the default collect
+            is eager pandas throughout.
         engine : {"auto", "arrow", "numpy"}, default "auto"
             Preferred execution engine. "auto" selects based on data types
             and operation support.
@@ -1035,7 +1062,8 @@ class LazyDataFrame:
         Raises
         ------
         StrictModeError
-            If strict=True and fallback/conversion would be required.
+            If strict=True and an eager fallback or a data conversion
+            was required.
         ValueError
             If streaming=True but use_physical_planner=False.
             If spill_config is provided but use_physical_planner=False.
@@ -1271,13 +1299,6 @@ class LazyDataFrame:
                 dfs = [evaluate(inp) for inp in plan.inputs]
                 return pd.concat(dfs, ignore_index=not preserve_index)
 
-            elif isinstance(plan, Convert):
-                # Convert node handles backend conversion (Arrow <-> NumPy)
-                # For now, this is a no-op pass-through since pandas handles
-                # conversion automatically. In the future, this could be used
-                # to optimize backend-specific operations.
-                return evaluate(plan.input)
-
             elif isinstance(plan, TopK):
                 input_df = evaluate(plan.input)
                 return _evaluate_topk(input_df, plan)
@@ -1368,14 +1389,15 @@ class LazyDataFrame:
         physical_plan = planner.plan(plan)
 
         # Execute physical plan
-        return execute_physical_plan(
-            physical_plan,
-            preferred_backend=engine,
-            strict=strict,
-            preserve_index=preserve_index,
-            order_relaxed=order_relaxed,
-            spill_config=spill_config,
-        )
+        with _strict_scope(strict):
+            return execute_physical_plan(
+                physical_plan,
+                preferred_backend=engine,
+                strict=strict,
+                preserve_index=preserve_index,
+                order_relaxed=order_relaxed,
+                spill_config=spill_config,
+            )
 
     def _collect_streaming(
         self,
@@ -1441,9 +1463,15 @@ class LazyDataFrame:
             _spill_config=spill_config,
         )
 
-        # Stream batches
+        # Stream batches. The strict scope covers each batch's execution only,
+        # not the caller's code between batches.
         output_schema = physical_plan.output_schema
-        for batch in physical_plan.execute_batches(context):
+        batches = physical_plan.execute_batches(context)
+        while True:
+            with _strict_scope(strict):
+                batch = next(batches, None)
+            if batch is None:
+                return
             yield arrays_to_dataframe(
                 batch,
                 index_names=context.index_names,

@@ -338,16 +338,14 @@ def arrow_str_find(
             pc.equal(pc.utf8_length(chunked), pc.binary_length(chunked))
         ).as_py()
         if all_ascii:
-            return pc.find_substring(arr, pattern=pattern)
+            # int64 as eager's (Arrow gives int32 for a string column)
+            return pc.find_substring(arr, pattern=pattern).cast(pa.int64())
 
-    import pandas as pd
+    # Character-based, windowed, or regex find has no Arrow kernel here;
+    # eager pandas evaluates it (no detour of the column through NumPy).
+    from pandas.lazy.backends import KernelUnavailable
 
-    series = pd.Series(chunked.to_pandas())
-    if regex:
-        found = series.str.find(pattern)  # pandas str.find is literal; kept for parity
-    else:
-        found = series.str.find(pattern, start, end)
-    return pa.array(found, from_pandas=True)
+    raise KernelUnavailable("str_find needs character offsets")
 
 
 @register_kernel("str_pad", "arrow")

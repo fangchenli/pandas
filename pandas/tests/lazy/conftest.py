@@ -1,7 +1,10 @@
 """Shared fixtures and setup for lazy pandas tests."""
 
+from collections import Counter
 import contextlib
 import warnings
+
+import pytest
 
 # Pre-import pyarrow.acero (used by the arrow groupby backend) so the
 # protobuf gencode/runtime version mismatch UserWarning emitted by the
@@ -12,3 +15,51 @@ with contextlib.suppress(ImportError):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         import pyarrow.acero  # noqa: F401
+
+from pandas.lazy.backends.convert import conversion_ledger
+
+# Storage decides: inside the engine no column changes format. Every lazy test
+# runs under a conversion ledger and fails if a data conversion happens; tests
+# that exercise the conversion helpers themselves opt out with
+# ``@pytest.mark.allow_conversion``. Eager fallbacks (no kernel for a
+# column's storage) are allowed: their LazyFallbackWarning is ignored here and
+# tallied for the end-of-run summary (non-xdist runs).
+_FALLBACKS: Counter[tuple[str, str]] = Counter()
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "allow_conversion: test may convert a column between NumPy and Arrow",
+    )
+
+
+def pytest_collection_modifyitems(items):
+    ignore = pytest.mark.filterwarnings(
+        "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
+    )
+    for item in items:
+        item.add_marker(ignore)
+
+
+@pytest.fixture(autouse=True)
+def _storage_decides(request):
+    with conversion_ledger() as ledger:
+        yield
+    for op, reason in ledger.fallbacks:
+        _FALLBACKS[(op, reason)] += 1
+    if ledger.data and "allow_conversion" not in request.keywords:
+        sites = sorted({e.site for e in ledger.data})
+        pytest.fail(
+            f"{len(ledger.data)} NumPy<->Arrow data conversion(s) inside the "
+            f"engine: {sites}",
+            pytrace=False,
+        )
+
+
+def pytest_terminal_summary(terminalreporter):
+    if not _FALLBACKS:
+        return
+    terminalreporter.section("lazy eager fallbacks (op, reason): count")
+    for (op, reason), n in _FALLBACKS.most_common(25):
+        terminalreporter.write_line(f"{n:6d}  {op}  ({reason})")

@@ -72,6 +72,8 @@ from typing import (
 )
 import uuid
 
+import numpy as np
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -79,10 +81,67 @@ if TYPE_CHECKING:
 
 
 # =============================================================================
-# Configuration
+# Grace-partition hashing
 # =============================================================================
 
+# nanoseconds per unit; 10**9 // _NS_PER[unit] is units per second
+_NS_PER = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
 
+
+def _canonical_hash_input(arr):
+    """A NumPy hash input on which merge-equal keys are equal, or None to hash
+    the key as is (strings, objects).
+
+    Numbers (int, uint, float, bool, NumPy or Arrow) become float64 with one
+    NaN for every missing value and +0.0 for -0.0; datetimes become int64
+    whole seconds since the epoch (floor), so ns and us keys of the same
+    instant agree. Distinct values may collide; partitions only need equal
+    keys together.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    from pandas.lazy.backends.convert import selection_to_numpy
+
+    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        t = arr.type
+        if pa.types.is_dictionary(t):
+            return None
+        if pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_boolean(t):
+            f = pc.cast(arr, pa.float64(), safe=False).fill_null(np.nan)
+            vals = selection_to_numpy(f).astype(np.float64, copy=False)
+            out = vals + 0.0
+            out[np.isnan(out)] = np.nan
+            return out
+        if pa.types.is_timestamp(t):
+            ints = pc.cast(arr, pa.int64())
+            nat = selection_to_numpy(pc.is_null(ints))
+            vals = selection_to_numpy(ints.fill_null(0)).astype(np.int64, copy=False)
+            out = np.floor_divide(vals, 10**9 // _NS_PER[t.unit])
+            out[nat] = np.iinfo(np.int64).min
+            return out
+        return None
+    if not isinstance(arr, np.ndarray):
+        return None
+    kind = arr.dtype.kind
+    if kind in "iubf":
+        out = arr.astype(np.float64) + 0.0
+        out[np.isnan(out)] = np.nan
+        return out
+    if kind == "M":
+        unit = np.datetime_data(arr.dtype)[0]
+        if unit not in _NS_PER:
+            return None
+        vals = arr.view(np.int64)
+        out = np.floor_divide(vals, 10**9 // _NS_PER[unit])
+        out[np.isnat(arr)] = np.iinfo(np.int64).min
+        return out
+    return None
+
+
+# =============================================================================
+# Configuration
+# =============================================================================
 class SpillFormat(Enum):
     """
     Format for spilled data.
@@ -469,6 +528,60 @@ class SpillFileManager:
 # =============================================================================
 
 
+_STORAGE_KEY = b"pandas.lazy.storage"
+
+
+def _spill_table(arrays: ArrayDict):
+    """
+    Arrays as an Arrow table for IPC/Parquet spill files.
+
+    Spill is a serialization boundary, not a format change: a NumPy column is
+    written into the file and restored to NumPy (same dtype) on reload, so a
+    spilled column keeps its storage. The crossing is recorded as ``spill``.
+    """
+    import json
+
+    import pyarrow as pa
+
+    from pandas.lazy.backends.convert import record_conversion
+
+    columns = {}
+    storage = {}
+    for name, arr in arrays.items():
+        if isinstance(arr, np.ndarray):
+            storage[name] = arr.dtype.str if arr.dtype != object else "object"
+            record_conversion("spill", "numpy->arrow", len(arr))
+            # Values as stored (NaN stays NaN): reload gives back the array.
+            columns[name] = pa.array(arr, from_pandas=arr.dtype == object)
+        else:
+            columns[name] = arr
+    table = pa.table(columns)
+    meta = dict(table.schema.metadata or {})
+    meta[_STORAGE_KEY] = json.dumps(storage).encode()
+    return table.replace_schema_metadata(meta)
+
+
+def _unspill_table(table) -> ArrayDict:
+    """Arrays from a spill table, each restored to its original storage."""
+    import json
+
+    from pandas.lazy.backends.convert import record_conversion
+
+    meta = table.schema.metadata or {}
+    storage = json.loads(meta.get(_STORAGE_KEY, b"{}"))
+    out: ArrayDict = {}
+    for name in table.column_names:
+        col = table.column(name).combine_chunks()
+        dtype = storage.get(name)
+        if dtype is None:
+            out[name] = col
+            continue
+        record_conversion("spill", "arrow->numpy", len(col))
+        values = col.to_numpy(zero_copy_only=False)
+        out[name] = values.astype(np.dtype(dtype), copy=False)
+    return out
+
+
 def spill_arrays_ipc(arrays: ArrayDict, path: Path) -> SpillFile:
     """
     Spill arrays to Arrow IPC file.
@@ -477,15 +590,7 @@ def spill_arrays_ipc(arrays: ArrayDict, path: Path) -> SpillFile:
     """
     import pyarrow as pa
 
-    from pandas.lazy.backends.convert import to_arrow
-
-    # Convert all arrays to Arrow
-    arrow_arrays = {}
-    for name, arr in arrays.items():
-        arrow_arrays[name] = to_arrow(arr)
-
-    # Create table
-    table = pa.table(arrow_arrays)
+    table = _spill_table(arrays)
 
     # Write IPC file (streaming format for mmap support)
     with pa.ipc.new_file(str(path), table.schema) as writer:
@@ -525,8 +630,7 @@ def reload_arrays_ipc(path: Path, memory_map: bool = True) -> ArrayDict:
     reader = pa.ipc.open_file(source)
     table = reader.read_all()
 
-    # Return as ArrayDict (Arrow arrays)
-    return {name: table.column(name).combine_chunks() for name in table.column_names}
+    return _unspill_table(table)
 
 
 def spill_arrays_parquet(
@@ -537,17 +641,9 @@ def spill_arrays_parquet(
 
     Parquet is compressed but slower to reload than IPC.
     """
-    import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from pandas.lazy.backends.convert import to_arrow
-
-    # Convert all arrays to Arrow
-    arrow_arrays = {}
-    for name, arr in arrays.items():
-        arrow_arrays[name] = to_arrow(arr)
-
-    table = pa.table(arrow_arrays)
+    table = _spill_table(arrays)
 
     pq.write_table(table, path, compression=compression)
 
@@ -566,8 +662,7 @@ def reload_arrays_parquet(path: Path) -> ArrayDict:
     """Reload arrays from Parquet file."""
     import pyarrow.parquet as pq
 
-    table = pq.read_table(path)
-    return {name: table.column(name).combine_chunks() for name in table.column_names}
+    return _unspill_table(pq.read_table(path))
 
 
 # =============================================================================
@@ -853,25 +948,23 @@ class SpillManager:
         import numpy as np
         import pyarrow as pa
 
-        from pandas.lazy.backends.convert import to_arrow
-
-        # Get the partition key array
-        key_arr = arrays[partition_key]
-
-        # Convert to Arrow if needed for hashing
-        if isinstance(key_arr, np.ndarray):
-            key_arr = to_arrow(key_arr)
-
-        # Compute partition assignments using hash
-        # Arrow doesn't have a direct hash function, use Python hash
-        if isinstance(key_arr, pa.ChunkedArray):
-            key_arr = key_arr.combine_chunks()
-
-        # For numeric types, use modulo; for strings, use hash
-        key_list = key_arr.to_pylist()
-        partition_ids = np.array(
-            [hash(k) % num_partitions for k in key_list], dtype=np.int32
+        import pandas as pd
+        from pandas.lazy.backends.convert import (
+            array_to_pandas,
+            selection_to_arrow,
         )
+
+        # Partition ids must agree for every key pair pd.merge treats as
+        # equal, whatever each side's dtype or storage (int vs float, int32
+        # vs int64, NumPy vs Arrow, ns vs us), so the hash runs over a
+        # canonical hash input of the key (selection data), not its bits.
+        canon = _canonical_hash_input(arrays[partition_key])
+        if canon is None:
+            canon = pd.Series(array_to_pandas(arrays[partition_key]), copy=False)
+        hashes = pd.util.hash_pandas_object(
+            pd.Series(canon, copy=False), index=False
+        ).to_numpy()
+        partition_ids = (hashes % np.uint64(num_partitions)).astype(np.int32)
 
         # Partition each array
         spill_files = []
@@ -886,7 +979,7 @@ class SpillManager:
                 if isinstance(arr, (pa.Array, pa.ChunkedArray)):
                     if isinstance(arr, pa.ChunkedArray):
                         arr = arr.combine_chunks()
-                    part_arrays[col_name] = arr.filter(pa.array(mask))
+                    part_arrays[col_name] = arr.filter(selection_to_arrow(mask))
                 else:
                     part_arrays[col_name] = arr[mask]
 
@@ -1284,7 +1377,6 @@ class GraceHashJoiner:
         ArrayDict
             Joined result.
         """
-        import numpy as np
 
         if not self._left_partitioned or not self._right_partitioned:
             raise RuntimeError("Must partition both sides before joining")
@@ -1321,11 +1413,13 @@ class GraceHashJoiner:
         if not results:
             return {}
 
-        combined = {}
-        for k in results[0].keys():
-            combined[k] = np.concatenate([r[k] for r in results])
+        from pandas.lazy.backends.convert import concat_parts
 
-        return combined
+        # each column keeps its storage across partitions
+        return {
+            k: concat_parts([r[k] for r in results], "grace_join")
+            for k in results[0].keys()
+        }
 
     def _join_partition(
         self, left: ArrayDict, right: ArrayDict, how: str
@@ -1337,10 +1431,19 @@ class GraceHashJoiner:
         partition keeps the out-of-core join consistent with the in-memory
         one. Honours distinct left/right key names and the output suffixes.
         """
-        from pandas.lazy.backends.convert import arrays_to_dataframe
+        import pandas as pd
+        from pandas.lazy.backends.convert import (
+            array_to_pandas,
+            extract_array,
+        )
 
-        left_df = arrays_to_dataframe(left)
-        right_df = arrays_to_dataframe(right)
+        # zero-copy frames: every column keeps its storage through the merge
+        left_df = pd.DataFrame(
+            {c: array_to_pandas(a) for c, a in left.items()}, copy=False
+        )
+        right_df = pd.DataFrame(
+            {c: array_to_pandas(a) for c, a in right.items()}, copy=False
+        )
 
         right_keys = self._right_join_keys or self._join_keys
         if right_keys == self._join_keys:
@@ -1359,5 +1462,4 @@ class GraceHashJoiner:
         if len(result_df) == 0:
             return None
 
-        # Convert back to arrays
-        return {col: result_df[col].values for col in result_df.columns}
+        return {col: extract_array(result_df[col]) for col in result_df.columns}

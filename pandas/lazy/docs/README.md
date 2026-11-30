@@ -13,10 +13,10 @@ from pandas.lazy import col, scan
 # From an existing DataFrame
 df = pd.DataFrame({"a": [1, 2, 3], "s": ["x", "y", "z"]})
 result = (
-    df.select()                      # enter lazy mode
+    df.select()  # enter lazy mode
     .filter(col("a") > 1)
     .select((col("a") * 2).alias("a2"), col("s").str.upper().alias("S"))
-    .collect()                       # execute, returns DataFrame
+    .collect()  # execute, returns DataFrame
 )
 
 # From files (Parquet/CSV, with predicate + projection pushdown)
@@ -24,8 +24,8 @@ ldf = scan("data/*.parquet").filter(col("value") > 100).select("id", "value")
 result = ldf.collect(use_physical_planner=True)
 
 # Inspect what will run
-print(ldf.explain())                 # logical plan (text | tree | json)
-print(ldf.explain(physical=True))    # physical plan with pipeline boundaries
+print(ldf.explain())  # logical plan (text | tree | json)
+print(ldf.explain(physical=True))  # physical plan with pipeline boundaries
 ```
 
 ## Capabilities
@@ -48,7 +48,8 @@ lazy frame supports: **manipulation verbs** `rename`, `drop`, `drop_nulls`,
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design: expression IR, logical/physical plans, array-based execution, backends, joins, streaming, spilling |
 | [PLANNING.md](PLANNING.md) | Logical plan construction and the physical planner: node mapping, materialization boundaries, operator fusion, plan-time vs run-time decisions |
 | [ENGINE_DESIGN.md](ENGINE_DESIGN.md) | **The engine** (all milestones landed/gated, June 2026): morsel-driven pipeline architecture — principles, decision layer, parallel sinks, measured gates and the disproven-hypothesis trail |
-| [OPTIMIZER.md](OPTIMIZER.md) | Query optimizer: passes, ordering rationale, safety rules, engine selection |
+| [STORAGE_DECIDES.md](STORAGE_DECIDES.md) | **Execution rule**: each column runs on the kernels of its storage, no NumPy↔Arrow casting; conversion ledger, eager fallbacks, per-operator behaviour |
+| [OPTIMIZER.md](OPTIMIZER.md) | Query optimizer: passes, ordering rationale, safety rules |
 | [KERNELS.md](KERNELS.md) | Kernel reference: which operations run on which backend (Arrow/NumPy/Bottleneck) and how they perform |
 | [THRESHOLDS.md](THRESHOLDS.md) | Cost-based decision thresholds: configuration, calibration, adaptive tuning |
 | [ROADMAP.md](ROADMAP.md) | Known gaps, open questions, and future work |

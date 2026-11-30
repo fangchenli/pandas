@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 if TYPE_CHECKING:
     from pandas import DataFrame
 
@@ -46,20 +48,22 @@ def _fresh_range_index_fields(data_names) -> dict[str, LazyDtype]:
 def _unify_concat_dtypes(dtypes: list[LazyDtype]) -> LazyDtype:
     """Combine the dtypes of one column across the inputs of a vertical concat.
 
-    The result is nullable if any input is nullable, and widens across mixed
-    numeric types the way pandas does (int + float -> float64). This keeps the
-    reported dtype/nullability truthful so optimizer rewrites that depend on
-    non-nullability do not fire on a column that concat can fill with NaN.
+    The result is the common dtype ``pd.concat`` picks (``find_common_type``):
+    int + float is float64, a NumPy and an Arrow dtype give the Arrow common
+    type, masked + Arrow and numeric + string give object. It is nullable if
+    any input is, so optimizer rewrites that depend on non-nullability do not
+    fire on a column that concat can fill with NaN.
     """
-    import numpy as np
+    import pyarrow as pa
+
+    from pandas.core.dtypes.cast import find_common_type
 
     first = dtypes[0]
     nullable = any(d.nullable for d in dtypes)
 
     def _npdt(d: LazyDtype):
         # ``numpy_dtype`` may be a numpy scalar *type* (from Arrow's
-        # to_pandas_dtype) rather than a np.dtype; normalize so ``.kind`` /
-        # ``.itemsize`` are always available.
+        # to_pandas_dtype) rather than a np.dtype; normalize it.
         return np.dtype(d.numpy_dtype) if d.numpy_dtype is not None else None
 
     # Identical concrete dtype across all inputs: only nullability can change.
@@ -71,30 +75,16 @@ def _unify_concat_dtypes(dtypes: list[LazyDtype]) -> LazyDtype:
     ):
         return LazyDtype(first.category, first.numpy_dtype, first.arrow_type, nullable)
 
-    # Mixed numeric widths/kinds: pandas upcasts int+float to float64. A float
-    # participant means the output can carry NaN, so force nullable.
-    if all(d.is_numeric() for d in dtypes):
-        np_dts = [dt for dt in (_npdt(d) for d in dtypes) if dt is not None]
-        has_float = any(dt.kind == "f" for dt in np_dts)
-        if all(d.arrow_type is not None for d in dtypes):
-            # Keep the column Arrow-backed and let Arrow's promotion rules pick
-            # the common type (matching the physical concat's promote path).
-            import pyarrow as pa
+    # Categoricals whose categories differ concat to object; the schema does
+    # not know the categories, so differing dictionary types are object.
+    if any(
+        d.arrow_type is not None and pa.types.is_dictionary(d.arrow_type)
+        for d in dtypes
+    ):
+        return LazyDtype("object", np.dtype("object"), None, True)
 
-            promoted = (
-                pa.float64()
-                if has_float
-                else max((d.arrow_type for d in dtypes), key=lambda t: t.bit_width)
-            )
-            return LazyDtype.from_arrow_type(promoted)
-        if has_float:
-            return LazyDtype("numeric", np.dtype("float64"), None, True)
-        # All-integer but differing widths: no NaN introduced, keep the widest.
-        widest = max(np_dts, key=lambda dt: dt.itemsize) if np_dts else None
-        return LazyDtype("numeric", widest, None, nullable)
-
-    # Incompatible categories (e.g. numeric + string): fall back to object.
-    return LazyDtype("object", np.dtype("object"), None, True)
+    common = find_common_type([d.to_pandas_dtype() for d in dtypes])
+    return LazyDtype.from_pandas_dtype(common, has_nulls=nullable)
 
 
 class LogicalPlan:
@@ -250,6 +240,50 @@ class DataFrameSource(LogicalPlan):
         return f"DataFrameSource(columns={cols}, rows={len(self.df)})"
 
 
+def _eager_scan_schema(
+    arrow_schema, dtype_backend, null_columns: frozenset[str] = frozenset()
+) -> Schema:
+    """The lazy schema of a file scan: the dtypes eager pandas would read.
+
+    Storage decides inside the engine, so the source sets each column's
+    storage exactly as ``read_parquet``/``read_csv(engine="pyarrow")`` would.
+    Eager reads the whole file at once, so a NumPy int/bool column with a null
+    anywhere (``null_columns``, from the file's statistics) is float64/object
+    in every batch.
+    """
+    from pandas.lazy.backends.convert import eager_source_frame
+
+    frame = eager_source_frame(arrow_schema.empty_table(), dtype_backend)
+    fields = {}
+    for i, name in enumerate(frame.columns):
+        dtype = frame.dtypes.iloc[i]
+        if name in null_columns and isinstance(dtype, np.dtype):
+            if dtype.kind in "iu":
+                dtype = np.dtype("float64")
+            elif dtype.kind == "b":
+                dtype = np.dtype("object")
+        fields[name] = LazyDtype.from_pandas_dtype(dtype)
+    return Schema(fields)
+
+
+def _parquet_null_columns(files) -> frozenset[str]:
+    """Columns with a null in any row group, from Parquet footer statistics
+    (no data is read). A column without statistics is not included."""
+    import pyarrow.parquet as pq
+
+    names: set[str] = set()
+    for path in files:
+        meta = pq.ParquetFile(path).metadata
+        for rg in range(meta.num_row_groups):
+            group = meta.row_group(rg)
+            for c in range(group.num_columns):
+                column = group.column(c)
+                stats = column.statistics
+                if stats is not None and stats.has_null_count and stats.null_count:
+                    names.add(column.path_in_schema)
+    return frozenset(names)
+
+
 @dataclass
 class ParquetSource(LogicalPlan):
     """
@@ -280,6 +314,9 @@ class ParquetSource(LogicalPlan):
     # read termination and the direct small-limit ParquetFile path.
     # Set by the LimitPushdown optimization pass.
     limit: int | None = None
+    # Storage of the scanned columns, as read_parquet's ``dtype_backend``:
+    # None gives eager's default dtypes (NumPy numerics, Arrow-backed str).
+    dtype_backend: str | None = None
 
     # Cached schema from Parquet metadata
     _parquet_schema: Schema | None = None
@@ -323,16 +360,17 @@ class ParquetSource(LogicalPlan):
             # use the directory-aware Dataset API (matching physical scanning).
             import pyarrow.dataset as ds
 
-            arrow_schema = ds.dataset(path, format="parquet").schema
+            dataset = ds.dataset(path, format="parquet")
+            arrow_schema = dataset.schema
+            files = dataset.files
         else:
             arrow_schema = pq.ParquetFile(path).schema_arrow
+            files = [path]
 
-        # Convert Arrow schema to lazy Schema
-        columns = {}
-        for field in arrow_schema:
-            columns[field.name] = LazyDtype.from_arrow_type(field.type)
-
-        return Schema(columns)
+        null_columns = (
+            _parquet_null_columns(files) if self.dtype_backend is None else frozenset()
+        )
+        return _eager_scan_schema(arrow_schema, self.dtype_backend, null_columns)
 
     def children(self) -> list[LogicalPlan]:
         return []
@@ -499,6 +537,8 @@ class CSVSource(LogicalPlan):
     header: bool = True
     skip_rows: int = 0
     n_rows: int | None = None
+    # Storage of the scanned columns, as read_csv's ``dtype_backend``.
+    dtype_backend: str | None = None
 
     # Cached schema from CSV header/inference
     _csv_schema: Schema | None = None
@@ -544,6 +584,11 @@ class CSVSource(LogicalPlan):
         )
         parse_options = csv.ParseOptions(delimiter=self.sep)
 
+        from pandas.lazy.backends.convert import (
+            csv_convert_options,
+            eager_csv_nulls,
+        )
+
         # Read a small sample to infer schema (just read first batch)
         # Using block_size to limit how much data we read
         try:
@@ -551,18 +596,15 @@ class CSVSource(LogicalPlan):
                 path,
                 read_options=read_options,
                 parse_options=parse_options,
+                convert_options=csv_convert_options(),
             )
             # Get schema from reader
             arrow_schema = reader.schema
         except pa.ArrowInvalid as e:
             raise ValueError(f"Cannot read CSV schema from {path}: {e}") from e
 
-        # Convert Arrow schema to lazy Schema
-        columns = {}
-        for field in arrow_schema:
-            columns[field.name] = LazyDtype.from_arrow_type(field.type)
-
-        return Schema(columns)
+        arrow_schema = eager_csv_nulls(arrow_schema, self.dtype_backend)
+        return _eager_scan_schema(arrow_schema, self.dtype_backend)
 
     def children(self) -> list[LogicalPlan]:
         return []
@@ -955,39 +997,6 @@ class GroupByHead(LogicalPlan):
 
     def __repr__(self) -> str:
         return f"GroupByHead(n={self.n})"
-
-
-@dataclass
-class Convert(LogicalPlan):
-    """
-    Explicit conversion between backends.
-
-    Inserted by the EngineSelection optimization pass to make conversions
-    visible in the plan. This enables:
-    - explain() to show conversion points
-    - Optimizer to minimize/eliminate conversions
-    - Cost estimation for backend choices
-    """
-
-    input: LogicalPlan
-    target_backend: str  # "arrow" | "numpy"
-
-    def __post_init__(self) -> None:
-        self._cached_schema = None
-
-    def _resolve_schema_impl(self) -> Schema:
-        # Schema unchanged, only backend representation changes
-        return self.input.resolve_schema()
-
-    def children(self) -> list[LogicalPlan]:
-        return [self.input]
-
-    def _estimate_row_count_impl(self) -> int | None:
-        # Conversion doesn't change row count
-        return self.input.estimate_row_count()
-
-    def __repr__(self) -> str:
-        return f"Convert(to={self.target_backend!r})"
 
 
 @dataclass

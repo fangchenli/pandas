@@ -187,6 +187,7 @@ class TestNumpyKernels:
         assert result == 2.0
 
 
+@pytest.mark.allow_conversion
 class TestFormatConversion:
     """Tests for format detection and conversion."""
 
@@ -275,48 +276,6 @@ class TestArrayExtraction:
         s = pd.Series(["a", "b", "c"], dtype="string[pyarrow]")
         arr = extract_array(s)
         assert isinstance(arr, (pa.Array, pa.ChunkedArray))
-
-
-class TestBackendRouter:
-    """Tests for backend routing decisions."""
-
-    def test_should_use_arrow_for_string_ops(self):
-        """Test that string ops prefer Arrow."""
-        from pandas.lazy.backends.router import should_use_arrow
-
-        assert should_use_arrow("str_lower")
-        assert should_use_arrow("str_upper")
-        assert should_use_arrow("str_contains")
-
-    def test_should_use_arrow_for_null_ops(self):
-        """Test that null ops prefer Arrow."""
-        from pandas.lazy.backends.router import should_use_arrow
-
-        assert should_use_arrow("is_null")
-        assert should_use_arrow("fill_null")
-        assert should_use_arrow("coalesce")
-
-    def test_neutral_ops_dont_force_backend(self):
-        """Test that neutral ops don't force the Arrow backend."""
-        from pandas.lazy.backends.router import should_use_arrow
-
-        assert not should_use_arrow("add")
-        assert not should_use_arrow("sum")
-
-    def test_decide_expr_backend(self):
-        """Test expression backend decision."""
-        from pandas.lazy.backends.router import decide_expr_backend
-
-        # String ops always use Arrow
-        assert decide_expr_backend("str_lower", "numpy", "auto") == "arrow"
-
-        # User preference respected for neutral ops
-        assert decide_expr_backend("add", "numpy", "arrow") == "arrow"
-        assert decide_expr_backend("add", "arrow", "numpy") == "numpy"
-
-        # Follow input for auto
-        assert decide_expr_backend("add", "numpy", "auto") == "numpy"
-        assert decide_expr_backend("add", "arrow", "auto") == "arrow"
 
 
 class TestIndexColumnNaming:
@@ -532,8 +491,8 @@ class TestArrayEvaluator:
         result = evaluator.evaluate(node)
         assert result.equals(pa.array(["hello", "world"]))
 
-    def test_evaluate_with_preferred_backend(self):
-        """Test that preferred backend is respected."""
+    def test_preferred_backend_does_not_move_storage(self):
+        """Storage decides: a backend preference never converts an input."""
         from pandas.lazy.backends.array_eval import ArrayEvaluator
         from pandas.lazy.ir import (
             Call,
@@ -545,11 +504,9 @@ class TestArrayEvaluator:
         arrays = {"a": np.array([1, 2, 3])}
         evaluator = ArrayEvaluator(arrays, preferred_backend="arrow")
 
-        # For neutral ops like add, should convert to arrow
         node = Call("add", args=(FieldRef("a"), Literal(1)))
         result = evaluator.evaluate(node)
-        # Result should be arrow array
-        assert isinstance(result, (pa.Array, pa.ChunkedArray))
+        tm.assert_numpy_array_equal(result, np.array([2, 3, 4]))
 
     def test_evaluate_alias(self):
         """Test evaluating an Alias node."""
@@ -2063,18 +2020,50 @@ class TestFillNAKernels:
         assert result[3] == 4.0
         assert result[4] == 4.0
 
-    def test_arrow_ffill_with_limit(self):
-        """Test Arrow forward fill with limit."""
-        from pandas.lazy.backends import dispatch_kernel
+    @pytest.mark.parametrize("kernel", ["ffill", "bfill"])
+    def test_arrow_fill_with_limit_is_unavailable(self, kernel):
+        # No native Arrow fill-with-limit: the kernel declines rather than
+        # converting, and the evaluator hands the call to eager pandas.
+        from pandas.lazy.backends import (
+            KernelUnavailable,
+            dispatch_kernel,
+        )
 
-        arr = pa.array([1.0, None, None, None, 5.0])
-        result = dispatch_kernel("ffill", "arrow", arr, limit=1)
-        result_list = result.to_pylist()
-        assert result_list[0] == 1.0
-        assert result_list[1] == 1.0  # filled
-        assert result_list[2] is None or np.isnan(result_list[2])  # not filled
-        assert result_list[3] is None or np.isnan(result_list[3])  # not filled
-        assert result_list[4] == 5.0
+        with pytest.raises(KernelUnavailable, match="limit"):
+            dispatch_kernel(kernel, "arrow", pa.array([1.0, None]), limit=1)
+
+    @pytest.mark.parametrize(
+        "func, kwargs",
+        [
+            ("ffill", {"limit": 1}),
+            ("bfill", {"limit": 1}),
+            ("interpolate_linear", {}),
+        ],
+    )
+    def test_arrow_fill_falls_back_to_eager(self, func, kwargs):
+        # Arrow input stays Arrow: eager pandas runs the call on the
+        # ArrowExtensionArray (a recorded fallback), not a NumPy kernel.
+        from pandas.lazy.backends.array_eval import ArrayEvaluator
+        from pandas.lazy.backends.convert import conversion_ledger
+        from pandas.lazy.ir import (
+            Call,
+            FieldRef,
+        )
+
+        values = [None, 1.0, None, None, 4.0, None]
+        arr = pa.chunked_array([pa.array(values, type=pa.float64())])
+        with conversion_ledger() as ledger:
+            got = ArrayEvaluator({"a": arr}).evaluate(
+                Call(func, args=(FieldRef("a"),), kwargs=kwargs)
+            )
+        assert [op for op, _ in ledger.fallbacks] == [func]
+        assert isinstance(got, (pa.Array, pa.ChunkedArray))
+        ser = pd.Series(values, dtype="float64[pyarrow]")
+        if func == "interpolate_linear":
+            want = ser.interpolate()
+        else:
+            want = getattr(ser, func)(**kwargs)
+        assert got.to_pylist() == want.array._pa_array.to_pylist()
 
     def test_numpy_ffill_with_limit(self):
         """Test NumPy forward fill with limit."""
@@ -2113,19 +2102,6 @@ class TestFillNAKernels:
         assert result[3] == 5.0
         assert result[4] == 5.0
 
-    def test_arrow_bfill_with_limit(self):
-        """Test Arrow backward fill with limit."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array([None, None, None, 4.0, None])
-        result = dispatch_kernel("bfill", "arrow", arr, limit=1)
-        result_list = result.to_pylist()
-        assert result_list[0] is None or np.isnan(result_list[0])  # not filled
-        assert result_list[1] is None or np.isnan(result_list[1])  # not filled
-        assert result_list[2] == 4.0  # filled
-        assert result_list[3] == 4.0
-        assert result_list[4] is None or np.isnan(result_list[4])
-
     def test_numpy_bfill_with_limit(self):
         """Test NumPy backward fill with limit."""
         from pandas.lazy.backends import dispatch_kernel
@@ -2137,21 +2113,6 @@ class TestFillNAKernels:
         assert result[2] == 4.0  # filled
         assert result[3] == 4.0
         assert np.isnan(result[4])
-
-    def test_arrow_interpolate_linear(self):
-        """Test Arrow linear interpolation."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array([1.0, None, None, 4.0, None])
-        result = dispatch_kernel("interpolate_linear", "arrow", arr)
-        result_list = result.to_pylist()
-        assert result_list[0] == 1.0
-        assert result_list[1] == 2.0  # interpolated
-        assert result_list[2] == 3.0  # interpolated
-        assert result_list[3] == 4.0
-        # Trailing NaN is forward-filled with the last valid value (pandas'
-        # default limit_direction="forward").
-        assert result_list[4] == 4.0
 
     def test_numpy_interpolate_linear(self):
         """Test NumPy linear interpolation."""
@@ -2166,20 +2127,6 @@ class TestFillNAKernels:
         # Trailing NaN is forward-filled with the last valid value, matching
         # pandas' default limit_direction="forward".
         assert result[4] == 4.0
-
-    def test_arrow_interpolate_leading_nan(self):
-        """Test Arrow interpolation preserves leading NaN."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array([None, None, 3.0, 4.0, 5.0])
-        result = dispatch_kernel("interpolate_linear", "arrow", arr)
-        result_list = result.to_pylist()
-        # Leading NaN should remain NaN
-        assert result_list[0] is None or np.isnan(result_list[0])
-        assert result_list[1] is None or np.isnan(result_list[1])
-        assert result_list[2] == 3.0
-        assert result_list[3] == 4.0
-        assert result_list[4] == 5.0
 
     def test_numpy_interpolate_leading_nan(self):
         """Test NumPy interpolation preserves leading NaN."""
@@ -2299,7 +2246,7 @@ class TestKeyEncodingCache:
             df = pd.DataFrame(
                 {
                     "g": rng.choice(["a", "b", "c"], 5_000),
-                    "v": rng.standard_normal(5_000),
+                    "v": pd.array(rng.standard_normal(5_000), dtype="float64[pyarrow]"),
                 }
             )
             q = self._query(df)
@@ -2328,12 +2275,13 @@ class TestKeyEncodingCache:
         keycache.MIN_ENCODE_ROWS = 100
         try:
             rng = np.random.default_rng(22)
-            df1 = pd.DataFrame(
-                {"g": rng.choice(["x", "y"], 1_000), "v": rng.standard_normal(1_000)}
-            )
-            df2 = pd.DataFrame(
-                {"g": rng.choice(["p", "q"], 1_000), "v": rng.standard_normal(1_000)}
-            )
+
+            def frame(keys):
+                v = pd.array(rng.standard_normal(1_000), dtype="float64[pyarrow]")
+                return pd.DataFrame({"g": rng.choice(keys, 1_000), "v": v})
+
+            df1 = frame(["x", "y"])
+            df2 = frame(["p", "q"])
             for df in (df1, df2):
                 q = self._query(df)
                 q.collect(use_physical_planner=True)
@@ -2478,7 +2426,9 @@ class TestArrowArithmeticAndDatetime:
         ]
         assert fd.tolist() == [-3, 2, -1, 2]  # floor toward -inf
         assert md.tolist() == [2, 2, 0, 1]  # sign of divisor
-        assert str(fd.dtype) == "Int64" and str(md.dtype) == "Int64"
+        # Arrow storage in, Arrow storage out (as eager)
+        assert fd.dtype == (left["a"] // 3).dtype == "int64[pyarrow]"
+        assert md.dtype == "int64[pyarrow]"  # (eager ArrowDtype lacks mod)
 
     def test_dt_is_month_end(self):
         from pandas.lazy.backends import get_kernel
@@ -2520,18 +2470,3 @@ class TestArrowArithmeticAndDatetime:
             np.array(["2020-01-15", "2021-06-30"], dtype="datetime64[ns]")
         )
         tm.assert_numpy_array_equal(got, np.array([2020, 2021], dtype="int32"))
-
-
-class TestArrowInterpolateTrailing:
-    """arrow interpolate_linear forward-fills trailing NaN (pandas default),
-    keeping only leading NaN."""
-
-    def test_trailing_forward_filled(self):
-        from pandas.lazy.backends import dispatch_kernel
-
-        arr = pa.array([None, 1.0, 3.0, None, None])
-        result = dispatch_kernel("interpolate_linear", "arrow", arr).to_pylist()
-        want = pd.Series([np.nan, 1.0, 3.0, np.nan, np.nan]).interpolate().tolist()
-        # leading NaN preserved; interior interpolated; trailing forward-filled
-        assert result[0] is None or np.isnan(result[0])
-        assert result[1:] == want[1:]

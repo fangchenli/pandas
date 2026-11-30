@@ -17,6 +17,8 @@ import numpy as np
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from pandas._typing import DtypeObj
+
     from pandas import DataFrame
     from pandas.lazy.expr import Expr
 
@@ -88,14 +90,20 @@ class LazyDtype:
             import pyarrow as pa
 
             cat_dtype = dtype.categories.dtype
+            ordered = bool(dtype.ordered)
             if cat_dtype == np.dtype("object") or str(cat_dtype) in ("str", "string"):
                 return cls(
-                    "string", None, pa.dictionary(pa.int32(), pa.large_string()), True
+                    "string",
+                    None,
+                    pa.dictionary(pa.int32(), pa.large_string(), ordered=ordered),
+                    True,
                 )
             return cls(
                 "numeric",
                 np.dtype(cat_dtype),
-                pa.dictionary(pa.int32(), pa.from_numpy_dtype(cat_dtype)),
+                pa.dictionary(
+                    pa.int32(), pa.from_numpy_dtype(cat_dtype), ordered=ordered
+                ),
                 True,
             )
 
@@ -126,6 +134,10 @@ class LazyDtype:
             return cls("boolean", np.dtype(dtype), None, has_nulls)
         elif pd.api.types.is_datetime64_any_dtype(dtype):
             return cls("datetime", np.dtype(dtype), None, has_nulls)
+        elif isinstance(dtype, np.dtype) and dtype.kind == "m":
+            # timedelta keeps the "object" category but its NumPy dtype, so
+            # temporal arithmetic can be typed
+            return cls("object", dtype, None, has_nulls)
         else:
             # This includes np.dtype("object") - we explicitly categorize as "object"
             # not "string", since object dtype can hold mixed Python types
@@ -148,6 +160,39 @@ class LazyDtype:
             return cls("datetime", None, arrow_type, True)
         else:
             return cls("object", np.dtype("object"), arrow_type, True)
+
+    def to_pandas_dtype(self) -> DtypeObj:
+        """The eager pandas dtype this stands for, as far as the model can tell.
+
+        The inverse of :meth:`from_pandas_dtype` where that is one-to-one. Two
+        distinctions are not tracked: a nullable float is a NumPy float here
+        (never masked ``Float*``), and an Arrow ``large_string`` string column
+        is ``str`` (never ``string[pyarrow]`` or ``ArrowDtype(large_string)``).
+        A dictionary type is a categorical whose categories are unknown, so it
+        maps to object.
+        """
+        import pyarrow as pa
+
+        import pandas as pd
+
+        if self.arrow_type is not None:
+            if pa.types.is_dictionary(self.arrow_type):
+                return np.dtype("object")
+            if self.is_string() and pa.types.is_large_string(self.arrow_type):
+                return pd.StringDtype("pyarrow", na_value=np.nan)
+            return pd.ArrowDtype(self.arrow_type)
+        if self.is_string():
+            return pd.StringDtype("python", na_value=np.nan)
+        if self.numpy_dtype is None:
+            return np.dtype("object")
+        np_dtype = np.dtype(self.numpy_dtype)
+        if self.nullable and np_dtype.kind in "iu":
+            return pd.api.types.pandas_dtype(
+                f"{'U' if np_dtype.kind == 'u' else ''}Int{np_dtype.itemsize * 8}"
+            )
+        if self.nullable and np_dtype.kind == "b":
+            return pd.BooleanDtype()
+        return np_dtype
 
     def is_numeric(self) -> bool:
         return self.category == "numeric"

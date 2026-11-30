@@ -49,7 +49,6 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.physical import (
     PhysicalConcat,
-    PhysicalConvert,
     PhysicalDistinct,
     PhysicalFilter,
     PhysicalFusedPipeline,
@@ -61,7 +60,7 @@ from pandas.lazy.physical import (
     PhysicalProject,
     PhysicalSort,
     PhysicalTopK,
-    groupby_prefers_arrow,
+    relevant_storage,
 )
 
 # Sinks that do not observe their input's row order: a join feeding one
@@ -83,16 +82,12 @@ class PipelineDecisions:
 
     # column name -> "arrow" | "numpy", from the pipeline's output schema
     column_backends: dict[str, str] = field(default_factory=dict)
-    # human-readable conversion points (explicit Convert operators)
-    conversions: list[str] = field(default_factory=list)
     # sink algorithm/backend chosen at plan time, if any
     sink_decision: str | None = None
 
     def describe(self) -> str:
         backends = sorted(set(self.column_backends.values()))
         parts = [f"backends={'/'.join(backends) if backends else '?'}"]
-        if self.conversions:
-            parts.append(f"convert: {', '.join(self.conversions)}")
         if self.sink_decision:
             parts.append(f"sink: {self.sink_decision}")
         return "; ".join(parts)
@@ -125,8 +120,8 @@ def _expr_is_order_transparent(ir) -> bool:
 def _op_is_order_transparent(op) -> bool:
     """True if this streaming operator neither observes nor depends on
     its input's row order (limits observe it; window/cumulative
-    expressions depend on it; plain filters/projects/converts do not)."""
-    if isinstance(op, (PhysicalConvert, PhysicalMaterialize)):
+    expressions depend on it; plain filters and projects do not)."""
+    if isinstance(op, PhysicalMaterialize):
         return True
     if isinstance(op, PhysicalLimit):
         return False
@@ -151,14 +146,12 @@ def _op_is_order_transparent(op) -> bool:
 
 
 def _plan_groupby_backend(node: PhysicalHashAggregate, input_schema: Schema) -> str:
-    """The relevant-columns rule, applied at plan time from the schema.
+    """Storage of the aggregation's keys + value columns, from the schema.
 
-    Mirrors the runtime rule in PhysicalHashAggregate.execute: decide
-    from group keys + aggregation value columns only; Arrow wins if any
-    relevant column is Arrow-backed.
+    Storage decides at runtime too (PhysicalHashAggregate.execute); this is
+    the plan-time view shown by explain: "arrow", "numpy" or "mixed".
     """
     relevant: set[str] = set()
-    agg_funcs: set[str] = set()
     for expr in node.group_by:
         relevant.add(extract_output_name(expr))
     for expr in node.agg_exprs:
@@ -166,19 +159,12 @@ def _plan_groupby_backend(node: PhysicalHashAggregate, input_schema: Schema) -> 
         if isinstance(ir, Alias):
             ir = ir.arg
         if isinstance(ir, Call):
-            agg_funcs.add(ir.function)
             for arg in ir.args:
                 if isinstance(arg, FieldRef):
                     relevant.add(arg.name)
 
     present = [name for name in relevant if name in input_schema]
-    backends = {input_schema[name].storage_backend for name in present}
-    all_numeric = bool(present) and all(
-        input_schema[name].is_numeric() for name in present
-    )
-    if groupby_prefers_arrow(backends, all_numeric, agg_funcs):
-        return "arrow"
-    return "numpy"
+    return relevant_storage({input_schema[name].storage_backend for name in present})
 
 
 class DecisionLayer:
@@ -198,28 +184,10 @@ class DecisionLayer:
                     name: schema[name].storage_backend for name in schema.names
                 }
 
-            for op in pipeline.operators:
-                if isinstance(op, PhysicalConvert):
-                    target = getattr(op, "target_backend", "?")
-                    decisions.conversions.append(f"-> {target}")
-                elif isinstance(op, PhysicalFilter):
-                    self._plan_filter(op, decisions)
-
             if isinstance(pipeline.sink, NodeSink):
                 self._plan_sink(pipeline.sink, pipeline, decisions)
 
             pipeline.decisions = decisions
-
-    def _plan_filter(self, op: PhysicalFilter, decisions: PipelineDecisions) -> None:
-        """Plan the filter backend when decidable from schema alone."""
-        input_schema = op.children()[0].output_schema
-        if input_schema is None or not input_schema.names:
-            return
-        backends = {input_schema[n].storage_backend for n in input_schema.names}
-        if backends == {"arrow"}:
-            op.planned_backend = "arrow"
-            decisions.conversions.append("filter[arrow]")
-        # mixed/numpy: runtime threshold decides (actual row count wins)
 
     def _plan_sink(
         self, sink: NodeSink, pipeline: Pipeline, decisions: PipelineDecisions
@@ -230,7 +198,6 @@ class DecisionLayer:
             input_schema = _pipeline_output_schema(pipeline)
             if input_schema is not None:
                 planned = _plan_groupby_backend(node, input_schema)
-                node.planned_backend = planned
                 decisions.sink_decision = f"groupby[{planned}]"
 
         elif isinstance(node, PhysicalHashJoin):

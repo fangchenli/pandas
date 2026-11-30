@@ -6,13 +6,11 @@ from dataclasses import dataclass
 import os
 from typing import (
     TYPE_CHECKING,
-    Literal,
 )
 
 import numpy as np
-import pyarrow as pa
 
-from pandas.lazy.backends.convert import ensure_backend
+from pandas.lazy.backends.convert import concat_parts
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     ArrayDict,
@@ -71,41 +69,6 @@ class PhysicalCachedSubplan(PhysicalPlan):
 
     def __repr__(self) -> str:
         return f"PhysicalCachedSubplan({type(self.inner).__name__})"
-
-
-# =============================================================================
-# Convert Node
-# =============================================================================
-
-
-@dataclass
-class PhysicalConvert(PhysicalPlan):
-    """
-    Physical conversion between backends (Arrow <-> NumPy).
-
-    Converts all arrays to the target backend format.
-    """
-
-    input: PhysicalPlan
-    target_backend: Literal["arrow", "numpy"]
-    schema: Schema
-
-    def execute(self, context: ExecutionContext) -> ArrayDict:
-        input_arrays = self.input.execute(context)
-
-        # Convert all arrays to target backend
-        result: ArrayDict = {}
-        for name, arr in input_arrays.items():
-            result[name] = ensure_backend(arr, self.target_backend)
-
-        return result
-
-    def children(self) -> list[PhysicalPlan]:
-        return [self.input]
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema
 
 
 @dataclass
@@ -312,29 +275,8 @@ class PhysicalConcat(PhysicalPlan):
                 continue
             if len(arrays) == 1:
                 result[name] = arrays[0]
-            elif isinstance(arrays[0], (pa.Array, pa.ChunkedArray)):
-                # Concatenate Arrow arrays/chunked arrays without copying:
-                # flatten everything into one ChunkedArray
-                chunks: list[pa.Array] = []
-                for arr in arrays:
-                    if isinstance(arr, pa.ChunkedArray):
-                        chunks.extend(arr.chunks)
-                    else:
-                        chunks.append(arr)
-                if len({c.type for c in chunks}) > 1:
-                    # Mixed Arrow types across inputs (e.g. int32 + int64):
-                    # chunked_array rejects them. Let Arrow promote to a common
-                    # type via a permissive table concat instead of crashing.
-                    tbl = pa.concat_tables(
-                        [pa.table({name: c}) for c in chunks],
-                        promote_options="permissive",
-                    )
-                    result[name] = tbl.column(name)
-                else:
-                    result[name] = pa.chunked_array(chunks)
             else:
-                # Concatenate NumPy arrays
-                result[name] = np.concatenate(arrays)
+                result[name] = concat_parts(arrays, "concat")
 
         return result
 

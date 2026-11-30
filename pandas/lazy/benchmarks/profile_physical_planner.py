@@ -215,15 +215,13 @@ def profile_backend_selection():
     from pandas.lazy.backends.router import decide_expr_backend
 
     # Simulate many backend decisions
-    funcs = ["add", "multiply", "divide", "filter", "str_lower", "sum", "mean"]
-    backends = ["arrow", "numpy"]
+    backends = ["arrow", "numpy", "mixed", "none"]
 
     profiler = cProfile.Profile()
     profiler.enable()
-    for _ in range(10000):
-        for func in funcs:
-            for input_backend in backends:
-                decide_expr_backend(func, input_backend, "auto")
+    for _ in range(70000):
+        for input_backend in backends:
+            decide_expr_backend(input_backend)
     profiler.disable()
 
     s = StringIO()

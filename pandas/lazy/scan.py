@@ -26,6 +26,7 @@ def scan(
     header: bool = True,
     skip_rows: int = 0,
     n_rows: int | None = None,
+    dtype_backend: Literal["pyarrow"] | None = None,
 ) -> LazyDataFrame:
     """
     Create a lazy query from a file or files.
@@ -60,6 +61,16 @@ def scan(
 
     n_rows : int, optional
         Maximum number of rows to read. Only used for CSV files.
+
+    dtype_backend : {{"pyarrow"}}, optional
+        Storage of the scanned columns, as in ``read_parquet``. By default
+        the scan yields eager pandas' dtypes (NumPy numerics, Arrow-backed
+        ``str``); ``"pyarrow"`` keeps every column in Arrow. The engine runs
+        each column on the kernels of the format it is stored in and never
+        converts it, so this choice sets the format for the whole query.
+        (String columns are returned as ``str``, which has the same Arrow
+        storage as ``ArrowDtype(large_string)``.) ``"numpy_nullable"`` is not
+        supported: the engine does not track masked storage.
 
     Returns
     -------
@@ -109,6 +120,17 @@ def scan(
     LazyDataFrame.filter : Filter rows by predicate.
     LazyDataFrame.select : Select columns.
     """
+    if dtype_backend not in (None, "pyarrow"):
+        if dtype_backend == "numpy_nullable":
+            raise NotImplementedError(
+                "scan does not support dtype_backend='numpy_nullable': the "
+                "lazy engine does not track masked storage"
+            )
+        raise ValueError(
+            f"dtype_backend {dtype_backend!r} is invalid, only 'pyarrow' and None "
+            "are allowed"
+        )
+
     # Infer format from path only when the caller did not specify one.
     path = os.fspath(path)
     if format is None:
@@ -122,10 +144,15 @@ def scan(
 
     # Create appropriate source node
     if format == "parquet":
-        return _scan_parquet(path)
+        return _scan_parquet(path, dtype_backend=dtype_backend)
     elif format == "csv":
         return _scan_csv(
-            path, sep=sep, header=header, skip_rows=skip_rows, n_rows=n_rows
+            path,
+            sep=sep,
+            header=header,
+            skip_rows=skip_rows,
+            n_rows=n_rows,
+            dtype_backend=dtype_backend,
         )
     elif format == "json":
         raise NotImplementedError("JSON scanning not yet implemented")
@@ -157,9 +184,9 @@ def _infer_format(path: str) -> Literal["parquet", "csv", "json"] | None:
     return None
 
 
-def _scan_parquet(path: str) -> LazyDataFrame:
+def _scan_parquet(path: str, dtype_backend: str | None = None) -> LazyDataFrame:
     """Create a lazy query from Parquet file(s)."""
-    source = ParquetSource(path=path)
+    source = ParquetSource(path=path, dtype_backend=dtype_backend)
     schema = source.resolve_schema()
     return LazyDataFrame(source, schema)
 
@@ -170,6 +197,7 @@ def _scan_csv(
     header: bool = True,
     skip_rows: int = 0,
     n_rows: int | None = None,
+    dtype_backend: str | None = None,
 ) -> LazyDataFrame:
     """Create a lazy query from CSV file(s)."""
     source = CSVSource(
@@ -178,6 +206,7 @@ def _scan_csv(
         header=header,
         skip_rows=skip_rows,
         n_rows=n_rows,
+        dtype_backend=dtype_backend,
     )
     schema = source.resolve_schema()
     return LazyDataFrame(source, schema)

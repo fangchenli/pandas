@@ -35,7 +35,7 @@ from pandas.lazy.physical.fused import (
 )
 from pandas.lazy.physical.groupby import (
     PhysicalHashAggregate,
-    groupby_prefers_arrow,
+    relevant_storage,
 )
 from pandas.lazy.physical.join import (
     PhysicalHashJoin,
@@ -53,7 +53,6 @@ from pandas.lazy.physical.project_filter import (
 from pandas.lazy.physical.reshape import (
     PhysicalCachedSubplan,
     PhysicalConcat,
-    PhysicalConvert,
     PhysicalResetIndex,
     PhysicalSetIndex,
 )
@@ -76,7 +75,6 @@ __all__ = [
     "PhysicalCSVScan",
     "PhysicalCachedSubplan",
     "PhysicalConcat",
-    "PhysicalConvert",
     "PhysicalDistinct",
     "PhysicalFilter",
     "PhysicalFusedFilterAgg",
@@ -99,5 +97,5 @@ __all__ = [
     "PhysicalSortMergeJoin",
     "PhysicalTopK",
     "execute_physical_plan",
-    "groupby_prefers_arrow",
+    "relevant_storage",
 ]

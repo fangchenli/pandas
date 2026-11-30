@@ -107,7 +107,6 @@ the physical node:
 | `Distinct` | `PhysicalDistinct` | input materialized |
 | `GroupByHead` | `PhysicalGroupByHead` | group-wise head (first n rows per group); with a preceding `Sort` gives top-k per group |
 | `Join` | `PhysicalHashJoin` | both sides materialized; in-memory equi-joins route to `pd.merge` (primary), with acero / indexer / size-triggered Grace as fallbacks; left/right row estimates attached for build-side choice |
-| `Convert` (from optimizer) | `PhysicalConvert` | backend conversion point |
 | `Concat` | `PhysicalConcat` | sequential batch streaming across inputs |
 | `SetIndex`/`ResetIndex` | `PhysicalSetIndex`/`PhysicalResetIndex` | sets `user_set_index` semantics |
 
@@ -199,11 +198,11 @@ threshold config, index metadata (`index_names`, `user_set_index`,
 
 ## Known limitations (honest notes)
 
-- `_choose_backend_for_exprs` currently just returns the user preference —
-  per-expression plan-time backend analysis is a TODO; today backend choice
-  is effectively runtime-threshold-driven. (The *logical* `EngineSelection`
-  pass does insert `Convert` nodes, so the two layers overlap; unifying them
-  is on the roadmap.)
+- Backend choice is not a planning decision: storage decides at execution
+  (see [STORAGE_DECIDES.md](STORAGE_DECIDES.md)). The logical
+  `EngineSelection` pass and its `Convert` nodes are removed, and the
+  "preferred backend" carried by `ExecutionContext` is ignored by the
+  evaluator.
 - Hash join materializes **both** sides; streaming the probe side is a known
   future optimization.
 - Row estimates flow through filters via the cardinality model

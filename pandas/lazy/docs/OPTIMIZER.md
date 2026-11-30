@@ -12,8 +12,7 @@ optimization for debugging.
 
 ## Passes and Default Order
 
-Defined in `optimize/base.py`; implementations in `optimize/passes.py` and
-`optimize/engine.py`.
+Defined in `optimize/base.py`; implementations in `optimize/passes.py`.
 
 | # | Pass | Effect |
 |---|------|--------|
@@ -27,10 +26,10 @@ Defined in `optimize/base.py`; implementations in `optimize/passes.py` and
 | 8 | `SortLimitToTopK` | Sort+Limit → TopK: O(n log k) instead of O(n log n) |
 | 9 | `CommonSubexpressionElimination` | Deduplicate repeated subexpressions (folding/simplification first maximize exact matches) |
 | 10 | `DeadCodeElimination` | Remove no-op nodes: `Filter(True)`, identity projections (incl. those CSE/pruning leave behind) |
-| 11 | `EngineSelection` | Analyze backend requirements; insert explicit `Convert` nodes |
-| 12 | `ConversionElimination` | Remove redundant `Convert` nodes |
-
-All 12 are in the default pipeline (`Optimizer._default_passes`).
+All 10 are in the default pipeline (`Optimizer._default_passes`). The former
+`EngineSelection` / `ConversionElimination` passes and `Convert` nodes were
+removed: storage decides, so the optimizer makes no backend decisions (see
+[STORAGE_DECIDES.md](STORAGE_DECIDES.md)).
 
 ### Why This Order
 
@@ -46,13 +45,9 @@ CSE                   late: folding/simplification have maximized exact-match
                       subexpressions, so dedup catches the most
 DeadCodeElimination   after CSE: removes identity/no-op nodes CSE and pruning
                       leave behind
-EngineSelection       last on the logical plan: all operation movement is done,
-                      so backend decisions are final
-ConversionElimination cleanup of the converts EngineSelection inserted
 ```
 
-Anti-patterns: pruning before pushdown (drops filter columns), engine
-selection before structural passes (operations move after backend decisions).
+Anti-pattern: pruning before pushdown (drops filter columns).
 
 ## Safety Rules
 
@@ -107,30 +102,22 @@ of the dependency DAG, where:
 - successive producers of the **same** output name are chained, preserving
   overwrite order (last-write-wins must stay observable).
 
-### Engine Selection
+### Backends
 
-`optimize/engine.py` models per-operation backend requirements
-(`BackendRequirements`: supported / preferred / required backend +
-conversion-cost estimate), combines them bottom-up over the expression tree,
-picks a dominant backend per plan node, and materializes the decision as
-explicit `Convert` nodes in the plan. Benefits of explicit conversion nodes:
-
-- `explain()` shows exactly where format conversions happen
-- `ConversionElimination` can cancel `Convert(Convert(x, A), A)` and converts
-  into a backend the input already has
-- the evaluator treats hints as advisory and may still adapt to actual data
-
-Final row-count-dependent choices (e.g. Arrow vs NumPy filter at runtime) use
-the threshold system — see [THRESHOLDS.md](THRESHOLDS.md), including the
-experimental EMA-based adaptive tuner (`optimize/adaptive.py`).
+The optimizer makes no backend decisions. At execution each column runs on
+the kernels of its storage, and mixed-storage operations go to eager pandas.
+See [STORAGE_DECIDES.md](STORAGE_DECIDES.md). The former `optimize/engine.py`
+(`BackendRequirements`, `EngineSelection`, `Convert` nodes) is removed. The
+routing thresholds in [THRESHOLDS.md](THRESHOLDS.md) (`filter_arrow_threshold`
+and the adaptive group-by/filter thresholds) no longer drive any decision.
 
 ## explain()
 
 ```python
-ldf.explain()                      # logical plan, optimized (default)
-ldf.explain(optimized=False)       # plan as written
-ldf.explain(format="tree")         # text | tree | json
-ldf.explain(physical=True)         # physical plan, marks [BREAKER] nodes
+ldf.explain()  # logical plan, optimized (default)
+ldf.explain(optimized=False)  # plan as written
+ldf.explain(format="tree")  # text | tree | json
+ldf.explain(physical=True)  # physical plan, marks [BREAKER] nodes
 ```
 
 JSON output is stable enough for tooling; the physical form shows pipeline

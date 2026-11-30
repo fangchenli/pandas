@@ -8,17 +8,366 @@ This module provides utilities for:
 - Verifying chunk alignment (debug mode)
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import (
+    dataclass,
+    field,
+)
+import sys
 from typing import Literal
 import warnings
 
 import numpy as np
 import pyarrow as pa
 
+from pandas.errors import PerformanceWarning
+
 from pandas.lazy.backends.types import (
     ArrayDict,
     ArrayLike,
     PyArrowArray,
 )
+
+# =============================================================================
+# Conversion Ledger
+# =============================================================================
+#
+# Storage decides: a column runs on the kernels of the format it is stored in
+# (NumPy or Arrow) for its whole life inside the engine. The engine never
+# routes *data* to the other format. Two kinds of crossing remain, and both
+# go through this module so they can be audited:
+#
+# - ``data``: a column's values change format. Allowed only at the source
+#   boundary (a file scan producing the dtypes eager pandas would) and
+#   counted everywhere else as a defect.
+# - ``source``: a file scan turns Arrow batches into the dtypes eager pandas
+#   gives them (``read_parquet``/``read_csv``). The one place a column's
+#   format is chosen; allowed, and recorded so it can be measured.
+# - ``spill``: a NumPy column written to a spill file and restored to NumPy
+#   on reload (a serialization boundary; storage is unchanged).
+# - ``output``: at collect, a column computed in one format is returned in
+#   the dtype eager pandas gives it (e.g. an Arrow ``str`` comparison is a
+#   NumPy ``bool`` in eager pandas). Recorded so it can be measured.
+# - ``selection``: a derived selection vector (boolean mask or take indices)
+#   is reformatted so it can be applied to a column of the other format. A
+#   mixed frame (an Arrow ``str`` key next to NumPy floats) needs this; it
+#   never changes any column's storage.
+
+ConversionKind = Literal["data", "selection", "output", "source", "spill"]
+
+
+@dataclass(frozen=True)
+class ConversionEvent:
+    kind: ConversionKind
+    direction: Literal["numpy->arrow", "arrow->numpy"]
+    length: int
+    site: str
+
+
+@dataclass
+class ConversionLedger:
+    """Conversions recorded while a :func:`conversion_ledger` is active."""
+
+    raise_on_data: bool = False
+    raise_on_fallback: bool = False
+    events: list[ConversionEvent] = field(default_factory=list)
+    # (operation, reason) for every expression/operator handed to eager pandas
+    fallbacks: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def data(self) -> list[ConversionEvent]:
+        return [e for e in self.events if e.kind == "data"]
+
+    @property
+    def output(self) -> list[ConversionEvent]:
+        return [e for e in self.events if e.kind == "output"]
+
+    @property
+    def selection(self) -> list[ConversionEvent]:
+        return [e for e in self.events if e.kind == "selection"]
+
+
+_LEDGERS: list[ConversionLedger] = []
+
+
+class DataConversionError(AssertionError):
+    """A column's values crossed NumPy <-> Arrow under a strict ledger."""
+
+
+class StrictModeError(RuntimeError):
+    """``collect(strict=True)`` needed an eager fallback or a data conversion."""
+
+
+@contextmanager
+def conversion_ledger(
+    *, raise_on_data: bool = False, raise_on_fallback: bool = False
+) -> Iterator[ConversionLedger]:
+    """
+    Record every NumPy <-> Arrow crossing the engine makes.
+
+    Parameters
+    ----------
+    raise_on_data : bool, default False
+        Raise :class:`DataConversionError` at the first data conversion
+        instead of only recording it.
+    raise_on_fallback : bool, default False
+        Raise :class:`StrictModeError` at the first operation handed to eager
+        pandas instead of warning.
+    """
+    ledger = ConversionLedger(
+        raise_on_data=raise_on_data, raise_on_fallback=raise_on_fallback
+    )
+    _LEDGERS.append(ledger)
+    try:
+        yield ledger
+    finally:
+        _LEDGERS.remove(ledger)
+
+
+def record_conversion(
+    kind: ConversionKind,
+    direction: Literal["numpy->arrow", "arrow->numpy"],
+    length: int,
+) -> None:
+    if not _LEDGERS:
+        return
+    # Caller of the public helper (skip record_conversion and the helper itself).
+    frame = sys._getframe(2)
+    site = f"{frame.f_code.co_filename}:{frame.f_lineno}"
+    event = ConversionEvent(kind, direction, length, site)
+    for ledger in _LEDGERS:
+        ledger.events.append(event)
+        if kind == "data" and ledger.raise_on_data:
+            raise DataConversionError(f"{direction} data conversion at {site}")
+
+
+class LazyFallbackWarning(PerformanceWarning):
+    """
+    An operation had no kernel for its inputs' storage and ran in eager pandas.
+
+    Storage decides which kernels run; the engine never converts a column to
+    reach a kernel of the other format. When the inputs' own format has no
+    kernel, or an operation mixes NumPy and Arrow inputs, eager pandas
+    evaluates it instead (pandas' semantics then decide the result format).
+    """
+
+
+def record_fallback(op: str, reason: str) -> None:
+    """Record (and warn about) an operation handed to eager pandas."""
+    for ledger in _LEDGERS:
+        ledger.fallbacks.append((op, reason))
+    message = f"lazy: {op!r} evaluated by eager pandas ({reason})"
+    if any(ledger.raise_on_fallback for ledger in _LEDGERS):
+        raise StrictModeError(message)
+    warnings.warn(
+        message,
+        LazyFallbackWarning,
+        stacklevel=3,
+    )
+
+
+def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
+    """The Arrow type ``pd.concat`` gives parts of these types, or None when
+    eager pandas would not keep the result in Arrow (e.g. int + string is
+    object)."""
+    from pandas.core.dtypes.cast import find_common_type
+
+    import pandas as pd
+
+    if all(pa.types.is_string(t) or pa.types.is_large_string(t) for t in types):
+        return pa.large_string()
+    try:
+        common = find_common_type([pd.ArrowDtype(t) for t in types])
+    except (TypeError, ValueError, NotImplementedError):
+        return None
+    return common.pyarrow_dtype if isinstance(common, pd.ArrowDtype) else None
+
+
+def concat_parts(parts: list, op: str = "concat"):
+    """Concatenate one column's parts, keeping their storage.
+
+    All-Arrow parts become one ChunkedArray (no copy when the types agree;
+    differing types are cast to the common type ``pd.concat`` picks),
+    all-NumPy parts ``np.concatenate``. Parts in different storage, or Arrow
+    parts with no Arrow common type, are concatenated by eager pandas
+    (``pd.concat``, a recorded fallback), which picks the same result dtype
+    eager would.
+    """
+    is_arrow = [isinstance(p, (pa.Array, pa.ChunkedArray)) for p in parts]
+    reason = "parts in mixed NumPy/Arrow storage"
+    if all(is_arrow):
+        chunks: list[pa.Array] = []
+        for p in parts:
+            chunks.extend(p.chunks if isinstance(p, pa.ChunkedArray) else [p])
+        types = list({c.type: None for c in chunks})
+        if len(types) <= 1:
+            return pa.chunked_array(chunks, type=types[0] if types else None)
+        target = _arrow_common_type(types)
+        if target is not None:
+            try:
+                return pa.chunked_array(
+                    [c if c.type == target else c.cast(target) for c in chunks],
+                    type=target,
+                )
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+                pass
+        reason = "Arrow parts with no common Arrow type"
+    elif not any(is_arrow):
+        return np.concatenate(parts)
+    import pandas as pd
+
+    record_fallback(op, reason)
+    combined = pd.concat(
+        [pd.Series(array_to_pandas(p), copy=False) for p in parts],
+        ignore_index=True,
+    )
+    return extract_array(combined)
+
+
+def csv_convert_options():
+    """The pyarrow CSV conversion ``read_csv(engine="pyarrow")`` uses: pandas'
+    default NA strings, and an empty string field is missing."""
+    from pyarrow import csv
+
+    from pandas._libs.parsers import STR_NA_VALUES
+
+    return csv.ConvertOptions(
+        null_values=sorted(STR_NA_VALUES), strings_can_be_null=True
+    )
+
+
+def eager_csv_nulls(table, dtype_backend=None):
+    """Cast all-null CSV columns to float64, as ``read_csv(engine="pyarrow")``
+    does for the default backend. Takes and returns a schema, a table or a
+    batch."""
+    if dtype_backend is not None:
+        return table
+    schema = table if isinstance(table, pa.Schema) else table.schema
+    if not any(pa.types.is_null(t) for t in schema.types):
+        return table
+    for i, arrow_field in enumerate(schema):
+        if pa.types.is_null(arrow_field.type):
+            schema = schema.set(i, arrow_field.with_type(pa.float64()))
+    return schema if isinstance(table, pa.Schema) else table.cast(schema)
+
+
+def eager_source_frame(table, dtype_backend=None):
+    """
+    An Arrow table/batch from a file scan, in the dtypes eager pandas reads.
+
+    Uses the same conversion as ``read_parquet``/``read_csv``
+    (``pandas.io._util.arrow_table_to_pandas``): NumPy numerics, pandas'
+    Arrow-backed ``str``, and ``ArrowDtype`` throughout for
+    ``dtype_backend="pyarrow"``. pandas metadata still restores stored dtypes
+    (e.g. ``ArrowDtype`` columns) but not the index: every scanned column
+    stays a column, since the engine tracks its own row index.
+    """
+    import json
+
+    from pandas._libs import lib
+
+    from pandas.io._util import arrow_table_to_pandas
+
+    if isinstance(table, pa.RecordBatch):
+        table = pa.Table.from_batches([table])
+    metadata = table.schema.metadata or {}
+    if b"pandas" in metadata:
+        pandas_meta = json.loads(metadata[b"pandas"])
+        if pandas_meta.get("index_columns"):
+            pandas_meta["index_columns"] = []
+            metadata = {**metadata, b"pandas": json.dumps(pandas_meta).encode()}
+            table = table.replace_schema_metadata(metadata)
+    frame = arrow_table_to_pandas(
+        table,
+        dtype_backend=lib.no_default if dtype_backend is None else dtype_backend,
+    )
+    if list(frame.columns) != table.column_names and len(frame.columns) == len(
+        table.column_names
+    ):
+        # an unnamed index (``__index_level_0__``) has a null name in the
+        # pandas metadata, which would label its column NaN
+        frame.columns = table.column_names
+    return frame
+
+
+def eager_source_columns(table, dtype_backend=None) -> ArrayDict:
+    """Scanned Arrow columns as engine arrays in eager's dtypes (``source``)."""
+    df = eager_source_frame(table, dtype_backend)
+    out = {name: extract_array(df[name]) for name in df.columns}
+    if table.num_rows and any(isinstance(a, np.ndarray) for a in out.values()):
+        # only a scan that yields NumPy columns crosses formats
+        record_conversion("source", "arrow->numpy", table.num_rows)
+    return out
+
+
+def array_to_pandas(arr: ArrayLike):
+    """
+    Wrap an engine array as a pandas array without changing its storage.
+
+    NumPy stays NumPy; Arrow stays Arrow (string/large_string as pandas'
+    default ``str`` dtype, everything else as ``ArrowExtensionArray``). No
+    values are copied or converted.
+
+    Dictionary arrays are the engine's form of a pandas ``Categorical``
+    (``extract_array`` maps one to the other), so they wrap back as the
+    ``Categorical`` eager would hold: the codes, plus the (small)
+    dictionary as categories.
+    """
+    if isinstance(arr, np.ndarray):
+        return arr
+    if isinstance(arr, pa.Array):
+        arr = pa.chunked_array([arr])
+    if isinstance(arr, pa.ChunkedArray):
+        import pandas as pd
+
+        if pa.types.is_dictionary(arr.type):
+            combined = arr.unify_dictionaries().combine_chunks()
+            if isinstance(combined, pa.ChunkedArray):
+                combined = combined.combine_chunks()
+            codes = combined.indices.fill_null(-1).to_numpy(zero_copy_only=False)
+            return pd.Categorical.from_codes(
+                codes,
+                categories=pd.Index(combined.dictionary.to_pandas()),
+                ordered=arr.type.ordered,
+            )
+        if pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type):
+            from pandas.core.arrays.string_arrow import ArrowStringArray
+
+            return ArrowStringArray(arr).astype(pd.StringDtype(na_value=np.nan))
+        return pd.arrays.ArrowExtensionArray(arr)
+    return arr
+
+
+def selection_to_numpy(sel) -> np.ndarray:
+    """
+    A selection vector (boolean mask or take indices) as a NumPy array.
+
+    Arrow boolean masks have their nulls treated as False (filter semantics).
+    """
+    if isinstance(sel, np.ndarray):
+        return sel
+    if isinstance(sel, (pa.Array, pa.ChunkedArray)):
+        record_conversion("selection", "arrow->numpy", len(sel))
+        if pa.types.is_boolean(sel.type):
+            if sel.null_count:
+                import pyarrow.compute as pc
+
+                sel = pc.fill_null(sel, False)
+        return sel.to_numpy(zero_copy_only=False)
+    return np.asarray(sel)
+
+
+def selection_to_arrow(sel) -> pa.Array:
+    """A selection vector (boolean mask or take indices) as an Arrow array."""
+    if isinstance(sel, pa.ChunkedArray):
+        return sel.combine_chunks() if sel.num_chunks != 1 else sel.chunk(0)
+    if isinstance(sel, pa.Array):
+        return sel
+    sel = np.asarray(sel)
+    record_conversion("selection", "numpy->arrow", len(sel))
+    return pa.array(sel)
+
 
 # =============================================================================
 # Format Detection
@@ -94,23 +443,6 @@ def get_array_backend(arr: ArrayLike) -> Literal["arrow", "numpy"]:
     raise TypeError(f"Unknown array type: {type(arr)}")
 
 
-def get_column_formats(arrays: ArrayDict) -> dict[str, Literal["arrow", "numpy"]]:
-    """
-    Get format for each column in an ArrayDict.
-
-    Parameters
-    ----------
-    arrays : ArrayDict
-        The arrays to check.
-
-    Returns
-    -------
-    dict
-        Mapping of column name to backend type.
-    """
-    return {name: get_array_backend(arr) for name, arr in arrays.items()}
-
-
 # =============================================================================
 # Array Extraction
 # =============================================================================
@@ -154,7 +486,9 @@ def extract_array(obj) -> ArrayLike:
             mask = codes == -1
             indices = pa.array(codes, mask=mask if mask.any() else None)
             dictionary = pa.array(arr.categories)
-            return pa.DictionaryArray.from_arrays(indices, dictionary)
+            return pa.DictionaryArray.from_arrays(
+                indices, dictionary, ordered=arr.ordered
+            )
         # ArrowExtensionArray may store data in _ndarray (ChunkedArray)
         if hasattr(arr, "_ndarray") and isinstance(
             arr._ndarray, (pa.Array, pa.ChunkedArray)
@@ -170,20 +504,16 @@ def extract_array(obj) -> ArrayLike:
             and not hasattr(arr, "_mask")  # Skip masked arrays
         ):
             return arr._data
-        # Masked int64/uint64 arrays that actually carry nulls widen to float64
-        # under np.asarray, losing integer precision above 2**53. Route those
-        # through Arrow, which preserves the exact integers and the null mask.
-        # (Smaller ints and null-free arrays are lossless as float64/int, so
-        # they keep the cheaper NumPy path below.)
+        # Masked int64/uint64 arrays widen to float64 under np.asarray when
+        # they carry nulls, losing integer precision above 2**53, so they go
+        # to Arrow, which keeps the exact integers and the null mask. The
+        # choice is by dtype, not by whether this chunk has nulls: a scanned
+        # column must have one storage in every batch. (Smaller ints are
+        # lossless as float64/int and keep the cheaper NumPy path below.)
         mask = getattr(arr, "_mask", None)
         if mask is not None:
             np_dt = getattr(arr.dtype, "numpy_dtype", None)
-            if (
-                np_dt is not None
-                and np_dt.kind in ("i", "u")
-                and np_dt.itemsize >= 8
-                and mask.any()
-            ):
+            if np_dt is not None and np_dt.kind in ("i", "u") and np_dt.itemsize >= 8:
                 return pa.array(arr)
         # NumPy-backed - convert to ndarray
         return np.asarray(arr)
@@ -200,33 +530,17 @@ def extract_array(obj) -> ArrayLike:
     if isinstance(obj, (np.ndarray, pa.Array, pa.ChunkedArray)):
         return obj
 
+    # A bare ExtensionArray (eager's lag/lead returns a masked array) follows
+    # the Series rules, so masked int64 keeps its exact integers in Arrow.
+    from pandas.api.extensions import ExtensionArray
+
+    if isinstance(obj, ExtensionArray):
+        import pandas as pd
+
+        return extract_array(pd.Series(obj, copy=False))
+
     # Try numpy conversion as last resort
     return np.asarray(obj)
-
-
-def extract_arrow_array(obj) -> PyArrowArray:
-    """
-    Extract Arrow array from pandas object.
-
-    Parameters
-    ----------
-    obj : Series, ExtensionArray, or PyArrow array
-        The object to extract from.
-
-    Returns
-    -------
-    PyArrowArray
-        The Arrow array (Array or ChunkedArray).
-
-    Raises
-    ------
-    TypeError
-        If object is not Arrow-backed.
-    """
-    arr = extract_array(obj)
-    if not is_arrow_backed(arr):
-        raise TypeError(f"Expected Arrow-backed array, got {type(arr)}")
-    return arr
 
 
 # =============================================================================
@@ -258,6 +572,7 @@ def to_arrow(arr: ArrayLike) -> PyArrowArray:
         return arr._pa_array
     # NumPy to Arrow. from_pandas=True maps float NaN to null, matching
     # pandas semantics where NaN means missing.
+    record_conversion("data", "numpy->arrow", len(arr))
     return pa.array(arr, from_pandas=True)
 
 
@@ -312,32 +627,9 @@ def to_numpy(arr: ArrayLike) -> np.ndarray:
     if hasattr(arr, "_pa_array") and isinstance(
         getattr(arr, "_pa_array", None), pa.ChunkedArray
     ):
-        return arr._pa_array.to_numpy(zero_copy_only=False)
-    # Arrow to NumPy
-    if isinstance(arr, pa.ChunkedArray):
-        return arr.to_numpy(zero_copy_only=False)
+        arr = arr._pa_array
+    record_conversion("data", "arrow->numpy", len(arr))
     return arr.to_numpy(zero_copy_only=False)
-
-
-def to_contiguous(arr: PyArrowArray) -> pa.Array:
-    """
-    Ensure single contiguous Arrow array (unchunk if needed).
-
-    Only call this when an operation requires contiguous memory.
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        The Arrow array.
-
-    Returns
-    -------
-    pa.Array
-        A single contiguous array.
-    """
-    if isinstance(arr, pa.ChunkedArray):
-        return arr.combine_chunks()
-    return arr
 
 
 def ensure_backend(arr: ArrayLike, backend: Literal["arrow", "numpy"]) -> ArrayLike:
@@ -359,70 +651,6 @@ def ensure_backend(arr: ArrayLike, backend: Literal["arrow", "numpy"]) -> ArrayL
     if backend == "arrow":
         return to_arrow(arr)
     return to_numpy(arr)
-
-
-# =============================================================================
-# Chunk Alignment (Debug)
-# =============================================================================
-
-
-def verify_chunk_alignment(arrays: ArrayDict) -> bool:
-    """
-    Verify all ChunkedArrays have compatible chunk structures.
-
-    This is a debug utility to catch alignment issues early.
-    PyArrow compute functions handle misalignment internally,
-    but aligned chunks are more efficient.
-
-    Parameters
-    ----------
-    arrays : ArrayDict
-        The arrays to check.
-
-    Returns
-    -------
-    bool
-        True if all ChunkedArrays are aligned.
-    """
-    chunked = [arr for arr in arrays.values() if isinstance(arr, pa.ChunkedArray)]
-
-    if len(chunked) < 2:
-        return True
-
-    # Check all have same number of chunks
-    num_chunks = chunked[0].num_chunks
-    if not all(arr.num_chunks == num_chunks for arr in chunked):
-        return False
-
-    # Check chunk lengths match
-    for i in range(num_chunks):
-        lengths = [arr.chunk(i).length for arr in chunked]
-        if len(set(lengths)) > 1:
-            return False
-
-    return True
-
-
-def get_chunk_info(arr: PyArrowArray) -> dict:
-    """
-    Get chunk information for debugging.
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        The Arrow array.
-
-    Returns
-    -------
-    dict
-        Chunk information including num_chunks and chunk_lengths.
-    """
-    if isinstance(arr, pa.Array):
-        return {"num_chunks": 1, "chunk_lengths": [len(arr)]}
-    return {
-        "num_chunks": arr.num_chunks,
-        "chunk_lengths": [arr.chunk(i).length for i in range(arr.num_chunks)],
-    }
 
 
 # =============================================================================
@@ -594,6 +822,7 @@ def arrays_to_dataframe(
                 return pd.Categorical.from_codes(
                     np.asarray(combined.indices.fill_null(-1)),
                     categories=combined.dictionary.to_pylist(),
+                    ordered=combined.type.ordered,
                 )
             if pa.types.is_string(chunked.type) or pa.types.is_large_string(
                 chunked.type
@@ -649,6 +878,7 @@ def arrays_to_dataframe(
                 if pa.types.is_string(chunked.type) or pa.types.is_large_string(
                     chunked.type
                 ):
+                    record_conversion("output", "arrow->numpy", len(chunked))
                     values = chunked.to_pandas()
                 else:
                     # Build the masked array straight from Arrow. to_numpy()
@@ -658,6 +888,7 @@ def arrays_to_dataframe(
                     try:
                         return pd.arrays.ArrowExtensionArray(chunked).astype(target)
                     except (TypeError, ValueError):
+                        record_conversion("output", "arrow->numpy", len(chunked))
                         values = chunked.to_numpy(zero_copy_only=False)
             else:
                 values = arr
@@ -669,21 +900,53 @@ def arrays_to_dataframe(
         if isinstance(arr, (pa.Array, pa.ChunkedArray)):
             chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
             atype = chunked.type
+            if (
+                pa.types.is_dictionary(atype)
+                and dt is not None
+                and dt.category == "object"
+                and dt.arrow_type is not None
+                and pa.types.is_dictionary(dt.arrow_type)
+            ):
+                # an ArrowDtype(dictionary) column (e.g. dtype_backend=
+                # "pyarrow"); a pandas Categorical maps to a "string" or
+                # "numeric" category with a dictionary arrow type
+                return pd.arrays.ArrowExtensionArray(chunked)
             if pa.types.is_dictionary(atype):
                 combined = chunked.combine_chunks()
                 return pd.Categorical.from_codes(
                     np.asarray(combined.indices.fill_null(-1)),
                     categories=combined.dictionary.to_pylist(),
+                    ordered=combined.type.ordered,
                 )
             if pa.types.is_string(atype) or pa.types.is_large_string(atype):
+                if (
+                    pa.types.is_string(atype)
+                    and dt is not None
+                    and dt.arrow_type is not None
+                    and pa.types.is_string(dt.arrow_type)
+                ):
+                    # an ArrowDtype string column (``str`` is large_string)
+                    return pd.arrays.ArrowExtensionArray(chunked)
                 return _arrow_to_str(chunked)
             # Genuine Arrow/extension input column: preserve zero-copy.
             if dt is not None and dt.arrow_type is not None:
                 return pd.arrays.ArrowExtensionArray(chunked)
+            if (
+                dt is not None
+                and dt.category == "object"
+                and dt.numpy_dtype == np.dtype("object")
+                and (pa.types.is_integer(atype) or pa.types.is_floating(atype))
+            ):
+                # An object column eager builds from masked/Arrow parts (e.g.
+                # concat of Int64 with int64[pyarrow]) holds the values with
+                # pd.NA; to_numpy would make it float64.
+                record_conversion("output", "arrow->numpy", len(chunked))
+                return pd.arrays.ArrowExtensionArray(chunked).astype(object)
             # Otherwise the Arrow backing is an internal kernel artifact
             # (acero groupby/join); return the NumPy dtype eager would.
             # Int columns with nulls widen to float64 (eager semantics);
             # to_numpy(zero_copy_only=False) does exactly that.
+            record_conversion("output", "arrow->numpy", len(chunked))
             np_arr = chunked.to_numpy(zero_copy_only=False)
             if (
                 dt is not None
@@ -704,6 +967,11 @@ def arrays_to_dataframe(
                     return pd.array(arr, dtype="str")
                 except (TypeError, ValueError):
                     pass
+        if isinstance(arr, np.ndarray) and arr.dtype == object:
+            # the frame constructor infers ``str`` from an object array of
+            # strings (turning None into NaN), even wrapped in an extension
+            # array; eager keeps the object column. An object Series is kept.
+            return pd.Series(arr, dtype=object, copy=False)
         # NumPy numeric/bool/float pass through unchanged: float nulls stay
         # np.nan (matching eager). Masked Int*/boolean were already restored at
         # the top; masked Float64 is indistinguishable from NumPy float64 at the

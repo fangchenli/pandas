@@ -15,17 +15,13 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.optimize import (
     AggregatePushdown,
-    BackendRequirements,
     CommonSubexpressionElimination,
     ConstantFolding,
-    ConversionElimination,
     DeadCodeElimination,
-    EngineSelection,
     FilterFusion,
     Optimizer,
     PredicatePushdown,
     SortLimitToTopK,
-    analyze_backend_requirements,
     build_project_lineage,
     can_push_predicate_through_project,
     get_referenced_columns,
@@ -34,7 +30,6 @@ from pandas.lazy.optimize import (
 )
 from pandas.lazy.plan import (
     Aggregate,
-    Convert,
     Filter,
     Project,
     Sort,
@@ -419,215 +414,6 @@ class TestExplainOptimization:
         # Should show single Filter with AND
         # The exact count depends on representation but should be fewer
         assert "Filter" in optimized_output
-
-
-class TestBackendRequirements:
-    """Tests for BackendRequirements dataclass."""
-
-    def test_any_backend(self):
-        reqs = BackendRequirements.any_backend()
-        assert "arrow" in reqs.supported_backends
-        assert "numpy" in reqs.supported_backends
-        assert reqs.requires_backend is None
-        assert reqs.conversion_cost == 0.0
-
-    def test_prefer_arrow_required(self):
-        reqs = BackendRequirements.prefer_arrow(required=True)
-        assert reqs.requires_backend == "arrow"
-        assert reqs.supported_backends == frozenset({"arrow"})
-
-    def test_prefer_numpy_required(self):
-        reqs = BackendRequirements.prefer_numpy(required=True)
-        assert reqs.requires_backend == "numpy"
-        assert reqs.supported_backends == frozenset({"numpy"})
-
-    def test_prefer_arrow_not_required(self):
-        reqs = BackendRequirements.prefer_arrow(required=False)
-        assert reqs.preferred_backend == "arrow"
-        assert reqs.requires_backend is None
-        assert "arrow" in reqs.supported_backends
-        assert "numpy" in reqs.supported_backends
-
-    def test_prefer_numpy_not_required(self):
-        reqs = BackendRequirements.prefer_numpy(required=False)
-        assert reqs.preferred_backend == "numpy"
-        assert reqs.requires_backend is None
-        assert "arrow" in reqs.supported_backends
-        assert "numpy" in reqs.supported_backends
-
-
-class TestAnalyzeBackendRequirements:
-    """Tests for analyze_backend_requirements function."""
-
-    def test_field_ref_numpy_storage(self):
-        df = pd.DataFrame({"a": [1, 2, 3]})  # numpy-backed int
-        schema = df.select()._schema
-        reqs = analyze_backend_requirements(FieldRef("a"), schema)
-        # FieldRef doesn't require any backend, but prefers numpy for numpy data
-        assert "arrow" in reqs.supported_backends
-        assert "numpy" in reqs.supported_backends
-        assert reqs.preferred_backend == "numpy"
-
-    def test_string_op_requires_arrow(self):
-        df = pd.DataFrame({"name": ["alice", "bob", "carol"]}, dtype="string")
-        schema = df.select()._schema
-        # str_lower requires arrow
-        ir = Call("str_lower", (FieldRef("name"),))
-        reqs = analyze_backend_requirements(ir, schema)
-        assert reqs.requires_backend == "arrow"
-
-    def test_comparison_any_backend(self):
-        df = pd.DataFrame({"a": [1, 2, 3]})
-        schema = df.select()._schema
-        # Comparison works on any backend
-        ir = Call("greater", (FieldRef("a"), FieldRef("a")))
-        reqs = analyze_backend_requirements(ir, schema)
-        assert reqs.requires_backend is None
-
-    def test_arithmetic_any_backend(self):
-        df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        schema = df.select()._schema
-        ir = Call("add", (FieldRef("a"), FieldRef("b")))
-        reqs = analyze_backend_requirements(ir, schema)
-        assert reqs.requires_backend is None
-
-
-class TestEngineSelection:
-    """Tests for EngineSelection optimization pass."""
-
-    def test_numeric_ops_no_conversion(self):
-        """Numeric operations don't require conversion."""
-        df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select("a", "b", (col("a") + col("b")).alias("sum"))
-
-        # Apply engine selection (verify it doesn't raise)
-        _ = EngineSelection().optimize(ldf._plan)
-
-        # Should not insert Convert nodes for simple numeric ops
-        # The plan structure depends on input backend
-        result = ldf.collect()
-        assert list(result["sum"]) == [5, 7, 9]
-
-    def test_string_ops_may_insert_convert(self):
-        """String operations prefer Arrow backend."""
-        df = pd.DataFrame({"name": ["Alice", "Bob", "Carol"]}, dtype="string")
-        ldf = df.select("name", col("name").str.lower().alias("lower_name"))
-
-        # Should work correctly regardless of conversions
-        result = ldf.collect()
-        assert list(result["lower_name"]) == ["alice", "bob", "carol"]
-
-    def test_mixed_ops_result_correct(self):
-        """Mixed operations produce correct results."""
-        df = pd.DataFrame(
-            {
-                "name": pd.array(["Alice", "Bob", "Carol"], dtype="string"),
-                "age": [25, 30, 35],
-            }
-        )
-        ldf = (
-            df.select("name", "age")
-            .filter(col("age") > 26)
-            .select("name", col("name").str.lower().alias("lower"))
-        )
-
-        result = ldf.collect()
-        assert len(result) == 2
-        assert list(result["lower"]) == ["bob", "carol"]
-
-
-class TestConversionElimination:
-    """Tests for ConversionElimination optimization pass."""
-
-    def test_redundant_convert_removed(self):
-        """Convert(Convert(x, A), A) should become Convert(x, A)."""
-        from pandas.lazy.plan import DataFrameSource
-
-        df = pd.DataFrame({"a": [1, 2, 3]})
-        source = DataFrameSource(df)
-        # Double convert to same backend
-        inner = Convert(source, "arrow")
-        outer = Convert(inner, "arrow")
-
-        result = ConversionElimination().optimize(outer)
-
-        # Should simplify to single Convert
-        assert isinstance(result, Convert)
-        assert result.target_backend == "arrow"
-        assert isinstance(result.input, DataFrameSource)
-
-    def test_back_to_back_converts_simplified(self):
-        """Convert(Convert(x, A), B) should become Convert(x, B)."""
-        from pandas.lazy.plan import DataFrameSource
-
-        df = pd.DataFrame({"a": [1, 2, 3]})
-        source = DataFrameSource(df)
-        # Convert to arrow then numpy
-        inner = Convert(source, "arrow")
-        outer = Convert(inner, "numpy")
-
-        result = ConversionElimination().optimize(outer)
-
-        # Should skip intermediate conversion
-        assert isinstance(result, Convert)
-        assert result.target_backend == "numpy"
-        assert isinstance(result.input, DataFrameSource)
-
-    def test_convert_execution_passthrough(self):
-        """Convert nodes should execute as pass-through."""
-        df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select("a", "b")
-
-        # Manually wrap in Convert
-        wrapped_plan = Convert(ldf._plan, "arrow")
-
-        # Create new LazyDataFrame with wrapped plan
-        from pandas.lazy.frame import LazyDataFrame
-
-        wrapped_ldf = LazyDataFrame(wrapped_plan, ldf._schema)
-
-        # Should produce same result
-        result = wrapped_ldf.collect(optimize=False)
-        expected = df[["a", "b"]]
-        tm.assert_frame_equal(result, expected)
-
-
-class TestConvertNode:
-    """Tests for Convert plan node."""
-
-    def test_convert_repr(self):
-        from pandas.lazy.plan import DataFrameSource
-
-        df = pd.DataFrame({"a": [1, 2, 3]})
-        source = DataFrameSource(df)
-        convert = Convert(source, "arrow")
-
-        assert "Convert" in repr(convert)
-        assert "arrow" in repr(convert)
-
-    def test_convert_children(self):
-        from pandas.lazy.plan import DataFrameSource
-
-        df = pd.DataFrame({"a": [1, 2, 3]})
-        source = DataFrameSource(df)
-        convert = Convert(source, "numpy")
-
-        assert convert.children() == [source]
-
-    def test_convert_resolve_schema(self):
-        """Convert preserves schema."""
-        from pandas.lazy.plan import DataFrameSource
-
-        df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
-        source = DataFrameSource(df)
-        convert = Convert(source, "arrow")
-
-        assert convert.resolve_schema().names == source.resolve_schema().names
-
-
-# =============================================================================
-# EDGE CASE TESTS
-# =============================================================================
 
 
 class TestEdgeCaseSelfReferential:

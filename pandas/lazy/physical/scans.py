@@ -11,7 +11,14 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
-from pandas.lazy.backends.convert import extract_array
+from pandas.lazy.backends.convert import (
+    concat_parts,
+    csv_convert_options,
+    eager_csv_nulls,
+    eager_source_columns,
+    extract_array,
+    selection_to_arrow,
+)
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     ArrayDict,
@@ -38,6 +45,74 @@ if TYPE_CHECKING:
 # =============================================================================
 # Scan Nodes (Data Sources)
 # =============================================================================
+
+# Comparisons pushed into the Arrow dataset filter
+_ARROW_COMPARISONS = {
+    "greater": pc.greater,
+    "greater_equal": pc.greater_equal,
+    "less": pc.less,
+    "less_equal": pc.less_equal,
+    "equal": pc.equal,
+    "not_equal": pc.not_equal,
+}
+
+
+def _scanned_arrays(
+    batch, dtype_backend, row_offset: int, columns=None, schema=None
+) -> ArrayDict:
+    """One scanned Arrow batch as engine arrays, in eager pandas' dtypes.
+
+    The source boundary is where each column's storage is set, exactly as
+    ``read_parquet``/``read_csv`` would set it; nothing downstream converts.
+    The row index is a NumPy ``int64`` range, as eager's ``RangeIndex``.
+    """
+    if columns is not None:
+        names = [c for c in columns if c in batch.schema.names]
+        if names != batch.schema.names:
+            batch = batch.select(names)
+    arrays = eager_source_columns(batch, dtype_backend)
+    if schema is not None:
+        # eager reads the whole file: an int/bool batch without nulls takes
+        # the file-wide float64/object dtype when the column has nulls
+        for name, arr in arrays.items():
+            dt = schema[name] if name in schema else None
+            target = dt.numpy_dtype if dt is not None else None
+            if not isinstance(arr, np.ndarray) or target is None:
+                continue
+            if (arr.dtype.kind in "iu" and target.kind == "f") or (
+                arr.dtype.kind == "b" and target.kind == "O"
+            ):
+                arrays[name] = arr.astype(target)
+    arrays[INDEX_COL_NAME] = np.arange(
+        row_offset, row_offset + batch.num_rows, dtype=np.int64
+    )
+    return arrays
+
+
+def _concat_scanned(batches: list[ArrayDict]) -> ArrayDict:
+    """Concatenate scanned batches column by column, each in its own format."""
+    result: ArrayDict = {}
+    for col_name in get_ordered_columns(batches):
+        parts = [batch[col_name] for batch in batches if col_name in batch]
+        if not parts:
+            continue
+        # concat_parts keeps each storage, promotes differing types, and
+        # sends batches in different storage (a masked column flips between
+        # NumPy and Arrow by row group) to eager as a recorded fallback
+        merged = concat_parts(parts, "scan_concat")
+        if isinstance(merged, pa.ChunkedArray):
+            merged = merged.combine_chunks()
+        result[col_name] = merged
+    return result
+
+
+def _empty_scanned(schema: Schema) -> ArrayDict:
+    """Zero-row arrays in each column's schema storage."""
+    from pandas.lazy.physical.base import empty_schema_arrays
+
+    arrays = empty_schema_arrays(schema)
+    arrays[INDEX_COL_NAME] = np.array([], dtype=np.int64)
+    return arrays
 
 
 @dataclass
@@ -73,11 +148,11 @@ class PhysicalScan(PhysicalPlan):
             context.index_names = list(self.df.index.names)
             for i in range(self.df.index.nlevels):
                 col_name = index_col_name(i)
-                arrays[col_name] = self.df.index.get_level_values(i).to_numpy()
+                arrays[col_name] = extract_array(self.df.index.get_level_values(i))
         else:
             context.index_is_multi = False
             context.index_names = [self.df.index.name]
-            arrays[index_col_name()] = self.df.index.to_numpy()
+            arrays[index_col_name()] = extract_array(self.df.index)
 
         return arrays
 
@@ -124,6 +199,8 @@ class PhysicalParquetScan(PhysicalPlan):
     columns: tuple[str, ...] | None = None
     predicate: Expr | None = None
     limit: int | None = None
+    # As read_parquet's: None (eager defaults), "numpy_nullable" or "pyarrow"
+    dtype_backend: str | None = None
 
     @property
     def supports_streaming(self) -> bool:
@@ -164,11 +241,8 @@ class PhysicalParquetScan(PhysicalPlan):
             ):
                 if batch.num_rows > remaining:
                     batch = batch.slice(0, remaining)
-                arrays: ArrayDict = {
-                    name: batch.column(name) for name in batch.schema.names
-                }
-                arrays[INDEX_COL_NAME] = pa.array(
-                    np.arange(row_offset, row_offset + batch.num_rows, dtype=np.int64)
+                arrays = _scanned_arrays(
+                    batch, self.dtype_backend, row_offset, schema=self.schema
                 )
                 context.index_is_multi = False
                 context.index_names = [None]
@@ -234,6 +308,11 @@ class PhysicalParquetScan(PhysicalPlan):
             if self.predicate is not None and filter_expr is None
             else None
         )
+        fallback_columns = None
+        if fallback_predicate is not None:
+            from pandas.lazy.optimize.utils import get_referenced_columns
+
+            fallback_columns = sorted(get_referenced_columns(self.predicate))
 
         rows_yielded = 0
         row_offset = 0  # Track row offset for index generation
@@ -246,14 +325,19 @@ class PhysicalParquetScan(PhysicalPlan):
             if fallback_predicate is not None:
                 from pandas.lazy.backends.array_eval import ArrayEvaluator
 
-                cols0 = {n: batch.column(n) for n in batch.schema.names}
-                mask = ArrayEvaluator(cols0, preferred_backend="auto").evaluate(
-                    fallback_predicate
+                # evaluate on the columns as eager reads them, so a missing
+                # value compares as eager's NaN/NaT does, not as Arrow null
+                cols0 = _scanned_arrays(
+                    batch,
+                    self.dtype_backend,
+                    0,
+                    columns=fallback_columns,
+                    schema=self.schema,
                 )
-                if isinstance(mask, (pa.Array, pa.ChunkedArray)):
-                    mask = mask.to_numpy(zero_copy_only=False)
-                mask = np.asarray(mask, dtype=bool)
-                batch = batch.filter(pa.array(mask))
+                mask = ArrayEvaluator(cols0).evaluate(fallback_predicate)
+                if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
+                    mask = np.full(batch_len, bool(mask))
+                batch = batch.filter(selection_to_arrow(mask))
                 batch_len = batch.num_rows
                 if batch_len == 0:
                     continue
@@ -268,18 +352,8 @@ class PhysicalParquetScan(PhysicalPlan):
                     batch = batch.slice(0, remaining)
                     batch_len = remaining
 
-            # Convert RecordBatch to ArrayDict
-            arrays: ArrayDict = {}
-            for col_name in batch.schema.names:
-                arrays[col_name] = batch.column(col_name)
-
-            # Generate index column for this batch. np.arange, not a
-            # Python range: pa.array(range(...)) iterates one Python int
-            # per row - it dominated full-scan time (104 ms for a
-            # 2.9M-row file whose raw threaded read costs 9 ms).
-
-            arrays[INDEX_COL_NAME] = pa.array(
-                np.arange(row_offset, row_offset + batch_len, dtype=np.int64)
+            arrays = _scanned_arrays(
+                batch, self.dtype_backend, row_offset, schema=self.schema
             )
             context.index_is_multi = False
             context.index_names = [None]
@@ -306,190 +380,183 @@ class PhysicalParquetScan(PhysicalPlan):
         batches = list(self.execute_batches(context))
 
         if not batches:
-            # Return empty ArrayDict with correct schema
-            arrays: ArrayDict = {}
-            for col_name in self.schema.fields:
-                arrays[col_name] = pa.array([])
-            arrays[INDEX_COL_NAME] = pa.array([], type=pa.int64())
-            return arrays
+            return _empty_scanned(self.schema)
 
         if len(batches) == 1:
             return batches[0]
 
-        # Concatenate all batches preserving column order
-        result: ArrayDict = {}
-        for col_name in get_ordered_columns(batches):
-            chunks = [batch[col_name] for batch in batches if col_name in batch]
-            if chunks:
-                # Combine into single contiguous array
-                chunked = pa.chunked_array(chunks)
-                result[col_name] = chunked.combine_chunks()
+        return _concat_scanned(batches)
 
-        return result
-
-    def _build_arrow_filters(self, predicate: Expr) -> list | None:
+    def _build_arrow_filters(self, predicate: Expr):
         """
-        Convert lazy predicate to PyArrow filter expression.
+        Convert a lazy predicate to a PyArrow dataset filter expression.
 
-        PyArrow supports filter pushdown in the format:
-        - Simple: [("col", "op", value)]
-        - Compound: [[("col1", ">", 5)], [("col2", "<", 10)]]  # OR of ANDs
-
-        Returns None if predicate cannot be pushed down.
+        Returns None if the predicate cannot be pushed down.
         """
+        return self._ir_to_arrow_expr(predicate._ir)
 
-        ir = predicate._ir
+    def _nan_semantics(self, name: str) -> bool:
+        """Whether eager reads column ``name`` with NaN-like missing values.
 
-        # Try to convert to PyArrow compute expression for row group filtering
-        arrow_expr = self._ir_to_arrow_expr(ir)
-        if arrow_expr is not None:
-            # Return as PyArrow compute expression
-            return arrow_expr
+        A NumPy float, datetime, object or ``str`` column holds NaN/NaT, which
+        compares False (and ``!=`` True) and so drops out of a filter only
+        where the comparison is False. The Arrow filter sees those rows as
+        null instead. A masked or Arrow column compares as Kleene null, which
+        a pandas boolean filter also treats as False, so Arrow's semantics are
+        eager's there.
+        """
+        if self.dtype_backend is not None:
+            return False
+        dt = self.schema.fields.get(name)
+        if dt is None:
+            return True
+        from pandas.core.dtypes.dtypes import BaseMaskedDtype
 
-        return None
+        import pandas as pd
 
-    def _ir_to_arrow_expr(self, ir):
-        """Convert IR node to PyArrow compute expression."""
+        pd_dtype = dt.to_pandas_dtype()
+        if isinstance(pd_dtype, (pd.ArrowDtype, BaseMaskedDtype)):
+            return False
+        return not (isinstance(pd_dtype, pd.StringDtype) and pd_dtype.na_value is pd.NA)
 
+    def _nan_fields(self, ir) -> list[str]:
+        """The NaN-semantics columns a leaf predicate's arguments reference."""
+        return [
+            a.name
+            for a in ir.args
+            if isinstance(a, FieldRef) and self._nan_semantics(a.name)
+        ]
+
+    def _is_float(self, name: str) -> bool:
+        dt = self.schema.fields.get(name)
+        return (
+            dt is not None
+            and dt.numpy_dtype is not None
+            and np.dtype(dt.numpy_dtype).kind == "f"
+        )
+
+    def _ir_to_arrow_expr(self, ir, negated: bool = False):
+        """Convert an IR predicate to a PyArrow compute expression.
+
+        The filter keeps rows where the expression is True, so null acts as
+        False. For a column with eager NaN semantics (see ``_nan_semantics``)
+        that matches eager under an even number of inversions, because AND/OR
+        are monotone; there the raw comparison is kept, which lets Arrow prune
+        row groups by their statistics. ``!=`` is True for a missing value in
+        eager, and under an inversion a leaf must be False rather than null
+        before it is inverted, so those leaves are rewritten.
+        """
         if isinstance(ir, FieldRef):
             return pc.field(ir.name)
 
         if isinstance(ir, IRLiteral):
             return ir.value
 
-        if isinstance(ir, Call):
-            # Binary comparison operators
-            if ir.function == "greater" and len(ir.args) == 2:
-                left = self._ir_to_arrow_expr(ir.args[0])
-                right = self._ir_to_arrow_expr(ir.args[1])
-                if left is not None and right is not None:
-                    return pc.greater(left, right)
+        if not isinstance(ir, Call):
+            return None
 
-            elif ir.function == "greater_equal" and len(ir.args) == 2:
-                left = self._ir_to_arrow_expr(ir.args[0])
-                right = self._ir_to_arrow_expr(ir.args[1])
-                if left is not None and right is not None:
-                    return pc.greater_equal(left, right)
+        func = ir.function
+        if func in _ARROW_COMPARISONS and len(ir.args) == 2:
+            left = self._ir_to_arrow_expr(ir.args[0])
+            right = self._ir_to_arrow_expr(ir.args[1])
+            if left is None or right is None:
+                return None
+            expr = _ARROW_COMPARISONS[func](left, right)
+            nan_fields = self._nan_fields(ir)
+            if nan_fields and func == "not_equal":
+                for name in nan_fields:
+                    expr = pc.or_kleene(
+                        expr, pc.is_null(pc.field(name), nan_is_null=True)
+                    )
+                return expr
+            return self._two_valued(expr, ir, negated)
 
-            elif ir.function == "less" and len(ir.args) == 2:
-                left = self._ir_to_arrow_expr(ir.args[0])
-                right = self._ir_to_arrow_expr(ir.args[1])
-                if left is not None and right is not None:
-                    return pc.less(left, right)
+        if func in ("and_", "or_") and len(ir.args) == 2:
+            left = self._ir_to_arrow_expr(ir.args[0], negated)
+            right = self._ir_to_arrow_expr(ir.args[1], negated)
+            if left is None or right is None:
+                return None
+            combine = pc.and_kleene if func == "and_" else pc.or_kleene
+            return combine(left, right)
 
-            elif ir.function == "less_equal" and len(ir.args) == 2:
-                left = self._ir_to_arrow_expr(ir.args[0])
-                right = self._ir_to_arrow_expr(ir.args[1])
-                if left is not None and right is not None:
-                    return pc.less_equal(left, right)
+        if func == "invert" and len(ir.args) == 1:
+            arg = self._ir_to_arrow_expr(ir.args[0], not negated)
+            return None if arg is None else pc.invert(arg)
 
-            elif ir.function == "equal" and len(ir.args) == 2:
-                left = self._ir_to_arrow_expr(ir.args[0])
-                right = self._ir_to_arrow_expr(ir.args[1])
-                if left is not None and right is not None:
-                    return pc.equal(left, right)
+        if func in ("is_null", "is_not_null") and len(ir.args) == 1:
+            arg = self._ir_to_arrow_expr(ir.args[0])
+            if arg is None:
+                return None
+            target = ir.args[0]
+            # eager's isna counts a float NaN as missing; Arrow keeps NaN valid
+            nan_is_null = (
+                isinstance(target, FieldRef)
+                and self._nan_semantics(target.name)
+                and self._is_float(target.name)
+            )
+            expr = pc.is_null(arg, nan_is_null=nan_is_null)
+            return pc.invert(expr) if func == "is_not_null" else expr
 
-            elif ir.function == "not_equal" and len(ir.args) == 2:
-                left = self._ir_to_arrow_expr(ir.args[0])
-                right = self._ir_to_arrow_expr(ir.args[1])
-                if left is not None and right is not None:
-                    return pc.not_equal(left, right)
-
-            # Logical operators
-            # Use and_kleene/or_kleene which handle expression types correctly
-            elif ir.function == "and_" and len(ir.args) == 2:
-                left = self._ir_to_arrow_expr(ir.args[0])
-                right = self._ir_to_arrow_expr(ir.args[1])
-                if left is not None and right is not None:
-                    return pc.and_kleene(left, right)
-
-            elif ir.function == "or_" and len(ir.args) == 2:
-                left = self._ir_to_arrow_expr(ir.args[0])
-                right = self._ir_to_arrow_expr(ir.args[1])
-                if left is not None and right is not None:
-                    return pc.or_kleene(left, right)
-
-            elif ir.function == "invert" and len(ir.args) == 1:
-                arg = self._ir_to_arrow_expr(ir.args[0])
-                if arg is not None:
-                    return pc.invert(arg)
-
-            # Null-checking operators - can use row group null_count statistics
-            elif ir.function == "is_null" and len(ir.args) == 1:
-                arg = self._ir_to_arrow_expr(ir.args[0])
-                if arg is not None:
-                    return pc.is_null(arg)
-
-            elif ir.function == "is_not_null" and len(ir.args) == 1:
-                arg = self._ir_to_arrow_expr(ir.args[0])
-                if arg is not None:
-                    return pc.is_valid(arg)
-
-            # isin operator - enables row group filtering on dict/categorical
-            elif ir.function == "isin" and len(ir.args) >= 1:
-                col = self._ir_to_arrow_expr(ir.args[0])
-                # Values can be in args[1] or kwargs["values"]
-                values = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("values")
-                if col is not None and values is not None:
-                    # Convert values to PyArrow array for is_in
-                    try:
-                        if isinstance(values, (list, tuple)):
-                            value_set = pa.array(values)
-                        else:
-                            value_set = pa.array(list(values))
-                        return pc.is_in(col, value_set=value_set)
-                    except (TypeError, pa.ArrowInvalid):
-                        # Cannot convert values to Arrow, fall back
-                        pass
-
-            # String operations - enable row group filtering on string columns
-            elif ir.function == "str_startswith" and len(ir.args) >= 1:
-                col = self._ir_to_arrow_expr(ir.args[0])
-                prefix_arg = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("prefix")
-                # Extract value if it's a Literal
-                if isinstance(prefix_arg, IRLiteral):
-                    prefix = prefix_arg.value
+        if func == "isin" and len(ir.args) >= 1:
+            col = self._ir_to_arrow_expr(ir.args[0])
+            # Values can be in args[1] or kwargs["values"]
+            values = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("values")
+            if col is None or values is None:
+                return None
+            try:
+                if isinstance(values, (list, tuple)):
+                    value_set = pa.array(values)
                 else:
-                    prefix = prefix_arg
-                if col is not None and isinstance(prefix, str):
-                    return pc.starts_with(col, prefix)
+                    value_set = pa.array(list(values))
+            except (TypeError, pa.ArrowInvalid):
+                # Cannot convert values to Arrow, fall back
+                return None
+            return self._two_valued(pc.is_in(col, value_set=value_set), ir, negated)
 
-            elif ir.function == "str_endswith" and len(ir.args) >= 1:
-                col = self._ir_to_arrow_expr(ir.args[0])
-                suffix_arg = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("suffix")
-                # Extract value if it's a Literal
-                if isinstance(suffix_arg, IRLiteral):
-                    suffix = suffix_arg.value
-                else:
-                    suffix = suffix_arg
-                if col is not None and isinstance(suffix, str):
-                    return pc.ends_with(col, suffix)
-
-            elif ir.function == "str_contains" and len(ir.args) >= 1:
-                col = self._ir_to_arrow_expr(ir.args[0])
-                pattern_arg = (
-                    ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("pattern")
-                )
-                # Extract value if it's a Literal
-                if isinstance(pattern_arg, IRLiteral):
-                    pattern = pattern_arg.value
-                else:
-                    pattern = pattern_arg
-                if col is not None and isinstance(pattern, str):
-                    # Expr.str.contains defaults to REGEX semantics (pandas
-                    # str.contains), but pc.match_substring is LITERAL — a
-                    # regex pattern pushed as a literal silently filters
-                    # everything out (TPC-H q16's 'Customer.*Complaints'
-                    # matched 0 rows through a scan). Push down only when
-                    # the match is literal-safe; otherwise leave the filter
-                    # in-engine where the regex kernel evaluates it.
-                    regex = ir.kwargs.get("regex", True)
-                    if not regex or not (set(".^$*+?{}[]\\|()") & set(pattern)):
-                        return pc.match_substring(col, pattern)
+        if func in ("str_startswith", "str_endswith", "str_contains"):
+            if not ir.args:
+                return None
+            col = self._ir_to_arrow_expr(ir.args[0])
+            key = {
+                "str_startswith": "prefix",
+                "str_endswith": "suffix",
+                "str_contains": "pattern",
+            }[func]
+            arg = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get(key)
+            # Extract value if it's a Literal
+            value = arg.value if isinstance(arg, IRLiteral) else arg
+            if col is None or not isinstance(value, str):
+                return None
+            if func == "str_startswith":
+                expr = pc.starts_with(col, value)
+            elif func == "str_endswith":
+                expr = pc.ends_with(col, value)
+            else:
+                # Expr.str.contains defaults to REGEX semantics (pandas
+                # str.contains), but pc.match_substring is LITERAL — a
+                # regex pattern pushed as a literal silently filters
+                # everything out (TPC-H q16's 'Customer.*Complaints'
+                # matched 0 rows through a scan). Push down only when
+                # the match is literal-safe; otherwise leave the filter
+                # in-engine where the regex kernel evaluates it.
+                regex = ir.kwargs.get("regex", True)
+                if regex and set(".^$*+?{}[]\\|()") & set(value):
                     return None
+                expr = pc.match_substring(col, value)
+            return self._two_valued(expr, ir, negated)
 
         # Cannot convert this expression
         return None
+
+    def _two_valued(self, expr, ir, negated: bool):
+        """``expr`` with a missing value as False where eager has no null.
+
+        Only needed under an inversion: elsewhere a null result is already
+        dropped by the filter, as eager's False would be.
+        """
+        if negated and self._nan_fields(ir):
+            return pc.coalesce(expr, False)
+        return expr
 
     def children(self) -> list[PhysicalPlan]:
         return []
@@ -540,6 +607,7 @@ class PhysicalCSVScan(PhysicalPlan):
     header: bool = True
     skip_rows: int = 0
     n_rows: int | None = None
+    dtype_backend: str | None = None
 
     @property
     def supports_streaming(self) -> bool:
@@ -593,6 +661,7 @@ class PhysicalCSVScan(PhysicalPlan):
                 file_path,
                 read_options=read_options,
                 parse_options=parse_options,
+                convert_options=csv_convert_options(),
             )
 
             for batch in reader:
@@ -618,20 +687,12 @@ class PhysicalCSVScan(PhysicalPlan):
                         batch = batch.slice(0, remaining)
                         batch_len = remaining
 
-                # Convert RecordBatch to ArrayDict
-                arrays: ArrayDict = {}
-
-                # If columns specified, only include those
-                columns_to_read = (
-                    list(self.columns) if self.columns else batch.schema.names
-                )
-                for col_name in columns_to_read:
-                    if col_name in batch.schema.names:
-                        arrays[col_name] = batch.column(col_name)
-
-                # Generate index column for this batch
-                arrays[INDEX_COL_NAME] = pa.array(
-                    range(row_offset, row_offset + batch_len)
+                arrays = _scanned_arrays(
+                    eager_csv_nulls(batch, self.dtype_backend),
+                    self.dtype_backend,
+                    row_offset,
+                    columns=list(self.columns) if self.columns else None,
+                    schema=self.schema,
                 )
                 context.index_is_multi = False
                 context.index_names = [None]
@@ -660,26 +721,12 @@ class PhysicalCSVScan(PhysicalPlan):
         batches = list(self.execute_batches(context))
 
         if not batches:
-            # Return empty ArrayDict with correct schema
-            arrays: ArrayDict = {}
-            for col_name in self.schema.fields:
-                arrays[col_name] = pa.array([])
-            arrays[INDEX_COL_NAME] = pa.array([], type=pa.int64())
-            return arrays
+            return _empty_scanned(self.schema)
 
         if len(batches) == 1:
             return batches[0]
 
-        # Concatenate all batches preserving column order
-        result: ArrayDict = {}
-        for col_name in get_ordered_columns(batches):
-            chunks = [batch[col_name] for batch in batches if col_name in batch]
-            if chunks:
-                # Combine into single contiguous array
-                chunked = pa.chunked_array(chunks)
-                result[col_name] = chunked.combine_chunks()
-
-        return result
+        return _concat_scanned(batches)
 
     def children(self) -> list[PhysicalPlan]:
         return []

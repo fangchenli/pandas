@@ -1113,12 +1113,17 @@ class TestParallelExecutionPaths:
         assert str(result["text"].dtype) == "str"
         assert result["id"].dtype.kind in ("i", "u")
 
-    def test_groupby_backend_chosen_from_relevant_columns(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "value_dtype, arrow_path", [("float64[pyarrow]", True), ("float64", False)]
+    )
+    def test_groupby_backend_chosen_from_relevant_columns(
+        self, monkeypatch, value_dtype, arrow_path
+    ):
         # Regression: the groupby backend was chosen from the *first* input
-        # column, so a wide frame with leading NumPy columns sent
-        # Arrow-string-keyed groupbys down the NumPy path (object-array
-        # factorize, ~5x slower). The decision must consider only the
-        # group keys and aggregation value columns.
+        # column. Storage decides over the group keys and aggregated values
+        # only: a leading NumPy column never matters; an Arrow key with an
+        # Arrow value takes the Arrow path, with a NumPy value it is mixed
+        # (pandas groupby, no conversion).
         from pandas.lazy.physical import PhysicalHashAggregate
 
         calls = []
@@ -1135,7 +1140,7 @@ class TestParallelExecutionPaths:
         df = pd.DataFrame(
             {
                 "id": np.arange(n),  # leading NumPy column
-                "value1": rng.standard_normal(n),
+                "value1": pd.array(rng.standard_normal(n), dtype=value_dtype),
                 "group": pd.array(rng.choice(["A", "B", "C"], n)),  # Arrow key
             }
         )
@@ -1146,12 +1151,12 @@ class TestParallelExecutionPaths:
             .collect(use_physical_planner=True)
         )
 
-        assert calls, "Arrow-keyed groupby did not take the Arrow path"
+        assert bool(calls) is arrow_path
         expected = df.groupby("group")["value1"].sum().sort_index()
         got = result.sort_values("group")["total"].to_numpy(dtype="float64")
         # Approximate: Arrow's multi-threaded sum accumulates in a
         # different order than pandas' sequential sum
-        assert np.allclose(got, expected.to_numpy())
+        assert np.allclose(got, expected.to_numpy(dtype="float64"))
 
     def test_fused_filter_select_prunes_before_masking(self):
         # Regression: the fused pipeline applied the deferred filter mask

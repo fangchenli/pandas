@@ -71,6 +71,16 @@ from pandas.lazy.backends.types import (
 _KERNELS: dict[tuple[str, str], Callable[..., Any]] = {}
 
 
+class KernelUnavailable(Exception):
+    """
+    Raised by a kernel for arguments it cannot handle in its own format.
+
+    A kernel never converts its input to the other backend to finish the
+    job (storage decides); it raises this instead and the caller hands the
+    operation to eager pandas.
+    """
+
+
 def register_kernel(
     func_name: str, backend: Literal["arrow", "numpy"]
 ) -> Callable[[F], F]:
@@ -208,6 +218,7 @@ def list_kernels(backend: Literal["arrow", "numpy"] | None = None) -> list[str]:
 __all__ = [
     "ArrayDict",
     "ArrayLike",
+    "KernelUnavailable",
     "PyArrowArray",
     "dispatch_kernel",
     "get_kernel",

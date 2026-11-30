@@ -365,6 +365,12 @@ class Evaluator:
         elif func == "coalesce":
             return self._evaluate_coalesce(args)
 
+        elif func in ("ffill", "bfill"):
+            return getattr(args[0], func)(limit=node.kwargs.get("limit"))
+
+        elif func == "interpolate_linear":
+            return args[0].interpolate(method="linear")
+
         # Window functions
         elif func == "window":
             return self._evaluate_window(node)
@@ -437,6 +443,11 @@ class Evaluator:
         elif func == "diff":
             # Parity with the physical evaluator (was eager-unimplemented).
             return args[0].diff(node.kwargs.get("periods", 1))
+
+        elif func == "pct_change":
+            # fill_method=None: no implicit forward-fill (pandas' default
+            # going forward, and what the NumPy kernel computes)
+            return args[0].pct_change(node.kwargs.get("periods", 1), fill_method=None)
 
         elif func == "cum_sum":
             return args[0].cumsum()

@@ -16,7 +16,10 @@ This module contains basic operations:
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas.lazy.backends import register_kernel
+from pandas.lazy.backends import (
+    KernelUnavailable,
+    register_kernel,
+)
 from pandas.lazy.backends.types import PyArrowArray
 
 # String Operations (Major performance wins over pandas)
@@ -65,20 +68,28 @@ def arrow_str_contains(
 ) -> PyArrowArray:
     """Check if strings contain pattern."""
     if regex:
-        return pc.match_substring_regex(arr, pattern)
-    return pc.match_substring(arr, pattern)
+        return _str_predicate(arr, pc.match_substring_regex(arr, pattern))
+    return _str_predicate(arr, pc.match_substring(arr, pattern))
 
 
 @register_kernel("str_startswith", "arrow")
 def arrow_str_startswith(arr: PyArrowArray, pattern: str) -> PyArrowArray:
     """Check if strings start with pattern."""
-    return pc.starts_with(arr, pattern)
+    return _str_predicate(arr, pc.starts_with(arr, pattern))
 
 
 @register_kernel("str_endswith", "arrow")
 def arrow_str_endswith(arr: PyArrowArray, pattern: str) -> PyArrowArray:
     """Check if strings end with pattern."""
-    return pc.ends_with(arr, pattern)
+    return _str_predicate(arr, pc.ends_with(arr, pattern))
+
+
+def _str_predicate(arr: PyArrowArray, result: PyArrowArray) -> PyArrowArray:
+    """A ``str`` column's predicate is False for a missing value, as eager's
+    NumPy bool; an ArrowDtype string keeps the null."""
+    if pa.types.is_large_string(arr.type) and result.null_count:
+        return pc.fill_null(result, False)
+    return result
 
 
 @register_kernel("str_replace", "arrow")
@@ -270,12 +281,6 @@ def arrow_multiply(
     return pc.multiply(left, right)
 
 
-@register_kernel("divide", "arrow")
-def arrow_divide(left: PyArrowArray, right: PyArrowArray | float | int) -> PyArrowArray:
-    """Divide two arrays or array and scalar."""
-    return pc.divide(left, right)
-
-
 def _is_int_arrow(x) -> bool:
     return isinstance(x, (pa.Array, pa.ChunkedArray)) and pa.types.is_integer(x.type)
 
@@ -285,6 +290,21 @@ def _both_integer(left, right) -> bool:
         return _is_int_arrow(x) or (isinstance(x, int) and not isinstance(x, bool))
 
     return _int(left) and _int(right)
+
+
+def _as_float64(x):
+    return pc.cast(x, pa.float64(), safe=False) if _is_int_arrow(x) else float(x)
+
+
+@register_kernel("divide", "arrow")
+def arrow_divide(left: PyArrowArray, right: PyArrowArray | float | int) -> PyArrowArray:
+    """True-divide two arrays or array and scalar."""
+    # pc.divide truncates int / int (and raises on a zero divisor), so both
+    # operands go to float64 first, as ``ArrowExtensionArray.__truediv__``
+    # does (GH 56645).
+    if _both_integer(left, right):
+        left, right = _as_float64(left), _as_float64(right)
+    return pc.divide(left, right)
 
 
 def _true_floor_quotient(left, right):
@@ -304,9 +324,11 @@ def arrow_floor_divide(
 ) -> PyArrowArray:
     """Floor divide two arrays or array and scalar (rounds toward -inf)."""
     result = _true_floor_quotient(left, right)
-    # int // int -> int in pandas.
+    # int // int -> int in pandas, in the left operand's type (int64 for a
+    # Python int on the left), as ``ArrowExtensionArray.__floordiv__`` does.
     if _both_integer(left, right):
-        result = pc.cast(result, pa.int64())
+        target = left.type if _is_int_arrow(left) else pa.int64()
+        result = pc.cast(result, target)
     return result
 
 
@@ -345,12 +367,47 @@ def arrow_abs(arr: PyArrowArray) -> PyArrowArray:
 # =============================================================================
 
 
+def _two_valued_operand(*operands) -> bool:
+    """Whether a comparison has eager NumPy-bool semantics.
+
+    A ``str`` column (``large_string``) or a categorical (dictionary) compares
+    to a NumPy bool in eager, a missing value comparing False (``!=``: True).
+    Other Arrow columns are ArrowDtype, whose comparisons keep Kleene nulls.
+    """
+    for op in operands:
+        t = getattr(op, "type", None)
+        if isinstance(t, pa.DataType) and (
+            pa.types.is_large_string(t) or pa.types.is_dictionary(t)
+        ):
+            return True
+    return False
+
+
+def _compare(func, left, right, missing: bool = False):
+    result = func(left, right)
+    if _two_valued_operand(left, right) and result.null_count:
+        result = pc.fill_null(result, missing)
+    return result
+
+
+def _order_compare(func, left, right):
+    if any(
+        isinstance(getattr(op, "type", None), pa.DataType)
+        and pa.types.is_dictionary(op.type)
+        for op in (left, right)
+    ):
+        # eager compares an ordered categorical by its category order, and
+        # raises for an unordered one
+        raise KernelUnavailable("categorical ordering comparison")
+    return _compare(func, left, right)
+
+
 @register_kernel("equal", "arrow")
 def arrow_equal(
     left: PyArrowArray, right: PyArrowArray | float | int | str
 ) -> PyArrowArray:
     """Check equality."""
-    return pc.equal(left, right)
+    return _compare(pc.equal, left, right)
 
 
 @register_kernel("not_equal", "arrow")
@@ -358,13 +415,13 @@ def arrow_not_equal(
     left: PyArrowArray, right: PyArrowArray | float | int | str
 ) -> PyArrowArray:
     """Check inequality."""
-    return pc.not_equal(left, right)
+    return _compare(pc.not_equal, left, right, missing=True)
 
 
 @register_kernel("less", "arrow")
 def arrow_less(left: PyArrowArray, right: PyArrowArray | float | int) -> PyArrowArray:
     """Check less than."""
-    return pc.less(left, right)
+    return _order_compare(pc.less, left, right)
 
 
 @register_kernel("less_equal", "arrow")
@@ -372,7 +429,7 @@ def arrow_less_equal(
     left: PyArrowArray, right: PyArrowArray | float | int
 ) -> PyArrowArray:
     """Check less than or equal."""
-    return pc.less_equal(left, right)
+    return _order_compare(pc.less_equal, left, right)
 
 
 @register_kernel("greater", "arrow")
@@ -380,7 +437,7 @@ def arrow_greater(
     left: PyArrowArray, right: PyArrowArray | float | int
 ) -> PyArrowArray:
     """Check greater than."""
-    return pc.greater(left, right)
+    return _order_compare(pc.greater, left, right)
 
 
 @register_kernel("greater_equal", "arrow")
@@ -388,7 +445,7 @@ def arrow_greater_equal(
     left: PyArrowArray, right: PyArrowArray | float | int
 ) -> PyArrowArray:
     """Check greater than or equal."""
-    return pc.greater_equal(left, right)
+    return _order_compare(pc.greater_equal, left, right)
 
 
 # =============================================================================
@@ -398,14 +455,14 @@ def arrow_greater_equal(
 
 @register_kernel("and_", "arrow")
 def arrow_and(left: PyArrowArray, right: PyArrowArray) -> PyArrowArray:
-    """Logical AND."""
-    return pc.and_(left, right)
+    """Logical AND, with Kleene null logic as pandas' nullable booleans."""
+    return pc.and_kleene(left, right)
 
 
 @register_kernel("or_", "arrow")
 def arrow_or(left: PyArrowArray, right: PyArrowArray) -> PyArrowArray:
-    """Logical OR."""
-    return pc.or_(left, right)
+    """Logical OR, with Kleene null logic as pandas' nullable booleans."""
+    return pc.or_kleene(left, right)
 
 
 @register_kernel("invert", "arrow")
@@ -444,6 +501,10 @@ def arrow_mean(arr: PyArrowArray):
 @register_kernel("min", "arrow")
 def arrow_min(arr: PyArrowArray):
     """Minimum of array elements."""
+    if pa.types.is_dictionary(arr.type):
+        # eager takes an ordered categorical's min in category order (and
+        # raises for an unordered one); Arrow has no dictionary min
+        raise KernelUnavailable("categorical min")
     result = pc.min(_skipna(arr))
     return result.as_py()
 
@@ -451,6 +512,10 @@ def arrow_min(arr: PyArrowArray):
 @register_kernel("max", "arrow")
 def arrow_max(arr: PyArrowArray):
     """Maximum of array elements."""
+    if pa.types.is_dictionary(arr.type):
+        # eager takes an ordered categorical's max in category order (and
+        # raises for an unordered one); Arrow has no dictionary max
+        raise KernelUnavailable("categorical max")
     result = pc.max(_skipna(arr))
     return result.as_py()
 
@@ -487,14 +552,13 @@ def arrow_n_unique(arr: PyArrowArray) -> int:
 @register_kernel("median", "arrow")
 def arrow_median(arr: PyArrowArray):
     """Median of array elements (exact, skipping nulls/NaN)."""
-    import numpy as np
-
-    # pc.approximate_median is a t-digest approximation; pandas median is exact.
-    vals = np.asarray(arr.to_numpy(zero_copy_only=False), dtype="float64")
-    if vals.size == 0:
+    # pc.approximate_median is a t-digest approximation; pandas median is
+    # exact. pc.quantile is exact and skips nulls and NaN, so the column stays
+    # in Arrow.
+    result = pc.quantile(arr, q=0.5, interpolation="linear").to_pylist()
+    if not result or result[0] is None:
         return float("nan")
-    with np.errstate(invalid="ignore"):
-        return float(np.nanmedian(vals))
+    return float(result[0])
 
 
 @register_kernel("any", "arrow")
@@ -772,32 +836,49 @@ def arrow_index_in(
 def arrow_rank(
     arr: PyArrowArray,
     *,
-    sort_keys: str = "ascending",
-    null_placement: str = "at_end",
-    tiebreaker: str = "min",
+    method: str = "min",
+    ascending: bool = True,
 ) -> PyArrowArray:
     """
-    Compute numerical rank of each element.
+    Rank each element as eager ``Series.rank`` ranks an Arrow column.
 
     Parameters
     ----------
     arr : PyArrowArray
         Input array.
-    sort_keys : str, default "ascending"
-        Sort order for ranking.
-    null_placement : str, default "at_end"
-        Where to place nulls.
-    tiebreaker : str, default "min"
-        How to handle ties: "min", "max", "first", "dense".
+    method : str, default "min"
+        How to handle ties: "min", "max", "first" or "dense".
+    ascending : bool, default True
+        Rank in ascending order.
 
     Returns
     -------
     PyArrowArray
-        Ranks as uint64 array.
+        1-based ranks as uint64; a null stays null (``na_option="keep"``).
     """
-    return pc.rank(
-        arr, sort_keys=sort_keys, null_placement=null_placement, tiebreaker=tiebreaker
-    )
+    from pandas.compat import pa_version_under25p0
+
+    if pa.types.is_dictionary(arr.type):
+        # eager ranks a categorical by its category order
+        raise KernelUnavailable("dictionary rank")
+    if isinstance(arr, pa.ChunkedArray):
+        arr = arr.combine_chunks()
+    order = "ascending" if ascending else "descending"
+    if pa_version_under25p0:
+        ranks = pc.rank(
+            arr, sort_keys=order, null_placement="at_end", tiebreaker=method
+        )
+    else:
+        ranks = pc.rank(arr, sort_keys=[("", order, "at_end")], tiebreaker=method)
+    if arr.null_count:
+        ranks = pc.if_else(pc.is_null(arr), pa.scalar(None, type=ranks.type), ranks)
+    return ranks
+
+
+@register_kernel("dense_rank", "arrow")
+def arrow_dense_rank(arr: PyArrowArray) -> PyArrowArray:
+    """Dense rank (no gaps) as eager ``Series.rank(method="dense")``."""
+    return arrow_rank(arr, method="dense")
 
 
 @register_kernel("select_k_unstable", "arrow")

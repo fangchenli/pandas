@@ -232,13 +232,24 @@ def _take_key_column_coalesced(
     This is vectorized - no Python loops.
     """
     import pyarrow as pa
+    import pyarrow.compute as pc
 
-    # Key columns may be Arrow-backed; the coalescing logic below is
-    # NumPy-based, so convert keys (only keys) up front.
-    if isinstance(left_arr, (pa.Array, pa.ChunkedArray)):
-        left_arr = left_arr.to_numpy(zero_copy_only=False)
-    if right_arr is not None and isinstance(right_arr, (pa.Array, pa.ChunkedArray)):
-        right_arr = right_arr.to_numpy(zero_copy_only=False)
+    from pandas.lazy.backends import KernelUnavailable
+
+    left_is_arrow = isinstance(left_arr, (pa.Array, pa.ChunkedArray))
+    right_is_arrow = isinstance(right_arr, (pa.Array, pa.ChunkedArray))
+    if left_is_arrow or right_is_arrow:
+        if right_arr is None or not (np.asarray(left_indices) < 0).any():
+            # every row has a left key (inner/left joins): nothing to coalesce
+            return _take_with_missing(left_arr, left_indices)
+        if not (left_is_arrow and right_is_arrow):
+            raise KernelUnavailable("join key coalesce across NumPy/Arrow keys")
+        # coalesce in Arrow: left value, else the right value
+        taken_left = _take_with_missing(left_arr, left_indices)
+        taken_right = _take_with_missing(right_arr, right_indices)
+        if taken_right.type != taken_left.type:
+            raise KernelUnavailable("join key coalesce across Arrow types")
+        return pc.coalesce(taken_left, taken_right)
 
     n = len(left_indices)
     if n == 0:
@@ -301,7 +312,9 @@ def _take_with_missing(arr, indices: np.ndarray):
 
         # -1 indices become nulls via the mask; Arrow take maps null
         # indices to null output values
-        pa_indices = pa.array(indices, mask=indices < 0)
+        from pandas.lazy.backends.convert import selection_to_arrow
+
+        pa_indices = selection_to_arrow(pa.array(indices, mask=indices < 0))
         return pc.take(arr, pa_indices)
 
     mask = indices >= 0

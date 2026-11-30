@@ -16,30 +16,27 @@ from typing import (
 if TYPE_CHECKING:
     import pyarrow as pa
 
-# Arrow IR function names to PyArrow compute function names
+# IR function names whose bare PyArrow compute function has eager pandas'
+# semantics, to that function's name. This is an allowlist: any other IR name
+# goes to its registered kernel, because a same-named Arrow function can
+# differ from pandas (``pc.rank`` ranks nulls and breaks ties by position,
+# ``pc.divide`` truncates int / int, ``pc.sum`` counts NaN as present).
 ARROW_FUNC_MAP: dict[str, str] = {
-    # Arithmetic
+    # Arithmetic. divide, floor_divide and modulo are absent: PyArrow's
+    # integer divide truncates toward zero, and the registered kernels
+    # implement pandas' true division and round-toward--inf semantics.
     "add": "add",
     "subtract": "subtract",
     "multiply": "multiply",
-    "divide": "divide",
-    # NOTE: floor_divide and modulo are intentionally absent -- PyArrow has no
-    # such compute functions, and its integer divide truncates toward zero. They
-    # are handled by dedicated registered kernels (arrow_floor_divide /
-    # arrow_modulo) that implement pandas' round-toward--inf semantics.
     "power": "power",
     "negate": "negate",
     "abs": "abs",
-    # Comparison
-    "equal": "equal",
-    "not_equal": "not_equal",
-    "less": "less",
-    "less_equal": "less_equal",
-    "greater": "greater",
-    "greater_equal": "greater_equal",
-    # Logical
-    "and_": "and_",
-    "or_": "or_",
+    # Comparisons are absent: a ``str`` or categorical comparison is a NumPy
+    # bool in eager (a missing value compares False), which the registered
+    # kernels apply.
+    # Logical: pandas' & and | on nullable booleans are Kleene
+    "and_": "and_kleene",
+    "or_": "or_kleene",
     "invert": "invert",
 }
 
@@ -80,8 +77,9 @@ class ArrowFunctionCache:
 
         import pyarrow.compute as pc
 
-        # Map IR name to PyArrow name
-        pa_name = ARROW_FUNC_MAP.get(func_name, func_name)
+        pa_name = ARROW_FUNC_MAP.get(func_name)
+        if pa_name is None:
+            return None
 
         try:
             fn = pc.get_function(pa_name)

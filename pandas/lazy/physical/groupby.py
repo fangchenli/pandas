@@ -12,11 +12,15 @@ import pyarrow.compute as pc
 
 from pandas.lazy.backends import (
     dispatch_kernel,
-    has_kernel,
 )
 from pandas.lazy.backends.convert import (
-    ensure_backend,
+    array_to_pandas,
+    extract_array,
     get_array_backend,
+    record_fallback,
+    selection_to_arrow,
+    selection_to_numpy,
+    to_arrow,
 )
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
@@ -40,19 +44,6 @@ from pandas.lazy.physical.base import (
 
 if TYPE_CHECKING:
     from pandas.lazy.types import Schema
-
-
-def _array_is_numeric(arr) -> bool:
-    """True for an int/float/bool NumPy or Arrow column."""
-    dt = getattr(arr, "dtype", None)
-    if dt is not None and hasattr(dt, "kind"):
-        return dt.kind in "iufb"
-    t = getattr(arr, "type", None)
-    if t is not None:
-        return (
-            pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_boolean(t)
-        )
-    return False
 
 
 # =============================================================================
@@ -96,7 +87,6 @@ def _groupby_pool():
     global _GROUPBY_POOL
     if _GROUPBY_POOL is None:
         from concurrent.futures import ThreadPoolExecutor
-        import os
 
         _GROUPBY_POOL = ThreadPoolExecutor(
             max_workers=min(_PARALLEL_GROUPBY_BUCKETS, (os.cpu_count() or 4)),
@@ -121,7 +111,8 @@ def _partition_key_arrays(table, group_cols: list[str]):
         t = chunked.type
         if not (pa.types.is_integer(t) or pa.types.is_temporal(t)):
             return None
-        npv = chunked.to_numpy(zero_copy_only=False)
+        # int64 view of a null-free key: hash input for partition ids
+        npv = selection_to_numpy(chunked)
         if npv.dtype.kind == "M":
             iv = npv.view(np.int64)
         else:
@@ -179,19 +170,17 @@ def _hash_key_int64(chunked):
     NaN-group semantics differ, so fall back).
     """
     t = chunked.type
+    # The returned arrays are hash inputs for group codes (selection data);
+    # the key column itself stays Arrow and is attached to the output.
     if pa.types.is_integer(t) or pa.types.is_temporal(t):
-        npv = chunked.to_numpy(zero_copy_only=False)
+        npv = selection_to_numpy(chunked)
         if npv.dtype.kind == "M":
             return [np.ascontiguousarray(npv.view(np.int64))]
         return [np.ascontiguousarray(npv.astype(np.int64, copy=False))]
     if pa.types.is_boolean(t):
-        return [
-            np.ascontiguousarray(
-                chunked.to_numpy(zero_copy_only=False).astype(np.int64)
-            )
-        ]
+        return [np.ascontiguousarray(selection_to_numpy(chunked).astype(np.int64))]
     if pa.types.is_floating(t):
-        f = chunked.to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+        f = selection_to_numpy(chunked).astype(np.float64, copy=False)
         if np.isnan(f).any():
             return None  # Arrow/pandas float-NaN group semantics differ; fall back
         return [np.ascontiguousarray(f).view(np.int64)]
@@ -379,7 +368,7 @@ def _string_hash_grouped_table(table, group_cols, agg_specs):
     code_table = pa.table(cols)
     agg = dispatch_kernel("group_by", "arrow", code_table, [code_name], agg_specs)
 
-    res_codes = agg.column(code_name).to_numpy()
+    res_codes = selection_to_numpy(agg.column(code_name))
     key_rows = pa.array(reps[res_codes])
     out: dict = {}
     for c in group_cols:
@@ -391,40 +380,26 @@ def _string_hash_grouped_table(table, group_cols, agg_specs):
 
 
 def _dense_int_keys(arr):
-    """Return a contiguous int64 numpy view of ``arr`` (numpy or Arrow) if it is
-    a null-free integer column, else None. Numpy input is used directly (no
-    copy when already int64) — the whole point is to avoid the Arrow round-trip.
+    """Return a contiguous int64 view of a NumPy integer column, else None.
+
+    NumPy only: the direct-address path runs on NumPy-stored columns (storage
+    decides), so an Arrow key never qualifies.
     """
     if isinstance(arr, np.ndarray):
-        if arr.dtype.kind not in "iu":
-            return None
+        if arr.dtype.kind not in "iu" or arr.dtype == np.dtype("uint64"):
+            return None  # uint64 >= 2**63 would wrap through int64
         return np.ascontiguousarray(arr.astype(np.int64, copy=False))
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-        if arr.null_count or not pa.types.is_integer(arr.type):
-            return None
-        if isinstance(arr, pa.ChunkedArray):
-            arr = arr.combine_chunks()
-        return np.ascontiguousarray(
-            arr.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
-        )
     return None
 
 
 def _dense_float_vals(arr):
-    """Return a float64 numpy view of ``arr`` (numpy or Arrow) if it is a
-    null-free, NaN-free floating column, else None. Int columns return None:
-    Arrow sums int->int64 exactly, but float-weight bincount would lose
-    precision above 2**53, so int value columns fall back."""
+    """Return a float64 view of NumPy ``arr`` if it is a NaN-free floating
+    column, else None. Int columns return None: their sum must be exact, and
+    a float-weight bincount loses precision above 2**53."""
     if isinstance(arr, np.ndarray):
         if arr.dtype.kind != "f":
             return None
         v = np.ascontiguousarray(arr.astype(np.float64, copy=False))
-    elif isinstance(arr, (pa.Array, pa.ChunkedArray)):
-        if arr.null_count or not pa.types.is_floating(arr.type):
-            return None
-        if isinstance(arr, pa.ChunkedArray):
-            arr = arr.combine_chunks()
-        v = np.ascontiguousarray(arr.to_numpy(zero_copy_only=False).astype(np.float64))
     else:
         return None
     if np.isnan(v).any():  # NaN-skip semantics differ from accumulate-every-row
@@ -433,26 +408,29 @@ def _dense_float_vals(arr):
 
 
 def _col_has_missing(arr) -> bool:
-    """True if ``arr`` (numpy or Arrow) has any null OR float NaN. count()/sum()
+    """True if NumPy ``arr`` has any NaN / NaT / None. count()/sum()
     skip missing, but the dense accumulator counts/sums EVERY row — so any
     missing in a referenced value column means the fast path would disagree
     (e.g. a LEFT JOIN fills unmatched numeric columns with NaN: q13's
     count(o_orderkey))."""
     if isinstance(arr, np.ndarray):
-        return arr.dtype.kind == "f" and bool(np.isnan(arr).any())
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-        if arr.null_count:
-            return True
-        if pa.types.is_floating(arr.type):
-            return bool(pc.any(pc.is_nan(arr)).as_py())
-    return False
+        if arr.dtype.kind in "fc":
+            return bool(np.isnan(arr).any())
+        if arr.dtype.kind in "mM":
+            return bool(np.isnat(arr).any())
+        if arr.dtype.kind == "O":
+            import pandas as pd
+
+            return bool(pd.isna(arr).any())
+        return False
+    return True  # Arrow: the direct-address path is NumPy-only
 
 
 def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs):
     """Numpy-native dense direct-address grouped aggregate for a single bounded
-    int key. Reads the numpy input columns directly and returns a result
-    ``ArrayDict`` of Arrow columns (matching the arrow group_by output schema),
-    or ``None`` to fall back. See ``_DIRECT_ADDRESS_GROUPBY``.
+    int key. Reads the NumPy input columns directly and returns a NumPy result
+    ``ArrayDict`` with eager's dtypes, or ``None`` to fall back. See
+    ``_DIRECT_ADDRESS_GROUPBY``.
 
     Gates: one integer key, no nulls; aggs only sum/count/mean; sum/mean value
     columns floating, null- and NaN-free; count column present and null-free;
@@ -464,7 +442,8 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs):
     if not {f for _, _, f in agg_specs} <= {"sum", "count", "mean"}:
         return None
 
-    keys = _dense_int_keys(input_arrays.get(group_cols[0]))
+    key_in = input_arrays.get(group_cols[0])
+    keys = _dense_int_keys(key_in)
     if keys is None or len(keys) == 0:
         return None
     n = len(keys)
@@ -502,41 +481,461 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs):
     reps = np.nonzero(present)[0]
     sums = {c: np.bincount(idx, weights=v, minlength=span) for c, v in fvals.items()}
 
+    # NumPy in, NumPy out: the grouped result stays in its inputs' storage.
     out: ArrayDict = {}
-    out[group_cols[0]] = pa.array((reps + kmin).astype(keys.dtype, copy=False))
+    out[group_cols[0]] = (reps + kmin).astype(key_in.dtype, copy=False)
     for out_name, in_col, func in agg_specs:
         if func == "count":
-            out[out_name] = pa.array(counts[present])
+            out[out_name] = counts[present]
         elif func == "sum":
-            out[out_name] = pa.array(sums[in_col][present])
+            # eager keeps the value dtype (float32 sums stay float32)
+            out[out_name] = sums[in_col][present].astype(
+                input_arrays[in_col].dtype, copy=False
+            )
         else:  # mean
-            out[out_name] = pa.array(sums[in_col][present] / counts[present])
+            out[out_name] = sums[in_col][present] / counts[present]
     return out
 
 
-def groupby_prefers_arrow(
-    relevant_backends: set[str], all_numeric: bool, agg_funcs: set[str]
-) -> bool:
-    """Whether a hash aggregation should run on Arrow/acero rather than NumPy.
+# ---------------------------------------------------------------------------
+# Coded group-by for NumPy / mixed storage. Each key is factorized in its own
+# storage into first-appearance codes (selection data: Arrow keys via
+# dictionary_encode, NumPy keys via pd.factorize); NumPy value columns are
+# aggregated on those codes with np.bincount; key values are gathered at each
+# group's first row in their own storage. No column changes format. Mixed
+# Arrow-key / NumPy-value aggregations (TPC-H q1's flag/status keys over float
+# measures) otherwise run pandas' single-threaded Cython groupby.
+_CODED_GROUPBY = True
+_CODED_MOMENT_AGGS = frozenset({"sum", "count", "mean"})
+_CODED_DISTINCT_AGGS = frozenset({"nunique", "n_unique", "count_distinct"})
+_CODED_AGGS = _CODED_MOMENT_AGGS | _CODED_DISTINCT_AGGS
 
-    Acero's internally-parallel hash aggregation beats the pandas-backed NumPy
-    path at *every* size measured (e.g. ~10x at 10M rows, and still faster at
-    1k) - and converting NumPy-resident *numeric* columns to Arrow is
-    zero-copy. So numeric-keyed aggregation goes to Arrow even when the data is
-    NumPy-backed, not only when a column is already Arrow-backed.
 
-    Gated on every aggregation having an Arrow groupby kernel: ``median`` has
-    none, so a query using it stays on NumPy (where pandas computes it).
+def _grouped_nunique(gid, valid, vcodes, k, n_groups):
+    """Distinct non-null values per group (pandas ``nunique`` with dropna),
+    from (group, value-code) pairs. ``vcodes`` are int64 value codes with -1
+    for missing, in ``0..k-1``. None to fall back."""
+    if k == 0:
+        return np.zeros(n_groups, dtype=np.int64)
+    if n_groups * k >= 2**62:
+        return None
+    keep = valid & (vcodes >= 0)
+    if keep.all():
+        pairs = gid * k + vcodes
+    else:
+        pairs = gid[keep] * k + vcodes[keep]
+    # Stable (radix) sort + diff dedup: O(n) on int64, ~2x over hashing the
+    # near-unique pairs of TPC-H q21 (see numpy groupby_n_unique).
+    pairs.sort(kind="stable")
+    if len(pairs):
+        pairs = pairs[np.concatenate(([True], pairs[1:] != pairs[:-1]))]
+    return _bincount(pairs // k, n_groups).astype(np.int64)
+
+
+def _arrow_value_codes(arr):
+    """(int64 codes, -1 for null; code space) for an Arrow column, computed in
+    Arrow; None for float (NaN is a value in Arrow) or a null in a
+    dictionary."""
+    t = arr.type
+    if pa.types.is_floating(t) or pa.types.is_null(t):
+        return None
+    chunked = arr if isinstance(arr, pa.ChunkedArray) else pa.chunked_array([arr])
+    if pa.types.is_dictionary(t):
+        combined = chunked.unify_dictionaries().combine_chunks()
+        if combined.dictionary.null_count or pa.types.is_floating(
+            combined.dictionary.type
+        ):
+            return None
+        codes = selection_to_numpy(combined.indices.fill_null(-1))
+        return codes.astype(np.int64, copy=False), len(combined.dictionary)
+    encoded = pc.dictionary_encode(chunked)
+    if not encoded.num_chunks:
+        return np.empty(0, dtype=np.int64), 0
+    # chunk dictionaries extend one memo table: indices are global codes
+    codes = np.concatenate(
+        [selection_to_numpy(c.indices.fill_null(-1)) for c in encoded.chunks]
+    ).astype(np.int64, copy=False)
+    return codes, len(encoded.chunk(encoded.num_chunks - 1).dictionary)
+
+
+def _dense_value_codes(v):
+    """(int64 codes, -1 for missing; code space) for a NumPy column: offset
+    codes for a small-range int column, else ``pd.factorize``."""
+    if v.dtype.kind in "iu" and len(v) and v.dtype != np.dtype("uint64"):
+        vmin, vmax = int(v.min()), int(v.max())
+        if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
+            return v.astype(np.int64) - vmin, vmax - vmin + 1
+    import pandas as pd
+
+    codes, uniques = pd.factorize(v, sort=False)  # NaN/None/NaT -> -1
+    return codes.astype(np.int64, copy=False), len(uniques)
+
+
+def _is_sorted(arr) -> bool:
+    """Whether a NumPy array is non-decreasing (one cheap pass)."""
+    return len(arr) > 1 and bool((arr[1:] >= arr[:-1]).all())
+
+
+def _run_codes(arr):
+    """First-appearance codes of a sorted (clustered) array: first appearance
+    is ascending order, so a row's code is its run index. No scatter, argsort
+    or gather. Returns (codes, n_runs)."""
+    n = len(arr)
+    codes = np.empty(n, dtype=np.int64)
+    codes[0] = 0
+    np.not_equal(arr[1:], arr[:-1], out=codes[1:], casting="unsafe")
+    np.cumsum(codes, out=codes)
+    return codes, int(codes[-1]) + 1
+
+
+def _first_appearance_remap(raw, space):
+    """Map dense codes ``raw`` (0..space-1, -1 missing) to first-appearance
+    order. Returns (codes, n_present). O(n) with a ``space``-sized table."""
+    n = len(raw)
+    valid = raw >= 0
+    all_valid = bool(valid.all())
+    if all_valid and _is_sorted(raw):
+        return _run_codes(raw)
+    rows = np.arange(n, dtype=np.int64)
+    first = np.full(space, n, dtype=np.int64)
+    vc = raw if all_valid else raw[valid]
+    vr = rows if all_valid else rows[valid]
+    first[vc[::-1]] = vr[::-1]  # last write wins -> smallest row
+    present = np.flatnonzero(first < n)
+    order = np.argsort(first[present], kind="stable")
+    remap = np.full(space, -1, dtype=np.int64)
+    remap[present[order]] = np.arange(len(present), dtype=np.int64)
+    if all_valid:
+        return remap[raw], len(present)
+    return np.where(valid, remap[np.where(valid, raw, 0)], -1), len(present)
+
+
+def _single_byte_string_codes(arr):
+    """Codes for a null-free Arrow string key whose values are all one byte
+    (TPC-H flags): the data buffer is the code array, so no hashing is
+    needed. Returns raw codes 0..255, or None."""
+    chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+    parts = []
+    for ch in chunks:
+        if ch.null_count or len(ch) == 0:
+            return None
+        bufs = ch.buffers()
+        if len(bufs) < 3 or bufs[2] is None:
+            return None
+        off_dt = np.int64 if pa.types.is_large_string(ch.type) else np.int32
+        offsets = np.frombuffer(bufs[1], dtype=off_dt, count=ch.offset + len(ch) + 1)
+        offs = offsets[ch.offset : ch.offset + len(ch) + 1]
+        if not (np.diff(offs) == 1).all():
+            return None  # not every value is exactly one byte
+        start, stop = int(offs[0]), int(offs[-1])
+        parts.append(np.frombuffer(bufs[2], dtype=np.uint8)[start:stop])
+    return np.concatenate(parts).astype(np.int64)
+
+
+def _first_appearance_key_codes(arr, ordered: bool = True):
+    """(int64 codes with -1 for a null key, code space), computed in the key's
+    storage; None when the key is not supported.
+
+    With ``ordered`` the codes are in first-appearance order and the space is
+    the number of distinct keys. Without it they are any dense codes in
+    ``0..space-1`` (cheaper: one of several keys only needs that, since
+    ``_combine_key_codes`` orders the combined key)."""
+    if isinstance(arr, np.ndarray):
+        if arr.dtype.kind not in "iubfOUSMm":
+            return None
+        if arr.dtype.kind in "iuM" and _is_sorted(arr):
+            # sorted keys (NaT sorts first in datetime64, so a NaT-free
+            # sorted column is checked by its first value)
+            if arr.dtype.kind != "M" or not np.isnat(arr[0]):
+                return _run_codes(arr)
+        if arr.dtype.kind in "iu" and len(arr) and arr.dtype != np.dtype("uint64"):
+            kmin, kmax = int(arr.min()), int(arr.max())
+            space = kmax - kmin + 1
+            if space <= max(4 * len(arr), 1 << 16):
+                # bounded int key: direct-addressed, no hashing
+                raw = arr.astype(np.int64) - kmin
+                return _first_appearance_remap(raw, space) if ordered else (raw, space)
+        import pandas as pd
+
+        codes, uniques = pd.factorize(arr, sort=False)  # NaN/None/NaT -> -1
+        return codes.astype(np.int64, copy=False), len(uniques)
+    if not isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        return None
+    t = arr.type
+    # dictionary keys keep pandas' Categorical semantics on the pandas path;
+    # Arrow float NaN is a value, not missing, unlike pandas' NaN grouping
+    if pa.types.is_dictionary(t) or pa.types.is_floating(t) or pa.types.is_null(t):
+        return None
+    if pa.types.is_string(t) or pa.types.is_large_string(t):
+        raw = _single_byte_string_codes(arr)
+        if raw is not None:
+            return _first_appearance_remap(raw, 256) if ordered else (raw, 256)
+    encoded = pc.dictionary_encode(arr)  # nulls -> null indices
+    chunks = encoded.chunks if isinstance(encoded, pa.ChunkedArray) else [encoded]
+    if not chunks:
+        return np.empty(0, dtype=np.int64), 0
+    # chunk dictionaries extend one memo table: indices are global codes
+    codes = np.concatenate(
+        [selection_to_numpy(c.indices.fill_null(-1)) for c in chunks]
+    ).astype(np.int64, copy=False)
+    return codes, len(chunks[-1].dictionary)
+
+
+def _combine_key_codes(code_list, n_list, n):
+    """Group ids in first-appearance order of the key tuple (-1: any null key),
+    and the number of groups; None when the key space cannot be combined."""
+    if len(code_list) == 1:
+        return code_list[0], n_list[0]
+    import pandas as pd
+
+    comp = None
+    null = None
+    space = 1
+    for codes, k in zip(code_list, n_list, strict=True):
+        k = max(k, 1)
+        # one reduction to skip the null bookkeeping for null-free keys
+        if n and codes.min() < 0:
+            neg = codes < 0
+            null = neg if null is None else null | neg
+            codes = np.where(neg, 0, codes)
+        if comp is None:
+            comp = codes.astype(np.int64, copy=True)
+            space = k
+            continue
+        if space * k > 2**62:
+            # compress the keys combined so far to their observed tuples
+            # (as pandas' get_group_index does) so many keys fit int64
+            sub, uniques = pd.factorize(comp, sort=False)
+            comp, space = sub.astype(np.int64, copy=False), max(len(uniques), 1)
+            if space * k > 2**62:
+                return None
+        comp *= k
+        comp += codes
+        space *= k
+    if null is None:
+        null = np.zeros(n, dtype=bool)
+    elif null.any():
+        comp[null] = -1
+    if space <= max(4 * n, 1 << 16):
+        # direct-addressed: rank composite values by first row, O(n)
+        return _first_appearance_remap(comp, space)
+    # large key space: hash the composite of the rows with no null key
+    if not null.any():
+        gid, uniques = pd.factorize(comp, sort=False)
+        return gid.astype(np.int64, copy=False), len(uniques)
+    gid = np.full(n, -1, dtype=np.int64)
+    sub, uniques = pd.factorize(comp[~null], sort=False)
+    gid[~null] = sub
+    return gid, len(uniques)
+
+
+def _bincount(g, n_groups, weights=None):
+    """np.bincount over row chunks in the groupby pool for large inputs
+    (bincount releases the GIL; ~2x at 6M rows)."""
+    n = len(g)
+    if n < _PARALLEL_GROUPBY_MIN_ROWS:
+        return np.bincount(g, weights=weights, minlength=n_groups)
+    nt = min(8, os.cpu_count() or 4)
+    step = (n + nt - 1) // nt
+
+    def part(i):
+        lo, hi = i * step, min(n, (i + 1) * step)
+        w = None if weights is None else weights[lo:hi]
+        return np.bincount(g[lo:hi], weights=w, minlength=n_groups)
+
+    return sum(_groupby_pool().map(part, range(nt)))
+
+
+def _bincount_many(jobs, n_groups):
+    """``_bincount`` for several ``(group_ids, weights)`` jobs in one pool map,
+    so the columns of one group-by share a single dispatch and wait. Each
+    job's chunk results are summed in chunk order, as ``_bincount`` does."""
+    if not jobs:
+        return []
+    if max(len(g) for g, _ in jobs) < _PARALLEL_GROUPBY_MIN_ROWS:
+        return [np.bincount(g, weights=w, minlength=n_groups) for g, w in jobs]
+    nt = min(8, os.cpu_count() or 4)
+
+    def part(task):
+        j, i = task
+        g, w = jobs[j]
+        step = (len(g) + nt - 1) // nt
+        lo, hi = i * step, min(len(g), (i + 1) * step)
+        return np.bincount(
+            g[lo:hi], weights=None if w is None else w[lo:hi], minlength=n_groups
+        )
+
+    tasks = [(j, i) for j in range(len(jobs)) for i in range(nt)]
+    parts = list(_groupby_pool().map(part, tasks))
+    return [sum(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
+
+
+def _coded_grouped_arrays(input_arrays, group_cols, agg_specs):
+    """Grouped sum/count/mean/nunique for NumPy value columns on first-appearance
+    group codes (eager ``groupby(keys, sort=False)`` semantics: null keys dropped,
+    NaN values skipped). Returns ``(result, reps)`` - result value columns are
+    NumPy and keys are left to the caller to gather at ``reps`` - or None to
+    fall back to the pandas path."""
+    if not agg_specs or not {f for _, _, f in agg_specs} <= _CODED_AGGS:
+        return None
+    values = {}  # columns summed / counted / averaged
+    distinct = {}  # columns counted distinct
+    for _, in_col, func in agg_specs:
+        v = input_arrays.get(in_col)
+        if not isinstance(v, np.ndarray):
+            return None
+        if func in _CODED_DISTINCT_AGGS:
+            if v.dtype.kind not in "iubfOUSMm":
+                return None
+            distinct[in_col] = v
+        else:
+            if v.dtype.kind not in "iubf":
+                return None
+            values[in_col] = v
+    n = len(next(iter({**values, **distinct}.values())))
+    if n == 0:
+        return None
+
+    code_list, n_list = [], []
+    for k in group_cols:
+        res = _first_appearance_key_codes(input_arrays[k], len(group_cols) == 1)
+        if res is None:
+            return None
+        code_list.append(res[0])
+        n_list.append(res[1])
+    combined = _combine_key_codes(code_list, n_list, n)
+    if combined is None:
+        return None
+    gid, n_groups = combined
+    if n_groups == 0:
+        return None
+    valid = gid >= 0
+    all_valid = bool(valid.all())
+
+    if all_valid and (n_groups == 1 or _is_sorted(gid)):
+        # codes in row order (run codes of a sorted key): each group's first
+        # row is where its run starts
+        reps = np.empty(n_groups, dtype=np.int64)
+        reps[0] = 0
+        reps[1:] = np.flatnonzero(gid[1:] != gid[:-1]) + 1
+    else:
+        rows = np.arange(n, dtype=np.int64)
+        reps = np.full(n_groups, n, dtype=np.int64)
+        g_valid = gid if all_valid else gid[valid]
+        r_valid = rows if all_valid else rows[valid]
+        reps[g_valid[::-1]] = r_valid[::-1]  # first row of each group
+
+    # plan every bincount first, then run them all in one pool map
+    jobs: list[tuple[np.ndarray, np.ndarray | None]] = []
+    count_job: dict[str, int] = {}
+    sum_job: dict[str, int] = {}
+    g_all = gid if all_valid else gid[valid]
+    sizes_job = None  # group sizes over non-null keys, shared by NaN-free columns
+    for col, v in values.items():
+        nan = None
+        if v.dtype.kind == "f":
+            nan = np.isnan(v)
+            if not nan.any():
+                nan = None
+        elif v.dtype.kind in "iu":
+            # Python ints: np.abs(int64.min) overflows
+            vmax = max(abs(int(v.min())), abs(int(v.max()))) if len(v) else 0
+            if vmax and vmax * n >= 2**53:  # float accumulation not exact
+                return None
+        if nan is None:
+            g = g_all
+            w = v if all_valid else v[valid]
+            if sizes_job is None:
+                sizes_job = len(jobs)
+                jobs.append((g, None))
+            count_job[col] = sizes_job
+        else:
+            keep = valid & ~nan
+            g, w = gid[keep], v[keep]
+            count_job[col] = len(jobs)
+            jobs.append((g, None))
+        sum_job[col] = len(jobs)
+        jobs.append((g, w.astype(np.float64, copy=False)))
+    results = _bincount_many(jobs, n_groups)
+    as_counts = {j: results[j].astype(np.int64) for j in set(count_job.values())}
+
+    sums: dict[str, np.ndarray] = {}
+    counts: dict[str, np.ndarray] = {}
+    for col, v in values.items():
+        counts[col] = as_counts[count_job[col]]
+        total = results[sum_job[col]]
+        if v.dtype.kind == "b":
+            total = np.rint(total).astype(np.int64)
+        elif v.dtype.kind in "iu":
+            # eager keeps the integer dtype (and wraps, as its kernel does)
+            total = np.rint(total).astype(np.int64).astype(v.dtype)
+        else:
+            total = total.astype(v.dtype, copy=False)
+        sums[col] = total
+
+    nuniques: dict[str, np.ndarray] = {}
+    for col, v in distinct.items():
+        res = _grouped_nunique(gid, valid, *_dense_value_codes(v), n_groups)
+        if res is None:
+            return None
+        nuniques[col] = res
+
+    out: ArrayDict = {}
+    used: set[int] = set()
+    for out_name, in_col, func in agg_specs:
+        if func in _CODED_DISTINCT_AGGS:
+            arr = nuniques[in_col]
+        elif func == "count":
+            arr = counts[in_col]
+        elif func == "sum":
+            arr = sums[in_col]
+        else:  # mean
+            with np.errstate(invalid="ignore", divide="ignore"):
+                arr = sums[in_col] / counts[in_col]
+        # shared buffers (NaN-free counts, a column summed twice) must not
+        # become aliased output columns
+        if id(arr) in used:
+            arr = arr.copy()
+        used.add(id(arr))
+        out[out_name] = arr
+    return out, reps
+
+
+def relevant_storage(storages: set[str]) -> str:
+    """Summarize the storage of a groupby's keys and value columns.
+
+    Returns ``"arrow"`` or ``"numpy"`` when every relevant column shares that
+    format, ``"mixed"`` otherwise (``"numpy"`` when there are none). Storage
+    decides the path: Arrow inputs aggregate in Arrow (acero), NumPy values
+    through the coded group-by, anything else through eager pandas. No column
+    is converted.
     """
-    if not agg_funcs or not all(has_kernel(f"groupby_{f}", "arrow") for f in agg_funcs):
-        return False
-    if agg_funcs & {"n_unique", "nunique"}:
-        # acero count_distinct measured 2.4x slower than the packed-dedup
-        # NumPy kernel on TPC-H q21's 6M-row shape (448 vs 183 ms).
-        return False
-    if "arrow" in relevant_backends:
-        return True
-    return all_numeric
+    if not storages:
+        return "numpy"
+    if len(storages) > 1:
+        return "mixed"
+    return next(iter(storages))
+
+
+# Aggregations the pandas groupby path runs, as pandas names.
+_PANDAS_AGG_NAMES = {
+    "sum": "sum",
+    "mean": "mean",
+    "min": "min",
+    "max": "max",
+    "count": "count",
+    "first": "first",
+    "last": "last",
+    "std": "std",
+    "var": "var",
+    "median": "median",
+    "prod": "prod",
+    "any": "any",
+    "all": "all",
+    "nunique": "nunique",
+    "n_unique": "nunique",
+    "count_distinct": "nunique",
+}
 
 
 def _rebatch_fixed(batches, block_rows: int = 2_000_000):
@@ -622,10 +1021,23 @@ class PhysicalHashAggregate(PhysicalPlan):
     group_by: tuple[Expr, ...]
     agg_exprs: tuple[Expr, ...]
     schema: Schema
-    # Set by the engine's decision layer (engine/decisions.py) at plan
-    # time from the input schema's per-column storage backends; when
-    # None, the runtime relevant-columns logic below decides.
-    planned_backend: str | None = None
+
+    def _relevant_columns(
+        self, group_cols: list[str], agg_specs: list[tuple[str, str, str]]
+    ) -> list[str]:
+        return list(dict.fromkeys(list(group_cols) + [c for _, c, _ in agg_specs]))
+
+    def _schema_storage(
+        self, group_cols: list[str], agg_specs: list[tuple[str, str, str]]
+    ) -> str:
+        """Storage of the relevant columns, from the input schema."""
+        schema = self.input.output_schema
+        if schema is None:
+            return "mixed"
+        names = [
+            c for c in self._relevant_columns(group_cols, agg_specs) if c in schema
+        ]
+        return relevant_storage({schema[c].storage_backend for c in names})
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         # Extract group-by column names and aggregation specs early
@@ -663,52 +1075,31 @@ class PhysicalHashAggregate(PhysicalPlan):
         # Trade-off: Streaming uses less peak memory but has ~2x merge overhead.
         # For data that fits in RAM, non-streaming is faster.
         # For data exceeding RAM, streaming prevents OOM errors.
+        # Streaming partials aggregate in Arrow, so they are only an option
+        # when every relevant column is Arrow-stored.
         if (
             self.input.supports_streaming
             and group_cols
             and self._can_stream_aggregation(agg_specs)
+            and self._schema_storage(group_cols, agg_specs) == "arrow"
         ):
             return self._execute_streaming_aggregation(group_cols, agg_specs, context)
 
         input_arrays = self.input.execute(context)
 
-        # Backend choice. The decision layer (engine/decisions.py) plans
-        # this from the input schema when possible; otherwise fall back
-        # to inspecting the materialized arrays at runtime.
-        #
-        # Either way the rule is the same: decide from the columns this
-        # aggregation actually uses - the group keys and the aggregation
-        # value columns. Unrelated payload columns must not influence
-        # the choice (a previous version fell back to the backend of the
-        # *first* input column, which sent Arrow-string-keyed groupbys
-        # down the NumPy path - factorizing the key through object
-        # arrays, ~5x slower than Arrow's table groupby). Arrow is
-        # preferred when any relevant column is Arrow-backed; string
-        # group keys are exactly where Arrow's hash aggregation wins.
-        if self.planned_backend is not None:
-            backend = self.planned_backend
-        else:
-            value_cols = {col for _, col, _ in agg_specs}
-            relevant_cols = value_cols.union(group_cols or ())
-            present = [c for c in relevant_cols if c in input_arrays]
-            relevant_backends = {get_array_backend(input_arrays[c]) for c in present}
-            all_numeric = bool(present) and all(
-                _array_is_numeric(input_arrays[c]) for c in present
-            )
-            agg_funcs = {f for _, _, f in agg_specs}
-            if groupby_prefers_arrow(relevant_backends, all_numeric, agg_funcs):
-                backend = "arrow"
-            elif relevant_backends:
-                backend = "numpy"
-            else:
-                first_col = next(iter(input_arrays.values()))
-                backend = get_array_backend(first_col)
+        # Storage decides: the relevant columns' own format picks the path.
+        present = [
+            c
+            for c in self._relevant_columns(group_cols, agg_specs)
+            if c in input_arrays
+        ]
+        backend = relevant_storage(
+            {get_array_backend(input_arrays[c]) for c in present}
+        )
 
         if not group_cols:
             # Global aggregation - no grouping keys
-            return self._execute_global_aggregation(
-                input_arrays, agg_specs, backend, context
-            )
+            return self._execute_global_aggregation(input_arrays, agg_specs)
 
         # Grouped aggregation - prefer Arrow table-based groupby for efficiency
         return self._execute_grouped_aggregation(
@@ -719,8 +1110,6 @@ class PhysicalHashAggregate(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         agg_specs: list[tuple[str, str, str]],
-        backend: str,
-        context: ExecutionContext,
     ) -> ArrayDict:
         """Execute aggregation without grouping (global aggregates)."""
 
@@ -745,13 +1134,13 @@ class PhysicalHashAggregate(PhysicalPlan):
                 else:
                     result[output_name] = np.array([value])
             except NotImplementedError:
-                # Fallback for unsupported aggregations
-                if arr_backend == "arrow":
-                    np_arr = arr.to_numpy(zero_copy_only=False)
-                else:
-                    np_arr = arr
-                value = getattr(np, agg_func)(np_arr)
-                result[output_name] = np.array([value])
+                # No kernel for this storage: eager pandas reduces the column.
+                import pandas as pd
+
+                record_fallback(agg_func, f"no {arr_backend} kernel")
+                ser = pd.Series(array_to_pandas(arr), copy=False)
+                value = ser.agg(_PANDAS_AGG_NAMES.get(agg_func, agg_func))
+                result[output_name] = extract_array(pd.Series([value]))
 
         return result
 
@@ -777,50 +1166,117 @@ class PhysicalHashAggregate(PhysicalPlan):
         as regular data columns, mimicking pandas groupby behavior.
         """
 
-        # For Arrow data, prefer the Arrow Table-based groupby path
-        # This handles both single-key and multi-key cases efficiently
-        if backend == "arrow" and has_kernel("group_by", "arrow"):
+        if backend == "arrow":
             if self._can_use_arrow_groupby(agg_specs):
-                # Check if we have nunique - PyArrow's hash_count_distinct is slow
-                # Use pandas Cython path for nunique (6x faster)
-                nunique_aggs = [
-                    spec
-                    for spec in agg_specs
-                    if spec[2] in ("nunique", "n_unique", "count_distinct")
-                ]
-                other_aggs = [
-                    spec
-                    for spec in agg_specs
-                    if spec[2] not in ("nunique", "n_unique", "count_distinct")
-                ]
-
-                if nunique_aggs:
-                    # Hybrid path: pandas Cython for nunique, Arrow for rest
+                # count-distinct: acero's hash_count_distinct is slow; the
+                # hybrid path factorizes in Arrow and counts by codes.
+                if any(spec[2] in _CODED_DISTINCT_AGGS for spec in agg_specs):
                     return self._execute_hybrid_groupby(
-                        input_arrays,
-                        group_cols,
-                        nunique_aggs,
-                        other_aggs,
-                        context,
+                        input_arrays, group_cols, agg_specs, context
                     )
 
                 return self._execute_arrow_table_groupby(
                     input_arrays, group_cols, agg_specs, context
                 )
-
-        # Note: The NumPy path is vectorized and efficient (using factorize +
-        # get_group_index + duplicated + bincount for nunique).
-
-        # For single-key groupby, use optimized single-key kernels
-        # For multi-key, use hash_aggregate kernel
-        if len(group_cols) == 1:
-            return self._execute_single_key_groupby(
-                input_arrays, group_cols[0], agg_specs, backend, context
+            # An aggregation acero lacks (e.g. median): pandas groups the
+            # Arrow columns itself.
+            return self._execute_pandas_groupby(
+                input_arrays, group_cols, agg_specs, context
             )
-        else:
-            return self._execute_multi_key_groupby(
-                input_arrays, group_cols, agg_specs, backend, context
-            )
+
+        if backend == "numpy" and _DIRECT_ADDRESS_GROUPBY:
+            # Dense single-int-key sum/count/mean over high-card groups:
+            # np.bincount on the NumPy columns, NumPy out (docs/Q18_DECOMP.md).
+            try:
+                da = _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs)
+            except Exception:
+                da = None  # any failure must not change results
+            if da is not None:
+                return self._place_group_keys(da, group_cols, context)
+
+        if _CODED_GROUPBY:
+            coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
+            if coded is not None:
+                values, reps = coded
+                from pandas.lazy.physical.join import take_all_columns
+
+                keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
+                return self._place_group_keys({**keys, **values}, group_cols, context)
+
+        # NumPy or mixed storage: pandas' Cython groupby over a zero-copy
+        # frame of the relevant columns (each stays in its own format).
+        return self._execute_pandas_groupby(
+            input_arrays, group_cols, agg_specs, context
+        )
+
+    @staticmethod
+    def _place_group_keys(
+        result: ArrayDict, group_cols: list[str], context: ExecutionContext
+    ) -> ArrayDict:
+        """Move group-key columns to index slots when preserve_index is on."""
+        if not context.preserve_index:
+            return result
+        is_multi = len(group_cols) > 1
+        out: ArrayDict = {}
+        for i, col in enumerate(group_cols):
+            out[index_col_name(i) if is_multi else INDEX_COL_NAME] = result[col]
+        context.index_names = list(group_cols)
+        context.index_is_multi = is_multi
+        for name, arr in result.items():
+            if name not in group_cols:
+                out[name] = arr
+        return out
+
+    def _execute_pandas_groupby(
+        self,
+        input_arrays: ArrayDict,
+        group_cols: list[str],
+        agg_specs: list[tuple[str, str, str]],
+        context: ExecutionContext,
+    ) -> ArrayDict:
+        """
+        Grouped aggregation through pandas' groupby (eager semantics).
+
+        The relevant columns are wrapped zero-copy: NumPy columns aggregate in
+        pandas' Cython kernels, Arrow keys factorize in Arrow, Arrow values
+        aggregate through ``ArrowExtensionArray``'s own groupby. Group order is
+        first appearance and null keys are dropped, as ``df.groupby(keys,
+        sort=False)`` does.
+        """
+        import pandas as pd
+
+        needed = self._relevant_columns(group_cols, agg_specs)
+        storage = relevant_storage(
+            {
+                "arrow"
+                if isinstance(input_arrays[c], (pa.Array, pa.ChunkedArray))
+                else "numpy"
+                for c in needed
+            }
+        )
+        aggs = ",".join(sorted({f for _, _, f in agg_specs}))
+        record_fallback("groupby", f"no {storage} group-by kernel for {aggs}")
+        df = pd.DataFrame(
+            {c: array_to_pandas(input_arrays[c]) for c in needed}, copy=False
+        )
+        named = {}
+        for output_name, col_name, agg_func in agg_specs:
+            func = _PANDAS_AGG_NAMES.get(agg_func)
+            if func is None:
+                raise NotImplementedError(
+                    f"groupby aggregation not supported: {agg_func}"
+                )
+            named[output_name] = (col_name, func)
+        grouped = df.groupby(group_cols, sort=False).agg(**named)
+
+        result: ArrayDict = {}
+        index = grouped.index
+        for i, col in enumerate(group_cols):
+            level = index.get_level_values(i) if len(group_cols) > 1 else index
+            result[col] = extract_array(level)
+        for output_name, _, _ in agg_specs:
+            result[output_name] = extract_array(grouped[output_name])
+        return self._place_group_keys(result, group_cols, context)
 
     def _can_use_arrow_groupby(self, agg_specs: list[tuple[str, str, str]]) -> bool:
         """Check if all aggregations are supported by Arrow's group_by."""
@@ -843,151 +1299,6 @@ class PhysicalHashAggregate(PhysicalPlan):
             "prod",
         }
         return all(agg_func in arrow_supported_aggs for _, _, agg_func in agg_specs)
-
-    def _execute_single_key_groupby(
-        self,
-        input_arrays: ArrayDict,
-        group_col: str,
-        agg_specs: list[tuple[str, str, str]],
-        backend: str,
-        context: ExecutionContext,
-    ) -> ArrayDict:
-        """Execute single-key groupby using optimized kernels."""
-
-        key_arr = input_arrays[group_col]
-        result: ArrayDict = {}
-        unique_keys = None
-
-        # Ensure arrays match the expected backend
-        if backend == "numpy":
-            key_arr = ensure_backend(key_arr, "numpy")
-        elif backend == "arrow":
-            key_arr = ensure_backend(key_arr, "arrow")
-
-        for output_name, col_name, agg_func in agg_specs:
-            value_arr = input_arrays[col_name]
-
-            # Ensure value array matches backend
-            if backend == "numpy":
-                value_arr = ensure_backend(value_arr, "numpy")
-            elif backend == "arrow":
-                value_arr = ensure_backend(value_arr, "arrow")
-
-            kernel_name = f"groupby_{agg_func}"
-
-            if has_kernel(kernel_name, backend):
-                keys, values = dispatch_kernel(kernel_name, backend, key_arr, value_arr)
-                if unique_keys is None:
-                    unique_keys = keys
-                result[output_name] = values
-            else:
-                # Fallback to numpy if kernel not available
-                np_keys = ensure_backend(key_arr, "numpy")
-                np_values = ensure_backend(value_arr, "numpy")
-
-                kernel_name_np = f"groupby_{agg_func}"
-                if has_kernel(kernel_name_np, "numpy"):
-                    keys, values = dispatch_kernel(
-                        kernel_name_np, "numpy", np_keys, np_values
-                    )
-                    if unique_keys is None:
-                        if backend == "arrow":
-                            unique_keys = pa.array(keys)
-                        else:
-                            unique_keys = keys
-                    if backend == "arrow":
-                        result[output_name] = pa.array(values)
-                    else:
-                        result[output_name] = values
-                else:
-                    raise NotImplementedError(
-                        f"No kernel for groupby_{agg_func} in {backend} or numpy"
-                    )
-
-        # Store group key - either as index column or data column
-        # When preserve_index=True, group keys become the index (pandas-style)
-        ordered_result: ArrayDict = {}
-
-        if context.preserve_index:
-            # Store group key as index column for index reconstruction
-            ordered_result[INDEX_COL_NAME] = unique_keys
-            context.index_names = [group_col]
-            context.index_is_multi = False
-        else:
-            # Default: store as regular data column
-            ordered_result[group_col] = unique_keys
-
-        ordered_result.update(result)
-
-        return ordered_result
-
-    def _execute_multi_key_groupby(
-        self,
-        input_arrays: ArrayDict,
-        group_cols: list[str],
-        agg_specs: list[tuple[str, str, str]],
-        backend: str,
-        context: ExecutionContext,
-    ) -> ArrayDict:
-        """Execute multi-key groupby using hash_aggregate kernel."""
-
-        if backend == "arrow" and has_kernel("group_by", "arrow"):
-            # Use Arrow's native table-based group_by
-            return self._execute_arrow_table_groupby(
-                input_arrays, group_cols, agg_specs, context
-            )
-
-        # Fallback to hash_aggregate kernel
-        key_arrays = [input_arrays[col] for col in group_cols]
-        value_arrays = [input_arrays[spec[1]] for spec in agg_specs]
-        agg_funcs = [spec[2] for spec in agg_specs]
-
-        # Ensure arrays match the expected backend
-        if backend == "numpy":
-            key_arrays = [ensure_backend(arr, "numpy") for arr in key_arrays]
-            value_arrays = [ensure_backend(arr, "numpy") for arr in value_arrays]
-        elif backend == "arrow":
-            key_arrays = [ensure_backend(arr, "arrow") for arr in key_arrays]
-            value_arrays = [ensure_backend(arr, "arrow") for arr in value_arrays]
-
-        if has_kernel("hash_aggregate", backend):
-            result_keys, result_values = dispatch_kernel(
-                "hash_aggregate", backend, key_arrays, value_arrays, agg_funcs
-            )
-        else:
-            # Convert to numpy and use numpy kernel
-            np_keys = [ensure_backend(arr, "numpy") for arr in key_arrays]
-            np_values = [ensure_backend(arr, "numpy") for arr in value_arrays]
-
-            result_keys, result_values = dispatch_kernel(
-                "hash_aggregate", "numpy", np_keys, np_values, agg_funcs
-            )
-
-            if backend == "arrow":
-                result_keys = [pa.array(k) for k in result_keys]
-                result_values = [pa.array(v) for v in result_values]
-
-        # Build result dict
-        result: ArrayDict = {}
-
-        if context.preserve_index:
-            # Store group keys as index columns for index reconstruction
-            is_multi = len(group_cols) > 1
-            for i, (col, arr) in enumerate(zip(group_cols, result_keys, strict=False)):
-                # Use INDEX_COL_NAME for single key, index_col_name(i) for multi-key
-                idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
-                result[idx_col] = arr
-            context.index_names = list(group_cols)
-            context.index_is_multi = is_multi
-        else:
-            # Default: store as regular data columns
-            for col, arr in zip(group_cols, result_keys, strict=False):
-                result[col] = arr
-
-        for (output_name, _, _), arr in zip(agg_specs, result_values, strict=False):
-            result[output_name] = arr
-
-        return result
 
     @staticmethod
     def _string_key_bytes(input_arrays: ArrayDict, group_cols: list[str]) -> int:
@@ -1118,34 +1429,14 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         # Build Arrow table from arrays (excluding index columns)
         if self._string_key_bytes(input_arrays, group_cols) >= 1_500_000_000:
-            return self._execute_multi_key_groupby(
-                input_arrays, group_cols, agg_specs, "numpy", context
+            return self._execute_pandas_groupby(
+                input_arrays, group_cols, agg_specs, context
             )
 
-        # Numpy-native direct-address fast path: a single bounded int key with
-        # sum/count/mean over high-card groups accumulates via np.bincount on the
-        # numpy input columns directly, with no Arrow<->numpy round-trip on the
-        # (large) input — only the small grouped output is built as Arrow. Beats
-        # the partition-parallel arrow path ~1.5x on q18's inner group; falls
-        # through (None) for any unsupported key/agg/range (docs/Q18_DECOMP.md).
-        if _DIRECT_ADDRESS_GROUPBY:
-            try:
-                da = _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs)
-            except Exception:
-                da = None  # any failure must not change results
-            if da is not None:
-                gcol = group_cols[0]
-                if context.preserve_index:
-                    context.index_names = list(group_cols)
-                    context.index_is_multi = False
-                    return {
-                        INDEX_COL_NAME: da[gcol],
-                        **{name: arr for name, arr in da.items() if name != gcol},
-                    }
-                return dict(da)
-
-        columns = {k: v for k, v in input_arrays.items() if not is_index_col(k)}
-        table = pa.table(columns)
+        # Only the relevant (all Arrow-stored) columns enter the table.
+        table = pa.table(
+            {c: input_arrays[c] for c in self._relevant_columns(group_cols, agg_specs)}
+        )
 
         # Execute groupby using Arrow's native group_by (single-threaded), or the
         # parallel partitioned path on large high-cardinality inputs.
@@ -1198,165 +1489,91 @@ class PhysicalHashAggregate(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         group_cols: list[str],
-        nunique_aggs: list[tuple[str, str, str]],
-        other_aggs: list[tuple[str, str, str]],
+        agg_specs: list[tuple[str, str, str]],
         context: ExecutionContext,
     ) -> ArrayDict:
+        """All-Arrow group-by with count-distinct aggregations.
+
+        acero's ``hash_count_distinct`` is slow, so the keys are factorized in
+        Arrow into first-appearance group ids (selection data) and each
+        distinct count comes from (group, value-code) pairs. The other
+        aggregations run in acero keyed by the group id and are reordered by
+        it. Null keys are dropped and groups come in first-appearance order,
+        as eager ``groupby(keys, sort=False)``. Falls back to acero for keys
+        or values the codes cannot represent (float, dictionary keys).
         """
-        Execute groupby with hybrid approach: pandas Cython for nunique, Arrow for rest.
-
-        PyArrow's hash_count_distinct is ~6x slower than pandas' Cython-based
-        approach using factorize + get_group_index + duplicated + bincount.
-        This method uses pandas internals for nunique aggregations while
-        leveraging Arrow's efficient hash aggregation for other operations.
-
-        Parameters
-        ----------
-        input_arrays : ArrayDict
-            Input arrays including group columns and value columns.
-        group_cols : list[str]
-            Column names to group by.
-        nunique_aggs : list[tuple[str, str, str]]
-            Aggregation specs for nunique: (output_name, input_col, agg_func)
-        other_aggs : list[tuple[str, str, str]]
-            Aggregation specs for non-nunique operations.
-        context : ExecutionContext
-            Execution context with settings like preserve_index.
-
-        Returns
-        -------
-        ArrayDict
-            Result with group keys and all aggregated values.
-        """
-
-        def _factorize(arr):
-            """Factorize array using appropriate backend, returning NumPy codes."""
-            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                codes, uniques, n_uniques = dispatch_kernel("factorize", "arrow", arr)
-                # Convert Arrow codes to NumPy for downstream indexing operations
-                return codes.to_numpy(), uniques, n_uniques
-            else:
-                if hasattr(arr, "to_numpy"):
-                    arr = arr.to_numpy(zero_copy_only=False)
-                else:
-                    arr = np.asarray(arr)
-                return dispatch_kernel("factorize", "numpy", arr)
-
-        result: ArrayDict = {}
-
-        # Step 1: Factorize group keys to get group codes
-        # For single key, factorize directly; for multi-key, create compound index
-        if len(group_cols) == 1:
-            group_arr = input_arrays[group_cols[0]]
-            group_codes, group_uniques, n_groups = _factorize(group_arr)
-            # Convert numpy uniques to arrow for consistency
-            if not isinstance(group_uniques, pa.Array):
-                group_uniques_arrow = pa.array(group_uniques)
-            else:
-                group_uniques_arrow = group_uniques
-        else:
-            # Multi-key: factorize each key and create compound group index
-            key_codes_list = []
-            shapes = []
-
-            for col in group_cols:
-                arr = input_arrays[col]
-                codes, _, n_unique = _factorize(arr)
-                key_codes_list.append(codes)
-                shapes.append(n_unique)
-
-            # Create compound group index
-            group_codes = dispatch_kernel(
-                "get_group_index", "numpy", key_codes_list, tuple(shapes)
-            )
-
-            # Re-factorize to get contiguous group codes
-            group_codes, _, n_groups = dispatch_kernel(
-                "factorize", "numpy", group_codes
-            )
-
-            # Note: group_uniques_arrow not set for multi-key case
-            # We handle this in the else branch below
-
-        # Step 2: Compute nunique for each nunique aggregation
-        for output_name, col_name, _ in nunique_aggs:
-            value_arr = input_arrays[col_name]
-            value_codes, _, n_values = _factorize(value_arr)
-
-            # Create compound (group, value) index
-            compound_index = dispatch_kernel(
-                "get_group_index",
-                "numpy",
-                [group_codes, value_codes],
-                (n_groups, n_values),
-            )
-
-            # Find duplicates using Cython hash table
-            is_dup = dispatch_kernel("duplicated", "numpy", compound_index)
-
-            # Count unique values per group
-            nunique_result = np.bincount(
-                group_codes[~is_dup], minlength=n_groups
-            ).astype(np.int64)
-
-            result[output_name] = pa.array(nunique_result)
-
-        # Step 3: Execute other aggregations with Arrow (if any)
-        if other_aggs:
-            # Build Arrow table
-            columns = {k: v for k, v in input_arrays.items() if not is_index_col(k)}
-            table = pa.table(columns)
-
-            # Execute groupby for non-nunique aggregations
-            other_result_table = dispatch_kernel(
-                "group_by", "arrow", table, group_cols, other_aggs
-            )
-
-            # Extract results
-            for output_name, _, _ in other_aggs:
-                chunked = other_result_table.column(output_name)
-                if isinstance(chunked, pa.ChunkedArray):
-                    result[output_name] = chunked.combine_chunks()
-                else:
-                    result[output_name] = chunked
-
-            # Use group keys from Arrow result (guaranteed same order)
-            if context.preserve_index:
-                is_multi = len(group_cols) > 1
-                for i, col in enumerate(group_cols):
-                    chunked = other_result_table.column(col)
-                    idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
-                    if isinstance(chunked, pa.ChunkedArray):
-                        result[idx_col] = chunked.combine_chunks()
-                    else:
-                        result[idx_col] = chunked
-                context.index_names = list(group_cols)
-                context.index_is_multi = is_multi
-            else:
-                for col in group_cols:
-                    chunked = other_result_table.column(col)
-                    if isinstance(chunked, pa.ChunkedArray):
-                        result[col] = chunked.combine_chunks()
-                    else:
-                        result[col] = chunked
-        # Only nunique aggregations - add group keys from our factorization
-        elif len(group_cols) == 1:
-            if context.preserve_index:
-                result[INDEX_COL_NAME] = group_uniques_arrow
-                context.index_names = list(group_cols)
-                context.index_is_multi = False
-            else:
-                result[group_cols[0]] = group_uniques_arrow
-        else:
-            # Multi-key: need to reconstruct unique key combinations
-            # This is a fallback - in practice, mixed aggs are common
-            # For pure nunique multi-key, fall back to Arrow path
-            # (slower but correct)
+        n = len(input_arrays[group_cols[0]])
+        code_list, n_list = [], []
+        for k in group_cols:
+            res = _first_appearance_key_codes(input_arrays[k], len(group_cols) == 1)
+            if res is None:
+                break
+            code_list.append(res[0])
+            n_list.append(res[1])
+        combined = (
+            _combine_key_codes(code_list, n_list, n)
+            if len(code_list) == len(group_cols) and n
+            else None
+        )
+        distinct = [s for s in agg_specs if s[2] in _CODED_DISTINCT_AGGS]
+        value_codes = {}
+        if combined is not None:
+            for _, col_name, _ in distinct:
+                if col_name in value_codes:
+                    continue
+                arr = input_arrays[col_name]
+                vc = (
+                    _arrow_value_codes(arr)
+                    if isinstance(arr, (pa.Array, pa.ChunkedArray))
+                    else _dense_value_codes(arr)
+                )
+                if vc is None:
+                    combined = None
+                    break
+                value_codes[col_name] = vc
+        if combined is None or combined[1] == 0:
             return self._execute_arrow_table_groupby(
-                input_arrays, group_cols, nunique_aggs, context
+                input_arrays, group_cols, agg_specs, context
             )
+        gid, n_groups = combined
+        valid = gid >= 0
+        all_valid = bool(valid.all())
 
-        return result
+        rows = np.arange(n, dtype=np.int64)
+        reps = np.full(n_groups, n, dtype=np.int64)
+        g_valid = gid if all_valid else gid[valid]
+        r_valid = rows if all_valid else rows[valid]
+        reps[g_valid[::-1]] = r_valid[::-1]  # first row of each group
+
+        values: ArrayDict = {}
+        for out_name, col_name, _ in distinct:
+            res = _grouped_nunique(gid, valid, *value_codes[col_name], n_groups)
+            if res is None:
+                return self._execute_arrow_table_groupby(
+                    input_arrays, group_cols, agg_specs, context
+                )
+            values[out_name] = res
+
+        other = [s for s in agg_specs if s[2] not in _CODED_DISTINCT_AGGS]
+        if other:
+            cols = {"__gid__": selection_to_arrow(gid)}
+            for _, col_name, _ in other:
+                cols[col_name] = input_arrays[col_name]
+            table = pa.table(cols)
+            if not all_valid:
+                table = table.filter(selection_to_arrow(valid))
+            grouped = dispatch_kernel("group_by", "arrow", table, ["__gid__"], other)
+            grouped = grouped.take(pc.sort_indices(grouped.column("__gid__")))
+            for out_name, _, _ in other:
+                values[out_name] = grouped.column(out_name)
+
+        from pandas.lazy.physical.join import take_all_columns
+
+        keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
+        result: ArrayDict = dict(keys)
+        for out_name, _, _ in agg_specs:  # eager's column order
+            result[out_name] = values[out_name]
+        return self._place_group_keys(result, group_cols, context)
 
     # =========================================================================
     # Streaming Aggregation (v2) - Array-based, uses optimized kernels
@@ -1383,7 +1600,10 @@ class PhysicalHashAggregate(PhysicalPlan):
                 specs.append((extract_output_name(expr), ir.args[0].name, ir.function))
             else:
                 return False  # non-simple agg: streaming would drop it
-        return self._can_stream_aggregation(specs)
+        return (
+            self._can_stream_aggregation(specs)
+            and self._schema_storage(group_cols, specs) == "arrow"
+        )
 
     def partial_aggregate_batch(self, batch: ArrayDict) -> ArrayDict:
         """Phase-1 partial aggregation of one morsel (G4 worker-side).
@@ -1405,9 +1625,12 @@ class PhysicalHashAggregate(PhysicalPlan):
                 batch_specs.append((f"__count_{output_name}__", col_name, "count"))
             else:
                 batch_specs.append((output_name, col_name, agg_func))
-        columns = {k: v for k, v in batch.items() if not is_index_col(k)}
         table = dispatch_kernel(
-            "group_by", "arrow", pa.table(columns), group_cols, batch_specs
+            "group_by",
+            "arrow",
+            self._arrow_batch_table(batch, group_cols, agg_specs),
+            group_cols,
+            batch_specs,
         )
         return {name: table.column(name) for name in table.column_names}
 
@@ -1430,6 +1653,25 @@ class PhysicalHashAggregate(PhysicalPlan):
         """
         mergeable_aggs = set(_STREAMING_MERGE_FUNCS.keys()) | {"mean"}
         return all(agg_func in mergeable_aggs for _, _, agg_func in agg_specs)
+
+    def _arrow_batch_table(
+        self,
+        batch: ArrayDict,
+        group_cols: list[str],
+        agg_specs: list[tuple[str, str, str]],
+    ) -> pa.Table:
+        """The relevant columns of a streamed batch as an Arrow table.
+
+        Streaming is planned only for all-Arrow inputs (from the schema); a
+        NumPy column here means the schema and the data disagree, so it is
+        converted through the ledger, where tests flag it as a defect.
+        """
+        return pa.table(
+            {
+                c: to_arrow(batch[c])
+                for c in self._relevant_columns(group_cols, agg_specs)
+            }
+        )
 
     def _execute_streaming_aggregation(
         self,
@@ -1504,9 +1746,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             if len(first_arr) == 0:
                 continue
 
-            # Build Arrow table from batch (exclude index columns)
-            columns = {k: v for k, v in batch.items() if not is_index_col(k)}
-            batch_table = pa.table(columns)
+            batch_table = self._arrow_batch_table(batch, group_cols, agg_specs)
 
             # Aggregate this batch using Arrow's optimized group_by
             partial = dispatch_kernel(
@@ -1526,8 +1766,17 @@ class PhysicalHashAggregate(PhysicalPlan):
                 and partial.num_rows * 2 > len(first_arr)
             ):
                 arrays = self.input.execute(context)
+                present = [
+                    c
+                    for c in self._relevant_columns(group_cols, agg_specs)
+                    if c in arrays
+                ]
                 return self._execute_grouped_aggregation(
-                    arrays, group_cols, agg_specs, "arrow", context
+                    arrays,
+                    group_cols,
+                    agg_specs,
+                    relevant_storage({get_array_backend(arrays[c]) for c in present}),
+                    context,
                 )
             partial_tables.append(partial)
 
@@ -1647,21 +1896,26 @@ class PhysicalHashAggregate(PhysicalPlan):
     ) -> ArrayDict:
         """Create empty result for aggregation with no input rows."""
 
+        from pandas.lazy.physical.base import empty_schema_arrays
+
+        # zero-row arrays in the output schema's storage
+        empty = empty_schema_arrays(self.schema)
+        missing = np.array([], dtype=object)
         result: ArrayDict = {}
 
         if context.preserve_index:
             is_multi = len(group_cols) > 1
             for i, col in enumerate(group_cols):
                 idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
-                result[idx_col] = pa.array([])
+                result[idx_col] = empty.get(col, missing)
             context.index_names = list(group_cols)
             context.index_is_multi = is_multi
         else:
             for col in group_cols:
-                result[col] = pa.array([])
+                result[col] = empty.get(col, missing)
 
         for output_name, _, _ in agg_specs:
-            result[output_name] = pa.array([])
+            result[output_name] = empty.get(output_name, missing)
 
         return result
 

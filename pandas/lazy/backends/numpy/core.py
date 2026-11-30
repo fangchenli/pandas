@@ -5,16 +5,21 @@ This module contains basic operations:
 - Arithmetic: add, subtract, multiply, divide, etc.
 - Comparison: equal, not_equal, less, greater, etc.
 - Logical: and, or, invert
-- Null handling: is_null, is_not_null, fill_null
+- Null handling: is_null, is_not_null, fill_null, coalesce
 - Aggregation: sum, mean, min, max, count, std, var
 - Filter, sort, take, unique operations
 - Cast/type conversion
 - If-else / where operations
 """
 
+import operator
+
 import numpy as np
 
-from pandas.lazy.backends import register_kernel
+from pandas.lazy.backends import (
+    KernelUnavailable,
+    register_kernel,
+)
 from pandas.lazy.backends._bottleneck import (
     bn,
     use_bottleneck,
@@ -94,10 +99,38 @@ def numpy_abs(arr: np.ndarray) -> np.ndarray:
 # =============================================================================
 
 
+_REFLECTED = {
+    operator.eq: operator.eq,
+    operator.ne: operator.ne,
+    operator.lt: operator.gt,
+    operator.le: operator.ge,
+    operator.gt: operator.lt,
+    operator.ge: operator.le,
+}
+
+
+def _compare(op, left, right) -> np.ndarray:
+    """``op(left, right)``; an object operand compares as eager compares it.
+
+    NumPy's object comparison calls each element's operator, which raises for
+    ``None < "b"``; eager's object comparison (``comparison_op``) makes a
+    missing value compare False (``!=``: True).
+    """
+    if isinstance(left, np.ndarray) and left.dtype == object:
+        from pandas.core.ops.array_ops import comparison_op
+
+        return comparison_op(left, right, op)
+    if isinstance(right, np.ndarray) and right.dtype == object:
+        from pandas.core.ops.array_ops import comparison_op
+
+        return comparison_op(right, left, _REFLECTED[op])
+    return op(left, right)
+
+
 @register_kernel("equal", "numpy")
 def numpy_equal(left: np.ndarray, right: np.ndarray | float | int | str) -> np.ndarray:
     """Check equality."""
-    return np.equal(left, right)
+    return _compare(operator.eq, left, right)
 
 
 @register_kernel("not_equal", "numpy")
@@ -105,25 +138,25 @@ def numpy_not_equal(
     left: np.ndarray, right: np.ndarray | float | int | str
 ) -> np.ndarray:
     """Check inequality."""
-    return np.not_equal(left, right)
+    return _compare(operator.ne, left, right)
 
 
 @register_kernel("less", "numpy")
 def numpy_less(left: np.ndarray, right: np.ndarray | float | int) -> np.ndarray:
     """Check less than."""
-    return np.less(left, right)
+    return _compare(operator.lt, left, right)
 
 
 @register_kernel("less_equal", "numpy")
 def numpy_less_equal(left: np.ndarray, right: np.ndarray | float | int) -> np.ndarray:
     """Check less than or equal."""
-    return np.less_equal(left, right)
+    return _compare(operator.le, left, right)
 
 
 @register_kernel("greater", "numpy")
 def numpy_greater(left: np.ndarray, right: np.ndarray | float | int) -> np.ndarray:
     """Check greater than."""
-    return np.greater(left, right)
+    return _compare(operator.gt, left, right)
 
 
 @register_kernel("greater_equal", "numpy")
@@ -131,7 +164,7 @@ def numpy_greater_equal(
     left: np.ndarray, right: np.ndarray | float | int
 ) -> np.ndarray:
     """Check greater than or equal."""
-    return np.greater_equal(left, right)
+    return _compare(operator.ge, left, right)
 
 
 # =============================================================================
@@ -162,17 +195,55 @@ def numpy_invert(arr: np.ndarray) -> np.ndarray:
 # =============================================================================
 
 
+@register_kernel("coalesce", "numpy")
+def numpy_coalesce(*args):
+    """The first non-missing value per row, as ``pc.coalesce``.
+
+    Missing is NaN/NaT/None (``numpy_is_null``); NumPy int and bool arrays
+    have no missing values, so they end the search. A fill that would change
+    the first array's dtype (a str fill of a float column) is left to eager.
+    """
+    import pandas as pd
+
+    result = None
+    missing = None
+    for arg in args:
+        if not isinstance(arg, np.ndarray) and (
+            hasattr(arg, "__arrow_c_array__") or hasattr(arg, "__arrow_c_stream__")
+        ):
+            raise KernelUnavailable("coalesce of NumPy and Arrow operands")
+        if result is None:
+            if isinstance(arg, np.ndarray):
+                result = arg
+                missing = numpy_is_null(arg)
+            elif not pd.isna(arg):
+                # a non-missing scalar before any column: every row takes it
+                return arg
+            continue
+        if not missing.any():
+            break
+        filled = np.where(missing, arg, result)
+        if filled.dtype != result.dtype:
+            raise KernelUnavailable(
+                f"coalesce would change {result.dtype} to {filled.dtype}"
+            )
+        result = filled
+        missing = numpy_is_null(result)
+    return result
+
+
 @register_kernel("is_null", "numpy")
 def numpy_is_null(arr: np.ndarray) -> np.ndarray:
     """Check for null/NaN values."""
-    # Handle both numeric NaN and object None
+    # NaN, NaT, and object None / NaN / NaT / pd.NA, as eager ``isna``
     if arr.dtype.kind in ("f", "c"):  # float or complex
         return np.isnan(arr)
+    elif arr.dtype.kind in ("m", "M"):
+        return np.isnat(arr)
     elif arr.dtype.kind == "O":  # object
-        return np.array(
-            [x is None or (isinstance(x, float) and np.isnan(x)) for x in arr],
-            dtype=bool,
-        )
+        import pandas as pd
+
+        return pd.isna(arr)
     else:
         # Integer and other types don't have NaN
         return np.zeros(len(arr), dtype=bool)
@@ -678,34 +749,56 @@ def numpy_sort_indices(
     np.ndarray
         Indices that would sort the array.
     """
-    # Handle NaN placement for float arrays
-    if arr.dtype.kind in ("f", "c"):
+    # Missing values (NaN, NaT, None) go to one end in their original order,
+    # in either direction, as eager ``sort_values(na_position=...)`` does;
+    # they must not take part in the value sort (NaT compares as int64 min,
+    # and object comparisons with NaT/None are undefined).
+    missing = _sort_missing_mask(arr)
+    if missing is None:
+        return _stable_order(_sortable_values(arr), descending)
+    valid_idx = np.flatnonzero(~missing)
+    order = valid_idx[_stable_order(_sortable_values(arr[valid_idx]), descending)]
+    missing_idx = np.flatnonzero(missing)
+    if null_placement == "at_end":
+        return np.concatenate([order, missing_idx])
+    return np.concatenate([missing_idx, order])
+
+
+def _sort_missing_mask(arr: np.ndarray) -> np.ndarray | None:
+    """Mask of NaN / NaT / None entries, or None when there are none."""
+    kind = arr.dtype.kind
+    if kind in "fc":
         mask = np.isnan(arr)
-        has_nan = np.any(mask)
-    else:
-        has_nan = False
+    elif kind in "mM":
+        mask = np.isnat(arr)
+    elif kind == "O":
+        import pandas as pd
 
-    if has_nan:
-        # Create a copy for sorting with NaN replaced
-        sort_arr = arr.copy()
-        if null_placement == "at_end":
-            fill_val = np.inf if not descending else -np.inf
-        else:  # at_start
-            fill_val = -np.inf if not descending else np.inf
-        sort_arr[mask] = fill_val
+        mask = pd.isna(arr)
     else:
-        sort_arr = arr
+        return None
+    return mask if mask.any() else None
 
+
+def _sortable_values(arr: np.ndarray) -> np.ndarray:
+    """``arr`` (no missing values) in a form ``_argsort`` orders correctly:
+    object values become sorted factorize codes."""
+    if arr.dtype.kind == "O":
+        import pandas as pd
+
+        codes, _ = pd.factorize(arr, sort=True)
+        return codes
+    return arr
+
+
+def _stable_order(values: np.ndarray, descending: bool) -> np.ndarray:
     if descending:
         # Stable descending: a plain indices[::-1] would reverse the
         # order of tied rows. Stable-argsort the reversed view and map
         # positions back; ties keep their original relative order.
-        n = len(sort_arr)
-        indices = (n - 1 - _argsort(sort_arr[::-1]))[::-1]
-    else:
-        indices = _argsort(sort_arr)
-
-    return indices
+        n = len(values)
+        return (n - 1 - _argsort(values[::-1]))[::-1]
+    return _argsort(values)
 
 
 @register_kernel("array_sort_indices", "numpy")
@@ -897,7 +990,7 @@ def numpy_rank(
     ascending: bool = True,
 ) -> np.ndarray:
     """
-    Compute numerical rank of each element.
+    Rank each element as eager ``Series.rank`` ranks a NumPy column.
 
     Parameters
     ----------
@@ -911,25 +1004,17 @@ def numpy_rank(
     Returns
     -------
     np.ndarray
-        Ranks as float64 array.
+        1-based ranks as float64; a missing value (NaN, NaT, None) stays NaN.
     """
-    from scipy import stats as scipy_stats
+    from pandas.core.algorithms import rank
 
-    if not ascending:
-        arr = -arr
+    return rank(arr, method=method, ascending=ascending)
 
-    if method == "min":
-        ranks = scipy_stats.rankdata(arr, method="min")
-    elif method == "max":
-        ranks = scipy_stats.rankdata(arr, method="max")
-    elif method == "first":
-        ranks = scipy_stats.rankdata(arr, method="ordinal")
-    elif method == "dense":
-        ranks = scipy_stats.rankdata(arr, method="dense")
-    else:  # average
-        ranks = scipy_stats.rankdata(arr, method="average")
 
-    return ranks
+@register_kernel("dense_rank", "numpy")
+def numpy_dense_rank(arr: np.ndarray) -> np.ndarray:
+    """Dense rank (no gaps) as eager ``Series.rank(method="dense")``."""
+    return numpy_rank(arr, method="dense")
 
 
 @register_kernel("argpartition", "numpy")
@@ -981,26 +1066,26 @@ def numpy_select_k(
     Returns
     -------
     np.ndarray
-        Indices of selected elements (sorted by value).
+        Indices of selected elements (sorted by value), as a stable sort
+        followed by ``[:k]`` gives them: tied rows keep their input order, and
+        a tie at the k-th place keeps the earliest rows.
     """
-    if k >= len(arr):
-        indices = np.argsort(arr)
-        if order == "descending":
-            indices = indices[::-1]
-        return indices
+    if k <= 0:
+        return np.array([], dtype=np.intp)
+    if k >= len(arr) or arr.dtype.kind == "O" or _sort_missing_mask(arr) is not None:
+        # missing values must go last in either direction: the full sort
+        # places them; argpartition would treat NaN as largest
+        return numpy_sort_indices(arr, descending=order == "descending")[:k]
 
-    if order == "ascending":
-        # k smallest
-        partitioned_indices = np.argpartition(arr, k)[:k]
-        # Sort the k indices by their values
-        sorted_order = np.argsort(arr[partitioned_indices])
-        return partitioned_indices[sorted_order]
-    else:
-        # k largest
-        partitioned_indices = np.argpartition(arr, -k)[-k:]
-        # Sort in descending order
-        sorted_order = np.argsort(arr[partitioned_indices])[::-1]
-        return partitioned_indices[sorted_order]
+    descending = order == "descending"
+    # the k-th value in the requested order; partition leaves ties unordered,
+    # so the rows are chosen by comparison with it, in position order
+    kth = len(arr) - k if descending else k - 1
+    boundary = np.partition(arr, kth)[kth]
+    better = np.flatnonzero(arr > boundary if descending else arr < boundary)
+    ties = np.flatnonzero(arr == boundary)[: k - len(better)]
+    selected = np.sort(np.concatenate([better, ties]))
+    return selected[_stable_order(arr[selected], descending)]
 
 
 # =============================================================================

@@ -32,7 +32,6 @@ from typing import TYPE_CHECKING
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalConcat,
-    PhysicalConvert,
     PhysicalCSVScan,
     PhysicalFilter,
     PhysicalFusedFilterAgg,
@@ -66,7 +65,6 @@ STREAMING_TYPES = (
     PhysicalProject,
     PhysicalFusedPipeline,
     PhysicalLimit,
-    PhysicalConvert,
     PhysicalMaterialize,
 )
 
@@ -395,7 +393,14 @@ class PipelineExecutor:
                 batches = list(node.execute_batches(ctx))
                 from pandas.lazy.engine.parallel import concat_morsel_results
 
-                arrays = concat_morsel_results(batches) if batches else {}
+                if batches:
+                    arrays = concat_morsel_results(batches)
+                else:
+                    # an empty result keeps its columns (a scan filtered to
+                    # nothing, or a limit of 0)
+                    from pandas.lazy.physical.base import empty_schema_arrays
+
+                    arrays = empty_schema_arrays(node.output_schema)
             else:
                 if pipeline.source_node is not None:
                     arrays = pipeline.source_node.execute(ctx)

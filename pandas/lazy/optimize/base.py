@@ -29,7 +29,6 @@ def _dispatch_table() -> dict[type, str]:
         from pandas.lazy.plan import (
             Aggregate,
             Concat,
-            Convert,
             DataFrameSource,
             Distinct,
             Filter,
@@ -54,7 +53,6 @@ def _dispatch_table() -> dict[type, str]:
             GroupByHead: "visit_group_by_head",
             Join: "visit_join",
             TopK: "visit_topk",
-            Convert: "visit_convert",
             SetIndex: "visit_set_index",
             ResetIndex: "visit_reset_index",
             Concat: "visit_concat",
@@ -149,7 +147,7 @@ class PlanVisitor(OptimizationPass):
         # resolves the (possibly subclass-overridden) visit_* method at runtime.
         method = _dispatch_table().get(type(plan))
         if method is None:
-            return self._visit_default(plan)  # Convert / unknown
+            return self._visit_default(plan)  # unknown node type
         return getattr(self, method)(plan)
 
     def _visit_default(self, plan: LogicalPlan) -> LogicalPlan:
@@ -158,10 +156,6 @@ class PlanVisitor(OptimizationPass):
 
         Tries to handle nodes with standard children() interface.
         """
-        from pandas.lazy.plan import Convert
-
-        if isinstance(plan, Convert):
-            return self.visit_convert(plan)
         return plan
 
     # ==========================================================================
@@ -262,15 +256,6 @@ class PlanVisitor(OptimizationPass):
             return TopK(new_input, plan.k, plan.by, plan.descending)
         return plan
 
-    def visit_convert(self, plan) -> LogicalPlan:
-        """Visit a Convert node. Default: recurse into input."""
-        new_input = self.visit(plan.input)
-        if new_input is not plan.input:
-            from pandas.lazy.plan import Convert
-
-            return Convert(new_input, plan.target_backend)
-        return plan
-
     def visit_set_index(self, plan) -> LogicalPlan:
         """Visit a SetIndex node. Default: recurse into input."""
         new_input = self.visit(plan.input)
@@ -339,15 +324,10 @@ class Optimizer:
         10. DeadCodeElimination - After structural rewrites to remove no-ops
             introduced by earlier passes (e.g., identity projections from CSE)
 
-        Phase 5 - Backend selection:
-        11. EngineSelection - Analyze backend requirements, insert Convert nodes
-        12. ConversionElimination - Remove redundant/unnecessary conversions
+        There is no backend-selection phase: storage decides which kernels
+        run, so no pass inserts NumPy <-> Arrow conversions.
         """
         # Import here to avoid circular imports
-        from pandas.lazy.optimize.engine import (
-            ConversionElimination,
-            EngineSelection,
-        )
         from pandas.lazy.optimize.join_reorder import JoinReorder
         from pandas.lazy.optimize.passes import (
             AggregatePushdown,
@@ -396,9 +376,6 @@ class Optimizer:
             # Phase 4: Structural cleanups
             CommonSubexpressionElimination(),
             DeadCodeElimination(),
-            # Phase 5: Backend selection
-            EngineSelection(),
-            ConversionElimination(),
         ]
         return passes
 

@@ -11,9 +11,9 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_index_col,
@@ -193,11 +193,8 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 evaluator = ArrayEvaluator(current_arrays, preferred_backend="auto")
                 pred_result = evaluator.evaluate(op.predicate._ir)
 
-                # Convert to numpy mask
-                if isinstance(pred_result, (pa.Array, pa.ChunkedArray)):
-                    new_mask = pred_result.to_numpy(zero_copy_only=False)
-                else:
-                    new_mask = np.asarray(pred_result)
+                # The mask is selection data (nulls -> False)
+                new_mask = selection_to_numpy(pred_result)
 
                 # Combine with existing mask
                 if current_mask is not None:
@@ -349,6 +346,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
     spec: object
     fallback: PhysicalPlan
     schema: Schema
+    # Shape B (a projection of aggregates): one value per filtered row, as
+    # the projection broadcasts it; Shape A (an aggregate): one row
+    broadcast: bool = False
 
     def children(self) -> list[PhysicalPlan]:
         return [self.scan]
@@ -387,10 +387,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                     key_decode.append(("byte",))
                     cards.append(256)
                     continue
-                if ca.null_count == 0 and pa.types.is_integer(ca.type):
-                    arr = ca.to_numpy(zero_copy_only=False)
-                else:
-                    return None
+                # other Arrow keys: the decoded key would come back as
+                # NumPy, so leave them to the storage-native fallback
+                return None
             a = _np.asarray(arr)
             if a.dtype.kind not in "iu":
                 return None
@@ -537,9 +536,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if arr is None:
                 return None, 1
             if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                if arr.null_count:
-                    return None, 1
-                arr = arr.to_numpy(zero_copy_only=False)
+                # the fused kernel reads NumPy buffers; an Arrow column keeps
+                # its storage and runs on the regular (fallback) path
+                return None, 1
             arr = _np.asarray(arr)
             if arr.dtype.kind == "M":
                 unit = _np.datetime_data(arr.dtype)[0]
@@ -650,7 +649,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if agg_a[k] is None:
                 agg_a[k] = _np.empty(0)
         if n < 1_000_000 or n_workers == 1:
-            out, _ = fused_filter_aggs(
+            out, kept = fused_filter_aggs(
                 i64_cols, il, ih, f64_cols, fl, fh, kinds_arr, agg_a, agg_b, 0, n
             )
         else:
@@ -676,6 +675,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                         bounds,
                     )
                 )
+            kept = sum(int(p[1]) for p in parts)
             out = _np.zeros(len(agg_kinds))
             for k, kind in enumerate(agg_kinds):
                 vals = [p[0][k] for p in parts]
@@ -685,6 +685,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                     out[k] = _np.nanmin(vals)
                 else:
                     out[k] = _np.nanmax(vals)
+        length = int(kept) if self.broadcast else 1
         result: ArrayDict = {}
         slots = {}
         for k, (oname, kind, _a, _b, _c) in enumerate(spec.aggs):
@@ -695,12 +696,14 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if oname.startswith("__fused_"):
                 continue
             if kind == 2:
-                result[oname] = np.array([int(slots[oname])], dtype=np.int64)
+                result[oname] = np.full(length, int(slots[oname]), dtype=np.int64)
             else:
-                result[oname] = np.array([slots[oname]], dtype=np.float64)
+                result[oname] = np.full(length, slots[oname], dtype=np.float64)
         for oname, (s_slot, c_slot) in spec.mean_outs.items():
             cnt = out[c_slot]
-            result[oname] = np.array([out[s_slot] / cnt if cnt else float("nan")])
+            result[oname] = np.full(
+                length, out[s_slot] / cnt if cnt else float("nan"), dtype=np.float64
+            )
         return result
 
 
@@ -797,19 +800,19 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
                 return None
             right_idx, left_idx = res
 
-        left_idx_pa = pa.array(left_idx)
-        right_idx_pa = pa.array(right_idx)
+        # gather each needed column in its own storage
         out: ArrayDict = {}
-        for c in needed:
-            if c in left_cols:
-                src, idx_pa = left_cols[c], left_idx_pa
-            else:
-                src, idx_pa = right_cols[c], right_idx_pa
-            src_pa = (
-                src if isinstance(src, (pa.Array, pa.ChunkedArray)) else pa.array(src)
+        out.update(
+            take_all_columns(
+                {c: left_cols[c] for c in needed if c in left_cols}, left_idx
             )
-            out[c] = pc.take(src_pa, idx_pa)
-        return out
+        )
+        out.update(
+            take_all_columns(
+                {c: right_cols[c] for c in needed if c not in left_cols}, right_idx
+            )
+        )
+        return {c: out[c] for c in needed}
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         if not FUSE_JOIN_AGG:

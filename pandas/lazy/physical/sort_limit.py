@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -18,8 +19,11 @@ from pandas.lazy.backends import (
 )
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
+    array_to_pandas,
+    concat_parts,
     get_array_backend,
-    to_arrow,
+    selection_to_arrow,
+    selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.core import radix_lexsort
 from pandas.lazy.backends.spill import ExternalSorter
@@ -35,6 +39,7 @@ from pandas.lazy.ir import (
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
+    empty_schema_arrays,
     get_ordered_columns,
 )
 from pandas.lazy.physical.join import take_all_columns
@@ -49,23 +54,21 @@ if TYPE_CHECKING:
 def _keys_for_radix_lexsort(sort_key_arrays) -> list | None:
     """Code each sort key into a radix-sortable NumPy array, or None.
 
-    Numeric keys pass through. String/object keys are factorized with
-    ``sort=True`` into order-preserving integer codes, then cast to float64
-    with nulls as NaN — so the radix lexsort's float path handles
-    null-placement (nulls last) and per-key descending exactly, with no
-    special casing. Returns None if any key is a kind the coder does not
-    cover (datetime, etc.), so the caller falls back to Arrow's table sort.
+    Only NumPy-stored keys are coded (Arrow keys are ordered by Arrow, see
+    ``multikey_sort_indices``). Numeric keys pass through. String/object
+    keys are factorized with ``sort=True`` into order-preserving integer
+    codes, then cast to float64 with nulls as NaN — so the radix lexsort's
+    float path handles null-placement (nulls last) and per-key descending
+    exactly, with no special casing. Returns None if any key is not NumPy or
+    is a kind the coder does not cover (datetime, etc.).
     """
 
     import pandas as pd
 
     keys: list = []
-    for arr in sort_key_arrays:
-        np_arr = (
-            arr.to_numpy(zero_copy_only=False)
-            if hasattr(arr, "to_numpy")
-            else np.asarray(arr)
-        )
+    for np_arr in sort_key_arrays:
+        if not isinstance(np_arr, np.ndarray):
+            return None
         kind = np_arr.dtype.kind
         if kind in ("i", "u", "f"):
             keys.append(np_arr)
@@ -81,17 +84,6 @@ def _keys_for_radix_lexsort(sort_key_arrays) -> list | None:
         else:
             return None  # datetime/bool/etc.: let Arrow handle it
     return keys
-
-
-def _is_arrow_sortable(arr) -> bool:
-    """Whether an array can be routed through Arrow's table sort."""
-
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-        return True
-    if isinstance(arr, np.ndarray):
-        # Numeric / boolean / datetime convert zero-copy or cheaply
-        return arr.dtype.kind in ("i", "u", "f", "b", "M")
-    return False
 
 
 def _lexsort_key(np_arr, desc: bool):
@@ -119,6 +111,120 @@ def _lexsort_key(np_arr, desc: bool):
     out = codes.copy()
     out[codes < 0] = n_uniques  # nulls sort last
     return out
+
+
+def _is_dictionary(arr) -> bool:
+    """A dictionary (categorical) column: its single-key kernels sort by
+    value, so it takes the order-code path (category order)."""
+    return isinstance(arr, (pa.Array, pa.ChunkedArray)) and pa.types.is_dictionary(
+        arr.type
+    )
+
+
+def _dictionary_codes(arr) -> tuple[np.ndarray, int]:
+    """Global dictionary indices of a (chunked) dictionary column, -1 for
+    null, and the dictionary size. Selection data: the indices, not the
+    values."""
+    chunked = arr if isinstance(arr, pa.ChunkedArray) else pa.chunked_array([arr])
+    if chunked.num_chunks == 0:
+        return np.empty(0, dtype=np.int64), 0
+    combined = chunked.unify_dictionaries().combine_chunks()
+    codes = selection_to_numpy(combined.indices.fill_null(-1))
+    return codes.astype(np.int64, copy=False), len(combined.dictionary)
+
+
+def _arrow_rank_key(arr, desc: bool) -> np.ndarray:
+    """Order codes of an Arrow-stored key, computed by Arrow.
+
+    Dense ranks in the wanted direction (NaN, then nulls, last), so an
+    ascending lexsort over them gives the key's order. The ranks are
+    selection data (integers), not the key's values. A dictionary
+    (categorical) key orders by its dictionary, i.e. category order, as
+    eager pandas sorts a Categorical.
+    """
+    if pa.types.is_dictionary(arr.type):
+        codes, k = _dictionary_codes(arr)
+        if desc:
+            return np.where(codes < 0, 1, -codes)  # nulls last
+        return np.where(codes < 0, k, codes)
+    ranks = pc.rank(
+        arr,
+        sort_keys="descending" if desc else "ascending",
+        tiebreaker="dense",
+    )
+    return selection_to_numpy(ranks).astype(np.int64, copy=False)
+
+
+def _sort_key_codes(arr, desc: bool) -> np.ndarray:
+    """A key for an ascending ``np.lexsort``, computed in the key's storage."""
+    if isinstance(arr, np.ndarray):
+        return _lexsort_key(arr, desc)
+    return _arrow_rank_key(arr, desc)
+
+
+def multikey_sort_indices(sort_key_arrays: list, descending) -> np.ndarray | pa.Array:
+    """Stable sort permutation over several keys, each read in its storage.
+
+    - all keys Arrow: Arrow's table ``sort_indices`` (multi-threaded);
+    - all keys NumPy and large: the radix lexsort (~6x over Arrow at 10M);
+    - otherwise each key is turned into order codes in its own storage
+      (NumPy: ``_lexsort_key``; Arrow: dense ``pc.rank``) and the codes are
+      lexsorted. No key is converted to the other format.
+    """
+    descending = tuple(descending)
+    n_rows = len(sort_key_arrays[0]) if sort_key_arrays else 0
+    if all(
+        isinstance(a, (pa.Array, pa.ChunkedArray))
+        and not pa.types.is_dictionary(a.type)
+        for a in sort_key_arrays
+    ):
+        try:
+            key_table = pa.table(
+                {f"__sort_key_{i}__": arr for i, arr in enumerate(sort_key_arrays)}
+            )
+            sort_keys = [
+                (f"__sort_key_{i}__", "descending" if desc else "ascending")
+                for i, desc in enumerate(descending)
+            ]
+            return pc.sort_indices(key_table, sort_keys=sort_keys)
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+            pass  # unsortable type combination: order codes below
+
+    if n_rows >= ARROW_MULTIKEY_SORT_MIN_ROWS:
+        radix_keys = _keys_for_radix_lexsort(sort_key_arrays)
+        if radix_keys is not None:
+            return radix_lexsort(radix_keys, descending)
+
+    codes = [
+        _sort_key_codes(arr, desc)
+        for arr, desc in zip(sort_key_arrays, descending, strict=True)
+    ]
+    if n_rows >= ARROW_MULTIKEY_SORT_MIN_ROWS:
+        # order codes already encode direction and null placement
+        return radix_lexsort(codes, (False,) * len(codes))
+    return np.lexsort(codes[::-1])
+
+
+def _distinct_codes(arr) -> np.ndarray:
+    """Equality codes of one column, computed in its storage (nulls coded)."""
+    if isinstance(arr, np.ndarray):
+        import pandas as pd
+
+        codes, _ = pd.factorize(arr, use_na_sentinel=False)
+        return codes
+    if pa.types.is_dictionary(arr.type):
+        # dictionary_encode leaves a dictionary column as is (per-chunk
+        # indices): unify the chunks, and code null as its own value
+        codes, k = _dictionary_codes(arr)
+        return np.where(codes < 0, k, codes)
+    encoded = pc.dictionary_encode(arr, null_encoding="encode")
+    if isinstance(encoded, pa.ChunkedArray):
+        # chunk dictionaries extend one memo table, so indices are global
+        return np.concatenate(
+            [selection_to_numpy(c.indices) for c in encoded.chunks]
+            or [np.array([], dtype=np.int32)]
+        )
+    return selection_to_numpy(encoded.indices)
 
 
 @dataclass
@@ -163,7 +269,7 @@ class PhysicalSort(PhysicalPlan):
             if isinstance(ir, Alias):
                 ir = ir.arg
 
-            if isinstance(ir, FieldRef):
+            if isinstance(ir, FieldRef) and not _is_dictionary(input_arrays[ir.name]):
                 # Simple column sort - use kernel directly
                 col_name = ir.name
                 arr = input_arrays[col_name]
@@ -198,59 +304,7 @@ class PhysicalSort(PhysicalPlan):
             else:
                 sort_key_arrays.append(evaluator.evaluate(ir))
 
-        n_rows = len(sort_key_arrays[0]) if sort_key_arrays else 0
-
-        # Multi-key sort: a radix-based lexsort (stable per-key radix,
-        # composing permutations) is ~6x faster than Arrow's table
-        # sort_indices at 10M for numeric keys, and ~3.7x faster for string
-        # keys once they are factorized into order-preserving codes. Code
-        # each key into a radix-sortable NumPy array; if every key codes, take
-        # this path, else fall back to Arrow.
-        if n_rows >= ARROW_MULTIKEY_SORT_MIN_ROWS:
-            radix_keys = _keys_for_radix_lexsort(sort_key_arrays)
-            if radix_keys is not None:
-                sort_indices = radix_lexsort(radix_keys, self.descending)
-                return take_all_columns(input_arrays, sort_indices)
-
-        # Large multi-key sort: route through Arrow's table-level
-        # sort_indices, which is multi-threaded (~1.65x over np.lexsort
-        # at 10M rows) and supports mixed ascending/descending natively.
-        if n_rows >= ARROW_MULTIKEY_SORT_MIN_ROWS and all(
-            _is_arrow_sortable(arr) for arr in sort_key_arrays
-        ):
-            try:
-                key_table = pa.table(
-                    {
-                        f"__sort_key_{i}__": to_arrow(arr)
-                        for i, arr in enumerate(sort_key_arrays)
-                    }
-                )
-                sort_keys = [
-                    (f"__sort_key_{i}__", "descending" if desc else "ascending")
-                    for i, desc in enumerate(self.descending)
-                ]
-                sort_indices = pc.sort_indices(key_table, sort_keys=sort_keys)
-                return take_all_columns(input_arrays, sort_indices)
-            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
-                # Unsupported key type combination - fall back to lexsort
-                pass
-
-        # Multi-column sort using lexsort (NumPy)
-        # Convert all sort keys to NumPy for lexsort
-        np_keys = []
-        for i, (arr, desc) in enumerate(
-            zip(reversed(sort_key_arrays), reversed(self.descending), strict=False)
-        ):
-            if hasattr(arr, "to_numpy"):
-                np_arr = arr.to_numpy(zero_copy_only=False)
-            else:
-                np_arr = np.asarray(arr)
-            # For descending, negate numeric arrays (lexsort sorts ascending)
-            np_arr = _lexsort_key(np_arr, desc)
-            np_keys.append(np_arr)
-
-        sort_indices = np.lexsort(np_keys)
-
+        sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
         # Apply indices to all arrays (parallel for large data)
         return take_all_columns(input_arrays, sort_indices)
 
@@ -321,7 +375,7 @@ class PhysicalSort(PhysicalPlan):
             if isinstance(ir, Alias):
                 ir = ir.arg
 
-            if isinstance(ir, FieldRef):
+            if isinstance(ir, FieldRef) and not _is_dictionary(input_arrays[ir.name]):
                 col_name = ir.name
                 arr = input_arrays[col_name]
                 backend = get_array_backend(arr)
@@ -358,18 +412,7 @@ class PhysicalSort(PhysicalPlan):
             else:
                 sort_key_arrays.append(evaluator.evaluate(ir))
 
-        np_keys = []
-        for arr, desc in zip(
-            reversed(sort_key_arrays), reversed(self.descending), strict=False
-        ):
-            if hasattr(arr, "to_numpy"):
-                np_arr = arr.to_numpy(zero_copy_only=False)
-            else:
-                np_arr = np.asarray(arr)
-            np_arr = _lexsort_key(np_arr, desc)
-            np_keys.append(np_arr)
-
-        sort_indices = np.lexsort(np_keys)
+        sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
 
         result = {}
         for name, arr in input_arrays.items():
@@ -392,11 +435,9 @@ class PhysicalSort(PhysicalPlan):
         # Reverse all arrays
         result: ArrayDict = {}
         for name, arr in arrays.items():
-            if hasattr(arr, "to_pylist"):
-                # Arrow array - convert to numpy, reverse, convert back
-
-                np_arr = np.asarray(arr.to_pylist())
-                result[name] = pa.array(np_arr[::-1].copy())
+            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+                reverse = np.arange(len(arr) - 1, -1, -1, dtype=np.int64)
+                result[name] = arr.take(selection_to_arrow(reverse))
             else:
                 result[name] = arr[::-1].copy()
 
@@ -508,15 +549,7 @@ class PhysicalTopK(PhysicalPlan):
             if not arrays:
                 continue
 
-            backend = get_array_backend(arrays[0])
-
-            if backend == "arrow":
-                # Concatenate Arrow arrays
-                chunked = pa.chunked_array(arrays)
-                result[col_name] = chunked.combine_chunks()
-            else:
-                # Concatenate NumPy arrays
-                result[col_name] = np.concatenate(arrays)
+            result[col_name] = concat_parts(arrays, "topk")
 
         return result
 
@@ -545,7 +578,7 @@ class PhysicalTopK(PhysicalPlan):
             if isinstance(ir, Alias):
                 ir = ir.arg
 
-            if isinstance(ir, FieldRef):
+            if isinstance(ir, FieldRef) and not _is_dictionary(arrays[ir.name]):
                 col_name = ir.name
                 arr = arrays[col_name]
                 backend = get_array_backend(arr)
@@ -583,18 +616,8 @@ class PhysicalTopK(PhysicalPlan):
                 sort_key_arrays.append(evaluator.evaluate(ir))
 
         # Build keys for lexsort (reversed order, with negation for descending)
-        np_keys = []
-        for arr, desc in zip(
-            reversed(sort_key_arrays), reversed(self.descending), strict=True
-        ):
-            if hasattr(arr, "to_numpy"):
-                np_arr = arr.to_numpy(zero_copy_only=False)
-            else:
-                np_arr = np.asarray(arr)
-            np_arr = _lexsort_key(np_arr, desc)
-            np_keys.append(np_arr)
-
-        sort_indices = np.lexsort(np_keys)[:k]
+        sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
+        sort_indices = sort_indices[:k]
 
         result = {}
         for name, arr in arrays.items():
@@ -618,18 +641,7 @@ class PhysicalTopK(PhysicalPlan):
             else:
                 sort_key_arrays.append(evaluator.evaluate(ir))
 
-        np_keys = []
-        for arr, desc in zip(
-            reversed(sort_key_arrays), reversed(self.descending), strict=True
-        ):
-            if hasattr(arr, "to_numpy"):
-                np_arr = arr.to_numpy(zero_copy_only=False)
-            else:
-                np_arr = np.asarray(arr)
-            np_arr = _lexsort_key(np_arr, desc)
-            np_keys.append(np_arr)
-
-        sort_indices = np.lexsort(np_keys)
+        sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
 
         result: ArrayDict = {}
         for name, arr in arrays.items():
@@ -641,11 +653,7 @@ class PhysicalTopK(PhysicalPlan):
     def _make_empty_result(self, context: ExecutionContext) -> ArrayDict:
         """Create empty result arrays matching schema."""
 
-        result: ArrayDict = {}
-        for name in self.schema.names:
-            # Default to empty numpy array
-            result[name] = np.array([])
-        return result
+        return empty_schema_arrays(self.schema)
 
     def _execute_materialized_topk(self, context: ExecutionContext) -> ArrayDict:
         input_arrays = self.input.execute(context)
@@ -672,7 +680,9 @@ class PhysicalTopK(PhysicalPlan):
                 ir = expr._ir
                 if isinstance(ir, Alias):
                     ir = ir.arg
-                if isinstance(ir, FieldRef):
+                if isinstance(ir, FieldRef) and not _is_dictionary(
+                    input_arrays[ir.name]
+                ):
                     col_name = ir.name
                     arr = input_arrays[col_name]
                     backend = get_array_backend(arr)
@@ -708,18 +718,7 @@ class PhysicalTopK(PhysicalPlan):
                 else:
                     sort_key_arrays.append(evaluator.evaluate(ir))
 
-            np_keys = []
-            rev_arrays = reversed(sort_key_arrays)
-            rev_desc = reversed(self.descending)
-            for arr, desc in zip(rev_arrays, rev_desc, strict=True):
-                if hasattr(arr, "to_numpy"):
-                    np_arr = arr.to_numpy(zero_copy_only=False)
-                else:
-                    np_arr = np.asarray(arr)
-                np_arr = _lexsort_key(np_arr, desc)
-                np_keys.append(np_arr)
-
-            sort_indices = np.lexsort(np_keys)
+            sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
 
             result: ArrayDict = {}
             for name, arr in input_arrays.items():
@@ -734,7 +733,7 @@ class PhysicalTopK(PhysicalPlan):
             if isinstance(ir, Alias):
                 ir = ir.arg
 
-            if isinstance(ir, FieldRef):
+            if isinstance(ir, FieldRef) and not _is_dictionary(input_arrays[ir.name]):
                 # Simple single-column TopK - use select_k kernel
                 col_name = ir.name
                 arr = input_arrays[col_name]
@@ -779,18 +778,8 @@ class PhysicalTopK(PhysicalPlan):
                 sort_key_arrays.append(evaluator.evaluate(ir))
 
         # Multi-column: use lexsort to get full ordering, then take top k
-        np_keys = []
-        rev_arrays = reversed(sort_key_arrays)
-        rev_desc = reversed(self.descending)
-        for arr, desc in zip(rev_arrays, rev_desc, strict=True):
-            if hasattr(arr, "to_numpy"):
-                np_arr = arr.to_numpy(zero_copy_only=False)
-            else:
-                np_arr = np.asarray(arr)
-            np_arr = _lexsort_key(np_arr, desc)
-            np_keys.append(np_arr)
-
-        sort_indices = np.lexsort(np_keys)[: self.k]
+        sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
+        sort_indices = sort_indices[: self.k]
 
         result: ArrayDict = {}
         for name, arr in input_arrays.items():
@@ -854,6 +843,10 @@ class PhysicalLimit(PhysicalPlan):
         ArrayDict
             Batches limited to the requested number of rows.
         """
+        if self.offset == -1:
+            yield from self._tail_batches(context)
+            return
+
         rows_seen = 0
         rows_yielded = 0
 
@@ -888,6 +881,27 @@ class PhysicalLimit(PhysicalPlan):
             # Early termination - we have enough rows!
             if rows_yielded >= self.n:
                 return
+
+    def _tail_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """Yield the last ``n`` rows of the input, keeping only the batches
+        that can still hold them while the input streams past."""
+        kept: deque[tuple[ArrayDict, int]] = deque()
+        kept_rows = 0
+        for batch in self.input.execute_batches(context):
+            if not batch:
+                continue
+            batch_len = len(next(iter(batch.values())))
+            if batch_len == 0:
+                continue
+            kept.append((batch, batch_len))
+            kept_rows += batch_len
+            while kept and kept_rows - kept[0][1] >= self.n:
+                kept_rows -= kept.popleft()[1]
+        drop = kept_rows - self.n
+        for i, (batch, batch_len) in enumerate(kept):
+            if i == 0 and drop > 0:
+                batch = self._slice_batch(batch, drop, batch_len)
+            yield batch
 
     def _slice_batch(self, batch: ArrayDict, start: int, end: int) -> ArrayDict:
         """Slice all arrays in a batch."""
@@ -953,10 +967,7 @@ class PhysicalLimit(PhysicalPlan):
 
         if not batches:
             # Return empty result
-            result: ArrayDict = {}
-            for col_name in self.schema:
-                result[col_name] = pa.array([])
-            return result
+            return empty_schema_arrays(self.schema)
 
         if len(batches) == 1:
             return batches[0]
@@ -966,14 +977,7 @@ class PhysicalLimit(PhysicalPlan):
         for col_name in get_ordered_columns(batches):
             chunks = [batch[col_name] for batch in batches if col_name in batch]
             if chunks:
-                if hasattr(chunks[0], "type"):
-                    # Arrow arrays - concatenate
-                    chunked = pa.chunked_array(chunks)
-                    result[col_name] = chunked.combine_chunks()
-                else:
-                    # NumPy arrays
-
-                    result[col_name] = np.concatenate(chunks)
+                result[col_name] = concat_parts(chunks, "limit")
 
         return result
 
@@ -1021,16 +1025,11 @@ class PhysicalDistinct(PhysicalPlan):
             # Get unique values and find first occurrence indices
             if backend == "numpy" and has_kernel("unique_indices", "numpy"):
                 _, unique_indices = dispatch_kernel("unique_indices", backend, arr)
-                # Sort indices to maintain original order
-                unique_indices = np.sort(unique_indices)
             else:
-                # Fallback: compute indices manually
-                if hasattr(arr, "to_numpy"):
-                    np_arr = arr.to_numpy(zero_copy_only=False)
-                else:
-                    np_arr = np.asarray(arr)
-                _, unique_indices = np.unique(np_arr, return_index=True)
-                unique_indices = np.sort(unique_indices)
+                # first occurrence of each equality code (Arrow hashing)
+                _, unique_indices = np.unique(_distinct_codes(arr), return_index=True)
+            # Sort indices to maintain original order
+            unique_indices = np.sort(unique_indices)
 
             # Apply indices to all arrays
             result: ArrayDict = {}
@@ -1047,29 +1046,16 @@ class PhysicalDistinct(PhysicalPlan):
         if not input_arrays or not check_cols:
             return dict(input_arrays)
 
-        # Multi-column distinct - need to combine columns for uniqueness check
-        # Convert relevant columns to numpy and use structured array approach
-        np_arrays = []
-        for col_name in check_cols:
-            arr = input_arrays[col_name]
-            if hasattr(arr, "to_numpy"):
-                np_arr = arr.to_numpy(zero_copy_only=False)
-            else:
-                np_arr = np.asarray(arr)
-            np_arrays.append(np_arr)
-
-        # Use pandas-style approach: hash-based deduplication
-        # Create a combined view for uniqueness testing
-        n_rows = len(np_arrays[0])
-
-        # Build a structured array for unique check
-        dtypes = [(f"f{i}", arr.dtype) for i, arr in enumerate(np_arrays)]
-        structured = np.empty(n_rows, dtype=dtypes)
-        for i, arr in enumerate(np_arrays):
-            structured[f"f{i}"] = arr
-
-        # Get unique indices
-        _, unique_indices = np.unique(structured, return_index=True)
+        # Multi-column distinct: each column is coded for equality in its own
+        # storage, and the first occurrence of each code row is kept.
+        codes = np.stack(
+            [
+                _distinct_codes(input_arrays[c]).astype(np.int64, copy=False)
+                for c in check_cols
+            ],
+            axis=1,
+        )
+        _, unique_indices = np.unique(codes, axis=0, return_index=True)
         unique_indices = np.sort(unique_indices)
 
         # Apply indices to all arrays
@@ -1113,14 +1099,9 @@ class PhysicalGroupByHead(PhysicalPlan):
 
         input_arrays = self.input.execute(context)
         keys = list(self.group_keys)
-        key_data = {}
-        for name in keys:
-            arr = input_arrays[name]
-            key_data[name] = (
-                arr.to_numpy(zero_copy_only=False)
-                if hasattr(arr, "to_numpy")
-                else np.asarray(arr)
-            )
+        # keys wrapped zero-copy in their storage (pandas groups Arrow keys
+        # with Arrow's hashing)
+        key_data = {name: array_to_pandas(input_arrays[name]) for name in keys}
         # head(n) over just the key columns gives the original positions of the
         # first n rows of each group, in input order.
         key_df = DataFrame(key_data, copy=False)

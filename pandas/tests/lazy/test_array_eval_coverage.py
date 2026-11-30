@@ -510,83 +510,54 @@ class TestArrayEvaluatorCumulative:
 
 
 class TestArrayEvaluatorShift:
-    """Tests for shift operations (lag/lead) in ArrayEvaluator."""
+    """lag/lead in ArrayEvaluator: a recorded eager fallback (eager makes the
+    result masked, or fills ``default``)."""
+
+    @staticmethod
+    def _evaluate(arrays, expr):
+        from pandas.lazy.backends.array_eval import ArrayEvaluator
+        from pandas.lazy.backends.convert import LazyFallbackWarning
+
+        with tm.assert_produces_warning(
+            LazyFallbackWarning, match="no lag/lead kernel", check_stacklevel=False
+        ):
+            return ArrayEvaluator(arrays).evaluate(expr._node)
 
     def test_lag_numpy(self):
-        """Test lag operation with NumPy."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
+        from pandas.lazy import col
+
+        result = self._evaluate(
+            {"a": np.array([1.0, 2.0, 3.0, 4.0, 5.0])}, col("a").lag(2)
         )
-
-        arrays = {"a": np.array([1.0, 2.0, 3.0, 4.0, 5.0])}
-        evaluator = ArrayEvaluator(arrays)
-
-        # Use 'periods' which is the kernel parameter name
-        node = Call("lag", args=(FieldRef("a"),), kwargs={"periods": 2})
-        result = evaluator.evaluate(node)
-        assert np.isnan(result[0])
-        assert np.isnan(result[1])
-        assert result[2] == 1.0
-        assert result[3] == 2.0
-        assert result[4] == 3.0
+        # eager's masked Float64, stored as NumPy float64 with NaN
+        expected = np.array([np.nan, np.nan, 1.0, 2.0, 3.0])
+        tm.assert_numpy_array_equal(result, expected)
 
     def test_lag_arrow(self):
-        """Test lag operation with Arrow."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
+        from pandas.lazy import col
+
+        result = self._evaluate(
+            {"a": pa.array([1, 2, 3, 4, 5], type=pa.int64())}, col("a").lag(2)
         )
-
-        arrays = {"a": pa.array([1.0, 2.0, 3.0, 4.0, 5.0])}
-        evaluator = ArrayEvaluator(arrays)
-
-        # Use 'periods' which is the kernel parameter name
-        node = Call("lag", args=(FieldRef("a"),), kwargs={"periods": 2})
-        result = evaluator.evaluate(node)
-        assert isinstance(result, (pa.Array, pa.ChunkedArray))
+        # eager's masked Int64, stored in Arrow so int64 stays exact
+        assert result.equals(pa.array([None, None, 1, 2, 3], type=pa.int64()))
 
     def test_lead_numpy(self):
-        """Test lead operation with NumPy."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
+        from pandas.lazy import col
+
+        result = self._evaluate(
+            {"a": np.array([1.0, 2.0, 3.0, 4.0, 5.0])}, col("a").lead(2)
         )
+        expected = np.array([3.0, 4.0, 5.0, np.nan, np.nan])
+        tm.assert_numpy_array_equal(result, expected)
 
-        arrays = {"a": np.array([1.0, 2.0, 3.0, 4.0, 5.0])}
-        evaluator = ArrayEvaluator(arrays)
+    def test_lag_with_default(self):
+        from pandas.lazy import col
 
-        # Use 'periods' which is the kernel parameter name
-        node = Call("lead", args=(FieldRef("a"),), kwargs={"periods": 2})
-        result = evaluator.evaluate(node)
-        assert result[0] == 3.0
-        assert result[1] == 4.0
-        assert result[2] == 5.0
-        assert np.isnan(result[3])
-        assert np.isnan(result[4])
-
-    def test_lag_with_fill_value(self):
-        """Test lag operation with fill_value."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
+        result = self._evaluate(
+            {"a": np.array([1.0, 2.0, 3.0])}, col("a").lag(1, default=0)
         )
-
-        arrays = {"a": np.array([1.0, 2.0, 3.0])}
-        evaluator = ArrayEvaluator(arrays)
-
-        # Kernels use fill_value, not default
-        node = Call(
-            "lag", args=(FieldRef("a"),), kwargs={"periods": 1, "fill_value": 0}
-        )
-        result = evaluator.evaluate(node)
-        assert result[0] == 0.0
-        assert result[1] == 1.0
-        assert result[2] == 2.0
+        tm.assert_numpy_array_equal(result, np.array([0.0, 1.0, 2.0]))
 
 
 class TestArrayEvaluatorRowIndex:
@@ -618,7 +589,7 @@ class TestArrayEvaluatorRowIndex:
         tm.assert_numpy_array_equal(result, np.array([100, 101, 102]))
 
     def test_row_index_arrow(self):
-        """Test row_index with Arrow backend."""
+        """row_index over Arrow data: positions are NumPy selection data."""
         from pandas.lazy.backends.array_eval import ArrayEvaluator
         from pandas.lazy.ir import Call
 
@@ -627,8 +598,8 @@ class TestArrayEvaluatorRowIndex:
 
         node = Call("row_index", args=(), kwargs={"offset": 0})
         result = evaluator.evaluate(node)
-        assert isinstance(result, (pa.Array, pa.ChunkedArray))
-        assert result.to_pylist() == [0, 1, 2]
+        assert isinstance(result, np.ndarray)
+        assert result.tolist() == [0, 1, 2]
 
 
 class TestArrayEvaluatorPoolingStrategy:
@@ -753,24 +724,23 @@ class TestArrayEvaluatorBackendSelection:
         backend = evaluator._get_backend_for_func("add", [42, 10])
         assert backend == "numpy"  # Default when no array inputs
 
-    def test_mixed_array_types_use_first_found(self):
-        """Test that mixed arrays use first found backend."""
+    def test_mixed_array_types_go_to_eager(self):
+        """Storage decides: NumPy and Arrow inputs together run in eager."""
         from pandas.lazy.backends.array_eval import ArrayEvaluator
 
         arrays = {"a": np.array([1, 2, 3])}
         evaluator = ArrayEvaluator(arrays)
 
-        # Arrow array first
         backend = evaluator._get_backend_for_func(
             "add", [pa.array([1, 2, 3]), np.array([4, 5, 6])]
         )
-        assert backend == "arrow"
+        assert backend == "eager"
 
-        # NumPy array first
+        # regardless of which comes first
         backend = evaluator._get_backend_for_func(
             "add", [np.array([1, 2, 3]), pa.array([4, 5, 6])]
         )
-        assert backend == "numpy"
+        assert backend == "eager"
 
 
 class TestArrayEvaluatorAliasingSafety:

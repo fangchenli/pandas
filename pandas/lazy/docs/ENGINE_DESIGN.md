@@ -198,6 +198,11 @@ using the existing Arrow IPC infrastructure. Runtime adaptation
 
 ### The decision layer
 
+> Superseded for backend choice (2026-11-28): storage decides. Operators no
+> longer carry a planned backend, and the decision layer only annotates the
+> group-by sink's storage (`groupby[arrow|numpy|mixed]`) for explain. See
+> [STORAGE_DECIDES.md](STORAGE_DECIDES.md).
+
 A single **physical optimization pass** replaces the current scatter
 (logical `EngineSelection` + `compute.lazy.*` thresholds + per-operator
 checks):

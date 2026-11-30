@@ -30,9 +30,7 @@ from pandas.lazy.optimize import (
     AggregatePushdown,
     CommonSubexpressionElimination,
     ConstantFolding,
-    ConversionElimination,
     DeadCodeElimination,
-    EngineSelection,
     ExpressionSimplification,
     FilterFusion,
     LimitPushdown,
@@ -243,8 +241,6 @@ def benchmark_phases(
         ("SortLimitToTopK", SortLimitToTopK()),
         ("CSE", CommonSubexpressionElimination()),
         ("DeadCodeElimination", DeadCodeElimination()),
-        ("EngineSelection", EngineSelection()),
-        ("ConversionElimination", ConversionElimination()),
     ]
 
     current_plan = plan
@@ -469,7 +465,6 @@ Based on the benchmark results:
 
 3. EXPENSIVE PASSES TO CONSIDER SKIPPING
    - CSE: Often most expensive, only helps with repeated subexpressions
-   - EngineSelection: Can skip if using single backend
    - PredicatePushdown: Can skip for flat queries (no nested operations)
 
 4. ADAPTIVE EXECUTION HEURISTICS

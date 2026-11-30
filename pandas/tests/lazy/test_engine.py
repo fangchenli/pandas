@@ -200,83 +200,53 @@ class TestPipelineExecutorEquivalence:
 class TestDecisionLayer:
     """M2: plan-time decisions annotated on the pipeline graph."""
 
-    def test_groupby_backend_planned_from_schema(self):
-        # The original routing-bug shape: leading NumPy column, Arrow
-        # string key. The decision layer must plan arrow from the
-        # schema alone - before any data is touched.
-        df = pd.DataFrame(
-            {
-                "id": np.arange(100),  # leading numpy column
-                "g": pd.array(["a", "b"] * 50),  # arrow string key
-                "v": np.arange(100, dtype="float64"),
-            }
-        )
-        ldf = df.select().group_by("g").agg(col("v").sum().alias("s"))
-
-        from pandas.lazy.engine.decisions import annotate_decisions
-        from pandas.lazy.physical import PhysicalHashAggregate as Agg
-
-        graph = annotate_decisions(compile_graph(ldf))
-        agg_sinks = [
-            p.sink
-            for p in graph.pipelines
-            if isinstance(p.sink, NodeSink) and isinstance(p.sink.node, Agg)
-        ]
-        assert len(agg_sinks) == 1
-        assert agg_sinks[0].node.planned_backend == "arrow"
-
-    def test_numeric_groupby_planned_arrow(self):
-        # Numeric-keyed aggregation routes to Arrow/acero: its internally
-        # parallel hash aggregation beats the pandas NumPy path at every size
-        # (~10x at 10M rows), and numeric NumPy->Arrow conversion is zero-copy.
-        # The relevant columns (g, v) being numeric is what decides; an
-        # irrelevant Arrow payload column does not change it either way.
-        df = pd.DataFrame(
-            {
-                "g": np.array([1, 2] * 50),
-                "v": np.arange(100, dtype="float64"),
-                "s": pd.array(["x"] * 100),  # irrelevant arrow payload
-            }
-        )
-        ldf = df.select().group_by("g").agg(col("v").sum().alias("t"))
-
-        from pandas.lazy.engine.decisions import annotate_decisions
-        from pandas.lazy.physical import PhysicalHashAggregate as Agg
-
-        graph = annotate_decisions(compile_graph(ldf))
-        agg = next(
-            p.sink.node
-            for p in graph.pipelines
-            if isinstance(p.sink, NodeSink) and isinstance(p.sink.node, Agg)
-        )
-        assert agg.planned_backend == "arrow"
-
-    def test_groupby_without_arrow_kernel_planned_numpy(self):
-        # An aggregation Arrow has no groupby kernel for (median) must stay on
-        # NumPy even with numeric keys - the has_kernel gate guards this.
-        df = pd.DataFrame({"g": np.array([1, 2] * 50), "v": np.arange(100.0)})
-        ldf = df.select().group_by("g").agg(col("v").median().alias("t"))
-
-        from pandas.lazy.engine.decisions import annotate_decisions
-        from pandas.lazy.physical import PhysicalHashAggregate as Agg
-
-        graph = annotate_decisions(compile_graph(ldf))
-        agg = next(
-            p.sink.node
-            for p in graph.pipelines
-            if isinstance(p.sink, NodeSink) and isinstance(p.sink.node, Agg)
-        )
-        assert agg.planned_backend == "numpy"
-
-    def test_explain_shows_decisions(self):
-        df = pd.DataFrame({"g": pd.array(["a", "b"]), "v": [1.0, 2.0]})
+    @pytest.mark.parametrize(
+        "frame, storage",
+        [
+            # arrow string key + NumPy value
+            (
+                lambda: pd.DataFrame(
+                    {
+                        "id": np.arange(4),
+                        "g": pd.array(["a", "b"] * 2),
+                        "v": np.arange(4.0),
+                    }
+                ),
+                "mixed",
+            ),
+            # NumPy key + value; an irrelevant Arrow payload does not count
+            (
+                lambda: pd.DataFrame(
+                    {
+                        "g": np.array([1, 2] * 2),
+                        "v": np.arange(4.0),
+                        "s": pd.array(["x"] * 4),
+                    }
+                ),
+                "numpy",
+            ),
+            (
+                lambda: pd.DataFrame(
+                    {
+                        "g": pd.array(["a", "b"] * 2),
+                        "v": pd.array(np.arange(4.0), dtype="float64[pyarrow]"),
+                    }
+                ),
+                "arrow",
+            ),
+        ],
+    )
+    def test_groupby_storage_annotated_from_schema(self, frame, storage):
+        # Storage decides: the explain sink shows the relevant columns'
+        # storage, known from the schema alone before any data is touched.
         text = (
-            df.select()
+            frame()
+            .select()
             .group_by("g")
-            .agg(col("v").sum().alias("s"))
+            .agg(col("v").sum().alias("s2"))
             .explain(physical=True)
         )
-        assert "sink: groupby[arrow]" in text
+        assert f"sink: groupby[{storage}]" in text
         assert "backends=" in text
 
     def test_planned_decision_matches_runtime_result(self):
@@ -301,36 +271,21 @@ class TestDecisionLayer:
             eager["s"].to_numpy(dtype="float64"),
         )
 
-    def test_filter_backend_planned_when_all_arrow(self):
-        # All data columns arrow-backed -> filter[arrow] planned from
-        # schema; PhysicalFilter.planned_backend set
+    def test_filter_keeps_each_column_storage(self):
+        # A filter over NumPy and Arrow columns filters each in its own
+        # storage (the conftest ledger fails the test on any conversion).
         df = pd.DataFrame(
             {
-                "s": pd.array(["a", "b", "c", "d"]),
-                "t": pd.array(["x", "y", "z", "w"]),
+                "s": pd.array(["a", "b", "c", "d"], dtype="str"),
+                "f": np.arange(4.0),
+                "ar": pd.array([1, 2, 3, 4], dtype="int64[pyarrow]"),
             }
         )
-        # disable fusion so a bare PhysicalFilter survives planning
-        from pandas.lazy.engine.decisions import annotate_decisions
-        from pandas.lazy.physical import (
-            PhysicalFilter,
-            PhysicalPlanner,
+        ldf = df.select().filter((col("s") != "b") & (col("f") > 0))
+        physical = ldf.collect(use_physical_planner=True)
+        tm.assert_frame_equal(
+            physical.reset_index(drop=True), ldf.collect().reset_index(drop=True)
         )
-
-        ldf = df.select().filter(col("s") == "a")
-        physical = PhysicalPlanner().plan(
-            ldf._get_optimized_plan(), enable_fusion=False
-        )
-        graph = annotate_decisions(PipelineCompiler().compile(physical))
-
-        filters = [
-            op
-            for p in graph.pipelines
-            for op in p.operators
-            if isinstance(op, PhysicalFilter)
-        ]
-        assert filters, "expected an unfused PhysicalFilter"
-        assert all(f.planned_backend == "arrow" for f in filters)
 
     def test_join_build_side_annotated_from_estimates(self):
         left = pd.DataFrame({"k": range(1000), "v": [1.0] * 1000})
@@ -522,8 +477,8 @@ class TestDirectAddressGroupBy:
 
         from pandas.lazy.physical.groupby import _direct_address_grouped_arrays
 
-        rng = np.random.RandomState(1)
-        keys = rng.randint(0, 50_000, size=200_000).astype(np.int64)
+        rng = np.random.default_rng(1)
+        keys = rng.integers(0, 50_000, size=200_000).astype(np.int64)
         vals = rng.uniform(1, 100, size=200_000).astype(np.float64)
         specs = [("sum", "v", "sum"), ("count", "v", "count"), ("mean", "v", "mean")]
         out = _direct_address_grouped_arrays({"k": keys, "v": vals}, ["k"], specs)
@@ -545,8 +500,8 @@ class TestDirectAddressGroupBy:
         from pandas.lazy.physical.groupby import _direct_address_grouped_arrays
 
         n = 100_000
-        keys = np.random.RandomState(2).randint(0, 20_000, n).astype(np.int64)
-        vals = np.random.RandomState(3).uniform(1, 9, n).astype(np.float64)
+        keys = np.random.default_rng(2).integers(0, 20_000, n).astype(np.int64)
+        vals = np.random.default_rng(3).uniform(1, 9, n).astype(np.float64)
         ia = {"k": keys, "v": vals, "k2": keys.copy()}
 
         # multi-key -> None
@@ -599,10 +554,10 @@ class TestDirectAddressGroupBy:
     def test_end_to_end_matches_eager(self):
         import numpy as np
 
-        rng = np.random.RandomState(4)
+        rng = np.random.default_rng(4)
         df = pd.DataFrame(
             {
-                "k": rng.randint(0, 30_000, 150_000).astype("int64"),
+                "k": rng.integers(0, 30_000, 150_000).astype("int64"),
                 "v": rng.uniform(1, 100, 150_000),
             }
         )
@@ -642,7 +597,8 @@ class TestCategoricalDictionaryRouting:
     def test_groupby_routed_to_arrow_and_matches_eager(self):
         df = self._frame()
         q = df.select().group_by("g").agg(col("v").sum().alias("s"))
-        assert "sink: groupby[arrow]" in q.explain(physical=True)
+        # dictionary key (Arrow) + NumPy value: mixed storage, pandas groupby
+        assert "sink: groupby[mixed]" in q.explain(physical=True)
 
         result = q.collect(use_physical_planner=True).sort_values("g")
         eager = df.groupby("g", observed=True)["v"].sum().sort_index()

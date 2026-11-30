@@ -17,6 +17,8 @@ All passes use PlanVisitor base class to reduce boilerplate.
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 
 from pandas.lazy.expr import Expr
@@ -622,6 +624,7 @@ class PredicatePushdown(PlanVisitor):
                 path=input_plan.path,
                 columns=input_plan.columns,
                 predicate=combined_pred,
+                dtype_backend=input_plan.dtype_backend,
             )
 
         elif isinstance(input_plan, CSVSource):
@@ -641,6 +644,7 @@ class PredicatePushdown(PlanVisitor):
                 header=input_plan.header,
                 skip_rows=input_plan.skip_rows,
                 n_rows=input_plan.n_rows,
+                dtype_backend=input_plan.dtype_backend,
             )
 
         elif isinstance(input_plan, Concat):
@@ -742,6 +746,7 @@ class ProjectionPruning(PlanVisitor):
                     path=plan.path,
                     columns=columns_to_read if columns_to_read else None,
                     predicate=plan.predicate,
+                    dtype_backend=plan.dtype_backend,
                 )
             return plan
 
@@ -771,6 +776,7 @@ class ProjectionPruning(PlanVisitor):
                     header=plan.header,
                     skip_rows=plan.skip_rows,
                     n_rows=plan.n_rows,
+                    dtype_backend=plan.dtype_backend,
                 )
             return plan
 
@@ -1464,11 +1470,15 @@ class ExpressionSimplification(PlanVisitor):
     """
     Simplify algebraic expressions to reduce runtime computation.
 
-    Identity-with-Literal Transformations (always safe):
-        x * 1 -> x           x * 0 -> 0
-        x / 1 -> x           x + 0 -> x
-        x - 0 -> x           x ** 1 -> x
-        x ** 0 -> 1
+    Every rewrite below is applied only when the result keeps the original
+    expression's dtype (``int / 1`` is float, ``bool + 0`` is int, an Arrow
+    ``int8 * 1`` is int64), see ``_keeps_dtype``.
+
+    Identity-with-Literal Transformations:
+        x * 1 -> x           x / 1 -> x
+        x + 0 -> x           x - 0 -> x
+        x ** 1 -> x          x ** 0 -> 1
+        (x * 0 -> 0 is never applied: NaN * 0 is NaN.)
 
     Logical Transformations (always safe with boolean literals):
         x & True -> x        x & False -> False
@@ -1581,16 +1591,48 @@ class ExpressionSimplification(PlanVisitor):
             # First, simplify children
             new_args = tuple(self._simplify_ir(arg) for arg in node.args)
 
+            if new_args != node.args:
+                node = Call(node.function, new_args, node.kwargs, node.is_aggregate)
+
             # Try algebraic simplification
             simplified = self._simplify_call(node.function, new_args, node.kwargs)
-            if simplified is not None:
+            # The unary rewrites (double negation, De Morgan) keep the dtype by
+            # construction; a binary identity can change it.
+            if simplified is not None and (
+                len(new_args) != 2 or self._keeps_dtype(node, simplified)
+            ):
                 return simplified
-
-            if new_args != node.args:
-                return Call(node.function, new_args, node.kwargs, node.is_aggregate)
             return node
 
         return node
+
+    def _keeps_dtype(self, original: Call, replacement: IRNode) -> bool:
+        """True if ``replacement`` is typed as ``original`` is.
+
+        The identities are only value identities: ``int / 1`` is float,
+        ``bool + 0`` is int, ``int8[pyarrow] * 1`` is ``int64[pyarrow]`` and
+        ``float ** 0`` is float, so each rewrite must keep the call's dtype.
+        Nullability only matters where it selects the storage (masked
+        ints and bools); a float or datetime column stores its nulls as
+        NaN/NaT either way.
+        """
+        if self._current_schema is None:
+            return False
+        try:
+            before = infer_expr_dtype(original, self._current_schema)
+            after = infer_expr_dtype(replacement, self._current_schema)
+        except (KeyError, TypeError, ValueError):
+            return False
+        if before == after:
+            return True
+        np_dtype = before.numpy_dtype
+        return (
+            before.arrow_type is None
+            and np_dtype is not None
+            and np_dtype.kind in "fmMO"
+            and dataclasses.replace(before, nullable=False)
+            == dataclasses.replace(after, nullable=False)
+        )
 
     def _simplify_call(
         self, function: str, args: tuple[IRNode, ...], kwargs: dict
