@@ -33,8 +33,9 @@ pandas instead of converting. For example, Arrow `ffill(limit=)`, and
   with `dtype_backend="pyarrow"`. The scan uses the same converter as
   `read_*` (`pandas.io._util.arrow_table_to_pandas`), so collect needs no
   conversion. The schema comes from the same function, run on the empty table
-  (`plan._eager_scan_schema`). `dtype_backend="numpy_nullable"` raises
-  `NotImplementedError`, because the type model does not track masked storage.
+  (`plan._eager_scan_schema`). With `dtype_backend="numpy_nullable"` a
+  masked column is kept as the scanned Arrow column (its storage; no masked
+  round trip) and declared masked, so it collects as `Int64`/`Float64`/...
 - **In-memory frames** keep each column's storage (`extract_array`).
 - **Collect** applies the output dtype contract (`arrays_to_dataframe`).
 
@@ -74,8 +75,9 @@ it, so the remaining direct calls were audited by hand (see below).
   ArrowDtype timestamp compared with a NumPy datetime is `bool[pyarrow]`.
   `fill_null`/`coalesce` from an ArrowDtype column take the common Arrow type,
   and `case_when` promotes numeric branches. `str_find`, `str_rfind` and
-  `str_count` are now typed as integers; they were mis-typed as string. They
-  still collect as masked `Int64` (see Known gaps).
+  `str_count` are now typed as integers; they were mis-typed as string. Their
+  dtype follows the column's (float64 or int64 on `str`, `Int64` on
+  `string`, `int64[pyarrow]` on ArrowDtype).
 - **Group-by.** Storage is computed over the keys and aggregated values only.
   - All Arrow: acero and the dictionary key cache. With a count-distinct
     aggregation, the group codes below are computed in Arrow; `nunique` comes
@@ -219,8 +221,8 @@ A fifth pass fixed more pre-existing items:
   IR name no longer reaches a same-named `pc` function with other semantics;
 - a `str` or categorical comparison or predicate is a NumPy bool with a
   missing value False (`!=` True), as eager; ArrowDtype `string` stays
-  Kleene. A `large_string` column is taken to be `str`, so `string[pyarrow]`
-  is the remaining gap;
+  Kleene. A `large_string` column was taken to be `str`, so `string[pyarrow]`
+  stayed a gap until the sixth pass (below);
 - ordered categoricals keep `ordered`, and compare and reduce in eager;
   object and categorical `.str` methods run in eager;
 - object columns stay object on output, and an ArrowDtype `string` column
@@ -233,32 +235,59 @@ group-by and join over 19 key dtypes (NumPy, masked-like, object, `str`,
 categorical, ArrowDtype) against eager pandas. `TestAuditRegressions` in
 `test_storage_decides.py` pins the rest.
 
+A sixth pass made the type model carry each column's missing-value
+semantics, which the storage alone does not tell (`str`, `string[pyarrow]`
+and `ArrowDtype(large_string)` all store `large_string`; masked columns are
+stored in Arrow like ArrowDtype ones). `LazyDtype.na_semantics` is one of:
+
+| `na_semantics` | dtypes | comparisons, predicates | results |
+|---|---|---|---|
+| `"nan"` | NumPy, `str`, `Categorical` | NumPy bool; missing compares False (`!=` True) | NumPy |
+| `"na"` | `Int*`/`UInt*`/`Float*`/`boolean`, `string` | Kleene (`pd.NA`) | masked |
+| `"arrow"` | `ArrowDtype` | Kleene (null) | `ArrowDtype` |
+
+It is set from the eager dtype at the source (`from_pandas_dtype`), derived
+for computed columns by type inference, and read by:
+
+- the evaluator, which infers each call's operand dtypes from the input
+  schema and passes `two_valued=` to the Arrow comparison and string
+  predicate kernels (a `string[pyarrow]` `!=` filter now drops the missing
+  rows, as eager does);
+- the output contract and `array_to_pandas`, which wrap a column as its
+  declared dtype (`string[pyarrow]`, `ArrowDtype(string)`, `Float64`, ...);
+- the pushed-down parquet filter (NaN polarity only for `"nan"` columns).
+
+Masked columns are now stored in Arrow (`pa.array(masked)`), never as NumPy
+float with NaN, so a masked `Float64` keeps NaN and NA apart and
+`dtype_backend="numpy_nullable"` scans are supported. Aggregates are typed by
+context: a grouped aggregate keeps the masked dtype (`Int64` count, `Float32`
+mean of `Float32`), a whole-column one is eager's NumPy scalar broadcast in
+its own dtype (`int8` min, `float32` sum). Also fixed: the fused count fast
+path counted every row of a column it could not check for missing values,
+and the NumPy `count` kernel counted NaT and `pd.NA`; masked `x ** 0` and
+`1 ** x` are 1 for a missing `x`; `float32 / 2` stays float32; a categorical's
+`.str` transforms are object; a `string[python]` `isin` runs in eager.
+`TestNASemantics` in `test_storage_decides.py` pins it.
+
 ## Known gaps (none of them is a conversion)
 
-- **The output contract cannot tell `ArrowDtype(large_string)` from `str`.**
-  Both have the same Arrow storage, and string columns come back as `str`.
-  Masked `Float64` comes back as `float64`, which includes eager's float
-  `lag`/`lead` (masked) and arithmetic on a masked float. Both are type-model
-  limits that predate this change.
+- **A categorical join key comes back `Categorical`;** eager's merge gives
+  `str`. This predates the change.
 - **The `Categorical` ↔ Arrow dictionary mapping happens at the source.**
   `extract_array` turns the codes into Arrow indices. `array_to_pandas`
   restores the `Categorical` (codes plus the small dictionary) when such a
   column reaches eager pandas.
-- **Two residual `extract_array` conversions:** masked int64/uint64 goes to
-  Arrow, so values above 2**53 stay exact. Other masked arrays go to NumPy
-  (float64 with NaN, or object, when they have nulls). The choice is by
-  dtype, so a scanned column has one storage in every batch, and the output
-  contract restores the masked dtype. Neither is ledger-tracked.
+- **One residual `extract_array` conversion:** an in-memory masked array
+  is copied into Arrow (its values plus the mask as a validity bitmap). The
+  choice is by dtype, so a column has one storage in every batch, and the
+  output contract restores the masked dtype. It is not ledger-tracked. A
+  scanned masked column is not copied.
 - **`optimize/cardinality.py` samples columns for join sizing.** This happens
   at planning time, on a sample only; it is not on the data path.
-- **`str_find`, `str_count` and `str_len` collect as masked `Int64`.** Eager
-  gives int64, or float64 with nulls, on `str`. The type model cannot tell a
-  nullable result from a masked input.
 - **tz-aware datetimes are held as object arrays** (`extract_array`), for
   in-memory frames and scans alike. Sorting and grouping them are correct;
-  Arrow storage for them needs the same type-model distinction.
-- **With `dtype_backend="pyarrow"`, string columns come back as `str`, not
-  `string[pyarrow]`.** This is the same limit as large_string above.
+  Arrow storage for them would need `na_semantics` plus the timezone in the
+  output contract.
 - **Eager's `Series.median()` and `groupby().median()` disagree on
   `float64[pyarrow]` NaN.** The lazy engine follows the group-by.
 - **Dead routing config remains.** `filter_arrow_threshold`, the

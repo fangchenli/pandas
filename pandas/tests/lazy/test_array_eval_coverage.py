@@ -529,9 +529,8 @@ class TestArrayEvaluatorShift:
         result = self._evaluate(
             {"a": np.array([1.0, 2.0, 3.0, 4.0, 5.0])}, col("a").lag(2)
         )
-        # eager's masked Float64, stored as NumPy float64 with NaN
-        expected = np.array([np.nan, np.nan, 1.0, 2.0, 3.0])
-        tm.assert_numpy_array_equal(result, expected)
+        # eager's masked Float64, stored in Arrow (the mask as validity)
+        assert result.equals(pa.array([None, None, 1.0, 2.0, 3.0]))
 
     def test_lag_arrow(self):
         from pandas.lazy import col
@@ -548,8 +547,7 @@ class TestArrayEvaluatorShift:
         result = self._evaluate(
             {"a": np.array([1.0, 2.0, 3.0, 4.0, 5.0])}, col("a").lead(2)
         )
-        expected = np.array([3.0, 4.0, 5.0, np.nan, np.nan])
-        tm.assert_numpy_array_equal(result, expected)
+        assert result.equals(pa.array([3.0, 4.0, 5.0, None, None]))
 
     def test_lag_with_default(self):
         from pandas.lazy import col

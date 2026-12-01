@@ -15,6 +15,7 @@ import pyarrow as pa
 from pandas.lazy.backends import dispatch_kernel
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
+    broadcast_scalar,
     get_array_backend,
     selection_to_arrow,
     selection_to_numpy,
@@ -124,6 +125,7 @@ class PhysicalProject(PhysicalPlan):
         evaluator = ArrayEvaluator(
             input_arrays,
             preferred_backend=self.backend,
+            schema=self.input.output_schema,
             pooling_strategy=(
                 PoolingStrategy.SCRATCH
                 if self.backend != "arrow"
@@ -139,7 +141,7 @@ class PhysicalProject(PhysicalPlan):
             value = evaluator.evaluate(expr._ir)
             # Ensure result is an array (not scalar for column expressions)
             if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
-                value = np.full(arr_len, value)
+                value = broadcast_scalar(value, arr_len, self.schema.fields.get(name))
             result[name] = value
 
         return result
@@ -162,6 +164,7 @@ class PhysicalProject(PhysicalPlan):
             evaluator = ArrayEvaluator(
                 input_arrays,
                 preferred_backend=self.backend,
+                schema=self.input.output_schema,
                 pooling_strategy=(
                     PoolingStrategy.SCRATCH
                     if self.backend != "arrow"
@@ -172,7 +175,7 @@ class PhysicalProject(PhysicalPlan):
             value = evaluator.evaluate(expr._ir)
             # Ensure result is an array
             if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
-                value = np.full(arr_len, value)
+                value = broadcast_scalar(value, arr_len, self.schema.fields.get(name))
             return name, value
 
         # Determine worker count
@@ -266,7 +269,9 @@ class PhysicalFilter(PhysicalPlan):
         # Storage decides: the predicate runs on its inputs' own format, and
         # each column is filtered in the format it is stored in. Only the
         # mask (a selection vector) is reformatted for the other format.
-        mask = ArrayEvaluator(input_arrays).evaluate(self.predicate._ir)
+        mask = ArrayEvaluator(input_arrays, schema=self.input.output_schema).evaluate(
+            self.predicate._ir
+        )
         if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
             mask = np.full(n_rows, bool(mask))
 

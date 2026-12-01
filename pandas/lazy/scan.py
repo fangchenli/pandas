@@ -65,12 +65,13 @@ def scan(
     dtype_backend : {{"pyarrow"}}, optional
         Storage of the scanned columns, as in ``read_parquet``. By default
         the scan yields eager pandas' dtypes (NumPy numerics, Arrow-backed
-        ``str``); ``"pyarrow"`` keeps every column in Arrow. The engine runs
-        each column on the kernels of the format it is stored in and never
-        converts it, so this choice sets the format for the whole query.
-        (String columns are returned as ``str``, which has the same Arrow
-        storage as ``ArrowDtype(large_string)``.) ``"numpy_nullable"`` is not
-        supported: the engine does not track masked storage.
+        ``str``); ``"numpy_nullable"`` gives masked dtypes (``Int64``,
+        ``Float64``, ``boolean``, ``string``) and ``"pyarrow"`` ``ArrowDtype``
+        throughout. The engine runs each column on the kernels of the format
+        it is stored in and never converts it, so this choice sets the format
+        for the whole query; each column keeps its dtype's missing-value
+        semantics (a masked column is stored in Arrow, with ``pd.NA``
+        semantics).
 
     Returns
     -------
@@ -120,15 +121,10 @@ def scan(
     LazyDataFrame.filter : Filter rows by predicate.
     LazyDataFrame.select : Select columns.
     """
-    if dtype_backend not in (None, "pyarrow"):
-        if dtype_backend == "numpy_nullable":
-            raise NotImplementedError(
-                "scan does not support dtype_backend='numpy_nullable': the "
-                "lazy engine does not track masked storage"
-            )
+    if dtype_backend not in (None, "numpy_nullable", "pyarrow"):
         raise ValueError(
-            f"dtype_backend {dtype_backend!r} is invalid, only 'pyarrow' and None "
-            "are allowed"
+            f"dtype_backend {dtype_backend!r} is invalid, only 'numpy_nullable', "
+            "'pyarrow' and None are allowed"
         )
 
     # Infer format from path only when the caller did not specify one.

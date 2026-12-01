@@ -329,15 +329,15 @@ def numpy_max(arr: np.ndarray):
 
 @register_kernel("count", "numpy")
 def numpy_count(arr: np.ndarray) -> int:
-    """Count non-null elements."""
+    """Count non-missing elements (NaN, NaT, None and pd.NA are missing)."""
     if arr.dtype.kind in ("f", "c"):
         return int(np.sum(~np.isnan(arr)))
+    elif arr.dtype.kind in "mM":
+        return int(np.sum(~np.isnat(arr)))
     elif arr.dtype.kind == "O":
-        return sum(
-            1
-            for x in arr
-            if x is not None and not (isinstance(x, float) and np.isnan(x))
-        )
+        import pandas as pd
+
+        return int(np.sum(~pd.isna(arr)))
     else:
         return len(arr)
 

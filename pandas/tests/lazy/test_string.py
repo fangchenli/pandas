@@ -497,7 +497,7 @@ class TestStringKernelPandasParity:
             .collect(use_physical_planner=True)["r"]
             .tolist()
         )
-        want = pdfn(pd.Series(self.DATA)).tolist()
+        want = pdfn(pd.Series(self.DATA, dtype=dtype)).tolist()
         assert str(phys) == str(want)
 
     @pytest.mark.parametrize("dtype", ["object", "string[pyarrow]"])

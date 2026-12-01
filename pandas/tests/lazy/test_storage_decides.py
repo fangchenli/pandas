@@ -15,6 +15,8 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from pandas.core.dtypes.common import pandas_dtype
+
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import (
@@ -149,14 +151,65 @@ class TestScanDtypes:
             )
         assert ledger.data == []
         expected = pd.read_parquet(parquet_path, dtype_backend="pyarrow")
-        # strings come back as ``str``: same Arrow storage, the output
-        # contract's string dtype
-        expected["s"] = expected["s"].astype("str")
         tm.assert_frame_equal(got, expected)
 
-    def test_numpy_nullable_backend_not_supported(self, parquet_path):
-        with pytest.raises(NotImplementedError, match="masked storage"):
-            scan(parquet_path, dtype_backend="numpy_nullable")
+    @pytest.mark.filterwarnings(
+        "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
+    )
+    @pytest.mark.parametrize(
+        "query",
+        [
+            lambda lf: lf,
+            lambda lf: lf.filter(col("a") != 3),
+            lambda lf: lf.filter(col("s") != "x"),
+            lambda lf: lf.filter(~(col("f") > 2)),
+            lambda lf: lf.select((col("a") + 1).alias("x"), (col("a") / 2).alias("y")),
+            lambda lf: lf.select(
+                (col("a") > 2).alias("x"), col("s").str.len().alias("y")
+            ),
+            lambda lf: lf.select(col("a").sum().alias("x"), col("f").mean().alias("y")),
+            lambda lf: lf.select(col("f").lag(1).alias("x")),
+        ],
+        ids=["all", "ne", "str_ne", "not_gt", "arith", "cmp", "agg", "lag"],
+    )
+    def test_numpy_nullable_backend(self, tmp_path, query):
+        # masked columns are stored in Arrow, as read (no masked round trip),
+        # with pd.NA semantics: a ``!=`` filter drops the missing rows
+        df = pd.DataFrame(
+            {
+                "a": pd.array([1, None, 3, 4], dtype="Int64"),
+                "f": [1.5, None, 3.0, 2.0],
+                "s": ["x", None, "yy", "x"],
+                "b": pd.array([True, None, False, True], dtype="boolean"),
+            }
+        )
+        path = tmp_path / "t.parquet"
+        df.to_parquet(path)
+        eager = pd.read_parquet(path, dtype_backend="numpy_nullable")
+        with conversion_ledger() as ledger:
+            got = query(scan(path, dtype_backend="numpy_nullable")).collect(
+                use_physical_planner=True
+            )
+        assert ledger.data == []
+        expected = query(eager.select()).collect()
+        tm.assert_frame_equal(
+            got.reset_index(drop=True), expected.reset_index(drop=True)
+        )
+
+    def test_scanned_masked_column_is_not_copied(self, tmp_path):
+        from pandas.lazy.physical.scans import _scanned_arrays
+
+        df = pd.DataFrame({"a": pd.array([1, None], dtype="Int64"), "f": [1.0, 2.0]})
+        path = tmp_path / "t.parquet"
+        df.to_parquet(path)
+        lf = scan(path, dtype_backend="numpy_nullable")
+        batch = pa.parquet.read_table(path).to_batches()[0]
+        arrays = _scanned_arrays(batch, "numpy_nullable", 0, schema=lf.schema)
+        for name in ("a", "f"):
+            assert (
+                arrays[name].buffers()[1].address
+                == batch.column(name).buffers()[1].address
+            )
 
     def test_parquet_pipeline_storage(self, parquet_path):
         q = (
@@ -645,9 +698,6 @@ class TestShiftAndArithmeticDtypes:
         tm.assert_frame_equal(physical, eager)
         assert ledger.data == []
 
-    @pytest.mark.xfail(
-        strict=True, reason="masked Float64 is not expressible in LazyDtype"
-    )
     def test_float_lag_is_masked(self):
         df = pd.DataFrame({"x": [1.0, 2.0, 3.0]})
         q = df.select().select(col("x").lag(1).alias("r"))
@@ -658,18 +708,24 @@ class TestShiftAndArithmeticDtypes:
         tm.assert_frame_equal(physical, eager)
 
     @pytest.mark.parametrize(
-        "x, y, expr",
+        "x, y, expr, fallback",
         [
-            ("Int8", None, col("x") * 2),
-            ("UInt32", None, col("x") % 3),
-            ("UInt16", "int8", col("x") - col("y")),
-            ("boolean", "Int16", col("x") - col("y")),
-            ("int32[pyarrow]", None, col("x") // 2),
-            ("int16[pyarrow]", None, col("x") + True),
-            ("Int64", None, col("x") + True),
+            ("Int8", None, col("x") * 2, False),
+            ("UInt32", None, col("x") % 3, False),
+            ("UInt16", "Int8", col("x") - col("y"), False),
+            # masked columns are stored in Arrow: with a NumPy one, eager
+            ("UInt16", "int8", col("x") - col("y"), True),
+            # Arrow has no bool - int kernel
+            ("boolean", "Int16", col("x") - col("y"), True),
+            ("int32[pyarrow]", None, col("x") // 2, False),
+            ("int16[pyarrow]", None, col("x") + True, False),
+            ("Int64", None, col("x") + True, False),
         ],
     )
-    def test_arithmetic_dtype(self, x, y, expr):
+    @pytest.mark.filterwarnings(
+        "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
+    )
+    def test_arithmetic_dtype(self, x, y, expr, fallback):
         # a Python scalar does not widen NumPy/masked operands (NEP 50); Arrow
         # ``//`` keeps the left type; a bool scalar is boxed to the array type
         df = pd.DataFrame(
@@ -680,7 +736,7 @@ class TestShiftAndArithmeticDtypes:
         )
         physical, eager, ledger = _collect_both(df.select().select(expr.alias("r")))
         tm.assert_frame_equal(physical, eager)
-        assert ledger.fallbacks == []
+        assert bool(ledger.fallbacks) == fallback
 
     def test_object_arithmetic_stays_object(self):
         df = pd.DataFrame({"x": [True, False, True]})
@@ -1130,3 +1186,177 @@ class TestFusedScalarAggRows:
         df = pd.DataFrame({"q": [1.0, 2.0, 3.0, 4.0], "d": [1, 2, 3, 50]})
         got = df.select().filter(col("d") <= 10).select(col("q")).sum()
         assert got.collect(use_physical_planner=True)["q"].tolist() == [6.0]
+
+
+# Columns whose missing-value semantics the storage alone does not tell:
+# ``str``, ``string[pyarrow]`` and ``ArrowDtype(large_string)`` all store
+# large_string; masked columns are stored in Arrow like ArrowDtype ones.
+_STRING_DTYPES = [
+    "str",
+    "string[pyarrow]",
+    "string[python]",
+    pd.ArrowDtype(pa.large_string()),
+    pd.ArrowDtype(pa.string()),
+]
+_MASKED_DTYPES = ["Int8", "Int64", "UInt16", "Float32", "Float64", "boolean"]
+
+
+class TestNASemantics:
+    """Each column keeps its eager dtype's missing-value semantics:
+    ``LazyDtype.na_semantics`` ("nan", "na", "arrow") carries what the Arrow
+    storage does not, so a ``!=`` filter on ``string[pyarrow]`` or ``Int8``
+    drops the missing rows as eager does, and results get eager's dtypes."""
+
+    @pytest.mark.parametrize("dtype", _STRING_DTYPES + _MASKED_DTYPES)
+    def test_lazy_dtype_round_trip(self, dtype):
+        from pandas.lazy.types import LazyDtype
+
+        pd_dtype = pandas_dtype(dtype)
+        assert LazyDtype.from_pandas_dtype(pd_dtype).to_pandas_dtype() == pd_dtype
+
+    @pytest.mark.parametrize("dtype", _STRING_DTYPES)
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            lambda c: c == "a",
+            lambda c: c != "a",
+            lambda c: c < "b",
+            lambda c: c.str.contains("a"),
+            lambda c: c.str.startswith("b"),
+            lambda c: c.str.len(),
+            lambda c: c.str.find("b"),
+            lambda c: c.str.upper(),
+            lambda c: c.rank(),
+        ],
+        ids=[
+            "eq",
+            "ne",
+            "lt",
+            "contains",
+            "startswith",
+            "len",
+            "find",
+            "upper",
+            "rank",
+        ],
+    )
+    @pytest.mark.filterwarnings(
+        "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
+    )
+    def test_string_results(self, dtype, expr):
+        df = pd.DataFrame({"s": pd.array(["a", None, "bb", "a"], dtype=dtype)})
+        q = df.select().select(expr(col("s")).alias("r"))
+        physical, eager, _ = _collect_both(q)
+        tm.assert_frame_equal(physical, eager)
+
+    @pytest.mark.parametrize("dtype", _STRING_DTYPES + _MASKED_DTYPES)
+    @pytest.mark.parametrize(
+        "pred",
+        [
+            lambda c, v: c != v,
+            lambda c, v: ~(c == v),
+            lambda c, v: ~((c == v) & (col("i") > 1)),
+        ],
+        ids=["ne", "not_eq", "not_and"],
+    )
+    @pytest.mark.filterwarnings(
+        "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
+    )
+    def test_filter_drops_missing_as_eager(self, dtype, pred):
+        string = dtype in _STRING_DTYPES
+        if string:
+            values, value = ["a", None, "bb", "a"], "a"
+        elif dtype == "boolean":
+            values, value = [True, None, False, True], True
+        else:
+            values, value = [1, None, 3, 1], 1
+        df = pd.DataFrame({"v": pd.array(values, dtype=dtype), "i": [1, 2, 3, 4]})
+        q = df.select().filter(pred(col("v"), value))
+        physical, eager, _ = _collect_both(q)
+        tm.assert_frame_equal(physical, eager)
+        # the missing row (i=2) never satisfies a negated comparison in
+        # eager unless the column has NumPy semantics (``str``)
+        assert (2 in physical["i"].tolist()) == (dtype == "str")
+
+    @pytest.mark.parametrize("dtype", ["Int8", "UInt16", "Float32", "Float64"])
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            lambda c: c + 1,
+            lambda c: c / 2,
+            lambda c: c * c,
+            lambda c: c**0,
+            lambda c: c.lag(1),
+        ],
+        ids=["add", "div", "mul", "pow0", "lag"],
+    )
+    @pytest.mark.filterwarnings(
+        "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
+    )
+    def test_masked_arithmetic(self, dtype, expr):
+        df = pd.DataFrame({"v": pd.array([1, None, 3], dtype=dtype)})
+        q = df.select().select(expr(col("v")).alias("r"))
+        physical, eager, _ = _collect_both(q)
+        tm.assert_frame_equal(physical, eager)
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [*_MASKED_DTYPES, "int64[pyarrow]", pd.ArrowDtype(pa.large_string()), "str"],
+    )
+    @pytest.mark.parametrize("agg", ["count", "sum", "mean", "min", "max", "std"])
+    @pytest.mark.parametrize("grouped", [False, True], ids=["select", "group_by"])
+    @pytest.mark.filterwarnings(
+        "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
+    )
+    def test_aggregate_dtypes(self, dtype, agg, grouped):
+        # a whole-column aggregate is a NumPy scalar broadcast as NumPy; a
+        # grouped one keeps the column's semantics (Int64, Float32, ...)
+        string = dtype in ("str", pd.ArrowDtype(pa.large_string()))
+        if string and agg != "count":
+            pytest.skip("numeric aggregate")
+        if string:
+            values = ["a", None, "b"]
+        elif dtype == "boolean":
+            values = [True, None, False]
+        else:
+            values = [1, None, 3]
+        df = pd.DataFrame({"v": pd.array(values, dtype=dtype), "g": [1, 1, 2]})
+        expr = getattr(col("v"), agg)().alias("x")
+        if grouped:
+            q = df.select().group_by("g").agg(expr)
+            expected = df.groupby("g", sort=False).agg(x=("v", agg)).reset_index()
+            tm.assert_frame_equal(q.collect(use_physical_planner=True), expected)
+        else:
+            physical, eager, _ = _collect_both(df.select().select(expr))
+            tm.assert_frame_equal(physical, eager)
+
+    @pytest.mark.parametrize(
+        "values, dtype",
+        [
+            ([1, None, 3], "int64[pyarrow]"),
+            (["a", None, "b"], "str"),
+            (["a", None, "b"], object),
+            (["a", pd.NA, "b"], object),
+            ([pd.Timestamp("2020-01-01"), None, pd.Timestamp("2020-01-02")], None),
+            ([pd.Timedelta(1), None, pd.Timedelta(2)], None),
+        ],
+        ids=["arrow", "str", "object", "object_na", "datetime", "timedelta"],
+    )
+    def test_select_count_skips_missing(self, values, dtype):
+        # the fused kernel counted every filter-passing row for a column it
+        # could not check for missing values; the NumPy kernel counted NaT
+        # and pd.NA
+        df = pd.DataFrame({"v": pd.array(values, dtype=dtype)})
+        got = df.select().select(col("v").count().alias("n"))
+        assert got.collect(use_physical_planner=True)["n"].tolist() == [2, 2, 2]
+
+    def test_join_keeps_declared_string_types(self):
+        for dtype in ["string[pyarrow]", pd.ArrowDtype(pa.string())]:
+            left = pd.DataFrame(
+                {"k": pd.array(["a", None, "b"], dtype=dtype), "i": [1, 2, 3]}
+            )
+            right = pd.DataFrame({"k": pd.array(["a"], dtype=dtype), "r": [10]})
+            got = left.select().join(right.select(), on="k")
+            tm.assert_frame_equal(
+                got.collect(use_physical_planner=True), left.merge(right, on="k")
+            )

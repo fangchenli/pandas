@@ -64,30 +64,48 @@ def arrow_str_rstrip(arr: PyArrowArray) -> PyArrowArray:
 
 @register_kernel("str_contains", "arrow")
 def arrow_str_contains(
-    arr: PyArrowArray, pattern: str, *, regex: bool = True
+    arr: PyArrowArray,
+    pattern: str,
+    *,
+    regex: bool = True,
+    two_valued: bool | None = None,
 ) -> PyArrowArray:
     """Check if strings contain pattern."""
     if regex:
-        return _str_predicate(arr, pc.match_substring_regex(arr, pattern))
-    return _str_predicate(arr, pc.match_substring(arr, pattern))
+        result = pc.match_substring_regex(arr, pattern)
+    else:
+        result = pc.match_substring(arr, pattern)
+    return _str_predicate(arr, result, two_valued)
 
 
 @register_kernel("str_startswith", "arrow")
-def arrow_str_startswith(arr: PyArrowArray, pattern: str) -> PyArrowArray:
+def arrow_str_startswith(
+    arr: PyArrowArray, pattern: str, *, two_valued: bool | None = None
+) -> PyArrowArray:
     """Check if strings start with pattern."""
-    return _str_predicate(arr, pc.starts_with(arr, pattern))
+    return _str_predicate(arr, pc.starts_with(arr, pattern), two_valued)
 
 
 @register_kernel("str_endswith", "arrow")
-def arrow_str_endswith(arr: PyArrowArray, pattern: str) -> PyArrowArray:
+def arrow_str_endswith(
+    arr: PyArrowArray, pattern: str, *, two_valued: bool | None = None
+) -> PyArrowArray:
     """Check if strings end with pattern."""
-    return _str_predicate(arr, pc.ends_with(arr, pattern))
+    return _str_predicate(arr, pc.ends_with(arr, pattern), two_valued)
 
 
-def _str_predicate(arr: PyArrowArray, result: PyArrowArray) -> PyArrowArray:
+def _str_predicate(
+    arr: PyArrowArray, result: PyArrowArray, two_valued: bool | None
+) -> PyArrowArray:
     """A ``str`` column's predicate is False for a missing value, as eager's
-    NumPy bool; an ArrowDtype string keeps the null."""
-    if pa.types.is_large_string(arr.type) and result.null_count:
+    NumPy bool; ``string`` and ArrowDtype strings keep the null.
+
+    ``two_valued`` is the column's semantics when the caller knows its
+    dtype; without it a ``large_string`` column is taken to be ``str``.
+    """
+    if two_valued is None:
+        two_valued = pa.types.is_large_string(arr.type)
+    if two_valued and result.null_count:
         return pc.fill_null(result, False)
     return result
 
@@ -368,10 +386,12 @@ def arrow_abs(arr: PyArrowArray) -> PyArrowArray:
 
 
 def _two_valued_operand(*operands) -> bool:
-    """Whether a comparison has eager NumPy-bool semantics.
+    """Whether a comparison has eager NumPy-bool semantics, by Arrow type.
 
-    A ``str`` column (``large_string``) or a categorical (dictionary) compares
-    to a NumPy bool in eager, a missing value comparing False (``!=``: True).
+    The fallback when the caller does not pass ``two_valued`` (the dtype
+    decides; ``string[pyarrow]`` stores ``large_string`` too). A ``str``
+    column (``large_string``) or a categorical (dictionary) compares to a
+    NumPy bool in eager, a missing value comparing False (``!=``: True).
     Other Arrow columns are ArrowDtype, whose comparisons keep Kleene nulls.
     """
     for op in operands:
@@ -383,14 +403,16 @@ def _two_valued_operand(*operands) -> bool:
     return False
 
 
-def _compare(func, left, right, missing: bool = False):
+def _compare(func, left, right, missing: bool = False, two_valued: bool | None = None):
     result = func(left, right)
-    if _two_valued_operand(left, right) and result.null_count:
+    if two_valued is None:
+        two_valued = _two_valued_operand(left, right)
+    if two_valued and result.null_count:
         result = pc.fill_null(result, missing)
     return result
 
 
-def _order_compare(func, left, right):
+def _order_compare(func, left, right, two_valued: bool | None = None):
     if any(
         isinstance(getattr(op, "type", None), pa.DataType)
         and pa.types.is_dictionary(op.type)
@@ -399,53 +421,73 @@ def _order_compare(func, left, right):
         # eager compares an ordered categorical by its category order, and
         # raises for an unordered one
         raise KernelUnavailable("categorical ordering comparison")
-    return _compare(func, left, right)
+    return _compare(func, left, right, two_valued=two_valued)
 
 
 @register_kernel("equal", "arrow")
 def arrow_equal(
-    left: PyArrowArray, right: PyArrowArray | float | int | str
+    left: PyArrowArray,
+    right: PyArrowArray | float | int | str,
+    *,
+    two_valued: bool | None = None,
 ) -> PyArrowArray:
     """Check equality."""
-    return _compare(pc.equal, left, right)
+    return _compare(pc.equal, left, right, two_valued=two_valued)
 
 
 @register_kernel("not_equal", "arrow")
 def arrow_not_equal(
-    left: PyArrowArray, right: PyArrowArray | float | int | str
+    left: PyArrowArray,
+    right: PyArrowArray | float | int | str,
+    *,
+    two_valued: bool | None = None,
 ) -> PyArrowArray:
     """Check inequality."""
-    return _compare(pc.not_equal, left, right, missing=True)
+    return _compare(pc.not_equal, left, right, missing=True, two_valued=two_valued)
 
 
 @register_kernel("less", "arrow")
-def arrow_less(left: PyArrowArray, right: PyArrowArray | float | int) -> PyArrowArray:
+def arrow_less(
+    left: PyArrowArray,
+    right: PyArrowArray | float | int,
+    *,
+    two_valued: bool | None = None,
+) -> PyArrowArray:
     """Check less than."""
-    return _order_compare(pc.less, left, right)
+    return _order_compare(pc.less, left, right, two_valued)
 
 
 @register_kernel("less_equal", "arrow")
 def arrow_less_equal(
-    left: PyArrowArray, right: PyArrowArray | float | int
+    left: PyArrowArray,
+    right: PyArrowArray | float | int,
+    *,
+    two_valued: bool | None = None,
 ) -> PyArrowArray:
     """Check less than or equal."""
-    return _order_compare(pc.less_equal, left, right)
+    return _order_compare(pc.less_equal, left, right, two_valued)
 
 
 @register_kernel("greater", "arrow")
 def arrow_greater(
-    left: PyArrowArray, right: PyArrowArray | float | int
+    left: PyArrowArray,
+    right: PyArrowArray | float | int,
+    *,
+    two_valued: bool | None = None,
 ) -> PyArrowArray:
     """Check greater than."""
-    return _order_compare(pc.greater, left, right)
+    return _order_compare(pc.greater, left, right, two_valued)
 
 
 @register_kernel("greater_equal", "arrow")
 def arrow_greater_equal(
-    left: PyArrowArray, right: PyArrowArray | float | int
+    left: PyArrowArray,
+    right: PyArrowArray | float | int,
+    *,
+    two_valued: bool | None = None,
 ) -> PyArrowArray:
     """Check greater than or equal."""
-    return _order_compare(pc.greater_equal, left, right)
+    return _order_compare(pc.greater_equal, left, right, two_valued)
 
 
 # =============================================================================

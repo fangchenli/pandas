@@ -1107,10 +1107,10 @@ class TestParallelExecutionPaths:
         result = (
             lt.select().join(rt.select(), on="id").collect(use_physical_planner=True)
         )
-        # Output dtype contract normalizes all string columns to the default
-        # ``str`` dtype; the point here is the payload stays an Arrow-backed
-        # string type, never round-tripped through an object array.
-        assert str(result["text"].dtype) == "str"
+        # the payload stays an Arrow-backed string column (``string``, as it
+        # went in), never round-tripped through an object array
+        assert result["text"].dtype == lt["text"].dtype
+        assert result["text"].dtype.storage == "pyarrow"
         assert result["id"].dtype.kind in ("i", "u")
 
     @pytest.mark.parametrize(
@@ -1252,12 +1252,13 @@ class TestOutputDtypeContract:
         res = df.select().filter(col("f") >= 0).collect(use_physical_planner=True)
         assert str(res["f"].dtype) == "float64"
 
-    def test_strings_normalized_to_default_str(self):
-        # Both plain-list and explicit ``string`` inputs come out ``str``.
+    def test_strings_keep_their_dtype(self):
+        # ``str`` and ``string`` both store large_string; each comes out as
+        # it went in, as in eager.
         df = pd.DataFrame({"p": ["a", "b", "c"], "s": pd.array(["d", "e", "f"])})
         res = df.select().collect(use_physical_planner=True)
-        assert str(res["p"].dtype) == "str"
-        assert str(res["s"].dtype) == "str"
+        assert res["p"].dtype == df["p"].dtype == "str"
+        assert res["s"].dtype == df["s"].dtype == pd.StringDtype("pyarrow")
 
     def test_left_join_widened_int_is_numpy_float(self):
         # A NumPy int column gaining nulls via left join widens to NumPy

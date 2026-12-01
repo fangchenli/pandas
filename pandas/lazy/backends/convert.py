@@ -8,14 +8,18 @@ This module provides utilities for:
 - Verifying chunk alignment (debug mode)
 """
 
-from collections.abc import Iterator
+from __future__ import annotations
+
 from contextlib import contextmanager
 from dataclasses import (
     dataclass,
     field,
 )
 import sys
-from typing import Literal
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+)
 import warnings
 
 import numpy as np
@@ -23,11 +27,15 @@ import pyarrow as pa
 
 from pandas.errors import PerformanceWarning
 
-from pandas.lazy.backends.types import (
-    ArrayDict,
-    ArrayLike,
-    PyArrowArray,
-)
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+        PyArrowArray,
+    )
+    from pandas.lazy.types import LazyDtype
 
 # =============================================================================
 # Conversion Ledger
@@ -301,7 +309,7 @@ def eager_source_columns(table, dtype_backend=None) -> ArrayDict:
     return out
 
 
-def array_to_pandas(arr: ArrayLike):
+def array_to_pandas(arr: ArrayLike, dtype: LazyDtype | None = None):
     """
     Wrap an engine array as a pandas array without changing its storage.
 
@@ -313,7 +321,16 @@ def array_to_pandas(arr: ArrayLike):
     (``extract_array`` maps one to the other), so they wrap back as the
     ``Categorical`` eager would hold: the codes, plus the (small)
     dictionary as categories.
+
+    With ``dtype`` (the column's declared dtype), a column the storage does
+    not identify is wrapped as eager holds it: a ``large_string`` may be
+    ``string`` or ``ArrowDtype`` rather than ``str``, and a masked column
+    (stored in Arrow) becomes its masked array again (a copy of the values).
     """
+    if dtype is not None and dtype.na_semantics != "nan":
+        wrapped = _wrap_declared(arr, dtype)
+        if wrapped is not None:
+            return wrapped
     if isinstance(arr, np.ndarray):
         return arr
     if isinstance(arr, pa.Array):
@@ -337,6 +354,59 @@ def array_to_pandas(arr: ArrayLike):
             return ArrowStringArray(arr).astype(pd.StringDtype(na_value=np.nan))
         return pd.arrays.ArrowExtensionArray(arr)
     return arr
+
+
+def _wrap_declared(arr: ArrayLike, dtype: LazyDtype):
+    """``arr`` as a pandas array of ``dtype`` (``string``, masked or
+    ``ArrowDtype``), or None when the storage does not fit it."""
+    import pandas as pd
+
+    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
+        t = chunked.type
+        if dtype.na_semantics == "arrow":
+            return pd.arrays.ArrowExtensionArray(chunked)
+        if dtype.is_string() and (pa.types.is_string(t) or pa.types.is_large_string(t)):
+            from pandas.core.arrays.string_arrow import ArrowStringArray
+
+            values = ArrowStringArray(chunked)
+            if dtype.arrow_type is None:
+                return values.astype(dtype.to_pandas_dtype())
+            return values
+        if (
+            pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_boolean(t)
+        ) and (dtype.is_numeric() or dtype.is_boolean()):
+            return pd.arrays.ArrowExtensionArray(chunked).astype(
+                dtype.to_pandas_dtype()
+            )
+    elif dtype.is_string() and isinstance(arr, np.ndarray) and arr.dtype == object:
+        return pd.array(arr, dtype=dtype.to_pandas_dtype())
+    return None
+
+
+def broadcast_scalar(value, length: int, dtype: LazyDtype | None = None):
+    """A scalar result (a whole-column aggregate) repeated over ``length``
+    rows.
+
+    Eager broadcasts the NumPy scalar, keeping its dtype (an ``int8`` min,
+    a ``float32`` sum); a kernel may hand back a Python scalar, so the
+    declared NumPy dtype is used when there is one.
+    """
+    if isinstance(value, pa.Scalar):
+        value = value.as_py()
+    if (
+        dtype is not None
+        and value is not None
+        and dtype.arrow_type is None
+        and dtype.na_semantics == "nan"
+        and dtype.numpy_dtype is not None
+        and np.dtype(dtype.numpy_dtype).kind in "biuf"
+    ):
+        try:
+            return np.full(length, value, dtype=np.dtype(dtype.numpy_dtype))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return np.full(length, value)
 
 
 def selection_to_numpy(sel) -> np.ndarray:
@@ -495,26 +565,22 @@ def extract_array(obj) -> ArrayLike:
         ):
             return arr._ndarray
         # Other ExtensionArrays - try to get underlying
-        # IMPORTANT: Do NOT extract _data from masked arrays (IntegerArray, etc.)
-        # because _data is the raw backing array without the null mask.
-        # For masked arrays, np.asarray() correctly converts to float64 with NaN.
+        # Do NOT extract _data from masked arrays (IntegerArray, etc.): it is
+        # the raw backing array without the null mask (handled below).
         if (
             hasattr(arr, "_data")
             and isinstance(arr._data, (np.ndarray, pa.Array, pa.ChunkedArray))
             and not hasattr(arr, "_mask")  # Skip masked arrays
         ):
             return arr._data
-        # Masked int64/uint64 arrays widen to float64 under np.asarray when
-        # they carry nulls, losing integer precision above 2**53, so they go
-        # to Arrow, which keeps the exact integers and the null mask. The
-        # choice is by dtype, not by whether this chunk has nulls: a scanned
-        # column must have one storage in every batch. (Smaller ints are
-        # lossless as float64/int and keep the cheaper NumPy path below.)
-        mask = getattr(arr, "_mask", None)
-        if mask is not None:
-            np_dt = getattr(arr.dtype, "numpy_dtype", None)
-            if np_dt is not None and np_dt.kind in ("i", "u") and np_dt.itemsize >= 8:
-                return pa.array(arr)
+        # Masked arrays are stored in Arrow: the values buffer is shared and
+        # the mask becomes the validity bitmap. Arrow kernels then have
+        # eager's NA semantics (a NumPy float with NaN compares two-valued:
+        # ``NaN != 1`` is True, ``NA != 1`` is NA), the integers stay exact
+        # (np.asarray widens int64 with nulls to float64), and the storage
+        # is decided by the dtype, not by whether a chunk has nulls.
+        if getattr(arr, "_mask", None) is not None:
+            return pa.array(arr)
         # NumPy-backed - convert to ndarray
         return np.asarray(arr)
 
@@ -727,17 +793,14 @@ def arrays_to_dataframe(
       A column whose schema declares genuine Arrow storage (``arrow_type``
       set, e.g. ``pd.ArrowDtype`` inputs) is preserved as an
       ``ArrowExtensionArray`` instead.
-    - **string** → pandas' default ``str`` dtype (zero-copy reinterpret of
-      the Arrow string buffers; explicit ``string`` inputs are normalized to
-      ``str`` — a deliberate, documented simplification).
+    - **string** → the declared string dtype: ``str``, ``string`` (pyarrow
+      or python storage) or ``ArrowDtype``, by ``LazyDtype.na_semantics``.
+      The Arrow-backed ones wrap the Arrow buffers zero-copy.
     - **categorical** (Arrow dictionary) → ``Categorical``.
 
-    Masked nullable ``Int*``/``UInt*``/``boolean`` are restored (NumPy int/bool
-    can't be null, so a ``nullable`` int/bool is unambiguously a masked input).
-    Masked ``Float64`` is *not* — NumPy ``float64`` holds NaN and is also flagged
-    nullable, so it is indistinguishable at the LazyDtype level and comes out
-    NumPy-backed (tracked under "Nullable dtype preservation" in ROADMAP.md).
-    Genuine ``pd.ArrowDtype`` columns are preserved.
+    Masked ``Int*``/``UInt*``/``Float*``/``boolean`` (``na_semantics`` "na")
+    are restored from their Arrow storage. Genuine ``pd.ArrowDtype`` columns
+    are preserved.
 
     Notes
     -----
@@ -842,35 +905,44 @@ def arrays_to_dataframe(
         return arr
 
     def _masked_target(dt):
-        """pandas masked-nullable dtype string for ``dt``, or None.
-
-        Restores only the cases that LazyDtype can *unambiguously* identify as
-        masked: integer and boolean. NumPy int/bool cannot hold nulls, so a
-        ``nullable`` integer/boolean dtype can only have been a pandas masked
-        ``Int*``/``boolean`` input. NumPy ``float64`` *can* hold NaN and so is
-        also flagged ``nullable`` — indistinguishable from masked ``Float64`` at
-        the LazyDtype level — so float (and string, handled elsewhere) are left
-        to the standard branches. Fully restoring ``Float64`` needs the type
-        model to track masked storage (ROADMAP).
-        """
-        if dt is None or not dt.nullable or dt.arrow_type is not None:
+        """The masked ``Int*``/``UInt*``/``Float*``/``boolean`` dtype of a
+        column with pandas NA semantics, or None."""
+        if (
+            dt is None
+            or dt.na_semantics != "na"
+            or dt.arrow_type is not None
+            or not (dt.is_boolean() or dt.is_numeric())
+            or dt.numpy_dtype is None
+        ):
             return None
-        if dt.is_boolean():
-            return "boolean"
-        np_dt = dt.numpy_dtype
-        if dt.is_numeric() and np_dt is not None:
-            if np_dt.kind == "i":
-                return f"Int{np_dt.itemsize * 8}"
-            if np_dt.kind == "u":
-                return f"UInt{np_dt.itemsize * 8}"
-        return None
+        return dt.to_pandas_dtype()
+
+    def _arrow_string_contract(chunked, dt):
+        """An Arrow string result as the string dtype the schema declares:
+        ``str``, ``string`` or ``ArrowDtype`` (zero-copy, except
+        ``string[python]``, which holds Python objects)."""
+        if dt is None or not dt.is_string() or dt.na_semantics == "nan":
+            return _arrow_to_str(chunked)
+        if dt.na_semantics == "arrow":
+            if dt.arrow_type is not None and chunked.type != dt.arrow_type:
+                # a kernel widened the offsets (a join key); the column is
+                # declared ``string``
+                chunked = chunked.cast(dt.arrow_type)
+            return pd.arrays.ArrowExtensionArray(chunked)
+        from pandas.core.arrays.string_arrow import ArrowStringArray
+
+        values = ArrowStringArray(chunked)
+        if dt.arrow_type is None:
+            record_conversion("output", "arrow->numpy", len(chunked))
+            return values.astype(dt.to_pandas_dtype())
+        return values
 
     def to_pandas_array_contract(arr, dt):
         """Enforce the output dtype contract for a user-facing column."""
-        # Restore pandas masked nullable dtypes (Int64/Float64/boolean/string)
-        # when the input column was masked-nullable. The eager path preserves
-        # them; converting to NumPy would turn pd.NA into NaN and silently
-        # change dtype (e.g. Int64 -> float64), which is data loss.
+        # Restore pandas masked nullable dtypes (Int64/Float64/boolean) when
+        # the column has NA semantics. The eager path preserves them;
+        # converting to NumPy would turn pd.NA into NaN and silently change
+        # dtype (e.g. Int64 -> float64), which is data loss.
         target = _masked_target(dt)
         if target is not None:
             if isinstance(arr, (pa.Array, pa.ChunkedArray)):
@@ -919,15 +991,7 @@ def arrays_to_dataframe(
                     ordered=combined.type.ordered,
                 )
             if pa.types.is_string(atype) or pa.types.is_large_string(atype):
-                if (
-                    pa.types.is_string(atype)
-                    and dt is not None
-                    and dt.arrow_type is not None
-                    and pa.types.is_string(dt.arrow_type)
-                ):
-                    # an ArrowDtype string column (``str`` is large_string)
-                    return pd.arrays.ArrowExtensionArray(chunked)
-                return _arrow_to_str(chunked)
+                return _arrow_string_contract(chunked, dt)
             # Genuine Arrow/extension input column: preserve zero-copy.
             if dt is not None and dt.arrow_type is not None:
                 return pd.arrays.ArrowExtensionArray(chunked)
@@ -964,7 +1028,7 @@ def arrays_to_dataframe(
         if dt is not None and dt.is_string():
             if not (isinstance(arr, np.ndarray) and arr.dtype.kind == "U"):
                 try:
-                    return pd.array(arr, dtype="str")
+                    return pd.array(arr, dtype=dt.to_pandas_dtype())
                 except (TypeError, ValueError):
                     pass
         if isinstance(arr, np.ndarray) and arr.dtype == object:
@@ -973,9 +1037,7 @@ def arrays_to_dataframe(
             # array; eager keeps the object column. An object Series is kept.
             return pd.Series(arr, dtype=object, copy=False)
         # NumPy numeric/bool/float pass through unchanged: float nulls stay
-        # np.nan (matching eager). Masked Int*/boolean were already restored at
-        # the top; masked Float64 is indistinguishable from NumPy float64 at the
-        # LazyDtype level and stays NumPy (ROADMAP "Nullable dtype preservation").
+        # np.nan (matching eager). Masked dtypes were restored at the top.
         return arr
 
     if schema is not None:

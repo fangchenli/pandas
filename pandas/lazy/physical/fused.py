@@ -11,9 +11,13 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas.lazy.backends.array_eval import ArrayEvaluator
-from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.convert import (
+    broadcast_scalar,
+    selection_to_numpy,
+)
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_index_col,
@@ -36,6 +40,39 @@ if TYPE_CHECKING:
 # =============================================================================
 # Fused Pipeline (Operator Fusion)
 # =============================================================================
+
+
+def _has_no_missing(arr) -> bool:
+    """Whether ``arr`` provably holds no missing value (null, NaN, NaT, None)."""
+    if arr is None:
+        return False
+    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        if arr.null_count:
+            return False
+        if pa.types.is_floating(arr.type):
+            return not pc.any(pc.is_nan(arr)).as_py()
+        return True
+    arr = np.asarray(arr)
+    kind = arr.dtype.kind
+    if kind in "iub":
+        return True
+    if kind == "f":
+        return not np.isnan(arr).any()
+    if kind in "mM":
+        return not np.isnat(arr).any()
+    return False
+
+
+def _projected_schema(exprs, schema: Schema | None) -> Schema | None:
+    """The schema after a projection, or None when it cannot be inferred."""
+    if schema is None:
+        return None
+    from pandas.lazy.types import Schema
+
+    try:
+        return Schema.from_exprs(exprs, schema)
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -186,11 +223,15 @@ class PhysicalFusedPipeline(PhysicalPlan):
         # Track current arrays and mask through the pipeline
         current_arrays = input_arrays
         current_mask: np.ndarray | None = None  # Boolean mask of valid rows
+        # the dtypes of current_arrays, for the evaluators
+        schema: Schema | None = self.input.output_schema
 
         for op in self.operations:
             if op.op_type == "filter":
                 # Evaluate predicate
-                evaluator = ArrayEvaluator(current_arrays, preferred_backend="auto")
+                evaluator = ArrayEvaluator(
+                    current_arrays, preferred_backend="auto", schema=schema
+                )
                 pred_result = evaluator.evaluate(op.predicate._ir)
 
                 # The mask is selection data (nulls -> False)
@@ -229,7 +270,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     current_mask = None  # Mask is now applied
 
                 # Evaluate expressions
-                evaluator = ArrayEvaluator(current_arrays, preferred_backend="auto")
+                evaluator = ArrayEvaluator(
+                    current_arrays, preferred_backend="auto", schema=schema
+                )
                 result: ArrayDict = {}
 
                 # Keep index columns
@@ -242,14 +285,20 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     arr_len = len(next(iter(current_arrays.values())))
                 else:
                     arr_len = 0
+                out_schema = _projected_schema(op.exprs, schema)
                 for expr in op.exprs:
                     name = extract_output_name(expr)
                     value = evaluator.evaluate(expr._ir)
                     if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
-                        value = np.full(arr_len, value)
+                        value = broadcast_scalar(
+                            value,
+                            arr_len,
+                            out_schema.fields.get(name) if out_schema else None,
+                        )
                     result[name] = value
 
                 current_arrays = result
+                schema = out_schema
 
             elif op.op_type == "limit":
                 # Apply any pending mask first
@@ -586,12 +635,11 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         for _out, kind, ca, cb, cc in spec.aggs:
             if kind == 2:
                 # count: the kernel counts filter-passing rows. That equals the
-                # non-null count only when the counted column has no NaNs, so
-                # for count(col) fall back to the exact aggregate when it does.
-                if ca is not None:
-                    a, _ = as_np(ca)
-                    if a is not None and a.dtype.kind == "f" and _np.isnan(a).any():
-                        return self.fallback.execute(context)
+                # non-null count only when the counted column has no missing
+                # value, so for count(col) fall back to the exact aggregate
+                # when it may have one.
+                if ca is not None and not _has_no_missing(arrays.get(ca)):
+                    return self.fallback.execute(context)
                 agg_a.append(None)
                 agg_b.append(None)
                 agg_c.append(None)

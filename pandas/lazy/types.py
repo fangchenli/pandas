@@ -9,8 +9,12 @@ from __future__ import annotations
 from dataclasses import (
     dataclass,
     field,
+    replace,
 )
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+)
 
 import numpy as np
 
@@ -22,6 +26,8 @@ if TYPE_CHECKING:
     from pandas import DataFrame
     from pandas.lazy.expr import Expr
 
+NASemantics = Literal["nan", "na", "arrow"]
+
 
 @dataclass(frozen=True, slots=True)
 class LazyDtype:
@@ -29,12 +35,48 @@ class LazyDtype:
     Lazy type representation with nullability tracking.
 
     Simplified type system for backend selection and validation.
+
+    ``na_semantics`` is how eager pandas treats a missing value of this
+    column, which the storage alone does not tell (``str``,
+    ``string[pyarrow]`` and ``ArrowDtype(large_string)`` all store Arrow
+    ``large_string``):
+
+    - ``"nan"``: NumPy dtypes, ``str`` and ``Categorical``. A comparison or
+      predicate is a NumPy bool, a missing value comparing False (``!=``:
+      True).
+    - ``"na"``: masked ``Int*``/``Float*``/``boolean`` and ``string``
+      (``pd.NA``). Kleene logic; results are masked.
+    - ``"arrow"``: ``ArrowDtype``. Kleene logic; results are ``ArrowDtype``.
+
+    Left as None, it is derived from the other fields: a nullable NumPy
+    int/bool is masked, a ``large_string`` string or a dictionary is ``str``
+    / ``Categorical``, any other Arrow type is ``ArrowDtype``.
     """
 
     category: str  # "numeric", "string", "datetime", "boolean", "object"
     numpy_dtype: np.dtype | None  # Specific dtype if known
     arrow_type: pa.DataType | None  # Arrow type if known
     nullable: bool  # Whether nulls are possible
+    na_semantics: NASemantics | None = None
+
+    def __post_init__(self) -> None:
+        if self.na_semantics is None:
+            object.__setattr__(self, "na_semantics", self._default_na_semantics())
+
+    def _default_na_semantics(self) -> NASemantics:
+        import pyarrow as pa
+
+        t = self.arrow_type
+        if t is not None:
+            if pa.types.is_dictionary(t) and self.category != "object":
+                return "nan"
+            if self.category == "string" and pa.types.is_large_string(t):
+                return "nan"
+            return "arrow"
+        np_dt = self.numpy_dtype
+        if self.nullable and np_dt is not None and np.dtype(np_dt).kind in "iub":
+            return "na"
+        return "nan"
 
     @classmethod
     def from_pandas_dtype(cls, dtype, has_nulls: bool = False) -> LazyDtype:
@@ -71,14 +113,14 @@ class LazyDtype:
 
         # Handle pandas StringDtype (includes string[python], string[pyarrow])
         if isinstance(dtype, pd.StringDtype):
-            # Check if it's Arrow-backed via storage attribute
-            storage = getattr(dtype, "storage", None)
-            if storage == "pyarrow":
+            # ``str`` (na_value=NaN) or ``string`` (pd.NA)
+            na: NASemantics = "na" if dtype.na_value is pd.NA else "nan"
+            if dtype.storage == "pyarrow":
                 import pyarrow as pa
 
                 # Arrow-backed string uses large_string internally
-                return cls("string", None, pa.large_string(), has_nulls)
-            return cls("string", None, None, has_nulls)
+                return cls("string", None, pa.large_string(), has_nulls, na)
+            return cls("string", None, None, has_nulls, na)
 
         # Categorical -> Arrow dictionary. extract_array wraps Categorical
         # zero-copy as a pa.DictionaryArray, and acero hash-aggregates
@@ -119,7 +161,7 @@ class LazyDtype:
             if pd.api.types.is_integer_dtype(dtype):
                 return cls("numeric", numpy_dtype, None, True)  # nullable ints
             elif pd.api.types.is_float_dtype(dtype):
-                return cls("numeric", numpy_dtype, None, True)
+                return cls("numeric", numpy_dtype, None, True, "na")
             elif pd.api.types.is_bool_dtype(dtype):
                 return cls("boolean", numpy_dtype, None, True)
             else:
@@ -149,48 +191,50 @@ class LazyDtype:
         import pyarrow as pa
 
         if pa.types.is_integer(arrow_type):
-            return cls("numeric", arrow_type.to_pandas_dtype(), arrow_type, True)
+            return cls(
+                "numeric", arrow_type.to_pandas_dtype(), arrow_type, True, "arrow"
+            )
         elif pa.types.is_floating(arrow_type):
-            return cls("numeric", arrow_type.to_pandas_dtype(), arrow_type, True)
+            return cls(
+                "numeric", arrow_type.to_pandas_dtype(), arrow_type, True, "arrow"
+            )
         elif pa.types.is_boolean(arrow_type):
-            return cls("boolean", np.dtype("bool"), arrow_type, True)
+            return cls("boolean", np.dtype("bool"), arrow_type, True, "arrow")
         elif pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
-            return cls("string", None, arrow_type, True)
+            return cls("string", None, arrow_type, True, "arrow")
         elif pa.types.is_timestamp(arrow_type):
-            return cls("datetime", None, arrow_type, True)
+            return cls("datetime", None, arrow_type, True, "arrow")
         else:
-            return cls("object", np.dtype("object"), arrow_type, True)
+            return cls("object", np.dtype("object"), arrow_type, True, "arrow")
 
     def to_pandas_dtype(self) -> DtypeObj:
         """The eager pandas dtype this stands for, as far as the model can tell.
 
-        The inverse of :meth:`from_pandas_dtype` where that is one-to-one. Two
-        distinctions are not tracked: a nullable float is a NumPy float here
-        (never masked ``Float*``), and an Arrow ``large_string`` string column
-        is ``str`` (never ``string[pyarrow]`` or ``ArrowDtype(large_string)``).
-        A dictionary type is a categorical whose categories are unknown, so it
+        The inverse of :meth:`from_pandas_dtype` where that is one-to-one. A
+        dictionary type is a categorical whose categories are unknown, so it
         maps to object.
         """
         import pyarrow as pa
 
         import pandas as pd
 
-        if self.arrow_type is not None:
-            if pa.types.is_dictionary(self.arrow_type):
-                return np.dtype("object")
-            if self.is_string() and pa.types.is_large_string(self.arrow_type):
-                return pd.StringDtype("pyarrow", na_value=np.nan)
+        na = self.na_semantics
+        if self.arrow_type is not None and na == "arrow":
             return pd.ArrowDtype(self.arrow_type)
+        if self.arrow_type is not None and pa.types.is_dictionary(self.arrow_type):
+            return np.dtype("object")
         if self.is_string():
-            return pd.StringDtype("python", na_value=np.nan)
+            storage = "pyarrow" if self.arrow_type is not None else "python"
+            return pd.StringDtype(storage, na_value=pd.NA if na == "na" else np.nan)
+        if self.arrow_type is not None:
+            return pd.ArrowDtype(self.arrow_type)
         if self.numpy_dtype is None:
             return np.dtype("object")
         np_dtype = np.dtype(self.numpy_dtype)
-        if self.nullable and np_dtype.kind in "iu":
-            return pd.api.types.pandas_dtype(
-                f"{'U' if np_dtype.kind == 'u' else ''}Int{np_dtype.itemsize * 8}"
-            )
-        if self.nullable and np_dtype.kind == "b":
+        if na == "na" and np_dtype.kind in "iuf":
+            prefix = {"i": "Int", "u": "UInt", "f": "Float"}[np_dtype.kind]
+            return pd.api.types.pandas_dtype(f"{prefix}{np_dtype.itemsize * 8}")
+        if na == "na" and np_dtype.kind == "b":
             return pd.BooleanDtype()
         return np_dtype
 
@@ -215,9 +259,19 @@ class LazyDtype:
         ``nullable`` truthful there is what stops the optimizer's
         ``col - col -> 0`` style rewrites from firing on NaN-capable columns.
         """
-        if self.nullable:
+        return self.with_nullable(True)
+
+    def with_nullable(self, nullable: bool) -> LazyDtype:
+        """This dtype with the ``nullable`` flag set to ``nullable``.
+
+        An explicit ``na_semantics`` is kept; a derived one is derived again
+        (a nullable NumPy int/bool stands for a masked one).
+        """
+        if nullable == self.nullable:
             return self
-        return LazyDtype(self.category, self.numpy_dtype, self.arrow_type, True)
+        if self.na_semantics == self._default_na_semantics():
+            return replace(self, nullable=nullable, na_semantics=None)
+        return replace(self, nullable=nullable)
 
     def after_introducing_nulls(self) -> LazyDtype:
         """Model the eager dtype once an operation fills some rows with NaN/NA.
@@ -260,6 +314,8 @@ class LazyDtype:
             parts.append(f"arrow={self.arrow_type}")
         if self.nullable:
             parts.append("nullable")
+        if self.na_semantics != self._default_na_semantics():
+            parts.append(f"na={self.na_semantics}")
         return f"LazyDtype({', '.join(parts)})"
 
 

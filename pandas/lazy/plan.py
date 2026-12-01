@@ -7,6 +7,7 @@ and physical planning.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -24,7 +25,10 @@ from pandas.lazy.ir import (
     Alias,
     FieldRef,
 )
-from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.type_inference import (
+    grouped_aggregates,
+    infer_expr_dtype,
+)
 from pandas.lazy.types import (
     LazyDtype,
     Schema,
@@ -71,9 +75,10 @@ def _unify_concat_dtypes(dtypes: list[LazyDtype]) -> LazyDtype:
         d.category == first.category
         and _npdt(d) == _npdt(first)
         and d.arrow_type == first.arrow_type
+        and d.na_semantics == first.na_semantics
         for d in dtypes[1:]
     ):
-        return LazyDtype(first.category, first.numpy_dtype, first.arrow_type, nullable)
+        return first.with_nullable(nullable)
 
     # Categoricals whose categories differ concat to object; the schema does
     # not know the categories, so differing dictionary types are object.
@@ -822,10 +827,12 @@ class Aggregate(LogicalPlan):
             name = extract_output_name(expr)
             _add(name, infer_expr_dtype(expr._ir, input_schema))
 
-        # Add aggregation result columns
-        for expr in self.agg_exprs:
-            name = extract_output_name(expr)
-            _add(name, infer_expr_dtype(expr._ir, input_schema))
+        # Add aggregation result columns (typed per group, as eager's
+        # groupby.agg, when there are keys)
+        with grouped_aggregates() if self.group_by else nullcontext():
+            for expr in self.agg_exprs:
+                name = extract_output_name(expr)
+                _add(name, infer_expr_dtype(expr._ir, input_schema))
 
         # The aggregate output carries a fresh RangeIndex; model it so a
         # later reset_index() reports the leading column like eager pandas.

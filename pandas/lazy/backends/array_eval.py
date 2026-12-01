@@ -52,6 +52,10 @@ if TYPE_CHECKING:
         ArrayLike,
     )
     from pandas.lazy.ir import IRNode
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 # Minimum elements for NumExpr to be beneficial
 _NUMEXPR_MIN_ELEMENTS = 100_000
@@ -135,6 +139,37 @@ def _arrow_bool_scalars(args: list) -> list:
     ]
 
 
+# Comparisons and string predicates: their result's missing-value semantics
+# follow the operands' dtype, which the Arrow storage alone does not tell.
+_TWO_VALUED_FUNCS = frozenset(
+    {
+        "equal",
+        "not_equal",
+        "less",
+        "less_equal",
+        "greater",
+        "greater_equal",
+        "str_contains",
+        "str_startswith",
+        "str_endswith",
+    }
+)
+
+
+def _masked_power(base, exponent):
+    """``base ** exponent`` as pandas' masked arrays compute it: ``NA ** 0``
+    and ``1 ** NA`` are 1 (Arrow's power propagates the null)."""
+    result = pc.power(base, exponent)
+    is_one = pc.equal(base, 1) if not isinstance(base, (int, float)) else base == 1
+    is_zero = (
+        pc.equal(exponent, 0)
+        if not isinstance(exponent, (int, float))
+        else exponent == 0
+    )
+    known = pc.fill_null(pc.or_kleene(is_one, is_zero), False)
+    return pc.if_else(known, pa.scalar(1, result.type), result)
+
+
 def _eager_string_column(arr) -> bool:
     """An object or categorical column, whose string methods eager runs."""
     if isinstance(arr, np.ndarray):
@@ -189,6 +224,7 @@ class ArrayEvaluator:
         use_numexpr: bool = True,
         pooling_strategy: PoolingStrategy | str = PoolingStrategy.SCRATCH,
         arrow_pool: ArrowPoolBackend | str = ArrowPoolBackend.DEFAULT,
+        schema: Schema | None = None,
     ) -> None:
         """
         Initialize evaluator with arrays.
@@ -213,8 +249,18 @@ class ArrayEvaluator:
             - "mimalloc" / MIMALLOC: Microsoft's fast allocator
             - "jemalloc" / JEMALLOC: Facebook's allocator
             - "system" / SYSTEM: System malloc
+        schema : Schema, optional
+            The dtypes of ``arrays``. The storage does not tell every dtype
+            apart (``str``, ``string[pyarrow]`` and
+            ``ArrowDtype(large_string)`` all store ``large_string``); with
+            the schema, comparisons and string predicates get the
+            missing-value semantics of the declared dtype, and eager
+            fallbacks see the columns as eager holds them. Without it, a
+            ``large_string`` column is taken to be ``str``.
         """
         self._arrays = arrays
+        self._schema = schema
+        self._dtype_cache: dict[int, LazyDtype | None] = {}
         self._preferred_backend = preferred_backend
         self._use_numexpr = use_numexpr
 
@@ -309,6 +355,36 @@ class ArrayEvaluator:
         """Storage decides: the kernels of the inputs' format, or eager."""
         return decide_expr_backend(self._input_storage(input_arrays))
 
+    def _node_dtype(self, node) -> LazyDtype | None:
+        """The declared dtype of a (non-literal) IR node, if the schema is
+        known and covers it."""
+        from pandas.lazy.ir import Literal as IRLiteral
+
+        if self._schema is None or isinstance(node, IRLiteral):
+            return None
+        key = id(node)
+        if key not in self._dtype_cache:
+            from pandas.lazy.type_inference import infer_expr_dtype
+
+            try:
+                self._dtype_cache[key] = infer_expr_dtype(node, self._schema)
+            except (KeyError, TypeError, ValueError):
+                self._dtype_cache[key] = None
+        return self._dtype_cache[key]
+
+    def _two_valued(self, node) -> bool | None:
+        """Whether a comparison/string predicate has eager's NumPy-bool
+        semantics (``str``, categorical), by the operands' declared dtypes;
+        None when they are not known."""
+        from pandas.lazy.ir import Literal as IRLiteral
+
+        dtypes = [
+            self._node_dtype(arg) for arg in node.args if not isinstance(arg, IRLiteral)
+        ]
+        if not dtypes or any(d is None for d in dtypes):
+            return None
+        return any(d.na_semantics == "nan" for d in dtypes)
+
     def _eager_call(self, node, args: list, reason: str) -> ArrayLike:
         """
         Evaluate ``node`` with eager pandas over its already-evaluated args.
@@ -331,7 +407,8 @@ class ArrayEvaluator:
         for i, arg in enumerate(args):
             if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray)):
                 name = f"__eager_arg_{i}__"
-                columns[name] = array_to_pandas(arg)
+                dtype = self._node_dtype(node.args[i]) if i < len(node.args) else None
+                columns[name] = array_to_pandas(arg, dtype)
                 new_args.append(FieldRef(name))
             else:
                 if isinstance(arg, pa.Scalar):
@@ -348,6 +425,10 @@ class ArrayEvaluator:
             is_aggregate=node.is_aggregate,
         )
         result = Evaluator(df).evaluate(call)
+        if isinstance(result, np.generic):
+            # a reduction's NumPy scalar: broadcast by the caller (as a 0-d
+            # array it would pass for a column)
+            return result
         if isinstance(result, (pd.Series, pd.Index)) or hasattr(result, "dtype"):
             return extract_array(result)
         return result
@@ -390,6 +471,31 @@ class ArrayEvaluator:
             backend = "numpy"
         if backend == "eager":
             return self._eager_call(node, args, "mixed NumPy/Arrow inputs")
+
+        kwargs = node.kwargs
+        if func in _TWO_VALUED_FUNCS or func == "isin":
+            if backend == "numpy" and any(
+                d is not None and d.is_string() and d.na_semantics == "na"
+                for d in map(self._node_dtype, node.args)
+            ):
+                # string[python] holds pd.NA in an object array, which the
+                # NumPy kernels cannot compare; eager's results are Kleene
+                return self._eager_call(node, args, "string[python] comparison")
+            if backend == "arrow" and func != "isin":
+                two_valued = self._two_valued(node)
+                if two_valued is not None:
+                    kwargs = {**kwargs, "two_valued": two_valued}
+
+        if (
+            func == "power"
+            and backend == "arrow"
+            and len(args) == 2
+            and any(
+                d is not None and d.na_semantics == "na"
+                for d in map(self._node_dtype, node.args)
+            )
+        ):
+            return _masked_power(*args)
 
         # Some functions have special kwargs structure and need custom handling
         # rather than direct kernel dispatch
@@ -441,8 +547,12 @@ class ArrayEvaluator:
             if arrow_arith:
                 converted_args = _arrow_bool_scalars(converted_args)
             try:
-                result = kernel(*converted_args, **node.kwargs)
+                result = kernel(*converted_args, **kwargs)
             except KernelUnavailable as err:
+                return self._eager_call(node, args, f"{backend} kernel: {err}")
+            except pa.ArrowNotImplementedError as err:
+                # no Arrow kernel for these input types (e.g. bool - int16,
+                # which eager computes on its masked arrays)
                 return self._eager_call(node, args, f"{backend} kernel: {err}")
             return _arrow_nan_to_null(result) if arrow_arith else result
 

@@ -119,19 +119,9 @@ def _frame(kind):
     )
 
 
-def _as_engine_strings(frame):
-    # Known type-model gap: an ArrowDtype(large_string) column comes back as
-    # ``str`` (same Arrow storage; the schema cannot tell them apart).
-    out = frame.copy()
-    for name in out.columns:
-        if out[name].dtype == pd.ArrowDtype(pa.large_string()):
-            out[name] = out[name].astype("str")
-    return out
-
-
 def _check(lazy, eager):
     got = lazy.collect(use_physical_planner=True).reset_index(drop=True)
-    tm.assert_frame_equal(got, _as_engine_strings(eager.reset_index(drop=True)))
+    tm.assert_frame_equal(got, eager.reset_index(drop=True))
 
 
 @pytest.mark.parametrize("kind", KEY_KINDS)
@@ -231,9 +221,6 @@ class TestStorageMatrix:
             .agg(c=("k", "count"), u=("k", "nunique"))
             .reset_index()
         )
-        if kind == "large_string_pa":
-            # known gap: the column is seen as ``str``, whose count is int64
-            eager["c"] = eager["c"].astype("int64")
         _check(q, eager)
 
     @pytest.mark.parametrize("how", ["inner", "left"])
@@ -246,5 +233,5 @@ class TestStorageMatrix:
         # join output order is not part of the contract: compare as sets
         tm.assert_frame_equal(
             got.sort_values("row").reset_index(drop=True),
-            _as_engine_strings(eager.sort_values("row").reset_index(drop=True)),
+            eager.sort_values("row").reset_index(drop=True),
         )

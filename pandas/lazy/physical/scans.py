@@ -40,7 +40,10 @@ if TYPE_CHECKING:
 
     from pandas import DataFrame
     from pandas.lazy.expr import Expr
-    from pandas.lazy.types import Schema
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 # =============================================================================
 # Scan Nodes (Data Sources)
@@ -57,6 +60,18 @@ _ARROW_COMPARISONS = {
 }
 
 
+def _masked_arrow_type(dt: LazyDtype) -> pa.DataType | None:
+    """The Arrow type a masked (Int/UInt/Float/boolean) column is stored as."""
+    if (
+        dt.na_semantics != "na"
+        or dt.arrow_type is not None
+        or dt.numpy_dtype is None
+        or np.dtype(dt.numpy_dtype).kind not in "biuf"
+    ):
+        return None
+    return pa.from_numpy_dtype(np.dtype(dt.numpy_dtype))
+
+
 def _scanned_arrays(
     batch, dtype_backend, row_offset: int, columns=None, schema=None
 ) -> ArrayDict:
@@ -70,7 +85,24 @@ def _scanned_arrays(
         names = [c for c in columns if c in batch.schema.names]
         if names != batch.schema.names:
             batch = batch.select(names)
-    arrays = eager_source_columns(batch, dtype_backend)
+    # a masked column (Int64, Float64, boolean) is stored in Arrow: the
+    # scanned column already is that storage, so it is kept as read rather
+    # than converted to the masked array and back
+    direct = {
+        name: batch.column(name)
+        for name in batch.schema.names
+        if schema is not None
+        and name in schema
+        and _masked_arrow_type(schema[name]) == batch.schema.field(name).type
+    }
+    if direct:
+        rest = [n for n in batch.schema.names if n not in direct]
+        converted = eager_source_columns(batch.select(rest), dtype_backend)
+        arrays = {
+            n: direct[n] if n in direct else converted[n] for n in batch.schema.names
+        }
+    else:
+        arrays = eager_source_columns(batch, dtype_backend)
     if schema is not None:
         # eager reads the whole file: an int/bool batch without nulls takes
         # the file-wide float64/object dtype when the column has nulls
@@ -334,7 +366,9 @@ class PhysicalParquetScan(PhysicalPlan):
                     columns=fallback_columns,
                     schema=self.schema,
                 )
-                mask = ArrayEvaluator(cols0).evaluate(fallback_predicate)
+                mask = ArrayEvaluator(cols0, schema=self.schema).evaluate(
+                    fallback_predicate
+                )
                 if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
                     mask = np.full(batch_len, bool(mask))
                 batch = batch.filter(selection_to_arrow(mask))
@@ -408,16 +442,7 @@ class PhysicalParquetScan(PhysicalPlan):
         if self.dtype_backend is not None:
             return False
         dt = self.schema.fields.get(name)
-        if dt is None:
-            return True
-        from pandas.core.dtypes.dtypes import BaseMaskedDtype
-
-        import pandas as pd
-
-        pd_dtype = dt.to_pandas_dtype()
-        if isinstance(pd_dtype, (pd.ArrowDtype, BaseMaskedDtype)):
-            return False
-        return not (isinstance(pd_dtype, pd.StringDtype) and pd_dtype.na_value is pd.NA)
+        return dt is None or dt.na_semantics == "nan"
 
     def _nan_fields(self, ir) -> list[str]:
         """The NaN-semantics columns a leaf predicate's arguments reference."""

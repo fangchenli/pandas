@@ -1256,8 +1256,10 @@ class PhysicalHashAggregate(PhysicalPlan):
         )
         aggs = ",".join(sorted({f for _, _, f in agg_specs}))
         record_fallback("groupby", f"no {storage} group-by kernel for {aggs}")
+        fields = self.input.output_schema.fields
         df = pd.DataFrame(
-            {c: array_to_pandas(input_arrays[c]) for c in needed}, copy=False
+            {c: array_to_pandas(input_arrays[c], fields.get(c)) for c in needed},
+            copy=False,
         )
         named = {}
         for output_name, col_name, agg_func in agg_specs:
