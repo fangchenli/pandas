@@ -18,8 +18,10 @@ from pandas._libs.tslibs import (
 from pandas._libs.tslibs.offsets import (
     BDay,
     BusinessHour,
+    CustomBusinessHour,
     Nano,
 )
+from pandas.errors import Pandas4Warning
 
 import pandas as pd
 import pandas._testing as tm
@@ -1005,6 +1007,20 @@ class TestBusinessHour:
         result = idx + off
         expected = pd.DatetimeIndex([x + off for x in idx])
         tm.assert_index_equal(result, expected)
+
+    @pytest.mark.parametrize("cls", [BusinessHour, CustomBusinessHour])
+    def test_offset_keyword_deprecated(self, cls):
+        # GH#XXXXX the offset was never applied
+        msg = f"The 'offset' keyword of {cls.__name__} has no effect"
+        with tm.assert_produces_warning(Pandas4Warning, match=msg):
+            off = cls(2, offset=Timedelta(1, unit="h"))
+
+        ts = Timestamp("2020-01-02 10:00")
+        assert ts + off == ts + cls(2)
+
+        # reconstructions such as 2 * off pass the default offset along
+        with tm.assert_produces_warning(None):
+            cls(2, offset=Timedelta(0))
 
 
 class TestOpeningTimes:

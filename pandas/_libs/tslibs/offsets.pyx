@@ -3115,7 +3115,11 @@ cdef class BusinessHour(BusinessMixin):
     end : str, time, or list of str/time, default: "17:00"
         End time of your custom business hour in 24h format.
     offset : timedelta, default timedelta(0)
-        Time offset to apply.
+        Has no effect.
+
+        .. deprecated:: 3.2.0
+            The ``offset`` keyword is deprecated and will be removed in a
+            future version.
 
     See Also
     --------
@@ -3237,6 +3241,17 @@ cdef class BusinessHour(BusinessMixin):
     def __init__(
             self, n=1, normalize=False, start="09:00", end="17:00", offset=timedelta(0)
     ):
+        if offset:
+            # GH#XXXXX offset was never applied; internal reconstructions pass
+            #  the default, so warn only for a non-zero one
+            from pandas.errors import Pandas4Warning
+
+            warnings.warn(
+                f"The 'offset' keyword of {type(self).__name__} has no effect and "
+                "is deprecated; it will be removed in a future version.",
+                Pandas4Warning,
+                stacklevel=find_stack_level(),
+            )
         BusinessMixin.__init__(self, n, normalize, offset)
 
         # must be validated here to equality check
@@ -7312,7 +7327,11 @@ cdef class CustomBusinessHour(BusinessHour):
     end : str, time, or list of str/time, default: "17:00"
         End time of your custom business hour in 24h format.
     offset : timedelta, default timedelta(0)
-        Time offset to apply.
+        Has no effect.
+
+        .. deprecated:: 3.2.0
+            The ``offset`` keyword is deprecated and will be removed in a
+            future version.
 
     See Also
     --------
