@@ -1021,6 +1021,8 @@ class TestBusinessHour:
         # reconstructions such as 2 * off pass the default offset along
         with tm.assert_produces_warning(None):
             cls(2, offset=Timedelta(0))
+            2 * cls(2)
+            -cls(2)
 
 
 class TestOpeningTimes:
