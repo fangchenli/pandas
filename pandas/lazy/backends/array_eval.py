@@ -59,6 +59,37 @@ if TYPE_CHECKING:
 
 # Minimum elements for NumExpr to be beneficial
 _NUMEXPR_MIN_ELEMENTS = 100_000
+# NumPy ufuncs release the GIL: at this size a pooled elementwise call is
+# split across threads (column-at-a-time pipelines otherwise run it on one).
+_PARALLEL_UFUNC_MIN_ROWS = 1_000_000
+
+
+def _Timestamp():
+    from pandas import Timestamp
+
+    return Timestamp
+
+
+def _parallel_ufunc(ufunc, args, out):
+    """``ufunc(*args, out=out)`` over row slices on the elementwise pool."""
+    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+    pool = _get_elementwise_pool()
+    n = len(out)
+    n_parts = pool._max_workers
+    if n_parts <= 1:
+        return ufunc(*args, out=out)
+    step = -(-n // n_parts)
+
+    def run(lo):
+        hi = min(lo + step, n)
+        ufunc(
+            *(a[lo:hi] if isinstance(a, np.ndarray) else a for a in args),
+            out=out[lo:hi],
+        )
+
+    list(pool.map(run, range(0, n, step)))
+    return out
 
 
 def _condition_to_bool_array(condition) -> np.ndarray:
@@ -975,16 +1006,43 @@ class ArrayEvaluator:
         # Check if all args are numpy arrays or scalars
         numpy_args = []
         size = None
+        dt_unit = None
         for arg in args:
             if isinstance(arg, np.ndarray):
                 numpy_args.append(arg)
                 if size is None:
                     size = len(arg)
+                if arg.dtype.kind == "M":
+                    dt_unit = np.datetime_data(arg.dtype)[0]
             elif isinstance(arg, (int, float, bool)):
                 numpy_args.append(arg)
+            elif isinstance(arg, (np.datetime64, _Timestamp())):
+                numpy_args.append(arg)  # resolved against the array unit below
             else:
                 # Unsupported type
                 return None
+
+        if any(isinstance(a, (np.datetime64, _Timestamp())) for a in numpy_args):
+            # tz-naive datetime literal against a datetime64 column: compare
+            # in the column's unit when the literal converts exactly (else a
+            # whole-column unit cast, or pandas' slower Timestamp path)
+            if dt_unit is None or func not in self._BOOLEAN_OPS:
+                return None
+            conv = []
+            for a in numpy_args:
+                if isinstance(a, (np.datetime64, _Timestamp())):
+                    if isinstance(a, _Timestamp()):
+                        if a.tz is not None:
+                            return None
+                        a = a.to_datetime64()
+                    if np.isnat(a):
+                        return None
+                    lit = a.astype(f"datetime64[{dt_unit}]")
+                    if lit.astype(a.dtype) != a:
+                        return None
+                    a = lit
+                conv.append(a)
+            numpy_args = conv
 
         if size is None:
             return None
@@ -1017,6 +1075,8 @@ class ArrayEvaluator:
             out = np.empty(size, dtype=out_dtype)
 
         try:
+            if size >= _PARALLEL_UFUNC_MIN_ROWS:
+                return _parallel_ufunc(ufunc, numpy_args, out)
             return ufunc(*numpy_args, out=out)
         except (TypeError, ValueError):
             # Some edge cases may fail

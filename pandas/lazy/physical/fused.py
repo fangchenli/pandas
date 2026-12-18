@@ -405,6 +405,23 @@ class PhysicalFusedPipeline(PhysicalPlan):
 FUSE_JOIN_AGG = False
 
 
+def _any_nan(a) -> bool:
+    """``np.isnan(a).any()``, split across threads for large columns."""
+    import numpy as _np
+
+    n = len(a)
+    if n < 1_000_000:
+        return bool(_np.isnan(a).any())
+    from pandas.lazy.physical.groupby import _groupby_pool
+
+    step = -(-n // 8)
+    return any(
+        _groupby_pool().map(
+            lambda lo: bool(_np.isnan(a[lo : lo + step]).any()), range(0, n, step)
+        )
+    )
+
+
 class FusedAggSpec:
     """Plan-time translation of filter+project+aggregate onto the fused
     Cython kernel (pandas._libs.lazy_fused_agg). Built by
@@ -459,17 +476,12 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         for name in spec.group_cols:
             arr = arrays.get(name)
             if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                ca = arr.combine_chunks() if isinstance(arr, pa.ChunkedArray) else arr
-                if (
-                    pa.types.is_string(ca.type)
-                    and ca.null_count == 0
-                    and len(ca.buffers()) >= 3
-                    and ca.buffers()[2] is not None
-                    and ca.buffers()[2].size == len(ca)
-                ):
-                    codes = _np.frombuffer(ca.buffers()[2], dtype=_np.uint8).astype(
-                        _np.int64
-                    )
+                from pandas.lazy.physical.groupby import _single_byte_string_codes
+
+                codes = None
+                if pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type):
+                    codes = _single_byte_string_codes(arr)
+                if codes is not None:
                     key_codes.append(codes)
                     key_decode.append(("byte",))
                     cards.append(256)
@@ -492,11 +504,21 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             total_card *= c
             if total_card > 4_000_000:
                 return None
-        codes = key_codes[0].copy()
-        for j in range(1, len(key_codes)):
-            codes *= cards[j]
-            codes += key_codes[j]
-        codes = _np.ascontiguousarray(codes)
+        from pandas.lazy.physical.groupby import _groupby_pool
+
+        n = len(key_codes[0])
+        codes = _np.empty(n, dtype=_np.int64)
+        step = max(1 << 18, -(-n // 8))
+
+        def combine(lo):
+            hi = min(lo + step, n)
+            out = codes[lo:hi]
+            out[:] = key_codes[0][lo:hi]
+            for j in range(1, len(key_codes)):
+                out *= cards[j]
+                out += key_codes[j][lo:hi]
+
+        list(_groupby_pool().map(combine, range(0, n, step)))
         return codes, cards, key_decode, total_card
 
     def _execute_grouped_fused(
@@ -663,7 +685,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if name in _f64_memo:
                 return _f64_memo[name]
             a, _ = as_np(name)
-            if a is None or a.dtype.kind != "f" or _np.isnan(a).any():
+            if a is None or a.dtype.kind != "f" or _any_nan(a):
                 res = None
             else:
                 res = _np.ascontiguousarray(a, dtype=_np.float64)

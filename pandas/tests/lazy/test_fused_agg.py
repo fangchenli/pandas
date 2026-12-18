@@ -1,8 +1,10 @@
 """Fused filter+aggregate kernel path (PhysicalFusedFilterAgg)."""
 
 import numpy as np
+import pytest
 
 import pandas as pd
+import pandas._testing as tm
 from pandas.lazy import col
 
 
@@ -154,3 +156,69 @@ class TestFusedCountNulls:
         df = pd.DataFrame({"x": [1.0, 2.0, 3.0, 5.0], "f": [10, 20, 30, 40]})
         got = df.lazy().filter(col("f") > 25).count()
         assert int(got.collect(use_physical_planner=True)["x"].iloc[0]) == 2
+
+
+class TestGroupedStringKeyFusion:
+    """q1 shape: one-byte string keys group a filtered set of sums/means."""
+
+    def _frame(self, n=200_000, string_type="large_string"):
+        import pyarrow as pa
+
+        rng = np.random.default_rng(12)
+
+        def flags(choices):
+            return pd.Series(
+                pd.arrays.ArrowExtensionArray(
+                    pa.array(rng.choice(choices, n), type=getattr(pa, string_type)())
+                )
+            )
+
+        return pd.DataFrame(
+            {
+                "rf": flags(["A", "N", "R"]),
+                "ls": flags(["F", "O"]),
+                "dt": pd.to_datetime("2020-01-01")
+                + pd.to_timedelta(rng.integers(0, 720, n), unit="D"),
+                "qty": rng.uniform(0, 50, n),
+                "px": rng.uniform(900, 10_000, n),
+                "disc": rng.uniform(0, 0.1, n),
+            }
+        )
+
+    def _plan(self, df):
+        return (
+            df.lazy()
+            .filter(col("dt") <= pd.Timestamp("2021-06-01"))
+            .group_by("rf", "ls")
+            .agg(
+                col("qty").sum().alias("sq"),
+                (col("px") * (1 - col("disc"))).sum().alias("rev"),
+                col("px").mean().alias("mp"),
+                col("qty").count().alias("n"),
+            )
+            .sort("rf", "ls")
+        )
+
+    @pytest.mark.parametrize("string_type", ["string", "large_string"])
+    def test_fused_and_matches_eager(self, string_type):
+        df = self._frame(string_type=string_type)
+        plan = self._plan(df)
+        assert "FusedFilterAgg" in plan.explain(physical=True)
+        phys = plan.collect(use_physical_planner=True)
+        eager = plan.collect(use_physical_planner=False)
+        tm.assert_frame_equal(phys, eager, check_exact=False, rtol=1e-9)
+
+    def test_multibyte_key_falls_back(self):
+        df = self._frame()
+        df.loc[::5, "rf"] = "AB"
+        plan = self._plan(df)
+        phys = plan.collect(use_physical_planner=True)
+        eager = plan.collect(use_physical_planner=False)
+        tm.assert_frame_equal(phys, eager, check_exact=False, rtol=1e-9)
+
+    def test_numeric_keys_not_fused(self):
+        df = pd.DataFrame({"k": np.arange(1000) % 7, "v": np.arange(1000.0)})
+        plan = (
+            df.lazy().filter(col("v") > 10).group_by("k").agg(col("v").sum().alias("s"))
+        )
+        assert "FusedFilterAgg" not in plan.explain(physical=True)

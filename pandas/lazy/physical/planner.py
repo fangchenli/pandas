@@ -683,16 +683,15 @@ class PhysicalPlanner:
             return None
         if not spec.group_cols and any(a[1] in (5, 6) for a in spec.aggs):
             return None  # product-minus forms only in the grouped kernel
-        if spec.group_cols:
-            # GROUPED FUSION IS OFF — measured losses across the board
-            # (controlled on/off at SF-3): q1 1.05x (11-slot per-row
-            # scatter can't auto-vectorize; acero's SIMD grouped agg wins),
-            # q15 1.20x and q20 1.26x (full-column fetch copies + group-code
-            # derivation cost more than the already-fused morsel-parallel
-            # baseline on selective filters). The grouped kernel and
-            # translation stay as tested infrastructure; revisiting needs
-            # zero-copy column access and/or SIMD scatter. Ungrouped
-            # (q6-class) fusion is a clean 0.31x win and stays on.
+        if spec.group_cols and any(
+            col_kinds.get(g) not in (None, "O", "U") for g in spec.group_cols
+        ):
+            # Grouped fusion only for string keys, which run on their
+            # one-byte code buffers (q1's returnflag/linestatus: 331 -> 148
+            # ms at SF-1). Numeric keys stay on the coded / direct-address
+            # paths: measured losses when fused (q15 69 -> 77 ms, q20
+            # 231 -> 263 ms), since their code spaces are large and the
+            # per-row scatter can't vectorize.
             return None
         return spec
 

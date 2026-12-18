@@ -1925,14 +1925,14 @@ class TestParallelKernels:
 
         monkeypatch.setattr(gb_mod, "_PARALLEL_GROUPBY_MIN_ROWS", 10)
         calls = []
-        orig = gb_mod._sorted_key_nunique
+        orig = gb_mod._sorted_key_aggs
 
         def spy(*args):
             res = orig(*args)
             calls.append(res is not None)
             return res
 
-        monkeypatch.setattr(gb_mod, "_sorted_key_nunique", spy)
+        monkeypatch.setattr(gb_mod, "_sorted_key_aggs", spy)
         rng = np.random.default_rng(4)
         n = 6000
         keys = rng.integers(-50, 700, n)
@@ -1961,7 +1961,7 @@ class TestParallelKernels:
             }
         )
         tm.assert_frame_equal(result, expected)
-        assert calls == [sorted_keys]
+        assert any(calls) == sorted_keys
 
 
 class TestSharedSubplanPruning:
@@ -2004,3 +2004,127 @@ class TestSharedSubplanPruning:
         nv = lf.groupby("k", sort=False)["v"].nunique().rename("nv").reset_index()
         expected = lf[["k", "v"]].merge(nv, on="k")
         tm.assert_frame_equal(result, expected.reset_index(drop=True))
+
+
+class TestSortedKeyAggs:
+    @pytest.mark.parametrize("sorted_keys", [True, False])
+    def test_moments_and_extremes_match_eager(self, monkeypatch, sorted_keys):
+        from pandas.lazy.physical import groupby as gb_mod
+
+        monkeypatch.setattr(gb_mod, "_PARALLEL_GROUPBY_MIN_ROWS", 10)
+        calls = []
+        orig = gb_mod._sorted_key_aggs
+
+        def spy(*args):
+            res = orig(*args)
+            calls.append(res is not None)
+            return res
+
+        monkeypatch.setattr(gb_mod, "_sorted_key_aggs", spy)
+        rng = np.random.default_rng(6)
+        n = 7000
+        keys = rng.integers(0, 900, n)
+        if sorted_keys:
+            keys = np.sort(keys)
+        df = pd.DataFrame(
+            {
+                "k": keys,
+                "q": rng.integers(1, 50, n),
+                "x": rng.random(n) * 100,
+            }
+        )
+        result = (
+            df.lazy()
+            .group_by("k")
+            .agg(
+                col("q").sum().alias("sq"),
+                col("x").sum().alias("sx"),
+                col("x").mean().alias("mx"),
+                col("q").count().alias("cq"),
+                col("x").min().alias("lo"),
+                col("q").max().alias("hi"),
+            )
+            .collect(use_physical_planner=True)
+        )
+        g = df.groupby("k", sort=False)
+        expected = pd.DataFrame(
+            {
+                "k": g.size().index.to_numpy(),
+                "sq": g["q"].sum().to_numpy(),
+                "sx": g["x"].sum().to_numpy(),
+                "mx": g["x"].mean().to_numpy(),
+                "cq": g["q"].count().to_numpy(),
+                "lo": g["x"].min().to_numpy(),
+                "hi": g["q"].max().to_numpy(),
+            }
+        )
+        tm.assert_frame_equal(result, expected, check_exact=False)
+        assert any(calls) == sorted_keys
+
+    def test_nan_values_fall_back(self, monkeypatch):
+        from pandas.lazy.physical import groupby as gb_mod
+
+        monkeypatch.setattr(gb_mod, "_PARALLEL_GROUPBY_MIN_ROWS", 10)
+        df = pd.DataFrame({"k": np.repeat(np.arange(100), 3), "x": np.arange(300.0)})
+        df.loc[::7, "x"] = np.nan
+        result = (
+            df.lazy()
+            .group_by("k")
+            .agg(col("x").sum().alias("s"), col("x").count().alias("c"))
+            .collect(use_physical_planner=True)
+        )
+        g = df.groupby("k", sort=False)["x"]
+        expected = pd.DataFrame(
+            {"k": np.arange(100), "s": g.sum().to_numpy(), "c": g.count().to_numpy()}
+        )
+        tm.assert_frame_equal(result, expected)
+
+
+class TestDatetimeLiteralCompare:
+    @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+    def test_range_filter_matches_eager(self, monkeypatch, unit):
+        from pandas.lazy.backends import array_eval
+
+        monkeypatch.setattr(array_eval, "_PARALLEL_UFUNC_MIN_ROWS", 10)
+        rng = np.random.default_rng(7)
+        dt = (
+            pd.to_datetime("2020-01-01")
+            + pd.to_timedelta(rng.integers(0, 10**9, 5000), unit="ms")
+        ).astype(f"M8[{unit}]")
+        df = pd.DataFrame({"dt": dt, "v": np.arange(5000)})
+        # an exact literal, and one finer than the column unit
+        for lo in (
+            pd.Timestamp("2020-03-01"),
+            pd.Timestamp("2020-03-01 00:00:00.0005"),
+        ):
+            hi = pd.Timestamp("2020-06-01")
+            result = (
+                df.lazy()
+                .filter((col("dt") >= lo) & (col("dt") < hi))
+                .collect(use_physical_planner=True)
+            )
+            expected = df[(df["dt"] >= lo) & (df["dt"] < hi)].reset_index(drop=True)
+            tm.assert_frame_equal(result, expected)
+
+
+class TestIntDistinct:
+    @pytest.mark.parametrize("layout", ["sorted", "dense", "sparse"])
+    def test_first_occurrence_matches_eager(self, layout):
+        rng = np.random.default_rng(8)
+        k = rng.integers(0, 300, 4000)
+        if layout == "sorted":
+            k = np.sort(k)
+        elif layout == "sparse":
+            k = k * 10**12
+        df = pd.DataFrame({"k": k, "v": np.arange(4000)})
+        result = df.lazy().select("k").distinct().collect(use_physical_planner=True)
+        expected = df[["k"]].drop_duplicates().reset_index(drop=True)
+        tm.assert_frame_equal(result, expected)
+
+    def test_helper(self):
+        from pandas.lazy.physical.sort_limit import _int_first_occurrence
+
+        a = np.array([5, 3, 5, 1, 3, 9])
+        assert _int_first_occurrence(a).tolist() == [0, 1, 3, 5]
+        assert _int_first_occurrence(np.array([1, 1, 2, 2, 2, 7])).tolist() == [0, 2, 5]
+        assert _int_first_occurrence(np.array([2**60, 0, 5])) is None

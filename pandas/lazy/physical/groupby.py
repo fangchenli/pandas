@@ -705,6 +705,13 @@ def _first_appearance_remap(raw, space):
     return np.where(valid, remap[np.where(valid, raw, 0)], -1), len(present)
 
 
+# Arrow buffers are immutable, so whether a chunk is all one-byte strings is
+# cached by its buffers (the entry holds them, so an address cannot be
+# reused while cached). Repeated queries on one frame skip the offsets scan.
+_BYTE_CODES_CACHE: dict = {}
+_BYTE_CODES_CACHE_SIZE = 32
+
+
 def _single_byte_string_codes(arr):
     """Codes for a null-free Arrow string key whose values are all one byte
     (TPC-H flags): the data buffer is the code array, so no hashing is
@@ -717,14 +724,32 @@ def _single_byte_string_codes(arr):
         bufs = ch.buffers()
         if len(bufs) < 3 or bufs[2] is None:
             return None
-        off_dt = np.int64 if pa.types.is_large_string(ch.type) else np.int32
-        offsets = np.frombuffer(bufs[1], dtype=off_dt, count=ch.offset + len(ch) + 1)
-        offs = offsets[ch.offset : ch.offset + len(ch) + 1]
-        if not (np.diff(offs) == 1).all():
-            return None  # not every value is exactly one byte
-        start, stop = int(offs[0]), int(offs[-1])
-        parts.append(np.frombuffer(bufs[2], dtype=np.uint8)[start:stop])
+        key = (bufs[1].address, bufs[2].address, ch.offset, len(ch), str(ch.type))
+        hit = _BYTE_CODES_CACHE.get(key)
+        if hit is not None:
+            if hit[1] is None:
+                return None
+            parts.append(hit[1])
+            continue
+        part = _chunk_byte_codes(ch, bufs)
+        if len(_BYTE_CODES_CACHE) >= _BYTE_CODES_CACHE_SIZE:
+            _BYTE_CODES_CACHE.pop(next(iter(_BYTE_CODES_CACHE)))
+        _BYTE_CODES_CACHE[key] = (bufs, part)
+        if part is None:
+            return None
+        parts.append(part)
     return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+
+def _chunk_byte_codes(ch, bufs):
+    """One chunk's uint8 codes if every value is exactly one byte, else None."""
+    off_dt = np.int64 if pa.types.is_large_string(ch.type) else np.int32
+    offsets = np.frombuffer(bufs[1], dtype=off_dt, count=ch.offset + len(ch) + 1)
+    offs = offsets[ch.offset : ch.offset + len(ch) + 1]
+    if not (np.diff(offs) == 1).all():
+        return None  # not every value is exactly one byte
+    start, stop = int(offs[0]), int(offs[-1])
+    return np.frombuffer(bufs[2], dtype=np.uint8)[start:stop]
 
 
 def _first_appearance_key_codes(arr, ordered: bool = True):
@@ -910,16 +935,20 @@ def _bincount_many(jobs, n_groups):
     return [sum(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
 
 
-def _sorted_key_nunique(input_arrays, group_cols, agg_specs):
-    """All-``nunique`` aggregation over one sorted NumPy int key and NumPy
-    int values (TPC-H q21: lineitem by ``l_orderkey``), fused and parallel.
+def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
+    """Grouped aggregation over one sorted NumPy int key, fused and
+    parallel per key range (TPC-H lineitem by ``l_orderkey``: q18's sum,
+    q21's ``n_unique``).
 
-    Pieces cut at key boundaries are independent: each packs (key, value)
-    into one int64, sorts, dedups and counts per group, with no row-sized
-    group codes, value codes or reps scatter. Returns ``(result, reps)``
-    like ``_coded_grouped_arrays`` or None when the shape does not apply.
+    Pieces cut at key boundaries are independent. ``n_unique`` packs
+    (key, value) into one int64, sorts, dedups and counts; sum / min / max
+    use ``ufunc.reduceat`` at the run starts; count and mean divide by run
+    lengths. No row-sized group codes or scatter. Value columns must be
+    NumPy ints or NaN-free floats (count / mean / sum on NaN would need
+    skip-NaN handling). Returns ``(result, reps)`` like
+    ``_coded_grouped_arrays``, or None when the shape does not apply.
     """
-    if len(group_cols) != 1:
+    if len(group_cols) != 1 or not agg_specs:
         return None
     key = input_arrays.get(group_cols[0])
     if not (
@@ -932,29 +961,38 @@ def _sorted_key_nunique(input_arrays, group_cols, agg_specs):
     nt = min(8, os.cpu_count() or 1)
     if n < _PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
         return None
-    cols = []
-    for _, in_col, func in agg_specs:
-        v = input_arrays.get(in_col)
-        if func not in _CODED_DISTINCT_AGGS or not (
-            isinstance(v, np.ndarray)
-            and v.dtype.kind in "iu"
-            and v.dtype != np.dtype("uint64")
-            and len(v) == n
-        ):
-            return None
-        if in_col not in cols:
-            cols.append(in_col)
     kmin, kmax = int(key[0]), int(key[-1])
     if kmax < kmin:
         return None
-    spans = {}
-    for c in cols:
-        v = input_arrays[c]
-        vmin, vmax = int(v.min()), int(v.max())
-        span = vmax - vmin + 1
-        if (kmax - kmin + 1) * span >= 2**62:
+    spans = {}  # n_unique columns -> (vmin, span)
+    reduce_cols = set()  # columns read by sum / min / max / mean
+    for _, in_col, func in agg_specs:
+        v = input_arrays.get(in_col)
+        if not isinstance(v, np.ndarray) or len(v) != n:
             return None
-        spans[c] = (vmin, span)
+        if func in _CODED_DISTINCT_AGGS:
+            if v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
+                return None
+            if in_col not in spans:
+                vmin, vmax = int(v.min()), int(v.max())
+                span = vmax - vmin + 1
+                if (kmax - kmin + 1) * span >= 2**62:
+                    return None
+                spans[in_col] = (vmin, span)
+        elif func in ("sum", "count", "mean", "min", "max"):
+            if v.dtype.kind == "f":
+                if v.dtype != np.float64 or np.isnan(v).any():
+                    return None
+            elif v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
+                return None
+            elif func in ("sum", "mean"):
+                vmax = max(abs(int(v.min())), abs(int(v.max())))
+                if vmax and vmax * n >= 2**63:
+                    return None
+            if func != "count":
+                reduce_cols.add((in_col, func))
+        else:
+            return None
 
     cuts = [0]
     for i in range(1, nt):
@@ -968,11 +1006,12 @@ def _sorted_key_nunique(input_arrays, group_cols, agg_specs):
         k = key[lo:hi]
         if not (k[1:] >= k[:-1]).all() or (lo and key[lo - 1] >= key[lo]):
             return None
-        kk = k.astype(np.int64) - kmin
-        starts = np.flatnonzero(np.concatenate(([True], kk[1:] != kk[:-1])))
-        res = {}
-        for c in cols:
-            vmin, span = spans[c]
+        starts = np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
+        res = {"__size__": np.diff(np.append(starts, hi - lo))}
+        kk = None
+        for c, (vmin, span) in spans.items():
+            if kk is None:
+                kk = k.astype(np.int64) - kmin
             p = kk * span
             p += input_arrays[c][lo:hi]
             p -= vmin
@@ -983,18 +1022,45 @@ def _sorted_key_nunique(input_arrays, group_cols, agg_specs):
             kd = p[distinct] // span
             # every group has a distinct pair; runs of kd align with starts
             first = np.flatnonzero(np.concatenate(([True], kd[1:] != kd[:-1])))
-            res[c] = np.diff(np.append(first, len(kd)))
+            res[(c, "nunique")] = np.diff(np.append(first, len(kd)))
+        for c, func in reduce_cols:
+            v = input_arrays[c][lo:hi]
+            if func in ("sum", "mean"):
+                if v.dtype.kind != "f":
+                    v = v.astype(np.int64, copy=False)
+                res[(c, "sum")] = np.add.reduceat(v, starts)
+            elif func == "min":
+                res[(c, func)] = np.minimum.reduceat(v, starts)
+            else:
+                res[(c, func)] = np.maximum.reduceat(v, starts)
         return starts + lo, res
 
     parts = list(_groupby_pool().map(piece, range(len(cuts) - 1)))
     if any(p is None for p in parts):
         return None
     reps = np.concatenate([p[0] for p in parts])
-    counts = {c: np.concatenate([p[1][c] for p in parts]) for c in cols}
+
+    def joined(name):
+        return np.concatenate([p[1][name] for p in parts])
+
+    sizes = joined("__size__").astype(np.int64, copy=False)
     out: ArrayDict = {}
-    for out_name, in_col, _ in agg_specs:
-        arr = counts[in_col]
-        out[out_name] = arr.copy() if any(arr is a for a in out.values()) else arr
+    for out_name, in_col, func in agg_specs:
+        v = input_arrays[in_col]
+        if func in _CODED_DISTINCT_AGGS:
+            arr = joined((in_col, "nunique")).astype(np.int64, copy=False)
+        elif func == "count":
+            arr = sizes
+        elif func == "sum":
+            # eager keeps the value dtype (and wraps, as its kernel does)
+            arr = joined((in_col, "sum")).astype(v.dtype, copy=False)
+        elif func == "mean":
+            arr = joined((in_col, "sum")) / sizes
+        else:
+            arr = joined((in_col, func))
+        if any(arr is a for a in out.values()):
+            arr = arr.copy()
+        out[out_name] = arr
     return out, reps
 
 
@@ -1011,7 +1077,7 @@ def _coded_grouped_arrays(input_arrays, group_cols, agg_specs, selection=None):
     if not agg_specs or not {f for _, _, f in agg_specs} <= _CODED_AGGS:
         return None
     if selection is None:
-        fast = _sorted_key_nunique(input_arrays, group_cols, agg_specs)
+        fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
         if fast is not None:
             return fast
     values = {}  # columns summed / counted / averaged
@@ -1481,6 +1547,14 @@ class PhysicalHashAggregate(PhysicalPlan):
             return self._execute_pandas_groupby(
                 input_arrays, group_cols, agg_specs, context
             )
+
+        if backend == "numpy" and _CODED_GROUPBY:
+            # one sorted int key: fused, parallel per key range
+            fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
+            if fast is not None:
+                values, reps = fast
+                keys = {group_cols[0]: input_arrays[group_cols[0]][reps]}
+                return self._place_group_keys({**keys, **values}, group_cols, context)
 
         if backend == "numpy" and _DIRECT_ADDRESS_GROUPBY:
             # Dense single-int-key sum/count/mean over high-card groups:

@@ -1006,6 +1006,34 @@ class PhysicalLimit(PhysicalPlan):
 # =============================================================================
 
 
+def _int_first_occurrence(arr):
+    """Ascending first-occurrence row indices of a NumPy int column, or None.
+
+    A sorted column (lineitem's ``l_orderkey`` after a filter, TPC-H q4's
+    EXISTS as ``distinct``) takes its run starts; a dense range takes one
+    reversed scatter into a key-sized table. Both skip hashing and the
+    index sort.
+    """
+    if arr.dtype.kind not in "iu" or arr.dtype == np.dtype("uint64") or len(arr) < 2:
+        return None
+    n = len(arr)
+    if (arr[1:] >= arr[:-1]).all():
+        idx = np.empty(n, dtype=bool)
+        idx[0] = True
+        np.not_equal(arr[1:], arr[:-1], out=idx[1:])
+        return np.flatnonzero(idx)
+    lo, hi = int(arr.min()), int(arr.max())
+    span = hi - lo + 1
+    if span > max(4 * n, 1 << 20):
+        return None
+    first = np.full(span, n, dtype=np.int64)
+    rel = arr.astype(np.int64) - lo
+    first[rel[::-1]] = np.arange(n - 1, -1, -1, dtype=np.int64)
+    first = first[first < n]
+    first.sort()
+    return first
+
+
 @dataclass
 class PhysicalDistinct(PhysicalPlan):
     """
@@ -1035,7 +1063,10 @@ class PhysicalDistinct(PhysicalPlan):
             backend = get_array_backend(arr)
 
             # Get unique values and find first occurrence indices
-            if backend == "numpy" and has_kernel("unique_indices", "numpy"):
+            fast = _int_first_occurrence(arr) if backend == "numpy" else None
+            if fast is not None:
+                unique_indices = fast
+            elif backend == "numpy" and has_kernel("unique_indices", "numpy"):
                 _, unique_indices = dispatch_kernel("unique_indices", backend, arr)
             else:
                 # first occurrence of each equality code (Arrow hashing)
