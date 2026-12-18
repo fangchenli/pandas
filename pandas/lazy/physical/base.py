@@ -273,6 +273,11 @@ class ExecutionContext:
     # over a well-defined order; only the terminal output order is relaxed.
     order_relaxed: bool = False
 
+    # Columns a join chain left ungathered for the aggregate above it
+    # (name -> (base array, row indices or None)); see
+    # PhysicalJoinChain.deferred.
+    deferred_columns: dict[str, Any] = field(default_factory=dict)
+
     # Parallelism configuration
     # Number of workers for parallel execution (None = auto based on CPU count)
     n_workers: int | None = None

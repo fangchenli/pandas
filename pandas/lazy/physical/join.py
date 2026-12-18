@@ -1360,6 +1360,10 @@ class PhysicalJoinChain(PhysicalPlan):
     # the big base - the difference between losing and winning on full-hit
     # chains (measured: q18 1.83x loss order-preserving -> win order-free).
     order_free: bool = False
+    # Columns left ungathered for an aggregate that only needs them at each
+    # group's first row (its dependent keys): published to the context as
+    # (base array, row indices) instead of gathered for every output row.
+    deferred: tuple[str, ...] = ()
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.bases)
@@ -1416,7 +1420,14 @@ class PhysicalJoinChain(PhysicalPlan):
             acc = step._join_arrays(context, acc, right)
 
         if comp is not None:
+            deferred = [d for d in self.deferred if d in comp.col_map]
+            for d in deferred:
+                b = comp.col_map.pop(d)
+                context.deferred_columns[d] = (comp.bases[b][d], comp.indices[b])
             return self.steps[-1]._reorder_columns(comp.gather())
+        for d in self.deferred:
+            if d in acc:
+                context.deferred_columns[d] = (acc.pop(d), None)
         return acc
 
     def __repr__(self) -> str:

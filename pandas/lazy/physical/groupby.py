@@ -1385,6 +1385,9 @@ class PhysicalHashAggregate(PhysicalPlan):
     # ``fd_guards`` (source frame, column) pairs check out as unique.
     dependent_keys: tuple[str, ...] = ()
     fd_guards: tuple = ()
+    # The join chain below leaves the dependent keys ungathered (see
+    # PhysicalJoinChain.deferred); they arrive via the context.
+    deferred_keys: bool = False
 
     def _relevant_columns(
         self, group_cols: list[str], agg_specs: list[tuple[str, str, str]]
@@ -1442,7 +1445,8 @@ class PhysicalHashAggregate(PhysicalPlan):
         # Streaming partials aggregate in Arrow, so they are only an option
         # when every relevant column is Arrow-stored.
         if (
-            self.input.supports_streaming
+            not self.deferred_keys
+            and self.input.supports_streaming
             and group_cols
             and self._can_stream_aggregation(agg_specs)
             and self._schema_storage(group_cols, agg_specs) == "arrow"
@@ -1450,6 +1454,13 @@ class PhysicalHashAggregate(PhysicalPlan):
             return self._execute_streaming_aggregation(group_cols, agg_specs, context)
 
         input_arrays = self.input.execute(context)
+        deferred = {}
+        if self.deferred_keys:
+            deferred = {
+                d: context.deferred_columns.pop(d)
+                for d in self.dependent_keys
+                if d in context.deferred_columns and d not in input_arrays
+            }
         selection = None
         if SELECTION_COL in input_arrays:
             # a deferred filter (PhysicalFusedPipeline.defer_selection)
@@ -1481,25 +1492,39 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         if self.dependent_keys and not context.preserve_index:
             reduced = self._execute_dependent_keys(
-                input_arrays, group_cols, agg_specs, selection
+                input_arrays, group_cols, agg_specs, selection, deferred
             )
             if reduced is not None:
                 return reduced
+        if deferred:
+            # regular path: gather the deferred keys for every row after all
+            from pandas.lazy.physical.join import take_all_columns
+
+            for d, (arr, idx) in deferred.items():
+                input_arrays[d] = (
+                    arr if idx is None else take_all_columns({d: arr}, idx)[d]
+                )
 
         # Grouped aggregation - prefer Arrow table-based groupby for efficiency
         return self._execute_grouped_aggregation(
             input_arrays, group_cols, agg_specs, backend, context, selection
         )
 
-    def _execute_dependent_keys(self, input_arrays, group_cols, agg_specs, selection):
+    def _execute_dependent_keys(
+        self, input_arrays, group_cols, agg_specs, selection, deferred
+    ):
         """Group by the determining keys only; gather the dependent keys at
         each group's first row. None (regular path) when a guard fails or
-        the coded path does not apply."""
+        the coded path does not apply. ``deferred`` keys come as (base
+        array, row indices) from the join chain and are gathered at the
+        first rows only."""
         if not all(_source_key_unique(df, c) for df, c in self.fd_guards):
             return None
         deps = set(self.dependent_keys)
         reduced = [c for c in group_cols if c not in deps]
-        if not reduced or any(c not in input_arrays for c in group_cols):
+        if not reduced or any(
+            c not in input_arrays and c not in deferred for c in group_cols
+        ):
             return None
         coded = _coded_grouped_arrays(input_arrays, reduced, agg_specs, selection)
         if coded is None:
@@ -1507,7 +1532,16 @@ class PhysicalHashAggregate(PhysicalPlan):
         values, reps = coded
         from pandas.lazy.physical.join import take_all_columns
 
-        keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
+        keys = take_all_columns(
+            {k: input_arrays[k] for k in group_cols if k not in deferred}, reps
+        )
+        # one parallel gather per chain base (columns sharing an index)
+        by_base: dict[int, tuple] = {}
+        for d, (arr, idx) in deferred.items():
+            entry = by_base.setdefault(id(idx), (idx, {}))
+            entry[1][d] = arr
+        for idx, cols in by_base.values():
+            keys.update(take_all_columns(cols, reps if idx is None else idx[reps]))
         # eager drops a group whose key tuple has a missing value; a
         # dependent key is constant per group, so its first row decides
         import pandas as pd

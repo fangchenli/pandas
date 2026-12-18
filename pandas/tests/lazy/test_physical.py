@@ -2217,6 +2217,8 @@ class TestDependentGroupKeys:
 
         agg = find(plan)
         assert set(agg.dependent_keys) == {"c_name", "n_name", "c_bal"}
+        # the join chain leaves those keys for the aggregate to gather
+        assert agg.deferred_keys
         result = q.collect(use_physical_planner=True)
         # same rows as eager; same order as the full-key lazy group-by
         expected = self._eager(cust, nat, orders)

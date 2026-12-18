@@ -202,6 +202,7 @@ class PhysicalPlanner:
         physical_plan = self._fuse_filter_aggregates(physical_plan)
         physical_plan = self._fuse_join_aggregates(physical_plan)
         _mark_deferred_selections(physical_plan)
+        _mark_deferred_key_gathers(physical_plan)
 
         # PhysicalCachedSubplan is childless (the pipeline compiler must
         # treat it as a source), so the tree-walking post-passes above never
@@ -217,6 +218,7 @@ class PhysicalPlanner:
             inner = self._fuse_filter_aggregates(inner)
             wrapper.inner = self._fuse_join_aggregates(inner)
             _mark_deferred_selections(wrapper.inner)
+            _mark_deferred_key_gathers(wrapper.inner)
 
         return physical_plan
 
@@ -1289,6 +1291,71 @@ def execute_physical_plan(
         schema=plan.output_schema,
         materialized_output=materialized_output,
     )
+
+
+def _mark_deferred_key_gathers(plan) -> None:
+    """Gather an aggregate's dependent keys after grouping: for each
+    ``HashAggregate(dependent_keys) <- Materialize [<- Project] <- JoinChain``
+    whose project (if any) passes those keys through unchanged, the chain leaves
+    them ungathered and the aggregate takes them at each group's first row
+    (q10: six customer/nation strings for 37k groups, not 115k rows)."""
+    import dataclasses
+
+    from pandas.lazy.physical.base import PhysicalMaterialize
+    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.join import PhysicalJoinChain
+    from pandas.lazy.physical.project_filter import PhysicalProject
+    from pandas.lazy.optimize.utils import get_referenced_columns
+    from pandas.lazy.types import Schema
+
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(node.children())
+        if not (isinstance(node, PhysicalHashAggregate) and node.dependent_keys):
+            continue
+        mat = node.input
+        proj = mat.input if isinstance(mat, PhysicalMaterialize) else None
+        deps = set(node.dependent_keys)
+        if isinstance(proj, PhysicalJoinChain):
+            # no projection in between
+            if not proj.deferred and deps <= set(proj.schema.names):
+                mat.input = dataclasses.replace(
+                    proj, deferred=tuple(node.dependent_keys)
+                )
+                node.deferred_keys = True
+            continue
+        chain = proj.input if isinstance(proj, PhysicalProject) else None
+        if not isinstance(chain, PhysicalJoinChain) or chain.deferred:
+            continue
+        passthrough = {
+            e._ir.name
+            for e in proj.exprs
+            if isinstance(e._ir, FieldRef) and e._ir.name in deps
+        }
+        if passthrough != deps or not deps <= set(chain.schema.names):
+            continue
+        # every other projection must not read the deferred columns
+        rest = [
+            e
+            for e in proj.exprs
+            if not (isinstance(e._ir, FieldRef) and e._ir.name in deps)
+        ]
+        if any(get_referenced_columns(e) & deps for e in rest):
+            continue
+        mat.input = dataclasses.replace(
+            proj,
+            input=dataclasses.replace(chain, deferred=tuple(node.dependent_keys)),
+            exprs=tuple(rest),
+            schema=Schema(
+                {n: t for n, t in proj.schema.fields.items() if n not in deps}
+            ),
+        )
+        node.deferred_keys = True
 
 
 def _mark_deferred_selections(plan) -> None:
