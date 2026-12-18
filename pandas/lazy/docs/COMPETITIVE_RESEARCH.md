@@ -39,7 +39,7 @@ independently by someone else.
 | Attempt | Approach | Outcome / lesson |
 |---|---|---|
 | **cudf.pandas** (NVIDIA) | Import interception → proxy objects, GPU-first with CPU fallback | Production success: 10–50x, zero code change. Solved the chained-call fallback cliff via minimal rewind-and-replay. Unsolved: **silent fallback masks performance cliffs** — only a profiler reveals it; maintainers themselves asked for a disable-fallback mode ([docs](https://docs.rapids.ai/api/cudf/stable/cudf_pandas/how-it-works/), [cudf#15724](https://github.com/rapidsai/cudf/issues/15724)) |
-| **Modin** | Compact dataframe algebra (~240 pandas ops → small core) + parallel execution | >85% API coverage with one import change; 19–30x on big multicore groupbys ([Petersohn, VLDB'20](https://vldb.org/pvldb/vol13/p2033-petersohn.pdf)). Proves broad API capture is tractable |
+| **Modin** | A "query compiler" layer rewrites the pandas API onto a compact dataframe algebra (~240 pandas ops → a small core of operators), executed in parallel over row/column partitions (Ray/Dask) | >85% API coverage with one import change; 19–30x on big multicore groupbys ([Petersohn, VLDB'20](https://vldb.org/pvldb/vol13/p2033-petersohn.pdf); [arXiv 2001.00888](https://arxiv.org/abs/2001.00888)). Proves the pandas API **can be lowered onto a small operator algebra** — the same lowering our logical plan needs. Note the limit: Modin executes each op eagerly as it is called, so it does not optimize across operations (no plan-wide pushdown or fusion); that cross-op optimization is what a lazy plan adds |
 | **Dias** (SIGMOD'24) | JIT rewriting of notebook cells with dynamic precondition checks | Up to 57x per cell, 3.6x whole notebooks; beats Modin by up to 1909x per cell on EDA — **lightweight rewriting beats heavyweight parallel engines for exploratory code** ([arXiv 2303.16146](https://arxiv.org/abs/2303.16146)) |
 | **LaFP** (2025) | Drop-in lazy pandas wrapper (2-line change) + JIT static analysis, pluggable backends | **Direct validation of lazy capture**: 3x on pandas / 10x Modin / 19x Dask backends; rescued 7 of 8 out-of-memory programs via pushdown; beat Dask's own optimizer; includes a "Lazy Print" optimization for the repr-materialization problem ([arXiv 2501.08207](https://arxiv.org/abs/2501.08207)) |
 | **Ibis pandas backend** | Lazy expression API executed *on* eager pandas | **Deprecated** — "fundamental model mismatch": most pandas-specific code of any backend, NaN/NULL semantics headaches, often slower than calling pandas directly ([farewell-pandas](https://ibis-project.org/posts/farewell-pandas/)) |
@@ -63,6 +63,21 @@ execution (Ibis) or when API parity is chased without owning semantics
   dialects, though engine support is still maturing.
 - Arrow zero-copy interop between pandas/Polars/DuckDB makes mixed-engine
   architectures nearly free.
+- Newer engines keep raising the bar DuckDB set. **GooseDB** (2026, Rust,
+  Apache-2.0) runs embedded on one machine or as a distributed cluster
+  ("Flock") with worker-to-worker streaming shuffle and S3 fallback. Its
+  author reports, on their own hardware, 449.8 s vs DuckDB 2.0.1's 825.1 s
+  over 121 TPC-H + TPC-DS queries at SF1000 on one 32-core node (~1.8x,
+  117/121 queries faster, ~1/3 the peak memory), and SF1000 TPC-H on a
+  16-node cluster in 246 s
+  ([blog, 2026-12-13](https://blog.leiysky.dev/i-just-wanted-a-distributed-duckdb/),
+  [repo](https://github.com/GeeseLabs/goosedb)). Caveats: self-reported and
+  not independently reproduced; the repo marks itself not production-ready,
+  and open issues report individual queries 2–5x *slower* than DuckDB
+  ([#680](https://github.com/GeeseLabs/goosedb/issues/680),
+  [#741](https://github.com/GeeseLabs/goosedb/issues/741)). For us it is
+  more evidence that the execution layer keeps commoditizing, and a possible
+  distributed target behind the same plan.
 - dask-expr retrofitted exactly our optimizer design (expression plans,
   filter/projection pushdown) onto Dask — convergent evolution toward
   plan-based dataframes.
