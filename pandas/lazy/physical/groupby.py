@@ -935,6 +935,23 @@ def _bincount_many(jobs, n_groups):
     return [sum(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
 
 
+def _source_key_unique(df, name) -> bool:
+    """Whether NumPy int column ``name`` of source frame ``df`` holds no
+    duplicate (checked at execution, as the frame may have changed since
+    planning). A dense range takes one bincount; other columns hash."""
+    arr = df[name].to_numpy() if name in df.columns else None
+    if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iu" or len(arr) < 1:
+        return False
+    if len(arr) < 2 or bool((arr[1:] > arr[:-1]).all()):
+        return True  # strictly increasing: the usual primary-key layout
+    lo, hi = int(arr.min()), int(arr.max())
+    if hi - lo + 1 <= 4 * len(arr):
+        return int(np.bincount(arr - lo).max()) <= 1
+    import pandas as pd
+
+    return bool(pd.Index(arr).is_unique)
+
+
 def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
     """Grouped aggregation over one sorted NumPy int key, fused and
     parallel per key range (TPC-H lineitem by ``l_orderkey``: q18's sum,
@@ -1362,6 +1379,12 @@ class PhysicalHashAggregate(PhysicalPlan):
     group_by: tuple[Expr, ...]
     agg_exprs: tuple[Expr, ...]
     schema: Schema
+    # Group keys determined by another key (a source primary key and what
+    # joins carry along with it, found by the planner): grouping uses the
+    # other keys and these are gathered at each group's first row, once the
+    # ``fd_guards`` (source frame, column) pairs check out as unique.
+    dependent_keys: tuple[str, ...] = ()
+    fd_guards: tuple = ()
 
     def _relevant_columns(
         self, group_cols: list[str], agg_specs: list[tuple[str, str, str]]
@@ -1456,10 +1479,59 @@ class PhysicalHashAggregate(PhysicalPlan):
             # Global aggregation - no grouping keys
             return self._execute_global_aggregation(input_arrays, agg_specs)
 
+        if self.dependent_keys and not context.preserve_index:
+            reduced = self._execute_dependent_keys(
+                input_arrays, group_cols, agg_specs, selection
+            )
+            if reduced is not None:
+                return reduced
+
         # Grouped aggregation - prefer Arrow table-based groupby for efficiency
         return self._execute_grouped_aggregation(
             input_arrays, group_cols, agg_specs, backend, context, selection
         )
+
+    def _execute_dependent_keys(self, input_arrays, group_cols, agg_specs, selection):
+        """Group by the determining keys only; gather the dependent keys at
+        each group's first row. None (regular path) when a guard fails or
+        the coded path does not apply."""
+        if not all(_source_key_unique(df, c) for df, c in self.fd_guards):
+            return None
+        deps = set(self.dependent_keys)
+        reduced = [c for c in group_cols if c not in deps]
+        if not reduced or any(c not in input_arrays for c in group_cols):
+            return None
+        coded = _coded_grouped_arrays(input_arrays, reduced, agg_specs, selection)
+        if coded is None:
+            return None
+        values, reps = coded
+        from pandas.lazy.physical.join import take_all_columns
+
+        keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
+        # eager drops a group whose key tuple has a missing value; a
+        # dependent key is constant per group, so its first row decides
+        import pandas as pd
+
+        keep = None
+        for c in self.dependent_keys:
+            arr = keys[c]
+            miss = None
+            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+                if pa.types.is_floating(arr.type):
+                    return None  # Arrow NaN is a value, unlike pandas'
+                if arr.null_count:
+                    miss = selection_to_numpy(pc.is_null(arr))
+            else:
+                m = np.asarray(pd.isna(arr))
+                if m.any():
+                    miss = m
+            if miss is not None:
+                keep = ~miss if keep is None else keep & ~miss
+        out = {**keys, **values}
+        if keep is not None:
+            idx = np.flatnonzero(keep)
+            out = take_all_columns(out, idx)
+        return {**{k: out[k] for k in group_cols}, **{k: out[k] for k in values}}
 
     def _execute_global_aggregation(
         self,

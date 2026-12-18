@@ -2156,3 +2156,89 @@ class TestIntDistinct:
         )
         tm.assert_frame_equal(result, expected)
         assert any(calls)
+
+
+class TestDependentGroupKeys:
+    def _frames(self, rng, dup_key=False):
+        nc = 300
+        cust = pd.DataFrame(
+            {
+                "c_key": np.arange(nc),
+                "c_name": pd.array([f"c{i}" for i in range(nc)], dtype="string"),
+                "c_nat": rng.integers(0, 5, nc),
+                "c_bal": rng.random(nc),
+            }
+        )
+        cust.loc[7, "c_name"] = None  # eager drops this group
+        if dup_key:
+            cust.loc[3, "c_key"] = 4
+        nat = pd.DataFrame({"n_key": np.arange(5), "n_name": ["A", "B", "C", "D", "E"]})
+        orders = pd.DataFrame(
+            {"o_cust": rng.integers(0, nc, 4000), "amt": rng.random(4000)}
+        )
+        return cust, nat, orders
+
+    def _query(self, cust, nat, orders):
+        return (
+            cust.lazy()
+            .join(orders.lazy(), left_on="c_key", right_on="o_cust")
+            .join(nat.lazy(), left_on="c_nat", right_on="n_key")
+            .group_by("c_key", "c_name", "n_name", "c_bal")
+            .agg(col("amt").sum().alias("rev"))
+        )
+
+    def _eager(self, cust, nat, orders):
+        m = cust.merge(orders, left_on="c_key", right_on="o_cust").merge(
+            nat, left_on="c_nat", right_on="n_key"
+        )
+        return (
+            m.groupby(["c_key", "c_name", "n_name", "c_bal"], sort=False)["amt"]
+            .sum()
+            .rename("rev")
+            .reset_index()
+        )
+
+    @pytest.mark.parametrize("dup_key", [False, True])
+    def test_matches_eager(self, dup_key):
+        from pandas.lazy.physical import groupby as gb_mod
+        from pandas.lazy.physical.planner import PhysicalPlanner
+
+        cust, nat, orders = self._frames(np.random.default_rng(9), dup_key)
+        q = self._query(cust, nat, orders)
+        plan = PhysicalPlanner().plan(q._get_optimized_plan())
+
+        def find(n):
+            if isinstance(n, gb_mod.PhysicalHashAggregate):
+                return n
+            for c in n.children():
+                r = find(c)
+                if r is not None:
+                    return r
+
+        agg = find(plan)
+        assert set(agg.dependent_keys) == {"c_name", "n_name", "c_bal"}
+        result = q.collect(use_physical_planner=True)
+        # same rows as eager; same order as the full-key lazy group-by
+        expected = self._eager(cust, nat, orders)
+        keys = ["c_key", "c_name", "n_name", "c_bal"]
+        tm.assert_frame_equal(
+            result.sort_values(keys).reset_index(drop=True),
+            expected.sort_values(keys).reset_index(drop=True),
+        )
+        from pandas.lazy.optimize import fd as fd_mod
+
+        orig = fd_mod.dependent_group_keys
+        fd_mod.dependent_group_keys = lambda *a: None
+        try:
+            full = self._query(cust, nat, orders).collect(use_physical_planner=True)
+        finally:
+            fd_mod.dependent_group_keys = orig
+        tm.assert_frame_equal(result, full)
+
+    def test_non_key_determinant_not_used(self):
+        df = pd.DataFrame({"a": [1, 1, 2], "b": ["x", "y", "z"], "v": [1.0, 2, 3]})
+        from pandas.lazy.optimize.fd import dependent_group_keys
+
+        plan = df.lazy().group_by("a", "b").agg(col("v").sum().alias("s"))
+        logical = plan._get_optimized_plan()
+        assert dependent_group_keys(logical.children()[0], ["a", "b"]) is None

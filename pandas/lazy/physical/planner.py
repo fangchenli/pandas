@@ -912,11 +912,26 @@ class PhysicalPlanner:
         """Plan an Aggregate."""
         # Aggregate is a pipeline breaker - needs all rows per group
         # Wrap input in Materialize to make boundary explicit
+        dependent: tuple[str, ...] = ()
+        guards: tuple = ()
+        if all(isinstance(g._ir, FieldRef) for g in node.group_by):
+            from pandas.lazy.optimize.fd import dependent_group_keys
+
+            try:
+                found = dependent_group_keys(
+                    node.input, [g._ir.name for g in node.group_by]
+                )
+            except Exception:
+                found = None  # analysis only: never fail planning
+            if found is not None:
+                dependent, guards = found
         return PhysicalHashAggregate(
             input=self._materialize_for_breaker(node.input, "aggregate"),
             group_by=node.group_by,
             agg_exprs=node.agg_exprs,
             schema=node.resolve_schema(),
+            dependent_keys=dependent,
+            fd_guards=guards,
         )
 
     def _plan_sort(self, node) -> PhysicalSort:
