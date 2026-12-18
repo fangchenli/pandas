@@ -107,7 +107,7 @@ def load_tables(con) -> dict[str, pd.DataFrame]:
 # Queries: QUERIES[n] = (lazy_pandas_fn(tables) -> LazyDataFrame, polars_fn)
 # ---------------------------------------------------------------------------
 def _lp(df):
-    return df.select()
+    return df.lazy()
 
 
 # --- Q1: Pricing Summary Report --------------------------------------------

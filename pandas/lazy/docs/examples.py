@@ -48,7 +48,7 @@ def example_basics() -> None:
     df = make_events(1_000)
 
     ldf = (
-        df.select()  # enter lazy mode
+        df.lazy()  # enter lazy mode
         .filter(col("status") == "ok")
         .with_columns((col("value") * 0.01).alias("value_pct"))
         .select("region", "value_pct")
@@ -69,7 +69,7 @@ def example_expressions() -> None:
         }
     )
     result = (
-        df.select()
+        df.lazy()
         .with_columns(
             col("name").str.strip().str.lower().alias("name"),
             when(col("score") >= 90)
@@ -96,7 +96,7 @@ def example_groupby_join() -> None:
         }
     )
     result = (
-        events.select()
+        events.lazy()
         .filter(col("status") != "error")
         .group_by("region")
         .agg(
@@ -104,7 +104,7 @@ def example_groupby_join() -> None:
             col("value").mean().alias("avg"),
             col("user").n_unique().alias("users"),
         )
-        .join(regions.select(), on="region")
+        .join(regions.lazy(), on="region")
         .sort("total", descending=True)
         .collect()
     )
@@ -115,7 +115,7 @@ def example_optimizer() -> None:
     header("4. The optimizer at work")
     df = make_events(1_000)
     ldf = (
-        df.select()
+        df.lazy()
         .filter(col("value") > 10)
         .filter(col("status") == "ok")  # fused with the filter above
         .with_columns((col("value") * 2).alias("v2"), lit(1).alias("unused"))
@@ -176,7 +176,7 @@ def example_pipeline_benchmark() -> None:
         return out[["region", "value"]]
 
     lazy_q = (
-        df.select()
+        df.lazy()
         .filter(col("value") > 20)
         .filter(col("status") == "ok")
         .filter(col("region").isin(["east", "west"]))

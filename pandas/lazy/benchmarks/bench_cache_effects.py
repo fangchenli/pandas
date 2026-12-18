@@ -151,12 +151,12 @@ def benchmark_repeated_query_execution(df: pd.DataFrame) -> CacheResult:
 
     # Cold: First execution
     def first_run():
-        return df.select().filter(col("a") > 0.5).select(col("a"), col("b")).collect()
+        return df.lazy().filter(col("a") > 0.5).select(col("a"), col("b")).collect()
 
     cold_ms, cold_std = time_operation(first_run, n_runs=3)
 
     # Create the lazy frame once
-    lf = df.select().filter(col("a") > 0.5).select(col("a"), col("b"))
+    lf = df.lazy().filter(col("a") > 0.5).select(col("a"), col("b"))
 
     # Warm: Execute the same lazy frame again
     def warm_run():
@@ -341,10 +341,10 @@ def benchmark_arrow_conversion_cache(n_rows: int = 500_000) -> CacheResult:
 
     # Warm: Operations on already-converted data
     def warm_ops():
-        return arrow_df.select().filter(col("a") > 0.5).collect()
+        return arrow_df.lazy().filter(col("a") > 0.5).collect()
 
     # Prime
-    arrow_df.select().filter(col("a") > 0.5).collect()
+    arrow_df.lazy().filter(col("a") > 0.5).collect()
 
     warm_ms, warm_std = time_operation(warm_ops, n_runs=5)
 
@@ -369,7 +369,7 @@ def benchmark_streaming_batch_reuse(n_rows: int = 1_000_000) -> CacheResult:
     # Cold: First streaming execution
     def cold_stream():
         results = list(
-            df.select()
+            df.lazy()
             .filter(col("a") > 0.5)
             .collect(streaming=True, batch_size=65536, use_physical_planner=True)
         )
@@ -380,7 +380,7 @@ def benchmark_streaming_batch_reuse(n_rows: int = 1_000_000) -> CacheResult:
     # Warm: Second streaming execution
     def warm_stream():
         results = list(
-            df.select()
+            df.lazy()
             .filter(col("a") > 0.5)
             .collect(streaming=True, batch_size=65536, use_physical_planner=True)
         )
@@ -388,7 +388,7 @@ def benchmark_streaming_batch_reuse(n_rows: int = 1_000_000) -> CacheResult:
 
     # Prime
     list(
-        df.select()
+        df.lazy()
         .filter(col("a") > 0.5)
         .collect(streaming=True, batch_size=65536, use_physical_planner=True)
     )
@@ -416,7 +416,7 @@ def benchmark_complex_pipeline_cache(n_rows: int = 500_000) -> CacheResult:
     # Complex pipeline
     def create_pipeline():
         return (
-            df.select()
+            df.lazy()
             .filter(col("a") > 0.3)
             .filter(col("b") < 0.8)
             .select(

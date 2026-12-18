@@ -217,19 +217,19 @@ def run_lp(data, op):
 
     pdf = pd.DataFrame(data)
     if op == "proj":
-        return lambda: pdf.select((col("a") + col("b")).alias("c")).collect(
+        return lambda: pdf.lazy((col("a") + col("b")).alias("c")).collect(
             use_physical_planner=True
         )
     if op == "filt_sum":
         return lambda: (
-            pdf.select()
+            pdf.lazy()
             .filter(col("a") > 0)
             .select(col("a").sum().alias("s"))
             .collect(use_physical_planner=True)
         )
     if op == "filt6":
         return lambda: (
-            pdf.select()
+            pdf.lazy()
             .filter((col("a") > 0) & (col("i") < 500) & (col("b") < 0.5))
             .select(col("a").count().alias("n"))
             .collect(use_physical_planner=True)

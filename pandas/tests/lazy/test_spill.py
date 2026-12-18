@@ -626,7 +626,7 @@ class TestPhysicalSortWithSpill:
         )
 
         # Sort using lazy pandas
-        result = df.select().sort("a").collect(use_physical_planner=True)
+        result = df.lazy().sort("a").collect(use_physical_planner=True)
 
         # Verify sorted
         assert list(result["a"]) == [1, 1, 2, 3, 4, 5, 6, 9]
@@ -638,9 +638,7 @@ class TestPhysicalSortWithSpill:
 
         df = pd.DataFrame({"a": [3, 1, 4, 1, 5], "b": [30, 10, 40, 10, 50]})
 
-        result = (
-            df.select().sort("a", descending=True).collect(use_physical_planner=True)
-        )
+        result = df.lazy().sort("a", descending=True).collect(use_physical_planner=True)
 
         # Verify sorted descending
         assert list(result["a"]) == [5, 4, 3, 1, 1]
@@ -658,8 +656,8 @@ class TestPhysicalHashJoinWithSpill:
 
         # Inner join
         result = (
-            left.select()
-            .join(right.select(), on="key", how="inner")
+            left.lazy()
+            .join(right.lazy(), on="key", how="inner")
             .collect(use_physical_planner=True)
         )
 
@@ -675,8 +673,8 @@ class TestPhysicalHashJoinWithSpill:
         right = pd.DataFrame({"key": [2, 3, 4], "right_val": [200, 300, 400]})
 
         result = (
-            left.select()
-            .join(right.select(), on="key", how="left")
+            left.lazy()
+            .join(right.lazy(), on="key", how="left")
             .collect(use_physical_planner=True)
         )
 
@@ -719,8 +717,8 @@ class TestPhysicalHashJoinWithSpill:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 result = (
-                    left.select()
-                    .join(right.select(), on="key", how="inner")
+                    left.lazy()
+                    .join(right.lazy(), on="key", how="inner")
                     .collect(use_physical_planner=True, spill_config=config)
                 )
             return len(result), calls["grace"]
@@ -1025,7 +1023,7 @@ class TestCollectSpillConfigAPI:
         from pandas.lazy.backends.spill import SpillConfig
 
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select()
+        ldf = df.lazy()
 
         config = SpillConfig(enabled=True)
 
@@ -1040,7 +1038,7 @@ class TestCollectSpillConfigAPI:
         from pandas.lazy.backends.spill import SpillConfig
 
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select()
+        ldf = df.lazy()
 
         config = SpillConfig(enabled=True, threshold_mb=2048)
 
@@ -1055,7 +1053,7 @@ class TestCollectSpillConfigAPI:
         from pandas.lazy.backends.spill import SpillConfig
 
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select()
+        ldf = df.lazy()
 
         config = SpillConfig(enabled=True, threshold_mb=2048)
 
@@ -1077,7 +1075,7 @@ class TestCollectSpillConfigAPI:
         import pandas as pd
 
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select()
+        ldf = df.lazy()
 
         # Should work without error (default behavior)
         result = ldf.collect(use_physical_planner=True)
@@ -1100,7 +1098,7 @@ class TestSpillSort:
             {"a": np.random.default_rng(0).standard_normal(n), "b": np.arange(n)}
         )
         cfg = SpillConfig(enabled=True, threshold_mb=0, operator_budget_mb=1)
-        out = df.select().sort("a").collect(use_physical_planner=True, spill_config=cfg)
+        out = df.lazy().sort("a").collect(use_physical_planner=True, spill_config=cfg)
         exp = df.sort_values("a").reset_index(drop=True)
         assert np.allclose(out["a"].to_numpy(), exp["a"].to_numpy())
 
@@ -1124,8 +1122,8 @@ class TestGraceJoinSpillHow:
     def test_join_over_budget_matches_pandas(self, how):
         left, right = self._frames()
         got = (
-            left.select()
-            .join(right.select(), on="k", how=how)
+            left.lazy()
+            .join(right.lazy(), on="k", how=how)
             .collect(use_physical_planner=True, spill_config=self._cfg())
             .sort_values("k")
             .reset_index(drop=True)

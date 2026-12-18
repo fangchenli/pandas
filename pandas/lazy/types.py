@@ -386,7 +386,7 @@ class Schema:
 
         Plan construction must be O(1) per column: a previous version
         scanned every column with isna().any() to set the nullability
-        flag, adding ~5 ms per df.select() at 10M rows x 3 columns. The
+        flag, adding ~5 ms per df.lazy() at 10M rows x 3 columns. The
         flag only feeds advisory dtype inference, so it is now derived
         from metadata that is free to read: Arrow null counts (chunk
         metadata), extension-array masks, and the fact that NumPy

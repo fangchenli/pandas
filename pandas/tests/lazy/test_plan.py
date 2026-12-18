@@ -211,15 +211,15 @@ class TestCardinalityEstimation:
         df = pd.DataFrame({"a": np.arange(n) % 50, "b": np.arange(n)})
 
         # Equality sized by 1/NDV (~20_000), not the flat 0.1 -> 100_000.
-        eq = df.select().filter(col("a") == 5)._plan.estimate_row_count()
+        eq = df.lazy().filter(col("a") == 5)._plan.estimate_row_count()
         assert 15_000 <= eq <= 25_000
 
         # Range sized by min/max interpolation: b > n//2 keeps ~half.
-        rng = df.select().filter(col("b") > n // 2)._plan.estimate_row_count()
+        rng = df.lazy().filter(col("b") > n // 2)._plan.estimate_row_count()
         assert 0.4 * n <= rng <= 0.6 * n
 
         # Equality on the unique column matches ~1 row (1/NDV ~ 1/n).
-        eq_unique = df.select().filter(col("b") == 5)._plan.estimate_row_count()
+        eq_unique = df.lazy().filter(col("b") == 5)._plan.estimate_row_count()
         assert eq_unique <= 2
 
     def test_filter_estimate_none_poison_preserved(self):
@@ -227,7 +227,7 @@ class TestCardinalityEstimation:
         from pandas.lazy.plan import DataFrameSource
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        base = df.select()
+        base = df.lazy()
         filtered = base.filter(col("a") > 0)._plan
         # DataFrameSource has a known length, so this is concrete; assert the
         # estimate is defined and reduced, not None.
@@ -257,7 +257,7 @@ class TestCardinalityEstimation:
             {"k": np.arange(1_000_000), "flag": np.arange(1_000_000) % 2}
         )
         small = pd.DataFrame({"k": np.arange(400_000), "w": np.arange(400_000)})
-        q = big.select().filter(col("flag") == 1).join(small.select(), on="k")
+        q = big.lazy().filter(col("flag") == 1).join(small.lazy(), on="k")
 
         graph = annotate_decisions(
             PipelineCompiler().compile(PhysicalPlanner().plan(q._get_optimized_plan()))
@@ -322,7 +322,7 @@ class TestCardinalityEstimation:
         n = 500_000
         df = pd.DataFrame({"g": np.arange(n) % 80, "v": np.arange(n)})
         est = (
-            df.select()
+            df.lazy()
             .group_by("g")
             .agg(col("v").sum().alias("s"))
             ._plan.estimate_row_count()
@@ -393,30 +393,30 @@ class TestResetIndexSchema:
 
     def test_set_index_then_reset(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select().set_index("a").reset_index(drop=False)
+        ldf = df.lazy().set_index("a").reset_index(drop=False)
         assert ldf.schema.names == ["a", "b"]
         self._check(ldf)
 
     def test_named_index_source_reset(self):
         df = pd.DataFrame({"x": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="idx"))
-        ldf = df.select().reset_index(drop=False)
+        ldf = df.lazy().reset_index(drop=False)
         assert ldf.schema.names == ["idx", "x"]
         self._check(ldf)
 
     def test_default_index_reset(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select().reset_index(drop=False)
+        ldf = df.lazy().reset_index(drop=False)
         assert ldf.schema.names == ["index", "a", "b"]
         self._check(ldf)
 
     def test_reset_index_propagates_through_filter(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select().set_index("a").filter(col("b") > 4).reset_index(drop=False)
+        ldf = df.lazy().set_index("a").filter(col("b") > 4).reset_index(drop=False)
         assert ldf.schema.names == ["a", "b"]
         self._check(ldf)
 
     def test_reset_index_drop_true_omits_index(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select().set_index("a").reset_index(drop=True)
+        ldf = df.lazy().set_index("a").reset_index(drop=True)
         assert ldf.schema.names == ["b"]
         self._check(ldf)

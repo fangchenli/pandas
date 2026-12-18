@@ -98,13 +98,13 @@ class TestMixedFrame:
         ],
     )
     def test_matches_eager_without_conversion(self, build):
-        physical, eager, ledger = _collect_both(build(_mixed_frame().select()))
+        physical, eager, ledger = _collect_both(build(_mixed_frame().lazy()))
         assert ledger.data == []
         tm.assert_frame_equal(physical, eager)
 
     def test_arrow_arithmetic_stays_arrow(self):
         df = _mixed_frame()
-        out = df.select((col("ar") + 1).alias("x")).collect(use_physical_planner=True)
+        out = df.lazy((col("ar") + 1).alias("x")).collect(use_physical_planner=True)
         assert out["x"].dtype == "int64[pyarrow]"
 
     def test_join_mixed_storage_keys(self):
@@ -112,14 +112,14 @@ class TestMixedFrame:
         right = pd.DataFrame(
             {"s": pd.array(["k0", "k1"], dtype="str"), "w": np.array([1.0, 2.0])}
         )
-        q = left.select().join(right.select(), on="s", how="left")
+        q = left.lazy().join(right.lazy(), on="s", how="left")
         physical, eager, ledger = _collect_both(q)
         assert ledger.data == []
         tm.assert_frame_equal(physical, eager)
 
     def test_mixed_operands_fall_back_to_eager(self):
         df = _mixed_frame()
-        q = df.select((col("f") + col("ar")).alias("x"))
+        q = df.lazy((col("f") + col("ar")).alias("x"))
         with tm.assert_produces_warning(
             LazyFallbackWarning, match="add", check_stacklevel=False
         ):
@@ -191,7 +191,7 @@ class TestScanDtypes:
                 use_physical_planner=True
             )
         assert ledger.data == []
-        expected = query(eager.select()).collect()
+        expected = query(eager.lazy()).collect()
         tm.assert_frame_equal(
             got.reset_index(drop=True), expected.reset_index(drop=True)
         )
@@ -310,7 +310,7 @@ class TestCodedGroupBy:
 
         monkeypatch.setattr(gb, "_coded_grouped_arrays", spy)
         q = (
-            frame.select()
+            frame.lazy()
             .group_by(*keys)
             .agg(
                 col("f").sum().alias("fs"),
@@ -342,7 +342,7 @@ class TestCodedGroupBy:
         tm.assert_frame_equal(got, want)
 
     def test_unsupported_agg_uses_pandas_path(self, frame):
-        q = frame.select().group_by("s").agg(col("f").max().alias("fx"))
+        q = frame.lazy().group_by("s").agg(col("f").max().alias("fx"))
         got = q.collect(use_physical_planner=True).reset_index(drop=True)
         want = frame.groupby("s", sort=False).agg(fx=("f", "max")).reset_index()
         tm.assert_frame_equal(got, want)
@@ -356,7 +356,7 @@ class TestAuditRegressions:
         df = pd.DataFrame(
             {"k": pd.array(["", "ab", "a", "b"], dtype="str"), "v": [1.0, 2, 3, 4]}
         )
-        got = df.select().group_by("k").agg(col("v").sum().alias("v"))
+        got = df.lazy().group_by("k").agg(col("v").sum().alias("v"))
         want = df.groupby("k", sort=False).agg(v=("v", "sum")).reset_index()
         tm.assert_frame_equal(got.collect(use_physical_planner=True), want)
 
@@ -364,7 +364,7 @@ class TestAuditRegressions:
         # SA-02: NaN-free counts shared one buffer across output columns
         df = pd.DataFrame({"k": [1, 1, 2], "x": [1.0, 2, 3], "y": [4.0, 5, 6]})
         got = (
-            df.select()
+            df.lazy()
             .group_by("k")
             .agg(col("x").count().alias("cx"), col("y").count().alias("cy"))
             .collect(use_physical_planner=True)
@@ -376,7 +376,7 @@ class TestAuditRegressions:
         # SA-04: np.abs(int64.min) overflowed the exactness guard
         lo = np.iinfo(np.int64).min
         df = pd.DataFrame({"k": [1, 1], "v": np.array([lo, 1], dtype=np.int64)})
-        got = df.select().group_by("k").agg(col("v").sum().alias("s"))
+        got = df.lazy().group_by("k").agg(col("v").sum().alias("s"))
         assert got.collect(use_physical_planner=True)["s"].tolist() == [lo + 1]
 
     def test_nunique_with_null_key(self):
@@ -387,14 +387,14 @@ class TestAuditRegressions:
                 "v": pd.array([1, 2, 3], dtype="int64[pyarrow]"),
             }
         )
-        got = df.select().group_by("k").agg(col("v").n_unique().alias("u"))
+        got = df.lazy().group_by("k").agg(col("v").n_unique().alias("u"))
         want = df.groupby("k", sort=False).agg(u=("v", "nunique")).reset_index()
         tm.assert_frame_equal(got.collect(use_physical_planner=True), want)
 
     def test_pandas_groupby_is_a_recorded_fallback(self):
         # SA-32: the eager group-by path recorded no fallback
         df = _mixed_frame()
-        q = df.select().group_by("a").agg(col("f").median().alias("m"))
+        q = df.lazy().group_by("a").agg(col("f").median().alias("m"))
         with conversion_ledger() as ledger:
             q.collect(use_physical_planner=True)
         assert [op for op, _ in ledger.fallbacks] == ["groupby"]
@@ -405,7 +405,7 @@ class TestAuditRegressions:
             {"i": [5, 1], "ai": pd.array([None, None], dtype="int64[pyarrow]")}
         )
         m = (col("i") > 3) & (col("ai") > 3)
-        got = df.select().filter(m.is_null()).collect(use_physical_planner=True)
+        got = df.lazy().filter(m.is_null()).collect(use_physical_planner=True)
         assert got["i"].tolist() == [5]
 
     @pytest.mark.parametrize(
@@ -423,14 +423,14 @@ class TestAuditRegressions:
         df = pd.DataFrame(
             {"dt": dt, "adt": pd.array(dt, dtype=pd.ArrowDtype(pa.timestamp("ns")))}
         )
-        q = df.select().select(expr().alias("x"))
+        q = df.lazy().select(expr().alias("x"))
         tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
 
     def test_arrow_pct_change(self):
         # SA-22: the Arrow kernel was removed and eager lacked pct_change
         s = pd.Series([1.0, 2.0, 4.0], dtype="float64[pyarrow]")
         df = pd.DataFrame({"a": s})
-        got = df.select().select(col("a").pct_change().alias("p"))
+        got = df.lazy().select(col("a").pct_change().alias("p"))
         got = got.collect(use_physical_planner=True)["p"]
         tm.assert_series_equal(got, s.pct_change(fill_method=None).rename("p"))
 
@@ -453,8 +453,8 @@ class TestAuditRegressions:
             keys = keys - 250
         right = pd.DataFrame({"k": keys, "g": np.arange(500)})
         got = (
-            left.select()
-            .join(right.select(), on="k")
+            left.lazy()
+            .join(right.lazy(), on="k")
             .collect(
                 use_physical_planner=True,
                 spill_config=SpillConfig(enabled=True, operator_budget_mb=0.02),
@@ -477,7 +477,7 @@ class TestAuditRegressions:
             }
         )
         right = pd.DataFrame({"k": np.arange(500), "g": np.arange(500) % 3})
-        q = left.select().join(right.select(), on="k")
+        q = left.lazy().join(right.lazy(), on="k")
         cfg = SpillConfig(enabled=True, operator_budget_mb=0.02)
         got = q.collect(use_physical_planner=True, spill_config=cfg)
         assert got["f"].dtype == np.float64
@@ -492,7 +492,7 @@ class TestAuditRegressions:
         cfg = SpillConfig(enabled=True, operator_budget_mb=1e-6)
         left = pd.DataFrame({"k": [1, 1, 2], "j": [10, 20, 10], "a": [0, 1, 2]})
         right = pd.DataFrame({"k": [1, 2], "j": [20, 99], "b": [5, 6]})
-        q = left.select().join(right.select(), on=["k", "j"])
+        q = left.lazy().join(right.lazy(), on=["k", "j"])
         with tm.assert_produces_warning(
             RuntimeWarning,
             match="pathological",
@@ -511,8 +511,8 @@ class TestAuditRegressions:
             {"k": pd.array([3, 1], dtype="int64[pyarrow]"), "b": [7, 8]}
         )
         got = (
-            left.select()
-            .join(right.select(), on="k", how="left")
+            left.lazy()
+            .join(right.lazy(), on="k", how="left")
             .collect(use_physical_planner=True, preserve_index=True)
         )
         assert got.index.tolist() == [10, 20, 30]
@@ -521,7 +521,7 @@ class TestAuditRegressions:
         # SA-10: per-chunk dictionary indices were taken as global codes
         a = pd.DataFrame({"c": pd.Categorical(["a", "b"])})
         b = pd.DataFrame({"c": pd.Categorical(["c"])})
-        got = lazy_frame.concat([a.select(), b.select()]).distinct("c")
+        got = lazy_frame.concat([a.lazy(), b.lazy()]).distinct("c")
         assert len(got.collect(use_physical_planner=True)) == 3
 
     def test_scan_unnamed_index(self, tmp_path):
@@ -588,7 +588,7 @@ class TestAuditRegressions:
             {"a": pd.array([1, 2, 3, 4], dtype="int64[pyarrow]"), "v": [0, 1, 2, 3]}
         )
         right = pd.DataFrame({"b": pd.array([2, 4, None], dtype="int64[pyarrow]")})
-        q = left.select().join(right.select(), left_on="a", right_on="b", how=how)
+        q = left.lazy().join(right.lazy(), left_on="a", right_on="b", how=how)
         with conversion_ledger() as ledger:
             got = q.collect(use_physical_planner=True)
         assert ledger.fallbacks == []
@@ -602,7 +602,7 @@ class TestAuditRegressions:
         right = pd.DataFrame(
             {"k": pd.array([2, 1], dtype="int64[pyarrow]"), "v": ["b", "a"]}
         )
-        q = left.select().join(right.select(), on="k")
+        q = left.lazy().join(right.lazy(), on="k")
         with conversion_ledger() as ledger:
             got = q.collect(use_physical_planner=True, preserve_index=True)
         assert ledger.data == []
@@ -640,7 +640,7 @@ class TestAuditRegressions:
         ],
     )
     def test_mixed_expression_dtypes(self, mixed_frame, expr, eager):
-        q = mixed_frame.select().select(expr.alias("r"))
+        q = mixed_frame.lazy().select(expr.alias("r"))
         got = q.collect(use_physical_planner=True)["r"]
         tm.assert_series_equal(got, eager(mixed_frame), check_names=False)
 
@@ -648,7 +648,7 @@ class TestAuditRegressions:
         # SA-41: an int then-branch with a float otherwise was typed int64 but
         # collected as double[pyarrow]
         expr = when(col("f") > 2).then(col("ai")).otherwise(0.5)
-        q = mixed_frame.select().select(expr.alias("r"))
+        q = mixed_frame.lazy().select(expr.alias("r"))
         assert q.schema["r"].arrow_type == pa.float64()
         got = q.collect(use_physical_planner=True)["r"]
         assert got.dtype == pd.ArrowDtype(pa.float64())
@@ -658,7 +658,7 @@ class TestAuditRegressions:
         # SA-40: coalesce over NumPy columns (and over scalars alone) went to
         # eager with a fallback warning
         df = pd.DataFrame({"f": [1.0, np.nan, np.nan], "g": [np.nan, 2.0, np.nan]})
-        q = df.select().select(
+        q = df.lazy().select(
             coalesce(col("f"), col("g"), lit(9)).alias("r"),
             coalesce(lit(None), lit(1)).alias("s"),
         )
@@ -690,7 +690,7 @@ class TestShiftAndArithmeticDtypes:
         # ``n=``/``default=`` and raised TypeError, also inside ``over``
         values = list("abcd") if dtype == "str" else [1, 0, 1, 1]
         df = pd.DataFrame({"g": [1, 1, 2, 2], "x": pd.array(values, dtype=dtype)})
-        q = df.select().select(expr(col("x")).alias("r"))
+        q = df.lazy().select(expr(col("x")).alias("r"))
         with tm.assert_produces_warning(
             LazyFallbackWarning, match="by eager pandas", check_stacklevel=False
         ):
@@ -700,7 +700,7 @@ class TestShiftAndArithmeticDtypes:
 
     def test_float_lag_is_masked(self):
         df = pd.DataFrame({"x": [1.0, 2.0, 3.0]})
-        q = df.select().select(col("x").lag(1).alias("r"))
+        q = df.lazy().select(col("x").lag(1).alias("r"))
         with tm.assert_produces_warning(
             LazyFallbackWarning, match="by eager pandas", check_stacklevel=False
         ):
@@ -734,13 +734,13 @@ class TestShiftAndArithmeticDtypes:
                 "y": pd.array([2, 3, 1, 1], dtype=y or "int64"),
             }
         )
-        physical, eager, ledger = _collect_both(df.select().select(expr.alias("r")))
+        physical, eager, ledger = _collect_both(df.lazy().select(expr.alias("r")))
         tm.assert_frame_equal(physical, eager)
         assert bool(ledger.fallbacks) == fallback
 
     def test_object_arithmetic_stays_object(self):
         df = pd.DataFrame({"x": [True, False, True]})
-        q = df.select().select((col("x").lag(1) * 2).alias("r"))
+        q = df.lazy().select((col("x").lag(1) * 2).alias("r"))
         assert q.schema["r"].numpy_dtype == np.dtype(object)
         with tm.assert_produces_warning(
             LazyFallbackWarning, match="by eager pandas", check_stacklevel=False
@@ -758,7 +758,7 @@ class TestStrictMode:
 
     def test_clean_plan_collects(self, df):
         got = (
-            df.select()
+            df.lazy()
             .select((col("v") * 2).alias("r"))
             .collect(use_physical_planner=True, strict=True)
         )
@@ -770,13 +770,13 @@ class TestStrictMode:
         ids=["lag", "window"],
     )
     def test_fallback_raises(self, df, expr):
-        q = df.select().select(expr.alias("r"))
+        q = df.lazy().select(expr.alias("r"))
         with pytest.raises(StrictModeError, match="evaluated by eager pandas"):
             q.collect(use_physical_planner=True, strict=True)
 
     def test_streaming_fallback_raises(self, df):
         batches = (
-            df.select()
+            df.lazy()
             .select(col("v").lag(1).alias("r"))
             .collect(use_physical_planner=True, strict=True, streaming=True)
         )
@@ -821,7 +821,7 @@ class TestTrueDivide:
 
     def test_arrow_nan_result_is_null(self):
         df = pd.DataFrame({"x": pd.array([np.inf, 1.0, None], dtype="double[pyarrow]")})
-        q = df.select().select((col("x") - col("x")).alias("r"))
+        q = df.lazy().select((col("x") - col("x")).alias("r"))
         physical, eager, _ = _collect_both(q)
         tm.assert_frame_equal(physical, eager)
         assert physical["r"].array._pa_array.null_count == 2
@@ -844,7 +844,7 @@ class TestTrueDivide:
                 "y": pd.array([2, 2, 2, 0], dtype=dtype),
             }
         )
-        physical, eager, ledger = _collect_both(df.select().select(expr.alias("r")))
+        physical, eager, ledger = _collect_both(df.lazy().select(expr.alias("r")))
         tm.assert_frame_equal(physical, eager)
         assert physical["r"].dtype == "double[pyarrow]"
         assert ledger.fallbacks == []
@@ -868,12 +868,12 @@ class TestSimplifyKeepsDtype:
     def test_identity_dtype(self, dtype, expr):
         values = [True, False, True] if dtype == "bool" else [1, 2, 3]
         df = pd.DataFrame({"x": pd.array(values, dtype=dtype)})
-        physical, eager, _ = _collect_both(df.select().select(expr.alias("r")))
+        physical, eager, _ = _collect_both(df.lazy().select(expr.alias("r")))
         tm.assert_frame_equal(physical, eager)
 
     def test_identity_still_applied(self):
         df = pd.DataFrame({"x": [1.5, np.nan]})
-        q = df.select().select((col("x") * 1).alias("r"))
+        q = df.lazy().select((col("x") * 1).alias("r"))
         assert "multiply" not in q.explain()
         physical, eager, _ = _collect_both(q)
         tm.assert_frame_equal(physical, eager)
@@ -911,7 +911,7 @@ class TestConcatCommonDtype:
 
         a, b = frame(left), frame(right)
         expected = pd.concat([a, b], ignore_index=True)
-        lf = lazy_frame.concat([a.select(), b.select()])
+        lf = lazy_frame.concat([a.lazy(), b.lazy()])
         # parts with no common Arrow type are concatenated by eager pandas
         got = lf.collect(use_physical_planner=True)
         tm.assert_frame_equal(got, expected)
@@ -991,7 +991,7 @@ class TestStableTopK:
             .head(k)
             .reset_index(drop=True)
         )
-        got = df.select().sort("k", descending=descending).head(k)
+        got = df.lazy().sort("k", descending=descending).head(k)
         tm.assert_frame_equal(got.collect(use_physical_planner=True), expected)
 
 
@@ -1017,7 +1017,7 @@ class TestRank:
         df = pd.DataFrame({"v": pd.Series(values, dtype=dtype)})
         expr = col("v").rank() if method == "min" else col("v").dense_rank()
         expected = pd.DataFrame({"x": df["v"].rank(method=method)})
-        got = df.select().select(expr.alias("x"))
+        got = df.lazy().select(expr.alias("x"))
         tm.assert_frame_equal(got.collect(use_physical_planner=True), expected)
 
     @pytest.mark.filterwarnings(
@@ -1031,7 +1031,7 @@ class TestRank:
             }
         )
         expected = pd.DataFrame({"x": df.groupby("g")["v"].rank(method="min")})
-        got = df.select().select(col("v").rank().over("g").alias("x"))
+        got = df.lazy().select(col("v").rank().over("g").alias("x"))
         tm.assert_frame_equal(got.collect(use_physical_planner=True), expected)
 
 
@@ -1047,12 +1047,12 @@ class TestKleeneLogic:
             }
         )
         expected = pd.DataFrame({"x": df["a"] & df["b"], "y": df["a"] | df["b"]})
-        got = df.select().select(
+        got = df.lazy().select(
             (col("a") & col("b")).alias("x"), (col("a") | col("b")).alias("y")
         )
         tm.assert_frame_equal(got.collect(use_physical_planner=True), expected)
         # ~(null & False) is True: the row is kept
-        kept = df.select().filter(~(col("a") & col("b")))
+        kept = df.lazy().filter(~(col("a") & col("b")))
         assert len(kept.collect(use_physical_planner=True)) == 3
 
 
@@ -1090,16 +1090,16 @@ class TestStringComparisons:
         except TypeError:
             # an unordered categorical has no order: eager raises
             with pytest.raises(TypeError, match="Unordered Categoricals"):
-                df.select().select(func(col("s")).alias("x")).collect(
+                df.lazy().select(func(col("s")).alias("x")).collect(
                     use_physical_planner=True
                 )
             return
-        got = df.select().select(func(col("s")).alias("x"))
+        got = df.lazy().select(func(col("s")).alias("x"))
         tm.assert_series_equal(
             got.collect(use_physical_planner=True)["x"], expected, check_names=False
         )
         if expected.dtype in (bool, "bool[pyarrow]"):
-            kept = df.select().filter(func(col("s")))
+            kept = df.lazy().filter(func(col("s")))
             tm.assert_frame_equal(
                 kept.collect(use_physical_planner=True),
                 df[expected.fillna(False).astype(bool)].reset_index(drop=True),
@@ -1112,9 +1112,9 @@ class TestStringComparisons:
         df = pd.DataFrame({"s": pd.Series(["ab", None, "b"], dtype=object)})
         # the output stays object with None (the frame constructor would
         # infer str)
-        out = df.select().filter(col("s") != "b").collect(use_physical_planner=True)
+        out = df.lazy().filter(col("s") != "b").collect(use_physical_planner=True)
         tm.assert_frame_equal(out, df[df["s"] != "b"].reset_index(drop=True))
-        got = df.select().select(
+        got = df.lazy().select(
             (col("s") < "b").alias("lt"), col("s").str.len().alias("n")
         )
         with conversion_ledger() as ledger:
@@ -1137,8 +1137,8 @@ class TestOrderedCategorical:
         return pd.DataFrame({"c": cat, "v": [1, 2, 3, 4, 5]})
 
     def test_passthrough_and_sort(self, df):
-        tm.assert_frame_equal(df.select().collect(use_physical_planner=True), df)
-        got = df.select().sort("c", descending=True).collect(use_physical_planner=True)
+        tm.assert_frame_equal(df.lazy().collect(use_physical_planner=True), df)
+        got = df.lazy().sort("c", descending=True).collect(use_physical_planner=True)
         expected = df.sort_values("c", ascending=False, kind="stable")
         tm.assert_frame_equal(got, expected.reset_index(drop=True))
 
@@ -1146,7 +1146,7 @@ class TestOrderedCategorical:
         "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
     )
     def test_order_comparison(self, df):
-        got = df.select().filter(col("c") < "b").collect(use_physical_planner=True)
+        got = df.lazy().filter(col("c") < "b").collect(use_physical_planner=True)
         tm.assert_frame_equal(got, df[df["c"] < "b"].reset_index(drop=True))
 
     @pytest.mark.filterwarnings(
@@ -1154,7 +1154,7 @@ class TestOrderedCategorical:
     )
     def test_min_max(self, df):
         got = (
-            df.select()
+            df.lazy()
             .group_by(lit(1).alias("g"))
             .agg(col("c").min().alias("lo"), col("c").max().alias("hi"))
             .collect(use_physical_planner=True)
@@ -1176,7 +1176,7 @@ class TestFusedScalarAggRows:
     def test_rows_match_eager(self, q):
         df = pd.DataFrame({"q": q, "d": [1, 2, 3, 50]})
         lf = (
-            df.select()
+            df.lazy()
             .filter((col("d") >= 0) & (col("d") <= 10))
             .select(col("q").sum().alias("sq"))
         )
@@ -1184,7 +1184,7 @@ class TestFusedScalarAggRows:
 
     def test_frame_sum_is_one_row(self):
         df = pd.DataFrame({"q": [1.0, 2.0, 3.0, 4.0], "d": [1, 2, 3, 50]})
-        got = df.select().filter(col("d") <= 10).select(col("q")).sum()
+        got = df.lazy().filter(col("d") <= 10).select(col("q")).sum()
         assert got.collect(use_physical_planner=True)["q"].tolist() == [6.0]
 
 
@@ -1245,7 +1245,7 @@ class TestNASemantics:
     )
     def test_string_results(self, dtype, expr):
         df = pd.DataFrame({"s": pd.array(["a", None, "bb", "a"], dtype=dtype)})
-        q = df.select().select(expr(col("s")).alias("r"))
+        q = df.lazy().select(expr(col("s")).alias("r"))
         physical, eager, _ = _collect_both(q)
         tm.assert_frame_equal(physical, eager)
 
@@ -1271,7 +1271,7 @@ class TestNASemantics:
         else:
             values, value = [1, None, 3, 1], 1
         df = pd.DataFrame({"v": pd.array(values, dtype=dtype), "i": [1, 2, 3, 4]})
-        q = df.select().filter(pred(col("v"), value))
+        q = df.lazy().filter(pred(col("v"), value))
         physical, eager, _ = _collect_both(q)
         tm.assert_frame_equal(physical, eager)
         # the missing row (i=2) never satisfies a negated comparison in
@@ -1295,7 +1295,7 @@ class TestNASemantics:
     )
     def test_masked_arithmetic(self, dtype, expr):
         df = pd.DataFrame({"v": pd.array([1, None, 3], dtype=dtype)})
-        q = df.select().select(expr(col("v")).alias("r"))
+        q = df.lazy().select(expr(col("v")).alias("r"))
         physical, eager, _ = _collect_both(q)
         tm.assert_frame_equal(physical, eager)
 
@@ -1323,11 +1323,11 @@ class TestNASemantics:
         df = pd.DataFrame({"v": pd.array(values, dtype=dtype), "g": [1, 1, 2]})
         expr = getattr(col("v"), agg)().alias("x")
         if grouped:
-            q = df.select().group_by("g").agg(expr)
+            q = df.lazy().group_by("g").agg(expr)
             expected = df.groupby("g", sort=False).agg(x=("v", agg)).reset_index()
             tm.assert_frame_equal(q.collect(use_physical_planner=True), expected)
         else:
-            physical, eager, _ = _collect_both(df.select().select(expr))
+            physical, eager, _ = _collect_both(df.lazy().select(expr))
             tm.assert_frame_equal(physical, eager)
 
     @pytest.mark.parametrize(
@@ -1347,7 +1347,7 @@ class TestNASemantics:
         # could not check for missing values; the NumPy kernel counted NaT
         # and pd.NA
         df = pd.DataFrame({"v": pd.array(values, dtype=dtype)})
-        got = df.select().select(col("v").count().alias("n"))
+        got = df.lazy().select(col("v").count().alias("n"))
         assert got.collect(use_physical_planner=True)["n"].tolist() == [2, 2, 2]
 
     def test_join_keeps_declared_string_types(self):
@@ -1356,7 +1356,7 @@ class TestNASemantics:
                 {"k": pd.array(["a", None, "b"], dtype=dtype), "i": [1, 2, 3]}
             )
             right = pd.DataFrame({"k": pd.array(["a"], dtype=dtype), "r": [10]})
-            got = left.select().join(right.select(), on="k")
+            got = left.lazy().join(right.lazy(), on="k")
             tm.assert_frame_equal(
                 got.collect(use_physical_planner=True), left.merge(right, on="k")
             )

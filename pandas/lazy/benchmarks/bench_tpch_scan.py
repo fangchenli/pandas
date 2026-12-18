@@ -121,7 +121,7 @@ def run_one(q: int, sf: float, data_dir: str, engine: str = "lp") -> None:
         if hasattr(res, "to_pandas"):
             res = res.to_pandas()
     else:
-        bt._lp = lambda x: x if isinstance(x, _ScanTable) else x.select()
+        bt._lp = lambda x: x if isinstance(x, _ScanTable) else x.lazy()
         t = scan_tables(data_dir)
         lp_fn, _ = bt.QUERIES[q]
         t0 = time.perf_counter()

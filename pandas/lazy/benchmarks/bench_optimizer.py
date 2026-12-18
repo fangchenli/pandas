@@ -105,7 +105,7 @@ def query_filter_fusion(df: pd.DataFrame) -> LazyDataFrame:
     """5 sequential filters - benefits from FilterFusion."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 0.1)
     lf = lf.filter(col("b") > 0.2)
     lf = lf.filter(col("c") > 0.3)
@@ -118,7 +118,7 @@ def query_predicate_pushdown(df: pd.DataFrame) -> LazyDataFrame:
     """Compute then filter - benefits from PredicatePushdown."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     # Compute columns
     lf = lf.with_columns(
         (col("a") + col("b")).alias("x"),
@@ -133,7 +133,7 @@ def query_projection_pruning(df: pd.DataFrame) -> LazyDataFrame:
     """Select few columns after filter - benefits from ProjectionPruning."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 0.5)
     lf = lf.select("a", "b")  # Only need 2 of 6 columns
     return lf
@@ -143,7 +143,7 @@ def query_limit_pushdown(df: pd.DataFrame) -> LazyDataFrame:
     """Filter then limit - benefits from LimitPushdown."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 0.5)
     lf = lf.limit(100)
     return lf
@@ -156,7 +156,7 @@ def query_constant_folding(df: pd.DataFrame) -> LazyDataFrame:
         lit,
     )
 
-    lf = df.select()
+    lf = df.lazy()
     # Expression with constant that can be folded
     lf = lf.with_columns(
         (col("a") + lit(1) + lit(2)).alias("x"),  # 1+2 can be folded
@@ -168,7 +168,7 @@ def query_constant_folding(df: pd.DataFrame) -> LazyDataFrame:
 def query_sort_limit_topk(df: pd.DataFrame) -> LazyDataFrame:
     """Sort then limit - benefits from SortLimitToTopK."""
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.sort("a")
     lf = lf.limit(10)
     return lf
@@ -178,7 +178,7 @@ def query_dead_code_elimination(df: pd.DataFrame) -> LazyDataFrame:
     """Redundant filter conditions - benefits from DeadCodeElimination."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     # Filter that's always true for our data (a is 0-1 range)
     lf = lf.filter(col("a") >= 0)  # Always true, can be eliminated
     lf = lf.filter(col("a") < 100)  # Always true, can be eliminated
@@ -190,7 +190,7 @@ def query_aggregate_pushdown(df: pd.DataFrame) -> LazyDataFrame:
     """Groupby with passthrough projection - benefits from AggregatePushdown."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.select("a", "b", "category")  # Pass-through projection
     lf = lf.groupby("category").agg(col("a").sum(), col("b").mean())
     return lf
@@ -200,7 +200,7 @@ def query_combined_optimizations(df: pd.DataFrame) -> LazyDataFrame:
     """Complex query benefiting from multiple optimizations."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     # Multiple filters (fusion)
     lf = lf.filter(col("a") > 0.2)
     lf = lf.filter(col("b") > 0.3)
@@ -469,7 +469,7 @@ def run_benchmarks():
     queries = [
         (
             "Simple filter",
-            lambda d: d.select().filter(
+            lambda d: d.lazy().filter(
                 __import__("pandas.lazy", fromlist=["col"]).col("a") > 0.5
             ),
         ),

@@ -33,7 +33,7 @@ def compile_graph(ldf):
 class TestPipelineCompiler:
     def test_streaming_chain_is_one_pipeline(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select().filter(col("a") > 1).select("a")
+        ldf = df.lazy().filter(col("a") > 1).select("a")
 
         graph = compile_graph(ldf)
 
@@ -44,7 +44,7 @@ class TestPipelineCompiler:
 
     def test_breaker_becomes_sink(self):
         df = pd.DataFrame({"a": [1, 1, 2], "b": [4, 5, 6]})
-        ldf = df.select().group_by("a").agg(col("b").sum().alias("s"))
+        ldf = df.lazy().group_by("a").agg(col("b").sum().alias("s"))
 
         graph = compile_graph(ldf)
 
@@ -59,7 +59,7 @@ class TestPipelineCompiler:
     def test_join_compiles_to_three_pipelines(self):
         left = pd.DataFrame({"k": [1, 2], "v": [10, 20]})
         right = pd.DataFrame({"k": [1, 2], "w": [30, 40]})
-        ldf = left.select().join(right.select(), on="k")
+        ldf = left.lazy().join(right.lazy(), on="k")
 
         graph = compile_graph(ldf)
 
@@ -87,7 +87,7 @@ class TestPipelineCompiler:
     def test_complex_query_graph_shape(self):
         df = pd.DataFrame({"a": [1, 2, 3, 1, 2], "b": [10.0, 20.0, 30.0, 40.0, 50.0]})
         ldf = (
-            df.select()
+            df.lazy()
             .filter(col("a") > 0)
             .group_by("a")
             .agg(col("b").sum().alias("s"))
@@ -112,7 +112,7 @@ class TestPipelineCompiler:
 
     def test_describe_renders_every_pipeline(self):
         df = pd.DataFrame({"a": [3, 1, 2]})
-        ldf = df.select().sort("a")
+        ldf = df.lazy().sort("a")
 
         graph = compile_graph(ldf)
         text = graph.describe()
@@ -123,7 +123,7 @@ class TestPipelineCompiler:
 
     def test_explain_includes_pipelines(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        text = df.select().filter(col("a") > 1).explain(physical=True)
+        text = df.lazy().filter(col("a") > 1).explain(physical=True)
         assert "Pipeline graph:" in text
 
 
@@ -142,8 +142,8 @@ class TestPipelineExecutorEquivalence:
             index=pd.Index([7, 8], name="right_idx"),
         )
         result = (
-            left.select()
-            .join(right.select(), on="k")
+            left.lazy()
+            .join(right.lazy(), on="k")
             .collect(use_physical_planner=True, preserve_index=True)
         )
         assert result.index.name == "left_idx"
@@ -151,7 +151,7 @@ class TestPipelineExecutorEquivalence:
     def test_sort_after_join_values_match_eager(self):
         left = pd.DataFrame({"k": [2, 1, 3], "v": [20.0, 10.0, 30.0]})
         right = pd.DataFrame({"k": [1, 2, 3], "w": [1, 2, 3]})
-        ldf = left.select().join(right.select(), on="k").sort("k")
+        ldf = left.lazy().join(right.lazy(), on="k").sort("k")
 
         eager = ldf.collect(use_physical_planner=False)
         physical = ldf.collect(use_physical_planner=True)
@@ -166,7 +166,7 @@ class TestPipelineExecutorEquivalence:
 
         df1 = pd.DataFrame({"a": [1, 2]}, index=pd.Index([10, 20], name="first_idx"))
         df2 = pd.DataFrame({"a": [3, 4]}, index=pd.Index([30, 40], name="second_idx"))
-        result = lazy_concat([df1.select(), df2.select()]).collect(
+        result = lazy_concat([df1.lazy(), df2.lazy()]).collect(
             use_physical_planner=True, preserve_index=True
         )
         assert result.index.name == "first_idx"
@@ -180,10 +180,7 @@ class TestPipelineExecutorEquivalence:
             }
         )
         ldf = (
-            df.select()
-            .filter(col("v") > 0)
-            .group_by("g")
-            .agg(col("v").sum().alias("s"))
+            df.lazy().filter(col("v") > 0).group_by("g").agg(col("v").sum().alias("s"))
         )
         eager = ldf.collect().sort_values("g").reset_index(drop=True)
         physical = (
@@ -241,7 +238,7 @@ class TestDecisionLayer:
         # storage, known from the schema alone before any data is touched.
         text = (
             frame()
-            .select()
+            .lazy()
             .group_by("g")
             .agg(col("v").sum().alias("s2"))
             .explain(physical=True)
@@ -259,7 +256,7 @@ class TestDecisionLayer:
                 "v": rng.standard_normal(1000),
             }
         )
-        ldf = df.select().group_by("g").agg(col("v").sum().alias("s"))
+        ldf = df.lazy().group_by("g").agg(col("v").sum().alias("s"))
         physical = (
             ldf.collect(use_physical_planner=True)
             .sort_values("g")
@@ -281,7 +278,7 @@ class TestDecisionLayer:
                 "ar": pd.array([1, 2, 3, 4], dtype="int64[pyarrow]"),
             }
         )
-        ldf = df.select().filter((col("s") != "b") & (col("f") > 0))
+        ldf = df.lazy().filter((col("s") != "b") & (col("f") > 0))
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(
             physical.reset_index(drop=True), ldf.collect().reset_index(drop=True)
@@ -290,12 +287,12 @@ class TestDecisionLayer:
     def test_join_build_side_annotated_from_estimates(self):
         left = pd.DataFrame({"k": range(1000), "v": [1.0] * 1000})
         right = pd.DataFrame({"k": range(100), "w": [2.0] * 100})
-        text = left.select().join(right.select(), on="k").explain(physical=True)
+        text = left.lazy().join(right.lazy(), on="k").explain(physical=True)
         assert "join[build=right, est=1000x100]" in text
 
     def test_sort_sink_annotated(self):
         df = pd.DataFrame({"a": [3.0, 1.0, 2.0]})
-        text = df.select().sort("a").explain(physical=True)
+        text = df.lazy().sort("a").explain(physical=True)
         assert "sink: sort[numpy]" in text
 
 
@@ -313,7 +310,7 @@ class TestMorselParallelism:
             }
         )
         return (
-            df.select()
+            df.lazy()
             .filter(col("v1") > -3)
             .with_columns(
                 (col("v1") * 2 + col("v2") * col("v2")).alias("d"),
@@ -344,7 +341,7 @@ class TestMorselParallelism:
         )
 
         df = pd.DataFrame({"a": np.arange(1000), "b": np.arange(1000)})
-        ldf = df.select().filter(col("a") > 1).select("a")
+        ldf = df.lazy().filter(col("a") > 1).select("a")
         graph = annotate_decisions(compile_graph(ldf))
         assert not any(pipeline_is_morsel_parallel(p) for p in graph.pipelines)
 
@@ -357,9 +354,7 @@ class TestMorselParallelism:
             {"v": np.arange(1000, dtype="float64"), "s": pd.array(["x"] * 1000)}
         )
         ldf = (
-            df.select()
-            .filter(col("v") > 0)
-            .with_columns(col("s").str.upper().alias("S"))
+            df.lazy().filter(col("v") > 0).with_columns(col("s").str.upper().alias("S"))
         )
         graph = compile_graph(ldf)
         assert any(pipeline_is_morsel_parallel(p) for p in graph.pipelines)
@@ -381,8 +376,8 @@ class TestMorselParallelism:
 
         left = pd.DataFrame({"id": np.arange(1000), "v": np.arange(1000)})
         right = pd.DataFrame({"id": np.arange(1000), "s": pd.array(["special"] * 1000)})
-        ldf = left.select().join(
-            right.select().filter(~col("s").str.contains("x.*y")), on="id"
+        ldf = left.lazy().join(
+            right.lazy().filter(~col("s").str.contains("x.*y")), on="id"
         )
         graph = compile_graph(ldf)
 
@@ -426,11 +421,11 @@ class TestMorselParallelism:
 
         df = pd.DataFrame({"v": np.arange(1000, dtype="float64")})
         # scalar aggregate broadcast in a projection: not morsel-safe
-        ldf1 = df.select().with_columns(col("v").sum().alias("total"))
+        ldf1 = df.lazy().with_columns(col("v").sum().alias("total"))
         graph1 = compile_graph(ldf1)
         assert not any(pipeline_is_morsel_parallel(p) for p in graph1.pipelines)
         # cumulative: order-dependent, not morsel-safe
-        ldf2 = df.select().with_columns(col("v").cum_sum().alias("c"))
+        ldf2 = df.lazy().with_columns(col("v").cum_sum().alias("c"))
         graph2 = compile_graph(ldf2)
         assert not any(pipeline_is_morsel_parallel(p) for p in graph2.pipelines)
 
@@ -447,7 +442,7 @@ class TestMorselParallelism:
             }
         )
         q = (
-            df.select()
+            df.lazy()
             .filter(col("v") >= 0)
             .with_columns(col("s").str.upper().alias("S"))
         )
@@ -561,7 +556,7 @@ class TestDirectAddressGroupBy:
                 "v": rng.uniform(1, 100, 150_000),
             }
         )
-        ldf = df.select().group_by("k").agg(col("v").sum().alias("s"))
+        ldf = df.lazy().group_by("k").agg(col("v").sum().alias("s"))
         physical = (
             ldf.collect(use_physical_planner=True)
             .sort_values("k")
@@ -596,7 +591,7 @@ class TestCategoricalDictionaryRouting:
 
     def test_groupby_routed_to_arrow_and_matches_eager(self):
         df = self._frame()
-        q = df.select().group_by("g").agg(col("v").sum().alias("s"))
+        q = df.lazy().group_by("g").agg(col("v").sum().alias("s"))
         # dictionary key (Arrow) + NumPy value: mixed storage, pandas groupby
         assert "sink: groupby[mixed]" in q.explain(physical=True)
 
@@ -607,7 +602,7 @@ class TestCategoricalDictionaryRouting:
 
     def test_category_filter_correct(self):
         df = self._frame()
-        result = df.select().filter(col("g") == "A").collect(use_physical_planner=True)
+        result = df.lazy().filter(col("g") == "A").collect(use_physical_planner=True)
         assert len(result) == (df["g"] == "A").sum()
         assert (result["g"] == "A").all()
 
@@ -616,7 +611,7 @@ class TestCategoricalDictionaryRouting:
         df = pd.DataFrame({"g": g, "v": [1.0, 2.0, 3.0, 4.0, 5.0]})
         # missing keys dropped per pandas dropna=True semantics
         result = (
-            df.select()
+            df.lazy()
             .group_by("g")
             .agg(col("v").sum().alias("s"))
             .collect(use_physical_planner=True)
@@ -633,7 +628,7 @@ class TestCategoricalDictionaryRouting:
             }
         )
         result = (
-            df.select()
+            df.lazy()
             .group_by("g")
             .agg(col("v").sum().alias("s"))
             .collect(use_physical_planner=True)
@@ -660,8 +655,8 @@ class TestAceroJoinRouting:
     def test_join_groupby_routed_to_acero_and_matches_eager(self):
         left, right = self._frames()
         q = (
-            left.select()
-            .join(right.select(), on="k")
+            left.lazy()
+            .join(right.lazy(), on="k")
             .group_by("k")
             .agg(col("v").sum().alias("s"), col("w").mean().alias("m"))
         )
@@ -686,7 +681,7 @@ class TestAceroJoinRouting:
         # Order is observable on direct materialization: the indexer
         # path (eager pd.merge order by construction) must be kept.
         left, right = self._frames()
-        text = left.select().join(right.select(), on="k").explain(physical=True)
+        text = left.lazy().join(right.lazy(), on="k").explain(physical=True)
         assert "acero" not in text
 
     def test_float_keys_not_routed(self):
@@ -699,8 +694,8 @@ class TestAceroJoinRouting:
             {"k": rng.standard_normal(100), "w": rng.standard_normal(100)}
         )
         q = (
-            left.select()
-            .join(right.select(), on="k")
+            left.lazy()
+            .join(right.lazy(), on="k")
             .group_by("k")
             .agg(col("v").sum().alias("s"))
         )
@@ -710,7 +705,7 @@ class TestAceroJoinRouting:
         # planned acero, but preserve_index observes row identity ->
         # runtime guard must use the indexer path; values still correct
         left, right = self._frames(500)
-        q = left.select().join(right.select(), on="k").sort("k")
+        q = left.lazy().join(right.lazy(), on="k").sort("k")
         result = q.collect(use_physical_planner=True, preserve_index=True)
         eager = left.merge(right, on="k").sort_values("k")
         assert len(result) == len(eager)
@@ -780,8 +775,8 @@ class TestOrderFreenessPropagation:
         # the join's output order is still unobservable -> acero routes
         left, right = self._frames()
         q = (
-            left.select()
-            .join(right.select(), on="k")
+            left.lazy()
+            .join(right.lazy(), on="k")
             .filter(col("v") > 0)
             .group_by("k")
             .agg(col("v").sum().alias("s"))
@@ -805,8 +800,8 @@ class TestOrderFreenessPropagation:
     def test_limit_blocks_order_freeness(self):
         left, right = self._frames()
         q = (
-            left.select()
-            .join(right.select(), on="k")
+            left.lazy()
+            .join(right.lazy(), on="k")
             .head(100)
             .group_by("k")
             .agg(col("v").sum().alias("s"))
@@ -816,8 +811,8 @@ class TestOrderFreenessPropagation:
     def test_order_dependent_expr_blocks_order_freeness(self):
         left, right = self._frames()
         q = (
-            left.select()
-            .join(right.select(), on="k")
+            left.lazy()
+            .join(right.lazy(), on="k")
             .with_columns(col("v").cum_sum().alias("c"))
             .group_by("k")
             .agg(col("c").max().alias("m"))
@@ -833,9 +828,9 @@ class TestOrderFreenessPropagation:
         left, right = self._frames()
         third = pd.DataFrame({"k": np.arange(500), "z": rng.standard_normal(500)})
         q = (
-            left.select()
-            .join(right.select(), on="k")
-            .join(third.select(), on="k")
+            left.lazy()
+            .join(right.lazy(), on="k")
+            .join(third.lazy(), on="k")
             .group_by("k")
             .agg(col("v").sum().alias("s"))
         )
@@ -847,9 +842,9 @@ class TestOrderFreenessPropagation:
         right2 = right.assign(k2=(right["k"] % 7).astype(str))
         third2 = third.assign(k2=(third["k"] % 7).astype(str))
         q2 = (
-            left2.select()
-            .join(right2.select(), on=["k", "k2"])
-            .join(third2.select(), on=["k", "k2"])
+            left2.lazy()
+            .join(right2.lazy(), on=["k", "k2"])
+            .join(third2.lazy(), on=["k", "k2"])
             .group_by("k")
             .agg(col("v").sum().alias("s"))
         )
@@ -892,7 +887,7 @@ class TestOrderRelaxedCollect:
 
     def test_direct_join_routes_only_when_relaxed(self):
         left, right = self._frames()
-        q = left.select().join(right.select(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="inner")
         # stable: terminal output order observable -> indexer path
         assert all(f is False for f in self._join_acero_flags(q, False))
         # relaxed: output order unspecified -> acero
@@ -900,7 +895,7 @@ class TestOrderRelaxedCollect:
 
     def test_relaxed_result_matches_eager_as_set(self):
         left, right = self._frames()
-        q = left.select().join(right.select(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="inner")
         ref = left.merge(right, on="k", how="inner")
         relaxed = q.collect(use_physical_planner=True, order="relaxed")
         stable = q.collect(use_physical_planner=True)
@@ -923,7 +918,7 @@ class TestOrderRelaxedCollect:
         from pandas.lazy.physical import PhysicalPlanner
 
         left, right = self._frames()
-        q = left.select().join(right.select(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="inner")
         pplan = PhysicalPlanner(preferred_backend="auto").plan(q._get_optimized_plan())
         graph = annotate_decisions(
             PipelineCompiler().compile(pplan), order_relaxed=True
@@ -935,8 +930,8 @@ class TestOrderRelaxedCollect:
         # cumulative values, not just output order. Relaxed must NOT route.
         left, right = self._frames()
         q = (
-            left.select()
-            .join(right.select(), on="k", how="inner")
+            left.lazy()
+            .join(right.lazy(), on="k", how="inner")
             .with_columns(col("v").cum_sum().alias("c"))
         )
         assert all(f is False for f in self._join_acero_flags(q, True))
@@ -945,7 +940,7 @@ class TestOrderRelaxedCollect:
         # join -> filter -> collect: filter is order-transparent, so relaxed
         # output-order relaxation reaches the join.
         left, right = self._frames()
-        q = left.select().join(right.select(), on="k", how="inner").filter(col("v") > 0)
+        q = left.lazy().join(right.lazy(), on="k", how="inner").filter(col("v") > 0)
         assert all(f is False for f in self._join_acero_flags(q, False))
         assert any(f for f in self._join_acero_flags(q, True))
 
@@ -954,8 +949,8 @@ class TestOrderRelaxedCollect:
         # decision does not depend on the relaxed flag.
         left, right = self._frames()
         q = (
-            left.select()
-            .join(right.select(), on="k", how="inner")
+            left.lazy()
+            .join(right.lazy(), on="k", how="inner")
             .group_by("k")
             .agg(col("v").sum().alias("s"))
         )
@@ -967,20 +962,20 @@ class TestOrderRelaxedCollect:
         # indexer path even though the join is planned_acero. Result must
         # still equal the eager merge (index preserved).
         left, right = self._frames()
-        q = left.select().join(right.select(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="inner")
         out = q.collect(use_physical_planner=True, order="relaxed", preserve_index=True)
         ref = left.merge(right, on="k", how="inner")
         assert len(out) == len(ref)
 
     def test_relaxed_requires_physical_planner(self):
         left, right = self._frames()
-        q = left.select().join(right.select(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="inner")
         with pytest.raises(ValueError, match="requires use_physical_planner"):
             q.collect(order="relaxed")
 
     def test_invalid_order_value_raises(self):
         left, right = self._frames()
-        q = left.select().join(right.select(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="inner")
         with pytest.raises(ValueError, match="order must be"):
             q.collect(use_physical_planner=True, order="nonsense")
 
@@ -1094,7 +1089,7 @@ class TestPreAggregatedMorsels:
             }
         )
         plan = (
-            df.select()
+            df.lazy()
             .filter(col("v") > -1.0)
             .group_by("g")
             .agg(
@@ -1124,7 +1119,7 @@ class TestPreAggregatedMorsels:
             }
         )
         plan = (
-            df.select()
+            df.lazy()
             .filter(col("v") > -3.0)
             .group_by("g")
             .agg(col("v").sum().alias("s"))
@@ -1147,7 +1142,7 @@ class TestBatch1Regressions:
         rng = np.random.default_rng(0)
         df = pd.DataFrame({"s": rng.choice(list("abcde"), n), "v": np.arange(n)})
         out = (
-            df.select(col("s").str.upper().alias("S"), col("v"))
+            df.lazy(col("s").str.upper().alias("S"), col("v"))
             .group_by("S")
             .agg(col("v").sum().alias("t"))
             .collect(use_physical_planner=True)

@@ -79,7 +79,7 @@ class TestWhenThenOtherwiseEvaluation:
 
     def test_simple_positive_negative(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(
                 when(col("a") > 0)
                 .then("positive")
@@ -100,7 +100,7 @@ class TestWhenThenOtherwiseEvaluation:
 
     def test_numeric_result(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(when(col("a") > 0).then(1).otherwise(-1).alias("sign"))
             .collect()
         )
@@ -110,7 +110,7 @@ class TestWhenThenOtherwiseEvaluation:
 
     def test_column_reference_in_then(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(
                 when(col("a") > 0).then(col("b")).otherwise(0).alias("result")
             )
@@ -122,7 +122,7 @@ class TestWhenThenOtherwiseEvaluation:
 
     def test_column_reference_in_otherwise(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(
                 when(col("a") > 0).then(100).otherwise(col("b")).alias("result")
             )
@@ -134,7 +134,7 @@ class TestWhenThenOtherwiseEvaluation:
 
     def test_multiple_conditions(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(
                 when(col("a") > 0)
                 .then("positive")
@@ -152,7 +152,7 @@ class TestWhenThenOtherwiseEvaluation:
     def test_three_conditions(self):
         df = pd.DataFrame({"score": [95, 75, 55, 35, 85]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(
                 when(col("score") >= 90)
                 .then("A")
@@ -171,7 +171,7 @@ class TestWhenThenOtherwiseEvaluation:
 
     def test_with_arithmetic(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(
                 when(col("a") > 0)
                 .then(col("a") * 2)
@@ -187,7 +187,7 @@ class TestWhenThenOtherwiseEvaluation:
     def test_in_filter_context(self, sample_df):
         # Use conditional in filter (compare result to a value)
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(when(col("a") > 0).then(1).otherwise(0).alias("flag"))
             .filter(col("flag") == 1)
             .collect()
@@ -244,7 +244,7 @@ class TestWhenThenOtherwiseEdgeCases:
     def test_empty_dataframe(self):
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(when(col("a") > 0).then(1).otherwise(0).alias("flag"))
             .collect()
         )
@@ -257,7 +257,7 @@ class TestWhenThenOtherwiseEdgeCases:
     def test_all_true_condition(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(
                 when(col("a") > 0).then("positive").otherwise("negative").alias("sign")
             )
@@ -270,7 +270,7 @@ class TestWhenThenOtherwiseEdgeCases:
     def test_all_false_condition(self):
         df = pd.DataFrame({"a": [-1, -2, -3, -4, -5]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(
                 when(col("a") > 0).then("positive").otherwise("negative").alias("sign")
             )
@@ -283,7 +283,7 @@ class TestWhenThenOtherwiseEdgeCases:
     def test_with_null_values(self):
         df = pd.DataFrame({"a": [1, None, 3, None, 5]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(
                 when(col("a").is_not_null())
                 .then(col("a"))
@@ -299,7 +299,7 @@ class TestWhenThenOtherwiseEdgeCases:
     def test_boolean_result(self):
         df = pd.DataFrame({"a": [1, -2, 3, -4, 0]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(
                 when(col("a") > 0).then(True).otherwise(False).alias("is_positive")
             )
@@ -414,7 +414,7 @@ class TestWhenNullCondition:
     def test_nullable_bool_na_takes_otherwise(self):
         cond = pd.array([True, False, pd.NA], dtype="boolean")
         df = pd.DataFrame({"c": cond})
-        q = df.select(when(col("c")).then(1).otherwise(0).alias("r"))
+        q = df.lazy(when(col("c")).then(1).otherwise(0).alias("r"))
         assert q.collect()["r"].tolist() == [1, 0, 0]
         # Physical path must not raise "boolean value of NA is ambiguous" and
         # must agree (null condition -> otherwise branch).

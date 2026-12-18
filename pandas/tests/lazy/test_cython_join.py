@@ -78,7 +78,7 @@ class TestEngineParity:
     """Engine-level: physical output equals eager (pd.merge) exactly."""
 
     def _check(self, left, right, **jkw):
-        plan_l = left.select().join(right.select(), **jkw)
+        plan_l = left.lazy().join(right.lazy(), **jkw)
         phys = plan_l.collect(use_physical_planner=True)
         eager = plan_l.collect(use_physical_planner=False)
         tm.assert_frame_equal(phys, eager)
@@ -164,7 +164,7 @@ class TestJoinChainComposition:
             }
         )
         c = pd.DataFrame({"k2": np.arange(100), "x": rng.standard_normal(100)})
-        self._check(a.select().join(b.select(), on="k1").join(c.select(), on="k2"))
+        self._check(a.lazy().join(b.lazy(), on="k1").join(c.lazy(), on="k2"))
 
     def test_chain_with_duplicate_keys(self, rng):
         a = pd.DataFrame(
@@ -181,9 +181,7 @@ class TestJoinChainComposition:
             {"k3": rng.integers(0, 50, 5000), "y": rng.standard_normal(5000)}
         )
         self._check(
-            a.select()
-            .join(b.select(), on="k1")
-            .join(d.select(), left_on="k2", right_on="k3")
+            a.lazy().join(b.lazy(), on="k1").join(d.lazy(), left_on="k2", right_on="k3")
         )
 
     def test_ineligible_step_degrades_gracefully(self, rng):
@@ -198,7 +196,7 @@ class TestJoinChainComposition:
             }
         )
         f = pd.DataFrame({"s": ["p", "q"], "t": [1.0, 2.0]})
-        self._check(a.select().join(e.select(), on="k1").join(f.select(), on="s"))
+        self._check(a.lazy().join(e.lazy(), on="k1").join(f.lazy(), on="s"))
 
     def test_chain_into_groupby(self, rng):
         a = pd.DataFrame(
@@ -213,9 +211,9 @@ class TestJoinChainComposition:
         )
         c = pd.DataFrame({"k2": np.arange(100), "x": rng.standard_normal(100)})
         plan = (
-            a.select()
-            .join(b.select(), on="k1")
-            .join(c.select(), on="k2")
+            a.lazy()
+            .join(b.lazy(), on="k1")
+            .join(c.lazy(), on="k2")
             .group_by("k2")
             .agg(col("v").sum().alias("sv"), col("x").mean().alias("mx"))
         )
@@ -229,7 +227,7 @@ class TestTwoKeyPackedJoin:
     Cython kernel + chains (G2). Output must equal pd.merge exactly."""
 
     def _check(self, left, right, **kw):
-        plan = left.select().join(right.select(), **kw)
+        plan = left.lazy().join(right.lazy(), **kw)
         tm.assert_frame_equal(
             plan.collect(use_physical_planner=True),
             plan.collect(use_physical_planner=False),
@@ -292,9 +290,9 @@ class TestTwoKeyPackedJoin:
             }
         )
         plan = (
-            left.select()
-            .join(mid.select(), left_on=["a", "b"], right_on=["x", "y"])
-            .join(last.select(), on=["a", "b"])
+            left.lazy()
+            .join(mid.lazy(), left_on=["a", "b"], right_on=["x", "y"])
+            .join(last.lazy(), on=["a", "b"])
         )
         tm.assert_frame_equal(
             plan.collect(use_physical_planner=True),
@@ -353,10 +351,10 @@ class TestPayloadAwareGate:
 
             P._rust_join.join_indices_i64 = spy_r
         try:
-            phys = (left.select().join(right.select(), **jkw)).collect(
+            phys = (left.lazy().join(right.lazy(), **jkw)).collect(
                 use_physical_planner=True
             )
-            eager = (left.select().join(right.select(), **jkw)).collect(
+            eager = (left.lazy().join(right.lazy(), **jkw)).collect(
                 use_physical_planner=False
             )
         finally:

@@ -269,7 +269,7 @@ def story_feature_engineering(n_rows: int = 500_000) -> StoryResult:
     # Lazy implementation
     def lazy():
         return (
-            df.select()
+            df.lazy()
             # Filter inactive users
             .filter(col("last_login_days") < 180)
             # Derived features
@@ -387,7 +387,7 @@ def story_etl_aggregation(n_rows: int = 1_000_000) -> StoryResult:
     # Lazy implementation
     def lazy():
         return (
-            df.select()
+            df.lazy()
             # Filter returns and invalid data
             .filter(~col("is_returned"))
             .filter(col("quantity") > 0)
@@ -491,7 +491,7 @@ def story_exploratory_analysis(n_rows: int = 500_000) -> StoryResult:
     # Lazy implementation
     def lazy():
         return (
-            df.select()
+            df.lazy()
             # Filter to Electronics in North region
             .filter(col("region") == "North")
             .filter(col("category") == "Electronics")
@@ -592,7 +592,7 @@ def story_reporting_query(n_rows: int = 1_000_000) -> StoryResult:
     # Lazy implementation
     def lazy():
         return (
-            df.select()
+            df.lazy()
             # Filter
             .filter(~col("is_returned"))
             # Calculate order value
@@ -687,7 +687,7 @@ def story_timeseries_rollup(n_rows: int = 1_000_000) -> StoryResult:
     # Lazy implementation (simplified - no true resample yet)
     def lazy():
         return (
-            df.select()
+            df.lazy()
             # Filter anomalies and sensor range
             .filter(~col("is_anomaly"))
             .filter(col("sensor_id") <= 10)

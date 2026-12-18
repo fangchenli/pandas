@@ -40,7 +40,7 @@ def lazy_filter_compute(
     """Lazy: Filter then compute derived values."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("value1") > 50)
     lf = lf.with_columns((col("value1") * col("value2") / 100).alias("derived"))
     return lf.collect(use_physical_planner=use_physical_planner)
@@ -67,7 +67,7 @@ def lazy_multi_filter_compute(
     """Lazy: Multiple filters then compute (filter fusion)."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("group_b") == "X")
     lf = lf.filter(col("value1") > 30)
     lf = lf.filter(col("value2") < 800)
@@ -93,7 +93,7 @@ def lazy_compute_filter(
     """Lazy: Compute then filter on computed value."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns((col("value1") / (col("value2") + 1)).alias("ratio"))
     lf = lf.filter(col("ratio") > 0.1)
     return lf.collect(use_physical_planner=use_physical_planner)
@@ -126,7 +126,7 @@ def lazy_complex_pipeline(
     """Lazy: Multi-step ETL-like pipeline."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     # Step 1: Filter by group (using OR since is_in may not exist)
     lf = lf.filter((col("group_b") == "X") | (col("group_b") == "Y"))
     # Step 2: Compute multiple columns
@@ -161,7 +161,7 @@ def lazy_select_compute(
     """Lazy: Select columns then compute."""
     from pandas.lazy import col
 
-    lf = df.select("value1", "value2", "value3")
+    lf = df.lazy("value1", "value2", "value3")
     lf = lf.with_columns(
         (col("value1") * col("value2") + col("value3")).alias("combined")
     )
@@ -190,7 +190,7 @@ def lazy_multi_compute(
     """Lazy: Compute multiple columns in one with_columns."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns(
         (col("value1") + col("value2")).alias("sum_12"),
         (col("value1") - col("value2")).alias("diff_12"),

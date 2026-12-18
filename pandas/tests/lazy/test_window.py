@@ -78,7 +78,7 @@ class TestWindowAggregations:
 
     def test_sum_over_global(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("value").sum().over().alias("total"))
             .collect()
         )
@@ -88,7 +88,7 @@ class TestWindowAggregations:
 
     def test_sum_over_partition(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("value").sum().over("group").alias("group_total"))
             .collect()
         )
@@ -98,7 +98,7 @@ class TestWindowAggregations:
 
     def test_mean_over_partition(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("value").mean().over("group").alias("group_mean"))
             .collect()
         )
@@ -108,7 +108,7 @@ class TestWindowAggregations:
 
     def test_min_over_partition(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("value").min().over("group").alias("group_min"))
             .collect()
         )
@@ -118,7 +118,7 @@ class TestWindowAggregations:
 
     def test_max_over_partition(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("value").max().over("group").alias("group_max"))
             .collect()
         )
@@ -128,7 +128,7 @@ class TestWindowAggregations:
 
     def test_count_over_partition(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("value").count().over("group").alias("group_count"))
             .collect()
         )
@@ -151,7 +151,7 @@ class TestWindowRankFunctions:
 
     def test_rank_global(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("value").rank().over().alias("rank"))
             .collect()
         )
@@ -161,7 +161,7 @@ class TestWindowRankFunctions:
 
     def test_rank_over_partition(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("value").rank().over("group").alias("rank"))
             .collect()
         )
@@ -180,7 +180,7 @@ class TestWindowRankFunctions:
             }
         )
         result = (
-            df.select()
+            df.lazy()
             .with_columns(col("value").dense_rank().over("group").alias("dense_rank"))
             .collect()
         )
@@ -190,7 +190,7 @@ class TestWindowRankFunctions:
 
     def test_row_number_over_partition(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("value").row_number().over("group").alias("row_num"))
             .collect()
         )
@@ -220,7 +220,7 @@ def lag_lead_df():
 def test_lag_lead_global(lag_lead_df, func_name, expected):
     """Test lag/lead over entire DataFrame (no partition)."""
     expr = getattr(col("value"), func_name)(1)
-    result = lag_lead_df.select().with_columns(expr.over().alias("result")).collect()
+    result = lag_lead_df.lazy().with_columns(expr.over().alias("result")).collect()
     expected_df = lag_lead_df.copy()
     # Original value column is int64, so result should be Int64
     expected_df["result"] = pd.array(expected, dtype=pd.Int64Dtype())
@@ -238,7 +238,7 @@ def test_lag_lead_over_partition(lag_lead_df, func_name, expected):
     """Test lag/lead over partition."""
     expr = getattr(col("value"), func_name)(1)
     result = (
-        lag_lead_df.select().with_columns(expr.over("group").alias("result")).collect()
+        lag_lead_df.lazy().with_columns(expr.over("group").alias("result")).collect()
     )
     expected_df = lag_lead_df.copy()
     # Original value column is int64, so result should be Int64
@@ -257,7 +257,7 @@ def test_lag_lead_with_default(lag_lead_df, func_name, default, expected):
     """Test lag/lead with default value."""
     expr = getattr(col("value"), func_name)(1, default=default)
     result = (
-        lag_lead_df.select().with_columns(expr.over("group").alias("result")).collect()
+        lag_lead_df.lazy().with_columns(expr.over("group").alias("result")).collect()
     )
     expected_df = lag_lead_df.copy()
     expected_df["result"] = expected
@@ -267,7 +267,7 @@ def test_lag_lead_with_default(lag_lead_df, func_name, default, expected):
 def test_lag_n2(lag_lead_df):
     """Test lag with n=2."""
     result = (
-        lag_lead_df.select()
+        lag_lead_df.lazy()
         .with_columns(col("value").lag(2).over("group").alias("prev2"))
         .collect()
     )
@@ -288,7 +288,7 @@ def test_cum_sum_global():
         }
     )
     result = (
-        df.select()
+        df.lazy()
         .with_columns(col("value").cum_sum().over().alias("running_total"))
         .collect()
     )
@@ -314,7 +314,7 @@ def test_cumulative_over_partition(func_name, values, expected_result):
         }
     )
     expr = getattr(col("value"), func_name)()
-    result = df.select().with_columns(expr.over("group").alias("result")).collect()
+    result = df.lazy().with_columns(expr.over("group").alias("result")).collect()
     expected = df.copy()
     expected["result"] = expected_result
     tm.assert_frame_equal(result, expected)
@@ -332,7 +332,7 @@ class TestWindowMultiplePartitions:
             }
         )
         result = (
-            df.select()
+            df.lazy()
             .with_columns(
                 col("sales").sum().over(["region", "year"]).alias("region_year_total")
             )

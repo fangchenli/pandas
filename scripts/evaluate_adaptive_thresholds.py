@@ -63,7 +63,7 @@ def run_filter_workload(
     """
     Run filter operations and return total time and count.
 
-    Uses lazy evaluation with .select() and .collect().
+    Uses lazy evaluation with .lazy() and .collect().
     Uses physical planner for execution (required for adaptive thresholds).
     """
     total_time = 0.0
@@ -75,7 +75,7 @@ def run_filter_workload(
 
         start = time.perf_counter()
         _ = (
-            df.select()
+            df.lazy()
             .filter(col("value") > threshold)
             .collect(use_physical_planner=True)
         )
@@ -87,7 +87,7 @@ def run_filter_workload(
         # Also do compound filters
         start = time.perf_counter()
         _ = (
-            df.select()
+            df.lazy()
             .filter((col("value") > 0) & col("flag"))
             .collect(use_physical_planner=True)
         )
@@ -113,14 +113,14 @@ def run_mixed_workload(
     for _ in range(n_iterations):
         # Filter
         start = time.perf_counter()
-        _ = df.select().filter(col("value") > 0).collect(use_physical_planner=True)
+        _ = df.lazy().filter(col("value") > 0).collect(use_physical_planner=True)
         total_time += (time.perf_counter() - start) * 1000
         operations += 1
 
         # Projection with computation
         start = time.perf_counter()
         _ = (
-            df.select()
+            df.lazy()
             .with_columns(
                 (col("value") * 2 + 1).alias("computed"),
                 (col("value") ** 2).alias("squared"),
@@ -133,7 +133,7 @@ def run_mixed_workload(
         # Filter + projection
         start = time.perf_counter()
         _ = (
-            df.select()
+            df.lazy()
             .filter(col("category") == "A")
             .with_columns((col("value") + 10).alias("adjusted"))
             .collect(use_physical_planner=True)
@@ -160,7 +160,7 @@ def run_varying_size_workload(
 
         for _ in range(n_iterations_per_size):
             start = time.perf_counter()
-            _ = df.select().filter(col("value") > 0).collect(use_physical_planner=True)
+            _ = df.lazy().filter(col("value") > 0).collect(use_physical_planner=True)
             total_time += (time.perf_counter() - start) * 1000
             operations += 1
 
@@ -193,7 +193,7 @@ def evaluate_config(
 
     # Warmup
     warmup_df = create_test_data(10_000)
-    _ = warmup_df.select().filter(col("value") > 0).collect(use_physical_planner=True)
+    _ = warmup_df.lazy().filter(col("value") > 0).collect(use_physical_planner=True)
 
     # Run workload
     total_time, operations = workload_fn()

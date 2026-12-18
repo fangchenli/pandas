@@ -20706,9 +20706,9 @@ class DataFrame(NDFrame, OpsMixin):
     # ----------------------------------------------------------------------
     # Lazy Query Mode
 
-    def select(self, *exprs):
+    def lazy(self, *exprs):
         """
-        Enter lazy query mode with optional projection.
+        Enter lazy query mode with an optional projection.
 
         This method is the entry point to pandas' lazy evaluation mode.
         It returns a LazyDataFrame that builds a query plan which can be
@@ -20752,29 +20752,29 @@ class DataFrame(NDFrame, OpsMixin):
         Select all columns (identity projection):
 
         >>> df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        >>> ldf = df.select()
+        >>> ldf = df.lazy()
         >>> ldf.columns
         ['a', 'b']
 
         Select specific columns:
 
-        >>> ldf = df.select("a", "b")
+        >>> ldf = df.lazy("a", "b")
         >>> result = ldf.collect()
 
         Select with column expressions:
 
-        >>> ldf = df.select(col("a"), col("b"))
+        >>> ldf = df.lazy(col("a"), col("b"))
 
         Rename columns using alias:
 
-        >>> ldf = df.select(col("a").alias("new_a"))
+        >>> ldf = df.lazy(col("a").alias("new_a"))
         >>> result = ldf.collect()
         >>> result.columns
-        Index(['new_a'], dtype='object')
+        Index(['new_a'], dtype='str')
 
         View the query plan:
 
-        >>> print(df.select("a").explain())  # doctest: +SKIP
+        >>> print(df.lazy("a").explain())  # doctest: +SKIP
         """
         from pandas.lazy import (
             LazyDataFrame,

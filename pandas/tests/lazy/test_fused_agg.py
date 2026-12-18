@@ -22,7 +22,7 @@ class TestFusedFilterAgg:
     def _plan(self, df):
         # The q6 shape: filter -> project(product) -> frame-level sum.
         return (
-            df.select()
+            df.lazy()
             .filter(
                 (col("dt") >= pd.Timestamp("2020-06-01"))
                 & (col("dt") < pd.Timestamp("2021-01-01"))
@@ -47,7 +47,7 @@ class TestFusedFilterAgg:
         # float range semantics (hi = nextafter(24)), not hi = 23.
         df = self._frame(100_000)
         df.loc[:999, "qty"] = 23.5  # rows that int semantics would drop
-        plan = df.select().filter(col("qty") < 24).select(col("px").alias("s")).sum()
+        plan = df.lazy().filter(col("qty") < 24).select(col("px").alias("s")).sum()
         assert "FusedFilterAgg" in plan.explain(physical=True)
         phys = float(plan.collect(use_physical_planner=True)["s"].iloc[0])
         expected = float(df.loc[df["qty"] < 24, "px"].sum())
@@ -56,7 +56,7 @@ class TestFusedFilterAgg:
     def test_nan_in_agg_column_falls_back(self):
         df = self._frame(50_000)
         df.loc[100, "px"] = np.nan
-        plan = df.select().filter(col("qty") < 24).select(col("px").alias("s")).sum()
+        plan = df.lazy().filter(col("qty") < 24).select(col("px").alias("s")).sum()
         phys = float(plan.collect(use_physical_planner=True)["s"].iloc[0])
         eager = float(plan.collect(use_physical_planner=False)["s"].iloc[0])
         assert np.isclose(phys, eager, rtol=1e-12)
@@ -82,7 +82,7 @@ class TestScalarAggSelectFusion:
     def test_select_sum_routes_to_kernel_and_matches(self):
         df = self._frame()
         a = df["a"].to_numpy()
-        plan = df.select().filter(col("a") > 0).select(col("a").sum().alias("s"))
+        plan = df.lazy().filter(col("a") > 0).select(col("a").sum().alias("s"))
         assert "FusedFilterAgg" in plan.explain(physical=True)
         got = float(plan.collect(use_physical_planner=True)["s"].iloc[0])
         assert np.isclose(got, float(a[a > 0].sum()), rtol=1e-12)
@@ -91,7 +91,7 @@ class TestScalarAggSelectFusion:
         df = self._frame()
         a, b, i = (df[c].to_numpy() for c in ("a", "b", "i"))
         plan = (
-            df.select()
+            df.lazy()
             .filter((col("a") > 0) & (col("i") < 500) & (col("b") < 0.5))
             .select(col("a").count().alias("n"))
         )
@@ -102,9 +102,9 @@ class TestScalarAggSelectFusion:
     def test_select_mean_and_product_sum(self):
         df = self._frame()
         a, b = df["a"].to_numpy(), df["b"].to_numpy()
-        mean_plan = df.select().filter(col("a") > 0).select(col("a").mean().alias("m"))
+        mean_plan = df.lazy().filter(col("a") > 0).select(col("a").mean().alias("m"))
         prod_plan = (
-            df.select()
+            df.lazy()
             .filter(col("a") > 0)
             .select((col("a") * col("b")).sum().alias("p"))
         )
@@ -120,7 +120,7 @@ class TestScalarAggSelectFusion:
         # left on the reducing-project path (not rerouted); still correct.
         df = self._frame()
         a = df["a"].to_numpy()
-        plan = df.select(col("a").sum().alias("s"))
+        plan = df.lazy(col("a").sum().alias("s"))
         got = float(plan.collect(use_physical_planner=True)["s"].iloc[0])
         assert np.isclose(got, float(a.sum()), rtol=1e-12)
 
@@ -129,7 +129,7 @@ class TestScalarAggSelectFusion:
         # reduction; it must not be rerouted to the scalar-agg kernel.
         df = self._frame(1000)
         plan = (
-            df.select().filter(col("a") > 0).select(col("a").sum().alias("s"), col("b"))
+            df.lazy().filter(col("a") > 0).select(col("a").sum().alias("s"), col("b"))
         )
         assert "FusedFilterAgg" not in plan.explain(physical=True)
 
@@ -143,7 +143,7 @@ class TestFusedCountNulls:
         # rows, so it falls back to the exact aggregate when the counted
         # column has NaNs.
         df = pd.DataFrame({"x": [1.0, np.nan, 3.0, 5.0], "f": [10, 20, 30, 40]})
-        got = df.select().filter(col("f") > 0).count()
+        got = df.lazy().filter(col("f") > 0).count()
         phys = got.collect(use_physical_planner=True)
         eager = got.collect()
         assert int(phys["x"].iloc[0]) == 3
@@ -152,5 +152,5 @@ class TestFusedCountNulls:
     def test_ungrouped_count_no_nulls_still_fused_and_correct(self):
         # A null-free column keeps the fast fused count-rows path and is exact.
         df = pd.DataFrame({"x": [1.0, 2.0, 3.0, 5.0], "f": [10, 20, 30, 40]})
-        got = df.select().filter(col("f") > 25).count()
+        got = df.lazy().filter(col("f") > 25).count()
         assert int(got.collect(use_physical_planner=True)["x"].iloc[0]) == 2

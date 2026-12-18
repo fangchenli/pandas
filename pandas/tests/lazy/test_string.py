@@ -225,14 +225,14 @@ class TestLazyFrameStringOps:
         )
 
     def test_filter_with_str_contains(self, sample_df):
-        result = sample_df.select().filter(col("email").str.contains("test")).collect()
+        result = sample_df.lazy().filter(col("email").str.contains("test")).collect()
         expected = sample_df[sample_df["email"].str.contains("test")].reset_index(
             drop=True
         )
         tm.assert_frame_equal(result, expected)
 
     def test_filter_with_str_startswith(self, sample_df):
-        result = sample_df.select().filter(col("name").str.startswith("A")).collect()
+        result = sample_df.lazy().filter(col("name").str.startswith("A")).collect()
         expected = sample_df[sample_df["name"].str.startswith("A")].reset_index(
             drop=True
         )
@@ -240,7 +240,7 @@ class TestLazyFrameStringOps:
 
     def test_with_columns_str_lower(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("name").str.lower().alias("name_lower"))
             .collect()
         )
@@ -250,7 +250,7 @@ class TestLazyFrameStringOps:
 
     def test_with_columns_str_upper(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("name").str.upper().alias("name_upper"))
             .collect()
         )
@@ -260,7 +260,7 @@ class TestLazyFrameStringOps:
 
     def test_with_columns_str_len(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("name").str.len().alias("name_len"))
             .collect()
         )
@@ -270,7 +270,7 @@ class TestLazyFrameStringOps:
 
     def test_with_columns_str_strip(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("notes").str.strip().alias("notes_stripped"))
             .collect()
         )
@@ -280,7 +280,7 @@ class TestLazyFrameStringOps:
 
     def test_with_columns_str_replace(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(
                 col("email").str.replace("@.*", "@company.com").alias("new_email")
             )
@@ -294,7 +294,7 @@ class TestLazyFrameStringOps:
 
     def test_with_columns_str_slice(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("name").str.slice(0, 3).alias("initials"))
             .collect()
         )
@@ -305,7 +305,7 @@ class TestLazyFrameStringOps:
     def test_chained_string_ops(self, sample_df):
         """Test chaining multiple string operations."""
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("notes").str.strip().str.upper().alias("clean_notes"))
             .collect()
         )
@@ -316,7 +316,7 @@ class TestLazyFrameStringOps:
     def test_filter_and_transform_strings(self, sample_df):
         """Test filtering and transforming strings together."""
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .filter(col("email").str.endswith(".com"))
             .with_columns(col("name").str.lower().alias("name_lower"))
             .select("name", "email", "name_lower")
@@ -346,13 +346,13 @@ class TestNullMethods:
 
     def test_filter_is_null(self):
         df = pd.DataFrame({"a": [1.0, None, 3.0, None, 5.0]})
-        result = df.select().filter(col("a").is_null()).collect()
+        result = df.lazy().filter(col("a").is_null()).collect()
         expected = df[df["a"].isna()].reset_index(drop=True)
         tm.assert_frame_equal(result, expected)
 
     def test_filter_is_not_null(self):
         df = pd.DataFrame({"a": [1.0, None, 3.0, None, 5.0]})
-        result = df.select().filter(col("a").is_not_null()).collect()
+        result = df.lazy().filter(col("a").is_not_null()).collect()
         expected = df[df["a"].notna()].reset_index(drop=True)
         tm.assert_frame_equal(result, expected)
 
@@ -374,9 +374,7 @@ class TestStringSplitMethods:
         """Test split without limit."""
         df = pd.DataFrame({"text": ["a_b_c_d", "e_f_g", "x"]})
         result = (
-            df.select()
-            .with_columns(col("text").str.split("_").alias("parts"))
-            .collect()
+            df.lazy().with_columns(col("text").str.split("_").alias("parts")).collect()
         )
         expected = df.copy()
         expected["parts"] = df["text"].str.split("_")
@@ -386,7 +384,7 @@ class TestStringSplitMethods:
         """Test split with limit n=1."""
         df = pd.DataFrame({"text": ["a_b_c_d", "e_f_g", "x"]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(col("text").str.split("_", n=1).alias("parts"))
             .collect()
         )
@@ -398,9 +396,7 @@ class TestStringSplitMethods:
         """Test rsplit without limit (same as split)."""
         df = pd.DataFrame({"text": ["a_b_c_d", "e_f_g", "x"]})
         result = (
-            df.select()
-            .with_columns(col("text").str.rsplit("_").alias("parts"))
-            .collect()
+            df.lazy().with_columns(col("text").str.rsplit("_").alias("parts")).collect()
         )
         expected = df.copy()
         expected["parts"] = df["text"].str.rsplit("_")
@@ -410,7 +406,7 @@ class TestStringSplitMethods:
         """Test rsplit with limit n=1 - splits from right."""
         df = pd.DataFrame({"text": ["a_b_c_d", "e_f_g", "x"]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(col("text").str.rsplit("_", n=1).alias("parts"))
             .collect()
         )
@@ -424,7 +420,7 @@ class TestStringSplitMethods:
         """Test rsplit with limit n=2."""
         df = pd.DataFrame({"text": ["a_b_c_d", "e_f_g", "x"]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(col("text").str.rsplit("_", n=2).alias("parts"))
             .collect()
         )
@@ -438,7 +434,7 @@ class TestStringSplitMethods:
         """Test rsplit handles null values correctly."""
         df = pd.DataFrame({"text": ["a_b_c", None, "x_y"]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(col("text").str.rsplit("_", n=1).alias("parts"))
             .collect()
         )
@@ -454,7 +450,7 @@ class TestStringSplitMethods:
         """Test rsplit with multi-character pattern."""
         df = pd.DataFrame({"text": ["a::b::c::d", "e::f"]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(col("text").str.rsplit("::", n=1).alias("parts"))
             .collect()
         )
@@ -493,7 +489,7 @@ class TestStringKernelPandasParity:
     def test_physical_matches_pandas(self, dtype, exprfn, pdfn, label):
         df = pd.DataFrame({"s": pd.array(self.DATA, dtype=dtype)})
         phys = (
-            df.select(exprfn(col("s")).alias("r"))
+            df.lazy(exprfn(col("s")).alias("r"))
             .collect(use_physical_planner=True)["r"]
             .tolist()
         )
@@ -506,7 +502,7 @@ class TestStringKernelPandasParity:
         data = ["abc", "bcd", "xab"]
         df = pd.DataFrame({"s": pd.array(data, dtype=dtype)})
         phys = (
-            df.select(col("s").str.match("b").alias("r"))
+            df.lazy(col("s").str.match("b").alias("r"))
             .collect(use_physical_planner=True)["r"]
             .tolist()
         )
@@ -522,7 +518,7 @@ class TestStrReverseRouting:
         import numpy as np
 
         df = pd.DataFrame({"s": np.array(["abc", "xy", ""], dtype=object)})
-        out = df.select(col("s").str.reverse().alias("r")).collect(
+        out = df.lazy(col("s").str.reverse().alias("r")).collect(
             use_physical_planner=True
         )["r"]
         assert out.tolist() == ["cba", "yx", ""]
@@ -537,7 +533,7 @@ class TestStrFindOffsets:
     def test_find_non_ascii_char_offset(self, dtype):
         data = ["éabc", "abc", "aéb"]
         df = pd.DataFrame({"s": pd.array(data, dtype=dtype)})
-        got = df.select(col("s").str.find("b").alias("r")).collect(
+        got = df.lazy(col("s").str.find("b").alias("r")).collect(
             use_physical_planner=True
         )["r"]
         assert got.tolist() == pd.Series(data).str.find("b").tolist()
@@ -546,7 +542,7 @@ class TestStrFindOffsets:
     def test_find_with_start(self, dtype):
         data = ["abcabc", "aaa"]
         df = pd.DataFrame({"s": pd.array(data, dtype=dtype)})
-        got = df.select(col("s").str.find("bc", 3).alias("r")).collect(
+        got = df.lazy(col("s").str.find("bc", 3).alias("r")).collect(
             use_physical_planner=True
         )["r"]
         assert got.tolist() == pd.Series(data).str.find("bc", 3).tolist()

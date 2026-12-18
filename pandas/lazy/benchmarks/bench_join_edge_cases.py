@@ -207,7 +207,7 @@ def benchmark_uniform_join(left_rows: int, right_rows: int, n_keys: int) -> Join
 
     # Lazy
     def lazy():
-        return left_df.select().join(right_df.select(), on="key").collect()
+        return left_df.lazy().join(right_df.lazy(), on="key").collect()
 
     lazy_ms, _ = time_operation(lazy)
 
@@ -243,7 +243,7 @@ def benchmark_skewed_join(
 
     # Lazy
     def lazy():
-        return left_df.select().join(right_df.select(), on="key").collect()
+        return left_df.lazy().join(right_df.lazy(), on="key").collect()
 
     lazy_ms, _ = time_operation(lazy)
 
@@ -277,7 +277,7 @@ def benchmark_both_skewed_join(
 
     # Lazy
     def lazy():
-        return left_df.select().join(right_df.select(), on="key").collect()
+        return left_df.lazy().join(right_df.lazy(), on="key").collect()
 
     lazy_ms, _ = time_operation(lazy)
 
@@ -311,7 +311,7 @@ def benchmark_zipf_join(
 
     # Lazy
     def lazy():
-        return left_df.select().join(right_df.select(), on="key").collect()
+        return left_df.lazy().join(right_df.lazy(), on="key").collect()
 
     lazy_ms, _ = time_operation(lazy)
 
@@ -349,7 +349,7 @@ def benchmark_tiny_build_large_probe(
 
     # Lazy
     def lazy():
-        return probe_df.select().join(build_df.select(), on="key").collect()
+        return probe_df.lazy().join(build_df.lazy(), on="key").collect()
 
     lazy_ms, _ = time_operation(lazy)
 
@@ -387,7 +387,7 @@ def benchmark_wrong_side_build(
 
     # Lazy - large on left, optimizer should swap
     def lazy():
-        return large_df.select().join(small_df.select(), on="key").collect()
+        return large_df.lazy().join(small_df.lazy(), on="key").collect()
 
     lazy_ms, _ = time_operation(lazy)
 
@@ -435,7 +435,7 @@ def benchmark_cardinality_explosion(
 
     # Lazy
     def lazy():
-        return left_df.select().join(right_df.select(), on="key").collect()
+        return left_df.lazy().join(right_df.lazy(), on="key").collect()
 
     lazy_ms, _ = time_operation(lazy)
 
@@ -468,7 +468,7 @@ def benchmark_no_matches(left_rows: int, right_rows: int) -> JoinResult:
 
     # Lazy
     def lazy():
-        return left_df.select().join(right_df.select(), on="key").collect()
+        return left_df.lazy().join(right_df.lazy(), on="key").collect()
 
     lazy_ms, _ = time_operation(lazy)
 

@@ -226,7 +226,7 @@ def benchmark_<operation>():
         eager_result = benchmark(lambda: df.query("a > 50"))
 
         # Lazy execution
-        lazy_result = benchmark(lambda: df.select().filter(...).collect())
+        lazy_result = benchmark(lambda: df.lazy().filter(...).collect())
 
         print_result("Eager", eager_result["mean_ms"], eager_result["std_ms"])
         print_result("Lazy", lazy_result["mean_ms"], lazy_result["std_ms"])
@@ -262,7 +262,7 @@ from pandas.lazy.optimize import Optimizer
 from pandas.lazy.physical import PhysicalPlanner
 
 # Phase 1: Plan construction only
-lf = df.select().filter(col("a") > 0.5)
+lf = df.lazy().filter(col("a") > 0.5)
 plan = lf._plan  # No execution
 
 # Phase 2: Optimization only

@@ -137,8 +137,8 @@ def run_lp(data):
     left = pd.DataFrame({"key": lk, "left_val": lv})
     right = pd.DataFrame({"key": rk, "right_val": rv})
     return lambda: (
-        left.select()
-        .join(right.select(), on="key", how="inner")
+        left.lazy()
+        .join(right.lazy(), on="key", how="inner")
         .collect(use_physical_planner=True)
     )
 

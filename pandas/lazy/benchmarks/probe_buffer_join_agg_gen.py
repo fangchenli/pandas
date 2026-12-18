@@ -154,7 +154,7 @@ def run_highcard(li, orders, n):
 
     def live_run():
         return (
-            li.select()
+            li.lazy()
             .join(
                 orders.select("o_orderkey"), left_on="l_orderkey", right_on="o_orderkey"
             )
@@ -220,9 +220,9 @@ def run_chain(li, orders, cust, n):
 
     def live_run():
         return (
-            cust_df.select()
-            .join(orders.select(), left_on="c_custkey", right_on="o_custkey")
-            .join(li.select(), left_on="o_orderkey", right_on="l_orderkey")
+            cust_df.lazy()
+            .join(orders.lazy(), left_on="c_custkey", right_on="o_custkey")
+            .join(li.lazy(), left_on="o_orderkey", right_on="l_orderkey")
             .group_by("o_orderdate")
             .agg(col("l_extendedprice").sum().alias("s"))
             .collect(use_physical_planner=True)

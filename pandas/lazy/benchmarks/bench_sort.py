@@ -70,20 +70,20 @@ def main() -> int:
             metrics,
             f"sort_single_float_{label}",
             lambda df=df: df.sort_values("key_f", kind="stable"),
-            lambda df=df: df.select().sort("key_f").collect(use_physical_planner=True),
+            lambda df=df: df.lazy().sort("key_f").collect(use_physical_planner=True),
         )
         bench_case(
             metrics,
             f"sort_single_int_ties_{label}",
             lambda df=df: df.sort_values("key_i", kind="stable"),
-            lambda df=df: df.select().sort("key_i").collect(use_physical_planner=True),
+            lambda df=df: df.lazy().sort("key_i").collect(use_physical_planner=True),
         )
         bench_case(
             metrics,
             f"sort_descending_{label}",
             lambda df=df: df.sort_values("key_f", ascending=False, kind="stable"),
             lambda df=df: (
-                df.select()
+                df.lazy()
                 .sort("key_f", descending=True)
                 .collect(use_physical_planner=True)
             ),
@@ -93,7 +93,7 @@ def main() -> int:
             f"sort_multikey_{label}",
             lambda df=df: df.sort_values(["key_i", "key_f"], kind="stable"),
             lambda df=df: (
-                df.select().sort("key_i", "key_f").collect(use_physical_planner=True)
+                df.lazy().sort("key_i", "key_f").collect(use_physical_planner=True)
             ),
         )
         bench_case(
@@ -101,7 +101,7 @@ def main() -> int:
             f"sort_head_topk_{label}",
             lambda df=df: df.sort_values("key_f", kind="stable").head(10),
             lambda df=df: (
-                df.select().sort("key_f").head(10).collect(use_physical_planner=True)
+                df.lazy().sort("key_f").head(10).collect(use_physical_planner=True)
             ),
         )
 

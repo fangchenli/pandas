@@ -40,7 +40,7 @@ class TestEagerVsPhysicalEquivalence:
         """Filter should produce same results in both modes."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
 
-        ldf = df.select().filter(col("a") > 2)
+        ldf = df.lazy().filter(col("a") > 2)
 
         # Compare results
         eager_result = ldf.collect(use_physical_planner=False)
@@ -58,7 +58,7 @@ class TestEagerVsPhysicalEquivalence:
             dtype="Int64",
         )
 
-        ldf = df.select().filter(col("a") > 2)
+        ldf = df.lazy().filter(col("a") > 2)
 
         eager_result = ldf.collect(use_physical_planner=False)
         physical_result = ldf.collect(use_physical_planner=True)
@@ -80,7 +80,7 @@ class TestEagerVsPhysicalEquivalence:
             }
         )
 
-        ldf = df.select().group_by("group").agg(col("value").sum().alias("total"))
+        ldf = df.lazy().group_by("group").agg(col("value").sum().alias("total"))
 
         eager_result = ldf.collect(use_physical_planner=False)
         physical_result = ldf.collect(use_physical_planner=True)
@@ -100,7 +100,7 @@ class TestEagerVsPhysicalEquivalence:
         )
 
         # Select in specific order
-        ldf = df.select().select("c", "a", "d")
+        ldf = df.lazy().select("c", "a", "d")
 
         eager_result = ldf.collect(use_physical_planner=False)
         physical_result = ldf.collect(use_physical_planner=True)
@@ -131,7 +131,7 @@ class TestOptimizedVsUnoptimized:
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
 
         # Expression that can be constant-folded
-        ldf = df.select().with_columns((col("a") + (2 + 3)).alias("result"))
+        ldf = df.lazy().with_columns((col("a") + (2 + 3)).alias("result"))
 
         eager, physical = self._run_with_and_without_optimization(ldf)
 
@@ -148,9 +148,7 @@ class TestOptimizedVsUnoptimized:
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
 
         # Multiple filters that could be fused
-        ldf = (
-            df.select().filter(col("a") > 1).filter(col("a") < 5).filter(col("b") > 15)
-        )
+        ldf = df.lazy().filter(col("a") > 1).filter(col("a") < 5).filter(col("b") > 15)
 
         eager, physical = self._run_with_and_without_optimization(ldf)
 
@@ -172,7 +170,7 @@ class TestOptimizedVsUnoptimized:
         )
 
         # Only use columns a and c
-        ldf = df.select().filter(col("a") > 1).select("a", "c")
+        ldf = df.lazy().filter(col("a") > 1).select("a", "c")
 
         eager, physical = self._run_with_and_without_optimization(ldf)
 
@@ -193,7 +191,7 @@ class TestNaNNASemantics:
 
         # x + 0 should NOT be simplified to x if x can be NaN
         # (In standard IEEE 754, NaN + 0 = NaN, so this is actually safe)
-        ldf = df.select().with_columns((col("a") + 0).alias("result"))
+        ldf = df.lazy().with_columns((col("a") + 0).alias("result"))
 
         result = ldf.collect(use_physical_planner=True)
 
@@ -209,7 +207,7 @@ class TestNaNNASemantics:
         df = pd.DataFrame({"a": pd.array([1, None, 3, None, 5], dtype="Int64")})
 
         # x * 1 should preserve NA values
-        ldf = df.select().with_columns((col("a") * 1).alias("result"))
+        ldf = df.lazy().with_columns((col("a") * 1).alias("result"))
 
         result = ldf.collect(use_physical_planner=True)
 
@@ -225,7 +223,7 @@ class TestNaNNASemantics:
         df = pd.DataFrame({"a": [1.0, np.nan, 3.0, np.nan, 5.0]})
 
         # NaN > 2 should be False (not NaN), so NaN rows are filtered out
-        ldf = df.select().filter(col("a") > 2)
+        ldf = df.lazy().filter(col("a") > 2)
 
         result = ldf.collect(use_physical_planner=True)
 
@@ -242,7 +240,7 @@ class TestNaNNASemantics:
             }
         )
 
-        ldf = df.select().group_by("group").agg(col("value").sum().alias("total"))
+        ldf = df.lazy().group_by("group").agg(col("value").sum().alias("total"))
 
         result = ldf.collect(use_physical_planner=True)
         result = result.sort_values("group").reset_index(drop=True)
@@ -265,7 +263,7 @@ class TestNaNNASemantics:
             }
         )
 
-        ldf = df.select().filter(col("a") > 0)
+        ldf = df.lazy().filter(col("a") > 0)
 
         result = ldf.collect(use_physical_planner=True)
 
@@ -288,8 +286,8 @@ class TestOuterJoinNullRejection:
 
         # Left join will have NULL for right_val where key=1
         ldf = (
-            left.select()
-            .join(right.select(), on="key", how="left")
+            left.lazy()
+            .join(right.lazy(), on="key", how="left")
             .filter(col("right_val") > 0)  # This rejects nulls
         )
 
@@ -304,7 +302,7 @@ class TestOuterJoinNullRejection:
         left = pd.DataFrame({"key": [1, 2], "left_val": [10, 20]})
         right = pd.DataFrame({"key": [2, 3], "right_val": [200, 300]})
 
-        ldf = left.select().join(right.select(), on="key", how="outer")
+        ldf = left.lazy().join(right.lazy(), on="key", how="outer")
 
         result = ldf.collect(use_physical_planner=True)
 
@@ -317,8 +315,8 @@ class TestOuterJoinNullRejection:
         right = pd.DataFrame({"key": [2, 3, 4], "right_val": [200, 300, 400]})
 
         ldf = (
-            left.select()
-            .join(right.select(), on="key", how="right")
+            left.lazy()
+            .join(right.lazy(), on="key", how="right")
             .filter(col("left_val") > 0)
         )
 
@@ -337,7 +335,7 @@ class TestCSEColumnLeakage:
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
 
         # Create duplicate expressions that CSE might optimize
-        ldf = df.select().with_columns(
+        ldf = df.lazy().with_columns(
             (col("a") * 2).alias("double1"),
             (col("a") * 2).alias("double2"),  # Duplicate expression
             (col("a") * 2 + 1).alias("double_plus_one"),
@@ -359,7 +357,7 @@ class TestCSEColumnLeakage:
         df = pd.DataFrame({"x": [1, 2, 3], "y": [4, 5, 6]})
 
         # (x + y) appears multiple times
-        ldf = df.select().with_columns(
+        ldf = df.lazy().with_columns(
             (col("x") + col("y")).alias("sum1"),
             (col("x") + col("y")).alias("sum2"),
             ((col("x") + col("y")) * 2).alias("sum_doubled"),
@@ -381,7 +379,7 @@ class TestCSEColumnLeakage:
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
 
         ldf = (
-            df.select()
+            df.lazy()
             .filter(col("a") > 2)
             .with_columns(
                 (col("a") + col("b")).alias("sum1"),
@@ -403,7 +401,7 @@ class TestLimitOffsetInteractions:
         """head() should return first N rows."""
         df = pd.DataFrame({"a": list(range(100))})
 
-        ldf = df.select().head(10)
+        ldf = df.lazy().head(10)
         result = ldf.collect(use_physical_planner=True)
 
         assert len(result) == 10
@@ -413,7 +411,7 @@ class TestLimitOffsetInteractions:
         """tail() should return last N rows."""
         df = pd.DataFrame({"a": list(range(100))})
 
-        ldf = df.select().tail(10)
+        ldf = df.lazy().tail(10)
         result = ldf.collect(use_physical_planner=True)
 
         assert len(result) == 10
@@ -423,7 +421,7 @@ class TestLimitOffsetInteractions:
         """head() after filter should limit filtered results."""
         df = pd.DataFrame({"a": list(range(100))})
 
-        ldf = df.select().filter(col("a") >= 50).head(5)
+        ldf = df.lazy().filter(col("a") >= 50).head(5)
         result = ldf.collect(use_physical_planner=True)
 
         assert len(result) == 5
@@ -433,7 +431,7 @@ class TestLimitOffsetInteractions:
         """tail() after filter should return last N of filtered results."""
         df = pd.DataFrame({"a": list(range(100))})
 
-        ldf = df.select().filter(col("a") < 50).tail(5)
+        ldf = df.lazy().filter(col("a") < 50).tail(5)
         result = ldf.collect(use_physical_planner=True)
 
         assert len(result) == 5
@@ -443,7 +441,7 @@ class TestLimitOffsetInteractions:
         """head() then tail() should work correctly."""
         df = pd.DataFrame({"a": list(range(100))})
 
-        ldf = df.select().head(50).tail(10)
+        ldf = df.lazy().head(50).tail(10)
         result = ldf.collect(use_physical_planner=True)
 
         assert len(result) == 10
@@ -454,7 +452,7 @@ class TestLimitOffsetInteractions:
         """tail() then head() should work correctly."""
         df = pd.DataFrame({"a": list(range(100))})
 
-        ldf = df.select().tail(50).head(10)
+        ldf = df.lazy().tail(50).head(10)
         result = ldf.collect(use_physical_planner=True)
 
         assert len(result) == 10
@@ -466,7 +464,7 @@ class TestLimitOffsetInteractions:
         df = pd.DataFrame({"a": list(range(20)), "b": list(range(20, 40))})
 
         # Filter then tail - limit pushdown shouldn't push limit before filter
-        ldf = df.select().filter(col("a") > 10).tail(3)
+        ldf = df.lazy().filter(col("a") > 10).tail(3)
         result = ldf.collect(use_physical_planner=True)
 
         # Should get last 3 rows where a > 10
@@ -486,7 +484,7 @@ class TestSchemaPushdownCorrectness:
         )
 
         # Select in specific order
-        ldf = df.select().select("y", "w", "z")
+        ldf = df.lazy().select("y", "w", "z")
         result = ldf.collect(use_physical_planner=True)
 
         assert list(result.columns) == ["y", "w", "z"]
@@ -501,7 +499,7 @@ class TestSchemaPushdownCorrectness:
             }
         )
 
-        ldf = df.select().select("a", "c").filter(col("a") > 2)
+        ldf = df.lazy().select("a", "c").filter(col("a") > 2)
         result = ldf.collect(use_physical_planner=True)
 
         # Schema should be [a, c] not [a, b, c]
@@ -514,8 +512,8 @@ class TestSchemaPushdownCorrectness:
 
         # Join creates value_x and value_y, then we select specific columns
         ldf = (
-            left.select()
-            .join(right.select(), on="key", how="inner")
+            left.lazy()
+            .join(right.lazy(), on="key", how="inner")
             .select("key", "value_x")
         )
 
@@ -536,7 +534,7 @@ class TestSchemaPushdownCorrectness:
         )
 
         ldf = (
-            df.select()
+            df.lazy()
             .group_by("group")
             .agg(
                 col("val1").sum().alias("sum1"),
@@ -557,7 +555,7 @@ class TestSchemaPushdownCorrectness:
         df = pd.DataFrame(data)
 
         # Select just a few columns
-        ldf = df.select().select("col_5", "col_25", "col_45")
+        ldf = df.lazy().select("col_5", "col_25", "col_45")
         result = ldf.collect(use_physical_planner=True)
 
         assert list(result.columns) == ["col_5", "col_25", "col_45"]
@@ -579,7 +577,7 @@ class TestComplexQueryEquivalence:
         )
 
         ldf = (
-            df.select()
+            df.lazy()
             .filter(col("sales") > 200)
             .with_columns((col("sales") * col("quantity")).alias("revenue"))
             .group_by("region", "product")
@@ -623,8 +621,8 @@ class TestComplexQueryEquivalence:
         )
 
         ldf = (
-            orders.select()
-            .join(customers.select(), on="customer_id", how="inner")
+            orders.lazy()
+            .join(customers.lazy(), on="customer_id", how="inner")
             .group_by("region")
             .agg(
                 col("amount").sum().alias("total_sales"),
@@ -659,20 +657,20 @@ def _index_contract_right():
 
 
 INDEX_CONTRACT_QUERIES = {
-    "project": lambda src, right: src.select(),
-    "computed": lambda src, right: src.select(col("a"), (col("b") * 2).alias("b2")),
-    "scalar_proj": lambda src, right: src.select(lit(1).alias("one")),
-    "filter": lambda src, right: src.select().filter(col("a") > 2),
-    "sort": lambda src, right: src.select().sort("a", descending=True),
-    "head": lambda src, right: src.select().head(3),
-    "distinct": lambda src, right: src.select("g").distinct(),
+    "project": lambda src, right: src.lazy(),
+    "computed": lambda src, right: src.lazy(col("a"), (col("b") * 2).alias("b2")),
+    "scalar_proj": lambda src, right: src.lazy(lit(1).alias("one")),
+    "filter": lambda src, right: src.lazy().filter(col("a") > 2),
+    "sort": lambda src, right: src.lazy().sort("a", descending=True),
+    "head": lambda src, right: src.lazy().head(3),
+    "distinct": lambda src, right: src.lazy("g").distinct(),
     "groupby": lambda src, right: (
-        src.select().group_by("g").agg(col("a").sum().alias("a"))
+        src.lazy().group_by("g").agg(col("a").sum().alias("a"))
     ),
-    "join": lambda src, right: src.select().join(right.select(), on="g"),
-    "row_index": lambda src, right: src.select().with_row_index("row"),
-    "filter_head": lambda src, right: src.select().filter(col("a") > 1).head(2),
-    "set_index": lambda src, right: src.select("g", "a").set_index("g"),
+    "join": lambda src, right: src.lazy().join(right.lazy(), on="g"),
+    "row_index": lambda src, right: src.lazy().with_row_index("row"),
+    "filter_head": lambda src, right: src.lazy().filter(col("a") > 1).head(2),
+    "set_index": lambda src, right: src.lazy("g", "a").set_index("g"),
 }
 
 # Ops whose output row order is not guaranteed to match between engines
@@ -727,7 +725,7 @@ class TestNaNAggregationSemantics:
     def test_groupby_agg_skips_nan(self, dtype, agg, expected):
         df = pd.DataFrame({"g": ["a", "a"], "v": pd.array([1.0, np.nan], dtype=dtype)})
         expr = getattr(col("v"), agg)().alias("v")
-        ldf = df.select().group_by("g").agg(expr)
+        ldf = df.lazy().group_by("g").agg(expr)
 
         eager = ldf.collect()
         physical = ldf.collect(use_physical_planner=True)
@@ -739,7 +737,7 @@ class TestNaNAggregationSemantics:
         # pandas groupby dropna=True: the NaN-keyed row contributes to
         # no group (it must NOT leak into another group's aggregate)
         df = pd.DataFrame({"g": [1.0, np.nan, 1.0], "v": [1, 2, 3]})
-        ldf = df.select().group_by("g").agg(col("v").sum().alias("v"))
+        ldf = df.lazy().group_by("g").agg(col("v").sum().alias("v"))
 
         for kwargs in ({}, {"use_physical_planner": True}):
             result = ldf.collect(**kwargs)
@@ -749,7 +747,7 @@ class TestNaNAggregationSemantics:
 
     def test_groupby_none_key_rows_dropped(self):
         df = pd.DataFrame({"g": ["a", None, "a"], "v": [1.0, 2.0, 3.0]})
-        ldf = df.select().group_by("g").agg(col("v").sum().alias("v"))
+        ldf = df.lazy().group_by("g").agg(col("v").sum().alias("v"))
 
         for kwargs in ({}, {"use_physical_planner": True}):
             result = ldf.collect(**kwargs)
@@ -768,14 +766,12 @@ class TestOptimizerRewriteSafety:
 
     def test_filter_not_pushed_below_subset_distinct(self):
         df = pd.DataFrame({"k": [1, 1, 2, 2], "v": [10, 20, 30, 40]})
-        on, off = self._both(
-            df.select().distinct("k").filter(col("v") > 15), ["k", "v"]
-        )
+        on, off = self._both(df.lazy().distinct("k").filter(col("v") > 15), ["k", "v"])
         tm.assert_frame_equal(on, off)
 
     def test_multiply_by_zero_preserves_nan_inf(self):
         df = pd.DataFrame({"x": [1.0, np.nan, np.inf, -np.inf, 5.0]})
-        ldf = df.select().filter((col("x") * 0) == 0)
+        ldf = df.lazy().filter((col("x") * 0) == 0)
         on = ldf.collect(optimize=True).reset_index(drop=True)
         off = ldf.collect(optimize=False).reset_index(drop=True)
         tm.assert_frame_equal(on, off)
@@ -783,7 +779,7 @@ class TestOptimizerRewriteSafety:
 
     def test_clip_kwargs_not_treated_as_equal(self):
         df = pd.DataFrame({"a": [1, 4, 6, 8, 20]})
-        ldf = df.select().filter(col("a").clip(lower=5) != col("a").clip(lower=8))
+        ldf = df.lazy().filter(col("a").clip(lower=5) != col("a").clip(lower=8))
         on = ldf.collect(optimize=True).reset_index(drop=True)
         off = ldf.collect(optimize=False).reset_index(drop=True)
         tm.assert_frame_equal(on, off)
@@ -791,7 +787,7 @@ class TestOptimizerRewriteSafety:
 
     def test_cse_temp_name_does_not_shadow_user_column(self):
         df = pd.DataFrame({"__cse_0": [100, 200, 300], "a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select(
+        ldf = df.lazy(
             col("__cse_0"),
             (col("a") + col("b")).alias("x"),
             (col("a") + col("b")).alias("y"),
@@ -819,7 +815,7 @@ class TestOptimizerRewriteSafety:
         from pandas.lazy.optimize.passes import ConstantFolding
 
         df = pd.DataFrame({"v": [1, 2, 3]})
-        plan = df.select((col("v") + (lit(1) + lit(2))).alias("w"))._plan
+        plan = df.lazy((col("v") + (lit(1) + lit(2))).alias("w"))._plan
         folded = ConstantFolding().visit(plan)
         assert folded is not plan  # the change is detected and applied
 
@@ -830,8 +826,8 @@ class TestOptimizerRewriteSafety:
         left = pd.DataFrame({"k": [1, 2]})
         right = pd.DataFrame({"k": [1], "w": [10]})
         ldf = (
-            left.select()
-            .join(right.select(), on="k", how="left")
+            left.lazy()
+            .join(right.lazy(), on="k", how="left")
             .select((col("w") - col("w")).alias("d"))
         )
         on = ldf.collect(optimize=True).reset_index(drop=True)
@@ -845,8 +841,8 @@ class TestOptimizerRewriteSafety:
         # rewritten to 0.
         from pandas.lazy import concat
 
-        a = pd.DataFrame({"x": pd.array([1], dtype="int64")}).select()
-        b = pd.DataFrame({"x": pd.array([np.nan], dtype="float64")}).select()
+        a = pd.DataFrame({"x": pd.array([1], dtype="int64")}).lazy()
+        b = pd.DataFrame({"x": pd.array([np.nan], dtype="float64")}).lazy()
         ldf = concat([a, b]).select((col("x") - col("x")).alias("d"))
         on = ldf.collect(optimize=True).reset_index(drop=True)
         off = ldf.collect(optimize=False).reset_index(drop=True)
@@ -858,8 +854,8 @@ class TestOptimizerRewriteSafety:
         # physical concat.
         from pandas.lazy import concat
 
-        a = pd.DataFrame({"x": pd.array([1], dtype="int32[pyarrow]")}).select()
-        b = pd.DataFrame({"x": pd.array([2], dtype="int64[pyarrow]")}).select()
+        a = pd.DataFrame({"x": pd.array([1], dtype="int32[pyarrow]")}).lazy()
+        b = pd.DataFrame({"x": pd.array([2], dtype="int64[pyarrow]")}).lazy()
         out = concat([a, b]).collect(use_physical_planner=True)
         assert out["x"].tolist() == [1, 2]
 
@@ -867,7 +863,7 @@ class TestOptimizerRewriteSafety:
         # A positional shift introduces a leading NaN, so the shifted column is
         # nullable and ``s - s`` must not collapse to 0.
         df = pd.DataFrame({"v": pd.array([1, 2, 3], dtype="int64")})
-        ldf = df.select(col("v").shift(1).alias("sh")).select(
+        ldf = df.lazy(col("v").shift(1).alias("sh")).select(
             (col("sh") - col("sh")).alias("d")
         )
         on = ldf.collect(optimize=True).reset_index(drop=True)
@@ -880,7 +876,7 @@ class TestOptimizerRewriteSafety:
         # lazy plan is built must not leave the optimizer trusting the old
         # non-nullable integer schema.
         df = pd.DataFrame({"v": pd.array([1, 2, 3], dtype="int64")})
-        ldf = df.select((col("v") - col("v")).alias("d"))
+        ldf = df.lazy((col("v") - col("v")).alias("d"))
         df.loc[0, "v"] = np.nan  # column becomes float64 with a NaN
         on = ldf.collect(optimize=True).reset_index(drop=True)
         off = ldf.collect(optimize=False).reset_index(drop=True)
@@ -891,7 +887,7 @@ class TestOptimizerRewriteSafety:
         # The safe case must keep optimizing: a non-nullable int column's
         # ``v - v`` still simplifies and matches the unoptimized result.
         df = pd.DataFrame({"v": pd.array([1, 2, 3], dtype="int64")})
-        ldf = df.select((col("v") - col("v")).alias("d"))
+        ldf = df.lazy((col("v") - col("v")).alias("d"))
         on = ldf.collect(optimize=True).reset_index(drop=True)
         off = ldf.collect(optimize=False).reset_index(drop=True)
         tm.assert_frame_equal(on, off)

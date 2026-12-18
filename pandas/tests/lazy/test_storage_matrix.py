@@ -128,13 +128,13 @@ def _check(lazy, eager):
 class TestStorageMatrix:
     def test_filter_not_null(self, kind):
         df = _frame(kind)
-        _check(df.select().filter(col("k").is_not_null()), df[df["k"].notna()])
+        _check(df.lazy().filter(col("k").is_not_null()), df[df["k"].notna()])
 
     @pytest.mark.parametrize("descending", [False, True])
     def test_sort_single(self, kind, descending):
         df = _frame(kind)
         eager = df.sort_values("k", ascending=not descending, kind="stable")
-        _check(df.select().sort("k", descending=[descending]), eager)
+        _check(df.lazy().sort("k", descending=[descending]), eager)
 
     @pytest.mark.parametrize("descending", [[False, False], [True, False]])
     def test_sort_multi(self, kind, descending):
@@ -142,26 +142,26 @@ class TestStorageMatrix:
         eager = df.sort_values(
             ["k", "row"], ascending=[not d for d in descending], kind="stable"
         )
-        _check(df.select().sort("k", "row", descending=descending), eager)
+        _check(df.lazy().sort("k", "row", descending=descending), eager)
 
     def test_top_k(self, kind):
         df = _frame(kind)
         eager = df.sort_values(["k", "row"], kind="stable").head(5)
-        _check(df.select().sort("k", "row").head(5), eager)
+        _check(df.lazy().sort("k", "row").head(5), eager)
 
     def test_distinct(self, kind):
         df = _frame(kind)
-        _check(df.select().distinct("k"), df.drop_duplicates("k"))
+        _check(df.lazy().distinct("k"), df.drop_duplicates("k"))
 
     def test_distinct_multi(self, kind):
         df = _frame(kind)
         df["b"] = df["row"] % 2
-        _check(df.select().distinct("k", "b"), df.drop_duplicates(["k", "b"]))
+        _check(df.lazy().distinct("k", "b"), df.drop_duplicates(["k", "b"]))
 
     def test_groupby_moments(self, kind):
         df = _frame(kind)
         q = (
-            df.select()
+            df.lazy()
             .group_by("k")
             .agg(
                 col("i").sum().alias("is_"),
@@ -187,7 +187,7 @@ class TestStorageMatrix:
     def test_groupby_nunique_minmax(self, kind):
         df = _frame(kind)
         q = (
-            df.select()
+            df.lazy()
             .group_by("k")
             .agg(
                 col("i").n_unique().alias("iu"),
@@ -212,7 +212,7 @@ class TestStorageMatrix:
         # the dtype as an aggregated value, under a NumPy key
         df = _frame(kind)
         q = (
-            df.select()
+            df.lazy()
             .group_by("ai")
             .agg(col("k").count().alias("c"), col("k").n_unique().alias("u"))
         )
@@ -228,7 +228,7 @@ class TestStorageMatrix:
         df = _frame(kind)
         right = df[["k", "i"]].drop_duplicates("k").rename(columns={"i": "ri"})
         eager = df.merge(right, on="k", how=how)
-        q = df.select().join(right.select(), on="k", how=how)
+        q = df.lazy().join(right.lazy(), on="k", how=how)
         got = q.collect(use_physical_planner=True)
         # join output order is not part of the contract: compare as sets
         tm.assert_frame_equal(

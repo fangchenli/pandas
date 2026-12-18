@@ -113,24 +113,24 @@ def create_test_data(n_rows: int, seed: int = 42) -> pd.DataFrame:
 
 def simple_filter(df: pd.DataFrame):
     """Single filter."""
-    return df.select().filter(col("a") > 0.5)
+    return df.lazy().filter(col("a") > 0.5)
 
 
 def chained_filters(df: pd.DataFrame):
     """Multiple chained filters."""
     return (
-        df.select().filter(col("a") > 0.5).filter(col("b") < 0.8).filter(col("c") > 0.2)
+        df.lazy().filter(col("a") > 0.5).filter(col("b") < 0.8).filter(col("c") > 0.2)
     )
 
 
 def filter_project(df: pd.DataFrame):
     """Filter then project."""
-    return df.select().filter(col("a") > 0.5).select(col("a"), col("b"), col("c"))
+    return df.lazy().filter(col("a") > 0.5).select(col("a"), col("b"), col("c"))
 
 
 def complex_expression(df: pd.DataFrame):
     """Complex computed columns."""
-    return df.select().select(
+    return df.lazy().select(
         col("a"),
         (col("a") + col("b") * 2).alias("computed1"),
         ((col("c") - col("a")) / (col("b") + 1)).alias("computed2"),
@@ -141,7 +141,7 @@ def complex_expression(df: pd.DataFrame):
 def filter_compute_filter(df: pd.DataFrame):
     """Filter -> compute -> filter pattern."""
     return (
-        df.select()
+        df.lazy()
         .filter(col("a") > 0.3)
         .select(col("a"), col("b"), (col("a") + col("b")).alias("sum_ab"))
         .filter(col("sum_ab") > 1.0)
@@ -151,7 +151,7 @@ def filter_compute_filter(df: pd.DataFrame):
 def aggregation_query(df: pd.DataFrame):
     """GroupBy aggregation."""
     return (
-        df.select()
+        df.lazy()
         .group_by(col("category"))
         .agg(
             col("a").mean().alias("avg_a"),
@@ -163,13 +163,13 @@ def aggregation_query(df: pd.DataFrame):
 
 def sort_limit(df: pd.DataFrame):
     """Sort with limit (TopK candidate)."""
-    return df.select().sort(col("a"), descending=True).head(100)
+    return df.lazy().sort(col("a"), descending=True).head(100)
 
 
 def cse_candidate(df: pd.DataFrame):
     """Query with common subexpressions."""
     expensive = col("a") * col("b") + col("c")
-    return df.select().select(
+    return df.lazy().select(
         expensive.alias("expr1"),
         (expensive * 2).alias("expr2"),
         (expensive + 1).alias("expr3"),

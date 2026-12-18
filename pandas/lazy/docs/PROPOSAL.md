@@ -14,7 +14,7 @@ built as logical plans, optimized (predicate pushdown, projection pruning,
 filter fusion, TopK, …), and executed through either pandas itself or an
 array-native physical engine with Arrow/NumPy kernels, streaming, and
 spill-to-disk. It is a pure addition — no existing pandas behavior changes —
-with a single integration point (`DataFrame.select()`) and everything else
+with a single integration point (`DataFrame.lazy()`) and everything else
 isolated under a new `pandas.lazy` module.
 
 The prototype is complete enough to evaluate the design: ~30k lines of
@@ -100,7 +100,7 @@ Two entry points produce a `LazyDataFrame`:
 import pandas as pd
 from pandas.lazy import col, lit, when, scan
 
-ldf = df.select()                  # from an in-memory DataFrame
+ldf = df.lazy()                  # from an in-memory DataFrame
 ldf = scan("events/*.parquet")     # from files, reads nothing yet
 ```
 
@@ -186,7 +186,7 @@ python pandas/lazy/docs/examples.py
 ## Compatibility and dependencies
 
 - **No behavior changes** to eager pandas. The only touch outside
-  `pandas/lazy/` is the added `DataFrame.select()` method, pandas option
+  `pandas/lazy/` is the added `DataFrame.lazy()` method, pandas option
   registration (`compute.lazy.*`), and build config.
 - **pyarrow is not required to import** `pandas.lazy` — all pyarrow imports
   are deferred. The NumPy backend covers arithmetic, comparisons, groupby,
@@ -373,11 +373,13 @@ framing are the most valuable feedback this document can get.
 
 ### 2. Entry point and API shape
 
-`df.select()` as the lazy entry point has already drawn significant
+The entry point was originally `df.select()`, which drew significant
 pushback (it reads as relational "select columns" while actually switching
-evaluation modes and return type). Alternatives to weigh:
+evaluation modes and return type) and later collided outright with the
+eager `DataFrame.select` that pandas added (GH#66785). It is now
+`df.lazy()` (2026-12-18). Alternatives that were weighed:
 
-- `df.lazy()` — Polars precedent, unambiguous about what it does
+- `df.lazy()` — Polars precedent, unambiguous about what it does (chosen)
 - top-level constructors only — `pd.lazy.from_dataframe(df)`,
   `pd.lazy.scan(...)`
 - `scan()` as the *only* entry point — arguably honest, since lazy

@@ -815,7 +815,7 @@ class TestArrayEvaluatorCastNoStringify:
         df = pd.DataFrame(
             {"a": pd.array([1_600_000_000_000_000_000, 2, 3], dtype="int64[pyarrow]")}
         )
-        q = df.select(col("a").cast("datetime64[ns]").alias("t"))
+        q = df.lazy(col("a").cast("datetime64[ns]").alias("t"))
         phys = q.collect(use_physical_planner=True)
         assert str(phys["t"].dtype).startswith("datetime64[ns")
 
@@ -838,7 +838,7 @@ class TestArrayEvaluatorCumulativeNaN:
 
         s = [1.0, np.nan, 2.0, np.nan, 3.0]
         df = pd.DataFrame({"v": pd.array(s, dtype=dtype)})
-        q = df.select(getattr(col("v"), name)().alias("r"))
+        q = df.lazy(getattr(col("v"), name)().alias("r"))
         # Physical must match eager (pandas), which for both backends skips the
         # missing value in the running accumulation but keeps it at that row.
         eager = q.collect().reset_index(drop=True)

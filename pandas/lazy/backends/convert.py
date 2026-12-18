@@ -1054,13 +1054,25 @@ def arrays_to_dataframe(
     # copy=False skips block consolidation (pandas otherwise stacks same-dtype
     # columns into one 2D block, copying ~N*ncols*8 bytes - measured at 12-20 ms
     # for a few float64 columns at 10M rows, more than the kernels that produced
-    # them). Only safe when every column is engine-owned: a passthrough column
-    # (e.g. with_columns keeping an input column) is a *view* of user data, and
-    # the consolidation copy is what otherwise keeps a returned frame from
-    # aliasing it. ``materialized_output`` is set by the caller only for
-    # pipeline breakers (sort/groupby/join/distinct/topk) whose every output
-    # column comes from a fresh take/aggregate.
-    df = pd.DataFrame(pandas_data, copy=not materialized_output)
+    # them). ``materialized_output`` is set by the caller only for pipeline
+    # breakers (sort/groupby/join/distinct/topk) whose every output column comes
+    # from a fresh take/aggregate, so nothing needs copying there.
+    #
+    # Otherwise a passthrough column (e.g. with_columns keeping an input
+    # column) may be a *view* of user data, so mutable columns are copied one
+    # by one. Arrow-backed columns are not: their buffers are immutable
+    # (ArrowExtensionArray.__setitem__ replaces ``_pa_array`` rather than
+    # writing into it), so sharing them with the input is safe and keeps
+    # untouched Arrow columns zero-copy. (Object columns arrive as a Series
+    # wrapping a bare ndarray, which Copy-on-Write does not tie to the input,
+    # so they are copied too.)
+    if not materialized_output:
+        from pandas.core.arrays.arrow import ArrowExtensionArray
+
+        for name, values in pandas_data.items():
+            if not isinstance(values, ArrowExtensionArray):
+                pandas_data[name] = values.copy()
+    df = pd.DataFrame(pandas_data, copy=False)
 
     # Index reconstruction
     # Reconstruct index if preserve_index=True AND index columns exist

@@ -77,15 +77,15 @@ def benchmark_inner_join(metrics: dict[str, float]):
 
         # Lazy pandas
         def lazy_join():
-            return left_df.select().join(right_df.select(), on="id").collect()
+            return left_df.lazy().join(right_df.lazy(), on="id").collect()
 
         lazy_result = benchmark(lazy_join)
 
         # Physical engine (array-native hash join)
         def physical_join():
             return (
-                left_df.select()
-                .join(right_df.select(), on="id")
+                left_df.lazy()
+                .join(right_df.lazy(), on="id")
                 .collect(use_physical_planner=True)
             )
 
@@ -192,29 +192,29 @@ def benchmark_cardinality_estimation():
     print("\nRow count estimates:")
 
     # Source
-    source = left_df.select()._plan
+    source = left_df.lazy()._plan
     print(f"  DataFrameSource(10000 rows): {source.estimate_row_count()}")
 
     # Filter
-    filtered = left_df.select().filter(col("a") > 5000)._plan
+    filtered = left_df.lazy().filter(col("a") > 5000)._plan
     print(f"  Filter (a > 5000):           {filtered.estimate_row_count()}")
 
     # Limit
-    limited = left_df.select().head(100)._plan
+    limited = left_df.lazy().head(100)._plan
     print(f"  Limit(100):                  {limited.estimate_row_count()}")
 
     # Inner join
-    inner = left_df.select().join(right_df.select(), on="id")._plan
+    inner = left_df.lazy().join(right_df.lazy(), on="id")._plan
     print(f"  Inner join:                  {inner.estimate_row_count()}")
 
     # Left join
-    left_j = left_df.select().join(right_df.select(), on="id", how="left")._plan
+    left_j = left_df.lazy().join(right_df.lazy(), on="id", how="left")._plan
     print(f"  Left join:                   {left_j.estimate_row_count()}")
 
     # Cross join
     small_left = pd.DataFrame({"a": range(100)})
     small_right = pd.DataFrame({"b": range(50)})
-    cross = small_left.select().join(small_right.select(), how="cross")._plan
+    cross = small_left.lazy().join(small_right.lazy(), how="cross")._plan
     print(f"  Cross join (100 x 50):       {cross.estimate_row_count()}")
 
 
@@ -235,13 +235,13 @@ def benchmark_build_probe_effect(metrics: dict[str, float]):
 
     # Large left, small right (optimal order for build/probe - builds on small right)
     def join_large_small():
-        return large_df.select().join(small_df.select(), on="id").collect()
+        return large_df.lazy().join(small_df.lazy(), on="id").collect()
 
     result1 = benchmark(join_large_small)
 
     # Small left, large right (needs swap for optimal build/probe)
     def join_small_large():
-        return small_df.select().join(large_df.select(), on="id").collect()
+        return small_df.lazy().join(large_df.lazy(), on="id").collect()
 
     result2 = benchmark(join_small_large)
 

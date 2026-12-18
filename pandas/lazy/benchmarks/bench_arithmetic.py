@@ -68,7 +68,7 @@ def bench_lazy_simple_add(
     """Lazy: simple addition."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns((col("a") + col("b")).alias("sum_ab"))
     return lf.collect(use_physical_planner=use_physical_planner)
 
@@ -86,7 +86,7 @@ def bench_lazy_chained_arithmetic(
     """Lazy: chained arithmetic (a + b) * c."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns(((col("a") + col("b")) * col("c")).alias("result"))
     return lf.collect(use_physical_planner=use_physical_planner)
 
@@ -104,7 +104,7 @@ def bench_lazy_complex_expression(
     """Lazy: complex expression with multiple operations."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     expr = (col("a") * 2 + col("b") ** 2 - col("c") / col("d")) * 100
     lf = lf.with_columns(expr.alias("complex"))
     return lf.collect(use_physical_planner=use_physical_planner)
@@ -126,7 +126,7 @@ def bench_lazy_multiple_expressions(
     """Lazy: multiple expressions (can be computed in parallel)."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns(
         (col("a") + col("b")).alias("expr1"),
         (col("a") - col("b")).alias("expr2"),
@@ -150,7 +150,7 @@ def bench_lazy_filter_then_compute(
     """Lazy: filter then compute (predicate pushdown)."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 0.5)
     lf = lf.with_columns((col("b") * 2).alias("computed"))
     return lf.collect(use_physical_planner=use_physical_planner)
@@ -169,7 +169,7 @@ def bench_lazy_compute_then_filter(
     """Lazy: compute then filter on computed value."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns((col("a") + col("b")).alias("computed"))
     lf = lf.filter(col("computed") > 1.0)
     return lf.collect(use_physical_planner=use_physical_planner)

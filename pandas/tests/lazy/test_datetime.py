@@ -266,7 +266,7 @@ class TestLazyFrameDatetimeOps:
 
     def test_with_columns_dt_year(self, sample_df):
         result = (
-            sample_df.select().with_columns(col("ts").dt.year.alias("year")).collect()
+            sample_df.lazy().with_columns(col("ts").dt.year.alias("year")).collect()
         )
         expected = sample_df.copy()
         expected["year"] = sample_df["ts"].dt.year
@@ -274,7 +274,7 @@ class TestLazyFrameDatetimeOps:
 
     def test_with_columns_dt_month(self, sample_df):
         result = (
-            sample_df.select().with_columns(col("ts").dt.month.alias("month")).collect()
+            sample_df.lazy().with_columns(col("ts").dt.month.alias("month")).collect()
         )
         expected = sample_df.copy()
         expected["month"] = sample_df["ts"].dt.month
@@ -282,7 +282,7 @@ class TestLazyFrameDatetimeOps:
 
     def test_with_columns_multiple_dt_components(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(
                 col("ts").dt.year.alias("year"),
                 col("ts").dt.month.alias("month"),
@@ -297,23 +297,23 @@ class TestLazyFrameDatetimeOps:
         tm.assert_frame_equal(result, expected)
 
     def test_filter_by_dt_year(self, sample_df):
-        result = sample_df.select().filter(col("ts").dt.year == 2023).collect()
+        result = sample_df.lazy().filter(col("ts").dt.year == 2023).collect()
         expected = sample_df[sample_df["ts"].dt.year == 2023].reset_index(drop=True)
         tm.assert_frame_equal(result, expected)
 
     def test_filter_by_dt_month(self, sample_df):
-        result = sample_df.select().filter(col("ts").dt.month == 1).collect()
+        result = sample_df.lazy().filter(col("ts").dt.month == 1).collect()
         expected = sample_df[sample_df["ts"].dt.month == 1].reset_index(drop=True)
         tm.assert_frame_equal(result, expected)
 
     def test_filter_dt_is_year_start(self, sample_df):
-        result = sample_df.select().filter(col("ts").dt.is_year_start).collect()
+        result = sample_df.lazy().filter(col("ts").dt.is_year_start).collect()
         expected = sample_df[sample_df["ts"].dt.is_year_start].reset_index(drop=True)
         tm.assert_frame_equal(result, expected)
 
     def test_group_by_dt_year(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("ts").dt.year.alias("year"))
             .group_by("year")
             .agg(col("value").sum().alias("total"))
@@ -329,7 +329,7 @@ class TestLazyFrameDatetimeOps:
 
     def test_group_by_dt_quarter(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .with_columns(col("ts").dt.quarter.alias("quarter"))
             .group_by("quarter")
             .agg(col("value").mean().alias("avg"))
@@ -425,7 +425,7 @@ class TestDatetimeScalarComparison:
         )
         cutoff = pd.Timestamp("2021-06-01")
         out = (
-            df.select()
+            df.lazy()
             .filter(col("d") >= cutoff)
             .select(col("v"))
             .collect(use_physical_planner=True)

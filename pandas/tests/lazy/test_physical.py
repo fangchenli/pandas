@@ -36,7 +36,7 @@ class TestPhysicalPlanner:
     def test_plan_scan(self):
         """Test planning a simple scan (select all columns)."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select()
+        lf = df.lazy()
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -47,7 +47,7 @@ class TestPhysicalPlanner:
     def test_plan_project(self):
         """Test planning a projection."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select("a")
+        lf = df.lazy("a")
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -58,7 +58,7 @@ class TestPhysicalPlanner:
     def test_plan_filter(self):
         """Test planning a filter."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select().filter(col("a") > 1)
+        lf = df.lazy().filter(col("a") > 1)
 
         planner = PhysicalPlanner()
         # Disable fusion to test individual operator planning
@@ -70,7 +70,7 @@ class TestPhysicalPlanner:
     def test_plan_aggregate(self):
         """Test planning an aggregation."""
         df = pd.DataFrame({"a": [1, 1, 2], "b": [4, 5, 6]})
-        lf = df.select().group_by("a").agg(col("b").sum().alias("sum_b"))
+        lf = df.lazy().group_by("a").agg(col("b").sum().alias("sum_b"))
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -80,7 +80,7 @@ class TestPhysicalPlanner:
     def test_plan_sort(self):
         """Test planning a sort."""
         df = pd.DataFrame({"a": [3, 1, 2], "b": [4, 5, 6]})
-        lf = df.select().sort("a")
+        lf = df.lazy().sort("a")
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -90,7 +90,7 @@ class TestPhysicalPlanner:
     def test_plan_limit(self):
         """Test planning a limit."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select().head(2)
+        lf = df.lazy().head(2)
 
         planner = PhysicalPlanner()
         # Disable fusion to test individual operator planning
@@ -101,7 +101,7 @@ class TestPhysicalPlanner:
     def test_plan_distinct(self):
         """Test planning a distinct."""
         df = pd.DataFrame({"a": [1, 1, 2], "b": [4, 4, 6]})
-        lf = df.select().distinct()
+        lf = df.lazy().distinct()
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -112,7 +112,7 @@ class TestPhysicalPlanner:
         """Test planning a join."""
         df1 = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
         df2 = pd.DataFrame({"a": [1, 2, 4], "c": [7, 8, 9]})
-        lf = df1.select().join(df2.select(), on="a")
+        lf = df1.lazy().join(df2.lazy(), on="a")
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -123,7 +123,7 @@ class TestPhysicalPlanner:
         """Test planning a complex query with multiple operations."""
         df = pd.DataFrame({"a": [1, 2, 3, 1, 2], "b": [10, 20, 30, 40, 50]})
         lf = (
-            df.select()
+            df.lazy()
             .filter(col("a") > 0)
             .group_by("a")
             .agg(col("b").sum().alias("sum_b"))
@@ -162,7 +162,7 @@ class TestPhysicalPlanExecution:
     def test_execute_scan(self):
         """Test executing a scan (via select)."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select()
+        lf = df.lazy()
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -173,7 +173,7 @@ class TestPhysicalPlanExecution:
     def test_execute_project(self):
         """Test executing a projection."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select("a")
+        lf = df.lazy("a")
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -185,7 +185,7 @@ class TestPhysicalPlanExecution:
     def test_execute_project_with_expression(self):
         """Test executing a projection with computed columns."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select((col("a") + col("b")).alias("c"))
+        lf = df.lazy((col("a") + col("b")).alias("c"))
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -197,7 +197,7 @@ class TestPhysicalPlanExecution:
     def test_execute_filter(self):
         """Test executing a filter."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select().filter(col("a") > 1)
+        lf = df.lazy().filter(col("a") > 1)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -209,7 +209,7 @@ class TestPhysicalPlanExecution:
     def test_execute_aggregate(self):
         """Test executing an aggregation."""
         df = pd.DataFrame({"a": [1, 1, 2], "b": [10, 20, 30]})
-        lf = df.select().group_by("a").agg(col("b").sum().alias("sum_b"))
+        lf = df.lazy().group_by("a").agg(col("b").sum().alias("sum_b"))
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -223,7 +223,7 @@ class TestPhysicalPlanExecution:
     def test_execute_sort(self):
         """Test executing a sort."""
         df = pd.DataFrame({"a": [3, 1, 2], "b": [4, 5, 6]})
-        lf = df.select().sort("a")
+        lf = df.lazy().sort("a")
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -235,7 +235,7 @@ class TestPhysicalPlanExecution:
     def test_execute_sort_descending(self):
         """Test executing a descending sort."""
         df = pd.DataFrame({"a": [3, 1, 2], "b": [4, 5, 6]})
-        lf = df.select().sort("a", descending=True)
+        lf = df.lazy().sort("a", descending=True)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -247,7 +247,7 @@ class TestPhysicalPlanExecution:
     def test_execute_limit(self):
         """Test executing a limit."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [6, 7, 8, 9, 10]})
-        lf = df.select().head(3)
+        lf = df.lazy().head(3)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -259,7 +259,7 @@ class TestPhysicalPlanExecution:
     def test_execute_distinct(self):
         """Test executing a distinct."""
         df = pd.DataFrame({"a": [1, 1, 2], "b": [4, 4, 6]})
-        lf = df.select().distinct()
+        lf = df.lazy().distinct()
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -272,7 +272,7 @@ class TestPhysicalPlanExecution:
         """Test executing a join."""
         df1 = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
         df2 = pd.DataFrame({"a": [1, 2, 4], "c": [7, 8, 9]})
-        lf = df1.select().join(df2.select(), on="a")
+        lf = df1.lazy().join(df2.lazy(), on="a")
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -285,7 +285,7 @@ class TestPhysicalPlanExecution:
         """Test executing a left join."""
         df1 = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
         df2 = pd.DataFrame({"a": [1, 2, 4], "c": [7, 8, 9]})
-        lf = df1.select().join(df2.select(), on="a", how="left")
+        lf = df1.lazy().join(df2.lazy(), on="a", how="left")
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -310,7 +310,7 @@ class TestPhysicalTopK:
     def test_topk_ascending(self):
         """Test TopK with ascending order."""
         df = pd.DataFrame({"a": [5, 3, 1, 4, 2], "b": [10, 20, 30, 40, 50]})
-        lf = df.select().sort("a").head(3)
+        lf = df.lazy().sort("a").head(3)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -323,7 +323,7 @@ class TestPhysicalTopK:
     def test_topk_descending(self):
         """Test TopK with descending order."""
         df = pd.DataFrame({"a": [5, 3, 1, 4, 2], "b": [10, 20, 30, 40, 50]})
-        lf = df.select().sort("a", descending=True).head(3)
+        lf = df.lazy().sort("a", descending=True).head(3)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -360,7 +360,7 @@ class TestPhysicalPlanChildren:
     def test_project_has_one_child(self):
         """Test that project has one child."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        lf = df.select()
+        lf = df.lazy()
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -372,7 +372,7 @@ class TestPhysicalPlanChildren:
     def test_filter_has_one_child(self):
         """Test that filter has one child."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        lf = df.select().filter(col("a") > 1)
+        lf = df.lazy().filter(col("a") > 1)
 
         planner = PhysicalPlanner()
         # Disable fusion to test individual operator structure
@@ -387,7 +387,7 @@ class TestPhysicalPlanChildren:
         """Test that join has two children."""
         df1 = pd.DataFrame({"a": [1, 2, 3]})
         df2 = pd.DataFrame({"a": [1, 2, 4]})
-        lf = df1.select().join(df2.select(), on="a")
+        lf = df1.lazy().join(df2.lazy(), on="a")
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -402,7 +402,7 @@ class TestPhysicalPlanOutputSchema:
     def test_project_output_schema(self):
         """Test project output schema."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select()
+        lf = df.lazy()
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -414,7 +414,7 @@ class TestPhysicalPlanOutputSchema:
     def test_project_single_column_schema(self):
         """Test project output schema with single column."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        lf = df.select("a")
+        lf = df.lazy("a")
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -436,7 +436,7 @@ class TestEndToEndPhysicalExecution:
             }
         )
         lf = (
-            df.select()
+            df.lazy()
             .filter(col("value") > 15)
             .group_by("category")
             .agg(col("value").sum().alias("total"))
@@ -460,7 +460,7 @@ class TestEndToEndPhysicalExecution:
         df1 = pd.DataFrame({"id": [1, 2, 3], "name": ["a", "b", "c"]})
         df2 = pd.DataFrame({"id": [1, 2, 4], "score": [100, 200, 300]})
 
-        lf = df1.select().join(df2.select(), on="id").select("name", "score")
+        lf = df1.lazy().join(df2.lazy(), on="id").select("name", "score")
 
         expected = lf.collect()
 
@@ -473,7 +473,7 @@ class TestEndToEndPhysicalExecution:
     def test_multiple_filters_matches_collect(self):
         """Test that multiple filters execution matches collect() result."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
-        lf = df.select().filter(col("a") > 1).filter(col("b") < 50)
+        lf = df.lazy().filter(col("a") > 1).filter(col("b") < 50)
 
         expected = lf.collect()
 
@@ -496,7 +496,7 @@ class TestCollectPhysicalPlannerFlag:
             }
         )
         lf = (
-            df.select()
+            df.lazy()
             .filter(col("value") > 15)
             .group_by("category")
             .agg(col("value").sum().alias("total"))
@@ -518,7 +518,7 @@ class TestCollectPhysicalPlannerFlag:
         df1 = pd.DataFrame({"id": [1, 2, 3], "name": ["a", "b", "c"]})
         df2 = pd.DataFrame({"id": [1, 2, 4], "score": [100, 200, 300]})
 
-        lf = df1.select().join(df2.select(), on="id").select("name", "score")
+        lf = df1.lazy().join(df2.lazy(), on="id").select("name", "score")
 
         result_eager = lf.collect(use_physical_planner=False)
         result_physical = lf.collect(use_physical_planner=True)
@@ -528,7 +528,7 @@ class TestCollectPhysicalPlannerFlag:
     def test_physical_planner_with_topk(self):
         """Physical planner should handle TopK correctly."""
         df = pd.DataFrame({"a": [5, 3, 1, 4, 2], "b": [10, 20, 30, 40, 50]})
-        lf = df.select().sort("a").head(3)
+        lf = df.lazy().sort("a").head(3)
 
         result_eager = lf.collect(use_physical_planner=False)
         result_physical = lf.collect(use_physical_planner=True)
@@ -538,7 +538,7 @@ class TestCollectPhysicalPlannerFlag:
     def test_physical_planner_with_tail(self):
         """Physical planner should handle tail correctly."""
         df = pd.DataFrame({"a": range(10)})
-        lf = df.select().tail(3)
+        lf = df.lazy().tail(3)
 
         result_eager = lf.collect(use_physical_planner=False)
         result_physical = lf.collect(use_physical_planner=True)
@@ -548,7 +548,7 @@ class TestCollectPhysicalPlannerFlag:
     def test_physical_planner_with_distinct(self):
         """Physical planner should handle distinct correctly."""
         df = pd.DataFrame({"a": [1, 1, 2, 2, 3], "b": [10, 10, 20, 20, 30]})
-        lf = df.select().distinct()
+        lf = df.lazy().distinct()
 
         result_eager = lf.collect(use_physical_planner=False)
         result_physical = lf.collect(use_physical_planner=True)
@@ -558,7 +558,7 @@ class TestCollectPhysicalPlannerFlag:
     def test_physical_planner_respects_optimize_flag(self):
         """Physical planner should respect the optimize flag."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        lf = df.select().filter(col("a") > 2).filter(col("a") < 5)
+        lf = df.lazy().filter(col("a") > 2).filter(col("a") < 5)
 
         # With optimization (filters should be fused)
         result_opt = lf.collect(optimize=True, use_physical_planner=True)
@@ -576,7 +576,7 @@ class TestOperatorFusion:
     def test_filter_project_fusion(self):
         """Filter + Project should be fused into FusedPipeline."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
-        lf = df.select().filter(col("a") > 2)
+        lf = df.lazy().filter(col("a") > 2)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)  # Fusion enabled by default
@@ -590,7 +590,7 @@ class TestOperatorFusion:
     def test_project_limit_fusion(self):
         """Project + Limit should be fused."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        lf = df.select().head(3)
+        lf = df.lazy().head(3)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -604,7 +604,7 @@ class TestOperatorFusion:
     def test_filter_filter_fusion(self):
         """Multiple filters should be fused."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        lf = df.select().filter(col("a") > 1).filter(col("a") < 5)
+        lf = df.lazy().filter(col("a") > 1).filter(col("a") < 5)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -617,7 +617,7 @@ class TestOperatorFusion:
     def test_fused_execution_correctness(self):
         """Fused execution should produce same results as unfused."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
-        lf = df.select().filter(col("a") > 2).head(2)
+        lf = df.lazy().filter(col("a") > 2).head(2)
 
         planner = PhysicalPlanner()
 
@@ -634,7 +634,7 @@ class TestOperatorFusion:
     def test_fusion_stops_at_pipeline_breaker(self):
         """Fusion should stop at pipeline breakers (sort, aggregate, etc)."""
         df = pd.DataFrame({"a": [3, 1, 2], "b": [10, 20, 30]})
-        lf = df.select().sort("a").head(2)
+        lf = df.lazy().sort("a").head(2)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -648,7 +648,7 @@ class TestOperatorFusion:
     def test_tail_not_fused(self):
         """Tail operations should not be fused (they need all data)."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        lf = df.select().tail(2)
+        lf = df.lazy().tail(2)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan, enable_fusion=False)
@@ -796,9 +796,9 @@ class TestParallelExecutionPaths:
             (["g", "f"], [True, False]),
             (["u", "g", "f"], [False, True, False]),
         ]:
-            eager = df.select().sort(*keys, descending=desc).collect()
+            eager = df.lazy().sort(*keys, descending=desc).collect()
             physical_res = (
-                df.select()
+                df.lazy()
                 .sort(*keys, descending=desc)
                 .collect(use_physical_planner=True)
             )
@@ -835,9 +835,9 @@ class TestParallelExecutionPaths:
             (["snull", "v"], [True, False]),
             (["i", "s", "v"], [False, True, False]),
         ]:
-            eager = df.select().sort(*keys, descending=desc).collect()
+            eager = df.lazy().sort(*keys, descending=desc).collect()
             physical_res = (
-                df.select()
+                df.lazy()
                 .sort(*keys, descending=desc)
                 .collect(use_physical_planner=True)
             )
@@ -868,7 +868,7 @@ class TestParallelExecutionPaths:
         rng = np.random.default_rng(0)
         df = pd.DataFrame({"k": rng.standard_normal(5_000), "v": np.arange(5_000)})
 
-        result = df.select().sort("k").collect(use_physical_planner=True)
+        result = df.lazy().sort("k").collect(use_physical_planner=True)
         expected = df.sort_values("k").reset_index(drop=True)
         tm.assert_frame_equal(result, expected, check_dtype=False)
 
@@ -890,7 +890,7 @@ class TestParallelExecutionPaths:
             }
         )
 
-        ldf = df.select().sort("k", descending=descending)
+        ldf = df.lazy().sort("k", descending=descending)
         eager = ldf.collect()
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, physical, check_dtype=False)
@@ -914,7 +914,7 @@ class TestParallelExecutionPaths:
             }
         )
 
-        ldf = df.select().sort("k1", "k2")
+        ldf = df.lazy().sort("k1", "k2")
         eager = ldf.collect()
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, physical, check_dtype=False)
@@ -934,7 +934,7 @@ class TestParallelExecutionPaths:
             }
         )
 
-        result = df.select().sort("k1", "k2").collect(use_physical_planner=True)
+        result = df.lazy().sort("k1", "k2").collect(use_physical_planner=True)
         expected = df.sort_values(["k1", "k2"]).reset_index(drop=True)
         tm.assert_frame_equal(result, expected, check_dtype=False)
 
@@ -951,7 +951,7 @@ class TestParallelExecutionPaths:
         )
 
         result = (
-            df.select()
+            df.lazy()
             .sort("k1", "k2", descending=[True, False])
             .collect(use_physical_planner=True)
         )
@@ -976,7 +976,7 @@ class TestParallelExecutionPaths:
             }
         )
 
-        result = df.select().sort("k").collect(use_physical_planner=True)
+        result = df.lazy().sort("k").collect(use_physical_planner=True)
         expected = df.sort_values("k").reset_index(drop=True)
         tm.assert_frame_equal(result, expected, check_dtype=False)
 
@@ -984,9 +984,7 @@ class TestParallelExecutionPaths:
         from pandas.lazy import concat as lazy_concat
 
         dfs = [pd.DataFrame({"a": np.arange(i * 100, (i + 1) * 100)}) for i in range(4)]
-        result = lazy_concat([d.select() for d in dfs]).collect(
-            use_physical_planner=True
-        )
+        result = lazy_concat([d.lazy() for d in dfs]).collect(use_physical_planner=True)
         expected = pd.DataFrame({"a": np.arange(400)})
         # Input order must be preserved despite parallel execution
         tm.assert_frame_equal(result, expected, check_dtype=False)
@@ -1000,7 +998,7 @@ class TestParallelExecutionPaths:
         df1 = pd.DataFrame({"a": [1, 2]}, index=pd.Index([10, 20], name="first_idx"))
         df2 = pd.DataFrame({"a": [3, 4]}, index=pd.Index([30, 40], name="second_idx"))
 
-        ldf = lazy_concat([df1.select(), df2.select()])
+        ldf = lazy_concat([df1.lazy(), df2.lazy()])
         for _ in range(5):  # repeated runs: no completion-order dependence
             result = ldf.collect(use_physical_planner=True, preserve_index=True)
             assert result.index.name == "first_idx"
@@ -1022,7 +1020,7 @@ class TestParallelExecutionPaths:
         )
 
         ldf = (
-            df.select()
+            df.lazy()
             .filter((col("g") == "X") | (col("g") == "Y"))
             .with_columns((col("v1") + col("v2")).alias("total"))
             .filter(col("total") > 500)
@@ -1049,7 +1047,7 @@ class TestParallelExecutionPaths:
         in_addr = df["text"].array._pa_array.chunk(0).buffers()[2].address
 
         result = (
-            df.select()
+            df.lazy()
             .with_columns((col("v1") + col("v2")).alias("s"))
             .collect(use_physical_planner=True)
         )
@@ -1076,8 +1074,8 @@ class TestParallelExecutionPaths:
         rt = pd.DataFrame({"id": [2, 3, 4], "w": [200, 300, 400]})
 
         phys = (
-            lt.select()
-            .join(rt.select(), on="id", how=how)
+            lt.lazy()
+            .join(rt.lazy(), on="id", how=how)
             .collect(use_physical_planner=True)
         )
         eager = lt.merge(rt, on="id", how=how)
@@ -1104,9 +1102,7 @@ class TestParallelExecutionPaths:
         )
         rt = pd.DataFrame({"id": np.arange(0, 1_000, 2), "w": np.arange(500)})
 
-        result = (
-            lt.select().join(rt.select(), on="id").collect(use_physical_planner=True)
-        )
+        result = lt.lazy().join(rt.lazy(), on="id").collect(use_physical_planner=True)
         # the payload stays an Arrow-backed string column (``string``, as it
         # went in), never round-tripped through an object array
         assert result["text"].dtype == lt["text"].dtype
@@ -1145,7 +1141,7 @@ class TestParallelExecutionPaths:
             }
         )
         result = (
-            df.select()
+            df.lazy()
             .group_by("group")
             .agg(col("value1").sum().alias("total"))
             .collect(use_physical_planner=True)
@@ -1174,7 +1170,7 @@ class TestParallelExecutionPaths:
                 "text": pd.array([f"t{i % 50}" for i in range(n)]),
             }
         )
-        ldf = df.select().filter(col("value1") > 0).select("id", "group", "value1")
+        ldf = df.lazy().filter(col("value1") > 0).select("id", "group", "value1")
         eager = ldf.collect()
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, physical, check_dtype=False)
@@ -1192,7 +1188,7 @@ class TestParallelExecutionPaths:
                 "junk": pd.array([f"j{i % 10}" for i in range(n)]),
             }
         )
-        ldf = df.select().filter(col("a") > 0).select((col("value2") * 2).alias("d"))
+        ldf = df.lazy().filter(col("a") > 0).select((col("value2") * 2).alias("d"))
         eager = ldf.collect()
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, physical, check_dtype=False)
@@ -1222,12 +1218,12 @@ class TestOutputDtypeContract:
     @pytest.mark.parametrize(
         "build",
         [
-            lambda d: d.select(),
-            lambda d: d.select().filter(col("i") > 1),
-            lambda d: d.select().sort("f", descending=True),
-            lambda d: d.select().with_columns((col("i") * 2).alias("i2")),
-            lambda d: d.select().group_by("g").agg(col("v").sum().alias("s")),
-            lambda d: d.select().filter(col("i") >= 0).head(3),
+            lambda d: d.lazy(),
+            lambda d: d.lazy().filter(col("i") > 1),
+            lambda d: d.lazy().sort("f", descending=True),
+            lambda d: d.lazy().with_columns((col("i") * 2).alias("i2")),
+            lambda d: d.lazy().group_by("g").agg(col("v").sum().alias("s")),
+            lambda d: d.lazy().filter(col("i") >= 0).head(3),
         ],
     )
     def test_physical_dtypes_match_eager(self, build):
@@ -1242,21 +1238,21 @@ class TestOutputDtypeContract:
         # Regression: acero groupby returned double[pyarrow] for a NumPy
         # float source column.
         df = pd.DataFrame({"g": ["a", "b", "a", "b"], "v": [1.0, 2.0, 3.0, 4.0]})
-        out = df.select().group_by("g").agg(col("v").sum().alias("s"))
+        out = df.lazy().group_by("g").agg(col("v").sum().alias("s"))
         res = out.collect(use_physical_planner=True)
         assert str(res["s"].dtype) == "float64"
 
     def test_float_nulls_stay_numpy_nan(self):
         # NumPy float with NaN must not be promoted to nullable Float64.
         df = pd.DataFrame({"f": np.array([1.0, np.nan, 3.0])})
-        res = df.select().filter(col("f") >= 0).collect(use_physical_planner=True)
+        res = df.lazy().filter(col("f") >= 0).collect(use_physical_planner=True)
         assert str(res["f"].dtype) == "float64"
 
     def test_strings_keep_their_dtype(self):
         # ``str`` and ``string`` both store large_string; each comes out as
         # it went in, as in eager.
         df = pd.DataFrame({"p": ["a", "b", "c"], "s": pd.array(["d", "e", "f"])})
-        res = df.select().collect(use_physical_planner=True)
+        res = df.lazy().collect(use_physical_planner=True)
         assert res["p"].dtype == df["p"].dtype == "str"
         assert res["s"].dtype == df["s"].dtype == pd.StringDtype("pyarrow")
 
@@ -1266,8 +1262,8 @@ class TestOutputDtypeContract:
         left = pd.DataFrame({"k": [1, 2, 3], "lv": [1, 2, 3]})
         right = pd.DataFrame({"k": [1, 2], "rv": [10, 20]})
         res = (
-            left.select()
-            .join(right.select(), on="k", how="left")
+            left.lazy()
+            .join(right.lazy(), on="k", how="left")
             .collect(use_physical_planner=True)
         )
         assert str(res["rv"].dtype) == "float64"
@@ -1280,7 +1276,7 @@ class TestOutputDtypeContract:
         import pyarrow as pa
 
         df = pd.DataFrame({"x": pd.array([1, 2, 3], dtype=pd.ArrowDtype(pa.int64()))})
-        res = df.select().filter(col("x") > 0).collect(use_physical_planner=True)
+        res = df.lazy().filter(col("x") > 0).collect(use_physical_planner=True)
         assert isinstance(res["x"].dtype, pd.ArrowDtype)
 
 
@@ -1304,14 +1300,14 @@ class TestCollectDoesNotAliasSource:
     @pytest.mark.parametrize(
         "build",
         [
-            lambda d: d.select().sort("a", descending=True),
-            lambda d: d.select().distinct(),
-            lambda d: d.select().sort("a").head(3),
-            lambda d: d.select().filter(col("a") >= 0),
+            lambda d: d.lazy().sort("a", descending=True),
+            lambda d: d.lazy().distinct(),
+            lambda d: d.lazy().sort("a").head(3),
+            lambda d: d.lazy().filter(col("a") >= 0),
             # passthrough projection: 'a' would be a view of the source -
             # the consolidating copy must isolate it.
-            lambda d: d.select().with_columns((col("a") + col("b")).alias("s")),
-            lambda d: d.select("a", "b"),
+            lambda d: d.lazy().with_columns((col("a") + col("b")).alias("s")),
+            lambda d: d.lazy("a", "b"),
         ],
     )
     def test_mutating_result_leaves_source_unchanged(self, build):
@@ -1325,9 +1321,9 @@ class TestCollectDoesNotAliasSource:
     @pytest.mark.parametrize(
         "build",
         [
-            lambda d: d.select().sort("a", descending=True),
-            lambda d: d.select().group_by("g").agg(col("a").sum().alias("a")),
-            lambda d: d.select().with_columns((col("a") * 2).alias("a2")),
+            lambda d: d.lazy().sort("a", descending=True),
+            lambda d: d.lazy().group_by("g").agg(col("a").sum().alias("a")),
+            lambda d: d.lazy().with_columns((col("a") * 2).alias("a2")),
         ],
     )
     def test_mutating_source_leaves_result_unchanged(self, build):
@@ -1403,7 +1399,7 @@ class TestParallelPartitionedGroupBy:
 
         def run():
             return (
-                df.select()
+                df.lazy()
                 .group_by("k0", "k1")
                 .agg(agg(col("v")).alias("r"))
                 .collect(use_physical_planner=True)
@@ -1434,7 +1430,7 @@ class TestParallelPartitionedGroupBy:
 
         def run():
             return (
-                df.select()
+                df.lazy()
                 .group_by("d")
                 .agg(col("v").sum().alias("r"))
                 .collect(use_physical_planner=True)
@@ -1462,7 +1458,7 @@ class TestParallelPartitionedGroupBy:
             }
         )
         res = (
-            df.select()
+            df.lazy()
             .group_by("g")
             .agg(col("v").sum().alias("r"))
             .collect(use_physical_planner=True)
@@ -1518,7 +1514,7 @@ class TestStringHashGroupBy:
 
         def run():
             return (
-                df.select()
+                df.lazy()
                 .group_by("s", "k")
                 .agg(agg(col("v")).alias("r"))
                 .collect(use_physical_planner=True)
@@ -1545,7 +1541,7 @@ class TestStringHashGroupBy:
             }
         )
         res = (
-            df.select()
+            df.lazy()
             .group_by("a", "b")
             .agg(col("v").sum().alias("r"))
             .collect(use_physical_planner=True)
@@ -1576,7 +1572,7 @@ class TestStringHashGroupBy:
 
         def run():
             return (
-                df.select()
+                df.lazy()
                 .group_by("s", "f")
                 .agg(col("v").sum().alias("r"))
                 .collect(use_physical_planner=True)
@@ -1612,7 +1608,7 @@ class TestStringHashGroupBy:
 
         def run():
             return (
-                df.select()
+                df.lazy()
                 .group_by("s", "p")
                 .agg(col("v").sum().alias("r"))
                 .collect(use_physical_planner=True)
@@ -1677,9 +1673,7 @@ class TestDescendingStringSort:
     def test_multikey_descending_string(self):
         df = pd.DataFrame({"s": ["b", "a", "c", "a", "b"], "n": [1, 2, 3, 4, 5]})
         got = (
-            df.select()
-            .sort("s", "n", descending=True)
-            .collect(use_physical_planner=True)
+            df.lazy().sort("s", "n", descending=True).collect(use_physical_planner=True)
         )
         exp = df.sort_values(["s", "n"], ascending=False).reset_index(drop=True)
         assert got["s"].tolist() == exp["s"].tolist()
@@ -1688,7 +1682,7 @@ class TestDescendingStringSort:
     def test_multikey_mixed_directions_string(self):
         df = pd.DataFrame({"s": ["b", "a", "c", "a", "b"], "n": [1, 2, 3, 4, 5]})
         got = (
-            df.select()
+            df.lazy()
             .sort("s", "n", descending=[True, False])
             .collect(use_physical_planner=True)
         )
@@ -1699,7 +1693,7 @@ class TestDescendingStringSort:
     def test_topk_descending_string(self):
         df = pd.DataFrame({"s": ["b", "a", "c", "a", "b"], "n": [1, 2, 3, 4, 5]})
         got = (
-            df.select()
+            df.lazy()
             .sort("s", "n", descending=True)
             .head(3)
             .collect(use_physical_planner=True)
@@ -1710,7 +1704,7 @@ class TestDescendingStringSort:
 
     def test_multikey_nullable_string_does_not_crash(self):
         df = pd.DataFrame({"s": ["b", None, "a", "c", None], "n": [1, 2, 3, 4, 5]})
-        got = df.select().sort("s", "n").collect(use_physical_planner=True)
+        got = df.lazy().sort("s", "n").collect(use_physical_planner=True)
         exp = df.sort_values(["s", "n"]).reset_index(drop=True)
         assert got["n"].tolist() == exp["n"].tolist()
 
@@ -1722,9 +1716,9 @@ class TestDuplicateOutputNames:
     def test_duplicate_alias_raises(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [10, 20, 30]})
         with pytest.raises(ValueError, match="[Dd]uplicate output column"):
-            df.select(col("a").alias("x"), col("b").alias("x")).collect()
+            df.lazy(col("a").alias("x"), col("b").alias("x")).collect()
 
     def test_rename_collision_raises(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [10, 20, 30]})
         with pytest.raises(ValueError, match="[Dd]uplicate output column"):
-            df.select().rename({"a": "x", "b": "x"}).collect()
+            df.lazy().rename({"a": "x", "b": "x"}).collect()

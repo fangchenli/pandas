@@ -15,52 +15,52 @@ from pandas.lazy import (
 
 
 class TestDataFrameSelect:
-    """Tests for DataFrame.select() entry point."""
+    """Tests for DataFrame.lazy() entry point."""
 
     def test_select_returns_lazy_dataframe(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select()
+        ldf = df.lazy()
         assert isinstance(ldf, LazyDataFrame)
 
     def test_select_all_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select()
+        ldf = df.lazy()
         assert ldf.columns == ["a", "b"]
 
     def test_select_specific_columns_str(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6], "c": [7, 8, 9]})
-        ldf = df.select("a", "c")
+        ldf = df.lazy("a", "c")
         assert ldf.columns == ["a", "c"]
 
     def test_select_specific_columns_col(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select(col("a"), col("b"))
+        ldf = df.lazy(col("a"), col("b"))
         assert ldf.columns == ["a", "b"]
 
     def test_select_mixed_str_and_col(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select("a", col("b"))
+        ldf = df.lazy("a", col("b"))
         assert ldf.columns == ["a", "b"]
 
     def test_select_with_alias(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select(col("a").alias("new_a"))
+        ldf = df.lazy(col("a").alias("new_a"))
         assert ldf.columns == ["new_a"]
 
     def test_select_reorder_columns(self):
         df = pd.DataFrame({"a": [1], "b": [2], "c": [3]})
-        ldf = df.select("c", "a", "b")
+        ldf = df.lazy("c", "a", "b")
         assert ldf.columns == ["c", "a", "b"]
 
     def test_select_duplicate_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select("a", col("a").alias("a_copy"))
+        ldf = df.lazy("a", col("a").alias("a_copy"))
         assert ldf.columns == ["a", "a_copy"]
 
     def test_select_invalid_type(self):
         df = pd.DataFrame({"a": [1]})
         with pytest.raises(TypeError, match="Expected Expr or str"):
-            df.select(123)
+            df.lazy(123)
 
 
 class TestLazyDataFrameProperties:
@@ -68,7 +68,7 @@ class TestLazyDataFrameProperties:
 
     def test_schema(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
-        ldf = df.select()
+        ldf = df.lazy()
         schema = ldf.schema
         assert "a" in schema
         assert "b" in schema
@@ -77,12 +77,12 @@ class TestLazyDataFrameProperties:
 
     def test_columns(self):
         df = pd.DataFrame({"a": [1], "b": [2], "c": [3]})
-        ldf = df.select()
+        ldf = df.lazy()
         assert ldf.columns == ["a", "b", "c"]
 
     def test_repr(self):
         df = pd.DataFrame({"a": [1], "b": [2]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = repr(ldf)
         assert "LazyDataFrame" in result
         assert "columns" in result
@@ -93,23 +93,23 @@ class TestLazyDataFrameSelect:
 
     def test_select_chain(self):
         df = pd.DataFrame({"a": [1], "b": [2], "c": [3]})
-        ldf = df.select().select("a", "b")
+        ldf = df.lazy().select("a", "b")
         assert ldf.columns == ["a", "b"]
 
     def test_select_reduces_columns(self):
         df = pd.DataFrame({"a": [1], "b": [2], "c": [3]})
-        ldf = df.select("a", "b", "c").select("a")
+        ldf = df.lazy("a", "b", "c").select("a")
         assert ldf.columns == ["a"]
 
     def test_select_empty_raises(self):
         df = pd.DataFrame({"a": [1]})
-        ldf = df.select()
+        ldf = df.lazy()
         with pytest.raises(ValueError, match="requires at least one expression"):
             ldf.select()
 
     def test_select_with_alias_chain(self):
         df = pd.DataFrame({"a": [1]})
-        ldf = df.select(col("a").alias("b")).select(col("b").alias("c"))
+        ldf = df.lazy(col("a").alias("b")).select(col("b").alias("c"))
         assert ldf.columns == ["c"]
 
 
@@ -118,13 +118,13 @@ class TestLazyDataFrameFilter:
 
     def test_filter_preserves_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select().filter(col("a") > 1)
+        ldf = df.lazy().filter(col("a") > 1)
         # Filter doesn't change schema
         assert ldf.columns == ["a", "b"]
 
     def test_filter_requires_expr(self):
         df = pd.DataFrame({"a": [1]})
-        ldf = df.select()
+        ldf = df.lazy()
         with pytest.raises(TypeError, match="must be an Expr"):
             ldf.filter("a > 0")
 
@@ -134,38 +134,38 @@ class TestLazyDataFrameExplain:
 
     def test_explain_returns_string(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.explain()
         assert isinstance(result, str)
 
     def test_explain_contains_columns(self):
         df = pd.DataFrame({"a": [1], "b": [2]})
-        ldf = df.select("a", "b")
+        ldf = df.lazy("a", "b")
         result = ldf.explain()
         assert "a" in result
         assert "b" in result
 
     def test_explain_contains_plan(self):
         df = pd.DataFrame({"a": [1]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.explain()
         assert "Plan" in result or "plan" in result.lower()
 
     def test_explain_shows_project(self):
         df = pd.DataFrame({"a": [1], "b": [2]})
-        ldf = df.select("a")
+        ldf = df.lazy("a")
         result = ldf.explain()
         assert "Project" in result
 
     def test_explain_shows_source(self):
         df = pd.DataFrame({"a": [1]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.explain()
         assert "DataFrameSource" in result
 
     def test_explain_text_format(self):
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.explain(format="text")
         assert "=" * 50 in result
         assert "LAZY PANDAS QUERY PLAN" in result
@@ -174,7 +174,7 @@ class TestLazyDataFrameExplain:
 
     def test_explain_tree_format(self):
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.explain(format="tree")
         assert "LAZY PANDAS QUERY PLAN" in result
         assert "Output columns:" in result
@@ -183,7 +183,7 @@ class TestLazyDataFrameExplain:
 
     def test_explain_tree_format_with_children(self):
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
-        ldf = df.select("a")
+        ldf = df.lazy("a")
         result = ldf.explain(format="tree")
         # Should have connector for child node
         assert "└─" in result or "├─" in result
@@ -191,7 +191,7 @@ class TestLazyDataFrameExplain:
     def test_explain_tree_format_join(self):
         df1 = pd.DataFrame({"key": [1, 2], "val": [10, 20]})
         df2 = pd.DataFrame({"key": [1, 2], "other": [100, 200]})
-        ldf = df1.select().join(df2.select(), on="key")
+        ldf = df1.lazy().join(df2.lazy(), on="key")
         result = ldf.explain(format="tree")
         # Join should show both children with proper connectors
         assert "├─" in result
@@ -205,8 +205,8 @@ class TestLazyDataFrameExplain:
 
         # Create deeply nested plan: project -> sort -> join -> (filter, source)
         ldf = (
-            df1.select()
-            .join(df2.select(), on="key")
+            df1.lazy()
+            .join(df2.lazy(), on="key")
             .filter(col("a") > 10)
             .sort("b", descending=True)
         )
@@ -227,7 +227,7 @@ class TestLazyDataFrameExplain:
         import json
 
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.explain(format="json")
         # Should be valid JSON
         parsed = json.loads(result)
@@ -239,7 +239,7 @@ class TestLazyDataFrameExplain:
         import json
 
         df = pd.DataFrame({"a": [1]})
-        ldf = df.select()
+        ldf = df.lazy()
 
         result_opt = json.loads(ldf.explain(format="json", optimized=True))
         assert result_opt["plan_type"] == "optimized"
@@ -251,7 +251,7 @@ class TestLazyDataFrameExplain:
         import json
 
         df = pd.DataFrame({"a": [1]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = json.loads(ldf.explain(format="json"))
         assert "type" in result["plan"]
 
@@ -261,7 +261,7 @@ class TestLazyDataFrameExplain:
         from pandas.lazy import col
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().filter(col("a") > 1)
+        ldf = df.lazy().filter(col("a") > 1)
         result = json.loads(ldf.explain(format="json"))
         assert result["plan"]["type"] == "Filter"
         assert "predicate" in result["plan"]
@@ -271,7 +271,7 @@ class TestLazyDataFrameExplain:
 
         df1 = pd.DataFrame({"key": [1, 2], "val": [10, 20]})
         df2 = pd.DataFrame({"key": [1, 2], "other": [100, 200]})
-        ldf = df1.select().join(df2.select(), on="key")
+        ldf = df1.lazy().join(df2.lazy(), on="key")
         result = json.loads(ldf.explain(format="json"))
         # Find the Join node (may be nested)
         plan = result["plan"]
@@ -287,13 +287,13 @@ class TestLazyDataFrameExplain:
         import pytest
 
         df = pd.DataFrame({"a": [1]})
-        ldf = df.select()
+        ldf = df.lazy()
         with pytest.raises(ValueError, match="Unknown format"):
             ldf.explain(format="invalid")
 
     def test_explain_default_format_is_text(self):
         df = pd.DataFrame({"a": [1]})
-        ldf = df.select()
+        ldf = df.lazy()
         # Default should be text format
         result = ldf.explain()
         assert "=" * 50 in result
@@ -304,14 +304,14 @@ class TestOptimizationCaching:
 
     def test_optimized_plan_starts_as_none(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select()
+        ldf = df.lazy()
         assert ldf._optimized_plan is None
 
     def test_explain_caches_optimized_plan(self):
         from pandas.lazy import col
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().filter(col("a") > 1)
+        ldf = df.lazy().filter(col("a") > 1)
 
         assert ldf._optimized_plan is None
         ldf.explain()
@@ -321,7 +321,7 @@ class TestOptimizationCaching:
         from pandas.lazy import col
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().filter(col("a") > 1)
+        ldf = df.lazy().filter(col("a") > 1)
 
         assert ldf._optimized_plan is None
         ldf.collect()
@@ -331,7 +331,7 @@ class TestOptimizationCaching:
         from pandas.lazy import col
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().filter(col("a") > 1)
+        ldf = df.lazy().filter(col("a") > 1)
 
         # First call caches
         ldf.explain()
@@ -347,7 +347,7 @@ class TestOptimizationCaching:
         from pandas.lazy import col
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().filter(col("a") > 1)
+        ldf = df.lazy().filter(col("a") > 1)
 
         ldf.explain(optimized=False)
         # Should not cache when optimized=False
@@ -357,7 +357,7 @@ class TestOptimizationCaching:
         from pandas.lazy import col
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf1 = df.select().filter(col("a") > 1)
+        ldf1 = df.lazy().filter(col("a") > 1)
         ldf2 = ldf1.filter(col("a") > 2)
 
         # ldf1 and ldf2 are different objects with separate caches
@@ -375,40 +375,40 @@ class TestLazyDataFrameCollect:
 
     def test_collect_returns_dataframe(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.collect()
         assert isinstance(result, pd.DataFrame)
 
     def test_collect_all_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.collect()
         tm.assert_frame_equal(result, df)
 
     def test_collect_subset_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6], "c": [7, 8, 9]})
-        ldf = df.select("a", "c")
+        ldf = df.lazy("a", "c")
         result = ldf.collect()
         expected = df[["a", "c"]]
         tm.assert_frame_equal(result, expected)
 
     def test_collect_reordered_columns(self):
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4], "c": [5, 6]})
-        ldf = df.select("c", "a", "b")
+        ldf = df.lazy("c", "a", "b")
         result = ldf.collect()
         expected = df[["c", "a", "b"]]
         tm.assert_frame_equal(result, expected)
 
     def test_collect_with_alias(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select(col("a").alias("new_a"))
+        ldf = df.lazy(col("a").alias("new_a"))
         result = ldf.collect()
         expected = pd.DataFrame({"new_a": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
     def test_collect_chained_select(self):
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4], "c": [5, 6]})
-        ldf = df.select("a", "b", "c").select("a", "b")
+        ldf = df.lazy("a", "b", "c").select("a", "b")
         result = ldf.collect()
         expected = df[["a", "b"]]
         tm.assert_frame_equal(result, expected)
@@ -421,7 +421,7 @@ class TestLazyDataFrameCollect:
                 "str_col": ["a", "b", "c"],
             }
         )
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.collect()
         assert result["int_col"].dtype == df["int_col"].dtype
         assert result["float_col"].dtype == df["float_col"].dtype
@@ -429,20 +429,20 @@ class TestLazyDataFrameCollect:
 
     def test_collect_empty_dataframe(self):
         df = pd.DataFrame({"a": [], "b": []})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.collect()
         tm.assert_frame_equal(result, df)
 
     def test_collect_single_row(self):
         df = pd.DataFrame({"a": [42], "b": ["hello"]})
-        ldf = df.select()
+        ldf = df.lazy()
         result = ldf.collect()
         tm.assert_frame_equal(result, df)
 
     def test_collect_does_not_modify_source(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
         original = df.copy()
-        ldf = df.select()
+        ldf = df.lazy()
         _ = ldf.collect()
         tm.assert_frame_equal(df, original)
 
@@ -461,14 +461,14 @@ class TestLazyDataFrameIntegration:
         )
 
         # Enter lazy mode, select columns, collect
-        result = df.select("name", "age").collect()
+        result = df.lazy("name", "age").collect()
 
         expected = df[["name", "age"]]
         tm.assert_frame_equal(result, expected)
 
     def test_explain_then_collect(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select("a")
+        ldf = df.lazy("a")
 
         # explain() shouldn't affect collect()
         explain_result = ldf.explain()
@@ -480,7 +480,7 @@ class TestLazyDataFrameIntegration:
 
     def test_multiple_collects(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select()
+        ldf = df.lazy()
 
         # Multiple collects should return same result
         result1 = ldf.collect()
@@ -490,7 +490,7 @@ class TestLazyDataFrameIntegration:
     def test_rename_column_workflow(self):
         df = pd.DataFrame({"old_name": [1, 2, 3]})
 
-        result = df.select(col("old_name").alias("new_name")).collect()
+        result = df.lazy(col("old_name").alias("new_name")).collect()
 
         expected = pd.DataFrame({"new_name": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
@@ -501,44 +501,44 @@ class TestLazyDataFrameArithmetic:
 
     def test_add_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        result = df.select((col("a") + col("b")).alias("sum")).collect()
+        result = df.lazy((col("a") + col("b")).alias("sum")).collect()
         expected = pd.DataFrame({"sum": [5, 7, 9]})
         tm.assert_frame_equal(result, expected)
 
     def test_add_literal(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select((col("a") + 10).alias("plus_ten")).collect()
+        result = df.lazy((col("a") + 10).alias("plus_ten")).collect()
         expected = pd.DataFrame({"plus_ten": [11, 12, 13]})
         tm.assert_frame_equal(result, expected)
 
     def test_subtract(self):
         df = pd.DataFrame({"a": [10, 20, 30], "b": [1, 2, 3]})
-        result = df.select((col("a") - col("b")).alias("diff")).collect()
+        result = df.lazy((col("a") - col("b")).alias("diff")).collect()
         expected = pd.DataFrame({"diff": [9, 18, 27]})
         tm.assert_frame_equal(result, expected)
 
     def test_multiply(self):
         df = pd.DataFrame({"price": [10.0, 20.0, 30.0], "qty": [2, 3, 4]})
-        result = df.select((col("price") * col("qty")).alias("total")).collect()
+        result = df.lazy((col("price") * col("qty")).alias("total")).collect()
         expected = pd.DataFrame({"total": [20.0, 60.0, 120.0]})
         tm.assert_frame_equal(result, expected)
 
     def test_divide(self):
         df = pd.DataFrame({"a": [10, 20, 30], "b": [2, 4, 5]})
-        result = df.select((col("a") / col("b")).alias("ratio")).collect()
+        result = df.lazy((col("a") / col("b")).alias("ratio")).collect()
         expected = pd.DataFrame({"ratio": [5.0, 5.0, 6.0]})
         tm.assert_frame_equal(result, expected)
 
     def test_negate(self):
         df = pd.DataFrame({"a": [1, -2, 3]})
-        result = df.select((-col("a")).alias("neg")).collect()
+        result = df.lazy((-col("a")).alias("neg")).collect()
         expected = pd.DataFrame({"neg": [-1, 2, -3]})
         tm.assert_frame_equal(result, expected)
 
     def test_chained_arithmetic(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
         # (a + b) * 2
-        result = df.select(((col("a") + col("b")) * 2).alias("result")).collect()
+        result = df.lazy(((col("a") + col("b")) * 2).alias("result")).collect()
         expected = pd.DataFrame({"result": [10, 14, 18]})
         tm.assert_frame_equal(result, expected)
 
@@ -548,38 +548,38 @@ class TestLazyDataFrameFilterExecution:
 
     def test_filter_greater(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        result = df.select().filter(col("a") > 2).collect()
+        result = df.lazy().filter(col("a") > 2).collect()
         expected = pd.DataFrame({"a": [3, 4, 5]})
         tm.assert_frame_equal(result, expected)
 
     def test_filter_equal(self):
         df = pd.DataFrame({"s": ["x", "y", "x", "z", "x"]})
-        result = df.select().filter(col("s") == "x").collect()
+        result = df.lazy().filter(col("s") == "x").collect()
         expected = pd.DataFrame({"s": ["x", "x", "x"]})
         tm.assert_frame_equal(result, expected)
 
     def test_filter_with_and(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [5, 4, 3, 2, 1]})
-        result = df.select().filter((col("a") > 2) & (col("b") < 4)).collect()
+        result = df.lazy().filter((col("a") > 2) & (col("b") < 4)).collect()
         # a > 2: [F, F, T, T, T], b < 4: [F, F, T, T, T] -> AND: [F, F, T, T, T]
         expected = pd.DataFrame({"a": [3, 4, 5], "b": [3, 2, 1]})
         tm.assert_frame_equal(result, expected)
 
     def test_filter_with_or(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        result = df.select().filter((col("a") < 2) | (col("a") > 4)).collect()
+        result = df.lazy().filter((col("a") < 2) | (col("a") > 4)).collect()
         expected = pd.DataFrame({"a": [1, 5]})
         tm.assert_frame_equal(result, expected)
 
     def test_filter_preserves_multiple_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"], "c": [1.1, 2.2, 3.3]})
-        result = df.select().filter(col("a") >= 2).collect()
+        result = df.lazy().filter(col("a") >= 2).collect()
         expected = pd.DataFrame({"a": [2, 3], "b": ["y", "z"], "c": [2.2, 3.3]})
         tm.assert_frame_equal(result, expected)
 
     def test_filter_then_select(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
-        result = df.select().filter(col("a") > 2).select("b").collect()
+        result = df.lazy().filter(col("a") > 2).select("b").collect()
         expected = pd.DataFrame({"b": [30, 40, 50]})
         tm.assert_frame_equal(result, expected)
 
@@ -589,14 +589,14 @@ class TestLazyDataFrameWithColumns:
 
     def test_add_computed_column(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        result = df.select().with_columns((col("a") + col("b")).alias("sum")).collect()
+        result = df.lazy().with_columns((col("a") + col("b")).alias("sum")).collect()
         expected = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6], "sum": [5, 7, 9]})
         tm.assert_frame_equal(result, expected)
 
     def test_add_multiple_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns(
                 (col("a") + col("b")).alias("sum"),
                 (col("a") * col("b")).alias("product"),
@@ -611,7 +611,7 @@ class TestLazyDataFrameWithColumns:
     def test_replace_column(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns((col("a") * 2).alias("a"))  # Replace "a"
             .collect()
         )
@@ -621,12 +621,12 @@ class TestLazyDataFrameWithColumns:
     def test_with_columns_requires_alias(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
         with pytest.raises(ValueError, match="requires .alias"):
-            df.select().with_columns(col("a") + 1).collect()
+            df.lazy().with_columns(col("a") + 1).collect()
 
     def test_with_columns_empty_raises(self):
         df = pd.DataFrame({"a": [1]})
         with pytest.raises(ValueError, match="requires at least one"):
-            df.select().with_columns()
+            df.lazy().with_columns()
 
 
 class TestLazyDataFrameComplexWorkflows:
@@ -641,7 +641,7 @@ class TestLazyDataFrameComplexWorkflows:
             }
         )
         result = (
-            df.select()
+            df.lazy()
             .filter(col("qty") >= 2)
             .with_columns((col("price") * col("qty")).alias("subtotal"))
             .select("qty", "subtotal")
@@ -653,7 +653,7 @@ class TestLazyDataFrameComplexWorkflows:
     def test_compute_then_filter(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
         result = (
-            df.select()
+            df.lazy()
             .with_columns((col("a") + col("b")).alias("sum"))
             .filter(col("sum") > 30)
             .collect()
@@ -665,9 +665,7 @@ class TestLazyDataFrameComplexWorkflows:
 
     def test_boolean_column_creation(self):
         df = pd.DataFrame({"value": [10, 20, 30, 40, 50]})
-        result = (
-            df.select().with_columns((col("value") > 25).alias("is_high")).collect()
-        )
+        result = df.lazy().with_columns((col("value") > 25).alias("is_high")).collect()
         expected = pd.DataFrame(
             {"value": [10, 20, 30, 40, 50], "is_high": [False, False, True, True, True]}
         )
@@ -682,7 +680,7 @@ class TestScalarProjection:
         from pandas.lazy import lit
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select(lit(1).alias("one")).collect()
+        result = df.lazy(lit(1).alias("one")).collect()
         assert len(result) == 3
         assert list(result["one"]) == [1, 1, 1]
 
@@ -690,15 +688,15 @@ class TestScalarProjection:
         from pandas.lazy import lit
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        eager = df.select(lit(1).alias("one")).collect()
-        physical = df.select(lit(1).alias("one")).collect(use_physical_planner=True)
+        eager = df.lazy(lit(1).alias("one")).collect()
+        physical = df.lazy(lit(1).alias("one")).collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, physical, check_dtype=False)
 
     def test_mixed_scalar_and_column_projection(self):
         from pandas.lazy import lit
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select(col("a"), lit("x").alias("tag")).collect()
+        result = df.lazy(col("a"), lit("x").alias("tag")).collect()
         assert list(result["a"]) == [1, 2, 3]
         assert list(result["tag"]) == ["x", "x", "x"]
 
@@ -712,7 +710,7 @@ class TestConcatValidation:
         df1 = pd.DataFrame({"a": [1, 2]})
         df2 = pd.DataFrame({"b": [3, 4]})
         with pytest.raises(ValueError, match="incompatible columns"):
-            concat([df1.select("a"), df2.select("b")])
+            concat([df1.lazy("a"), df2.lazy("b")])
 
     def test_concat_partial_overlap_raises(self):
         from pandas.lazy import concat
@@ -720,14 +718,14 @@ class TestConcatValidation:
         df1 = pd.DataFrame({"a": [1], "b": [2]})
         df2 = pd.DataFrame({"a": [3], "c": [4]})
         with pytest.raises(ValueError, match="incompatible columns"):
-            concat([df1.select(), df2.select()])
+            concat([df1.lazy(), df2.lazy()])
 
     def test_concat_compatible_schemas_ok(self):
         from pandas.lazy import concat
 
         df1 = pd.DataFrame({"a": [1, 2]})
         df2 = pd.DataFrame({"a": [3, 4]})
-        result = concat([df1.select(), df2.select()]).collect()
+        result = concat([df1.lazy(), df2.lazy()]).collect()
         assert list(result["a"]) == [1, 2, 3, 4]
 
 
@@ -737,38 +735,38 @@ class TestTrivialSliceFastPath:
 
     def test_head_matches_eager(self):
         df = pd.DataFrame({"a": range(100), "b": range(100, 200)})
-        result = df.select().head(5).collect()
+        result = df.lazy().head(5).collect()
         tm.assert_frame_equal(result, df.head(5).reset_index(drop=True))
 
     def test_tail_and_offset(self):
         df = pd.DataFrame({"a": range(100)})
         tm.assert_frame_equal(
-            df.select().tail(4).collect(), df.tail(4).reset_index(drop=True)
+            df.lazy().tail(4).collect(), df.tail(4).reset_index(drop=True)
         )
 
     def test_column_selection_and_rename(self):
         df = pd.DataFrame({"a": range(10), "b": range(10, 20)})
-        result = df.select("b", "a").head(3).collect()
+        result = df.lazy("b", "a").head(3).collect()
         tm.assert_frame_equal(result, df[["b", "a"]].head(3).reset_index(drop=True))
-        renamed = df.select(col("a").alias("x")).head(2).collect()
+        renamed = df.lazy(col("a").alias("x")).head(2).collect()
         assert list(renamed.columns) == ["x"]
         assert list(renamed["x"]) == [0, 1]
 
     def test_preserve_index_keeps_labels(self):
         df = pd.DataFrame({"a": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="i"))
-        result = df.select().head(2).collect(preserve_index=True)
+        result = df.lazy().head(2).collect(preserve_index=True)
         assert list(result.index) == [10, 20]
 
     def test_non_trivial_plans_not_fast_pathed(self):
         # Filters change row membership; the fast path must decline
         df = pd.DataFrame({"a": range(100)})
-        result = df.select().filter(col("a") > 50).head(5).collect()
+        result = df.lazy().filter(col("a") > 50).head(5).collect()
         assert list(result["a"]) == [51, 52, 53, 54, 55]
 
     def test_source_not_mutated_by_result(self):
         # CoW: mutating the sliced result must not touch the source
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select().head(2).collect()
+        result = df.lazy().head(2).collect()
         result.loc[0, "a"] = 999
         assert df.loc[0, "a"] == 1
 
@@ -785,55 +783,55 @@ class TestManipulationVerbs:
         return ldf.collect(use_physical_planner=True)
 
     def test_rename(self):
-        out = self.c(self._df().select().rename({"a": "A", "s": "S"}))
+        out = self.c(self._df().lazy().rename({"a": "A", "s": "S"}))
         assert list(out.columns) == ["A", "b", "S"]
 
     def test_rename_unknown_raises(self):
         with pytest.raises(ValueError, match="unknown columns"):
-            self._df().select().rename({"zzz": "x"})
+            self._df().lazy().rename({"zzz": "x"})
 
     def test_drop(self):
-        out = self.c(self._df().select().drop("s"))
+        out = self.c(self._df().lazy().drop("s"))
         assert list(out.columns) == ["a", "b"]
 
     def test_drop_all_raises(self):
         with pytest.raises(ValueError, match="cannot drop all"):
-            self._df().select().drop("a", "b", "s")
+            self._df().lazy().drop("a", "b", "s")
 
     def test_drop_nulls_all_and_subset(self):
-        assert len(self.c(self._df().select().drop_nulls())) == 3
-        assert len(self.c(self._df().select().drop_nulls("b"))) == 4
+        assert len(self.c(self._df().lazy().drop_nulls())) == 3
+        assert len(self.c(self._df().lazy().drop_nulls("b"))) == 4
 
     def test_fill_null(self):
-        out = self.c(self._df().select(col("a")).fill_null(0))
+        out = self.c(self._df().lazy(col("a")).fill_null(0))
         assert out["a"].tolist() == [1.0, 2.0, 3.0, 0.0]
 
     def test_cast(self):
-        out = self.c(self._df().select().cast({"a": "float64"}))
+        out = self.c(self._df().lazy().cast({"a": "float64"}))
         assert str(out["a"].dtype) == "float64"
 
     def test_pipe(self):
-        out = self.c(self._df().select().pipe(lambda d: d.filter(col("b") > 4)))
+        out = self.c(self._df().lazy().pipe(lambda d: d.filter(col("b") > 4)))
         assert len(out) == 3
 
     def test_frame_aggregations_match_eager(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4.0, 5.0, 6.0]})
         for method in ("sum", "mean", "min", "max", "std", "var", "median", "count"):
-            out = self.c(getattr(df.select(), method)())
+            out = self.c(getattr(df.lazy(), method)())
             assert len(out) == 1
             for c in ("a", "b"):
                 expected = getattr(df[c], method)()
                 assert out[c].iloc[0] == pytest.approx(expected)
 
     def test_min_max_count_include_strings(self):
-        out = self.c(self._df().select().max())
+        out = self.c(self._df().lazy().max())
         assert out["s"].iloc[0] == "z"  # lexical max
-        assert self.c(self._df().select().count())["a"].iloc[0] == 3  # null excluded
+        assert self.c(self._df().lazy().count())["a"].iloc[0] == 3  # null excluded
 
     def test_unpivot(self):
         wide = pd.DataFrame({"id": [1, 2], "q1": [10, 20], "q2": [30, 40]})
         out = (
-            self.c(wide.select().unpivot(on=["q1", "q2"], index=["id"]))
+            self.c(wide.lazy().unpivot(on=["q1", "q2"], index=["id"]))
             .sort_values(["id", "variable"])
             .reset_index(drop=True)
         )
@@ -841,7 +839,7 @@ class TestManipulationVerbs:
         assert out.shape == (4, 3)
         assert out["value"].tolist() == [10, 30, 20, 40]
         # melt is an alias.
-        assert self._df().select().melt.__func__ is type(self._df().select()).unpivot
+        assert self._df().lazy().melt.__func__ is type(self._df().lazy()).unpivot
 
 
 class TestSchemaCollisionValidation:
@@ -851,19 +849,19 @@ class TestSchemaCollisionValidation:
     def test_duplicate_aggregate_alias_raises(self):
         df = pd.DataFrame({"g": [1, 1, 2], "v": [1, 2, 3], "w": [10, 20, 30]})
         with pytest.raises(ValueError, match="Duplicate output column name 'x'"):
-            df.select().group_by("g").agg(
+            df.lazy().group_by("g").agg(
                 col("v").sum().alias("x"), col("w").sum().alias("x")
             ).collect()
 
     def test_aggregate_alias_matching_group_key_raises(self):
         df = pd.DataFrame({"g": [1, 1, 2], "v": [1, 2, 3]})
         with pytest.raises(ValueError, match="Duplicate output column name 'g'"):
-            df.select().group_by("g").agg(col("v").sum().alias("g")).collect()
+            df.lazy().group_by("g").agg(col("v").sum().alias("g")).collect()
 
     def test_distinct_aggregate_names_ok(self):
         df = pd.DataFrame({"g": [1, 1, 2], "v": [1, 2, 3], "w": [10, 20, 30]})
         out = (
-            df.select()
+            df.lazy()
             .group_by("g")
             .agg(col("v").sum().alias("vs"), col("w").sum().alias("ws"))
             .collect()
@@ -877,13 +875,13 @@ class TestSchemaCollisionValidation:
         right = pd.DataFrame({"k": [1], "a": [1]})
         # Generated suffix a_x collides with an existing a_x; pandas raises.
         with pytest.raises(MergeError, match="duplicate columns"):
-            left.select().join(right.select(), on="k").schema
+            left.lazy().join(right.lazy(), on="k").schema
 
     def test_join_asymmetric_on_schema_matches_pandas(self):
         left = pd.DataFrame({"k": [1], "x": [5]})
         right = pd.DataFrame({"y": [1], "k": [9]})
         lazy_cols = list(
-            left.select().join(right.select(), left_on="k", right_on="y").schema.names
+            left.lazy().join(right.lazy(), left_on="k", right_on="y").schema.names
         )
         pandas_cols = list(left.merge(right, left_on="k", right_on="y").columns)
         assert lazy_cols == pandas_cols
@@ -893,13 +891,13 @@ class TestSchemaCollisionValidation:
         d.index = pd.Index([100, 200, 300], name="a")
         # Index name 'a' collides with column 'a'; pandas raises on insert.
         with pytest.raises(ValueError, match="cannot insert a, already exists"):
-            d.select().reset_index().collect()
+            d.lazy().reset_index().collect()
         with pytest.raises(ValueError, match="cannot insert a, already exists"):
-            d.select().reset_index().collect(use_physical_planner=True)
+            d.lazy().reset_index().collect(use_physical_planner=True)
 
     def test_reset_index_no_collision_ok(self):
         d = pd.DataFrame({"a": [1, 2], "b": [3, 4]}).set_index("a")
-        out = d.select().reset_index().collect(use_physical_planner=True)
+        out = d.lazy().reset_index().collect(use_physical_planner=True)
         assert list(out.columns) == ["a", "b"]
 
 
@@ -910,19 +908,19 @@ class TestValidationParity:
     def test_non_boolean_filter_predicate_raises(self):
         df = pd.DataFrame({"a": [2, 0, 1]})
         with pytest.raises(TypeError, match="boolean expression"):
-            df.select().filter(col("a"))
+            df.lazy().filter(col("a"))
 
     def test_boolean_filter_predicate_ok(self):
         df = pd.DataFrame({"a": [2, 0, 1]})
-        out = df.select().filter(col("a") > 0).collect()
+        out = df.lazy().filter(col("a") > 0).collect()
         assert out["a"].tolist() == [2, 1]
 
     def test_set_index_missing_key_raises_eager_and_physical(self):
         d = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
         with pytest.raises(KeyError, match="None of .* are in the columns"):
-            d.select().set_index("nope").collect()
+            d.lazy().set_index("nope").collect()
         with pytest.raises(KeyError, match="None of .* are in the columns"):
-            d.select().set_index("nope").collect(use_physical_planner=True)
+            d.lazy().set_index("nope").collect(use_physical_planner=True)
 
     def test_cross_join_with_on_raises(self):
         from pandas.errors import MergeError
@@ -930,12 +928,12 @@ class TestValidationParity:
         left = pd.DataFrame({"k": [1, 2], "x": [10, 20]})
         right = pd.DataFrame({"k": [1, 2], "y": [30, 40]})
         with pytest.raises(MergeError, match="cross"):
-            left.select().join(right.select(), how="cross", on="k")
+            left.lazy().join(right.lazy(), how="cross", on="k")
 
     def test_cross_join_without_keys_ok(self):
         left = pd.DataFrame({"k": [1, 2], "x": [10, 20]})
         right = pd.DataFrame({"j": [1, 2], "y": [30, 40]})
-        out = left.select().join(right.select(), how="cross").collect()
+        out = left.lazy().join(right.lazy(), how="cross").collect()
         assert len(out) == 4
 
     def test_reserved_index_prefix_column_raises(self):
@@ -943,11 +941,11 @@ class TestValidationParity:
         # silently dropped by the physical engine; reject it at construction.
         df = pd.DataFrame({"__index__": [1, 2], "__index_payload": [3, 4], "x": [5, 6]})
         with pytest.raises(NotImplementedError, match="reserves the '__index'"):
-            df.select()
+            df.lazy()
 
     def test_normal_columns_not_flagged_as_reserved(self):
         df = pd.DataFrame({"index": [1, 2], "idx": [3, 4], "a": [5, 6]})
-        assert df.select().columns == ["index", "idx", "a"]
+        assert df.lazy().columns == ["index", "idx", "a"]
 
 
 class TestFilterPredicateInference:
@@ -956,10 +954,10 @@ class TestFilterPredicateInference:
 
     def test_isin_string_filter_ok(self):
         df = pd.DataFrame({"c": ["13", "30", "31", "99"]})
-        out = df.select().filter(col("c").isin(["13", "31"])).collect()
+        out = df.lazy().filter(col("c").isin(["13", "31"])).collect()
         assert out["c"].tolist() == ["13", "31"]
 
     def test_isin_numeric_filter_ok(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4]})
-        out = df.select().filter(col("a").isin([2, 4])).collect()
+        out = df.lazy().filter(col("a").isin([2, 4])).collect()
         assert out["a"].tolist() == [2, 4]

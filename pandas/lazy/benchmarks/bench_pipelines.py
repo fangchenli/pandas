@@ -39,7 +39,7 @@ def lazy_pipeline_filter_compute_filter(
     """Lazy: Filter by region, compute total, filter by amount."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     # Step 1: Filter by region
     lf = lf.filter(col("region") == "North")
     # Step 2: Compute total price
@@ -72,7 +72,7 @@ def lazy_pipeline_complex_filter(
     """Lazy: Complex filter with multiple conditions."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     condition = (
         ((col("region") == "North") & (col("category") == "Electronics"))
         | ((col("region") == "South") & (col("unit_price") > 200))
@@ -104,7 +104,7 @@ def lazy_pipeline_multi_compute(
     """Lazy: Compute multiple derived columns."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     gross = col("quantity") * col("unit_price")
     discount_amt = gross * col("discount")
     net = gross - discount_amt
@@ -144,7 +144,7 @@ def lazy_pipeline_filter_select_compute(
     """Lazy: Filter, select columns, then compute."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("year") == 2024)
     lf = lf.select("region", "category", "quantity", "unit_price", "discount")
     lf = lf.with_columns(
@@ -179,7 +179,7 @@ def lazy_pipeline_string_ops(
     """Lazy: String operations with filtering."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns(
         col("region").str.upper().alias("region_upper"),
         col("category").str.startswith("E").alias("is_e_category"),
@@ -212,7 +212,7 @@ def lazy_pipeline_sequential_filters(
     """Lazy: Multiple sequential filters (fusion opportunity)."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("region") == "North")
     lf = lf.filter(col("year") == 2024)
     lf = lf.filter(col("quantity") > 20)
@@ -238,7 +238,7 @@ def lazy_pipeline_wide_to_narrow(
     """Lazy: Filter wide DataFrame, select few columns (projection pushdown)."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("filter_col") > 0.5)
     lf = lf.select("col_0", "col_1", "col_2")
     return lf.collect(use_physical_planner=use_physical_planner)

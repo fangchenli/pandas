@@ -94,7 +94,7 @@ class LazyDataFrame:
     only when collect() is called. It supports method chaining for building
     complex queries.
 
-    LazyDataFrame should not be instantiated directly. Use DataFrame.select()
+    LazyDataFrame should not be instantiated directly. Use DataFrame.lazy()
     to enter lazy mode.
 
     Examples
@@ -102,7 +102,7 @@ class LazyDataFrame:
     >>> import pandas as pd
     >>> from pandas.lazy import col
     >>> df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-    >>> ldf = df.select()  # Enter lazy mode
+    >>> ldf = df.lazy()  # Enter lazy mode
     >>> ldf.columns
     ['a', 'b']
     >>> result = ldf.collect()  # Execute and return DataFrame
@@ -114,7 +114,7 @@ class LazyDataFrame:
         """
         Initialize a LazyDataFrame.
 
-        This constructor is internal. Use DataFrame.select() to create
+        This constructor is internal. Use DataFrame.lazy() to create
         LazyDataFrame instances.
 
         Parameters
@@ -351,13 +351,13 @@ class LazyDataFrame:
 
         Examples
         --------
-        >>> df.select().with_row_index().collect()
+        >>> df.lazy().with_row_index().collect()
            index  a  b
         0      0  1  4
         1      1  2  5
         2      2  3  6
 
-        >>> df.select().with_row_index("row_num", offset=1).collect()
+        >>> df.lazy().with_row_index("row_num", offset=1).collect()
            row_num  a  b
         0        1  1  4
         1        2  2  5
@@ -402,7 +402,7 @@ class LazyDataFrame:
         Examples
         --------
         >>> df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        >>> df.select().set_index("a").collect()
+        >>> df.lazy().set_index("a").collect()
            b
         a
         1  4
@@ -444,13 +444,13 @@ class LazyDataFrame:
         >>> df = pd.DataFrame(
         ...     {"a": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="idx")
         ... )
-        >>> df.select().reset_index().collect()
+        >>> df.lazy().reset_index().collect()
            idx  a
         0   10  1
         1   20  2
         2   30  3
 
-        >>> df.select().reset_index(drop=True).collect()
+        >>> df.lazy().reset_index(drop=True).collect()
            a
         0  1
         1  2
@@ -2449,7 +2449,7 @@ def concat(dfs: list[LazyDataFrame] | tuple[LazyDataFrame, ...]) -> LazyDataFram
     >>> df1 = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
     >>> df2 = pd.DataFrame({"a": [5, 6], "b": [7, 8]})
     >>> from pandas.lazy import concat
-    >>> lf = concat([df1.select(), df2.select()])
+    >>> lf = concat([df1.lazy(), df2.lazy()])
     >>> result = lf.collect()
     >>> result
        a  b

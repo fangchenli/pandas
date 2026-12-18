@@ -64,7 +64,7 @@ def make_tables(sf: float):
 
 
 def _lp(df):
-    return df.select()
+    return df.lazy()
 
 
 def _time(build, warm=1, runs=3):

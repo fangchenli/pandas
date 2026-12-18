@@ -100,7 +100,7 @@ class TestBuildProjectLineage:
 
     def test_pass_through_columns(self):
         df = pd.DataFrame({"a": [1], "b": [2]})
-        ldf = df.select("a", "b")
+        ldf = df.lazy("a", "b")
         plan = ldf._plan
         assert isinstance(plan, Project)
 
@@ -112,7 +112,7 @@ class TestBuildProjectLineage:
 
     def test_computed_column(self):
         df = pd.DataFrame({"x": [1, 2], "y": [3, 4]})
-        ldf = df.select("x", (col("x") + col("y")).alias("sum"))
+        ldf = df.lazy("x", (col("x") + col("y")).alias("sum"))
         plan = ldf._plan
         assert isinstance(plan, Project)
 
@@ -122,7 +122,7 @@ class TestBuildProjectLineage:
 
     def test_renamed_column(self):
         df = pd.DataFrame({"original": [1, 2, 3]})
-        ldf = df.select(col("original").alias("renamed"))
+        ldf = df.lazy(col("original").alias("renamed"))
         plan = ldf._plan
         assert isinstance(plan, Project)
 
@@ -137,7 +137,7 @@ class TestCanPushPredicateThroughProject:
 
     def test_can_push_pass_through(self):
         df = pd.DataFrame({"a": [1], "b": [2]})
-        ldf = df.select("a", "b")
+        ldf = df.lazy("a", "b")
         lineage = build_project_lineage(ldf._plan)
 
         can_push, mapping = can_push_predicate_through_project({"a"}, lineage)
@@ -146,7 +146,7 @@ class TestCanPushPredicateThroughProject:
 
     def test_can_push_renamed(self):
         df = pd.DataFrame({"original": [1, 2, 3]})
-        ldf = df.select(col("original").alias("renamed"))
+        ldf = df.lazy(col("original").alias("renamed"))
         lineage = build_project_lineage(ldf._plan)
 
         can_push, mapping = can_push_predicate_through_project({"renamed"}, lineage)
@@ -155,7 +155,7 @@ class TestCanPushPredicateThroughProject:
 
     def test_cannot_push_computed(self):
         df = pd.DataFrame({"x": [1, 2], "y": [3, 4]})
-        ldf = df.select("x", (col("x") + col("y")).alias("sum"))
+        ldf = df.lazy("x", (col("x") + col("y")).alias("sum"))
         lineage = build_project_lineage(ldf._plan)
 
         can_push, _ = can_push_predicate_through_project({"sum"}, lineage)
@@ -163,7 +163,7 @@ class TestCanPushPredicateThroughProject:
 
     def test_mixed_pushable_and_not(self):
         df = pd.DataFrame({"x": [1, 2], "y": [3, 4]})
-        ldf = df.select("x", (col("x") + col("y")).alias("sum"))
+        ldf = df.lazy("x", (col("x") + col("y")).alias("sum"))
         lineage = build_project_lineage(ldf._plan)
 
         # "x" is pushable but "sum" is not - cannot push whole predicate
@@ -176,7 +176,7 @@ class TestFilterFusion:
 
     def test_combines_consecutive_filters(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        ldf = df.select().filter(col("a") > 1).filter(col("a") < 5)
+        ldf = df.lazy().filter(col("a") > 1).filter(col("a") < 5)
 
         # Before optimization: Filter(Filter(...))
         original_plan = ldf._plan
@@ -195,9 +195,7 @@ class TestFilterFusion:
 
     def test_three_consecutive_filters(self):
         df = pd.DataFrame({"a": range(10)})
-        ldf = (
-            df.select().filter(col("a") > 1).filter(col("a") < 8).filter(col("a") != 5)
-        )
+        ldf = df.lazy().filter(col("a") > 1).filter(col("a") < 8).filter(col("a") != 5)
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [2, 3, 4, 6, 7]})
@@ -209,7 +207,7 @@ class TestPredicatePushdown:
 
     def test_pushes_filter_through_project(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select("a", "b").filter(col("a") > 1)
+        ldf = df.lazy("a", "b").filter(col("a") > 1)
 
         # Filter should be pushed below Project
         optimized_plan = Optimizer([PredicatePushdown()]).optimize(ldf._plan)
@@ -223,7 +221,7 @@ class TestPredicatePushdown:
 
     def test_pushes_filter_on_renamed_column(self):
         df = pd.DataFrame({"original": [1, 2, 3, 4, 5]})
-        ldf = df.select(col("original").alias("renamed")).filter(col("renamed") > 2)
+        ldf = df.lazy(col("original").alias("renamed")).filter(col("renamed") > 2)
 
         result = ldf.collect()
         expected = pd.DataFrame({"renamed": [3, 4, 5]})
@@ -231,7 +229,7 @@ class TestPredicatePushdown:
 
     def test_does_not_push_filter_on_computed_column(self):
         df = pd.DataFrame({"x": [1, 2, 3, 4, 5]})
-        ldf = df.select("x", (col("x") * 2).alias("doubled")).filter(col("doubled") > 4)
+        ldf = df.lazy("x", (col("x") * 2).alias("doubled")).filter(col("doubled") > 4)
 
         # Filter on "doubled" cannot be pushed because it's computed
         result = ldf.collect()
@@ -241,7 +239,7 @@ class TestPredicatePushdown:
     def test_does_not_push_filter_below_aggregate(self):
         df = pd.DataFrame({"cat": ["A", "A", "B"], "val": [1, 2, 3]})
         ldf = (
-            df.select()
+            df.lazy()
             .group_by("cat")
             .agg(col("val").sum().alias("total"))
             .filter(col("total") > 2)
@@ -253,7 +251,7 @@ class TestPredicatePushdown:
 
     def test_pushes_filter_through_sort(self):
         df = pd.DataFrame({"a": [3, 1, 2, 5, 4]})
-        ldf = df.select().sort("a").filter(col("a") > 2)
+        ldf = df.lazy().sort("a").filter(col("a") > 2)
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [3, 4, 5]})
@@ -261,7 +259,7 @@ class TestPredicatePushdown:
 
     def test_does_not_push_filter_below_limit(self):
         df = pd.DataFrame({"a": [5, 1, 4, 2, 3]})
-        ldf = df.select().limit(3).filter(col("a") > 2)
+        ldf = df.lazy().limit(3).filter(col("a") > 2)
 
         # Filter should NOT be pushed below limit
         # First 3 rows are [5, 1, 4], then filter keeps [5, 4]
@@ -275,7 +273,7 @@ class TestProjectionPruning:
 
     def test_removes_unused_columns(self):
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4], "c": [5, 6]})
-        ldf = df.select("a", "b", "c").select("a")
+        ldf = df.lazy("a", "b", "c").select("a")
 
         # After optimization, intermediate Project should only keep "a"
         result = ldf.collect()
@@ -284,7 +282,7 @@ class TestProjectionPruning:
 
     def test_preserves_filter_columns(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select("a", "b").filter(col("b") > 4).select("a")
+        ldf = df.lazy("a", "b").filter(col("b") > 4).select("a")
 
         # "b" needed for filter even though not in output
         result = ldf.collect()
@@ -293,7 +291,7 @@ class TestProjectionPruning:
 
     def test_preserves_sort_columns(self):
         df = pd.DataFrame({"a": [3, 1, 2], "b": [30, 10, 20]})
-        ldf = df.select("a", "b").sort("b").select("a")
+        ldf = df.lazy("a", "b").sort("b").select("a")
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3]})
@@ -305,7 +303,7 @@ class TestLimitPushdown:
 
     def test_pushes_limit_through_project(self):
         df = pd.DataFrame({"a": range(10), "b": range(10, 20)})
-        ldf = df.select("a", "b").select("a").limit(5)
+        ldf = df.lazy("a", "b").select("a").limit(5)
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [0, 1, 2, 3, 4]})
@@ -313,7 +311,7 @@ class TestLimitPushdown:
 
     def test_combines_consecutive_limits(self):
         df = pd.DataFrame({"a": range(10)})
-        ldf = df.select().limit(7).limit(5)
+        ldf = df.lazy().limit(7).limit(5)
 
         # Should take min(7, 5) = 5
         result = ldf.collect()
@@ -321,7 +319,7 @@ class TestLimitPushdown:
 
     def test_does_not_push_limit_below_filter(self):
         df = pd.DataFrame({"a": range(10)})
-        ldf = df.select().filter(col("a") > 5).limit(2)
+        ldf = df.lazy().filter(col("a") > 5).limit(2)
 
         # Filter first (keep 6,7,8,9), then limit to 2
         result = ldf.collect()
@@ -330,7 +328,7 @@ class TestLimitPushdown:
 
     def test_does_not_push_limit_below_sort(self):
         df = pd.DataFrame({"a": [5, 1, 3, 2, 4]})
-        ldf = df.select().sort("a").limit(3)
+        ldf = df.lazy().sort("a").limit(3)
 
         # Sort first, then limit
         result = ldf.collect()
@@ -343,7 +341,7 @@ class TestOptimizerIntegration:
 
     def test_filter_fusion_then_pushdown(self):
         df = pd.DataFrame({"a": range(10), "b": range(10)})
-        ldf = df.select("a", "b").filter(col("a") > 2).filter(col("a") < 7)
+        ldf = df.lazy("a", "b").filter(col("a") > 2).filter(col("a") < 7)
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [3, 4, 5, 6], "b": [3, 4, 5, 6]})
@@ -360,7 +358,7 @@ class TestOptimizerIntegration:
         )
 
         ldf = (
-            df.select("id", "category", "value", "extra")
+            df.lazy("id", "category", "value", "extra")
             .filter(col("category") == "A")
             .select("id", "value")
             .filter(col("value") > 15)
@@ -381,7 +379,7 @@ class TestOptimizerIntegration:
             }
         )
 
-        ldf = df.select("a", "b").filter(col("a") > 1).select("b").filter(col("b") < 40)
+        ldf = df.lazy("a", "b").filter(col("a") > 1).select("b").filter(col("b") < 40)
 
         result_optimized = ldf.collect(optimize=True)
         result_unoptimized = ldf.collect(optimize=False)
@@ -394,7 +392,7 @@ class TestExplainOptimization:
 
     def test_explain_shows_optimized_plan(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select("a", "b").filter(col("a") > 1)
+        ldf = df.lazy("a", "b").filter(col("a") > 1)
 
         optimized_plan = ldf.explain(optimized=True)
         unoptimized_plan = ldf.explain(optimized=False)
@@ -404,7 +402,7 @@ class TestExplainOptimization:
 
     def test_explain_filter_fusion_visible(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().filter(col("a") > 1).filter(col("a") < 3)
+        ldf = df.lazy().filter(col("a") > 1).filter(col("a") < 3)
 
         unoptimized = ldf.explain(optimized=False)
         # Should show two Filter nodes
@@ -422,7 +420,7 @@ class TestEdgeCaseSelfReferential:
     def test_self_referential_add(self):
         """col('a') + col('a') should work correctly."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select("a", (col("a") + col("a")).alias("doubled"))
+        ldf = df.lazy("a", (col("a") + col("a")).alias("doubled"))
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3], "doubled": [2, 4, 6]})
@@ -431,7 +429,7 @@ class TestEdgeCaseSelfReferential:
     def test_self_referential_multiply(self):
         """col('a') * col('a') should work correctly."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select("a", (col("a") * col("a")).alias("squared"))
+        ldf = df.lazy("a", (col("a") * col("a")).alias("squared"))
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3], "squared": [1, 4, 9]})
@@ -440,7 +438,7 @@ class TestEdgeCaseSelfReferential:
     def test_self_referential_in_filter(self):
         """Filter with self-referential expression."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        ldf = df.select().filter(col("a") + col("a") > 6)
+        ldf = df.lazy().filter(col("a") + col("a") > 6)
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [4, 5]})
@@ -458,7 +456,7 @@ class TestEdgeCaseEmptyDataFrame:
 
     def test_empty_df_filter(self):
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
-        ldf = df.select().filter(col("a") > 0)
+        ldf = df.lazy().filter(col("a") > 0)
 
         result = ldf.collect()
         assert len(result) == 0
@@ -467,7 +465,7 @@ class TestEdgeCaseEmptyDataFrame:
     def test_empty_df_filter_returns_empty(self):
         """Filtering non-empty to empty should work."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().filter(col("a") > 100)
+        ldf = df.lazy().filter(col("a") > 100)
 
         result = ldf.collect()
         assert len(result) == 0
@@ -476,7 +474,7 @@ class TestEdgeCaseEmptyDataFrame:
         df = pd.DataFrame(
             {"a": pd.Series([], dtype="int64"), "b": pd.Series([], dtype="int64")}
         )
-        ldf = df.select("a")
+        ldf = df.lazy("a")
 
         result = ldf.collect()
         assert len(result) == 0
@@ -484,14 +482,14 @@ class TestEdgeCaseEmptyDataFrame:
 
     def test_empty_df_sort(self):
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
-        ldf = df.select().sort("a")
+        ldf = df.lazy().sort("a")
 
         result = ldf.collect()
         assert len(result) == 0
 
     def test_empty_df_limit(self):
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
-        ldf = df.select().limit(10)
+        ldf = df.lazy().limit(10)
 
         result = ldf.collect()
         assert len(result) == 0
@@ -499,7 +497,7 @@ class TestEdgeCaseEmptyDataFrame:
     def test_empty_df_filter_fusion(self):
         """Filter fusion on empty DataFrame."""
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
-        ldf = df.select().filter(col("a") > 0).filter(col("a") < 10)
+        ldf = df.lazy().filter(col("a") > 0).filter(col("a") < 10)
 
         result = ldf.collect()
         assert len(result) == 0
@@ -510,7 +508,7 @@ class TestEdgeCaseSingleRow:
 
     def test_single_row_filter_keep(self):
         df = pd.DataFrame({"a": [5]})
-        ldf = df.select().filter(col("a") > 0)
+        ldf = df.lazy().filter(col("a") > 0)
 
         result = ldf.collect()
         assert len(result) == 1
@@ -518,35 +516,35 @@ class TestEdgeCaseSingleRow:
 
     def test_single_row_filter_remove(self):
         df = pd.DataFrame({"a": [5]})
-        ldf = df.select().filter(col("a") > 10)
+        ldf = df.lazy().filter(col("a") > 10)
 
         result = ldf.collect()
         assert len(result) == 0
 
     def test_single_row_sort(self):
         df = pd.DataFrame({"a": [5], "b": [10]})
-        ldf = df.select().sort("a")
+        ldf = df.lazy().sort("a")
 
         result = ldf.collect()
         assert len(result) == 1
 
     def test_single_row_limit_0(self):
         df = pd.DataFrame({"a": [5]})
-        ldf = df.select().limit(0)
+        ldf = df.lazy().limit(0)
 
         result = ldf.collect()
         assert len(result) == 0
 
     def test_single_row_limit_1(self):
         df = pd.DataFrame({"a": [5]})
-        ldf = df.select().limit(1)
+        ldf = df.lazy().limit(1)
 
         result = ldf.collect()
         assert len(result) == 1
 
     def test_single_row_limit_larger(self):
         df = pd.DataFrame({"a": [5]})
-        ldf = df.select().limit(100)
+        ldf = df.lazy().limit(100)
 
         result = ldf.collect()
         assert len(result) == 1
@@ -558,7 +556,7 @@ class TestEdgeCaseNullHandling:
     def test_filter_with_nulls(self):
         """Filtering with NA values in predicate column."""
         df = pd.DataFrame({"a": [1, None, 3, None, 5]})
-        ldf = df.select().filter(col("a") > 2)
+        ldf = df.lazy().filter(col("a") > 2)
 
         result = ldf.collect()
         # NA comparisons return False, so only 3 and 5 pass
@@ -573,7 +571,7 @@ class TestEdgeCaseNullHandling:
                 "b": [10, None, 30, None, 50],
             }
         )
-        ldf = df.select().filter(col("a") > 2)
+        ldf = df.lazy().filter(col("a") > 2)
 
         result = ldf.collect()
         assert len(result) == 3
@@ -582,7 +580,7 @@ class TestEdgeCaseNullHandling:
     def test_compute_with_nulls(self):
         """Arithmetic with nulls should propagate nulls."""
         df = pd.DataFrame({"a": [1, None, 3]})
-        ldf = df.select("a", (col("a") * 2).alias("doubled"))
+        ldf = df.lazy("a", (col("a") * 2).alias("doubled"))
 
         result = ldf.collect()
         assert len(result) == 3
@@ -591,7 +589,7 @@ class TestEdgeCaseNullHandling:
     def test_filter_fusion_with_nulls(self):
         """Filter fusion should handle nulls correctly."""
         df = pd.DataFrame({"a": [1, None, 3, None, 5, 6]})
-        ldf = df.select().filter(col("a") > 1).filter(col("a") < 6)
+        ldf = df.lazy().filter(col("a") > 1).filter(col("a") < 6)
 
         result = ldf.collect()
         # Only 3 and 5 pass both conditions (nulls fail both)
@@ -604,7 +602,7 @@ class TestEdgeCaseStackedProjects:
     def test_triple_stacked_project(self):
         """Three stacked Projects should work correctly."""
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4], "c": [5, 6]})
-        ldf = df.select("a", "b", "c").select("a", "b").select("a")
+        ldf = df.lazy("a", "b", "c").select("a", "b").select("a")
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2]})
@@ -614,7 +612,7 @@ class TestEdgeCaseStackedProjects:
         """Stacked Projects with computed columns."""
         df = pd.DataFrame({"x": [1, 2, 3]})
         ldf = (
-            df.select("x", (col("x") * 2).alias("y"))
+            df.lazy("x", (col("x") * 2).alias("y"))
             .select("x", "y", (col("y") + 1).alias("z"))
             .select("z")
         )
@@ -627,7 +625,7 @@ class TestEdgeCaseStackedProjects:
         """Multiple renames through stacked Projects."""
         df = pd.DataFrame({"original": [1, 2, 3]})
         ldf = (
-            df.select(col("original").alias("renamed1"))
+            df.lazy(col("original").alias("renamed1"))
             .select(col("renamed1").alias("renamed2"))
             .select(col("renamed2").alias("final"))
         )
@@ -649,7 +647,7 @@ class TestEdgeCaseFilterThroughAggregate:
             }
         )
         ldf = (
-            df.select()
+            df.lazy()
             .group_by("category")
             .agg(col("value").sum().alias("total"))
             .filter(col("total") > 25)
@@ -668,7 +666,7 @@ class TestEdgeCaseFilterThroughAggregate:
             }
         )
         ldf = (
-            df.select()
+            df.lazy()
             .group_by("category")
             .agg(col("value").count().alias("cnt"))
             .filter(col("cnt") > 2)
@@ -688,7 +686,7 @@ class TestEdgeCaseFilterThroughAggregate:
             }
         )
         ldf = (
-            df.select()
+            df.lazy()
             .group_by("category")
             .agg(col("value").mean().alias("avg"))
             .filter(col("avg") > 50)
@@ -706,7 +704,7 @@ class TestEdgeCaseLimitBoundary:
     def test_limit_zero(self):
         """Limit 0 should return empty DataFrame."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().limit(0)
+        ldf = df.lazy().limit(0)
 
         result = ldf.collect()
         assert len(result) == 0
@@ -714,7 +712,7 @@ class TestEdgeCaseLimitBoundary:
     def test_limit_larger_than_data(self):
         """Limit larger than data size should return all data."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().limit(100)
+        ldf = df.lazy().limit(100)
 
         result = ldf.collect()
         assert len(result) == 3
@@ -722,7 +720,7 @@ class TestEdgeCaseLimitBoundary:
     def test_limit_exact_size(self):
         """Limit equal to data size."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().limit(3)
+        ldf = df.lazy().limit(3)
 
         result = ldf.collect()
         assert len(result) == 3
@@ -730,7 +728,7 @@ class TestEdgeCaseLimitBoundary:
     def test_multiple_limits_take_minimum(self):
         """Multiple limits should take minimum."""
         df = pd.DataFrame({"a": range(10)})
-        ldf = df.select().limit(5).limit(3).limit(7)
+        ldf = df.lazy().limit(5).limit(3).limit(7)
 
         result = ldf.collect()
         # min(5, 3, 7) = 3
@@ -748,7 +746,7 @@ class TestEdgeCaseSortStability:
                 "order": [1, 2, 3, 4, 5],
             }
         )
-        ldf = df.select().sort("key")
+        ldf = df.lazy().sort("key")
 
         result = ldf.collect()
         # Within each key, original order should be preserved
@@ -758,7 +756,7 @@ class TestEdgeCaseSortStability:
     def test_sort_empty(self):
         """Sort on empty DataFrame."""
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
-        ldf = df.select().sort("a")
+        ldf = df.lazy().sort("a")
 
         result = ldf.collect()
         assert len(result) == 0
@@ -766,7 +764,7 @@ class TestEdgeCaseSortStability:
     def test_sort_single_value(self):
         """Sort with all identical values."""
         df = pd.DataFrame({"a": [5, 5, 5, 5]})
-        ldf = df.select().sort("a")
+        ldf = df.lazy().sort("a")
 
         result = ldf.collect()
         assert len(result) == 4
@@ -784,7 +782,7 @@ class TestEdgeCasePredicatePushdownComplex:
                 "b": [10, 20, 30, 40, 50],
             }
         )
-        ldf = df.select("a", "b").filter((col("a") + col("b")) > 25)
+        ldf = df.lazy("a", "b").filter((col("a") + col("b")) > 25)
 
         result = ldf.collect()
         # a+b: 11, 22, 33, 44, 55 -> 33, 44, 55 pass
@@ -795,7 +793,7 @@ class TestEdgeCasePredicatePushdownComplex:
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
         from pandas.lazy.expr import lit
 
-        ldf = df.select().filter(col("a") > lit(3))
+        ldf = df.lazy().filter(col("a") > lit(3))
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [4, 5]})
@@ -809,7 +807,7 @@ class TestEdgeCasePredicatePushdownComplex:
                 "b": [5, 4, 3, 2, 1],
             }
         )
-        ldf = df.select().filter((col("a") > 2) & (col("b") > 2))
+        ldf = df.lazy().filter((col("a") > 2) & (col("b") > 2))
 
         result = ldf.collect()
         # a>2 AND b>2: row 3 (a=3, b=3) passes
@@ -819,7 +817,7 @@ class TestEdgeCasePredicatePushdownComplex:
     def test_negated_predicate(self):
         """Negated predicate with ~."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        ldf = df.select().filter(~(col("a") > 3))
+        ldf = df.lazy().filter(~(col("a") > 3))
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3]})
@@ -832,7 +830,7 @@ class TestEdgeCaseDistinct:
     def test_distinct_all_same(self):
         """Distinct on all identical values."""
         df = pd.DataFrame({"a": [1, 1, 1, 1]})
-        ldf = df.select().distinct()
+        ldf = df.lazy().distinct()
 
         result = ldf.collect()
         assert len(result) == 1
@@ -840,7 +838,7 @@ class TestEdgeCaseDistinct:
     def test_distinct_all_unique(self):
         """Distinct on all unique values."""
         df = pd.DataFrame({"a": [1, 2, 3, 4]})
-        ldf = df.select().distinct()
+        ldf = df.lazy().distinct()
 
         result = ldf.collect()
         assert len(result) == 4
@@ -848,7 +846,7 @@ class TestEdgeCaseDistinct:
     def test_distinct_empty(self):
         """Distinct on empty DataFrame."""
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
-        ldf = df.select().distinct()
+        ldf = df.lazy().distinct()
 
         result = ldf.collect()
         assert len(result) == 0
@@ -856,7 +854,7 @@ class TestEdgeCaseDistinct:
     def test_distinct_with_nulls(self):
         """Distinct should treat nulls as equal."""
         df = pd.DataFrame({"a": [1, None, 2, None, 3]})
-        ldf = df.select().distinct()
+        ldf = df.lazy().distinct()
 
         result = ldf.collect()
         # 1, None, 2, 3 -> 4 unique values
@@ -876,7 +874,7 @@ class TestEdgeCaseOptimizationCorrectness:
             }
         )
         ldf = (
-            df.select("id", "category", "value")
+            df.lazy("id", "category", "value")
             .filter((col("category") == "A") | (col("category") == "B"))
             .select("id", "value")
             .filter(col("value") > 105)
@@ -894,10 +892,10 @@ class TestEdgeCaseOptimizationCorrectness:
         df = pd.DataFrame({"a": range(20)})
 
         # Two separate filters
-        ldf1 = df.select().filter(col("a") > 5).filter(col("a") < 15)
+        ldf1 = df.lazy().filter(col("a") > 5).filter(col("a") < 15)
 
         # Equivalent single filter
-        ldf2 = df.select().filter((col("a") > 5) & (col("a") < 15))
+        ldf2 = df.lazy().filter((col("a") > 5) & (col("a") < 15))
 
         result1 = ldf1.collect()
         result2 = ldf2.collect()
@@ -909,7 +907,7 @@ class TestEdgeCaseOptimizationCorrectness:
         df = pd.DataFrame({"a": range(10), "b": range(10, 20)})
 
         # Chain that allows limit pushdown
-        ldf = df.select("a", "b").select("a").limit(3)
+        ldf = df.lazy("a", "b").select("a").limit(3)
 
         result = ldf.collect(optimize=True)
         expected = pd.DataFrame({"a": [0, 1, 2]})
@@ -931,7 +929,7 @@ class TestConstantFolding:
 
         df = pd.DataFrame({"a": [1, 2, 3]})
         # Create expression with constant addition
-        ldf = df.select("a", (col("a") + (lit(1) + lit(2))).alias("b"))
+        ldf = df.lazy("a", (col("a") + (lit(1) + lit(2))).alias("b"))
 
         # Apply constant folding
         ConstantFolding().optimize(ldf._plan)
@@ -946,7 +944,7 @@ class TestConstantFolding:
         from pandas.lazy.expr import lit
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select("a", (col("a") * (lit(3) * lit(4))).alias("b"))
+        ldf = df.lazy("a", (col("a") * (lit(3) * lit(4))).alias("b"))
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3], "b": [12, 24, 36]})
@@ -958,7 +956,7 @@ class TestConstantFolding:
 
         df = pd.DataFrame({"a": [1, 2, 3]})
         # Filter using constant comparison
-        ldf = df.select().filter((col("a") > 0) & (lit(5) > lit(3)))
+        ldf = df.lazy().filter((col("a") > 0) & (lit(5) > lit(3)))
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3]})
@@ -970,7 +968,7 @@ class TestConstantFolding:
 
         df = pd.DataFrame({"a": [1, 2, 3]})
         # Filter with constant False (should filter all)
-        ldf = df.select().filter((col("a") > 0) & (lit(True) & lit(False)))
+        ldf = df.lazy().filter((col("a") > 0) & (lit(True) & lit(False)))
 
         result = ldf.collect()
         # All rows should be filtered because the constant is False
@@ -984,7 +982,7 @@ class TestConstantFolding:
 
         df = pd.DataFrame({"a": [1, 2, 3]})
         # String concatenation
-        ldf = df.select("a", (lit("hello") + lit(" world")).alias("greeting"))
+        ldf = df.lazy("a", (lit("hello") + lit(" world")).alias("greeting"))
 
         result = ldf.collect()
         assert list(result["greeting"]) == ["hello world"] * 3
@@ -995,7 +993,7 @@ class TestConstantFolding:
 
         df = pd.DataFrame({"a": [10, 20, 30]})
         # ((1 + 2) * 3) = 9
-        ldf = df.select("a", (col("a") + ((lit(1) + lit(2)) * lit(3))).alias("b"))
+        ldf = df.lazy("a", (col("a") + ((lit(1) + lit(2)) * lit(3))).alias("b"))
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [10, 20, 30], "b": [19, 29, 39]})
@@ -1006,7 +1004,7 @@ class TestConstantFolding:
         from pandas.lazy.expr import lit
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select("a", (col("a") + (lit(10) / lit(2))).alias("b"))
+        ldf = df.lazy("a", (col("a") + (lit(10) / lit(2))).alias("b"))
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3], "b": [6.0, 7.0, 8.0]})
@@ -1018,7 +1016,7 @@ class TestConstantFolding:
 
         df = pd.DataFrame({"a": [1, 2, 3]})
         # This should not raise during optimization, only at runtime
-        ldf = df.select("a", (lit(1) / lit(0)).alias("bad"))
+        ldf = df.lazy("a", (lit(1) / lit(0)).alias("bad"))
 
         # The constant folding should leave this alone
         _ = ConstantFolding().optimize(ldf._plan)
@@ -1027,7 +1025,7 @@ class TestConstantFolding:
     def test_fold_preserves_non_constant_exprs(self):
         """Non-constant expressions should not be affected."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select("a", (col("a") + col("b")).alias("sum"))
+        ldf = df.lazy("a", (col("a") + col("b")).alias("sum"))
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3], "sum": [5, 7, 9]})
@@ -1072,7 +1070,7 @@ class TestSortLimitToTopK:
     def test_sort_limit_becomes_topk(self):
         """Sort followed by Limit should become TopK."""
         df = pd.DataFrame({"a": [5, 1, 3, 2, 4]})
-        ldf = df.select().sort("a").limit(3)
+        ldf = df.lazy().sort("a").limit(3)
 
         # Apply the transformation
         original_plan = ldf._plan
@@ -1085,7 +1083,7 @@ class TestSortLimitToTopK:
     def test_topk_correct_result_ascending(self):
         """TopK should return correct results for ascending sort."""
         df = pd.DataFrame({"a": [5, 1, 3, 2, 4]})
-        ldf = df.select().sort("a").limit(3)
+        ldf = df.lazy().sort("a").limit(3)
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3]})
@@ -1094,7 +1092,7 @@ class TestSortLimitToTopK:
     def test_topk_correct_result_descending(self):
         """TopK should return correct results for descending sort."""
         df = pd.DataFrame({"a": [5, 1, 3, 2, 4]})
-        ldf = df.select().sort("a", descending=True).limit(3)
+        ldf = df.lazy().sort("a", descending=True).limit(3)
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [5, 4, 3]})
@@ -1108,7 +1106,7 @@ class TestSortLimitToTopK:
                 "b": ["e", "a", "c", "b", "d"],
             }
         )
-        ldf = df.select().sort("a").limit(3)
+        ldf = df.lazy().sort("a").limit(3)
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3], "b": ["a", "b", "c"]})
@@ -1143,7 +1141,7 @@ class TestSortLimitToTopK:
     def test_topk_empty_result(self):
         """TopK with k=0 should return empty DataFrame."""
         df = pd.DataFrame({"a": [5, 1, 3, 2, 4]})
-        ldf = df.select().sort("a").limit(0)
+        ldf = df.lazy().sort("a").limit(0)
 
         result = ldf.collect()
         assert len(result) == 0
@@ -1151,7 +1149,7 @@ class TestSortLimitToTopK:
     def test_topk_k_larger_than_data(self):
         """TopK with k > len(data) should return all data."""
         df = pd.DataFrame({"a": [3, 1, 2]})
-        ldf = df.select().sort("a").limit(100)
+        ldf = df.lazy().sort("a").limit(100)
 
         result = ldf.collect()
         expected = pd.DataFrame({"a": [1, 2, 3]})
@@ -1165,7 +1163,7 @@ class TestSortLimitToTopK:
                 "value": [1, 3, 1, 2, 2],
             }
         )
-        ldf = df.select().sort("category", "value").limit(3)
+        ldf = df.lazy().sort("category", "value").limit(3)
 
         result = ldf.collect()
         # Sorted by category then value: A,1 -> A,2 -> A,3 -> B,1 -> B,2
@@ -1181,7 +1179,7 @@ class TestSortLimitToTopK:
         """TopK node should have readable repr."""
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select().sort("a").limit(2)
+        ldf = df.lazy().sort("a").limit(2)
 
         # Get the optimized plan
         optimized = SortLimitToTopK().optimize(ldf._plan)
@@ -1193,7 +1191,7 @@ class TestSortLimitToTopK:
         # The optimizer must recurse through ResetIndex (and SetIndex/Concat);
         # otherwise the Sort+Limit under a reset_index() is never fused.
         df = pd.DataFrame({"a": [5, 1, 3, 2, 4], "b": [10, 20, 30, 40, 50]})
-        ldf = df.select().sort("a").head(1).reset_index()
+        ldf = df.lazy().sort("a").head(1).reset_index()
         optimized = Optimizer().optimize(ldf._plan)
 
         def _has_topk(p):
@@ -1215,7 +1213,7 @@ class TestSortLimitToTopK:
         from pandas.lazy.optimize.passes import ConstantFolding
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        plan = df.select((col("a") + (lit(1) + lit(2))).alias("w")).set_index("w")._plan
+        plan = df.lazy((col("a") + (lit(1) + lit(2))).alias("w")).set_index("w")._plan
         folded = ConstantFolding().visit(plan)
         assert folded is not plan  # the child rewrite was detected and applied
 
@@ -1226,7 +1224,7 @@ class TestTopKNode:
     def test_topk_resolve_schema(self):
         """TopK should preserve input schema."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select()
+        ldf = df.lazy()
         topk = TopK(
             ldf._plan,
             k=2,
@@ -1241,7 +1239,7 @@ class TestTopKNode:
     def test_topk_children(self):
         """TopK should have one child."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select()
+        ldf = df.lazy()
         topk = TopK(ldf._plan, k=2, by=ldf._plan.exprs, descending=(False,))
 
         children = topk.children()
@@ -1266,7 +1264,7 @@ class TestCommonSubexpressionElimination:
         """Duplicate expressions should be detected."""
         df = pd.DataFrame({"a": [1, 2, 3]})
         # Same expression twice with different aliases
-        ldf = df.select(
+        ldf = df.lazy(
             "a",
             (col("a") * 2).alias("doubled1"),
             (col("a") * 2).alias("doubled2"),
@@ -1288,7 +1286,7 @@ class TestCommonSubexpressionElimination:
     def test_cse_different_expressions_not_combined(self):
         """Different expressions should not be combined."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select(
+        ldf = df.lazy(
             "a",
             (col("a") * 2).alias("times2"),
             (col("a") * 3).alias("times3"),
@@ -1319,7 +1317,7 @@ class TestCommonSubexpressionElimination:
 
         df = pd.DataFrame({"p": ["hi", "lo", "hi", "lo"]})
         cond = col("p") == "hi"
-        ldf = df.select(
+        ldf = df.lazy(
             when(cond).then(1).otherwise(0).alias("a"),
             when(cond).then(0).otherwise(1).alias("b"),
         )
@@ -1337,7 +1335,7 @@ class TestCommonSubexpressionElimination:
     def test_cse_simple_field_refs_not_combined(self):
         """Simple FieldRefs should not be CSE'd (no benefit)."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select("a", "b", col("a").alias("a_copy"))
+        ldf = df.lazy("a", "b", col("a").alias("a_copy"))
 
         cse = CommonSubexpressionElimination()
         original_plan = ldf._plan
@@ -1353,7 +1351,7 @@ class TestCommonSubexpressionElimination:
     def test_cse_three_duplicate_expressions(self):
         """Three identical expressions should all use one CSE."""
         df = pd.DataFrame({"a": [10, 20, 30]})
-        ldf = df.select(
+        ldf = df.lazy(
             "a",
             (col("a") + 5).alias("x"),
             (col("a") + 5).alias("y"),
@@ -1369,7 +1367,7 @@ class TestCommonSubexpressionElimination:
         """Nested expressions with common parts."""
         df = pd.DataFrame({"a": [1, 2, 3]})
         # (a * 2) + 1 twice
-        ldf = df.select(
+        ldf = df.lazy(
             "a",
             ((col("a") * 2) + 1).alias("expr1"),
             ((col("a") * 2) + 1).alias("expr2"),
@@ -1383,7 +1381,7 @@ class TestCommonSubexpressionElimination:
     def test_cse_preserves_correctness(self):
         """CSE optimization should not change results."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        ldf = df.select(
+        ldf = df.lazy(
             "a",
             (col("a") ** 2).alias("squared1"),
             (col("a") ** 2).alias("squared2"),
@@ -1404,7 +1402,7 @@ class TestCommonSubexpressionElimination:
 
         df = pd.DataFrame({"a": [1, 2, 3]})
         # Same expression twice with different aliases
-        ldf = df.select(
+        ldf = df.lazy(
             "a",
             (col("a") * 2).alias("doubled1"),
             (col("a") * 2).alias("doubled2"),
@@ -1493,7 +1491,7 @@ class TestDeadCodeElimination:
     def test_dce_keeps_filter_with_actual_predicate(self):
         """Filter with non-constant predicate should be kept."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        ldf = df.select().filter(col("a") > 2)
+        ldf = df.lazy().filter(col("a") > 2)
 
         dce = DeadCodeElimination()
         optimized = dce.optimize(ldf._plan)
@@ -1526,7 +1524,7 @@ class TestDeadCodeElimination:
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
 
         # Select only one column (not identity)
-        ldf = df.select("a")
+        ldf = df.lazy("a")
 
         dce = DeadCodeElimination()
         optimized = dce.optimize(ldf._plan)
@@ -1541,7 +1539,7 @@ class TestDeadCodeElimination:
     def test_dce_keeps_projection_with_computation(self):
         """Projection with computation should be kept."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select("a", (col("a") * 2).alias("doubled"))
+        ldf = df.lazy("a", (col("a") * 2).alias("doubled"))
 
         dce = DeadCodeElimination()
         optimized = dce.optimize(ldf._plan)
@@ -1571,7 +1569,7 @@ class TestDeadCodeElimination:
     def test_dce_keeps_sort_with_columns(self):
         """Sort with columns should be kept."""
         df = pd.DataFrame({"a": [3, 1, 2]})
-        ldf = df.select().sort("a")
+        ldf = df.lazy().sort("a")
 
         dce = DeadCodeElimination()
         optimized = dce.optimize(ldf._plan)
@@ -1609,7 +1607,7 @@ class TestDeadCodeElimination:
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
 
         # Select all columns (identity) then filter
-        ldf = df.select("a").filter(col("a") > 2)
+        ldf = df.lazy("a").filter(col("a") > 2)
 
         result_opt = ldf.collect(optimize=True)
         result_no_opt = ldf.collect(optimize=False)
@@ -1619,7 +1617,7 @@ class TestDeadCodeElimination:
     def test_dce_keeps_projection_with_rename(self):
         """Projection that renames should be kept."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        ldf = df.select(col("a").alias("b"))
+        ldf = df.lazy(col("a").alias("b"))
 
         dce = DeadCodeElimination()
         optimized = dce.optimize(ldf._plan)
@@ -1634,7 +1632,7 @@ class TestDeadCodeElimination:
     def test_dce_keeps_projection_with_reorder(self):
         """Projection that reorders columns should be kept."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        ldf = df.select("b", "a")  # Reordered
+        ldf = df.lazy("b", "a")  # Reordered
 
         dce = DeadCodeElimination()
         optimized = dce.optimize(ldf._plan)
@@ -1666,7 +1664,7 @@ class TestAggregatePushdown:
 
         # Project followed by Aggregate
         ldf = (
-            df.select("category", "value")
+            df.lazy("category", "value")
             .group_by("category")
             .agg(col("value").sum().alias("total"))
         )
@@ -1700,7 +1698,7 @@ class TestAggregatePushdown:
 
         # Rename columns then aggregate
         ldf = (
-            df.select(col("cat").alias("category"), col("val").alias("value"))
+            df.lazy(col("cat").alias("category"), col("val").alias("value"))
             .group_by("category")
             .agg(col("value").sum().alias("total"))
         )
@@ -1728,7 +1726,7 @@ class TestAggregatePushdown:
 
         # Compute a column then aggregate on it
         ldf = (
-            df.select("category", (col("value") * 2).alias("doubled"))
+            df.lazy("category", (col("value") * 2).alias("doubled"))
             .group_by("category")
             .agg(col("doubled").sum().alias("total"))
         )
@@ -1764,7 +1762,7 @@ class TestAggregatePushdown:
         )
 
         ldf = (
-            df.select("category", "value")
+            df.lazy("category", "value")
             .group_by("category")
             .agg(
                 col("value").sum().alias("sum"),
@@ -1791,7 +1789,7 @@ class TestAggregatePushdown:
         )
 
         ldf = (
-            df.select()
+            df.lazy()
             .filter(col("value") > 15)
             .group_by("category")
             .agg(col("value").sum().alias("total"))
@@ -1821,7 +1819,7 @@ class TestAggregatePushdown:
         )
 
         ldf = (
-            df.select("cat1", "cat2", "value")
+            df.lazy("cat1", "cat2", "value")
             .group_by("cat1", "cat2")
             .agg(col("value").sum().alias("total"))
         )
@@ -1839,7 +1837,7 @@ class TestAggregatePushdown:
         )
 
         ldf = (
-            df.select("category", "value")
+            df.lazy("category", "value")
             .group_by("category")
             .agg(col("value").count().alias("cnt"))
         )
@@ -1868,7 +1866,7 @@ class TestAggregatePushdown:
 
         # Multiple projections then aggregate
         ldf = (
-            df.select("category", "value", "extra")
+            df.lazy("category", "value", "extra")
             .select("category", "value")
             .group_by("category")
             .agg(col("value").sum().alias("total"))
@@ -1895,7 +1893,7 @@ class TestPredicatePushdownThroughJoin:
         left = pd.DataFrame({"id": [1, 2, 3], "a": [10, 20, 30]})
         right = pd.DataFrame({"id": [1, 2, 3], "b": [100, 200, 300]})
 
-        ldf = left.select().join(right.select(), on="id").filter(col("a") > 15)
+        ldf = left.lazy().join(right.lazy(), on="id").filter(col("a") > 15)
 
         result = ldf.collect()
         expected = pd.DataFrame(
@@ -1912,7 +1910,7 @@ class TestPredicatePushdownThroughJoin:
         left = pd.DataFrame({"id": [1, 2, 3], "a": [10, 20, 30]})
         right = pd.DataFrame({"id": [1, 2, 3], "b": [100, 200, 300]})
 
-        ldf = left.select().join(right.select(), on="id").filter(col("b") > 150)
+        ldf = left.lazy().join(right.lazy(), on="id").filter(col("b") > 150)
 
         result = ldf.collect()
         expected = pd.DataFrame(
@@ -1929,7 +1927,7 @@ class TestPredicatePushdownThroughJoin:
         left = pd.DataFrame({"id": [1, 2, 3], "a": [10, 20, 30]})
         right = pd.DataFrame({"id": [1, 2, 3], "b": [100, 200, 300]})
 
-        ldf = left.select().join(right.select(), on="id").filter(col("id") > 1)
+        ldf = left.lazy().join(right.lazy(), on="id").filter(col("id") > 1)
 
         result = ldf.collect()
         expected = pd.DataFrame(
@@ -1947,8 +1945,8 @@ class TestPredicatePushdownThroughJoin:
         right = pd.DataFrame({"id": [1, 2, 3], "val": [100, 200, 300]})
 
         ldf = (
-            left.select()
-            .join(right.select(), on="id")
+            left.lazy()
+            .join(right.lazy(), on="id")
             .filter(col("val_x") > 15)  # Left's val
         )
 
@@ -1967,7 +1965,7 @@ class TestPredicatePushdownThroughJoin:
         left = pd.DataFrame({"id": [1, 2, 3], "a": [10, 20, 30]})
         right = pd.DataFrame({"id": [1, 2, 3], "b": [5, 25, 35]})
 
-        ldf = left.select().join(right.select(), on="id").filter(col("a") > col("b"))
+        ldf = left.lazy().join(right.lazy(), on="id").filter(col("a") > col("b"))
 
         result = ldf.collect()
         # a > b: 10>5 (yes), 20>25 (no), 30>35 (no)
@@ -1986,11 +1984,7 @@ class TestPredicatePushdownThroughJoin:
         right = pd.DataFrame({"id": [1, 2], "b": [100, 200]})
 
         # Filter on left column should be pushed through left join
-        ldf = (
-            left.select()
-            .join(right.select(), on="id", how="left")
-            .filter(col("a") > 15)
-        )
+        ldf = left.lazy().join(right.lazy(), on="id", how="left").filter(col("a") > 15)
 
         result = ldf.collect()
         # After left join: id=1,2,3,4, a=10,20,30,40, b=100,200,NA,NA
@@ -2015,11 +2009,7 @@ class TestPredicatePushdownThroughJoin:
         right = pd.DataFrame({"id": [1, 2], "b": [100, 200]})
 
         # Filter on right column should NOT be pushed through left join
-        ldf = (
-            left.select()
-            .join(right.select(), on="id", how="left")
-            .filter(col("b") > 150)
-        )
+        ldf = left.lazy().join(right.lazy(), on="id", how="left").filter(col("b") > 150)
 
         result = ldf.collect()
         # After left join: id=1,2,3,4, a=10,20,30,40, b=100,200,NA,NA
@@ -2041,9 +2031,7 @@ class TestPredicatePushdownThroughJoin:
 
         # Filter on right column should be pushed through right join
         ldf = (
-            left.select()
-            .join(right.select(), on="id", how="right")
-            .filter(col("b") > 150)
+            left.lazy().join(right.lazy(), on="id", how="right").filter(col("b") > 150)
         )
 
         result = ldf.collect()
@@ -2064,11 +2052,7 @@ class TestPredicatePushdownThroughJoin:
         right = pd.DataFrame({"id": [1, 2, 3, 4], "b": [100, 200, 300, 400]})
 
         # Filter on left column should NOT be pushed through right join
-        ldf = (
-            left.select()
-            .join(right.select(), on="id", how="right")
-            .filter(col("a") > 15)
-        )
+        ldf = left.lazy().join(right.lazy(), on="id", how="right").filter(col("a") > 15)
 
         result = ldf.collect()
         # After right join: id=1,2,3,4, a=10,20,NA,NA, b=100,200,300,400
@@ -2089,11 +2073,7 @@ class TestPredicatePushdownThroughJoin:
         right = pd.DataFrame({"id": [2, 3], "b": [200, 300]})
 
         # Filter on left column should NOT be pushed through outer join
-        ldf = (
-            left.select()
-            .join(right.select(), on="id", how="outer")
-            .filter(col("a") > 5)
-        )
+        ldf = left.lazy().join(right.lazy(), on="id", how="outer").filter(col("a") > 5)
 
         result = ldf.collect()
         # After outer join: id=1,2,3, a=10,20,NA, b=NA,200,300
@@ -2114,9 +2094,7 @@ class TestPredicatePushdownThroughJoin:
 
         # Both left and right filters should work with inner join
         ldf = (
-            left.select()
-            .join(right.select(), on="id", how="inner")
-            .filter(col("b") > 150)
+            left.lazy().join(right.lazy(), on="id", how="inner").filter(col("b") > 150)
         )
 
         result = ldf.collect()
@@ -2418,7 +2396,7 @@ class TestExpressionSimplificationAdvanced:
         # With NaN values, x - x should NOT produce all zeros
         df = pd.DataFrame({"a": [1.0, np.nan, 3.0], "b": [4, 5, 6]})
 
-        result = df.select(
+        result = df.lazy(
             col("b"),
             (col("a") - col("a")).alias("diff"),
         ).collect()
@@ -2435,7 +2413,7 @@ class TestExpressionSimplificationAdvanced:
         # With NaN values, x == x should NOT return all rows
         df = pd.DataFrame({"a": [1.0, np.nan, 3.0], "b": [4, 5, 6]})
 
-        result = df.select().filter(col("a") == col("a")).collect()
+        result = df.lazy().filter(col("a") == col("a")).collect()
 
         # NaN == NaN is False, so that row should be filtered out
         expected = pd.DataFrame({"a": [1.0, 3.0], "b": [4, 6]})
@@ -2446,7 +2424,7 @@ class TestExpressionSimplificationAdvanced:
         # Non-nullable integers cannot have NaN, so x - x = 0 is safe
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
 
-        result = df.select(
+        result = df.lazy(
             col("b"),
             (col("a") - col("a")).alias("zero"),
         ).collect()
@@ -2460,7 +2438,7 @@ class TestExpressionSimplificationAdvanced:
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
 
         # All rows should be returned since a == a is always True for ints
-        result = df.select().filter(col("a") == col("a")).collect()
+        result = df.lazy().filter(col("a") == col("a")).collect()
 
         tm.assert_frame_equal(result, df)
 
@@ -2468,7 +2446,7 @@ class TestExpressionSimplificationAdvanced:
         """Test x / x is NOT simplified even for integers (0/0 is undefined)."""
         df = pd.DataFrame({"a": [1, 0, 3], "b": [4, 5, 6]})
 
-        result = df.select(
+        result = df.lazy(
             col("b"),
             (col("a") / col("a")).alias("div"),
         ).collect()
@@ -2485,7 +2463,7 @@ class TestExpressionSimplificationAdvanced:
         # Nullable Int64 can have pd.NA
         df = pd.DataFrame({"a": pd.array([1, pd.NA, 3], dtype="Int64"), "b": [4, 5, 6]})
 
-        result = df.select(
+        result = df.lazy(
             col("b"),
             (col("a") - col("a")).alias("diff"),
         ).collect()
@@ -2500,7 +2478,7 @@ class TestExpressionSimplificationAdvanced:
         df = pd.DataFrame({"a": [1.0, np.nan, 3.0], "b": [4, 5, 6]})
 
         # Filter should NOT return all rows because NaN == NaN is False
-        result = df.select().filter(col("a") == col("a")).collect()
+        result = df.lazy().filter(col("a") == col("a")).collect()
 
         # Row with NaN should be filtered out
         assert len(result) == 2
@@ -2530,10 +2508,10 @@ class TestJoinReorder:
         dim2 = pd.DataFrame({"d2": np.arange(d), "sel": rng.integers(0, 100, d)})
         # Restrictive filtered dimension written LAST (the bad order).
         return (
-            fact.select()
-            .join(dim1.select(), left_on="k1", right_on="d1")
+            fact.lazy()
+            .join(dim1.lazy(), left_on="k1", right_on="d1")
             .join(
-                dim2.select().filter(col("sel") < 5),
+                dim2.lazy().filter(col("sel") < 5),
                 left_on="k2",
                 right_on="d2",
             )
@@ -2603,7 +2581,7 @@ class TestOrPredicateDerivation:
             ((col("tag") == "a") & (col("lv") < 10) & (col("sz") < 5))
             | ((col("tag") == "b") & (col("lv") < 30) & (col("sz") < 15))
         ) & (col("lv") >= 0)
-        plan = left.select().join(right.select(), on="k").filter(pred)
+        plan = left.lazy().join(right.lazy(), on="k").filter(pred)
         phys = plan.collect(use_physical_planner=True)
         eager = plan.collect(use_physical_planner=False)
         tm.assert_frame_equal(phys, eager)
@@ -2620,7 +2598,7 @@ class TestOrPredicateDerivation:
         # Second disjunct references only the left side: no right-side OR
         # can be implied; results must still be exact.
         pred = ((col("tag") == "a") & (col("lv") < 10)) | (col("lv") > 40)
-        plan = left.select().join(right.select(), on="k").filter(pred)
+        plan = left.lazy().join(right.lazy(), on="k").filter(pred)
         tm.assert_frame_equal(
             plan.collect(use_physical_planner=True),
             plan.collect(use_physical_planner=False),

@@ -45,7 +45,7 @@ def run_lazy_query(df: pd.DataFrame, use_physical_planner: bool = False):
     """Run a moderately complex lazy query."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 0.5)
     lf = lf.with_columns(
         (col("a") + col("b")).alias("sum_ab"),
@@ -118,7 +118,7 @@ def profile_physical_planner_detailed():
     df = create_test_data(100_000, use_arrow=True)
 
     # Build the lazy frame
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 0.5)
     lf = lf.with_columns(
         (col("a") + col("b")).alias("sum_ab"),

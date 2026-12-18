@@ -2,7 +2,7 @@
 
 This supersedes the "lazy pandas as a product" framing. A blunt finding settled
 it (see `ENGINE_GONOGO_MEMO.md` and the discussion that followed): what was
-built is a **new, Polars-style expression API** (`df.select().filter(col(...))
+built is a **new, Polars-style expression API** (`df.lazy().filter(col(...))
 .group_by(...).agg(...).collect()`), *not* the eager pandas method-chain API and
 *not* pandas-exact in surface. As a new lazy API that is slower than Polars and
 younger, it has **no product justification** — anyone who must learn a new API

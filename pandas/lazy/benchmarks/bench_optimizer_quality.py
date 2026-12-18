@@ -242,10 +242,10 @@ def create_test_data() -> pd.DataFrame:
 OPTIMIZATION_TEST_QUERIES = {
     # FilterFusion: Multiple consecutive filters should become one
     "filter_fusion_3": lambda df: (
-        df.select().filter(col("a") > 0.5).filter(col("b") < 0.8).filter(col("c") > 0.2)
+        df.lazy().filter(col("a") > 0.5).filter(col("b") < 0.8).filter(col("c") > 0.2)
     ),
     "filter_fusion_5": lambda df: (
-        df.select()
+        df.lazy()
         .filter(col("a") > 0.1)
         .filter(col("a") < 0.9)
         .filter(col("b") > 0.2)
@@ -254,12 +254,12 @@ OPTIMIZATION_TEST_QUERIES = {
     ),
     # ProjectionPruning: Only select columns that are actually used
     "projection_pruning": lambda df: (
-        df.select()  # Has 8 columns
+        df.lazy()  # Has 8 columns
         .filter(col("a") > 0.5)
         .select(col("a"), col("b"))  # Only need 2
     ),
     "projection_pruning_deep": lambda df: (
-        df.select()  # Has 8 columns
+        df.lazy()  # Has 8 columns
         .filter(col("a") > 0.5)
         .select(col("a"), col("b"), col("c"), col("d"))
         .filter(col("b") < 0.8)
@@ -267,50 +267,42 @@ OPTIMIZATION_TEST_QUERIES = {
     ),
     # PredicatePushdown: Push filters closer to scan
     "predicate_pushdown": lambda df: (
-        df.select()
+        df.lazy()
         .select(col("a"), col("b"), (col("a") + col("b")).alias("sum"))
         .filter(col("a") > 0.5)  # Can be pushed before the select
     ),
     # SortLimitToTopK: Sort + Limit should become TopK
-    "sort_limit_topk": lambda df: (
-        df.select().sort(col("a"), descending=True).head(10)
-    ),
+    "sort_limit_topk": lambda df: df.lazy().sort(col("a"), descending=True).head(10),
     "sort_limit_topk_with_filter": lambda df: (
-        df.select().filter(col("b") > 0.3).sort(col("a"), descending=True).head(100)
+        df.lazy().filter(col("b") > 0.3).sort(col("a"), descending=True).head(100)
     ),
     # LimitPushdown: Push limit toward source
-    "limit_pushdown": lambda df: (df.select().select(col("a"), col("b")).head(100)),
+    "limit_pushdown": lambda df: df.lazy().select(col("a"), col("b")).head(100),
     # CSE: Common subexpressions should be computed once
-    "cse_simple": lambda df: (
-        df.select().select(
-            (col("a") + col("b")).alias("sum1"),
-            (col("a") + col("b")).alias("sum2"),  # Same expression
-        )
+    "cse_simple": lambda df: df.lazy().select(
+        (col("a") + col("b")).alias("sum1"),
+        (col("a") + col("b")).alias("sum2"),  # Same expression
     ),
-    "cse_nested": lambda df: (
-        df.select().select(
-            ((col("a") * col("b")) + col("c")).alias("expr1"),
-            ((col("a") * col("b")) + col("c")).alias("expr2"),
-            ((col("a") * col("b")) * 2).alias("expr3"),
-        )
+    "cse_nested": lambda df: df.lazy().select(
+        ((col("a") * col("b")) + col("c")).alias("expr1"),
+        ((col("a") * col("b")) + col("c")).alias("expr2"),
+        ((col("a") * col("b")) * 2).alias("expr3"),
     ),
     # ConstantFolding: Evaluate constants at plan time
-    "constant_folding": lambda df: (
-        df.select().select(
-            col("a"),
-            (col("a") + 1 + 2 + 3).alias("const_add"),  # 1+2+3 should fold to 6
-        )
+    "constant_folding": lambda df: df.lazy().select(
+        col("a"),
+        (col("a") + 1 + 2 + 3).alias("const_add"),  # 1+2+3 should fold to 6
     ),
     # DeadCodeElimination: Remove unused intermediate results
     "dead_code": lambda df: (
-        df.select()
+        df.lazy()
         .select(col("a"), col("b"), col("c"))
         .select(col("a"), col("b"))  # c is dead
         .select(col("a"))  # b is dead
     ),
     # Complex: Multiple optimizations should apply
     "complex_multi_opt": lambda df: (
-        df.select()
+        df.lazy()
         .filter(col("a") > 0.3)
         .filter(col("a") < 0.9)
         .select(col("a"), col("b"), col("c"), col("d"))

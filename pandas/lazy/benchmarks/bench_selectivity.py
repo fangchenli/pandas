@@ -162,7 +162,7 @@ def benchmark_simple_filter(
 
     # Lazy
     def lazy():
-        return df.select().filter(col("filter_col") > 0).collect()
+        return df.lazy().filter(col("filter_col") > 0).collect()
 
     lazy_ms, _ = time_operation(lazy)
 
@@ -187,7 +187,7 @@ def benchmark_filter_then_compute(
     # Lazy
     def lazy():
         return (
-            df.select()
+            df.lazy()
             .filter(col("filter_col") > 0)
             .select(
                 col("filter_col"),
@@ -233,7 +233,7 @@ def benchmark_chained_filters(
     # Lazy (filters should be fused)
     def lazy():
         return (
-            df.select()
+            df.lazy()
             .filter(col("filter_col") > 0)
             .filter(col("a") > threshold)
             .collect()
@@ -259,7 +259,7 @@ def benchmark_filter_then_agg(
     # Lazy
     def lazy():
         return (
-            df.select()
+            df.lazy()
             .filter(col("filter_col") > 0)
             .group_by(col("category"))
             .agg(
@@ -292,7 +292,7 @@ def benchmark_filter_then_head(
 
     # Lazy
     def lazy():
-        return df.select().filter(col("filter_col") > 0).head(head_n).collect()
+        return df.lazy().filter(col("filter_col") > 0).head(head_n).collect()
 
     lazy_ms, _ = time_operation(lazy)
 
@@ -306,14 +306,14 @@ def benchmark_filter_streaming(
 
     # Non-streaming lazy
     def non_streaming():
-        return df.select().filter(col("filter_col") > 0).collect()
+        return df.lazy().filter(col("filter_col") > 0).collect()
 
     non_streaming_ms, _ = time_operation(non_streaming)
 
     # Streaming lazy
     def streaming():
         results = list(
-            df.select()
+            df.lazy()
             .filter(col("filter_col") > 0)
             .collect(streaming=True, batch_size=65536, use_physical_planner=True)
         )

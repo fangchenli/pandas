@@ -18,21 +18,21 @@ class TestDistinctAPI:
 
     def test_distinct_plan_node(self):
         df = pd.DataFrame({"a": [1, 1, 2], "b": [1, 1, 2]})
-        ldf = df.select()
+        ldf = df.lazy()
         plan = ldf.distinct()._plan
         assert isinstance(plan, Distinct)
         assert plan.subset is None
 
     def test_distinct_with_subset_plan_node(self):
         df = pd.DataFrame({"a": [1, 1, 2], "b": [1, 2, 2]})
-        ldf = df.select()
+        ldf = df.lazy()
         plan = ldf.distinct("a")._plan
         assert isinstance(plan, Distinct)
         assert plan.subset == ("a",)
 
     def test_distinct_multiple_subset(self):
         df = pd.DataFrame({"a": [1, 1, 2], "b": [1, 2, 2], "c": [1, 2, 3]})
-        ldf = df.select()
+        ldf = df.lazy()
         plan = ldf.distinct("a", "b")._plan
         assert plan.subset == ("a", "b")
 
@@ -47,7 +47,7 @@ class TestDistinctEvaluation:
                 "b": [1, 1, 2, 2, 3],
             }
         )
-        result = df.select().distinct().collect()
+        result = df.lazy().distinct().collect()
         expected = pd.DataFrame(
             {
                 "a": [1, 2, 3],
@@ -63,7 +63,7 @@ class TestDistinctEvaluation:
                 "b": [1, 2, 3, 4, 5],
             }
         )
-        result = df.select().distinct("a").collect()
+        result = df.lazy().distinct("a").collect()
         # Keeps first occurrence of each unique 'a'
         expected = pd.DataFrame(
             {
@@ -81,7 +81,7 @@ class TestDistinctEvaluation:
                 "c": [10, 20, 30, 40],
             }
         )
-        result = df.select().distinct("a", "b").collect()
+        result = df.lazy().distinct("a", "b").collect()
         # Unique combinations of (a, b): (1,1), (1,2), (2,1)
         expected = pd.DataFrame(
             {
@@ -99,7 +99,7 @@ class TestDistinctEvaluation:
                 "b": [4, 5, 6],
             }
         )
-        result = df.select().distinct().collect()
+        result = df.lazy().distinct().collect()
         expected = df.copy()
         tm.assert_frame_equal(result, expected)
 
@@ -110,7 +110,7 @@ class TestDistinctEvaluation:
                 "b": [2, 2, 2],
             }
         )
-        result = df.select().distinct().collect()
+        result = df.lazy().distinct().collect()
         expected = pd.DataFrame(
             {
                 "a": [1],
@@ -121,7 +121,7 @@ class TestDistinctEvaluation:
 
     def test_distinct_empty_dataframe(self):
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
-        result = df.select().distinct().collect()
+        result = df.lazy().distinct().collect()
         assert len(result) == 0
         assert list(result.columns) == ["a"]
 
@@ -132,7 +132,7 @@ class TestDistinctEvaluation:
                 "b": [1, 2, 1, 2, 1, 2],
             }
         )
-        result = df.select().filter(col("a") > 1).distinct().collect()
+        result = df.lazy().filter(col("a") > 1).distinct().collect()
         expected = (
             pd.DataFrame(
                 {
@@ -152,8 +152,8 @@ class TestJoinAPI:
     def test_join_plan_node_on(self):
         df1 = pd.DataFrame({"id": [1, 2], "a": [10, 20]})
         df2 = pd.DataFrame({"id": [1, 2], "b": [100, 200]})
-        ldf1 = df1.select()
-        ldf2 = df2.select()
+        ldf1 = df1.lazy()
+        ldf2 = df2.lazy()
         plan = ldf1.join(ldf2, on="id")._plan
         assert isinstance(plan, Join)
         assert plan.on == ("id",)
@@ -162,8 +162,8 @@ class TestJoinAPI:
     def test_join_plan_node_left_right_on(self):
         df1 = pd.DataFrame({"id1": [1, 2], "a": [10, 20]})
         df2 = pd.DataFrame({"id2": [1, 2], "b": [100, 200]})
-        ldf1 = df1.select()
-        ldf2 = df2.select()
+        ldf1 = df1.lazy()
+        ldf2 = df2.lazy()
         plan = ldf1.join(ldf2, left_on="id1", right_on="id2")._plan
         assert plan.left_on == ("id1",)
         assert plan.right_on == ("id2",)
@@ -172,13 +172,13 @@ class TestJoinAPI:
         df1 = pd.DataFrame({"a": [1]})
         df2 = pd.DataFrame({"b": [1]})
         with pytest.raises(ValueError, match="Must provide either"):
-            df1.select().join(df2.select())
+            df1.lazy().join(df2.lazy())
 
     def test_join_left_right_length_mismatch(self):
         df1 = pd.DataFrame({"a": [1], "b": [2]})
         df2 = pd.DataFrame({"c": [1]})
         with pytest.raises(ValueError, match="same length"):
-            df1.select().join(df2.select(), left_on=["a", "b"], right_on=["c"])
+            df1.lazy().join(df2.lazy(), left_on=["a", "b"], right_on=["c"])
 
 
 class TestJoinEvaluation:
@@ -203,7 +203,7 @@ class TestJoinEvaluation:
         )
 
     def test_inner_join(self, left_df, right_df):
-        result = left_df.select().join(right_df.select(), on="id").collect()
+        result = left_df.lazy().join(right_df.lazy(), on="id").collect()
         expected = pd.DataFrame(
             {
                 "id": [2, 3, 4],
@@ -214,7 +214,7 @@ class TestJoinEvaluation:
         tm.assert_frame_equal(result, expected)
 
     def test_left_join(self, left_df, right_df):
-        result = left_df.select().join(right_df.select(), on="id", how="left").collect()
+        result = left_df.lazy().join(right_df.lazy(), on="id", how="left").collect()
         expected = pd.DataFrame(
             {
                 "id": [1, 2, 3, 4],
@@ -225,9 +225,7 @@ class TestJoinEvaluation:
         tm.assert_frame_equal(result, expected)
 
     def test_right_join(self, left_df, right_df):
-        result = (
-            left_df.select().join(right_df.select(), on="id", how="right").collect()
-        )
+        result = left_df.lazy().join(right_df.lazy(), on="id", how="right").collect()
         expected = pd.DataFrame(
             {
                 "id": [2, 3, 4, 5],
@@ -238,9 +236,7 @@ class TestJoinEvaluation:
         tm.assert_frame_equal(result, expected)
 
     def test_outer_join(self, left_df, right_df):
-        result = (
-            left_df.select().join(right_df.select(), on="id", how="outer").collect()
-        )
+        result = left_df.lazy().join(right_df.lazy(), on="id", how="outer").collect()
         # Outer join includes all rows from both sides
         assert len(result) == 5
         assert set(result["id"]) == {1, 2, 3, 4, 5}
@@ -249,8 +245,8 @@ class TestJoinEvaluation:
         left = pd.DataFrame({"id_left": [1, 2, 3], "val": ["a", "b", "c"]})
         right = pd.DataFrame({"id_right": [2, 3, 4], "data": [100, 200, 300]})
         result = (
-            left.select()
-            .join(right.select(), left_on="id_left", right_on="id_right")
+            left.lazy()
+            .join(right.lazy(), left_on="id_left", right_on="id_right")
             .collect()
         )
         expected = pd.DataFrame(
@@ -278,7 +274,7 @@ class TestJoinEvaluation:
                 "data": [100, 200],
             }
         )
-        result = left.select().join(right.select(), on=["k1", "k2"]).collect()
+        result = left.lazy().join(right.lazy(), on=["k1", "k2"]).collect()
         expected = pd.DataFrame(
             {
                 "k1": [1, 2],
@@ -293,8 +289,8 @@ class TestJoinEvaluation:
         left = pd.DataFrame({"id": [1, 2], "value": [10, 20]})
         right = pd.DataFrame({"id": [1, 2], "value": [100, 200]})
         result = (
-            left.select()
-            .join(right.select(), on="id", suffix=("_left", "_right"))
+            left.lazy()
+            .join(right.lazy(), on="id", suffix=("_left", "_right"))
             .collect()
         )
         assert "value_left" in result.columns
@@ -305,7 +301,7 @@ class TestJoinEvaluation:
     def test_cross_join(self):
         left = pd.DataFrame({"a": [1, 2]})
         right = pd.DataFrame({"b": ["x", "y"]})
-        result = left.select().join(right.select(), how="cross").collect()
+        result = left.lazy().join(right.lazy(), how="cross").collect()
         assert len(result) == 4
         assert list(result["a"]) == [1, 1, 2, 2]
         assert list(result["b"]) == ["x", "y", "x", "y"]
@@ -315,7 +311,7 @@ class TestJoinEvaluation:
             {"id": pd.Series([], dtype="int64"), "val": pd.Series([], dtype="str")}
         )
         right = pd.DataFrame({"id": [1, 2], "data": ["a", "b"]})
-        result = left.select().join(right.select(), on="id").collect()
+        result = left.lazy().join(right.lazy(), on="id").collect()
         assert len(result) == 0
 
     def test_join_empty_right(self):
@@ -323,7 +319,7 @@ class TestJoinEvaluation:
         right = pd.DataFrame(
             {"id": pd.Series([], dtype="int64"), "data": pd.Series([], dtype="str")}
         )
-        result = left.select().join(right.select(), on="id").collect()
+        result = left.lazy().join(right.lazy(), on="id").collect()
         assert len(result) == 0
 
     def test_join_with_dataframe_auto_convert(self):
@@ -331,7 +327,7 @@ class TestJoinEvaluation:
         left = pd.DataFrame({"id": [1, 2, 3], "a": [10, 20, 30]})
         right = pd.DataFrame({"id": [2, 3, 4], "b": [200, 300, 400]})
         # Pass DataFrame directly instead of LazyDataFrame
-        result = left.select().join(right, on="id").collect()
+        result = left.lazy().join(right, on="id").collect()
         expected = pd.DataFrame(
             {
                 "id": [2, 3],
@@ -345,7 +341,7 @@ class TestJoinEvaluation:
         """Test left join with auto-converted DataFrame."""
         left = pd.DataFrame({"id": [1, 2, 3], "a": [10, 20, 30]})
         right = pd.DataFrame({"id": [2, 3], "b": [200, 300]})
-        result = left.select().join(right, on="id", how="left").collect()
+        result = left.lazy().join(right, on="id", how="left").collect()
         expected = pd.DataFrame(
             {
                 "id": [1, 2, 3],
@@ -363,8 +359,8 @@ class TestJoinChaining:
         left = pd.DataFrame({"id": [1, 2, 3], "val": [10, 20, 30]})
         right = pd.DataFrame({"id": [1, 2, 3], "category": ["A", "B", "A"]})
         result = (
-            left.select()
-            .join(right.select(), on="id")
+            left.lazy()
+            .join(right.lazy(), on="id")
             .filter(col("category") == "A")
             .collect()
         )
@@ -381,8 +377,8 @@ class TestJoinChaining:
         left = pd.DataFrame({"id": [1, 2], "a": [10, 20]})
         right = pd.DataFrame({"id": [1, 2], "b": [100, 200]})
         result = (
-            left.select()
-            .join(right.select(), on="id")
+            left.lazy()
+            .join(right.lazy(), on="id")
             .with_columns((col("a") + col("b")).alias("total"))
             .collect()
         )
@@ -393,10 +389,7 @@ class TestJoinChaining:
         left = pd.DataFrame({"id": [1, 2, 3, 4], "val": [10, 20, 30, 40]})
         right = pd.DataFrame({"id": [1, 2, 3, 4], "data": ["a", "b", "c", "d"]})
         result = (
-            left.select()
-            .filter(col("val") > 15)
-            .join(right.select(), on="id")
-            .collect()
+            left.lazy().filter(col("val") > 15).join(right.lazy(), on="id").collect()
         )
         expected = pd.DataFrame(
             {
@@ -538,7 +531,7 @@ class TestJoinCardinalityEstimation:
     def test_filter_reduces_row_count(self):
         """Filter should estimate reduced row count."""
         df = pd.DataFrame({"a": range(1000)})
-        ldf = df.select().filter(col("a") > 500)
+        ldf = df.lazy().filter(col("a") > 500)
         estimate = ldf._plan.estimate_row_count()
         # Should be less than 1000 but not None
         assert estimate is not None
@@ -547,7 +540,7 @@ class TestJoinCardinalityEstimation:
     def test_limit_caps_row_count(self):
         """Limit should cap row count at n."""
         df = pd.DataFrame({"a": range(1000)})
-        ldf = df.select().head(10)
+        ldf = df.lazy().head(10)
         estimate = ldf._plan.estimate_row_count()
         assert estimate == 10
 
@@ -555,7 +548,7 @@ class TestJoinCardinalityEstimation:
         """Inner join should estimate min of both sides."""
         left = pd.DataFrame({"id": range(1000), "a": range(1000)})
         right = pd.DataFrame({"id": range(500), "b": range(500)})
-        ldf = left.select().join(right.select(), on="id")
+        ldf = left.lazy().join(right.lazy(), on="id")
         estimate = ldf._plan.estimate_row_count()
         # Inner join estimate should be min(left, right)
         assert estimate == 500
@@ -564,7 +557,7 @@ class TestJoinCardinalityEstimation:
         """Left join should preserve left side row count."""
         left = pd.DataFrame({"id": range(1000), "a": range(1000)})
         right = pd.DataFrame({"id": range(500), "b": range(500)})
-        ldf = left.select().join(right.select(), on="id", how="left")
+        ldf = left.lazy().join(right.lazy(), on="id", how="left")
         estimate = ldf._plan.estimate_row_count()
         # Left join should preserve left count
         assert estimate == 1000
@@ -573,7 +566,7 @@ class TestJoinCardinalityEstimation:
         """Cross join should be product of both sides."""
         left = pd.DataFrame({"a": range(100)})
         right = pd.DataFrame({"b": range(50)})
-        ldf = left.select().join(right.select(), how="cross")
+        ldf = left.lazy().join(right.lazy(), how="cross")
         estimate = ldf._plan.estimate_row_count()
         assert estimate == 5000
 
@@ -583,7 +576,7 @@ class TestJoinCardinalityEstimation:
         right = pd.DataFrame({"id": range(5000), "b": range(5000)})
 
         # Filter left, then join
-        ldf = left.select().filter(col("a") > 5000).join(right.select(), on="id")
+        ldf = left.lazy().filter(col("a") > 5000).join(right.lazy(), on="id")
         estimate = ldf._plan.estimate_row_count()
 
         # Filter estimate ~30% of 10000 = 3000
@@ -602,7 +595,7 @@ class TestBuildProbeOptimization:
 
         left = pd.DataFrame({"id": range(100), "a": range(100)})
         right = pd.DataFrame({"id": range(1000), "b": range(1000)})
-        ldf = left.select().join(right.select(), on="id")
+        ldf = left.lazy().join(right.lazy(), on="id")
 
         # Optimize and plan
         optimizer = Optimizer()

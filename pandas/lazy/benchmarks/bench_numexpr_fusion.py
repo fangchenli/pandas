@@ -188,7 +188,7 @@ def benchmark_lazy_evaluation(n_rows: int = 1_000_000):
     )
 
     # Build lazy expression: (a + b) * c / d
-    lf = df.select().with_columns(
+    lf = df.lazy().with_columns(
         ((col("a") + col("b")) * col("c") / col("d")).alias("result")
     )
 
@@ -213,7 +213,7 @@ def benchmark_lazy_evaluation(n_rows: int = 1_000_000):
 
     # More complex expression with filter
     lf_complex = (
-        df.select()
+        df.lazy()
         .filter(col("a") > 0.5)
         .with_columns(
             ((col("a") + col("b")) * col("c") / col("d")).alias("result1"),

@@ -52,7 +52,7 @@ def bench_lazy_select_few(
     df: pd.DataFrame, use_physical_planner: bool = False
 ) -> pd.DataFrame:
     """Lazy: select 3 columns from 10."""
-    lf = df.select("col_0", "col_1", "col_2")
+    lf = df.lazy("col_0", "col_1", "col_2")
     return lf.collect(use_physical_planner=use_physical_planner)
 
 
@@ -69,7 +69,7 @@ def bench_lazy_computed_column(
     """Lazy: add computed column."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns((col("col_0") + col("col_1") * 2).alias("computed"))
     return lf.collect(use_physical_planner=use_physical_planner)
 
@@ -89,7 +89,7 @@ def bench_lazy_multiple_computed(
     """Lazy: add multiple computed columns."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns(
         (col("col_0") + col("col_1")).alias("sum_01"),
         (col("col_2") - col("col_3")).alias("diff_23"),
@@ -110,7 +110,7 @@ def bench_lazy_filter_then_select(
     """Lazy: filter then select (projection pushdown possible)."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("col_0") > 0.5)
     lf = lf.select("col_0", "col_1", "col_2")
     return lf.collect(use_physical_planner=use_physical_planner)

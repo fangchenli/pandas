@@ -6,14 +6,14 @@ to build query plans that are optimized before execution.
 
 Entry Points
 ------------
-**From DataFrame**: Use DataFrame.select() to enter lazy mode:
+**From DataFrame**: Use DataFrame.lazy() to enter lazy mode:
 
     >>> import pandas as pd
     >>> from pandas.lazy import col, lit
     >>> df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-    >>> ldf = df.select()  # All columns
-    >>> ldf = df.select("a", "b")  # Specific columns
-    >>> ldf = df.select(col("a"), col("b"))  # Using expressions
+    >>> ldf = df.lazy()  # All columns
+    >>> ldf = df.lazy("a", "b")  # Specific columns
+    >>> ldf = df.lazy(col("a"), col("b"))  # Using expressions
 
 **From Files**: Use scan() to lazily read files:
 
@@ -43,13 +43,13 @@ Examples
 >>> df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
 
 # Simple column selection
->>> result = df.select("a", "b").collect()
+>>> result = df.lazy("a", "b").collect()
 
 # Column with alias
->>> result = df.select(col("a").alias("new_a")).collect()
+>>> result = df.lazy(col("a").alias("new_a")).collect()
 
 # View the query plan
->>> print(df.select("a", "b").explain())
+>>> print(df.lazy("a", "b").explain())
 
 # Lazy file scanning with predicate pushdown
 >>> from pandas.lazy import scan, col

@@ -89,7 +89,7 @@ def benchmark_joins(n_rows: int) -> None:
     for jtype in join_types:
         # Lazy (uses NumPy kernel now)
         def lazy_join(how=jtype):
-            return left.select().join(right.select(), on="key", how=how).collect()
+            return left.lazy().join(right.lazy(), on="key", how=how).collect()
 
         # Eager
         def eager_join(how=jtype):
@@ -129,7 +129,7 @@ def benchmark_multi_key_joins(n_rows: int) -> None:
 
     # Lazy
     def lazy_join():
-        return left.select().join(right.select(), on=["key1", "key2"]).collect()
+        return left.lazy().join(right.lazy(), on=["key1", "key2"]).collect()
 
     # Eager
     def eager_join():

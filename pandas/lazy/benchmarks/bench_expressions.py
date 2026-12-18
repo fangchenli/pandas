@@ -83,7 +83,7 @@ def lazy_nested_arithmetic(
     """Lazy: Deeply nested arithmetic expression."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     expr = (
         ((col("a") + col("b")) * (col("c") - col("d")))
         / ((col("e") + 1) * (col("a") * col("b") + col("c") * col("d")))
@@ -111,7 +111,7 @@ def lazy_polynomial(
     """Lazy: Polynomial expression."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     x = col("a")
     poly = col("b") * x**3 + col("c") * x**2 + col("d") * x + col("e")
     lf = lf.with_columns(poly.alias("poly"))
@@ -138,7 +138,7 @@ def lazy_mixed_types(
     """Lazy: Mixed integer and float operations."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     expr = (col("a") * col("x") + col("b") * col("y")) / (col("z") + 1) + col("c") * (
         col("x") - col("y")
     )
@@ -168,7 +168,7 @@ def lazy_complex_boolean(
     """Lazy: Complex boolean expression."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     expr = (
         ((col("a") > 0.5) & (col("b") < 0.5))
         | ((col("c") > 0.3) & (col("d") < 0.7) & (col("e") > 0.2))
@@ -200,7 +200,7 @@ def lazy_interdependent(
     """Lazy: Expressions that depend on each other."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     step1 = col("a") + col("b")
     step2 = step1 * col("c")
     step3 = step2 / (col("d") + 1)
@@ -246,7 +246,7 @@ def lazy_comparison_chain(
         when,
     )
 
-    lf = df.select()
+    lf = df.lazy()
     bin_expr = (
         when(col("a") < 0.2)
         .then(lit(1))
@@ -291,7 +291,7 @@ def lazy_wide_expression(
     """Lazy: Single expression with many operations."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     a, b, c, d, e = col("a"), col("b"), col("c"), col("d"), col("e")
     x, y, z = col("x"), col("y"), col("z")
 

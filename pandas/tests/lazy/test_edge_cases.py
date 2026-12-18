@@ -24,20 +24,20 @@ class TestEmptyDataFrame:
     def test_empty_df_select(self):
         """Empty DataFrame should work with select."""
         df = pd.DataFrame({"a": [], "b": []})
-        result = df.select().collect()
+        result = df.lazy().collect()
         tm.assert_frame_equal(result, df)
 
     def test_empty_df_filter(self):
         """Filter on empty DataFrame returns empty."""
         df = pd.DataFrame({"a": pd.array([], dtype="int64")})
-        result = df.select().filter(col("a") > 0).collect()
+        result = df.lazy().filter(col("a") > 0).collect()
         expected = pd.DataFrame({"a": pd.array([], dtype="int64")})
         tm.assert_frame_equal(result, expected)
 
     def test_empty_df_with_columns(self):
         """with_columns on empty DataFrame."""
         df = pd.DataFrame({"a": pd.array([], dtype="float64")})
-        result = df.select().with_columns((col("a") * 2).alias("b")).collect()
+        result = df.lazy().with_columns((col("a") * 2).alias("b")).collect()
         expected = pd.DataFrame(
             {
                 "a": pd.array([], dtype="float64"),
@@ -49,13 +49,13 @@ class TestEmptyDataFrame:
     def test_empty_df_sort(self):
         """Sort on empty DataFrame."""
         df = pd.DataFrame({"a": pd.array([], dtype="int64")})
-        result = df.select().sort("a").collect()
+        result = df.lazy().sort("a").collect()
         tm.assert_frame_equal(result, df)
 
     def test_empty_df_limit(self):
         """Limit on empty DataFrame."""
         df = pd.DataFrame({"a": pd.array([], dtype="int64")})
-        result = df.select().limit(10).collect()
+        result = df.lazy().limit(10).collect()
         tm.assert_frame_equal(result, df)
 
 
@@ -65,31 +65,31 @@ class TestSingleRowDataFrame:
     def test_single_row_select(self):
         """Single row DataFrame select."""
         df = pd.DataFrame({"a": [1], "b": [2]})
-        result = df.select().collect()
+        result = df.lazy().collect()
         tm.assert_frame_equal(result, df)
 
     def test_single_row_filter_pass(self):
         """Filter that passes single row."""
         df = pd.DataFrame({"a": [5]})
-        result = df.select().filter(col("a") > 0).collect()
+        result = df.lazy().filter(col("a") > 0).collect()
         tm.assert_frame_equal(result, df)
 
     def test_single_row_filter_fail(self):
         """Filter that rejects single row."""
         df = pd.DataFrame({"a": [5]})
-        result = df.select().filter(col("a") > 10).collect()
+        result = df.lazy().filter(col("a") > 10).collect()
         assert len(result) == 0
 
     def test_single_row_sort(self):
         """Sort single row (should be no-op)."""
         df = pd.DataFrame({"a": [1], "b": [2]})
-        result = df.select().sort("a").collect()
+        result = df.lazy().sort("a").collect()
         tm.assert_frame_equal(result, df)
 
     def test_single_row_with_columns(self):
         """Computed column on single row."""
         df = pd.DataFrame({"a": [5.0]})
-        result = df.select().with_columns((col("a") * 2).alias("b")).collect()
+        result = df.lazy().with_columns((col("a") * 2).alias("b")).collect()
         expected = pd.DataFrame({"a": [5.0], "b": [10.0]})
         tm.assert_frame_equal(result, expected)
 
@@ -101,7 +101,7 @@ class TestWideDataFrame:
         """DataFrame with 100 columns."""
         data = {f"col_{i}": [1, 2, 3] for i in range(100)}
         df = pd.DataFrame(data)
-        result = df.select().collect()
+        result = df.lazy().collect()
         assert len(result.columns) == 100
         tm.assert_frame_equal(result, df)
 
@@ -109,14 +109,14 @@ class TestWideDataFrame:
         """Select few columns from wide DataFrame."""
         data = {f"col_{i}": [1, 2, 3] for i in range(100)}
         df = pd.DataFrame(data)
-        result = df.select().select("col_0", "col_50", "col_99").collect()
+        result = df.lazy().select("col_0", "col_50", "col_99").collect()
         assert list(result.columns) == ["col_0", "col_50", "col_99"]
 
     def test_wide_df_filter(self):
         """Filter on wide DataFrame."""
         data = {f"col_{i}": [1, 2, 3] for i in range(100)}
         df = pd.DataFrame(data)
-        result = df.select().filter(col("col_0") > 1).collect()
+        result = df.lazy().filter(col("col_0") > 1).collect()
         assert len(result) == 2
         assert len(result.columns) == 100
 
@@ -127,20 +127,20 @@ class TestNarrowDataFrame:
     def test_single_column_df(self):
         """Single column DataFrame."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        result = df.select().collect()
+        result = df.lazy().collect()
         tm.assert_frame_equal(result, df)
 
     def test_single_column_filter(self):
         """Filter on single column DataFrame."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        result = df.select().filter(col("a") > 3).collect()
+        result = df.lazy().filter(col("a") > 3).collect()
         expected = pd.DataFrame({"a": [4, 5]})
         tm.assert_frame_equal(result, expected)
 
     def test_single_column_compute(self):
         """Compute on single column DataFrame."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select().with_columns((col("a") * 2).alias("b")).collect()
+        result = df.lazy().with_columns((col("a") * 2).alias("b")).collect()
         expected = pd.DataFrame({"a": [1, 2, 3], "b": [2, 4, 6]})
         tm.assert_frame_equal(result, expected)
 
@@ -155,7 +155,7 @@ class TestNullHandling:
                 "a": [1.0, np.nan, 3.0, np.nan, 5.0],
             }
         )
-        result = df.select().filter(col("a") > 2).collect()
+        result = df.lazy().filter(col("a") > 2).collect()
         # NaNs should be filtered out (comparison with nan is false)
         assert len(result) == 2
 
@@ -167,7 +167,7 @@ class TestNullHandling:
                 "b": [10.0, 20.0, 30.0],
             }
         )
-        result = df.select().with_columns((col("a") + col("b")).alias("c")).collect()
+        result = df.lazy().with_columns((col("a") + col("b")).alias("c")).collect()
         assert pd.isna(result["c"].iloc[1])
 
     def test_none_in_object_column(self):
@@ -178,7 +178,7 @@ class TestNullHandling:
                 "val": [1.0, 2.0, 3.0, 4.0],
             }
         )
-        result = df.select().filter(col("key") == "A").collect()
+        result = df.lazy().filter(col("key") == "A").collect()
         assert len(result) == 2
 
     def test_nullable_int64_column(self):
@@ -189,7 +189,7 @@ class TestNullHandling:
                 "b": [10, 20, 30],
             }
         )
-        result = df.select().filter(col("b") > 15).collect()
+        result = df.lazy().filter(col("b") > 15).collect()
         assert len(result) == 2
         # Verify the Int64 dtype is preserved in the result
         assert pd.isna(result["a"].iloc[0])
@@ -201,7 +201,7 @@ class TestNullHandling:
                 "a": pd.array([1.0, None, 3.0], dtype="Float64"),
             }
         )
-        result = df.select().with_columns((col("a") * 2).alias("b")).collect()
+        result = df.lazy().with_columns((col("a") * 2).alias("b")).collect()
         assert len(result) == 3
         assert pd.isna(result["b"].iloc[1])
 
@@ -212,7 +212,7 @@ class TestTypeEdgeCases:
     def test_bool_column(self):
         """Boolean column operations."""
         df = pd.DataFrame({"flag": [True, False, True]})
-        result = df.select().filter(col("flag")).collect()
+        result = df.lazy().filter(col("flag")).collect()
         assert len(result) == 2
 
     def test_datetime_column(self):
@@ -222,7 +222,7 @@ class TestTypeEdgeCases:
                 "dt": pd.to_datetime(["2020-01-01", "2020-06-15", "2020-12-31"]),
             }
         )
-        result = df.select().collect()
+        result = df.lazy().collect()
         from pandas.api.types import is_datetime64_any_dtype
 
         assert is_datetime64_any_dtype(result["dt"])
@@ -236,7 +236,7 @@ class TestTypeEdgeCases:
             }
         )
         result = (
-            df.select()
+            df.lazy()
             .with_columns((col("int_col") + col("float_col")).alias("sum"))
             .collect()
         )
@@ -245,7 +245,7 @@ class TestTypeEdgeCases:
     def test_string_column(self):
         """String column operations."""
         df = pd.DataFrame({"s": ["hello", "world", "test"]})
-        result = df.select().filter(col("s").str.contains("o")).collect()
+        result = df.lazy().filter(col("s").str.contains("o")).collect()
         assert len(result) == 2
 
 
@@ -261,7 +261,7 @@ class TestChainedOperations:
                 "c": range(1000),
             }
         )
-        lf = df.select()
+        lf = df.lazy()
         for i in range(10):
             lf = lf.filter(col("a") >= 0)  # Always true
         result = lf.collect()
@@ -270,7 +270,7 @@ class TestChainedOperations:
     def test_many_with_columns(self):
         """Many computed columns."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        lf = df.select()
+        lf = df.lazy()
         for i in range(20):
             lf = lf.with_columns((col("a") + i).alias(f"col_{i}"))
         result = lf.collect()
@@ -280,7 +280,7 @@ class TestChainedOperations:
         """Alternating filter and compute."""
         df = pd.DataFrame({"a": range(100)})
         result = (
-            df.select()
+            df.lazy()
             .filter(col("a") > 10)
             .with_columns((col("a") * 2).alias("b"))
             .filter(col("b") < 100)
@@ -297,25 +297,25 @@ class TestLimitEdgeCases:
     def test_limit_zero(self):
         """Limit 0 should return empty DataFrame."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select().limit(0).collect()
+        result = df.lazy().limit(0).collect()
         assert len(result) == 0
 
     def test_limit_larger_than_data(self):
         """Limit larger than data size."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select().limit(100).collect()
+        result = df.lazy().limit(100).collect()
         assert len(result) == 3
 
     def test_limit_exact_size(self):
         """Limit exactly matching data size."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select().limit(3).collect()
+        result = df.lazy().limit(3).collect()
         assert len(result) == 3
 
     def test_multiple_limits(self):
         """Multiple limits should use minimum."""
         df = pd.DataFrame({"a": range(100)})
-        result = df.select().limit(50).limit(20).limit(30).collect()
+        result = df.lazy().limit(50).limit(20).limit(30).collect()
         assert len(result) == 20
 
 
@@ -325,7 +325,7 @@ class TestSortEdgeCases:
     def test_sort_all_same_values(self):
         """Sort column with all identical values."""
         df = pd.DataFrame({"a": [5, 5, 5, 5, 5]})
-        result = df.select().sort("a").collect()
+        result = df.lazy().sort("a").collect()
         assert len(result) == 5
 
     def test_sort_with_nulls(self):
@@ -335,7 +335,7 @@ class TestSortEdgeCases:
                 "a": [3.0, np.nan, 1.0, np.nan, 2.0],
             }
         )
-        result = df.select().sort("a").collect()
+        result = df.lazy().sort("a").collect()
         assert len(result) == 5
 
 
@@ -348,7 +348,7 @@ class TestJoinEdgeCases:
             {"key": pd.array([], dtype="int64"), "val": pd.array([], dtype="float64")}
         )
         right = pd.DataFrame({"key": [1, 2], "data": [10, 20]})
-        result = left.select().join(right.select(), on="key").collect()
+        result = left.lazy().join(right.lazy(), on="key").collect()
         assert len(result) == 0
 
     def test_join_empty_right(self):
@@ -357,14 +357,14 @@ class TestJoinEdgeCases:
         right = pd.DataFrame(
             {"key": pd.array([], dtype="int64"), "data": pd.array([], dtype="float64")}
         )
-        result = left.select().join(right.select(), on="key").collect()
+        result = left.lazy().join(right.lazy(), on="key").collect()
         assert len(result) == 0
 
     def test_join_no_matches(self):
         """Join with no matching keys."""
         left = pd.DataFrame({"key": [1, 2, 3], "val": [10, 20, 30]})
         right = pd.DataFrame({"key": [4, 5, 6], "data": [40, 50, 60]})
-        result = left.select().join(right.select(), on="key").collect()
+        result = left.lazy().join(right.lazy(), on="key").collect()
         assert len(result) == 0
 
 
@@ -374,19 +374,19 @@ class TestDistinctEdgeCases:
     def test_distinct_all_unique(self):
         """Distinct on already unique data."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        result = df.select().distinct().collect()
+        result = df.lazy().distinct().collect()
         assert len(result) == 5
 
     def test_distinct_all_same(self):
         """Distinct on all identical values."""
         df = pd.DataFrame({"a": [1, 1, 1, 1, 1]})
-        result = df.select().distinct().collect()
+        result = df.lazy().distinct().collect()
         assert len(result) == 1
 
     def test_distinct_empty(self):
         """Distinct on empty DataFrame."""
         df = pd.DataFrame({"a": pd.array([], dtype="int64")})
-        result = df.select().distinct().collect()
+        result = df.lazy().distinct().collect()
         assert len(result) == 0
 
 
@@ -396,7 +396,7 @@ class TestOptimizationEdgeCases:
     def test_optimize_disabled(self):
         """collect with optimize=False."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select().filter(col("a") > 1).collect(optimize=False)
+        result = df.lazy().filter(col("a") > 1).collect(optimize=False)
         expected = pd.DataFrame({"a": [2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -405,7 +405,7 @@ class TestOptimizationEdgeCases:
         from pandas.lazy import lit
 
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select().filter(lit(True)).collect()
+        result = df.lazy().filter(lit(True)).collect()
         tm.assert_frame_equal(result, df)
 
     def test_filter_false_literal(self):
@@ -414,13 +414,13 @@ class TestOptimizationEdgeCases:
 
         df = pd.DataFrame({"a": [1, 2, 3]})
         # lit(False) creates a scalar False filter - now handled correctly
-        result = df.select().filter(lit(False)).collect()
+        result = df.lazy().filter(lit(False)).collect()
         assert len(result) == 0
 
     def test_filter_always_false_condition(self):
         """Filter with always-false condition."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.select().filter(col("a") > 1000).collect()
+        result = df.lazy().filter(col("a") > 1000).collect()
         assert len(result) == 0
 
 
@@ -430,13 +430,13 @@ class TestArrowBackend:
     def test_arrow_string_column(self):
         """Arrow string column."""
         df = pd.DataFrame({"s": pd.array(["a", "b", "c"], dtype="string[pyarrow]")})
-        result = df.select().filter(col("s") == "b").collect()
+        result = df.lazy().filter(col("s") == "b").collect()
         assert len(result) == 1
 
     def test_arrow_numeric_column(self):
         """Arrow numeric column."""
         df = pd.DataFrame({"a": pd.array([1, 2, 3], dtype="int64[pyarrow]")})
-        result = df.select().filter(col("a") > 1).collect()
+        result = df.lazy().filter(col("a") > 1).collect()
         assert len(result) == 2
 
     def test_mixed_arrow_numpy(self):
@@ -448,7 +448,7 @@ class TestArrowBackend:
             }
         )
         result = (
-            df.select()
+            df.lazy()
             .with_columns((col("arrow_col") + col("numpy_col")).alias("sum"))
             .collect()
         )

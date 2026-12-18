@@ -202,25 +202,25 @@ class TestLazyGroupBy:
     def test_group_by_returns_lazy_groupby(self, sample_df):
         from pandas.lazy.frame import LazyGroupBy
 
-        result = sample_df.select().group_by("category")
+        result = sample_df.lazy().group_by("category")
         assert isinstance(result, LazyGroupBy)
 
     def test_group_by_repr(self, sample_df):
-        result = sample_df.select().group_by("category")
+        result = sample_df.lazy().group_by("category")
         assert "LazyGroupBy" in repr(result)
         assert "category" in repr(result)
 
     def test_group_by_empty_raises(self, sample_df):
         with pytest.raises(ValueError, match="requires at least one column"):
-            sample_df.select().group_by()
+            sample_df.lazy().group_by()
 
     def test_agg_empty_raises(self, sample_df):
         with pytest.raises(ValueError, match="requires at least one expression"):
-            sample_df.select().group_by("category").agg()
+            sample_df.lazy().group_by("category").agg()
 
     def test_agg_invalid_type_raises(self, sample_df):
         with pytest.raises(TypeError, match="Expected Expr"):
-            sample_df.select().group_by("category").agg("not_an_expr")
+            sample_df.lazy().group_by("category").agg("not_an_expr")
 
 
 class TestGroupByAggregation:
@@ -237,7 +237,7 @@ class TestGroupByAggregation:
 
     def test_group_by_sum(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .group_by("category")
             .agg(col("value").sum().alias("total"))
             .collect()
@@ -252,7 +252,7 @@ class TestGroupByAggregation:
 
     def test_group_by_mean(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .group_by("category")
             .agg(col("value").mean().alias("avg"))
             .collect()
@@ -267,7 +267,7 @@ class TestGroupByAggregation:
 
     def test_group_by_min_max(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .group_by("category")
             .agg(
                 col("value").min().alias("min_val"),
@@ -286,7 +286,7 @@ class TestGroupByAggregation:
 
     def test_group_by_count(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .group_by("category")
             .agg(col("value").count().alias("n"))
             .collect()
@@ -308,7 +308,7 @@ class TestGroupByAggregation:
             }
         )
         result = (
-            df.select()
+            df.lazy()
             .group_by("a", "b")
             .agg(col("value").sum().alias("total"))
             .collect()
@@ -324,7 +324,7 @@ class TestGroupByAggregation:
 
     def test_group_by_multiple_aggs_same_column(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .group_by("category")
             .agg(
                 col("value").sum().alias("sum"),
@@ -359,7 +359,7 @@ class TestGroupByWithFilterSelect:
 
     def test_filter_then_group_by(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .filter(col("flag") == True)  # noqa: E712
             .group_by("category")
             .agg(col("value").sum().alias("total"))
@@ -376,7 +376,7 @@ class TestGroupByWithFilterSelect:
 
     def test_group_by_then_select(self, sample_df):
         result = (
-            sample_df.select()
+            sample_df.lazy()
             .group_by("category")
             .agg(
                 col("value").sum().alias("total"),
@@ -465,7 +465,7 @@ class TestPostAggregationProjection:
         )
         out = (
             self._c(
-                df.select()
+                df.lazy()
                 .group_by("g")
                 .agg((col("v1").max() - col("v2").min()).alias("rng"))
             )
@@ -482,7 +482,7 @@ class TestPostAggregationProjection:
     def test_mixed_simple_and_compound_agg(self):
         df = pd.DataFrame({"g": [1, 1, 2], "v1": [4, 6, 8], "v2": [1, 2, 3]})
         out = self._c(
-            df.select()
+            df.lazy()
             .group_by("g")
             .agg(
                 col("v1").sum().alias("s"),
@@ -497,7 +497,7 @@ class TestPostAggregationProjection:
         df = pd.DataFrame({"g": [1, 1, 2], "v1": [2, 3, 4], "v2": [5, 6, 7]})
         out = (
             self._c(
-                df.select().group_by("g").agg((col("v1") * col("v2")).sum().alias("p"))
+                df.lazy().group_by("g").agg((col("v1") * col("v2")).sum().alias("p"))
             )
             .sort_values("g")
             .reset_index(drop=True)
@@ -515,7 +515,7 @@ class TestPostAggregationProjection:
             }
         )
         out = (
-            self._c(df.select().group_by("g").agg(col("x").corr(col("y")).alias("r")))
+            self._c(df.lazy().group_by("g").agg(col("x").corr(col("y")).alias("r")))
             .sort_values("g")
             .reset_index(drop=True)
         )
@@ -539,7 +539,7 @@ class TestGroupedMedian:
             {"g": rng.integers(0, 6, 2000), "v": rng.uniform(0, 100, 2000)}
         )
         out = (
-            self._c(df.select().group_by("g").agg(col("v").median().alias("m")))
+            self._c(df.lazy().group_by("g").agg(col("v").median().alias("m")))
             .sort_values("g")
             .reset_index(drop=True)
         )
@@ -557,7 +557,7 @@ class TestGroupedMedian:
         )
         out = (
             self._c(
-                df.select()
+                df.lazy()
                 .group_by("a", "b")
                 .agg(col("v").median().alias("m"), col("v").std().alias("s"))
             )
@@ -579,7 +579,7 @@ class TestGroupByHead:
 
     def test_head_per_group_preserves_input_order(self):
         df = pd.DataFrame({"g": [1, 1, 1, 2, 2, 3], "v": [10, 20, 30, 40, 50, 60]})
-        out = self._c(df.select().group_by("g").head(2))
+        out = self._c(df.lazy().group_by("g").head(2))
         # first 2 rows of each group in input order
         got = set(map(tuple, out[["g", "v"]].to_numpy()))
         assert got == {(1, 10), (1, 20), (2, 40), (2, 50), (3, 60)}
@@ -589,7 +589,7 @@ class TestGroupByHead:
         df = pd.DataFrame(
             {"g": rng.integers(0, 50, 5000), "v": rng.uniform(0, 100, 5000)}
         )
-        out = self._c(df.select().sort("v", descending=True).group_by("g").head(2))
+        out = self._c(df.lazy().sort("v", descending=True).group_by("g").head(2))
         expected = df.sort_values("v", ascending=False).groupby("g", sort=False).head(2)
         got = set(map(tuple, np.round(out[["g", "v"]].to_numpy(), 9)))
         want = set(map(tuple, np.round(expected[["g", "v"]].to_numpy(), 9)))
@@ -600,14 +600,14 @@ class TestGroupByHead:
         # The default collect() is eager; group_by().head() must not raise
         # NotImplementedError there.
         df = pd.DataFrame({"g": [1, 1, 1, 2, 2], "v": [10, 20, 30, 40, 50]})
-        out = df.select().group_by("g").head(2).collect()
+        out = df.lazy().group_by("g").head(2).collect()
         assert out["v"].tolist() == [10, 20, 40, 50]
 
     def test_head_computed_key_both_engines(self):
         # A computed group key must be materialized so neither engine looks up
         # an unmaterialized column name.
         df = pd.DataFrame({"g": [1, 1, 2, 2], "v": [10, 20, 30, 40]})
-        ldf = df.select().group_by((col("g") * 10).alias("gk")).head(1)
+        ldf = df.lazy().group_by((col("g") * 10).alias("gk")).head(1)
         eager = ldf.collect().sort_values("gk").reset_index(drop=True)
         phys = (
             ldf.collect(use_physical_planner=True)
@@ -628,7 +628,7 @@ class TestCorrPairwiseComplete:
         )
         for phys in (False, True):
             got = float(
-                df.select(col("x").corr(col("y")).alias("r"))
+                df.lazy(col("x").corr(col("y")).alias("r"))
                 .collect(use_physical_planner=phys)["r"]
                 .iloc[0]
             )
@@ -641,7 +641,7 @@ class TestCorrPairwiseComplete:
         df = pd.DataFrame({"x": x, "y": y})
         for phys in (False, True):
             got = float(
-                df.select(col("x").corr(col("y")).alias("r"))
+                df.lazy(col("x").corr(col("y")).alias("r"))
                 .collect(use_physical_planner=phys)["r"]
                 .iloc[0]
             )
@@ -654,7 +654,7 @@ class TestComputedGroupKeys:
     def test_group_by_computed_key_both_engines(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "v": [10, 20, 30, 40, 50]})
         q = (
-            df.select()
+            df.lazy()
             .group_by((col("a") % 2).alias("parity"))
             .agg(col("v").sum().alias("t"))
         )
@@ -678,7 +678,7 @@ class TestComputedGroupKeys:
         # pre-project decomposition path too.
         df = pd.DataFrame({"a": [1, 2, 3, 4], "x": [1.0, 2, 3, 4], "y": [4.0, 3, 2, 1]})
         q = (
-            df.select()
+            df.lazy()
             .group_by((col("a") % 2).alias("p"))
             .agg((col("x").sum() - col("y").sum()).alias("d"))
         )
@@ -705,7 +705,7 @@ class TestAggregateNaNSkipping:
         df = pd.DataFrame({"x": [1.0, 2.0, 3.0, 4.0, None], "y": [1.0, 2, 3, None, 5]})
         xp = when(col("y").is_null()).then(lit(float("nan"))).otherwise(col("x"))
         for phys in (False, True):
-            n = df.select(xp.count().alias("n")).collect(use_physical_planner=phys)
+            n = df.lazy(xp.count().alias("n")).collect(use_physical_planner=phys)
             assert int(n["n"].iloc[0]) == 3
 
     def test_scalar_aggregate_arithmetic_over_computed_column(self):
@@ -716,7 +716,7 @@ class TestAggregateNaNSkipping:
 
         df = pd.DataFrame({"x": [1.0, 2.0, 3.0, 4.0, None], "y": [1.0, 2, 3, None, 5]})
         xp = when(col("y").is_null()).then(lit(float("nan"))).otherwise(col("x"))
-        r = df.select((xp.count() * xp.sum()).alias("r")).collect(
+        r = df.lazy((xp.count() * xp.sum()).alias("r")).collect(
             use_physical_planner=True
         )
         assert float(r["r"].iloc[0]) == 3 * 6.0  # count=3, sum=1+2+3
@@ -767,7 +767,7 @@ class TestGroupByNaNSemantics:
             {"a": [1, 1, 2, 2], "b": [1, 1, 2, 2], "v": [1.0, np.nan, 3.0, 4.0]}
         )
         got = (
-            df.select()
+            df.lazy()
             .group_by("a", "b")
             .agg(getattr(col("v"), agg)().alias("r"))
             .collect(use_physical_planner=True, engine="numpy")
@@ -788,7 +788,7 @@ class TestGroupBySumAllNaN:
             {"g": [1, 1, 2, 2, 3], "v": [10.0, np.nan, np.nan, np.nan, 5.0]}
         )
         got = (
-            df.select()
+            df.lazy()
             .group_by("g")
             .agg(col("v").sum().alias("r"))
             .collect(use_physical_planner=True, engine=engine)
@@ -801,7 +801,7 @@ class TestGroupBySumAllNaN:
     def test_sum_mixed_nan_group_skips(self):
         df = pd.DataFrame({"g": [1, 1, 2], "v": [10.0, np.nan, 3.0]})
         got = (
-            df.select()
+            df.lazy()
             .group_by("g")
             .agg(col("v").sum().alias("r"))
             .collect(use_physical_planner=True)

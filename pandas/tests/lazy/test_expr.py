@@ -450,7 +450,7 @@ class TestEngineParityRobustness:
         import numpy as np
 
         df = self._df()
-        plan = df.select().select(build().alias("r"))
+        plan = df.lazy().select(build().alias("r"))
         phys = plan.collect(use_physical_planner=True)["r"]
         eager = plan.collect(use_physical_planner=False)["r"]
         assert str(phys.dtype) == str(eager.dtype)
@@ -465,7 +465,7 @@ class TestEngineParityRobustness:
 
         df = pd.DataFrame([[1, 2, 3]], columns=["a", "a", "b"])
         with pytest.raises(NotImplementedError, match="duplicate column"):
-            df.select()
+            df.lazy()
 
 
 class TestExprBoolGuard:
@@ -510,7 +510,7 @@ class TestShiftFillValue:
         from pandas.lazy import col
 
         df = pd.DataFrame({"x": [1.0, None, 3.0, 4.0]})
-        q = df.select(col("x").shift(1, fill_value=0).alias("s"))
+        q = df.lazy(col("x").shift(1, fill_value=0).alias("s"))
         expected = df["x"].shift(1, fill_value=0)
         for phys in (False, True):
             got = q.collect(use_physical_planner=phys)["s"]

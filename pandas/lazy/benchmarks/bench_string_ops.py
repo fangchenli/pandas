@@ -27,7 +27,7 @@ def bench_lazy_str_lower(
     """Lazy: lowercase strings."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns(col("text").str.lower().alias("lower"))
     return lf.collect(use_physical_planner=use_physical_planner)
 
@@ -45,7 +45,7 @@ def bench_lazy_str_upper(
     """Lazy: uppercase strings."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns(col("text").str.upper().alias("upper"))
     return lf.collect(use_physical_planner=use_physical_planner)
 
@@ -61,7 +61,7 @@ def bench_lazy_str_contains(
     """Lazy: check if string contains pattern."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("text").str.contains("foo"))
     return lf.collect(use_physical_planner=use_physical_planner)
 
@@ -77,7 +77,7 @@ def bench_lazy_str_startswith(
     """Lazy: check if string starts with pattern."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("text").str.startswith("foo"))
     return lf.collect(use_physical_planner=use_physical_planner)
 
@@ -95,7 +95,7 @@ def bench_lazy_str_len(
     """Lazy: get string length."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns(col("text").str.len().alias("length"))
     return lf.collect(use_physical_planner=use_physical_planner)
 
@@ -113,7 +113,7 @@ def bench_lazy_str_replace(
     """Lazy: replace pattern in string."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.with_columns(
         col("text").str.replace("foo", "FOO", regex=False).alias("replaced")
     )

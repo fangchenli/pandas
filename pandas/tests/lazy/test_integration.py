@@ -187,27 +187,27 @@ class TestBasicCorrectness:
 
     def test_select_all_columns(self, simple_df):
         """Select all columns should return identical DataFrame."""
-        lf = simple_df.select()
+        lf = simple_df.lazy()
         result = lf.collect()
         tm.assert_frame_equal(result, simple_df)
 
     def test_select_subset(self, simple_df):
         """Select subset of columns."""
-        lf = simple_df.select("a", "b")
+        lf = simple_df.lazy("a", "b")
         result = lf.collect()
         expected = simple_df[["a", "b"]]
         tm.assert_frame_equal(result, expected)
 
     def test_filter_simple(self, simple_df):
         """Simple filter operation."""
-        lf = simple_df.select().filter(col("a") > 2)
+        lf = simple_df.lazy().filter(col("a") > 2)
         result = lf.collect()
         expected = simple_df[simple_df["a"] > 2].reset_index(drop=True)
         tm.assert_frame_equal(result, expected)
 
     def test_computed_column(self, simple_df):
         """Add computed column."""
-        lf = simple_df.select().with_columns((col("a") + col("b")).alias("sum_ab"))
+        lf = simple_df.lazy().with_columns((col("a") + col("b")).alias("sum_ab"))
         result = lf.collect()
 
         expected = simple_df.copy()
@@ -216,14 +216,14 @@ class TestBasicCorrectness:
 
     def test_sort(self, simple_df):
         """Sort operation."""
-        lf = simple_df.select().sort("a", descending=True)
+        lf = simple_df.lazy().sort("a", descending=True)
         result = lf.collect()
         expected = simple_df.sort_values("a", ascending=False).reset_index(drop=True)
         tm.assert_frame_equal(result, expected, check_names=False)
 
     def test_limit(self, simple_df):
         """Limit operation."""
-        lf = simple_df.select().head(3)
+        lf = simple_df.lazy().head(3)
         result = lf.collect()
         expected = simple_df.head(3)
         tm.assert_frame_equal(result, expected)
@@ -240,7 +240,7 @@ class TestOptimizerCorrectness:
     def test_filter_fusion_correctness(self, simple_df):
         """Fused filters should produce same results as separate filters."""
         lf = (
-            simple_df.select()
+            simple_df.lazy()
             .filter(col("a") > 1)
             .filter(col("a") < 5)
             .filter(col("b") > 15)
@@ -258,7 +258,7 @@ class TestOptimizerCorrectness:
     def test_predicate_pushdown_correctness(self, simple_df):
         """Pushed predicates should produce same results."""
         lf = (
-            simple_df.select()
+            simple_df.lazy()
             .with_columns((col("a") * 2).alias("double_a"))
             .filter(col("a") > 2)  # Can be pushed
         )
@@ -269,7 +269,7 @@ class TestOptimizerCorrectness:
     def test_projection_pruning_correctness(self, simple_df):
         """Pruned projections should produce same results."""
         lf = (
-            simple_df.select()
+            simple_df.lazy()
             .with_columns(
                 (col("a") + col("b")).alias("sum"),
                 (col("a") * col("b")).alias("prod"),  # Will be pruned
@@ -282,14 +282,14 @@ class TestOptimizerCorrectness:
 
     def test_limit_pushdown_correctness(self, simple_df):
         """Pushed limits should produce same results."""
-        lf = simple_df.select().head(3)
+        lf = simple_df.lazy().head(3)
 
         opt, unopt = execute_with_and_without_optimization(lf)
         tm.assert_frame_equal(opt, unopt)
 
     def test_sort_limit_to_topk_correctness(self, simple_df):
         """TopK optimization should produce same results as sort+limit."""
-        lf = simple_df.select().sort("a", descending=True).head(3)
+        lf = simple_df.lazy().sort("a", descending=True).head(3)
 
         opt, unopt = execute_with_and_without_optimization(lf)
         tm.assert_frame_equal(opt, unopt)
@@ -299,7 +299,7 @@ class TestOptimizerCorrectness:
 
     def test_constant_folding_correctness(self, simple_df):
         """Constant folding should produce same results."""
-        lf = simple_df.select().with_columns(
+        lf = simple_df.lazy().with_columns(
             (lit(2) + lit(3)).alias("const"),
             (col("a") + lit(10)).alias("plus_ten"),
         )
@@ -318,7 +318,7 @@ class TestPlanStructure:
 
     def test_filter_fusion_combines_filters(self, simple_df):
         """Multiple filters should be fused into one."""
-        lf = simple_df.select().filter(col("a") > 1).filter(col("b") > 10)
+        lf = simple_df.lazy().filter(col("a") > 1).filter(col("b") > 10)
 
         # Before optimization: multiple Filter nodes
         unopt_plan = lf._plan
@@ -331,7 +331,7 @@ class TestPlanStructure:
 
     def test_sort_limit_becomes_topk(self, simple_df):
         """Sort followed by limit should become TopK."""
-        lf = simple_df.select().sort("a").head(3)
+        lf = simple_df.lazy().sort("a").head(3)
 
         optimizer = Optimizer(passes=[SortLimitToTopK()])
         opt_plan = optimizer.optimize(lf._plan)
@@ -343,7 +343,7 @@ class TestPlanStructure:
     def test_predicate_pushdown_moves_filter(self, simple_df):
         """Filter on source column should be pushed past projection."""
         lf = (
-            simple_df.select()
+            simple_df.lazy()
             .with_columns((col("a") * 2).alias("double_a"))
             .filter(col("b") > 10)  # Filter on source column
         )
@@ -370,7 +370,7 @@ class TestPhysicalPlan:
 
     def test_physical_scan(self, simple_df):
         """Scan should produce PhysicalScan."""
-        lf = simple_df.select()
+        lf = simple_df.lazy()
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
 
@@ -379,7 +379,7 @@ class TestPhysicalPlan:
 
     def test_physical_filter(self, simple_df):
         """Filter should produce PhysicalFilter."""
-        lf = simple_df.select().filter(col("a") > 2)
+        lf = simple_df.lazy().filter(col("a") > 2)
         planner = PhysicalPlanner()
         # Disable fusion to test individual operator type
         physical = planner.plan(lf._plan, enable_fusion=False)
@@ -388,7 +388,7 @@ class TestPhysicalPlan:
 
     def test_topk_physical_plan(self, simple_df):
         """TopK optimization should produce PhysicalTopK."""
-        lf = simple_df.select().sort("a").head(3)
+        lf = simple_df.lazy().sort("a").head(3)
 
         # First optimize to get TopK logical plan
         optimizer = Optimizer()
@@ -402,7 +402,7 @@ class TestPhysicalPlan:
 
     def test_physical_execution(self, simple_df):
         """Physical plan should execute correctly."""
-        lf = simple_df.select().filter(col("a") > 2)
+        lf = simple_df.lazy().filter(col("a") > 2)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -423,7 +423,7 @@ class TestBackendSelection:
 
     def test_numpy_data_uses_numpy(self, simple_df):
         """NumPy-backed data should use NumPy kernels."""
-        lf = simple_df.select().with_columns((col("a") + col("b")).alias("sum"))
+        lf = simple_df.lazy().with_columns((col("a") + col("b")).alias("sum"))
 
         planner = PhysicalPlanner(preferred_backend="auto")
         # Disable fusion to test individual operator type
@@ -434,7 +434,7 @@ class TestBackendSelection:
 
     def test_arrow_data_uses_arrow(self, arrow_df):
         """Arrow-backed data should use Arrow kernels."""
-        lf = arrow_df.select().with_columns((col("a") + col("b")).alias("sum"))
+        lf = arrow_df.lazy().with_columns((col("a") + col("b")).alias("sum"))
 
         planner = PhysicalPlanner(preferred_backend="auto")
         # Disable fusion to test individual operator type
@@ -444,7 +444,7 @@ class TestBackendSelection:
 
     def test_arrow_preferred_backend(self, simple_df):
         """Preferred backend should be respected."""
-        lf = simple_df.select()
+        lf = simple_df.lazy()
 
         planner_arrow = PhysicalPlanner(preferred_backend="arrow")
         planner_numpy = PhysicalPlanner(preferred_backend="numpy")
@@ -468,7 +468,7 @@ class TestEdgeCases:
     def test_empty_dataframe(self):
         """Empty DataFrame should work through pipeline."""
         df = pd.DataFrame({"a": [], "b": []})
-        lf = df.select().filter(col("a") > 0)
+        lf = df.lazy().filter(col("a") > 0)
         result = lf.collect()
 
         expected = df[df["a"] > 0]
@@ -477,7 +477,7 @@ class TestEdgeCases:
     def test_single_row(self):
         """Single row DataFrame should work."""
         df = pd.DataFrame({"a": [1], "b": [2]})
-        lf = df.select().with_columns((col("a") + col("b")).alias("sum"))
+        lf = df.lazy().with_columns((col("a") + col("b")).alias("sum"))
         result = lf.collect()
 
         expected = df.copy()
@@ -486,7 +486,7 @@ class TestEdgeCases:
 
     def test_all_filtered_out(self, simple_df):
         """Filter that removes all rows."""
-        lf = simple_df.select().filter(col("a") > 100)
+        lf = simple_df.lazy().filter(col("a") > 100)
         result = lf.collect()
 
         expected = simple_df[simple_df["a"] > 100]
@@ -495,7 +495,7 @@ class TestEdgeCases:
     def test_duplicate_column_names(self):
         """Handling of expressions that produce same-named columns."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        lf = df.select().with_columns(
+        lf = df.lazy().with_columns(
             (col("a") * 2).alias("result"),
         )
         result = lf.collect()
@@ -507,7 +507,7 @@ class TestEdgeCases:
     def test_chain_of_transformations(self, simple_df):
         """Long chain of transformations."""
         lf = (
-            simple_df.select()
+            simple_df.lazy()
             .filter(col("a") > 1)
             .with_columns((col("a") * 2).alias("double_a"))
             .filter(col("double_a") > 5)
@@ -538,7 +538,7 @@ class TestComplexPipelines:
     def test_etl_pipeline(self, large_df):
         """Typical ETL pipeline: filter → transform → aggregate-like select."""
         lf = (
-            large_df.select()
+            large_df.lazy()
             .filter(col("a") > 50)
             .filter(col("c") == "X")
             .with_columns(
@@ -561,7 +561,7 @@ class TestComplexPipelines:
     def test_reporting_query(self, string_df):
         """Typical reporting query: filter → compute → sort → limit."""
         lf = (
-            string_df.select()
+            string_df.lazy()
             .filter(col("city") == "NYC")
             .with_columns((col("value") * 1.1).alias("adjusted_value"))
             .sort("adjusted_value", descending=True)
@@ -581,7 +581,7 @@ class TestComplexPipelines:
 
     def test_multiple_computed_columns(self, simple_df):
         """Multiple computed columns at once."""
-        lf = simple_df.select().with_columns(
+        lf = simple_df.lazy().with_columns(
             (col("a") + col("b")).alias("sum"),
             (col("a") - col("b")).alias("diff"),
             (col("a") * col("b")).alias("prod"),
@@ -593,7 +593,7 @@ class TestComplexPipelines:
 
     def test_conditional_expression(self, simple_df):
         """Conditional (case-when) expressions."""
-        lf = simple_df.select().with_columns(
+        lf = simple_df.lazy().with_columns(
             when(col("a") > 3)
             .then(lit("high"))
             .when(col("a") > 1)
@@ -620,7 +620,7 @@ class TestRegressions:
     def test_filter_on_computed_column(self, simple_df):
         """Filter on a column that was just computed."""
         lf = (
-            simple_df.select()
+            simple_df.lazy()
             .with_columns((col("a") * 2).alias("double_a"))
             .filter(col("double_a") > 5)
         )
@@ -634,7 +634,7 @@ class TestRegressions:
 
     def test_select_after_filter(self, simple_df):
         """Select specific columns after filter."""
-        lf = simple_df.select().filter(col("a") > 2).select("a", "b")
+        lf = simple_df.lazy().filter(col("a") > 2).select("a", "b")
 
         result = lf.collect()
 
@@ -643,7 +643,7 @@ class TestRegressions:
 
     def test_multiple_sorts(self, simple_df):
         """Multiple sort operations (last should win)."""
-        lf = simple_df.select().sort("a").sort("b", descending=True)
+        lf = simple_df.lazy().sort("a").sort("b", descending=True)
 
         result = lf.collect()
 
@@ -652,7 +652,7 @@ class TestRegressions:
 
     def test_filter_then_limit(self, simple_df):
         """Filter followed by limit."""
-        lf = simple_df.select().filter(col("a") > 1).head(2)
+        lf = simple_df.lazy().filter(col("a") > 1).head(2)
 
         result = lf.collect()
 
@@ -670,7 +670,7 @@ class TestPassIsolation:
 
     def test_only_constant_folding(self, simple_df):
         """Test constant folding pass alone."""
-        lf = simple_df.select().with_columns(
+        lf = simple_df.lazy().with_columns(
             (lit(2) + lit(3)).alias("five"),
             (col("a") + lit(0)).alias("a_plus_zero"),
         )
@@ -689,7 +689,7 @@ class TestPassIsolation:
 
     def test_only_filter_fusion(self, simple_df):
         """Test filter fusion pass alone."""
-        lf = simple_df.select().filter(col("a") > 1).filter(col("a") < 5)
+        lf = simple_df.lazy().filter(col("a") > 1).filter(col("a") < 5)
 
         optimizer = Optimizer(passes=[FilterFusion()])
         opt_plan = optimizer.optimize(lf._plan)
@@ -707,7 +707,7 @@ class TestPassIsolation:
 
     def test_only_limit_pushdown(self, simple_df):
         """Test limit pushdown pass alone."""
-        lf = simple_df.select().with_columns((col("a") * 2).alias("double")).head(2)
+        lf = simple_df.lazy().with_columns((col("a") * 2).alias("double")).head(2)
 
         optimizer = Optimizer(passes=[LimitPushdown()])
         opt_plan = optimizer.optimize(lf._plan)
@@ -730,7 +730,7 @@ class TestDebuggingUtilities:
 
     def test_get_plan_structure(self, simple_df):
         """Plan structure helper should work."""
-        lf = simple_df.select().filter(col("a") > 2)
+        lf = simple_df.lazy().filter(col("a") > 2)
         structure = get_plan_structure(lf._plan)
 
         assert isinstance(structure, str)
@@ -739,7 +739,7 @@ class TestDebuggingUtilities:
 
     def test_count_plan_nodes(self, simple_df):
         """Node counting helper should work."""
-        lf = simple_df.select().filter(col("a") > 1).filter(col("b") > 10)
+        lf = simple_df.lazy().filter(col("a") > 1).filter(col("b") > 10)
 
         # Before fusion
         assert count_plan_nodes(lf._plan, Filter) == 2
@@ -751,7 +751,7 @@ class TestDebuggingUtilities:
 
     def test_execute_with_and_without_optimization(self, simple_df):
         """Helper should return both results."""
-        lf = simple_df.select().filter(col("a") > 2)
+        lf = simple_df.lazy().filter(col("a") > 2)
         opt, unopt = execute_with_and_without_optimization(lf)
 
         # Both should be DataFrames
@@ -763,7 +763,7 @@ class TestDebuggingUtilities:
 
     def test_compare_plan_before_after_pass(self, simple_df):
         """Demonstrate comparing plans before/after a specific pass."""
-        lf = simple_df.select().filter(col("a") > 1).filter(col("a") < 5)
+        lf = simple_df.lazy().filter(col("a") > 1).filter(col("a") < 5)
 
         before_structure = get_plan_structure(lf._plan)
         before_filter_count = count_plan_nodes(lf._plan, Filter)
@@ -790,7 +790,7 @@ class TestExplainIntegration:
 
     def test_explain_simple(self, simple_df):
         """Explain should return string representation."""
-        lf = simple_df.select().filter(col("a") > 2)
+        lf = simple_df.lazy().filter(col("a") > 2)
         explanation = lf.explain()
 
         assert isinstance(explanation, str)
@@ -798,7 +798,7 @@ class TestExplainIntegration:
 
     def test_explain_optimized(self, simple_df):
         """Explain with optimization should show optimized plan."""
-        lf = simple_df.select().filter(col("a") > 1).filter(col("a") < 5)
+        lf = simple_df.lazy().filter(col("a") > 1).filter(col("a") < 5)
 
         # Optimized should have fused filter
         explanation = lf.explain()
@@ -807,7 +807,7 @@ class TestExplainIntegration:
     def test_explain_complex(self, simple_df):
         """Explain complex query."""
         lf = (
-            simple_df.select()
+            simple_df.lazy()
             .filter(col("a") > 1)
             .with_columns((col("a") * 2).alias("double"))
             .sort("double")

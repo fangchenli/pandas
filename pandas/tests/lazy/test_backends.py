@@ -2190,7 +2190,7 @@ class TestArrowStringConcatenation:
 
         from pandas.lazy import col
 
-        lf = df.select()
+        lf = df.lazy()
         lf = lf.with_columns((col("region") + "_" + col("category")).alias("combined"))
         result = lf.collect(use_physical_planner=True)
 
@@ -2208,7 +2208,7 @@ class TestArrowStringConcatenation:
 
         from pandas.lazy import col
 
-        lf = df.select()
+        lf = df.lazy()
         lf = lf.with_columns(
             col("region").str.upper().alias("region_upper"),
         )
@@ -2230,7 +2230,7 @@ class TestKeyEncodingCache:
     def _query(self, df):
         from pandas.lazy import col
 
-        return df.select().group_by("g").agg(col("v").sum().alias("s"))
+        return df.lazy().group_by("g").agg(col("v").sum().alias("s"))
 
     def test_lifecycle_and_correctness(self):
         import numpy as np
@@ -2387,8 +2387,8 @@ class TestMaskedIntPrecision:
 
         big = 9007199254740995  # > 2**53, not representable exactly in float64
         df = pd.DataFrame({"a": pd.array([big, 3, None], dtype="Int64")})
-        eager = df.select(col("a")).collect()
-        phys = df.select(col("a")).collect(use_physical_planner=True)
+        eager = df.lazy(col("a")).collect()
+        phys = df.lazy(col("a")).collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, phys)
         assert phys["a"].iloc[0] == big
 
@@ -2397,7 +2397,7 @@ class TestMaskedIntPrecision:
 
         big = 18014398509481987  # > 2**53
         df = pd.DataFrame({"a": pd.array([big, 3, None], dtype="UInt64")})
-        phys = df.select(col("a")).collect(use_physical_planner=True)
+        phys = df.lazy(col("a")).collect(use_physical_planner=True)
         assert phys["a"].iloc[0] == big
         assert str(phys["a"].dtype) == "UInt64"
 
@@ -2406,7 +2406,7 @@ class TestMaskedIntPrecision:
 
         big = 9007199254740995
         df = pd.DataFrame({"a": pd.array([big, 3, 7], dtype="Int64")})
-        phys = df.select(col("a")).collect(use_physical_planner=True)
+        phys = df.lazy(col("a")).collect(use_physical_planner=True)
         assert phys["a"].iloc[0] == big
 
 
@@ -2418,10 +2418,10 @@ class TestArrowArithmeticAndDatetime:
         from pandas.lazy import col
 
         left = pd.DataFrame({"a": pd.array([-7, 8, -3, 7], dtype="int64[pyarrow]")})
-        fd = left.select((col("a") // 3).alias("r")).collect(use_physical_planner=True)[
+        fd = left.lazy((col("a") // 3).alias("r")).collect(use_physical_planner=True)[
             "r"
         ]
-        md = left.select((col("a") % 3).alias("r")).collect(use_physical_planner=True)[
+        md = left.lazy((col("a") % 3).alias("r")).collect(use_physical_planner=True)[
             "r"
         ]
         assert fd.tolist() == [-3, 2, -1, 2]  # floor toward -inf

@@ -46,10 +46,7 @@ def lazy_groupby_single_agg(df: pd.DataFrame) -> pd.DataFrame:
     from pandas.lazy import col
 
     return (
-        df.select()
-        .group_by("group_a")
-        .agg(col("value1").sum().alias("value1"))
-        .collect()
+        df.lazy().group_by("group_a").agg(col("value1").sum().alias("value1")).collect()
     )
 
 
@@ -73,7 +70,7 @@ def lazy_groupby_multi_agg(df: pd.DataFrame) -> pd.DataFrame:
     from pandas.lazy import col
 
     return (
-        df.select()
+        df.lazy()
         .group_by("group_a")
         .agg(
             col("value1").sum().alias("value1_sum"),
@@ -96,7 +93,7 @@ def lazy_groupby_filter_agg(df: pd.DataFrame) -> pd.DataFrame:
     from pandas.lazy import col
 
     return (
-        df.select()
+        df.lazy()
         .filter(col("value1") > 50)
         .group_by("group_a")
         .agg(col("value2").sum().alias("value2"))
@@ -114,7 +111,7 @@ def lazy_groupby_multi_key(df: pd.DataFrame) -> pd.DataFrame:
     from pandas.lazy import col
 
     return (
-        df.select()
+        df.lazy()
         .group_by("group_a", "group_b")
         .agg(col("value1").sum().alias("value1"))
         .collect()
@@ -133,7 +130,7 @@ def eager_inner_join(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
 
 def lazy_inner_join(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Inner join."""
-    return left.select().join(right.select(), on="key", how="inner").collect()
+    return left.lazy().join(right.lazy(), on="key", how="inner").collect()
 
 
 def eager_left_join(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
@@ -143,7 +140,7 @@ def eager_left_join(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
 
 def lazy_left_join(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Left join."""
-    return left.select().join(right.select(), on="key", how="left").collect()
+    return left.lazy().join(right.lazy(), on="key", how="left").collect()
 
 
 def eager_join_then_filter(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
@@ -157,8 +154,8 @@ def lazy_join_then_filter(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFra
     from pandas.lazy import col
 
     return (
-        left.select()
-        .join(right.select(), on="key", how="inner")
+        left.lazy()
+        .join(right.lazy(), on="key", how="inner")
         .filter(col("left_val1") > 0.5)
         .collect()
     )
@@ -173,8 +170,8 @@ def eager_join_select(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
 def lazy_join_select(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Join then select (projection pruning opportunity)."""
     return (
-        left.select()
-        .join(right.select(), on="key", how="inner")
+        left.lazy()
+        .join(right.lazy(), on="key", how="inner")
         .select("key", "left_val1", "right_val1")
         .collect()
     )
@@ -192,7 +189,7 @@ def eager_sort_single(df: pd.DataFrame) -> pd.DataFrame:
 
 def lazy_sort_single(df: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Sort by single column."""
-    return df.select().sort("value1").collect()
+    return df.lazy().sort("value1").collect()
 
 
 def eager_sort_multi(df: pd.DataFrame) -> pd.DataFrame:
@@ -203,7 +200,7 @@ def eager_sort_multi(df: pd.DataFrame) -> pd.DataFrame:
 def lazy_sort_multi(df: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Sort by multiple columns."""
     return (
-        df.select()
+        df.lazy()
         .sort("group_a", ascending=True)
         .sort("value1", descending=True)
         .collect()
@@ -217,7 +214,7 @@ def eager_sort_limit(df: pd.DataFrame, k: int = 100) -> pd.DataFrame:
 
 def lazy_sort_limit(df: pd.DataFrame, k: int = 100) -> pd.DataFrame:
     """Lazy: Sort then limit (TopK optimization)."""
-    return df.select().sort("value1", descending=True).limit(k).collect()
+    return df.lazy().sort("value1", descending=True).limit(k).collect()
 
 
 def run_benchmarks():

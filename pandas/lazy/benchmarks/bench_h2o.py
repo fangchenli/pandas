@@ -122,7 +122,7 @@ UNSUPPORTED = "unsupported"
 
 
 def _lp(df):
-    return df.select()
+    return df.lazy()
 
 
 def groupby_queries():
@@ -290,19 +290,19 @@ def join_queries(tables):
     small, medium, big = tables["small"], tables["medium"], tables["big"]
 
     def lp1(x):
-        return _lp(x).join(small.select(), on="id1", how="inner")
+        return _lp(x).join(small.lazy(), on="id1", how="inner")
 
     def lp2(x):
-        return _lp(x).join(medium.select(), on="id2", how="inner")
+        return _lp(x).join(medium.lazy(), on="id2", how="inner")
 
     def lp3(x):
-        return _lp(x).join(medium.select(), on="id2", how="left")
+        return _lp(x).join(medium.lazy(), on="id2", how="left")
 
     def lp4(x):
-        return _lp(x).join(medium.select(), on="id5", how="inner")
+        return _lp(x).join(medium.lazy(), on="id5", how="inner")
 
     def lp5(x):
-        return _lp(x).join(big.select(), on="id3", how="inner")
+        return _lp(x).join(big.lazy(), on="id3", how="inner")
 
     pl_small = pl.from_pandas(small) if HAS_POLARS else None
     pl_medium = pl.from_pandas(medium) if HAS_POLARS else None

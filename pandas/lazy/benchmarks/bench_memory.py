@@ -121,7 +121,7 @@ def lazy_simple_filter(df: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Simple filter."""
     from pandas.lazy import col
 
-    return df.select().filter(col("a") > 0.5).collect()
+    return df.lazy().filter(col("a") > 0.5).collect()
 
 
 # =============================================================================
@@ -143,7 +143,7 @@ def lazy_chained_filters(df: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Chained filters fused into single operation."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 0.5)
     lf = lf.filter(col("b") > 0.3)
     lf = lf.filter(col("c") > 0.2)
@@ -172,7 +172,7 @@ def lazy_computed_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Multiple computed columns."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     x = col("a") + col("b")
     y = col("c") * col("d")
     z = x / y
@@ -207,7 +207,7 @@ def lazy_filter_compute(df: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Filter then compute with optimization."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 0.9)
     lf = lf.with_columns(
         (col("b") * col("c")).alias("x"),
@@ -236,7 +236,7 @@ def eager_wide_to_narrow(df: pd.DataFrame) -> pd.DataFrame:
 
 def lazy_wide_to_narrow(df: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Select few columns (projection pruning)."""
-    return df.select().select("col_0", "col_1", "col_2").collect()
+    return df.lazy().select("col_0", "col_1", "col_2").collect()
 
 
 # =============================================================================
@@ -263,7 +263,7 @@ def lazy_complex_pipeline(df: pd.DataFrame) -> pd.DataFrame:
     """Lazy: Complex ETL pipeline."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 0.3)
     lf = lf.with_columns(
         (col("b") * col("c")).alias("total"),

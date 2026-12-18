@@ -318,7 +318,7 @@ pd.set_option("compute.lazy.adaptive_thresholds", True)
 
 # Run workload - system learns optimal thresholds
 for _ in range(100):
-    result = df.select().filter(col("x") > 0).collect(use_physical_planner=True)
+    result = df.lazy().filter(col("x") > 0).collect(use_physical_planner=True)
 
 # Check learned statistics
 from pandas.lazy.optimize.adaptive import get_adaptive_manager
@@ -376,7 +376,7 @@ Use the default thresholds - they work well for typical workloads:
 
 ```python
 # Just use lazy pandas normally
-result = df.select().filter(col("x") > 0).collect()
+result = df.lazy().filter(col("x") > 0).collect()
 ```
 
 ### For Performance-Critical Applications

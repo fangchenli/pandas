@@ -13,7 +13,7 @@ from pandas.lazy import col, scan
 # From an existing DataFrame
 df = pd.DataFrame({"a": [1, 2, 3], "s": ["x", "y", "z"]})
 result = (
-    df.select()  # enter lazy mode
+    df.lazy()  # enter lazy mode
     .filter(col("a") > 1)
     .select((col("a") * 2).alias("a2"), col("s").str.upper().alias("S"))
     .collect()  # execute, returns DataFrame

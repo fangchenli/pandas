@@ -35,7 +35,7 @@ def bench_lazy_filter(
     """Lazy filter: build plan, then execute."""
     from pandas.lazy import col
 
-    lf = df.select()  # Enter lazy mode
+    lf = df.lazy()  # Enter lazy mode
     lf = lf.filter(col("a") > 50)
     return lf.collect(use_physical_planner=use_physical_planner)
 
@@ -53,7 +53,7 @@ def bench_lazy_chained_filter(
     """Lazy chained filters (should be optimized to single filter)."""
     from pandas.lazy import col
 
-    lf = df.select()
+    lf = df.lazy()
     lf = lf.filter(col("a") > 50)
     lf = lf.filter(col("b") < 0.5)
     return lf.collect(use_physical_planner=use_physical_planner)

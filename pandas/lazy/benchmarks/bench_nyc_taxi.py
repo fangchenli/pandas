@@ -235,7 +235,7 @@ def workflow_lazy_pandas(
     from pandas.lazy import col
 
     # Enter lazy mode
-    lf = df.select()
+    lf = df.lazy()
 
     # Filter: Valid trips with reasonable values
     lf = lf.filter(col("trip_distance") > 0)
