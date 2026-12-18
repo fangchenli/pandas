@@ -2517,8 +2517,8 @@ class TestJoinReorder:
             )
         )
 
-    def test_off_by_default(self):
-        assert pd.get_option("compute.lazy.join_reorder") is False
+    def test_on_by_default(self):
+        assert pd.get_option("compute.lazy.join_reorder") is True
 
     def test_results_identical_with_and_without_reorder(self):
         plan = self._star()
@@ -2532,16 +2532,42 @@ class TestJoinReorder:
         assert off.shape == on.shape
         assert np.isclose(off["v"].sum(), on["v"].sum())
 
+    @classmethod
+    def _dump(cls, node) -> str:
+        return repr(node) + "(" + ",".join(cls._dump(c) for c in node.children()) + ")"
+
+    def _grouped_star(self):
+        return self._star().group_by("k1").agg(col("v").sum().alias("s")).sort("k1")
+
     def test_reorder_changes_the_plan_when_enabled(self):
         from pandas.lazy.optimize.base import Optimizer
 
-        plan = self._star()._plan
+        plan = self._grouped_star()._plan
         with pd.option_context("compute.lazy.join_reorder", True):
             reordered = Optimizer().optimize(plan)
         with pd.option_context("compute.lazy.join_reorder", False):
             plain = Optimizer().optimize(plan)
         # The reordered tree is structurally different from the default.
-        assert str(reordered) != str(plain)
+        assert self._dump(reordered) != self._dump(plain)
+        with pd.option_context("compute.lazy.join_reorder", False):
+            off = self._grouped_star().collect(use_physical_planner=True)
+        on = self._grouped_star().collect(use_physical_planner=True)
+        tm.assert_frame_equal(on, off, check_exact=False)
+
+    def test_observable_order_not_reordered(self):
+        # the join's row order reaches the result: keep the written order
+        from pandas.lazy.optimize.base import Optimizer
+
+        plan = self._star()._plan
+        with pd.option_context("compute.lazy.join_reorder", True):
+            on = Optimizer().optimize(plan)
+        with pd.option_context("compute.lazy.join_reorder", False):
+            off = Optimizer().optimize(plan)
+        assert self._dump(on) == self._dump(off)
+        result = self._star().collect(use_physical_planner=True)
+        with pd.option_context("compute.lazy.join_reorder", False):
+            expected = self._star().collect(use_physical_planner=True)
+        tm.assert_frame_equal(result, expected)
 
 
 class TestOrPredicateDerivation:

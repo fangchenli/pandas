@@ -109,12 +109,11 @@ lazy_morsel_size_doc = """
 
 lazy_join_reorder_doc = """
 : bool
-    Enable cost-based join reordering in the lazy optimizer (experimental,
-    default False). Reorders maximal inner-join blocks by estimated
-    cardinality. It speeds up badly-ordered multi-join queries, but the
-    sampled NDV cardinality model is not reliable enough to avoid regressing
-    well-ordered many-table joins (it cannot always detect that a filtered
-    dimension restricts a fact table), so it is off by default.
+    Enable cost-based join reordering in the lazy optimizer (default True).
+    Reorders a maximal inner-join block by estimated cardinality, and only
+    when the new order's estimated intermediate size is under a fifth of the
+    written order's: the sampled NDV model is reliable for gross differences
+    (a filtered dimension joined after the fact table) but not fine ones.
     Valid values: True, False
 """
 
@@ -147,7 +146,7 @@ with cf.config_prefix("compute.lazy"):
     )
     cf.register_option(
         "join_reorder",
-        False,
+        True,
         lazy_join_reorder_doc,
         validator=is_bool,
     )

@@ -17,16 +17,16 @@ Approach (greedy left-deep, System-R cardinality):
 3. Never introduce a cross product (only connected relations are candidates);
    bail to the original order on any ambiguity.
 
-**Experimental, off by default** (``compute.lazy.join_reorder``). It speeds up
-badly-ordered queries, but is not safe to enable unconditionally: per Leis et
-al. (VLDB 2015) the estimate quality dominates, and the sampled-NDV model here
-is not reliable enough — it can *under*estimate a fact column's NDV and so miss
-that joining a filtered dimension early is restrictive, picking an order slower
-than a well-written one (a confidence check on input vs greedy cost helps but
-cannot save an estimator that is confidently backwards). Correctness is never at
-risk — inner joins are commutative/associative and the block is left in its
-original order whenever a guard trips — only runtime can regress, which is why
-it is opt-in. Closing that needs reliable distinct-count estimation
+**On by default** (``compute.lazy.join_reorder``), behind a strict confidence
+gate. Per Leis et al. (VLDB 2015) the estimate quality dominates, and the
+sampled-NDV model here can *under*estimate a fact column's NDV, so a rewrite
+only happens when the greedy order's estimated cost is under ``_CONFIDENCE``
+of the written order's. Greedy runs from every start relation (not only the
+smallest), and a multi-key lookup into a smaller relation counts its key
+combination as unique-ish (partsupp's composite primary key). Correctness is
+never at risk — inner joins are commutative/associative and the block is left
+in its original order whenever a guard trips — only runtime can regress.
+Closing the remaining gap needs reliable distinct-count estimation
 (HyperLogLog-class) and bushy enumeration (GOO); see ROADMAP.md.
 
 The model is conservative within those limits: floors at 1 row, NDV capped at
@@ -49,6 +49,63 @@ _DEFAULT_ROWS = 10_000
 # estimating NDVs would not pay for itself.
 _MIN_REORDER_ROWS = 50_000
 
+# Rewrite only when the greedy order's estimated total intermediate size is
+# below this fraction of the input order's. Measured on TPC-H SF-1: the
+# rewrites at <= 0.09 (q2, q7, q11) win 25-47%; those at 0.33 and 0.48 (q8,
+# q20) lose 30-40%, as the sampled estimates are only reliable for gross
+# differences.
+_CONFIDENCE = 0.2
+
+
+def _order_free_joins(plan: LogicalPlan) -> set[int]:
+    """ids of top joins whose output row order cannot reach the result:
+    each feeds (through filters and projections) an aggregate whose groups
+    are then fully ordered by a sort or top-k on all of its group keys
+    (TPC-H q7). Group order otherwise follows first appearance, which a
+    different join order would change."""
+    from pandas.lazy.ir import (
+        Alias,
+        FieldRef,
+    )
+    from pandas.lazy.plan import (
+        Aggregate,
+        Filter,
+        Project,
+        Sort,
+        TopK,
+    )
+
+    def name(e):
+        ir = e._ir.arg if isinstance(e._ir, Alias) else e._ir
+        return ir.name if isinstance(ir, FieldRef) else None
+
+    out: set[int] = set()
+    stack = [plan]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(node.children())
+        if not isinstance(node, (Sort, TopK)):
+            continue
+        sort_keys = {name(e) for e in node.by}
+        agg = node.input
+        while isinstance(agg, (Filter, Project)):
+            agg = agg.input
+        if not isinstance(agg, Aggregate) or not agg.group_by:
+            continue
+        group_keys = {name(e) for e in agg.group_by}
+        if None in group_keys or not group_keys <= sort_keys:
+            continue
+        child = agg.input
+        while isinstance(child, (Filter, Project)):
+            child = child.input
+        if isinstance(child, Join):
+            out.add(id(child))
+    return out
+
 
 class JoinReorder(PlanVisitor):
     """Reorder maximal inner-join blocks by estimated cardinality."""
@@ -58,10 +115,14 @@ class JoinReorder(PlanVisitor):
         # Per-run schema cache keyed by id() — reset each call so reused object
         # ids from a previous plan can never return stale column sets.
         self._COLS_CACHE = {}
+        self._order_free = _order_free_joins(plan)
         return self.visit(plan)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        if plan.how == "inner":
+        # A new join order changes the row order (eager's is the written
+        # left-deep cascade), so only blocks whose order nothing observes
+        # are reordered.
+        if plan.how == "inner" and id(plan) in self._order_free:
             block = self._collect_block(plan)
             if block is not None:
                 relations, edges = block
@@ -202,37 +263,21 @@ class JoinReorder(PlanVisitor):
         if max(rows) < _MIN_REORDER_ROWS:
             return None
 
-        # Greedy left-deep: start from the smallest relation.
-        start = min(range(n), key=lambda i: rows[i])
-        joined = {start}
-        order = [start]
-        cur_rows = rows[start]
-
-        while len(joined) < n:
-            best = None  # (j, est, key_pairs)
-            for j in range(n):
-                if j in joined:
-                    continue
-                kps = self._edges_between(joined, j, edges)
-                if not kps:
-                    continue  # not connected -> would be a cross product
-                # Conservative divisor: the single most selective key only.
-                divisor = 1
-                for lk, rk in kps:
-                    # NDV of the joined-side key: take it from whichever joined
-                    # relation provides it (capped at current intermediate size).
-                    lndv = self._key_ndv(relations, joined, lk, cur_rows)
-                    rndv = self._ndv(relations[j], rk, rows[j])
-                    divisor = max(divisor, lndv, rndv)
-                est = self._join_card(cur_rows, rows[j], divisor)
-                if best is None or est < best[1]:
-                    best = (j, est, kps)
-            if best is None:
-                return None  # disconnected block; don't synthesize a cross join
-            j, est, _ = best
-            joined.add(j)
-            order.append(j)
-            cur_rows = est
+        # Greedy left-deep from every start relation; keep the cheapest
+        # order under the same total-intermediate-size model (starting from
+        # the smallest relation alone walks q9 from nation through all of
+        # lineitem before the selective part filter).
+        order = None
+        best_cost = float("inf")
+        for start in range(n):
+            cand = self._greedy_from(relations, edges, rows, start)
+            if cand is None:
+                continue
+            cost = self._order_cost(relations, edges, rows, cand)
+            if cost < best_cost:
+                order, best_cost = cand, cost
+        if order is None:
+            return None  # disconnected block; don't synthesize a cross join
 
         # If greedy reproduced the input order exactly, no point rewriting.
         if order == list(range(n)):
@@ -247,10 +292,62 @@ class JoinReorder(PlanVisitor):
         # noise can't trigger a regression on an already-good hand-written order.
         greedy_cost = self._order_cost(relations, edges, rows, order)
         input_cost = self._order_cost(relations, edges, rows, list(range(n)))
-        if greedy_cost >= input_cost * 0.7:
+        if greedy_cost >= input_cost * _CONFIDENCE:
             return None
 
         return self._build_left_deep(relations, edges, order)
+
+    def _greedy_from(self, relations, edges, rows, start):
+        """Left-deep order growing from ``start`` by the smallest next join
+        output; None when the block is disconnected."""
+        n = len(relations)
+        joined = {start}
+        order = [start]
+        cur_rows = rows[start]
+        while len(joined) < n:
+            best = None  # (j, est)
+            for j in range(n):
+                if j in joined:
+                    continue
+                kps = self._edges_between(joined, j, edges)
+                if not kps:
+                    continue  # not connected -> would be a cross product
+                est = self._join_card(
+                    cur_rows,
+                    rows[j],
+                    self._divisor(relations, joined, j, kps, cur_rows, rows),
+                )
+                if best is None or est < best[1]:
+                    best = (j, est)
+            if best is None:
+                return None
+            j, est = best
+            joined.add(j)
+            order.append(j)
+            cur_rows = est
+        return order
+
+    def _divisor(self, relations, joined, j, kps, cur_rows, rows) -> int:
+        """Join-size divisor: the largest key NDV on either side. With
+        several keys (partsupp's (partkey, suppkey)) the new relation's key
+        combination is taken as the product of its NDVs, capped at its rows,
+        rather than the least selective single key, which made a composite
+        primary-key join look like a 4x fan-out. Only when the new relation
+        is the smaller side, as a key it is looked up by."""
+        divisor = 1
+        combo = 1
+        for lk, rk in kps:
+            # NDV of the joined-side key: from whichever joined relation
+            # provides it (capped at the current intermediate size).
+            lndv = self._key_ndv(relations, joined, lk, cur_rows)
+            rndv = self._ndv(relations[j], rk, rows[j])
+            divisor = max(divisor, lndv, rndv)
+            combo *= max(1, rndv)
+        if len(kps) > 1 and rows[j] <= cur_rows:
+            # only for a lookup into the smaller side: a larger side (the
+            # lineitem fact) may repeat each key combination many times
+            divisor = max(divisor, min(combo, rows[j]))
+        return divisor
 
     def _order_cost(self, relations, edges, rows, order) -> float:
         """Total estimated intermediate size for a left-deep ``order`` (sum of
@@ -262,11 +359,7 @@ class JoinReorder(PlanVisitor):
             pairs = self._edges_between(joined, j, edges)
             if not pairs:
                 return float("inf")
-            divisor = 1
-            for lk, rk in pairs:
-                lndv = self._key_ndv(relations, joined, lk, cur)
-                rndv = self._ndv(relations[j], rk, rows[j])
-                divisor = max(divisor, lndv, rndv)
+            divisor = self._divisor(relations, joined, j, pairs, cur, rows)
             cur = self._join_card(cur, rows[j], divisor)
             total += cur
             joined.add(j)
