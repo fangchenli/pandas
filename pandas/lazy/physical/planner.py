@@ -201,6 +201,7 @@ class PhysicalPlanner:
         physical_plan = self._collapse_join_chains(physical_plan)
         physical_plan = self._fuse_filter_aggregates(physical_plan)
         physical_plan = self._fuse_join_aggregates(physical_plan)
+        _mark_deferred_selections(physical_plan)
 
         # PhysicalCachedSubplan is childless (the pipeline compiler must
         # treat it as a source), so the tree-walking post-passes above never
@@ -215,6 +216,7 @@ class PhysicalPlanner:
             inner = self._collapse_join_chains(inner)
             inner = self._fuse_filter_aggregates(inner)
             wrapper.inner = self._fuse_join_aggregates(inner)
+            _mark_deferred_selections(wrapper.inner)
 
         return physical_plan
 
@@ -1273,3 +1275,30 @@ def execute_physical_plan(
         schema=plan.output_schema,
         materialized_output=materialized_output,
     )
+
+
+def _mark_deferred_selections(plan) -> None:
+    """Let a filter feeding a grouped aggregate pass its row mask through
+    instead of gathering the kept rows: set ``defer_selection`` on each
+    ``HashAggregate <- Materialize <- FusedPipeline`` whose pipeline filters
+    and has no limit. The aggregate's coded group-by drops unselected rows
+    itself (and any other path gathers them first)."""
+    from pandas.lazy.physical.base import PhysicalMaterialize
+    from pandas.lazy.physical.fused import PhysicalFusedPipeline
+    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, PhysicalHashAggregate) and node.group_by:
+            mat = node.input
+            fused = mat.input if isinstance(mat, PhysicalMaterialize) else None
+            if isinstance(fused, PhysicalFusedPipeline):
+                ops = {op.op_type for op in fused.operations}
+                if "filter" in ops and "limit" not in ops:
+                    fused.defer_selection = True
+        stack.extend(node.children())

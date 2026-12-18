@@ -1826,3 +1826,53 @@ class TestFrameStatsCache:
         df["a"] = df["a"].astype("float64")
         df.lazy()._get_optimized_plan().column_statistics("a")
         assert calls == ["a", "a"]
+
+
+class TestDeferredSelectionGroupBy:
+    # A dense filter feeding a grouped aggregate hands its row mask to the
+    # coded group-by instead of gathering the kept rows.
+    @pytest.mark.parametrize("threshold", [-1.0, 0.0, 1.5])  # ~100%, ~50%, ~7%
+    @pytest.mark.parametrize("n_keys", [3, 5000])
+    def test_matches_eager(self, threshold, n_keys):
+        rng = np.random.default_rng(1)
+        n = 200_000
+        df = pd.DataFrame(
+            {
+                "k": rng.integers(0, n_keys, n).astype(float),
+                "s": rng.choice(["x", "y", "z"], n),
+                "x": rng.normal(size=n),
+                "v": rng.normal(size=n),
+                "i": rng.integers(0, 100, n),
+            }
+        )
+        df.loc[::11, "k"] = np.nan  # null keys dropped
+        df.loc[::13, "v"] = np.nan  # NaN values skipped
+        # key 0 only appears in rows the filter drops: it must not be a group,
+        # and the others must be numbered by first appearance after the filter
+        df.loc[df["k"] == 0, "x"] = -10.0
+        result = (
+            df.lazy()
+            .filter(col("x") > threshold)
+            .with_columns((col("v") * 2).alias("v2"))
+            .group_by("k", "s")
+            .agg(
+                col("v2").sum().alias("sum"),
+                col("v").mean().alias("mean"),
+                col("i").count().alias("count"),
+                col("i").min().alias("min"),
+                col("v").max().alias("max"),
+            )
+            .collect(use_physical_planner=True)
+        )
+        kept = df[df["x"] > threshold].assign(v2=lambda d: d["v"] * 2)
+        gb = kept.groupby(["k", "s"], sort=False)
+        expected = pd.DataFrame(
+            {
+                "sum": gb["v2"].sum(),
+                "mean": gb["v"].mean(),
+                "count": gb["i"].count(),
+                "min": gb["i"].min(),
+                "max": gb["v"].max(),
+            }
+        ).reset_index()
+        tm.assert_frame_equal(result, expected)

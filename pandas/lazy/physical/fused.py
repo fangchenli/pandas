@@ -27,6 +27,7 @@ from pandas.lazy.expr import (
     extract_output_name,
 )
 from pandas.lazy.physical.base import (
+    SELECTION_COL,
     ExecutionContext,
     PhysicalPlan,
 )
@@ -73,6 +74,12 @@ def _projected_schema(exprs, schema: Schema | None) -> Schema | None:
         return Schema.from_exprs(exprs, schema)
     except (KeyError, TypeError, ValueError):
         return None
+
+
+# The kept fraction above which deferring a filter (``defer_selection``)
+# beats gathering the kept rows; below it, the projection would do too much
+# work on rows that are dropped anyway.
+DEFER_SELECTION_MIN_FRACTION = 0.5
 
 
 @dataclass
@@ -153,6 +160,10 @@ class PhysicalFusedPipeline(PhysicalPlan):
     input: PhysicalPlan
     operations: tuple[FusedOperation, ...]
     schema: Schema
+    # Set by the planner when the consumer is a grouped aggregate that takes a
+    # selection mask (SELECTION_COL) instead of gathered rows. A dense filter
+    # then leaves the rows in place, so the columns are not copied.
+    defer_selection: bool = False
 
     @property
     def supports_streaming(self) -> bool:
@@ -244,12 +255,21 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     current_mask = new_mask
 
             elif op.op_type == "project":
+                if (
+                    current_mask is not None
+                    and self.defer_selection
+                    and current_mask.mean() >= DEFER_SELECTION_MIN_FRACTION
+                ):
+                    # Dense filter feeding a grouped aggregate: evaluate the
+                    # projection on every row and hand the mask downstream
+                    # rather than gathering the kept rows of each column.
+                    pass
                 # Apply current mask to arrays before projection — but only
                 # to the columns the projection actually references (plus
                 # index columns). Masking first and projecting second spent
                 # ~60% of filter+select runtime filtering payload columns
                 # (often strings) that the projection immediately dropped.
-                if current_mask is not None:
+                elif current_mask is not None:
                     if op.exprs:
                         from pandas.lazy.optimize.utils import (
                             get_referenced_columns,
@@ -315,6 +335,23 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     first_arr = next(iter(current_arrays.values()))
                     if len(first_arr) > limit_n:
                         current_arrays = self._slice_arrays(current_arrays, 0, limit_n)
+
+        if self.defer_selection:
+            # every batch carries the column, so materialized batches concat
+            if current_mask is not None and (
+                current_mask.mean() >= DEFER_SELECTION_MIN_FRACTION
+            ):
+                current_arrays = {**current_arrays, SELECTION_COL: current_mask}
+                current_mask = None
+            else:
+                if current_mask is not None:
+                    current_arrays = self._apply_mask(current_arrays, current_mask)
+                    current_mask = None
+                n = len(next(iter(current_arrays.values()))) if current_arrays else 0
+                current_arrays = {
+                    **current_arrays,
+                    SELECTION_COL: np.ones(n, dtype=bool),
+                }
 
         # Apply any remaining mask
         if current_mask is not None:

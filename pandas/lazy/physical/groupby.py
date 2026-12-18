@@ -38,6 +38,7 @@ from pandas.lazy.ir import (
     FieldRef,
 )
 from pandas.lazy.physical.base import (
+    SELECTION_COL,
     ExecutionContext,
     PhysicalPlan,
 )
@@ -610,14 +611,51 @@ def _run_codes(arr):
     return codes, int(codes[-1]) + 1
 
 
+# A code space this small is remapped through a prefix scan and one gather
+# (below) instead of a row-sized scatter; up to this many present groups.
+_SMALL_SPACE = 1 << 16
+_SMALL_SPACE_MAX_GROUPS = 256
+
+
+def _small_space_remap(raw, space):
+    """First-appearance codes for non-negative codes in a small space whose
+    values all appear early (low-cardinality keys such as TPC-H flags). The
+    distinct values and their first rows come from a short prefix; one gather
+    through a ``space``-sized table maps every row, and a row whose value the
+    prefix missed maps to -1, which sends the call back to the general path.
+    No ``n``-sized scatter, argsort, ``arange`` or bincount is built. Returns
+    (codes, n_present) or None."""
+    n = len(raw)
+    for m in (4096, 1 << 18):
+        prefix = raw[: min(m, n)]
+        values, first = np.unique(prefix, return_index=True)
+        k = len(values)
+        if k > _SMALL_SPACE_MAX_GROUPS:
+            return None
+        remap = np.full(space, -1, dtype=np.int64)
+        remap[values[np.argsort(first, kind="stable")]] = np.arange(k, dtype=np.int64)
+        codes = remap[raw]
+        if m >= n or not (codes < 0).any():
+            return codes, k
+    return None  # values keep appearing late: the scatter path is cheaper
+
+
 def _first_appearance_remap(raw, space):
     """Map dense codes ``raw`` (0..space-1, -1 missing) to first-appearance
     order. Returns (codes, n_present). O(n) with a ``space``-sized table."""
     n = len(raw)
-    valid = raw >= 0
-    all_valid = bool(valid.all())
+    if raw.dtype.kind == "u":
+        valid = None  # unsigned codes have no -1 (missing) entries
+        all_valid = True
+    else:
+        valid = raw >= 0
+        all_valid = bool(valid.all())
     if all_valid and _is_sorted(raw):
         return _run_codes(raw)
+    if all_valid and space <= _SMALL_SPACE:
+        res = _small_space_remap(raw, space)
+        if res is not None:
+            return res
     rows = np.arange(n, dtype=np.int64)
     first = np.full(space, n, dtype=np.int64)
     vc = raw if all_valid else raw[valid]
@@ -635,7 +673,7 @@ def _first_appearance_remap(raw, space):
 def _single_byte_string_codes(arr):
     """Codes for a null-free Arrow string key whose values are all one byte
     (TPC-H flags): the data buffer is the code array, so no hashing is
-    needed. Returns raw codes 0..255, or None."""
+    needed. Returns raw uint8 codes, or None."""
     chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
     parts = []
     for ch in chunks:
@@ -651,7 +689,7 @@ def _single_byte_string_codes(arr):
             return None  # not every value is exactly one byte
         start, stop = int(offs[0]), int(offs[-1])
         parts.append(np.frombuffer(bufs[2], dtype=np.uint8)[start:stop])
-    return np.concatenate(parts).astype(np.int64)
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
 def _first_appearance_key_codes(arr, ordered: bool = True):
@@ -707,8 +745,20 @@ def _combine_key_codes(code_list, n_list, n):
     """Group ids in first-appearance order of the key tuple (-1: any null key),
     and the number of groups; None when the key space cannot be combined."""
     if len(code_list) == 1:
-        return code_list[0], n_list[0]
+        return code_list[0].astype(np.int64, copy=False), n_list[0]
     import pandas as pd
+
+    space = 1
+    for k in n_list:
+        space *= max(k, 1)
+    if space <= _SMALL_SPACE and all(c.dtype.kind == "u" for c in code_list):
+        # null-free small codes (single-byte string keys): build the composite
+        # in uint32 rather than int64 and skip the null bookkeeping
+        comp = code_list[0].astype(np.uint16 if space <= 1 << 16 else np.uint32)
+        for codes, k in zip(code_list[1:], n_list[1:], strict=True):
+            comp *= max(k, 1)
+            comp += codes
+        return _first_appearance_remap(comp, space)
 
     comp = None
     null = None
@@ -768,6 +818,39 @@ def _bincount(g, n_groups, weights=None):
     return sum(_groupby_pool().map(part, range(nt)))
 
 
+def _apply_selection(arrays, selection):
+    """Gather the rows a deferred filter selected."""
+    from pandas.lazy.physical.join import take_all_columns
+
+    return take_all_columns(arrays, np.flatnonzero(selection))
+
+
+def _reorder_selected(gid, n_groups):
+    """Group ids restricted to selected rows (``gid`` is -1 on rows a deferred
+    filter dropped or with a null key): absent groups are removed and the rest
+    renumbered in first-appearance order over the selected rows, as eager's
+    ``groupby(sort=False)`` after the filter would number them. Works from a
+    growing prefix, so only for few groups that appear early. Returns
+    (gid, n_groups, first_rows) or None."""
+    if n_groups > _SMALL_SPACE_MAX_GROUPS:
+        return None
+    n = len(gid)
+    shifted = gid + 1  # 0 = dropped
+    for m in (4096, 1 << 18):
+        prefix = gid[: min(m, n)]
+        pos = np.flatnonzero(prefix >= 0)
+        values, first = np.unique(prefix[pos], return_index=True)
+        first_rows = pos[first]
+        order = np.argsort(first_rows, kind="stable")
+        k = len(values)
+        remap = np.full(n_groups + 1, -1, dtype=np.int64)
+        remap[values[order] + 1] = np.arange(k, dtype=np.int64)
+        out = remap[shifted]
+        if m >= n or not ((out < 0) & (shifted > 0)).any():
+            return out, k, first_rows[order]
+    return None
+
+
 def _bincount_many(jobs, n_groups):
     """``_bincount`` for several ``(group_ids, weights)`` jobs in one pool map,
     so the columns of one group-by share a single dispatch and wait. Each
@@ -792,13 +875,16 @@ def _bincount_many(jobs, n_groups):
     return [sum(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
 
 
-def _coded_grouped_arrays(input_arrays, group_cols, agg_specs):
+def _coded_grouped_arrays(input_arrays, group_cols, agg_specs, selection=None):
     """Grouped sum/count/mean/min/max/nunique for NumPy value columns on
     first-appearance group codes (eager ``groupby(keys, sort=False)``
     semantics: null keys dropped, NaN values skipped). Returns
     ``(result, reps)`` - result value columns are NumPy and keys are left to
     the caller to gather at ``reps`` - or None to fall back to the pandas
-    path."""
+    path.
+
+    ``selection`` is a boolean row mask from a deferred filter: unselected rows
+    are dropped like null keys, without gathering the selected rows."""
     if not agg_specs or not {f for _, _, f in agg_specs} <= _CODED_AGGS:
         return None
     values = {}  # columns summed / counted / averaged
@@ -835,12 +921,24 @@ def _coded_grouped_arrays(input_arrays, group_cols, agg_specs):
     if combined is None:
         return None
     gid, n_groups = combined
+    known_reps = None
+    if selection is not None:
+        masked = np.where(selection, gid, -1)
+        reordered = _reorder_selected(masked, n_groups)
+        if reordered is None:
+            # many groups: renumber over the selected rows with the general
+            # first-appearance remap (reps follow below)
+            gid, n_groups = _first_appearance_remap(masked, n_groups)
+        else:
+            gid, n_groups, known_reps = reordered
     if n_groups == 0:
         return None
     valid = gid >= 0
     all_valid = bool(valid.all())
 
-    if all_valid and (n_groups == 1 or _is_sorted(gid)):
+    if known_reps is not None:
+        reps = known_reps
+    elif all_valid and (n_groups == 1 or _is_sorted(gid)):
         # codes in row order (run codes of a sorted key): each group's first
         # row is where its run starts
         reps = np.empty(n_groups, dtype=np.int64)
@@ -857,7 +955,10 @@ def _coded_grouped_arrays(input_arrays, group_cols, agg_specs):
     jobs: list[tuple[np.ndarray, np.ndarray | None]] = []
     count_job: dict[str, int] = {}
     sum_job: dict[str, int] = {}
-    g_all = gid if all_valid else gid[valid]
+    # Dropped rows (null key / deselected) go to an extra trash bucket
+    # (index n_groups) rather than being compressed out of every column.
+    trash = n_groups
+    g_all = gid if all_valid else np.where(valid, gid, trash)
     sizes_job = None  # group sizes over non-null keys, shared by NaN-free columns
     for col, v in values.items():
         nan = None
@@ -872,19 +973,18 @@ def _coded_grouped_arrays(input_arrays, group_cols, agg_specs):
                 return None
         if nan is None:
             g = g_all
-            w = v if all_valid else v[valid]
+            w = v
             if sizes_job is None:
                 sizes_job = len(jobs)
                 jobs.append((g, None))
             count_job[col] = sizes_job
         else:
-            keep = valid & ~nan
-            g, w = gid[keep], v[keep]
+            g, w = np.where(nan, trash, g_all), v
             count_job[col] = len(jobs)
             jobs.append((g, None))
         sum_job[col] = len(jobs)
         jobs.append((g, w.astype(np.float64, copy=False)))
-    results = _bincount_many(jobs, n_groups)
+    results = [r[:n_groups] for r in _bincount_many(jobs, n_groups + 1)]
     as_counts = {j: results[j].astype(np.int64) for j in set(count_job.values())}
 
     sums: dict[str, np.ndarray] = {}
@@ -1124,6 +1224,20 @@ class PhysicalHashAggregate(PhysicalPlan):
             return self._execute_streaming_aggregation(group_cols, agg_specs, context)
 
         input_arrays = self.input.execute(context)
+        selection = None
+        if SELECTION_COL in input_arrays:
+            # a deferred filter (PhysicalFusedPipeline.defer_selection)
+            selection = input_arrays[SELECTION_COL]
+            # the filter kept every column in place; only these are read
+            keep = set(self._relevant_columns(group_cols, agg_specs))
+            input_arrays = {
+                k: v
+                for k, v in input_arrays.items()
+                if k in keep or (is_index_col(k) and k != SELECTION_COL)
+            }
+            if not group_cols or selection.all():
+                input_arrays = _apply_selection(input_arrays, selection)
+                selection = None
 
         # Storage decides: the relevant columns' own format picks the path.
         present = [
@@ -1141,7 +1255,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         # Grouped aggregation - prefer Arrow table-based groupby for efficiency
         return self._execute_grouped_aggregation(
-            input_arrays, group_cols, agg_specs, backend, context
+            input_arrays, group_cols, agg_specs, backend, context, selection
         )
 
     def _execute_global_aggregation(
@@ -1189,9 +1303,14 @@ class PhysicalHashAggregate(PhysicalPlan):
         agg_specs: list[tuple[str, str, str]],
         backend: str,
         context: ExecutionContext,
+        selection: np.ndarray | None = None,
     ) -> ArrayDict:
         """
         Execute grouped aggregation using kernel dispatch.
+
+        ``selection`` is a deferred filter's row mask. The coded group-by
+        drops unselected rows itself; every other path gathers the selected
+        rows first.
 
         When data is Arrow-backed, uses PyArrow's native Table.group_by()
         for both single-key and multi-key groupby. This provides:
@@ -1203,6 +1322,20 @@ class PhysicalHashAggregate(PhysicalPlan):
         as index columns (using __index__ naming convention) rather than
         as regular data columns, mimicking pandas groupby behavior.
         """
+
+        if selection is not None:
+            coded = None
+            if _CODED_GROUPBY and backend != "arrow":
+                coded = _coded_grouped_arrays(
+                    input_arrays, group_cols, agg_specs, selection=selection
+                )
+            if coded is not None:
+                values, reps = coded
+                from pandas.lazy.physical.join import take_all_columns
+
+                keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
+                return self._place_group_keys({**keys, **values}, group_cols, context)
+            input_arrays = _apply_selection(input_arrays, selection)
 
         if backend == "arrow":
             if self._can_use_arrow_groupby(agg_specs):

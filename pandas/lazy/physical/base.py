@@ -226,6 +226,11 @@ class PhysicalPlan(ABC):
         ...
 
 
+# Boolean row-selection column a fused pipeline with ``defer_selection`` adds
+# for its grouped-aggregate consumer (see PhysicalFusedPipeline).
+SELECTION_COL = "__lazy_selection__"
+
+
 @dataclass
 class ExecutionContext:
     """
