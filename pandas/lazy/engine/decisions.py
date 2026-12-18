@@ -1,5 +1,5 @@
 """
-The physical decision layer (M2, docs/ENGINE_DESIGN.md).
+The physical decision layer (M2, lazy_dev/docs/ENGINE_DESIGN.md).
 
 One pass over the compiled PipelineGraph that owns backend, conversion,
 and algorithm choices — replacing decisions scattered across the logical

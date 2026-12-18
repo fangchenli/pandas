@@ -323,7 +323,7 @@ class TestPayloadAwareGate:
     (<=4 gathered columns), where the threaded CSR kernel beats pd.merge even
     at large size; wider large joins keep the original pd.merge path so the
     validated TPC-H join shapes do not regress.
-    See docs/MATERIALIZATION_EXPERIMENT.md (joins section).
+    See lazy_dev/docs/MATERIALIZATION_EXPERIMENT.md (joins section).
     """
 
     def _run(self, left, right, **jkw):
@@ -398,7 +398,7 @@ class TestPayloadAwareGate:
 
 class TestPartitionByBucket:
     """The radix-partition foundation for the partitioned parallel hash join
-    (``pandas/lazy/docs/JOIN_KERNEL_REBUILD_PROBE.md``)."""
+    (``lazy_dev/docs/JOIN_KERNEL_REBUILD_PROBE.md``)."""
 
     def test_partition_preserves_keys_and_groups(self):
         from pandas._libs.lazy_join import partition_by_bucket

@@ -1,5 +1,5 @@
 """
-Morsel-parallel pipeline execution (M3, docs/ENGINE_DESIGN.md).
+Morsel-parallel pipeline execution (M3, lazy_dev/docs/ENGINE_DESIGN.md).
 
 Stateless pipelines — chains of row-wise filters and projections over
 in-memory sources — partition their input into ~128K-row morsels and run
@@ -16,7 +16,7 @@ functions (shift, lag, cum_*, rank, row_number) — falls back to the
 single-morsel path, which remains the universal default.
 
 The GIL question was answered empirically before this module was built
-(`../benchmarks/spike_morsel_scaling.py`): NumPy/Arrow kernels release
+(`lazy_dev/benchmarks/spike_morsel_scaling.py`): NumPy/Arrow kernels release
 the GIL completely enough that thread scaling matches free-threaded
 Python exactly; the ceilings are memory bandwidth and core asymmetry.
 """

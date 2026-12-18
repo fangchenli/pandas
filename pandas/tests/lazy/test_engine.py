@@ -1,5 +1,5 @@
 """
-Tests for the pipeline execution engine (M1, docs/ENGINE_DESIGN.md).
+Tests for the pipeline execution engine (M1, lazy_dev/docs/ENGINE_DESIGN.md).
 
 The full lazy suite already exercises execution end-to-end through the
 pipeline engine (execute_physical_plan routes through it); these tests
@@ -454,7 +454,7 @@ class TestMorselParallelism:
 
 class TestDirectAddressGroupBy:
     """The numpy-native direct-address (bincount) group-by for a single bounded
-    int key (docs/Q18_DECOMP.md). Unit + gate + end-to-end equivalence."""
+    int key (lazy_dev/docs/Q18_DECOMP.md). Unit + gate + end-to-end equivalence."""
 
     def _oracle(self, keys, vals, funcs):
         import pyarrow as pa

@@ -1,5 +1,5 @@
 """
-Pipeline execution engine (docs/ENGINE_DESIGN.md).
+Pipeline execution engine (lazy_dev/docs/ENGINE_DESIGN.md).
 
 M1: every physical plan compiles to an explicit PipelineGraph —
 streaming operator chains between breaker Sinks — executed single-morsel

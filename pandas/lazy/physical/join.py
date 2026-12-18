@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 # output, column-major, no transpose) — that's the win, and capturing it needs a
 # fused-both-sides numeric-gather wire (next step), not index-only. Kept as a
 # validated foundation (all-22 still validate vs DuckDB with it on). Opt-in:
-# `PANDAS_LAZY_RUST_JOIN=1`. See docs/JOIN_KERNEL_REBUILD_PROBE.md.
+# `PANDAS_LAZY_RUST_JOIN=1`. See lazy_dev/docs/JOIN_KERNEL_REBUILD_PROBE.md.
 _RUST_JOIN = os.environ.get("PANDAS_LAZY_RUST_JOIN", "0") == "1"
 try:
     import lazyjoin_rs as _rust_join
@@ -708,7 +708,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
         from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
 
-        # Payload-width-aware gating (measured, benchmarks/exp_join_decomp.py).
+        # Payload-width-aware gating (measured, lazy_dev/benchmarks/exp_join_decomp.py).
         # The threaded CSR probe stays in NumPy and beats pd.merge ~1.9-2.3x —
         # and Polars ~1.3x — on *narrow* large high-fanout joins (3 gathered
         # columns: 10M exploding 1303->965 ms end-to-end). But the per-column

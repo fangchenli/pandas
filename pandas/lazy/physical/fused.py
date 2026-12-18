@@ -356,13 +356,13 @@ class PhysicalFusedPipeline(PhysicalPlan):
 # and gather ONLY the columns the aggregate touches (group keys + agg values)
 # straight into the group's Arrow table. Safe because a group is order-
 # insensitive (it reorders rows anyway), so this dodges the eager row-order
-# contract entirely. Probed in docs/BUFFER_JOIN_AGG_PROBE.md: 0.43x->~1.0x vs
+# contract entirely. Probed in lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md: 0.43x->~1.0x vs
 # Polars on the agg-terminated shape, scoped to the low-cardinality final group
 # (high-card falls through to the existing parallel groupby path unchanged).
 # Module toggle for controlled A/B. DEFAULT-OFF: the node is correct and
 # regression-free, but its direct-adjacency match (HashAggregate over a bare
 # inner HashJoin) only fires on q4 of TPC-H — real queries put a filter/project
-# or a JoinChain between the join and the group (see docs/BUFFER_JOIN_AGG_PROBE.md
+# or a JoinChain between the join and the group (see lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md
 # "Engine integration"). Kept as the validated foundation for those extensions.
 FUSE_JOIN_AGG = False
 
@@ -771,7 +771,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     Safe because a hash aggregate is order-insensitive — it reorders rows
     anyway — so there is no eager row-order contract to preserve across the
     join (unlike a join feeding a sort/limit/plain collect). Probed in
-    docs/BUFFER_JOIN_AGG_PROBE.md: ~0.43x->1.0x vs Polars on the agg-terminated
+    lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md: ~0.43x->1.0x vs Polars on the agg-terminated
     shape; scoped to a low-cardinality final group (high-card falls through to
     the same parallel-groupby kernel the plain path uses, since the group runs
     through the identical ``_execute_grouped_aggregation``).

@@ -312,7 +312,7 @@ class PhysicalPlanner:
         # the tail of the fused pipeline rather than a HashAggregate node, so
         # Shape A misses it and it falls to the row-compacting generic
         # pipeline (measured 5x slower than the kernel — see
-        # docs/MATERIALIZATION_EXPERIMENT.md). Peel the terminal aggregate
+        # lazy_dev/docs/MATERIALIZATION_EXPERIMENT.md). Peel the terminal aggregate
         # project off, reuse the same translator with a no-group shim.
         if isinstance(plan, PhysicalFusedPipeline) and isinstance(
             plan.input, PhysicalScan
@@ -381,7 +381,7 @@ class PhysicalPlanner:
         aggregate may be anything (re-run unchanged over the narrow input);
         runtime ``_build_narrow`` falls back if a referenced column cannot be
         resolved off one side. See PhysicalFusedJoinAgg /
-        docs/BUFFER_JOIN_AGG_PROBE.md.
+        lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md.
         """
         if not FUSE_JOIN_AGG:
             return plan
@@ -1246,7 +1246,7 @@ def execute_physical_plan(
         _spill_config=spill_config,
     )
 
-    # Execute through the pipeline engine (docs/ENGINE_DESIGN.md, M1):
+    # Execute through the pipeline engine (lazy_dev/docs/ENGINE_DESIGN.md, M1):
     # the plan compiles to an explicit pipeline graph; every node still
     # runs its own execute(), so behavior is identical to the previous
     # direct recursion.

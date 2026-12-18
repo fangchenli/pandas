@@ -1,5 +1,5 @@
 """
-Pipeline graph: the M1 execution model from docs/ENGINE_DESIGN.md.
+Pipeline graph: the M1 execution model from lazy_dev/docs/ENGINE_DESIGN.md.
 
 Every physical plan compiles to an explicit graph of Pipelines. A
 Pipeline is a source, an ordered chain of streaming operators, and a

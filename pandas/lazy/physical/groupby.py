@@ -63,7 +63,7 @@ _STREAMING_MERGE_FUNCS: dict[str, str] = {
 }
 
 
-# Parallel partitioned grouped-aggregate (docs/PARALLEL_GROUPBY_SCOPE.md).
+# Parallel partitioned grouped-aggregate (lazy_dev/docs/PARALLEL_GROUPBY_SCOPE.md).
 # Arrow's Table.group_by is single-threaded but has the best serial hash-agg
 # kernel measured (2.4x Polars' serial). Polars wins high-cardinality group-bys
 # purely by parallelism. So: hash-partition rows by the group key so every group
@@ -135,7 +135,7 @@ def _combine_partition_keys(key_arrays):
 
 # ---------------------------------------------------------------------------
 # Parallel string-key group-by via the lazy_groupby factorize kernel
-# (docs/STRING_HASH_AGGREGATE_KERNEL.md). Arrow's group_by on raw string keys is
+# (lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md). Arrow's group_by on raw string keys is
 # single-threaded and ~2x Polars on high-cardinality string groups; dictionary-
 # encoding doesn't pay when keys are near-unique. So factorize the mixed
 # (string + numeric/temporal) key into dense int64 codes IN PARALLEL, aggregate
@@ -150,7 +150,7 @@ _STRING_HASH_GROUPBY = True
 # sort, no permutation. Wired at the NUMPY level (reads the numpy input arrays
 # directly, builds only the small arrow output) so it pays NO arrow<->numpy
 # round-trip on the 18M-row input — the tax that sank the earlier arrow-table
-# wiring (docs/Q18_DECOMP.md). Gated to a bounded dense accumulator and high
+# wiring (lazy_dev/docs/Q18_DECOMP.md). Gated to a bounded dense accumulator and high
 # cardinality. DEFAULT-ON: in-context A/B is a clean win — q18 0.70x (1.43x,
 # -191 ms at SF-3), all 22 exact, no regressions. Module toggle for A/B.
 _DIRECT_ADDRESS_GROUPBY = True
@@ -284,7 +284,7 @@ def _factorize_from_classified(int_like, strings, n):
 
     Returns (codes int64[n], reps int64[n_groups]). ``reps[c]`` is a row whose
     key equals group ``c`` (to recover the real key values). Groups are exact
-    (128-bit key hash; see docs/STRING_HASH_AGGREGATE_KERNEL.md).
+    (128-bit key hash; see lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md).
     """
     from pandas._libs.lazy_groupby import (
         bucket_factorize,
@@ -1186,7 +1186,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         if backend == "numpy" and _DIRECT_ADDRESS_GROUPBY:
             # Dense single-int-key sum/count/mean over high-card groups:
-            # np.bincount on the NumPy columns, NumPy out (docs/Q18_DECOMP.md).
+            # np.bincount on the NumPy columns, NumPy out (lazy_dev/docs/Q18_DECOMP.md).
             try:
                 da = _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs)
             except Exception:

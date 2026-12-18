@@ -66,7 +66,7 @@ class TestScalarAggSelectFusion:
     """Shape B: ungrouped `filter().select(col.agg())` (a reducing project at
     the tail of the fused pipeline, not a HashAggregate) must reach the fused
     kernel rather than the row-compacting generic pipeline.
-    See docs/MATERIALIZATION_EXPERIMENT.md.
+    See lazy_dev/docs/MATERIALIZATION_EXPERIMENT.md.
     """
 
     def _frame(self, n=300_000):

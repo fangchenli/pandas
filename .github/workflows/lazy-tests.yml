@@ -3,7 +3,7 @@ name: Lazy Pandas Tests
 # Correctness only. Benchmarks are deliberately NOT run in CI: shared
 # runners are too noisy for timing gates - benchmark regressions are
 # caught locally (or on dedicated hardware) via the baseline workflow in
-# pandas/lazy/benchmarks/README.md.
+# lazy_dev/benchmarks/README.md.
 
 on:
   push:

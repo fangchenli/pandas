@@ -143,7 +143,7 @@ class PlanVisitor(OptimizationPass):
         # nodes subclass LogicalPlan directly (no inter-node inheritance), so an
         # exact type() lookup is correct and avoids both the per-call import and
         # the linear isinstance chain that dominated trivial-query collect()
-        # overhead (see docs/MATERIALIZATION_EXPERIMENT.md Part IV). getattr
+        # overhead (see lazy_dev/docs/MATERIALIZATION_EXPERIMENT.md Part IV). getattr
         # resolves the (possibly subclass-overridden) visit_* method at runtime.
         method = _dispatch_table().get(type(plan))
         if method is None:

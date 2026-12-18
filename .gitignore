@@ -152,6 +152,7 @@ doc/source/savefig/
 # Generated benchmark outputs #
 ###############################
 /benchmark_results*.json
+/benchmark_streaming_results.json
 /BENCHMARK_REPORT*.md
 /STREAMING_BENCHMARK_REPORT.md
 /calibrated_thresholds.json
@@ -169,7 +170,6 @@ test-data.xml
 /test_dtype_exceptions.py
 /data/
 /uv.lock
-/subprojects/
 
 # Machine-specific benchmark baselines (each dev records their own)
-pandas/lazy/benchmarks/baselines/
+lazy_dev/benchmarks/baselines/

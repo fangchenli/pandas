@@ -1,5 +1,5 @@
 """
-The engine cost model (M2, docs/ENGINE_DESIGN.md).
+The engine cost model (M2, lazy_dev/docs/ENGINE_DESIGN.md).
 
 One home for every execution-decision constant, each with its measured
 provenance. Two tiers:
