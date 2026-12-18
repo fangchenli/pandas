@@ -1876,3 +1876,45 @@ class TestDeferredSelectionGroupBy:
             }
         ).reset_index()
         tm.assert_frame_equal(result, expected)
+
+
+class TestParallelKernels:
+    def test_parallel_arrow_string_predicates_match_eager(self, monkeypatch):
+        from pandas.lazy.backends.arrow import core as arrow_core
+
+        monkeypatch.setattr(arrow_core, "_PARALLEL_ELEMENTWISE_MIN_ROWS", 10)
+        rng = np.random.default_rng(2)
+        df = pd.DataFrame(
+            {
+                "s": pd.array(rng.choice(["MAIL", "SHIP", "AIR", None], 1001)),
+                "v": np.arange(1001.0),
+            }
+        )
+        result = (
+            df.lazy()
+            .filter(col("s").isin(["MAIL", "SHIP"]) | (col("s") == "AIR"))
+            .collect(use_physical_planner=True)
+        )
+        kept = df[df["s"].isin(["MAIL", "SHIP"]) | (df["s"] == "AIR")]
+        tm.assert_frame_equal(result, kept.reset_index(drop=True))
+
+    @pytest.mark.parametrize("clustered", [True, False])
+    def test_grouped_nunique_parallel_matches_eager(self, monkeypatch, clustered):
+        from pandas.lazy.physical import groupby as gb_mod
+
+        monkeypatch.setattr(gb_mod, "_PARALLEL_GROUPBY_MIN_ROWS", 10)
+        rng = np.random.default_rng(3)
+        n = 5000
+        keys = (
+            np.sort(rng.integers(0, 400, n)) if clustered else rng.integers(0, 400, n)
+        )
+        df = pd.DataFrame({"k": keys, "v": rng.integers(0, 30, n).astype(float)})
+        df.loc[::9, "v"] = np.nan
+        result = (
+            df.lazy()
+            .group_by("k")
+            .agg(col("v").n_unique().alias("nu"))
+            .collect(use_physical_planner=True)
+        )
+        expected = df.groupby("k", sort=False)["v"].nunique().rename("nu").reset_index()
+        tm.assert_frame_equal(result, expected)

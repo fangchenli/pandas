@@ -544,12 +544,47 @@ def _grouped_nunique(gid, valid, vcodes, k, n_groups):
         return None
     keep = valid & (vcodes >= 0)
     if keep.all():
+        g = gid
         pairs = gid * k + vcodes
     else:
-        pairs = gid[keep] * k + vcodes[keep]
+        g = gid[keep]
+        pairs = g * k + vcodes[keep]
     # Stable (radix) sort + diff dedup: O(n) on int64, ~2x over hashing the
     # near-unique pairs of TPC-H q21 (see numpy groupby_n_unique).
-    pairs.sort(kind="stable")
+    n = len(pairs)
+    nt = min(8, os.cpu_count() or 1)
+    if n >= _PARALLEL_GROUPBY_MIN_ROWS and nt > 1 and _is_sorted(g):
+        # Clustered groups (rows arrive ordered by the key, as lineitem by
+        # l_orderkey): pieces cut at group boundaries hold disjoint, increasing
+        # pair ranges, so sorting each piece in parallel (np.sort releases
+        # the GIL) sorts the whole array.
+        cuts = [0]
+        for i in range(1, nt):
+            cut = int(np.searchsorted(g, g[i * n // nt], side="left"))
+            if cut > cuts[-1]:
+                cuts.append(cut)
+        cuts.append(n)
+
+        out = np.zeros(n_groups, dtype=np.int64)
+
+        def count_piece(j):
+            # sort, dedup and count one piece; its groups are its own, so
+            # the writes into ``out`` never overlap
+            lo, hi = cuts[j], cuts[j + 1]
+            p = pairs[lo:hi]
+            p.sort(kind="stable")
+            distinct = np.empty(hi - lo, dtype=bool)
+            distinct[0] = True
+            np.not_equal(p[1:], p[:-1], out=distinct[1:])
+            # pairs sort within their (clustered) group, so g stays aligned
+            gd = g[lo:hi][distinct]
+            starts = np.flatnonzero(np.concatenate(([True], gd[1:] != gd[:-1])))
+            out[gd[starts]] = np.diff(np.append(starts, len(gd)))
+
+        list(_groupby_pool().map(count_piece, range(len(cuts) - 1)))
+        return out
+    else:
+        pairs.sort(kind="stable")
     if len(pairs):
         pairs = pairs[np.concatenate(([True], pairs[1:] != pairs[:-1]))]
     return _bincount(pairs // k, n_groups).astype(np.int64)

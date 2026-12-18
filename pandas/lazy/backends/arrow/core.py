@@ -13,6 +13,8 @@ This module contains basic operations:
 - If-else / case-when operations
 """
 
+import os
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -176,6 +178,63 @@ def arrow_coalesce(*arrays: PyArrowArray) -> PyArrowArray:
     return pc.coalesce(*arrays)
 
 
+# Arrow's elementwise kernels run on one thread per call; a large input is
+# split into row slices (zero-copy) evaluated in a pool (the kernels release
+# the GIL) and the results joined as chunks of one ChunkedArray. Morsel-sized
+# inputs from the parallel pipeline engine stay below the threshold, so this
+# never nests inside an already-parallel stage. Measured on TPC-H SF-1:
+# string ``isin``/``==`` over 6M-row columns (q12, q19).
+_PARALLEL_ELEMENTWISE_MIN_ROWS = 1_000_000
+_elementwise_pool = None
+
+
+def _get_elementwise_pool():
+    global _elementwise_pool
+    if _elementwise_pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _elementwise_pool = ThreadPoolExecutor(
+            max_workers=min(8, os.cpu_count() or 1),
+            thread_name_prefix="lazy-arrow-elementwise",
+        )
+    return _elementwise_pool
+
+
+def parallel_elementwise(func, *operands):
+    """``func(*operands)`` for an elementwise Arrow kernel, split by rows
+    across threads when the array operands are large. Scalars and
+    non-Arrow operands are passed to every slice unchanged."""
+    arrays = [op for op in operands if isinstance(op, (pa.Array, pa.ChunkedArray))]
+    n_threads = min(8, os.cpu_count() or 1)
+    if (
+        not arrays
+        or n_threads < 2
+        or len(arrays[0]) < _PARALLEL_ELEMENTWISE_MIN_ROWS
+        or any(len(a) != len(arrays[0]) for a in arrays)
+    ):
+        return func(*operands)
+    n = len(arrays[0])
+    step = -(-n // n_threads)
+
+    def run(lo):
+        return func(
+            *(
+                op.slice(lo, step)
+                if isinstance(op, (pa.Array, pa.ChunkedArray))
+                else op
+                for op in operands
+            )
+        )
+
+    results = list(_get_elementwise_pool().map(run, range(0, n, step)))
+    if not all(isinstance(r, (pa.Array, pa.ChunkedArray)) for r in results):
+        return func(*operands)  # not elementwise after all
+    chunks = []
+    for r in results:
+        chunks.extend(r.chunks if isinstance(r, pa.ChunkedArray) else [r])
+    return pa.chunked_array(chunks, type=results[0].type)
+
+
 @register_kernel("isin", "arrow")
 def arrow_isin(arr: PyArrowArray, *, values: list) -> PyArrowArray:
     """
@@ -195,7 +254,7 @@ def arrow_isin(arr: PyArrowArray, *, values: list) -> PyArrowArray:
     """
     # Convert values list to Arrow array for is_in
     value_set = pa.array(values)
-    return pc.is_in(arr, value_set)
+    return parallel_elementwise(lambda a: pc.is_in(a, value_set), arr)
 
 
 # =============================================================================
@@ -404,7 +463,7 @@ def _two_valued_operand(*operands) -> bool:
 
 
 def _compare(func, left, right, missing: bool = False, two_valued: bool | None = None):
-    result = func(left, right)
+    result = parallel_elementwise(func, left, right)
     if two_valued is None:
         two_valued = _two_valued_operand(left, right)
     if two_valued and result.null_count:
