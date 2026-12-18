@@ -40,7 +40,7 @@ def _key(kind):
         return base > 2
     if kind == "dt_ns_nat":
         vals = (base * 86_400 * 10**9).astype("M8[ns]")
-        vals[miss] = np.datetime64("NaT")
+        vals[miss] = np.datetime64("NaT", "ns")
         return vals
     if kind == "dt_us":
         return (base * 86_400 * 10**6).astype("M8[us]")
