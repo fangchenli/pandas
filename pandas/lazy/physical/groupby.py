@@ -979,6 +979,10 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
                 if (kmax - kmin + 1) * span >= 2**62:
                     return None
                 spans[in_col] = (vmin, span)
+        elif func == "count" and v.dtype.kind == "f":
+            # non-NaN count (q13: count(o_orderkey) after a left join)
+            if np.isnan(v).any():
+                reduce_cols.add((in_col, "count_valid"))
         elif func in ("sum", "count", "mean", "min", "max"):
             if v.dtype.kind == "f":
                 if v.dtype != np.float64 or np.isnan(v).any():
@@ -1029,6 +1033,8 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
                 if v.dtype.kind != "f":
                     v = v.astype(np.int64, copy=False)
                 res[(c, "sum")] = np.add.reduceat(v, starts)
+            elif func == "count_valid":
+                res[(c, func)] = np.add.reduceat(~np.isnan(v), starts, dtype=np.int64)
             elif func == "min":
                 res[(c, func)] = np.minimum.reduceat(v, starts)
             else:
@@ -1050,7 +1056,11 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
         if func in _CODED_DISTINCT_AGGS:
             arr = joined((in_col, "nunique")).astype(np.int64, copy=False)
         elif func == "count":
-            arr = sizes
+            arr = (
+                joined((in_col, "count_valid"))
+                if (in_col, "count_valid") in reduce_cols
+                else sizes
+            )
         elif func == "sum":
             # eager keeps the value dtype (and wraps, as its kernel does)
             arr = joined((in_col, "sum")).astype(v.dtype, copy=False)

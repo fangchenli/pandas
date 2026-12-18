@@ -2128,3 +2128,31 @@ class TestIntDistinct:
         assert _int_first_occurrence(a).tolist() == [0, 1, 3, 5]
         assert _int_first_occurrence(np.array([1, 1, 2, 2, 2, 7])).tolist() == [0, 2, 5]
         assert _int_first_occurrence(np.array([2**60, 0, 5])) is None
+
+    def test_count_skips_nan_on_fast_path(self, monkeypatch):
+        from pandas.lazy.physical import groupby as gb_mod
+
+        monkeypatch.setattr(gb_mod, "_PARALLEL_GROUPBY_MIN_ROWS", 10)
+        calls = []
+        orig = gb_mod._sorted_key_aggs
+
+        def spy(*args):
+            res = orig(*args)
+            calls.append(res is not None)
+            return res
+
+        monkeypatch.setattr(gb_mod, "_sorted_key_aggs", spy)
+        df = pd.DataFrame({"k": np.repeat(np.arange(100), 3), "x": np.arange(300.0)})
+        df.loc[::7, "x"] = np.nan
+        df.loc[df["k"] == 5, "x"] = np.nan
+        result = (
+            df.lazy()
+            .group_by("k")
+            .agg(col("x").count().alias("c"))
+            .collect(use_physical_planner=True)
+        )
+        expected = pd.DataFrame(
+            {"k": np.arange(100), "c": df.groupby("k")["x"].count().to_numpy()}
+        )
+        tm.assert_frame_equal(result, expected)
+        assert any(calls)
