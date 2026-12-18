@@ -1059,6 +1059,40 @@ class TestParallelExecutionPaths:
         out_addr = out_arr._pa_array.chunk(0).buffers()[2].address
         assert out_addr == in_addr, "pass-through column was copied"
 
+    @pytest.mark.parametrize(
+        "values",
+        [
+            np.array([1.0, 2.0, 3.0]),
+            pd.array([1, 2, None], dtype="Int64"),
+            pd.array(["a", "b", None], dtype="string[pyarrow]"),
+            pd.array(["a", "b", "c"], dtype="str"),
+            pd.array([1, 2, 3], dtype="int64[pyarrow]"),
+            pd.Categorical(["a", "b", "a"]),
+            np.array(["a", 1, None], dtype=object),
+        ],
+    )
+    def test_passthrough_column_does_not_alias_input(self, values):
+        # Sharing pass-through Arrow buffers must not let a write to the
+        # result reach the input frame, or the other way round.
+        df = pd.DataFrame({"v": values, "n": [1.0, 2.0, 3.0]})
+        expected_input = df.copy()
+        result = (
+            df.lazy()
+            .with_columns((col("n") + 1).alias("s"))
+            .collect(use_physical_planner=True)
+        )
+        result.iloc[0, 0] = df["v"].iloc[1]
+        tm.assert_frame_equal(df, expected_input)
+
+        result = (
+            df.lazy()
+            .with_columns((col("n") + 1).alias("s"))
+            .collect(use_physical_planner=True)
+        )
+        expected_result = result.copy()
+        df.iloc[0, 0] = df["v"].iloc[1]
+        tm.assert_frame_equal(result, expected_result)
+
     @pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
     def test_join_values_match_eager_all_types(self, how):
         # Regression for the indexer-based join rewrite: values must match
