@@ -7,6 +7,8 @@ These tests verify that:
 3. Different physical plan nodes execute correctly
 """
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -1756,3 +1758,71 @@ class TestDuplicateOutputNames:
         df = pd.DataFrame({"a": [1, 2, 3], "b": [10, 20, 30]})
         with pytest.raises(ValueError, match="[Dd]uplicate output column"):
             df.lazy().rename({"a": "x", "b": "x"}).collect()
+
+
+class TestCodedGroupByMinMax:
+    # min/max on NumPy value columns run on the coded group-by (pandas'
+    # libgroupby kernel) instead of falling back to eager pandas.
+    @pytest.mark.parametrize("keys", [["k"], ["s"], ["k", "s"]])
+    def test_matches_eager_without_fallback(self, keys):
+        rng = np.random.default_rng(0)
+        df = pd.DataFrame(
+            {
+                "k": rng.integers(0, 5, 1000).astype(float),
+                "s": rng.choice(["a", "b", None], 1000),
+                "f": rng.normal(size=1000),
+                "i": rng.integers(-50, 50, 1000),
+                "u": rng.integers(0, 9, 1000).astype("uint8"),
+                "f32": rng.normal(size=1000).astype("float32"),
+            }
+        )
+        df.loc[df["k"] == 3, "f"] = np.nan  # an all-NaN group
+        df.loc[::7, "k"] = np.nan  # dropped null keys
+        df.loc[::5, "f"] = np.nan
+        values = ["f", "i", "u", "f32"]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = (
+                df.lazy()
+                .group_by(*keys)
+                .agg(
+                    *[col(c).min().alias(f"{c}_min") for c in values],
+                    *[col(c).max().alias(f"{c}_max") for c in values],
+                )
+                .collect(use_physical_planner=True)
+            )
+        gb = df.groupby(keys, sort=False)
+        expected = pd.concat(
+            {
+                **{f"{c}_min": gb[c].min() for c in values},
+                **{f"{c}_max": gb[c].max() for c in values},
+            },
+            axis=1,
+        ).reset_index()
+        tm.assert_frame_equal(
+            result.sort_values(keys).reset_index(drop=True),
+            expected.sort_values(keys).reset_index(drop=True),
+        )
+
+
+class TestFrameStatsCache:
+    def test_stats_reused_across_lazy_queries(self, monkeypatch):
+        from pandas.lazy.optimize import cardinality
+
+        calls = []
+        real = cardinality.compute_column_stats
+
+        def counting(series, *args, **kwargs):
+            calls.append(series.name)
+            return real(series, *args, **kwargs)
+
+        monkeypatch.setattr(cardinality, "compute_column_stats", counting)
+        df = pd.DataFrame({"a": np.arange(100) % 7, "b": np.arange(100.0)})
+        for _ in range(3):
+            df.lazy()._get_optimized_plan().column_statistics("a")
+        assert calls == ["a"]
+
+        # a changed dtype recomputes
+        df["a"] = df["a"].astype("float64")
+        df.lazy()._get_optimized_plan().column_statistics("a")
+        assert calls == ["a", "a"]

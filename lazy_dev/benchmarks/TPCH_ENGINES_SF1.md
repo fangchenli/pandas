@@ -6,51 +6,56 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 467.7 | 50.6 | 64.7 | 59.9 |
-| q2 | 96.8 | 29.6 | 11.0 | 21.1 |
-| q3 | 133.5 | 30.2 | 42.3 | 35.9 |
-| q4 | 139.5 | 21.6 | 25.1 | 33.5 |
-| q5 | 181.7 | 42.1 | 31.0 | 29.6 |
-| q6 | 25.8 | 7.8 | 11.0 | 17.4 |
-| q7 | 279.7 | 65.0 | 30.8 | 48.6 |
-| q8 | 129.0 | 30.0 | 29.5 | 27.6 |
-| q9 | 245.4 | 66.8 | 78.3 | 56.3 |
-| q10 | 224.4 | 44.2 | 68.3 | 95.5 |
-| q11 | 28.6 | 11.5 | 8.3 | 6.2 |
-| q12 | 199.5 | 32.7 | 26.4 | 59.8 |
-| q13 | 246.7 | 54.1 | 69.2 | 42.4 |
-| q14 | 82.5 | 9.4 | 24.7 | 17.8 |
-| q15 | 102.3 | 13.5 | 19.2 | 24.0 |
-| q16 | 75.2 | 18.9 | 35.5 | 26.4 |
-| q17 | 196.4 | 96.3 | 30.3 | 35.1 |
-| q18 | 213.7 | 90.5 | 63.8 | 68.2 |
-| q19 | 233.5 | 45.1 | 40.8 | 55.6 |
-| q20 | 235.4 | 39.5 | 26.4 | 71.4 |
-| q21 | 916.1 | 257.1 | 69.2 | 117.5 |
-| q22 | 74.9 | 26.0 | 30.9 | 12.6 |
+| q1 | 463.6 | 50.5 | 65.5 | 65.2 |
+| q2 | 77.7 | 29.7 | 13.9 | 22.4 |
+| q3 | 95.1 | 30.0 | 33.8 | 33.5 |
+| q4 | 121.5 | 19.0 | 23.2 | 30.7 |
+| q5 | 148.7 | 46.9 | 33.6 | 28.9 |
+| q6 | 24.5 | 8.4 | 11.9 | 18.9 |
+| q7 | 276.6 | 66.0 | 33.0 | 41.6 |
+| q8 | 82.9 | 24.4 | 28.5 | 28.7 |
+| q9 | 244.6 | 65.6 | 81.8 | 54.9 |
+| q10 | 184.6 | 38.3 | 67.5 | 103.8 |
+| q11 | 30.5 | 12.8 | 8.7 | 6.2 |
+| q12 | 193.8 | 31.2 | 25.4 | 58.6 |
+| q13 | 227.4 | 59.1 | 65.2 | 43.0 |
+| q14 | 61.0 | 8.5 | 21.9 | 19.2 |
+| q15 | 65.0 | 13.7 | 15.5 | 21.3 |
+| q16 | 59.6 | 16.1 | 28.8 | 25.0 |
+| q17 | 109.8 | 73.4 | 26.0 | 36.1 |
+| q18 | 176.2 | 79.2 | 57.5 | 60.9 |
+| q19 | 166.0 | 41.3 | 41.0 | 56.8 |
+| q20 | 209.1 | 44.0 | 23.7 | 62.9 |
+| q21 | 827.1 | 241.5 | 65.3 | 111.5 |
+| q22 | 70.2 | 33.2 | 40.3 | 13.1 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 4528.4 | 152.7 | 1.00x |
-| Polars | 1082.5 | 35.0 | 4.36x |
-| DuckDB | 836.5 | 32.1 | 4.76x |
-| GooseDB | 962.5 | 35.7 | 4.28x |
+| lazy pandas | 3915.2 | 127.0 | 1.00x |
+| Polars | 1032.8 | 34.1 | 3.73x |
+| DuckDB | 812.0 | 31.3 | 4.06x |
+| GooseDB | 943.0 | 35.1 | 3.61x |
 
 ## Notes
 
 - Data: `tpchgen-cli parquet -s 1` (SF-1). DuckDB and GooseDB run the
   standard TPC-H SQL in `tpch_sql/`; lazy pandas and Polars run the
   hand translations in `bench_tpch.py`.
-- On this 4-core container, lazy pandas is about 4.3-4.8x slower (geomean)
-  than the other three engines, which are within ~10% of each other. The
-  gap is widest on q1 (9x), q14, q15, q21 and q12-q20, where the others
-  run multi-threaded hash aggregation and joins end to end.
-- q2 and q15 fall back to eager pandas for one group-by each
-  (`LazyFallbackWarning`: no NumPy group-by kernel for `min` / `max`).
-  Adding those kernels is a cheap, clear win.
+- History: the first run (2026-12-18, before the two fixes below) had
+  lazy pandas at 4,528 ms total / 152.7 ms geomean, 4.4-4.8x behind.
+  Caching planner column statistics per DataFrame and running group-by
+  min/max on the coded NumPy path brought it to the numbers above
+  (-14% total, -17% geomean; q17 -44%, q15 -36%, q19 -29%). Timings are
+  warm: the first query on a frame still computes its statistics once.
+- Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
+  Polars uses 3-3.8, and does 1.1-3.6x the CPU work. Remaining levers, in
+  order of payoff for effort: encode low-cardinality string columns once
+  (q1 spends ~160 ms factorizing two one-character keys; also q12/q19
+  string predicates), stop materializing every column after a filter
+  (q1, q21), and parallelize filters, string kernels, joins and group-bys.
 - GooseDB's published numbers (about 1.8x faster than DuckDB) are at SF1000
   on a 32-core machine. At SF-1 on 4 cores it is roughly on par with
-  DuckDB and Polars here (DuckDB is ~13% faster by geomean), so this run
-  neither confirms nor refutes their large-scale claim.
+  DuckDB and Polars here, so this run neither confirms nor refutes their
+  large-scale claim.

@@ -362,8 +362,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
 # Module toggle for controlled A/B. DEFAULT-OFF: the node is correct and
 # regression-free, but its direct-adjacency match (HashAggregate over a bare
 # inner HashJoin) only fires on q4 of TPC-H — real queries put a filter/project
-# or a JoinChain between the join and the group (see lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md
-# "Engine integration"). Kept as the validated foundation for those extensions.
+# or a JoinChain between the join and the group (see
+# lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md "Engine integration"). Kept as the
+# validated foundation for those extensions.
 FUSE_JOIN_AGG = False
 
 

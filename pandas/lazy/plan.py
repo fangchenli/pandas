@@ -7,6 +7,8 @@ and physical planning.
 
 from __future__ import annotations
 
+import weakref
+
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -188,6 +190,36 @@ class LogicalPlan:
         return None
 
 
+# Sampled column statistics, kept across lazy queries on the same DataFrame:
+# every ``df.lazy()`` builds a fresh DataFrameSource, so a per-source cache
+# alone recomputed them (an NDV sample per join/group key, 15-65 ms per TPC-H
+# query) on every collect. Keyed by the frame's id and dropped when the frame
+# is garbage collected; each entry also records the column's length and dtype
+# and is recomputed when either changes. An in-place value edit is not
+# detected, which is acceptable because the statistics only feed cardinality
+# estimates (plan choice), never results.
+_FRAME_STATS: dict[int, tuple[weakref.ref, dict]] = {}
+
+
+def _frame_column_stats(df: DataFrame, name):
+    from pandas.lazy.optimize.cardinality import compute_column_stats
+
+    key = id(df)
+    entry = _FRAME_STATS.get(key)
+    if entry is None or entry[0]() is not df:
+        entry = (weakref.ref(df), {})
+        _FRAME_STATS[key] = entry
+        weakref.finalize(df, _FRAME_STATS.pop, key, None)
+    column = df[name]
+    fingerprint = (len(column), str(column.dtype))
+    cached = entry[1].get(name)
+    if cached is not None and cached[0] == fingerprint:
+        return cached[1]
+    stats = compute_column_stats(column)
+    entry[1][name] = (fingerprint, stats)
+    return stats
+
+
 @dataclass
 class DataFrameSource(LogicalPlan):
     """Source node wrapping an eager DataFrame."""
@@ -235,9 +267,7 @@ class DataFrameSource(LogicalPlan):
         if name not in self.df.columns:
             return None
         if name not in self._stats_cache:
-            from pandas.lazy.optimize.cardinality import compute_column_stats
-
-            self._stats_cache[name] = compute_column_stats(self.df[name])
+            self._stats_cache[name] = _frame_column_stats(self.df, name)
         return self._stats_cache[name]
 
     def __repr__(self) -> str:

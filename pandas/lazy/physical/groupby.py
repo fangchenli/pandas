@@ -135,8 +135,8 @@ def _combine_partition_keys(key_arrays):
 
 # ---------------------------------------------------------------------------
 # Parallel string-key group-by via the lazy_groupby factorize kernel
-# (lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md). Arrow's group_by on raw string keys is
-# single-threaded and ~2x Polars on high-cardinality string groups; dictionary-
+# (lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md). Arrow's group_by on raw string
+# keys is single-threaded and ~2x Polars on high-cardinality string groups; dictionary-
 # encoding doesn't pay when keys are near-unique. So factorize the mixed
 # (string + numeric/temporal) key into dense int64 codes IN PARALLEL, aggregate
 # on the cheap codes via the existing Arrow kernel (covers every agg func, null
@@ -508,7 +508,29 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs):
 _CODED_GROUPBY = True
 _CODED_MOMENT_AGGS = frozenset({"sum", "count", "mean"})
 _CODED_DISTINCT_AGGS = frozenset({"nunique", "n_unique", "count_distinct"})
-_CODED_AGGS = _CODED_MOMENT_AGGS | _CODED_DISTINCT_AGGS
+_CODED_MINMAX_AGGS = frozenset({"min", "max"})
+_CODED_AGGS = _CODED_MOMENT_AGGS | _CODED_DISTINCT_AGGS | _CODED_MINMAX_AGGS
+
+
+def _grouped_min_max(gid, v, n_groups, func):
+    """Grouped min/max of a NumPy int/uint/float column on group codes
+    (``-1`` = dropped null key), with pandas' own Cython kernel so NaN
+    skipping and all-NaN groups match eager exactly. None to fall back."""
+    from pandas._libs import groupby as libgroupby
+
+    kernel = libgroupby.group_max if func == "max" else libgroupby.group_min
+    out = np.empty((n_groups, 1), dtype=v.dtype)
+    counts = np.zeros(n_groups, dtype=np.int64)
+    try:
+        kernel(
+            out,
+            counts,
+            np.ascontiguousarray(v).reshape(-1, 1),
+            gid.astype(np.intp, copy=False),
+        )
+    except (TypeError, ValueError):  # a dtype the kernel has no fused type for
+        return None
+    return out[:, 0]
 
 
 def _grouped_nunique(gid, valid, vcodes, k, n_groups):
@@ -771,20 +793,26 @@ def _bincount_many(jobs, n_groups):
 
 
 def _coded_grouped_arrays(input_arrays, group_cols, agg_specs):
-    """Grouped sum/count/mean/nunique for NumPy value columns on first-appearance
-    group codes (eager ``groupby(keys, sort=False)`` semantics: null keys dropped,
-    NaN values skipped). Returns ``(result, reps)`` - result value columns are
-    NumPy and keys are left to the caller to gather at ``reps`` - or None to
-    fall back to the pandas path."""
+    """Grouped sum/count/mean/min/max/nunique for NumPy value columns on
+    first-appearance group codes (eager ``groupby(keys, sort=False)``
+    semantics: null keys dropped, NaN values skipped). Returns
+    ``(result, reps)`` - result value columns are NumPy and keys are left to
+    the caller to gather at ``reps`` - or None to fall back to the pandas
+    path."""
     if not agg_specs or not {f for _, _, f in agg_specs} <= _CODED_AGGS:
         return None
     values = {}  # columns summed / counted / averaged
     distinct = {}  # columns counted distinct
+    extremes = {}  # columns whose min / max is taken
     for _, in_col, func in agg_specs:
         v = input_arrays.get(in_col)
         if not isinstance(v, np.ndarray):
             return None
-        if func in _CODED_DISTINCT_AGGS:
+        if func in _CODED_MINMAX_AGGS:
+            if v.dtype.kind not in "iuf":
+                return None
+            extremes[in_col] = v
+        elif func in _CODED_DISTINCT_AGGS:
             if v.dtype.kind not in "iubfOUSMm":
                 return None
             distinct[in_col] = v
@@ -792,7 +820,7 @@ def _coded_grouped_arrays(input_arrays, group_cols, agg_specs):
             if v.dtype.kind not in "iubf":
                 return None
             values[in_col] = v
-    n = len(next(iter({**values, **distinct}.values())))
+    n = len(next(iter({**values, **distinct, **extremes}.values())))
     if n == 0:
         return None
 
@@ -880,10 +908,20 @@ def _coded_grouped_arrays(input_arrays, group_cols, agg_specs):
             return None
         nuniques[col] = res
 
+    minmax: dict[tuple[str, str], np.ndarray] = {}
+    for _, in_col, func in agg_specs:
+        if func in _CODED_MINMAX_AGGS and (in_col, func) not in minmax:
+            res = _grouped_min_max(gid, extremes[in_col], n_groups, func)
+            if res is None:
+                return None
+            minmax[(in_col, func)] = res
+
     out: ArrayDict = {}
     used: set[int] = set()
     for out_name, in_col, func in agg_specs:
-        if func in _CODED_DISTINCT_AGGS:
+        if func in _CODED_MINMAX_AGGS:
+            arr = minmax[(in_col, func)]
+        elif func in _CODED_DISTINCT_AGGS:
             arr = nuniques[in_col]
         elif func == "count":
             arr = counts[in_col]
