@@ -63,6 +63,33 @@ except ImportError:
     _rust_join = None
 
 
+def _stable_row_order(rows: np.ndarray, n: int) -> np.ndarray:
+    """Stable argsort of row numbers in ``[0, n)``: an O(len) counting sort
+    (NumPy's stable sort is a timsort for int64, ~7x slower here)."""
+    from pandas._libs.algos import groupsort_indexer
+
+    return groupsort_indexer(rows.astype(np.intp, copy=False), n)[0]
+
+
+def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    """``arr[idx]`` for NumPy arrays, split across threads for large ``idx``
+    (NumPy's take releases the GIL)."""
+    n = len(idx)
+    if n < 1_000_000:
+        return arr[idx]
+    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+    pool = _get_elementwise_pool()
+    out = np.empty(n, dtype=arr.dtype)
+    step = -(-n // pool._max_workers)
+
+    def run(lo):
+        np.take(arr, idx[lo : lo + step], out=out[lo : lo + step])
+
+    list(pool.map(run, range(0, n, step)))
+    return out
+
+
 class _CompositeJoin:
     """Late-materialized join-chain result: bases + row indices, no payloads.
 
@@ -91,14 +118,15 @@ class _CompositeJoin:
         idx = self.indices[b]
         if idx is None or not isinstance(arr, np.ndarray):
             return arr if idx is None else None
-        return arr[idx]
+        return _parallel_index(arr, idx)
 
     def extend(self, chain_rows, right_arrays, right_idx, drop_right_keys):
         """One more chain step: re-map every base through ``chain_rows`` and
         append the right side with its own row indices. ``drop_right_keys``
         are shared-name join keys already provided by the left side."""
         new_indices = [
-            chain_rows if idx is None else idx[chain_rows] for idx in self.indices
+            chain_rows if idx is None else _parallel_index(idx, chain_rows)
+            for idx in self.indices
         ]
         new_indices.append(right_idx)
         bases = [*self.bases, right_arrays]
@@ -639,15 +667,27 @@ class PhysicalHashJoin(PhysicalPlan):
         if (set(left_comp.col_map) & set(right_arrays)) - shared:
             return None  # driver materializes and joins via _join_arrays
 
-        from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
+        from pandas.lazy.backends.numpy.join import (
+            _dense_unique_join,
+            inner_join_indexers_i8,
+        )
 
-        if len(rk64) <= 4 * len(lk64):
+        dense = None
+        if 4 * len(lk64) < len(rk64) <= 8 * len(lk64):
+            # A large right side with unique, dense keys (a primary key such
+            # as o_orderkey) still builds cheaply as a position array, and the
+            # natural direction needs no order-restoring sort. Only up to 8x:
+            # past that the hash build on the small left wins (q3, q5).
+            dense = _dense_unique_join(lk64, rk64, None)
+        if dense is not None:
+            chain_rows, right_idx = dense
+        elif len(rk64) <= 4 * len(lk64):
             # Natural: build right, probe the chain in row order — preserves
             # pd.merge's cascade order by construction.
             chain_rows, right_idx = inner_join_indexers_i8(lk64, rk64)
         elif preserve_order:
             right_probe, chain_build = inner_join_indexers_i8(rk64, lk64)
-            order = np.argsort(chain_build, kind="stable")
+            order = _stable_row_order(chain_build, len(lk64))
             chain_rows = chain_build[order]
             right_idx = right_probe[order]
         else:
@@ -728,7 +768,19 @@ class PhysicalHashJoin(PhysicalPlan):
             if min(len(lk64), len(rk64)) > 500_000:
                 return None
             cap = 0.5
-        if len(rk64) <= 4 * len(lk64):
+        if 4 * len(lk64) < len(rk64) <= 8 * len(lk64):
+            # see _compose_step: a unique, dense large right side builds
+            # cheaply and keeps the natural (order-preserving) direction
+            from pandas.lazy.backends.numpy.join import _BAIL, _dense_unique_join
+
+            dense = _dense_unique_join(lk64, rk64, cap)
+            if dense is _BAIL:
+                return None
+        else:
+            dense = None
+        if dense is not None:
+            left_idx, right_idx = dense
+        elif len(rk64) <= 4 * len(lk64):
             # Natural direction: build right, probe left → pd.merge order.
             result = inner_join_indexers_i8(lk64, rk64, max_hit_fraction=cap)
             if result is None:
@@ -742,7 +794,7 @@ class PhysicalHashJoin(PhysicalPlan):
             if result is None:
                 return None
             right_probe, left_build = result
-            order = np.argsort(left_build, kind="stable")
+            order = _stable_row_order(left_build, len(lk64))
             left_idx = left_build[order]
             right_idx = right_probe[order]
 
@@ -750,6 +802,95 @@ class PhysicalHashJoin(PhysicalPlan):
         out.update(take_all_columns(left_cols, left_idx))
         right_gather = {n: a for n, a in right_cols.items() if n not in shared}
         out.update(take_all_columns(right_gather, right_idx))
+        return out
+
+    def _try_cython_left_join(
+        self,
+        left_arrays: ArrayDict,
+        right_arrays: ArrayDict,
+    ) -> ArrayDict | None:
+        """Left equi-join on one int key through the CSR kernel (q13).
+
+        The inner indexers are left-row-major with right matches in right
+        order; each unmatched left row is slotted in at its place with right
+        index -1, which reproduces ``pd.merge(how="left")`` row order. Right
+        payloads are gathered with missing values where ``pd.merge`` puts
+        them: NumPy ints and floats become float64 with NaN (ints only when
+        something is missing), datetimes get NaT, Arrow columns get nulls.
+        Any other right column (bool, object, ...) returns None.
+        """
+        left_cols = {n: a for n, a in left_arrays.items() if not is_index_col(n)}
+        right_cols = {n: a for n, a in right_arrays.items() if not is_index_col(n)}
+        resolved = self._join_key_arrays_i64(left_cols.get, right_cols.get)
+        if resolved is None:
+            return None
+        lk64, rk64, key_pairs = resolved
+        if len(key_pairs) != 1:
+            return None
+        shared = {rn for ln, rn in key_pairs if ln == rn}
+        if (set(left_cols) & set(right_cols)) - shared:
+            return None
+        right_gather = {n: a for n, a in right_cols.items() if n not in shared}
+        for a in right_gather.values():
+            if _is_arrow(a):
+                continue
+            if not isinstance(a, np.ndarray) or a.dtype.kind not in "iufMm":
+                return None
+
+        from pandas.lazy.backends.numpy.join import (
+            _dense_unique_join,
+            inner_join_indexers_i8,
+        )
+
+        n_left = len(lk64)
+        swapped = (
+            _dense_unique_join(rk64, lk64, None) if len(rk64) > len(lk64) else None
+        )
+        if swapped is not None:
+            # unique, dense left keys (customer.c_custkey): build on the left,
+            # probe the large right, then order left-major with a counting
+            # sort, which keeps each left row's matches in right order
+            from pandas._libs.algos import groupsort_indexer
+
+            ri, li = swapped
+            order, counts = groupsort_indexer(li.astype(np.intp, copy=False), n_left)
+            ri = _parallel_index(ri, order)
+            matches = counts[1:]
+        else:
+            li, ri = inner_join_indexers_i8(lk64, rk64)
+            matches = np.bincount(li, minlength=n_left)
+        has = matches > 0
+        any_missing = not bool(has.all())
+        if any_missing:
+            per_row = np.maximum(matches, 1)
+            left_idx = np.repeat(np.arange(n_left, dtype=np.int64), per_row)
+            right_idx = np.full(len(left_idx), -1, dtype=np.int64)
+            right_idx[np.repeat(has, per_row)] = ri
+        elif swapped is not None:
+            left_idx = np.repeat(np.arange(n_left, dtype=np.int64), matches)
+            right_idx = ri
+        else:
+            left_idx, right_idx = li, ri
+
+        out: ArrayDict = {}
+        out.update(take_all_columns(left_cols, left_idx))
+        if not any_missing:
+            out.update(take_all_columns(right_gather, right_idx))
+            return out
+        missing = right_idx < 0
+        safe_idx = np.where(missing, 0, right_idx)
+
+        def gather(item):
+            name, a = item
+            if _is_arrow(a):
+                return name, a.take(pa.array(right_idx, mask=missing))
+            if a.dtype.kind in "iu":
+                a = a.astype(np.float64)
+            vals = _parallel_index(a, safe_idx)
+            vals[missing] = np.nan if a.dtype.kind == "f" else np.array("NaT", a.dtype)
+            return name, vals
+
+        out.update(map(gather, right_gather.items()))
         return out
 
     def _execute_pandas_merge(
@@ -769,6 +910,8 @@ class PhysicalHashJoin(PhysicalPlan):
         from pandas.arrays import ArrowExtensionArray
 
         fast = self._try_cython_join(left_arrays, right_arrays)
+        if fast is None and self.how == "left":
+            fast = self._try_cython_left_join(left_arrays, right_arrays)
         if fast is not None:
             return self._reorder_columns(fast)
 

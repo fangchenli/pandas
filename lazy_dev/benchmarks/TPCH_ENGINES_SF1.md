@@ -6,37 +6,37 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 71.4 | 54.0 | 71.2 | 80.4 |
-| q2 | 68.2 | 34.6 | 13.8 | 25.3 |
-| q3 | 85.5 | 32.2 | 33.5 | 37.5 |
-| q4 | 110.7 | 19.8 | 26.5 | 32.9 |
-| q5 | 135.4 | 62.0 | 40.3 | 36.7 |
-| q6 | 21.1 | 8.9 | 12.3 | 20.1 |
-| q7 | 194.0 | 91.7 | 37.7 | 42.8 |
-| q8 | 71.4 | 31.8 | 31.7 | 34.0 |
-| q9 | 300.1 | 84.8 | 112.8 | 68.1 |
-| q10 | 223.6 | 58.5 | 83.2 | 109.9 |
-| q11 | 31.4 | 16.4 | 11.5 | 8.3 |
-| q12 | 95.2 | 38.7 | 34.0 | 71.4 |
-| q13 | 265.2 | 60.4 | 68.5 | 50.9 |
-| q14 | 43.6 | 12.9 | 25.1 | 22.2 |
-| q15 | 55.5 | 19.4 | 19.3 | 27.5 |
-| q16 | 59.9 | 24.7 | 39.9 | 29.4 |
-| q17 | 109.6 | 93.5 | 27.8 | 49.1 |
-| q18 | 107.1 | 105.2 | 70.6 | 71.4 |
-| q19 | 105.0 | 53.0 | 50.5 | 62.9 |
-| q20 | 245.0 | 61.3 | 36.5 | 83.1 |
-| q21 | 385.6 | 344.8 | 83.7 | 131.0 |
-| q22 | 57.8 | 34.1 | 36.4 | 13.7 |
+| q1 | 78.0 | 56.0 | 70.3 | 67.9 |
+| q2 | 73.9 | 35.5 | 14.8 | 25.1 |
+| q3 | 89.0 | 37.2 | 31.4 | 36.2 |
+| q4 | 107.4 | 20.8 | 27.6 | 35.5 |
+| q5 | 155.6 | 52.9 | 34.0 | 33.7 |
+| q6 | 29.8 | 8.7 | 13.6 | 20.9 |
+| q7 | 208.8 | 76.5 | 36.0 | 48.4 |
+| q8 | 72.1 | 33.4 | 33.2 | 34.0 |
+| q9 | 251.2 | 88.9 | 96.2 | 66.5 |
+| q10 | 188.3 | 58.9 | 83.8 | 115.2 |
+| q11 | 25.8 | 14.6 | 10.4 | 8.9 |
+| q12 | 119.2 | 39.8 | 36.6 | 66.1 |
+| q13 | 223.5 | 58.0 | 69.9 | 43.5 |
+| q14 | 39.8 | 12.4 | 23.7 | 20.3 |
+| q15 | 48.5 | 13.6 | 17.2 | 24.0 |
+| q16 | 62.1 | 20.0 | 35.2 | 25.5 |
+| q17 | 119.4 | 84.0 | 27.7 | 40.9 |
+| q18 | 104.1 | 86.1 | 62.8 | 70.3 |
+| q19 | 110.8 | 45.6 | 45.5 | 59.9 |
+| q20 | 237.9 | 45.4 | 27.3 | 70.1 |
+| q21 | 370.5 | 320.3 | 72.2 | 123.1 |
+| q22 | 42.0 | 28.4 | 34.5 | 14.1 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 2842.3 | 99.7 | 1.00x |
-| Polars | 1342.8 | 43.0 | 2.32x |
-| DuckDB | 966.8 | 36.8 | 2.71x |
-| GooseDB | 1108.7 | 41.3 | 2.41x |
+| lazy pandas | 2757.8 | 98.8 | 1.00x |
+| Polars | 1237.0 | 39.7 | 2.49x |
+| DuckDB | 903.8 | 34.8 | 2.84x |
+| GooseDB | 1049.9 | 39.4 | 2.50x |
 
 ## Notes
 
@@ -67,7 +67,7 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     on a sorted int key run fused and in parallel per key range. q21
     685 -> 341 ms. The other engines also ran 5-10% slower than in the
     previous run, so part of the total's drop understates the gain.
-  - the table above (2,842 / 99.7 ms, best of 5): q1's string-keyed
+  - 2,842 / 99.7 ms: q1's string-keyed
     filter + grouped aggregate runs on the fused kernel (it had silently
     bailed on `large_string` keys; one-byte key detection is now cached
     per Arrow buffer and code/NaN prep is threaded): q1 311 -> 78 ms.
@@ -78,11 +78,18 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     This machine was ~15% busier than for the previous run (every other
     engine slowed down), so compare ratios: lazy pandas went from 2.9x to
     2.3x Polars' geomean.
+  - the table above (2,758 / 98.8 ms, best of 5): left joins on one int
+    key use the join kernels (q13's join 126 -> 110 ms), join-order
+    restoration uses a counting sort instead of NumPy's int64 stable sort
+    (a timsort, ~7x slower), chain key/index gathers are threaded and a
+    4-8x larger unique dense build side keeps the natural direction.
+    Per-query changes are within this machine's run-to-run noise
+    (10-20%) except q13 and q9.
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
-  remaining levers: join-chain build direction and serial column gathers
-  (q7, q9), left joins through `pd.merge` (q13), and two-int-key
-  group-bys through `pd.factorize` (q20).
+  remaining levers: the CSR hash build is serial (~45 ms per 800k
+  keys; q9's partsupp step, q13), and q20's near-unique two-key group-by
+  hashes through `pd.factorize` (~45 ms).
 - GooseDB's published numbers (about 1.8x faster than DuckDB) are at SF1000
   on a 32-core machine. At SF-1 on 4 cores it is roughly on par with
   DuckDB and Polars here, so this run neither confirms nor refutes their

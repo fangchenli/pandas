@@ -533,3 +533,62 @@ class TestPartitionedJoinGather:
             np.empty(0, np.int64), rk, rpay_rm, preserve_order=True
         )
         assert len(lrow) == 0
+
+
+class TestLeftJoinKernel:
+    """Left join through the CSR / direct-address kernels matches pd.merge."""
+
+    def _check(self, left, right, **kw):
+        from pandas.lazy.physical import join as join_mod
+
+        calls = []
+        orig = join_mod.PhysicalHashJoin._try_cython_left_join
+
+        def spy(self, a, b):
+            res = orig(self, a, b)
+            calls.append(res is not None)
+            return res
+
+        join_mod.PhysicalHashJoin._try_cython_left_join = spy
+        try:
+            result = (
+                left.lazy()
+                .join(right.lazy(), how="left", **kw)
+                .collect(use_physical_planner=True)
+            )
+        finally:
+            join_mod.PhysicalHashJoin._try_cython_left_join = orig
+        expected = left.merge(right, how="left", **kw)
+        tm.assert_frame_equal(result, expected)
+        return calls
+
+    @pytest.mark.parametrize("dense_left", [True, False])
+    def test_unmatched_rows_get_missing(self, rng, dense_left):
+        n = 3000
+        lk = np.arange(n) if dense_left else rng.permutation(n * 50)[:n]
+        left = pd.DataFrame({"k": lk, "a": rng.random(n)})
+        rk = rng.choice(lk, 8000)
+        right = pd.DataFrame(
+            {
+                "rk": rk,
+                "i": rng.integers(0, 100, 8000),
+                "f": rng.random(8000),
+                "t": pd.to_datetime("2020-01-01")
+                + pd.to_timedelta(rng.integers(0, 99, 8000), unit="D"),
+                "s": pd.array(rng.choice(["x", "y"], 8000), dtype="string[pyarrow]"),
+            }
+        )
+        calls = self._check(left, right, left_on="k", right_on="rk")
+        assert calls == [True]
+
+    def test_every_row_matched_keeps_int(self, rng):
+        left = pd.DataFrame({"k": np.arange(100)})
+        right = pd.DataFrame({"k": np.repeat(np.arange(100), 3), "v": np.arange(300)})
+        calls = self._check(left, right, on="k")
+        assert calls == [True]
+
+    def test_bool_payload_falls_back(self, rng):
+        left = pd.DataFrame({"k": np.arange(50)})
+        right = pd.DataFrame({"k": np.arange(0, 100, 3), "b": np.ones(34, dtype=bool)})
+        calls = self._check(left, right, on="k")
+        assert True not in calls
