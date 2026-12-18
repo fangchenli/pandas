@@ -20,7 +20,6 @@ import pandas._config.config as cf
 from pandas._config.config import (
     is_bool,
     is_callable,
-    is_float,
     is_instance_factory,
     is_int,
     is_nonnegative_int,
@@ -90,70 +89,14 @@ with cf.config_prefix("compute"):
         "use_numba", False, use_numba_doc, validator=is_bool, cb=use_numba_cb
     )
 
-# Lazy pandas execution thresholds
-# These options control cost-based optimization decisions in the lazy execution engine
-
-lazy_filter_arrow_threshold_doc = """
-: int
-    Number of rows above which Arrow filter is used instead of NumPy.
-    Arrow filter is faster for large datasets due to SIMD operations.
-    Valid values: positive integers
-"""
-
-lazy_groupby_arrow_row_threshold_doc = """
-: int
-    Number of rows above which Arrow groupby is used instead of Pandas Cython.
-    Arrow has ~10-15ms JIT overhead, so it's only beneficial for large data.
-    Valid values: positive integers
-"""
-
-lazy_groupby_arrow_cardinality_threshold_doc = """
-: int
-    Number of groups above which Arrow groupby is preferred.
-    Arrow scales better with high cardinality.
-    Valid values: positive integers
-"""
-
-lazy_parallel_expr_threshold_doc = """
-: int
-    Minimum number of expressions before parallelizing projections.
-    ThreadPoolExecutor has ~1-2ms overhead per submission.
-    Valid values: positive integers
-"""
+# Lazy pandas engine options. The engine decides everything else from each
+# column's storage and the measured constants in pandas/lazy/cost.py.
 
 lazy_numexpr_min_elements_doc = """
 : int
-    Minimum array elements for NumExpr fusion to be beneficial.
-    NumExpr has compilation overhead that must be amortized.
-    Valid values: positive integers
-"""
-
-lazy_numexpr_min_operations_doc = """
-: int
-    Minimum number of fusible operations for NumExpr to be beneficial.
-    Fusion only helps when there are multiple operations to combine.
-    Valid values: positive integers
-"""
-
-lazy_numexpr_large_array_threshold_doc = """
-: int
-    Array size threshold where memory bandwidth becomes the bottleneck.
-    Above this size, NumExpr benefit increases due to cache efficiency.
-    Valid values: positive integers
-"""
-
-lazy_parallel_chunk_size_doc = """
-: int
-    Batch size for streaming execution. 64K is L3 cache friendly.
-    Used for chunked/streaming processing of large datasets.
-    Valid values: positive integers
-"""
-
-lazy_arrow_majority_fraction_doc = """
-: float
-    Fraction of Arrow columns needed to prefer Arrow backend for neutral ops.
-    Used in backend voting when data is mixed Arrow/NumPy format.
-    Valid values: floats between 0.0 and 1.0
+    Minimum array length for the lazy engine to fuse an arithmetic
+    expression with NumExpr; below it NumExpr's overhead outweighs the
+    saved temporaries. Valid values: non-negative integers
 """
 
 lazy_morsel_size_doc = """
@@ -162,14 +105,6 @@ lazy_morsel_size_doc = """
     execution. None (default) uses the engine's calibrated default
     (131,072 rows; see pandas/lazy/cost.py). The optimum is
     hardware-dependent; performance is flat above ~10K rows.
-"""
-
-lazy_adaptive_thresholds_doc = """
-: bool
-    Enable adaptive threshold tuning based on runtime statistics.
-    When enabled, the lazy execution engine collects execution statistics
-    and adjusts thresholds to optimize for the observed workload.
-    Valid values: True, False
 """
 
 lazy_join_reorder_doc = """
@@ -197,117 +132,18 @@ def _is_positive_int_or_none(value: object) -> None:
         raise ValueError("Value must be a positive integer or None")
 
 
-def _lazy_threshold_cb(key: str) -> None:
-    """Callback to sync pandas options with ThresholdConfig."""
-    try:
-        from pandas.lazy.optimize.config import (
-            ThresholdConfig,
-            set_threshold_config,
-        )
-
-        # Build config from all compute.lazy.* options
-        config = ThresholdConfig(
-            filter_arrow_threshold=cf.get_option("compute.lazy.filter_arrow_threshold"),
-            groupby_arrow_row_threshold=cf.get_option(
-                "compute.lazy.groupby_arrow_row_threshold"
-            ),
-            groupby_arrow_cardinality_threshold=cf.get_option(
-                "compute.lazy.groupby_arrow_cardinality_threshold"
-            ),
-            parallel_expr_threshold=cf.get_option(
-                "compute.lazy.parallel_expr_threshold"
-            ),
-            parallel_chunk_size=cf.get_option("compute.lazy.parallel_chunk_size"),
-            numexpr_min_elements=cf.get_option("compute.lazy.numexpr_min_elements"),
-            numexpr_min_operations=cf.get_option("compute.lazy.numexpr_min_operations"),
-            numexpr_large_array_threshold=cf.get_option(
-                "compute.lazy.numexpr_large_array_threshold"
-            ),
-            arrow_majority_fraction=cf.get_option(
-                "compute.lazy.arrow_majority_fraction"
-            ),
-        )
-        set_threshold_config(config)
-    except ImportError:
-        # Lazy module not available
-        pass
-
-
 with cf.config_prefix("compute.lazy"):
-    cf.register_option(
-        "filter_arrow_threshold",
-        50_000,
-        lazy_filter_arrow_threshold_doc,
-        validator=is_nonnegative_int,
-        cb=_lazy_threshold_cb,
-    )
-    cf.register_option(
-        "groupby_arrow_row_threshold",
-        100_000,
-        lazy_groupby_arrow_row_threshold_doc,
-        validator=is_nonnegative_int,
-        cb=_lazy_threshold_cb,
-    )
-    cf.register_option(
-        "groupby_arrow_cardinality_threshold",
-        100,
-        lazy_groupby_arrow_cardinality_threshold_doc,
-        validator=is_nonnegative_int,
-        cb=_lazy_threshold_cb,
-    )
-    cf.register_option(
-        "parallel_expr_threshold",
-        8,
-        lazy_parallel_expr_threshold_doc,
-        validator=is_nonnegative_int,
-        cb=_lazy_threshold_cb,
-    )
     cf.register_option(
         "numexpr_min_elements",
         100_000,
         lazy_numexpr_min_elements_doc,
         validator=is_nonnegative_int,
-        cb=_lazy_threshold_cb,
-    )
-    cf.register_option(
-        "numexpr_min_operations",
-        2,
-        lazy_numexpr_min_operations_doc,
-        validator=is_nonnegative_int,
-        cb=_lazy_threshold_cb,
-    )
-    cf.register_option(
-        "numexpr_large_array_threshold",
-        1_000_000,
-        lazy_numexpr_large_array_threshold_doc,
-        validator=is_nonnegative_int,
-        cb=_lazy_threshold_cb,
-    )
-    cf.register_option(
-        "parallel_chunk_size",
-        65_536,
-        lazy_parallel_chunk_size_doc,
-        validator=is_nonnegative_int,
-        cb=_lazy_threshold_cb,
-    )
-    cf.register_option(
-        "arrow_majority_fraction",
-        0.5,
-        lazy_arrow_majority_fraction_doc,
-        validator=is_float,
-        cb=_lazy_threshold_cb,
     )
     cf.register_option(
         "morsel_size",
         None,
         lazy_morsel_size_doc,
         validator=_is_positive_int_or_none,
-    )
-    cf.register_option(
-        "adaptive_thresholds",
-        False,
-        lazy_adaptive_thresholds_doc,
-        validator=is_bool,
     )
     cf.register_option(
         "join_reorder",

@@ -1232,15 +1232,10 @@ def execute_physical_plan(
     DataFrame
         The execution result.
     """
-    import pandas as pd
-
-    # Check if adaptive thresholds are enabled
-    adaptive_enabled = pd.get_option("compute.lazy.adaptive_thresholds")
 
     context = ExecutionContext(
         preferred_backend=preferred_backend,
         strict=strict,
-        adaptive_thresholds=adaptive_enabled,
         preserve_index=preserve_index,
         order_relaxed=order_relaxed,
         _spill_config=spill_config,

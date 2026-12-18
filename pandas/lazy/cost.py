@@ -4,10 +4,10 @@ The engine cost model (M2, lazy_dev/docs/ENGINE_DESIGN.md).
 One home for every execution-decision constant, each with its measured
 provenance. Two tiers:
 
-1. **Option-backed runtime thresholds** — the ``compute.lazy.*`` keys —
-   live in :class:`pandas.lazy.optimize.config.ThresholdConfig` (built
-   from ``pd.get_option`` in ``pandas/core/config_init.py``). They keep
-   working unchanged; this module is the documented index to them.
+1. **Options** — ``compute.lazy.morsel_size``,
+   ``compute.lazy.numexpr_min_elements`` and ``compute.lazy.join_reorder``
+   (registered in ``pandas/core/config_init.py``); everything else the
+   engine decides from storage and the constants below.
 2. **Engine constants** below — gathered from their original scattered
    homes (parallel.py, physical.py, numpy/core.py, keycache.py), which
    now import from here. Calibration tunes this module, not scattered

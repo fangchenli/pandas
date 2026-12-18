@@ -1,5 +1,12 @@
 # Lazy Pandas: Threshold Catalog for Cost-Based Optimization
 
+> **2026-12-18: superseded.** Since "storage decides", the Arrow-vs-NumPy
+> routing thresholds below no longer drive any decision, so the
+> `ThresholdConfig` / adaptive-tuning machinery and its calibration scripts
+> were removed. Only three options remain: `compute.lazy.numexpr_min_elements`,
+> `compute.lazy.morsel_size` and `compute.lazy.join_reorder`. Engine
+> constants live in `pandas/lazy/cost.py`. The rest of this page is history.
+
 > **M2 note**: the cost model has one home now. Option-backed runtime
 > thresholds (`compute.lazy.*`) are defined in
 > `pandas/lazy/optimize/config.py` (registered in

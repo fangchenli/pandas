@@ -254,7 +254,6 @@ class PhysicalFilter(PhysicalPlan):
         self, input_arrays: ArrayDict, context: ExecutionContext
     ) -> ArrayDict:
         """Apply predicate filter to a single batch."""
-        import time
 
         # Separate data columns from index columns
         data_arrays = {k: v for k, v in input_arrays.items() if not is_index_col(k)}
@@ -264,7 +263,6 @@ class PhysicalFilter(PhysicalPlan):
 
         first_arr = next(iter(data_arrays.values()))
         n_rows = len(first_arr)
-        start_time = time.perf_counter()
 
         # Storage decides: the predicate runs on its inputs' own format, and
         # each column is filtered in the format it is stored in. Only the
@@ -301,8 +299,6 @@ class PhysicalFilter(PhysicalPlan):
                     "filter", get_array_backend(arr), arr, selection_to_numpy(mask)
                 )
 
-        elapsed_ms = (time.perf_counter() - start_time) * 1000
-        context.record_execution("filter", "storage", n_rows, elapsed_ms)
         return result
 
     def execute(self, context: ExecutionContext) -> ArrayDict:

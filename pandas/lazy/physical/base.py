@@ -233,15 +233,6 @@ class ExecutionContext:
 
     Holds state needed during execution, like intermediate results
     and configuration.
-
-    The threshold_config parameter provides centralized access to all
-    execution thresholds. If not provided, uses the global default.
-
-    Adaptive Thresholds
-    -------------------
-    When adaptive_thresholds is True, the context collects execution
-    statistics and adjusts thresholds based on observed performance.
-    This is useful for workloads where optimal thresholds vary.
     """
 
     # Preferred backend for operations that support multiple
@@ -291,14 +282,6 @@ class ExecutionContext:
     # Whether streaming execution is enabled
     streaming_enabled: bool = False
 
-    # Threshold configuration (None = use global default)
-    # This provides centralized access to all execution thresholds
-    _threshold_config: Any = field(default=None, repr=False)
-
-    # Adaptive threshold configuration
-    # When enabled, collects execution statistics and adjusts thresholds
-    adaptive_thresholds: bool = False
-
     # Spill configuration for out-of-core processing
     # When enabled, intermediate results can be spilled to disk under memory pressure
     _spill_manager: SpillManager | None = field(default=None, repr=False)
@@ -323,8 +306,6 @@ class ExecutionContext:
             parallel_threshold=self.parallel_threshold,
             batch_size=self.batch_size,
             streaming_enabled=self.streaming_enabled,
-            _threshold_config=self._threshold_config,
-            adaptive_thresholds=self.adaptive_thresholds,
             _spill_manager=self._spill_manager,
             _spill_config=self._spill_config,
             subplan_cache=self.subplan_cache,
@@ -366,48 +347,6 @@ class ExecutionContext:
 
         spilled = manager.check_memory_pressure()
         return len(spilled) > 0
-
-    @property
-    def threshold_config(self) -> Any:
-        """Get the threshold configuration, using global default if not set."""
-        if self._threshold_config is not None:
-            return self._threshold_config
-
-        # If adaptive thresholds enabled, get adapted config
-        if self.adaptive_thresholds:
-            from pandas.lazy.optimize.adaptive import get_adaptive_config
-
-            return get_adaptive_config()
-
-        from pandas.lazy.optimize.config import get_threshold_config
-
-        return get_threshold_config()
-
-    def record_execution(
-        self,
-        operation: str,
-        backend: str,
-        rows: int,
-        time_ms: float,
-    ) -> None:
-        """
-        Record an execution event for adaptive threshold tuning.
-
-        Parameters
-        ----------
-        operation : str
-            The operation type ("filter", "groupby", "projection", "numexpr").
-        backend : str
-            The backend used ("arrow" or "numpy").
-        rows : int
-            Number of rows processed.
-        time_ms : float
-            Execution time in milliseconds.
-        """
-        if self.adaptive_thresholds:
-            from pandas.lazy.optimize.adaptive import record_execution
-
-            record_execution(operation, backend, rows, time_ms)
 
 
 # =============================================================================

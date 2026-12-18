@@ -32,19 +32,18 @@ if TYPE_CHECKING:
 
 
 # Minimum array size for NumExpr to be beneficial (default value)
-# Below this threshold, NumPy is faster due to numexpr overhead
-# This value can be overridden via ThresholdConfig
+# Below this threshold, NumPy is faster due to numexpr overhead.
+# Overridable via the ``compute.lazy.numexpr_min_elements`` option.
 MIN_ELEMENTS_FOR_NUMEXPR = 100_000
+# Above this size memory bandwidth dominates and fusion helps more.
+LARGE_ARRAY_FOR_NUMEXPR = 1_000_000
 
 
 def get_numexpr_min_elements() -> int:
-    """Get the minimum elements threshold, using config if available."""
-    try:
-        from pandas.lazy.optimize.config import get_threshold_config
+    """The ``compute.lazy.numexpr_min_elements`` option."""
+    from pandas._config import get_option
 
-        return get_threshold_config().numexpr_min_elements
-    except ImportError:
-        return MIN_ELEMENTS_FOR_NUMEXPR
+    return int(get_option("compute.lazy.numexpr_min_elements"))
 
 
 # NumPy dtypes supported by NumExpr
@@ -381,22 +380,11 @@ def estimate_fusion_benefit(node: IRNode, array_size: int) -> float:
     base_benefit = 1.0 + 0.3 * (op_count - 1)
 
     # Size scaling - larger arrays benefit more from fusion
-    # Use threshold config if available for size factors
-    try:
-        from pandas.lazy.optimize.config import get_threshold_config
-
-        config = get_threshold_config()
-        min_elements = config.numexpr_min_elements
-        large_threshold = config.numexpr_large_array_threshold
-        size_factor = config.get_numexpr_size_factor(array_size)
-    except ImportError:
-        min_elements = MIN_ELEMENTS_FOR_NUMEXPR
-        large_threshold = 1_000_000
-        if array_size < min_elements:
-            size_factor = 0.5  # NumExpr overhead dominates
-        elif array_size < large_threshold:
-            size_factor = 1.0
-        else:
-            size_factor = 1.2  # Memory bandwidth becomes bottleneck
+    if array_size < get_numexpr_min_elements():
+        size_factor = 0.5  # NumExpr overhead dominates
+    elif array_size < LARGE_ARRAY_FOR_NUMEXPR:
+        size_factor = 1.0
+    else:
+        size_factor = 1.2  # Memory bandwidth becomes bottleneck
 
     return base_benefit * size_factor
