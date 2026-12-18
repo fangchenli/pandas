@@ -1,0 +1,348 @@
+"""Semi-join reduction, count-before-join, and the kernels behind them."""
+
+import threading
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pytest
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy import col
+from pandas.lazy.optimize.base import Optimizer
+from pandas.lazy.optimize.eager_agg import EagerCountAggregation
+from pandas.lazy.optimize.semijoin import SemiJoinReduction
+from pandas.lazy.plan import Join
+
+
+def _nodes(plan):
+    out, stack, seen = [], [plan], set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        out.append(node)
+        stack.extend(node.children())
+    return out
+
+
+def _without(monkeypatch, cls, query):
+    """``query`` collected with the optimizer pass ``cls`` turned off."""
+    with monkeypatch.context() as m:
+        m.setattr(cls, "optimize", lambda self, plan: plan)
+        return query.collect(use_physical_planner=True)
+
+
+def _check(monkeypatch, cls, query, expected, by):
+    """Exactly the result without the pass, and eager's rows."""
+    result = query.collect(use_physical_planner=True)
+    tm.assert_frame_equal(result, _without(monkeypatch, cls, query))
+    tm.assert_frame_equal(
+        result.sort_values(by).reset_index(drop=True),
+        expected.sort_values(by).reset_index(drop=True),
+    )
+
+
+def _semi_joins(lazy):
+    plan = Optimizer().optimize(lazy._plan)
+    return [n for n in _nodes(plan) if isinstance(n, Join) and n.how == "semi"]
+
+
+@pytest.fixture
+def tables():
+    rng = np.random.default_rng(2)
+    n_dim, n_fact = 20_000, 400_000
+    dim = pd.DataFrame(
+        {
+            "d_key": np.arange(n_dim),
+            "d_sel": rng.integers(0, 100, n_dim),
+        }
+    )
+    fact = pd.DataFrame(
+        {
+            "f_key": rng.integers(0, n_dim, n_fact),
+            "f_other": rng.integers(0, 50, n_fact),
+            "f_val": rng.standard_normal(n_fact),
+            "f_flag": rng.integers(0, 2, n_fact),
+        }
+    )
+    return dim, fact
+
+
+class TestSemiJoinReduction:
+    def test_grouped_side_reduced_and_matches_eager(self, tables, monkeypatch):
+        dim, fact = tables
+        small = dim.lazy().filter(col("d_sel") < 3)
+        sums = (
+            fact.lazy()
+            .filter(col("f_flag") == 1)
+            .group_by("f_key", "f_other")
+            .agg(col("f_val").sum().alias("s"))
+        )
+        query = small.join(sums, left_on="d_key", right_on="f_key")
+        assert len(_semi_joins(query)) == 1
+
+        d = dim[dim["d_sel"] < 3]
+        f = fact[fact["f_flag"] == 1]
+        g = f.groupby(["f_key", "f_other"], as_index=False).agg(s=("f_val", "sum"))
+        expected = d.merge(g, left_on="d_key", right_on="f_key")
+        _check(monkeypatch, SemiJoinReduction, query, expected, ["d_key", "f_other"])
+
+    def test_distinct_side_reduced_and_matches_eager(self, tables, monkeypatch):
+        dim, fact = tables
+        small = dim.lazy().filter(col("d_sel") < 3)
+        keys = fact.lazy().filter(col("f_flag") == 1).select(col("f_key")).distinct()
+        query = small.join(keys, left_on="d_key", right_on="f_key")
+        assert len(_semi_joins(query)) == 1
+
+        d = dim[dim["d_sel"] < 3]
+        k = fact.loc[fact["f_flag"] == 1, ["f_key"]].drop_duplicates()
+        expected = d.merge(k, left_on="d_key", right_on="f_key")
+        _check(monkeypatch, SemiJoinReduction, query, expected, ["d_key"])
+
+    def test_build_table_reduced_through_join(self, tables, monkeypatch):
+        # fact -> small dim on f_key, then a big table on (f_key, f_other):
+        # the big table only needs the small dim's keys (TPC-H q9's partsupp)
+        dim, fact = tables
+        rng = np.random.default_rng(3)
+        big = pd.DataFrame(
+            {
+                "b_key": np.repeat(np.arange(len(dim)), 50),
+                "b_other": np.tile(np.arange(50), len(dim)),
+                "b_val": rng.standard_normal(50 * len(dim)),
+            }
+        )
+        small = dim.lazy().filter(col("d_sel") < 3)
+        query = (
+            fact.lazy()
+            .join(small, left_on="f_key", right_on="d_key")
+            .join(
+                big.lazy(),
+                left_on=["f_key", "f_other"],
+                right_on=["b_key", "b_other"],
+            )
+        )
+        semis = _semi_joins(query)
+        assert len(semis) == 1
+        assert "b_key" in semis[0].left.resolve_schema().names
+
+        expected = fact.merge(dim[dim["d_sel"] < 3], left_on="f_key", right_on="d_key")
+        expected = expected.merge(
+            big, left_on=["f_key", "f_other"], right_on=["b_key", "b_other"]
+        )
+        _check(
+            monkeypatch,
+            SemiJoinReduction,
+            query,
+            expected,
+            ["f_key", "f_other", "f_val", "b_val"],
+        )
+
+    def test_single_key_build_table_not_reduced(self, tables):
+        dim, fact = tables
+        big = pd.DataFrame({"b_key": np.repeat(np.arange(len(dim)), 8)})
+        query = (
+            fact.lazy()
+            .join(
+                dim.lazy().filter(col("d_sel") < 3), left_on="f_key", right_on="d_key"
+            )
+            .join(big.lazy(), left_on="f_key", right_on="b_key")
+        )
+        assert _semi_joins(query) == []
+
+    def test_unselective_side_not_used(self, tables):
+        dim, fact = tables
+        most = dim.lazy().filter(col("d_sel") < 90)
+        sums = fact.lazy().group_by("f_key").agg(col("f_val").sum().alias("s"))
+        query = most.join(sums, left_on="d_key", right_on="f_key")
+        assert _semi_joins(query) == []
+
+    def test_unfiltered_side_not_used(self, tables):
+        dim, fact = tables
+        sums = fact.lazy().group_by("f_key").agg(col("f_val").sum().alias("s"))
+        query = dim.lazy().join(sums, left_on="d_key", right_on="f_key")
+        assert _semi_joins(query) == []
+
+    def test_float_keys_not_reduced(self, tables):
+        dim, fact = tables
+        dim = dim.assign(d_key=dim["d_key"].astype(float))
+        fact = fact.assign(f_key=fact["f_key"].astype(float))
+        small = dim.lazy().filter(col("d_sel") < 3)
+        sums = fact.lazy().group_by("f_key").agg(col("f_val").sum().alias("s"))
+        query = small.join(sums, left_on="d_key", right_on="f_key")
+        assert _semi_joins(query) == []
+
+
+class TestDenseMembership:
+    @pytest.mark.parametrize("semi", [True, False])
+    def test_matches_isin(self, semi):
+        from pandas.lazy.physical.join import _dense_membership_keep
+
+        rng = np.random.default_rng(0)
+        left = rng.integers(0, 5_000, 50_000)
+        right = np.concatenate([rng.integers(-50, 6_000, 700), [10**9]])
+        keep = _dense_membership_keep(left, right, semi)
+        member = np.isin(left, right)
+        tm.assert_numpy_array_equal(
+            keep, np.flatnonzero(member if semi else ~member).astype(keep.dtype)
+        )
+
+    def test_declines_negative_or_wide_probe(self):
+        from pandas.lazy.physical.join import _dense_membership_keep
+
+        right = np.arange(10)
+        assert _dense_membership_keep(np.array([-1, 2]), right, True) is None
+        assert _dense_membership_keep(np.array([1, 10**12]), right, True) is None
+        assert _dense_membership_keep(np.array([1.0, 2.0]), right, True) is None
+
+    def test_empty_sides(self):
+        from pandas.lazy.physical.join import _dense_membership_keep
+
+        left = np.array([1, 2, 3])
+        empty = np.array([], dtype=np.int64)
+        assert len(_dense_membership_keep(left, empty, True)) == 0
+        tm.assert_numpy_array_equal(
+            _dense_membership_keep(left, empty, False), np.arange(3, dtype=np.intp)
+        )
+        assert len(_dense_membership_keep(empty, left, True)) == 0
+
+
+class TestEagerCount:
+    def _frames(self, dup_left):
+        rng = np.random.default_rng(4)
+        n_left, n_right = 3_000, 150_000
+        keys = np.arange(n_left)
+        if dup_left:
+            keys = np.concatenate([keys, keys[:500]])
+            rng.shuffle(keys)
+        left = pd.DataFrame({"k": keys, "lv": rng.standard_normal(len(keys))})
+        val = rng.standard_normal(n_right)
+        val[rng.random(n_right) < 0.1] = np.nan
+        right = pd.DataFrame(
+            {
+                "rk": rng.integers(0, int(n_left * 1.2), n_right),
+                "rv": val,
+                "rw": rng.integers(0, 9, n_right),
+            }
+        )
+        return left, right
+
+    @pytest.mark.parametrize("dup_left", [False, True])
+    @pytest.mark.parametrize("how", ["left", "inner"])
+    def test_matches_eager(self, how, dup_left, monkeypatch):
+        left, right = self._frames(dup_left)
+        query = (
+            left.lazy()
+            .join(right.lazy(), left_on="k", right_on="rk", how=how)
+            .group_by("k")
+            .agg(col("rv").count().alias("n"), col("rw").count().alias("m"))
+        )
+        plan = Optimizer().optimize(query._plan)
+        # the count happens before the join: no aggregate reads a join
+        from pandas.lazy.plan import Aggregate
+
+        aggs = [n for n in _nodes(plan) if isinstance(n, Aggregate)]
+        assert aggs and not any(isinstance(a.input, Join) for a in aggs)
+
+        merged = left.merge(right, left_on="k", right_on="rk", how=how)
+        expected = merged.groupby("k", as_index=False).agg(
+            n=("rv", "count"), m=("rw", "count")
+        )
+        _check(monkeypatch, EagerCountAggregation, query, expected, ["k"])
+
+    def test_other_aggregates_not_rewritten(self):
+        left, right = self._frames(False)
+        query = (
+            left.lazy()
+            .join(right.lazy(), left_on="k", right_on="rk", how="left")
+            .group_by("k")
+            .agg(col("rv").sum().alias("s"))
+        )
+        plan = Optimizer().optimize(query._plan)
+        from pandas.lazy.plan import Aggregate
+
+        aggs = [n for n in _nodes(plan) if isinstance(n, Aggregate)]
+        assert any(isinstance(a.input, Join) for a in aggs)
+
+
+class TestLiteralChainContains:
+    @pytest.mark.parametrize("large", [True, False])
+    @pytest.mark.parametrize(
+        "pattern",
+        ["special.*requests", "fox", "a.*b.*c", "ü.*ß", "x.*x"],
+    )
+    def test_matches_regex(self, pattern, large):
+        from pandas.lazy.backends.arrow.core import arrow_str_contains
+
+        values = [
+            "special requests",
+            "requests special",
+            "x\nspecial a\nrequests",
+            "special\nrequests then special requests",
+            None,
+            "",
+            "the quick brown fox",
+            "abc",
+            "cab",
+            "aXbYc",
+            "grüße ß",
+            "über ß",
+            "xx",
+            "x",
+        ] * 30_000
+        arr = pa.array(values, type=pa.large_string() if large else pa.string())
+        for data in (arr, pa.chunked_array([arr.slice(0, 7), arr.slice(7)])):
+            result = arrow_str_contains(data, pattern, two_valued=False)
+            expected = pc.match_substring_regex(data, pattern)
+            assert (
+                pa.chunked_array([result])
+                .combine_chunks()
+                .equals(pa.chunked_array([expected]).combine_chunks())
+            )
+
+    def test_metacharacters_use_regex(self):
+        from pandas.lazy.backends.arrow.core import _literal_chain
+
+        assert _literal_chain("special.*requests") == [b"special", b"requests"]
+        assert _literal_chain("fox") == [b"fox"]
+        for pattern in ["a.b", "a+", "^a", "a|b", "(a)", "a.*", ".*a", "a\\d"]:
+            assert _literal_chain(pattern) is None
+
+
+def test_first_appearance_codes_match_factorize():
+    from pandas._libs.lazy_groupby import first_appearance_codes
+
+    rng = np.random.default_rng(5)
+    raw = rng.integers(-1, 1_000, 20_000)
+    codes, n = first_appearance_codes(raw, 1_000)
+    expected, uniques = pd.factorize(np.where(raw < 0, np.nan, raw))
+    tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
+    assert n == len(uniques)
+    small = rng.integers(0, 7, 1_000).astype(np.uint8)
+    codes, n = first_appearance_codes(small, 7)
+    expected, uniques = pd.factorize(small)
+    tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
+
+
+def test_nested_shared_subplans_do_not_deadlock():
+    from pandas.lazy.physical.base import ExecutionContext
+    from pandas.lazy.physical.reshape import PhysicalCachedSubplan
+
+    df = pd.DataFrame({"a": np.arange(10)})
+    inner_plan = Optimizer().optimize(df.lazy()._plan)
+    from pandas.lazy.physical.planner import PhysicalPlanner
+
+    inner = PhysicalPlanner().plan(inner_plan)
+    schema = inner.output_schema
+    nested = PhysicalCachedSubplan(inner=inner, key=1, schema=schema)
+    outer = PhysicalCachedSubplan(inner=nested, key=2, schema=schema)
+    out = {}
+    worker = threading.Thread(
+        target=lambda: out.setdefault("r", outer.execute(ExecutionContext()))
+    )
+    worker.start()
+    worker.join(timeout=30)
+    assert not worker.is_alive()
+    tm.assert_numpy_array_equal(np.asarray(out["r"]["a"]), np.arange(10))

@@ -14,7 +14,9 @@ This module contains basic operations:
 """
 
 import os
+import threading
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -74,10 +76,91 @@ def arrow_str_contains(
 ) -> PyArrowArray:
     """Check if strings contain pattern."""
     if regex:
-        result = pc.match_substring_regex(arr, pattern)
+        literals = _literal_chain(pattern)
+        result = None
+        if literals is not None:
+            result = _contains_literal_chain(arr, pattern, literals)
+        if result is None:
+            result = pc.match_substring_regex(arr, pattern)
     else:
         result = pc.match_substring(arr, pattern)
     return _str_predicate(arr, result, two_valued)
+
+
+_REGEX_META = frozenset(".^$*+?{}[]\\|()")
+# rows per thread task of the literal-chain search
+_CHAIN_MIN_ROWS = 65_536
+
+
+def _literal_chain(pattern: str) -> list[bytes] | None:
+    """The literals of a regex that is plain text pieces joined by ``.*``,
+    else None."""
+    pieces = pattern.split(".*")
+    if not 1 <= len(pieces) <= 16:
+        return None
+    if any(not p or _REGEX_META.intersection(p) for p in pieces):
+        return None
+    return [p.encode("utf-8") for p in pieces]
+
+
+def _contains_literal_chain(arr, pattern: str, literals: list[bytes]):
+    """``match_substring_regex`` for a literal-chain pattern through the
+    Cython search (see pandas/_libs/lazy_string.pyx); None when the input is
+    not a plain string array."""
+    from pandas._libs.lazy_string import literal_chain_match
+
+    chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+    if not all(
+        pa.types.is_string(c.type) or pa.types.is_large_string(c.type) for c in chunks
+    ):
+        return None
+    dotted = len(literals) > 1
+    out_chunks = []
+    for ch in chunks:
+        n = len(ch)
+        bufs = ch.buffers()
+        off_dtype = np.int64 if pa.types.is_large_string(ch.type) else np.int32
+        if bufs[1] is None:
+            offsets = np.zeros(n + 1, dtype=np.int64)
+        else:
+            offsets = np.frombuffer(bufs[1], dtype=off_dtype)[
+                ch.offset : ch.offset + n + 1
+            ].astype(np.int64, copy=False)
+            offsets = np.ascontiguousarray(offsets)
+        data = (
+            np.frombuffer(bufs[2], dtype=np.uint8)
+            if bufs[2] is not None and len(bufs[2])
+            else np.zeros(1, dtype=np.uint8)
+        )
+        status = np.zeros(n, dtype=np.uint8)
+        if n >= 2 * _CHAIN_MIN_ROWS and not threading.current_thread().name.startswith(
+            "lazy-arrow-elementwise"
+        ):
+            # (not from inside the pool: waiting on it there can deadlock)
+            pool = _get_elementwise_pool()
+            step = max(_CHAIN_MIN_ROWS, -(-n // pool._max_workers))
+            list(
+                pool.map(
+                    lambda lo: literal_chain_match(
+                        offsets, data, literals, lo, min(lo + step, n), status, dotted
+                    ),
+                    range(0, n, step),
+                )
+            )
+        else:
+            literal_chain_match(offsets, data, literals, 0, n, status, dotted)
+        hit = status == 1
+        unsure = np.flatnonzero(status == 2)
+        if len(unsure):
+            recheck = pc.match_substring_regex(ch.take(unsure), pattern)
+            hit[unsure] = recheck.to_numpy(zero_copy_only=False)
+        mask = None
+        if ch.null_count:
+            mask = ch.is_null().to_numpy(zero_copy_only=False)
+        out_chunks.append(pa.array(hit, type=pa.bool_(), mask=mask))
+    if isinstance(arr, pa.ChunkedArray):
+        return pa.chunked_array(out_chunks, type=pa.bool_())
+    return out_chunks[0]
 
 
 @register_kernel("str_startswith", "arrow")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import threading
 from typing import (
     TYPE_CHECKING,
 )
@@ -55,7 +56,14 @@ class PhysicalCachedSubplan(PhysicalPlan):
         return self.schema
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
+        # one lock per shared subplan: a shared subplan may itself contain
+        # another (a semi-join reduction inside q21's shared filter), which
+        # a single lock would deadlock on
         with context.subplan_lock:
+            key_lock = context.subplan_cache.setdefault(
+                ("lock", self.key), threading.Lock()
+            )
+        with key_lock:
             if self.key not in context.subplan_cache:
                 # Execute the inner subtree through the full pipeline engine
                 # (not direct recursion) so it keeps morsel parallelism and

@@ -329,6 +329,8 @@ class Optimizer:
         """
         # Import here to avoid circular imports
         from pandas.lazy.optimize.join_reorder import JoinReorder
+        from pandas.lazy.optimize.eager_agg import EagerCountAggregation
+        from pandas.lazy.optimize.semijoin import SemiJoinReduction
         from pandas.lazy.optimize.passes import (
             AggregatePushdown,
             CommonSubexpressionElimination,
@@ -342,11 +344,9 @@ class Optimizer:
             SortLimitToTopK,
         )
 
-        # Cost-based join reordering is experimental and OFF by default: it
-        # helps badly-ordered multi-join queries, but the sampled-NDV
-        # cardinality model is not reliable enough to avoid regressing
-        # well-ordered many-table joins (see join_reorder.py). Opt in via
-        # ``compute.lazy.join_reorder``.
+        # Cost-based join reordering (``compute.lazy.join_reorder``, on by
+        # default) only rewrites order-free blocks it is confident about
+        # (see join_reorder.py).
         join_reorder_enabled = False
         try:
             from pandas import get_option
@@ -373,6 +373,10 @@ class Optimizer:
             ProjectionPruning(),
             LimitPushdown(),
             SortLimitToTopK(),
+            # After pruning, so the reducing side carries only the columns
+            # the join already needs
+            SemiJoinReduction(),
+            EagerCountAggregation(),
             # Phase 4: Structural cleanups
             CommonSubexpressionElimination(),
             DeadCodeElimination(),

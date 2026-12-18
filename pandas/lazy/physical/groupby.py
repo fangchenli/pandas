@@ -675,6 +675,11 @@ def _small_space_remap(raw, space):
     return None  # values keep appearing late: the scatter path is cheaper
 
 
+_DENSE_CODE_DTYPES = frozenset(
+    np.dtype(t) for t in (np.int64, np.uint32, np.uint16, np.uint8)
+)
+
+
 def _first_appearance_remap(raw, space):
     """Map dense codes ``raw`` (0..space-1, -1 missing) to first-appearance
     order. Returns (codes, n_present). O(n) with a ``space``-sized table."""
@@ -691,6 +696,11 @@ def _first_appearance_remap(raw, space):
         res = _small_space_remap(raw, space)
         if res is not None:
             return res
+    if raw.dtype in _DENSE_CODE_DTYPES and raw.flags.c_contiguous:
+        # one pass, no sort: the kernel numbers codes as it first sees them
+        from pandas._libs.lazy_groupby import first_appearance_codes
+
+        return first_appearance_codes(raw, space)
     rows = np.arange(n, dtype=np.int64)
     first = np.full(space, n, dtype=np.int64)
     vc = raw if all_valid else raw[valid]

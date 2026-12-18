@@ -1098,6 +1098,12 @@ class Join(LogicalPlan):
         from pandas.errors import MergeError
 
         left_schema = self.left.resolve_schema()
+        if self.how in ("semi", "anti"):
+            # only the left rows that (do not) match, with their columns
+            return Schema(
+                dict(left_schema.fields),
+                index_fields=_fresh_range_index_fields(set(left_schema.names)),
+            )
         right_schema = self.right.resolve_schema()
         left_names = left_schema.names
         right_names = right_schema.names

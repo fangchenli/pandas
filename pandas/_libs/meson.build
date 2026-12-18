@@ -105,6 +105,7 @@ libs_sources = {
     'lazy_groupby': {'sources': ['lazy_groupby.pyx']},
     'lazy_join': {'sources': ['lazy_join.pyx']},
     'lazy_radix': {'sources': ['lazy_radix.pyx']},
+    'lazy_string': {'sources': ['lazy_string.pyx']},
     'lib': {
         'sources': ['lib.pyx'],
         'deps': [tokenizer_dep],

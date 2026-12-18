@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import os
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
 )
 
@@ -88,6 +89,35 @@ def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
 
     list(pool.map(run, range(0, n, step)))
     return out
+
+
+def _dense_membership_keep(left: Any, right: Any, semi: bool) -> np.ndarray | None:
+    """Positions of ``left`` whose value is (semi) / is not (anti) in
+    ``right``, through a bitmap over ``left``'s value range; None unless
+    both are NumPy integer arrays and ``left`` is non-negative with a range
+    small next to the inputs."""
+    if not (
+        isinstance(left, np.ndarray)
+        and isinstance(right, np.ndarray)
+        and left.dtype.kind in "iu"
+        and right.dtype.kind in "iu"
+    ):
+        return None
+    n = len(left)
+    if len(right) == 0:
+        return np.empty(0, dtype=np.intp) if semi else np.arange(n, dtype=np.intp)
+    if n == 0:
+        return np.empty(0, dtype=np.intp)
+    lmin, lmax = int(left.min()), int(left.max())
+    if lmin < 0 or lmax > max(4 * (n + len(right)), 1 << 16):
+        return None
+    # bitmap over the probe's own range: index it with the probe as is
+    bitmap = np.zeros(lmax + 1, dtype=bool)
+    r = right[(right >= 0) & (right <= lmax)] if len(right) else right
+    bitmap[r] = True
+    if not semi:
+        np.logical_not(bitmap, out=bitmap)
+    return np.flatnonzero(_parallel_index(bitmap, left))
 
 
 class _CompositeJoin:
@@ -483,6 +513,18 @@ class PhysicalHashJoin(PhysicalPlan):
         else:
             lkeys = list(self.left_on or ())
             rkeys = list(self.right_on or ())
+
+        if len(lkeys) == 1:
+            keep = _dense_membership_keep(
+                left_data[lkeys[0]], right_data[rkeys[0]], self.how == "semi"
+            )
+            if keep is not None:
+                return {
+                    n: _parallel_index(a, keep)
+                    if isinstance(a, np.ndarray)
+                    else take_all_columns({n: a}, keep)[n]
+                    for n, a in left_data.items()
+                }
 
         # Keep-positions are computed from the key columns only, in their
         # storage; every left column is then gathered in its own storage.

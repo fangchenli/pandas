@@ -24,6 +24,8 @@ from cython cimport Py_ssize_t
 from libc.stdint cimport (
     int64_t,
     uint8_t,
+    uint16_t,
+    uint32_t,
     uint64_t,
 )
 
@@ -281,3 +283,35 @@ def partition_by_key(const uint64_t[::1] keys, int n_buckets):
             cur[<Py_ssize_t>bk] += 1
 
     return perm_arr, off_arr
+
+
+ctypedef fused dense_code_t:
+    int64_t
+    uint32_t
+    uint16_t
+    uint8_t
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def first_appearance_codes(const dense_code_t[::1] raw, Py_ssize_t space):
+    """Renumber dense codes ``0..space-1`` (a negative signed code: missing,
+    kept as -1) in order of first appearance, in one pass. Returns
+    ``(int64 codes, number of distinct codes)``."""
+    cdef:
+        Py_ssize_t i, n = raw.shape[0]
+        int64_t c, nxt = 0
+        int64_t[::1] table = np.full(max(space, 1), -1, dtype=np.int64)
+        cnp.ndarray[int64_t, ndim=1] out_arr = np.empty(n, dtype=np.int64)
+        int64_t[::1] out = out_arr
+    with nogil:
+        for i in range(n):
+            c = <int64_t>raw[i]
+            if c < 0:
+                out[i] = -1
+                continue
+            if table[c] < 0:
+                table[c] = nxt
+                nxt += 1
+            out[i] = table[c]
+    return out_arr, nxt

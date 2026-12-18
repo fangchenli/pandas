@@ -2485,11 +2485,11 @@ class TestExpressionSimplificationAdvanced:
 
 
 class TestJoinReorder:
-    """Cost-based join reordering (experimental, opt-in).
+    """Cost-based join reordering.
 
-    Off by default because the sampled-NDV cardinality model is not reliable
-    enough to avoid regressing well-ordered many-table joins. When enabled it
-    must preserve results exactly; it only changes join order.
+    On by default, but only for blocks whose row order nothing observes and
+    only when the estimate is confidently better. It must preserve results
+    exactly; it only changes join order.
     """
 
     def _star(self):
