@@ -87,9 +87,8 @@ def main() -> None:
     con = duckdb.connect()
     con.execute(f"SET threads = {args.threads}")
     for name in bench_tpch.TABLES:
-        con.execute(
-            f"CREATE TABLE {name} AS SELECT * FROM read_parquet('{data / name}.parquet')"
-        )
+        path = data / f"{name}.parquet"
+        con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_parquet('{path}')")
     tables = bench_tpch.load_tables(con)
     pl_tables = {name: pl.from_pandas(df) for name, df in tables.items()}
     goose = pygoose.connect(num_threads=args.threads)
