@@ -1,0 +1,13 @@
+SELECT c_custkey, c_name,
+    SUM(l_extendedprice * (1 - l_discount)) AS revenue,
+    c_acctbal, n_name, c_address, c_phone, c_comment
+FROM customer, orders, lineitem, nation
+WHERE c_nationkey = n_nationkey
+    AND c_custkey = o_custkey
+    AND o_orderkey = l_orderkey
+    AND o_orderdate >= DATE '1993-10-01'
+    AND o_orderdate < DATE '1993-10-01' + INTERVAL '3' MONTH
+    AND l_returnflag = 'R'
+GROUP BY c_custkey, c_name, c_acctbal, n_name, c_address, c_phone, c_comment
+ORDER BY revenue DESC
+LIMIT 20

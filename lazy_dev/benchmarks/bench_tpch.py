@@ -228,6 +228,8 @@ def pl_q3(t):
         )
         .sort(["revenue", "o_orderdate"], descending=[True, False])
         .limit(10)
+        # TPC-H names the key l_orderkey; match it so validation aligns
+        .rename({"o_orderkey": "l_orderkey"})
         .collect()
     )
 
