@@ -910,6 +910,94 @@ def _bincount_many(jobs, n_groups):
     return [sum(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
 
 
+def _sorted_key_nunique(input_arrays, group_cols, agg_specs):
+    """All-``nunique`` aggregation over one sorted NumPy int key and NumPy
+    int values (TPC-H q21: lineitem by ``l_orderkey``), fused and parallel.
+
+    Pieces cut at key boundaries are independent: each packs (key, value)
+    into one int64, sorts, dedups and counts per group, with no row-sized
+    group codes, value codes or reps scatter. Returns ``(result, reps)``
+    like ``_coded_grouped_arrays`` or None when the shape does not apply.
+    """
+    if len(group_cols) != 1:
+        return None
+    key = input_arrays.get(group_cols[0])
+    if not (
+        isinstance(key, np.ndarray)
+        and key.dtype.kind in "iu"
+        and key.dtype != np.dtype("uint64")
+    ):
+        return None
+    n = len(key)
+    nt = min(8, os.cpu_count() or 1)
+    if n < _PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
+        return None
+    cols = []
+    for _, in_col, func in agg_specs:
+        v = input_arrays.get(in_col)
+        if func not in _CODED_DISTINCT_AGGS or not (
+            isinstance(v, np.ndarray)
+            and v.dtype.kind in "iu"
+            and v.dtype != np.dtype("uint64")
+            and len(v) == n
+        ):
+            return None
+        if in_col not in cols:
+            cols.append(in_col)
+    kmin, kmax = int(key[0]), int(key[-1])
+    if kmax < kmin:
+        return None
+    spans = {}
+    for c in cols:
+        v = input_arrays[c]
+        vmin, vmax = int(v.min()), int(v.max())
+        span = vmax - vmin + 1
+        if (kmax - kmin + 1) * span >= 2**62:
+            return None
+        spans[c] = (vmin, span)
+
+    cuts = [0]
+    for i in range(1, nt):
+        cut = int(np.searchsorted(key, key[i * n // nt], side="left"))
+        if cut > cuts[-1]:
+            cuts.append(cut)
+    cuts.append(n)
+
+    def piece(j):
+        lo, hi = cuts[j], cuts[j + 1]
+        k = key[lo:hi]
+        if not (k[1:] >= k[:-1]).all() or (lo and key[lo - 1] >= key[lo]):
+            return None
+        kk = k.astype(np.int64) - kmin
+        starts = np.flatnonzero(np.concatenate(([True], kk[1:] != kk[:-1])))
+        res = {}
+        for c in cols:
+            vmin, span = spans[c]
+            p = kk * span
+            p += input_arrays[c][lo:hi]
+            p -= vmin
+            p.sort()
+            distinct = np.empty(hi - lo, dtype=bool)
+            distinct[0] = True
+            np.not_equal(p[1:], p[:-1], out=distinct[1:])
+            kd = p[distinct] // span
+            # every group has a distinct pair; runs of kd align with starts
+            first = np.flatnonzero(np.concatenate(([True], kd[1:] != kd[:-1])))
+            res[c] = np.diff(np.append(first, len(kd)))
+        return starts + lo, res
+
+    parts = list(_groupby_pool().map(piece, range(len(cuts) - 1)))
+    if any(p is None for p in parts):
+        return None
+    reps = np.concatenate([p[0] for p in parts])
+    counts = {c: np.concatenate([p[1][c] for p in parts]) for c in cols}
+    out: ArrayDict = {}
+    for out_name, in_col, _ in agg_specs:
+        arr = counts[in_col]
+        out[out_name] = arr.copy() if any(arr is a for a in out.values()) else arr
+    return out, reps
+
+
 def _coded_grouped_arrays(input_arrays, group_cols, agg_specs, selection=None):
     """Grouped sum/count/mean/min/max/nunique for NumPy value columns on
     first-appearance group codes (eager ``groupby(keys, sort=False)``
@@ -922,6 +1010,10 @@ def _coded_grouped_arrays(input_arrays, group_cols, agg_specs, selection=None):
     are dropped like null keys, without gathering the selected rows."""
     if not agg_specs or not {f for _, _, f in agg_specs} <= _CODED_AGGS:
         return None
+    if selection is None:
+        fast = _sorted_key_nunique(input_arrays, group_cols, agg_specs)
+        if fast is not None:
+            return fast
     values = {}  # columns summed / counted / averaged
     distinct = {}  # columns counted distinct
     extremes = {}  # columns whose min / max is taken

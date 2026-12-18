@@ -687,7 +687,15 @@ class ProjectionPruning(PlanVisitor):
         # schema (the safe union of every parent's needs) and memoized by
         # identity. Sources stay per-parent (a shared scan must still
         # narrow to each consumer's columns).
-        self._shared_memo: dict[int, LogicalPlan] = {}
+        #
+        # "Full output schema" is safe but wasteful: q21's shared
+        # ``late = lineitem.filter(...)`` then gathers all 16 lineitem
+        # columns (3.8M rows, strings included) to serve parents that read
+        # two. So prune in rounds: each round records the union of what the
+        # parents of every shared node asked for, and the next round prunes
+        # that node to the union (narrowed with a Project when the node
+        # itself would keep more). Needs only shrink between rounds, so this
+        # converges; it stops at the first round with no change.
         self._parent_counts: dict[int, int] = {}
         seen: set[int] = set()
 
@@ -703,19 +711,42 @@ class ProjectionPruning(PlanVisitor):
         walk(plan)
         # Start with all output columns as needed
         output_cols = set(plan.resolve_schema().names)
-        return self._prune(plan, output_cols)
+        self._shared_needs: dict[int, frozenset[str]] = {}
+        result = plan
+        for _ in range(4):
+            self._shared_memo: dict[int, LogicalPlan] = {}
+            self._recorded: dict[int, set[str]] = {}
+            result = self._prune(plan, output_cols)
+            recorded = {k: frozenset(v) for k, v in self._recorded.items()}
+            if recorded == self._shared_needs:
+                break
+            self._shared_needs = recorded
+        return result
 
     def _prune(self, plan: LogicalPlan, needed: set[str]) -> LogicalPlan:
         nid = id(plan)
         if self._parent_counts.get(nid, 0) >= 2 and not isinstance(
             plan, (DataFrameSource, ParquetSource, CSVSource)
         ):
+            self._recorded.setdefault(nid, set()).update(needed)
             cached = self._shared_memo.get(nid)
             if cached is None:
-                cached = self._prune_impl(plan, set(plan.resolve_schema().names))
+                cached = self._prune_shared(plan)
                 self._shared_memo[nid] = cached
             return cached
         return self._prune_impl(plan, needed)
+
+    def _prune_shared(self, plan: LogicalPlan) -> LogicalPlan:
+        """Prune a shared node to the union of its parents' needs."""
+        names = plan.resolve_schema().names
+        union = self._shared_needs.get(id(plan))
+        if union is None or not union or set(names) <= union:
+            return self._prune_impl(plan, set(names))
+        pruned = self._prune_impl(plan, set(union))
+        keep = [n for n in names if n in union]
+        if list(pruned.resolve_schema().names) == keep:
+            return pruned
+        return Project(pruned, tuple(Expr(FieldRef(n)) for n in keep))
 
     def _prune_impl(self, plan: LogicalPlan, needed: set[str]) -> LogicalPlan:
         """Recursively prune the plan."""

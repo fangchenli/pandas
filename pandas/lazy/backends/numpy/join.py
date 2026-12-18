@@ -787,6 +787,90 @@ def numpy_anti_join(
 PARALLEL_JOIN_MIN_ROWS = 500_000
 
 
+# Direct-address joins: a build side with unique keys whose range is at most
+# this many slots per build row (or under the floor) is joined through a
+# position array instead of a hash table. TPC-H primary keys are dense, so
+# every PK-FK join qualifies.
+_DENSE_JOIN_SLOTS_PER_ROW = 32
+_DENSE_JOIN_MIN_SLOTS = 1 << 22
+_DENSE_JOIN_MAX_SLOTS = 1 << 28
+_BAIL = object()
+
+
+def _dense_unique_join(left_keys, right_keys, max_hit_fraction):
+    """Inner join through a key -> row position array, or ``None``.
+
+    Applies when the build (right) keys are unique and span a small range.
+    Build is one scatter; the probe is a bounds check plus a gather per
+    chunk, run on threads (NumPy releases the GIL), so output stays
+    left-row-major exactly like the hash kernel. Returns ``_BAIL`` when
+    the sampled hit rate exceeds ``max_hit_fraction``.
+    """
+    n_right = len(right_keys)
+    kmin = int(right_keys.min())
+    kmax = int(right_keys.max())
+    span = kmax - kmin + 1
+    limit = min(
+        _DENSE_JOIN_MAX_SLOTS,
+        max(_DENSE_JOIN_MIN_SLOTS, _DENSE_JOIN_SLOTS_PER_ROW * n_right),
+    )
+    if span > limit or n_right >= 2**31 - 1:
+        return None
+    rel = right_keys - kmin
+    pos = np.full(span, -1, dtype=np.int32)
+    rows = np.arange(n_right, dtype=np.int32)
+    pos[rel] = rows
+    if n_right > 1 and not np.array_equal(pos[rel], rows):
+        return None  # duplicate build keys: CSR hash table handles fan-out
+    del rel, rows
+
+    uspan = np.uint64(span)
+    ukmin = np.int64(kmin)
+
+    def probe(lo, hi):
+        k = left_keys[lo:hi] - ukmin
+        miss = k.view(np.uint64) >= uspan
+        np.putmask(k, miss, 0)
+        hit = pos.take(k)
+        np.putmask(hit, miss, -1)
+        sel = hit >= 0
+        idx = np.flatnonzero(sel)
+        if lo:
+            idx += lo
+        return idx, hit[sel].astype(np.int64)
+
+    n_left = len(left_keys)
+    if max_hit_fraction is not None and n_left > 200_000:
+        step = max(1, n_left // 65_536)
+        samp = np.ascontiguousarray(left_keys[::step])
+        k = samp - ukmin
+        ok = k.view(np.uint64) < uspan
+        est = np.count_nonzero(pos.take(k[ok]) >= 0) / len(samp)
+        if est > max_hit_fraction:
+            return _BAIL
+
+    import os
+
+    n_threads = min(8, os.cpu_count() or 1)
+    if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
+        return probe(0, n_left)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
+    spans = [
+        (int(bounds[i]), int(bounds[i + 1]))
+        for i in range(n_threads)
+        if bounds[i] < bounds[i + 1]
+    ]
+    with ThreadPoolExecutor(len(spans)) as ex:
+        parts = list(ex.map(lambda s: probe(*s), spans))
+    return (
+        np.concatenate([p[0] for p in parts]),
+        np.concatenate([p[1] for p in parts]),
+    )
+
+
 def inner_join_indexers_i8(
     left_keys: np.ndarray,
     right_keys: np.ndarray,
@@ -813,6 +897,10 @@ def inner_join_indexers_i8(
     if n_left == 0 or len(right_keys) == 0:
         empty = np.empty(0, dtype=np.int64)
         return empty, empty
+
+    dense = _dense_unique_join(left_keys, right_keys, max_hit_fraction)
+    if dense is not None:
+        return None if dense is _BAIL else dense
 
     slot_key, slot_gid, counts, offsets, group_rows = build_join_table_i8(right_keys)
 

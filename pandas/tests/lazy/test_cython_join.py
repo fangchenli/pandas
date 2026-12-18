@@ -74,6 +74,48 @@ class TestKernelIndexers:
         assert inner_join_indexers_i8(lk, rk, max_hit_fraction=0.5) is None
 
 
+class TestDenseUniqueJoin:
+    """Direct-address path: unique, dense build keys."""
+
+    @pytest.mark.parametrize("parallel", [False, True])
+    def test_matches_pd_merge(self, rng, monkeypatch, parallel):
+        from pandas.lazy.backends.numpy import join as join_mod
+
+        if parallel:
+            monkeypatch.setattr(join_mod, "PARALLEL_JOIN_MIN_ROWS", 10)
+        rk = rng.permutation(np.arange(-500, 1500, dtype=np.int64))[:1500]
+        # probe keys below, inside and above the build range, plus extremes
+        lk = rng.integers(-2000, 3000, 4000).astype(np.int64)
+        lk[:2] = [np.iinfo(np.int64).min, np.iinfo(np.int64).max]
+        assert join_mod._dense_unique_join(lk, rk, None) is not None
+        li, ri = join_mod.inner_join_indexers_i8(lk, rk)
+        left = pd.DataFrame({"k": lk, "li": np.arange(len(lk))})
+        right = pd.DataFrame({"k": rk, "ri": np.arange(len(rk))})
+        ref = left.merge(right, on="k", how="inner")
+        assert (ref["li"].to_numpy() == li).all()
+        assert (ref["ri"].to_numpy() == ri).all()
+
+    def test_duplicate_or_sparse_build_keys_fall_back(self):
+        from pandas.lazy.backends.numpy.join import _dense_unique_join
+
+        lk = np.arange(10, dtype=np.int64)
+        dup = np.array([1, 2, 2, 3], dtype=np.int64)
+        sparse = np.array([0, 2**40], dtype=np.int64)
+        assert _dense_unique_join(lk, dup, None) is None
+        assert _dense_unique_join(lk, sparse, None) is None
+
+    def test_selectivity_bail(self, rng):
+        from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
+
+        lk = rng.integers(0, 1000, 300_000).astype(np.int64)
+        rk = np.arange(1000, dtype=np.int64)
+        assert inner_join_indexers_i8(lk, rk, max_hit_fraction=0.5) is None
+        lk[::4] += 5000  # 25% misses: under the cap, so the join runs
+        li, ri = inner_join_indexers_i8(lk, rk, max_hit_fraction=0.9)
+        assert (lk[li] == rk[ri]).all()
+        assert len(li) == int((lk < 1000).sum())
+
+
 class TestEngineParity:
     """Engine-level: physical output equals eager (pd.merge) exactly."""
 

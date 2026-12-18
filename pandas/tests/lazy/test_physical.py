@@ -1918,3 +1918,89 @@ class TestParallelKernels:
         )
         expected = df.groupby("k", sort=False)["v"].nunique().rename("nu").reset_index()
         tm.assert_frame_equal(result, expected)
+
+    @pytest.mark.parametrize("sorted_keys", [True, False])
+    def test_sorted_key_int_nunique_matches_eager(self, monkeypatch, sorted_keys):
+        from pandas.lazy.physical import groupby as gb_mod
+
+        monkeypatch.setattr(gb_mod, "_PARALLEL_GROUPBY_MIN_ROWS", 10)
+        calls = []
+        orig = gb_mod._sorted_key_nunique
+
+        def spy(*args):
+            res = orig(*args)
+            calls.append(res is not None)
+            return res
+
+        monkeypatch.setattr(gb_mod, "_sorted_key_nunique", spy)
+        rng = np.random.default_rng(4)
+        n = 6000
+        keys = rng.integers(-50, 700, n)
+        if sorted_keys:
+            keys = np.sort(keys)
+        df = pd.DataFrame(
+            {"k": keys, "a": rng.integers(-5, 9, n), "b": rng.integers(0, 3, n)}
+        )
+        result = (
+            df.lazy()
+            .group_by("k")
+            .agg(
+                col("a").n_unique().alias("na"),
+                col("b").n_unique().alias("nb"),
+                col("a").n_unique().alias("na2"),
+            )
+            .collect(use_physical_planner=True)
+        )
+        g = df.groupby("k", sort=False)
+        expected = pd.DataFrame(
+            {
+                "k": g["a"].nunique().index.to_numpy(),
+                "na": g["a"].nunique().to_numpy(),
+                "nb": g["b"].nunique().to_numpy(),
+                "na2": g["a"].nunique().to_numpy(),
+            }
+        )
+        tm.assert_frame_equal(result, expected)
+        assert calls == [sorted_keys]
+
+
+class TestSharedSubplanPruning:
+    def test_shared_filter_keeps_only_needed_columns(self):
+        from pandas.lazy.plan import Project
+
+        rng = np.random.default_rng(5)
+        n = 2000
+        df = pd.DataFrame(
+            {
+                "k": rng.integers(0, 50, n),
+                "v": rng.integers(0, 10, n),
+                "a": rng.random(n),
+                "b": rng.random(n),
+                "s": pd.array(rng.choice(["x", "y"], n)),
+            }
+        )
+        late = df.lazy().filter(col("a") > col("b"))
+        per_key = late.group_by("k").agg(col("v").n_unique().alias("nv"))
+        q = late.select("k", "v").join(per_key, on="k")
+        plan = q._get_optimized_plan()
+
+        shared = []
+
+        def walk(node, seen):
+            if id(node) in seen:
+                shared.append(node)
+                return
+            seen.add(id(node))
+            for c in node.children():
+                walk(c, seen)
+
+        walk(plan, set())
+        assert shared
+        assert isinstance(shared[0], Project)
+        assert set(shared[0].resolve_schema().names) == {"k", "v"}
+
+        result = q.collect(use_physical_planner=True)
+        lf = df[df["a"] > df["b"]]
+        nv = lf.groupby("k", sort=False)["v"].nunique().rename("nv").reset_index()
+        expected = lf[["k", "v"]].merge(nv, on="k")
+        tm.assert_frame_equal(result, expected.reset_index(drop=True))
