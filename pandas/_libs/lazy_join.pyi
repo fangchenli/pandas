@@ -3,8 +3,8 @@ import numpy as np
 def build_join_table_i8(
     keys: np.ndarray,  # const int64_t[::1]
 ) -> tuple[
-    np.ndarray,  # slot_key   int64
-    np.ndarray,  # slot_gid   int64
+    np.ndarray,  # slots      int64, interleaved (key, gid) pairs
+    np.ndarray,  # slots again (the former slot_gid position)
     np.ndarray,  # counts     int64 (per group)
     np.ndarray,  # offsets    int64 (per group, +1)
     np.ndarray,  # group_rows int64 (right rows, grouped, right order)
