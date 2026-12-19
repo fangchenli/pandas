@@ -31,6 +31,7 @@ from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
 )
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import Call
 from pandas.lazy.physical.join import take_all_columns
 
@@ -323,6 +324,12 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
         for op in self.operations:
             if op.op_type == "filter":
+                if current_mask is not None and not is_row_wise(op.predicate._ir):
+                    # an order- or whole-input-dependent predicate
+                    # (cum_sum, x > x.mean()) must see only the rows the
+                    # earlier filters kept, so apply their mask first
+                    current_arrays = self._apply_mask(current_arrays, current_mask)
+                    current_mask = None
                 # Evaluate predicate
                 evaluator = ArrayEvaluator(
                     current_arrays, preferred_backend="auto", schema=schema

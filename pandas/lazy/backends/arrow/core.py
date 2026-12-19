@@ -138,8 +138,10 @@ def _run_rows(kernel, n: int) -> None:
     """``kernel(lo, hi)`` over row ranges of ``0..n``, on the elementwise
     pool when large (not from inside the pool: waiting on it there can
     deadlock)."""
-    if n >= 2 * _CHAIN_MIN_ROWS and not threading.current_thread().name.startswith(
-        "lazy-arrow-elementwise"
+    if (
+        n > 0
+        and n >= 2 * _CHAIN_MIN_ROWS
+        and not threading.current_thread().name.startswith("lazy-arrow-elementwise")
     ):
         pool = _get_elementwise_pool()
         step = max(_CHAIN_MIN_ROWS, -(-n // pool._max_workers))

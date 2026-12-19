@@ -318,8 +318,12 @@ class FilterFusion(PlanVisitor):
         # First, transform the input
         new_input = self.visit(plan.input)
 
-        # Check if input is also a Filter
-        if isinstance(new_input, Filter):
+        from pandas.lazy.expr_props import is_row_wise
+
+        # Check if input is also a Filter. An order- or whole-input-dependent
+        # outer predicate (cum_sum, x > x.mean()) must only see the rows the
+        # inner filter kept, so it stays a separate filter.
+        if isinstance(new_input, Filter) and is_row_wise(plan.predicate._ir):
             # Combine predicates with AND
 
             combined_predicate = Expr(
@@ -415,7 +419,22 @@ class PredicatePushdown(PlanVisitor):
         - Filter(input_plan, predicate) if cannot push
         """
 
+        from pandas.lazy.expr_props import is_row_wise
+
         pred_cols = get_referenced_columns(predicate)
+
+        if isinstance(input_plan, Project):
+            # Below a projection the filter removes rows before the
+            # projection sees them, which changes every order- or
+            # whole-input-dependent column it computes (shift, x - x.mean()).
+            if not all(is_row_wise(e._ir) for e in input_plan.exprs):
+                return Filter(input_plan, predicate)
+        if not is_row_wise(predicate._ir):
+            # an order- or whole-input-dependent predicate (x > x.mean())
+            # must see exactly the rows it saw before; only a row-wise
+            # projection is transparent to it
+            if not isinstance(input_plan, Project):
+                return Filter(input_plan, predicate)
 
         if isinstance(input_plan, Project):
             lineage = build_project_lineage(input_plan)

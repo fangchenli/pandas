@@ -130,6 +130,11 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     row-wise classification in `pandas/lazy/expr_props.py`, deferred
     selection honored by streaming aggregation): no slowdown; a rerun
     gave 1,523 / 57.2 ms vs Polars 31.8 (1.8x, same ratio within noise).
+  - differential-testing round (filters kept above window/broadcast
+    projections, first-appearance group order restored in streaming,
+    parallel Arrow and direct-address group-bys, acero joins only under
+    a group-by whose order is unobservable): 1,448 / 53.5 ms vs Polars
+    29.2 (1.8x), unchanged within noise.
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k

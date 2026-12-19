@@ -584,7 +584,11 @@ class PhysicalHashJoin(PhysicalPlan):
             keep = out[pos]
         else:
             # mixed key storage: eager pandas membership (``isin``)
-            record_fallback(self.how + "_join", f"{key_storage} key storage")
+            record_fallback(
+                self.how + "_join",
+                f"{key_storage} key storage",
+                "coercion" if key_storage == "mixed" else "coverage",
+            )
             import pandas as pd
 
             lser = [array_to_pandas(lk[k]) for k in lkeys]

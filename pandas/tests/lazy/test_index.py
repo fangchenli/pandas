@@ -128,22 +128,17 @@ class TestWithRowIndex:
         assert list(result["a"]) == [3, 4, 5]
 
     def test_with_row_index_before_filter(self):
-        """with_row_index() before filter gives post-filter row numbers.
+        """with_row_index() before filter numbers the rows before filtering.
 
-        Note: Unlike Polars where with_row_index() materializes row numbers
-        at that point in the query, lazy pandas evaluates row_index at
-        execution time on the current data. This means calling with_row_index()
-        before or after filter produces the same result - row numbers are
-        assigned to the final filtered data.
-
-        To get original row indices through a filter, use preserve_index=True
-        in collect() with a DataFrame that has the desired index.
+        The filter is not pushed below the row-index projection (row_index
+        is not row-wise), so the numbers are the pre-filter positions, as in
+        Polars and the unoptimized plan.
         """
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        result = df.lazy().with_row_index().filter(col("a") > 2).collect()
-        # Row numbers are assigned at execution time (post-filter)
-        assert list(result["index"]) == [0, 1, 2]
-        assert list(result["a"]) == [3, 4, 5]
+        q = df.lazy().with_row_index().filter(col("a") > 2)
+        for result in (q.collect(), q.collect(use_physical_planner=True)):
+            assert list(result["index"]) == [2, 3, 4]
+            assert list(result["a"]) == [3, 4, 5]
 
     def test_with_row_index_empty_dataframe(self):
         """with_row_index() works with empty DataFrame."""

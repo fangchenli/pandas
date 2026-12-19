@@ -1360,3 +1360,41 @@ class TestNASemantics:
             tm.assert_frame_equal(
                 got.collect(use_physical_planner=True), left.merge(right, on="k")
             )
+
+
+class TestFallbackKinds:
+    """The ledger separates required coercions (mixed NumPy/Arrow inputs)
+    from coverage gaps (no kernel for the inputs' one storage)."""
+
+    def test_mixed_inputs_are_a_coercion(self):
+        from pandas.lazy.backends.convert import conversion_ledger
+
+        df = pd.DataFrame(
+            {
+                "x": np.arange(5, dtype="int64"),
+                "a": pd.array([1, 2, None, 4, 5], dtype="int64[pyarrow]"),
+            }
+        )
+        with conversion_ledger() as ledger:
+            df.lazy().with_columns((col("x") + col("a")).alias("y")).collect(
+                use_physical_planner=True
+            )
+        assert [(e.op, e.kind) for e in ledger.coercions] == [("add", "coercion")]
+        assert ledger.coverage_gaps == []
+        assert ledger.fallbacks == [("add", "mixed NumPy/Arrow inputs")]
+
+    def test_homogeneous_inputs_without_kernel_are_coverage(self):
+        from pandas.lazy.backends.convert import (
+            conversion_ledger,
+            record_fallback,
+        )
+
+        with conversion_ledger() as ledger:
+            with tm.assert_produces_warning(
+                pd.errors.PerformanceWarning,
+                match="no numpy kernel",
+                check_stacklevel=False,
+            ):
+                record_fallback("op", "no numpy kernel")
+        assert [e.kind for e in ledger.coverage_gaps] == ["coverage"]
+        assert ledger.coercions == []

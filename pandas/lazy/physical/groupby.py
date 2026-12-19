@@ -495,6 +495,14 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs):
             )
         else:  # mean
             out[out_name] = sums[in_col][present] / counts[present]
+    if not _is_sorted(keys):
+        # groups come out in key order; eager's is first appearance. A
+        # reversed scatter leaves each slot's first position (the last
+        # write of a repeated index wins).
+        first = np.empty(span, dtype=np.int64)
+        first[idx[::-1]] = np.arange(n - 1, -1, -1, dtype=np.int64)
+        order = np.argsort(first[reps], kind="stable")
+        out = {k: v[order] for k, v in out.items()}
     return out
 
 
@@ -986,7 +994,7 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
         return None
     n = len(key)
     nt = min(8, os.cpu_count() or 1)
-    if n < _PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
+    if n == 0 or n < _PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
         return None
     kmin, kmax = int(key[0]), int(key[-1])
     if kmax < kmin:
@@ -1304,6 +1312,10 @@ _PANDAS_AGG_NAMES = {
     "n_unique": "nunique",
     "count_distinct": "nunique",
 }
+
+
+# Hidden streaming-aggregation column: each group's first input position.
+_FIRST_ROW = "__first_row__"
 
 
 def _rebatch_fixed(batches, block_rows: int = 2_000_000):
@@ -1753,7 +1765,11 @@ class PhysicalHashAggregate(PhysicalPlan):
             }
         )
         aggs = ",".join(sorted({f for _, _, f in agg_specs}))
-        record_fallback("groupby", f"no {storage} group-by kernel for {aggs}")
+        record_fallback(
+            "groupby",
+            f"no {storage} group-by kernel for {aggs}",
+            "coercion" if storage == "mixed" else "coverage",
+        )
         fields = self.input.output_schema.fields
         df = pd.DataFrame(
             {c: array_to_pandas(input_arrays[c], fields.get(c)) for c in needed},
@@ -1934,13 +1950,23 @@ class PhysicalHashAggregate(PhysicalPlan):
             )
 
         # Only the relevant (all Arrow-stored) columns enter the table.
-        table = pa.table(
-            {c: input_arrays[c] for c in self._relevant_columns(group_cols, agg_specs)}
-        )
+        columns = {
+            c: input_arrays[c] for c in self._relevant_columns(group_cols, agg_specs)
+        }
+        # Each group's first input position: Arrow's threaded hash aggregate
+        # and the partitioned parallel paths do not keep eager's
+        # first-appearance group order, so it is restored from this.
+        n = len(next(iter(columns.values()))) if columns else 0
+        columns[_FIRST_ROW] = pa.array(np.arange(n, dtype=np.int64))
+        table = pa.table(columns)
 
         # Execute groupby using Arrow's native group_by (single-threaded), or the
         # parallel partitioned path on large high-cardinality inputs.
-        result_table = self._grouped_arrow_table(table, group_cols, agg_specs)
+        result_table = self._grouped_arrow_table(
+            table, group_cols, [*agg_specs, (_FIRST_ROW, _FIRST_ROW, "min")]
+        )
+        order = pc.sort_indices(result_table.column(_FIRST_ROW))
+        result_table = result_table.take(order).drop_columns([_FIRST_ROW])
 
         # Convert result table back to ArrayDict
         # Combine chunks for consistency (Table.column returns ChunkedArray)
@@ -2131,6 +2157,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         batch: ArrayDict,
         group_cols: list[str],
         agg_specs: list[tuple[str, str, str]],
+        row_offset: int | None = None,
     ) -> pa.Table:
         """The relevant columns of a streamed batch as an Arrow table.
 
@@ -2142,12 +2169,18 @@ class PhysicalHashAggregate(PhysicalPlan):
         streamed batch (file scans, G4 morsel batches) contributes only
         its selected rows to the map phase.
         """
-        table = pa.table(
-            {
-                c: to_arrow(batch[c])
-                for c in self._relevant_columns(group_cols, agg_specs)
-            }
-        )
+        columns = {
+            c: to_arrow(batch[c]) for c in self._relevant_columns(group_cols, agg_specs)
+        }
+        if row_offset is not None:
+            # input positions, so the merged result can restore eager's
+            # first-appearance group order (Arrow's threaded hash
+            # aggregate does not keep it across chunks or partials)
+            n = len(next(iter(batch.values())))
+            columns[_FIRST_ROW] = pa.array(
+                np.arange(row_offset, row_offset + n, dtype=np.int64)
+            )
+        table = pa.table(columns)
         selection = batch.get(SELECTION_COL)
         if selection is not None:
             table = table.filter(pa.array(np.asarray(selection, dtype=bool)))
@@ -2203,8 +2236,11 @@ class PhysicalHashAggregate(PhysicalPlan):
             batch_agg_specs.append((f"__sum_{output_name}__", col_name, "sum"))
             batch_agg_specs.append((f"__count_{output_name}__", col_name, "count"))
 
+        batch_agg_specs.append((_FIRST_ROW, _FIRST_ROW, "min"))
+
         # Phase 1: Per-batch aggregation
         partial_tables: list[pa.Table] = []
+        rows_seen = 0
 
         for batch in _rebatch_fixed(self.input.execute_batches(context)):
             # Skip empty batches
@@ -2212,7 +2248,10 @@ class PhysicalHashAggregate(PhysicalPlan):
             if len(first_arr) == 0:
                 continue
 
-            batch_table = self._arrow_batch_table(batch, group_cols, agg_specs)
+            batch_table = self._arrow_batch_table(
+                batch, group_cols, agg_specs, row_offset=rows_seen
+            )
+            rows_seen += len(first_arr)
 
             # Aggregate this batch using Arrow's optimized group_by
             partial = dispatch_kernel(
@@ -2289,11 +2328,16 @@ class PhysicalHashAggregate(PhysicalPlan):
                 merge_specs.append(
                     (f"__count_{output_name}__", f"__count_{output_name}__", "sum")
                 )
+            merge_specs.append((_FIRST_ROW, _FIRST_ROW, "min"))
 
             # Re-aggregate with merge functions
             result_table = dispatch_kernel(
                 "group_by", "arrow", merged_table, group_cols, merge_specs
             )
+
+        # first-appearance group order, as every other group-by path
+        order = pc.sort_indices(result_table.column(_FIRST_ROW))
+        result_table = result_table.take(order).drop_columns([_FIRST_ROW])
 
         # Post-process: compute mean from sum/count
         if mean_aggs:

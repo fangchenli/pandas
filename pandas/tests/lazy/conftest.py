@@ -24,7 +24,7 @@ from pandas.lazy.backends.convert import conversion_ledger
 # ``@pytest.mark.allow_conversion``. Eager fallbacks (no kernel for a
 # column's storage) are allowed: their LazyFallbackWarning is ignored here and
 # tallied for the end-of-run summary (non-xdist runs).
-_FALLBACKS: Counter[tuple[str, str]] = Counter()
+_FALLBACKS: Counter[tuple[str, str, str]] = Counter()
 
 
 def pytest_configure(config):
@@ -46,8 +46,8 @@ def pytest_collection_modifyitems(items):
 def _storage_decides(request):
     with conversion_ledger() as ledger:
         yield
-    for op, reason in ledger.fallbacks:
-        _FALLBACKS[(op, reason)] += 1
+    for event in ledger.fallback_events:
+        _FALLBACKS[(event.kind, event.op, event.reason)] += 1
     if ledger.data and "allow_conversion" not in request.keywords:
         sites = sorted({e.site for e in ledger.data})
         pytest.fail(
@@ -60,6 +60,10 @@ def _storage_decides(request):
 def pytest_terminal_summary(terminalreporter):
     if not _FALLBACKS:
         return
-    terminalreporter.section("lazy eager fallbacks (op, reason): count")
-    for (op, reason), n in _FALLBACKS.most_common(25):
-        terminalreporter.write_line(f"{n:6d}  {op}  ({reason})")
+    terminalreporter.section("lazy eager fallbacks: count  kind  op  (reason)")
+    terminalreporter.write_line(
+        "coercion = mixed NumPy/Arrow inputs (needs a coercion rule); "
+        "coverage = no kernel for the inputs' own storage"
+    )
+    for (kind, op, reason), n in _FALLBACKS.most_common(25):
+        terminalreporter.write_line(f"{n:6d}  {kind:8s}  {op}  ({reason})")

@@ -73,15 +73,52 @@ class ConversionEvent:
     site: str
 
 
-@dataclass
+# Why an operation was handed to eager pandas:
+#
+# - ``coercion``: its inputs are in different storage (NumPy and Arrow). The
+#   engine has no mixed-storage kernels by design; resolving such an
+#   operation needs a deterministic coercion rule (which format, which
+#   dtype), the job of a unified type system. Until then pandas' own
+#   semantics decide. These are *required* resolutions, not gaps.
+# - ``coverage``: every input shares one storage but that storage has no
+#   kernel for the operation. A kernel gap to close.
+#
+# Converting a column to reach a faster kernel of the other format is never
+# allowed: that is a ``data`` conversion, which the test suite fails on.
+FallbackKind = Literal["coercion", "coverage"]
+
+
+@dataclass(frozen=True)
+class FallbackEvent:
+    op: str
+    reason: str
+    kind: FallbackKind
+
+
+@dataclass(eq=False)  # identity: nested ledgers must not compare equal
 class ConversionLedger:
     """Conversions recorded while a :func:`conversion_ledger` is active."""
 
     raise_on_data: bool = False
     raise_on_fallback: bool = False
     events: list[ConversionEvent] = field(default_factory=list)
-    # (operation, reason) for every expression/operator handed to eager pandas
-    fallbacks: list[tuple[str, str]] = field(default_factory=list)
+    # every expression/operator handed to eager pandas
+    fallback_events: list[FallbackEvent] = field(default_factory=list)
+
+    @property
+    def fallbacks(self) -> list[tuple[str, str]]:
+        """(operation, reason) of every eager fallback."""
+        return [(e.op, e.reason) for e in self.fallback_events]
+
+    @property
+    def coercions(self) -> list[FallbackEvent]:
+        """Fallbacks forced by mixed NumPy/Arrow inputs."""
+        return [e for e in self.fallback_events if e.kind == "coercion"]
+
+    @property
+    def coverage_gaps(self) -> list[FallbackEvent]:
+        """Fallbacks for a missing kernel in the inputs' own storage."""
+        return [e for e in self.fallback_events if e.kind == "coverage"]
 
     @property
     def data(self) -> list[ConversionEvent]:
@@ -161,10 +198,15 @@ class LazyFallbackWarning(PerformanceWarning):
     """
 
 
-def record_fallback(op: str, reason: str) -> None:
-    """Record (and warn about) an operation handed to eager pandas."""
+def record_fallback(op: str, reason: str, kind: FallbackKind = "coverage") -> None:
+    """Record (and warn about) an operation handed to eager pandas.
+
+    ``kind`` is ``"coercion"`` when the inputs' storage differs (see
+    ``FallbackKind``), ``"coverage"`` when their one storage lacks a kernel.
+    """
+    event = FallbackEvent(op, reason, kind)
     for ledger in _LEDGERS:
-        ledger.fallbacks.append((op, reason))
+        ledger.fallback_events.append(event)
     message = f"lazy: {op!r} evaluated by eager pandas ({reason})"
     if any(ledger.raise_on_fallback for ledger in _LEDGERS):
         raise StrictModeError(message)
@@ -225,7 +267,7 @@ def concat_parts(parts: list, op: str = "concat"):
         return np.concatenate(parts)
     import pandas as pd
 
-    record_fallback(op, reason)
+    record_fallback(op, reason, "coverage" if all(is_arrow) else "coercion")
     combined = pd.concat(
         [pd.Series(array_to_pandas(p), copy=False) for p in parts],
         ignore_index=True,

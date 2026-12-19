@@ -7,6 +7,15 @@ the probe surfaces automatically; a human confirms, root-causes, dup-searches,
 and (per the guardrail) files. This is the substrate probe's *discovery* engine —
 it replaces the hand-built, thrown-away diff matrices that produced AG10/AG11/AG4.
 
+**In-repo counterpart (Dec 2026):** `pandas/tests/lazy/test_differential.py`
+compares lazy pandas against *itself* across execution configurations
+(sequential vs morsel-parallel, 97-row morsels, forced/disabled filter
+deferral, size gates lowered so large-input paths run on test data,
+optimizer off) and against eager pandas, on a fixed corpus plus seeded
+random pipelines (`LAZY_DIFF_SEEDS=3000` for a longer hunt). Its first
+runs found filter pushdown/fusion past window and broadcast expressions,
+and lost first-appearance group order in four group-by paths.
+
 **Why it exists:** our best findings all have one shape — run a logical op, vary
 one axis, watch something diverge:
 

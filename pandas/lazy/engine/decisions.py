@@ -63,13 +63,14 @@ from pandas.lazy.physical import (
     relevant_storage,
 )
 
-# Sinks that do not observe their input's row order: a join feeding one
-# of these may run through acero's order-destroying parallel hash join.
+# Sinks whose output does not depend on their input's row order: a join
+# feeding one of these may run through acero's order-destroying parallel
+# hash join. Aggregates and distinct emit groups in first-appearance
+# order, so they qualify only when their own output order is
+# unobservable (see output_order_unobservable).
 _ORDER_FREE_SINKS = (
-    PhysicalHashAggregate,
     PhysicalSort,
     PhysicalTopK,
-    PhysicalDistinct,
 )
 
 if TYPE_CHECKING:
@@ -270,7 +271,21 @@ class DecisionLayer:
                 return False
             nxt = p.sink
             if isinstance(nxt, NodeSink):
-                if isinstance(nxt.node, _ORDER_FREE_SINKS):
+                node = nxt.node
+                if isinstance(node, (PhysicalHashAggregate, PhysicalDistinct)):
+                    # Values do not depend on input order (unless an
+                    # aggregate is first/last), but group order is first
+                    # appearance, so the output order is unobservable only
+                    # if it is unobservable downstream too.
+                    if isinstance(node, PhysicalHashAggregate):
+                        if not all(
+                            _expr_is_order_transparent(e._ir) for e in node.agg_exprs
+                        ):
+                            return False
+                        if not node.group_by:
+                            return True  # one row
+                    return output_order_unobservable(nxt, relaxed)
+                if isinstance(node, _ORDER_FREE_SINKS):
                     return True
                 if isinstance(
                     nxt.node, (PhysicalHashJoin, PhysicalConcat, PhysicalJoinChain)

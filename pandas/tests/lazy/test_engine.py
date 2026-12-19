@@ -659,6 +659,7 @@ class TestAceroJoinRouting:
             .join(right.lazy(), on="k")
             .group_by("k")
             .agg(col("v").sum().alias("s"), col("w").mean().alias("m"))
+            .sort("k")
         )
         assert "acero (order-free consumer)" in q.explain(physical=True)
 
@@ -676,6 +677,23 @@ class TestAceroJoinRouting:
         assert len(result) == len(eager)
         assert np.allclose(result["s"].to_numpy(dtype="float64"), eager["s"].to_numpy())
         assert np.allclose(result["m"].to_numpy(dtype="float64"), eager["m"].to_numpy())
+
+    def test_unsorted_groupby_keeps_join_order(self):
+        # group-by output is in first-appearance order, which depends on
+        # the join's row order: without a downstream sort, no acero
+        left, right = self._frames()
+        q = (
+            left.lazy()
+            .join(right.lazy(), on="k")
+            .group_by("k")
+            .agg(col("v").sum().alias("s"))
+        )
+        assert "acero" not in q.explain(physical=True)
+        result = q.collect(use_physical_planner=True)
+        eager = left.merge(right, on="k").groupby("k", sort=False)["v"].sum()
+        tm.assert_numpy_array_equal(
+            result["k"].to_numpy(dtype="int64"), eager.index.to_numpy(dtype="int64")
+        )
 
     def test_direct_join_keeps_indexer_path(self):
         # Order is observable on direct materialization: the indexer
@@ -780,6 +798,7 @@ class TestOrderFreenessPropagation:
             .filter(col("v") > 0)
             .group_by("k")
             .agg(col("v").sum().alias("s"))
+            .sort("k")
         )
         assert "acero" in q.explain(physical=True)
         result = (
@@ -847,6 +866,7 @@ class TestOrderFreenessPropagation:
             .join(third2.lazy(), on=["k", "k2"])
             .group_by("k")
             .agg(col("v").sum().alias("s"))
+            .sort("k")
         )
         assert q2.explain(physical=True).count("acero") == 2
 
@@ -945,17 +965,28 @@ class TestOrderRelaxedCollect:
         assert any(f for f in self._join_acero_flags(q, True))
 
     def test_order_free_consumer_unaffected_by_mode(self):
-        # join -> groupby routes in BOTH modes (order-free consumer); the
-        # decision does not depend on the relaxed flag.
+        # join -> groupby -> sort routes in BOTH modes (order-free
+        # consumer); the decision does not depend on the relaxed flag.
         left, right = self._frames()
         q = (
             left.lazy()
             .join(right.lazy(), on="k", how="inner")
             .group_by("k")
             .agg(col("v").sum().alias("s"))
+            .sort("k")
         )
         assert any(f for f in self._join_acero_flags(q, False))
         assert any(f for f in self._join_acero_flags(q, True))
+        # without the sort the group order is the collected output order:
+        # only relaxed mode may route
+        q2 = (
+            left.lazy()
+            .join(right.lazy(), on="k", how="inner")
+            .group_by("k")
+            .agg(col("v").sum().alias("s"))
+        )
+        assert not any(f for f in self._join_acero_flags(q2, False))
+        assert any(f for f in self._join_acero_flags(q2, True))
 
     def test_relaxed_with_preserve_index_falls_back(self):
         # preserve_index observes row identity: the runtime guard keeps the

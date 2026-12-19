@@ -416,7 +416,9 @@ class ArrayEvaluator:
             return None
         return any(d.na_semantics == "nan" for d in dtypes)
 
-    def _eager_call(self, node, args: list, reason: str) -> ArrayLike:
+    def _eager_call(
+        self, node, args: list, reason: str, kind: str = "coverage"
+    ) -> ArrayLike:
         """
         Evaluate ``node`` with eager pandas over its already-evaluated args.
 
@@ -432,7 +434,7 @@ class ArrayEvaluator:
             Literal as IRLiteral,
         )
 
-        record_fallback(node.function, reason)
+        record_fallback(node.function, reason, kind)  # type: ignore[arg-type]
         columns = {}
         new_args = []
         for i, arg in enumerate(args):
@@ -501,7 +503,9 @@ class ArrayEvaluator:
             ]
             backend = "numpy"
         if backend == "eager":
-            return self._eager_call(node, args, "mixed NumPy/Arrow inputs")
+            return self._eager_call(
+                node, args, "mixed NumPy/Arrow inputs", kind="coercion"
+            )
 
         kwargs = node.kwargs
         if func in _TWO_VALUED_FUNCS or func == "isin":
