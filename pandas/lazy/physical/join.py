@@ -85,7 +85,7 @@ def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
     step = -(-n // pool._max_workers)
 
     def run(lo):
-        np.take(arr, idx[lo : lo + step], out=out[lo : lo + step])
+        np.take(arr, idx[lo : lo + step], out=out[lo : lo + step], mode="clip")
 
     list(pool.map(run, range(0, n, step)))
     return out
@@ -124,7 +124,7 @@ def _parallel_take_many(jobs: list) -> list:
         if out is None:
             outs[lo] = _take_one(arr, idx)
         else:
-            np.take(arr, idx[lo : lo + piece], out=out[lo : lo + piece])
+            np.take(arr, idx[lo : lo + piece], out=out[lo : lo + piece], mode="clip")
 
     list(pool.map(run, tasks))
     return outs
