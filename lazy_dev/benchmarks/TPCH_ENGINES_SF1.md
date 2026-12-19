@@ -6,37 +6,37 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 64.1 | 46.2 | 56.2 | 56.3 |
-| q2 | 53.7 | 26.6 | 11.3 | 21.2 |
-| q3 | 89.5 | 34.4 | 29.9 | 34.9 |
-| q4 | 54.0 | 20.2 | 25.7 | 32.2 |
-| q5 | 111.3 | 42.3 | 32.2 | 28.4 |
-| q6 | 22.3 | 10.3 | 13.3 | 19.2 |
-| q7 | 83.0 | 66.4 | 32.5 | 38.5 |
-| q8 | 58.9 | 23.9 | 25.4 | 24.8 |
-| q9 | 141.1 | 71.1 | 72.5 | 49.7 |
-| q10 | 88.1 | 39.9 | 64.0 | 104.4 |
-| q11 | 22.0 | 11.6 | 9.0 | 6.7 |
-| q12 | 68.0 | 30.5 | 27.7 | 57.2 |
-| q13 | 134.5 | 51.4 | 60.5 | 38.7 |
-| q14 | 34.3 | 9.9 | 21.6 | 17.0 |
-| q15 | 40.9 | 14.3 | 16.6 | 23.5 |
-| q16 | 53.6 | 19.7 | 30.8 | 23.5 |
-| q17 | 35.9 | 75.1 | 25.6 | 37.7 |
-| q18 | 87.6 | 80.4 | 54.5 | 58.3 |
-| q19 | 103.2 | 40.3 | 42.5 | 55.3 |
-| q20 | 34.3 | 42.5 | 29.1 | 74.1 |
-| q21 | 295.3 | 236.5 | 55.0 | 100.3 |
-| q22 | 31.6 | 18.8 | 24.9 | 9.4 |
+| q1 | 65.6 | 54.6 | 69.9 | 74.2 |
+| q2 | 48.0 | 34.3 | 13.3 | 24.4 |
+| q3 | 71.7 | 34.9 | 30.1 | 31.0 |
+| q4 | 54.1 | 18.4 | 26.4 | 36.2 |
+| q5 | 67.7 | 39.1 | 29.1 | 29.5 |
+| q6 | 21.3 | 8.3 | 10.9 | 17.5 |
+| q7 | 89.0 | 62.6 | 30.6 | 41.2 |
+| q8 | 62.1 | 31.2 | 27.5 | 30.4 |
+| q9 | 98.9 | 75.4 | 74.4 | 56.1 |
+| q10 | 91.6 | 43.9 | 64.4 | 112.4 |
+| q11 | 29.8 | 16.3 | 11.6 | 7.7 |
+| q12 | 78.5 | 31.6 | 26.2 | 56.1 |
+| q13 | 101.8 | 56.7 | 65.8 | 42.2 |
+| q14 | 36.0 | 12.4 | 24.6 | 20.6 |
+| q15 | 47.5 | 16.0 | 18.6 | 24.4 |
+| q16 | 53.2 | 19.3 | 33.2 | 27.3 |
+| q17 | 42.2 | 109.3 | 28.9 | 47.8 |
+| q18 | 63.2 | 91.7 | 59.3 | 59.4 |
+| q19 | 94.4 | 37.4 | 42.8 | 54.9 |
+| q20 | 40.1 | 42.7 | 25.3 | 63.0 |
+| q21 | 157.7 | 241.6 | 60.8 | 105.2 |
+| q22 | 26.0 | 24.2 | 29.2 | 11.4 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 1707.4 | 63.1 | 1.00x |
-| Polars | 1012.4 | 33.6 | 1.88x |
-| DuckDB | 760.9 | 30.0 | 2.10x |
-| GooseDB | 911.3 | 33.8 | 1.87x |
+| lazy pandas | 1440.5 | 58.6 | 1.00x |
+| Polars | 1101.6 | 36.7 | 1.60x |
+| DuckDB | 803.1 | 31.5 | 1.86x |
+| GooseDB | 973.0 | 36.6 | 1.60x |
 
 ## Notes
 
@@ -143,6 +143,17 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     row-wise pipeline is 1.8x slower overall: the morsel path gathers
     and concatenates every column per morsel and bypasses deferred
     selection and conjunct ordering (phase 3: selection-vector morsels).
+  - aggregation and join-chain round (phase 3 as planned was set aside:
+    the copies are the cost, not the missing selection vectors).
+    Direct-address group-by under a deferred selection (q13's aggregate
+    45 -> 18 ms); dense-join build split by slot range and probe outputs
+    copied on the probe threads (q21's big chain steps 16 -> 9 ms each);
+    per-run distinct count in Cython for sorted-key n_unique (q21's two
+    aggregates 63/38 -> ~26/20 ms); fused run-start and run-sum kernels
+    with the NaN check inside the parallel pieces (q18's sum 23 -> 17.5
+    ms). 1,441 / 58.6 ms vs Polars 36.7 (1.6x). The machine was ~20%
+    slower than in the previous rounds (Polars 30.8 -> 36.7 ms), so
+    compare ratios: 1.7x -> 1.6x (three runs: 1.54, 1.63, 1.60).
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k
