@@ -1966,6 +1966,42 @@ class TestParallelKernels:
         tm.assert_frame_equal(result, expected)
         assert any(calls) == sorted_keys
 
+    @pytest.mark.parametrize("with_nan", [False, True])
+    def test_sorted_key_float_sum_mean_matches_eager(self, monkeypatch, with_nan):
+        # the fused run-sum kernel; a NaN anywhere sends the whole aggregate
+        # to the skip-NaN general path
+        from pandas.lazy.physical import groupby as gb_mod
+
+        monkeypatch.setattr(gb_mod, "_PARALLEL_GROUPBY_MIN_ROWS", 10)
+        calls = []
+        orig = gb_mod._sorted_key_aggs
+
+        def spy(*args):
+            res = orig(*args)
+            calls.append(res is not None)
+            return res
+
+        monkeypatch.setattr(gb_mod, "_sorted_key_aggs", spy)
+        rng = np.random.default_rng(8)
+        n = 6000
+        df = pd.DataFrame(
+            {"k": np.sort(rng.integers(0, 900, n)), "v": rng.uniform(0, 50, n)}
+        )
+        if with_nan:
+            df.loc[4321, "v"] = np.nan
+        result = (
+            df.lazy()
+            .group_by("k")
+            .agg(col("v").sum().alias("s"), col("v").mean().alias("m"))
+            .collect(use_physical_planner=True)
+        )
+        g = df.groupby("k", sort=False)["v"]
+        expected = pd.DataFrame(
+            {"k": g.sum().index.to_numpy(), "s": g.sum().values, "m": g.mean().values}
+        )
+        tm.assert_frame_equal(result, expected, check_exact=False)
+        assert any(calls) == (not with_nan)
+
 
 class TestSharedSubplanPruning:
     def test_shared_filter_keeps_only_needed_columns(self):

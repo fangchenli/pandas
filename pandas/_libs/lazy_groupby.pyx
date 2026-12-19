@@ -390,3 +390,52 @@ def runs_nunique_i8(
         free(buf)
     if oom:
         raise MemoryError
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def sorted_run_starts_i8(const int64_t[::1] keys, int64_t[::1] out):
+    """Write the start of each run of equal keys to ``out`` and return the
+    run count, or -1 if ``keys`` is not non-decreasing. One pass, in place
+    of a sortedness check plus a boundary mask and ``flatnonzero``."""
+    cdef Py_ssize_t i, n = keys.shape[0], m = 0
+    cdef bint bad = False
+    if n == 0:
+        return 0
+    with nogil:
+        out[0] = 0
+        m = 1
+        for i in range(1, n):
+            if keys[i] != keys[i - 1]:
+                if keys[i] < keys[i - 1]:
+                    bad = True
+                    break
+                out[m] = i
+                m += 1
+    return -1 if bad else m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def runs_sum_f8(
+    const double[::1] vals,
+    const int64_t[::1] starts,
+    double[::1] out,
+):
+    """``out[g]`` = sum of ``vals`` over run ``g``, added left to right as
+    ``np.add.reduceat`` does (same rounding). Returns True if any run's sum
+    is NaN (a NaN value, or inf - inf), so callers that must skip NaN can
+    fall back without a separate ``isnan`` pass."""
+    cdef Py_ssize_t g, i, hi, n = vals.shape[0], n_runs = starts.shape[0]
+    cdef double acc
+    cdef bint nan = False
+    with nogil:
+        for g in range(n_runs):
+            hi = starts[g + 1] if g + 1 < n_runs else n
+            acc = vals[starts[g]]
+            for i in range(starts[g] + 1, hi):
+                acc += vals[i]
+            out[g] = acc
+            if acc != acc:
+                nan = True
+    return nan

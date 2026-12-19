@@ -1063,8 +1063,12 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
                 reduce_cols.add((in_col, "count_valid"))
         elif func in ("sum", "count", "mean", "min", "max"):
             if v.dtype.kind == "f":
-                if v.dtype != np.float64 or np.isnan(v).any():
+                if v.dtype != np.float64:
                     return None
+                if not (func in ("sum", "mean") and v.flags.c_contiguous):
+                    if np.isnan(v).any():
+                        return None
+                # else: runs_sum_f8 reports NaN per piece, in parallel
             elif v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
                 return None
             elif func in ("sum", "mean"):
@@ -1076,7 +1080,13 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
         else:
             return None
 
-    from pandas._libs.lazy_groupby import runs_nunique_i8
+    from pandas._libs.lazy_groupby import (
+        runs_nunique_i8,
+        runs_sum_f8,
+        sorted_run_starts_i8,
+    )
+
+    key64 = key.dtype == np.int64 and key.flags.c_contiguous
 
     cuts = [0]
     for i in range(1, nt):
@@ -1087,10 +1097,19 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
 
     def piece(j):
         lo, hi = cuts[j], cuts[j + 1]
-        k = key[lo:hi]
-        if not (k[1:] >= k[:-1]).all() or (lo and key[lo - 1] >= key[lo]):
+        if lo and key[lo - 1] >= key[lo]:
             return None
-        starts = np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
+        k = key[lo:hi]
+        if key64:
+            starts = np.empty(hi - lo, dtype=np.int64)
+            m = sorted_run_starts_i8(k, starts)
+            if m < 0:
+                return None
+            starts = starts[:m]
+        else:
+            if not (k[1:] >= k[:-1]).all():
+                return None
+            starts = np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
         res = {"__size__": np.diff(np.append(starts, hi - lo))}
         for c in spans:
             # distinct values per run, pairwise within short runs (Cython)
@@ -1101,6 +1120,12 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
         for c, func in reduce_cols:
             v = input_arrays[c][lo:hi]
             if func in ("sum", "mean"):
+                if v.dtype == np.float64 and v.flags.c_contiguous:
+                    out_sum = np.empty(len(starts), dtype=np.float64)
+                    if runs_sum_f8(v, starts.astype(np.int64, copy=False), out_sum):
+                        return None  # NaN: skip-NaN sums are the general path's
+                    res[(c, "sum")] = out_sum
+                    continue
                 if v.dtype.kind != "f":
                     v = v.astype(np.int64, copy=False)
                 res[(c, "sum")] = np.add.reduceat(v, starts)
