@@ -1,0 +1,244 @@
+"""
+One-pass range predicates for filters.
+
+``lo <= col <= hi`` written as two comparisons costs two passes over the
+column plus an AND of two row-sized masks. The helpers here recognize a
+range on one NumPy column (int64, datetime64 or float64 against literals)
+and compute its mask in one pass with ``pandas._libs.lazy_fused_agg``'s
+``range_mask_*`` kernels, split across threads for large inputs.
+
+``merge_range_union`` also collapses an OR of overlapping or touching
+ranges on one column into the single range they cover (TPC-H q19 tests
+``1 <= q <= 11 or 10 <= q <= 20 or 20 <= q <= 30``: eleven passes over
+lineitem that are one range, ``1 <= q <= 30``).
+
+Everything here returns ``None`` (or the node unchanged) when the shape is
+not exactly a range, so callers fall back to the ordinary evaluator.
+"""
+
+from __future__ import annotations
+
+import threading
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+import numpy as np
+
+from pandas.lazy.ir import (
+    Call,
+    FieldRef,
+    Literal,
+)
+
+if TYPE_CHECKING:
+    from pandas.lazy.backends.types import ArrayDict
+
+_LOWER = {"greater_equal": False, "greater": True}  # function -> strict
+_UPPER = {"less_equal": False, "less": True}
+_PARALLEL_RANGE_MIN_ROWS = 1_000_000
+_I64_MIN = -(2**63)
+_I64_MAX = 2**63 - 1
+
+
+def _bound(node) -> tuple[str, bool, bool, Any] | None:
+    """``(column, is_lower, strict, value)`` of ``FieldRef <cmp> Literal``."""
+    if not (isinstance(node, Call) and not node.kwargs and len(node.args) == 2):
+        return None
+    col, lit = node.args
+    if not (isinstance(col, FieldRef) and isinstance(lit, Literal)):
+        return None
+    if node.function in _LOWER:
+        return col.name, True, _LOWER[node.function], lit.value
+    if node.function in _UPPER:
+        return col.name, False, _UPPER[node.function], lit.value
+    return None
+
+
+def as_range(node) -> tuple[str, Any, Any] | None:
+    """``(column, lower_node, upper_node)`` when ``node`` is the AND of one
+    lower and one upper bound on the same column."""
+    if not (
+        isinstance(node, Call)
+        and node.function == "and_"
+        and not node.kwargs
+        and len(node.args) == 2
+    ):
+        return None
+    a, b = _bound(node.args[0]), _bound(node.args[1])
+    if a is None or b is None or a[0] != b[0] or a[1] == b[1]:
+        return None
+    lo, hi = (node.args[0], node.args[1]) if a[1] else (node.args[1], node.args[0])
+    return a[0], lo, hi
+
+
+def pair_ranges(parts: list) -> list:
+    """Conjuncts with a column's lone lower bound and lone upper bound
+    joined into one ``and_`` node (at the position of the first), so the
+    pair is evaluated as a range."""
+    by_col: dict[str, list[int]] = {}
+    for i, part in enumerate(parts):
+        b = _bound(part)
+        if b is not None:
+            by_col.setdefault(b[0], []).append(i)
+    out = list(parts)
+    drop = set()
+    for idxs in by_col.values():
+        if len(idxs) != 2:
+            continue
+        i, j = idxs
+        if _bound(parts[i])[1] == _bound(parts[j])[1]:
+            continue  # two bounds on the same side
+        out[i] = Call("and_", (parts[i], parts[j]))
+        drop.add(j)
+    return [p for k, p in enumerate(out) if k not in drop]
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+        value, (bool, np.bool_)
+    )
+
+
+def _or_leaves(node) -> list:
+    if isinstance(node, Call) and node.function == "or_" and not node.kwargs:
+        return [leaf for a in node.args for leaf in _or_leaves(a)]
+    return [node]
+
+
+def merge_range_union(node):
+    """An OR of ranges on one column with numeric literal bounds, replaced
+    by the single range they cover when they overlap or touch into one
+    interval; otherwise ``node`` unchanged. A row is in the union exactly
+    when it is in the covering interval, and a missing value is missing
+    (or False) in both forms."""
+    leaves = _or_leaves(node)
+    if len(leaves) < 2:
+        return node
+    spans = []
+    column = None
+    for leaf in leaves:
+        rng = as_range(leaf)
+        if rng is None or (column is not None and rng[0] != column):
+            return node
+        column = rng[0]
+        lo, hi = _bound(rng[1]), _bound(rng[2])
+        if not (_is_number(lo[3]) and _is_number(hi[3])):
+            return node
+        if lo[3] != lo[3] or hi[3] != hi[3]:  # NaN bound
+            return node
+        if lo[3] > hi[3] or (lo[3] == hi[3] and (lo[2] or hi[2])):
+            return node  # an empty interval: leave it to the evaluator
+        spans.append((lo[3], lo[2], hi[3], hi[2], rng[1], rng[2]))
+    # by lower bound; at equal values the inclusive bound reaches further
+    spans.sort(key=lambda s: (s[0], s[1]))
+    first = spans[0]
+    hi_val, hi_strict, hi_node = first[2], first[3], first[5]
+    for lo_val, lo_strict, nxt_hi, nxt_strict, _lo_node, nxt_node in spans[1:]:
+        # a gap: the next interval starts past the covered end, or exactly
+        # at it with neither side including that point
+        if lo_val > hi_val or (lo_val == hi_val and lo_strict and hi_strict):
+            return node
+        if nxt_hi > hi_val or (nxt_hi == hi_val and hi_strict and not nxt_strict):
+            hi_val, hi_strict, hi_node = nxt_hi, nxt_strict, nxt_node
+    return Call("and_", (first[4], hi_node))
+
+
+def _int_bounds(lo, hi) -> tuple[int, int] | None:
+    """Closed int64 bounds of an integer range, or None if not integral."""
+    (lo_val, lo_strict), (hi_val, hi_strict) = lo, hi
+    if not (
+        isinstance(lo_val, (int, np.integer))
+        and isinstance(hi_val, (int, np.integer))
+        and not isinstance(lo_val, (bool, np.bool_))
+        and not isinstance(hi_val, (bool, np.bool_))
+    ):
+        return None
+    lo_i = int(lo_val) + (1 if lo_strict else 0)
+    hi_i = int(hi_val) - (1 if hi_strict else 0)
+    return max(lo_i, _I64_MIN), min(hi_i, _I64_MAX)
+
+
+def _datetime_value(value, unit: str) -> int | None:
+    """A tz-naive datetime literal as an integer in ``unit``, when it
+    converts exactly."""
+    from pandas import Timestamp
+
+    if isinstance(value, Timestamp):
+        if value.tz is not None:
+            return None
+        value = value.to_datetime64()
+    if not isinstance(value, np.datetime64) or np.isnat(value):
+        return None
+    lit = value.astype(f"datetime64[{unit}]")
+    if lit.astype(value.dtype) != value:
+        return None
+    return int(lit.astype(np.int64))
+
+
+def range_mask(arrays: ArrayDict, node) -> np.ndarray | None:
+    """Boolean mask of a range predicate (see ``as_range``) over a NumPy
+    int64 / datetime64 / float64 column, in one pass; None when ``node`` is
+    not such a range."""
+    rng = as_range(node)
+    if rng is None:
+        return None
+    arr = arrays.get(rng[0])
+    if not (isinstance(arr, np.ndarray) and arr.ndim == 1 and arr.flags.c_contiguous):
+        return None
+    lo, hi = _bound(rng[1]), _bound(rng[2])
+    n = len(arr)
+
+    from pandas._libs.lazy_fused_agg import (
+        range_mask_f8,
+        range_mask_i8,
+    )
+
+    if arr.dtype == np.int64 or arr.dtype.kind == "M":
+        if arr.dtype.kind == "M":
+            unit = np.datetime_data(arr.dtype)[0]
+            lo_i = _datetime_value(lo[3], unit)
+            hi_i = _datetime_value(hi[3], unit)
+            if lo_i is None or hi_i is None:
+                return None
+            bounds = _int_bounds((lo_i, lo[2]), (hi_i, hi[2]))
+            # NaT is the smallest int64 and must stay False
+            bounds = (max(bounds[0], _I64_MIN + 1), bounds[1])
+            vals = arr.view(np.int64)
+        else:
+            bounds = _int_bounds((lo[3], lo[2]), (hi[3], hi[2]))
+            if bounds is None:
+                return None
+            vals = arr
+        if bounds[0] > bounds[1]:
+            return np.zeros(n, dtype=bool)
+
+        def kernel(out, start, end):
+            range_mask_i8(vals, start, end, bounds[0], bounds[1], out)
+
+    elif arr.dtype == np.float64:
+        if not (_is_number(lo[3]) and _is_number(hi[3])):
+            return None
+        lo_f, hi_f = float(lo[3]), float(hi[3])
+        if lo_f != lo[3] or hi_f != hi[3]:  # inexact int -> float, or NaN
+            return None
+
+        def kernel(out, start, end):
+            range_mask_f8(arr, start, end, lo_f, hi_f, lo[2], hi[2], out)
+
+    else:
+        return None
+
+    out = np.empty(n, dtype=np.uint8)
+    if n >= _PARALLEL_RANGE_MIN_ROWS and not threading.current_thread().name.startswith(
+        "lazy-arrow-elementwise"
+    ):
+        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+        pool = _get_elementwise_pool()
+        step = -(-n // pool._max_workers)
+        list(pool.map(lambda s: kernel(out, s, min(s + step, n)), range(0, n, step)))
+    else:
+        kernel(out, 0, n)
+    return out.view(bool)

@@ -374,7 +374,22 @@ def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
         return name, dispatch_kernel("take", backend, arr, idx)
 
     items = list(input_arrays.items())
-    if len(items) >= 2 and len(indices) >= PARALLEL_TAKE_MIN_ROWS:
+    n_idx = len(indices)
+    # A sparse gather out of columns far larger than the cache is bound by
+    # cache misses, so it fans out much earlier (q19: 128K of 6M rows, five
+    # columns, 8.4 ms on one core).
+    big_source = n_idx >= _PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE and any(
+        isinstance(a, np.ndarray) and a.nbytes >= _PARALLEL_INDEX_BIG_SOURCE
+        for a in input_arrays.values()
+    )
+    if len(items) >= 2 and (n_idx >= PARALLEL_TAKE_MIN_ROWS or big_source):
+        import threading
+
+        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+        if not threading.current_thread().name.startswith("lazy-arrow-elementwise"):
+            # leaf tasks on the shared pool (no pool per call)
+            return dict(_get_elementwise_pool().map(take_one, items))
         n_workers = min(8, os.cpu_count() or 4, len(items))
         with ThreadPoolExecutor(n_workers) as ex:
             return dict(ex.map(take_one, items))

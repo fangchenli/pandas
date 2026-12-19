@@ -868,6 +868,9 @@ def radix_lexsort(keys: list[np.ndarray], descending: tuple[bool, ...]) -> np.nd
 # =============================================================================
 
 
+_TAKE_CLIP_MIN_ROWS = 10_000
+
+
 @register_kernel("take", "numpy")
 def numpy_take(
     arr: np.ndarray,
@@ -888,6 +891,22 @@ def numpy_take(
     np.ndarray
         Elements at the specified indices.
     """
+    n = len(indices)
+    if (
+        n >= _TAKE_CLIP_MIN_ROWS
+        and arr.ndim == 1
+        and isinstance(indices, np.ndarray)
+        and indices.dtype.kind in "iu"
+        and not arr.dtype.hasobject
+        and 0 <= int(indices.min())
+        and int(indices.max()) < len(arr)
+    ):
+        # In bounds and non-negative, so ``mode="clip"`` gives the same
+        # result; the default ``"raise"`` goes through a buffered path that
+        # is slower and does not scale across threads.
+        out = np.empty(n, dtype=arr.dtype)
+        np.take(arr, indices, out=out, mode="clip")
+        return out
     return np.take(arr, indices)
 
 

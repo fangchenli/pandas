@@ -156,6 +156,44 @@ def _bool_result(arr, chunks_out):
     return chunks_out[0]
 
 
+# Kept share (1/N) from which the masked string test reads every row: a
+# full scan costs ~4.6 ns/row, a skipped-to row ~100 ns of cache misses.
+_MASKED_STRING_DENSE_DIV = 16
+
+
+def string_literals_mask(arr, literals: list[str], mask: np.ndarray):
+    """``mask & (arr equals one of literals)`` as a new NumPy bool mask, for
+    a plain string array, reading only the rows ``mask`` still keeps; None
+    when the input is not a plain string array. A null string is False (a
+    filter drops it either way)."""
+    from pandas._libs.lazy_string import literals_equal_masked
+
+    chunks = _string_chunks(arr)
+    if chunks is None or not 1 <= len(literals) <= 16:
+        return None
+    if not all(isinstance(v, str) for v in literals):
+        return None
+    encoded = [v.encode("utf-8") for v in literals]
+    out = mask.copy().view(np.uint8)
+    # most rows still kept: test every row without branching on the mask
+    dense = np.count_nonzero(mask) * _MASKED_STRING_DENSE_DIV >= len(mask)
+    pos = 0
+    for ch in chunks:
+        n = len(ch)
+        offsets, data = _string_buffers(ch)
+        part = out[pos : pos + n]
+        if ch.null_count:
+            part[ch.is_null().to_numpy(zero_copy_only=False)] = 0
+        _run_rows(
+            lambda lo, hi, offsets=offsets, data=data, part=part: literals_equal_masked(
+                offsets, data, encoded, lo, hi, part, dense
+            ),
+            n,
+        )
+        pos += n
+    return out.view(bool)
+
+
 def _contains_literal_chain(arr, pattern: str, literals: list[bytes]):
     """``match_substring_regex`` for a literal-chain pattern through the
     Cython search (see pandas/_libs/lazy_string.pyx); None when the input is

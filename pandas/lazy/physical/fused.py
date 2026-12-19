@@ -115,6 +115,34 @@ _CONJUNCT_MIN_ROWS = 100_000
 _CONJUNCT_GATHER_BELOW = 0.03
 
 
+_PARALLEL_NONZERO_MIN_ROWS = 2_000_000
+
+
+def _flatnonzero(mask: np.ndarray) -> np.ndarray:
+    """``np.flatnonzero`` of a boolean mask, by row slices on the
+    elementwise pool for large masks (3.5 ms serial at 6M rows)."""
+    import threading
+
+    n = len(mask)
+    if (
+        n < _PARALLEL_NONZERO_MIN_ROWS
+        or mask.dtype != np.bool_
+        or threading.current_thread().name.startswith("lazy-arrow-elementwise")
+    ):
+        return np.flatnonzero(mask)
+    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+    pool = _get_elementwise_pool()
+    step = -(-n // pool._max_workers)
+
+    def run(lo):
+        part = np.flatnonzero(mask[lo : lo + step])
+        part += lo
+        return part
+
+    return np.concatenate(list(pool.map(run, range(0, n, step))))
+
+
 def _conjuncts(ir) -> list:
     if isinstance(ir, Call) and ir.function == "and_" and not ir.kwargs:
         return [c for a in ir.args for c in _conjuncts(a)]
@@ -136,6 +164,41 @@ def _conjunct_cost(ir, schema) -> int:
     return 0 if len(cols) <= 1 else 1
 
 
+def _masked_string_test(arrays: ArrayDict, part, mask: np.ndarray):
+    """``mask & part`` for ``col == "literal"`` or ``col.isin([literals])``
+    on an Arrow string column, testing only the rows ``mask`` keeps; None
+    when ``part`` is not that shape."""
+    from pandas.lazy.backends.arrow.core import string_literals_mask
+    from pandas.lazy.ir import (
+        FieldRef,
+        Literal as IRLiteral,
+    )
+
+    if not isinstance(part, Call) or not part.args:
+        return None
+    col = part.args[0]
+    if not isinstance(col, FieldRef):
+        return None
+    if part.function == "equal" and len(part.args) == 2 and not part.kwargs:
+        lit = part.args[1]
+        if not (isinstance(lit, IRLiteral) and isinstance(lit.value, str)):
+            return None
+        values = [lit.value]
+    elif (
+        part.function == "isin"
+        and len(part.args) == 1
+        and set(part.kwargs) == {"values"}
+        and isinstance(part.kwargs["values"], (list, tuple))
+    ):
+        values = list(part.kwargs["values"])
+    else:
+        return None
+    arr = arrays.get(col.name)
+    if not isinstance(arr, (pa.Array, pa.ChunkedArray)) or len(arr) != len(mask):
+        return None
+    return string_literals_mask(arr, values, mask)
+
+
 def _conjunctive_mask(arrays: ArrayDict, ir, schema) -> np.ndarray | None:
     """Selection mask of an AND of row-wise predicates, evaluating the cheap
     conjuncts first and the rest only on the rows still kept.
@@ -149,12 +212,21 @@ def _conjunctive_mask(arrays: ArrayDict, ir, schema) -> np.ndarray | None:
     """
     from pandas.lazy.engine.parallel import _expr_is_morsel_safe
 
+    from pandas.lazy.physical.range_mask import (
+        merge_range_union,
+        pair_ranges,
+        range_mask,
+    )
+
     parts = _conjuncts(ir)
     if len(parts) < 2 or not arrays:
         return None
     n = len(next(iter(arrays.values())))
     if n < _CONJUNCT_MIN_ROWS or not all(_expr_is_morsel_safe(p) for p in parts):
         return None
+    # ranges on one column run in one pass: an OR of overlapping ranges is
+    # the range it covers, and a lower and an upper bound become one test
+    parts = pair_ranges([merge_range_union(p) for p in parts])
     costs = [_conjunct_cost(p, schema) for p in parts]
     if len(set(costs)) == 1:
         return None  # nothing cheaper to run first
@@ -165,16 +237,23 @@ def _conjunctive_mask(arrays: ArrayDict, ir, schema) -> np.ndarray | None:
     idx: np.ndarray | None = None  # kept rows, once gathered
     for i in order:
         part = parts[i]
+        if idx is None and mask is not None and costs[i] == 2:
+            # A string test against literals reads only the kept rows, in
+            # place. Any other string test runs on the kept rows gathered,
+            # once few enough remain (numeric tests stream through memory
+            # faster than their rows can be gathered).
+            narrowed = _masked_string_test(arrays, part, mask)
+            if narrowed is not None:
+                mask = narrowed
+                continue
+            if np.count_nonzero(mask) < _CONJUNCT_GATHER_BELOW * n:
+                idx = _flatnonzero(mask)
         if idx is None:
-            value = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
-            m = selection_to_numpy(value.evaluate(part))
+            m = range_mask(arrays, part)
+            if m is None:
+                value = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
+                m = selection_to_numpy(value.evaluate(part))
             mask = m if mask is None else (mask & m)
-            # numeric tests stream through memory faster than their rows
-            # can be gathered; gather only before the first string test
-            nxt = order.index(i) + 1
-            if nxt < len(order) and costs[order[nxt]] == 2:
-                if mask.mean() < _CONJUNCT_GATHER_BELOW:
-                    idx = np.flatnonzero(mask)
             continue
         if not len(idx):
             break
@@ -350,7 +429,8 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 if (
                     current_mask is not None
                     and self.defer_selection
-                    and current_mask.mean() >= DEFER_SELECTION_MIN_FRACTION
+                    and np.count_nonzero(current_mask)
+                    >= DEFER_SELECTION_MIN_FRACTION * len(current_mask)
                 ):
                     # Dense filter feeding a grouped aggregate: evaluate the
                     # projection on every row and hand the mask downstream
@@ -431,7 +511,8 @@ class PhysicalFusedPipeline(PhysicalPlan):
         if self.defer_selection:
             # every batch carries the column, so materialized batches concat
             if current_mask is not None and (
-                current_mask.mean() >= DEFER_SELECTION_MIN_FRACTION
+                np.count_nonzero(current_mask)
+                >= DEFER_SELECTION_MIN_FRACTION * len(current_mask)
             ):
                 current_arrays = {**current_arrays, SELECTION_COL: current_mask}
                 current_mask = None
@@ -461,7 +542,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
         threshold-gated parallel fan-out across columns.
         """
 
-        indices = np.flatnonzero(np.asarray(mask))
+        indices = _flatnonzero(np.asarray(mask))
         return take_all_columns(arrays, indices)
 
     def _slice_arrays(self, arrays: ArrayDict, start: int, end: int) -> ArrayDict:

@@ -20,10 +20,13 @@ from cython cimport Py_ssize_t
 from libc.stdint cimport (
     int64_t,
     uint8_t,
+    uint64_t,
 )
 from libc.string cimport (
     memchr,
     memcmp,
+    memcpy,
+    memset,
 )
 
 import numpy as np
@@ -108,3 +111,90 @@ def literal_chain_match(
             if status == 1 and dotted and memchr(first, 10, pos - first) != NULL:
                 status = 2
             out[i] = status
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def literals_equal_masked(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    list literals,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    uint8_t[::1] mask,
+    bint dense,
+) -> None:
+    """For rows ``start:stop`` where ``mask`` is set, keep it set only if
+    the string equals one of ``literals`` (bytes); the result lands in the
+    NumPy mask directly.
+
+    A row is tested by its length and its first eight bytes as one word,
+    so most rows are decided without a call or a data-dependent branch
+    (literals longer than eight bytes compare the rest on a prefix hit).
+    ``dense=False`` skips rows already unset without reading them: a string
+    test late in a filter costs in proportion to the rows still kept.
+    ``dense=True`` tests every row and ANDs, with no branch on the mask,
+    which is faster while most rows are still kept.
+    """
+    cdef:
+        Py_ssize_t k = len(literals), i, j
+        const uint8_t* base = &data[0] if data.shape[0] else NULL
+        int64_t row_len, o
+        int64_t limit = <int64_t>data.shape[0] - 8
+        uint8_t hit
+        uint64_t w
+        bint all_short = True
+        int64_t lens[16]
+        uint64_t words[16]
+        uint64_t wmasks[16]
+        const uint8_t* ptrs[16]
+        uint8_t pad[8]
+        Py_ssize_t m
+        bytes b
+        list keep = []
+    if k == 0 or k > 16:
+        raise ValueError("1 to 16 literals")
+    for j in range(k):
+        b = literals[j]
+        keep.append(b)
+        lens[j] = len(b)
+        ptrs[j] = <const uint8_t*><char*>b
+        m = min(lens[j], 8)
+        if lens[j] > 8:
+            all_short = False
+        memset(pad, 0, 8)
+        memcpy(pad, ptrs[j], m)
+        memcpy(&words[j], pad, 8)
+        memset(pad, 0, 8)
+        memset(pad, 0xFF, m)
+        memcpy(&wmasks[j], pad, 8)
+    with nogil:
+        for i in range(start, stop):
+            if not dense and not mask[i]:
+                continue
+            o = offsets[i]
+            row_len = offsets[i + 1] - o
+            hit = 0
+            if o > limit:
+                # fewer than eight bytes left in the buffer: compare plainly
+                for j in range(k):
+                    if row_len == lens[j] and (
+                        row_len == 0
+                        or memcmp(base + o, ptrs[j], <size_t>row_len) == 0
+                    ):
+                        hit = 1
+                        break
+            else:
+                memcpy(&w, base + o, 8)
+                if all_short:
+                    for j in range(k):
+                        hit |= (row_len == lens[j]) & ((w & wmasks[j]) == words[j])
+                else:
+                    for j in range(k):
+                        if (row_len == lens[j]) & ((w & wmasks[j]) == words[j]):
+                            if lens[j] <= 8 or memcmp(
+                                base + o + 8, ptrs[j] + 8, <size_t>(lens[j] - 8)
+                            ) == 0:
+                                hit = 1
+                                break
+            mask[i] &= hit

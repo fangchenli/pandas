@@ -372,3 +372,58 @@ cdef void _run_grouped(
             row = out + a * n_groups
             for g in range(n_groups):
                 row[g] = <double>cnt[g]
+
+
+# ---------------------------------------------------------------------------
+# One-pass range tests: ``lo <= v <= hi`` straight into a boolean mask. As
+# separate comparisons a range costs two passes over the column plus an AND
+# over two row-sized masks; here it is one read and one write (the loops are
+# branch-free, so the compiler vectorizes them).
+# ---------------------------------------------------------------------------
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def range_mask_i8(
+    const cnp.int64_t[::1] vals,
+    Py_ssize_t start,
+    Py_ssize_t end,
+    cnp.int64_t lo,
+    cnp.int64_t hi,
+    cnp.uint8_t[::1] out,
+):
+    """``out[i] = lo <= vals[i] <= hi`` for rows ``start:end``."""
+    cdef Py_ssize_t i
+    with nogil:
+        for i in range(start, end):
+            out[i] = (vals[i] >= lo) & (vals[i] <= hi)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def range_mask_f8(
+    const double[::1] vals,
+    Py_ssize_t start,
+    Py_ssize_t end,
+    double lo,
+    double hi,
+    bint lo_strict,
+    bint hi_strict,
+    cnp.uint8_t[::1] out,
+):
+    """``out[i] = lo <(=) vals[i] <(=) hi`` for rows ``start:end``; NaN is
+    False, as in the separate comparisons."""
+    cdef Py_ssize_t i
+    with nogil:
+        if lo_strict and hi_strict:
+            for i in range(start, end):
+                out[i] = (vals[i] > lo) & (vals[i] < hi)
+        elif lo_strict:
+            for i in range(start, end):
+                out[i] = (vals[i] > lo) & (vals[i] <= hi)
+        elif hi_strict:
+            for i in range(start, end):
+                out[i] = (vals[i] >= lo) & (vals[i] < hi)
+        else:
+            for i in range(start, end):
+                out[i] = (vals[i] >= lo) & (vals[i] <= hi)

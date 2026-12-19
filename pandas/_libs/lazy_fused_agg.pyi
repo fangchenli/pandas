@@ -13,3 +13,21 @@ def fused_filter_aggs(
     start: int,
     end: int,
 ) -> tuple[np.ndarray, int]: ...
+def range_mask_i8(
+    vals: np.ndarray,
+    start: int,
+    end: int,
+    lo: int,
+    hi: int,
+    out: np.ndarray,
+) -> None: ...
+def range_mask_f8(
+    vals: np.ndarray,
+    start: int,
+    end: int,
+    lo: float,
+    hi: float,
+    lo_strict: bool,
+    hi_strict: bool,
+    out: np.ndarray,
+) -> None: ...
