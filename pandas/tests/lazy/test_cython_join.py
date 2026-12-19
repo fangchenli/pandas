@@ -592,3 +592,59 @@ class TestLeftJoinKernel:
         right = pd.DataFrame({"k": np.arange(0, 100, 3), "b": np.ones(34, dtype=bool)})
         calls = self._check(left, right, on="k")
         assert True not in calls
+
+
+class TestDenseAndUniqueProbeKernels:
+    """Fused direct-address build/probe and the single-pass unique probe
+    must give exactly the general kernel's (left-row-major) output."""
+
+    @staticmethod
+    def _reference(left, right):
+        import pandas as pd
+
+        lp, rp = pd.core.reshape.merge.get_join_indexers(
+            [left], [right], how="inner", sort=False
+        )
+        lp = np.arange(len(left)) if lp is None else lp
+        rp = np.arange(len(right)) if rp is None else rp
+        order = np.lexsort((rp, lp))
+        return lp[order].astype(np.int64), rp[order].astype(np.int64)
+
+    @pytest.mark.parametrize("n_left", [0, 1, 1_000, 700_000])
+    def test_dense_join_matches_reference(self, n_left, monkeypatch):
+        import pandas.lazy.backends.numpy.join as nj
+
+        monkeypatch.setattr(nj, "PARALLEL_JOIN_MIN_ROWS", 1_000)
+        rng = np.random.default_rng(5)
+        right = rng.permutation(np.arange(100, 5_100, dtype=np.int64))[:3_000]
+        left = rng.integers(0, 5_300, n_left).astype(np.int64)
+        got = nj._dense_unique_join(left, right, None)
+        exp = self._reference(left, right)
+        tm.assert_numpy_array_equal(got[0], exp[0])
+        tm.assert_numpy_array_equal(got[1], exp[1])
+
+    def test_dense_build_rejects_duplicates(self):
+        from pandas._libs.lazy_join import dense_build_i8
+
+        assert dense_build_i8(np.array([3, 5, 3], dtype=np.int64), 3, 3) is None
+        pos = dense_build_i8(np.array([5, 3], dtype=np.int64), 3, 3)
+        tm.assert_numpy_array_equal(pos, np.array([1, -1, 0], dtype=np.int32))
+
+    @pytest.mark.parametrize("n_left", [1, 10_000, 700_000])
+    def test_unique_probe_matches_reference(self, n_left, monkeypatch):
+        import pandas.lazy.backends.numpy.join as nj
+
+        monkeypatch.setattr(nj, "PARALLEL_JOIN_MIN_ROWS", 1_000)
+        rng = np.random.default_rng(6)
+        # sparse unique keys: too wide for the dense path, so the hash
+        # table is built and the unique single-pass probe runs
+        right = rng.choice(10**12, 5_000, replace=False).astype(np.int64)
+        left = np.where(
+            rng.random(n_left) < 0.5,
+            right[rng.integers(0, len(right), n_left)],
+            rng.integers(0, 10**12, n_left),
+        ).astype(np.int64)
+        got = nj.inner_join_indexers_i8(left, right)
+        exp = self._reference(left, right)
+        tm.assert_numpy_array_equal(got[0], exp[0])
+        tm.assert_numpy_array_equal(got[1], exp[1])

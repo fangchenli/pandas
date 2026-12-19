@@ -26,6 +26,7 @@ textbook structure; see Knuth TAOCP Vol. 3 §6.4.
 cimport cython
 from cython cimport Py_ssize_t
 from libc.stdint cimport (
+    int32_t,
     int64_t,
     uint64_t,
 )
@@ -378,3 +379,120 @@ def join_gather_bucket_rm(
         free(slot_key)
         free(slot_row)
     return cursor
+
+
+# ---------------------------------------------------------------------------
+# Direct-address ("dense") join: a build side with unique keys over a small
+# range is a key -> row position array, and the probe is one bounds check
+# and one load per probe row. Both are fused single passes here; the NumPy
+# formulation they replace made seven passes and five temporaries per chunk.
+# ---------------------------------------------------------------------------
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def dense_build_i8(const int64_t[::1] keys, int64_t kmin, int64_t span):
+    """Position array ``pos[key - kmin] = row`` (int32, -1 = absent).
+
+    Returns ``None`` if a key repeats (the build side is not unique). Every
+    key must lie in ``[kmin, kmin + span)``.
+    """
+    pos = np.full(span, -1, dtype=np.int32)
+    cdef int32_t[::1] p = pos
+    cdef Py_ssize_t i, n = keys.shape[0]
+    cdef int64_t k
+    cdef bint dup = False
+    with nogil:
+        for i in range(n):
+            k = keys[i] - kmin
+            if p[k] != -1:
+                dup = True
+                break
+            p[k] = <int32_t>i
+    if dup:
+        return None
+    return pos
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def dense_probe_chunk(
+    const int64_t[::1] keys,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    const int32_t[::1] pos,
+    int64_t kmin,
+    int64_t[::1] out_left,
+    int64_t[::1] out_right,
+):
+    """Probe rows ``lo:hi`` against ``pos``; write matches (left row, right
+    row) to the start of ``out_left``/``out_right`` in left order and return
+    their count. The outputs need room for ``hi - lo`` matches."""
+    cdef Py_ssize_t i, n_out = 0
+    cdef uint64_t span = <uint64_t>pos.shape[0]
+    cdef uint64_t k
+    cdef int32_t r
+    with nogil:
+        for i in range(lo, hi):
+            k = <uint64_t>(keys[i] - kmin)
+            if k < span:
+                r = pos[k]
+                if r >= 0:
+                    out_left[n_out] = i
+                    out_right[n_out] = r
+                    n_out += 1
+    return n_out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def dense_probe_count(
+    const int64_t[::1] keys,
+    const int32_t[::1] pos,
+    int64_t kmin,
+):
+    """Number of ``keys`` present in ``pos`` (selectivity samples)."""
+    cdef Py_ssize_t i, n_hit = 0
+    cdef uint64_t span = <uint64_t>pos.shape[0]
+    cdef uint64_t k
+    with nogil:
+        for i in range(keys.shape[0]):
+            k = <uint64_t>(keys[i] - kmin)
+            if k < span and pos[k] >= 0:
+                n_hit += 1
+    return n_hit
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def probe_unique_chunk(
+    const int64_t[::1] keys,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    const int64_t[::1] slots,
+    int64_t[::1] out_left,
+    int64_t[::1] out_right,
+):
+    """Single-pass probe of rows ``lo:hi`` against a table built on UNIQUE
+    keys (every group has one row, so a key's group id is its right row).
+
+    Writes (left row, right row) matches to the start of the outputs (room
+    for ``hi - lo``) in left order and returns their count. Replaces the
+    count + fill passes of the general fan-out probe.
+    """
+    cdef uint64_t mask = <uint64_t>(slots.shape[0] // 2 - 1)
+    cdef Py_ssize_t i, j, n_out = 0
+    cdef int64_t key, gid
+    with nogil:
+        for i in range(lo, hi):
+            key = keys[i]
+            j = <Py_ssize_t>(_hash(key) & mask)
+            while True:
+                gid = slots[2 * j + 1]
+                if gid == -1:
+                    break
+                if slots[2 * j] == key:
+                    out_left[n_out] = i
+                    out_right[n_out] = gid
+                    n_out += 1
+                    break
+                j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+    return n_out

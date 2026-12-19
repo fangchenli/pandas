@@ -30,3 +30,30 @@ def probe_fill_chunk(
     out_right: np.ndarray,  # int64_t[::1]
     out_start: int,
 ) -> None: ...
+def dense_build_i8(
+    keys: np.ndarray,  # const int64_t[::1]
+    kmin: int,
+    span: int,
+) -> np.ndarray | None: ...  # int32 positions, None if keys repeat
+def dense_probe_chunk(
+    keys: np.ndarray,  # const int64_t[::1]
+    lo: int,
+    hi: int,
+    pos: np.ndarray,  # const int32_t[::1]
+    kmin: int,
+    out_left: np.ndarray,  # int64_t[::1]
+    out_right: np.ndarray,  # int64_t[::1]
+) -> int: ...
+def dense_probe_count(
+    keys: np.ndarray,  # const int64_t[::1]
+    pos: np.ndarray,  # const int32_t[::1]
+    kmin: int,
+) -> int: ...
+def probe_unique_chunk(
+    keys: np.ndarray,  # const int64_t[::1]
+    lo: int,
+    hi: int,
+    slots: np.ndarray,  # const int64_t[::1]
+    out_left: np.ndarray,  # int64_t[::1]
+    out_right: np.ndarray,  # int64_t[::1]
+) -> int: ...

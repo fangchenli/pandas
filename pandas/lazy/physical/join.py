@@ -91,6 +91,53 @@ def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
     return out
 
 
+def _parallel_take_many(jobs: list) -> list:
+    """``[arr[idx] for arr, idx in jobs]`` as ONE batch of pool tasks.
+
+    Chain steps re-index every base and the final gather takes every
+    payload column; done one array at a time, each mid-sized take ran on
+    one core and the larger ones paid a pool round-trip each. Here NumPy
+    takes are split into ~256K-row pieces and Arrow takes run whole, all
+    on the shared elementwise pool (leaf tasks: nothing waits on the pool
+    from inside it).
+    """
+    total = sum(len(idx) for _, idx in jobs)
+    if total < 500_000 or len(jobs) == 0:
+        return [_take_one(arr, idx) for arr, idx in jobs]
+    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+    pool = _get_elementwise_pool()
+    piece = 262_144
+    outs: list = []
+    tasks = []
+    for j, (arr, idx) in enumerate(jobs):
+        if isinstance(arr, np.ndarray) and isinstance(idx, np.ndarray):
+            out = np.empty(len(idx), dtype=arr.dtype)
+            outs.append(out)
+            tasks.extend((arr, idx, out, lo) for lo in range(0, len(idx), piece))
+        else:
+            outs.append(None)
+            tasks.append((arr, idx, None, j))
+
+    def run(task):
+        arr, idx, out, lo = task
+        if out is None:
+            outs[lo] = _take_one(arr, idx)
+        else:
+            np.take(arr, idx[lo : lo + piece], out=out[lo : lo + piece])
+
+    list(pool.map(run, tasks))
+    return outs
+
+
+def _take_one(arr, idx):
+    if isinstance(arr, np.ndarray):
+        if not isinstance(idx, np.ndarray):
+            idx = selection_to_numpy(idx)
+        return arr.take(idx)
+    return dispatch_kernel("take", get_array_backend(arr), arr, idx)
+
+
 def _dense_membership_keep(left: Any, right: Any, semi: bool) -> np.ndarray | None:
     """Positions of ``left`` whose value is (semi) / is not (anti) in
     ``right``, through a bitmap over ``left``'s value range; None unless
@@ -154,10 +201,11 @@ class _CompositeJoin:
         """One more chain step: re-map every base through ``chain_rows`` and
         append the right side with its own row indices. ``drop_right_keys``
         are shared-name join keys already provided by the left side."""
-        new_indices = [
-            chain_rows if idx is None else _parallel_index(idx, chain_rows)
-            for idx in self.indices
-        ]
+        remap = [i for i, idx in enumerate(self.indices) if idx is not None]
+        taken = _parallel_take_many([(self.indices[i], chain_rows) for i in remap])
+        new_indices = [chain_rows] * len(self.indices)
+        for i, arr in zip(remap, taken, strict=True):
+            new_indices[i] = arr
         new_indices.append(right_idx)
         bases = [*self.bases, right_arrays]
         col_map = dict(self.col_map)
@@ -175,13 +223,26 @@ class _CompositeJoin:
             if names is None
             else {n: b for n, b in self.col_map.items() if n in names}
         )
-        per_base: list[ArrayDict] = []
+        out: ArrayDict = {}
+        jobs = []
+        names = []
         for b, (base, idx) in enumerate(zip(self.bases, self.indices, strict=True)):
-            cols = {n: a for n, a in base.items() if col_map.get(n) == b}
-            per_base.append(
-                cols if idx is None or not cols else take_all_columns(cols, idx)
-            )
-        return {n: per_base[b][n] for n, b in col_map.items()}
+            pa_idx = None
+            for n, a in base.items():
+                if col_map.get(n) != b:
+                    continue
+                if idx is None:
+                    out[n] = a
+                    continue
+                if not isinstance(a, np.ndarray) and isinstance(idx, np.ndarray):
+                    if pa_idx is None:
+                        pa_idx = selection_to_arrow(idx)
+                    jobs.append((a, pa_idx))
+                else:
+                    jobs.append((a, idx))
+                names.append(n)
+        out.update(zip(names, _parallel_take_many(jobs), strict=True))
+        return {n: out[n] for n in col_map}
 
     def n_rows(self) -> int:
         for base, idx in zip(self.bases, self.indices, strict=True):

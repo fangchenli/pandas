@@ -801,8 +801,9 @@ def _dense_unique_join(left_keys, right_keys, max_hit_fraction):
     """Inner join through a key -> row position array, or ``None``.
 
     Applies when the build (right) keys are unique and span a small range.
-    Build is one scatter; the probe is a bounds check plus a gather per
-    chunk, run on threads (NumPy releases the GIL), so output stays
+    Build is one fused scatter with duplicate detection and the probe one
+    fused bounds-check-and-load pass per chunk (``pandas._libs.lazy_join``
+    dense kernels, ``nogil``), run on threads, so output stays
     left-row-major exactly like the hash kernel. Returns ``_BAIL`` when
     the sampled hit rate exceeds ``max_hit_fraction``.
     """
@@ -816,36 +817,28 @@ def _dense_unique_join(left_keys, right_keys, max_hit_fraction):
     )
     if span > limit or n_right >= 2**31 - 1:
         return None
-    rel = right_keys - kmin
-    pos = np.full(span, -1, dtype=np.int32)
-    rows = np.arange(n_right, dtype=np.int32)
-    pos[rel] = rows
-    if n_right > 1 and not np.array_equal(pos[rel], rows):
-        return None  # duplicate build keys: CSR hash table handles fan-out
-    del rel, rows
+    from pandas._libs.lazy_join import (
+        dense_build_i8,
+        dense_probe_chunk,
+        dense_probe_count,
+    )
 
-    uspan = np.uint64(span)
-    ukmin = np.int64(kmin)
+    pos = dense_build_i8(np.ascontiguousarray(right_keys, dtype=np.int64), kmin, span)
+    if pos is None:
+        return None  # duplicate build keys: CSR hash table handles fan-out
+    left_keys = np.ascontiguousarray(left_keys, dtype=np.int64)
 
     def probe(lo, hi):
-        k = left_keys[lo:hi] - ukmin
-        miss = k.view(np.uint64) >= uspan
-        np.putmask(k, miss, 0)
-        hit = pos.take(k)
-        np.putmask(hit, miss, -1)
-        sel = hit >= 0
-        idx = np.flatnonzero(sel)
-        if lo:
-            idx += lo
-        return idx, hit[sel].astype(np.int64)
+        out_l = np.empty(hi - lo, dtype=np.int64)
+        out_r = np.empty(hi - lo, dtype=np.int64)
+        n = dense_probe_chunk(left_keys, lo, hi, pos, kmin, out_l, out_r)
+        return out_l[:n], out_r[:n]
 
     n_left = len(left_keys)
     if max_hit_fraction is not None and n_left > 200_000:
         step = max(1, n_left // 65_536)
         samp = np.ascontiguousarray(left_keys[::step])
-        k = samp - ukmin
-        ok = k.view(np.uint64) < uspan
-        est = np.count_nonzero(pos.take(k[ok]) >= 0) / len(samp)
+        est = dense_probe_count(samp, pos, kmin) / len(samp)
         if est > max_hit_fraction:
             return _BAIL
 
@@ -920,6 +913,35 @@ def inner_join_indexers_i8(
     import os
 
     n_threads = min(8, os.cpu_count() or 1)
+    if len(counts) == len(right_keys):
+        # unique build keys (a primary key): one probe pass, no count pass
+        from pandas._libs.lazy_join import probe_unique_chunk
+
+        lk = np.ascontiguousarray(left_keys, dtype=np.int64)
+
+        def probe_unique(lo, hi):
+            out_l = np.empty(hi - lo, dtype=np.int64)
+            out_r = np.empty(hi - lo, dtype=np.int64)
+            n = probe_unique_chunk(lk, lo, hi, slot_key, out_l, out_r)
+            return out_l[:n], out_r[:n]
+
+        if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
+            return probe_unique(0, n_left)
+        from concurrent.futures import ThreadPoolExecutor
+
+        bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
+        spans = [
+            (int(bounds[i]), int(bounds[i + 1]))
+            for i in range(n_threads)
+            if bounds[i] < bounds[i + 1]
+        ]
+        with ThreadPoolExecutor(len(spans)) as ex:
+            parts = list(ex.map(lambda sp: probe_unique(*sp), spans))
+        return (
+            np.concatenate([p[0] for p in parts]),
+            np.concatenate([p[1] for p in parts]),
+        )
+
     if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
         total = probe_count_chunk(left_keys, 0, n_left, slot_key, slot_gid, counts)
         out_left = np.empty(total, dtype=np.int64)
