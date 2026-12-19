@@ -164,8 +164,13 @@ def _low_optimizer_gates(mp):
     mp.setattr(join_reorder, "_MIN_REORDER_ROWS", 0)
 
 
+def _serial_pipelines(stack):
+    stack.enter_context(pd.option_context("compute.lazy.concurrent_pipelines", False))
+
+
 CONFIGS = {
-    "sequential": lambda mp, st: _sequential(mp),
+    "sequential": lambda mp, st: (_sequential(mp), _serial_pipelines(st)),
+    "serial_pipelines": lambda mp, st: _serial_pipelines(st),
     "tiny_morsels": _tiny_morsels,
     "no_deferral": lambda mp, st: _no_deferral(mp),
     "always_defer": lambda mp, st: _always_defer(mp),
@@ -573,7 +578,13 @@ def _random_query(seed):
 
 # LAZY_DIFF_SEEDS=2000 runs a longer bug hunt locally
 _RANDOM_SEEDS = list(range(int(os.environ.get("LAZY_DIFF_SEEDS", "60"))))
-_RANDOM_CONFIGS = ["sequential", "tiny_morsels", "no_deferral", "all_low"]
+_RANDOM_CONFIGS = [
+    "sequential",
+    "serial_pipelines",
+    "tiny_morsels",
+    "no_deferral",
+    "all_low",
+]
 
 
 @pytest.mark.parametrize("seed", _RANDOM_SEEDS)

@@ -368,112 +368,197 @@ class PipelineCompiler:
 
 
 class PipelineExecutor:
-    """Run a PipelineGraph. M1: single morsel, in graph order.
+    """Run a PipelineGraph.
 
     Children close before parents during compilation, so graph order is
-    topological — every pipeline's source sink is finalized before the
-    pipeline runs.
+    topological: every pipeline's source sink is finalized before the
+    pipeline runs. ``execute`` runs the graph either in that order on one
+    thread, or (parallel-engine phase 1) by walking dependencies from the
+    collect sink and running the independent input subtrees of each
+    multi-input sink (join sides, concat parts) on their own threads.
     """
 
     def execute(self, graph: PipelineGraph, context: ExecutionContext) -> ArrayDict:
-        for pipeline in graph.pipelines:
-            # Pipelines feeding a multi-input sink run in an isolated
-            # sub-context, mirroring how join/concat executed each side
-            # in a clone before; their metadata is captured on the
-            # morsel and replayed by PrecomputedInput inside the node's own
-            # per-side clones, so the node's existing metadata-merge
-            # logic (join: left wins; concat: first wins) is unchanged.
-            isolated = isinstance(pipeline.sink, NodeSink) and pipeline.sink.n_slots > 1
-            ctx = context.clone_for_subplan() if isolated else context
-
-            # M6 / streaming restoration: file-scan-sourced pipelines run
-            # through the nodes' native execute_batches protocol — the
-            # scan's batches are the natural morsels, and embedded limits
-            # terminate the read early (a head(1000) over a multi-file
-            # glob must not read every file). Materializing the scan via
-            # execute() before applying the chain — M1's original shape —
-            # read 4 files completely for 1000 rows (2,788 ms vs 137 ms).
-            if pipeline.source_node is not None and isinstance(
-                pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan)
-            ):
-                node: PhysicalPlan = pipeline.source_node
-                for op in pipeline.operators:
-                    node = with_inputs(op, [node])
-                batches = list(node.execute_batches(ctx))
-                from pandas.lazy.engine.parallel import concat_morsel_results
-
-                if batches:
-                    arrays = concat_morsel_results(batches)
-                else:
-                    # an empty result keeps its columns (a scan filtered to
-                    # nothing, or a limit of 0)
-                    from pandas.lazy.physical.base import empty_schema_arrays
-
-                    arrays = empty_schema_arrays(node.output_schema)
-            else:
-                if pipeline.source_node is not None:
-                    arrays = pipeline.source_node.execute(ctx)
-                else:
-                    assert pipeline.source_sink is not None
-                    arrays = pipeline.source_sink.finalize(ctx)
-
-                # M3: stateless pipelines over in-memory sources run their
-                # operator chain morsel-parallel (engine/parallel.py); the
-                # sequential single-morsel path remains the universal
-                # default.
-                from pandas.lazy.engine.parallel import (
-                    MIN_PARALLEL_ROWS,
-                    pipeline_is_morsel_parallel,
-                    run_morsel_parallel,
-                )
-
-                n_rows = len(next(iter(arrays.values()))) if arrays else 0
-                if n_rows >= MIN_PARALLEL_ROWS and pipeline_is_morsel_parallel(
-                    pipeline
-                ):
-                    # G4: a pipeline feeding an eligible aggregate hands its
-                    # morsels over unconcatenated; the aggregate's streaming
-                    # map/reduce path partial-aggregates them, skipping the
-                    # full-width materialization of the filtered intermediate.
-                    sink_node = (
-                        pipeline.sink.node
-                        if isinstance(pipeline.sink, NodeSink)
-                        and pipeline.sink.n_slots == 1
-                        else None
-                    )
-                    if (
-                        isinstance(sink_node, PhysicalHashAggregate)
-                        and sink_node.can_preaggregate()
-                    ):
-                        batches = run_morsel_parallel(
-                            pipeline, arrays, ctx, n_rows, return_batches=True
-                        )
-                        morsel = Morsel({}, batches=batches)
-                        pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
-                        continue
-                    arrays = run_morsel_parallel(pipeline, arrays, ctx, n_rows)
-                else:
-                    for op in pipeline.operators:
-                        child = op.children()[0]
-                        bound = with_inputs(
-                            op,
-                            [
-                                PrecomputedInput(
-                                    arrays=arrays, schema=child.output_schema
-                                )
-                            ],
-                        )
-                        arrays = bound.execute(ctx)
-
-            morsel = Morsel(arrays)
-            if isolated:
-                morsel.index_names = ctx.index_names
-                morsel.index_is_multi = ctx.index_is_multi
-                morsel.user_set_index = ctx.user_set_index
-            pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
-
+        if _concurrent_pipelines_enabled(graph, context):
+            self._execute_concurrent(graph, context)
+        else:
+            for pipeline in graph.pipelines:
+                self._run_pipeline(pipeline, context)
         assert graph.collect_sink is not None
         return graph.collect_sink.finalize(context)
+
+    def _execute_concurrent(
+        self, graph: PipelineGraph, context: ExecutionContext
+    ) -> None:
+        """Dependency-driven execution with concurrent independent subtrees.
+
+        Each subtree feeding one input of a multi-input sink runs in its
+        own cloned context (index metadata, CSE cache and deferred columns
+        start fresh, as for the isolated pipeline that already fed that
+        input), so concurrent subtrees share no mutable execution state
+        except the shared-subplan cache, which is per-key locked.
+        """
+        import threading
+
+        producers: dict[int, list[Pipeline]] = {}
+        for p in graph.pipelines:
+            producers.setdefault(id(p.sink), []).append(p)
+        done: set[int] = set()
+        done_lock = threading.Lock()
+
+        def run_subtree(p: Pipeline, ctx: ExecutionContext) -> None:
+            if p.source_sink is not None:
+                run_inputs(p.source_sink, ctx)
+            with done_lock:
+                if p.pid in done:
+                    return
+                done.add(p.pid)
+            self._run_pipeline(p, ctx)
+
+        def run_inputs(sink: Sink, ctx: ExecutionContext) -> None:
+            feeders = producers.get(id(sink), [])
+            if len(feeders) <= 1:
+                for f in feeders:
+                    run_subtree(f, ctx)
+                return
+            errors: list[BaseException] = []
+
+            def side(f: Pipeline) -> None:
+                try:
+                    run_subtree(f, ctx.clone_for_subplan())
+                except BaseException as exc:  # re-raised on the caller
+                    errors.append(exc)
+
+            # the first input runs here; the rest on their own threads
+            # (no pool, so a thread never waits on a pool it occupies)
+            threads = [threading.Thread(target=side, args=(f,)) for f in feeders[1:]]
+            for t in threads:
+                t.start()
+            side(feeders[0])
+            for t in threads:
+                t.join()
+            if errors:
+                raise errors[0]
+
+        terminal = [p for p in graph.pipelines if p.sink is graph.collect_sink]
+        for p in terminal:
+            run_subtree(p, context)
+        # anything the walk did not reach (defensive) runs in graph order
+        for p in graph.pipelines:
+            if p.pid not in done:
+                done.add(p.pid)
+                self._run_pipeline(p, context)
+
+    def _run_pipeline(self, pipeline: Pipeline, context: ExecutionContext) -> None:
+        # Pipelines feeding a multi-input sink run in an isolated
+        # sub-context, mirroring how join/concat executed each side
+        # in a clone before; their metadata is captured on the
+        # morsel and replayed by PrecomputedInput inside the node's own
+        # per-side clones, so the node's existing metadata-merge
+        # logic (join: left wins; concat: first wins) is unchanged.
+        isolated = isinstance(pipeline.sink, NodeSink) and pipeline.sink.n_slots > 1
+        ctx = context.clone_for_subplan() if isolated else context
+
+        # M6 / streaming restoration: file-scan-sourced pipelines run
+        # through the nodes' native execute_batches protocol — the
+        # scan's batches are the natural morsels, and embedded limits
+        # terminate the read early (a head(1000) over a multi-file
+        # glob must not read every file). Materializing the scan via
+        # execute() before applying the chain — M1's original shape —
+        # read 4 files completely for 1000 rows (2,788 ms vs 137 ms).
+        if pipeline.source_node is not None and isinstance(
+            pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan)
+        ):
+            node: PhysicalPlan = pipeline.source_node
+            for op in pipeline.operators:
+                node = with_inputs(op, [node])
+            batches = list(node.execute_batches(ctx))
+            from pandas.lazy.engine.parallel import concat_morsel_results
+
+            if batches:
+                arrays = concat_morsel_results(batches)
+            else:
+                # an empty result keeps its columns (a scan filtered to
+                # nothing, or a limit of 0)
+                from pandas.lazy.physical.base import empty_schema_arrays
+
+                arrays = empty_schema_arrays(node.output_schema)
+        else:
+            if pipeline.source_node is not None:
+                arrays = pipeline.source_node.execute(ctx)
+            else:
+                assert pipeline.source_sink is not None
+                arrays = pipeline.source_sink.finalize(ctx)
+
+            # M3: stateless pipelines over in-memory sources run their
+            # operator chain morsel-parallel (engine/parallel.py); the
+            # sequential single-morsel path remains the universal
+            # default.
+            from pandas.lazy.engine.parallel import (
+                MIN_PARALLEL_ROWS,
+                pipeline_is_morsel_parallel,
+                run_morsel_parallel,
+            )
+
+            n_rows = len(next(iter(arrays.values()))) if arrays else 0
+            if n_rows >= MIN_PARALLEL_ROWS and pipeline_is_morsel_parallel(pipeline):
+                # G4: a pipeline feeding an eligible aggregate hands its
+                # morsels over unconcatenated; the aggregate's streaming
+                # map/reduce path partial-aggregates them, skipping the
+                # full-width materialization of the filtered intermediate.
+                sink_node = (
+                    pipeline.sink.node
+                    if isinstance(pipeline.sink, NodeSink)
+                    and pipeline.sink.n_slots == 1
+                    else None
+                )
+                if (
+                    isinstance(sink_node, PhysicalHashAggregate)
+                    and sink_node.can_preaggregate()
+                ):
+                    batches = run_morsel_parallel(
+                        pipeline, arrays, ctx, n_rows, return_batches=True
+                    )
+                    morsel = Morsel({}, batches=batches)
+                    pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
+                    return
+                arrays = run_morsel_parallel(pipeline, arrays, ctx, n_rows)
+            else:
+                for op in pipeline.operators:
+                    child = op.children()[0]
+                    bound = with_inputs(
+                        op,
+                        [PrecomputedInput(arrays=arrays, schema=child.output_schema)],
+                    )
+                    arrays = bound.execute(ctx)
+
+        morsel = Morsel(arrays)
+        if isolated:
+            morsel.index_names = ctx.index_names
+            morsel.index_is_multi = ctx.index_is_multi
+            morsel.user_set_index = ctx.user_set_index
+        pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
+
+
+def _concurrent_pipelines_enabled(
+    graph: PipelineGraph, context: ExecutionContext
+) -> bool:
+    """Run independent pipeline subtrees concurrently? Off for spilling
+    (the spill manager is not thread-safe) and for index preservation
+    (index metadata flows through the shared context)."""
+    try:
+        import pandas as pd
+
+        enabled = pd.get_option("compute.lazy.concurrent_pipelines")
+    except (ImportError, KeyError, OSError):
+        enabled = True
+    return (
+        bool(enabled)
+        and len(graph.pipelines) > 2
+        and not context.preserve_index
+        and context._spill_config is None
+        and context._spill_manager is None
+    )
 
 
 def execute_as_pipelines(plan: PhysicalPlan, context: ExecutionContext) -> ArrayDict:

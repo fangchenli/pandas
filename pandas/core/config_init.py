@@ -117,6 +117,14 @@ lazy_join_reorder_doc = """
     Valid values: True, False
 """
 
+lazy_concurrent_pipelines_doc = """
+: bool
+    Let the lazy engine run independent pipelines concurrently: the input
+    subtrees of a join (or the parts of a concat) execute on their own
+    threads (default True). Disabled automatically when spilling or
+    preserving the index. Valid values: True, False
+"""
+
 
 def _is_positive_int_or_none(value: object) -> None:
     """Validate that a value is None or a strictly positive integer.
@@ -148,6 +156,12 @@ with cf.config_prefix("compute.lazy"):
         "join_reorder",
         True,
         lazy_join_reorder_doc,
+        validator=is_bool,
+    )
+    cf.register_option(
+        "concurrent_pipelines",
+        True,
+        lazy_concurrent_pipelines_doc,
         validator=is_bool,
     )
 
