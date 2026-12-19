@@ -135,6 +135,14 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     parallel Arrow and direct-address group-bys, acero joins only under
     a group-by whose order is unobservable): 1,448 / 53.5 ms vs Polars
     29.2 (1.8x), unchanged within noise.
+  - parallel engine phases 1-2 (concurrent join sides; fused Cython
+    dense and unique-key probes; batched chain gathers; np.take(out=)
+    with mode="clip", whose default buffered and serialized the threaded
+    gathers): 1,356 / 51.6 ms vs Polars 30.8 (1.7x). Join-chain wall over
+    the 22 queries 462 -> 301 ms. Forcing morsel parallelism onto every
+    row-wise pipeline is 1.8x slower overall: the morsel path gathers
+    and concatenates every column per morsel and bypasses deferred
+    selection and conjunct ordering (phase 3: selection-vector morsels).
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k
