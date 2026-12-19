@@ -106,15 +106,9 @@ def _pipeline_output_schema(pipeline: Pipeline) -> Schema | None:
 
 def _expr_is_order_transparent(ir) -> bool:
     """True if evaluating this expression cannot observe row order."""
-    from pandas.lazy.engine.parallel import ORDER_SENSITIVE_FUNCTIONS
+    from pandas.lazy.expr_props import is_order_transparent
 
-    if isinstance(ir, Alias):
-        return _expr_is_order_transparent(ir.arg)
-    if isinstance(ir, Call):
-        if ir.function in ORDER_SENSITIVE_FUNCTIONS:
-            return False
-        return all(_expr_is_order_transparent(a) for a in ir.args)
-    return True
+    return is_order_transparent(ir)
 
 
 def _op_is_order_transparent(op) -> bool:

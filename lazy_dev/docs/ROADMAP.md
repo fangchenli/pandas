@@ -391,7 +391,12 @@ crosses ~0.5x or gains plateau, whichever first.
   item).** **Second increment (completion):** phase 1 now runs inside the
   morsel workers behind a 256k-slice cardinality probe (good reduction →
   worker partials + merge-only sink; poor → plain batches with the
-  one-shot bail). q1 best-yet 436 ms (567 pre-campaign); suite total
+  one-shot bail). *Correction (Dec 2026 morsel review): the worker-side
+  phase-1 path was no longer wired in — the executor passed no
+  `morsel_post` and nothing set `preaggregated` — so the map phase runs
+  on the calling thread after the workers finish. The dead code was
+  removed; worker-side partial aggregation is phase 4 of the
+  parallel-engine plan.* q1 best-yet 436 ms (567 pre-campaign); suite total
   7.5 s; geo-mean steady ~0.41. The G4 gate (q1+q6 ≥1.4x) lands at q1
   1.30x / q6 n/a (global agg, no group key) — the residual
   materialization walls are join-feeding shapes (q21's chain-base
@@ -502,7 +507,8 @@ ops.
 > 0.43x** — campaign start 0.22x, suite 7.5 s vs Polars 4.8 s, all 22
 > validated. 14/22 queries ≥0.4x; q7 0.90x, q22 0.75x, q12 0.68x, q19
 > 0.64x, q21 0.46x (was 0.13x). Landed: G1 (global filter fusion), G2
-> (composite-key packing), G4 (streaming + worker-partial aggregation);
+> (composite-key packing), G4 (streaming aggregation of morsel batches; the worker-partial step was
+> later found unwired and removed, see G4);
 > G3 closed by measurement. The projection overestimated G3 (redirected)
 > and underestimated run-noise; the result sits where the per-phase gates
 > actually delivered. Remaining: G5 (string_view, external) and the

@@ -6,14 +6,23 @@ Pipeline is a source, an ordered chain of streaming operators, and a
 Sink. Pipeline breakers (sort, aggregate, join, distinct, ...) become
 sinks; a sink's finalized output is the source of downstream pipelines.
 
-M1 is deliberately a pure refactor: execution still flows through every
-node's existing ``execute()`` — the compiler only re-routes plumbing.
-Each operator/breaker is applied by swapping its plan input(s) for a
+Execution still flows through every node's existing ``execute()``: each
+operator/breaker is applied by swapping its plan input(s) for a
 ``PrecomputedInput`` adapter holding already-materialized arrays
 (``dataclasses.replace``), so operator logic, context mutations, spill
-behavior, and semantics are byte-identical to the recursive executor.
-The whole input flows as a single morsel; M3 introduces real morsel
-partitioning and worker self-dispatch behind the same abstractions.
+behavior, and semantics match the recursive executor.
+
+Current state (beyond M1):
+
+- ``PipelineExecutor`` runs pipelines one at a time, in dependency order.
+- A pipeline whose operators are all row-wise and which contains a
+  compute-bound kernel runs morsel-parallel (``engine/parallel.py``,
+  M3); everything else flows as a single morsel.
+- Morsel batches feeding an eligible aggregate are handed over
+  unconcatenated (``PrecomputedBatches``, G4) and partial-aggregated by
+  the aggregate's streaming path on the calling thread.
+- Sinks consume whole materialized inputs; there is no incremental
+  per-thread sink state yet.
 """
 
 from __future__ import annotations

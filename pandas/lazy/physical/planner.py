@@ -1394,6 +1394,29 @@ def _mark_deferred_key_gathers(plan) -> None:
         node.deferred_keys = True
 
 
+def _can_defer_selection(fused) -> bool:
+    """A filter's mask may travel past the rest of the pipeline only when
+    every projection (and later predicate) after the first filter is
+    row-wise: a deferred filter evaluates those on the unselected rows
+    too, which changes order-, window- or whole-input-dependent results
+    (shift, ``x - x.mean()``)."""
+    from pandas.lazy.expr_props import is_row_wise
+
+    ops = fused.operations
+    if any(op.op_type == "limit" for op in ops):
+        return False
+    filtered = False
+    for op in ops:
+        if op.op_type == "filter":
+            if filtered and not is_row_wise(op.predicate._ir):
+                return False
+            filtered = True
+        elif filtered and op.op_type == "project":
+            if not all(is_row_wise(e._ir) for e in op.exprs):
+                return False
+    return filtered
+
+
 def _mark_deferred_selections(plan) -> None:
     """Let a filter feeding a grouped aggregate pass its row mask through
     instead of gathering the kept rows: set ``defer_selection`` on each
@@ -1415,7 +1438,6 @@ def _mark_deferred_selections(plan) -> None:
             mat = node.input
             fused = mat.input if isinstance(mat, PhysicalMaterialize) else None
             if isinstance(fused, PhysicalFusedPipeline):
-                ops = {op.op_type for op in fused.operations}
-                if "filter" in ops and "limit" not in ops:
+                if _can_defer_selection(fused):
                     fused.defer_selection = True
         stack.extend(node.children())

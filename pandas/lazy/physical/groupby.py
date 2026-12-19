@@ -2080,9 +2080,10 @@ class PhysicalHashAggregate(PhysicalPlan):
     # =========================================================================
 
     def can_preaggregate(self) -> bool:
-        """True when this aggregation can consume pre-aggregated morsel
-        batches (G4): grouped, every agg expr is a simple mergeable
-        Call(FieldRef) the streaming map/reduce path handles."""
+        """True when this aggregation can consume unconcatenated morsel
+        batches (G4) through its streaming map/reduce path: grouped, every
+        agg expr a simple mergeable Call(FieldRef). The map phase runs on
+        the calling thread after the morsel workers finish."""
         group_cols = [extract_output_name(e) for e in self.group_by]
         if not group_cols:
             return False
@@ -2104,35 +2105,6 @@ class PhysicalHashAggregate(PhysicalPlan):
             self._can_stream_aggregation(specs)
             and self._schema_storage(group_cols, specs) == "arrow"
         )
-
-    def partial_aggregate_batch(self, batch: ArrayDict) -> ArrayDict:
-        """Phase-1 partial aggregation of one morsel (G4 worker-side).
-
-        Same per-batch spec as the streaming map/reduce path (mean emits
-        __sum_/__count_ columns); the sink later merges partials only.
-        """
-        group_cols = [extract_output_name(e) for e in self.group_by]
-        agg_specs: list[tuple[str, str, str]] = []
-        for expr in self.agg_exprs:
-            ir = expr._ir
-            if isinstance(ir, Alias):
-                ir = ir.arg
-            agg_specs.append((extract_output_name(expr), ir.args[0].name, ir.function))
-        batch_specs: list[tuple[str, str, str]] = []
-        for output_name, col_name, agg_func in agg_specs:
-            if agg_func == "mean":
-                batch_specs.append((f"__sum_{output_name}__", col_name, "sum"))
-                batch_specs.append((f"__count_{output_name}__", col_name, "count"))
-            else:
-                batch_specs.append((output_name, col_name, agg_func))
-        table = dispatch_kernel(
-            "group_by",
-            "arrow",
-            self._arrow_batch_table(batch, group_cols, agg_specs),
-            group_cols,
-            batch_specs,
-        )
-        return {name: table.column(name) for name in table.column_names}
 
     def _can_stream_aggregation(self, agg_specs: list[tuple[str, str, str]]) -> bool:
         """
@@ -2165,13 +2137,21 @@ class PhysicalHashAggregate(PhysicalPlan):
         Streaming is planned only for all-Arrow inputs (from the schema); a
         NumPy column here means the schema and the data disagree, so it is
         converted through the ledger, where tests flag it as a defect.
+
+        A deferred filter (``SELECTION_COL``) is applied here, so every
+        streamed batch (file scans, G4 morsel batches) contributes only
+        its selected rows to the map phase.
         """
-        return pa.table(
+        table = pa.table(
             {
                 c: to_arrow(batch[c])
                 for c in self._relevant_columns(group_cols, agg_specs)
             }
         )
+        selection = batch.get(SELECTION_COL)
+        if selection is not None:
+            table = table.filter(pa.array(np.asarray(selection, dtype=bool)))
+        return table
 
     def _execute_streaming_aggregation(
         self,
@@ -2226,20 +2206,6 @@ class PhysicalHashAggregate(PhysicalPlan):
         # Phase 1: Per-batch aggregation
         partial_tables: list[pa.Table] = []
 
-        # G4: morsel workers may have partial-aggregated already — the
-        # incoming batches ARE phase-1 partials (mean already decomposed
-        # into __sum_/__count_); skip straight to the merge.
-        if getattr(self.input, "preaggregated", False):
-            for batch in self.input.execute_batches(context):
-                if not batch:
-                    continue
-                columns = {k: v for k, v in batch.items() if not is_index_col(k)}
-                if columns and len(next(iter(columns.values()))):
-                    partial_tables.append(pa.table(columns))
-            return self._merge_streaming_partials(
-                partial_tables, group_cols, agg_specs, mean_aggs, direct_aggs, context
-            )
-
         for batch in _rebatch_fixed(self.input.execute_batches(context)):
             # Skip empty batches
             first_arr = next(iter(batch.values()))
@@ -2263,9 +2229,12 @@ class PhysicalHashAggregate(PhysicalPlan):
             if (
                 not partial_tables
                 and getattr(self.input, "batches", None) is not None
-                and partial.num_rows * 2 > len(first_arr)
+                and partial.num_rows * 2 > batch_table.num_rows
             ):
                 arrays = self.input.execute(context)
+                # the one-shot path takes a deferred filter's mask as an
+                # explicit selection, never as a data column
+                selection = arrays.pop(SELECTION_COL, None)
                 present = [
                     c
                     for c in self._relevant_columns(group_cols, agg_specs)
@@ -2277,6 +2246,7 @@ class PhysicalHashAggregate(PhysicalPlan):
                     agg_specs,
                     relevant_storage({get_array_backend(arrays[c]) for c in present}),
                     context,
+                    selection,
                 )
             partial_tables.append(partial)
 

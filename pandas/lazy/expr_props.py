@@ -1,0 +1,276 @@
+"""
+Central expression properties for the lazy engine.
+
+Every execution decision that depends on what an expression *is*
+(may it run per morsel? does it observe row order?) goes through this
+module, so a new function or IR node type cannot silently slip past one
+of several hand-rolled walkers.
+
+The classification fails closed: an unknown function name or IR node
+type is treated as neither row-wise nor order-transparent. Adding a new
+row-wise function means listing it in :data:`ROW_WISE_FUNCTIONS`.
+
+Properties
+----------
+row-wise
+    Output row ``i`` depends only on input row ``i``. Safe to evaluate
+    independently on any partition of the rows (morsels, a pre-gathered
+    subset, a prefiltered join chain).
+order-transparent
+    The result does not depend on the order in which rows are fed in,
+    up to the same permutation of the output. Row-wise expressions are
+    order-transparent; so are order-free aggregates such as ``sum``.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pandas.lazy.ir import (
+    Alias,
+    Call,
+    Cast,
+    FieldRef,
+    IRNode,
+    Literal,
+)
+
+# Functions whose output row i depends only on input row i.
+ROW_WISE_FUNCTIONS = frozenset(
+    {
+        # arithmetic
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+        "floor_divide",
+        "modulo",
+        "power",
+        "negate",
+        "abs",
+        "clip",
+        # comparison / logic
+        "equal",
+        "not_equal",
+        "less",
+        "less_equal",
+        "greater",
+        "greater_equal",
+        "between",
+        "and_",
+        "or_",
+        "invert",
+        "isin",
+        "is_in",
+        # nulls / conditionals
+        "is_null",
+        "is_not_null",
+        "fill_null",
+        "coalesce",
+        "case_when",
+        "if_else",
+        # strings
+        "str_capitalize",
+        "str_center",
+        "str_contains",
+        "str_count",
+        "str_endswith",
+        "str_find",
+        "str_get",
+        "str_is_alnum",
+        "str_is_alpha",
+        "str_is_decimal",
+        "str_is_digit",
+        "str_is_lower",
+        "str_is_numeric",
+        "str_is_space",
+        "str_is_title",
+        "str_is_upper",
+        "str_len",
+        "str_ljust",
+        "str_lower",
+        "str_lstrip",
+        "str_match",
+        "str_normalize",
+        "str_pad",
+        "str_repeat",
+        "str_replace",
+        "str_reverse",
+        "str_rjust",
+        "str_rsplit",
+        "str_rstrip",
+        "str_slice",
+        "str_split",
+        "str_startswith",
+        "str_strip",
+        "str_swapcase",
+        "str_title",
+        "str_upper",
+        "str_zfill",
+        # datetimes
+        "dt_ceil",
+        "dt_date",
+        "dt_day",
+        "dt_day_of_week",
+        "dt_day_of_year",
+        "dt_dayofyear",
+        "dt_days_in_month",
+        "dt_floor",
+        "dt_hour",
+        "dt_is_leap_year",
+        "dt_is_month_end",
+        "dt_is_month_start",
+        "dt_is_year_end",
+        "dt_is_year_start",
+        "dt_iso_year",
+        "dt_microsecond",
+        "dt_minute",
+        "dt_month",
+        "dt_nanosecond",
+        "dt_normalize",
+        "dt_quarter",
+        "dt_round",
+        "dt_second",
+        "dt_strftime",
+        "dt_time",
+        "dt_week",
+        "dt_weekday",
+        "dt_year",
+    }
+)
+
+# Aggregates whose value does not depend on input row order. (Floating
+# point sums can differ in the last bits; the engine already accepts
+# that for parallel partial aggregation.)
+ORDER_FREE_AGGREGATES = frozenset(
+    {
+        "sum",
+        "mean",
+        "min",
+        "max",
+        "count",
+        "std",
+        "var",
+        "median",
+        "quantile",
+        "n_unique",
+        "product",
+        "any",
+        "all",
+    }
+)
+
+# Functions known to depend on row order or position. Informational:
+# the classifiers below fail closed on anything not allowlisted, so this
+# set only documents (and lets tests pin) the known order-sensitive
+# vocabulary.
+ORDER_SENSITIVE_FUNCTIONS = frozenset(
+    {
+        "shift",
+        "lag",
+        "lead",
+        "diff",
+        "pct_change",
+        "rank",
+        "dense_rank",
+        "row_number",
+        "row_index",
+        "cum_sum",
+        "cum_max",
+        "cum_min",
+        "cum_prod",
+        "cum_count",
+        "cum_mean",
+        "ffill",
+        "bfill",
+        "interpolate_linear",
+        "first",
+        "last",
+        "rolling_apply",
+        "rolling_argmax",
+        "rolling_argmin",
+        "rolling_corr",
+        "rolling_count",
+        "rolling_cov",
+        "rolling_kurt",
+        "rolling_max",
+        "rolling_mean",
+        "rolling_median",
+        "rolling_min",
+        "rolling_quantile",
+        "rolling_rank",
+        "rolling_skew",
+        "rolling_std",
+        "rolling_sum",
+        "rolling_var",
+    }
+)
+
+_LEAVES = (FieldRef, Literal)
+
+
+def _kwarg_nodes(value: Any):
+    """Yield IR nodes nested anywhere in a Call kwarg value."""
+    if isinstance(value, IRNode):
+        yield value
+    elif isinstance(value, (tuple, list)):
+        for v in value:
+            yield from _kwarg_nodes(v)
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _kwarg_nodes(v)
+
+
+def _call_children(ir: Call):
+    yield from ir.args
+    for v in ir.kwargs.values():
+        yield from _kwarg_nodes(v)
+
+
+def child_nodes(ir: IRNode):
+    """Child IR nodes, or None for an unknown node type."""
+    if isinstance(ir, _LEAVES):
+        return ()
+    if isinstance(ir, (Alias, Cast)):
+        return (ir.arg,)
+    if isinstance(ir, Call):
+        return tuple(_call_children(ir))
+    return None
+
+
+def is_row_wise(ir: Any) -> bool:
+    """
+    True if output row i of ``ir`` depends only on input row i.
+
+    Fails closed: unknown functions, aggregates, window functions and
+    unknown IR node types are not row-wise.
+    """
+    if isinstance(ir, Call):
+        if ir.is_aggregate or ir.function not in ROW_WISE_FUNCTIONS:
+            return False
+    children = child_nodes(ir)
+    if children is None:
+        return False
+    return all(is_row_wise(c) for c in children)
+
+
+def is_order_transparent(ir: Any) -> bool:
+    """
+    True if evaluating ``ir`` cannot observe input row order.
+
+    Row-wise functions and order-free aggregates qualify; ``window``
+    (a grouped broadcast) qualifies when its inner expression and
+    partition keys do. Unknown functions and node types do not.
+    """
+    if isinstance(ir, Call):
+        fn = ir.function
+        if not (
+            fn in ROW_WISE_FUNCTIONS or fn in ORDER_FREE_AGGREGATES or fn == "window"
+        ):
+            return False
+        if ir.is_aggregate and fn not in ORDER_FREE_AGGREGATES:
+            return False
+    children = child_nodes(ir)
+    if children is None:
+        return False
+    return all(is_order_transparent(c) for c in children)

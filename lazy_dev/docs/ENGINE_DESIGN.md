@@ -111,7 +111,10 @@ converted, because conversion only exists as an operator.
 ### Execution: the scheduler
 
 One process-wide worker pool (`min(cores, 8+)` threads — kernels release
-the GIL, so threads suffice; see GIL analysis).
+the GIL, so threads suffice; see GIL analysis). *Status (Dec 2026): not
+built. `run_morsel_parallel` starts fresh threads per call, and the
+group-by, join and Arrow pools are separate; a shared pool with one
+thread budget is phase 5 of the parallel-engine plan.*
 
 **The scheduler is a passive data structure, not a dispatcher thread.**
 This follows HyPer's explicit rejection of a dedicated dispatcher

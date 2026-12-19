@@ -3,17 +3,19 @@ Morsel-parallel pipeline execution (M3, lazy_dev/docs/ENGINE_DESIGN.md).
 
 Stateless pipelines — chains of row-wise filters and projections over
 in-memory sources — partition their input into ~128K-row morsels and run
-the whole operator chain per morsel on a shared worker pool. Workers
+the whole operator chain per morsel on worker threads started per call
+(no shared pool or global thread budget yet). Workers
 self-dispatch by claiming morsel indices from a per-pipeline cursor (the
 passive-dispatcher pattern: no coordinator thread hands out work), and
 results merge in sequence order, preserving the engine's stable row
 order contract.
 
 Safety: a pipeline is morsel-parallelizable only when every operator is
-provably row-wise. Anything order- or whole-input-dependent — limits,
-aggregate expressions (``Call.is_aggregate``), window/positional
-functions (shift, lag, cum_*, rank, row_number) — falls back to the
-single-morsel path, which remains the universal default.
+provably row-wise (``pandas.lazy.expr_props.is_row_wise``, an allowlist
+that fails closed on unknown functions and node types). Anything order-
+or whole-input-dependent — limits, aggregates, window/positional
+functions (shift, diff, pct_change, cum_*, rolling_*, rank) — falls back
+to the single-morsel path, which remains the universal default.
 
 The GIL question was answered empirically before this module was built
 (`lazy_dev/benchmarks/spike_morsel_scaling.py`): NumPy/Arrow kernels release
@@ -30,7 +32,6 @@ from typing import TYPE_CHECKING
 
 from pandas.lazy.cost import get_morsel_size
 from pandas.lazy.ir import (
-    Alias,
     Call,
 )
 from pandas.lazy.physical import (
@@ -52,43 +53,24 @@ if TYPE_CHECKING:
 # by pipeline.py, invisible to this module's linting), breaking every
 # physical collect. Assignments are strip-proof, tests can still
 # monkeypatch this module's globals, and identity with cost.* holds.
-from pandas.lazy import cost as _cost
+from pandas.lazy import (
+    cost as _cost,
+    expr_props as _expr_props,
+)
 
 MORSEL_SIZE = _cost.MORSEL_SIZE
 MIN_PARALLEL_ROWS = _cost.MIN_PARALLEL_ROWS
 MAX_WORKERS = _cost.MAX_WORKERS
 
-# IR functions that are order-dependent: applying them per morsel or
-# feeding them rows in a different order changes results. Shared with
-# the decision layer's order-freeness propagation for acero routing.
-ORDER_SENSITIVE_FUNCTIONS = frozenset(
-    {
-        "shift",
-        "lag",
-        "lead",
-        "rank",
-        "row_number",
-        "cum_sum",
-        "cum_max",
-        "cum_min",
-        "cum_prod",
-        "cum_count",
-    }
-)
+# Expression classification lives in pandas/lazy/expr_props.py and
+# fails closed on unknown functions and node types. Re-exported here
+# for the existing callers (fused conjunct masks, chain prefilters).
+ORDER_SENSITIVE_FUNCTIONS = _expr_props.ORDER_SENSITIVE_FUNCTIONS
 
 
 def _expr_is_morsel_safe(ir) -> bool:
     """True if an expression IR is row-wise (safe to apply per morsel)."""
-
-    if isinstance(ir, Alias):
-        return _expr_is_morsel_safe(ir.arg)
-    if isinstance(ir, Call):
-        if ir.is_aggregate or ir.function in ORDER_SENSITIVE_FUNCTIONS:
-            return False
-        return all(_expr_is_morsel_safe(arg) for arg in ir.args)
-    # FieldRef, Literal, and other leaf nodes are row-wise
-    children = getattr(ir, "args", ())
-    return all(_expr_is_morsel_safe(c) for c in children)
+    return _expr_props.is_row_wise(ir)
 
 
 def _op_is_morsel_safe(op) -> bool:
@@ -125,14 +107,10 @@ _COMPUTE_BOUND_PREFIXES = ("str_",)
 
 
 def _expr_has_compute_bound(ir) -> bool:
-
-    if isinstance(ir, Alias):
-        return _expr_has_compute_bound(ir.arg)
-    if isinstance(ir, Call):
-        if ir.function.startswith(_COMPUTE_BOUND_PREFIXES):
-            return True
-        return any(_expr_has_compute_bound(a) for a in ir.args)
-    return False
+    if isinstance(ir, Call) and ir.function.startswith(_COMPUTE_BOUND_PREFIXES):
+        return True
+    children = _expr_props.child_nodes(ir) or ()
+    return any(_expr_has_compute_bound(c) for c in children)
 
 
 def _morsel_operators(pipeline: Pipeline) -> list:
@@ -252,7 +230,6 @@ def run_morsel_parallel(
     context: ExecutionContext,
     n_rows: int,
     return_batches: bool = False,
-    morsel_post=None,
 ):
     """Run the pipeline's operator chain morsel-parallel over ``arrays``.
 
@@ -261,6 +238,10 @@ def run_morsel_parallel(
     multi-ms kernels in the scaling spike) and runs the entire chain on
     its morsel in a cloned context. Results land in a slot array and
     merge in sequence order.
+
+    Each call starts its own ``min(MAX_WORKERS, cores, n_morsels)``
+    threads; there is no process-wide pool or cross-operator thread
+    budget yet (parallel-engine plan, phase 5).
     """
 
     morsel_size = get_morsel_size()
@@ -286,8 +267,6 @@ def run_morsel_parallel(
                 out = _slice_arrays(arrays, start, end)
                 for apply_op in appliers:
                     out = apply_op(out, ctx)
-                if morsel_post is not None:
-                    out = morsel_post(out, ctx)
                 results[i] = out
             except BaseException as exc:  # propagate to caller
                 errors.append(exc)
@@ -304,7 +283,8 @@ def run_morsel_parallel(
         raise errors[0]
     if return_batches:
         # G4 / streaming aggregation: hand the per-morsel results to the
-        # consumer unconcatenated — an aggregate sink partial-aggregates
-        # them instead of paying a full-width materialization.
+        # consumer unconcatenated — the aggregate's streaming path
+        # partial-aggregates them (on the calling thread, after the
+        # workers finish) instead of paying a full-width materialization.
         return [r for r in results if r]  # type: ignore[list-item]
     return concat_morsel_results(results)  # type: ignore[arg-type]
