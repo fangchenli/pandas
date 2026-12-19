@@ -72,11 +72,22 @@ def _stable_row_order(rows: np.ndarray, n: int) -> np.ndarray:
     return groupsort_indexer(rows.astype(np.intp, copy=False), n)[0]
 
 
+_PARALLEL_INDEX_MIN_ROWS = 1_000_000
+_PARALLEL_INDEX_BIG_SOURCE = 16 << 20  # bytes
+_PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE = 100_000
+
+
 def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
     """``arr[idx]`` for NumPy arrays, split across threads for large ``idx``
     (NumPy's take releases the GIL)."""
     n = len(idx)
-    if n < 1_000_000:
+    # A gather out of a source far larger than the cache is bound by cache
+    # misses, so it pays to split much earlier (320K rows out of 6M: 3.4 ms
+    # on one core).
+    floor = _PARALLEL_INDEX_MIN_ROWS
+    if arr.nbytes >= _PARALLEL_INDEX_BIG_SOURCE:
+        floor = _PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE
+    if n < floor:
         return arr[idx]
     from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
@@ -180,6 +191,12 @@ class _CompositeJoin:
         self.bases = bases  # list[ArrayDict]
         self.indices = indices  # list[np.ndarray | None]
         self.col_map = col_map  # dict[str, int] — column name -> base pos
+        # NumPy columns already gathered for a join key, at this composite's
+        # rows; ``_parent`` is the composite this one extends plus the rows
+        # kept of it, so a key gathered earlier in the chain is re-used by
+        # a small in-cache take instead of a second gather out of the base.
+        self._gathered: dict[str, np.ndarray] = {}
+        self._parent: tuple[_CompositeJoin, np.ndarray] | None = None
 
     @classmethod
     def from_arrays(cls, arrays: ArrayDict) -> _CompositeJoin:
@@ -195,17 +212,37 @@ class _CompositeJoin:
         idx = self.indices[b]
         if idx is None or not isinstance(arr, np.ndarray):
             return arr if idx is None else None
-        return _parallel_index(arr, idx)
+        got = self._cached(name)
+        if got is None:
+            got = self._gathered[name] = _parallel_index(arr, idx)
+        return got
+
+    def _cached(self, name: str):
+        """``name`` at this composite's rows if it (or an ancestor in the
+        chain) already gathered it, else None."""
+        got = self._gathered.get(name)
+        if got is None and self._parent is not None:
+            parent, rows = self._parent
+            if parent.col_map.get(name) == self.col_map.get(name):
+                up = parent._cached(name)
+                if up is not None:
+                    got = up if rows is None else _parallel_index(up, rows)
+                    self._gathered[name] = got
+        return got
 
     def extend(self, chain_rows, right_arrays, right_idx, drop_right_keys):
         """One more chain step: re-map every base through ``chain_rows`` and
         append the right side with its own row indices. ``drop_right_keys``
-        are shared-name join keys already provided by the left side."""
-        remap = [i for i, idx in enumerate(self.indices) if idx is not None]
-        taken = _parallel_take_many([(self.indices[i], chain_rows) for i in remap])
-        new_indices = [chain_rows] * len(self.indices)
-        for i, arr in zip(remap, taken, strict=True):
-            new_indices[i] = arr
+        are shared-name join keys already provided by the left side.
+        ``chain_rows=None`` keeps every chain row in place (identity)."""
+        if chain_rows is None:
+            new_indices = list(self.indices)
+        else:
+            remap = [i for i, idx in enumerate(self.indices) if idx is not None]
+            taken = _parallel_take_many([(self.indices[i], chain_rows) for i in remap])
+            new_indices = [chain_rows] * len(self.indices)
+            for i, arr in zip(remap, taken, strict=True):
+                new_indices[i] = arr
         new_indices.append(right_idx)
         bases = [*self.bases, right_arrays]
         col_map = dict(self.col_map)
@@ -213,7 +250,9 @@ class _CompositeJoin:
         for n in right_arrays:
             if n not in drop_right_keys:
                 col_map[n] = b_right
-        return _CompositeJoin(bases, new_indices, col_map)
+        out = _CompositeJoin(bases, new_indices, col_map)
+        out._parent = (self, chain_rows)
+        return out
 
     def gather(self, names=None) -> ArrayDict:
         """Materialize: one parallel gather per base, columns in merge order
@@ -234,6 +273,13 @@ class _CompositeJoin:
                 if idx is None:
                     out[n] = a
                     continue
+                if isinstance(a, np.ndarray):
+                    # only a column gathered at exactly these rows: walking
+                    # the chain costs a take per step, more than one gather
+                    got = self._gathered.get(n)
+                    if got is not None:
+                        out[n] = got
+                        continue
                 if not isinstance(a, np.ndarray) and isinstance(idx, np.ndarray):
                     if pa_idx is None:
                         pa_idx = selection_to_arrow(idx)
@@ -252,6 +298,10 @@ class _CompositeJoin:
 
     def select_rows(self, keep: np.ndarray) -> None:
         """Keep only the chain rows ``keep`` (ascending positions)."""
+        self._gathered = {
+            n: _parallel_index(a, keep) for n, a in self._gathered.items()
+        }
+        self._parent = None
         self.indices = [
             keep.astype(np.intp, copy=False)
             if idx is None
@@ -817,12 +867,22 @@ class PhysicalHashJoin(PhysicalPlan):
             if swapped is not None:
                 right_idx, chain_rows = swapped
                 return left_comp.extend(chain_rows, right_arrays, right_idx, shared)
+        info: dict = {}
         if dense is not None:
             chain_rows, right_idx = dense
+            info["right_unique"] = True
         elif len(rk64) <= 4 * len(lk64):
             # Natural: build right, probe the chain in row order — preserves
             # pd.merge's cascade order by construction.
-            chain_rows, right_idx = inner_join_indexers_i8(lk64, rk64)
+            chain_rows, right_idx = inner_join_indexers_i8(lk64, rk64, info=info)
+        if info.get("right_unique") and len(chain_rows) == len(lk64):
+            # Unique right keys and every chain row matched: the output is
+            # the chain's rows in order (a fact table against a dimension's
+            # primary key), so nothing is re-mapped and base columns stay
+            # zero-copy.
+            return left_comp.extend(None, right_arrays, right_idx, shared)
+        if dense is not None or len(rk64) <= 4 * len(lk64):
+            pass
         elif preserve_order:
             right_probe, chain_build = inner_join_indexers_i8(rk64, lk64)
             order = _stable_row_order(chain_build, len(lk64))
@@ -1507,6 +1567,10 @@ class PhysicalJoinChain(PhysicalPlan):
     # only for the kept rows (q5's c_nationkey == s_nationkey keeps 1/25).
     # The filter above still runs; on the kept rows it is a no-op.
     prefilter: Any = None
+    # The columns the consumer right above reads, when it is a projection
+    # (set by the planner): the final gather skips the rest - mostly join
+    # keys, which a chain carries for every table (q9: 10 of 16 columns).
+    outputs: frozenset[str] | None = None
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.bases)
@@ -1569,7 +1633,10 @@ class PhysicalJoinChain(PhysicalPlan):
             for d in deferred:
                 b = comp.col_map.pop(d)
                 context.deferred_columns[d] = (comp.bases[b][d], comp.indices[b])
-            return self.steps[-1]._reorder_columns(comp.gather())
+            names = self.outputs
+            if names is not None and not (names and names <= set(comp.col_map)):
+                names = None
+            return self.steps[-1]._reorder_columns(comp.gather(names))
         for d in self.deferred:
             if d in acc:
                 context.deferred_columns[d] = (acc.pop(d), None)

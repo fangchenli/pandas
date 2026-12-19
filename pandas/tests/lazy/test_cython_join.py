@@ -208,6 +208,84 @@ class TestJoinChainComposition:
         c = pd.DataFrame({"k2": np.arange(100), "x": rng.standard_normal(100)})
         self._check(a.lazy().join(b.lazy(), on="k1").join(c.lazy(), on="k2"))
 
+    def test_full_match_steps_then_selective_reusing_a_key(self, rng):
+        # steps where every row matches a unique key keep the chain's rows
+        # in place (no remap); a later selective step and a key column read
+        # by two steps (gathered once, then re-used) must still line up
+        n = 6000
+        a = pd.DataFrame(
+            {
+                "k1": rng.integers(0, 300, n),
+                "k2": rng.integers(0, 80, n),
+                "v": rng.standard_normal(n),
+            }
+        )
+        a = a[a["v"] > -1.0]  # the chain's base keeps a row index
+        b = pd.DataFrame({"k1": np.arange(300), "w": rng.standard_normal(300)})
+        c = pd.DataFrame({"k2": np.arange(80), "x": rng.standard_normal(80)})
+        d = pd.DataFrame(
+            {"j": rng.permutation(300)[:120], "y": rng.standard_normal(120)}
+        )
+        e = pd.DataFrame({"m": np.arange(300), "z": rng.standard_normal(300)})
+        self._check(
+            a.lazy()
+            .join(b.lazy(), on="k1")
+            .join(c.lazy(), on="k2")
+            .join(d.lazy(), left_on="k1", right_on="j")
+            .join(e.lazy(), left_on="k1", right_on="m")
+        )
+
+    def test_chain_under_projection_gathers_only_read_columns(self, rng):
+        from pandas.lazy.physical.join import PhysicalJoinChain
+        from pandas.lazy.physical.planner import PhysicalPlanner
+
+        a = pd.DataFrame(
+            {"k1": rng.integers(0, 300, 4000), "v": rng.standard_normal(4000)}
+        )
+        b = pd.DataFrame(
+            {
+                "k1": np.arange(300),
+                "k2": rng.integers(0, 100, 300),
+                "w": rng.standard_normal(300),
+            }
+        )
+        c = pd.DataFrame({"k2": np.arange(100), "x": rng.standard_normal(100)})
+        plan = (
+            a.lazy()
+            .join(b.lazy(), on="k1")
+            .join(c.lazy(), on="k2")
+            .filter(col("w") > -0.5)
+            .select((col("v") * col("x")).alias("vx"), col("w"))
+        )
+        self._check(plan)
+
+        chains = []
+
+        def walk(node):
+            if isinstance(node, PhysicalJoinChain):
+                chains.append(node)
+            for child in node.children():
+                walk(child)
+
+        walk(PhysicalPlanner().plan(plan._get_optimized_plan()))
+        assert [c.outputs for c in chains] == [frozenset({"v", "x", "w"})]
+
+    def test_dense_join_scratch_reuse(self, rng):
+        # the position array is a re-used scratch buffer: a join after one
+        # with a wider (or narrower) key range must not see its entries
+        import pandas.lazy.backends.numpy.join as nj
+
+        for hi in (50_000, 500, 20_000, 60_000):
+            right = rng.permutation(np.arange(hi, dtype=np.int64))[: hi // 2]
+            left = rng.integers(0, hi + 50, 3_000).astype(np.int64)
+            got = nj._dense_unique_join(left, right, None)
+            lookup = pd.Series(np.arange(len(right)), index=right)
+            hit = np.flatnonzero(np.isin(left, right))
+            tm.assert_numpy_array_equal(got[0], hit.astype(np.int64))
+            tm.assert_numpy_array_equal(
+                got[1], lookup.loc[left[hit]].to_numpy().astype(np.int64)
+            )
+
     def test_chain_with_duplicate_keys(self, rng):
         a = pd.DataFrame(
             {"k1": rng.integers(0, 300, 4000), "v": rng.standard_normal(4000)}
@@ -642,10 +720,10 @@ class TestDenseAndUniqueProbeKernels:
         keys = keys.astype(np.int64)
         if dup:
             keys[-1] = keys[4_000]
-        got = nj._dense_build(keys, 50, 20_000)
-        if dup:
-            assert got is None
-        else:
+        got = np.empty(20_000, dtype=np.int32)
+        ok = nj._dense_build(keys, 50, got)
+        assert ok == (not dup)
+        if not dup:
             tm.assert_numpy_array_equal(got, dense_build_i8(keys, 50, 20_000))
 
     @pytest.mark.parametrize("n_left", [1, 10_000, 700_000])

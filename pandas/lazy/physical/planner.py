@@ -204,6 +204,7 @@ class PhysicalPlanner:
         _mark_deferred_selections(physical_plan)
         _mark_deferred_key_gathers(physical_plan)
         _mark_chain_prefilters(physical_plan)
+        _mark_chain_outputs(physical_plan)
 
         # PhysicalCachedSubplan is childless (the pipeline compiler must
         # treat it as a source), so the tree-walking post-passes above never
@@ -221,6 +222,7 @@ class PhysicalPlanner:
             _mark_deferred_selections(wrapper.inner)
             _mark_deferred_key_gathers(wrapper.inner)
             _mark_chain_prefilters(wrapper.inner)
+            _mark_chain_outputs(wrapper.inner)
 
         return physical_plan
 
@@ -1327,6 +1329,60 @@ def _mark_chain_prefilters(plan) -> None:
         if not get_referenced_columns(pred) <= set(chain.schema.names):
             continue
         node.input = dataclasses.replace(chain, prefilter=pred)
+
+
+def _mark_chain_outputs(plan) -> None:
+    """Tell a join chain which columns the projection right above it reads
+    (``PhysicalJoinChain.outputs``), so its final gather skips the others.
+    Applies under a ``PhysicalProject``, or a fused pipeline whose
+    operations reach a projection (filters before it add their columns);
+    any other consumer keeps every column."""
+    import dataclasses
+
+    from pandas.lazy.optimize.utils import get_referenced_columns
+    from pandas.lazy.physical.fused import PhysicalFusedPipeline
+    from pandas.lazy.physical.join import PhysicalJoinChain
+    from pandas.lazy.physical.project_filter import PhysicalProject
+
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(node.children())
+        chain = getattr(node, "input", None)
+        if not isinstance(chain, PhysicalJoinChain) or chain.outputs is not None:
+            continue
+        needed: set[str] = set()
+        try:
+            if isinstance(node, PhysicalProject):
+                for e in node.exprs:
+                    needed |= get_referenced_columns(e)
+            elif isinstance(node, PhysicalFusedPipeline):
+                projected = False
+                for op in node.operations:
+                    if op.op_type == "filter" and op.predicate is not None:
+                        needed |= get_referenced_columns(op.predicate)
+                    elif op.op_type == "project" and op.exprs:
+                        for e in op.exprs:
+                            needed |= get_referenced_columns(e)
+                        projected = True
+                        break
+                    else:
+                        break
+                if not projected:
+                    continue
+            else:
+                continue
+        except Exception:
+            continue  # an expression the walker cannot read: keep everything
+        if chain.prefilter is not None:
+            needed |= get_referenced_columns(chain.prefilter)
+        if not needed or not needed <= set(chain.schema.names):
+            continue
+        node.input = dataclasses.replace(chain, outputs=frozenset(needed))
 
 
 def _mark_deferred_key_gathers(plan) -> None:

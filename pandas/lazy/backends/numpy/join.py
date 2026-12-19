@@ -8,6 +8,8 @@ Uses vectorized factorize-based composite key creation for performance.
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 
 from pandas.lazy.backends import (
@@ -797,32 +799,78 @@ _DENSE_JOIN_MAX_SLOTS = 1 << 28
 _BAIL = object()
 
 
-def _dense_build(keys, kmin, span):
-    """``dense_build_i8``, split by slot range across threads for large
-    builds (each thread fills and scatters only its own slots; a serial
-    build of 1.3M keys into a 6M-slot array is ~5 ms). None on a repeated
-    key."""
+_JOIN_POOL = None
+
+
+def _join_pool():
+    """One persistent pool for the join kernels' chunk tasks (all leaf
+    tasks: nothing waits on this pool from inside it). A pool per call
+    cost ~1 ms of thread start-up for each build and probe."""
+    global _JOIN_POOL
+    if _JOIN_POOL is None:
+        import os
+        from concurrent.futures import ThreadPoolExecutor
+
+        _JOIN_POOL = ThreadPoolExecutor(
+            min(8, os.cpu_count() or 1), thread_name_prefix="lazy-join"
+        )
+    return _JOIN_POOL
+
+
+# Position arrays are scratch: built, probed and dropped inside one join.
+# A fresh 24 MB array (TPC-H order keys) is page-faulted in on every join,
+# ~5 ms of kernel time, so up to two are kept for the next join.
+_POS_SCRATCH: list = []
+_POS_SCRATCH_LOCK = threading.Lock()
+_POS_SCRATCH_MAX_SLOTS = 1 << 24  # 64 MB of int32 each
+
+
+def _take_pos(span):
+    with _POS_SCRATCH_LOCK:
+        for i, buf in enumerate(_POS_SCRATCH):
+            if len(buf) >= span:
+                return _POS_SCRATCH.pop(i)
+    return np.empty(span, dtype=np.int32)
+
+
+def _give_pos(buf):
+    if len(buf) > _POS_SCRATCH_MAX_SLOTS:
+        return
+    with _POS_SCRATCH_LOCK:
+        if len(_POS_SCRATCH) < 2:
+            _POS_SCRATCH.append(buf)
+            return
+        i = min(range(2), key=lambda j: len(_POS_SCRATCH[j]))
+        if len(_POS_SCRATCH[i]) < len(buf):
+            _POS_SCRATCH[i] = buf
+
+
+def _dense_build(keys, kmin, pos):
+    """Fill ``pos[key - kmin] = row`` (-1 = absent) for a build side whose
+    keys all lie in ``[kmin, kmin + len(pos))``; False on a repeated key.
+    Large builds are split by slot range across threads (each thread fills
+    and scatters only its own slots; a serial build of 1.3M keys into a
+    6M-slot array is ~5 ms)."""
     import os
 
-    from pandas._libs.lazy_join import dense_build_i8, dense_build_range_i8
+    from pandas._libs.lazy_join import dense_build_range_i8
 
+    span = len(pos)
     n_threads = min(8, os.cpu_count() or 1)
     if len(keys) < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
-        return dense_build_i8(keys, kmin, span)
-    from concurrent.futures import ThreadPoolExecutor
+        return not dense_build_range_i8(keys, kmin, 0, span, pos)
 
-    pos = np.empty(span, dtype=np.int32)
     bounds = np.linspace(0, span, n_threads + 1).astype(np.int64)
     ranges = [
         (int(bounds[i]), int(bounds[i + 1]))
         for i in range(n_threads)
         if bounds[i] < bounds[i + 1]
     ]
-    with ThreadPoolExecutor(len(ranges)) as ex:
-        dups = list(
-            ex.map(lambda r: dense_build_range_i8(keys, kmin, r[0], r[1], pos), ranges)
-        )
-    return None if any(dups) else pos
+    ex = _join_pool()
+    dups = list(
+        ex.map(lambda r: dense_build_range_i8(keys, kmin, r[0], r[1], pos), ranges)
+    )
+    return not any(dups)
 
 
 def _dense_unique_join(left_keys, right_keys, max_hit_fraction):
@@ -845,14 +893,26 @@ def _dense_unique_join(left_keys, right_keys, max_hit_fraction):
     )
     if span > limit or n_right >= 2**31 - 1:
         return None
+    scratch = _take_pos(span)
+    try:
+        pos = scratch[:span]
+        if not _dense_build(
+            np.ascontiguousarray(right_keys, dtype=np.int64), kmin, pos
+        ):
+            return None  # duplicate build keys: CSR hash table handles fan-out
+        return _dense_probe(left_keys, pos, kmin, max_hit_fraction)
+    finally:
+        _give_pos(scratch)
+
+
+def _dense_probe(left_keys, pos, kmin, max_hit_fraction):
+    """Probe ``left_keys`` against a built position array (see
+    ``_dense_unique_join``)."""
     from pandas._libs.lazy_join import (
         dense_probe_chunk,
         dense_probe_count,
     )
 
-    pos = _dense_build(np.ascontiguousarray(right_keys, dtype=np.int64), kmin, span)
-    if pos is None:
-        return None  # duplicate build keys: CSR hash table handles fan-out
     left_keys = np.ascontiguousarray(left_keys, dtype=np.int64)
 
     def probe(lo, hi):
@@ -875,17 +935,15 @@ def _dense_unique_join(left_keys, right_keys, max_hit_fraction):
     if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
         return probe(0, n_left)
 
-    from concurrent.futures import ThreadPoolExecutor
-
     bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
     spans = [
         (int(bounds[i]), int(bounds[i + 1]))
         for i in range(n_threads)
         if bounds[i] < bounds[i + 1]
     ]
-    with ThreadPoolExecutor(len(spans)) as ex:
-        parts = list(ex.map(lambda s: probe(*s), spans))
-        return _parallel_concat_pairs(parts, ex)
+    ex = _join_pool()
+    parts = list(ex.map(lambda s: probe(*s), spans))
+    return _parallel_concat_pairs(parts, ex)
 
 
 def _parallel_concat_pairs(parts, ex):
@@ -910,8 +968,12 @@ def inner_join_indexers_i8(
     left_keys: np.ndarray,
     right_keys: np.ndarray,
     max_hit_fraction: float | None = None,
+    info: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """``(left_idx, right_idx)`` for an inner join on int64 keys.
+
+    ``info``, when given, gets ``right_unique=True`` if the right keys were
+    found unique (each left row then appears at most once in the output).
 
     Exactly ``pd.merge``'s inner row order: the Cython kernel builds a
     CSR-grouped hash table on the RIGHT side and probes the LEFT in row
@@ -935,6 +997,8 @@ def inner_join_indexers_i8(
 
     dense = _dense_unique_join(left_keys, right_keys, max_hit_fraction)
     if dense is not None:
+        if info is not None and dense is not _BAIL:
+            info["right_unique"] = True
         return None if dense is _BAIL else dense
 
     slot_key, slot_gid, counts, offsets, group_rows = build_join_table_i8(right_keys)
@@ -959,6 +1023,8 @@ def inner_join_indexers_i8(
         # unique build keys (a primary key): one probe pass, no count pass
         from pandas._libs.lazy_join import probe_unique_chunk
 
+        if info is not None:
+            info["right_unique"] = True
         lk = np.ascontiguousarray(left_keys, dtype=np.int64)
 
         def probe_unique(lo, hi):
@@ -969,7 +1035,6 @@ def inner_join_indexers_i8(
 
         if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
             return probe_unique(0, n_left)
-        from concurrent.futures import ThreadPoolExecutor
 
         bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
         spans = [
@@ -977,9 +1042,9 @@ def inner_join_indexers_i8(
             for i in range(n_threads)
             if bounds[i] < bounds[i + 1]
         ]
-        with ThreadPoolExecutor(len(spans)) as ex:
-            parts = list(ex.map(lambda sp: probe_unique(*sp), spans))
-            return _parallel_concat_pairs(parts, ex)
+        ex = _join_pool()
+        parts = list(ex.map(lambda sp: probe_unique(*sp), spans))
+        return _parallel_concat_pairs(parts, ex)
 
     if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
         total = probe_count_chunk(left_keys, 0, n_left, slot_key, slot_gid, counts)
@@ -1000,44 +1065,42 @@ def inner_join_indexers_i8(
         )
         return out_left, out_right
 
-    from concurrent.futures import ThreadPoolExecutor
-
     bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
     spans = [
         (int(bounds[i]), int(bounds[i + 1]))
         for i in range(n_threads)
         if bounds[i] < bounds[i + 1]
     ]
-    with ThreadPoolExecutor(len(spans)) as ex:
-        chunk_counts = list(
-            ex.map(
-                lambda s: probe_count_chunk(
-                    left_keys, s[0], s[1], slot_key, slot_gid, counts
-                ),
-                spans,
-            )
+    ex = _join_pool()
+    chunk_counts = list(
+        ex.map(
+            lambda s: probe_count_chunk(
+                left_keys, s[0], s[1], slot_key, slot_gid, counts
+            ),
+            spans,
         )
-        starts = np.concatenate(([0], np.cumsum(chunk_counts)))
-        out_left = np.empty(int(starts[-1]), dtype=np.int64)
-        out_right = np.empty(int(starts[-1]), dtype=np.int64)
-        list(
-            ex.map(
-                lambda sa: probe_fill_chunk(
-                    left_keys,
-                    sa[0][0],
-                    sa[0][1],
-                    slot_key,
-                    slot_gid,
-                    counts,
-                    offsets,
-                    group_rows,
-                    out_left,
-                    out_right,
-                    sa[1],
-                ),
-                zip(spans, (int(s) for s in starts[:-1]), strict=False),
-            )
+    )
+    starts = np.concatenate(([0], np.cumsum(chunk_counts)))
+    out_left = np.empty(int(starts[-1]), dtype=np.int64)
+    out_right = np.empty(int(starts[-1]), dtype=np.int64)
+    list(
+        ex.map(
+            lambda sa: probe_fill_chunk(
+                left_keys,
+                sa[0][0],
+                sa[0][1],
+                slot_key,
+                slot_gid,
+                counts,
+                offsets,
+                group_rows,
+                out_left,
+                out_right,
+                sa[1],
+            ),
+            zip(spans, (int(s) for s in starts[:-1]), strict=False),
         )
+    )
     return out_left, out_right
 
 
