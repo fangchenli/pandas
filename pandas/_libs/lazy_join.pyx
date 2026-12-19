@@ -414,6 +414,37 @@ def dense_build_i8(const int64_t[::1] keys, int64_t kmin, int64_t span):
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def dense_build_range_i8(
+    const int64_t[::1] keys,
+    int64_t kmin,
+    int64_t lo,
+    int64_t hi,
+    int32_t[::1] pos,
+):
+    """The ``[lo, hi)`` slot range of ``dense_build_i8``'s position array:
+    fill it with -1, then scatter every key whose slot lies in it. Each key
+    has one slot, so threads on disjoint ranges share ``pos`` safely and
+    duplicates are still caught. Returns True on a repeated key."""
+    cdef Py_ssize_t i, n = keys.shape[0]
+    cdef uint64_t k
+    cdef uint64_t width = <uint64_t>(hi - lo)
+    cdef int64_t off = kmin + lo
+    cdef bint dup = False
+    with nogil:
+        for i in range(lo, hi):
+            pos[i] = -1
+        for i in range(n):
+            k = <uint64_t>(keys[i] - off)
+            if k < width:
+                if pos[lo + k] != -1:
+                    dup = True
+                    break
+                pos[lo + k] = <int32_t>i
+    return dup
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def dense_probe_chunk(
     const int64_t[::1] keys,
     Py_ssize_t lo,

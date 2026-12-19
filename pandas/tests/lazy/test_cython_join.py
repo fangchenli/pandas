@@ -630,6 +630,24 @@ class TestDenseAndUniqueProbeKernels:
         pos = dense_build_i8(np.array([5, 3], dtype=np.int64), 3, 3)
         tm.assert_numpy_array_equal(pos, np.array([1, -1, 0], dtype=np.int32))
 
+    @pytest.mark.parametrize("dup", [False, True])
+    def test_parallel_dense_build_matches_serial(self, dup, monkeypatch):
+        # slot-range split: same array as the serial build, and a repeated
+        # key is caught whichever thread's range it falls in
+        import pandas.lazy.backends.numpy.join as nj
+        from pandas._libs.lazy_join import dense_build_i8
+
+        monkeypatch.setattr(nj, "PARALLEL_JOIN_MIN_ROWS", 100)
+        keys = np.random.default_rng(7).permutation(np.arange(50, 20_050))[:9_000]
+        keys = keys.astype(np.int64)
+        if dup:
+            keys[-1] = keys[4_000]
+        got = nj._dense_build(keys, 50, 20_000)
+        if dup:
+            assert got is None
+        else:
+            tm.assert_numpy_array_equal(got, dense_build_i8(keys, 50, 20_000))
+
     @pytest.mark.parametrize("n_left", [1, 10_000, 700_000])
     def test_unique_probe_matches_reference(self, n_left, monkeypatch):
         import pandas.lazy.backends.numpy.join as nj

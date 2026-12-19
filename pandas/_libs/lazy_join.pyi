@@ -35,6 +35,13 @@ def dense_build_i8(
     kmin: int,
     span: int,
 ) -> np.ndarray | None: ...  # int32 positions, None if keys repeat
+def dense_build_range_i8(
+    keys: np.ndarray,
+    kmin: int,
+    lo: int,
+    hi: int,
+    pos: np.ndarray,
+) -> bool: ...
 def dense_probe_chunk(
     keys: np.ndarray,  # const int64_t[::1]
     lo: int,

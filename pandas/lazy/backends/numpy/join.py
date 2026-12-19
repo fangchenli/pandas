@@ -797,6 +797,34 @@ _DENSE_JOIN_MAX_SLOTS = 1 << 28
 _BAIL = object()
 
 
+def _dense_build(keys, kmin, span):
+    """``dense_build_i8``, split by slot range across threads for large
+    builds (each thread fills and scatters only its own slots; a serial
+    build of 1.3M keys into a 6M-slot array is ~5 ms). None on a repeated
+    key."""
+    import os
+
+    from pandas._libs.lazy_join import dense_build_i8, dense_build_range_i8
+
+    n_threads = min(8, os.cpu_count() or 1)
+    if len(keys) < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
+        return dense_build_i8(keys, kmin, span)
+    from concurrent.futures import ThreadPoolExecutor
+
+    pos = np.empty(span, dtype=np.int32)
+    bounds = np.linspace(0, span, n_threads + 1).astype(np.int64)
+    ranges = [
+        (int(bounds[i]), int(bounds[i + 1]))
+        for i in range(n_threads)
+        if bounds[i] < bounds[i + 1]
+    ]
+    with ThreadPoolExecutor(len(ranges)) as ex:
+        dups = list(
+            ex.map(lambda r: dense_build_range_i8(keys, kmin, r[0], r[1], pos), ranges)
+        )
+    return None if any(dups) else pos
+
+
 def _dense_unique_join(left_keys, right_keys, max_hit_fraction):
     """Inner join through a key -> row position array, or ``None``.
 
@@ -818,12 +846,11 @@ def _dense_unique_join(left_keys, right_keys, max_hit_fraction):
     if span > limit or n_right >= 2**31 - 1:
         return None
     from pandas._libs.lazy_join import (
-        dense_build_i8,
         dense_probe_chunk,
         dense_probe_count,
     )
 
-    pos = dense_build_i8(np.ascontiguousarray(right_keys, dtype=np.int64), kmin, span)
+    pos = _dense_build(np.ascontiguousarray(right_keys, dtype=np.int64), kmin, span)
     if pos is None:
         return None  # duplicate build keys: CSR hash table handles fan-out
     left_keys = np.ascontiguousarray(left_keys, dtype=np.int64)
@@ -858,10 +885,25 @@ def _dense_unique_join(left_keys, right_keys, max_hit_fraction):
     ]
     with ThreadPoolExecutor(len(spans)) as ex:
         parts = list(ex.map(lambda s: probe(*s), spans))
-    return (
-        np.concatenate([p[0] for p in parts]),
-        np.concatenate([p[1] for p in parts]),
-    )
+        return _parallel_concat_pairs(parts, ex)
+
+
+def _parallel_concat_pairs(parts, ex):
+    """``(concat(lefts), concat(rights))`` of per-chunk ``(left, right)``
+    index pairs, each chunk copied into its slice on ``ex``'s threads (a
+    serial concatenate of two multi-million-row outputs costs 3-5 ms)."""
+    sizes = [len(p[0]) for p in parts]
+    offs = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+    out_l = np.empty(int(offs[-1]), dtype=np.int64)
+    out_r = np.empty(int(offs[-1]), dtype=np.int64)
+
+    def copy(i):
+        lo, hi = int(offs[i]), int(offs[i + 1])
+        out_l[lo:hi] = parts[i][0]
+        out_r[lo:hi] = parts[i][1]
+
+    list(ex.map(copy, range(len(parts))))
+    return out_l, out_r
 
 
 def inner_join_indexers_i8(
@@ -937,10 +979,7 @@ def inner_join_indexers_i8(
         ]
         with ThreadPoolExecutor(len(spans)) as ex:
             parts = list(ex.map(lambda sp: probe_unique(*sp), spans))
-        return (
-            np.concatenate([p[0] for p in parts]),
-            np.concatenate([p[1] for p in parts]),
-        )
+            return _parallel_concat_pairs(parts, ex)
 
     if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
         total = probe_count_chunk(left_keys, 0, n_left, slot_key, slot_gid, counts)
