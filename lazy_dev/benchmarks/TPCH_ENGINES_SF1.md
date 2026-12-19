@@ -6,37 +6,37 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 65.6 | 54.6 | 69.9 | 74.2 |
-| q2 | 48.0 | 34.3 | 13.3 | 24.4 |
-| q3 | 71.7 | 34.9 | 30.1 | 31.0 |
-| q4 | 54.1 | 18.4 | 26.4 | 36.2 |
-| q5 | 67.7 | 39.1 | 29.1 | 29.5 |
-| q6 | 21.3 | 8.3 | 10.9 | 17.5 |
-| q7 | 89.0 | 62.6 | 30.6 | 41.2 |
-| q8 | 62.1 | 31.2 | 27.5 | 30.4 |
-| q9 | 98.9 | 75.4 | 74.4 | 56.1 |
-| q10 | 91.6 | 43.9 | 64.4 | 112.4 |
-| q11 | 29.8 | 16.3 | 11.6 | 7.7 |
-| q12 | 78.5 | 31.6 | 26.2 | 56.1 |
-| q13 | 101.8 | 56.7 | 65.8 | 42.2 |
-| q14 | 36.0 | 12.4 | 24.6 | 20.6 |
-| q15 | 47.5 | 16.0 | 18.6 | 24.4 |
-| q16 | 53.2 | 19.3 | 33.2 | 27.3 |
-| q17 | 42.2 | 109.3 | 28.9 | 47.8 |
-| q18 | 63.2 | 91.7 | 59.3 | 59.4 |
-| q19 | 94.4 | 37.4 | 42.8 | 54.9 |
-| q20 | 40.1 | 42.7 | 25.3 | 63.0 |
-| q21 | 157.7 | 241.6 | 60.8 | 105.2 |
-| q22 | 26.0 | 24.2 | 29.2 | 11.4 |
+| q1 | 51.6 | 41.4 | 53.0 | 50.8 |
+| q2 | 35.4 | 28.7 | 9.8 | 18.2 |
+| q3 | 53.0 | 26.2 | 22.6 | 25.6 |
+| q4 | 38.0 | 14.0 | 18.6 | 24.1 |
+| q5 | 43.0 | 39.2 | 27.9 | 24.8 |
+| q6 | 16.0 | 6.8 | 9.5 | 15.5 |
+| q7 | 78.7 | 60.3 | 26.5 | 34.1 |
+| q8 | 45.9 | 21.9 | 23.5 | 24.3 |
+| q9 | 65.2 | 55.4 | 64.7 | 46.1 |
+| q10 | 71.1 | 32.6 | 56.7 | 78.9 |
+| q11 | 15.9 | 9.8 | 6.4 | 4.7 |
+| q12 | 43.7 | 25.9 | 21.8 | 49.1 |
+| q13 | 83.7 | 38.0 | 52.4 | 33.2 |
+| q14 | 30.6 | 10.0 | 20.5 | 18.4 |
+| q15 | 35.6 | 12.9 | 14.2 | 20.9 |
+| q16 | 45.8 | 15.8 | 26.4 | 20.4 |
+| q17 | 22.3 | 62.7 | 19.3 | 34.7 |
+| q18 | 55.1 | 76.1 | 58.0 | 57.3 |
+| q19 | 44.1 | 38.2 | 38.9 | 52.0 |
+| q20 | 35.7 | 37.9 | 21.2 | 57.6 |
+| q21 | 141.6 | 225.7 | 53.1 | 103.8 |
+| q22 | 27.2 | 20.0 | 24.5 | 9.0 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 1440.5 | 58.6 | 1.00x |
-| Polars | 1101.6 | 36.7 | 1.60x |
-| DuckDB | 803.1 | 31.5 | 1.86x |
-| GooseDB | 973.0 | 36.6 | 1.60x |
+| lazy pandas | 1079.1 | 43.1 | 1.00x |
+| Polars | 899.4 | 29.2 | 1.48x |
+| DuckDB | 669.5 | 25.5 | 1.69x |
+| GooseDB | 803.7 | 29.5 | 1.46x |
 
 ## Notes
 
@@ -154,6 +154,26 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     ms). 1,441 / 58.6 ms vs Polars 36.7 (1.6x). The machine was ~20%
     slower than in the previous rounds (Polars 30.8 -> 36.7 ms), so
     compare ratios: 1.7x -> 1.6x (three runs: 1.54, 1.63, 1.60).
+  - join-chain and filter round. Chains: a step whose right keys are
+    unique and that matches every chain row keeps the rows in place (no
+    index remap, base columns stay zero-copy); the final gather takes
+    only the columns the projection above reads (q9: 6 of 16); key
+    columns are cached along the chain; join kernels share one thread
+    pool; the dense join's position array is a re-used scratch buffer (a
+    fresh 24 MB array was page-faulted in per join, ~5 ms). Join-chain
+    wall over the 22 queries 314 -> ~220 ms. Filters: a lower and an
+    upper bound on one column run in one pass, an OR of overlapping
+    ranges is the range it covers (q19), string ==/isin against literals
+    reads only the rows still kept, and kept-row gathers out of large
+    columns run in parallel (q19's lineitem filter 66 -> 41 ms, q12's
+    44 -> 27 ms). 1,079 / 43.1 ms vs Polars 29.2 (1.5x; a second run
+    1,099 / 44.4 vs 31.9, 1.4x). Tried and dropped: a merge join for
+    pre-sorted keys (no faster than the dense probe: both are bound by
+    writing the output), block-wise filter evaluation through the Python
+    evaluator (per-call overhead), glibc malloc retention settings (no
+    change). String tests over all of lineitem stay memory-bound: Arrow
+    large_string offsets are 8 bytes a row, more than the data itself;
+    dictionary-encoding low-cardinality strings is the remaining lever.
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k
