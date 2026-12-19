@@ -489,6 +489,52 @@ class TestDirectAddressGroupBy:
             got.column("mean").to_numpy(), want.column("mean").to_numpy(), rtol=1e-9
         )
 
+    def test_selection_matches_filtered_eager(self):
+        # A deferred filter's mask: unselected rows go to a sentinel bin, and
+        # groups come out in first appearance over the selected rows only.
+        import numpy as np
+
+        from pandas.lazy.physical.groupby import _direct_address_grouped_arrays
+
+        rng = np.random.default_rng(4)
+        n = 200_000
+        keys = rng.integers(0, 60_000, size=n).astype(np.int64)
+        vals = rng.uniform(1, 100, size=n)
+        sel = rng.random(n) < 0.7
+        sel[0] = False  # the first row's group must not lead unless reselected
+        specs = [("s", "v", "sum"), ("c", "v", "count"), ("m", "v", "mean")]
+        out = _direct_address_grouped_arrays(
+            {"k": keys, "v": vals}, ["k"], specs, selection=sel
+        )
+        assert out is not None
+        want = (
+            pd.DataFrame({"k": keys[sel], "v": vals[sel]})
+            .groupby("k", sort=False)["v"]
+            .agg(["sum", "count", "mean"])
+        )
+        tm.assert_numpy_array_equal(out["k"], want.index.to_numpy())
+        tm.assert_numpy_array_equal(out["c"], want["count"].to_numpy())
+        assert np.allclose(out["s"], want["sum"].to_numpy(), rtol=1e-9)
+        assert np.allclose(out["m"], want["mean"].to_numpy(), rtol=1e-9)
+
+    @pytest.mark.parametrize("n, nbins", [(10, 5), (700_000, 150_000), (700_000, 50)])
+    def test_first_positions_and_order(self, n, nbins):
+        # chunked parallel scatter and the O(n) inverse order agree with
+        # np.unique / argsort (both serial and parallel sizes)
+        from pandas.lazy.physical.groupby import (
+            _first_positions,
+            _order_by_positions,
+        )
+
+        idx = np.random.default_rng(5).integers(0, nbins, n)
+        first = _first_positions(idx, nbins)
+        u, want_first = np.unique(idx, return_index=True)
+        tm.assert_numpy_array_equal(first[u], want_first.astype(np.int64))
+        order = _order_by_positions(first[u], n)
+        tm.assert_numpy_array_equal(
+            order, np.argsort(want_first, kind="stable").astype(np.intp)
+        )
+
     def test_gate_rejections_fall_back(self):
         import numpy as np
 

@@ -427,7 +427,7 @@ def _col_has_missing(arr) -> bool:
     return True  # Arrow: the direct-address path is NumPy-only
 
 
-def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs):
+def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs, selection=None):
     """Numpy-native dense direct-address grouped aggregate for a single bounded
     int key. Reads the NumPy input columns directly and returns a NumPy result
     ``ArrayDict`` with eager's dtypes, or ``None`` to fall back. See
@@ -437,6 +437,10 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs):
     columns floating, null- and NaN-free; count column present and null-free;
     key span bounded and dense (``span <= 2*n``); group count high (strided
     sample >= the parallel ratio gate — low-card loses to Arrow's tiny hash).
+
+    ``selection`` (a deferred filter's boolean mask) sends unselected rows to
+    a sentinel bin past the key span, so the input is never gathered. The
+    missing-value and span gates still look at every row (conservative).
     """
     if len(group_cols) != 1:
         return None
@@ -477,10 +481,16 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs):
         fvals[in_col] = v
 
     idx = keys - kmin
-    counts = np.bincount(idx, minlength=span)
+    nbins = span
+    if selection is not None:
+        idx = np.where(selection, idx, span)
+        nbins = span + 1
+    cols = list(fvals)
+    binned = _bincount_many([(idx, None)] + [(idx, fvals[c]) for c in cols], nbins)
+    counts = binned[0][:span]
     present = counts > 0
     reps = np.nonzero(present)[0]
-    sums = {c: np.bincount(idx, weights=v, minlength=span) for c, v in fvals.items()}
+    sums = {c: b[:span] for c, b in zip(cols, binned[1:], strict=True)}
 
     # NumPy in, NumPy out: the grouped result stays in its inputs' storage.
     out: ArrayDict = {}
@@ -499,9 +509,8 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs):
         # groups come out in key order; eager's is first appearance. A
         # reversed scatter leaves each slot's first position (the last
         # write of a repeated index wins).
-        first = np.empty(span, dtype=np.int64)
-        first[idx[::-1]] = np.arange(n - 1, -1, -1, dtype=np.int64)
-        order = np.argsort(first[reps], kind="stable")
+        first = _first_positions(idx, nbins)
+        order = _order_by_positions(first[reps], n)
         out = {k: v[order] for k, v in out.items()}
     return out
 
@@ -927,6 +936,44 @@ def _reorder_selected(gid, n_groups):
         if m >= n or not ((out < 0) & (shifted > 0)).any():
             return out, k, first_rows[order]
     return None
+
+
+def _first_positions(idx, nbins):
+    """Each bin's first row in ``idx`` (int64; bins never hit are left
+    unset). A reversed scatter leaves each slot's first position, as the last
+    write of a repeated index wins. Large inputs scatter per row chunk in the
+    groupby pool, each chunk into its own array, then keep the earliest."""
+    n = len(idx)
+    if n < _PARALLEL_GROUPBY_MIN_ROWS or nbins > n:
+        first = np.empty(nbins, dtype=np.int64)
+        first[idx[::-1]] = np.arange(n - 1, -1, -1, dtype=np.int64)
+        return first
+    nt = min(8, os.cpu_count() or 4)
+    step = (n + nt - 1) // nt
+
+    def part(i):
+        lo, hi = i * step, min(n, (i + 1) * step)
+        out = np.full(nbins, n, dtype=np.int64)
+        out[idx[lo:hi][::-1]] = np.arange(hi - 1, lo - 1, -1, dtype=np.int64)
+        return out
+
+    parts = list(_groupby_pool().map(part, range(nt)))
+    first = parts[0]
+    for other in parts[1:]:
+        np.minimum(first, other, out=first)
+    return first
+
+
+def _order_by_positions(pos, n):
+    """``np.argsort(pos)`` for distinct row positions in ``[0, n)``: scatter
+    each entry's index to its position and compact, O(n) instead of a
+    comparison sort (7 ms for 100K groups over 1.5M rows)."""
+    if len(pos) * 16 < n:  # few groups: the comparison sort is cheaper
+        return np.argsort(pos, kind="stable")
+    dt = np.int32 if len(pos) < 2**31 - 1 else np.int64
+    at = np.full(n, -1, dtype=dt)
+    at[pos] = np.arange(len(pos), dtype=dt)
+    return at[at >= 0].astype(np.intp, copy=False)
 
 
 def _bincount_many(jobs, n_groups):
@@ -1655,6 +1702,15 @@ class PhysicalHashAggregate(PhysicalPlan):
         """
 
         if selection is not None:
+            if backend == "numpy" and _DIRECT_ADDRESS_GROUPBY:
+                try:
+                    da = _direct_address_grouped_arrays(
+                        input_arrays, group_cols, agg_specs, selection=selection
+                    )
+                except Exception:
+                    da = None  # any failure must not change results
+                if da is not None:
+                    return self._place_group_keys(da, group_cols, context)
             coded = None
             if _CODED_GROUPBY and backend != "arrow":
                 coded = _coded_grouped_arrays(
