@@ -1022,8 +1022,9 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
     parallel per key range (TPC-H lineitem by ``l_orderkey``: q18's sum,
     q21's ``n_unique``).
 
-    Pieces cut at key boundaries are independent. ``n_unique`` packs
-    (key, value) into one int64, sorts, dedups and counts; sum / min / max
+    Pieces cut at key boundaries are independent. ``n_unique``
+    counts distinct values per run in Cython (pairwise within short runs,
+    no sort of the column); sum / min / max
     use ``ufunc.reduceat`` at the run starts; count and mean divide by run
     lengths. No row-sized group codes or scatter. Value columns must be
     NumPy ints or NaN-free floats (count / mean / sum on NaN would need
@@ -1046,7 +1047,7 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
     kmin, kmax = int(key[0]), int(key[-1])
     if kmax < kmin:
         return None
-    spans = {}  # n_unique columns -> (vmin, span)
+    spans = {}  # n_unique columns (ordered set)
     reduce_cols = set()  # columns read by sum / min / max / mean
     for _, in_col, func in agg_specs:
         v = input_arrays.get(in_col)
@@ -1055,12 +1056,7 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
         if func in _CODED_DISTINCT_AGGS:
             if v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
                 return None
-            if in_col not in spans:
-                vmin, vmax = int(v.min()), int(v.max())
-                span = vmax - vmin + 1
-                if (kmax - kmin + 1) * span >= 2**62:
-                    return None
-                spans[in_col] = (vmin, span)
+            spans[in_col] = None
         elif func == "count" and v.dtype.kind == "f":
             # non-NaN count (q13: count(o_orderkey) after a left join)
             if np.isnan(v).any():
@@ -1080,6 +1076,8 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
         else:
             return None
 
+    from pandas._libs.lazy_groupby import runs_nunique_i8
+
     cuts = [0]
     for i in range(1, nt):
         cut = int(np.searchsorted(key, key[i * n // nt], side="left"))
@@ -1094,21 +1092,12 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
             return None
         starts = np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
         res = {"__size__": np.diff(np.append(starts, hi - lo))}
-        kk = None
-        for c, (vmin, span) in spans.items():
-            if kk is None:
-                kk = k.astype(np.int64) - kmin
-            p = kk * span
-            p += input_arrays[c][lo:hi]
-            p -= vmin
-            p.sort()
-            distinct = np.empty(hi - lo, dtype=bool)
-            distinct[0] = True
-            np.not_equal(p[1:], p[:-1], out=distinct[1:])
-            kd = p[distinct] // span
-            # every group has a distinct pair; runs of kd align with starts
-            first = np.flatnonzero(np.concatenate(([True], kd[1:] != kd[:-1])))
-            res[(c, "nunique")] = np.diff(np.append(first, len(kd)))
+        for c in spans:
+            # distinct values per run, pairwise within short runs (Cython)
+            vals = np.ascontiguousarray(input_arrays[c][lo:hi], dtype=np.int64)
+            counts = np.empty(len(starts), dtype=np.int64)
+            runs_nunique_i8(vals, starts.astype(np.int64, copy=False), counts)
+            res[(c, "nunique")] = counts
         for c, func in reduce_cols:
             v = input_arrays[c][lo:hi]
             if func in ("sum", "mean"):

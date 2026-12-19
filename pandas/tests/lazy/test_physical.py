@@ -1920,7 +1920,10 @@ class TestParallelKernels:
         tm.assert_frame_equal(result, expected)
 
     @pytest.mark.parametrize("sorted_keys", [True, False])
-    def test_sorted_key_int_nunique_matches_eager(self, monkeypatch, sorted_keys):
+    @pytest.mark.parametrize("key_hi", [700, 20])  # short runs; runs > 32 rows
+    def test_sorted_key_int_nunique_matches_eager(
+        self, monkeypatch, sorted_keys, key_hi
+    ):
         from pandas.lazy.physical import groupby as gb_mod
 
         monkeypatch.setattr(gb_mod, "_PARALLEL_GROUPBY_MIN_ROWS", 10)
@@ -1935,7 +1938,7 @@ class TestParallelKernels:
         monkeypatch.setattr(gb_mod, "_sorted_key_aggs", spy)
         rng = np.random.default_rng(4)
         n = 6000
-        keys = rng.integers(-50, 700, n)
+        keys = rng.integers(-50, key_hi, n)
         if sorted_keys:
             keys = np.sort(keys)
         df = pd.DataFrame(

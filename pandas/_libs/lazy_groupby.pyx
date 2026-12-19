@@ -28,6 +28,11 @@ from libc.stdint cimport (
     uint32_t,
     uint64_t,
 )
+from libc.stdlib cimport (
+    free,
+    malloc,
+    qsort,
+)
 
 import numpy as np
 
@@ -315,3 +320,73 @@ def first_appearance_codes(const dense_code_t[::1] raw, Py_ssize_t space):
                 nxt += 1
             out[i] = table[c]
     return out_arr, nxt
+
+
+# ---------------------------------------------------------------------------
+# Distinct count per run of a sorted key (q21's n_unique(l_suppkey) by the
+# sorted l_orderkey). Runs are short in practice (lineitem: 1-7 rows per
+# order), so each row is compared against the earlier rows of its run;
+# a run longer than _RUN_PAIRWISE_MAX is copied and sorted instead. No
+# whole-column sort of packed (key, value) pairs.
+# ---------------------------------------------------------------------------
+
+cdef Py_ssize_t _RUN_PAIRWISE_MAX = 32
+
+
+cdef int _cmp_i8(const void* a, const void* b) noexcept nogil:
+    cdef int64_t x = (<const int64_t*>a)[0]
+    cdef int64_t y = (<const int64_t*>b)[0]
+    return (x > y) - (x < y)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def runs_nunique_i8(
+    const int64_t[::1] vals,
+    const int64_t[::1] starts,
+    int64_t[::1] out,
+):
+    """``out[g]`` = distinct values in ``vals[starts[g]:starts[g + 1]]`` (the
+    last run ends at ``len(vals)``). ``starts`` must be increasing and begin
+    at 0. Raises MemoryError if a long run's scratch buffer can't be had."""
+    cdef Py_ssize_t g, i, j, lo, hi, d, n = vals.shape[0]
+    cdef Py_ssize_t n_runs = starts.shape[0]
+    cdef Py_ssize_t cap = 0
+    cdef int64_t* buf = NULL
+    cdef int64_t v
+    cdef bint seen, oom = False
+    with nogil:
+        for g in range(n_runs):
+            lo = starts[g]
+            hi = starts[g + 1] if g + 1 < n_runs else n
+            if hi - lo <= _RUN_PAIRWISE_MAX:
+                d = 0
+                for i in range(lo, hi):
+                    v = vals[i]
+                    seen = False
+                    for j in range(lo, i):
+                        if vals[j] == v:
+                            seen = True
+                            break
+                    if not seen:
+                        d += 1
+                out[g] = d
+                continue
+            if hi - lo > cap:
+                free(buf)
+                cap = hi - lo
+                buf = <int64_t*>malloc(cap * sizeof(int64_t))
+                if buf == NULL:
+                    oom = True
+                    break
+            for i in range(lo, hi):
+                buf[i - lo] = vals[i]
+            qsort(buf, hi - lo, sizeof(int64_t), _cmp_i8)
+            d = 1
+            for i in range(1, hi - lo):
+                if buf[i] != buf[i - 1]:
+                    d += 1
+            out[g] = d
+        free(buf)
+    if oom:
+        raise MemoryError
