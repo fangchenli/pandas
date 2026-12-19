@@ -167,13 +167,36 @@ class _CompositeJoin:
                 col_map[n] = b_right
         return _CompositeJoin(bases, new_indices, col_map)
 
-    def gather(self) -> ArrayDict:
-        """Materialize: one parallel gather per base, columns in merge order."""
+    def gather(self, names=None) -> ArrayDict:
+        """Materialize: one parallel gather per base, columns in merge order
+        (only ``names``, when given)."""
+        col_map = (
+            self.col_map
+            if names is None
+            else {n: b for n, b in self.col_map.items() if n in names}
+        )
         per_base: list[ArrayDict] = []
         for b, (base, idx) in enumerate(zip(self.bases, self.indices, strict=True)):
-            cols = {n: a for n, a in base.items() if self.col_map.get(n) == b}
-            per_base.append(cols if idx is None else take_all_columns(cols, idx))
-        return {n: per_base[b][n] for n, b in self.col_map.items()}
+            cols = {n: a for n, a in base.items() if col_map.get(n) == b}
+            per_base.append(
+                cols if idx is None or not cols else take_all_columns(cols, idx)
+            )
+        return {n: per_base[b][n] for n, b in col_map.items()}
+
+    def n_rows(self) -> int:
+        for base, idx in zip(self.bases, self.indices, strict=True):
+            if idx is not None:
+                return len(idx)
+        return len(next(iter(self.bases[0].values()))) if self.bases[0] else 0
+
+    def select_rows(self, keep: np.ndarray) -> None:
+        """Keep only the chain rows ``keep`` (ascending positions)."""
+        self.indices = [
+            keep.astype(np.intp, copy=False)
+            if idx is None
+            else _parallel_index(idx, keep)
+            for idx in self.indices
+        ]
 
 
 def _is_arrow(arr) -> bool:
@@ -721,6 +744,14 @@ class PhysicalHashJoin(PhysicalPlan):
             # natural direction needs no order-restoring sort. Only up to 8x:
             # past that the hash build on the small left wins (q3, q5).
             dense = _dense_unique_join(lk64, rk64, None)
+        if dense is None and not preserve_order and len(lk64) <= len(rk64):
+            # order-free: a unique, dense chain key (q5's customer keys)
+            # builds a position array and the right side probes it, skipping
+            # the hash build over the larger, duplicated right keys
+            swapped = _dense_unique_join(rk64, lk64, None)
+            if swapped is not None:
+                right_idx, chain_rows = swapped
+                return left_comp.extend(chain_rows, right_arrays, right_idx, shared)
         if dense is not None:
             chain_rows, right_idx = dense
         elif len(rk64) <= 4 * len(lk64):
@@ -1406,6 +1437,11 @@ class PhysicalJoinChain(PhysicalPlan):
     # group's first row (its dependent keys): published to the context as
     # (base array, row indices) instead of gathered for every output row.
     deferred: tuple[str, ...] = ()
+    # A row-wise filter applied right above the chain: evaluated on just
+    # its columns before the final gather, so payload columns are gathered
+    # only for the kept rows (q5's c_nationkey == s_nationkey keeps 1/25).
+    # The filter above still runs; on the kept rows it is a no-op.
+    prefilter: Any = None
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.bases)
@@ -1461,6 +1497,8 @@ class PhysicalJoinChain(PhysicalPlan):
                 comp = None
             acc = step._join_arrays(context, acc, right)
 
+        if comp is not None and self.prefilter is not None:
+            self._apply_prefilter(comp)
         if comp is not None:
             deferred = [d for d in self.deferred if d in comp.col_map]
             for d in deferred:
@@ -1471,6 +1509,24 @@ class PhysicalJoinChain(PhysicalPlan):
             if d in acc:
                 context.deferred_columns[d] = (acc.pop(d), None)
         return acc
+
+    def _apply_prefilter(self, comp: _CompositeJoin) -> None:
+        from pandas.lazy.backends.array_eval import ArrayEvaluator
+        from pandas.lazy.backends.convert import selection_to_numpy
+        from pandas.lazy.optimize.utils import get_referenced_columns
+
+        names = get_referenced_columns(self.prefilter)
+        if not names or not names <= set(comp.col_map):
+            return
+        n = comp.n_rows()
+        sub = comp.gather(names)
+        evaluator = ArrayEvaluator(sub, preferred_backend="auto", schema=self.schema)
+        mask = selection_to_numpy(evaluator.evaluate(self.prefilter._ir))
+        if len(mask) != n:
+            return
+        keep = np.flatnonzero(mask)
+        if len(keep) < n:
+            comp.select_rows(keep)
 
     def __repr__(self) -> str:
         return f"PhysicalJoinChain({len(self.bases)} bases)"

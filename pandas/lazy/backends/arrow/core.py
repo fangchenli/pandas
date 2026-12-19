@@ -103,52 +103,78 @@ def _literal_chain(pattern: str) -> list[bytes] | None:
     return [p.encode("utf-8") for p in pieces]
 
 
+def _string_buffers(ch):
+    """(int64 offsets, uint8 data) of a string / large_string chunk."""
+    n = len(ch)
+    bufs = ch.buffers()
+    if bufs[1] is None:
+        offsets = np.zeros(n + 1, dtype=np.int64)
+    else:
+        off_dtype = np.int64 if pa.types.is_large_string(ch.type) else np.int32
+        offsets = np.ascontiguousarray(
+            np.frombuffer(bufs[1], dtype=off_dtype)[
+                ch.offset : ch.offset + n + 1
+            ].astype(np.int64, copy=False)
+        )
+    data = (
+        np.frombuffer(bufs[2], dtype=np.uint8)
+        if bufs[2] is not None and len(bufs[2])
+        else np.zeros(1, dtype=np.uint8)
+    )
+    return offsets, data
+
+
+def _string_chunks(arr):
+    """The chunks of a plain string array, or None."""
+    chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+    if not all(
+        pa.types.is_string(c.type) or pa.types.is_large_string(c.type) for c in chunks
+    ):
+        return None
+    return chunks
+
+
+def _run_rows(kernel, n: int) -> None:
+    """``kernel(lo, hi)`` over row ranges of ``0..n``, on the elementwise
+    pool when large (not from inside the pool: waiting on it there can
+    deadlock)."""
+    if n >= 2 * _CHAIN_MIN_ROWS and not threading.current_thread().name.startswith(
+        "lazy-arrow-elementwise"
+    ):
+        pool = _get_elementwise_pool()
+        step = max(_CHAIN_MIN_ROWS, -(-n // pool._max_workers))
+        list(pool.map(lambda lo: kernel(lo, min(lo + step, n)), range(0, n, step)))
+    else:
+        kernel(0, n)
+
+
+def _bool_result(arr, chunks_out):
+    if isinstance(arr, pa.ChunkedArray):
+        return pa.chunked_array(chunks_out, type=pa.bool_())
+    return chunks_out[0]
+
+
 def _contains_literal_chain(arr, pattern: str, literals: list[bytes]):
     """``match_substring_regex`` for a literal-chain pattern through the
     Cython search (see pandas/_libs/lazy_string.pyx); None when the input is
     not a plain string array."""
     from pandas._libs.lazy_string import literal_chain_match
 
-    chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
-    if not all(
-        pa.types.is_string(c.type) or pa.types.is_large_string(c.type) for c in chunks
-    ):
+    chunks = _string_chunks(arr)
+    if chunks is None:
         return None
     dotted = len(literals) > 1
     out_chunks = []
     for ch in chunks:
         n = len(ch)
-        bufs = ch.buffers()
-        off_dtype = np.int64 if pa.types.is_large_string(ch.type) else np.int32
-        if bufs[1] is None:
-            offsets = np.zeros(n + 1, dtype=np.int64)
-        else:
-            offsets = np.frombuffer(bufs[1], dtype=off_dtype)[
-                ch.offset : ch.offset + n + 1
-            ].astype(np.int64, copy=False)
-            offsets = np.ascontiguousarray(offsets)
-        data = (
-            np.frombuffer(bufs[2], dtype=np.uint8)
-            if bufs[2] is not None and len(bufs[2])
-            else np.zeros(1, dtype=np.uint8)
-        )
+        offsets, data = _string_buffers(ch)
         status = np.zeros(n, dtype=np.uint8)
-        if n >= 2 * _CHAIN_MIN_ROWS and not threading.current_thread().name.startswith(
-            "lazy-arrow-elementwise"
-        ):
-            # (not from inside the pool: waiting on it there can deadlock)
-            pool = _get_elementwise_pool()
-            step = max(_CHAIN_MIN_ROWS, -(-n // pool._max_workers))
-            list(
-                pool.map(
-                    lambda lo: literal_chain_match(
-                        offsets, data, literals, lo, min(lo + step, n), status, dotted
-                    ),
-                    range(0, n, step),
-                )
-            )
-        else:
-            literal_chain_match(offsets, data, literals, 0, n, status, dotted)
+        _run_rows(
+            lambda lo, hi: literal_chain_match(
+                offsets, data, literals, lo, hi, status, dotted
+            ),
+            n,
+        )
         hit = status == 1
         unsure = np.flatnonzero(status == 2)
         if len(unsure):
@@ -158,9 +184,7 @@ def _contains_literal_chain(arr, pattern: str, literals: list[bytes]):
         if ch.null_count:
             mask = ch.is_null().to_numpy(zero_copy_only=False)
         out_chunks.append(pa.array(hit, type=pa.bool_(), mask=mask))
-    if isinstance(arr, pa.ChunkedArray):
-        return pa.chunked_array(out_chunks, type=pa.bool_())
-    return out_chunks[0]
+    return _bool_result(arr, out_chunks)
 
 
 @register_kernel("str_startswith", "arrow")

@@ -346,3 +346,122 @@ def test_nested_shared_subplans_do_not_deadlock():
     worker.join(timeout=30)
     assert not worker.is_alive()
     tm.assert_numpy_array_equal(np.asarray(out["r"]["a"]), np.arange(10))
+
+
+class TestConjunctiveFilter:
+    def _frame(self):
+        rng = np.random.default_rng(6)
+        n = 300_000
+        return pd.DataFrame(
+            {
+                "a": rng.integers(0, 1_000, n),
+                "b": rng.integers(0, 1_000, n),
+                "s": pd.array(
+                    rng.choice(["MAIL", "SHIP", "AIR", None], n), dtype="str"
+                ),
+                "t": pd.array(rng.choice(["x", "y"], n), dtype="str"),
+            }
+        )
+
+    @pytest.mark.parametrize("cut", [5, 500])
+    def test_matches_eager(self, cut):
+        from pandas.lazy.physical import fused
+
+        df = self._frame()
+        pred = (
+            col("s").isin(["MAIL", "SHIP"])
+            & (col("a") < cut)
+            & (col("a") < col("b"))
+            & (col("t") == "x")
+        )
+        calls = []
+        orig = fused._conjunctive_mask
+
+        def spy(*args):
+            out = orig(*args)
+            calls.append(out is not None)
+            return out
+
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(fused, "_conjunctive_mask", spy)
+            result = df.lazy().filter(pred).collect(use_physical_planner=True)
+        assert any(calls)
+        expected = df[
+            df["s"].isin(["MAIL", "SHIP"])
+            & (df["a"] < cut)
+            & (df["a"] < df["b"])
+            & (df["t"] == "x")
+        ]
+        tm.assert_frame_equal(result, expected.reset_index(drop=True))
+
+
+class TestChainPrefilter:
+    def test_filter_over_chain_matches_eager(self):
+        rng = np.random.default_rng(7)
+        n = 200_000
+        fact = pd.DataFrame(
+            {
+                "k1": rng.integers(0, 5_000, n),
+                "k2": rng.integers(0, 2_000, n),
+                "v": rng.standard_normal(n),
+            }
+        )
+        d1 = pd.DataFrame({"d1": np.arange(5_000), "g1": rng.integers(0, 25, 5_000)})
+        d2 = pd.DataFrame({"d2": np.arange(2_000), "g2": rng.integers(0, 25, 2_000)})
+        query = (
+            fact.lazy()
+            .join(d1.lazy(), left_on="k1", right_on="d1")
+            .join(d2.lazy(), left_on="k2", right_on="d2")
+            .filter(col("g1") == col("g2"))
+        )
+        from pandas.lazy.physical.join import PhysicalJoinChain
+        from pandas.lazy.physical.planner import PhysicalPlanner
+
+        physical = PhysicalPlanner().plan(query._get_optimized_plan())
+        chains = [
+            node for node in _nodes(physical) if isinstance(node, PhysicalJoinChain)
+        ]
+        assert any(c.prefilter is not None for c in chains)
+
+        result = query.collect(use_physical_planner=True)
+        expected = fact.merge(d1, left_on="k1", right_on="d1").merge(
+            d2, left_on="k2", right_on="d2"
+        )
+        expected = expected[expected["g1"] == expected["g2"]].reset_index(drop=True)
+        tm.assert_frame_equal(result, expected)
+
+
+def test_order_free_chain_builds_on_unique_left_keys():
+    # customer -> orders shape: unique dense left keys, duplicated right keys,
+    # feeding a group-by (order-free chain)
+    rng = np.random.default_rng(8)
+    cust = pd.DataFrame({"c": np.arange(20_000), "seg": rng.integers(0, 5, 20_000)})
+    orders = pd.DataFrame(
+        {
+            "o": np.arange(200_000),
+            "oc": rng.integers(0, 20_000, 200_000),
+            "v": rng.standard_normal(200_000),
+        }
+    )
+    items = pd.DataFrame(
+        {"io": rng.integers(0, 200_000, 400_000), "w": rng.standard_normal(400_000)}
+    )
+    query = (
+        cust.lazy()
+        .join(orders.lazy(), left_on="c", right_on="oc")
+        .join(items.lazy(), left_on="o", right_on="io")
+        .group_by("seg")
+        .agg(col("w").sum().alias("w"), col("v").count().alias("n"))
+        .sort("seg")
+    )
+    result = query.collect(use_physical_planner=True)
+    m = cust.merge(orders, left_on="c", right_on="oc").merge(
+        items, left_on="o", right_on="io"
+    )
+    expected = (
+        m.groupby("seg", as_index=False)
+        .agg(w=("w", "sum"), n=("v", "count"))
+        .sort_values("seg")
+        .reset_index(drop=True)
+    )
+    tm.assert_frame_equal(result.reset_index(drop=True), expected, check_exact=False)

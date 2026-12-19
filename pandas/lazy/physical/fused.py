@@ -31,6 +31,7 @@ from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
 )
+from pandas.lazy.ir import Call
 from pandas.lazy.physical.join import take_all_columns
 
 if TYPE_CHECKING:
@@ -103,6 +104,89 @@ class FusedOperation:
     predicate: Expr | None = None
     exprs: tuple[Expr, ...] | None = None
     limit_n: int | None = None
+
+
+# Conjunct-at-a-time filtering pays from this many rows.
+_CONJUNCT_MIN_ROWS = 100_000
+# Below this kept share, string conjuncts run on the kept rows only: an
+# Arrow string gather costs ~30x a row of a string comparison (q19's 514k
+# of 6M rows: 19.5 ms to gather vs 7.7 ms to compare all).
+_CONJUNCT_GATHER_BELOW = 0.03
+
+
+def _conjuncts(ir) -> list:
+    if isinstance(ir, Call) and ir.function == "and_" and not ir.kwargs:
+        return [c for a in ir.args for c in _conjuncts(a)]
+    return [ir]
+
+
+def _conjunct_cost(ir, schema) -> int:
+    """0: compares numbers/dates to literals; 1: compares columns to each
+    other; 2: touches a string or object column (hashing, byte scans)."""
+    from pandas.lazy.optimize.utils import _collect_columns
+
+    cols: set[str] = set()
+    _collect_columns(ir, cols)
+    fields = schema.fields if schema is not None else {}
+    for c in cols:
+        dt = fields.get(c)
+        if dt is None or dt.category not in ("numeric", "datetime", "boolean"):
+            return 2
+    return 0 if len(cols) <= 1 else 1
+
+
+def _conjunctive_mask(arrays: ArrayDict, ir, schema) -> np.ndarray | None:
+    """Selection mask of an AND of row-wise predicates, evaluating the cheap
+    conjuncts first and the rest only on the rows still kept.
+
+    TPC-H q12 tests a one-year receipt-date range (15% of lineitem) next to
+    a string ``isin`` and two date-column comparisons; q19 tests quantity
+    ranges next to two string tests. Evaluating the strings on the kept
+    rows only skips most of their scans. Each conjunct is row-wise, so its
+    value on a kept row does not depend on the other rows. None when the
+    predicate is not a multi-conjunct AND worth splitting.
+    """
+    from pandas.lazy.engine.parallel import _expr_is_morsel_safe
+
+    parts = _conjuncts(ir)
+    if len(parts) < 2 or not arrays:
+        return None
+    n = len(next(iter(arrays.values())))
+    if n < _CONJUNCT_MIN_ROWS or not all(_expr_is_morsel_safe(p) for p in parts):
+        return None
+    costs = [_conjunct_cost(p, schema) for p in parts]
+    if len(set(costs)) == 1:
+        return None  # nothing cheaper to run first
+    order = sorted(range(len(parts)), key=costs.__getitem__)
+    from pandas.lazy.optimize.utils import _collect_columns
+
+    mask: np.ndarray | None = None
+    idx: np.ndarray | None = None  # kept rows, once gathered
+    for i in order:
+        part = parts[i]
+        if idx is None:
+            value = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
+            m = selection_to_numpy(value.evaluate(part))
+            mask = m if mask is None else (mask & m)
+            # numeric tests stream through memory faster than their rows
+            # can be gathered; gather only before the first string test
+            nxt = order.index(i) + 1
+            if nxt < len(order) and costs[order[nxt]] == 2:
+                if mask.mean() < _CONJUNCT_GATHER_BELOW:
+                    idx = np.flatnonzero(mask)
+            continue
+        if not len(idx):
+            break
+        cols: set[str] = set()
+        _collect_columns(part, cols)
+        sub = take_all_columns({c: arrays[c] for c in cols if c in arrays}, idx)
+        value = ArrayEvaluator(sub, preferred_backend="auto", schema=schema)
+        idx = idx[selection_to_numpy(value.evaluate(part))]
+    if idx is None:
+        return mask
+    out = np.zeros(n, dtype=bool)
+    out[idx] = True
+    return out
 
 
 @dataclass
@@ -243,10 +327,11 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 evaluator = ArrayEvaluator(
                     current_arrays, preferred_backend="auto", schema=schema
                 )
-                pred_result = evaluator.evaluate(op.predicate._ir)
-
-                # The mask is selection data (nulls -> False)
-                new_mask = selection_to_numpy(pred_result)
+                new_mask = _conjunctive_mask(current_arrays, op.predicate._ir, schema)
+                if new_mask is None:
+                    pred_result = evaluator.evaluate(op.predicate._ir)
+                    # The mask is selection data (nulls -> False)
+                    new_mask = selection_to_numpy(pred_result)
 
                 # Combine with existing mask
                 if current_mask is not None:

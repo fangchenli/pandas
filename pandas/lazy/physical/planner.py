@@ -203,6 +203,7 @@ class PhysicalPlanner:
         physical_plan = self._fuse_join_aggregates(physical_plan)
         _mark_deferred_selections(physical_plan)
         _mark_deferred_key_gathers(physical_plan)
+        _mark_chain_prefilters(physical_plan)
 
         # PhysicalCachedSubplan is childless (the pipeline compiler must
         # treat it as a source), so the tree-walking post-passes above never
@@ -219,6 +220,7 @@ class PhysicalPlanner:
             wrapper.inner = self._fuse_join_aggregates(inner)
             _mark_deferred_selections(wrapper.inner)
             _mark_deferred_key_gathers(wrapper.inner)
+            _mark_chain_prefilters(wrapper.inner)
 
         return physical_plan
 
@@ -1291,6 +1293,40 @@ def execute_physical_plan(
         schema=plan.output_schema,
         materialized_output=materialized_output,
     )
+
+
+def _mark_chain_prefilters(plan) -> None:
+    """Hand a fused pipeline's leading row-wise filter to the join chain
+    right below it (``PhysicalJoinChain.prefilter``)."""
+    import dataclasses
+
+    from pandas.lazy.engine.parallel import _expr_is_morsel_safe
+    from pandas.lazy.optimize.utils import get_referenced_columns
+    from pandas.lazy.physical.fused import PhysicalFusedPipeline
+    from pandas.lazy.physical.join import PhysicalJoinChain
+
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(node.children())
+        if not isinstance(node, PhysicalFusedPipeline):
+            continue
+        chain = node.input
+        if not isinstance(chain, PhysicalJoinChain) or chain.prefilter is not None:
+            continue
+        first = node.operations[0] if node.operations else None
+        if first is None or first.op_type != "filter" or first.predicate is None:
+            continue
+        pred = first.predicate
+        if not _expr_is_morsel_safe(pred._ir):
+            continue
+        if not get_referenced_columns(pred) <= set(chain.schema.names):
+            continue
+        node.input = dataclasses.replace(chain, prefilter=pred)
 
 
 def _mark_deferred_key_gathers(plan) -> None:
