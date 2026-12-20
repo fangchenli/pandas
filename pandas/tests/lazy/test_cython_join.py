@@ -1003,3 +1003,132 @@ class TestDenseAndUniqueProbeKernels:
         exp = self._reference(left, right)
         tm.assert_numpy_array_equal(got[0], exp[0])
         tm.assert_numpy_array_equal(got[1], exp[1])
+
+
+class TestStringGroupKeysAsCodes:
+    """A string group key that a join gathers for many rows travels as int
+    codes (the base coded once) and is decoded in the aggregate's result."""
+
+    @pytest.fixture
+    def coded(self, monkeypatch):
+        """Code at any size; records the arrays that were coded."""
+        from pandas.lazy.physical import (
+            fused,
+            join,
+        )
+
+        monkeypatch.setattr(join, "_CODE_KEYS_MIN_ROWS", 0)
+        monkeypatch.setattr(fused, "_CODE_KEYS_MIN_ROWS", 0)
+        seen = []
+        orig = join.string_codes
+
+        def spy(arr):
+            out = orig(arr)
+            if out is not None:
+                seen.append(len(arr))
+            return out
+
+        monkeypatch.setattr(join, "string_codes", spy)
+        monkeypatch.setattr(fused, "string_codes", spy)
+        return seen
+
+    @staticmethod
+    def _frames(rng, dtype):
+        n = 4000
+        fact = pd.DataFrame(
+            {
+                "k": rng.integers(0, 60, n),
+                "d": rng.integers(0, 12, n),
+                "s": rng.integers(0, 50, n),
+                "v": rng.standard_normal(n),
+            }
+        )
+        names = np.array(["red", "green", None, "blue", "ünï", ""], dtype=object)
+        dim = pd.DataFrame(
+            {
+                "k": np.arange(60),
+                "name": pd.array(names[rng.integers(0, 6, 60)], dtype=dtype),
+                "kind": pd.array(
+                    np.array(["a", "b", "c"], dtype=object)[rng.integers(0, 3, 60)],
+                    dtype=dtype,
+                ),
+                "size": rng.integers(0, 3, 60),
+            }
+        )
+        other = pd.DataFrame({"d": np.arange(12), "w": rng.standard_normal(12)})
+        bad = pd.DataFrame({"bad": rng.permutation(50)[:9]})
+        return fact, dim, other, bad
+
+    @staticmethod
+    def _check(plan, keys):
+        phys = plan.collect(use_physical_planner=True)
+        eager = plan.collect(use_physical_planner=False)
+        phys = phys.sort_values(keys).reset_index(drop=True)
+        eager = eager.sort_values(keys).reset_index(drop=True)
+        tm.assert_frame_equal(phys, eager)
+        return phys
+
+    @pytest.mark.parametrize("dtype", ["string[pyarrow]", "large_string[pyarrow]"])
+    @pytest.mark.parametrize("reduce", [None, "anti", "left_null"])
+    def test_join_feeding_group_by(self, rng, coded, dtype, reduce):
+        fact, dim, _, bad = self._frames(rng, dtype)
+        joined = fact.lazy().join(dim.lazy(), on="k")
+        if reduce == "anti":
+            joined = joined.join(bad.lazy(), left_on="s", right_on="bad", how="anti")
+        elif reduce == "left_null":
+            joined = joined.join(
+                bad.lazy(), left_on="s", right_on="bad", how="left"
+            ).filter(col("bad").is_null())
+        plan = joined.group_by("name", "kind", "size").agg(
+            col("s").n_unique().alias("n"), col("v").sum().alias("t")
+        )
+        out = self._check(plan, ["name", "kind", "size"])
+        assert len(coded) == 2  # name and kind, coded on the 60-row side
+        assert out["name"].notna().all()  # null keys are dropped
+        assert str(out["name"].dtype) == str(dim["name"].dtype)
+
+    def test_join_feeding_group_by_keeps_strings_an_aggregate_reads(self, rng, coded):
+        fact, dim, _, _ = self._frames(rng, "string[pyarrow]")
+        plan = (
+            fact.lazy()
+            .join(dim.lazy(), on="k")
+            .group_by("name")
+            .agg(col("name").count().alias("n"), col("v").sum().alias("t"))
+        )
+        self._check(plan, ["name"])
+        assert coded == []
+
+    @pytest.mark.parametrize("renamed", [False, True])
+    def test_join_chain_feeding_group_by(self, rng, coded, renamed):
+        fact, dim, other, _ = self._frames(rng, "large_string[pyarrow]")
+        joined = fact.lazy().join(dim.lazy(), on="k").join(other.lazy(), on="d")
+        key = "name"
+        if renamed:
+            joined = joined.with_columns(
+                col("name").alias("label"), (col("v") * col("w")).alias("vw")
+            )
+            key = "label"
+        plan = joined.group_by(key, "size").agg(col("v").sum().alias("t"))
+        out = self._check(plan, [key, "size"])
+        assert coded == [60]
+        assert out[key].notna().all()
+
+    def test_join_chain_keeps_strings_read_on_the_way(self, rng, coded):
+        fact, dim, other, _ = self._frames(rng, "large_string[pyarrow]")
+        joined = fact.lazy().join(dim.lazy(), on="k").join(other.lazy(), on="d")
+        # the key also feeds a computed column
+        plan = (
+            joined.with_columns(col("name").str.upper().alias("upper"))
+            .group_by("name", "upper")
+            .agg(col("v").sum().alias("t"))
+        )
+        self._check(plan, ["name", "upper"])
+        assert coded == []
+        # ... or is read by a filter above a join (the planner may still
+        # code it where the filter has already run: only the result counts)
+        plan = (
+            joined.filter(col("name").str.len() > col("d") - 8)
+            .group_by("name")
+            .agg(col("v").sum().alias("t"))
+        )
+        self._check(plan, ["name"])

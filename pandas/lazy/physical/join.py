@@ -511,6 +511,43 @@ def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
     return dict(map(take_one, items))
 
 
+# Coding pays once a key is gathered for at least this many joined rows.
+_CODE_KEYS_MIN_ROWS = 10_000
+
+
+def string_codes(arr):
+    """(int64 codes, dictionary) of a single-chunk Arrow string array, a
+    null coded -1; None for anything else."""
+    if isinstance(arr, pa.ChunkedArray):
+        if arr.num_chunks != 1:
+            return None
+        arr = arr.chunk(0)
+    if not isinstance(arr, pa.Array) or not (
+        pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)
+    ):
+        return None
+    encoded = pa.compute.dictionary_encode(arr)
+    codes = selection_to_numpy(encoded.indices.fill_null(-1))
+    return codes.astype(np.int64, copy=False), encoded.dictionary
+
+
+def decode_group_keys(result: ArrayDict, dictionaries: dict) -> ArrayDict:
+    """Replace coded group keys by their strings. A group whose code is -1
+    had a null key, which a group-by drops."""
+    keep = None
+    for name in dictionaries:
+        valid = np.asarray(result[name]) >= 0
+        if not valid.all():
+            keep = valid if keep is None else keep & valid
+    if keep is not None:
+        result = take_all_columns(result, np.flatnonzero(keep))
+    out = dict(result)
+    for name, dictionary in dictionaries.items():
+        codes = np.asarray(out[name]).astype(np.int64, copy=False)
+        out[name] = dictionary.take(pa.array(codes))
+    return out
+
+
 # =============================================================================
 # Join Nodes
 # =============================================================================
@@ -1735,6 +1772,13 @@ class PhysicalJoinChain(PhysicalPlan):
     # (set by the planner): the final gather skips the rest - mostly join
     # keys, which a chain carries for every table (q9: 10 of 16 columns).
     outputs: frozenset[str] | None = None
+    # String columns the aggregate above only groups by (set by the
+    # planner): one gathered for many more rows than its base has comes
+    # out as int64 codes, with its dictionary published to the context
+    # (``key_dictionaries``); the aggregate decodes its group keys. Coding
+    # the base once and gathering ints replaces gathering, then hashing, a
+    # string per joined row (q9: 25 nation names for 319K rows).
+    coded: tuple[str, ...] = ()
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.bases)
@@ -1821,10 +1865,29 @@ class PhysicalJoinChain(PhysicalPlan):
             for d in deferred:
                 b = comp.col_map.pop(d)
                 context.deferred_columns[d] = (comp.bases[b][d], comp.indices[b])
+            coded: ArrayDict = {}
+            for d in self.coded:
+                b = comp.col_map.get(d)
+                idx = None if b is None else comp.indices[b]
+                if idx is None:
+                    continue
+                arr = comp.bases[b][d]
+                if len(idx) < max(_CODE_KEYS_MIN_ROWS, 2 * len(arr)):
+                    continue
+                res = string_codes(arr)
+                if res is None:
+                    continue
+                codes, context.key_dictionaries[d] = res
+                coded[d] = _parallel_index(codes, idx)
+                del comp.col_map[d]
             names = self.outputs
+            if names is not None:
+                names = names - set(coded)
             if names is not None and not (names and names <= set(comp.col_map)):
                 names = None
-            return self.steps[-1]._reorder_columns(comp.gather(names))
+            out = self.steps[-1]._reorder_columns(comp.gather(names))
+            out.update(coded)
+            return out
         for d in self.deferred:
             if d in acc:
                 context.deferred_columns[d] = (acc.pop(d), None)

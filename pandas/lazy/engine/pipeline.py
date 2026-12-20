@@ -183,6 +183,10 @@ class PrecomputedBatches:
 
 def with_inputs(node: PhysicalPlan, inputs: list[PhysicalPlan]) -> PhysicalPlan:
     """Return a copy of ``node`` with its plan input(s) replaced."""
+    if isinstance(node, PhysicalFusedJoinAgg) and len(inputs) > 2:
+        return dataclasses.replace(
+            node, left=inputs[0], right=inputs[1], reducer=inputs[2]
+        )
     if isinstance(
         node, (PhysicalHashJoin, PhysicalSortMergeJoin, PhysicalFusedJoinAgg)
     ):

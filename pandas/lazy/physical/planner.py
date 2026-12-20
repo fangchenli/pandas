@@ -206,6 +206,7 @@ class PhysicalPlanner:
         _mark_chain_prefilters(physical_plan)
         _mark_chain_outputs(physical_plan)
         _mark_chain_selections(physical_plan)
+        _mark_coded_key_gathers(physical_plan)
 
         # PhysicalCachedSubplan is childless (the pipeline compiler must
         # treat it as a source), so the tree-walking post-passes above never
@@ -225,6 +226,7 @@ class PhysicalPlanner:
             _mark_chain_prefilters(wrapper.inner)
             _mark_chain_outputs(wrapper.inner)
             _mark_chain_selections(wrapper.inner)
+            _mark_coded_key_gathers(wrapper.inner)
 
         return physical_plan
 
@@ -356,6 +358,25 @@ class PhysicalPlanner:
         return plan
 
     @staticmethod
+    def _has_string_group_key(agg, join: PhysicalHashJoin) -> bool:
+        """Whether a group key is a plain Arrow string column of the join."""
+        try:
+            fields = {**join.right.output_schema.fields}
+            fields.update(join.left.output_schema.fields)
+        except Exception:
+            return False
+        for e in agg.group_by:
+            dt = fields.get(e._ir.name) if isinstance(e._ir, FieldRef) else None
+            at = getattr(dt, "arrow_type", None)
+            import pyarrow as pa
+
+            if at is not None and (
+                pa.types.is_string(at) or pa.types.is_large_string(at)
+            ):
+                return True
+        return False
+
+    @staticmethod
     def _join_keys_integer(join: PhysicalHashJoin) -> bool:
         """Whether the join's key columns are int (packable by the kernel).
 
@@ -393,14 +414,18 @@ class PhysicalPlanner:
         resolved off one side. See PhysicalFusedJoinAgg /
         lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md.
         """
-        if not FUSE_JOIN_AGG:
-            return plan
-
         children = plan.children()
         if children:
             new_children = [self._fuse_join_aggregates(c) for c in children]
             if any(n is not o for n, o in zip(new_children, children, strict=True)):
-                if isinstance(plan, (PhysicalHashJoin, PhysicalFusedJoinAgg)):
+                if isinstance(plan, PhysicalFusedJoinAgg) and len(new_children) > 2:
+                    plan = dataclasses.replace(
+                        plan,
+                        left=new_children[0],
+                        right=new_children[1],
+                        reducer=new_children[2],
+                    )
+                elif isinstance(plan, (PhysicalHashJoin, PhysicalFusedJoinAgg)):
                     plan = dataclasses.replace(
                         plan, left=new_children[0], right=new_children[1]
                     )
@@ -416,18 +441,41 @@ class PhysicalPlanner:
         node = plan.input
         if isinstance(node, PhysicalMaterialize):
             node = node.input
+        # a semi/anti join on one int key between the join and the group
+        # only drops joined rows: the fused node applies it to the join's
+        # row indices (q16: suppliers without complaints)
+        reducer = reducer_join = None
+        if (
+            isinstance(node, PhysicalHashJoin)
+            and node.how in ("semi", "anti")
+            and self._join_keys_integer(node)
+            and len(node.on or node.left_on) == 1
+        ):
+            inner = node.left
+            if isinstance(inner, PhysicalMaterialize):
+                inner = inner.input
+            reducer, reducer_join, node = node.right, node, inner
         if not isinstance(node, PhysicalHashJoin) or node.how != "inner":
             return plan
         if not self._join_keys_integer(node):
             return plan
+        # Fused by default only where the plain plan loses: a semi/anti join
+        # in between (it would gather every column twice), or a string
+        # group key, which the fused node carries through the join as codes
+        targeted = reducer is not None or self._has_string_group_key(plan, node)
+        if not (FUSE_JOIN_AGG or targeted):
+            return plan
 
         return PhysicalFusedJoinAgg(
+            targeted=targeted,
             left=node.left,
             right=node.right,
             join=node,
             agg=plan,
             fallback=plan,
             schema=plan.output_schema,
+            reducer=reducer,
+            reducer_join=reducer_join,
         )
 
     @staticmethod
@@ -1450,6 +1498,102 @@ def _mark_deferred_key_gathers(plan) -> None:
             ),
         )
         node.deferred_keys = True
+
+
+def _mark_coded_key_gathers(plan) -> None:
+    """Let a join chain hand string group keys to the aggregate above as
+    int codes: for ``HashAggregate <- Materialize [<- projections] <-
+    JoinChain``, a group key that is a chain column passed through the
+    projections untouched (plain or renamed), and read by nothing else on
+    the way, is listed in ``PhysicalJoinChain.coded`` and
+    ``PhysicalHashAggregate.coded_keys``. Whether a column is actually
+    coded is decided at run time (a string gathered for many more rows
+    than its base has)."""
+    from pandas.lazy.ir import Alias
+    from pandas.lazy.optimize.utils import get_referenced_columns
+    from pandas.lazy.physical.base import PhysicalMaterialize
+    from pandas.lazy.physical.fused import PhysicalFusedPipeline
+    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.join import PhysicalJoinChain
+    from pandas.lazy.physical.project_filter import PhysicalProject
+
+    def source_of(name: str, exprs) -> str | None:
+        """The input column ``name`` passes through from, if no other
+        expression of this projection reads that column."""
+        src = None
+        for e in exprs:
+            ir = e._ir
+            inner = ir.arg if isinstance(ir, Alias) else ir
+            if extract_output_name(e) == name:
+                if not isinstance(inner, FieldRef):
+                    return None
+                src = inner.name
+        if src is None:
+            return None
+        for e in exprs:
+            ir = e._ir
+            inner = ir.arg if isinstance(ir, Alias) else ir
+            passthrough = isinstance(inner, FieldRef) and inner.name == src
+            if passthrough and extract_output_name(e) == name:
+                continue
+            if src in get_referenced_columns(e):
+                return None
+        return src
+
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(node.children())
+        if not (isinstance(node, PhysicalHashAggregate) and node.group_by):
+            continue
+        if node.coded_keys or not all(
+            isinstance(e._ir, FieldRef) for e in node.group_by
+        ):
+            continue
+        mat = node.input
+        below = mat.input if isinstance(mat, PhysicalMaterialize) else None
+        projections: list = []  # top-down
+        if isinstance(below, PhysicalProject):
+            projections, chain = [below.exprs], below.input
+        elif isinstance(below, PhysicalFusedPipeline):
+            if not all(op.op_type == "project" for op in below.operations):
+                continue
+            projections = [op.exprs for op in reversed(below.operations)]
+            chain = below.input
+        else:
+            chain = below
+        if not isinstance(chain, PhysicalJoinChain) or chain.coded:
+            continue
+        try:
+            chain_names = set(chain.schema.names)
+        except Exception:
+            continue
+        read_by_aggs: set[str] = set()
+        for e in node.agg_exprs:
+            read_by_aggs |= get_referenced_columns(e)
+        blocked = set(chain.deferred) | set(node.dependent_keys)
+        if chain.prefilter is not None:
+            blocked |= get_referenced_columns(chain.prefilter)
+        pairs = []
+        for e in node.group_by:
+            key = e._ir.name
+            if key in read_by_aggs:
+                continue
+            src: str | None = key
+            for exprs in projections:
+                src = source_of(src, exprs)
+                if src is None:
+                    break
+            if src is not None and src in chain_names and src not in blocked:
+                pairs.append((key, src))
+        if len({src for _, src in pairs}) != len(pairs) or not pairs:
+            continue
+        chain.coded = tuple(src for _, src in pairs)
+        node.coded_keys = tuple(pairs)
 
 
 def _can_select_for_chain(fused) -> bool:

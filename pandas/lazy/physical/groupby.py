@@ -1501,6 +1501,10 @@ class PhysicalHashAggregate(PhysicalPlan):
     # The join chain below leaves the dependent keys ungathered (see
     # PhysicalJoinChain.deferred); they arrive via the context.
     deferred_keys: bool = False
+    # (group key, chain column) pairs the join chain below may hand over as
+    # int codes (PhysicalJoinChain.coded); a key whose dictionary is in the
+    # context after the input ran is decoded in the result.
+    coded_keys: tuple[tuple[str, str], ...] = ()
 
     def _relevant_columns(
         self, group_cols: list[str], agg_specs: list[tuple[str, str, str]]
@@ -1520,6 +1524,20 @@ class PhysicalHashAggregate(PhysicalPlan):
         return relevant_storage({schema[c].storage_backend for c in names})
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
+        result = self._execute(context)
+        if self.coded_keys:
+            dictionaries = {
+                key: context.key_dictionaries.pop(src)
+                for key, src in self.coded_keys
+                if src in context.key_dictionaries
+            }
+            if dictionaries:
+                from pandas.lazy.physical.join import decode_group_keys
+
+                result = decode_group_keys(result, dictionaries)
+        return result
+
+    def _execute(self, context: ExecutionContext) -> ArrayDict:
         # Extract group-by column names and aggregation specs early
         # (needed to decide if streaming is beneficial)
         group_cols = [extract_output_name(e) for e in self.group_by]
@@ -1559,6 +1577,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         # when every relevant column is Arrow-stored.
         if (
             not self.deferred_keys
+            and not self.coded_keys
             and self.input.supports_streaming
             and group_cols
             and self._can_stream_aggregation(agg_specs)

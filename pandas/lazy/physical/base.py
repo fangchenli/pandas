@@ -278,6 +278,11 @@ class ExecutionContext:
     # PhysicalJoinChain.deferred.
     deferred_columns: dict[str, Any] = field(default_factory=dict)
 
+    # Dictionaries of the string group keys a join chain gathered as int
+    # codes for the aggregate above it (chain column -> Arrow dictionary);
+    # see PhysicalJoinChain.coded.
+    key_dictionaries: dict[str, Any] = field(default_factory=dict)
+
     # Parallelism configuration
     # Number of workers for parallel execution (None = auto based on CPU count)
     n_workers: int | None = None

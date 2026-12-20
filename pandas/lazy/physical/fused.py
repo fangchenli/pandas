@@ -34,7 +34,10 @@ from pandas.lazy.physical.base import (
 from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import Call
 from pandas.lazy.physical.join import (
+    _CODE_KEYS_MIN_ROWS,
     SelectedArrays,
+    decode_group_keys,
+    string_codes,
     take_all_columns,
 )
 
@@ -652,7 +655,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
 # inner HashJoin) only fires on q4 of TPC-H — real queries put a filter/project
 # or a JoinChain between the join and the group (see
 # lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md "Engine integration"). Kept as the
-# validated foundation for those extensions.
+# validated foundation for those extensions. The planner still builds the
+# node, whatever this says, for the shapes it is aimed at (``targeted``): a
+# semi/anti join between the join and the group, or a string group key.
 FUSE_JOIN_AGG = False
 
 
@@ -1100,8 +1105,19 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     agg: PhysicalPlan
     fallback: PhysicalPlan
     schema: Schema
+    # A semi/anti join (``reducer_join``, on one int key) that sat between
+    # the join and the aggregate, and its right input: applied to the join's
+    # row indices, before anything is gathered.
+    reducer: PhysicalPlan | None = None
+    reducer_join: PhysicalPlan | None = None
+    # Built for a shape the plain plan handles badly (a semi/anti join in
+    # between, or string group keys to carry as codes): runs whatever the
+    # ``FUSE_JOIN_AGG`` toggle says.
+    targeted: bool = False
 
     def children(self) -> list[PhysicalPlan]:
+        if self.reducer is not None:
+            return [self.left, self.right, self.reducer]
         return [self.left, self.right]
 
     @property
@@ -1123,12 +1139,59 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             needed |= get_referenced_columns(e)
         return needed
 
+    def _coded_key_names(self) -> set[str]:
+        """Group keys that are plain columns no aggregate reads: grouping
+        needs only their equality, so a string one can travel as codes."""
+        from pandas.lazy.ir import FieldRef
+        from pandas.lazy.optimize.utils import get_referenced_columns
+
+        keys = {e._ir.name for e in self.agg.group_by if isinstance(e._ir, FieldRef)}
+        if len(keys) != len(self.agg.group_by):
+            return set()
+        for e in self.agg.agg_exprs:
+            keys -= get_referenced_columns(e)
+        return keys
+
+    def _reduce_rows(self, cols_idx, reducer_arrays):
+        """Positions of the joined rows the semi/anti join keeps, or None
+        when its key is not a NumPy integer column of one join side."""
+        from pandas.lazy.backends.numpy.join import key_member_mask
+
+        rj = self.reducer_join
+        lname = (rj.on or rj.left_on)[0]
+        rname = (rj.on or rj.right_on)[0]
+        present = reducer_arrays.get(rname)
+        key = None
+        for cols, idx in cols_idx:
+            if lname in cols:
+                key = cols[lname]
+                rows = idx
+                break
+        if not (
+            isinstance(key, np.ndarray)
+            and isinstance(present, np.ndarray)
+            and key.dtype.kind in "iu"
+            and present.dtype.kind in "iu"
+            and key.dtype != np.dtype("uint64")
+            and present.dtype != np.dtype("uint64")
+        ):
+            return None
+        at_rows = key[rows]
+        member = key_member_mask(at_rows, present, 1 << 27)
+        if member is None:
+            member = np.isin(at_rows, present)
+        return np.flatnonzero(member if rj.how == "semi" else ~member)
+
     def _build_narrow(
         self,
         left_arrays: ArrayDict,
         right_arrays: ArrayDict,
-    ) -> ArrayDict | None:
-        """Join indices + gather of only the referenced columns, as Arrow."""
+        reducer_arrays: ArrayDict | None = None,
+        code_strings: bool = True,
+    ) -> tuple[ArrayDict, dict] | None:
+        """Join indices + gather of only the referenced columns, each in its
+        own storage. Returns the narrow columns and, for each string group
+        key gathered as int codes, its dictionary."""
         left_cols = {n: a for n, a in left_arrays.items() if not is_index_col(n)}
         right_cols = {n: a for n, a in right_arrays.items() if not is_index_col(n)}
 
@@ -1159,36 +1222,80 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
                 return None
             right_idx, left_idx = res
 
-        # gather each needed column in its own storage
+        if self.reducer_join is not None:
+            if reducer_arrays is None:
+                return None
+            keep = self._reduce_rows(
+                [(left_cols, left_idx), (right_cols, right_idx)], reducer_arrays
+            )
+            if keep is None:
+                return None
+            left_idx, right_idx = left_idx[keep], right_idx[keep]
+
+        # A string group key gathered for many more rows than its side has
+        # travels as codes: the side's rows are coded once and the codes
+        # gathered, instead of gathering and then hashing a string per
+        # joined row (q16: brand and type of 30K parts for 118K rows).
         out: ArrayDict = {}
-        out.update(
-            take_all_columns(
-                {c: left_cols[c] for c in needed if c in left_cols}, left_idx
-            )
-        )
-        out.update(
-            take_all_columns(
-                {c: right_cols[c] for c in needed if c not in left_cols}, right_idx
-            )
-        )
-        return {c: out[c] for c in needed}
+        dictionaries: dict = {}
+        codable = self._coded_key_names() if code_strings else set()
+        plain: tuple[dict, dict] = ({}, {})
+        for c in needed:
+            side = 0 if c in left_cols else 1
+            arr = (left_cols, right_cols)[side][c]
+            idx = (left_idx, right_idx)[side]
+            coded = None
+            if c in codable and len(idx) >= max(_CODE_KEYS_MIN_ROWS, len(arr) // 2):
+                coded = string_codes(arr)
+            if coded is None:
+                plain[side][c] = arr
+            else:
+                codes, dictionaries[c] = coded
+                out[c] = codes[idx]
+        out.update(take_all_columns(plain[0], left_idx))
+        out.update(take_all_columns(plain[1], right_idx))
+        return {c: out[c] for c in needed}, dictionaries
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        if not FUSE_JOIN_AGG:
+        if not (FUSE_JOIN_AGG or self.targeted):
             return self.fallback.execute(context)
         left_arrays = self.left.execute(context)
         right_arrays = self.right.execute(context)
-        narrow = self._build_narrow(left_arrays, right_arrays)
-        if narrow is None:
+        reducer_arrays = None
+        if self.reducer is not None:
+            reducer_arrays = self.reducer.execute(context)
+        built = self._build_narrow(
+            left_arrays,
+            right_arrays,
+            reducer_arrays,
+            # index-preserving contexts turn the keys into index columns
+            code_strings=not context.preserve_index,
+        )
+        if built is None:
             return self.fallback.execute(context)
+        narrow, dictionaries = built
         # Re-run the original aggregate over the narrow gathered input so its
         # FULL logic (computed aggregates, backend choice, cardinality gate /
         # parallel kernel, index/result formatting) is reused unchanged — the
         # result is identical to grouping a materialized join, the only
         # difference is that the discarded payload columns were never gathered.
         from pandas.lazy.engine.pipeline import PrecomputedInput
+        from pandas.lazy.types import Schema as _Schema
 
+        # the narrow input's schema: the join's fields, minus the keys that
+        # now hold codes
+        fields = {}
+        try:
+            for side in (self.join.left, self.join.right):
+                for n, t in side.output_schema.fields.items():
+                    if n in narrow and n not in dictionaries:
+                        fields.setdefault(n, t)
+        except Exception:
+            fields = {}
         bound = dataclasses.replace(
-            self.agg, input=PrecomputedInput(narrow, schema=None)
+            self.agg, input=PrecomputedInput(narrow, schema=_Schema(fields))
         )
-        return bound.execute(context)
+        result = bound.execute(context)
+        if not dictionaries:
+            return result
+        return decode_group_keys(result, dictionaries)
