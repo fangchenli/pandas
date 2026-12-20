@@ -6,37 +6,37 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 71.9 | 60.2 | 69.2 | 73.1 |
-| q2 | 44.8 | 37.8 | 13.2 | 30.0 |
-| q3 | 46.6 | 35.0 | 29.8 | 40.0 |
-| q4 | 31.5 | 21.1 | 25.8 | 34.8 |
-| q5 | 48.8 | 49.3 | 39.1 | 38.6 |
-| q6 | 10.5 | 8.7 | 11.6 | 20.7 |
-| q7 | 50.8 | 78.1 | 34.4 | 42.6 |
-| q8 | 28.6 | 35.7 | 32.7 | 31.1 |
-| q9 | 60.0 | 68.5 | 82.3 | 57.3 |
-| q10 | 45.6 | 41.5 | 70.5 | 97.1 |
-| q11 | 20.1 | 14.7 | 10.8 | 7.3 |
-| q12 | 33.2 | 37.9 | 30.3 | 61.4 |
-| q13 | 44.2 | 59.5 | 66.4 | 38.8 |
-| q14 | 17.1 | 11.1 | 25.1 | 21.8 |
-| q15 | 21.2 | 13.2 | 16.5 | 20.6 |
-| q16 | 20.7 | 19.0 | 28.6 | 25.3 |
-| q17 | 19.0 | 98.5 | 30.5 | 35.4 |
-| q18 | 54.0 | 81.4 | 60.9 | 62.2 |
-| q19 | 27.3 | 42.6 | 45.6 | 57.0 |
-| q20 | 23.0 | 41.6 | 27.7 | 59.5 |
-| q21 | 171.7 | 267.5 | 62.1 | 111.6 |
-| q22 | 19.6 | 24.9 | 33.0 | 10.9 |
+| q1 | 76.1 | 51.2 | 70.5 | 62.8 |
+| q2 | 48.4 | 37.1 | 14.7 | 29.6 |
+| q3 | 29.0 | 35.9 | 31.3 | 36.7 |
+| q4 | 30.1 | 19.1 | 29.0 | 36.7 |
+| q5 | 46.1 | 50.9 | 37.8 | 36.1 |
+| q6 | 11.3 | 8.0 | 14.0 | 21.2 |
+| q7 | 37.4 | 77.5 | 38.3 | 46.7 |
+| q8 | 32.0 | 30.8 | 32.1 | 34.2 |
+| q9 | 59.8 | 78.0 | 90.9 | 61.6 |
+| q10 | 39.8 | 52.0 | 75.3 | 96.3 |
+| q11 | 22.2 | 10.7 | 8.4 | 7.0 |
+| q12 | 38.3 | 37.3 | 31.3 | 61.4 |
+| q13 | 43.4 | 74.1 | 62.4 | 41.4 |
+| q14 | 19.3 | 9.8 | 21.4 | 19.1 |
+| q15 | 23.1 | 13.3 | 16.3 | 19.8 |
+| q16 | 19.8 | 16.0 | 31.5 | 25.8 |
+| q17 | 19.0 | 74.9 | 23.9 | 39.1 |
+| q18 | 54.1 | 79.0 | 63.4 | 85.0 |
+| q19 | 26.6 | 49.5 | 47.1 | 60.3 |
+| q20 | 26.6 | 46.8 | 28.2 | 68.1 |
+| q21 | 118.6 | 269.2 | 74.0 | 120.6 |
+| q22 | 26.8 | 28.7 | 28.2 | 11.2 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 910.1 | 33.9 | 1.00x |
-| Polars | 1147.7 | 37.8 | 0.90x |
-| DuckDB | 846.2 | 33.0 | 1.03x |
-| GooseDB | 977.4 | 37.1 | 0.91x |
+| lazy pandas | 847.7 | 33.5 | 1.00x |
+| Polars | 1149.9 | 37.1 | 0.90x |
+| DuckDB | 870.2 | 33.3 | 1.01x |
+| GooseDB | 1020.8 | 38.0 | 0.88x |
 
 ## Notes
 
@@ -295,6 +295,51 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     (7% of the total), spread over many small visits; q14 (17 vs 11) is
     5 ms of scanning 8-byte ship dates plus gathers, a join and that
     fixed cost, with no single item above 2 ms.
+  - 848 / 33.5 ms (2026-12-20, the morsel engine for join chains; Polars
+    1,150 / 37.1 and DuckDB 870 / 33.3 in the same run, the machine 20%
+    slower than in the 699 / 26.7 run below). New: `engine/morsel/`
+    with one scheduler (`scheduler.py`: one pool, workers claim morsels
+    themselves, the worker that ends a pipeline finalizes it and starts
+    its parent, `fork` hands finalize work to idle workers) and join
+    chains run as a tree of pipelines (`jointree.py`). A morsel is a row
+    range of columns that stay in place plus a selection vector; filters
+    and probes refine the selection (`_libs/lazy_morsel.pyx`, with
+    software prefetch: 2-3x on scattered keys), each child table's
+    pipeline ends in a lookup (position array, cleared or not, or a hash
+    table), the root (the largest table) carries one build-row vector
+    per probed child and orders its probes by measured pass rate. The
+    projection above the chain is computed inside the root pipeline on
+    batches of morsels, and a sums-only aggregate above that receives
+    one row per group and morsel, so q8 and q9 never build their join
+    output. Only chains whose row order nothing observes take this path
+    (`compute.lazy.morsel_pipelines`); results are identical on every
+    run (pieces in morsel order, fan-out probes in plan order, partial
+    sums decided per morsel from its own rows).
+    Same-process A/B, option on vs off: q3 25 vs 34 ms, q5 35 vs 46,
+    q7 29 vs 39, q10 32 vs 38, q21 91 vs 144, q9 51 vs 58, q18 39 vs 43,
+    q8, q2, q11, q20 within noise. Best full run of the day, with only
+    the first two steps in: 699 / 26.7 vs Polars 916 / 29.2 (0.91x).
+    Cores: inside a root pipeline 3.6-3.9 of 4 threads are busy (q9:
+    108 thread-ms in 30 ms), the JoinChain operators as a whole use 2.3
+    (was 1.9), and whole queries still use a median of 1.9 (was 1.8),
+    because what surrounds the pipelines is serial: building, optimizing
+    and planning the query (3.5-5.5 ms on the join queries), the base
+    inputs before the chain (q9: 12 ms of string filter and semi-join),
+    lookup builds between pipelines (1.5-5.6 ms), and the aggregate,
+    gathers and sort after it (q10: 14 ms).
+    Learned: morsels under ~64K rows lose to Python and GIL hand-offs
+    (16K: 3x slower); a kernel that gives up the GIL for a few
+    microseconds of work turns each call into a hand-off (20 us calls
+    became 430 us on four threads), so kernels keep the GIL for short
+    inputs and small per-morsel work is batched (projections on >= 32K
+    rows); a fresh 12 MB array costs ~6 ms of page faults, so position
+    arrays are pooled and long outputs are filled by several workers;
+    clearing a 24 MB position array costs more than building 100K keys
+    into it (the uncleared lookup checks the build key instead).
+    Not done: an ordered mode so chains whose order is observed qualify
+    (q2, q11, q20), filter-aggregate pipelines without joins and the
+    other operators on the same scheduler (they keep their own pools),
+    partial aggregates other than sums.
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k

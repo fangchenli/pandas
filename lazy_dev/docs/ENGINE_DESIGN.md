@@ -363,6 +363,52 @@ headline additions, each measured and tested:
   off; the partitioned join scales 2.67x (but acero is still faster — the M5
   pivot stands). See `benchmarks/spike_freethreaded_join.py`.
 
+### The morsel engine for join chains (December 2026)
+
+The scheduler described under "Execution: the scheduler" now exists as
+`pandas/lazy/engine/morsel/scheduler.py`, and join chains are the first
+operator built on it (`jointree.py`, `project.py`,
+`pandas/_libs/lazy_morsel.pyx`). What was built, and how it differs from
+the sketch above:
+
+- **A morsel is a selection, not a slice of copied columns.** The columns
+  stay in place; a morsel is a row range plus a selection vector of the
+  rows still alive. Filters and join probes refine the selection, and a
+  probe adds one build-row vector per joined table. Nothing is gathered
+  until an expression or the output needs a value. (The earlier
+  morsel-parallel path gathered and concatenated every column per morsel
+  and was 1.8x slower than whole-column execution.)
+- **A join chain is a tree of pipelines.** The largest table is the root;
+  every other table is a pipeline whose sink is a lookup (a position
+  array, an uncleared position array validated against the build key, or
+  a hash table) that its parent probes. Probes that only filter are
+  ordered by their measured pass rate; fan-out probes keep plan order.
+- **Scheduler.** One pool; a pipeline exposes a claim cursor and workers
+  take morsels themselves; the worker that finishes a pipeline's last
+  morsel finalizes it and activates the parent; `fork` lets a finalize
+  step hand independent work (merges, lookup builds) to idle workers.
+  Nested runs execute inline.
+- **Sinks are incremental.** The projection above the chain is evaluated
+  inside the root pipeline (on batches of at least 32K rows, since an
+  evaluation has a fixed cost), and a sums-only aggregate above it
+  receives one row per group and morsel. The decision to reduce a morsel
+  depends only on that morsel's rows, so a query adds the same numbers
+  in the same order on every run.
+- **Only where order is unobservable.** A chain takes this path when the
+  decision layer has marked its output order free; everything else runs
+  as before. `compute.lazy.morsel_pipelines` turns it off.
+
+Measured on TPC-H SF-1 (4 cores): 3.6-3.9 threads busy inside a root
+pipeline; JoinChain operators 1.9 -> 2.3 cores and 445 -> ~260 ms over the
+22 queries; whole queries still a median of 1.9 cores, because query
+building and planning, the inputs before a chain, lookup builds and the
+operators after it are serial or run on their own pools. Next on this
+scheduler: an ordered mode (root = left-most table) for chains whose order
+is observed, filter-aggregate pipelines without joins, the remaining
+aggregates as partial/final pairs, and one thread budget shared with the
+Arrow and group-by pools. History and numbers:
+`benchmarks/TPCH_ENGINES_SF1.md`.
+
 ## Relationship to existing documents
 
 - [PLANNING.md](PLANNING.md) describes the **current** planner; it gains
