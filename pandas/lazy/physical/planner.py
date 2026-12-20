@@ -85,11 +85,6 @@ if TYPE_CHECKING:
     from pandas import DataFrame
     from pandas.lazy.backends.spill import SpillConfig
 
-# Execute-once caching of shared subplans (see PhysicalPlanner.plan). The
-# q15 regression that kept this off is diagnosed and fixed: the childless
-# wrapper hid its inner subtree from the fusion/chain post-passes.
-_SUBPLAN_CACHE_ENABLED = True
-
 
 def _unwrap_materialize(plan):
     """Look through the PhysicalMaterialize bookkeeping wrapper."""
@@ -186,11 +181,8 @@ class PhysicalPlanner:
         # understood (probed and ruled out: the aggregate itself, the order
         # contract, morsel-parallelism loss — inner runs through the full
         # pipeline engine). See ROADMAP "common-subplan caching".
-        self._shared_ids = (
-            self._find_shared_subplans(logical_plan)
-            if _SUBPLAN_CACHE_ENABLED
-            else set()
-        )
+        # shared subplans execute once (PhysicalCachedSubplan)
+        self._shared_ids = self._find_shared_subplans(logical_plan)
         self._shared_wrappers: dict[int, PhysicalCachedSubplan] = {}
 
         physical_plan = self._plan_recursive(logical_plan)

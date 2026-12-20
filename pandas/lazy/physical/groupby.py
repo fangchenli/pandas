@@ -153,8 +153,8 @@ _STRING_HASH_GROUPBY = True
 # round-trip on the 18M-row input — the tax that sank the earlier arrow-table
 # wiring (lazy_dev/docs/Q18_DECOMP.md). Gated to a bounded dense accumulator and high
 # cardinality. DEFAULT-ON: in-context A/B is a clean win — q18 0.70x (1.43x,
-# -191 ms at SF-3), all 22 exact, no regressions. Module toggle for A/B.
-_DIRECT_ADDRESS_GROUPBY = True
+# -191 ms at SF-3), all 22 exact, no regressions.
+#
 # Per-accumulator span ceiling (span * 8 bytes ~ 1 GB at 128M); falls back at
 # larger scale where the dense array would be too big / too sparse.
 _DIRECT_ADDRESS_MAX_SPAN = 128_000_000
@@ -510,8 +510,7 @@ def _dense_count_order_chunks(keys, kmin, span, sel8):
 def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs, selection=None):
     """Numpy-native dense direct-address grouped aggregate for a single bounded
     int key. Reads the NumPy input columns directly and returns a NumPy result
-    ``ArrayDict`` with eager's dtypes, or ``None`` to fall back. See
-    ``_DIRECT_ADDRESS_GROUPBY``.
+    ``ArrayDict`` with eager's dtypes, or ``None`` to fall back.
 
     Gates: one integer key, no nulls; aggs only sum/count/mean; sum/mean value
     columns floating, null- and NaN-free; count column present and null-free;
@@ -631,7 +630,6 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs, selectio
 # group's first row in their own storage. No column changes format. Mixed
 # Arrow-key / NumPy-value aggregations (TPC-H q1's flag/status keys over float
 # measures) otherwise run pandas' single-threaded Cython groupby.
-_CODED_GROUPBY = True
 _CODED_MOMENT_AGGS = frozenset({"sum", "count", "mean"})
 _CODED_DISTINCT_AGGS = frozenset({"nunique", "n_unique", "count_distinct"})
 _CODED_MINMAX_AGGS = frozenset({"min", "max"})
@@ -1175,10 +1173,6 @@ def _source_key_unique(df, name) -> bool:
     return bool(pd.Index(arr).is_unique)
 
 
-# Switch for reading a filtered piece's keys through the kept rows.
-_RUNS_THROUGH_ROWS = True
-
-
 def _sorted_key_aggs(input_arrays, group_cols, agg_specs, rows=None):
     """Grouped aggregation over one sorted NumPy int key, fused and
     parallel per key range (TPC-H lineitem by ``l_orderkey``: q18's sum,
@@ -1262,8 +1256,7 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs, rows=None):
     # (a gathered key is contiguous)
     key64 = key.dtype == np.int64 and (rows is not None or key.flags.c_contiguous)
     through_rows = (
-        _RUNS_THROUGH_ROWS
-        and rows is not None
+        rows is not None
         and key.dtype == np.int64
         and key.flags.c_contiguous
         and rows.dtype == np.intp
@@ -1881,8 +1874,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         columns first: one sorted int key (``_sorted_key_aggs``). None when
         that shape does not apply."""
         if (
-            not _CODED_GROUPBY
-            or len(group_cols) != 1
+            len(group_cols) != 1
             or self.deferred_keys
             or (self.dependent_keys and not context.preserve_index)
         ):
@@ -2048,7 +2040,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         """
 
         if selection is not None:
-            if backend == "numpy" and _DIRECT_ADDRESS_GROUPBY:
+            if backend == "numpy":
                 try:
                     da = _direct_address_grouped_arrays(
                         input_arrays, group_cols, agg_specs, selection=selection
@@ -2058,7 +2050,7 @@ class PhysicalHashAggregate(PhysicalPlan):
                 if da is not None:
                     return self._place_group_keys(da, group_cols, context)
             coded = None
-            if _CODED_GROUPBY and backend != "arrow":
+            if backend != "arrow":
                 coded = _coded_grouped_arrays(
                     input_arrays, group_cols, agg_specs, selection=selection
                 )
@@ -2088,7 +2080,7 @@ class PhysicalHashAggregate(PhysicalPlan):
                 input_arrays, group_cols, agg_specs, context
             )
 
-        if backend == "numpy" and _CODED_GROUPBY:
+        if backend == "numpy":
             # one sorted int key: fused, parallel per key range
             fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
             if fast is not None:
@@ -2100,7 +2092,7 @@ class PhysicalHashAggregate(PhysicalPlan):
                 }
                 return self._place_group_keys({**keys, **values}, group_cols, context)
 
-        if backend == "numpy" and _DIRECT_ADDRESS_GROUPBY:
+        if backend == "numpy":
             # Dense single-int-key sum/count/mean over high-card groups:
             # np.bincount on the NumPy columns, NumPy out (lazy_dev/docs/Q18_DECOMP.md).
             try:
@@ -2110,14 +2102,13 @@ class PhysicalHashAggregate(PhysicalPlan):
             if da is not None:
                 return self._place_group_keys(da, group_cols, context)
 
-        if _CODED_GROUPBY:
-            coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
-            if coded is not None:
-                values, reps = coded
-                from pandas.lazy.physical.join import take_all_columns
+        coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
+        if coded is not None:
+            values, reps = coded
+            from pandas.lazy.physical.join import take_all_columns
 
-                keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
-                return self._place_group_keys({**keys, **values}, group_cols, context)
+            keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
+            return self._place_group_keys({**keys, **values}, group_cols, context)
 
         # NumPy or mixed storage: pandas' Cython groupby over a zero-copy
         # frame of the relevant columns (each stays in its own format).

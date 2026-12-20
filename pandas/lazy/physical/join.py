@@ -1890,11 +1890,6 @@ class PhysicalHashJoin(PhysicalPlan):
         return True
 
 
-# Switch for the morsel join engine on chains whose row order is seen
-# (``PhysicalJoinChain.restore_order``).
-_RESTORE_ORDER = True
-
-
 @dataclass
 class PhysicalJoinChain(PhysicalPlan):
     """Late-materialization chain of inner joins (one breaker, N base inputs).
@@ -1994,7 +1989,7 @@ class PhysicalJoinChain(PhysicalPlan):
         acc: ArrayDict | None = None
         first = base_arrays[0]
         comp: _CompositeJoin | None = None
-        restore = self.restore_order and not self.order_free and _RESTORE_ORDER
+        restore = self.restore_order and not self.order_free
         if (
             compose_ok
             and (self.order_free or restore)
