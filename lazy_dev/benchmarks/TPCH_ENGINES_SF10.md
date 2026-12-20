@@ -111,37 +111,77 @@ At commit `6ae808aee5`, best of 5, total / geomean in ms:
 
 Measured with `profile_thread_scaling.py` (wall time and cores per query and
 operator) and `profile_serial_sections.py` (where a query runs on one core)
-on a second rented instance: 16 vCPUs that are 8 cores of an AMD EPYC 9575F
-with two hardware threads each. From 8 to 16 threads an engine can therefore
-gain about what hyper-threading gives (DuckDB 1.23x and Polars 1.22x in the
-tables above), not 2x. The full four-engine tables have not been rerun yet;
-the numbers here are lazy pandas only, best of 3 or 4.
+on a second rented instance, not the machine of the tables above: 16 vCPUs
+that are 8 cores of an AMD EPYC 9575F with two hardware threads each. From
+8 to 16 threads an engine can therefore gain about what hyper-threading
+gives, not 2x (the first machine's CPU was not checked for this).
 
-Totals over the 22 queries (ms):
+### Result at commit `c5fe880e68`
 
-| threads | before | after the sort and hash-build fixes |
+Four engines, best of 3, 22/22 valid, total / geomean in ms:
+
+| threads | lazy pandas | Polars | DuckDB | GooseDB |
+|---:|---:|---:|---:|---:|
+| 8 | 1840.1 / 69.5 | 3832.3 / 103.6 | 2071.0 / 72.2 | 4381.6 / 134.2 |
+| 16 | 1618.5 / 62.6 | 2946.6 / 80.9 | 1476.1 / 53.4 | 3548.1 / 114.0 |
+
+SF-1 on this machine, 8 threads, best of 5: lazy pandas 312.5 / 12.2,
+Polars 424.8 / 14.6, DuckDB 366.8 / 15.1, GooseDB 546.6 / 19.7.
+
+Per query (ms):
+
+| query | lazy 8t | DuckDB 8t | Polars 8t | lazy 16t | DuckDB 16t | Polars 16t |
+|---:|---:|---:|---:|---:|---:|---:|
+| q1 | 77.3 | 210.2 | 133.4 | 44.4 | 117.6 | 108.0 |
+| q2 | 47.4 | 16.6 | 82.6 | 44.2 | 15.9 | 71.1 |
+| q3 | 114.4 | 78.0 | 91.4 | 118.5 | 54.6 | 66.8 |
+| q4 | 97.0 | 66.5 | 55.3 | 83.5 | 50.0 | 40.8 |
+| q5 | 132.6 | 79.3 | 139.9 | 123.3 | 56.6 | 100.9 |
+| q6 | 20.8 | 29.8 | 21.9 | 16.8 | 20.5 | 16.7 |
+| q7 | 59.3 | 72.1 | 264.7 | 63.9 | 54.4 | 208.6 |
+| q8 | 37.6 | 63.2 | 51.3 | 49.3 | 51.5 | 40.9 |
+| q9 | 131.9 | 232.7 | 269.0 | 114.4 | 165.2 | 226.3 |
+| q10 | 121.1 | 181.2 | 137.3 | 105.9 | 138.7 | 100.7 |
+| q11 | 17.5 | 11.0 | 24.7 | 22.6 | 10.1 | 21.2 |
+| q12 | 109.8 | 76.1 | 84.0 | 93.2 | 53.7 | 57.8 |
+| q13 | 186.6 | 159.5 | 165.2 | 125.7 | 114.7 | 129.1 |
+| q14 | 45.9 | 58.4 | 28.1 | 49.8 | 44.6 | 25.1 |
+| q15 | 45.4 | 39.3 | 30.3 | 59.3 | 27.2 | 26.0 |
+| q16 | 53.2 | 54.1 | 44.9 | 52.2 | 46.5 | 34.8 |
+| q17 | 47.4 | 66.0 | 372.1 | 39.5 | 44.1 | 270.5 |
+| q18 | 109.8 | 195.7 | 292.2 | 83.7 | 143.0 | 224.2 |
+| q19 | 60.8 | 105.0 | 101.4 | 52.4 | 70.8 | 63.3 |
+| q20 | 70.2 | 57.7 | 240.3 | 46.4 | 45.2 | 190.7 |
+| q21 | 209.2 | 177.1 | 1137.5 | 195.6 | 120.1 | 861.4 |
+| q22 | 44.7 | 41.3 | 64.7 | 34.0 | 31.4 | 61.8 |
+
+Lazy pandas alone on this machine, totals over the 22 queries (ms, best of
+3, `profile_thread_scaling.py`):
+
+| threads | before the round | after |
 |---:|---:|---:|
-| 4 | 2679 | 2225 |
-| 8 | 2448 | 2194 |
-| 16 | 2391 | 2364 |
+| 4 | 2679 | 2080 |
+| 8 | 2448 | 1736 |
+| 16 | 2391 | 1539 |
 
-What was found and changed:
+Join chains went from 1146 / 1051 / 1272 ms at 4 / 8 / 16 threads to
+904 / 700 / 582 ms.
 
-- Join chains were half the time and did not scale (1146 / 1051 / 1272 ms
-  at 4 / 8 / 16 threads), for three reasons.
+### What was found and changed
+
+- Join chains were half the time and did not scale, for three reasons.
 - The row order after the joins was restored by one `np.lexsort` whenever
   the mixed-radix row number passed 62 bits, which SF-10's table sizes do
   (84-123 ms on one core in q5 and q10). The rows are now bucketed by the
   leading columns that fit and each bucket sorted by one number, a task per
-  kernel call. q10 188 to 118 ms, q5 226 to 156 ms at 4 threads.
+  kernel call.
 - A build side whose keys spread too widely for a position array (900K
   filtered orders over a span of 60M keys) went through the serial hash
   build, 40-90 ms per join. The table is now built across threads in
-  cache-sized slot regions (4.3x on 4 cores for 7.3M keys). q7 132 to 82 ms,
-  q8 70 to 50 ms at 4 threads.
+  cache-sized slot regions (about 4x on 4 cores for 7.3M keys).
 - Per-morsel Python work queues for the interpreter lock, so with 131K-row
   morsels more threads made these queries slower. ms at 4 / 8 / 12 / 16
-  threads:
+  threads, before the morsel change:
 
   | query | 131K rows | 524K rows | 2M rows |
   |---|---|---|---|
@@ -152,17 +192,23 @@ What was found and changed:
   | q10 | 135 / 119 / 111 / 111 | 140 / 114 / 89 / 103 | 137 / 125 / 123 / 106 |
 
   Join pipelines now take a default morsel of half the 131K default per
-  thread past 4 threads (524K rows at 8, 1M at 16). Not yet measured as a
-  whole at SF-10.
+  thread past 4 threads (524K rows at 8, 1M at 16). Only join pipelines:
+  with the size raised for every pipeline, q2, q4, q15, q19 and q20 lost
+  20-60% at 4 and 8 threads.
 - q13's count per customer over 15M rows left the one-pass kernel at 2M rows
   for four NumPy passes, much of them on one core; it now counts per row
-  chunk across threads (255 to 81 ms for that shape on 4 cores in
-  isolation). Not yet measured at SF-10.
+  chunk across threads (q13 at 16 threads: 259 to 126 ms).
 
-Still open: q5 spends 170-570 ms of system time per run at SF-10 (page
-faults: its arrays pass the allocator's mmap threshold, so every run maps
-and faults them anew; not seen at SF-1); q3's top-k sort, key factorize
-and key-uniqueness check (35 ms on one core); q7's and q4's string coding
-(17-24 ms); q16 (84% of its time on one core). The root cause behind the
-morsel-size finding stands: a morsel's kernels are called one by one from
-Python.
+### Still open
+
+- DuckDB leads at 16 threads (1476 vs 1618 ms), by q3, q5, q12, q21, q2,
+  q4 and q15.
+- q5 spends 170-700 ms of system time per run at SF-10 (64K page faults:
+  its arrays pass the allocator's mmap threshold, so every run maps and
+  faults them anew; not seen at SF-1). q9 and q21 show the same to a lesser
+  degree.
+- q3's top-k sort, key factorize and key-uniqueness check (35 ms on one
+  core); q7's and q4's string coding (17-24 ms); q16 (84% of its time on
+  one core); q12 and q15 fused pipelines at 3-4 cores of 8.
+- The root cause behind the morsel-size finding stands: a morsel's kernels
+  are called one by one from Python.
