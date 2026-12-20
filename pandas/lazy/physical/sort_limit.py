@@ -354,6 +354,15 @@ def _distinct_codes(arr: Any) -> np.ndarray:
     return selection_to_numpy(encoded.indices)
 
 
+def _take_rows(arrays: ArrayDict, indices: Any) -> ArrayDict:
+    """Every column of ``arrays`` at ``indices``, each with its own storage's
+    take kernel."""
+    return {
+        name: dispatch_kernel("take", get_array_backend(arr), arr, indices)
+        for name, arr in arrays.items()
+    }
+
+
 @dataclass
 class PhysicalSort(PhysicalPlan):
     """
@@ -521,13 +530,7 @@ class PhysicalSort(PhysicalPlan):
                         "sort_indices", backend, arr, descending=descending
                     )
 
-                result: ArrayDict = {}
-                for name, col_arr in input_arrays.items():
-                    col_backend = get_array_backend(col_arr)
-                    result[name] = dispatch_kernel(
-                        "take", col_backend, col_arr, sort_indices
-                    )
-                return result
+                return _take_rows(input_arrays, sort_indices)
 
         # Multi-column sort
         evaluator = ArrayEvaluator(
@@ -546,12 +549,7 @@ class PhysicalSort(PhysicalPlan):
 
         sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
 
-        result = {}
-        for name, arr in input_arrays.items():
-            backend = get_array_backend(arr)
-            result[name] = dispatch_kernel("take", backend, arr, sort_indices)
-
-        return result
+        return _take_rows(input_arrays, sort_indices)
 
     def _maybe_reverse(self, arrays: ArrayDict, sort_keys: list[str]) -> ArrayDict:
         """Reverse arrays if descending sort is needed."""
@@ -765,13 +763,7 @@ class PhysicalTopK(PhysicalPlan):
                         "select_k_unstable", backend, arr, k, sort_keys=[("", order)]
                     )
 
-                result: ArrayDict = {}
-                for name, col_arr in arrays.items():
-                    col_backend = get_array_backend(col_arr)
-                    result[name] = dispatch_kernel(
-                        "take", col_backend, col_arr, topk_indices
-                    )
-                return result
+                return _take_rows(arrays, topk_indices)
 
         # Multi-key case: lexsort + take top k
         evaluator = ArrayEvaluator(
@@ -792,12 +784,7 @@ class PhysicalTopK(PhysicalPlan):
         sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
         sort_indices = sort_indices[:k]
 
-        result = {}
-        for name, arr in arrays.items():
-            backend = get_array_backend(arr)
-            result[name] = dispatch_kernel("take", backend, arr, sort_indices)
-
-        return result
+        return _take_rows(arrays, sort_indices)
 
     def _sort_arrays(self, arrays: ArrayDict) -> ArrayDict:
         """Sort arrays by the sort keys (used when k >= array length)."""
@@ -818,12 +805,7 @@ class PhysicalTopK(PhysicalPlan):
 
         sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
 
-        result: ArrayDict = {}
-        for name, arr in arrays.items():
-            backend = get_array_backend(arr)
-            result[name] = dispatch_kernel("take", backend, arr, sort_indices)
-
-        return result
+        return _take_rows(arrays, sort_indices)
 
     def _make_empty_result(self, context: ExecutionContext) -> ArrayDict:
         """Create empty result arrays matching schema."""
@@ -879,13 +861,7 @@ class PhysicalTopK(PhysicalPlan):
                             "sort_indices", backend, arr, descending=descending
                         )
 
-                    result = {}
-                    for name, col_arr in input_arrays.items():
-                        col_backend = get_array_backend(col_arr)
-                        result[name] = dispatch_kernel(
-                            "take", col_backend, col_arr, sort_indices
-                        )
-                    return result
+                    return _take_rows(input_arrays, sort_indices)
 
             # Fall back to multi-key sort for full result
             evaluator = ArrayEvaluator(
@@ -903,11 +879,7 @@ class PhysicalTopK(PhysicalPlan):
 
             sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
 
-            result = {}
-            for name, arr in input_arrays.items():
-                backend = get_array_backend(arr)
-                result[name] = dispatch_kernel("take", backend, arr, sort_indices)
-            return result
+            return _take_rows(input_arrays, sort_indices)
 
         # Use select_k for efficient TopK when k < arr_len
         if len(self.by) == 1:
@@ -939,13 +911,7 @@ class PhysicalTopK(PhysicalPlan):
                         sort_keys=[("", order)],
                     )
 
-                result = {}
-                for name, col_arr in input_arrays.items():
-                    col_backend = get_array_backend(col_arr)
-                    result[name] = dispatch_kernel(
-                        "take", col_backend, col_arr, topk_indices
-                    )
-                return result
+                return _take_rows(input_arrays, topk_indices)
 
         # Multi-column TopK - evaluate all keys and use argpartition + sort
         evaluator = ArrayEvaluator(
@@ -964,12 +930,7 @@ class PhysicalTopK(PhysicalPlan):
 
         sort_indices = topk_multikey_indices(sort_key_arrays, self.descending, self.k)
 
-        result = {}
-        for name, arr in input_arrays.items():
-            backend = get_array_backend(arr)
-            result[name] = dispatch_kernel("take", backend, arr, sort_indices)
-
-        return result
+        return _take_rows(input_arrays, sort_indices)
 
     def children(self) -> list[PhysicalPlan]:
         return [self.input]
@@ -1247,13 +1208,7 @@ class PhysicalDistinct(PhysicalPlan):
                 unique_indices = np.sort(unique_indices)
 
             # Apply indices to all arrays
-            result: ArrayDict = {}
-            for name, col_arr in input_arrays.items():
-                col_backend = get_array_backend(col_arr)
-                result[name] = dispatch_kernel(
-                    "take", col_backend, col_arr, unique_indices
-                )
-            return result
+            return _take_rows(input_arrays, unique_indices)
 
         # Defensive: an empty input (no rows materialized upstream, e.g. a
         # fully-filtered scan) must return empty, not crash on the
@@ -1274,12 +1229,7 @@ class PhysicalDistinct(PhysicalPlan):
         unique_indices = np.sort(unique_indices)
 
         # Apply indices to all arrays
-        result = {}
-        for name, arr in input_arrays.items():
-            backend = get_array_backend(arr)
-            result[name] = dispatch_kernel("take", backend, arr, unique_indices)
-
-        return result
+        return _take_rows(input_arrays, unique_indices)
 
     def children(self) -> list[PhysicalPlan]:
         return [self.input]

@@ -358,6 +358,20 @@ class FilterFusion(PlanVisitor):
 # =============================================================================
 
 
+def _and_predicates(first: Expr | None, second: Expr) -> Expr:
+    """``first AND second``; ``second`` alone when there is no ``first``."""
+    if first is None:
+        return second
+    return Expr(Call("and_", (first._ir, second._ir)))
+
+
+def _rejoin(join: Join, left: LogicalPlan, right: LogicalPlan) -> Join:
+    """``join`` over new inputs."""
+    return Join(
+        left, right, join.on, join.left_on, join.right_on, join.how, join.suffix
+    )
+
+
 class PredicatePushdown(PlanVisitor):
     """
     Push Filter nodes closer to data sources.
@@ -432,242 +446,55 @@ class PredicatePushdown(PlanVisitor):
 
         from pandas.lazy.expr_props import is_row_wise
 
-        pred_cols = get_referenced_columns(predicate)
-
         if isinstance(input_plan, Project):
             # Below a projection the filter removes rows before the
             # projection sees them, which changes every order- or
             # whole-input-dependent column it computes (shift, x - x.mean()).
             if not all(is_row_wise(e._ir) for e in input_plan.exprs):
                 return Filter(input_plan, predicate)
+            return self._push_filter_through_project(input_plan, predicate)
         if not is_row_wise(predicate._ir):
             # an order- or whole-input-dependent predicate (x > x.mean())
             # must see exactly the rows it saw before; only a row-wise
             # projection is transparent to it
-            if not isinstance(input_plan, Project):
-                return Filter(input_plan, predicate)
-
-        if isinstance(input_plan, Project):
-            lineage = build_project_lineage(input_plan)
-            can_push, col_mapping = can_push_predicate_through_project(
-                pred_cols, lineage
-            )
-
-            if can_push:
-                # Simple case: all predicate columns are pass-through
-                # Rewrite predicate with input column names
-                new_pred_ir = substitute_columns(predicate._ir, col_mapping)
-                new_pred = Expr(new_pred_ir)
-
-                # Recursively try to push further
-                new_input = self._push_filter(input_plan.input, new_pred)
-                return Project(new_input, input_plan.exprs)
-
-            # Advanced case: try expression rewriting for computed columns
-            # This enables pushing filters like `filter(a_plus_b > 10)` through
-            # `with_columns(a_plus_b = col("a") + col("b"))`
-            rewritten_ir = rewrite_predicate_through_project(
-                predicate._ir, lineage, max_complexity=20
-            )
-            if rewritten_ir is not None:
-                new_pred = Expr(rewritten_ir)
-                # Recursively try to push the rewritten predicate further
-                new_input = self._push_filter(input_plan.input, new_pred)
-                return Project(new_input, input_plan.exprs)
-
-            # Cannot push through Project
             return Filter(input_plan, predicate)
 
-        elif isinstance(input_plan, Filter):
+        if isinstance(input_plan, Filter):
             # Combine filters and try to push the combined filter
-            combined_ir = Call("and_", (input_plan.predicate._ir, predicate._ir))
-            combined_pred = Expr(combined_ir)
-            return self._push_filter(input_plan.input, combined_pred)
+            return self._push_filter(
+                input_plan.input, _and_predicates(input_plan.predicate, predicate)
+            )
 
-        elif isinstance(input_plan, Sort):
+        if isinstance(input_plan, Sort):
             # Filter can pass through Sort
             new_input = self._push_filter(input_plan.input, predicate)
             return Sort(new_input, input_plan.by, input_plan.descending)
 
-        elif isinstance(input_plan, Limit):
-            # Cannot push filter below Limit (would change semantics)
-            return Filter(input_plan, predicate)
-
-        elif isinstance(input_plan, Distinct):
+        if isinstance(input_plan, Distinct) and input_plan.subset is None:
             # A filter commutes with a full-row distinct, but NOT with a subset
             # distinct: subset-distinct keeps the first row per subset key, so
             # filtering first can change which row survives.
-            if input_plan.subset is None:
-                new_input = self._push_filter(input_plan.input, predicate)
-                return Distinct(new_input, input_plan.subset)
-            return Filter(input_plan, predicate)
+            new_input = self._push_filter(input_plan.input, predicate)
+            return Distinct(new_input, input_plan.subset)
 
-        elif isinstance(input_plan, Aggregate):
-            # Cannot push filter below Aggregate (filter on aggregate result)
-            return Filter(input_plan, predicate)
+        if isinstance(input_plan, Join):
+            return self._push_filter_through_join(input_plan, predicate)
 
-        elif isinstance(input_plan, Join):
-            # Try to push to appropriate side (join-type aware)
-            join_mapping = build_join_column_mapping(input_plan)
-            can_left, can_right, left_cols, right_cols = (
-                can_push_predicate_through_join(
-                    pred_cols, join_mapping, join_how=input_plan.how
-                )
-            )
-
-            if can_left and not can_right:
-                # Push to left side only
-                col_mapping = {
-                    out: inp
-                    for out, inp in join_mapping.left_columns.items()
-                    if out in pred_cols or inp in pred_cols
-                }
-                new_pred_ir = substitute_columns(predicate._ir, col_mapping)
-                new_pred = Expr(new_pred_ir)
-
-                new_left = self._push_filter(input_plan.left, new_pred)
-                return Join(
-                    new_left,
-                    input_plan.right,
-                    input_plan.on,
-                    input_plan.left_on,
-                    input_plan.right_on,
-                    input_plan.how,
-                    input_plan.suffix,
-                )
-
-            elif can_right and not can_left:
-                # Push to right side only
-                col_mapping = {
-                    out: inp
-                    for out, inp in join_mapping.right_columns.items()
-                    if out in pred_cols or inp in pred_cols
-                }
-                new_pred_ir = substitute_columns(predicate._ir, col_mapping)
-                new_pred = Expr(new_pred_ir)
-
-                new_right = self._push_filter(input_plan.right, new_pred)
-                return Join(
-                    input_plan.left,
-                    new_right,
-                    input_plan.on,
-                    input_plan.left_on,
-                    input_plan.right_on,
-                    input_plan.how,
-                    input_plan.suffix,
-                )
-
-            # Cannot push the predicate itself. For an OR of conjunctions a
-            # weaker side-only predicate is still implied: each disjunct must
-            # hold for a surviving row, so OR(over disjuncts, AND(of that
-            # disjunct's side-only conjuncts)) can be pushed below the join
-            # while the original filter stays above (classic predicate
-            # derivation — TPC-H q19's brand/container/size OR shrinks the
-            # part side ~50x before the join). Inner joins only: derivation
-            # changes which rows match, which outer joins observe via
-            # null-extension.
-            if input_plan.how == "inner":
-                conjuncts = self._flatten_ir(predicate._ir, "and_")
-                left_avail = set(join_mapping.left_columns)
-                right_avail = set(join_mapping.right_columns)
-                new_left = input_plan.left
-                new_right = input_plan.right
-                remainder = []
-                changed = False
-
-                def _mapped(ir: Any, side_columns: Any) -> Any:
-                    mapping = {
-                        out: inp for out, inp in side_columns.items() if out != inp
-                    }
-                    return Expr(substitute_columns(ir, mapping) if mapping else ir)
-
-                for c in conjuncts:
-                    cols = get_referenced_columns(Expr(c))
-                    if cols <= left_avail:
-                        # Side-only conjunct: push fully; for inner joins the
-                        # surviving rows all satisfy it, so it can be dropped
-                        # from the upper filter.
-                        new_left = self._push_filter(
-                            new_left, _mapped(c, join_mapping.left_columns)
-                        )
-                        changed = True
-                        continue
-                    if cols <= right_avail:
-                        new_right = self._push_filter(
-                            new_right, _mapped(c, join_mapping.right_columns)
-                        )
-                        changed = True
-                        continue
-                    # Mixed-side conjunct: stays above, but an OR of
-                    # conjunctions still implies weaker side-only predicates
-                    # that can be pushed in ADDITION (kept above too).
-                    d_left = self._derive_or_predicate(
-                        Expr(c), join_mapping.left_columns
-                    )
-                    if d_left is not None:
-                        new_left = self._push_filter(new_left, d_left)
-                        changed = True
-                    d_right = self._derive_or_predicate(
-                        Expr(c), join_mapping.right_columns
-                    )
-                    if d_right is not None:
-                        new_right = self._push_filter(new_right, d_right)
-                        changed = True
-                    remainder.append(c)
-
-                if changed:
-                    new_join = Join(
-                        new_left,
-                        new_right,
-                        input_plan.on,
-                        input_plan.left_on,
-                        input_plan.right_on,
-                        input_plan.how,
-                        input_plan.suffix,
-                    )
-                    if not remainder:
-                        return new_join
-                    rem_ir = functools.reduce(
-                        lambda x, y: Call("and_", (x, y)), remainder
-                    )
-                    return Filter(new_join, Expr(rem_ir))
-
-            # Cannot push through Join
-            return Filter(input_plan, predicate)
-
-        elif isinstance(input_plan, TopK):
-            # Cannot push filter below TopK (would change which rows are selected)
-            return Filter(input_plan, predicate)
-
-        elif isinstance(input_plan, ParquetSource):
+        if isinstance(input_plan, ParquetSource):
             # Push predicate into ParquetSource for pushdown to Parquet reader
-            # Combine with any existing predicate
-            if input_plan.predicate is not None:
-                combined_ir = Call("and_", (input_plan.predicate._ir, predicate._ir))
-                combined_pred = Expr(combined_ir)
-            else:
-                combined_pred = predicate
-
             return ParquetSource(
                 path=input_plan.path,
                 columns=input_plan.columns,
-                predicate=combined_pred,
+                predicate=_and_predicates(input_plan.predicate, predicate),
                 dtype_backend=input_plan.dtype_backend,
             )
 
-        elif isinstance(input_plan, CSVSource):
+        if isinstance(input_plan, CSVSource):
             # Push predicate into CSVSource for filtering after read
-            # Combine with any existing predicate
-            if input_plan.predicate is not None:
-                combined_ir = Call("and_", (input_plan.predicate._ir, predicate._ir))
-                combined_pred = Expr(combined_ir)
-            else:
-                combined_pred = predicate
-
             return CSVSource(
                 path=input_plan.path,
                 columns=input_plan.columns,
-                predicate=combined_pred,
+                predicate=_and_predicates(input_plan.predicate, predicate),
                 sep=input_plan.sep,
                 header=input_plan.header,
                 skip_rows=input_plan.skip_rows,
@@ -675,7 +502,7 @@ class PredicatePushdown(PlanVisitor):
                 dtype_backend=input_plan.dtype_backend,
             )
 
-        elif isinstance(input_plan, Concat):
+        if isinstance(input_plan, Concat):
             # Push filter through Concat to all inputs
             # This enables predicate pushdown to each source independently
             new_inputs = tuple(
@@ -683,8 +510,152 @@ class PredicatePushdown(PlanVisitor):
             )
             return Concat(new_inputs)
 
-        # Cannot push below source or unknown node type
+        # Not below a Limit or TopK (it would change which rows they keep),
+        # an Aggregate (the filter is on its result), a subset Distinct, a
+        # source without pushdown or an unknown node
         return Filter(input_plan, predicate)
+
+    def _push_filter_through_project(
+        self, input_plan: Project, predicate: Expr
+    ) -> LogicalPlan:
+        """``predicate`` below a row-wise projection, in terms of the
+        projection's input columns; above it when it cannot be rewritten."""
+        pred_cols = get_referenced_columns(predicate)
+        lineage = build_project_lineage(input_plan)
+        can_push, col_mapping = can_push_predicate_through_project(pred_cols, lineage)
+
+        if can_push:
+            # Simple case: all predicate columns are pass-through
+            # Rewrite predicate with input column names
+            new_pred = Expr(substitute_columns(predicate._ir, col_mapping))
+
+            # Recursively try to push further
+            new_input = self._push_filter(input_plan.input, new_pred)
+            return Project(new_input, input_plan.exprs)
+
+        # Advanced case: try expression rewriting for computed columns
+        # This enables pushing filters like `filter(a_plus_b > 10)` through
+        # `with_columns(a_plus_b = col("a") + col("b"))`
+        rewritten_ir = rewrite_predicate_through_project(
+            predicate._ir, lineage, max_complexity=20
+        )
+        if rewritten_ir is not None:
+            # Recursively try to push the rewritten predicate further
+            new_input = self._push_filter(input_plan.input, Expr(rewritten_ir))
+            return Project(new_input, input_plan.exprs)
+
+        # Cannot push through Project
+        return Filter(input_plan, predicate)
+
+    def _push_filter_through_join(
+        self, input_plan: Join, predicate: Expr
+    ) -> LogicalPlan:
+        """``predicate`` on the side of the join that has all its columns
+        (join-type aware); for an inner join, also what it implies for each
+        side."""
+        pred_cols = get_referenced_columns(predicate)
+        join_mapping = build_join_column_mapping(input_plan)
+        can_left, can_right, _left_cols, _right_cols = can_push_predicate_through_join(
+            pred_cols, join_mapping, join_how=input_plan.how
+        )
+
+        if can_left != can_right:
+            # Push to that side only
+            side_columns = (
+                join_mapping.left_columns if can_left else join_mapping.right_columns
+            )
+            col_mapping = {
+                out: inp
+                for out, inp in side_columns.items()
+                if out in pred_cols or inp in pred_cols
+            }
+            new_pred = Expr(substitute_columns(predicate._ir, col_mapping))
+            if can_left:
+                return _rejoin(
+                    input_plan,
+                    self._push_filter(input_plan.left, new_pred),
+                    input_plan.right,
+                )
+            return _rejoin(
+                input_plan,
+                input_plan.left,
+                self._push_filter(input_plan.right, new_pred),
+            )
+
+        if input_plan.how == "inner":
+            derived = self._push_implied_through_join(
+                input_plan, predicate, join_mapping
+            )
+            if derived is not None:
+                return derived
+
+        # Cannot push through Join
+        return Filter(input_plan, predicate)
+
+    def _push_implied_through_join(
+        self, input_plan: Join, predicate: Expr, join_mapping: Any
+    ) -> LogicalPlan | None:
+        """Push what ``predicate`` implies for each side of an inner join;
+        None when it implies nothing for either.
+
+        For an OR of conjunctions a weaker side-only predicate is still
+        implied: each disjunct must hold for a surviving row, so OR(over
+        disjuncts, AND(of that disjunct's side-only conjuncts)) can be
+        pushed below the join while the original filter stays above (classic
+        predicate derivation: TPC-H q19's brand/container/size OR shrinks
+        the part side ~50x before the join). Inner joins only: derivation
+        changes which rows match, which outer joins observe via
+        null-extension.
+        """
+        conjuncts = self._flatten_ir(predicate._ir, "and_")
+        left_avail = set(join_mapping.left_columns)
+        right_avail = set(join_mapping.right_columns)
+        new_left = input_plan.left
+        new_right = input_plan.right
+        remainder = []
+        changed = False
+
+        def _mapped(ir: Any, side_columns: Any) -> Any:
+            mapping = {out: inp for out, inp in side_columns.items() if out != inp}
+            return Expr(substitute_columns(ir, mapping) if mapping else ir)
+
+        for c in conjuncts:
+            cols = get_referenced_columns(Expr(c))
+            if cols <= left_avail:
+                # Side-only conjunct: push fully; for inner joins the
+                # surviving rows all satisfy it, so it can be dropped
+                # from the upper filter.
+                new_left = self._push_filter(
+                    new_left, _mapped(c, join_mapping.left_columns)
+                )
+                changed = True
+                continue
+            if cols <= right_avail:
+                new_right = self._push_filter(
+                    new_right, _mapped(c, join_mapping.right_columns)
+                )
+                changed = True
+                continue
+            # Mixed-side conjunct: stays above, but an OR of
+            # conjunctions still implies weaker side-only predicates
+            # that can be pushed in ADDITION (kept above too).
+            d_left = self._derive_or_predicate(Expr(c), join_mapping.left_columns)
+            if d_left is not None:
+                new_left = self._push_filter(new_left, d_left)
+                changed = True
+            d_right = self._derive_or_predicate(Expr(c), join_mapping.right_columns)
+            if d_right is not None:
+                new_right = self._push_filter(new_right, d_right)
+                changed = True
+            remainder.append(c)
+
+        if not changed:
+            return None
+        new_join = _rejoin(input_plan, new_left, new_right)
+        if not remainder:
+            return new_join
+        rem_ir = functools.reduce(lambda x, y: Call("and_", (x, y)), remainder)
+        return Filter(new_join, Expr(rem_ir))
 
 
 # =============================================================================
