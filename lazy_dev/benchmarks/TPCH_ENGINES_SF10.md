@@ -95,9 +95,9 @@ At commit `6ae808aee5`, best of 5, total / geomean in ms:
   2463.6 / 89.8 ms at 16.
 - Open: lazy pandas gains nothing from 8 to 16 threads (2388 to 2377 ms),
   and at SF-1 it is slower at 16 threads than at 4. DuckDB goes from 2290 to
-  1856 ms and Polars from 4558 to 3733 ms. The pools are sized for 8 workers
-  by default and much of the per-pipeline work around the kernels (finalize,
-  gathers, aggregate merges) is serial.
+  1856 ms and Polars from 4558 to 3733 ms. Not yet measured where the
+  extra threads are lost; the serial work around the kernels (finalize,
+  gathers, aggregate merges) is the first suspect.
 - Open: join chains whose result is long. q5's chain takes 208-232 ms and
   q3's 133-135 ms of the query (DuckDB runs the whole of q5 in 77 ms and q3
   in 84 ms); q9's chain takes 190 ms.
