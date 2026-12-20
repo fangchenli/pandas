@@ -1178,6 +1178,10 @@ def _source_key_unique(df, name) -> bool:
     return bool(pd.Index(arr).is_unique)
 
 
+# Switch for reading a filtered piece's keys through the kept rows.
+_RUNS_THROUGH_ROWS = True
+
+
 def _sorted_key_aggs(input_arrays, group_cols, agg_specs, rows=None):
     """Grouped aggregation over one sorted NumPy int key, fused and
     parallel per key range (TPC-H lineitem by ``l_orderkey``: q18's sum,
@@ -1252,12 +1256,22 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs, rows=None):
 
     from pandas._libs.lazy_groupby import (
         runs_nunique_i8,
+        runs_nunique_rows_i8,
         runs_sum_f8,
         sorted_run_starts_i8,
+        sorted_run_starts_rows_i8,
     )
 
     # (a gathered key is contiguous)
     key64 = key.dtype == np.int64 and (rows is not None or key.flags.c_contiguous)
+    through_rows = (
+        _RUNS_THROUGH_ROWS
+        and rows is not None
+        and key.dtype == np.int64
+        and key.flags.c_contiguous
+        and rows.dtype == np.intp
+        and rows.flags.c_contiguous
+    )
 
     cuts = [0]
     for i in range(1, nt):
@@ -1285,22 +1299,37 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs, rows=None):
                 return None
         elif lo and key[rows[lo - 1]] >= key[rows[lo]]:
             return None
-        k = column(group_cols[0], lo, hi)
-        if key64:
+        if through_rows:
+            # the piece's keys and distinct-count values are read through
+            # ``rows``: gathering them first wrote two arrays of the
+            # piece's length (q21 at SF-10: 600 MB a run, page faults)
+            starts = np.empty(hi - lo, dtype=np.int64)
+            m = sorted_run_starts_rows_i8(key, rows, lo, hi, starts)
+            if m < 0:
+                return None
+            starts = starts[:m]
+        elif key64:
+            k = column(group_cols[0], lo, hi)
             starts = np.empty(hi - lo, dtype=np.int64)
             m = sorted_run_starts_i8(k, starts)
             if m < 0:
                 return None
             starts = starts[:m]
         else:
+            k = column(group_cols[0], lo, hi)
             if not (k[1:] >= k[:-1]).all():
                 return None
             starts = np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
         res = {"__size__": np.diff(np.append(starts, hi - lo))}
         for c in spans:
             # distinct values per run, pairwise within short runs (Cython)
-            vals = np.ascontiguousarray(column(c, lo, hi), dtype=np.int64)
             counts = np.empty(len(starts), dtype=np.int64)
+            source = input_arrays[c]
+            if through_rows and source.dtype == np.int64 and source.flags.c_contiguous:
+                runs_nunique_rows_i8(source, rows, lo, hi, starts, counts)
+                res[(c, "nunique")] = counts
+                continue
+            vals = np.ascontiguousarray(column(c, lo, hi), dtype=np.int64)
             runs_nunique_i8(vals, starts.astype(np.int64, copy=False), counts)
             res[(c, "nunique")] = counts
         for c, func in reduce_cols:

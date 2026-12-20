@@ -566,3 +566,32 @@ def test_dense_count_order_chunks_is_the_single_pass(n, span, selected, threads)
         got_counts, got_slots = gb._dense_count_order_chunks(keys, 7, span, sel8)
     tm.assert_numpy_array_equal(got_counts, counts)
     tm.assert_numpy_array_equal(got_slots, slots[:m])
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_run_kernels_through_rows_match_the_gathered_ones(seed):
+    from pandas._libs import lazy_groupby as lg
+
+    rng = np.random.default_rng(seed)
+    n = int(rng.choice([1, 9, 400, 20_000]))
+    longest = int(rng.choice([1, 3, 8, 40, 200]))
+    keys = np.repeat(np.arange(n), rng.integers(1, longest + 1, n)).astype(np.int64)
+    if seed == 5:
+        keys[len(keys) // 2 :] -= 3  # not sorted
+    vals = rng.integers(0, int(rng.choice([2, 7, 10**6])), len(keys))
+    rows = np.flatnonzero(rng.random(len(keys)) < rng.choice([0.2, 0.9, 1.0]))
+    for lo, hi in ((0, len(rows)), (len(rows) // 3, len(rows) - len(rows) // 4)):
+        want_starts = np.empty(max(hi - lo, 1), dtype=np.int64)
+        want = lg.sorted_run_starts_i8(keys[rows[lo:hi]], want_starts)
+        got_starts = np.empty(max(hi - lo, 1), dtype=np.int64)
+        got = lg.sorted_run_starts_rows_i8(keys, rows, lo, hi, got_starts)
+        assert got == want
+        if want <= 0:
+            continue
+        tm.assert_numpy_array_equal(got_starts[:got], want_starts[:want])
+        starts = want_starts[:want]
+        want_counts = np.empty(want, dtype=np.int64)
+        lg.runs_nunique_i8(np.ascontiguousarray(vals[rows[lo:hi]]), starts, want_counts)
+        got_counts = np.empty(want, dtype=np.int64)
+        lg.runs_nunique_rows_i8(vals, rows, lo, hi, starts, got_counts)
+        tm.assert_numpy_array_equal(got_counts, want_counts)

@@ -443,6 +443,110 @@ def sorted_run_starts_i8(const int64_t[::1] keys, int64_t[::1] out):
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def sorted_run_starts_rows_i8(
+    const int64_t[::1] keys,
+    const Py_ssize_t[::1] rows,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t[::1] out,
+):
+    """``sorted_run_starts_i8`` over ``keys[rows[lo:hi]]``, read through
+    ``rows`` (the gathered keys never exist as an array)."""
+    cdef Py_ssize_t i, n = hi - lo, m = 0
+    cdef bint bad = False
+    cdef int64_t k, prev
+    if n <= 0:
+        return 0
+    with nogil:
+        out[0] = 0
+        m = 1
+        prev = keys[rows[lo]]
+        for i in range(1, n):
+            k = keys[rows[lo + i]]
+            out[m] = i
+            m += k != prev
+            bad |= k < prev
+            prev = k
+    return -1 if bad else m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def runs_nunique_rows_i8(
+    const int64_t[::1] vals,
+    const Py_ssize_t[::1] rows,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    const int64_t[::1] starts,
+    int64_t[::1] out,
+):
+    """``runs_nunique_i8`` over ``vals[rows[lo:hi]]``, read through
+    ``rows``: each run is gathered into a small buffer and counted there."""
+    cdef Py_ssize_t g, i, j, a, b, d, n = hi - lo
+    cdef Py_ssize_t n_runs = starts.shape[0]
+    cdef Py_ssize_t cap = 0
+    cdef int64_t* buf = NULL
+    cdef bint seen, oom = False
+    cdef int64_t w[32]
+    cdef int dup
+    cdef Py_ssize_t length
+    with nogil:
+        for g in range(n_runs):
+            a = starts[g]
+            b = starts[g + 1] if g + 1 < n_runs else n
+            length = b - a
+            if length <= 8:
+                for i in range(length):
+                    w[i] = vals[rows[lo + a + i]]
+                for i in range(length, 8):
+                    w[i] = 0  # masked below
+                d = 1
+                for i in range(1, 4):
+                    dup = 0
+                    for j in range(i):
+                        dup |= <int>(w[j] == w[i])
+                    d += <int>(i < length) & (dup ^ 1)
+                if length > 4:
+                    for i in range(4, 8):
+                        dup = 0
+                        for j in range(i):
+                            dup |= <int>(w[j] == w[i])
+                        d += <int>(i < length) & (dup ^ 1)
+                out[g] = d
+                continue
+            if length <= _RUN_PAIRWISE_MAX:
+                for i in range(length):
+                    w[i] = vals[rows[lo + a + i]]
+                d = 1
+                for i in range(1, length):
+                    seen = False
+                    for j in range(i):
+                        seen |= w[j] == w[i]
+                    d += not seen
+                out[g] = d
+                continue
+            if length > cap:
+                free(buf)
+                cap = length
+                buf = <int64_t*>malloc(cap * sizeof(int64_t))
+                if buf == NULL:
+                    oom = True
+                    break
+            for i in range(length):
+                buf[i] = vals[rows[lo + a + i]]
+            qsort(buf, length, sizeof(int64_t), _cmp_i8)
+            d = 1
+            for i in range(1, length):
+                if buf[i] != buf[i - 1]:
+                    d += 1
+            out[g] = d
+        free(buf)
+    if oom:
+        raise MemoryError
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def runs_sum_f8(
     const double[::1] vals,
     const int64_t[::1] starts,
