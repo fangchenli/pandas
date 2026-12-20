@@ -870,6 +870,31 @@ def _arrow_string_contract(chunked: Any, dt: Any) -> Any:
     return values
 
 
+def _integers_overflow(values: np.ndarray, dtype: np.dtype) -> bool:
+    """Whether integer ``values`` hold one that integer ``dtype`` cannot
+    (``astype`` would wrap it silently)."""
+    if values.dtype.kind not in "iu" or dtype.kind not in "iu" or not len(values):
+        return False
+    info = np.iinfo(dtype)
+    return bool(values.min() < info.min or values.max() > info.max)
+
+
+def _wide_masked_integers(values: Any, target: Any) -> Any:
+    """``values`` as masked 64-bit integers when they are integers that the
+    declared masked integer dtype ``target`` cannot hold: eager gives a
+    grouped sum 64 bits when it outgrows its column's width. None for
+    anything else."""
+    import pandas as pd
+
+    if getattr(target, "kind", None) not in ("i", "u"):
+        return None
+    wide = "UInt64" if target.kind == "u" else "Int64"
+    try:
+        return pd.array(values, dtype=wide)
+    except (TypeError, ValueError):
+        return None
+
+
 def _contract_pandas_array(arr: Any, dt: Any) -> Any:
     """Enforce the output dtype contract for a user-facing column."""
     import pandas as pd
@@ -902,7 +927,10 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
         try:
             return pd.array(values, dtype=target)
         except (TypeError, ValueError):
-            pass  # fall through to the standard branches
+            wide = _wide_masked_integers(values, target)
+            if wide is not None:
+                return wide
+            # otherwise fall through to the standard branches
 
     if isinstance(arr, (pa.Array, pa.ChunkedArray)):
         chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
@@ -929,6 +957,9 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
             return _arrow_string_contract(chunked, dt)
         # Genuine Arrow/extension input column: preserve zero-copy.
         if dt is not None and dt.arrow_type is not None:
+            if pa.types.is_float64(atype) and pa.types.is_float32(dt.arrow_type):
+                # a float32 column's mean, computed in float64
+                chunked = chunked.cast(dt.arrow_type)
             return pd.arrays.ArrowExtensionArray(chunked)
         if (
             dt is not None
@@ -953,6 +984,8 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
             and chunked.null_count == 0
             and np_arr.dtype != dt.numpy_dtype
         ):
+            if _integers_overflow(np_arr, np.dtype(dt.numpy_dtype)):
+                return np_arr  # a grouped sum too large for the column's width
             try:
                 np_arr = np_arr.astype(dt.numpy_dtype, copy=False)
             except (TypeError, ValueError):
@@ -971,8 +1004,17 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
         # strings (turning None into NaN), even wrapped in an extension
         # array; eager keeps the object column. An object Series is kept.
         return pd.Series(arr, dtype=object, copy=False)
-    # NumPy numeric/bool/float pass through unchanged: float nulls stay
-    # np.nan (matching eager). Masked dtypes were restored at the top.
+    if (
+        isinstance(arr, np.ndarray)
+        and arr.dtype == np.float64
+        and dt is not None
+        and dt.arrow_type is None
+        and dt.numpy_dtype == np.dtype("float32")
+    ):
+        # a float32 column's mean or deviation, computed in float64
+        return arr.astype(np.float32)
+    # Other NumPy numeric/bool/float pass through unchanged: float nulls
+    # stay np.nan (matching eager). Masked dtypes were restored at the top.
     return arr
 
 

@@ -659,15 +659,21 @@ def _dtype_aggregate(node: Call, schema: Schema) -> LazyDtype | None:
         # masked one (NumPy scalars of that width outside a group-by)
         in_dts = _operand_dtypes(node, schema)
         in_dt = in_dts[0].numpy_dtype if in_dts else None
-        width = (
-            np.dtype("float32")
-            if not arrow_value and in_dt is not None and np.dtype(in_dt) == np.float32
-            else np.dtype("float64")
-        )
+        single = in_dt is not None and np.dtype(in_dt) == np.float32
+        if arrow_value:
+            # a grouped mean of a float32 Arrow column stays float32
+            single = single and grouped and node.function == "mean"
+            return LazyDtype(
+                "numeric",
+                np.dtype("float32" if single else "float64"),
+                pa.float32() if single else pa.float64(),
+                True,
+            )
+        width = np.dtype("float32") if single else np.dtype("float64")
         if masked:
             result = LazyDtype("numeric", width, None, True, "na")
             return result if grouped else _scalar_agg_dtype(result)
-        return LazyDtype("numeric", width, pa.float64() if arrow_value else None, True)
+        return LazyDtype("numeric", width, None, True)
     if not node.args:
         return None
     # sum/min/max preserve the input's nullability: an aggregate of a
@@ -682,11 +688,12 @@ def _dtype_aggregate(node: Call, schema: Schema) -> LazyDtype | None:
     elif (
         node.function == "sum"
         and not grouped
-        and arg_dtype.na_semantics == "na"
+        and arg_dtype.arrow_type is None
         and arg_dtype.numpy_dtype is not None
         and np.dtype(arg_dtype.numpy_dtype).kind in "iu"
     ):
-        # a masked column's sum is a NumPy int64/uint64 scalar
+        # the sum of a whole NumPy or masked integer column is a NumPy
+        # int64/uint64 scalar, whatever the column's width
         kind = np.dtype(arg_dtype.numpy_dtype).kind
         return LazyDtype("numeric", np.dtype(f"{kind}8"), None, False)
     else:

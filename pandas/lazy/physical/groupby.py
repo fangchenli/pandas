@@ -612,9 +612,8 @@ def _direct_address_grouped_arrays(
         if func == "count":
             out[out_name] = counts[reps]
         elif func == "sum":
-            # eager keeps the value dtype (float32 sums stay float32)
-            out[out_name] = sums[in_col][reps].astype(
-                input_arrays[in_col].dtype, copy=False
+            out[out_name] = _sum_in_eager_dtype(
+                sums[in_col][reps], input_arrays[in_col].dtype
             )
         else:  # mean
             out[out_name] = sums[in_col][reps] / counts[reps]
@@ -1178,6 +1177,36 @@ def _source_key_unique(df: Any, name: Any) -> bool:
     return bool(pd.Index(arr).is_unique)
 
 
+def _sum_in_eager_dtype(total: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """Grouped sums in the dtype eager gives them: the value column's when
+    every sum fits it (float32 sums stay float32, int32 sums int32), and
+    64 bits when one does not (eager sums in 64 bits and narrows only
+    without loss)."""
+    if dtype.kind in "iu" and dtype.itemsize < 8 and len(total):
+        info = np.iinfo(dtype)
+        if total.min() < info.min or total.max() > info.max:
+            return total.astype(
+                np.uint64 if dtype.kind == "u" else np.int64, copy=False
+            )
+    return total.astype(dtype, copy=False)
+
+
+def _arrow_sum_in_eager_type(total: Any, value_type: pa.DataType) -> Any:
+    """acero's grouped sums (always 64 bits wide) in the type eager gives
+    them: the value column's when every sum fits it, int64 for booleans."""
+    if pa.types.is_boolean(value_type):
+        return pc.cast(total, pa.int64())
+    narrow = (pa.types.is_integer(value_type) and value_type.bit_width < 64) or (
+        pa.types.is_float32(value_type)
+    )
+    if not narrow or total.type == value_type:
+        return total
+    try:
+        return pc.cast(total, value_type)  # a checked cast
+    except pa.ArrowInvalid:
+        return total
+
+
 def _sorted_key_columns(
     input_arrays: Any, agg_specs: Any, n_source: int, n: int
 ) -> tuple[dict[Any, None], set[tuple[Any, str]]] | None:
@@ -1307,8 +1336,9 @@ def _sorted_key_outputs(
                 else sizes
             )
         elif func == "sum":
-            # eager keeps the value dtype (and wraps, as its kernel does)
-            arr = merged[(in_col, "sum")].astype(input_arrays[in_col].dtype, copy=False)
+            arr = _sum_in_eager_dtype(
+                merged[(in_col, "sum")], input_arrays[in_col].dtype
+            )
         elif func == "mean":
             arr = merged[(in_col, "sum")] / sizes
         else:
@@ -1568,8 +1598,7 @@ def _coded_grouped_arrays(
         if v.dtype.kind == "b":
             total = np.rint(total).astype(np.int64)
         elif v.dtype.kind in "iu":
-            # eager keeps the integer dtype (and wraps, as its kernel does)
-            total = np.rint(total).astype(np.int64).astype(v.dtype)
+            total = _sum_in_eager_dtype(np.rint(total).astype(np.int64), v.dtype)
         else:
             total = total.astype(v.dtype, copy=False)
         sums[col] = total
@@ -2447,9 +2476,11 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         # acero's hash_sum returns null for a group whose values are all null;
         # pandas sum (min_count=0) returns 0 there. Fill so the two agree.
-        for out_name, _, func in agg_specs:
+        for out_name, in_col, func in agg_specs:
             if func == "sum" and out_name in result:
-                result[out_name] = pc.fill_null(result[out_name], 0)
+                result[out_name] = _arrow_sum_in_eager_type(
+                    pc.fill_null(result[out_name], 0), table.schema.field(in_col).type
+                )
 
         return result
 

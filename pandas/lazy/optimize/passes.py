@@ -969,7 +969,8 @@ class LimitPushdown(PlanVisitor):
     Push Limit nodes closer to data sources where safe.
 
     Can push through:
-    - Project (schema change doesn't affect row count)
+    - Project whose expressions are all row-wise (schema change doesn't
+      affect row count)
 
     Cannot push through:
     - Filter (would change which rows are selected)
@@ -986,7 +987,12 @@ class LimitPushdown(PlanVisitor):
     def _push_limit(self, input_plan: LogicalPlan, n: int, offset: int) -> LogicalPlan:
         """Try to push a limit down through the input plan."""
         if isinstance(input_plan, Project):
-            # Limit can pass through Project
+            from pandas.lazy.expr_props import is_row_wise
+
+            if not all(is_row_wise(e._ir) for e in input_plan.exprs):
+                # a window, a cumulative or a row index reads other rows:
+                # it has to see them all before any are cut
+                return Limit(input_plan, n, offset)
             new_input = self._push_limit(input_plan.input, n, offset)
             return Project(new_input, input_plan.exprs)
 
