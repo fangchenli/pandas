@@ -1178,6 +1178,147 @@ def _source_key_unique(df: Any, name: Any) -> bool:
     return bool(pd.Index(arr).is_unique)
 
 
+def _sorted_key_columns(
+    input_arrays: Any, agg_specs: Any, n_source: int, n: int
+) -> tuple[dict[Any, None], set[tuple[Any, str]]] | None:
+    """What ``_sorted_key_aggs`` computes per run: the ``n_unique``
+    columns (an ordered set) and the ``(column, reduction)`` pairs read by
+    sum / min / max / mean / non-NaN count. None when a value column or a
+    function is outside the fast path."""
+    spans: dict[Any, None] = {}
+    reduce_cols: set[tuple[Any, str]] = set()
+    for _, in_col, func in agg_specs:
+        v = input_arrays.get(in_col)
+        if not isinstance(v, np.ndarray) or len(v) != n_source:
+            return None
+        if func in _CODED_DISTINCT_AGGS:
+            if v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
+                return None
+            spans[in_col] = None
+        elif func == "count" and v.dtype.kind == "f":
+            # non-NaN count (q13: count(o_orderkey) after a left join)
+            if np.isnan(v).any():
+                reduce_cols.add((in_col, "count_valid"))
+        elif func in ("sum", "count", "mean", "min", "max"):
+            if v.dtype.kind == "f":
+                if v.dtype != np.float64:
+                    return None
+                if not (func in ("sum", "mean") and v.flags.c_contiguous):
+                    if np.isnan(v).any():
+                        return None
+                # else: runs_sum_f8 reports NaN per piece, in parallel
+            elif v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
+                return None
+            elif func in ("sum", "mean"):
+                vmax = max(abs(int(v.min())), abs(int(v.max())))
+                if vmax and vmax * n >= 2**63:
+                    return None
+            if func != "count":
+                reduce_cols.add((in_col, func))
+        else:
+            return None
+    return spans, reduce_cols
+
+
+def _sorted_key_cuts(key: np.ndarray, rows: Any, n: int, pieces: int) -> list[int]:
+    """Row positions that cut ``n`` rows into at most ``pieces`` ranges at
+    key boundaries (positions in ``rows`` when a filter kept only those)."""
+    cuts = [0]
+    for i in range(1, pieces):
+        if rows is None:
+            cut = int(np.searchsorted(key, key[i * n // pieces], side="left"))
+        else:
+            # the first kept row at or after the first source row with this
+            # key (a guess when the key is not sorted; pieces check)
+            first = np.searchsorted(key, key[rows[i * n // pieces]], side="left")
+            cut = int(np.searchsorted(rows, first, side="left"))
+        if cuts[-1] < cut < n:
+            cuts.append(cut)
+    cuts.append(n)
+    return cuts
+
+
+def _run_reduction(v: np.ndarray, func: str, starts: np.ndarray) -> Any:
+    """One ``(name, per-run array)`` reduction of ``v`` over the runs that
+    begin at ``starts``; None when a float sum met a NaN (skip-NaN sums are
+    the general path's)."""
+    if func in ("sum", "mean"):
+        if v.dtype == np.float64 and v.flags.c_contiguous:
+            from pandas._libs.lazy_groupby import runs_sum_f8
+
+            out_sum = np.empty(len(starts), dtype=np.float64)
+            if runs_sum_f8(v, starts.astype(np.int64, copy=False), out_sum):
+                return None
+            return "sum", out_sum
+        if v.dtype.kind != "f":
+            v = v.astype(np.int64, copy=False)
+        return "sum", np.add.reduceat(v, starts)
+    if func == "count_valid":
+        return func, np.add.reduceat(~np.isnan(v), starts, dtype=np.int64)
+    if func == "min":
+        return func, np.minimum.reduceat(v, starts)
+    return func, np.maximum.reduceat(v, starts)
+
+
+def _merge_run_pieces(parts: list[Any], rows: Any) -> tuple[np.ndarray, dict[Any, Any]]:
+    """Concatenate the pieces' run starts (as source row positions) and
+    per-run results. Every piece copies its share of each output: the
+    copies, and the first touch of the outputs' pages, run side by side
+    (q18: two 12 MB concatenations were 7 ms on one thread)."""
+    offsets = np.concatenate(([0], np.cumsum([len(p[0]) for p in parts])))
+    total = int(offsets[-1])
+    reps = np.empty(total, dtype=parts[0][0].dtype if rows is None else rows.dtype)
+    merged = {
+        name: np.empty(total, dtype=np.result_type(*[p[1][name] for p in parts]))
+        for name in parts[0][1]
+    }
+
+    def place(j: int) -> None:
+        lo, hi = int(offsets[j]), int(offsets[j + 1])
+        if rows is None:
+            reps[lo:hi] = parts[j][0]
+        else:
+            np.take(rows, parts[j][0], out=reps[lo:hi], mode="clip")
+        for name, out_arr in merged.items():
+            out_arr[lo:hi] = parts[j][1][name]
+
+    if total >= _PARALLEL_GROUPBY_MIN_ROWS and len(parts) > 1:
+        list(_groupby_pool().map(place, range(len(parts))))
+    else:
+        for j in range(len(parts)):
+            place(j)
+    return reps, merged
+
+
+def _sorted_key_outputs(
+    input_arrays: Any, agg_specs: Any, merged: dict[Any, Any], reduce_cols: Any
+) -> ArrayDict:
+    """The output column of every aggregate, from the merged per-run
+    results."""
+    sizes = merged["__size__"].astype(np.int64, copy=False)
+    out: ArrayDict = {}
+    for out_name, in_col, func in agg_specs:
+        if func in _CODED_DISTINCT_AGGS:
+            arr = merged[(in_col, "nunique")].astype(np.int64, copy=False)
+        elif func == "count":
+            arr = (
+                merged[(in_col, "count_valid")]
+                if (in_col, "count_valid") in reduce_cols
+                else sizes
+            )
+        elif func == "sum":
+            # eager keeps the value dtype (and wraps, as its kernel does)
+            arr = merged[(in_col, "sum")].astype(input_arrays[in_col].dtype, copy=False)
+        elif func == "mean":
+            arr = merged[(in_col, "sum")] / sizes
+        else:
+            arr = merged[(in_col, func)]
+        if any(arr is a for a in out.values()):
+            arr = arr.copy()
+        out[out_name] = arr
+    return out
+
+
 def _sorted_key_aggs(
     input_arrays: Any, group_cols: Any, agg_specs: Any, rows: Any = None
 ) -> Any:
@@ -1219,43 +1360,14 @@ def _sorted_key_aggs(
         kmin, kmax = int(key[rows[0]]), int(key[rows[-1]])
     if kmax < kmin:
         return None
-    spans: dict[Any, Any] = {}  # n_unique columns (ordered set)
-    reduce_cols = set()  # columns read by sum / min / max / mean
-    for _, in_col, func in agg_specs:
-        v = input_arrays.get(in_col)
-        if not isinstance(v, np.ndarray) or len(v) != n_source:
-            return None
-        if func in _CODED_DISTINCT_AGGS:
-            if v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
-                return None
-            spans[in_col] = None
-        elif func == "count" and v.dtype.kind == "f":
-            # non-NaN count (q13: count(o_orderkey) after a left join)
-            if np.isnan(v).any():
-                reduce_cols.add((in_col, "count_valid"))
-        elif func in ("sum", "count", "mean", "min", "max"):
-            if v.dtype.kind == "f":
-                if v.dtype != np.float64:
-                    return None
-                if not (func in ("sum", "mean") and v.flags.c_contiguous):
-                    if np.isnan(v).any():
-                        return None
-                # else: runs_sum_f8 reports NaN per piece, in parallel
-            elif v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
-                return None
-            elif func in ("sum", "mean"):
-                vmax = max(abs(int(v.min())), abs(int(v.max())))
-                if vmax and vmax * n >= 2**63:
-                    return None
-            if func != "count":
-                reduce_cols.add((in_col, func))
-        else:
-            return None
+    columns = _sorted_key_columns(input_arrays, agg_specs, n_source, n)
+    if columns is None:
+        return None
+    spans, reduce_cols = columns
 
     from pandas._libs.lazy_groupby import (
         runs_nunique_i8,
         runs_nunique_rows_i8,
-        runs_sum_f8,
         sorted_run_starts_i8,
         sorted_run_starts_rows_i8,
     )
@@ -1269,54 +1381,42 @@ def _sorted_key_aggs(
         and rows.dtype == np.intp
         and rows.flags.c_contiguous
     )
+    cuts = _sorted_key_cuts(key, rows, n, nt)
 
-    cuts = [0]
-    for i in range(1, nt):
-        if rows is None:
-            cut = int(np.searchsorted(key, key[i * n // nt], side="left"))
-        else:
-            # the first kept row at or after the first source row with this
-            # key (a guess when the key is not sorted; pieces check)
-            first = np.searchsorted(key, key[rows[i * n // nt]], side="left")
-            cut = int(np.searchsorted(rows, first, side="left"))
-        if cuts[-1] < cut < n:
-            cuts.append(cut)
-    cuts.append(n)
-
-    def column(name: Any, lo: Any, hi: Any) -> Any:
+    def column(name: Any, lo: int, hi: int) -> np.ndarray:
         col = input_arrays[name]
         if rows is None:
             return col[lo:hi]
         return np.take(col, rows[lo:hi], mode="clip")
 
-    def piece(j: Any) -> Any:
-        lo, hi = cuts[j], cuts[j + 1]
-        if rows is None:
-            if lo and key[lo - 1] >= key[lo]:
-                return None
-        elif lo and key[rows[lo - 1]] >= key[rows[lo]]:
-            return None
+    def run_starts(lo: int, hi: int) -> np.ndarray | None:
+        """Where each key run of the piece begins; None if not sorted."""
         if through_rows:
             # the piece's keys and distinct-count values are read through
             # ``rows``: gathering them first wrote two arrays of the
             # piece's length (q21 at SF-10: 600 MB a run, page faults)
             starts = np.empty(hi - lo, dtype=np.int64)
             m = sorted_run_starts_rows_i8(key, rows, lo, hi, starts)
-            if m < 0:
-                return None
-            starts = starts[:m]
-        elif key64:
-            k = column(group_cols[0], lo, hi)
+            return None if m < 0 else starts[:m]
+        k = column(group_cols[0], lo, hi)
+        if key64:
             starts = np.empty(hi - lo, dtype=np.int64)
             m = sorted_run_starts_i8(k, starts)
-            if m < 0:
+            return None if m < 0 else starts[:m]
+        if not (k[1:] >= k[:-1]).all():
+            return None
+        return np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
+
+    def piece(j: int) -> Any:
+        lo, hi = cuts[j], cuts[j + 1]
+        if rows is None:
+            if lo and key[lo - 1] >= key[lo]:
                 return None
-            starts = starts[:m]
-        else:
-            k = column(group_cols[0], lo, hi)
-            if not (k[1:] >= k[:-1]).all():
-                return None
-            starts = np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
+        elif lo and key[rows[lo - 1]] >= key[rows[lo]]:
+            return None
+        starts = run_starts(lo, hi)
+        if starts is None:
+            return None
         res: dict[Any, np.ndarray] = {"__size__": np.diff(np.append(starts, hi - lo))}
         for c in spans:
             # distinct values per run, pairwise within short runs (Cython)
@@ -1324,87 +1424,22 @@ def _sorted_key_aggs(
             source = input_arrays[c]
             if through_rows and source.dtype == np.int64 and source.flags.c_contiguous:
                 runs_nunique_rows_i8(source, rows, lo, hi, starts, counts)
-                res[(c, "nunique")] = counts
-                continue
-            vals = np.ascontiguousarray(column(c, lo, hi), dtype=np.int64)
-            runs_nunique_i8(vals, starts.astype(np.int64, copy=False), counts)
+            else:
+                vals = np.ascontiguousarray(column(c, lo, hi), dtype=np.int64)
+                runs_nunique_i8(vals, starts.astype(np.int64, copy=False), counts)
             res[(c, "nunique")] = counts
         for c, func in reduce_cols:
-            v = column(c, lo, hi)
-            if func in ("sum", "mean"):
-                if v.dtype == np.float64 and v.flags.c_contiguous:
-                    out_sum = np.empty(len(starts), dtype=np.float64)
-                    if runs_sum_f8(v, starts.astype(np.int64, copy=False), out_sum):
-                        return None  # NaN: skip-NaN sums are the general path's
-                    res[(c, "sum")] = out_sum
-                    continue
-                if v.dtype.kind != "f":
-                    v = v.astype(np.int64, copy=False)
-                res[(c, "sum")] = np.add.reduceat(v, starts)
-            elif func == "count_valid":
-                res[(c, func)] = np.add.reduceat(~np.isnan(v), starts, dtype=np.int64)
-            elif func == "min":
-                res[(c, func)] = np.minimum.reduceat(v, starts)
-            else:
-                res[(c, func)] = np.maximum.reduceat(v, starts)
+            reduced = _run_reduction(column(c, lo, hi), func, starts)
+            if reduced is None:
+                return None
+            res[(c, reduced[0])] = reduced[1]
         return starts + lo, res
 
     parts = list(_groupby_pool().map(piece, range(len(cuts) - 1)))
     if any(p is None for p in parts):
         return None
-    # every piece copies its share of each output: the copies, and the
-    # first touch of the outputs' pages, run side by side (q18: two
-    # 12 MB concatenations were 7 ms on one thread)
-    counts = [len(p[0]) for p in parts]
-    offsets = np.concatenate(([0], np.cumsum(counts)))
-    total = int(offsets[-1])
-    reps = np.empty(total, dtype=parts[0][0].dtype if rows is None else rows.dtype)
-    merged = {
-        name: np.empty(total, dtype=np.result_type(*[p[1][name] for p in parts]))
-        for name in parts[0][1]
-    }
-
-    def place(j: Any) -> None:
-        lo, hi = int(offsets[j]), int(offsets[j + 1])
-        if rows is None:
-            reps[lo:hi] = parts[j][0]
-        else:
-            np.take(rows, parts[j][0], out=reps[lo:hi], mode="clip")
-        for name, out_arr in merged.items():
-            out_arr[lo:hi] = parts[j][1][name]
-
-    if total >= _PARALLEL_GROUPBY_MIN_ROWS and len(parts) > 1:
-        list(_groupby_pool().map(place, range(len(parts))))
-    else:
-        for j in range(len(parts)):
-            place(j)
-
-    def joined(name: Any) -> Any:
-        return merged[name]
-
-    sizes = joined("__size__").astype(np.int64, copy=False)
-    out: ArrayDict = {}
-    for out_name, in_col, func in agg_specs:
-        v = input_arrays[in_col]
-        if func in _CODED_DISTINCT_AGGS:
-            arr = joined((in_col, "nunique")).astype(np.int64, copy=False)
-        elif func == "count":
-            arr = (
-                joined((in_col, "count_valid"))
-                if (in_col, "count_valid") in reduce_cols
-                else sizes
-            )
-        elif func == "sum":
-            # eager keeps the value dtype (and wraps, as its kernel does)
-            arr = joined((in_col, "sum")).astype(v.dtype, copy=False)
-        elif func == "mean":
-            arr = joined((in_col, "sum")) / sizes
-        else:
-            arr = joined((in_col, func))
-        if any(arr is a for a in out.values()):
-            arr = arr.copy()
-        out[out_name] = arr
-    return out, reps
+    reps, merged = _merge_run_pieces(parts, rows)
+    return _sorted_key_outputs(input_arrays, agg_specs, merged, reduce_cols), reps
 
 
 def _coded_grouped_arrays(

@@ -663,6 +663,18 @@ class PredicatePushdown(PlanVisitor):
 # =============================================================================
 
 
+def _columns_to_read(
+    plan: ParquetSource | CSVSource, needed: set[str]
+) -> tuple[str, ...]:
+    """The columns of a file source that ``needed`` or the source's own
+    predicate read, in the file's column order (not sorted: that would
+    reorder the collected output when nothing downstream pins the column
+    order)."""
+    if plan.predicate is not None:
+        needed = needed | get_referenced_columns(plan.predicate)
+    return tuple(c for c in plan.resolve_schema().names if c in needed)
+
+
 class ProjectionPruning(PlanVisitor):
     """
     Remove unnecessary columns from projections.
@@ -757,25 +769,13 @@ class ProjectionPruning(PlanVisitor):
         elif isinstance(plan, ParquetSource):
             # Push column selection into ParquetSource
             # Only select columns that are actually needed
-            full_schema = plan.resolve_schema()
-
-            # Include columns needed by the predicate
-            predicate_cols = (
-                get_referenced_columns(plan.predicate)
-                if plan.predicate is not None
-                else set()
-            )
-            all_needed = needed | predicate_cols
-
-            # Preserve the source column order (do not sort — that reorders the
-            # collected output when nothing downstream pins column order).
-            columns_to_read = tuple(c for c in full_schema.names if c in all_needed)
-
+            columns_to_read = _columns_to_read(plan, needed)
             if columns_to_read and columns_to_read != plan.columns:
                 return ParquetSource(
                     path=plan.path,
-                    columns=columns_to_read if columns_to_read else None,
+                    columns=columns_to_read,
                     predicate=plan.predicate,
+                    limit=plan.limit,
                     dtype_backend=plan.dtype_backend,
                 )
             return plan
@@ -783,24 +783,11 @@ class ProjectionPruning(PlanVisitor):
         elif isinstance(plan, CSVSource):
             # Push column selection into CSVSource
             # Only select columns that are actually needed
-            full_schema = plan.resolve_schema()
-
-            # Include columns needed by the predicate
-            predicate_cols = (
-                get_referenced_columns(plan.predicate)
-                if plan.predicate is not None
-                else set()
-            )
-            all_needed = needed | predicate_cols
-
-            # Preserve the source column order (do not sort — that reorders the
-            # collected output when nothing downstream pins column order).
-            columns_to_read = tuple(c for c in full_schema.names if c in all_needed)
-
+            columns_to_read = _columns_to_read(plan, needed)
             if columns_to_read and columns_to_read != plan.columns:
                 return CSVSource(
                     path=plan.path,
-                    columns=columns_to_read if columns_to_read else None,
+                    columns=columns_to_read,
                     predicate=plan.predicate,
                     sep=plan.sep,
                     header=plan.header,

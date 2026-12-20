@@ -1628,6 +1628,85 @@ def _mark_carried(pipeline: TablePipeline, wanted: set[int] | None) -> bool:
     return any_wanted
 
 
+def _post_filter(prefilter: Any, schema: Any, datas: Any, col_map: Any) -> Any:
+    """``(predicate, schema, columns)`` for a row-wise predicate the top
+    pipeline can test on its joined rows: every column it reads is a 1-D
+    NumPy column of one of the bases. None otherwise."""
+    if prefilter is None:
+        return None
+    from pandas.lazy.optimize.utils import _collect_columns
+
+    cols: set[str] = set()
+    _collect_columns(prefilter, cols)
+    if not cols or not cols <= set(col_map):
+        return None
+    columns = [(c, datas[col_map[c]][c], col_map[c]) for c in cols]
+    if all(isinstance(a, np.ndarray) and a.ndim == 1 for _, a, _ in columns):
+        return prefilter, schema, columns
+    return None
+
+
+def _partial_sources(
+    plan: Any, partial: Any, datas: Any, col_map: Any, coded: Any, encode: Any
+) -> tuple[list[Any], list[Any], dict[Any, Any]]:
+    """Where the partial aggregate's key and summed columns come from.
+
+    Returns ``(sources, extra, dictionaries)``: per aggregate column its
+    name in the morsel (a computed output keeps its own name), the base
+    columns the morsels must read besides the projection's inputs, and the
+    dictionary of each string key that goes through as int codes."""
+    sources = []
+    extra: list[Any] = []
+    dictionaries: dict[Any, Any] = {}
+    for name in partial.keys + partial.sums:
+        source = plan.passthrough.get(name)
+        if source is not None:
+            b = col_map[source]
+            arr = datas[b][source]
+            local = source
+            if source in coded and encode is not None:
+                res = encode(arr)
+                if res is not None:
+                    arr, dictionaries[source] = res
+                    local = "\0codes:" + source
+            extra.append((local, arr, b))
+            source = local
+        sources.append((name, source))
+    return sources, extra, dictionaries
+
+
+def _link_pipelines(
+    base_arrays: list[Any], datas: Any, links: Any, root: int
+) -> TablePipeline:
+    """One pipeline per base table, linked into the tree that probes
+    outward from ``root``; returns the root's pipeline."""
+    pipelines = []
+    for b, (arrays, data) in enumerate(zip(base_arrays, datas, strict=True)):
+        rows, tests = _source(arrays)
+        n = len(next(iter(dict.values(data))))
+        pipelines.append(TablePipeline(b, data, n, rows, tests))
+
+    neighbours: dict[int, list[Any]] = {b: [] for b in range(len(datas))}
+    for i, (owner, left_keys, right_keys) in enumerate(links, start=1):
+        neighbours[owner].append((i, left_keys, right_keys))
+        neighbours[i].append((owner, right_keys, left_keys))
+
+    seen = {root}
+    stack = [root]
+    while stack:
+        parent = stack.pop()
+        for child, parent_keys, child_keys in neighbours[parent]:
+            if child in seen:
+                continue
+            seen.add(child)
+            stack.append(child)
+            pipelines[child].build_keys = [_as_i8(k) for k in child_keys]
+            pipelines[parent].edges.append(
+                _Edge(pipelines[child], [_as_i8(k) for k in parent_keys])
+            )
+    return pipelines[root]
+
+
 def run_chain(
     steps: Any,
     base_arrays: list[Any],
@@ -1665,7 +1744,6 @@ def run_chain(
     composite is empty. A string key named in ``coded`` arrives as the
     int codes ``encode`` gives it, its dictionary in ``dictionaries``.
     """
-    from pandas.lazy.optimize.utils import _collect_columns
     from pandas.lazy.physical.join import _CompositeJoin
 
     planned = plan_chain(steps, base_arrays)
@@ -1691,14 +1769,7 @@ def run_chain(
             # no single number per row for the reduced rows to carry
             partial = None
 
-    post = None
-    if prefilter is not None:
-        cols: set[str] = set()
-        _collect_columns(prefilter, cols)
-        if cols and cols <= set(col_map):
-            columns = [(c, datas[col_map[c]][c], col_map[c]) for c in cols]
-            if all(isinstance(a, np.ndarray) and a.ndim == 1 for _, a, _ in columns):
-                post = (prefilter, schema, columns)
+    post = _post_filter(prefilter, schema, datas, col_map)
     plan = None
     reduce = None
     extra: list[Any] = []
@@ -1716,21 +1787,9 @@ def run_chain(
             and set(partial.keys + partial.sums) <= set(plan.final_names)
         ):
             # every column the aggregate reads comes out of the morsels
-            sources = []
-            for name in partial.keys + partial.sums:
-                source = plan.passthrough.get(name)
-                if source is not None:
-                    b = col_map[source]
-                    arr = datas[b][source]
-                    local = source
-                    if source in coded and encode is not None:
-                        res = encode(arr)
-                        if res is not None:
-                            arr, dictionaries[source] = res
-                            local = "\0codes:" + source
-                    extra.append((local, arr, b))
-                    source = local
-                sources.append((name, source))
+            sources, extra, dictionaries = _partial_sources(
+                plan, partial, datas, col_map, coded, encode
+            )
             reduce = (partial, sources)
             names = set()
     wanted: set[int] | None = None
@@ -1739,32 +1798,7 @@ def run_chain(
         if post is not None:
             wanted |= {b for _, _, b in post[2]}
 
-    pipelines = []
-    for b, (arrays, data) in enumerate(zip(base_arrays, datas, strict=True)):
-        rows, tests = _source(arrays)
-        n = len(next(iter(dict.values(data))))
-        pipelines.append(TablePipeline(b, data, n, rows, tests))
-
-    neighbours: dict[int, list[Any]] = {b: [] for b in range(len(datas))}
-    for i, (owner, left_keys, right_keys) in enumerate(links, start=1):
-        neighbours[owner].append((i, left_keys, right_keys))
-        neighbours[i].append((owner, right_keys, left_keys))
-
-    seen = {root}
-    stack = [root]
-    while stack:
-        parent = stack.pop()
-        for child, parent_keys, child_keys in neighbours[parent]:
-            if child in seen:
-                continue
-            seen.add(child)
-            stack.append(child)
-            pipelines[child].build_keys = [_as_i8(k) for k in child_keys]
-            pipelines[parent].edges.append(
-                _Edge(pipelines[child], [_as_i8(k) for k in parent_keys])
-            )
-
-    top = pipelines[root]
+    top = _link_pipelines(base_arrays, datas, links, root)
     top.post = post
     names_wanted = wanted
     if restore and wanted is not None and reduce is None:

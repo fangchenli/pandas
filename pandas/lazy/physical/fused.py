@@ -696,11 +696,6 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     # earlier filters kept, so apply their mask first
                     current_arrays = self._apply_mask(current_arrays, current_mask)
                     current_mask = None
-                # Evaluate predicate
-                evaluator = ArrayEvaluator(
-                    current_arrays, preferred_backend="auto", schema=schema
-                )
-                new_mask = None
                 # A sparse filter may come back as the kept rows themselves
                 # in place of a mask (``_apply_mask`` takes either), unless
                 # its result is still to be ANDed with another filter's.
@@ -708,45 +703,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     i_op + 1 == len(self.operations)
                     or self.operations[i_op + 1].op_type != "filter"
                 )
-                if rows_ok:
-                    # a lone range predicate. A pipeline that may hand its
-                    # mask downstream does so for a dense filter, which
-                    # stays a mask.
-                    from pandas.lazy.physical.range_mask import (
-                        compare_rows,
-                        range_rows,
-                    )
-
-                    new_mask = range_rows(
-                        current_arrays,
-                        op.filter_ir,
-                        DEFER_SELECTION_MIN_FRACTION / 4
-                        if self.defer_selection
-                        else None,
-                    )
-                    if new_mask is None and not self.defer_selection:
-                        # one column against another, straight to rows
-                        new_mask = compare_rows(current_arrays, op.filter_ir)
-                if new_mask is None:
-                    new_mask = _conjunctive_mask(
-                        current_arrays, op.filter_ir, schema, rows_ok=rows_ok
-                    )
-                if (
-                    new_mask is not None
-                    and new_mask.dtype != bool
-                    and self.defer_selection
-                ):
-                    n_rows = len(next(iter(current_arrays.values())))
-                    if len(new_mask) >= DEFER_SELECTION_MIN_FRACTION * n_rows:
-                        # the sample was wrong: back to a mask
-                        rows = new_mask
-                        new_mask = np.zeros(n_rows, dtype=bool)
-                        new_mask[rows] = True
-                if new_mask is None:
-                    pred_result = evaluator.evaluate(op.filter_ir)
-                    # The mask is selection data (nulls -> False)
-                    new_mask = selection_to_numpy(pred_result)
-
+                new_mask = self._filter_mask(op, current_arrays, schema, rows_ok)
                 # Combine with existing mask
                 if current_mask is not None:
                     current_mask = current_mask & new_mask
@@ -754,70 +711,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     current_mask = new_mask
 
             elif op.op_type == "project":
-                if (
-                    current_mask is not None
-                    and self.defer_selection
-                    and _is_dense(current_mask)
-                ):
-                    # Dense filter feeding a grouped aggregate: evaluate the
-                    # projection on every row and hand the mask downstream
-                    # rather than gathering the kept rows of each column.
-                    pass
-                # Apply current mask to arrays before projection — but only
-                # to the columns the projection actually references (plus
-                # index columns). Masking first and projecting second spent
-                # ~60% of filter+select runtime filtering payload columns
-                # (often strings) that the projection immediately dropped.
-                elif current_mask is not None:
-                    if op.exprs:
-                        from pandas.lazy.optimize.utils import (
-                            get_referenced_columns,
-                        )
-
-                        needed: set[str] = set()
-                        for expr in op.exprs:
-                            needed |= get_referenced_columns(expr)
-                        if needed.issubset(current_arrays.keys()):
-                            current_arrays = {
-                                name: arr
-                                for name, arr in current_arrays.items()
-                                if name in needed or is_index_col(name)
-                            }
-                        # else: a reference is missing (should not happen);
-                        # fall through and mask everything - safe fallback
-                    current_arrays = self._apply_mask(current_arrays, current_mask)
-                    current_mask = None  # Mask is now applied
-
-                # Evaluate expressions
-                evaluator = ArrayEvaluator(
-                    current_arrays, preferred_backend="auto", schema=schema
+                current_arrays, current_mask, schema = self._project(
+                    op, current_arrays, current_mask, schema
                 )
-                result: ArrayDict = {}
-
-                # Keep index columns
-                for name, arr in current_arrays.items():
-                    if is_index_col(name):
-                        result[name] = arr
-
-                # Evaluate projection expressions
-                if current_arrays:
-                    arr_len = len(next(iter(current_arrays.values())))
-                else:
-                    arr_len = 0
-                out_schema = _projected_schema(op.projection, schema)
-                for expr in op.projection:
-                    name = extract_output_name(expr)
-                    value = evaluator.evaluate(expr._ir)
-                    if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
-                        value = broadcast_scalar(
-                            value,
-                            arr_len,
-                            out_schema.fields.get(name) if out_schema else None,
-                        )
-                    result[name] = value
-
-                current_arrays = result
-                schema = out_schema
 
             elif op.op_type == "limit":
                 # Apply any pending mask first
@@ -837,25 +733,137 @@ class PhysicalFusedPipeline(PhysicalPlan):
                         current_arrays = self._slice_arrays(current_arrays, 0, limit_n)
 
         if self.defer_selection:
-            # every batch carries the column, so materialized batches concat
-            if current_mask is not None and _is_dense(current_mask):
-                current_arrays = {**current_arrays, SELECTION_COL: current_mask}
-                current_mask = None
-            else:
-                if current_mask is not None:
-                    current_arrays = self._apply_mask(current_arrays, current_mask)
-                    current_mask = None
-                n = len(next(iter(current_arrays.values()))) if current_arrays else 0
-                current_arrays = {
-                    **current_arrays,
-                    SELECTION_COL: np.ones(n, dtype=bool),
-                }
+            return self._with_selection_column(current_arrays, current_mask)
 
         # Apply any remaining mask
         if current_mask is not None:
             current_arrays = self._apply_mask(current_arrays, current_mask)
 
         return current_arrays
+
+    def _filter_mask(
+        self,
+        op: FusedOperation,
+        arrays: ArrayDict,
+        schema: Schema | None,
+        rows_ok: bool,
+    ) -> np.ndarray:
+        """One filter's result over ``arrays``: a boolean mask, or (only
+        when ``rows_ok``) the positions of the kept rows."""
+        new_mask = None
+        if rows_ok:
+            # a lone range predicate. A pipeline that may hand its
+            # mask downstream does so for a dense filter, which
+            # stays a mask.
+            from pandas.lazy.physical.range_mask import (
+                compare_rows,
+                range_rows,
+            )
+
+            new_mask = range_rows(
+                arrays,
+                op.filter_ir,
+                DEFER_SELECTION_MIN_FRACTION / 4 if self.defer_selection else None,
+            )
+            if new_mask is None and not self.defer_selection:
+                # one column against another, straight to rows
+                new_mask = compare_rows(arrays, op.filter_ir)
+        if new_mask is None:
+            new_mask = _conjunctive_mask(arrays, op.filter_ir, schema, rows_ok=rows_ok)
+        if new_mask is not None and new_mask.dtype != bool and self.defer_selection:
+            n_rows = len(next(iter(arrays.values())))
+            if len(new_mask) >= DEFER_SELECTION_MIN_FRACTION * n_rows:
+                # the sample was wrong: back to a mask
+                rows = new_mask
+                new_mask = np.zeros(n_rows, dtype=bool)
+                new_mask[rows] = True
+        if new_mask is None:
+            evaluator = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
+            # The mask is selection data (nulls -> False)
+            new_mask = selection_to_numpy(evaluator.evaluate(op.filter_ir))
+        return new_mask
+
+    def _project(
+        self,
+        op: FusedOperation,
+        current_arrays: ArrayDict,
+        current_mask: np.ndarray | None,
+        schema: Schema | None,
+    ) -> tuple[ArrayDict, np.ndarray | None, Schema | None]:
+        """Evaluate one projection. Returns the projected arrays, the mask
+        still pending (a dense one stays pending when the selection is
+        deferred) and the projected schema."""
+        if (
+            current_mask is not None
+            and self.defer_selection
+            and _is_dense(current_mask)
+        ):
+            # Dense filter feeding a grouped aggregate: evaluate the
+            # projection on every row and hand the mask downstream
+            # rather than gathering the kept rows of each column.
+            pass
+        # Apply current mask to arrays before projection — but only
+        # to the columns the projection actually references (plus
+        # index columns). Masking first and projecting second spent
+        # ~60% of filter+select runtime filtering payload columns
+        # (often strings) that the projection immediately dropped.
+        elif current_mask is not None:
+            if op.exprs:
+                from pandas.lazy.optimize.utils import (
+                    get_referenced_columns,
+                )
+
+                needed: set[str] = set()
+                for expr in op.exprs:
+                    needed |= get_referenced_columns(expr)
+                if needed.issubset(current_arrays.keys()):
+                    current_arrays = {
+                        name: arr
+                        for name, arr in current_arrays.items()
+                        if name in needed or is_index_col(name)
+                    }
+                # else: a reference is missing (should not happen);
+                # fall through and mask everything - safe fallback
+            current_arrays = self._apply_mask(current_arrays, current_mask)
+            current_mask = None  # Mask is now applied
+
+        evaluator = ArrayEvaluator(
+            current_arrays, preferred_backend="auto", schema=schema
+        )
+        # Keep index columns
+        result: ArrayDict = {
+            name: arr for name, arr in current_arrays.items() if is_index_col(name)
+        }
+        if current_arrays:
+            arr_len = len(next(iter(current_arrays.values())))
+        else:
+            arr_len = 0
+        out_schema = _projected_schema(op.projection, schema)
+        for expr in op.projection:
+            name = extract_output_name(expr)
+            value = evaluator.evaluate(expr._ir)
+            if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
+                value = broadcast_scalar(
+                    value,
+                    arr_len,
+                    out_schema.fields.get(name) if out_schema else None,
+                )
+            result[name] = value
+        return result, current_mask, out_schema
+
+    def _with_selection_column(
+        self, arrays: ArrayDict, mask: np.ndarray | None
+    ) -> ArrayDict:
+        """Attach the selection column a deferring pipeline promises: the
+        pending mask when it is dense, otherwise all True over the kept
+        rows. Every batch carries the column, so materialized batches
+        concat."""
+        if mask is not None and _is_dense(mask):
+            return {**arrays, SELECTION_COL: mask}
+        if mask is not None:
+            arrays = self._apply_mask(arrays, mask)
+        n = len(next(iter(arrays.values()))) if arrays else 0
+        return {**arrays, SELECTION_COL: np.ones(n, dtype=bool)}
 
     def _apply_mask(self, arrays: ArrayDict, mask: np.ndarray) -> ArrayDict:
         """Apply boolean mask to all arrays.
@@ -1169,8 +1177,6 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         return result
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        from pandas._libs.lazy_fused_agg import fused_filter_aggs
-
         arrays = self.scan.execute(context)
         spec = self.spec
 
@@ -1183,127 +1189,10 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if group_info is None:
                 return self.fallback.execute(context)
 
-        def as_np(name: Any) -> Any:
-            """The column as the kernel reads it (a datetime as its int64
-            values), or None."""
-            arr = arrays.get(name)
-            if arr is None:
-                return None
-            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                # the fused kernel reads NumPy buffers; an Arrow column keeps
-                # its storage and runs on the regular (fallback) path
-                return None
-            arr = np.asarray(arr)
-            if arr.dtype.kind == "M":
-                return np.ascontiguousarray(arr).view("int64")
-            return arr
-
-        def planned(name: Any, dtype: Any) -> Any:
-            """``as_np`` if the column still has the dtype its range was
-            written for at plan time (the bounds are in that dtype's
-            values: a datetime's unit, a float's width), else None."""
-            arr = arrays.get(name)
-            if not isinstance(arr, np.ndarray) or arr.dtype != dtype:
-                return None
-            return as_np(name)
-
-        i64_cols, i64_lo, i64_hi = [], [], []
-        for col, lo, hi, dtype in spec.i64_preds:
-            a = planned(col, dtype)
-            if a is None or a.dtype != np.int64:
-                return self.fallback.execute(context)
-            i64_cols.append(np.ascontiguousarray(a, dtype=np.int64))
-            i64_lo.append(lo)
-            i64_hi.append(hi)
-        f64_cols, f64_lo, f64_hi = [], [], []
-        for col, lo, hi, dtype in spec.f64_preds:
-            a = planned(col, dtype)
-            if a is None or a.dtype.kind != "f":
-                return self.fallback.execute(context)
-            # widening a float32 column is exact, and its bounds were
-            # taken in float32 first
-            f64_cols.append(np.ascontiguousarray(a, dtype=np.float64))
-            f64_lo.append(lo)
-            f64_hi.append(hi)
-        agg_kinds: list[int] = []
-        agg_a: list[Any] = []
-        agg_b: list[Any] = []
-        agg_c: list[Any] = []
-        _f64_memo: dict[Any, Any] = {}
-
-        # An ungrouped sum needs no NaN pre-pass over its columns: a NaN
-        # among the kept rows makes the kernel's sum NaN, which is checked
-        # below and sent to the exact path (q6: two 6M-row passes saved).
-        # Grouped kernels and min/max keep the pre-pass.
-        # Grouped sums are checked the same way, per group; min / max keep
-        # the pre-pass (q1: four 6M-row passes saved).
-        late_kinds = _SUM_KINDS if spec.group_cols else (0, 1)
-        # columns a late-checked sum reads: a NaN in a kept row of one
-        # shows in that sum, so a count of the column needs no pass either
-        summed = {
-            name
-            for _o, kind, *names in spec.aggs
-            if kind in late_kinds
-            for name in names
-            if name is not None
-        }
-
-        def fetch_f64(name: Any, kind: Any) -> Any:
-            # Memoized per column: q1 references the same 4 columns from
-            # ~10 agg slots — repeating the isnan pass and the arrow->numpy
-            # copy per slot cost more than the fused kernel itself.
-            check = kind not in late_kinds
-            if (name, check) in _f64_memo:
-                return _f64_memo[name, check]
-            a = as_np(name)
-            # float64 only: a float32 sum is a float32 in eager pandas
-            if a is None or a.dtype != np.float64 or (check and _any_nan(a)):
-                res = None
-            else:
-                res = np.ascontiguousarray(a, dtype=np.float64)
-            _f64_memo[name, check] = res
-            return res
-
-        for _out, kind, ca, cb, cc in spec.aggs:
-            if kind == 2:
-                # count: the kernel counts filter-passing rows. That equals the
-                # non-null count only when the counted column has no missing
-                # value, so for count(col) fall back to the exact aggregate
-                # when it may have one.
-                counted = arrays.get(ca)
-                late = (
-                    ca in summed
-                    and isinstance(counted, np.ndarray)
-                    and counted.dtype == np.float64
-                )
-                if ca is not None and not late and not _has_no_missing(counted):
-                    return self.fallback.execute(context)
-                agg_a.append(None)
-                agg_b.append(None)
-                agg_c.append(None)
-            else:
-                cols: list[Any] = []
-                for cn in (ca, cb, cc):
-                    if cn is None:
-                        cols.append(None)
-                        continue
-                    f = fetch_f64(cn, kind)
-                    if f is None:
-                        return self.fallback.execute(context)
-                    cols.append(f)
-                agg_a.append(cols[0])
-                agg_b.append(cols[1])
-                agg_c.append(cols[2])
-            agg_kinds.append(kind)
+        inputs = _kernel_inputs(arrays, spec)
         n = len(next(iter(arrays.values()))) if arrays else 0
-        if n == 0:
+        if inputs is None or n == 0:
             return self.fallback.execute(context)
-        kinds_arr = np.asarray(agg_kinds, dtype=np.int64)
-        il = np.asarray(i64_lo, dtype=np.int64)
-        ih = np.asarray(i64_hi, dtype=np.int64)
-        fl = np.asarray(f64_lo, dtype=np.float64)
-        fh = np.asarray(f64_hi, dtype=np.float64)
-
         n_workers = thread_count()
 
         if spec.group_cols:
@@ -1311,70 +1200,25 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 arrays,
                 spec,
                 group_info,
-                i64_cols,
-                il,
-                ih,
-                f64_cols,
-                fl,
-                fh,
-                kinds_arr,
-                agg_a,
-                agg_b,
-                agg_c,
+                inputs.i64_cols,
+                inputs.i64_lo,
+                inputs.i64_hi,
+                inputs.f64_cols,
+                inputs.f64_lo,
+                inputs.f64_hi,
+                inputs.kinds,
+                inputs.agg_a,
+                inputs.agg_b,
+                inputs.agg_c,
                 n,
                 n_workers,
                 context,
             )
 
-        for k, kind in enumerate(agg_kinds):
-            if agg_a[k] is None and kind != 2:
-                return self.fallback.execute(context)
-            if agg_a[k] is None:
-                agg_a[k] = np.empty(0)
-        if n < 1_000_000 or n_workers == 1:
-            out, kept = fused_filter_aggs(
-                i64_cols, il, ih, f64_cols, fl, fh, kinds_arr, agg_a, agg_b, 0, n
-            )
-        else:
-            bounds = [
-                (i * n // n_workers, (i + 1) * n // n_workers) for i in range(n_workers)
-            ]
-            from pandas.lazy.physical.groupby import _groupby_pool
-
-            parts = list(
-                _groupby_pool().map(
-                    lambda s: fused_filter_aggs(
-                        i64_cols,
-                        il,
-                        ih,
-                        f64_cols,
-                        fl,
-                        fh,
-                        kinds_arr,
-                        agg_a,
-                        agg_b,
-                        s[0],
-                        s[1],
-                    ),
-                    bounds,
-                )
-            )
-            kept = sum(int(p[1]) for p in parts)
-            out = np.zeros(len(agg_kinds))
-            for k, kind in enumerate(agg_kinds):
-                vals = [p[0][k] for p in parts]
-                if kind in (0, 1):
-                    out[k] = np.sum(vals)  # a NaN part stays NaN
-                elif kind == 2:
-                    out[k] = np.nansum(vals)
-                elif kind == 3:
-                    out[k] = np.nanmin(vals)
-                else:
-                    out[k] = np.nanmax(vals)
-        if any(kind in (0, 1) and out[k] != out[k] for k, kind in enumerate(agg_kinds)):
-            # a NaN among the summed rows (skipped by the exact aggregate),
-            # or a sum that is NaN anyway: the exact path decides
+        totals = _ungrouped_fused_aggs(inputs, n, n_workers)
+        if totals is None:
             return self.fallback.execute(context)
+        out, kept = totals
         length = int(kept) if self.broadcast else 1
         result: ArrayDict = {}
         slots = {}
@@ -1395,6 +1239,211 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 length, out[s_slot] / cnt if cnt else float("nan"), dtype=np.float64
             )
         return result
+
+
+def _kernel_column(arrays: ArrayDict, name: Any) -> Any:
+    """The column as the fused kernel reads it (a datetime as its int64
+    values), or None."""
+    arr = arrays.get(name)
+    if arr is None:
+        return None
+    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        # the fused kernel reads NumPy buffers; an Arrow column keeps
+        # its storage and runs on the regular (fallback) path
+        return None
+    arr = np.asarray(arr)
+    if arr.dtype.kind == "M":
+        return np.ascontiguousarray(arr).view("int64")
+    return arr
+
+
+def _planned_column(arrays: ArrayDict, name: Any, dtype: Any) -> Any:
+    """``_kernel_column`` if the column still has the dtype its range was
+    written for at plan time (the bounds are in that dtype's values: a
+    datetime's unit, a float's width), else None."""
+    arr = arrays.get(name)
+    if not isinstance(arr, np.ndarray) or arr.dtype != dtype:
+        return None
+    return _kernel_column(arrays, name)
+
+
+@dataclass
+class _FusedInputs:
+    """The arguments of the fused filter + aggregate kernels."""
+
+    i64_cols: list[np.ndarray]
+    i64_lo: np.ndarray
+    i64_hi: np.ndarray
+    f64_cols: list[np.ndarray]
+    f64_lo: np.ndarray
+    f64_hi: np.ndarray
+    kinds: np.ndarray
+    agg_a: list[Any]
+    agg_b: list[Any]
+    agg_c: list[Any]
+
+
+def _kernel_inputs(arrays: ArrayDict, spec: FusedAggSpec) -> _FusedInputs | None:
+    """Fetch the predicate and aggregate columns of ``spec`` in the form
+    the kernels read. None when a column cannot go through them (Arrow
+    storage, a dtype other than the planned one, a missing value the
+    kernel would miscount)."""
+    i64_cols, i64_lo, i64_hi = [], [], []
+    for col, lo, hi, dtype in spec.i64_preds:
+        a = _planned_column(arrays, col, dtype)
+        if a is None or a.dtype != np.int64:
+            return None
+        i64_cols.append(np.ascontiguousarray(a, dtype=np.int64))
+        i64_lo.append(lo)
+        i64_hi.append(hi)
+    f64_cols, f64_lo, f64_hi = [], [], []
+    for col, lo, hi, dtype in spec.f64_preds:
+        a = _planned_column(arrays, col, dtype)
+        if a is None or a.dtype.kind != "f":
+            return None
+        # widening a float32 column is exact, and its bounds were
+        # taken in float32 first
+        f64_cols.append(np.ascontiguousarray(a, dtype=np.float64))
+        f64_lo.append(lo)
+        f64_hi.append(hi)
+    agg_kinds: list[int] = []
+    agg_a: list[Any] = []
+    agg_b: list[Any] = []
+    agg_c: list[Any] = []
+    _f64_memo: dict[Any, Any] = {}
+
+    # An ungrouped sum needs no NaN pre-pass over its columns: a NaN
+    # among the kept rows makes the kernel's sum NaN, which is checked
+    # by the caller and sent to the exact path (q6: two 6M-row passes
+    # saved). Grouped sums are checked the same way, per group; min / max
+    # keep the pre-pass (q1: four 6M-row passes saved).
+    late_kinds = _SUM_KINDS if spec.group_cols else (0, 1)
+    # columns a late-checked sum reads: a NaN in a kept row of one
+    # shows in that sum, so a count of the column needs no pass either
+    summed = {
+        name
+        for _o, kind, *names in spec.aggs
+        if kind in late_kinds
+        for name in names
+        if name is not None
+    }
+
+    def fetch_f64(name: Any, kind: Any) -> Any:
+        # Memoized per column: q1 references the same 4 columns from
+        # ~10 agg slots — repeating the isnan pass and the arrow->numpy
+        # copy per slot cost more than the fused kernel itself.
+        check = kind not in late_kinds
+        if (name, check) in _f64_memo:
+            return _f64_memo[name, check]
+        a = _kernel_column(arrays, name)
+        # float64 only: a float32 sum is a float32 in eager pandas
+        if a is None or a.dtype != np.float64 or (check and _any_nan(a)):
+            res = None
+        else:
+            res = np.ascontiguousarray(a, dtype=np.float64)
+        _f64_memo[name, check] = res
+        return res
+
+    for _out, kind, ca, cb, cc in spec.aggs:
+        if kind == 2:
+            # count: the kernel counts filter-passing rows. That equals the
+            # non-null count only when the counted column has no missing
+            # value, so for count(col) fall back to the exact aggregate
+            # when it may have one.
+            counted = arrays.get(ca)
+            late = (
+                ca in summed
+                and isinstance(counted, np.ndarray)
+                and counted.dtype == np.float64
+            )
+            if ca is not None and not late and not _has_no_missing(counted):
+                return None
+            cols: list[Any] = [None, None, None]
+        else:
+            cols = []
+            for cn in (ca, cb, cc):
+                if cn is None:
+                    cols.append(None)
+                    continue
+                f = fetch_f64(cn, kind)
+                if f is None:
+                    return None
+                cols.append(f)
+        agg_a.append(cols[0])
+        agg_b.append(cols[1])
+        agg_c.append(cols[2])
+        agg_kinds.append(kind)
+    return _FusedInputs(
+        i64_cols,
+        np.asarray(i64_lo, dtype=np.int64),
+        np.asarray(i64_hi, dtype=np.int64),
+        f64_cols,
+        np.asarray(f64_lo, dtype=np.float64),
+        np.asarray(f64_hi, dtype=np.float64),
+        np.asarray(agg_kinds, dtype=np.int64),
+        agg_a,
+        agg_b,
+        agg_c,
+    )
+
+
+def _ungrouped_fused_aggs(
+    inputs: _FusedInputs, n: int, n_workers: int
+) -> tuple[np.ndarray, int] | None:
+    """Run the ungrouped kernel over ``n`` rows, in row ranges across
+    threads from 1M rows. Returns one value per aggregate and the number
+    of rows the filter kept; None when the exact path must decide."""
+    from pandas._libs.lazy_fused_agg import fused_filter_aggs
+
+    agg_kinds = inputs.kinds.tolist()
+    agg_a = list(inputs.agg_a)
+    for k, kind in enumerate(agg_kinds):
+        if agg_a[k] is None and kind != 2:
+            return None
+        if agg_a[k] is None:
+            agg_a[k] = np.empty(0)
+
+    def run(lo: int, hi: int) -> Any:
+        return fused_filter_aggs(
+            inputs.i64_cols,
+            inputs.i64_lo,
+            inputs.i64_hi,
+            inputs.f64_cols,
+            inputs.f64_lo,
+            inputs.f64_hi,
+            inputs.kinds,
+            agg_a,
+            inputs.agg_b,
+            lo,
+            hi,
+        )
+
+    if n < 1_000_000 or n_workers == 1:
+        out, kept = run(0, n)
+    else:
+        bounds = [
+            (i * n // n_workers, (i + 1) * n // n_workers) for i in range(n_workers)
+        ]
+        from pandas.lazy.physical.groupby import _groupby_pool
+
+        parts = list(_groupby_pool().map(lambda s: run(s[0], s[1]), bounds))
+        kept = sum(int(p[1]) for p in parts)
+        out = np.zeros(len(agg_kinds))
+        for k, kind in enumerate(agg_kinds):
+            vals = [p[0][k] for p in parts]
+            if kind in (0, 1):
+                out[k] = np.sum(vals)  # a NaN part stays NaN
+            elif kind == 2:
+                out[k] = np.nansum(vals)
+            elif kind == 3:
+                out[k] = np.nanmin(vals)
+            else:
+                out[k] = np.nanmax(vals)
+    if any(kind in (0, 1) and out[k] != out[k] for k, kind in enumerate(agg_kinds)):
+        # a NaN among the summed rows (skipped by the exact aggregate),
+        # or a sum that is NaN anyway: the exact path decides
+        return None
+    return out, int(kept)
 
 
 @dataclass

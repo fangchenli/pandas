@@ -312,88 +312,18 @@ class DecisionLayer:
                     _pipeline_output_schema(p)
                 )
 
-        def output_order_unobservable(
-            sink: NodeSink, relaxed: bool, keys: frozenset[str] | None = None
-        ) -> bool:
-            """Walk downstream: is this sink's output row order observable?
-
-            True when every operator between here and an order-free
-            terminal sink is order-transparent (filters/projects/
-            converts whose expressions contain no order-dependent
-            function), recursing through downstream joins and concats
-            whose own output order is likewise unobservable. When
-            ``relaxed``, reaching the terminal collect output also
-            counts as unobservable.
-
-            ``keys`` are columns known to identify each row of this sink's
-            output (None when unknown): a stable sort hides its input's
-            order only when its keys cover them.
-            """
-            p = consumer_pipeline.get(id(sink))
-            if p is None:
-                return False  # no consumer pipeline (defensive): observable
-            if not all(_op_is_order_transparent(op) for op in p.operators):
-                return False
-            for op in p.operators:
-                keys = _keys_through_op(keys, op)
-            nxt = p.sink
-            if isinstance(nxt, NodeSink):
-                node = nxt.node
-                if isinstance(node, PhysicalDistinct):
-                    if node.subset:
-                        # Keeps the first row of each subset value: which
-                        # row that is depends on the input's order.
-                        return False
-                    # Whole-row distinct: equal rows are interchangeable,
-                    # the output is in first-appearance order and every
-                    # column together identifies a row.
-                    names = frozenset(node.output_schema.names)
-                    return output_order_unobservable(nxt, relaxed, names)
-                if isinstance(node, PhysicalHashAggregate):
-                    # Values do not depend on input order (unless an
-                    # aggregate is first/last), but group order is first
-                    # appearance, so the output order is unobservable only
-                    # if it is unobservable downstream too.
-                    if not all(
-                        _expr_is_order_transparent(e._ir) for e in node.agg_exprs
-                    ):
-                        return False
-                    if not node.group_by:
-                        return True  # one row
-                    return output_order_unobservable(
-                        nxt,
-                        relaxed,
-                        frozenset(extract_output_name(e) for e in node.group_by),
-                    )
-                if isinstance(node, _ORDER_FREE_SINKS):
-                    if _sort_cannot_tie(node, keys):
-                        return True
-                    # Tied rows keep their input order. Relaxed mode gives
-                    # that up as well when the sort feeds the result
-                    # directly (for a top-k: which of the tied rows are
-                    # kept).
-                    after = consumer_pipeline.get(id(nxt))
-                    return (
-                        relaxed
-                        and after is not None
-                        and not isinstance(after.sink, NodeSink)
-                        and all(_op_is_order_transparent(op) for op in after.operators)
-                    )
-                if isinstance(
-                    nxt.node, (PhysicalHashJoin, PhysicalConcat, PhysicalJoinChain)
-                ):
-                    return output_order_unobservable(nxt, relaxed)
-                return False  # some other order-observing breaker
-            # nxt is the terminal collect output. Under the eager
-            # row-order contract this order is observable; collect(
-            # order="relaxed") opts out, so the join may go to acero.
-            return relaxed
-
         for p in graph.pipelines:
             sink = p.sink
-            if isinstance(sink, NodeSink) and isinstance(sink.node, PhysicalJoinChain):
-                if output_order_unobservable(sink, relaxed=False) or (
-                    order_relaxed and output_order_unobservable(sink, relaxed=True)
+            if not isinstance(sink, NodeSink):
+                continue
+            # Unobservable without relaxing → an order-free downstream
+            # consumer (always safe). Only-when-relaxed → the terminal
+            # output, gated on collect(order="relaxed").
+            if isinstance(sink.node, PhysicalJoinChain):
+                strict = output_order_unobservable(consumer_pipeline, sink, False)
+                if strict or (
+                    order_relaxed
+                    and output_order_unobservable(consumer_pipeline, sink, True)
                 ):
                     sink.node.order_free = True
                     if p.decisions is not None:
@@ -405,21 +335,17 @@ class DecisionLayer:
                     # join engine's order and put its rows back
                     sink.node.restore_order = True
                 continue
-            if not (
-                isinstance(sink, NodeSink) and isinstance(sink.node, PhysicalHashJoin)
-            ):
-                continue
             node = sink.node
+            if not isinstance(node, PhysicalHashJoin):
+                continue
             if node.planned_acero:  # already planned via the other feeder
                 continue
             if node.how not in ("inner", "left"):
                 continue
-            # Unobservable without relaxing → an order-free downstream
-            # consumer (always safe). Only-when-relaxed → the terminal
-            # output, gated on collect(order="relaxed").
-            strict_unobservable = output_order_unobservable(sink, relaxed=False)
-            if not strict_unobservable and not (
-                order_relaxed and output_order_unobservable(sink, relaxed=True)
+            strict = output_order_unobservable(consumer_pipeline, sink, False)
+            if not strict and not (
+                order_relaxed
+                and output_order_unobservable(consumer_pipeline, sink, True)
             ):
                 continue
 
@@ -432,36 +358,113 @@ class DecisionLayer:
             else:
                 left_keys = list(node.left_on or ())
                 right_keys = list(node.right_on or ())
-
-            def keys_safe(schema: Any, names: Any) -> bool:
-                for name in names:
-                    if name not in schema:
-                        return False
-                    dt = schema[name]
-                    if dt.nullable:
-                        return False
-                    if dt.category == "string":
-                        continue
-                    if dt.category == "numeric" and (
-                        dt.numpy_dtype is not None and dt.numpy_dtype.kind in ("i", "u")
-                    ):
-                        continue
-                    return False
-                return True
-
-            if keys_safe(left_schema, left_keys) and keys_safe(
+            if _acero_keys_safe(left_schema, left_keys) and _acero_keys_safe(
                 right_schema, right_keys
             ):
                 node.planned_acero = True
                 if p.decisions is not None:
-                    reason = (
-                        "order-free consumer"
-                        if strict_unobservable
-                        else "order-relaxed"
-                    )
+                    reason = "order-free consumer" if strict else "order-relaxed"
                     p.decisions.sink_decision = (
                         p.decisions.sink_decision or "join"
                     ) + f" -> acero ({reason})"
+
+
+def output_order_unobservable(
+    consumer_pipeline: dict[int, Pipeline],
+    sink: NodeSink,
+    relaxed: bool,
+    keys: frozenset[str] | None = None,
+) -> bool:
+    """Walk downstream: is this sink's output row order observable?
+
+    True when every operator between here and an order-free
+    terminal sink is order-transparent (filters/projects/
+    converts whose expressions contain no order-dependent
+    function), recursing through downstream joins and concats
+    whose own output order is likewise unobservable. When
+    ``relaxed``, reaching the terminal collect output also
+    counts as unobservable.
+
+    ``consumer_pipeline`` maps a sink (by ``id``) to the pipeline that
+    reads it. ``keys`` are columns known to identify each row of this sink's
+    output (None when unknown): a stable sort hides its input's
+    order only when its keys cover them.
+    """
+    p = consumer_pipeline.get(id(sink))
+    if p is None:
+        return False  # no consumer pipeline (defensive): observable
+    if not all(_op_is_order_transparent(op) for op in p.operators):
+        return False
+    for op in p.operators:
+        keys = _keys_through_op(keys, op)
+    nxt = p.sink
+    if isinstance(nxt, NodeSink):
+        node = nxt.node
+        if isinstance(node, PhysicalDistinct):
+            if node.subset:
+                # Keeps the first row of each subset value: which
+                # row that is depends on the input's order.
+                return False
+            # Whole-row distinct: equal rows are interchangeable,
+            # the output is in first-appearance order and every
+            # column together identifies a row.
+            names = frozenset(node.output_schema.names)
+            return output_order_unobservable(consumer_pipeline, nxt, relaxed, names)
+        if isinstance(node, PhysicalHashAggregate):
+            # Values do not depend on input order (unless an
+            # aggregate is first/last), but group order is first
+            # appearance, so the output order is unobservable only
+            # if it is unobservable downstream too.
+            if not all(_expr_is_order_transparent(e._ir) for e in node.agg_exprs):
+                return False
+            if not node.group_by:
+                return True  # one row
+            return output_order_unobservable(
+                consumer_pipeline,
+                nxt,
+                relaxed,
+                frozenset(extract_output_name(e) for e in node.group_by),
+            )
+        if isinstance(node, _ORDER_FREE_SINKS):
+            if _sort_cannot_tie(node, keys):
+                return True
+            # Tied rows keep their input order. Relaxed mode gives
+            # that up as well when the sort feeds the result
+            # directly (for a top-k: which of the tied rows are
+            # kept).
+            after = consumer_pipeline.get(id(nxt))
+            return (
+                relaxed
+                and after is not None
+                and not isinstance(after.sink, NodeSink)
+                and all(_op_is_order_transparent(op) for op in after.operators)
+            )
+        if isinstance(nxt.node, (PhysicalHashJoin, PhysicalConcat, PhysicalJoinChain)):
+            return output_order_unobservable(consumer_pipeline, nxt, relaxed)
+        return False  # some other order-observing breaker
+    # nxt is the terminal collect output. Under the eager
+    # row-order contract this order is observable; collect(
+    # order="relaxed") opts out, so the join may go to acero.
+    return relaxed
+
+
+def _acero_keys_safe(schema: Any, names: Any) -> bool:
+    """Whether acero matches these join keys exactly as pandas does: each
+    is a non-nullable integer or string column of ``schema``."""
+    for name in names:
+        if name not in schema:
+            return False
+        dt = schema[name]
+        if dt.nullable:
+            return False
+        if dt.category == "string":
+            continue
+        if dt.category == "numeric" and (
+            dt.numpy_dtype is not None and dt.numpy_dtype.kind in ("i", "u")
+        ):
+            continue
+        return False
+    return True
 
 
 def annotate_decisions(

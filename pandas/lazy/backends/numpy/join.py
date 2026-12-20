@@ -903,7 +903,6 @@ def inner_join_indexers_i8(
     from pandas._libs.lazy_join import (
         build_join_table_i8,
         probe_count_chunk,
-        probe_fill_chunk,
     )
 
     n_left = len(left_keys)
@@ -967,42 +966,79 @@ def inner_join_indexers_i8(
         if est > max_hit_fraction:
             return None
 
-    n_threads = thread_count()
     if len(counts) == len(right_keys):
         # unique build keys (a primary key): one probe pass, no count pass
-        from pandas._libs.lazy_join import probe_unique_chunk
-
         if info is not None:
             info["right_unique"] = True
-        lk = np.ascontiguousarray(left_keys, dtype=np.int64)
+        return _probe_unique_table(left_keys, slot_key)
+    return _probe_table(left_keys, (slot_key, slot_gid, counts, offsets, group_rows))
 
-        def probe_unique(lo: Any, hi: Any) -> Any:
-            out_l = np.empty(hi - lo, dtype=np.int64)
-            out_r = np.empty(hi - lo, dtype=np.int64)
-            n = probe_unique_chunk(lk, lo, hi, slot_key, out_l, out_r)
-            return out_l[:n], out_r[:n]
 
-        if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
-            return probe_unique(0, n_left)
-
-        bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
-        spans = [
-            (int(bounds[i]), int(bounds[i + 1]))
-            for i in range(n_threads)
-            if bounds[i] < bounds[i + 1]
-        ]
-        ex = _join_pool()
-        parts = list(ex.map(lambda sp: probe_unique(*sp), spans))
-        return _parallel_concat_pairs(parts, ex)
-
+def _probe_spans(n_left: int) -> list[tuple[int, int]]:
+    """The probe rows as one span per thread, or one span when the probe
+    is too short to split."""
+    n_threads = thread_count()
     if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
-        total = probe_count_chunk(left_keys, 0, n_left, slot_key, slot_gid, counts)
-        out_left = np.empty(total, dtype=np.int64)
-        out_right = np.empty(total, dtype=np.int64)
+        return [(0, n_left)]
+    bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
+    return [
+        (int(bounds[i]), int(bounds[i + 1]))
+        for i in range(n_threads)
+        if bounds[i] < bounds[i + 1]
+    ]
+
+
+def _probe_unique_table(
+    left_keys: np.ndarray, slot_key: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Probe a table of unique build keys: each probe row matches at most
+    once, so every span fills its own outputs in one pass."""
+    from pandas._libs.lazy_join import probe_unique_chunk
+
+    lk = np.ascontiguousarray(left_keys, dtype=np.int64)
+
+    def probe_unique(lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+        out_l = np.empty(hi - lo, dtype=np.int64)
+        out_r = np.empty(hi - lo, dtype=np.int64)
+        n = probe_unique_chunk(lk, lo, hi, slot_key, out_l, out_r)
+        return out_l[:n], out_r[:n]
+
+    spans = _probe_spans(len(left_keys))
+    if len(spans) == 1 and spans[0] == (0, len(left_keys)):
+        return probe_unique(0, len(left_keys))
+    ex = _join_pool()
+    parts = list(ex.map(lambda sp: probe_unique(*sp), spans))
+    return _parallel_concat_pairs(parts, ex)
+
+
+def _probe_table(left_keys: np.ndarray, table: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Probe ``build_join_table_i8``'s table in two passes: count the
+    matches of each span, then fill the outputs at the spans' offsets."""
+    from pandas._libs.lazy_join import (
+        probe_count_chunk,
+        probe_fill_chunk,
+    )
+
+    slot_key, slot_gid, counts, offsets, group_rows = table
+    spans = _probe_spans(len(left_keys))
+
+    def count(span: tuple[int, int]) -> int:
+        return probe_count_chunk(
+            left_keys, span[0], span[1], slot_key, slot_gid, counts
+        )
+
+    serial = len(spans) == 1
+    chunk_counts = [count(spans[0])] if serial else list(_join_pool().map(count, spans))
+    starts = np.concatenate(([0], np.cumsum(chunk_counts)))
+    out_left = np.empty(int(starts[-1]), dtype=np.int64)
+    out_right = np.empty(int(starts[-1]), dtype=np.int64)
+
+    def fill(job: tuple[tuple[int, int], int]) -> None:
+        (lo, hi), start = job
         probe_fill_chunk(
             left_keys,
-            0,
-            n_left,
+            lo,
+            hi,
             slot_key,
             slot_gid,
             counts,
@@ -1010,46 +1046,14 @@ def inner_join_indexers_i8(
             group_rows,
             out_left,
             out_right,
-            0,
+            start,
         )
-        return out_left, out_right
 
-    bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
-    spans = [
-        (int(bounds[i]), int(bounds[i + 1]))
-        for i in range(n_threads)
-        if bounds[i] < bounds[i + 1]
-    ]
-    ex = _join_pool()
-    chunk_counts = list(
-        ex.map(
-            lambda s: probe_count_chunk(
-                left_keys, s[0], s[1], slot_key, slot_gid, counts
-            ),
-            spans,
-        )
-    )
-    starts = np.concatenate(([0], np.cumsum(chunk_counts)))
-    out_left = np.empty(int(starts[-1]), dtype=np.int64)
-    out_right = np.empty(int(starts[-1]), dtype=np.int64)
-    list(
-        ex.map(
-            lambda sa: probe_fill_chunk(
-                left_keys,
-                sa[0][0],
-                sa[0][1],
-                slot_key,
-                slot_gid,
-                counts,
-                offsets,
-                group_rows,
-                out_left,
-                out_right,
-                sa[1],
-            ),
-            zip(spans, (int(s) for s in starts[:-1]), strict=False),
-        )
-    )
+    jobs = list(zip(spans, (int(s) for s in starts[:-1]), strict=True))
+    if serial:
+        fill(jobs[0])
+    else:
+        list(_join_pool().map(fill, jobs))
     return out_left, out_right
 
 
