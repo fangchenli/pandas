@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from pandas.lazy.threads import thread_count
+
 from dataclasses import dataclass
-import os
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -243,7 +244,7 @@ class PhysicalProject(PhysicalPlan):
         n_workers = context.n_workers
         if n_workers is None:
             # Use CPU count but cap at number of expressions
-            n_workers = min(os.cpu_count() or 4, len(self.exprs))
+            n_workers = min(thread_count(), len(self.exprs))
 
         result: ArrayDict = {}
         with ThreadPoolExecutor(max_workers=n_workers) as executor:

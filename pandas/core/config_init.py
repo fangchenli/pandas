@@ -125,6 +125,19 @@ lazy_concurrent_pipelines_doc = """
     preserving the index. Valid values: True, False
 """
 
+lazy_threads_doc = """
+: int or None
+    Number of threads the lazy engine's parallel stages use. None (the
+    default) uses the CPUs available to the process, at most 8.
+"""
+
+
+def _lazy_threads_changed(key: str) -> None:
+    from pandas.lazy.threads import _on_option_change
+
+    _on_option_change(key)
+
+
 lazy_morsel_pipelines_doc = """
 : bool
     Let the lazy engine run a chain of inner joins as morsel pipelines: each
@@ -177,6 +190,13 @@ with cf.config_prefix("compute.lazy"):
         None,
         lazy_morsel_size_doc,
         validator=_is_positive_int_or_none,
+    )
+    cf.register_option(
+        "threads",
+        None,
+        lazy_threads_doc,
+        validator=_is_positive_int_or_none,
+        cb=_lazy_threads_changed,
     )
     cf.register_option(
         "join_reorder",

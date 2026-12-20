@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pandas.lazy.threads import thread_count
+
 import dataclasses
 from dataclasses import dataclass
 from typing import (
@@ -1270,9 +1272,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         fl = _np.asarray(f64_lo, dtype=_np.float64)
         fh = _np.asarray(f64_hi, dtype=_np.float64)
 
-        import os as _os
-
-        n_workers = min(8, _os.cpu_count() or 1)
+        n_workers = thread_count()
 
         if spec.group_cols:
             return self._execute_grouped_fused(

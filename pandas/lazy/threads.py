@@ -1,0 +1,66 @@
+"""How many threads the lazy engine uses, in one place.
+
+Every parallel stage (the morsel scheduler, the join, group-by and
+elementwise pools, the per-call fan-outs) asks ``thread_count()``. It is
+the ``compute.lazy.threads`` option when set, else the CPUs this process
+may run on, capped at ``cost.MAX_WORKERS``. The shared pools are sized by
+it and rebuilt when it changes (``sized_pool``).
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+
+from pandas.lazy.cost import MAX_WORKERS
+
+# The option's value, kept here by its callback so that a hot path does not
+# go through ``get_option``. None: not set.
+_configured: int | None = None
+_lock = threading.Lock()
+
+
+def usable_cpus() -> int:
+    """CPUs this process may run on (its affinity mask where the platform
+    has one: a container or ``taskset`` often allows fewer than the
+    machine has)."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def thread_count() -> int:
+    """Threads a parallel stage may use."""
+    if _configured is not None:
+        return _configured
+    return min(MAX_WORKERS, usable_cpus())
+
+
+def _set_configured(value: int | None) -> None:
+    global _configured
+    _configured = value
+
+
+def _on_option_change(key: str) -> None:
+    from pandas._config import get_option
+
+    _set_configured(get_option(key))
+
+
+def sized_pool(current, prefix: str, limit: int | None = None):
+    """``current`` if it is a pool of ``thread_count()`` workers (at most
+    ``limit``), else a new one with thread names starting with ``prefix``.
+    The caller stores the result; a replaced pool finishes its running
+    tasks and winds down."""
+    want = thread_count()
+    if limit is not None:
+        want = min(want, limit)
+    if current is not None and current._max_workers == want:
+        return current
+    with _lock:
+        from concurrent.futures import ThreadPoolExecutor
+
+        if current is not None:
+            current.shutdown(wait=False)
+        return ThreadPoolExecutor(max_workers=want, thread_name_prefix=prefix)

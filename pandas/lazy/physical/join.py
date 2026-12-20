@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from pandas.lazy.threads import (
+    thread_count,
+)
+
 from dataclasses import dataclass
 import os
 from typing import (
@@ -529,7 +533,6 @@ def take_all_columns(input_arrays: ArrayDict, indices, late: bool = True) -> Arr
     when somebody reads them.
     """
     from concurrent.futures import ThreadPoolExecutor
-    import os
 
     from pandas.lazy.physical.late import (
         LateColumn,
@@ -655,7 +658,7 @@ def take_all_columns(input_arrays: ArrayDict, indices, late: bool = True) -> Arr
         if not on_pool:
             # leaf tasks on the shared pool (no pool per call)
             return dict(_get_elementwise_pool().map(take_one, items))
-        n_workers = min(8, os.cpu_count() or 4, len(items))
+        n_workers = min(thread_count(), len(items))
         with ThreadPoolExecutor(n_workers) as ex:
             return dict(ex.map(take_one, items))
     return dict(map(take_one, items))

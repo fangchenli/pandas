@@ -13,7 +13,11 @@ This module contains basic operations:
 - If-else / case-when operations
 """
 
-import os
+from pandas.lazy.threads import (
+    sized_pool,
+    thread_count,
+)
+
 import threading
 
 import numpy as np
@@ -345,13 +349,7 @@ _elementwise_pool = None
 
 def _get_elementwise_pool():
     global _elementwise_pool
-    if _elementwise_pool is None:
-        from concurrent.futures import ThreadPoolExecutor
-
-        _elementwise_pool = ThreadPoolExecutor(
-            max_workers=min(8, os.cpu_count() or 1),
-            thread_name_prefix="lazy-arrow-elementwise",
-        )
+    _elementwise_pool = sized_pool(_elementwise_pool, "lazy-arrow-elementwise")
     return _elementwise_pool
 
 
@@ -360,7 +358,7 @@ def parallel_elementwise(func, *operands):
     across threads when the array operands are large. Scalars and
     non-Arrow operands are passed to every slice unchanged."""
     arrays = [op for op in operands if isinstance(op, (pa.Array, pa.ChunkedArray))]
-    n_threads = min(8, os.cpu_count() or 1)
+    n_threads = thread_count()
     if (
         not arrays
         or n_threads < 2

@@ -8,6 +8,11 @@ Uses vectorized factorize-based composite key creation for performance.
 
 from __future__ import annotations
 
+from pandas.lazy.threads import (
+    sized_pool,
+    thread_count,
+)
+
 import threading
 
 import numpy as np
@@ -807,13 +812,7 @@ def _join_pool():
     tasks: nothing waits on this pool from inside it). A pool per call
     cost ~1 ms of thread start-up for each build and probe."""
     global _JOIN_POOL
-    if _JOIN_POOL is None:
-        import os
-        from concurrent.futures import ThreadPoolExecutor
-
-        _JOIN_POOL = ThreadPoolExecutor(
-            min(8, os.cpu_count() or 1), thread_name_prefix="lazy-join"
-        )
+    _JOIN_POOL = sized_pool(_JOIN_POOL, "lazy-join")
     return _JOIN_POOL
 
 
@@ -861,12 +860,11 @@ def _dense_build(keys, kmin, pos):
     Large builds are split by slot range across threads (each thread fills
     and scatters only its own slots; a serial build of 1.3M keys into a
     6M-slot array is ~5 ms)."""
-    import os
 
     from pandas._libs.lazy_join import dense_build_range_i8
 
     span = len(pos)
-    n_threads = min(8, os.cpu_count() or 1)
+    n_threads = thread_count()
     if len(keys) < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
         return not dense_build_range_i8(keys, kmin, 0, span, pos)
 
@@ -939,9 +937,7 @@ def _dense_probe(left_keys, pos, kmin, max_hit_fraction):
         if est > max_hit_fraction:
             return _BAIL
 
-    import os
-
-    n_threads = min(8, os.cpu_count() or 1)
+    n_threads = thread_count()
     if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
         return probe(0, n_left)
 
@@ -994,7 +990,6 @@ def key_member_mask(
     (both NumPy integers), through a byte table over ``present``'s range.
     None when that range is wider than ``max_span``, or a sample of
     ``keys`` hits more often than ``max_hit``."""
-    import os
 
     from pandas._libs.lazy_join import dense_member_chunk
 
@@ -1014,7 +1009,7 @@ def key_member_mask(
             return None
     keys = np.ascontiguousarray(keys, dtype=np.int64)
     out = np.empty(n, dtype=np.uint8)
-    n_threads = min(8, os.cpu_count() or 1)
+    n_threads = thread_count()
     step = max(-(-n // n_threads), 1)
     list(
         _join_pool().map(
@@ -1104,9 +1099,7 @@ def inner_join_indexers_i8(
         if est > max_hit_fraction:
             return None
 
-    import os
-
-    n_threads = min(8, os.cpu_count() or 1)
+    n_threads = thread_count()
     if len(counts) == len(right_keys):
         # unique build keys (a primary key): one probe pass, no count pass
         from pandas._libs.lazy_join import probe_unique_chunk

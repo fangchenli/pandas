@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from pandas.lazy.threads import (
+    thread_count,
+)
+
 from dataclasses import dataclass
-import os
 import threading
 from typing import (
     TYPE_CHECKING,
@@ -275,7 +278,7 @@ class PhysicalConcat(PhysicalPlan):
             # index metadata, which must not race across concurrent inputs.
             # The first input's metadata wins, matching Concat.resolve_schema.
             input_contexts = [context.clone_for_subplan() for _ in self.inputs]
-            n_workers = min(8, os.cpu_count() or 4, len(self.inputs))
+            n_workers = min(thread_count(), len(self.inputs))
             with ThreadPoolExecutor(n_workers) as ex:
                 input_results = list(
                     ex.map(

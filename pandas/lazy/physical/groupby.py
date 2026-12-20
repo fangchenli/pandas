@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from pandas.lazy.threads import (
+    sized_pool,
+    thread_count,
+)
+
 from dataclasses import dataclass
-import os
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -86,13 +90,7 @@ _GROUPBY_POOL = None
 def _groupby_pool():
     """Shared thread pool for per-bucket Arrow group_by (created once)."""
     global _GROUPBY_POOL
-    if _GROUPBY_POOL is None:
-        from concurrent.futures import ThreadPoolExecutor
-
-        _GROUPBY_POOL = ThreadPoolExecutor(
-            max_workers=min(_PARALLEL_GROUPBY_BUCKETS, (os.cpu_count() or 4)),
-            thread_name_prefix="lazy-groupby",
-        )
+    _GROUPBY_POOL = sized_pool(_GROUPBY_POOL, "lazy-groupby", _PARALLEL_GROUPBY_BUCKETS)
     return _GROUPBY_POOL
 
 
@@ -271,7 +269,7 @@ def _combined_key_hash(int_like, strings, n, parallel):
             first = False
 
     if parallel and n >= _PARALLEL_GROUPBY_MIN_ROWS:
-        nt = min(_PARALLEL_GROUPBY_BUCKETS, (os.cpu_count() or 4))
+        nt = min(_PARALLEL_GROUPBY_BUCKETS, thread_count())
         step = (n + nt - 1) // nt
         spans = [(i * step, min(n, (i + 1) * step)) for i in range(nt) if i * step < n]
         list(_groupby_pool().map(lambda s: hash_range(s[0], s[1]), spans))
@@ -599,7 +597,7 @@ def _grouped_nunique(gid, valid, vcodes, k, n_groups):
     # Stable (radix) sort + diff dedup: O(n) on int64, ~2x over hashing the
     # near-unique pairs of TPC-H q21 (see numpy groupby_n_unique).
     n = len(pairs)
-    nt = min(8, os.cpu_count() or 1)
+    nt = thread_count()
     if n >= _PARALLEL_GROUPBY_MIN_ROWS and nt > 1 and _is_sorted(g):
         # Clustered groups (rows arrive ordered by the key, as lineitem by
         # l_orderkey): pieces cut at group boundaries hold disjoint, increasing
@@ -952,7 +950,7 @@ def _bincount(g, n_groups, weights=None):
     n = len(g)
     if n < _PARALLEL_GROUPBY_MIN_ROWS:
         return np.bincount(g, weights=weights, minlength=n_groups)
-    nt = min(8, os.cpu_count() or 4)
+    nt = thread_count()
     step = (n + nt - 1) // nt
 
     def part(i):
@@ -1006,7 +1004,7 @@ def _first_positions(idx, nbins):
         first = np.empty(nbins, dtype=np.int64)
         first[idx[::-1]] = np.arange(n - 1, -1, -1, dtype=np.int64)
         return first
-    nt = min(8, os.cpu_count() or 4)
+    nt = thread_count()
     step = (n + nt - 1) // nt
 
     def part(i):
@@ -1042,7 +1040,7 @@ def _bincount_many(jobs, n_groups):
         return []
     if max(len(g) for g, _ in jobs) < _PARALLEL_GROUPBY_MIN_ROWS:
         return [np.bincount(g, weights=w, minlength=n_groups) for g, w in jobs]
-    nt = min(8, os.cpu_count() or 4)
+    nt = thread_count()
 
     def part(task):
         j, i = task
@@ -1105,7 +1103,7 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs, rows=None):
         return None
     n_source = len(key)
     n = n_source if rows is None else len(rows)
-    nt = min(8, os.cpu_count() or 1)
+    nt = thread_count()
     if n == 0 or n < _PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
         return None
     if rows is None:

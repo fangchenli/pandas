@@ -25,8 +25,9 @@ Python exactly; the ceilings are memory bandwidth and core asymmetry.
 
 from __future__ import annotations
 
+from pandas.lazy.threads import thread_count
+
 import itertools
-import os
 import threading
 from typing import TYPE_CHECKING
 
@@ -284,7 +285,7 @@ def run_morsel_parallel(
                 errors.append(exc)
                 return
 
-    n_workers = min(MAX_WORKERS, os.cpu_count() or 1, n_morsels)
+    n_workers = min(thread_count(), n_morsels)
     threads = [threading.Thread(target=worker) for _ in range(n_workers)]
     for t in threads:
         t.start()

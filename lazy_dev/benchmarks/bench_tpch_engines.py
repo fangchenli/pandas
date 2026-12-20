@@ -38,6 +38,21 @@ import time
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+
+def _threads_from_argv() -> int | None:
+    # Polars sizes its pool when it is imported, so the thread count has to
+    # be in the environment before the imports below.
+    for i, arg in enumerate(sys.argv):
+        if arg == "--threads" and i + 1 < len(sys.argv):
+            return int(sys.argv[i + 1])
+        if arg.startswith("--threads="):
+            return int(arg.split("=", 1)[1])
+    return None
+
+
+if _threads_from_argv() is not None:
+    os.environ["POLARS_MAX_THREADS"] = str(_threads_from_argv())
+
 import bench_tpch
 import duckdb
 import polars as pl
@@ -86,6 +101,10 @@ def main() -> None:
 
     con = duckdb.connect()
     con.execute(f"SET threads = {args.threads}")
+    import pandas as pd
+
+    pd.set_option("compute.lazy.threads", args.threads)
+    assert pl.thread_pool_size() == args.threads or _threads_from_argv() is None
     for name in bench_tpch.TABLES:
         path = data / f"{name}.parquet"
         con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_parquet('{path}')")

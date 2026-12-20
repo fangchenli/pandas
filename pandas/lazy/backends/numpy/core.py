@@ -12,6 +12,8 @@ This module contains basic operations:
 - If-else / where operations
 """
 
+from pandas.lazy.threads import thread_count
+
 import operator
 
 import numpy as np
@@ -574,9 +576,8 @@ def _parallel_argsort(arr: np.ndarray) -> np.ndarray:
     merge is one parallel compare-heavy pass plus one concatenation.
     """
     from concurrent.futures import ThreadPoolExecutor
-    import os
 
-    n_chunks = min(8, os.cpu_count() or 4)
+    n_chunks = thread_count()
     bounds = np.linspace(0, len(arr), n_chunks + 1, dtype=np.int64)
 
     def sort_chunk(i: int) -> np.ndarray:
@@ -740,9 +741,7 @@ def _radix_argsort(arr: np.ndarray) -> np.ndarray | None:
         return None
 
     if len(keys) >= RADIX_PARALLEL_MIN_ROWS:
-        import os
-
-        n_threads = min(8, os.cpu_count() or 1)
+        n_threads = thread_count()
         if n_threads > 1:
             return _radix_sort_parallel(keys, n_threads)
 
