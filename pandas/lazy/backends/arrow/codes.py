@@ -20,8 +20,8 @@ that lives for one query) is never encoded.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import weakref
+from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa

@@ -329,9 +329,8 @@ class Optimizer:
         """
         # Import here to avoid circular imports
         from pandas.lazy.optimize.antijoin import AntiJoinRewrite
-        from pandas.lazy.optimize.join_reorder import JoinReorder
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
-        from pandas.lazy.optimize.semijoin import SemiJoinReduction
+        from pandas.lazy.optimize.join_reorder import JoinReorder
         from pandas.lazy.optimize.passes import (
             AggregatePushdown,
             CommonSubexpressionElimination,
@@ -344,6 +343,7 @@ class Optimizer:
             ProjectionPruning,
             SortLimitToTopK,
         )
+        from pandas.lazy.optimize.semijoin import SemiJoinReduction
 
         # Cost-based join reordering (``compute.lazy.join_reorder``, on by
         # default) only rewrites order-free blocks it is confident about

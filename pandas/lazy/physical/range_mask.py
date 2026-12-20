@@ -25,12 +25,12 @@ from typing import (
 
 import numpy as np
 
-from pandas.lazy.threads import on_elementwise_thread
 from pandas.lazy.ir import (
     Call,
     FieldRef,
     Literal,
 )
+from pandas.lazy.threads import on_elementwise_thread
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict

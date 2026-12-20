@@ -4,6 +4,7 @@ Arrow additional String kernel implementations.
 This module contains additional string operations beyond the core.
 """
 
+import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends import register_kernel
@@ -87,8 +88,6 @@ def arrow_str_rsplit(
     )
 
     # 4. Reverse each element in each list and reverse list order
-    import pyarrow as pa
-
     # Get the offsets and values from the list array
     offsets = split_result.offsets.to_pylist()
     flat_values = split_result.values
@@ -150,8 +149,6 @@ def arrow_str_get(arr: PyArrowArray, index: int) -> PyArrowArray:
     PyArrowArray
         Array of single characters.
     """
-    import pyarrow as pa
-
     # utf8_slice_codeunits' third arg is the stop index, so the one-character
     # slice at ``index`` is [index, index + 1). ``index + 1 == 0`` (index == -1)
     # means "to the end", which is expressed by omitting stop.
@@ -326,8 +323,6 @@ def arrow_str_find(
     PyArrowArray
         Integer array of positions (-1 if not found).
     """
-    import pyarrow as pa
-
     chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
     # pc.find_substring returns a *byte* offset (== char offset only for ASCII)
     # and supports neither a search window nor regex; take the fast Arrow path

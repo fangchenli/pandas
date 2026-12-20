@@ -15,7 +15,6 @@ Usage
 from __future__ import annotations
 
 from pandas._config import get_option
-
 from pandas.compat._optional import import_optional_dependency
 
 # Import bottleneck if available (warns if not installed)

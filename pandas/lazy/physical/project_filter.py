@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-from pandas.lazy.threads import (
-    LazyPool,
-    thread_count,
-)
-
+import dataclasses
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -36,6 +32,10 @@ from pandas.lazy.expr import (
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
+)
+from pandas.lazy.threads import (
+    LazyPool,
+    thread_count,
 )
 
 if TYPE_CHECKING:
@@ -126,8 +126,6 @@ class PhysicalProject(PhysicalPlan):
                 # late columns passed through unchanged stay late; the
                 # other expressions are evaluated as usual (one that reads
                 # a late column gathers it)
-                import dataclasses
-
                 rest = tuple(e for e in self.exprs if id(e) not in passed)
                 done = dataclasses.replace(self, exprs=rest)._project_batch(
                     input_arrays, context

@@ -57,22 +57,26 @@ Usage
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import tempfile
+import uuid
 from dataclasses import (
     dataclass,
     field,
 )
 from enum import Enum
-import os
 from pathlib import Path
-import shutil
-import tempfile
 from typing import (
     TYPE_CHECKING,
     Any,
 )
-import uuid
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -98,9 +102,6 @@ def _canonical_hash_input(arr):
     instant agree. Distinct values may collide; partitions only need equal
     keys together.
     """
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
     from pandas.lazy.backends.convert import selection_to_numpy
 
     if isinstance(arr, (pa.Array, pa.ChunkedArray)):
@@ -243,8 +244,6 @@ def get_array_bytes(arr: Any) -> int:
 
     Handles NumPy arrays, Arrow arrays, and ChunkedArrays.
     """
-    import pyarrow as pa
-
     if isinstance(arr, np.ndarray):
         return arr.nbytes
     elif isinstance(arr, pa.Array):
@@ -538,10 +537,6 @@ def _spill_table(arrays: ArrayDict):
     written into the file and restored to NumPy (same dtype) on reload, so a
     spilled column keeps its storage. The crossing is recorded as ``spill``.
     """
-    import json
-
-    import pyarrow as pa
-
     from pandas.lazy.backends.convert import record_conversion
 
     columns = {}
@@ -562,8 +557,6 @@ def _spill_table(arrays: ArrayDict):
 
 def _unspill_table(table) -> ArrayDict:
     """Arrays from a spill table, each restored to its original storage."""
-    import json
-
     from pandas.lazy.backends.convert import record_conversion
 
     meta = table.schema.metadata or {}
@@ -587,8 +580,6 @@ def spill_arrays_ipc(arrays: ArrayDict, path: Path) -> SpillFile:
 
     Uses Arrow's IPC format which supports zero-copy reads via mmap.
     """
-    import pyarrow as pa
-
     table = _spill_table(arrays)
 
     # Write IPC file (streaming format for mmap support)
@@ -622,8 +613,6 @@ def reload_arrays_ipc(path: Path, memory_map: bool = True) -> ArrayDict:
     ArrayDict
         Reloaded arrays (Arrow format if memory_map=True).
     """
-    import pyarrow as pa
-
     # Read with memory mapping for zero-copy
     source = pa.memory_map(str(path), "r") if memory_map else str(path)
     reader = pa.ipc.open_file(source)
@@ -640,8 +629,6 @@ def spill_arrays_parquet(
 
     Parquet is compressed but slower to reload than IPC.
     """
-    import pyarrow.parquet as pq
-
     table = _spill_table(arrays)
 
     pq.write_table(table, path, compression=compression)
@@ -659,8 +646,6 @@ def spill_arrays_parquet(
 
 def reload_arrays_parquet(path: Path) -> ArrayDict:
     """Reload arrays from Parquet file."""
-    import pyarrow.parquet as pq
-
     return _unspill_table(pq.read_table(path))
 
 
@@ -944,8 +929,6 @@ class SpillManager:
         list of SpillFile
             One spill file per partition.
         """
-        import pyarrow as pa
-
         import pandas as pd
         from pandas.lazy.backends.convert import (
             array_to_pandas,

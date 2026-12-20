@@ -8,7 +8,6 @@ and physical planning.
 from __future__ import annotations
 
 import weakref
-
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -18,6 +17,15 @@ import numpy as np
 if TYPE_CHECKING:
     from pandas import DataFrame
 
+
+import glob
+import math
+import os
+
+import pyarrow as pa
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+from pyarrow import csv
 
 from pandas.lazy.expr import (
     Expr,
@@ -58,8 +66,6 @@ def _unify_concat_dtypes(dtypes: list[LazyDtype]) -> LazyDtype:
     any input is, so optimizer rewrites that depend on non-nullability do not
     fire on a column that concat can fill with NaN.
     """
-    import pyarrow as pa
-
     from pandas.core.dtypes.cast import find_common_type
 
     first = dtypes[0]
@@ -308,8 +314,6 @@ def _eager_scan_schema(
 def _parquet_null_columns(files) -> frozenset[str]:
     """Columns with a null in any row group, from Parquet footer statistics
     (no data is read). A column without statistics is not included."""
-    import pyarrow.parquet as pq
-
     names: set[str] = set()
     for path in files:
         meta = pq.ParquetFile(path).metadata
@@ -381,15 +385,9 @@ class ParquetSource(LogicalPlan):
 
     def _read_parquet_schema(self) -> Schema:
         """Read schema from Parquet file metadata without reading data."""
-        import os
-
-        import pyarrow.parquet as pq
-
         path = self.path
         if "*" in path:
             # Glob pattern: all matching files share a schema; read the first.
-            import glob
-
             files = glob.glob(path)
             if not files:
                 raise FileNotFoundError(f"No files match pattern: {path}")
@@ -397,8 +395,6 @@ class ParquetSource(LogicalPlan):
         elif os.path.isdir(path):
             # Directory of parquet files: ParquetFile rejects directories, so
             # use the directory-aware Dataset API (matching physical scanning).
-            import pyarrow.dataset as ds
-
             dataset = ds.dataset(path, format="parquet")
             arrow_schema = dataset.schema
             files = dataset.files
@@ -472,14 +468,10 @@ class ParquetSource(LogicalPlan):
         return cache.get(name)
 
     def _read_column_statistics(self) -> dict:
-        import pyarrow.parquet as pq
-
         from pandas.lazy.optimize.cardinality import ColumnStats
 
         path = self.path
         if "*" in path:
-            import glob
-
             files = glob.glob(path)
         else:
             files = [path]
@@ -603,14 +595,9 @@ class CSVSource(LogicalPlan):
 
     def _read_csv_schema(self) -> Schema:
         """Read schema from CSV file by scanning first rows."""
-        import pyarrow as pa
-        from pyarrow import csv
-
         # Handle glob patterns
         path = self.path
         if "*" in path:
-            import glob
-
             files = glob.glob(path)
             if not files:
                 raise FileNotFoundError(f"No files match pattern: {path}")
@@ -677,8 +664,6 @@ class CSVSource(LogicalPlan):
 
     def _estimate_single_file_rows(self, path: str) -> int | None:
         """Estimate row count for a single CSV file."""
-        import os
-
         try:
             file_size = os.path.getsize(path)
 
@@ -897,8 +882,6 @@ class Aggregate(LogicalPlan):
                     return max(1, min(input_count, st.ndv))
 
         # Fallback heuristic: cardinality reduces by ~sqrt(n).
-        import math
-
         return max(1, min(input_count, int(math.sqrt(input_count) * 10)))
 
     def column_statistics(self, name: str):
@@ -1000,8 +983,6 @@ class Distinct(LogicalPlan):
         input_count = self.input.estimate_row_count()
         if input_count is None:
             return None
-        import math
-
         return max(1, int(math.sqrt(input_count) * 10))
 
     def __repr__(self) -> str:

@@ -6,12 +6,11 @@ This module contains groupby aggregation operations using PyArrow.
 
 from __future__ import annotations
 
-from pandas.lazy.threads import arrow_use_threads
-
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends import register_kernel
+from pandas.lazy.threads import arrow_use_threads
 
 # =============================================================================
 # Factorization

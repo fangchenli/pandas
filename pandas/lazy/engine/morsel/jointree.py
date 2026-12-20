@@ -19,7 +19,6 @@ observable.
 from __future__ import annotations
 
 import itertools
-
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -29,7 +28,6 @@ import numpy as np
 
 from pandas._libs import lazy_morsel as lm
 from pandas.compat._optional import import_optional_dependency
-
 from pandas.lazy.cost import get_morsel_size
 from pandas.lazy.engine.morsel.project import reduce_sums
 from pandas.lazy.engine.morsel.scheduler import (
@@ -230,7 +228,6 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
     A long array is filled by slot range on the join pool: clearing it
     costs more than scattering a short build side into it."""
     from pandas._libs.lazy_join import dense_build_range_i8
-
     from pandas.lazy.engine.morsel.scheduler import on_worker
 
     span = len(pos)
@@ -1181,7 +1178,6 @@ def plan_chain(steps, base_arrays: list) -> tuple | None:
     an earlier base: ``(earlier base, its key columns, the new base's key
     columns)``."""
     from pandas.lazy.physical.join import is_index_col
-
     from pandas.lazy.physical.late import (
         raw_items,
         with_late,

@@ -5,6 +5,8 @@ This module contains additional string operations.
 Note: Arrow is generally preferred for string ops - see router.py.
 """
 
+import re
+
 import numpy as np
 
 from pandas.lazy.backends import register_kernel
@@ -36,8 +38,6 @@ def numpy_str_split(
     np.ndarray
         Object array of lists of split strings.
     """
-    import re
-
     # Python's str.split / re.split use maxsplit=-1 for "no limit"; pandas
     # treats n <= 0 (and None) as unlimited, so only n > 0 caps the splits.
     # (maxsplit=0 would mean *zero* splits -- the previous default never split.)
@@ -248,8 +248,6 @@ def numpy_str_count(arr: np.ndarray, pattern: str, regex: bool = False) -> np.nd
         Integer array of counts.
     """
     if regex:
-        import re
-
         compiled = re.compile(pattern)
         return np.array([len(compiled.findall(s)) for s in arr])
     return np.char.count(arr, pattern)
@@ -281,8 +279,6 @@ def numpy_str_find(
         Integer array of positions (-1 if not found).
     """
     if regex:
-        import re
-
         compiled = re.compile(pattern)
         result = np.empty(len(arr), dtype=np.int64)
         for i, s in enumerate(arr):
@@ -388,8 +384,6 @@ def numpy_str_match(arr: np.ndarray, pattern: str, regex: bool = True) -> np.nda
     # pandas .str.match is anchored at the start of the string (re.match),
     # not a search-anywhere; mirror that in both branches.
     if regex:
-        import re
-
         compiled = re.compile(pattern)
         return np.array([compiled.match(s) is not None for s in arr])
     # Literal, start-anchored match.

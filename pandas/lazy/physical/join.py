@@ -2,16 +2,9 @@
 
 from __future__ import annotations
 
-from pandas.lazy.naming import fresh_name
-from pandas.lazy.threads import (
-    LazyPool,
-    arrow_use_threads,
-    on_elementwise_thread,
-    thread_count,
-)
-
-from dataclasses import dataclass
 import os
+import warnings
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,6 +13,7 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas.lazy.backends import (
     KernelUnavailable,
@@ -43,14 +37,21 @@ from pandas.lazy.backends.types import (
     is_index_col,
 )
 from pandas.lazy.cost import PARALLEL_TAKE_MIN_ROWS
+from pandas.lazy.naming import fresh_name
+from pandas.lazy.physical.base import (
+    ExecutionContext,
+    PhysicalPlan,
+)
 from pandas.lazy.physical.late import (
     raw_items,
     raw_update,
     with_late,
 )
-from pandas.lazy.physical.base import (
-    ExecutionContext,
-    PhysicalPlan,
+from pandas.lazy.threads import (
+    LazyPool,
+    arrow_use_threads,
+    on_elementwise_thread,
+    thread_count,
 )
 
 if TYPE_CHECKING:
@@ -499,8 +500,6 @@ def _data_storage(*sides: ArrayDict) -> str:
 def _key_sort_indices(key):
     """Stable ascending order of one join key, computed in its storage."""
     if _is_arrow(key):
-        import pyarrow.compute as pc
-
         return pc.sort_indices(key)
     return np.argsort(key, kind="stable")
 
@@ -1716,8 +1715,6 @@ class PhysicalHashJoin(PhysicalPlan):
         # Check for pathological behavior after partitioning
         # If detected, fall back to sort-merge join
         if joiner.is_pathological(operator_budget):
-            import warnings
-
             stats = joiner.get_stats()
             warnings.warn(
                 f"Hash join detected pathological spill behavior "

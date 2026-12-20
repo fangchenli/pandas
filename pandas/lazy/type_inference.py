@@ -12,7 +12,6 @@ instead of inside ``types`` — so there is no ``types`` <-> ``ir`` import cycle
 from __future__ import annotations
 
 import threading
-
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace

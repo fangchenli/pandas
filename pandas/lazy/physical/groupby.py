@@ -2,16 +2,7 @@
 
 from __future__ import annotations
 
-from pandas.lazy.naming import (
-    fresh_name,
-    fresh_names,
-)
-from pandas.lazy.threads import (
-    on_engine_thread,
-    shared_pool,
-    thread_count,
-)
-
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -46,10 +37,19 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
 )
+from pandas.lazy.naming import (
+    fresh_name,
+    fresh_names,
+)
 from pandas.lazy.physical.base import (
     SELECTION_COL,
     ExecutionContext,
     PhysicalPlan,
+)
+from pandas.lazy.threads import (
+    on_engine_thread,
+    shared_pool,
+    thread_count,
 )
 
 if TYPE_CHECKING:
@@ -888,8 +888,6 @@ def present_bytes(codes: np.ndarray) -> np.ndarray:
     """The distinct bytes of a uint8 code array, ascending. Remembered
     for the arrays ``_single_byte_string_codes`` caches (one pass over a
     6M-row key is 1.5 ms)."""
-    import weakref
-
     from pandas._libs.lazy_fused_agg import byte_histogram
 
     hit = _PRESENT_BYTES.get(id(codes))

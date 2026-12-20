@@ -24,7 +24,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas._config import is_nan_na
-
 from pandas.lazy.backends import (
     KernelUnavailable,
     get_kernel,
@@ -433,6 +432,8 @@ class ArrayEvaluator:
         from pandas.lazy.ir import (
             Call,
             FieldRef,
+        )
+        from pandas.lazy.ir import (
             Literal as IRLiteral,
         )
 

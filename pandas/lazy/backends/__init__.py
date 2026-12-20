@@ -56,7 +56,6 @@ from typing import (
 )
 
 from pandas._typing import F
-
 from pandas.lazy.backends.types import (
     ArrayDict,
     ArrayLike,

@@ -10,21 +10,24 @@ This module provides utilities for:
 
 from __future__ import annotations
 
+import json
+import sys
+import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import (
     dataclass,
     field,
 )
-import sys
 from typing import (
     TYPE_CHECKING,
     Literal,
 )
-import warnings
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
+from pyarrow import csv
 
 from pandas.errors import PerformanceWarning
 
@@ -231,9 +234,8 @@ def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
     """The Arrow type ``pd.concat`` gives parts of these types, or None when
     eager pandas would not keep the result in Arrow (e.g. int + string is
     object)."""
-    from pandas.core.dtypes.cast import find_common_type
-
     import pandas as pd
+    from pandas.core.dtypes.cast import find_common_type
 
     if all(pa.types.is_string(t) or pa.types.is_large_string(t) for t in types):
         return pa.large_string()
@@ -288,8 +290,6 @@ def concat_parts(parts: list, op: str = "concat"):
 def csv_convert_options():
     """The pyarrow CSV conversion ``read_csv(engine="pyarrow")`` uses: pandas'
     default NA strings, and an empty string field is missing."""
-    from pyarrow import csv
-
     from pandas._libs.parsers import STR_NA_VALUES
 
     return csv.ConvertOptions(
@@ -323,10 +323,7 @@ def eager_source_frame(table, dtype_backend=None):
     (e.g. ``ArrowDtype`` columns) but not the index: every scanned column
     stays a column, since the engine tracks its own row index.
     """
-    import json
-
     from pandas._libs import lib
-
     from pandas.io._util import arrow_table_to_pandas
 
     if isinstance(table, pa.RecordBatch):
@@ -473,8 +470,6 @@ def selection_to_numpy(sel) -> np.ndarray:
         record_conversion("selection", "arrow->numpy", len(sel))
         if pa.types.is_boolean(sel.type):
             if sel.null_count:
-                import pyarrow.compute as pc
-
                 sel = pc.fill_null(sel, False)
         return sel.to_numpy(zero_copy_only=False)
     return np.asarray(sel)
@@ -713,8 +708,6 @@ def mask_nan_to_null(arr: PyArrowArray) -> PyArrowArray:
     PyArrowArray
         Array with NaN replaced by null.
     """
-    import pyarrow.compute as pc
-
     if not pa.types.is_floating(arr.type):
         return arr
     # is_nan returns null for null inputs; treat those as "not NaN" so
@@ -800,7 +793,6 @@ def _arrow_to_str(chunked):
     default is ``string`` with na_value=pd.NA).
     """
     import pandas as pd
-
     from pandas.core.arrays.string_arrow import ArrowStringArray
 
     try:
@@ -987,7 +979,6 @@ def _restore_index(df, index_cols, index_names, index_is_multi: bool) -> None:
     """Set ``df.index`` from the stored index columns (a RangeIndex when
     there is none)."""
     import pandas as pd
-
     from pandas.lazy.backends.types import (
         INDEX_COL_NAME,
         index_col_name,

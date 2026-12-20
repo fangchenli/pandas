@@ -28,6 +28,8 @@ from typing import (
 if TYPE_CHECKING:
     from pandas.lazy.ir import IRNode
 
+import numpy as np
+
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -109,8 +111,6 @@ def _fraction_below(value, lo, hi, hist) -> float | None:
     over ``[lo, hi]``.
     """
     if hist is not None:
-        import numpy as np
-
         edges = hist
         buckets = len(edges) - 1
         if buckets < 1:
@@ -239,8 +239,6 @@ def compute_column_stats(series, sample_size: int = STATS_SAMPLE_SIZE):
     min/max are exact for NumPy numeric dtypes (cheap, and ranges want the
     true span); the null fraction is sampled.
     """
-    import numpy as np
-
     import pandas as pd
 
     n = len(series)

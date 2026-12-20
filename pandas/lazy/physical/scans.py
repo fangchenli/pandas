@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob as glob_module
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -10,6 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
+from pyarrow import csv
 
 from pandas.lazy.backends.convert import (
     concat_parts,
@@ -27,6 +29,8 @@ from pandas.lazy.backends.types import (
 from pandas.lazy.ir import (
     Call,
     FieldRef,
+)
+from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
 from pandas.lazy.physical.base import (
@@ -242,8 +246,6 @@ class PhysicalParquetScan(PhysicalPlan):
         """Resolve path, expanding glob patterns if needed."""
         path = self.path
         if "*" in path and "://" not in path:
-            import glob as glob_module
-
             files = sorted(glob_module.glob(path))
             if not files:
                 raise FileNotFoundError(f"No files found matching pattern: {path}")
@@ -642,8 +644,6 @@ class PhysicalCSVScan(PhysicalPlan):
         """Resolve path, expanding glob patterns if needed."""
         path = self.path
         if "*" in path and "://" not in path:
-            import glob as glob_module
-
             files = sorted(glob_module.glob(path))
             if not files:
                 raise FileNotFoundError(f"No files found matching pattern: {path}")
@@ -662,8 +662,6 @@ class PhysicalCSVScan(PhysicalPlan):
         ArrayDict
             Batches of data from the CSV file(s).
         """
-        from pyarrow import csv
-
         # Resolve file paths
         paths = self._resolve_paths()
         if isinstance(paths, str):

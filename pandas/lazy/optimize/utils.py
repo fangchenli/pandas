@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -597,8 +599,6 @@ def is_plain_int_key(plan: LogicalPlan, name: str) -> bool:
     """Is column ``name`` of ``plan`` a non-nullable NumPy integer: a key
     the integer join and group-by kernels take as it is? False when the
     schema cannot be resolved."""
-    import numpy as np
-
     try:
         dt = plan.resolve_schema().fields.get(name)
     except Exception:

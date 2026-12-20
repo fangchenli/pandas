@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -10,6 +11,7 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 
 from pandas.lazy.backends.convert import arrays_to_dataframe
 from pandas.lazy.expr import (
@@ -357,8 +359,6 @@ class PhysicalPlanner:
         for e in agg.group_by:
             dt = fields.get(e._ir.name) if isinstance(e._ir, FieldRef) else None
             at = getattr(dt, "arrow_type", None)
-            import pyarrow as pa
-
             if at is not None and (
                 pa.types.is_string(at) or pa.types.is_large_string(at)
             ):
@@ -853,8 +853,6 @@ class PhysicalPlanner:
 
     def _apply_fusion_to_children(self, plan: PhysicalPlan) -> PhysicalPlan:
         """Recursively apply fusion to all children of a plan node."""
-        from dataclasses import replace
-
         children = plan.children()
         if not children:
             return plan

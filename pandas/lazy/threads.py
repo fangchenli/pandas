@@ -9,11 +9,11 @@ it and rebuilt when it changes (``shared_pool``).
 
 from __future__ import annotations
 
+import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import partial
-import os
-import threading
 
 from pandas.lazy.cost import MAX_WORKERS
 

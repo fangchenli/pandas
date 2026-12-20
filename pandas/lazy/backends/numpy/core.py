@@ -12,11 +12,6 @@ This module contains basic operations:
 - If-else / where operations
 """
 
-from pandas.lazy.threads import (
-    LazyPool,
-    thread_count,
-)
-
 import operator
 
 import numpy as np
@@ -28,6 +23,10 @@ from pandas.lazy.backends import (
 from pandas.lazy.backends._bottleneck import (
     bn,
     use_bottleneck,
+)
+from pandas.lazy.threads import (
+    LazyPool,
+    thread_count,
 )
 
 
@@ -327,8 +326,6 @@ def _small_int_isin(arr: np.ndarray, values) -> np.ndarray | None:
     lo, hi = min(values), max(values)
     if hi - lo >= _ISIN_TABLE_MAX_SPAN or lo < -(2**62) or hi > 2**62:
         return None
-    import threading
-
     from pandas._libs.lazy_join import dense_member_chunk
 
     arr = np.ascontiguousarray(arr, dtype=np.int64)
@@ -564,6 +561,8 @@ def numpy_str_strip(arr: np.ndarray) -> np.ndarray:
 # Minimum rows before chunked parallel argsort pays for its merge overhead.
 # Measured crossover vs serial stable argsort: floats win from ~200K rows,
 # ints break even around 500K and win above.
+import threading
+
 from pandas.lazy.cost import PARALLEL_SORT_MIN_ROWS
 
 

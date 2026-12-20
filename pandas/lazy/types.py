@@ -21,9 +21,8 @@ import numpy as np
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from pandas._typing import DtypeObj
-
     from pandas import DataFrame
+    from pandas._typing import DtypeObj
     from pandas.lazy.expr import Expr
 
 NASemantics = Literal["nan", "na", "arrow"]

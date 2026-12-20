@@ -18,6 +18,7 @@ All passes use PlanVisitor base class to reduce boilerplate.
 from __future__ import annotations
 
 import dataclasses
+import functools
 
 import numpy as np
 
@@ -386,8 +387,6 @@ class PredicatePushdown(PlanVisitor):
         predicate would not be implied). Column names are mapped back to the
         side's input names via ``side_columns`` (output -> input).
         """
-        import functools
-
         disjuncts = self._flatten_ir(predicate._ir, "or_")
         if len(disjuncts) < 2:
             return None
@@ -556,8 +555,6 @@ class PredicatePushdown(PlanVisitor):
             # changes which rows match, which outer joins observe via
             # null-extension.
             if input_plan.how == "inner":
-                import functools
-
                 conjuncts = self._flatten_ir(predicate._ir, "and_")
                 left_avail = set(join_mapping.left_columns)
                 right_avail = set(join_mapping.right_columns)

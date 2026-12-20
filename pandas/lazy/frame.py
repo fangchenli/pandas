@@ -21,10 +21,13 @@ if TYPE_CHECKING:
     from pandas.lazy.types import Schema
 
 
-from pandas.lazy.naming import (
-    fresh_name,
-    fresh_names,
-)
+import glob
+import json
+from itertools import count
+
+import numpy as np
+import pyarrow.parquet as pq
+
 from pandas.lazy.expr import (
     Expr,
     col,
@@ -37,6 +40,10 @@ from pandas.lazy.ir import (
     Call,
     Cast,
     FieldRef,
+)
+from pandas.lazy.naming import (
+    fresh_name,
+    fresh_names,
 )
 from pandas.lazy.plan import (
     Aggregate,
@@ -1217,10 +1224,10 @@ class LazyDataFrame:
         preserve_index : bool, default False
             If True, preserve the original DataFrame index.
         """
-        import numpy as np
-
         from pandas import (
             DataFrame as PdDataFrame,
+        )
+        from pandas import (
             Series,
         )
         from pandas.lazy.eval import Evaluator
@@ -1600,8 +1607,6 @@ class LazyDataFrame:
 
     def _explain_json(self, optimized: bool = True) -> str:
         """JSON format explain output for programmatic use."""
-        import json
-
         plan, plan_type = self._get_plan_for_explain(optimized)
 
         def plan_to_dict(plan_node: LogicalPlan) -> dict:
@@ -1778,10 +1783,6 @@ def _get_parquet_row_group_stats(path: str) -> DataFrame:
     DataFrame
         Statistics for each row group and column.
     """
-    import glob
-
-    import pyarrow.parquet as pq
-
     from pandas import DataFrame as PdDataFrame
 
     records: list[dict] = []
@@ -2002,8 +2003,6 @@ class LazyGroupBy:
         # pre-project -> aggregate -> post-project pipeline, reusing existing
         # nodes: materialize computed aggregate inputs, aggregate the leaves,
         # then evaluate the surrounding expression on the grouped result.
-        from itertools import count
-
         # numbers for the helper columns ``__pre_N__`` / ``__agg_N__`` of
         # the decomposition, skipping any an input column, key or output
         # already has as its label

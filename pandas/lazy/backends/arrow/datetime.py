@@ -4,6 +4,7 @@ Arrow Datetime kernel implementations.
 This module contains datetime extraction and manipulation operations.
 """
 
+import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends import register_kernel
@@ -372,8 +373,6 @@ def arrow_dt_date(arr: PyArrowArray) -> PyArrowArray:
     PyArrowArray
         Date array (date32 type).
     """
-    import pyarrow as pa
-
     return pc.cast(arr, pa.date32())
 
 
@@ -392,8 +391,6 @@ def arrow_dt_time(arr: PyArrowArray) -> PyArrowArray:
     PyArrowArray
         Time array (time64 type).
     """
-    import pyarrow as pa
-
     return pc.cast(arr, pa.time64("ns"))
 
 

@@ -25,11 +25,6 @@ Python exactly; the ceilings are memory bandwidth and core asymmetry.
 
 from __future__ import annotations
 
-from pandas.lazy.threads import (
-    in_context,
-    thread_count,
-)
-
 import itertools
 import threading
 from typing import TYPE_CHECKING
@@ -46,6 +41,10 @@ from pandas.lazy.physical import (
     PhysicalProject,
     PhysicalScan,
 )
+from pandas.lazy.threads import (
+    in_context,
+    thread_count,
+)
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
@@ -59,6 +58,8 @@ if TYPE_CHECKING:
 # monkeypatch this module's globals, and identity with cost.* holds.
 from pandas.lazy import (
     cost as _cost,
+)
+from pandas.lazy import (
     expr_props as _expr_props,
 )
 

@@ -8,19 +8,20 @@ Uses vectorized factorize-based composite key creation for performance.
 
 from __future__ import annotations
 
-from pandas.lazy.threads import (
-    LazyPool,
-    shared_pool,
-    thread_count,
-)
-
 import threading
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas.lazy.backends import (
     dispatch_kernel,
     register_kernel,
+)
+from pandas.lazy.threads import (
+    LazyPool,
+    shared_pool,
+    thread_count,
 )
 
 # Join Operations
@@ -86,8 +87,6 @@ def _key_for_indexer(arr):
     only the *key* columns ever interact with pandas — payload columns
     are gathered in their native format afterwards.
     """
-    import pyarrow as pa
-
     if isinstance(arr, (pa.Array, pa.ChunkedArray)):
         import pandas as pd
 
@@ -239,9 +238,6 @@ def _take_key_column_coalesced(
 
     This is vectorized - no Python loops.
     """
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
     from pandas.lazy.backends import KernelUnavailable
 
     left_is_arrow = isinstance(left_arr, (pa.Array, pa.ChunkedArray))
@@ -313,11 +309,7 @@ def _take_with_missing(arr, indices: np.ndarray):
     -------
     Array of the same backend with NaN/None/null for missing values.
     """
-    import pyarrow as pa
-
     if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-        import pyarrow.compute as pc
-
         # -1 indices become nulls via the mask; Arrow take maps null
         # indices to null output values
         from pandas.lazy.backends.convert import selection_to_arrow
@@ -1046,7 +1038,6 @@ def _shared_build_join(left_keys, right_keys, max_hit_fraction, info):
     morsel joins build across threads. Same output: left rows in order,
     a left row's matches in right order."""
     from pandas._libs import lazy_morsel as lm
-
     from pandas.lazy.engine.morsel.jointree import _hash_build
 
     n_left = len(left_keys)

@@ -13,13 +13,6 @@ This module contains basic operations:
 - If-else / case-when operations
 """
 
-from pandas.lazy.threads import (
-    on_elementwise_thread,
-    shared_pool,
-    thread_count,
-)
-
-
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -29,6 +22,11 @@ from pandas.lazy.backends import (
     register_kernel,
 )
 from pandas.lazy.backends.types import PyArrowArray
+from pandas.lazy.threads import (
+    on_elementwise_thread,
+    shared_pool,
+    thread_count,
+)
 
 # String Operations (Major performance wins over pandas)
 # =============================================================================

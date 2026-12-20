@@ -2,11 +2,6 @@
 
 from __future__ import annotations
 
-from pandas.lazy.threads import (
-    on_elementwise_thread,
-    thread_count,
-)
-
 import dataclasses
 from dataclasses import dataclass
 from typing import (
@@ -14,6 +9,7 @@ from typing import (
     Literal,
 )
 
+import numpy as _np
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -31,19 +27,23 @@ from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
+from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.ir import Call
 from pandas.lazy.physical.base import (
     SELECTION_COL,
     ExecutionContext,
     PhysicalPlan,
 )
-from pandas.lazy.expr_props import is_row_wise
-from pandas.lazy.ir import Call
 from pandas.lazy.physical.join import (
     _CODE_KEYS_MIN_ROWS,
     SelectedArrays,
     decode_group_keys,
     string_codes,
     take_all_columns,
+)
+from pandas.lazy.threads import (
+    on_elementwise_thread,
+    thread_count,
 )
 
 if TYPE_CHECKING:
@@ -226,6 +226,8 @@ def _masked_string_test(arrays: ArrayDict, part, mask: np.ndarray):
     from pandas.lazy.backends.arrow.core import string_literals_mask
     from pandas.lazy.ir import (
         FieldRef,
+    )
+    from pandas.lazy.ir import (
         Literal as IRLiteral,
     )
 
@@ -325,7 +327,6 @@ def _conjunctive_mask(
     running on gathered rows.
     """
     from pandas.lazy.engine.parallel import _expr_is_morsel_safe
-
     from pandas.lazy.physical.range_mask import (
         as_range,
         merge_range_union,
@@ -896,8 +897,6 @@ _SUM_KINDS = (0, 1, 5, 6)
 
 def _any_nan(a) -> bool:
     """``np.isnan(a).any()``, split across threads for large columns."""
-    import numpy as _np
-
     n = len(a)
     if n < 1_000_000:
         return bool(_np.isnan(a).any())
@@ -958,8 +957,6 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         of each byte in use: the kernel
         forms the group ids itself, chunk by chunk (combined here they
         were a 48 MB int64 column for 6M rows, 8 ms to write)."""
-        import numpy as _np
-
         # Dense group codes: int64 keys with a small value range, or
         # 1-byte arrow strings (the data buffer IS the code array — q1's
         # returnflag/linestatus; dictionary_encode at 18M rows costs
@@ -1053,8 +1050,6 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         n_workers,
         context,
     ):
-        import numpy as _np
-
         from pandas._libs.lazy_fused_agg import fused_filter_group_aggs
 
         codes, cards, key_decode, total_card, key_bytes = group_info
@@ -1153,8 +1148,6 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         return result
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        import numpy as _np
-
         from pandas._libs.lazy_fused_agg import fused_filter_aggs
 
         arrays = self.scan.execute(context)

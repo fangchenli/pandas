@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from enum import Enum
 
+import pyarrow as pa
+
 # =============================================================================
 # Pooling Strategy Configuration
 # =============================================================================
@@ -91,8 +93,6 @@ def get_arrow_memory_pool(backend: ArrowPoolBackend | str = ArrowPoolBackend.DEF
     >>> pool.backend_name
     'mimalloc'
     """
-    import pyarrow as pa
-
     if isinstance(backend, str):
         backend = ArrowPoolBackend(backend)
 

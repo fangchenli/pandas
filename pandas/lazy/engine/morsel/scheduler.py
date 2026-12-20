@@ -14,14 +14,13 @@ so the thread budget holds however many pipelines are in flight.
 
 from __future__ import annotations
 
+import threading
+from typing import Any
+
 from pandas.lazy.threads import (
     shared_pool,
     thread_count,
 )
-
-import threading
-from typing import Any
-
 
 # Workers carry the elementwise pool's prefix: every kernel that checks it
 # before fanning out stays single-threaded inside a morsel.

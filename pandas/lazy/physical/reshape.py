@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-from pandas.lazy.threads import (
-    LazyPool,
-    thread_count,
-)
-
-from dataclasses import dataclass
 import threading
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
 )
@@ -25,6 +20,10 @@ from pandas.lazy.backends.types import (
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
+)
+from pandas.lazy.threads import (
+    LazyPool,
+    thread_count,
 )
 
 if TYPE_CHECKING:

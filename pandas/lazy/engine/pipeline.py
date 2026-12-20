@@ -27,19 +27,18 @@ Current state (beyond M1):
 
 from __future__ import annotations
 
+import dataclasses
+import threading
 from abc import (
     ABC,
     abstractmethod,
 )
-import dataclasses
-import threading
 from dataclasses import (
     dataclass,
     field,
 )
 from typing import TYPE_CHECKING
 
-from pandas.lazy.threads import shared_pool
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalConcat,
@@ -59,6 +58,7 @@ from pandas.lazy.physical import (
     PhysicalScan,
     PhysicalSortMergeJoin,
 )
+from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict

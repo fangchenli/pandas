@@ -13,6 +13,8 @@ from typing import (
     Self,
 )
 
+import pyarrow.compute as pc
+
 if TYPE_CHECKING:
     import pyarrow as pa
 
@@ -74,8 +76,6 @@ class ArrowFunctionCache:
         """
         if func_name in self._cache:
             return self._cache[func_name]
-
-        import pyarrow.compute as pc
 
         pa_name = ARROW_FUNC_MAP.get(func_name)
         if pa_name is None:
