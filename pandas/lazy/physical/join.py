@@ -35,6 +35,11 @@ from pandas.lazy.backends.types import (
     is_index_col,
 )
 from pandas.lazy.cost import PARALLEL_TAKE_MIN_ROWS
+from pandas.lazy.physical.late import (
+    raw_items,
+    raw_update,
+    with_late,
+)
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
@@ -340,7 +345,7 @@ class _CompositeJoin:
 
     @classmethod
     def from_arrays(cls, arrays: ArrayDict) -> _CompositeJoin:
-        data = {n: a for n, a in arrays.items() if not is_index_col(n)}
+        data = with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
         return cls([data], [_selected_rows(arrays)], dict.fromkeys(data, 0))
 
     def column(self, name: str):
@@ -394,24 +399,46 @@ class _CompositeJoin:
         out._parent = (self, chain_rows)
         return out
 
-    def gather(self, names=None) -> ArrayDict:
+    def gather(self, names=None, late: bool = False) -> ArrayDict:
         """Materialize: one parallel gather per base, columns in merge order
-        (only ``names``, when given)."""
+        (only ``names``, when given). With ``late``, string columns come
+        back as ``LateColumn``s (see physical/late.py)."""
         col_map = (
             self.col_map
             if names is None
             else {n: b for n, b in self.col_map.items() if n in names}
         )
+        from pandas.lazy.physical.late import (
+            _LATE_MIN_ROWS,
+            LateColumn,
+            late_source,
+            raw_items,
+            with_late,
+        )
+
         out: ArrayDict = {}
         jobs = []
         names = []
         for b, (base, idx) in enumerate(zip(self.bases, self.indices, strict=True)):
             pa_idx = None
-            for n, a in base.items():
+            for n, a in raw_items(base):
                 if col_map.get(n) != b:
                     continue
                 if idx is None:
                     out[n] = a
+                    continue
+                if isinstance(a, LateColumn):
+                    # still not needed: only its row numbers move
+                    out[n] = a.take(idx)
+                    continue
+                if (
+                    late
+                    and len(idx) >= _LATE_MIN_ROWS
+                    and isinstance(idx, np.ndarray)
+                    and late_source(a)
+                ):
+                    # a string gather is put off until somebody reads it
+                    out[n] = LateColumn(a, idx)
                     continue
                 if isinstance(a, np.ndarray):
                     # only a column gathered at exactly these rows: walking
@@ -428,7 +455,7 @@ class _CompositeJoin:
                     jobs.append((a, idx))
                 names.append(n)
         out.update(zip(names, _parallel_take_many(jobs), strict=True))
-        return {n: out[n] for n in col_map}
+        return with_late({n: out[n] for n in col_map})
 
     def n_rows(self) -> int:
         for base, idx in zip(self.bases, self.indices, strict=True):
@@ -490,16 +517,55 @@ _PARALLEL_STRING_TAKE_MIN_ROWS = 10_000
 _SPLIT_STRING_TAKE_MIN_ROWS = 20_000
 
 
-def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
+def take_all_columns(input_arrays: ArrayDict, indices, late: bool = True) -> ArrayDict:
     """
     Apply gather indices to every column, in parallel for large data.
 
     indices may be a NumPy array or an Arrow array; it is converted once
     for the backends that need it rather than per column.
+
+    String columns come back as ``LateColumn``s in a ``LateColumns`` dict
+    (physical/late.py) unless ``late`` is False: their values are gathered
+    when somebody reads them.
     """
     from concurrent.futures import ThreadPoolExecutor
     import os
 
+    from pandas.lazy.physical.late import (
+        LateColumn,
+        LateColumns,
+    )
+
+    moved = {}
+    if late:
+        from pandas.lazy.physical.late import (
+            _LATE_MIN_ROWS,
+            late_source,
+        )
+
+        rows = None
+        make = len(indices) >= _LATE_MIN_ROWS
+        for name, arr in dict.items(input_arrays):
+            if isinstance(arr, LateColumn):
+                # still not needed: only its row numbers are selected
+                moved[name] = arr.take(indices)
+            elif make and late_source(arr):
+                if rows is None:
+                    rows = indices
+                    if not isinstance(rows, np.ndarray):
+                        rows = selection_to_numpy(rows)
+                    if rows.dtype.kind != "i":
+                        rows = rows.astype(np.intp)
+                moved[name] = LateColumn(arr, rows)
+    if moved:
+        plain = {
+            name: arr for name, arr in dict.items(input_arrays) if name not in moved
+        }
+        taken = take_all_columns(plain, indices, late=False) if plain else {}
+        return LateColumns(
+            (name, moved[name] if name in moved else taken[name])
+            for name in dict.keys(input_arrays)
+        )
     backends = {name: get_array_backend(arr) for name, arr in input_arrays.items()}
     np_indices = pa_indices = indices
     if not isinstance(indices, np.ndarray) and "numpy" in backends.values():
@@ -849,17 +915,20 @@ class PhysicalHashJoin(PhysicalPlan):
 
     def _reorder_columns(self, result: ArrayDict) -> ArrayDict:
         """Reorder result columns to match schema order."""
+        from pandas.lazy.physical.late import with_late
+
         schema_cols = self.schema.names
+        raw = dict.__getitem__  # late columns stay late
         # Filter to only columns that exist in result
         ordered = {}
         for col in schema_cols:
             if col in result:
-                ordered[col] = result[col]
+                ordered[col] = raw(result, col)
         # Add any extra columns not in schema (shouldn't happen, but be safe)
         for col in result:
             if col not in ordered:
-                ordered[col] = result[col]
-        return ordered
+                ordered[col] = raw(result, col)
+        return with_late(ordered)
 
     def _maybe_swap_for_build_probe(
         self,
@@ -1241,10 +1310,10 @@ class PhysicalHashJoin(PhysicalPlan):
             ri_keys = np.ascontiguousarray(rk64)
             left_idx, right_idx = _rust_join.join_indices_i64(li, ri_keys)
             out: ArrayDict = {}
-            out.update(take_all_columns(left_cols, left_idx))
+            raw_update(out, take_all_columns(left_cols, left_idx))
             right_gather = {n: a for n, a in right_cols.items() if n not in shared}
-            out.update(take_all_columns(right_gather, right_idx))
-            return out
+            raw_update(out, take_all_columns(right_gather, right_idx))
+            return with_late(out)
 
         from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
 
@@ -1299,10 +1368,10 @@ class PhysicalHashJoin(PhysicalPlan):
             right_idx = right_probe[order]
 
         out: ArrayDict = {}
-        out.update(take_all_columns(left_cols, left_idx))
+        raw_update(out, take_all_columns(left_cols, left_idx))
         right_gather = {n: a for n, a in right_cols.items() if n not in shared}
-        out.update(take_all_columns(right_gather, right_idx))
-        return out
+        raw_update(out, take_all_columns(right_gather, right_idx))
+        return with_late(out)
 
     def _try_cython_left_join(
         self,
@@ -1373,10 +1442,10 @@ class PhysicalHashJoin(PhysicalPlan):
             left_idx, right_idx = li, ri
 
         out: ArrayDict = {}
-        out.update(take_all_columns(left_cols, left_idx))
+        raw_update(out, take_all_columns(left_cols, left_idx))
         if not any_missing:
-            out.update(take_all_columns(right_gather, right_idx))
-            return out
+            raw_update(out, take_all_columns(right_gather, right_idx))
+            return with_late(out)
         missing = right_idx < 0
         safe_idx = np.where(missing, 0, right_idx)
 
@@ -1391,7 +1460,7 @@ class PhysicalHashJoin(PhysicalPlan):
             return name, vals
 
         out.update(map(gather, right_gather.items()))
-        return out
+        return with_late(out)
 
     def _execute_pandas_merge(
         self,
@@ -1975,7 +2044,9 @@ class PhysicalJoinChain(PhysicalPlan):
                         comp.n_rows() * _MEMBER_RATIO <= len(right.get(pair[1], ()))
                     ):
                         _reduce_pending(right, pair[1], comp.column(pair[0]))
-                right_data = {n: a for n, a in right.items() if not is_index_col(n)}
+                right_data = with_late(
+                    {n: a for n, a in raw_items(right) if not is_index_col(n)}
+                )
                 extended = step._compose_step(
                     comp,
                     right_data,
@@ -2068,7 +2139,7 @@ class PhysicalJoinChain(PhysicalPlan):
         else:
             if names is not None and not (names and names <= set(comp.col_map)):
                 names = None
-            out = self.steps[-1]._reorder_columns(comp.gather(names))
+            out = self.steps[-1]._reorder_columns(comp.gather(names, late=True))
         out.update(coded)
         return out
 

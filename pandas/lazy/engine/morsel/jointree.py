@@ -893,15 +893,20 @@ def plan_chain(steps, base_arrays: list) -> tuple | None:
     columns)``."""
     from pandas.lazy.physical.join import is_index_col
 
+    from pandas.lazy.physical.late import (
+        raw_items,
+        with_late,
+    )
+
     datas = [
-        {n: a for n, a in arrays.items() if not is_index_col(n)}
+        with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
         for arrays in base_arrays
     ]
     sizes = []
     for data in datas:
         if not data:
             return None
-        n = len(next(iter(data.values())))
+        n = len(next(iter(dict.values(data))))
         if n == 0:
             return None
         sizes.append(n)
@@ -1063,7 +1068,7 @@ def run_chain(
     pipelines = []
     for b, (arrays, data) in enumerate(zip(base_arrays, datas, strict=True)):
         rows, tests = _source(arrays)
-        n = len(next(iter(data.values())))
+        n = len(next(iter(dict.values(data))))
         pipelines.append(TablePipeline(b, data, n, rows, tests))
 
     neighbours: dict[int, list] = {b: [] for b in range(len(datas))}

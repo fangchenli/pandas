@@ -309,7 +309,9 @@ class ArrayEvaluator:
 
         # Determine array size for NumExpr threshold check
         self._array_size = 0
-        for arr in arrays.values():
+        # (``dict.values``: a late column is gathered when an expression
+        # reads it, not for the size)
+        for arr in dict.values(arrays):
             if isinstance(arr, np.ndarray):
                 self._array_size = len(arr)
                 break

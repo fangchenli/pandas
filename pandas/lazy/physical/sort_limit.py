@@ -521,6 +521,47 @@ class PhysicalSort(PhysicalPlan):
 # =============================================================================
 
 
+_LATE_ROWS = "__late_rows__"
+
+
+def _topk_with_late(node, input_arrays, context) -> ArrayDict:
+    """Top-k over an input with late columns (physical/late.py): the ones
+    the sort keys do not read ride along as a row-number column and are
+    selected at the kept rows only."""
+    from pandas.lazy.optimize.utils import _collect_columns
+    from pandas.lazy.physical.late import (
+        LateColumn,
+        with_late,
+    )
+
+    used: set[str] = set()
+    for expr in node.by:
+        _collect_columns(expr._ir, used)
+    late = {
+        name: column
+        for name, column in input_arrays.raw_items()
+        if isinstance(column, LateColumn) and name not in used
+    }
+    if not late or _LATE_ROWS in input_arrays:
+        input_arrays.gather_all()
+        return node._topk_rows(dict(input_arrays), context)
+    # (reading a late sort key gathers it)
+    plain = {name: input_arrays[name] for name in input_arrays if name not in late}
+    n = len(next(iter(late.values())))
+    plain[_LATE_ROWS] = np.arange(n, dtype=np.int64)
+    kept = node._topk_rows(plain, context)
+    rows = kept.pop(_LATE_ROWS)
+    if not isinstance(rows, np.ndarray):
+        from pandas.lazy.backends.convert import selection_to_numpy
+
+        rows = selection_to_numpy(rows)
+    out = {
+        name: late[name].take(rows) if name in late else kept[name]
+        for name in input_arrays
+    }
+    return with_late(out)
+
+
 @dataclass
 class PhysicalTopK(PhysicalPlan):
     """
@@ -721,7 +762,13 @@ class PhysicalTopK(PhysicalPlan):
 
     def _execute_materialized_topk(self, context: ExecutionContext) -> ArrayDict:
         input_arrays = self.input.execute(context)
+        from pandas.lazy.physical.late import LateColumns
 
+        if isinstance(input_arrays, LateColumns):
+            return _topk_with_late(self, input_arrays, context)
+        return self._topk_rows(input_arrays, context)
+
+    def _topk_rows(self, input_arrays: ArrayDict, context) -> ArrayDict:
         if self.k == 0:
             # Return empty arrays
             result: ArrayDict = {}

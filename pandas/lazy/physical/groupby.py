@@ -1699,14 +1699,33 @@ class PhysicalHashAggregate(PhysicalPlan):
         for d, (arr, idx) in deferred.items():
             entry = by_base.setdefault(id(idx), (idx, {}))
             entry[1][d] = arr
+        from pandas.lazy.physical.late import (
+            _LATE_MIN_ROWS,
+            LateColumn,
+            late_source,
+            with_late,
+        )
+
+        put_off = set()
         for idx, cols in by_base.values():
-            keys.update(take_all_columns(cols, reps if idx is None else idx[reps]))
+            rows = reps if idx is None else idx[reps]
+            if len(rows) >= _LATE_MIN_ROWS:
+                # a string key with no missing value needs no check below:
+                # its gather waits for a reader (q10 keeps 20 of 38K groups)
+                for d in [d for d, a in cols.items() if late_source(a)]:
+                    if cols[d].null_count == 0:
+                        keys[d] = LateColumn(cols.pop(d), rows)
+                        put_off.add(d)
+            if cols:
+                keys.update(take_all_columns(cols, rows))
         # eager drops a group whose key tuple has a missing value; a
         # dependent key is constant per group, so its first row decides
         import pandas as pd
 
         keep = None
         for c in self.dependent_keys:
+            if c in put_off:
+                continue
             arr = keys[c]
             miss = None
             if isinstance(arr, (pa.Array, pa.ChunkedArray)):
@@ -1720,11 +1739,17 @@ class PhysicalHashAggregate(PhysicalPlan):
                     miss = m
             if miss is not None:
                 keep = ~miss if keep is None else keep & ~miss
-        out = {**keys, **values}
+        out = with_late({**keys, **values})
         if keep is not None:
             idx = np.flatnonzero(keep)
             out = take_all_columns(out, idx)
-        return {**{k: out[k] for k in group_cols}, **{k: out[k] for k in values}}
+        raw = dict.__getitem__  # late keys stay late
+        return with_late(
+            {
+                **{k: raw(out, k) for k in group_cols},
+                **{k: raw(out, k) for k in values},
+            }
+        )
 
     def _execute_global_aggregation(
         self,

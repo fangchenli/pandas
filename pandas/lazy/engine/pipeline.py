@@ -646,7 +646,8 @@ class PipelineExecutor:
                 if finished is not None:
                     arrays = finished
                     operators = operators[1:]
-            n_rows = len(next(iter(arrays.values()))) if arrays else 0
+            # (``dict.values``: a late column is not gathered for its length)
+            n_rows = len(next(iter(dict.values(arrays)))) if arrays else 0
             if (
                 operators is pipeline.operators
                 and n_rows >= MIN_PARALLEL_ROWS

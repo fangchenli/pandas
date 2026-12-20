@@ -264,7 +264,8 @@ def _gather_columns(columns: ArrayDict, idx: np.ndarray) -> ArrayDict:
         else:
             rest[name] = arr
     if rest:
-        out.update(take_all_columns(rest, idx))
+        # (read right away by a test: gathered now)
+        out.update(take_all_columns(rest, idx, late=False))
     return {name: out[name] for name in columns}
 
 
@@ -1496,8 +1497,9 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             else:
                 codes, dictionaries[c] = coded
                 out[c] = codes[idx]
-        out.update(take_all_columns(plain[0], left_idx))
-        out.update(take_all_columns(plain[1], right_idx))
+        # (grouped on next: gathered now)
+        out.update(take_all_columns(plain[0], left_idx, late=False))
+        out.update(take_all_columns(plain[1], right_idx, late=False))
         return {c: out[c] for c in needed}, dictionaries
 
     def execute(self, context: ExecutionContext) -> ArrayDict:

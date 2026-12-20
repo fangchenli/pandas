@@ -160,6 +160,9 @@ def _low_gates(mp):
     mp.setattr(jointree, "get_morsel_size", lambda: 5)
     mp.setattr(jointree, "_PARALLEL_COLLECT_MIN_ROWS", 0)
     mp.setattr(jointree, "_PARALLEL_SPARSE_MIN_KEYS", 0)
+    from pandas.lazy.physical import late
+
+    mp.setattr(late, "_LATE_MIN_ROWS", 0)
 
 
 def _low_optimizer_gates(mp):

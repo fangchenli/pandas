@@ -133,6 +133,14 @@ lazy_morsel_pipelines_doc = """
     cannot be observed. Valid values: True, False
 """
 
+lazy_late_gather_doc = """
+: bool
+    Let the lazy engine put off gathering string columns after a join or a
+    grouped aggregate until an operator reads their values, so rows that a
+    later top-k, filter or join drops are never gathered (default True).
+    Valid values: True, False
+"""
+
 lazy_string_code_cache_doc = """
 : bool
     Let the lazy engine keep one-byte dictionary codes of low-cardinality
@@ -192,6 +200,12 @@ with cf.config_prefix("compute.lazy"):
         "morsel_pipelines",
         True,
         lazy_morsel_pipelines_doc,
+        validator=is_bool,
+    )
+    cf.register_option(
+        "late_gather",
+        True,
+        lazy_late_gather_doc,
         validator=is_bool,
     )
 

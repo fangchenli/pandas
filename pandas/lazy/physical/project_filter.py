@@ -44,6 +44,32 @@ if TYPE_CHECKING:
 # =============================================================================
 
 
+def passed_late(exprs, input_arrays) -> dict:
+    """The expressions of ``exprs`` that pass a late column of
+    ``input_arrays`` through unchanged, as ``{id(expr): (output name,
+    LateColumn)}``; empty when another expression gives the same output
+    name."""
+    from pandas.lazy.ir import (
+        Alias,
+        FieldRef,
+    )
+    from pandas.lazy.physical.late import LateColumn
+
+    passed = {}
+    names = [extract_output_name(e) for e in exprs]
+    for e, name in zip(exprs, names, strict=True):
+        ir = e._ir
+        if isinstance(ir, Alias):
+            ir = ir.arg
+        if isinstance(ir, FieldRef):
+            column = input_arrays.raw_get(ir.name)
+            if isinstance(column, LateColumn):
+                passed[id(e)] = (name, column)
+    if len(set(names)) != len(names):
+        return {}
+    return passed
+
+
 @dataclass
 class PhysicalProject(PhysicalPlan):
     """
@@ -85,11 +111,40 @@ class PhysicalProject(PhysicalPlan):
         self, input_arrays: ArrayDict, context: ExecutionContext
     ) -> ArrayDict:
         """Evaluate projection expressions on a single batch."""
+        from pandas.lazy.physical.late import (
+            LateColumns,
+            raw_items,
+        )
+
+        if isinstance(input_arrays, LateColumns):
+            passed = passed_late(self.exprs, input_arrays)
+            if passed:
+                # late columns passed through unchanged stay late; the
+                # other expressions are evaluated as usual (one that reads
+                # a late column gathers it)
+                import dataclasses
+
+                rest = tuple(e for e in self.exprs if id(e) not in passed)
+                done = dataclasses.replace(self, exprs=rest)._project_batch(
+                    input_arrays, context
+                )
+                out = LateColumns()
+                for name in dict.keys(done):
+                    if is_index_col(name):
+                        dict.__setitem__(out, name, dict.__getitem__(done, name))
+                for e in self.exprs:
+                    if id(e) in passed:
+                        name, column = passed[id(e)]
+                    else:
+                        name = extract_output_name(e)
+                        column = dict.__getitem__(done, name)
+                    dict.__setitem__(out, name, column)
+                return out
 
         result: ArrayDict = {}
 
         # Preserve index columns
-        for name, arr in input_arrays.items():
+        for name, arr in raw_items(input_arrays):
             if is_index_col(name):
                 result[name] = arr
 
@@ -139,7 +194,7 @@ class PhysicalProject(PhysicalPlan):
         )
 
         result: ArrayDict = {}
-        arr_len = len(next(iter(input_arrays.values()))) if input_arrays else 0
+        arr_len = len(next(iter(dict.values(input_arrays)))) if input_arrays else 0
 
         for expr in self.exprs:
             name = extract_output_name(expr)
