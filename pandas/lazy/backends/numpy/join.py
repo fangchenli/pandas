@@ -818,11 +818,14 @@ def _join_pool():
 
 
 # Position arrays are scratch: built, probed and dropped inside one join.
-# A fresh 24 MB array (TPC-H order keys) is page-faulted in on every join,
-# ~5 ms of kernel time, so up to two are kept for the next join.
+# A fresh array is page-faulted in on every join (24 MB for TPC-H order
+# keys at SF-1: ~5 ms of kernel time; 240 MB at SF-10: 58K faults and
+# 0.2-0.5 s of kernel time over the threads), so a few are kept for the
+# next join, up to _POS_SCRATCH_MAX_BYTES together.
 _POS_SCRATCH: list = []
 _POS_SCRATCH_LOCK = threading.Lock()
-_POS_SCRATCH_MAX_SLOTS = 1 << 24  # 64 MB of int32 each
+_POS_SCRATCH_MAX_SLOTS = 1 << 26  # 256 MB of int32 each
+_POS_SCRATCH_MAX_BYTES = 1 << 29
 
 
 # A position array this short is cheap to allocate and stays out of the pool
@@ -847,12 +850,14 @@ def _give_pos(buf):
     if len(buf) > _POS_SCRATCH_MAX_SLOTS or len(buf) < _POS_SCRATCH_MIN_SLOTS:
         return
     with _POS_SCRATCH_LOCK:
-        if len(_POS_SCRATCH) < _POS_SCRATCH_KEEP:
-            _POS_SCRATCH.append(buf)
-            return
-        i = min(range(len(_POS_SCRATCH)), key=lambda j: len(_POS_SCRATCH[j]))
-        if len(_POS_SCRATCH[i]) < len(buf):
-            _POS_SCRATCH[i] = buf
+        _POS_SCRATCH.append(buf)
+        # the shortest go first: over the count, then over the bytes
+        _POS_SCRATCH.sort(key=len, reverse=True)
+        del _POS_SCRATCH[_POS_SCRATCH_KEEP:]
+        while len(_POS_SCRATCH) > 1 and (
+            sum(b.nbytes for b in _POS_SCRATCH) > _POS_SCRATCH_MAX_BYTES
+        ):
+            _POS_SCRATCH.pop()
 
 
 def _dense_build(keys, kmin, pos):
