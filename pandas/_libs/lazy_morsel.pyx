@@ -461,3 +461,130 @@ def probe_sparse(
                 m += 1
     _restore(save)
     return m
+
+
+# ---------------------------------------------------------------------------
+# Partial aggregation of a morsel (engine/morsel/project.py: reduce_sums)
+# ---------------------------------------------------------------------------
+
+from libc.stdint cimport (
+    int8_t,
+    int16_t,
+    uint16_t,
+    uint32_t,
+)
+from libc.stdlib cimport (
+    calloc,
+    free,
+)
+
+ctypedef fused key_t:
+    int8_t
+    int16_t
+    int32_t
+    int64_t
+    uint8_t
+    uint16_t
+    uint32_t
+
+# These run a few times per morsel on the rows a join left of it (often a
+# few thousand): they keep the GIL unless the input is long.
+DEF _NOGIL_MIN_PARTIAL = 65536
+
+
+cdef inline PyThreadState* _release_long(Py_ssize_t n) noexcept:
+    if n >= _NOGIL_MIN_PARTIAL:
+        return PyEval_SaveThread()
+    return NULL
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def key_span(const key_t[:] a):
+    """``(min, max)`` of a non-empty integer column."""
+    cdef Py_ssize_t i, n = a.shape[0]
+    cdef key_t lo = a[0], hi = a[0], v
+    cdef PyThreadState* save = _release_long(n)
+    for i in range(1, n):
+        v = a[i]
+        if v < lo:
+            lo = v
+        elif v > hi:
+            hi = v
+    _restore(save)
+    return lo, hi
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def key_slots(
+    const key_t[:] a, int64_t lo, Py_ssize_t span, Py_ssize_t[::1] comp, bint first
+):
+    """Fold a key column into the composite slot of each row:
+    ``comp = (a - lo)`` for the first key, ``comp * span + (a - lo)`` for
+    the next ones."""
+    cdef Py_ssize_t i, n = a.shape[0]
+    cdef PyThreadState* save = _release_long(n)
+    if first:
+        for i in range(n):
+            comp[i] = <Py_ssize_t>(<int64_t>a[i] - lo)
+    else:
+        for i in range(n):
+            comp[i] = comp[i] * span + <Py_ssize_t>(<int64_t>a[i] - lo)
+    _restore(save)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def slot_groups(const Py_ssize_t[::1] comp, Py_ssize_t total):
+    """The slots (of ``total``) that some row falls in, ascending."""
+    cdef Py_ssize_t i, n = comp.shape[0], m = 0
+    cdef uint8_t* hit = <uint8_t*>calloc(total if total > 0 else 1, 1)
+    cdef cnp.ndarray[Py_ssize_t, ndim=1] out
+    cdef PyThreadState* save
+    if hit == NULL:
+        raise MemoryError
+    save = _release_long(n)
+    for i in range(n):
+        hit[comp[i]] = 1
+    for i in range(total):
+        m += hit[i]
+    _restore(save)
+    out = np.empty(m, dtype=np.intp)
+    m = 0
+    for i in range(total):
+        if hit[i]:
+            out[m] = i
+            m += 1
+    free(hit)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def slot_sums(
+    const Py_ssize_t[::1] comp,
+    const double[:] values,
+    const Py_ssize_t[::1] present,
+    Py_ssize_t total,
+):
+    """The sum of ``values`` per slot of ``present``, rows added in row
+    order; None when a sum is not a number."""
+    cdef Py_ssize_t i, n = comp.shape[0], m = present.shape[0]
+    cdef double* acc = <double*>calloc(total if total > 0 else 1, sizeof(double))
+    cdef cnp.ndarray[double, ndim=1] out
+    cdef bint bad = False
+    cdef PyThreadState* save
+    if acc == NULL:
+        raise MemoryError
+    out = np.empty(m, dtype=np.float64)
+    save = _release_long(n)
+    for i in range(n):
+        acc[comp[i]] += values[i]
+    for i in range(m):
+        out[i] = acc[present[i]]
+        if out[i] != out[i]:
+            bad = True
+    _restore(save)
+    free(acc)
+    return None if bad else out

@@ -29,6 +29,7 @@ from pandas._libs import lazy_morsel as lm
 from pandas.compat._optional import import_optional_dependency
 
 from pandas.lazy.cost import get_morsel_size
+from pandas.lazy.engine.morsel.project import reduce_sums
 from pandas.lazy.engine.morsel.scheduler import (
     MorselPipeline,
     fork,
@@ -53,6 +54,8 @@ _DENSE_MIN_SLOTS = 1 << 24
 # A worker evaluates the projection once this many rows have come together
 # out of its morsels (or the morsel size, if smaller).
 _EVAL_MIN_ROWS = 32_768
+# A worker evaluates its own leftover batch when it holds this many rows.
+_FLUSH_MIN_ROWS = 8_192
 
 _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
@@ -506,6 +509,9 @@ class TablePipeline(MorselPipeline):
         # (ProjectionPlan, [(name, array, base)]); their pieces, in morsel
         # order, end up in ``projected``
         self.project: tuple | None = None
+        # (PartialSums, [(output name, local input or None if computed)]):
+        # the projection's only reader is a sums-only aggregate
+        self.partial: tuple | None = None
         self.projected: dict | None = None
 
     @property
@@ -638,7 +644,9 @@ class TablePipeline(MorselPipeline):
         return np.flatnonzero(mask)
 
     def flush(self, st: _State) -> None:
-        if st.pending:
+        # a few leftover rows per worker are cheaper evaluated together in
+        # ``finalize`` than in several short evaluations side by side
+        if st.pending_rows >= _FLUSH_MIN_ROWS:
             pending = st.pending
             st.pending = []
             st.pending_rows = 0
@@ -720,12 +728,31 @@ class TablePipeline(MorselPipeline):
             else:
                 local[name] = arr.take(pa.array(idx))
         result = plan.evaluate(local, total)
-        if len(pending) == 1:
+        partial = self.partial
+        if partial is not None:
+            # the aggregate above reads only its keys and summed columns
+            result = {
+                name: result[name] if source is None else local[source]
+                for name, source in partial[1]
+            }
+        elif len(pending) == 1:
             out.append((pending[0][0], result))
             return
         start = 0
         for seq, n, _, _, _ in pending:
-            share = {name: arr[start : start + n] for name, arr in result.items()}
+            if len(pending) == 1:
+                share = result
+            else:
+                share = {name: arr[start : start + n] for name, arr in result.items()}
+            if partial is not None:
+                spec = partial[0]
+                reduced = reduce_sums(
+                    [share[k] for k in spec.keys], [share[v] for v in spec.sums], n
+                )
+                if reduced is not None:
+                    share = dict(
+                        zip(spec.keys + spec.sums, reduced[0] + reduced[1], strict=True)
+                    )
             out.append((seq, share))
             start += n
 
@@ -759,13 +786,22 @@ class TablePipeline(MorselPipeline):
         if not done:
             # no row survived: typed empty columns
             local = {name: arr[:0] for name, arr, _ in columns}
-            done = [(0, plan.evaluate(local, 0))]
+            result = plan.evaluate(local, 0)
+            if self.partial is not None:
+                result = {
+                    name: result[name] if source is None else local[source]
+                    for name, source in self.partial[1]
+                }
+            done = [(0, result)]
         self.projected = projected = {}
 
         def column(name: str) -> None:
             projected[name] = concat_pieces([c[1][name] for c in done])
 
-        return [lambda name=name: column(name) for name in plan.computed]
+        names = plan.computed
+        if self.partial is not None:
+            names = [name for name, _ in self.partial[1]]
+        return [lambda name=name: column(name) for name in names]
 
     def _build(self, whole: bool, pieces: list, cols) -> None:
         if whole:
@@ -918,6 +954,9 @@ def run_chain(
     schema=None,
     projection=None,
     late=None,
+    partial=None,
+    coded=(),
+    encode=None,
 ) -> tuple[Any, bool, Any] | None:
     """The chain's result as ``(composite, prefiltered, projected)``; None
     when the chain has to run whole-column. The composite is a
@@ -934,6 +973,13 @@ def run_chain(
     serves only the columns ``plan`` passes through (plus ``late``, the
     columns the caller reads besides the projection's inputs), and its row
     count is the computed columns'.
+
+    ``partial``: the sums-only aggregate that is the projection's only
+    reader (``project.PartialSums``). ``projected`` is then ``(plan,
+    columns, dictionaries)``: just the aggregate's key and summed columns,
+    each morsel's rows reduced to one per group where that pays, and the
+    composite is empty. A string key named in ``coded`` arrives as the
+    int codes ``encode`` gives it, its dictionary in ``dictionaries``.
     """
     from pandas.lazy.optimize.utils import _collect_columns
     from pandas.lazy.physical.join import _CompositeJoin
@@ -952,13 +998,39 @@ def run_chain(
             if all(isinstance(a, np.ndarray) and a.ndim == 1 for _, a, _ in columns):
                 post = (prefilter, schema, columns)
     plan = None
-    if projection:
+    reduce = None
+    extra: list = []
+    dictionaries: dict = {}
+    if projection and (prefilter is None or post is not None):
         from pandas.lazy.engine.morsel.project import plan_projection
 
         plan = plan_projection(projection, schema, set(col_map))
         if plan is not None:
             # the computed outputs' inputs are read inside the morsels
             names = set(late or ()) | set(plan.passthrough.values())
+        if (
+            plan is not None
+            and partial is not None
+            and set(partial.keys + partial.sums) <= set(plan.final_names)
+        ):
+            # every column the aggregate reads comes out of the morsels
+            sources = []
+            for name in partial.keys + partial.sums:
+                source = plan.passthrough.get(name)
+                if source is not None:
+                    b = col_map[source]
+                    arr = datas[b][source]
+                    local = source
+                    if source in coded and encode is not None:
+                        res = encode(arr)
+                        if res is not None:
+                            arr, dictionaries[source] = res
+                            local = "\0codes:" + source
+                    extra.append((local, arr, b))
+                    source = local
+                sources.append((name, source))
+            reduce = (partial, sources)
+            names = set()
     wanted: set[int] | None = None
     if names is not None and names <= set(col_map) and (names or plan is not None):
         wanted = {col_map[n] for n in names}
@@ -995,7 +1067,9 @@ def run_chain(
     carried = wanted
     if plan is not None:
         inputs = [(c, datas[col_map[c]][c], col_map[c]) for c in plan.inputs]
+        inputs += [e for e in extra if e[0] not in plan.inputs]
         top.project = (plan, inputs)
+        top.partial = reduce
         if carried is not None:
             # a morsel reaches the inputs through its build-row vectors;
             # the result still reports only the wanted bases
@@ -1015,5 +1089,9 @@ def run_chain(
         [top.indices[b] for b in keep],
         {n: place[b] for n, b in col_map.items() if b in place},
     )
-    projected = None if plan is None else (plan, top.projected)
+    projected: Any = None
+    if reduce is not None:
+        projected = (plan, top.projected, dictionaries)
+    elif plan is not None:
+        projected = (plan, top.projected)
     return comp, post is not None, projected

@@ -208,6 +208,7 @@ class PhysicalPlanner:
         _mark_chain_selections(physical_plan)
         _mark_coded_key_gathers(physical_plan)
         _mark_chain_projections(physical_plan)
+        _mark_chain_partials(physical_plan)
 
         # PhysicalCachedSubplan is childless (the pipeline compiler must
         # treat it as a source), so the tree-walking post-passes above never
@@ -229,6 +230,7 @@ class PhysicalPlanner:
             _mark_chain_selections(wrapper.inner)
             _mark_coded_key_gathers(wrapper.inner)
             _mark_chain_projections(wrapper.inner)
+            _mark_chain_partials(wrapper.inner)
 
         return physical_plan
 
@@ -1622,6 +1624,54 @@ def _mark_chain_projections(plan) -> None:
         levels = projection_levels(node)
         if levels is not None:
             node.input = dataclasses.replace(chain, projection=levels)
+
+
+def _mark_chain_partials(plan) -> None:
+    """Tell a join chain whose projection (``PhysicalJoinChain.projection``)
+    is read only by a grouped aggregate made of sums to reduce its morsels
+    for that aggregate (``PhysicalJoinChain.partial``). Runs after
+    ``_mark_chain_projections``."""
+    import dataclasses
+
+    from pandas.lazy.engine.morsel.project import partial_sums
+    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.join import PhysicalJoinChain
+    from pandas.lazy.physical.base import PhysicalMaterialize
+
+    parents: dict[int, int] = {}
+    nodes = []
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        nodes.append(node)
+        for child in node.children():
+            parents[id(child)] = parents.get(id(child), 0) + 1
+            stack.append(child)
+    for node in nodes:
+        if not isinstance(node, PhysicalHashAggregate):
+            continue
+        consumer = node.input
+        while isinstance(consumer, PhysicalMaterialize):
+            if parents.get(id(consumer), 0) != 1:
+                break
+            consumer = consumer.input
+        chain = getattr(consumer, "input", None)
+        if (
+            not isinstance(chain, PhysicalJoinChain)
+            or not chain.projection
+            or chain.partial is not None
+            or chain.deferred
+            or parents.get(id(consumer), 0) != 1
+            or parents.get(id(chain), 0) != 1
+        ):
+            continue
+        spec = partial_sums(node)
+        if spec is not None:
+            consumer.input = dataclasses.replace(chain, partial=spec)
 
 
 def _can_select_for_chain(fused) -> bool:

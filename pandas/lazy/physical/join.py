@@ -1885,6 +1885,10 @@ class PhysicalJoinChain(PhysicalPlan):
     # their computed outputs inside its morsels and returns the consumer's
     # finished output (``Projected``).
     projection: tuple = ()
+    # ``project.PartialSums`` when the only reader of that projection is a
+    # grouped aggregate made of sums (set by the planner): the morsels
+    # then hand over one row per group, not every joined row.
+    partial: Any = None
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.bases)
@@ -1936,6 +1940,9 @@ class PhysicalJoinChain(PhysicalPlan):
                 schema=self.schema,
                 projection=self.projection,
                 late=set(self.deferred) | set(self.coded),
+                partial=self.partial,
+                coded=self.coded,
+                encode=string_codes,
             )
             if ran is not None:
                 comp, prefiltered, projected = ran
@@ -1996,6 +2003,14 @@ class PhysicalJoinChain(PhysicalPlan):
         through are gathered here."""
         from pandas.lazy.engine.morsel.project import Projected
 
+        if len(projected) == 3:
+            # reduced for the sums-only aggregate above: its keys and
+            # summed columns, nothing left to gather
+            _, columns, dictionaries = projected
+            context.key_dictionaries.update(dictionaries)
+            out = Projected(columns)
+            out.levels = self.projection
+            return out
         plan, computed = projected
         late = frozenset(plan.passthrough.values())
         gathered: ArrayDict = {}

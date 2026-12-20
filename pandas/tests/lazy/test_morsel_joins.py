@@ -827,3 +827,262 @@ class TestProjectedChains:
             got.reset_index(drop=True), self._eager(fact, da, db), check_dtype=False
         )
         assert not projected
+
+
+class TestReduceSums:
+    @pytest.mark.parametrize(
+        "dtype", ["i8", "i4", "i2", "i1", "u4", "u1", "M8[ns]", "m8[s]", "bool"]
+    )
+    def test_matches_groupby(self, rng, dtype):
+        from pandas.lazy.engine.morsel.project import reduce_sums
+
+        n = 1000
+        k1 = rng.integers(0, 2 if dtype == "bool" else 7, n).astype(dtype)
+        k2 = rng.integers(-3, 4, n)
+        v1, v2 = rng.random(n), rng.random(n) - 0.5
+        keys, sums = reduce_sums([k1, k2], [v1, v2], n)
+        assert keys[0].dtype == k1.dtype and keys[1].dtype == k2.dtype
+        got = pd.DataFrame({"a": keys[0], "b": keys[1], "s": sums[0], "t": sums[1]})
+        want = (
+            pd.DataFrame({"a": k1, "b": k2, "s": v1, "t": v2})
+            .groupby(["a", "b"], as_index=False)
+            .sum()
+        )
+        tm.assert_frame_equal(got, want)
+
+    def test_rows_added_in_row_order(self, rng):
+        from pandas.lazy.engine.morsel.project import reduce_sums
+
+        k = rng.integers(0, 3, 500)
+        v = rng.random(500) * 10.0 ** rng.integers(-8, 8, 500)
+        _, sums = reduce_sums([k], [v], 500)
+        want = [0.0, 0.0, 0.0]
+        for key, value in zip(k.tolist(), v.tolist(), strict=True):
+            want[key] += value  # plain left-to-right addition
+        assert sums[0].tolist() == want
+
+    def test_hands_rows_on_unreduced(self, rng):
+        from pandas.lazy.engine.morsel.project import reduce_sums
+
+        n = 1000
+        k = rng.integers(0, 3, n)
+        v = rng.random(n)
+        nan = v.copy()
+        nan[5] = np.nan
+        assert reduce_sums([k], [nan], n) is None  # a sum that is NaN
+        both = v.copy()
+        both[:2] = [np.inf, -np.inf]
+        assert reduce_sums([np.zeros(n, dtype="i8")], [both], n) is None
+        assert reduce_sums([np.arange(n)], [v], n) is None  # no reduction
+        assert reduce_sums([k * 1_000_000], [v], n) is None  # keys spread out
+        assert reduce_sums([k.astype("u8")], [v], n) is None
+        assert reduce_sums([k.astype("f8")], [v], n) is None
+        assert reduce_sums([k], [np.arange(n)], n) is None  # exact ints stay
+        assert reduce_sums([k[:1]], [v[:1]], 1) is None
+        nat = np.full(n, np.datetime64("2020-01-01", "ns"))
+        nat[3] = np.datetime64("NaT", "ns")
+        assert reduce_sums([nat], [v], n) is None
+        inf_only = v.copy()
+        inf_only[0] = np.inf
+        keys, sums = reduce_sums([k], [inf_only], n)
+        assert np.isinf(sums[0][k[0]])
+
+
+class TestPartialAggregates:
+    """A sums-only aggregate over a projected chain gets each morsel's rows
+    reduced to one per group."""
+
+    @pytest.fixture
+    def reduced(self, monkeypatch):
+        calls = []
+        orig = jointree.reduce_sums
+
+        def spy(keys, values, n):
+            out = orig(keys, values, n)
+            calls.append((n, None if out is None else len(out[0][0])))
+            return out
+
+        monkeypatch.setattr(jointree, "reduce_sums", spy)
+        return calls
+
+    def _tables(self, rng, n=4000):
+        fact = pd.DataFrame(
+            {
+                "a": rng.integers(0, 150, n),
+                "b": rng.integers(0, 40, n),
+                "price": rng.random(n) * 100,
+                "disc": rng.random(n) / 10,
+                "qty": rng.integers(1, 50, n),
+                "day": pd.Timestamp("2020-01-01")
+                + pd.to_timedelta(rng.integers(0, 1500, n), unit="D"),
+            }
+        )
+        da = pd.DataFrame({"a": rng.permutation(200)[:130], "w": rng.random(130)})
+        da["name"] = pd.array(
+            [f"n{i % 7}" for i in range(len(da))], dtype="string[pyarrow]"
+        )
+        da["grp"] = np.arange(len(da)) % 5
+        db = pd.DataFrame({"b": np.arange(40), "cost": rng.random(40)})
+        return fact, da, db
+
+    def _joined(self, fact, da, db):
+        j = fact.merge(da, on="a").merge(db, on="b")
+        j["year"] = j["day"].dt.year
+        j["amount"] = j["price"] * (1 - j["disc"])
+        j["net"] = j["amount"] - j["cost"] * j["w"]
+        return j
+
+    def _lazy(self, fact, da, db, *extra):
+        return (
+            fact.lazy()
+            .join(da.lazy(), on="a")
+            .join(db.lazy(), on="b")
+            .select(
+                col("name"),
+                col("grp"),
+                col("day").dt.year.alias("year"),
+                (col("price") * (1 - col("disc"))).alias("amount"),
+                (col("price") * (1 - col("disc")) - col("cost") * col("w")).alias(
+                    "net"
+                ),
+                *extra,
+            )
+        )
+
+    def _check(self, lazy, eager, keys):
+        got = lazy.sort(*keys).collect(use_physical_planner=True)
+        want = eager.sort_values(keys).reset_index(drop=True)
+        tm.assert_frame_equal(got.reset_index(drop=True), want, check_dtype=False)
+
+    @pytest.mark.parametrize("morsel", [2, 37, 1000, 100_000])
+    @pytest.mark.parametrize("batch", [1, 500, 32_768])
+    def test_int_keys_two_sums(self, rng, forced, reduced, monkeypatch, morsel, batch):
+        monkeypatch.setattr(jointree, "get_morsel_size", lambda: morsel)
+        monkeypatch.setattr(jointree, "_EVAL_MIN_ROWS", batch)
+        monkeypatch.setattr(jointree, "_FLUSH_MIN_ROWS", batch // 4)
+        fact, da, db = self._tables(rng)
+        lazy = (
+            self._lazy(fact, da, db)
+            .group_by("grp", "year")
+            .agg(col("amount").sum().alias("total"), col("net").sum().alias("net"))
+        )
+        eager = (
+            self._joined(fact, da, db)
+            .groupby(["grp", "year"], as_index=False)
+            .agg(total=("amount", "sum"), net=("net", "sum"))
+        )
+        self._check(lazy, eager, ["grp", "year"])
+        assert reduced
+        if morsel >= 1000:
+            assert all(out is not None and out < n for n, out in reduced)
+
+    def test_string_key(self, rng, forced, reduced, monkeypatch):
+        from pandas.lazy.physical import (
+            fused,
+            join as pjoin,
+        )
+
+        monkeypatch.setattr(pjoin, "_CODE_KEYS_MIN_ROWS", 0)
+        monkeypatch.setattr(fused, "_CODE_KEYS_MIN_ROWS", 0)
+        monkeypatch.setattr(jointree, "get_morsel_size", lambda: 500)
+        fact, da, db = self._tables(rng)
+        da.loc[3, "name"] = pd.NA
+        lazy = (
+            self._lazy(fact, da, db)
+            .group_by("name", "year")
+            .agg(col("net").sum().alias("net"))
+        )
+        eager = (
+            self._joined(fact, da, db)
+            .groupby(["name", "year"], as_index=False)
+            .agg(net=("net", "sum"))
+        )
+        self._check(lazy, eager, ["name", "year"])
+        assert reduced
+
+    def test_missing_values_are_skipped_as_before(self, rng, forced, reduced):
+        fact, da, db = self._tables(rng)
+        fact.loc[rng.random(len(fact)) < 0.05, "price"] = np.nan
+        # a group whose every value is missing
+        fact.loc[fact["a"].isin(da.loc[da["grp"] == 2, "a"]), "price"] = np.nan
+        lazy = (
+            self._lazy(fact, da, db)
+            .group_by("grp")
+            .agg(col("amount").sum().alias("total"))
+        )
+        with pd.option_context("compute.lazy.morsel_pipelines", False):
+            plain = lazy.sort("grp").collect(use_physical_planner=True)
+        got = lazy.sort("grp").collect(use_physical_planner=True)
+        tm.assert_frame_equal(got, plain)
+        assert reduced and any(out is None for _, out in reduced)
+
+    def test_integer_sum_stays_exact(self, rng, forced, reduced):
+        fact, da, db = self._tables(rng)
+        fact["qty"] = fact["qty"].astype("int64") + 2**53
+        lazy = (
+            self._lazy(fact, da, db, col("qty"))
+            .group_by("grp")
+            .agg(col("qty").sum().alias("qty"))
+        )
+        eager = (
+            self._joined(fact, da, db)
+            .groupby("grp", as_index=False)
+            .agg(qty=("qty", "sum"))
+        )
+        self._check(lazy, eager, ["grp"])
+
+    def test_other_aggregates_are_not_reduced(self, rng, forced, reduced):
+        fact, da, db = self._tables(rng)
+        lazy = (
+            self._lazy(fact, da, db)
+            .group_by("grp")
+            .agg(col("amount").sum().alias("total"), col("net").mean().alias("avg"))
+        )
+        eager = (
+            self._joined(fact, da, db)
+            .groupby("grp", as_index=False)
+            .agg(total=("amount", "sum"), avg=("net", "mean"))
+        )
+        self._check(lazy, eager, ["grp"])
+        assert not reduced
+
+    def test_projection_with_a_second_reader_is_not_reduced(self, rng, forced, reduced):
+        fact, da, db = self._tables(rng, n=600)
+        base = self._lazy(fact, da, db)
+        sums = base.group_by("grp").agg(col("amount").sum().alias("total"))
+        lazy = base.join(sums, on="grp").select(col("grp"), col("amount"), col("total"))
+        j = self._joined(fact, da, db)
+        eager = j[["grp", "amount"]].merge(
+            j.groupby("grp", as_index=False).agg(total=("amount", "sum")), on="grp"
+        )
+        got = lazy.collect(order="relaxed", use_physical_planner=True)
+        tm.assert_frame_equal(_sorted(got), _sorted(eager), check_dtype=False)
+
+    def test_no_surviving_rows(self, rng, forced, reduced):
+        fact, da, db = self._tables(rng, n=300)
+        lazy = (
+            fact.lazy()
+            .join(da.lazy().filter(col("w") > 5.0), on="a")
+            .join(db.lazy(), on="b")
+            .select(col("grp"), (col("price") * col("cost")).alias("amount"))
+            .group_by("grp")
+            .agg(col("amount").sum().alias("total"))
+            .sort("grp")
+        )
+        got = lazy.collect(use_physical_planner=True)
+        assert len(got) == 0
+        assert list(got.columns) == ["grp", "total"]
+
+    def test_same_result_on_every_run(self, rng, forced, reduced, monkeypatch):
+        monkeypatch.setattr(jointree, "get_morsel_size", lambda: 64)
+        fact, da, db = self._tables(rng, n=20_000)
+        lazy = (
+            self._lazy(fact, da, db)
+            .group_by("grp", "year")
+            .agg(col("net").sum().alias("net"))
+            .sort("grp", "year")
+        )
+        first = lazy.collect(use_physical_planner=True)
+        for _ in range(8):
+            again = lazy.collect(use_physical_planner=True)
+            assert again["net"].tolist() == first["net"].tolist()
