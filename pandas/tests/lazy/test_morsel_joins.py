@@ -1568,3 +1568,24 @@ class TestParallelHashBuild:
         probes = np.concatenate([keys[:500], keys[-500:], np.arange(-4, 5)])
         for key in np.unique(probes).tolist():
             assert self._matches(built, key) == self._matches(serial, key)
+
+
+class TestMorselRows:
+    def test_default_grows_with_threads(self):
+        from pandas.lazy.engine import parallel
+        from pandas.lazy.engine.morsel import jointree
+
+        with pd.option_context("compute.lazy.threads", 4):
+            assert jointree._morsel_rows() == parallel.MORSEL_SIZE
+        with pd.option_context("compute.lazy.threads", 8):
+            assert jointree._morsel_rows() == 4 * parallel.MORSEL_SIZE
+        with pd.option_context("compute.lazy.threads", 16):
+            assert jointree._morsel_rows() == 8 * parallel.MORSEL_SIZE
+
+    def test_a_set_size_is_kept(self):
+        from pandas.lazy.engine.morsel import jointree
+
+        with pd.option_context(
+            "compute.lazy.threads", 16, "compute.lazy.morsel_size", 50_000
+        ):
+            assert jointree._morsel_rows() == 50_000

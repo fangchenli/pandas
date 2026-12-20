@@ -499,6 +499,25 @@ def _collect(parts: list, tasks: list, through=None, source=None):
     return out
 
 
+# The default morsel grows with the thread count past this many threads
+# (to half the default per thread). A morsel costs a fixed amount of Python
+# between its kernel calls, and the threads take turns for the interpreter
+# lock to run it: with 131K-row morsels TPC-H q7 at SF-10 took 83 ms on 4
+# threads and 119 ms on 8; with 524K-row morsels 88 and 57 ms. A size set
+# through the option is kept.
+_MORSEL_GROWTH_THREADS = 4
+
+
+def _morsel_rows() -> int:
+    from pandas.lazy.engine import parallel
+
+    size = get_morsel_size()
+    threads = worker_count()
+    if size == parallel.MORSEL_SIZE and threads > _MORSEL_GROWTH_THREADS:
+        size = size * threads // 2
+    return size
+
+
 class Lookup:
     """Key -> build row(s) of one built table."""
 
@@ -714,7 +733,7 @@ class TablePipeline(MorselPipeline):
         self.rows = rows  # a selection resolved up front, or None
         self.tests = tests
         self.n_rows = n_rows if rows is None else len(rows)
-        self.morsel_size = get_morsel_size()
+        self.morsel_size = _morsel_rows()
         self.edges: list[_Edge] = []
         self.build_keys: list[np.ndarray] | None = None  # set on a child
         self.pack: tuple[int, int, int, int] | None = None

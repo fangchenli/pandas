@@ -103,7 +103,8 @@ lazy_morsel_size_doc = """
 : int or None
     Row count per morsel for the lazy engine's parallel pipeline
     execution. None (default) uses the engine's calibrated default
-    (131,072 rows; see pandas/lazy/cost.py). The optimum is
+    (131,072 rows; see pandas/lazy/cost.py), which join pipelines scale
+    up with the thread count past 4 threads. The optimum is
     hardware-dependent; performance is flat above ~10K rows.
 """
 
