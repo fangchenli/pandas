@@ -803,6 +803,29 @@ def _single_byte_string_codes(arr):
     return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
+_PRESENT_BYTES: dict = {}
+
+
+def present_bytes(codes: np.ndarray) -> np.ndarray:
+    """The distinct bytes of a uint8 code array, ascending. Remembered
+    for the arrays ``_single_byte_string_codes`` caches (one pass over a
+    6M-row key is 1.5 ms)."""
+    import weakref
+
+    from pandas._libs.lazy_fused_agg import byte_histogram
+
+    hit = _PRESENT_BYTES.get(id(codes))
+    if hit is not None and hit[0]() is codes:
+        return hit[1]
+    present = np.flatnonzero(byte_histogram(np.ascontiguousarray(codes))).astype(
+        np.uint8
+    )
+    if len(_PRESENT_BYTES) >= _BYTE_CODES_CACHE_SIZE:
+        _PRESENT_BYTES.pop(next(iter(_PRESENT_BYTES)))
+    _PRESENT_BYTES[id(codes)] = (weakref.ref(codes), present)
+    return present
+
+
 def _chunk_byte_codes(ch, bufs):
     """One chunk's uint8 codes if every value is exactly one byte, else None."""
     off_dt = np.int64 if pa.types.is_large_string(ch.type) else np.int32

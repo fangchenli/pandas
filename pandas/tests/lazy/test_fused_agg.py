@@ -321,3 +321,221 @@ def test_dense_count_order_sizes_and_first_appearance(selected):
     tm.assert_numpy_array_equal(order[:n] + 100, expected.index.to_numpy())
     tm.assert_numpy_array_equal(counts[order[:n]], expected.to_numpy())
     assert counts.sum() == keep.sum()
+
+
+class TestGroupedStringKeyNaN:
+    """Grouped sums are checked for NaN after the kernel, per group."""
+
+    _frame = TestGroupedStringKeyFusion._frame
+    _plan = TestGroupedStringKeyFusion._plan
+
+    def _both(self, df):
+        plan = self._plan(df)
+        phys = plan.collect(use_physical_planner=True)
+        eager = plan.collect(use_physical_planner=False)
+        tm.assert_frame_equal(phys, eager, check_exact=False, rtol=1e-9)
+        return phys
+
+    @pytest.mark.parametrize("column", ["qty", "px", "disc"])
+    @pytest.mark.parametrize("kept", [True, False])
+    def test_nan_in_a_summed_column(self, column, kept):
+        # among the kept rows the sums skip it (the exact path); among
+        # the dropped rows it changes nothing
+        df = self._frame(20_000)
+        rows = df.index[(df["dt"] <= pd.Timestamp("2021-06-01")) == kept][:3]
+        df.loc[rows, column] = np.nan
+        phys = self._both(df)
+        assert not phys.isna().any().any()
+
+    def test_count_of_a_summed_column_with_nan(self):
+        df = self._frame(20_000)
+        df.loc[df.index[::7], "qty"] = np.nan
+        phys = self._both(df)
+        kept = df[df["dt"] <= pd.Timestamp("2021-06-01")]
+        assert int(phys["n"].sum()) == int(kept["qty"].notna().sum())
+
+    def test_count_of_an_unsummed_column_with_nan(self):
+        df = self._frame(20_000)
+        df["other"] = df["qty"].where(df.index % 5 != 0)
+        plan = (
+            df.lazy()
+            .filter(col("dt") <= pd.Timestamp("2021-06-01"))
+            .group_by("rf", "ls")
+            .agg(col("px").sum().alias("s"), col("other").count().alias("n"))
+            .sort("rf", "ls")
+        )
+        phys = plan.collect(use_physical_planner=True)
+        eager = plan.collect(use_physical_planner=False)
+        tm.assert_frame_equal(phys, eager, check_exact=False, rtol=1e-9)
+        kept = df[df["dt"] <= pd.Timestamp("2021-06-01")]
+        assert int(phys["n"].sum()) == int(kept["other"].notna().sum())
+
+    def test_infinite_values_agree(self):
+        df = self._frame(20_000)
+        df.loc[df.index[:2], "px"] = [np.inf, -np.inf]
+        df.loc[df.index[:2], ["rf", "ls"]] = ["A", "F"]
+        self._both(df)
+
+    def test_parallel_kernel_and_missing_groups(self):
+        # over a million rows the kernel runs per row range; a flag pair
+        # that never occurs gives no group
+        df = self._frame(1_100_000)
+        df.loc[(df["rf"] == "R") & (df["ls"] == "O"), "ls"] = "F"
+        phys = self._both(df)
+        assert len(phys) == 5
+
+    def test_filter_keeps_nothing(self):
+        df = self._frame(5_000)
+        df["dt"] = pd.Timestamp("2030-01-01")
+        assert len(self._both(df)) == 0
+
+
+class TestGroupedKernel:
+    def _run(self, rng, n, n_groups, by, kinds, lo=0, hi=None, nan_at=None):
+        from pandas._libs.lazy_fused_agg import fused_filter_group_aggs
+
+        hi = n if hi is None else hi
+        a, b, c = (rng.uniform(0.5, 2, n) for _ in range(3))
+        if nan_at is not None:
+            a[nan_at] = np.nan
+        date = rng.integers(0, 100, n)
+        keep = (date >= 10) & (date <= 80)
+        if by == "bytes":
+            present = [np.array([65, 78, 82], np.uint8), np.array([70, 79], np.uint8)]
+            keys = [p[rng.integers(0, len(p), n)] for p in present]
+            luts = []
+            for p in present:
+                lut = np.full(256, 255, dtype=np.uint8)
+                lut[p] = np.arange(len(p), dtype=np.uint8)
+                luts.append(lut)
+            gid = luts[0][keys[0]].astype(np.int64) * 2 + luts[1][keys[1]]
+            n_groups = 6
+            extra = (None, n_groups, lo, hi, keys, np.array([3, 2]), luts)
+        else:
+            gid = rng.integers(0, n_groups, n)
+            extra = (gid, n_groups, lo, hi)
+        cols = {0: (a,), 1: (a, b), 2: (), 3: (a,), 4: (a,), 5: (a, b), 6: (a, b, c)}
+        args = [cols[k] + (None,) * (3 - len(cols[k])) for k in kinds]
+        out, counts = fused_filter_group_aggs(
+            [np.ascontiguousarray(date, dtype=np.int64)],
+            np.array([10], dtype=np.int64),
+            np.array([80], dtype=np.int64),
+            [],
+            np.empty(0),
+            np.empty(0),
+            np.array(kinds, dtype=np.int64),
+            [x[0] for x in args],
+            [x[1] for x in args],
+            [x[2] for x in args],
+            *extra,
+        )
+        live = np.zeros(n, dtype=bool)
+        live[lo:hi] = keep[lo:hi]
+        tm.assert_numpy_array_equal(
+            counts, np.bincount(gid[live], minlength=n_groups).astype(np.int64)
+        )
+        addend = {0: a, 1: a * b, 5: a * (1 - b), 6: a * (1 - b) * (1 + c)}
+        for k, kind in enumerate(kinds):
+            if kind == 2:
+                want = counts.astype(np.float64)
+            elif kind in (3, 4):
+                want = np.full(n_groups, np.nan)
+                fn = np.minimum if kind == 3 else np.maximum
+                init = np.inf if kind == 3 else -np.inf
+                seen = np.full(n_groups, init)
+                fn.at(seen, gid[live], a[live])
+                want[counts > 0] = seen[counts > 0]
+            else:
+                want = np.bincount(
+                    gid[live], weights=addend[kind][live], minlength=n_groups
+                )
+            tm.assert_almost_equal(out[k], want.astype(np.float64), rtol=1e-11)
+        return out, counts, gid, live
+
+    @pytest.mark.parametrize("by", ["bytes", "codes"])
+    @pytest.mark.parametrize("n_groups", [5, 4096, 4097, 20_000])
+    def test_matches_numpy(self, by, n_groups):
+        # 4096 groups and fewer keep several copies of the tables
+        rng = np.random.default_rng(3)
+        self._run(rng, 30_011, n_groups, by, [0, 1, 2, 3, 4, 5, 6, 0])
+
+    @pytest.mark.parametrize("by", ["bytes", "codes"])
+    @pytest.mark.parametrize("bounds", [(0, 0), (5, 6), (4095, 8200), (100, 30_011)])
+    def test_row_ranges(self, by, bounds):
+        rng = np.random.default_rng(4)
+        self._run(rng, 30_011, 7, by, [0, 2, 4], *bounds)
+
+    def test_counts_only(self):
+        rng = np.random.default_rng(5)
+        self._run(rng, 9_000, 3, "codes", [2])
+
+    def test_nan_addend_makes_the_sum_nan(self):
+        from pandas._libs.lazy_fused_agg import fused_filter_group_aggs
+
+        a = np.array([1.0, np.nan, 2.0, 4.0])
+        gid = np.array([0, 1, 0, 2], dtype=np.int64)
+        out, counts = fused_filter_group_aggs(
+            [],
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            [],
+            np.empty(0),
+            np.empty(0),
+            np.array([0], dtype=np.int64),
+            [a],
+            [None],
+            [None],
+            gid,
+            3,
+            0,
+            4,
+        )
+        assert out[0][0] == 3.0 and np.isnan(out[0][1]) and out[0][2] == 4.0
+        assert counts.tolist() == [2, 1, 1]
+
+    def test_bad_inputs_raise(self):
+        from pandas._libs.lazy_fused_agg import fused_filter_group_aggs
+
+        e_i, e_f = np.empty(0, dtype=np.int64), np.empty(0)
+        kinds = np.array([2], dtype=np.int64)
+        keys = [np.array([65, 66, 67], dtype=np.uint8)]
+        lut = np.full(256, 255, dtype=np.uint8)
+        lut[[65, 66]] = [0, 1]
+
+        def run(codes, n_groups, end, *more):
+            return fused_filter_group_aggs(
+                [], e_i, e_i, [], e_f, e_f, kinds, [None], [None], [None],
+                codes, n_groups, 0, end, *more,
+            )  # fmt: skip
+
+        with pytest.raises(ValueError, match="not below"):
+            run(None, 2, 3, keys, np.array([2]), [lut])  # byte 67 has no code
+        assert run(None, 2, 2, keys, np.array([2]), [lut])[1].tolist() == [1, 1]
+        with pytest.raises(ValueError, match="too small"):
+            run(None, 1, 2, keys, np.array([2]), [lut])
+        with pytest.raises(ValueError, match="reach end"):
+            run(None, 2, 4, keys, np.array([2]), [lut])
+        with pytest.raises(ValueError, match="256"):
+            run(None, 2, 2, keys, np.array([2]), [lut[:100]])
+        with pytest.raises(ValueError, match="codes or key bytes"):
+            run(None, 2, 2)
+        with pytest.raises(ValueError, match="past the codes"):
+            run(np.zeros(2, dtype=np.int64), 2, 3)
+
+
+def test_byte_histogram_and_present_bytes():
+    from pandas._libs.lazy_fused_agg import byte_histogram
+
+    from pandas.lazy.physical.groupby import present_bytes
+
+    rng = np.random.default_rng(8)
+    for n in (0, 1, 3, 4, 5, 10_007):
+        values = rng.integers(0, 256, n).astype(np.uint8)
+        tm.assert_numpy_array_equal(
+            byte_histogram(values), np.bincount(values, minlength=256).astype(np.int64)
+        )
+    values = np.array([82, 65, 65, 78], dtype=np.uint8)
+    first = present_bytes(values)
+    assert first.tolist() == [65, 78, 82] and first.dtype == np.uint8
+    assert present_bytes(values) is first  # remembered for this array
+    assert present_bytes(values.copy()) is not first

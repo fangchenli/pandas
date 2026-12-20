@@ -66,7 +66,7 @@ def _has_no_missing(arr) -> bool:
     if kind in "iub":
         return True
     if kind == "f":
-        return not np.isnan(arr).any()
+        return not _any_nan(arr)
     if kind in "mM":
         return not np.isnat(arr).any()
     return False
@@ -886,6 +886,10 @@ class PhysicalFusedPipeline(PhysicalPlan):
 FUSE_JOIN_AGG = False
 
 
+# fused_filter_group_aggs kinds that add up (a NaN addend shows in the sum)
+_SUM_KINDS = (0, 1, 5, 6)
+
+
 def _any_nan(a) -> bool:
     """``np.isnan(a).any()``, split across threads for large columns."""
     import numpy as _np
@@ -944,7 +948,12 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
 
     @staticmethod
     def _derive_group_codes(arrays, spec):
-        """(codes, cards, key_decode, total_card) or None (bail to fallback)."""
+        """(codes, cards, key_decode, total_card, key_bytes) or None (bail
+        to fallback). When every key is a one-byte string, ``codes`` is
+        None and ``key_bytes`` holds the keys' uint8 arrays and the code
+        of each byte in use: the kernel
+        forms the group ids itself, chunk by chunk (combined here they
+        were a 48 MB int64 column for 6M rows, 8 ms to write)."""
         import numpy as _np
 
         # Dense group codes: int64 keys with a small value range, or
@@ -987,6 +996,25 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 return None
         from pandas.lazy.physical.groupby import _groupby_pool
 
+        if all(d[0] == "byte" for d in key_decode):
+            from pandas.lazy.physical.groupby import present_bytes
+
+            # dense codes for the bytes in use: 256 slots a key made
+            # 65,536 groups of q1's two flags (6 in use), each worker's
+            # to clear and merge
+            key_bytes, luts, cards, key_decode = [], [], [], []
+            for k in key_codes:
+                present = present_bytes(k)
+                lut = _np.full(256, 255, dtype=_np.uint8)
+                lut[present] = _np.arange(len(present), dtype=_np.uint8)
+                key_bytes.append(_np.ascontiguousarray(k, dtype=_np.uint8))
+                luts.append(lut)
+                cards.append(max(len(present), 1))
+                key_decode.append(("byte", present))
+            total_card = 1
+            for c in cards:
+                total_card *= c
+            return None, cards, key_decode, total_card, (key_bytes, luts)
         n = len(key_codes[0])
         codes = _np.empty(n, dtype=_np.int64)
         step = max(1 << 18, -(-n // 8))
@@ -1000,7 +1028,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 out += key_codes[j][lo:hi]
 
         list(_groupby_pool().map(combine, range(0, n, step)))
-        return codes, cards, key_decode, total_card
+        return codes, cards, key_decode, total_card, None
 
     def _execute_grouped_fused(
         self,
@@ -1025,9 +1053,13 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
 
         from pandas._libs.lazy_fused_agg import fused_filter_group_aggs
 
-        codes, cards, key_decode, total_card = group_info
+        codes, cards, key_decode, total_card, key_bytes = group_info
+        key_cards = key_luts = None
+        if key_bytes is not None:
+            key_bytes, key_luts = key_bytes
+            key_cards = _np.asarray(cards, dtype=_np.int64)
 
-        from concurrent.futures import ThreadPoolExecutor
+        from pandas.lazy.physical.groupby import _groupby_pool
 
         def run(s):
             return fused_filter_group_aggs(
@@ -1045,6 +1077,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 total_card,
                 s[0],
                 s[1],
+                key_bytes,
+                key_cards,
+                key_luts,
             )
 
         if n < 1_000_000 or n_workers == 1:
@@ -1053,8 +1088,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             bounds = [
                 (i * n // n_workers, (i + 1) * n // n_workers) for i in range(n_workers)
             ]
-            with ThreadPoolExecutor(n_workers) as ex:
-                parts = list(ex.map(run, bounds))
+            parts = list(_groupby_pool().map(run, bounds))
             out = parts[0][0]
             counts = parts[0][1]
             for po, pc_ in parts[1:]:
@@ -1073,6 +1107,11 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         idx = _np.flatnonzero(counts > 0)
         if len(idx) == 0:
             return self.fallback.execute(context)
+        for k, kind in enumerate(kinds_arr):
+            # the kernel skips no NaN: a NaN sum means a NaN (or inf - inf)
+            # among a group's kept rows, which the exact path handles
+            if kind in _SUM_KINDS and _np.isnan(out[k][idx]).any():
+                return self.fallback.execute(context)
         built: dict = {}
         rem = idx.copy()
         for j in range(len(spec.group_cols) - 1, -1, -1):
@@ -1083,7 +1122,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 built[spec.group_cols[j]] = cj + dec[1]
             else:
                 built[spec.group_cols[j]] = _np.array(
-                    [chr(b) for b in cj], dtype=object
+                    [chr(b) for b in dec[1][cj]], dtype=object
                 )
         slots = {}
         for k, (oname, kind, _a, _b, _c) in enumerate(spec.aggs):
@@ -1163,13 +1202,24 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         # among the kept rows makes the kernel's sum NaN, which is checked
         # below and sent to the exact path (q6: two 6M-row passes saved).
         # Grouped kernels and min/max keep the pre-pass.
-        nan_checked_later = not spec.group_cols
+        # Grouped sums are checked the same way, per group; min / max keep
+        # the pre-pass (q1: four 6M-row passes saved).
+        late_kinds = _SUM_KINDS if spec.group_cols else (0, 1)
+        # columns a late-checked sum reads: a NaN in a kept row of one
+        # shows in that sum, so a count of the column needs no pass either
+        summed = {
+            name
+            for _o, kind, *names in spec.aggs
+            if kind in late_kinds
+            for name in names
+            if name is not None
+        }
 
         def fetch_f64(name, kind):
             # Memoized per column: q1 references the same 4 columns from
             # ~10 agg slots — repeating the isnan pass and the arrow->numpy
             # copy per slot cost more than the fused kernel itself.
-            check = not (nan_checked_later and kind in (0, 1))
+            check = kind not in late_kinds
             if (name, check) in _f64_memo:
                 return _f64_memo[name, check]
             a, _ = as_np(name)
@@ -1186,7 +1236,13 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 # non-null count only when the counted column has no missing
                 # value, so for count(col) fall back to the exact aggregate
                 # when it may have one.
-                if ca is not None and not _has_no_missing(arrays.get(ca)):
+                counted = arrays.get(ca)
+                late = (
+                    ca in summed
+                    and isinstance(counted, _np.ndarray)
+                    and counted.dtype == _np.float64
+                )
+                if ca is not None and not late and not _has_no_missing(counted):
                     return self.fallback.execute(context)
                 agg_a.append(None)
                 agg_b.append(None)

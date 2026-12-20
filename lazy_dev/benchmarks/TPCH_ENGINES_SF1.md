@@ -6,37 +6,37 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 69.7 | 48.0 | 61.9 | 56.3 |
-| q2 | 33.1 | 34.3 | 11.2 | 19.0 |
-| q3 | 26.1 | 31.3 | 27.4 | 29.3 |
-| q4 | 26.8 | 16.9 | 20.5 | 28.1 |
-| q5 | 38.3 | 43.9 | 29.6 | 30.7 |
-| q6 | 9.0 | 7.8 | 11.5 | 17.7 |
-| q7 | 29.2 | 65.9 | 33.5 | 43.5 |
-| q8 | 22.9 | 26.9 | 28.1 | 27.5 |
-| q9 | 53.9 | 65.1 | 72.4 | 54.7 |
-| q10 | 26.9 | 37.4 | 61.2 | 92.0 |
-| q11 | 13.4 | 12.2 | 7.9 | 6.2 |
-| q12 | 27.0 | 32.6 | 24.7 | 58.2 |
-| q13 | 43.5 | 45.8 | 60.5 | 36.7 |
-| q14 | 18.0 | 9.5 | 19.8 | 17.9 |
-| q15 | 18.2 | 11.1 | 13.3 | 22.1 |
-| q16 | 18.4 | 16.2 | 28.2 | 22.5 |
-| q17 | 14.6 | 62.6 | 24.2 | 33.7 |
-| q18 | 35.5 | 77.4 | 53.3 | 57.5 |
-| q19 | 18.8 | 37.6 | 38.0 | 48.3 |
-| q20 | 22.1 | 32.5 | 24.4 | 58.6 |
-| q21 | 76.4 | 243.7 | 59.0 | 91.3 |
-| q22 | 15.4 | 20.8 | 22.2 | 9.5 |
+| q1 | 30.3 | 53.0 | 66.4 | 65.2 |
+| q2 | 28.0 | 37.5 | 11.6 | 23.9 |
+| q3 | 36.6 | 36.5 | 30.6 | 31.0 |
+| q4 | 31.5 | 20.8 | 25.9 | 38.3 |
+| q5 | 45.0 | 50.4 | 34.8 | 37.6 |
+| q6 | 11.8 | 8.6 | 11.7 | 18.6 |
+| q7 | 37.5 | 84.0 | 34.3 | 43.1 |
+| q8 | 23.6 | 28.1 | 28.9 | 27.5 |
+| q9 | 64.0 | 68.4 | 79.9 | 61.7 |
+| q10 | 32.8 | 49.3 | 67.3 | 111.9 |
+| q11 | 17.5 | 12.0 | 10.1 | 7.2 |
+| q12 | 33.8 | 35.0 | 26.4 | 71.7 |
+| q13 | 38.5 | 57.5 | 68.0 | 45.7 |
+| q14 | 18.8 | 11.1 | 23.0 | 22.1 |
+| q15 | 23.9 | 13.7 | 19.8 | 25.4 |
+| q16 | 26.4 | 18.8 | 32.2 | 30.6 |
+| q17 | 15.7 | 97.4 | 28.6 | 39.2 |
+| q18 | 38.3 | 97.5 | 68.9 | 64.3 |
+| q19 | 25.6 | 47.0 | 47.3 | 61.5 |
+| q20 | 33.1 | 48.7 | 29.2 | 80.1 |
+| q21 | 104.4 | 288.1 | 73.3 | 126.7 |
+| q22 | 17.0 | 28.1 | 30.6 | 10.4 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 657.3 | 26.0 | 1.00x |
-| Polars | 979.6 | 31.9 | 0.81x |
-| DuckDB | 732.9 | 28.1 | 0.92x |
-| GooseDB | 861.3 | 32.3 | 0.80x |
+| lazy pandas | 734.3 | 29.6 | 1.00x |
+| Polars | 1191.6 | 38.2 | 0.78x |
+| DuckDB | 848.9 | 32.8 | 0.90x |
+| GooseDB | 1043.7 | 38.4 | 0.77x |
 
 
 ## Notes
@@ -441,6 +441,39 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     running the next pipeline: marking piece by piece (24 short calls
     that each gave the lock up) took 7-9 ms there, the single call
     3-4 ms, against 1.7 ms alone.
+  - q1's filter-aggregate, 2026-12-20 (this table: 734 / 29.6 ms
+    against Polars 1,192 / 38.2 and DuckDB 849 / 32.8; the machine was
+    15-20% slower for every engine than in the previous entry, so
+    compare per query: q1 30 ms here, 58-70 before). The plan was to
+    move aggregates onto the morsel scheduler; measured per operator
+    with pipelines run one at a time, the large aggregates already use
+    3.2-3.4 of 4 cores (q18, q21) and the serial ones total 15 ms over
+    22 queries (q13 7, q10 4, q16 4). The one aggregate that lost time
+    was q1's `PhysicalFusedFilterAgg` (62 ms, 2.7 cores): 22 ms of
+    preparation before its kernel, and a kernel at 18 ns a row.
+    Preparation: the two one-byte flag keys were combined into a 48 MB
+    int64 id column (8 ms), each of four float columns was scanned for
+    NaN (9 ms) and the counted column once more on one thread (5 ms).
+    Now the kernel forms the ids itself per 4,096-row chunk from the
+    key bytes through a 256-entry code table per key (dense codes for
+    the bytes in use, `present_bytes`: 6 groups, not 65,536 slots for
+    every worker to clear and merge); grouped sums are checked for NaN
+    afterwards, per group, as ungrouped ones were (a NaN or inf - inf
+    among a group's kept rows makes its sum NaN and the query takes the
+    exact path; NaN in dropped rows no longer forces it); a count of a
+    column that is also summed needs no pass; the kernel runs on the
+    shared group-by pool, not a new one per query. Kernel
+    (`_run_grouped`): `sum[group] += value` over consecutive rows of
+    one group is a chain through memory, each add waiting for the store
+    before it, and with q1's four groups that wait was most of the
+    cost. Rows the filter drops now go to a spare group (no branch),
+    and with at most 4,096 groups the tables exist four times, row `i`
+    of a chunk using copy `i & 3`, added up at the end. The sums'
+    order of addition changes (the same on every run). A first attempt
+    at this used `i % lanes` with a runtime `lanes`: a division per
+    row, which hid the gain until it became a mask. Kernel on one
+    thread 100 -> 70-78 ms for 6M rows, on four 35 -> 20 ms; q1 alone
+    65 -> 24 ms best, 76 -> 26 median (same process, before and after).
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k

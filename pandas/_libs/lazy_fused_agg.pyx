@@ -15,7 +15,10 @@ int64 (datetimes) or float64 columns; open bounds pass INT64_MIN/MAX or
 
 cimport cython
 from libc.stdint cimport INT64_MIN
-from libc.string cimport memcpy
+from libc.string cimport (
+    memcpy,
+    memset,
+)
 from libc.stdlib cimport (
     free,
     malloc,
@@ -28,6 +31,10 @@ cimport numpy as cnp
 cnp.import_array()
 
 DEF CHUNK = 4096
+# Grouped sums over at most LANES_MAX_GROUPS groups keep LANES copies of
+# their tables (see ``_run_grouped``).
+DEF LANES = 4
+DEF LANES_MAX_GROUPS = 4096
 
 
 @cython.boundscheck(False)
@@ -236,44 +243,106 @@ def fused_filter_group_aggs(
     list agg_a,
     list agg_b,
     list agg_c,
-    cnp.ndarray[cnp.int64_t, ndim=1] codes,
+    object codes,
     Py_ssize_t n_groups,
     Py_ssize_t start,
     Py_ssize_t end,
+    list key_bytes=None,
+    object key_cards=None,
+    list key_luts=None,
 ):
     """Grouped fused filter+aggregate over [start, end).
 
-    ``codes`` are dense group ids in [0, n_groups). Agg kinds: 0 sum(a),
-    1 sum(a*b), 2 count, 3 min(a), 4 max(a), 5 sum(a*(1-b)),
-    6 sum(a*(1-b)*(1+c)). Returns (out[n_aggs, n_groups], counts[n_groups]).
+    ``codes`` are dense int64 group ids in [0, n_groups); or None, with
+    the ids given by ``key_bytes`` (one uint8 array per key) and
+    ``key_luts`` (per key, 256 uint8 entries: a byte's dense code) and
+    ``key_cards`` (int64, each key's number of codes): the id is the
+    codes' mixed-radix number, formed chunk by chunk, so no row-sized id
+    column is written or read. A byte whose code is not below the key's
+    cardinality raises ValueError. Agg kinds: 0 sum(a), 1 sum(a*b), 2 count, 3
+    min(a), 4 max(a), 5 sum(a*(1-b)), 6 sum(a*(1-b)*(1+c)). Returns
+    (out[n_aggs, n_groups], counts[n_groups]).
+
+    A NaN among the kept rows of a summed column makes its group's sum
+    NaN (nothing is skipped): callers that need skip-NaN sums check the
+    sums and fall back.
     """
     cdef Py_ssize_t n_i64 = len(i64_cols)
     cdef Py_ssize_t n_f64 = len(f64_cols)
     cdef Py_ssize_t n_aggs = agg_kinds.shape[0]
+    cdef Py_ssize_t n_kb = 0 if key_bytes is None else len(key_bytes)
+    cdef Py_ssize_t n_sums = 0
     cdef cnp.int64_t** ip = NULL
     cdef double** fp = NULL
     cdef double** ap = NULL
     cdef double** bp = NULL
     cdef double** cp = NULL
+    cdef cnp.uint8_t** kb = NULL
+    cdef cnp.uint8_t** kl = NULL
+    cdef cnp.int64_t* code_p = NULL
+    cdef cnp.int64_t* card_p = NULL
     cdef cnp.ndarray arr
-    cdef Py_ssize_t k
+    cdef cnp.ndarray[cnp.int64_t, ndim=1] codes_v
+    cdef cnp.ndarray[cnp.int64_t, ndim=1] cards_v
+    cdef cnp.ndarray[cnp.uint8_t, ndim=1] kb_v
+    cdef Py_ssize_t k, g, s_at
+    cdef cnp.int64_t radix = 1
+    cdef int failed = 0
+
+    if codes is None:
+        if n_kb == 0 or key_cards is None or key_luts is None:
+            raise ValueError("group ids need codes or key bytes")
+        if len(key_luts) != n_kb:
+            raise ValueError("one code table per key")
+        cards_v = np.ascontiguousarray(key_cards, dtype=np.int64)
+        if cards_v.shape[0] != n_kb:
+            raise ValueError("one cardinality per key")
+        for k in range(n_kb):
+            if cards_v[k] < 1 or cards_v[k] > 256:
+                raise ValueError("a byte key's cardinality is 1 to 256")
+            radix *= cards_v[k]
+        if radix > n_groups:
+            raise ValueError("n_groups is too small for the keys")
+        card_p = <cnp.int64_t*>cards_v.data
+    else:
+        codes_v = codes
+        code_p = <cnp.int64_t*>codes_v.data
+        if end > codes_v.shape[0]:
+            raise ValueError("end is past the codes")
+    for k in range(n_aggs):
+        if agg_kinds[k] in (0, 1, 5, 6):
+            n_sums += 1
 
     ip = <cnp.int64_t**>malloc(max(n_i64, 1) * sizeof(cnp.int64_t*))
     fp = <double**>malloc(max(n_f64, 1) * sizeof(double*))
     ap = <double**>malloc(max(n_aggs, 1) * sizeof(double*))
     bp = <double**>malloc(max(n_aggs, 1) * sizeof(double*))
     cp = <double**>malloc(max(n_aggs, 1) * sizeof(double*))
-    if ip == NULL or fp == NULL or ap == NULL or bp == NULL or cp == NULL:
+    kb = <cnp.uint8_t**>malloc(max(n_kb, 1) * sizeof(cnp.uint8_t*))
+    kl = <cnp.uint8_t**>malloc(max(n_kb, 1) * sizeof(cnp.uint8_t*))
+    if (
+        ip == NULL or fp == NULL or ap == NULL or bp == NULL or cp == NULL
+        or kb == NULL or kl == NULL
+    ):
+        free(kl)
         free(ip)
         free(fp)
         free(ap)
         free(bp)
         free(cp)
+        free(kb)
         raise MemoryError()
     out = np.zeros((n_aggs, n_groups), dtype=np.float64)
-    counts = np.zeros(n_groups, dtype=np.int64)
+    # ``lanes`` copies of the tables, used in turn by consecutive rows (see
+    # ``_run_grouped``); one more slot per copy: rows the filter drops are
+    # counted and summed there
+    cdef Py_ssize_t lanes = LANES if n_groups <= LANES_MAX_GROUPS else 1
+    cdef Py_ssize_t lane
+    counts = np.zeros((lanes, n_groups + 1), dtype=np.int64)
+    acc = np.zeros((max(n_sums, 1), lanes, n_groups + 1), dtype=np.float64)
     cdef cnp.ndarray[cnp.float64_t, ndim=2] out_v = out
-    cdef cnp.ndarray[cnp.int64_t, ndim=1] cnt_v = counts
+    cdef cnp.ndarray[cnp.int64_t, ndim=2] cnt_v = counts
+    cdef cnp.ndarray[cnp.float64_t, ndim=3] acc_v = acc
     try:
         for k in range(n_i64):
             arr = i64_cols[k]
@@ -281,6 +350,15 @@ def fused_filter_group_aggs(
         for k in range(n_f64):
             arr = f64_cols[k]
             fp[k] = <double*>arr.data
+        for k in range(n_kb):
+            kb_v = key_bytes[k]
+            if end > kb_v.shape[0] or kb_v.strides[0] != 1:
+                raise ValueError("key bytes must be contiguous and reach end")
+            kb[k] = <cnp.uint8_t*>kb_v.data
+            kb_v = key_luts[k]
+            if kb_v.shape[0] != 256 or kb_v.strides[0] != 1:
+                raise ValueError("a code table has 256 contiguous entries")
+            kl[k] = <cnp.uint8_t*>kb_v.data
         for k in range(n_aggs):
             if agg_a[k] is not None:
                 arr = agg_a[k]
@@ -302,44 +380,96 @@ def fused_filter_group_aggs(
                 if agg_kinds[k] == 3 or agg_kinds[k] == 4:
                     out[k, :] = np.nan
         with nogil:
-            _run_grouped(
+            failed = _run_grouped(
                 ip, <cnp.int64_t*>i64_lo.data, <cnp.int64_t*>i64_hi.data, n_i64,
                 fp, <double*>f64_lo.data, <double*>f64_hi.data, n_f64,
                 <cnp.int64_t*>agg_kinds.data, ap, bp, cp, n_aggs,
-                <cnp.int64_t*>codes.data, n_groups,
-                start, end, <double*>out_v.data, <cnp.int64_t*>cnt_v.data,
+                code_p, kb, kl, card_p, n_kb,
+                n_groups, start, end, <double*>out_v.data,
+                <cnp.int64_t*>cnt_v.data, <double*>acc_v.data, n_sums, lanes,
             )
-        return out, counts
+            if not failed:
+                # the lanes' tables, added up in lane order
+                for lane in range(1, lanes):
+                    for g in range(n_groups):
+                        cnt_v[0, g] += cnt_v[lane, g]
+                        for k in range(n_sums):
+                            acc_v[k, 0, g] += acc_v[k, lane, g]
+                s_at = 0
+                for k in range(n_aggs):
+                    if agg_kinds[k] == 2:
+                        for g in range(n_groups):
+                            out_v[k, g] = <double>cnt_v[0, g]
+                    elif agg_kinds[k] != 3 and agg_kinds[k] != 4:
+                        for g in range(n_groups):
+                            out_v[k, g] = acc_v[s_at, 0, g]
+                        s_at += 1
+        if failed == 1:
+            raise MemoryError()
+        if failed:
+            raise ValueError("a key byte is not below its cardinality")
+        return out, counts[0, :n_groups]
     finally:
         free(ip)
         free(fp)
         free(ap)
         free(bp)
         free(cp)
+        free(kb)
+        free(kl)
 
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
 @cython.cdivision(True)
-cdef void _run_grouped(
+cdef int _run_grouped(
     cnp.int64_t** ip, cnp.int64_t* ilo, cnp.int64_t* ihi, Py_ssize_t n_i64,
     double** fp, double* flo, double* fhi, Py_ssize_t n_f64,
     cnp.int64_t* kinds, double** ap, double** bp, double** cp, Py_ssize_t n_aggs,
-    cnp.int64_t* codes, Py_ssize_t n_groups,
-    Py_ssize_t start, Py_ssize_t end, double* out, cnp.int64_t* cnt,
+    cnp.int64_t* codes, cnp.uint8_t** kb, cnp.uint8_t** kl, cnp.int64_t* kcard,
+    Py_ssize_t n_kb,
+    Py_ssize_t n_groups, Py_ssize_t start, Py_ssize_t end, double* out,
+    cnp.int64_t* cnt, double* acc, Py_ssize_t n_sums, Py_ssize_t lanes,
 ) noexcept nogil:
+    """Returns 1 when the scratch buffers could not be had, 2 when a key
+    byte is not below its cardinality (the sums are then meaningless), 0
+    otherwise.
+
+    Per chunk: the filter's mask; each row's group id, with dropped rows
+    sent to the spare group ``n_groups`` (no branch on the mask); then a
+    pass per sum that adds each row to its group's slot. Consecutive rows
+    of one group wait on each other's store, and with a handful of groups
+    that wait was the kernel's whole cost (q1: 18 ns a row for a count and
+    7 sums). So with few groups the tables exist ``lanes`` times and row
+    ``i`` of a chunk uses copy ``i % lanes`` (the caller adds the copies
+    up): about 2x. The sums are then added in another order than row by
+    row, the same one on every run."""
     cdef cnp.uint8_t mask[CHUNK]
-    cdef Py_ssize_t c, i, m, p, a, g
+    cdef cnp.int64_t gid[CHUNK]
+    cdef Py_ssize_t c, i, m, p, a, s, j
     cdef cnp.int64_t* icol
     cdef double* fcol
     cdef double* acol
     cdef double* bcol
     cdef double* ccol
     cdef double* row
+    cdef double* buf
+    cdef double* addends = NULL   # a computed sum's addends for the chunk
+    cdef Py_ssize_t table = lanes * (n_groups + 1)
+    cdef Py_ssize_t lane_mask = lanes - 1
+    cdef cnp.uint8_t code
+    cdef cnp.uint8_t bad = 0
+    cdef cnp.uint8_t* kcol
+    cdef cnp.uint8_t* lut
     cdef double v
-    cdef cnp.int64_t lo_i, hi_i
+    cdef cnp.int64_t lo_i, hi_i, g, card
     cdef double lo_f, hi_f
     cdef cnp.int64_t kk
+    cdef cnp.int64_t spare = n_groups
+
+    addends = <double*>malloc(CHUNK * sizeof(double))
+    if addends == NULL:
+        return 1
 
     for c in range(start, end, CHUNK):
         m = end - c
@@ -359,56 +489,108 @@ cdef void _run_grouped(
             hi_f = fhi[p]
             for i in range(m):
                 mask[i] &= (fcol[i] >= lo_f) & (fcol[i] <= hi_f)
+        if codes != NULL:
+            for i in range(m):
+                gid[i] = codes[c + i]
+        else:
+            kcol = kb[0] + c
+            lut = kl[0]
+            card = kcard[0]
+            for i in range(m):
+                code = lut[kcol[i]]
+                gid[i] = code
+                bad |= code >= card
+            for j in range(1, n_kb):
+                kcol = kb[j] + c
+                lut = kl[j]
+                card = kcard[j]
+                for i in range(m):
+                    code = lut[kcol[i]]
+                    gid[i] = gid[i] * card + code
+                    bad |= code >= card
+            if bad:
+                free(addends)
+                return 2
         for i in range(m):
-            if mask[i]:
-                cnt[codes[c + i]] += 1
+            gid[i] = spare + mask[i] * (gid[i] - spare)
+        if lanes > 1:
+            # (``lanes`` is a power of two: a mask, not a division per row)
+            for i in range(m):
+                gid[i] += (i & lane_mask) * (spare + 1)
+        for i in range(m):
+            cnt[gid[i]] += 1
+        s = 0
         for a in range(n_aggs):
             kk = kinds[a]
             if kk == 2:
                 continue
             acol = ap[a] + c
-            row = out + a * n_groups
-            if kk == 0:
-                for i in range(m):
-                    if mask[i]:
-                        row[codes[c + i]] += acol[i]
-            elif kk == 1:
+            if kk == 3 or kk == 4:
+                row = out + a * n_groups
+                if kk == 3:
+                    for i in range(m):
+                        if mask[i]:
+                            g = gid[i] % (spare + 1)
+                            v = acol[i]
+                            if row[g] != row[g] or v < row[g]:
+                                row[g] = v
+                else:
+                    for i in range(m):
+                        if mask[i]:
+                            g = gid[i] % (spare + 1)
+                            v = acol[i]
+                            if row[g] != row[g] or v > row[g]:
+                                row[g] = v
+                continue
+            buf = acol
+            if kk == 1:
                 bcol = bp[a] + c
+                buf = addends
                 for i in range(m):
-                    if mask[i]:
-                        row[codes[c + i]] += acol[i] * bcol[i]
+                    buf[i] = acol[i] * bcol[i]
             elif kk == 5:
                 bcol = bp[a] + c
+                buf = addends
                 for i in range(m):
-                    if mask[i]:
-                        row[codes[c + i]] += acol[i] * (1.0 - bcol[i])
+                    buf[i] = acol[i] * (1.0 - bcol[i])
             elif kk == 6:
                 bcol = bp[a] + c
                 ccol = cp[a] + c
+                buf = addends
                 for i in range(m):
-                    if mask[i]:
-                        row[codes[c + i]] += (
-                            acol[i] * (1.0 - bcol[i]) * (1.0 + ccol[i])
-                        )
-            elif kk == 3:
-                for i in range(m):
-                    if mask[i]:
-                        g = codes[c + i]
-                        v = acol[i]
-                        if row[g] != row[g] or v < row[g]:
-                            row[g] = v
-            elif kk == 4:
-                for i in range(m):
-                    if mask[i]:
-                        g = codes[c + i]
-                        v = acol[i]
-                        if row[g] != row[g] or v > row[g]:
-                            row[g] = v
-    for a in range(n_aggs):
-        if kinds[a] == 2:
-            row = out + a * n_groups
-            for g in range(n_groups):
-                row[g] = <double>cnt[g]
+                    buf[i] = acol[i] * (1.0 - bcol[i]) * (1.0 + ccol[i])
+            row = acc + s * table
+            for i in range(m):
+                row[gid[i]] += buf[i]
+            s += 1
+    free(addends)
+    return 0
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def byte_histogram(const cnp.uint8_t[::1] values):
+    """How often each byte occurs in ``values``, as 256 int64 counts.
+    Four tables in turn, so equal neighbours do not wait on one counter."""
+    cdef Py_ssize_t i, n = values.shape[0]
+    cdef cnp.int64_t tables[4][256]
+    cdef cnp.ndarray[cnp.int64_t, ndim=1] out = np.zeros(256, dtype=np.int64)
+    cdef int j
+    with nogil:
+        memset(tables, 0, sizeof(tables))
+        i = 0
+        while i + 3 < n:
+            tables[0][values[i]] += 1
+            tables[1][values[i + 1]] += 1
+            tables[2][values[i + 2]] += 1
+            tables[3][values[i + 3]] += 1
+            i += 4
+        while i < n:
+            tables[0][values[i]] += 1
+            i += 1
+        for j in range(256):
+            out[j] = tables[0][j] + tables[1][j] + tables[2][j] + tables[3][j]
+    return out
 
 
 # ---------------------------------------------------------------------------
