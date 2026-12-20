@@ -258,12 +258,20 @@ def range_mask(arrays: ArrayDict, node) -> np.ndarray | None:
 
 
 def range_rows(
-    arrays: ArrayDict, node, max_fraction: float | None = None
+    arrays: ArrayDict,
+    node,
+    max_fraction: float | None = None,
+    codes: np.ndarray | None = None,
+    table: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Ascending positions of the rows a range predicate keeps: what
     ``np.flatnonzero(range_mask(...))`` returns, without the mask. None
     when ``node`` is not such a range, or when a sample of the column
     keeps more than ``max_fraction`` of its rows.
+
+    With ``codes`` (one uint8 per row) and ``table`` (256 bools), only rows
+    whose code the table keeps are returned: a test on a dictionary-coded
+    string column, read alongside the range.
 
     A filter that is one range (a date window) otherwise wrote a row-sized
     mask and scanned it again for the kept rows; here each row slice
@@ -284,16 +292,24 @@ def range_rows(
             hit = (sample > spec[2] if spec[4] else sample >= spec[2]) & (
                 sample < spec[3] if spec[5] else sample <= spec[3]
             )
+        if codes is not None:
+            hit &= table[codes[:: n // 4096]]
         if np.count_nonzero(hit) > max_fraction * len(sample):
             return None
 
     from pandas._libs.lazy_fused_agg import (
+        range_code_rows_f8,
+        range_code_rows_i8,
         range_rows_f8,
         range_rows_i8,
     )
 
-    fn = range_rows_i8 if spec[0] == "i8" else range_rows_f8
     params = spec[2:]
+    if codes is not None:
+        fn = range_code_rows_i8 if spec[0] == "i8" else range_code_rows_f8
+        params = (*params, codes, np.ascontiguousarray(table).view(np.uint8))
+    else:
+        fn = range_rows_i8 if spec[0] == "i8" else range_rows_f8
 
     def kernel(start):
         end = min(start + step, n)

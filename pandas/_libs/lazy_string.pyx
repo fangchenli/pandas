@@ -198,3 +198,23 @@ def literals_equal_masked(
                                 hit = 1
                                 break
             mask[i] &= hit
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def lookup_u8(
+    const uint8_t[::1] codes,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    const uint8_t[::1] table,
+    uint8_t[::1] out,
+):
+    """``out[i] = table[codes[i]]`` for rows ``start:stop``; ``table`` has
+    256 entries. A test on a dictionary-coded string column: one byte read
+    per row in place of a string compare."""
+    cdef Py_ssize_t i
+    if table.shape[0] < 256:
+        raise ValueError("table must have 256 entries")
+    with nogil:
+        for i in range(start, stop):
+            out[i] = table[codes[i]]

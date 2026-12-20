@@ -49,3 +49,25 @@ def range_rows_f8(
     hi_strict: bool,
     out: np.ndarray,
 ) -> int: ...
+def range_code_rows_i8(
+    vals: np.ndarray,
+    start: int,
+    end: int,
+    lo: int,
+    hi: int,
+    codes: np.ndarray,
+    table: np.ndarray,
+    out: np.ndarray,
+) -> int: ...
+def range_code_rows_f8(
+    vals: np.ndarray,
+    start: int,
+    end: int,
+    lo: float,
+    hi: float,
+    lo_strict: bool,
+    hi_strict: bool,
+    codes: np.ndarray,
+    table: np.ndarray,
+    out: np.ndarray,
+) -> int: ...

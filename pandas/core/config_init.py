@@ -125,6 +125,17 @@ lazy_concurrent_pipelines_doc = """
     preserving the index. Valid values: True, False
 """
 
+lazy_string_code_cache_doc = """
+: bool
+    Let the lazy engine keep one-byte dictionary codes of low-cardinality
+    Arrow string columns (at most 255 distinct values, 50,000 rows or more)
+    and answer tests against literals from them (default True). A column
+    is encoded the second time it is tested; the codes live as long as the
+    column's Arrow array.
+    Valid values: True, False
+"""
+
+
 
 def _is_positive_int_or_none(value: object) -> None:
     """Validate that a value is None or a strictly positive integer.
@@ -162,6 +173,12 @@ with cf.config_prefix("compute.lazy"):
         "concurrent_pipelines",
         True,
         lazy_concurrent_pipelines_doc,
+        validator=is_bool,
+    )
+    cf.register_option(
+        "string_code_cache",
+        True,
+        lazy_string_code_cache_doc,
         validator=is_bool,
     )
 

@@ -402,8 +402,8 @@ class TestConjunctiveFilter:
         calls = []
         orig = fused._conjunctive_mask
 
-        def spy(*args):
-            out = orig(*args)
+        def spy(*args, **kwargs):
+            out = orig(*args, **kwargs)
             calls.append(out is not None)
             return out
 

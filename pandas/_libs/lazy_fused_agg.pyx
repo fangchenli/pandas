@@ -441,6 +441,89 @@ def range_rows_i8(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def range_code_rows_i8(
+    const cnp.int64_t[::1] vals,
+    Py_ssize_t start,
+    Py_ssize_t end,
+    cnp.int64_t lo,
+    cnp.int64_t hi,
+    const cnp.uint8_t[::1] codes,
+    const cnp.uint8_t[::1] table,
+    cnp.intp_t[::1] out,
+):
+    """``range_rows_i8`` restricted to rows whose one-byte code ``table``
+    (256 entries) keeps: a range and a test on a dictionary-coded string
+    column in one pass.
+
+    Each 4096-row chunk is tested into a byte mask and then compacted:
+    three plain loops the compiler keeps free of branches (written as one
+    loop, the combined test compiled to branches that mispredict)."""
+    cdef cnp.uint8_t mask[CHUNK]
+    cdef Py_ssize_t c, i, m, k = 0
+    if table.shape[0] < 256:
+        raise ValueError("table must have 256 entries")
+    with nogil:
+        for c in range(start, end, CHUNK):
+            m = end - c
+            if m > CHUNK:
+                m = CHUNK
+            for i in range(m):
+                mask[i] = (vals[c + i] >= lo) & (vals[c + i] <= hi)
+            for i in range(m):
+                mask[i] &= table[codes[c + i]]
+            for i in range(m):
+                out[k] = c + i
+                k += mask[i]
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def range_code_rows_f8(
+    const double[::1] vals,
+    Py_ssize_t start,
+    Py_ssize_t end,
+    double lo,
+    double hi,
+    bint lo_strict,
+    bint hi_strict,
+    const cnp.uint8_t[::1] codes,
+    const cnp.uint8_t[::1] table,
+    cnp.intp_t[::1] out,
+):
+    """``range_code_rows_i8`` for doubles with strict or inclusive bounds;
+    NaN is never kept."""
+    cdef cnp.uint8_t mask[CHUNK]
+    cdef Py_ssize_t c, i, m, k = 0
+    if table.shape[0] < 256:
+        raise ValueError("table must have 256 entries")
+    with nogil:
+        for c in range(start, end, CHUNK):
+            m = end - c
+            if m > CHUNK:
+                m = CHUNK
+            if lo_strict and hi_strict:
+                for i in range(m):
+                    mask[i] = (vals[c + i] > lo) & (vals[c + i] < hi)
+            elif lo_strict:
+                for i in range(m):
+                    mask[i] = (vals[c + i] > lo) & (vals[c + i] <= hi)
+            elif hi_strict:
+                for i in range(m):
+                    mask[i] = (vals[c + i] >= lo) & (vals[c + i] < hi)
+            else:
+                for i in range(m):
+                    mask[i] = (vals[c + i] >= lo) & (vals[c + i] <= hi)
+            for i in range(m):
+                mask[i] &= table[codes[c + i]]
+            for i in range(m):
+                out[k] = c + i
+                k += mask[i]
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def range_rows_f8(
     const double[::1] vals,
     Py_ssize_t start,

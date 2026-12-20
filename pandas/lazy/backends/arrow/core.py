@@ -410,7 +410,9 @@ def arrow_isin(arr: PyArrowArray, *, values: list) -> PyArrowArray:
         Boolean array indicating membership.
     """
     # Convert values list to Arrow array for is_in
-    value_set = pa.array(values)
+    # an empty list has no type of its own (Arrow infers null, which is_in
+    # refuses against a typed column)
+    value_set = pa.array(values) if len(values) else pa.array([], type=arr.type)
     return parallel_elementwise(lambda a: pc.is_in(a, value_set), arr)
 
 

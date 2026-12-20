@@ -582,6 +582,9 @@ _CODE_KEYS_MIN_ROWS = 10_000
 def string_codes(arr):
     """(int64 codes, dictionary) of a single-chunk Arrow string array, a
     null coded -1; None for anything else."""
+    cached = _cached_string_codes(arr)
+    if cached is not None:
+        return cached
     if isinstance(arr, pa.ChunkedArray):
         if arr.num_chunks != 1:
             return None
@@ -593,6 +596,20 @@ def string_codes(arr):
     encoded = pa.compute.dictionary_encode(arr)
     codes = selection_to_numpy(encoded.indices.fill_null(-1))
     return codes.astype(np.int64, copy=False), encoded.dictionary
+
+
+def _cached_string_codes(arr):
+    """``string_codes`` from the column's kept one-byte codes, when it has
+    them (``backends.arrow.codes``); None otherwise."""
+    from pandas.lazy.backends.arrow.codes import column_codes
+
+    coded = column_codes(arr)
+    if coded is None:
+        return None
+    codes = coded.codes.astype(np.int64)
+    if coded.has_null:
+        codes[coded.codes == 255] = -1
+    return codes, coded.dictionary
 
 
 def decode_group_keys(result: ArrayDict, dictionaries: dict) -> ArrayDict:

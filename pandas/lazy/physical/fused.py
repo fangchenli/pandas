@@ -119,6 +119,9 @@ _CONJUNCT_MIN_ROWS = 100_000
 # Arrow string gather costs ~30x a row of a string comparison (q19's 514k
 # of 6M rows: 19.5 ms to gather vs 7.7 ms to compare all).
 _CONJUNCT_GATHER_BELOW = 0.03
+_CONJUNCT_GATHER_COLUMNS_BELOW = 0.08
+# A range keeping less than this (sampled) opens a filter in row positions.
+_CONJUNCT_ROWS_BELOW = 0.2
 
 
 _PARALLEL_NONZERO_MIN_ROWS = 2_000_000
@@ -174,10 +177,33 @@ def _conjuncts(ir) -> list:
     return [ir]
 
 
-def _conjunct_cost(ir, schema) -> int:
-    """0: compares numbers/dates to literals; 1: compares columns to each
-    other; 2: touches a string or object column (hashing, byte scans)."""
+def _coded_mask(arrays: ArrayDict, part, schema) -> np.ndarray | None:
+    """Selection mask of a test on a dictionary-coded string column (one
+    byte per row); None when ``part`` is not such a test."""
+    from pandas.lazy.backends.arrow.codes import selection
+
+    got = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)._coded_test(
+        part
+    )
+    if got is None:
+        return None
+    return selection(got[1], got[0])
+
+
+def _conjunct_cost(ir, schema, arrays: ArrayDict | None = None) -> int:
+    """0: compares numbers/dates to literals, or tests a dictionary-coded
+    string column; 1: compares columns to each other; 2: touches a string
+    or object column (hashing, byte scans)."""
+    from pandas.lazy.backends.arrow.codes import (
+        coded_test_column,
+        column_codes,
+    )
     from pandas.lazy.optimize.utils import _collect_columns
+
+    if arrays is not None:
+        name = coded_test_column(ir)
+        if name is not None and column_codes(arrays.get(name)) is not None:
+            return 0
 
     cols: set[str] = set()
     _collect_columns(ir, cols)
@@ -224,8 +250,56 @@ def _masked_string_test(arrays: ArrayDict, part, mask: np.ndarray):
     return string_literals_mask(arr, values, mask)
 
 
+def _gather_columns(columns: ArrayDict, idx: np.ndarray) -> ArrayDict:
+    """``columns`` at rows ``idx``; a NumPy column is gathered by row
+    pieces on the pool (a test reads one or two columns, so splitting by
+    column alone leaves cores idle)."""
+    from pandas.lazy.physical.join import _parallel_index
+
+    out: ArrayDict = {}
+    rest: ArrayDict = {}
+    for name, arr in columns.items():
+        if isinstance(arr, np.ndarray) and arr.ndim == 1:
+            out[name] = _parallel_index(arr, idx)
+        else:
+            rest[name] = arr
+    if rest:
+        out.update(take_all_columns(rest, idx))
+    return {name: out[name] for name in columns}
+
+
+def _coded_rows(arrays: ArrayDict, part, schema, idx: np.ndarray):
+    """``_coded_mask`` for the rows ``idx`` only (their codes gathered: one
+    byte each); None when ``part`` is not a test on a coded column."""
+    from pandas.lazy.backends.arrow.codes import (
+        coded_test_column,
+        column_codes,
+        selection_table,
+    )
+
+    name = coded_test_column(part)
+    if name is None:
+        return None
+    column = column_codes(arrays.get(name), peek=True)
+    if column is None:
+        return None
+    got = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)._coded_test(
+        part
+    )
+    if got is None:
+        return None
+    table = selection_table(got[1], got[0])
+    if table is None:
+        return None
+    return table[got[0].codes[idx]]
+
+
 def _conjunctive_mask(
-    arrays: ArrayDict, ir, schema, initial: np.ndarray | None = None
+    arrays: ArrayDict,
+    ir,
+    schema,
+    initial: np.ndarray | None = None,
+    rows_ok: bool = False,
 ) -> np.ndarray | None:
     """Selection mask of an AND of row-wise predicates, evaluating the cheap
     conjuncts first and the rest only on the rows still kept.
@@ -240,13 +314,19 @@ def _conjunctive_mask(
     ``initial`` is a mask the result is ANDed with, as if a first conjunct
     had produced it (a join-key membership test): every conjunct, even a
     single one, then runs on the rows it keeps where that is cheaper.
+
+    With ``rows_ok`` the result may be the kept rows' ascending positions
+    (an integer array) instead of a boolean mask, when the tests ended up
+    running on gathered rows.
     """
     from pandas.lazy.engine.parallel import _expr_is_morsel_safe
 
     from pandas.lazy.physical.range_mask import (
+        as_range,
         merge_range_union,
         pair_ranges,
         range_mask,
+        range_rows,
     )
 
     parts = _conjuncts(ir)
@@ -260,18 +340,72 @@ def _conjunctive_mask(
     # ranges on one column run in one pass: an OR of overlapping ranges is
     # the range it covers, and a lower and an upper bound become one test
     parts = pair_ranges([merge_range_union(p) for p in parts])
-    costs = [_conjunct_cost(p, schema) for p in parts]
+    costs = [_conjunct_cost(p, schema, arrays) for p in parts]
     if initial is None and len(set(costs)) == 1:
         if len(parts) == 1:
             # a lower and an upper bound on one column: one pass (None when
             # it is not a plain range, and the evaluator runs it)
             return range_mask(arrays, parts[0])
-        return None  # nothing cheaper to run first
-    order = sorted(range(len(parts)), key=costs.__getitem__)
+        from pandas.lazy.backends.arrow.codes import (
+            coded_test_column,
+            column_codes,
+        )
+
+        if not any(
+            column_codes(arrays.get(coded_test_column(p) or ""), peek=True) is not None
+            for p in parts
+        ):
+            return None  # nothing cheaper to run first
+        # tests on coded string columns: one byte a row here, a packed
+        # Arrow mask each through the evaluator
+    from pandas.lazy.backends.arrow.codes import (
+        coded_test_column,
+        column_codes,
+        selection_table,
+    )
     from pandas.lazy.optimize.utils import _collect_columns
+
+    def coded(part):
+        name = coded_test_column(part)
+        return name is not None and (
+            column_codes(arrays.get(name), peek=True) is not None
+        )
+
+    # cheapest first; among equals, plain ranges, then coded string tests
+    is_range = [
+        costs[i] == 0 and as_range(parts[i]) is not None for i in range(len(parts))
+    ]
+    order = sorted(
+        range(len(parts)),
+        key=lambda i: (costs[i], not is_range[i], not coded(parts[i])),
+    )
 
     mask: np.ndarray | None = initial
     idx: np.ndarray | None = None  # kept rows, once gathered
+    if mask is None and is_range[order[0]]:
+        # A sparse range opens in row positions: the tests after it then
+        # read only its rows (q12: a year of receipt dates, 15% of
+        # lineitem, then one byte per row for the ship mode and two date
+        # comparisons on the 4% left).
+        # A coded string test is read in the same pass: one more byte a row.
+        with_code = next(
+            (i for i in order[1:] if costs[i] == 0 and coded(parts[i])), None
+        )
+        table = code_column = None
+        if with_code is not None:
+            got = ArrayEvaluator(
+                arrays, preferred_backend="auto", schema=schema
+            )._coded_test(parts[with_code])
+            if got is not None:
+                table = selection_table(got[1], got[0])
+                code_column = got[0].codes
+            if table is None:
+                with_code = code_column = None
+        idx = range_rows(
+            arrays, parts[order[0]], _CONJUNCT_ROWS_BELOW, code_column, table
+        )
+        if idx is not None:
+            order = [i for i in order[1:] if i != with_code]
     for i in order:
         part = parts[i]
         if idx is None and mask is not None and costs[i] == 2:
@@ -285,8 +419,15 @@ def _conjunctive_mask(
                 continue
             if np.count_nonzero(mask) < _CONJUNCT_GATHER_BELOW * n:
                 idx = _flatnonzero(mask)
+        elif idx is None and mask is not None and costs[i] == 1:
+            # A comparison of two columns reads both in full; once the
+            # cheap tests keep few rows, gathering those is less to read.
+            if np.count_nonzero(mask) < _CONJUNCT_GATHER_COLUMNS_BELOW * n:
+                idx = _flatnonzero(mask)
         if idx is None:
             m = range_mask(arrays, part)
+            if m is None:
+                m = _coded_mask(arrays, part, schema)
             if m is None:
                 value = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
                 m = selection_to_numpy(value.evaluate(part))
@@ -294,13 +435,18 @@ def _conjunctive_mask(
             continue
         if not len(idx):
             break
-        cols: set[str] = set()
-        _collect_columns(part, cols)
-        sub = take_all_columns({c: arrays[c] for c in cols if c in arrays}, idx)
-        value = ArrayEvaluator(sub, preferred_backend="auto", schema=schema)
-        idx = idx[selection_to_numpy(value.evaluate(part))]
+        keep = _coded_rows(arrays, part, schema, idx)
+        if keep is None:
+            cols: set[str] = set()
+            _collect_columns(part, cols)
+            sub = _gather_columns({c: arrays[c] for c in cols if c in arrays}, idx)
+            value = ArrayEvaluator(sub, preferred_backend="auto", schema=schema)
+            keep = selection_to_numpy(value.evaluate(part))
+        idx = idx[keep]
     if idx is None:
         return mask
+    if rows_ok:
+        return idx
     out = np.zeros(n, dtype=bool)
     out[idx] = True
     return out
@@ -417,7 +563,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     return rows
             for op in filters:
                 ir = op.predicate._ir
-                new_mask = _conjunctive_mask(input_arrays, ir, schema, initial=mask)
+                new_mask = _conjunctive_mask(
+                    input_arrays, ir, schema, initial=mask, rows_ok=op is filters[-1]
+                )
                 if new_mask is None:
                     evaluator = ArrayEvaluator(
                         input_arrays, preferred_backend="auto", schema=schema
@@ -426,7 +574,8 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     if mask is not None:
                         new_mask = mask & new_mask
                 mask = new_mask
-            return _flatnonzero(np.asarray(mask))
+            mask = np.asarray(mask)
+            return _flatnonzero(mask) if mask.dtype == bool else mask
 
         columns = {c: input_arrays[c] for c in names}
         if n >= _CHAIN_PENDING_MIN_ROWS:
@@ -511,14 +660,17 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     current_arrays, preferred_backend="auto", schema=schema
                 )
                 new_mask = None
-                if current_mask is None and (
+                # A sparse filter may come back as the kept rows themselves
+                # in place of a mask (``_apply_mask`` takes either), unless
+                # its result is still to be ANDed with another filter's.
+                rows_ok = current_mask is None and (
                     i_op + 1 == len(self.operations)
                     or self.operations[i_op + 1].op_type != "filter"
-                ):
-                    # a lone range predicate: the kept rows directly, in
-                    # place of a mask (``_apply_mask`` takes either). A
-                    # pipeline that may hand its mask downstream does so
-                    # for a dense filter, which stays a mask.
+                )
+                if rows_ok:
+                    # a lone range predicate. A pipeline that may hand its
+                    # mask downstream does so for a dense filter, which
+                    # stays a mask.
                     from pandas.lazy.physical.range_mask import range_rows
 
                     new_mask = range_rows(
@@ -528,17 +680,21 @@ class PhysicalFusedPipeline(PhysicalPlan):
                         if self.defer_selection
                         else None,
                     )
-                    if new_mask is not None and self.defer_selection:
-                        n_rows = len(next(iter(current_arrays.values())))
-                        if len(new_mask) >= DEFER_SELECTION_MIN_FRACTION * n_rows:
-                            # the sample was wrong: back to a mask
-                            rows = new_mask
-                            new_mask = np.zeros(n_rows, dtype=bool)
-                            new_mask[rows] = True
                 if new_mask is None:
                     new_mask = _conjunctive_mask(
-                        current_arrays, op.predicate._ir, schema
+                        current_arrays, op.predicate._ir, schema, rows_ok=rows_ok
                     )
+                if (
+                    new_mask is not None
+                    and new_mask.dtype != bool
+                    and self.defer_selection
+                ):
+                    n_rows = len(next(iter(current_arrays.values())))
+                    if len(new_mask) >= DEFER_SELECTION_MIN_FRACTION * n_rows:
+                        # the sample was wrong: back to a mask
+                        rows = new_mask
+                        new_mask = np.zeros(n_rows, dtype=bool)
+                        new_mask[rows] = True
                 if new_mask is None:
                     pred_result = evaluator.evaluate(op.predicate._ir)
                     # The mask is selection data (nulls -> False)

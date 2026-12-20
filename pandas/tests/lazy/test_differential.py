@@ -140,8 +140,13 @@ def _low_gates(mp):
     import pandas.lazy.physical.groupby as gb
     import pandas.lazy.physical.join as pjoin
 
+    from pandas.lazy.backends.arrow import codes
+
     mp.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
     mp.setattr(fused, "_CONJUNCT_GATHER_BELOW", 0.5)
+    mp.setattr(fused, "_CONJUNCT_GATHER_COLUMNS_BELOW", 0.5)
+    mp.setattr(codes, "_MIN_ROWS", 0)
+    mp.setattr(codes, "_ENCODE_AT_TEST", 1)
     mp.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
     mp.setattr(gb, "_PARALLEL_GROUPBY_MIN_RATIO", 0.0)
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)

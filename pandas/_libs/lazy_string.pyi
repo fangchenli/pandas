@@ -18,3 +18,10 @@ def literals_equal_masked(
     mask: np.ndarray,  # uint8_t[::1]
     dense: bool,
 ) -> None: ...
+def lookup_u8(
+    codes: np.ndarray,  # const uint8_t[::1]
+    start: int,
+    stop: int,
+    table: np.ndarray,  # const uint8_t[::1]
+    out: np.ndarray,  # uint8_t[::1]
+) -> None: ...

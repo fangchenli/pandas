@@ -466,6 +466,31 @@ class ArrayEvaluator:
             return extract_array(result)
         return result
 
+    def _coded_test(self, node):
+        """``(codes, result on the dictionary, column)`` when ``node`` tests
+        one dictionary-coded string column against literals: the test runs
+        on the column's distinct values (plus a null, if it has one) with
+        the ordinary kernels, so its result per row is a table lookup. None
+        for any other node (see ``backends.arrow.codes``)."""
+        if getattr(self, "_no_codes", False):
+            return None
+        from pandas.lazy.backends.arrow.codes import (
+            coded_test_column,
+            column_codes,
+        )
+
+        name = coded_test_column(node)
+        if name is None:
+            return None
+        coded = column_codes(self._arrays.get(name))
+        if coded is None:
+            return None
+        sub = ArrayEvaluator(
+            {name: coded.test_values()}, preferred_backend="auto", schema=self._schema
+        )
+        sub._no_codes = True
+        return coded, sub.evaluate(node), name
+
     def _evaluate_call(self, node) -> Any:
         """Evaluate a Call node using kernel dispatch."""
         func = node.function
@@ -473,6 +498,14 @@ class ArrayEvaluator:
             # Eager pandas evaluates the inner expression per partition, so
             # evaluating it over the whole column first is wasted work.
             return self._evaluate_window(node)
+        coded = self._coded_test(node)
+        if coded is not None:
+            from pandas.lazy.backends.arrow.codes import spread
+
+            column = self._arrays[coded[2]]
+            result = spread(coded[1], coded[0], isinstance(column, pa.ChunkedArray))
+            if result is not None:
+                return result
         args = [self.evaluate(arg) for arg in node.args]
         if func in ("lag", "lead"):
             # The lag/lead kernels shift, but eager's lag/lead also make the
