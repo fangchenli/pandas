@@ -86,3 +86,15 @@ def test_queries_agree_at_any_thread_count(n):
     for prefix in ("lazy-join", "lazy-groupby", "lazy-arrow-elementwise"):
         named = [name for name in after if name.startswith(prefix + "_")]
         assert len(named) <= n, (prefix, named)
+
+
+def test_arrow_use_threads():
+    from concurrent.futures import ThreadPoolExecutor
+
+    with pd.option_context("compute.lazy.threads", 2):
+        assert threads.arrow_use_threads()
+        # inside one of the engine's pools the cores are taken
+        with ThreadPoolExecutor(1, thread_name_prefix="lazy-test") as pool:
+            assert not pool.submit(threads.arrow_use_threads).result()
+    with pd.option_context("compute.lazy.threads", 1):
+        assert not threads.arrow_use_threads()

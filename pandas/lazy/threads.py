@@ -37,6 +37,21 @@ def thread_count() -> int:
     return min(MAX_WORKERS, usable_cpus())
 
 
+def arrow_use_threads() -> bool:
+    """May an Arrow call made here use Arrow's own thread pool?
+
+    Not with one thread configured, and not from inside one of the lazy
+    engine's own pools (their threads are named ``lazy-...``): there the
+    cores are already taken by sibling tasks, and a multi-threaded Arrow
+    kernel under each would run workers times Arrow's pool. Arrow sizes
+    that pool itself (``pyarrow.set_cpu_count``); the lazy engine does
+    not change it.
+    """
+    if thread_count() <= 1:
+        return False
+    return not threading.current_thread().name.startswith("lazy-")
+
+
 def _set_configured(value: int | None) -> None:
     global _configured
     _configured = value

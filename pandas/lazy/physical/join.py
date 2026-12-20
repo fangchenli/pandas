@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pandas.lazy.threads import (
+    arrow_use_threads,
     thread_count,
 )
 
@@ -1092,7 +1093,7 @@ class PhysicalHashJoin(PhysicalPlan):
             join_type=join_type,
             left_suffix=self.suffix[0],
             right_suffix=self.suffix[1],
-            use_threads=True,
+            use_threads=arrow_use_threads(),
         )
         out: ArrayDict = {name: result.column(name) for name in result.column_names}
         return self._reorder_columns(out)

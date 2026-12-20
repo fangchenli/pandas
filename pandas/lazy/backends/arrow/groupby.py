@@ -6,6 +6,8 @@ This module contains groupby aggregation operations using PyArrow.
 
 from __future__ import annotations
 
+from pandas.lazy.threads import arrow_use_threads
+
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -191,7 +193,8 @@ def arrow_group_by(
             agg_specs.append((input_col, pa_func, pc.ScalarAggregateOptions()))
 
     # Use PyArrow's group_by functionality
-    grouped = table.group_by(group_keys, use_threads=not needs_single_thread)
+    threaded = not needs_single_thread and arrow_use_threads()
+    grouped = table.group_by(group_keys, use_threads=threaded)
 
     # Apply aggregations
     result = grouped.aggregate(agg_specs)
@@ -290,7 +293,8 @@ def arrow_hash_aggregate(
             agg_specs.append((val_name, pa_func, pc.ScalarAggregateOptions()))
 
     # Execute grouped aggregation
-    grouped = table.group_by(key_names, use_threads=not needs_single_thread)
+    threaded = not needs_single_thread and arrow_use_threads()
+    grouped = table.group_by(key_names, use_threads=threaded)
     result = grouped.aggregate(agg_specs)
 
     # Extract results

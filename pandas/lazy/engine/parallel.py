@@ -286,7 +286,10 @@ def run_morsel_parallel(
                 return
 
     n_workers = min(thread_count(), n_morsels)
-    threads = [threading.Thread(target=worker) for _ in range(n_workers)]
+    threads = [
+        threading.Thread(target=worker, name=f"lazy-morsel-{i}")
+        for i in range(n_workers)
+    ]
     for t in threads:
         t.start()
     for t in threads:
