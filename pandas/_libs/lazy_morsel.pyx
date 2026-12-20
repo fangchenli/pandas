@@ -345,3 +345,76 @@ def probe_multi(
     if total > cap:
         return -total
     return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def sparse_build(
+    const int64_t[::1] keys,
+    int64_t kmin,
+    int32_t[::1] pos,
+):
+    """``pos[key - kmin] = row`` into a position array that is NOT cleared
+    first: a slot is trusted only when the row it names has that key (see
+    ``probe_sparse``), so whatever the array held before is harmless.
+    Clearing costs more than the build when the keys are few for their
+    span. Returns False on a repeated key."""
+    cdef Py_ssize_t i, n = keys.shape[0]
+    cdef uint64_t k
+    cdef uint64_t r
+    cdef bint dup = False
+    with nogil:
+        for i in range(n):
+            k = <uint64_t>(keys[i] - kmin)
+            r = <uint64_t>pos[k]
+            # a row already placed in this build with the same key
+            if r < <uint64_t>i and keys[r] == keys[i]:
+                dup = True
+                break
+            pos[k] = <int32_t>i
+    return not dup
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def probe_sparse(
+    const int64_t[::1] keys,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const int32_t[::1] pos,
+    int64_t kmin,
+    const int64_t[::1] build_keys,
+    Py_ssize_t[::1] out_sel,
+    Py_ssize_t[::1] out_pos,
+    Py_ssize_t[::1] out_right,
+):
+    """``probe_dense`` against a position array built by ``sparse_build``:
+    a slot counts only if it names a build row holding the probed key."""
+    cdef Py_ssize_t i, row, m = 0
+    cdef bint has_sel = sel is not None
+    cdef uint64_t span = <uint64_t>pos.shape[0]
+    cdef uint64_t n_build = <uint64_t>build_keys.shape[0]
+    cdef uint64_t k, r
+    cdef int64_t key
+    with nogil:
+        for i in range(n):
+            if i + _AHEAD < n:
+                if has_sel:
+                    LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
+                    k = <uint64_t>(keys[sel[i + _AHEAD_SLOT]] - kmin)
+                else:
+                    k = <uint64_t>(keys[lo + i + _AHEAD_SLOT] - kmin)
+                if k < span:
+                    LAZY_PREFETCH(&pos[k])
+            row = sel[i] if has_sel else lo + i
+            key = keys[row]
+            k = <uint64_t>(key - kmin)
+            if k < span:
+                r = <uint64_t>pos[k]
+                if r < n_build and build_keys[r] == key:
+                    out_sel[m] = row
+                    out_pos[m] = i
+                    out_right[m] = <Py_ssize_t>r
+                    m += 1
+    return m

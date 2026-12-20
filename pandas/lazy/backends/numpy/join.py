@@ -825,22 +825,32 @@ _POS_SCRATCH_LOCK = threading.Lock()
 _POS_SCRATCH_MAX_SLOTS = 1 << 24  # 64 MB of int32 each
 
 
+# A position array this short is cheap to allocate and stays out of the pool
+# (it would otherwise take a long buffer a later, longer build needs).
+_POS_SCRATCH_MIN_SLOTS = 1 << 18
+_POS_SCRATCH_KEEP = 4
+
+
 def _take_pos(span):
-    with _POS_SCRATCH_LOCK:
-        for i, buf in enumerate(_POS_SCRATCH):
-            if len(buf) >= span:
-                return _POS_SCRATCH.pop(i)
+    if span >= _POS_SCRATCH_MIN_SLOTS:
+        with _POS_SCRATCH_LOCK:
+            fits = [i for i, buf in enumerate(_POS_SCRATCH) if len(buf) >= span]
+            if fits:
+                # the shortest that fits: a query's joins build several
+                # tables at once
+                best = min(fits, key=lambda i: len(_POS_SCRATCH[i]))
+                return _POS_SCRATCH.pop(best)
     return np.empty(span, dtype=np.int32)
 
 
 def _give_pos(buf):
-    if len(buf) > _POS_SCRATCH_MAX_SLOTS:
+    if len(buf) > _POS_SCRATCH_MAX_SLOTS or len(buf) < _POS_SCRATCH_MIN_SLOTS:
         return
     with _POS_SCRATCH_LOCK:
-        if len(_POS_SCRATCH) < 2:
+        if len(_POS_SCRATCH) < _POS_SCRATCH_KEEP:
             _POS_SCRATCH.append(buf)
             return
-        i = min(range(2), key=lambda j: len(_POS_SCRATCH[j]))
+        i = min(range(len(_POS_SCRATCH)), key=lambda j: len(_POS_SCRATCH[j]))
         if len(_POS_SCRATCH[i]) < len(buf):
             _POS_SCRATCH[i] = buf
 

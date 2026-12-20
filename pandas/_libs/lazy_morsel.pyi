@@ -81,3 +81,20 @@ def probe_multi(
     out_pos: np.ndarray,  # intp_t[::1]
     out_right: np.ndarray,  # intp_t[::1]
 ) -> int: ...
+def sparse_build(
+    keys: np.ndarray,  # const int64_t[::1]
+    kmin: int,
+    pos: np.ndarray,  # int32_t[::1]
+) -> bool: ...
+def probe_sparse(
+    keys: np.ndarray,  # const int64_t[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    pos: np.ndarray,  # const int32_t[::1]
+    kmin: int,
+    build_keys: np.ndarray,  # const int64_t[::1]
+    out_sel: np.ndarray,  # intp_t[::1]
+    out_pos: np.ndarray,  # intp_t[::1]
+    out_right: np.ndarray,  # intp_t[::1]
+) -> int: ...

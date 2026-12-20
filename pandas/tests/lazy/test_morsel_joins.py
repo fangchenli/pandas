@@ -225,7 +225,8 @@ class TestKernels:
             monkeypatch.setattr(nj, "_DENSE_JOIN_SLOTS_PER_ROW", 0)
         lookup = jointree.Lookup(np.ascontiguousarray(build, dtype=np.int64))
         try:
-            assert lookup.kind == kind
+            # few keys in a wide span: the position array is not cleared
+            assert lookup.kind == ("sparse" if kind == "dense" and wide else kind)
             keys = rng.integers(-60, span + 20, 2000)
             keys[::3] = rng.choice(build, len(keys[::3])) if len(build) else 0
             rows_of: dict = {}

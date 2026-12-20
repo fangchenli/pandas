@@ -200,6 +200,13 @@ def _run_test(test, sel, lo: int, n: int, out) -> int:
 # ---------------------------------------------------------------------------
 
 
+# A build side whose keys are few for a long span (at least this many slots,
+# and this many per key) skips clearing the position array
+# (``sparse_build``): clearing 24 MB costs more than scattering 100K keys
+# into it. A probe then pays one more load, of the build key, per hit.
+_SPARSE_MIN_SPAN = 1 << 20
+_SPARSE_MIN_SPAN_PER_ROW = 8
+
 # Position arrays this long are filled by several threads.
 _PARALLEL_BUILD_MIN_SLOTS = 1 << 20
 
@@ -248,7 +255,16 @@ class Lookup:
         if span <= limit and n < 2**31 - 1:
             scratch = nj._take_pos(span)
             pos = scratch[:span]
-            if _dense_build(keys, kmin, pos):
+            if span >= _SPARSE_MIN_SPAN and span >= _SPARSE_MIN_SPAN_PER_ROW * n:
+                # few keys for the span: skip clearing the array
+                if lm.sparse_build(keys, kmin, pos):
+                    self.kind = "sparse"
+                    self._scratch = scratch
+                    self.pos = pos
+                    self.kmin = kmin
+                    self.keys = keys
+                    return
+            elif _dense_build(keys, kmin, pos):
                 self.kind = "dense"
                 self._scratch = scratch
                 self.pos = pos
@@ -271,6 +287,19 @@ class Lookup:
         if kind == "dense":
             return lm.probe_dense(
                 keys, sel, lo, n, self.pos, self.kmin, out_sel, out_pos, out_right
+            )
+        if kind == "sparse":
+            return lm.probe_sparse(
+                keys,
+                sel,
+                lo,
+                n,
+                self.pos,
+                self.kmin,
+                self.keys,
+                out_sel,
+                out_pos,
+                out_right,
             )
         if kind == "unique":
             return lm.probe_unique(
@@ -447,12 +476,17 @@ class TablePipeline(MorselPipeline):
         if n == 0:
             return
         if sel is None:
-            st.pieces.append((seq, lo, hi, None, refs))
+            st.pieces.append((seq, lo, hi, None, refs, None))
         else:
             kept = sel[:n]
+            # a child's build keys are gathered here, while the morsel's
+            # rows are in the cache, not by one thread at the end
+            keys = None
+            if self.build_keys is not None:
+                keys = [k.take(kept) for k in self.build_keys]
             if buf is not None:
                 kept = kept.copy()  # out of the worker's scratch buffer
-            st.pieces.append((seq, lo, hi, kept, refs))
+            st.pieces.append((seq, lo, hi, kept, refs, keys))
 
     def _post_rows(self, sel, lo: int, n: int, refs: list) -> np.ndarray:
         """Places, among the ``n`` live rows, of those ``post`` keeps."""
@@ -505,12 +539,20 @@ class TablePipeline(MorselPipeline):
                     indices[b] = ref if idx is None else _parallel_index(idx, ref)
         self.indices = indices
         if self.build_keys is not None:
-            self._build(own)
+            self._build(own, pieces)
 
-    def _build(self, own) -> None:
-        from pandas.lazy.physical.join import _parallel_index
-
-        cols = [k if own is None else _parallel_index(k, own) for k in self.build_keys]
+    def _build(self, own, pieces: list) -> None:
+        if own is None:
+            cols = self.build_keys
+        elif not pieces:
+            cols = [k[:0] for k in self.build_keys]
+        else:
+            cols = [
+                np.concatenate(
+                    [k[p[1] : p[2]] if p[5] is None else p[5][i] for p in pieces]
+                )
+                for i, k in enumerate(self.build_keys)
+            ]
         if len(cols) == 1:
             self.lookup = Lookup(np.ascontiguousarray(cols[0], dtype=np.int64))
             return
