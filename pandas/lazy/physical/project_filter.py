@@ -111,6 +111,11 @@ class PhysicalProject(PhysicalPlan):
         Delegates to _project_batch for the actual projection logic.
         """
         input_arrays = self.input.execute(context)
+        from pandas.lazy.engine.morsel.project import take_finished
+
+        finished = take_finished(self, input_arrays)
+        if finished is not None:
+            return finished
         return self._project_batch(input_arrays, context)
 
     def _evaluate_sequential(

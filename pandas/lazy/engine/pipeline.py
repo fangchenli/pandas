@@ -504,8 +504,21 @@ class PipelineExecutor:
                 run_morsel_parallel,
             )
 
+            operators = pipeline.operators
+            from pandas.lazy.engine.morsel.project import take_finished
+
+            if operators:
+                # the source may hand over its consumer's finished output
+                finished = take_finished(operators[0], arrays)
+                if finished is not None:
+                    arrays = finished
+                    operators = operators[1:]
             n_rows = len(next(iter(arrays.values()))) if arrays else 0
-            if n_rows >= MIN_PARALLEL_ROWS and pipeline_is_morsel_parallel(pipeline):
+            if (
+                operators is pipeline.operators
+                and n_rows >= MIN_PARALLEL_ROWS
+                and pipeline_is_morsel_parallel(pipeline)
+            ):
                 # G4: a pipeline feeding an eligible aggregate hands its
                 # morsels over unconcatenated; the aggregate's streaming
                 # map/reduce path partial-aggregates them, skipping the
@@ -528,7 +541,7 @@ class PipelineExecutor:
                     return
                 arrays = run_morsel_parallel(pipeline, arrays, ctx, n_rows)
             else:
-                for op in pipeline.operators:
+                for op in operators:
                     child = op.children()[0]
                     bound = with_inputs(
                         op,

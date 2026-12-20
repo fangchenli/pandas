@@ -584,3 +584,184 @@ class TestJoinChains:
                 eager = eager.merge(eg, on=on)
             joined |= set(frame.columns)
         _same_rows(lazy, eager)
+
+
+# ---------------------------------------------------------------------------
+# Projections inside the pipeline
+# ---------------------------------------------------------------------------
+
+
+class TestProjectionPlan:
+    def _levels(self, *projections):
+        return tuple((tuple(exprs), "auto") for exprs in projections)
+
+    def test_splits_passed_through_and_computed(self):
+        from pandas.lazy.engine.morsel.project import plan_projection
+
+        levels = self._levels(
+            [col("a"), col("b").alias("b2"), (col("x") * col("y")).alias("xy")],
+            [col("b2").alias("b3"), (col("xy") + col("a")).alias("z"), col("a")],
+        )
+        plan = plan_projection(levels, None, {"a", "b", "x", "y", "unused"})
+        assert plan.final_names == ["b3", "z", "a"]
+        assert plan.passthrough == {"b3": "b", "a": "a"}
+        assert plan.computed == ["z"]
+        assert plan.inputs == ["a", "x", "y"]
+        local = {
+            "a": np.array([1.0, 2.0]),
+            "x": np.array([3.0, 4.0]),
+            "y": np.array([5.0, 6.0]),
+        }
+        out = plan.evaluate(local, 2)
+        assert list(out) == ["z"]
+        tm.assert_numpy_array_equal(out["z"], np.array([16.0, 26.0]))
+
+    def test_nothing_computed_or_not_row_wise(self):
+        from pandas.lazy.engine.morsel.project import plan_projection
+
+        only_columns = self._levels([col("a"), col("b").alias("c")])
+        assert plan_projection(only_columns, None, {"a", "b"}) is None
+        running = self._levels([col("a").cum_sum().alias("s")])
+        assert plan_projection(running, None, {"a"}) is None
+        missing = self._levels([(col("nope") + 1).alias("s")])
+        assert plan_projection(missing, None, {"a"}) is None
+
+
+class TestProjectedChains:
+    def _tables(self, rng, n=3000):
+        fact = pd.DataFrame(
+            {
+                "a": rng.integers(0, 150, n),
+                "b": rng.integers(0, 40, n),
+                "price": rng.random(n) * 100,
+                "disc": rng.random(n) / 10,
+                "day": pd.Timestamp("2020-01-01")
+                + pd.to_timedelta(rng.integers(0, 1500, n), unit="D"),
+            }
+        )
+        da = pd.DataFrame({"a": rng.permutation(200)[:130], "w": rng.random(130)})
+        da["name"] = pd.array(
+            [f"n{i % 7}" for i in range(len(da))], dtype="string[pyarrow]"
+        )
+        db = pd.DataFrame({"b": np.arange(40), "cost": rng.random(40)})
+        return fact, da, db
+
+    @pytest.fixture
+    def projected(self, monkeypatch):
+        """Count the chains that returned a finished projection."""
+        from pandas.lazy.physical import join as pjoin
+
+        seen = []
+        orig = pjoin.PhysicalJoinChain._finish_projected
+
+        def spy(self, *args):
+            out = orig(self, *args)
+            seen.append(out)
+            return out
+
+        monkeypatch.setattr(pjoin.PhysicalJoinChain, "_finish_projected", spy)
+        return seen
+
+    def _eager(self, fact, da, db):
+        j = fact.merge(da, on="a").merge(db, on="b")
+        return pd.DataFrame(
+            {
+                "name": j["name"],
+                "year": j["day"].dt.year,
+                "amount": j["price"] * (1 - j["disc"]) - j["cost"] * j["w"],
+                "b": j["b"],
+            }
+        )
+
+    def _lazy(self, fact, da, db):
+        return (
+            fact.lazy()
+            .join(da if not isinstance(da, pd.DataFrame) else da.lazy(), on="a")
+            .join(db.lazy(), on="b")
+            .select(
+                col("name"),
+                col("day").dt.year.alias("year"),
+                (col("price") * (1 - col("disc")) - col("cost") * col("w")).alias(
+                    "amount"
+                ),
+                col("b"),
+            )
+        )
+
+    @pytest.mark.parametrize("morsel", [1, 37, 100_000])
+    @pytest.mark.parametrize("batch", [1, 500, 32_768])
+    def test_computed_and_passed_through(
+        self, rng, forced, projected, monkeypatch, morsel, batch
+    ):
+        monkeypatch.setattr(jointree, "get_morsel_size", lambda: morsel)
+        monkeypatch.setattr(jointree, "_EVAL_MIN_ROWS", batch)
+        fact, da, db = self._tables(rng)
+        got = self._lazy(fact, da, db).collect(
+            order="relaxed", use_physical_planner=True
+        )
+        assert list(got.columns) == ["name", "year", "amount", "b"]
+        tm.assert_frame_equal(
+            _sorted(got), _sorted(self._eager(fact, da, db)), check_dtype=False
+        )
+        assert len(projected) == 1
+
+    def test_under_an_aggregate(self, rng, forced, projected):
+        fact, da, db = self._tables(rng)
+        lazy = (
+            self._lazy(fact, da, db)
+            .group_by("name", "year")
+            .agg(col("amount").sum().alias("total"), col("b").count().alias("n"))
+            .sort("name", "year")
+        )
+        eager = (
+            self._eager(fact, da, db)
+            .groupby(["name", "year"], as_index=False)
+            .agg(total=("amount", "sum"), n=("b", "count"))
+            .sort_values(["name", "year"])
+            .reset_index(drop=True)
+        )
+        got = lazy.collect(use_physical_planner=True).reset_index(drop=True)
+        tm.assert_frame_equal(got, eager, check_dtype=False)
+        assert len(projected) == 1
+
+    def test_no_surviving_rows_keeps_dtypes(self, rng, forced, projected):
+        fact, da, db = self._tables(rng, n=400)
+        # the filter empties the table only when it runs
+        got = self._lazy(fact, da.lazy().filter(col("w") > 5.0), db).collect(
+            order="relaxed", use_physical_planner=True
+        )
+        want = self._eager(fact, da[da["w"] > 5.0], db)
+        assert len(got) == 0
+        tm.assert_frame_equal(
+            got.reset_index(drop=True), want.reset_index(drop=True), check_dtype=False
+        )
+        assert got["amount"].dtype == want["amount"].dtype
+        assert len(projected) == 1
+
+    def test_string_expression_and_literal(self, rng, forced, projected):
+        fact, da, db = self._tables(rng, n=800)
+        lazy = (
+            fact.lazy()
+            .join(da.lazy(), on="a")
+            .join(db.lazy(), on="b")
+            .select(
+                col("name").str.upper().alias("big"),
+                (col("price") > 50).alias("dear"),
+                col("a"),
+            )
+        )
+        j = fact.merge(da, on="a").merge(db, on="b")
+        eager = pd.DataFrame(
+            {"big": j["name"].str.upper(), "dear": j["price"] > 50, "a": j["a"]}
+        )
+        got = lazy.collect(order="relaxed", use_physical_planner=True)
+        tm.assert_frame_equal(_sorted(got), _sorted(eager), check_dtype=False)
+        assert len(projected) == 1
+
+    def test_ordered_output_is_not_projected_here(self, rng, forced, projected):
+        fact, da, db = self._tables(rng, n=300)
+        got = self._lazy(fact, da, db).collect(use_physical_planner=True)
+        tm.assert_frame_equal(
+            got.reset_index(drop=True), self._eager(fact, da, db), check_dtype=False
+        )
+        assert not projected

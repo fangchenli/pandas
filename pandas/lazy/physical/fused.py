@@ -525,6 +525,11 @@ class PhysicalFusedPipeline(PhysicalPlan):
     def execute(self, context: ExecutionContext) -> ArrayDict:
         """Execute fused pipeline on full input."""
         input_arrays = self.input.execute(context)
+        from pandas.lazy.engine.morsel.project import take_finished
+
+        finished = take_finished(self, input_arrays)
+        if finished is not None:
+            return finished
         if self.chain_selection:
             selected = self._execute_selected(input_arrays)
             if selected is not None:

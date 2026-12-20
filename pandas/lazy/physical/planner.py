@@ -207,6 +207,7 @@ class PhysicalPlanner:
         _mark_chain_outputs(physical_plan)
         _mark_chain_selections(physical_plan)
         _mark_coded_key_gathers(physical_plan)
+        _mark_chain_projections(physical_plan)
 
         # PhysicalCachedSubplan is childless (the pipeline compiler must
         # treat it as a source), so the tree-walking post-passes above never
@@ -227,6 +228,7 @@ class PhysicalPlanner:
             _mark_chain_outputs(wrapper.inner)
             _mark_chain_selections(wrapper.inner)
             _mark_coded_key_gathers(wrapper.inner)
+            _mark_chain_projections(wrapper.inner)
 
         return physical_plan
 
@@ -1594,6 +1596,32 @@ def _mark_coded_key_gathers(plan) -> None:
             continue
         chain.coded = tuple(src for _, src in pairs)
         node.coded_keys = tuple(pairs)
+
+
+def _mark_chain_projections(plan) -> None:
+    """Tell a join chain the projections of the consumer right above it
+    (``PhysicalJoinChain.projection``), so a chain run as morsel pipelines
+    can compute them inside its morsels. Runs after every other pass that
+    rewrites a chain or its consumer."""
+    import dataclasses
+
+    from pandas.lazy.engine.morsel.project import projection_levels
+    from pandas.lazy.physical.join import PhysicalJoinChain
+
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(node.children())
+        chain = getattr(node, "input", None)
+        if not isinstance(chain, PhysicalJoinChain) or chain.projection:
+            continue
+        levels = projection_levels(node)
+        if levels is not None:
+            node.input = dataclasses.replace(chain, projection=levels)
 
 
 def _can_select_for_chain(fused) -> bool:

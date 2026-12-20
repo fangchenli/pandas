@@ -1880,6 +1880,11 @@ class PhysicalJoinChain(PhysicalPlan):
     # the base once and gathering ints replaces gathering, then hashing, a
     # string per joined row (q9: 25 nation names for 319K rows).
     coded: tuple[str, ...] = ()
+    # The projections of the consumer right above (set by the planner; see
+    # engine/morsel/project.py): a chain run as morsel pipelines evaluates
+    # their computed outputs inside its morsels and returns the consumer's
+    # finished output (``Projected``).
+    projection: tuple = ()
 
     def children(self) -> list[PhysicalPlan]:
         return list(self.bases)
@@ -1929,9 +1934,14 @@ class PhysicalJoinChain(PhysicalPlan):
                 names=names,
                 prefilter=None if self.prefilter is None else self.prefilter._ir,
                 schema=self.schema,
+                projection=self.projection,
+                late=set(self.deferred) | set(self.coded),
             )
             if ran is not None:
-                return self._finish(context, ran[0], prefiltered=ran[1])
+                comp, prefiltered, projected = ran
+                if projected is None:
+                    return self._finish(context, comp, prefiltered=prefiltered)
+                return self._finish_projected(context, comp, prefiltered, projected)
         if compose_ok and getattr(first, "pending", False) and self.steps:
             # the left-most base's filter is still pending: test only the
             # rows whose key the first step's (small) right side has
@@ -1980,13 +1990,38 @@ class PhysicalJoinChain(PhysicalPlan):
                 context.deferred_columns[d] = (acc.pop(d), None)
         return acc
 
+    def _finish_projected(self, context, comp, prefiltered, projected) -> ArrayDict:
+        """The finished output of the projection above (``self.projection``):
+        its computed columns came out of the morsels; the columns it passes
+        through are gathered here."""
+        from pandas.lazy.engine.morsel.project import Projected
+
+        plan, computed = projected
+        late = frozenset(plan.passthrough.values())
+        gathered: ArrayDict = {}
+        if comp.bases:
+            gathered = self._finish(context, comp, prefiltered, names=late)
+        out = Projected(
+            (
+                name,
+                gathered[plan.passthrough[name]]
+                if name in plan.passthrough
+                else computed[name],
+            )
+            for name in plan.final_names
+        )
+        out.levels = self.projection
+        return out
+
     def _finish(
         self,
         context: ExecutionContext,
         comp: _CompositeJoin,
         prefiltered: bool = False,
+        names: frozenset[str] | None = None,
     ) -> ArrayDict:
-        """Gather the chain's output columns out of its composite."""
+        """Gather the chain's output columns (``names``, by default
+        ``outputs``) out of its composite."""
         if self.prefilter is not None and not prefiltered:
             self._apply_prefilter(comp)
         deferred = [d for d in self.deferred if d in comp.col_map]
@@ -2008,12 +2043,17 @@ class PhysicalJoinChain(PhysicalPlan):
             codes, context.key_dictionaries[d] = res
             coded[d] = _parallel_index(codes, idx)
             del comp.col_map[d]
-        names = self.outputs
+        explicit = names is not None
+        if names is None:
+            names = self.outputs
         if names is not None:
             names = names - set(coded)
-        if names is not None and not (names and names <= set(comp.col_map)):
-            names = None
-        out = self.steps[-1]._reorder_columns(comp.gather(names))
+        if explicit and not names:
+            out: ArrayDict = {}
+        else:
+            if names is not None and not (names and names <= set(comp.col_map)):
+                names = None
+            out = self.steps[-1]._reorder_columns(comp.gather(names))
         out.update(coded)
         return out
 

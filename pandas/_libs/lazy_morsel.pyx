@@ -21,11 +21,17 @@ from libc.stdint cimport (
     uint64_t,
 )
 
+from cpython.pystate cimport PyThreadState
+
 import numpy as np
 
 cimport numpy as cnp
 
 cnp.import_array()
+
+cdef extern from "Python.h":
+    PyThreadState* PyEval_SaveThread() noexcept
+    void PyEval_RestoreThread(PyThreadState* state) noexcept
 
 cdef extern from *:
     """
@@ -44,6 +50,25 @@ cdef extern from *:
 # the key itself has arrived.
 DEF _AHEAD = 24
 DEF _AHEAD_SLOT = 8
+
+
+# A kernel gives up the GIL only for an input this long. A morsel a
+# selective probe left a few rows of makes a dozen kernel calls of a few
+# microseconds each; giving up the GIL around every one turns each into a
+# hand-off between the workers (measured: 20 us calls became 430 us on four
+# threads).
+DEF _NOGIL_MIN = 4096
+
+
+cdef inline PyThreadState* _release(Py_ssize_t n) noexcept:
+    if n >= _NOGIL_MIN:
+        return PyEval_SaveThread()
+    return NULL
+
+
+cdef inline void _restore(PyThreadState* save) noexcept:
+    if save != NULL:
+        PyEval_RestoreThread(save)
 
 
 cdef inline uint64_t _hash(int64_t key) noexcept nogil:
@@ -68,16 +93,17 @@ def range_sel_i8(
     """Live rows with ``a <= vals[row] <= b``; returns their count."""
     cdef Py_ssize_t i, row, k = 0
     cdef bint has_sel = sel is not None
-    with nogil:
-        if has_sel:
-            for i in range(n):
-                row = sel[i]
-                out[k] = row
-                k += (vals[row] >= a) & (vals[row] <= b)
-        else:
-            for row in range(lo, lo + n):
-                out[k] = row
-                k += (vals[row] >= a) & (vals[row] <= b)
+    cdef PyThreadState* save = _release(n)
+    if has_sel:
+        for i in range(n):
+            row = sel[i]
+            out[k] = row
+            k += (vals[row] >= a) & (vals[row] <= b)
+    else:
+        for row in range(lo, lo + n):
+            out[k] = row
+            k += (vals[row] >= a) & (vals[row] <= b)
+    _restore(save)
     return k
 
 
@@ -99,14 +125,15 @@ def range_sel_f8(
     cdef Py_ssize_t i, row, k = 0
     cdef bint has_sel = sel is not None
     cdef double v
-    with nogil:
-        for i in range(n):
-            row = sel[i] if has_sel else lo + i
-            v = vals[row]
-            out[k] = row
-            k += ((v > a) | ((not a_strict) & (v == a))) & (
-                (v < b) | ((not b_strict) & (v == b))
-            )
+    cdef PyThreadState* save = _release(n)
+    for i in range(n):
+        row = sel[i] if has_sel else lo + i
+        v = vals[row]
+        out[k] = row
+        k += ((v > a) | ((not a_strict) & (v == a))) & (
+            (v < b) | ((not b_strict) & (v == b))
+        )
+    _restore(save)
     return k
 
 
@@ -123,11 +150,12 @@ def code_sel(
     """Live rows whose one-byte code ``table`` (256 entries) keeps."""
     cdef Py_ssize_t i, row, k = 0
     cdef bint has_sel = sel is not None
-    with nogil:
-        for i in range(n):
-            row = sel[i] if has_sel else lo + i
-            out[k] = row
-            k += table[codes[row]] != 0
+    cdef PyThreadState* save = _release(n)
+    for i in range(n):
+        row = sel[i] if has_sel else lo + i
+        out[k] = row
+        k += table[codes[row]] != 0
+    _restore(save)
     return k
 
 
@@ -144,11 +172,12 @@ def mask_sel(
     LIVE row (``n`` of them), in order."""
     cdef Py_ssize_t i, row, k = 0
     cdef bint has_sel = sel is not None
-    with nogil:
-        for i in range(n):
-            row = sel[i] if has_sel else lo + i
-            out[k] = row
-            k += mask[i] != 0
+    cdef PyThreadState* save = _release(n)
+    for i in range(n):
+        row = sel[i] if has_sel else lo + i
+        out[k] = row
+        k += mask[i] != 0
+    _restore(save)
     return k
 
 
@@ -172,18 +201,19 @@ def pack2(
     cdef Py_ssize_t i, row
     cdef bint has_sel = sel is not None
     cdef uint64_t a, b
-    with nogil:
-        for i in range(n):
-            if has_sel and i + _AHEAD < n:
-                LAZY_PREFETCH(&k1[sel[i + _AHEAD]])
-                LAZY_PREFETCH(&k2[sel[i + _AHEAD]])
-            row = sel[i] if has_sel else lo + i
-            a = <uint64_t>(k1[row] - lo1)
-            b = <uint64_t>(k2[row] - lo2)
-            if a < <uint64_t>span1 and b < <uint64_t>span2:
-                out[i] = <int64_t>(a * <uint64_t>span2 + b)
-            else:
-                out[i] = -1
+    cdef PyThreadState* save = _release(n)
+    for i in range(n):
+        if has_sel and i + _AHEAD < n:
+            LAZY_PREFETCH(&k1[sel[i + _AHEAD]])
+            LAZY_PREFETCH(&k2[sel[i + _AHEAD]])
+        row = sel[i] if has_sel else lo + i
+        a = <uint64_t>(k1[row] - lo1)
+        b = <uint64_t>(k2[row] - lo2)
+        if a < <uint64_t>span1 and b < <uint64_t>span2:
+            out[i] = <int64_t>(a * <uint64_t>span2 + b)
+        else:
+            out[i] = -1
+    _restore(save)
 
 
 @cython.boundscheck(False)
@@ -209,35 +239,36 @@ def probe_dense(
     cdef uint64_t k
     cdef int32_t r
     cdef bint far = span > 262144  # a megabyte of slots: past the cache
-    with nogil:
-        if has_sel:
-            for i in range(n):
-                if i + _AHEAD < n:
-                    LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
-                    if far:
-                        k = <uint64_t>(keys[sel[i + _AHEAD_SLOT]] - kmin)
-                        if k < span:
-                            LAZY_PREFETCH(&pos[k])
-                row = sel[i]
-                k = <uint64_t>(keys[row] - kmin)
-                r = pos[k] if k < span else -1
-                out_sel[m] = row
-                out_pos[m] = i
-                out_right[m] = r
-                m += r >= 0
-        else:
-            for i in range(n):
-                if far and i + _AHEAD_SLOT < n:
-                    k = <uint64_t>(keys[lo + i + _AHEAD_SLOT] - kmin)
+    cdef PyThreadState* save = _release(n)
+    if has_sel:
+        for i in range(n):
+            if i + _AHEAD < n:
+                LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
+                if far:
+                    k = <uint64_t>(keys[sel[i + _AHEAD_SLOT]] - kmin)
                     if k < span:
                         LAZY_PREFETCH(&pos[k])
-                row = lo + i
-                k = <uint64_t>(keys[row] - kmin)
-                r = pos[k] if k < span else -1
-                out_sel[m] = row
-                out_pos[m] = i
-                out_right[m] = r
-                m += r >= 0
+            row = sel[i]
+            k = <uint64_t>(keys[row] - kmin)
+            r = pos[k] if k < span else -1
+            out_sel[m] = row
+            out_pos[m] = i
+            out_right[m] = r
+            m += r >= 0
+    else:
+        for i in range(n):
+            if far and i + _AHEAD_SLOT < n:
+                k = <uint64_t>(keys[lo + i + _AHEAD_SLOT] - kmin)
+                if k < span:
+                    LAZY_PREFETCH(&pos[k])
+            row = lo + i
+            k = <uint64_t>(keys[row] - kmin)
+            r = pos[k] if k < span else -1
+            out_sel[m] = row
+            out_pos[m] = i
+            out_right[m] = r
+            m += r >= 0
+    _restore(save)
     return m
 
 
@@ -259,29 +290,30 @@ def probe_unique(
     cdef Py_ssize_t i, j, row, m = 0
     cdef bint has_sel = sel is not None
     cdef int64_t key, gid
-    with nogil:
-        for i in range(n):
-            if i + _AHEAD < n:
-                if has_sel:
-                    LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
-                    key = keys[sel[i + _AHEAD_SLOT]]
-                else:
-                    key = keys[lo + i + _AHEAD_SLOT]
-                LAZY_PREFETCH(&slots[2 * <Py_ssize_t>(_hash(key) & mask)])
-            row = sel[i] if has_sel else lo + i
-            key = keys[row]
-            j = <Py_ssize_t>(_hash(key) & mask)
-            while True:
-                gid = slots[2 * j + 1]
-                if gid == -1:
-                    break
-                if slots[2 * j] == key:
-                    out_sel[m] = row
-                    out_pos[m] = i
-                    out_right[m] = gid
-                    m += 1
-                    break
-                j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+    cdef PyThreadState* save = _release(n)
+    for i in range(n):
+        if i + _AHEAD < n:
+            if has_sel:
+                LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
+                key = keys[sel[i + _AHEAD_SLOT]]
+            else:
+                key = keys[lo + i + _AHEAD_SLOT]
+            LAZY_PREFETCH(&slots[2 * <Py_ssize_t>(_hash(key) & mask)])
+        row = sel[i] if has_sel else lo + i
+        key = keys[row]
+        j = <Py_ssize_t>(_hash(key) & mask)
+        while True:
+            gid = slots[2 * j + 1]
+            if gid == -1:
+                break
+            if slots[2 * j] == key:
+                out_sel[m] = row
+                out_pos[m] = i
+                out_right[m] = gid
+                m += 1
+                break
+            j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+    _restore(save)
     return m
 
 
@@ -310,7 +342,20 @@ def probe_multi(
     cdef Py_ssize_t cap = out_sel.shape[0]
     cdef bint has_sel = sel is not None
     cdef int64_t key, gid, total = 0, off, cnt, c
-    with nogil:
+    cdef PyThreadState* save = _release(n)
+    for i in range(n):
+        row = sel[i] if has_sel else lo + i
+        key = keys[row]
+        j = <Py_ssize_t>(_hash(key) & mask)
+        while True:
+            gid = slots[2 * j + 1]
+            if gid == -1:
+                break
+            if slots[2 * j] == key:
+                total += counts[gid]
+                break
+            j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+    if total <= cap:
         for i in range(n):
             row = sel[i] if has_sel else lo + i
             key = keys[row]
@@ -320,28 +365,16 @@ def probe_multi(
                 if gid == -1:
                     break
                 if slots[2 * j] == key:
-                    total += counts[gid]
+                    off = offsets[gid]
+                    cnt = counts[gid]
+                    for c in range(cnt):
+                        out_sel[m] = row
+                        out_pos[m] = i
+                        out_right[m] = group_rows[off + c]
+                        m += 1
                     break
                 j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
-        if total <= cap:
-            for i in range(n):
-                row = sel[i] if has_sel else lo + i
-                key = keys[row]
-                j = <Py_ssize_t>(_hash(key) & mask)
-                while True:
-                    gid = slots[2 * j + 1]
-                    if gid == -1:
-                        break
-                    if slots[2 * j] == key:
-                        off = offsets[gid]
-                        cnt = counts[gid]
-                        for c in range(cnt):
-                            out_sel[m] = row
-                            out_pos[m] = i
-                            out_right[m] = group_rows[off + c]
-                            m += 1
-                        break
-                    j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+    _restore(save)
     if total > cap:
         return -total
     return m
@@ -363,15 +396,16 @@ def sparse_build(
     cdef uint64_t k
     cdef uint64_t r
     cdef bint dup = False
-    with nogil:
-        for i in range(n):
-            k = <uint64_t>(keys[i] - kmin)
-            r = <uint64_t>pos[k]
-            # a row already placed in this build with the same key
-            if r < <uint64_t>i and keys[r] == keys[i]:
-                dup = True
-                break
-            pos[k] = <int32_t>i
+    cdef PyThreadState* save = _release(n)
+    for i in range(n):
+        k = <uint64_t>(keys[i] - kmin)
+        r = <uint64_t>pos[k]
+        # a row already placed in this build with the same key
+        if r < <uint64_t>i and keys[r] == keys[i]:
+            dup = True
+            break
+        pos[k] = <int32_t>i
+    _restore(save)
     return not dup
 
 
@@ -397,24 +431,25 @@ def probe_sparse(
     cdef uint64_t n_build = <uint64_t>build_keys.shape[0]
     cdef uint64_t k, r
     cdef int64_t key
-    with nogil:
-        for i in range(n):
-            if i + _AHEAD < n:
-                if has_sel:
-                    LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
-                    k = <uint64_t>(keys[sel[i + _AHEAD_SLOT]] - kmin)
-                else:
-                    k = <uint64_t>(keys[lo + i + _AHEAD_SLOT] - kmin)
-                if k < span:
-                    LAZY_PREFETCH(&pos[k])
-            row = sel[i] if has_sel else lo + i
-            key = keys[row]
-            k = <uint64_t>(key - kmin)
+    cdef PyThreadState* save = _release(n)
+    for i in range(n):
+        if i + _AHEAD < n:
+            if has_sel:
+                LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
+                k = <uint64_t>(keys[sel[i + _AHEAD_SLOT]] - kmin)
+            else:
+                k = <uint64_t>(keys[lo + i + _AHEAD_SLOT] - kmin)
             if k < span:
-                r = <uint64_t>pos[k]
-                if r < n_build and build_keys[r] == key:
-                    out_sel[m] = row
-                    out_pos[m] = i
-                    out_right[m] = <Py_ssize_t>r
-                    m += 1
+                LAZY_PREFETCH(&pos[k])
+        row = sel[i] if has_sel else lo + i
+        key = keys[row]
+        k = <uint64_t>(key - kmin)
+        if k < span:
+            r = <uint64_t>pos[k]
+            if r < n_build and build_keys[r] == key:
+                out_sel[m] = row
+                out_pos[m] = i
+                out_right[m] = <Py_ssize_t>r
+                m += 1
+    _restore(save)
     return m

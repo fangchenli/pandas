@@ -26,6 +26,7 @@ from typing import (
 import numpy as np
 
 from pandas._libs import lazy_morsel as lm
+from pandas.compat._optional import import_optional_dependency
 
 from pandas.lazy.cost import get_morsel_size
 from pandas.lazy.engine.morsel.scheduler import (
@@ -36,6 +37,8 @@ from pandas.lazy.engine.morsel.scheduler import (
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
 
+pa = import_optional_dependency("pyarrow")
+
 # A chain whose largest table has fewer rows runs whole-column.
 _MIN_ROWS = 100_000
 
@@ -44,6 +47,10 @@ _MIN_ROWS = 100_000
 # join reuses, and a probe of it is one load where a hash table's is a
 # hash, a load and a compare.
 _DENSE_MIN_SLOTS = 1 << 24
+
+# A worker evaluates the projection once this many rows have come together
+# out of its morsels (or the morsel size, if smaller).
+_EVAL_MIN_ROWS = 32_768
 
 _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
@@ -351,7 +358,11 @@ class _Edge:
     def rate(self) -> float:
         lookup = self.child.lookup
         if not lookup.unique:
-            return 2.0 + (self.kept / self.seen if self.seen else 0.0)
+            # fan-out probes decide the order of the output rows, so they
+            # keep their planned order (after every filtering probe)
+            # whatever their measured rate: the same query gives the same
+            # row order, and the same float sums, on every run
+            return 2.0
         if self.seen:
             return self.kept / self.seen
         return 1.0
@@ -362,6 +373,9 @@ class _State:
 
     def __init__(self, cap: int) -> None:
         self.pieces: list = []
+        self.computed: list = []
+        self.pending: list = []
+        self.pending_rows = 0
         self.cap = 0
         self.grow(cap)
 
@@ -406,6 +420,11 @@ class TablePipeline(MorselPipeline):
         # a row-wise predicate over the joined columns, applied to each
         # morsel after its probes: (ir, schema, [(name, array, base)])
         self.post: tuple | None = None
+        # a projection whose computed outputs each morsel evaluates:
+        # (ProjectionPlan, [(name, array, base)]); their pieces, in morsel
+        # order, end up in ``projected``
+        self.project: tuple | None = None
+        self.projected: dict | None = None
 
     @property
     def deps(self):  # type: ignore[override]
@@ -476,6 +495,7 @@ class TablePipeline(MorselPipeline):
         if n == 0:
             return
         if sel is None:
+            kept = None
             st.pieces.append((seq, lo, hi, None, refs, None))
         else:
             kept = sel[:n]
@@ -487,6 +507,41 @@ class TablePipeline(MorselPipeline):
             if buf is not None:
                 kept = kept.copy()  # out of the worker's scratch buffer
             st.pieces.append((seq, lo, hi, kept, refs, keys))
+        if self.project is not None:
+            # the projection runs once enough rows have come together: a
+            # morsel a selective join left a few rows of would pay an
+            # evaluation's fixed cost for them, and a string of short calls
+            # that each give up the GIL
+            st.pending.append((seq, n, lo, kept, refs))
+            st.pending_rows += n
+            if st.pending_rows >= min(_EVAL_MIN_ROWS, self.morsel_size):
+                self._evaluate(st.pending, st.computed)
+                st.pending = []
+                st.pending_rows = 0
+
+    def _local_columns(self, columns, sel, lo: int, n: int, refs: list) -> dict:
+        """The joined columns ``columns`` at the morsel's live rows."""
+        local = {}
+        rows: dict[int, Any] = {}
+        for name, arr, base in columns:
+            idx = rows.get(base, rows)
+            if idx is rows:
+                if base == self.base:
+                    idx = None if sel is None else sel[:n]
+                else:
+                    for edge, ref in refs:
+                        if base in edge.child.indices:
+                            below = edge.child.indices[base]
+                            idx = ref if below is None else below.take(ref)
+                            break
+                rows[base] = idx
+            if idx is None:
+                local[name] = arr[lo : lo + n]
+            elif isinstance(arr, np.ndarray):
+                local[name] = arr.take(idx)
+            else:
+                local[name] = arr.take(pa.array(idx))
+        return local
 
     def _post_rows(self, sel, lo: int, n: int, refs: list) -> np.ndarray:
         """Places, among the ``n`` live rows, of those ``post`` keeps."""
@@ -494,16 +549,7 @@ class TablePipeline(MorselPipeline):
         from pandas.lazy.backends.convert import selection_to_numpy
 
         ir, schema, columns = self.post
-        local = {}
-        for name, arr, base in columns:
-            if base == self.base:
-                local[name] = arr[lo : lo + n] if sel is None else arr.take(sel[:n])
-                continue
-            for edge, ref in refs:
-                if base in edge.child.indices:
-                    idx = edge.child.indices[base]
-                    local[name] = arr.take(ref if idx is None else idx.take(ref))
-                    break
+        local = self._local_columns(columns, sel, lo, n, refs)
         mask = selection_to_numpy(
             ArrayEvaluator(local, preferred_backend="auto", schema=schema).evaluate(ir)
         )
@@ -516,33 +562,109 @@ class TablePipeline(MorselPipeline):
         identity = self.rows is None and all(p[3] is None for p in pieces)
         total = sum((p[2] - p[1]) if p[3] is None else len(p[3]) for p in pieces)
         self.n_out = total
-        if identity and total == self.n_rows:
-            own = None
-        elif not pieces:
-            own = np.empty(0, dtype=np.intp)
-        else:
-            own = np.concatenate(
-                [
-                    np.arange(p[1], p[2], dtype=np.intp) if p[3] is None else p[3]
-                    for p in pieces
-                ]
-            )
         wanted = self.wanted
-        indices: dict[int, np.ndarray | None] = {self.base: own}
+        indices: dict[int, np.ndarray | None] = {}
+        whole = identity and total == self.n_rows
+        if wanted is None or self.base in wanted:
+            if whole:
+                own = None
+            elif not pieces:
+                own = np.empty(0, dtype=np.intp)
+            else:
+                own = np.concatenate(
+                    [
+                        np.arange(p[1], p[2], dtype=np.intp) if p[3] is None else p[3]
+                        for p in pieces
+                    ]
+                )
+            indices[self.base] = own
         for edge in self.edges:
             if not edge.carry:
                 continue
+            below = {
+                b: idx
+                for b, idx in edge.child.indices.items()
+                if wanted is None or b in wanted
+            }
+            if not below:
+                continue
             parts = [r for p in pieces for e, r in p[4] if e is edge]
             ref = np.concatenate(parts) if parts else np.empty(0, dtype=np.intp)
-            for b, idx in edge.child.indices.items():
-                if wanted is None or b in wanted:
-                    indices[b] = ref if idx is None else _parallel_index(idx, ref)
+            for b, idx in below.items():
+                indices[b] = ref if idx is None else _parallel_index(idx, ref)
         self.indices = indices
+        if self.project is not None:
+            self._concat_computed(states)
         if self.build_keys is not None:
-            self._build(own, pieces)
+            self._build(whole, pieces)
 
-    def _build(self, own, pieces: list) -> None:
-        if own is None:
+    def _evaluate(self, pending: list, out: list) -> None:
+        """Evaluate the projection over the morsels ``pending`` (``(seq,
+        rows, lo, sel, refs)``) at once; append each morsel's share of the
+        result to ``out`` as ``(seq, columns)``."""
+        if not pending:
+            return
+        plan, columns = self.project
+        total = sum(p[1] for p in pending)
+        local = {}
+        rows: dict[int, Any] = {}
+        for name, arr, base in columns:
+            idx = rows.get(base, rows)
+            if idx is rows:
+                idx = rows[base] = self._pending_rows(base, pending)
+            if isinstance(idx, slice):
+                local[name] = arr[idx]
+            elif isinstance(arr, np.ndarray):
+                local[name] = arr.take(idx)
+            else:
+                local[name] = arr.take(pa.array(idx))
+        result = plan.evaluate(local, total)
+        if len(pending) == 1:
+            out.append((pending[0][0], result))
+            return
+        start = 0
+        for seq, n, _, _, _ in pending:
+            share = {name: arr[start : start + n] for name, arr in result.items()}
+            out.append((seq, share))
+            start += n
+
+    def _pending_rows(self, base: int, pending: list):
+        """The rows of ``base`` behind the live rows of ``pending``'s
+        morsels: an index array, or a slice for one untouched morsel."""
+        parts = []
+        for _, n, lo, sel, refs in pending:
+            if base == self.base:
+                if sel is not None:
+                    parts.append(sel)
+                elif len(pending) == 1:
+                    return slice(lo, lo + n)
+                else:
+                    parts.append(np.arange(lo, lo + n, dtype=np.intp))
+                continue
+            for edge, ref in refs:
+                if base in edge.child.indices:
+                    below = edge.child.indices[base]
+                    parts.append(ref if below is None else below.take(ref))
+                    break
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+    def _concat_computed(self, states: list) -> None:
+        from pandas.lazy.engine.morsel.project import concat_pieces
+
+        plan, columns = self.project
+        done = [c for st in states for c in st.computed]
+        self._evaluate([p for st in states for p in st.pending], done)
+        done.sort(key=lambda c: c[0])
+        if not done:
+            # no row survived: typed empty columns
+            local = {name: arr[:0] for name, arr, _ in columns}
+            done = [(0, plan.evaluate(local, 0))]
+        self.projected = {
+            name: concat_pieces([c[1][name] for c in done]) for name in plan.computed
+        }
+
+    def _build(self, whole: bool, pieces: list) -> None:
+        if whole:
             cols = self.build_keys
         elif not pieces:
             cols = [k[:0] for k in self.build_keys]
@@ -692,14 +814,29 @@ def _mark_carried(pipeline: TablePipeline, wanted: set[int] | None) -> bool:
 
 
 def run_chain(
-    steps, base_arrays: list, names=None, prefilter=None, schema=None
-) -> tuple[Any, bool] | None:
-    """The chain's result as a ``_CompositeJoin`` in no particular row
-    order, and whether ``prefilter`` (a row-wise predicate over the joined
-    columns) was applied; None when the chain has to run whole-column.
+    steps,
+    base_arrays: list,
+    names=None,
+    prefilter=None,
+    schema=None,
+    projection=None,
+    late=None,
+) -> tuple[Any, bool, Any] | None:
+    """The chain's result as ``(composite, prefiltered, projected)``; None
+    when the chain has to run whole-column. The composite is a
+    ``_CompositeJoin`` in no particular row order; ``prefiltered`` says
+    whether ``prefilter`` (a row-wise predicate over the joined columns)
+    was applied.
 
     ``names``: the only columns the caller will read (None: all). The
     composite then holds just the bases that own one.
+
+    ``projection``: the projections right above the chain (see
+    ``project.projection_levels``). When some of their outputs are
+    computed, ``projected`` is ``(plan, computed columns)``, the composite
+    serves only the columns ``plan`` passes through (plus ``late``, the
+    columns the caller reads besides the projection's inputs), and its row
+    count is the computed columns'.
     """
     from pandas.lazy.optimize.utils import _collect_columns
     from pandas.lazy.physical.join import _CompositeJoin
@@ -717,8 +854,16 @@ def run_chain(
             columns = [(c, datas[col_map[c]][c], col_map[c]) for c in cols]
             if all(isinstance(a, np.ndarray) and a.ndim == 1 for _, a, _ in columns):
                 post = (prefilter, schema, columns)
+    plan = None
+    if projection:
+        from pandas.lazy.engine.morsel.project import plan_projection
+
+        plan = plan_projection(projection, schema, set(col_map))
+        if plan is not None:
+            # the computed outputs' inputs are read inside the morsels
+            names = set(late or ()) | set(plan.passthrough.values())
     wanted: set[int] | None = None
-    if names and names <= set(col_map):
+    if names is not None and names <= set(col_map) and (names or plan is not None):
         wanted = {col_map[n] for n in names}
         if post is not None:
             wanted |= {b for _, _, b in post[2]}
@@ -750,7 +895,16 @@ def run_chain(
 
     top = pipelines[root]
     top.post = post
-    _mark_carried(top, wanted)
+    carried = wanted
+    if plan is not None:
+        inputs = [(c, datas[col_map[c]][c], col_map[c]) for c in plan.inputs]
+        top.project = (plan, inputs)
+        if carried is not None:
+            # a morsel reaches the inputs through its build-row vectors;
+            # the result still reports only the wanted bases
+            carried = carried | {b for _, _, b in inputs}
+    _mark_carried(top, carried)
+    top.wanted = wanted
     try:
         run_pipelines(top)
     except Ineligible:
@@ -764,4 +918,5 @@ def run_chain(
         [top.indices[b] for b in keep],
         {n: place[b] for n, b in col_map.items() if b in place},
     )
-    return comp, post is not None
+    projected = None if plan is None else (plan, top.projected)
+    return comp, post is not None, projected
