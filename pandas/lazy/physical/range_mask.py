@@ -38,6 +38,16 @@ if TYPE_CHECKING:
 _LOWER = {"greater_equal": False, "greater": True}  # function -> strict
 _UPPER = {"less_equal": False, "less": True}
 _PARALLEL_RANGE_MIN_ROWS = 1_000_000
+# column-against-column comparisons the ``compare_rows`` kernel takes
+_COMPARE_OPS = {
+    "less": 0,
+    "less_equal": 1,
+    "greater": 2,
+    "greater_equal": 3,
+    "equal": 4,
+    "not_equal": 5,
+}
+_COMPARE_ROWS_MIN_ROWS = 100_000
 _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
 
@@ -327,3 +337,70 @@ def range_rows(
     step = n
     # a copy, so the row-sized buffer is released
     return kernel(0).copy()
+
+
+def compare_rows(arrays: ArrayDict, node) -> np.ndarray | None:
+    """Ascending positions of the rows where one column compares true to
+    another (``l_receiptdate > l_commitdate``), without the row-sized mask:
+    a count per row slice, then every slice writes its rows into its range
+    of one output. None unless ``node`` compares two NumPy columns of one
+    dtype, int64 or datetime64 / timedelta64 (NaT compares as NumPy's)."""
+    if not (
+        isinstance(node, Call)
+        and node.function in _COMPARE_OPS
+        and not node.kwargs
+        and len(node.args) == 2
+        and isinstance(node.args[0], FieldRef)
+        and isinstance(node.args[1], FieldRef)
+    ):
+        return None
+    a, b = arrays.get(node.args[0].name), arrays.get(node.args[1].name)
+    if not (
+        isinstance(a, np.ndarray)
+        and isinstance(b, np.ndarray)
+        and a.dtype == b.dtype
+        and (a.dtype == np.int64 or a.dtype.kind in "mM")
+        and a.ndim == 1
+        and a.shape == b.shape
+        and a.flags.c_contiguous
+        and b.flags.c_contiguous
+    ):
+        return None
+    n = len(a)
+    if n < _COMPARE_ROWS_MIN_ROWS:
+        return None
+    if n == 0:
+        return np.empty(0, dtype=np.intp)
+    nat = a.dtype.kind in "mM"
+    op = _COMPARE_OPS[node.function]
+    av, bv = a.view(np.int64), b.view(np.int64)
+
+    from pandas._libs.lazy_fused_agg import (
+        compare_count_i8,
+        compare_rows_i8,
+    )
+
+    if n >= _PARALLEL_RANGE_MIN_ROWS and not _on_pool():
+        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+        pool = _get_elementwise_pool()
+        step = -(-n // pool._max_workers)
+        run = pool.map
+    else:
+        step = n
+        run = map
+    starts = list(range(0, n, step))
+    counts = list(
+        run(lambda lo: compare_count_i8(av, bv, lo, min(lo + step, n), op, nat), starts)
+    )
+    offsets = np.concatenate(([0], np.cumsum(counts)))
+    out = np.empty(int(offsets[-1]), dtype=np.intp)
+    list(
+        run(
+            lambda j: compare_rows_i8(
+                av, bv, starts[j], min(starts[j] + step, n), op, nat, out, offsets[j]
+            ),
+            range(len(starts)),
+        )
+    )
+    return out

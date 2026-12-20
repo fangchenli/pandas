@@ -14,6 +14,8 @@ int64 (datetimes) or float64 columns; open bounds pass INT64_MIN/MAX or
 """
 
 cimport cython
+from libc.stdint cimport INT64_MIN
+from libc.string cimport memcpy
 from libc.stdlib cimport (
     free,
     malloc,
@@ -437,6 +439,114 @@ def range_rows_i8(
             out[k] = i
             k += (vals[i] >= lo) & (vals[i] <= hi)
     return k
+
+
+cdef inline void _compare_chunk(
+    const cnp.int64_t* a,
+    const cnp.int64_t* b,
+    Py_ssize_t m,
+    int op,
+    bint nat,
+    cnp.uint8_t* mask,
+) noexcept nogil:
+    # one plain loop per operator, so each compiles without branches
+    cdef Py_ssize_t i
+    cdef cnp.int64_t NAT = INT64_MIN
+    if op == 0:
+        for i in range(m):
+            mask[i] = a[i] < b[i]
+    elif op == 1:
+        for i in range(m):
+            mask[i] = a[i] <= b[i]
+    elif op == 2:
+        for i in range(m):
+            mask[i] = a[i] > b[i]
+    elif op == 3:
+        for i in range(m):
+            mask[i] = a[i] >= b[i]
+    elif op == 4:
+        for i in range(m):
+            mask[i] = a[i] == b[i]
+    else:
+        for i in range(m):
+            mask[i] = a[i] != b[i]
+    if nat:
+        # NaT compares False to everything, and unequal to everything
+        if op == 5:
+            for i in range(m):
+                mask[i] |= (a[i] == NAT) | (b[i] == NAT)
+        else:
+            for i in range(m):
+                mask[i] &= (a[i] != NAT) & (b[i] != NAT)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def compare_count_i8(
+    const cnp.int64_t[::1] a,
+    const cnp.int64_t[::1] b,
+    Py_ssize_t start,
+    Py_ssize_t end,
+    int op,
+    bint nat,
+):
+    """How many rows ``i`` in ``start:end`` satisfy ``a[i] <op> b[i]``
+    (``op``: 0 ``<``, 1 ``<=``, 2 ``>``, 3 ``>=``, 4 ``==``, 5 ``!=``).
+    With ``nat`` the smallest int64 is NaT (datetime64 / timedelta64
+    viewed as int64) and compares as NumPy's does."""
+    cdef cnp.uint8_t mask[CHUNK]
+    cdef Py_ssize_t c, i, m, k = 0
+    if b.shape[0] != a.shape[0] or start < 0 or end > a.shape[0]:
+        raise ValueError("columns and bounds must agree")
+    with nogil:
+        for c in range(start, end, CHUNK):
+            m = end - c
+            if m > CHUNK:
+                m = CHUNK
+            _compare_chunk(&a[c], &b[c], m, op, nat, mask)
+            for i in range(m):
+                k += mask[i]
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def compare_rows_i8(
+    const cnp.int64_t[::1] a,
+    const cnp.int64_t[::1] b,
+    Py_ssize_t start,
+    Py_ssize_t end,
+    int op,
+    bint nat,
+    cnp.intp_t[::1] out,
+    Py_ssize_t at,
+):
+    """The rows ``compare_count_i8`` counts, written in order to ``out``
+    from position ``at`` on; returns their count. ``out`` needs room for
+    exactly that count: threads fill adjacent ranges of one output, so
+    each chunk's rows are compacted in a local buffer and copied."""
+    cdef cnp.uint8_t mask[CHUNK]
+    cdef cnp.intp_t rows[CHUNK + 1]
+    cdef Py_ssize_t c, i, m, k, pos = at
+    if b.shape[0] != a.shape[0] or start < 0 or end > a.shape[0]:
+        raise ValueError("columns and bounds must agree")
+    with nogil:
+        for c in range(start, end, CHUNK):
+            m = end - c
+            if m > CHUNK:
+                m = CHUNK
+            _compare_chunk(&a[c], &b[c], m, op, nat, mask)
+            k = 0
+            for i in range(m):
+                rows[k] = c + i
+                k += mask[i]
+            if k:
+                if pos + k > out.shape[0]:
+                    with gil:
+                        raise ValueError("out is too short")
+                memcpy(&out[pos], rows, k * sizeof(cnp.intp_t))
+                pos += k
+    return pos - at
 
 
 @cython.boundscheck(False)

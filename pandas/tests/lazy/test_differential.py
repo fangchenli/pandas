@@ -163,6 +163,12 @@ def _low_gates(mp):
     from pandas.lazy.physical import late
 
     mp.setattr(late, "_LATE_MIN_ROWS", 0)
+    from pandas.lazy.physical import range_mask
+
+    # filters hand over kept rows (to join chains, and shared ones to
+    # aggregates); column-against-column filters write rows directly
+    mp.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
+    mp.setattr(range_mask, "_COMPARE_ROWS_MIN_ROWS", 0)
 
 
 def _low_optimizer_gates(mp):

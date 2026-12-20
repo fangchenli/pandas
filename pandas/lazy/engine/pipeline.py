@@ -400,7 +400,10 @@ def _plan_rows(node, counted: set[int], top: bool = True) -> int:
         from pandas.lazy.physical import fused
 
         # the join chain above runs this filter; here it stays pending
-        if _scan_rows(node) >= fused._CHAIN_PENDING_MIN_ROWS:
+        if (
+            not node.shared_selection
+            and _scan_rows(node) >= fused._CHAIN_PENDING_MIN_ROWS
+        ):
             return 0
     return _scan_rows(node)
 
@@ -453,9 +456,31 @@ def _plan_rows_op(op, rows: int) -> int:
     if getattr(op, "chain_selection", False):
         from pandas.lazy.physical import fused
 
-        if rows >= fused._CHAIN_PENDING_MIN_ROWS:
+        if not op.shared_selection and rows >= fused._CHAIN_PENDING_MIN_ROWS:
             return 0
     return rows
+
+
+def _takes_selection(pipeline) -> bool:
+    """Whether ``pipeline`` carries a shared subplan's result straight to
+    a consumer that reads a row selection (``SelectedArrays``): a join
+    chain, or an aggregate that may group the kept rows in place."""
+    from pandas.lazy.physical.base import PhysicalMaterialize
+    from pandas.lazy.physical.join import PhysicalJoinChain
+    from pandas.lazy.physical.reshape import PhysicalCachedSubplan
+
+    if not isinstance(pipeline.source_node, PhysicalCachedSubplan):
+        return False
+    if not all(isinstance(op, PhysicalMaterialize) for op in pipeline.operators):
+        return False
+    sink = pipeline.sink
+    if not isinstance(sink, NodeSink):
+        return False
+    if isinstance(sink.node, PhysicalJoinChain):
+        return True
+    return isinstance(sink.node, PhysicalHashAggregate) and (
+        sink.node.takes_selection()
+    )
 
 
 def _breaker_rows(node, counted: set[int]) -> int:
@@ -622,7 +647,10 @@ class PipelineExecutor:
                 arrays = empty_schema_arrays(node.output_schema)
         else:
             if pipeline.source_node is not None:
-                arrays = pipeline.source_node.execute(ctx)
+                if _takes_selection(pipeline):
+                    arrays = pipeline.source_node.execute_selection(ctx)
+                else:
+                    arrays = pipeline.source_node.execute(ctx)
             else:
                 assert pipeline.source_sink is not None
                 arrays = pipeline.source_sink.finalize(ctx)

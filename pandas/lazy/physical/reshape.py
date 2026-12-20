@@ -56,6 +56,26 @@ class PhysicalCachedSubplan(PhysicalPlan):
         return self.schema
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
+        result = self.execute_selection(context)
+        from pandas.lazy.physical.join import SelectedArrays
+
+        if isinstance(result, SelectedArrays):
+            # a consumer that does not take row selections: the filtered
+            # columns, gathered once for all such consumers
+            with context.subplan_cache[("lock", self.key)]:
+                gathered = context.subplan_cache.get(("gathered", self.key))
+                if gathered is None:
+                    gathered = result.materialize()
+                    context.subplan_cache[("gathered", self.key)] = gathered
+            return gathered
+        return result
+
+    def execute_selection(self, context: ExecutionContext) -> ArrayDict:
+        """The inner plan's result as it stands: a shared filter marked
+        ``shared_selection`` yields ``SelectedArrays`` (columns in place
+        plus the kept rows). Only for consumers that take those (the
+        pipeline engine asks on behalf of join chains and aggregates);
+        everyone else calls ``execute``."""
         # one lock per shared subplan: a shared subplan may itself contain
         # another (a semi-join reduction inside q21's shared filter), which
         # a single lock would deadlock on

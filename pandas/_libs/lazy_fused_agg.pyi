@@ -71,3 +71,21 @@ def range_code_rows_f8(
     table: np.ndarray,
     out: np.ndarray,
 ) -> int: ...
+def compare_count_i8(
+    a: np.ndarray,
+    b: np.ndarray,
+    start: int,
+    end: int,
+    op: int,
+    nat: bool,
+) -> int: ...
+def compare_rows_i8(
+    a: np.ndarray,
+    b: np.ndarray,
+    start: int,
+    end: int,
+    op: int,
+    nat: bool,
+    out: np.ndarray,
+    at: int,
+) -> int: ...

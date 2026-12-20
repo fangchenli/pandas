@@ -1052,7 +1052,7 @@ def _source_key_unique(df, name) -> bool:
     return bool(pd.Index(arr).is_unique)
 
 
-def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
+def _sorted_key_aggs(input_arrays, group_cols, agg_specs, rows=None):
     """Grouped aggregation over one sorted NumPy int key, fused and
     parallel per key range (TPC-H lineitem by ``l_orderkey``: q18's sum,
     q21's ``n_unique``).
@@ -1065,6 +1065,11 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
     NumPy ints or NaN-free floats (count / mean / sum on NaN would need
     skip-NaN handling). Returns ``(result, reps)`` like
     ``_coded_grouped_arrays``, or None when the shape does not apply.
+
+    ``rows`` are the ascending positions a filter kept (``SelectedArrays``):
+    each piece gathers its own share of the key and value columns, so the
+    filtered columns never exist as whole arrays, and ``reps`` are positions
+    in the unfiltered columns.
     """
     if len(group_cols) != 1 or not agg_specs:
         return None
@@ -1075,18 +1080,22 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
         and key.dtype != np.dtype("uint64")
     ):
         return None
-    n = len(key)
+    n_source = len(key)
+    n = n_source if rows is None else len(rows)
     nt = min(8, os.cpu_count() or 1)
     if n == 0 or n < _PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
         return None
-    kmin, kmax = int(key[0]), int(key[-1])
+    if rows is None:
+        kmin, kmax = int(key[0]), int(key[-1])
+    else:
+        kmin, kmax = int(key[rows[0]]), int(key[rows[-1]])
     if kmax < kmin:
         return None
     spans = {}  # n_unique columns (ordered set)
     reduce_cols = set()  # columns read by sum / min / max / mean
     for _, in_col, func in agg_specs:
         v = input_arrays.get(in_col)
-        if not isinstance(v, np.ndarray) or len(v) != n:
+        if not isinstance(v, np.ndarray) or len(v) != n_source:
             return None
         if func in _CODED_DISTINCT_AGGS:
             if v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
@@ -1121,20 +1130,36 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
         sorted_run_starts_i8,
     )
 
-    key64 = key.dtype == np.int64 and key.flags.c_contiguous
+    # (a gathered key is contiguous)
+    key64 = key.dtype == np.int64 and (rows is not None or key.flags.c_contiguous)
 
     cuts = [0]
     for i in range(1, nt):
-        cut = int(np.searchsorted(key, key[i * n // nt], side="left"))
-        if cut > cuts[-1]:
+        if rows is None:
+            cut = int(np.searchsorted(key, key[i * n // nt], side="left"))
+        else:
+            # the first kept row at or after the first source row with this
+            # key (a guess when the key is not sorted; pieces check)
+            first = np.searchsorted(key, key[rows[i * n // nt]], side="left")
+            cut = int(np.searchsorted(rows, first, side="left"))
+        if cuts[-1] < cut < n:
             cuts.append(cut)
     cuts.append(n)
 
+    def column(name, lo, hi):
+        col = input_arrays[name]
+        if rows is None:
+            return col[lo:hi]
+        return np.take(col, rows[lo:hi], mode="clip")
+
     def piece(j):
         lo, hi = cuts[j], cuts[j + 1]
-        if lo and key[lo - 1] >= key[lo]:
+        if rows is None:
+            if lo and key[lo - 1] >= key[lo]:
+                return None
+        elif lo and key[rows[lo - 1]] >= key[rows[lo]]:
             return None
-        k = key[lo:hi]
+        k = column(group_cols[0], lo, hi)
         if key64:
             starts = np.empty(hi - lo, dtype=np.int64)
             m = sorted_run_starts_i8(k, starts)
@@ -1148,12 +1173,12 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
         res = {"__size__": np.diff(np.append(starts, hi - lo))}
         for c in spans:
             # distinct values per run, pairwise within short runs (Cython)
-            vals = np.ascontiguousarray(input_arrays[c][lo:hi], dtype=np.int64)
+            vals = np.ascontiguousarray(column(c, lo, hi), dtype=np.int64)
             counts = np.empty(len(starts), dtype=np.int64)
             runs_nunique_i8(vals, starts.astype(np.int64, copy=False), counts)
             res[(c, "nunique")] = counts
         for c, func in reduce_cols:
-            v = input_arrays[c][lo:hi]
+            v = column(c, lo, hi)
             if func in ("sum", "mean"):
                 if v.dtype == np.float64 and v.flags.c_contiguous:
                     out_sum = np.empty(len(starts), dtype=np.float64)
@@ -1181,7 +1206,7 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
     counts = [len(p[0]) for p in parts]
     offsets = np.concatenate(([0], np.cumsum(counts)))
     total = int(offsets[-1])
-    reps = np.empty(total, dtype=parts[0][0].dtype)
+    reps = np.empty(total, dtype=parts[0][0].dtype if rows is None else rows.dtype)
     merged = {
         name: np.empty(total, dtype=np.result_type(*[p[1][name] for p in parts]))
         for name in parts[0][1]
@@ -1189,7 +1214,10 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
 
     def place(j):
         lo, hi = int(offsets[j]), int(offsets[j + 1])
-        reps[lo:hi] = parts[j][0]
+        if rows is None:
+            reps[lo:hi] = parts[j][0]
+        else:
+            np.take(rows, parts[j][0], out=reps[lo:hi], mode="clip")
         for name, out_arr in merged.items():
             out_arr[lo:hi] = parts[j][1][name]
 
@@ -1613,6 +1641,16 @@ class PhysicalHashAggregate(PhysicalPlan):
             return self._execute_streaming_aggregation(group_cols, agg_specs, context)
 
         input_arrays = self.input.execute(context)
+        from pandas.lazy.physical.join import SelectedArrays
+
+        if isinstance(input_arrays, SelectedArrays):
+            # a shared filter's columns in place plus its kept rows
+            grouped = self._execute_selected(
+                input_arrays, group_cols, agg_specs, context
+            )
+            if grouped is not None:
+                return grouped
+            input_arrays = input_arrays.materialize()
         deferred = {}
         if self.deferred_keys:
             deferred = {
@@ -1668,6 +1706,38 @@ class PhysicalHashAggregate(PhysicalPlan):
         return self._execute_grouped_aggregation(
             input_arrays, group_cols, agg_specs, backend, context, selection
         )
+
+    def takes_selection(self) -> bool:
+        """Whether a shared filter may hand this aggregate its kept rows
+        (``SelectedArrays``) in place of gathered columns. Anything
+        ``_execute_selected`` then declines is gathered here."""
+        return bool(
+            len(self.group_by) == 1 and not self.deferred_keys and not self.coded_keys
+        )
+
+    def _execute_selected(self, selected, group_cols, agg_specs, context):
+        """Group the rows a shared filter kept without gathering the
+        columns first: one sorted int key (``_sorted_key_aggs``). None when
+        that shape does not apply."""
+        if (
+            not _CODED_GROUPBY
+            or len(group_cols) != 1
+            or self.deferred_keys
+            or (self.dependent_keys and not context.preserve_index)
+        ):
+            return None
+        relevant = self._relevant_columns(group_cols, agg_specs)
+        if not all(isinstance(selected.get(c), np.ndarray) for c in relevant):
+            return None
+        rows = selected.rows
+        fast = _sorted_key_aggs(selected, group_cols, agg_specs, rows=rows)
+        if fast is None:
+            return None
+        values, reps = fast
+        from pandas.lazy.physical.join import _parallel_index
+
+        keys = {group_cols[0]: _parallel_index(selected[group_cols[0]], reps)}
+        return self._place_group_keys({**keys, **values}, group_cols, context)
 
     def _execute_dependent_keys(
         self, input_arrays, group_cols, agg_specs, selection, deferred

@@ -228,6 +228,7 @@ class PhysicalPlanner:
             _mark_chain_prefilters(wrapper.inner)
             _mark_chain_outputs(wrapper.inner)
             _mark_chain_selections(wrapper.inner)
+            _mark_shared_selection(wrapper.inner)
             _mark_coded_key_gathers(wrapper.inner)
             _mark_chain_projections(wrapper.inner)
             _mark_chain_partials(wrapper.inner)
@@ -1701,6 +1702,27 @@ def _can_select_for_chain(fused) -> bool:
         isinstance(e._ir, FieldRef) and e._ir.name == extract_output_name(e)
         for e in rest[0].exprs
     )
+
+
+# Shared filters hand their consumers the kept rows (off: gathered columns).
+_SHARED_SELECTION = True
+
+
+def _mark_shared_selection(inner) -> None:
+    """A filter several consumers share hands over its kept rows too
+    (``shared_selection``): a join chain or an aggregate over a sorted key
+    reads the columns in place, and ``PhysicalCachedSubplan.execute``
+    gathers them once for any other consumer."""
+    from pandas.lazy.physical.fused import PhysicalFusedPipeline
+
+    if (
+        _SHARED_SELECTION
+        and isinstance(inner, PhysicalFusedPipeline)
+        and not inner.chain_selection
+        and _can_select_for_chain(inner)
+    ):
+        inner.chain_selection = True
+        inner.shared_selection = True
 
 
 def _mark_chain_selections(plan) -> None:

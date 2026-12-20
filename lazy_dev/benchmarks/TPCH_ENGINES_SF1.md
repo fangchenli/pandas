@@ -6,37 +6,37 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 76.1 | 50.1 | 65.8 | 61.3 |
-| q2 | 32.3 | 41.4 | 12.3 | 24.3 |
-| q3 | 29.3 | 36.2 | 29.5 | 34.8 |
-| q4 | 32.4 | 21.0 | 24.4 | 30.1 |
-| q5 | 40.7 | 49.7 | 32.5 | 34.5 |
-| q6 | 9.9 | 8.7 | 12.5 | 19.4 |
-| q7 | 33.3 | 83.8 | 34.1 | 46.9 |
-| q8 | 28.4 | 30.4 | 30.3 | 29.2 |
-| q9 | 67.4 | 75.9 | 79.7 | 52.6 |
-| q10 | 28.7 | 47.3 | 73.1 | 116.2 |
-| q11 | 16.2 | 11.5 | 9.1 | 7.4 |
-| q12 | 36.5 | 33.2 | 27.7 | 56.0 |
-| q13 | 39.8 | 61.6 | 58.3 | 38.7 |
-| q14 | 18.0 | 11.1 | 18.2 | 21.4 |
-| q15 | 19.7 | 13.1 | 14.7 | 24.5 |
-| q16 | 22.9 | 20.5 | 30.5 | 25.2 |
-| q17 | 15.4 | 83.7 | 27.2 | 33.7 |
-| q18 | 41.6 | 88.2 | 60.5 | 64.6 |
-| q19 | 21.0 | 43.6 | 52.8 | 59.4 |
-| q20 | 26.8 | 43.5 | 24.7 | 68.4 |
-| q21 | 109.8 | 278.8 | 62.3 | 112.1 |
-| q22 | 22.1 | 31.8 | 33.0 | 10.7 |
+| q1 | 58.6 | 46.3 | 56.8 | 56.6 |
+| q2 | 25.1 | 27.0 | 12.0 | 19.7 |
+| q3 | 24.9 | 30.9 | 24.5 | 29.7 |
+| q4 | 28.3 | 16.8 | 22.5 | 29.1 |
+| q5 | 33.2 | 42.1 | 31.3 | 27.9 |
+| q6 | 8.0 | 7.7 | 10.7 | 16.1 |
+| q7 | 26.3 | 61.2 | 31.7 | 41.9 |
+| q8 | 23.3 | 26.1 | 27.8 | 29.2 |
+| q9 | 49.9 | 62.3 | 71.4 | 49.6 |
+| q10 | 24.4 | 36.3 | 63.2 | 91.6 |
+| q11 | 14.4 | 13.7 | 11.1 | 7.5 |
+| q12 | 33.4 | 32.3 | 25.0 | 60.7 |
+| q13 | 40.4 | 54.5 | 65.0 | 36.5 |
+| q14 | 16.6 | 9.2 | 22.7 | 18.3 |
+| q15 | 20.6 | 12.6 | 15.3 | 21.3 |
+| q16 | 20.2 | 15.1 | 29.4 | 21.5 |
+| q17 | 15.0 | 65.0 | 24.5 | 39.2 |
+| q18 | 38.1 | 89.8 | 55.6 | 68.1 |
+| q19 | 23.7 | 40.9 | 41.2 | 50.8 |
+| q20 | 22.0 | 37.5 | 23.3 | 71.8 |
+| q21 | 97.3 | 236.3 | 61.4 | 99.3 |
+| q22 | 15.3 | 23.7 | 27.7 | 9.4 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 768.1 | 29.9 | 1.00x |
-| Polars | 1164.7 | 37.9 | 0.79x |
-| DuckDB | 813.3 | 31.2 | 0.96x |
-| GooseDB | 971.1 | 36.2 | 0.83x |
+| lazy pandas | 659.0 | 25.9 | 1.00x |
+| Polars | 987.4 | 32.3 | 0.80x |
+| DuckDB | 754.3 | 29.4 | 0.88x |
+| GooseDB | 895.8 | 33.3 | 0.78x |
 
 ## Notes
 
@@ -387,6 +387,35 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     values). Checked by running the whole lazy suite with late columns
     made at any row count (6,100 of them) besides the differential
     seeds.
+  - Shared filters hand over rows, 2026-12-20 (this table: 659 / 25.9 ms
+    against Polars 987 / 32.3 and DuckDB 754 / 29.4). q21's `late`
+    lineitem (`l_receiptdate > l_commitdate`, 3.8M of 6M rows) feeds
+    both the join chain and an `n_unique` aggregate; being shared, it
+    could not use the chain's row selection and copied two columns for
+    3.8M rows (about 30 ms on one thread). A shared filter now yields
+    `SelectedArrays` as well (`PhysicalFusedPipeline.shared_selection`):
+    the pipeline engine passes it to a join chain or to an aggregate
+    over one sorted int key, whose pieces each gather their own share
+    of the key and value columns in parallel
+    (`_sorted_key_aggs(rows=)`), and `PhysicalCachedSubplan.execute`
+    gathers the columns once for every other consumer, so an operator
+    that knows nothing about selections still sees plain columns. The
+    filter itself is one pass: `compare_rows` (Cython
+    `compare_count_i8` / `compare_rows_i8`) writes the rows where one
+    int64 / datetime column compares true to another, counted per row
+    slice and then written into one output by all slices (13 -> 7 ms
+    for the mask plus `flatnonzero` it replaces; NaT compares as
+    NumPy's). The two run kernels behind sorted-key aggregates lost
+    their unpredictable branches: `sorted_run_starts_i8` (18 -> 7-11 ms
+    serial on 6M rows) and the short-run path of `runs_nunique_i8`,
+    which reads a fixed window of 8 values and masks those past the
+    run's end (27 -> 17 ms). Alternating A/B of the shared selection
+    alone (30 runs each): q21 89 vs 100 ms median, 81 vs 88 best. q18
+    uses the same run-start kernel (38.1 ms here, 41.6 in the previous
+    table, which is within run-to-run noise). q21 in this benchmark
+    ranged 77-97 ms over three runs. Its critical path is still the
+    filter, then the second aggregate, then the join chain, one after
+    the other.
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k

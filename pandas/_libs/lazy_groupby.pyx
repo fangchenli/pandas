@@ -355,21 +355,44 @@ def runs_nunique_i8(
     cdef int64_t* buf = NULL
     cdef int64_t v
     cdef bint seen, oom = False
+    cdef int64_t w[8]
+    cdef int dup
+    cdef Py_ssize_t length
     with nogil:
         for g in range(n_runs):
             lo = starts[g]
             hi = starts[g + 1] if g + 1 < n_runs else n
+            if hi - lo <= 8 and lo + 8 <= n:
+                # a short run (TPC-H: an order's lines) reads a fixed
+                # window of 8 values and masks those past its end: all
+                # loop bounds are constants, so nothing here mispredicts
+                for i in range(8):
+                    w[i] = vals[lo + i]
+                length = hi - lo
+                d = 1
+                for i in range(1, 4):
+                    dup = 0
+                    for j in range(i):
+                        dup |= <int>(w[j] == w[i])
+                    d += <int>(i < length) & (dup ^ 1)
+                if length > 4:
+                    for i in range(4, 8):
+                        dup = 0
+                        for j in range(i):
+                            dup |= <int>(w[j] == w[i])
+                        d += <int>(i < length) & (dup ^ 1)
+                out[g] = d
+                continue
             if hi - lo <= _RUN_PAIRWISE_MAX:
-                d = 0
-                for i in range(lo, hi):
+                # every earlier value is compared, with no early exit:
+                # the exits mispredicted more than the compares cost
+                d = 1
+                for i in range(lo + 1, hi):
                     v = vals[i]
                     seen = False
                     for j in range(lo, i):
-                        if vals[j] == v:
-                            seen = True
-                            break
-                    if not seen:
-                        d += 1
+                        seen |= vals[j] == v
+                    d += not seen
                 out[g] = d
                 continue
             if hi - lo > cap:
@@ -405,13 +428,13 @@ def sorted_run_starts_i8(const int64_t[::1] keys, int64_t[::1] out):
     with nogil:
         out[0] = 0
         m = 1
+        # no branch on the key change (run lengths are irregular, so it
+        # mispredicted about once per run); ``out[m]`` is always in bounds
+        # as ``m <= i``
         for i in range(1, n):
-            if keys[i] != keys[i - 1]:
-                if keys[i] < keys[i - 1]:
-                    bad = True
-                    break
-                out[m] = i
-                m += 1
+            out[m] = i
+            m += keys[i] != keys[i - 1]
+            bad |= keys[i] < keys[i - 1]
     return -1 if bad else m
 
 

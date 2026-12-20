@@ -517,6 +517,10 @@ class PhysicalFusedPipeline(PhysicalPlan):
     # in place with the kept rows (``SelectedArrays``) and the chain gathers
     # payload columns once, after its joins.
     chain_selection: bool = False
+    # With ``chain_selection`` on a pipeline several consumers share
+    # (inside a ``PhysicalCachedSubplan``): the filter runs here, once,
+    # instead of staying pending for one join chain to narrow.
+    shared_selection: bool = False
 
     @property
     def supports_streaming(self) -> bool:
@@ -562,9 +566,14 @@ class PhysicalFusedPipeline(PhysicalPlan):
             # (row-wise or not, it reads the whole input) is ANDed onto it
             mask = member
             if member is None and len(filters) == 1:
-                from pandas.lazy.physical.range_mask import range_rows
+                from pandas.lazy.physical.range_mask import (
+                    compare_rows,
+                    range_rows,
+                )
 
                 rows = range_rows(input_arrays, filters[0].predicate._ir)
+                if rows is None:
+                    rows = compare_rows(input_arrays, filters[0].predicate._ir)
                 if rows is not None:
                     return rows
             for op in filters:
@@ -584,7 +593,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
             return _flatnonzero(mask) if mask.dtype == bool else mask
 
         columns = {c: input_arrays[c] for c in names}
-        if n >= _CHAIN_PENDING_MIN_ROWS:
+        if n >= _CHAIN_PENDING_MIN_ROWS and not self.shared_selection:
             return SelectedArrays(
                 columns,
                 select=select,
@@ -683,7 +692,10 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     # a lone range predicate. A pipeline that may hand its
                     # mask downstream does so for a dense filter, which
                     # stays a mask.
-                    from pandas.lazy.physical.range_mask import range_rows
+                    from pandas.lazy.physical.range_mask import (
+                        compare_rows,
+                        range_rows,
+                    )
 
                     new_mask = range_rows(
                         current_arrays,
@@ -692,6 +704,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
                         if self.defer_selection
                         else None,
                     )
+                    if new_mask is None and not self.defer_selection:
+                        # one column against another, straight to rows
+                        new_mask = compare_rows(current_arrays, op.predicate._ir)
                 if new_mask is None:
                     new_mask = _conjunctive_mask(
                         current_arrays, op.predicate._ir, schema, rows_ok=rows_ok
