@@ -11,6 +11,8 @@ instead of inside ``types`` — so there is no ``types`` <-> ``ir`` import cycle
 
 from __future__ import annotations
 
+import threading
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -59,8 +61,37 @@ def _scalar_agg_dtype(grouped: LazyDtype) -> LazyDtype:
     return LazyDtype(grouped.category, np.dtype(grouped.numpy_dtype), None, False)
 
 
+# Dtypes of Call nodes inferred during one outermost ``infer_expr_dtype``
+# call, per thread. The helpers below (``_arrow_operand``, ``_na_operand``,
+# ``_operand_dtypes``) each infer a node's operands again, so without it the
+# work doubles or triples per level of nesting (TPC-H q19's predicate:
+# 6,300 inferences and 9 ms for 28 calls). Entries keep their node and
+# schema alive, so an id cannot be reused while the memo exists.
+_INFERRING = threading.local()
+
+
 def infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
     """Infer output dtype of an IR node."""
+    if not isinstance(node, Call):
+        return _infer_expr_dtype(node, schema)
+    memo = getattr(_INFERRING, "memo", None)
+    outermost = memo is None
+    if outermost:
+        memo = _INFERRING.memo = {}
+    try:
+        key = (id(node), id(schema))
+        hit = memo.get(key)
+        if hit is not None:
+            return hit[0]
+        dtype = _infer_call_dtype(node, schema)
+        memo[key] = (dtype, node, schema)
+        return dtype
+    finally:
+        if outermost:
+            _INFERRING.memo = None
+
+
+def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
     if isinstance(node, FieldRef):
         return schema[node.name]
 

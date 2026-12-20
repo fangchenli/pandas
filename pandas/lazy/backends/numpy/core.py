@@ -284,7 +284,58 @@ def numpy_isin(arr: np.ndarray, *, values: list) -> np.ndarray:
     np.ndarray
         Boolean array indicating membership.
     """
-    return np.isin(arr, values)
+    table = _small_int_isin(arr, values)
+    return table if table is not None else np.isin(arr, values)
+
+
+_ISIN_TABLE_MIN_ROWS = 4096
+_ISIN_TABLE_MAX_SPAN = 1 << 16
+
+
+def _small_int_isin(arr: np.ndarray, values) -> np.ndarray | None:
+    """``np.isin`` of an integer column against a few integers close
+    together, through a byte table over their range (one read per row;
+    ``np.isin`` took 1.8 ms for 200K part sizes against 8 values). None
+    for any other input."""
+    if not (
+        isinstance(arr, np.ndarray)
+        and arr.dtype.kind in "iu"
+        and arr.dtype != np.dtype("uint64")
+        and arr.ndim == 1
+        and len(arr) >= _ISIN_TABLE_MIN_ROWS
+        and isinstance(values, (list, tuple))
+        and values
+        and all(type(v) is int for v in values)
+    ):
+        return None
+    lo, hi = min(values), max(values)
+    if hi - lo >= _ISIN_TABLE_MAX_SPAN or lo < -(2**62) or hi > 2**62:
+        return None
+    import threading
+
+    from pandas._libs.lazy_join import dense_member_chunk
+
+    arr = np.ascontiguousarray(arr, dtype=np.int64)
+    table = np.zeros(hi - lo + 1, dtype=np.uint8)
+    table[np.array(values, dtype=np.int64) - lo] = 1
+    n = len(arr)
+    out = np.empty(n, dtype=np.uint8)
+    if n >= 1_000_000 and not threading.current_thread().name.startswith(
+        "lazy-arrow-elementwise"
+    ):
+        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+        pool = _get_elementwise_pool()
+        step = -(-n // pool._max_workers)
+        list(
+            pool.map(
+                lambda s: dense_member_chunk(arr, s, min(s + step, n), lo, table, out),
+                range(0, n, step),
+            )
+        )
+    else:
+        dense_member_chunk(arr, 0, n, lo, table, out)
+    return out.view(bool)
 
 
 # =============================================================================

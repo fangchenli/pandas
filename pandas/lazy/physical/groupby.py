@@ -630,8 +630,13 @@ def _grouped_nunique(gid, valid, vcodes, k, n_groups):
 
         list(_groupby_pool().map(count_piece, range(len(cuts) - 1)))
         return out
-    else:
+    elif _is_sorted(g):
+        # nearly sorted pairs: the stable sort merges their runs
         pairs.sort(kind="stable")
+    else:
+        # scattered groups: equal pairs are interchangeable, so the default
+        # (vectorised) sort serves, ~9x the stable one (q16: 118K pairs)
+        pairs.sort()
     if len(pairs):
         pairs = pairs[np.concatenate(([True], pairs[1:] != pairs[:-1]))]
     return _bincount(pairs // k, n_groups).astype(np.int64)

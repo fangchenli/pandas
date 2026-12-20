@@ -1631,7 +1631,10 @@ def _mark_chain_selections(plan) -> None:
     gathers the join key only and each payload column once, after the
     joins."""
     from pandas.lazy.physical.base import PhysicalMaterialize
-    from pandas.lazy.physical.fused import PhysicalFusedPipeline
+    from pandas.lazy.physical.fused import (
+        PhysicalFusedJoinAgg,
+        PhysicalFusedPipeline,
+    )
     from pandas.lazy.physical.join import PhysicalJoinChain
 
     seen: set[int] = set()
@@ -1651,6 +1654,23 @@ def _mark_chain_selections(plan) -> None:
                     _can_select_for_chain(base)
                 ):
                     base.chain_selection = True
+        elif isinstance(node, PhysicalFusedJoinAgg) and node.targeted:
+            # The fused join-aggregate takes selections too. Its fallback
+            # plan shares these inputs and cannot, so the node gets copies
+            # of its own to mark.
+            for side in ("left", "right"):
+                base = getattr(node, side)
+                wrapper = None
+                if isinstance(base, PhysicalMaterialize):
+                    wrapper, base = base, base.input
+                if isinstance(base, PhysicalFusedPipeline) and (
+                    _can_select_for_chain(base)
+                ):
+                    selecting = dataclasses.replace(base)
+                    selecting.chain_selection = True
+                    if wrapper is not None:
+                        selecting = dataclasses.replace(wrapper, input=selecting)
+                    setattr(node, side, selecting)
 
 
 def _can_defer_selection(fused) -> bool:

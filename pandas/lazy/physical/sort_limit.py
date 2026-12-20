@@ -233,7 +233,32 @@ def multikey_sort_indices(sort_key_arrays: list, descending) -> np.ndarray | pa.
     if n_rows >= ARROW_MULTIKEY_SORT_MIN_ROWS:
         # order codes already encode direction and null placement
         return radix_lexsort(codes, (False,) * len(codes))
+    composite = _composite_key(codes)
+    if composite is not None:
+        return np.argsort(composite, kind="stable")
     return np.lexsort(codes[::-1])
+
+
+def _composite_key(codes: list) -> np.ndarray | None:
+    """Integer order codes of several keys packed into one int64 key, most
+    significant first, so one stable sort replaces a pass per key (q16: a
+    count and three group keys over 18K rows). None when a key is not an
+    signed integer array or the packed range does not fit."""
+    if len(codes) < 2 or not len(codes[0]):
+        return None
+    key = None
+    total = 1
+    for c in codes:
+        if not (isinstance(c, np.ndarray) and c.dtype.kind == "i"):
+            return None  # (uint64 codes need not fit an int64)
+        lo, hi = int(c.min()), int(c.max())
+        span = hi - lo + 1
+        total *= span
+        if total >= 1 << 62:
+            return None
+        part = c.astype(np.int64, copy=False) - lo if lo else c.astype(np.int64)
+        key = part if key is None else key * span + part
+    return key
 
 
 def _distinct_codes(arr) -> np.ndarray:

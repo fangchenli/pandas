@@ -1087,6 +1087,51 @@ class TestStringGroupKeysAsCodes:
         assert out["name"].notna().all()  # null keys are dropped
         assert str(out["name"].dtype) == str(dim["name"].dtype)
 
+    @pytest.mark.parametrize("filtered", ["left", "right", "both"])
+    @pytest.mark.parametrize("reduce", [None, "anti"])
+    @pytest.mark.parametrize("pending", [False, True])
+    def test_filtered_inputs_arrive_as_selections(
+        self, rng, coded, monkeypatch, filtered, reduce, pending
+    ):
+        # a filter under the fused join-aggregate hands over its kept rows;
+        # keys are joined at those rows and columns read from the base
+        from pandas.lazy.physical import (
+            fused,
+            join,
+        )
+
+        monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
+        monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0 if pending else 10**9)
+        selections = []
+        orig = join._selected_rows
+
+        def spy(arrays):
+            rows = orig(arrays)
+            selections.append(rows is not None)
+            return rows
+
+        monkeypatch.setattr(join, "_selected_rows", spy)
+        fact, dim, _, bad = self._frames(rng, "large_string[pyarrow]")
+        left, right = fact.lazy(), dim.lazy()
+        if filtered in ("left", "both"):
+            left = left.filter((col("d") >= 2) & (col("d") < 9) & (col("v") > -1))
+        if filtered in ("right", "both"):
+            right = right.filter(col("size") != 1).select(
+                col("k"), col("name"), col("kind"), col("size")
+            )
+        joined = left.join(right, on="k")
+        if reduce == "anti":
+            joined = joined.join(bad.lazy(), left_on="s", right_on="bad", how="anti")
+        plan = joined.group_by("name", "kind", "size").agg(
+            col("s").n_unique().alias("n"), col("v").sum().alias("t")
+        )
+        out = self._check(plan, ["name", "kind", "size"])
+        assert len(out)
+        assert any(selections)
+        assert len(coded) == 2
+        if filtered != "left":
+            assert coded == [60, 60]  # coded on the unfiltered base
+
     def test_join_feeding_group_by_keeps_strings_an_aggregate_reads(self, rng, coded):
         fact, dim, _, _ = self._frames(rng, "string[pyarrow]")
         plan = (

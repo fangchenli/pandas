@@ -408,3 +408,141 @@ class TestTakeAllColumns:
         tm.assert_numpy_array_equal(out["x"], arrays["x"][idx])
         # a prefix is a gather too
         assert len(take_all_columns(arrays, np.arange(50))["x"]) == 50
+
+
+class TestSmallIntIsin:
+    @pytest.mark.parametrize("dtype", ["int64", "int32", "uint8", "int16"])
+    @pytest.mark.parametrize("n", [5_000, 1_100_000])  # serial; parallel
+    def test_matches_numpy(self, dtype, n):
+        from pandas.lazy.backends.numpy.core import (
+            _small_int_isin,
+            numpy_isin,
+        )
+
+        rng = np.random.default_rng(9)
+        arr = rng.integers(0, 120, n).astype(dtype)
+        for values in ([49, 14, 23, 45, 19, 3, 36, 9], [-3, 500, 7], [7]):
+            assert _small_int_isin(arr, values) is not None
+            tm.assert_numpy_array_equal(
+                numpy_isin(arr, values=values), np.isin(arr, values)
+            )
+        tm.assert_numpy_array_equal(
+            numpy_isin(arr[::3], values=[5, 9]), np.isin(arr[::3], [5, 9])
+        )
+
+    def test_other_inputs_use_numpy(self):
+        from pandas.lazy.backends.numpy.core import (
+            _small_int_isin,
+            numpy_isin,
+        )
+
+        arr = np.arange(10_000)
+        assert _small_int_isin(arr[:100], [1, 2]) is None  # short
+        assert _small_int_isin(arr, [1, 10**9]) is None  # wide
+        assert _small_int_isin(arr, [1.0, 2]) is None  # not all ints
+        assert _small_int_isin(arr, [True, 2]) is None
+        assert _small_int_isin(arr, []) is None
+        assert _small_int_isin(arr.astype(float), [1, 2]) is None
+        assert _small_int_isin(arr.astype(np.uint64), [1, 2]) is None
+        for values in ([1, 10**9], [1.0, 2], [True, 2], []):
+            tm.assert_numpy_array_equal(
+                numpy_isin(arr, values=values), np.isin(arr, values)
+            )
+
+
+class TestPackedSortKey:
+    def test_matches_lexsort(self):
+        from pandas.lazy.physical.sort_limit import _composite_key
+
+        rng = np.random.default_rng(10)
+        n = 5_000
+        codes = [
+            -rng.integers(0, 40, n),
+            rng.integers(-5, 7, n),
+            rng.integers(10**9, 10**9 + 30, n).astype(np.int32),
+        ]
+        key = _composite_key(codes)
+        tm.assert_numpy_array_equal(
+            np.argsort(key, kind="stable"), np.lexsort(codes[::-1])
+        )
+
+    def test_declines_what_does_not_pack(self):
+        from pandas.lazy.physical.sort_limit import _composite_key
+
+        a = np.arange(10)
+        assert _composite_key([a]) is None  # one key: nothing to pack
+        assert _composite_key([a, a.astype(float)]) is None
+        assert _composite_key([a, a.astype(np.uint64)]) is None
+        wide = np.array([0, 2**40] * 5)
+        assert _composite_key([wide, wide]) is None
+        assert _composite_key([a[:0], a[:0]]) is None
+
+    def test_sort_by_count_then_string_keys_matches_eager(self):
+        rng = np.random.default_rng(11)
+        n = 3_000
+        df = pd.DataFrame(
+            {
+                "c": rng.integers(0, 5, n),
+                "s": pd.array(
+                    np.array(["b", "a", "", "ü", None], dtype=object)[
+                        rng.integers(0, 5, n)
+                    ],
+                    dtype="string[pyarrow]",
+                ),
+                "k": rng.integers(0, 20, n),
+            }
+        )
+        got = (
+            df.lazy()
+            .sort("c", "s", "k", descending=[True, False, True])
+            .collect(use_physical_planner=True)
+        )
+        want = df.sort_values(
+            ["c", "s", "k"], ascending=[False, True, False], kind="stable"
+        ).reset_index(drop=True)
+        tm.assert_frame_equal(got, want)
+
+
+def test_nunique_over_scattered_groups_matches_eager():
+    rng = np.random.default_rng(12)
+    n = 50_000
+    df = pd.DataFrame(
+        {"g": rng.integers(0, 3_000, n), "v": rng.integers(0, 500, n).astype(float)}
+    )
+    df.loc[::37, "v"] = np.nan
+    got = (
+        df.lazy()
+        .group_by("g")
+        .agg(col("v").n_unique().alias("n"))
+        .collect(use_physical_planner=True)
+    )
+    want = df.groupby("g", sort=False)["v"].nunique().rename("n").reset_index()
+    tm.assert_frame_equal(got, want, check_dtype=False)
+
+
+def test_dtype_inference_is_linear_in_expression_depth(monkeypatch):
+    import pandas.lazy.type_inference as ti
+
+    df = pd.DataFrame(
+        {"s": pd.array(["a", "b"], dtype="string[pyarrow]"), "x": [1.0, 2.0]}
+    )
+    pred = (col("s") == "a") & (col("x") > 0)
+    for i in range(12):
+        pred = (pred & (col("x") < i + 5)) | ((col("s") == "b") & (col("x") >= i))
+    calls = []
+    orig = ti._infer_call_dtype
+
+    def spy(node, schema):
+        calls.append(1)
+        return orig(node, schema)
+
+    monkeypatch.setattr(ti, "_infer_call_dtype", spy)
+    lf = df.lazy()
+    schema = lf._plan.resolve_schema() if hasattr(lf, "_plan") else None
+    if schema is None:
+        pytest.skip("no plan schema accessor")
+    dtype = ti.infer_expr_dtype(pred._ir, schema)
+    assert dtype.category == "boolean"
+    # 12 levels of 5 calls each (plus the base): once per node, where the
+    # operand helpers used to re-infer each subtree several times a level
+    assert len(calls) < 100

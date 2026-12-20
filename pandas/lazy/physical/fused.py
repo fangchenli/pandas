@@ -1413,11 +1413,25 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         shared = {rn for ln, rn in key_pairs if ln == rn}
         if (set(left_cols) & set(right_cols)) - shared:
             return None  # overlapping payload names would need suffixing
+        # An input may be a filter's unfiltered columns plus its kept rows
+        # (``SelectedArrays``): join the keys at those rows, then address
+        # the base columns, so nothing is gathered by the filter and a
+        # string key's codes come from the base column (q16: brand and
+        # type of the 30K parts kept out of 200K).
+        from pandas.lazy.physical.join import _selected_rows
+
+        left_rows = _selected_rows(left_arrays)
+        right_rows = _selected_rows(right_arrays)
+        if left_rows is not None:
+            lk64 = lk64[left_rows]
+        if right_rows is not None:
+            rk64 = rk64[right_rows]
 
         needed = self._needed_columns()
         if any(c not in left_cols and c not in right_cols for c in needed):
             return None
 
+        from pandas.lazy.backends.arrow.codes import column_codes
         from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
 
         if len(rk64) <= 4 * len(lk64):
@@ -1432,6 +1446,11 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             if res is None:
                 return None
             right_idx, left_idx = res
+
+        if left_rows is not None:
+            left_idx = left_rows[left_idx]
+        if right_rows is not None:
+            right_idx = right_rows[right_idx]
 
         if self.reducer_join is not None:
             if reducer_arrays is None:
@@ -1456,7 +1475,10 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             arr = (left_cols, right_cols)[side][c]
             idx = (left_idx, right_idx)[side]
             coded = None
-            if c in codable and len(idx) >= max(_CODE_KEYS_MIN_ROWS, len(arr) // 2):
+            if c in codable and (
+                len(idx) >= max(_CODE_KEYS_MIN_ROWS, len(arr) // 2)
+                or column_codes(arr, peek=True) is not None
+            ):
                 coded = string_codes(arr)
             if coded is None:
                 plain[side][c] = arr
