@@ -18,6 +18,8 @@ observable.
 
 from __future__ import annotations
 
+import itertools
+
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -276,6 +278,154 @@ def _sparse_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
     )
 
 
+# Hash tables of this many keys are built by several threads.
+_PARALLEL_HASH_BUILD_MIN_KEYS = 100_000
+# The slot array is cut into regions of about this many slots (their keys
+# and slots stay in a core's cache while it fills them), at least
+# _HASH_REGIONS_PER_THREAD per thread.
+_HASH_REGION_SLOTS = 1 << 15
+_HASH_REGIONS_PER_THREAD = 4
+_HASH_MAX_REGIONS = 1 << 14
+
+
+def _run_tasks(tasks: list) -> list:
+    """Run zero-argument ``tasks`` side by side: on the scheduler's idle
+    workers from inside a run, else on the join pool."""
+    from pandas.lazy.engine.morsel.scheduler import on_worker
+
+    if len(tasks) < 2:
+        return [task() for task in tasks]
+    if on_worker():
+        return fork(tasks)
+    from pandas.lazy.backends.numpy.join import _join_pool
+
+    return list(_join_pool().map(lambda task: task(), tasks))
+
+
+def _hash_build(keys: np.ndarray):
+    """``build_join_table_i8(keys)`` across threads: ``(slots, counts,
+    offsets, group_rows)``, the last three None for keys that do not
+    repeat (a slot then holds its key's row)."""
+    from pandas._libs import lazy_join as lj
+
+    n = len(keys)
+    n_threads = worker_count()
+    if n < _PARALLEL_HASH_BUILD_MIN_KEYS or n_threads < 2:
+        slots, _, counts, offsets, group_rows = lj.build_join_table_i8(keys)
+        if len(counts) == n:
+            return slots, None, None, None
+        return slots, counts, offsets, group_rows
+    m = 8
+    while m < 2 * n:
+        m <<= 1
+    regions = 1
+    while regions < _HASH_MAX_REGIONS and (
+        regions < n_threads * _HASH_REGIONS_PER_THREAD
+        or m // regions > _HASH_REGION_SLOTS
+    ):
+        regions <<= 1
+    regions = min(regions, m)
+    width = m // regions
+    shift = width.bit_length() - 1
+    mask = m - 1
+    step = -(-n // n_threads)
+    starts = list(range(0, n, step))
+    counted = np.zeros((len(starts), regions), dtype=np.int64)
+    _run_tasks(
+        [
+            lambda i=i, a=a: lj.region_counts(
+                keys, a, min(n, a + step), mask, shift, counted[i]
+            )
+            for i, a in enumerate(starts)
+        ]
+    )
+    sizes = counted.sum(axis=0)
+    firsts = np.zeros(regions + 1, dtype=np.int64)
+    np.cumsum(sizes, out=firsts[1:])
+    # a region lists its rows chunk after chunk: in row order
+    at = np.ascontiguousarray(firsts[None, :-1] + np.cumsum(counted, axis=0) - counted)
+    rows = np.empty(n, dtype=np.int64)
+    listed = np.empty(n, dtype=np.int64)
+    _run_tasks(
+        [
+            lambda i=i, a=a: lj.region_scatter(
+                keys, a, min(n, a + step), mask, shift, at[i], rows, listed
+            )
+            for i, a in enumerate(starts)
+        ]
+    )
+    # a task: neighbouring regions holding about an equal share of the rows
+    share = -(-n // (n_threads * _HASH_REGIONS_PER_THREAD))
+    cuts = [0]
+    for r in range(1, regions):
+        if firsts[r] - firsts[cuts[-1]] >= share:
+            cuts.append(r)
+    cuts.append(regions)
+    spans = list(itertools.pairwise(cuts))
+
+    slots = np.empty(2 * m, dtype=np.int64)
+    spill = np.empty(n, dtype=np.int64)
+    placed = np.empty(regions, dtype=np.int64)
+    repeats = np.empty(regions, dtype=np.int64)
+    spilled = np.empty(regions, dtype=np.int64)
+    _run_tasks(
+        [
+            lambda a=a, b=b: lj.region_insert(
+                listed,
+                rows,
+                firsts,
+                a,
+                b,
+                width,
+                slots,
+                spill,
+                placed,
+                repeats,
+                spilled,
+            )
+            for a, b in spans
+        ]
+    )
+    with_spill = np.flatnonzero(spilled).tolist()
+    n_groups = int(placed.sum())
+    for r in with_spill:
+        a = int(firsts[r])
+        n_groups += lj.spill_insert(listed, rows, spill, a, a + int(spilled[r]), slots)
+    if n_groups == n:
+        return slots, None, None, None
+    bases = np.cumsum(placed) - placed
+    gid = np.empty(n, dtype=np.int64)
+    counts = np.empty(n_groups, dtype=np.int64)
+    _run_tasks(
+        [
+            lambda a=a, b=b: lj.region_group(
+                listed, firsts, a, b, width, bases, slots, gid, counts
+            )
+            for a, b in spans
+        ]
+    )
+    base = int(placed.sum())
+    for r in with_spill:
+        a = int(firsts[r])
+        base = lj.spill_group(
+            listed, spill, a, a + int(spilled[r]), base, slots, gid, counts
+        )
+    offsets = np.empty(n_groups + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    cursor = offsets[:-1].copy()
+    group_rows = np.empty(n, dtype=np.int64)
+    _run_tasks(
+        [
+            lambda a=a, b=b: lj.region_fill(
+                rows, gid, int(firsts[a]), int(firsts[b]), cursor, group_rows
+            )
+            for a, b in spans
+        ]
+    )
+    return slots, counts, offsets, group_rows
+
+
 # A build side nothing reads a column of is a filter on its keys: its lookup
 # is a byte per key slot (``Lookup(member=True)``), a quarter of a position
 # array to write and to probe.
@@ -355,8 +505,6 @@ class Lookup:
     def __init__(self, keys: np.ndarray, member: bool = False) -> None:
         # ``member``: the probes only ask whether a key is present (they
         # get no build rows back)
-        from pandas._libs.lazy_join import build_join_table_i8
-
         from pandas.lazy.backends.numpy import join as nj
 
         self.n = n = len(keys)
@@ -404,9 +552,9 @@ class Lookup:
                 self.kmin = kmin
                 return
             nj._give_pos(scratch)
-        slots, _, counts, offsets, group_rows = build_join_table_i8(keys)
+        slots, counts, offsets, group_rows = _hash_build(keys)
         self.slots = slots
-        if len(counts) == n:
+        if counts is None:
             self.kind = "unique"
             return
         self.kind = "multi"

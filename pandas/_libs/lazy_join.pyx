@@ -245,6 +245,276 @@ def build_join_table_i8(const int64_t[::1] keys):
 
 
 # ---------------------------------------------------------------------------
+# The hash table built by several threads (same table as build_join_table_i8).
+#
+# The slot array is cut into equal regions; a key belongs to the region of
+# its home slot. The rows and their keys are first listed region by region
+# (a counting sort, in row order within a region), then the regions are
+# filled side by side: no two threads write the same slots, and a region's
+# keys and slots fit a core's cache. A key whose probe run would leave its
+# region is set aside ("spilled") and inserted afterwards by one thread
+# with the usual wrap-around probing; with the table at most half full
+# that is a handful of keys per region boundary.
+#
+# The first pass writes each key's first row into its slot and counts the
+# repeats. With none, the table is done (group id == row, as the serial
+# build numbers them). Otherwise a second pass numbers the groups (a
+# region's groups from its base, known from the first pass; the spilled
+# ones after them) and a third writes the rows into their groups' slices.
+# Places in the region-ordered listing are called positions below.
+# ---------------------------------------------------------------------------
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def region_counts(
+    const int64_t[::1] keys,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    uint64_t mask,
+    int shift,
+    int64_t[::1] counts,
+):
+    """Add to ``counts`` how many of ``keys[lo:hi]`` have their home slot in
+    each region (``(hash & mask) >> shift``)."""
+    cdef Py_ssize_t i
+    with nogil:
+        for i in range(lo, hi):
+            counts[(_hash(keys[i]) & mask) >> shift] += 1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def region_scatter(
+    const int64_t[::1] keys,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    uint64_t mask,
+    int shift,
+    int64_t[::1] at,
+    int64_t[::1] rows,
+    int64_t[::1] listed,
+):
+    """Write each row of ``lo:hi`` and its key to the next free position of
+    its region (``at``, moved on as the rows are placed)."""
+    cdef Py_ssize_t i, r, j
+    with nogil:
+        for i in range(lo, hi):
+            r = (_hash(keys[i]) & mask) >> shift
+            j = at[r]
+            at[r] = j + 1
+            rows[j] = i
+            listed[j] = keys[i]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def region_insert(
+    const int64_t[::1] listed,
+    const int64_t[::1] rows,
+    const int64_t[::1] firsts,
+    Py_ssize_t r0,
+    Py_ssize_t r1,
+    Py_ssize_t width,
+    int64_t[::1] slots,
+    int64_t[::1] spill,
+    int64_t[::1] placed,
+    int64_t[::1] repeats,
+    int64_t[::1] spilled,
+):
+    """Fill the regions ``r0:r1`` (region ``r``: the slots ``r * width`` to
+    ``(r + 1) * width``, cleared here, and the positions ``firsts[r] :
+    firsts[r + 1]``). A slot gets its key's first row. A position whose
+    probe run reaches the region's end is written to ``spill`` from
+    ``firsts[r]`` instead. Per region: the keys ``placed``, the rows that
+    repeated a placed key, and the positions ``spilled``."""
+    cdef uint64_t mask = <uint64_t>(slots.shape[0] // 2 - 1)
+    cdef Py_ssize_t i, j, r, a, last_slot, n_placed, n_repeats, n_spill
+    cdef int64_t key
+    with nogil:
+        for r in range(r0, r1):
+            last_slot = (r + 1) * width
+            for j in range(2 * r * width, 2 * last_slot):
+                slots[j] = -1
+            a = firsts[r]
+            n_placed = 0
+            n_repeats = 0
+            n_spill = 0
+            for i in range(a, firsts[r + 1]):
+                key = listed[i]
+                j = <Py_ssize_t>(_hash(key) & mask)
+                while True:
+                    if j == last_slot:
+                        spill[a + n_spill] = i
+                        n_spill += 1
+                        break
+                    if slots[2 * j + 1] == -1:
+                        slots[2 * j] = key
+                        slots[2 * j + 1] = rows[i]
+                        n_placed += 1
+                        break
+                    if slots[2 * j] == key:
+                        n_repeats += 1
+                        break
+                    j += 1
+            placed[r] = n_placed
+            repeats[r] = n_repeats
+            spilled[r] = n_spill
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def spill_insert(
+    const int64_t[::1] listed,
+    const int64_t[::1] rows,
+    const int64_t[::1] spill,
+    Py_ssize_t a,
+    Py_ssize_t b,
+    int64_t[::1] slots,
+):
+    """Insert the set-aside positions ``spill[a:b]`` with wrap-around
+    probing (one thread, after every region is filled). Returns the keys
+    placed (the rest repeated one)."""
+    cdef uint64_t mask = <uint64_t>(slots.shape[0] // 2 - 1)
+    cdef Py_ssize_t i, j, k, n_placed = 0
+    cdef int64_t key
+    with nogil:
+        for k in range(a, b):
+            i = spill[k]
+            key = listed[i]
+            j = <Py_ssize_t>(_hash(key) & mask)
+            while True:
+                if slots[2 * j + 1] == -1:
+                    slots[2 * j] = key
+                    slots[2 * j + 1] = rows[i]
+                    n_placed += 1
+                    break
+                if slots[2 * j] == key:
+                    break
+                j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+    return n_placed
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def region_group(
+    const int64_t[::1] listed,
+    const int64_t[::1] firsts,
+    Py_ssize_t r0,
+    Py_ssize_t r1,
+    Py_ssize_t width,
+    const int64_t[::1] bases,
+    int64_t[::1] slots,
+    int64_t[::1] gid,
+    int64_t[::1] counts,
+):
+    """Number the groups of the regions ``r0:r1`` in row order from
+    ``bases[r]``: ``gid[position]``, the group sizes in ``counts`` and the
+    group id in the key's slot. Spilled positions are left out."""
+    cdef uint64_t mask = <uint64_t>(slots.shape[0] // 2 - 1)
+    cdef Py_ssize_t i, j, r, last_slot
+    cdef int64_t key, v, g, next_gid
+    with nogil:
+        for r in range(r0, r1):
+            last_slot = (r + 1) * width
+            next_gid = bases[r]
+            for i in range(firsts[r], firsts[r + 1]):
+                key = listed[i]
+                j = <Py_ssize_t>(_hash(key) & mask)
+                v = -1
+                while j < last_slot:
+                    # a key placed in this region has no empty slot before
+                    # it; one that is not found was spilled
+                    v = slots[2 * j + 1]
+                    if v == -1 or slots[2 * j] == key:
+                        break
+                    j += 1
+                if j == last_slot or v == -1:
+                    continue
+                if v >= 0:
+                    # the first row with the key: until the region is done
+                    # its slot holds the group id as -(id + 2)
+                    g = next_gid
+                    next_gid += 1
+                    slots[2 * j + 1] = -(g + 2)
+                    counts[g] = 1
+                else:
+                    g = -(v + 2)
+                    counts[g] += 1
+                gid[i] = g
+            for j in range(r * width, last_slot):
+                v = slots[2 * j + 1]
+                if v < -1:
+                    slots[2 * j + 1] = -(v + 2)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def spill_group(
+    const int64_t[::1] listed,
+    const int64_t[::1] spill,
+    Py_ssize_t a,
+    Py_ssize_t b,
+    int64_t base,
+    int64_t[::1] slots,
+    int64_t[::1] gid,
+    int64_t[::1] counts,
+):
+    """``region_group`` for the set-aside positions ``spill[a:b]`` (one
+    thread, after the regions). Returns the next free group id."""
+    cdef uint64_t mask = <uint64_t>(slots.shape[0] // 2 - 1)
+    cdef Py_ssize_t i, j, k
+    cdef int64_t key, v, g
+    with nogil:
+        for k in range(a, b):
+            i = spill[k]
+            key = listed[i]
+            j = <Py_ssize_t>(_hash(key) & mask)
+            while slots[2 * j] != key or slots[2 * j + 1] == -1:
+                j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+            v = slots[2 * j + 1]
+            if v >= 0:
+                g = base
+                base += 1
+                slots[2 * j + 1] = -(g + 2)
+                counts[g] = 1
+            else:
+                g = -(v + 2)
+                counts[g] += 1
+            gid[i] = g
+        for k in range(a, b):
+            key = listed[spill[k]]
+            j = <Py_ssize_t>(_hash(key) & mask)
+            while slots[2 * j] != key or slots[2 * j + 1] == -1:
+                j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+            v = slots[2 * j + 1]
+            if v < -1:
+                slots[2 * j + 1] = -(v + 2)
+    return base
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def region_fill(
+    const int64_t[::1] rows,
+    const int64_t[::1] gid,
+    Py_ssize_t a,
+    Py_ssize_t b,
+    int64_t[::1] cursor,
+    int64_t[::1] group_rows,
+):
+    """Write the rows at the positions ``a:b`` (whole regions) into their
+    groups' slices of ``group_rows`` in row order. ``cursor[g]`` is where
+    group ``g``'s next row goes (its offset to begin with). A group's rows
+    are all in one region, so no other thread writes its slice or cursor."""
+    cdef Py_ssize_t i
+    cdef int64_t g
+    with nogil:
+        for i in range(a, b):
+            g = gid[i]
+            group_rows[cursor[g]] = rows[i]
+            cursor[g] += 1
+
+
+# ---------------------------------------------------------------------------
 # Radix partition for the partitioned parallel hash join.
 #
 # A monolithic hash join on a large key set is single-threaded on the build and

@@ -453,6 +453,10 @@ def forced(monkeypatch):
     monkeypatch.setattr(jointree, "get_morsel_size", lambda: 37)
     monkeypatch.setattr(jointree, "_PARALLEL_COLLECT_MIN_ROWS", 0)
     monkeypatch.setattr(jointree, "_PARALLEL_SPARSE_MIN_KEYS", 0)
+    monkeypatch.setattr(jointree, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
+    monkeypatch.setattr(jointree, "_HASH_REGION_SLOTS", 16)
+    monkeypatch.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
+    monkeypatch.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
     monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
     monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0)
     runs = []
@@ -1506,3 +1510,61 @@ class TestRankOrder:
             np.asarray(order, dtype=np.int64),
             np.lexsort(columns[::-1]).astype(np.int64),
         )
+
+
+class TestParallelHashBuild:
+    """The hash table built region by region is the serial build's."""
+
+    @staticmethod
+    def _matches(table, key):
+        slots, counts, offsets, group_rows = table
+        mask = len(slots) // 2 - 1
+        h = (int(key) & (2**64 - 1)) * 0x9E3779B97F4A7C15 & (2**64 - 1)
+        h ^= h >> 32
+        j = h & mask
+        while True:
+            g = slots[2 * j + 1]
+            if g == -1:
+                return ()
+            if slots[2 * j] == key:
+                if counts is None:
+                    return (int(g),)
+                return tuple(group_rows[offsets[g] : offsets[g] + counts[g]].tolist())
+            j = (j + 1) & mask
+
+    @pytest.mark.parametrize("n", [1, 2, 10, 1000, 20_000])
+    @pytest.mark.parametrize(
+        "kind", ["unique", "repeats", "few_keys", "one_key", "around_minus_one"]
+    )
+    @pytest.mark.parametrize("region_slots", [8, 64, 1 << 15])
+    @pytest.mark.parametrize("threads", [2, 4])
+    def test_same_lookups_as_serial(self, n, kind, region_slots, threads, monkeypatch):
+        from pandas._libs import lazy_join
+
+        from pandas.lazy.engine.morsel import jointree
+
+        monkeypatch.setattr(jointree, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
+        monkeypatch.setattr(jointree, "_HASH_REGION_SLOTS", region_slots)
+        rng = np.random.default_rng(n + region_slots)
+        if kind == "unique":
+            keys = rng.permutation(n * 7)[:n].astype(np.int64) * 3 - n
+        elif kind == "repeats":
+            keys = rng.integers(0, max(1, n // 3), n)
+        elif kind == "few_keys":
+            keys = rng.integers(0, 5, n) * 10**12
+        elif kind == "one_key":
+            keys = np.full(n, -1, dtype=np.int64)
+        else:
+            keys = rng.integers(-3, 3, n)
+        keys = np.ascontiguousarray(keys, dtype=np.int64)
+        with pd.option_context("compute.lazy.threads", threads):
+            built = jointree._hash_build(keys)
+        slots, _, counts, offsets, group_rows = lazy_join.build_join_table_i8(keys)
+        serial = (slots, counts, offsets, group_rows)
+        assert (built[1] is None) == (len(counts) == n)
+        if built[1] is not None:
+            assert len(built[1]) == len(counts)
+            assert int(built[1].sum()) == n
+        probes = np.concatenate([keys[:500], keys[-500:], np.arange(-4, 5)])
+        for key in np.unique(probes).tolist():
+            assert self._matches(built, key) == self._matches(serial, key)
