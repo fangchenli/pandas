@@ -31,7 +31,9 @@ from pandas.compat._optional import import_optional_dependency
 from pandas.lazy.cost import get_morsel_size
 from pandas.lazy.engine.morsel.scheduler import (
     MorselPipeline,
+    fork,
     run_pipelines,
+    worker_count,
 )
 
 if TYPE_CHECKING:
@@ -224,8 +226,7 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
     costs more than scattering a short build side into it."""
     from pandas._libs.lazy_join import dense_build_range_i8
 
-    from pandas.lazy.backends.numpy.join import _join_pool
-    from pandas.lazy.engine.morsel.scheduler import worker_count
+    from pandas.lazy.engine.morsel.scheduler import on_worker
 
     span = len(pos)
     n_threads = worker_count()
@@ -233,10 +234,91 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
         return not dense_build_range_i8(keys, kmin, 0, span, pos)
     bounds = np.linspace(0, span, n_threads + 1).astype(np.int64)
     ranges = [(int(bounds[i]), int(bounds[i + 1])) for i in range(n_threads)]
-    dups = _join_pool().map(
-        lambda r: dense_build_range_i8(keys, kmin, r[0], r[1], pos), ranges
+    if on_worker():
+        dups = fork(
+            [
+                lambda r=r: dense_build_range_i8(keys, kmin, r[0], r[1], pos)
+                for r in ranges
+            ]
+        )
+    else:
+        from pandas.lazy.backends.numpy.join import _join_pool
+
+        dups = list(
+            _join_pool().map(
+                lambda r: dense_build_range_i8(keys, kmin, r[0], r[1], pos), ranges
+            )
+        )
+    return not any(dups)
+
+
+# Sparse builds of this many keys are shared by the workers.
+_PARALLEL_SPARSE_MIN_KEYS = 50_000
+
+
+def _sparse_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
+    n_tasks = worker_count()
+    if len(keys) < _PARALLEL_SPARSE_MIN_KEYS or n_tasks == 1:
+        return lm.sparse_build(keys, kmin, pos)
+    bounds = np.linspace(0, len(pos), n_tasks + 1).astype(np.int64)
+    return all(
+        fork(
+            [
+                lambda a=int(bounds[i]), b=int(bounds[i + 1]): lm.sparse_build(
+                    keys, kmin, pos, a, b
+                )
+                for i in range(n_tasks)
+            ]
+        )
     )
-    return not any(list(dups))
+
+
+# Outputs this long are put together by several workers.
+_PARALLEL_COLLECT_MIN_ROWS = 100_000
+
+
+def _collect(parts: list, tasks: list, through=None, source=None):
+    """The concatenation of ``parts`` (arrays, or ``(lo, hi)`` for a row
+    range), each row mapped through the index array ``through`` when
+    given; with ``source``, a range stands for that slice of ``source``
+    and arrays are its values already.
+
+    Small results are made here. A long one is returned unfilled and the
+    callables that fill it are added to ``tasks``, so workers share the
+    copying and the first touch of its pages."""
+    sizes = [p[1] - p[0] if isinstance(p, tuple) else len(p) for p in parts]
+    total = sum(sizes)
+    given = through if through is not None else source
+    out = np.empty(total, dtype=np.intp if given is None else given.dtype)
+    n_tasks = worker_count() if total >= _PARALLEL_COLLECT_MIN_ROWS else 1
+
+    def fill(first: int, last: int, start: int) -> None:
+        for part, size in zip(parts[first:last], sizes[first:last], strict=True):
+            dest = out[start : start + size]
+            if isinstance(part, tuple):
+                if given is None:
+                    dest[:] = np.arange(part[0], part[1], dtype=np.intp)
+                else:
+                    dest[:] = given[part[0] : part[1]]
+            elif through is None:
+                dest[:] = part
+            else:
+                np.take(through, part, out=dest, mode="clip")
+            start += size
+
+    if n_tasks == 1:
+        fill(0, len(parts), 0)
+        return out
+    target = -(-total // n_tasks)
+    first = start = acc = 0
+    for i, size in enumerate(sizes):
+        acc += size
+        if acc >= target or i == len(sizes) - 1:
+            tasks.append(lambda a=first, b=i + 1, c=start: fill(a, b, c))
+            first = i + 1
+            start += acc
+            acc = 0
+    return out
 
 
 class Lookup:
@@ -264,7 +346,7 @@ class Lookup:
             pos = scratch[:span]
             if span >= _SPARSE_MIN_SPAN and span >= _SPARSE_MIN_SPAN_PER_ROW * n:
                 # few keys for the span: skip clearing the array
-                if lm.sparse_build(keys, kmin, pos):
+                if _sparse_build(keys, kmin, pos):
                     self.kind = "sparse"
                     self._scratch = scratch
                     self.pos = pos
@@ -555,9 +637,15 @@ class TablePipeline(MorselPipeline):
         )
         return np.flatnonzero(mask)
 
-    def finalize(self, states: list) -> None:
-        from pandas.lazy.physical.join import _parallel_index
+    def flush(self, st: _State) -> None:
+        if st.pending:
+            pending = st.pending
+            st.pending = []
+            st.pending_rows = 0
+            self._evaluate(pending, st.computed)
 
+    def finalize(self, states: list) -> None:
+        tasks: list = []
         pieces = sorted((p for st in states for p in st.pieces), key=lambda p: p[0])
         identity = self.rows is None and all(p[3] is None for p in pieces)
         total = sum((p[2] - p[1]) if p[3] is None else len(p[3]) for p in pieces)
@@ -571,11 +659,8 @@ class TablePipeline(MorselPipeline):
             elif not pieces:
                 own = np.empty(0, dtype=np.intp)
             else:
-                own = np.concatenate(
-                    [
-                        np.arange(p[1], p[2], dtype=np.intp) if p[3] is None else p[3]
-                        for p in pieces
-                    ]
+                own = _collect(
+                    [(p[1], p[2]) if p[3] is None else p[3] for p in pieces], tasks
                 )
             indices[self.base] = own
         for edge in self.edges:
@@ -589,14 +674,30 @@ class TablePipeline(MorselPipeline):
             if not below:
                 continue
             parts = [r for p in pieces for e, r in p[4] if e is edge]
-            ref = np.concatenate(parts) if parts else np.empty(0, dtype=np.intp)
+            ref = None
             for b, idx in below.items():
-                indices[b] = ref if idx is None else _parallel_index(idx, ref)
+                if idx is not None:
+                    indices[b] = _collect(parts, tasks, through=idx)
+                else:
+                    if ref is None:
+                        ref = _collect(parts, tasks)
+                    indices[b] = ref
         self.indices = indices
         if self.project is not None:
-            self._concat_computed(states)
+            tasks.extend(self._concat_computed(states))
+        cols = None
+        if self.build_keys is not None and not whole and pieces:
+            cols = [
+                _collect(
+                    [(p[1], p[2]) if p[5] is None else p[5][i] for p in pieces],
+                    tasks,
+                    source=k,
+                )
+                for i, k in enumerate(self.build_keys)
+            ]
+        fork(tasks)
         if self.build_keys is not None:
-            self._build(whole, pieces)
+            self._build(whole, pieces, cols)
 
     def _evaluate(self, pending: list, out: list) -> None:
         """Evaluate the projection over the morsels ``pending`` (``(seq,
@@ -648,7 +749,7 @@ class TablePipeline(MorselPipeline):
                     break
         return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
-    def _concat_computed(self, states: list) -> None:
+    def _concat_computed(self, states: list) -> list:
         from pandas.lazy.engine.morsel.project import concat_pieces
 
         plan, columns = self.project
@@ -659,22 +760,18 @@ class TablePipeline(MorselPipeline):
             # no row survived: typed empty columns
             local = {name: arr[:0] for name, arr, _ in columns}
             done = [(0, plan.evaluate(local, 0))]
-        self.projected = {
-            name: concat_pieces([c[1][name] for c in done]) for name in plan.computed
-        }
+        self.projected = projected = {}
 
-    def _build(self, whole: bool, pieces: list) -> None:
+        def column(name: str) -> None:
+            projected[name] = concat_pieces([c[1][name] for c in done])
+
+        return [lambda name=name: column(name) for name in plan.computed]
+
+    def _build(self, whole: bool, pieces: list, cols) -> None:
         if whole:
             cols = self.build_keys
         elif not pieces:
             cols = [k[:0] for k in self.build_keys]
-        else:
-            cols = [
-                np.concatenate(
-                    [k[p[1] : p[2]] if p[5] is None else p[5][i] for p in pieces]
-                )
-                for i, k in enumerate(self.build_keys)
-            ]
         if len(cols) == 1:
             self.lookup = Lookup(np.ascontiguousarray(cols[0], dtype=np.int64))
             return

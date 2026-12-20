@@ -106,6 +106,66 @@ class TestScheduler:
         scheduler.run_pipelines(again, n_threads)
         assert again.total == 4950
 
+    @pytest.mark.parametrize("n_threads", [1, 4])
+    def test_fork_in_finalize(self, n_threads):
+        threads = set()
+
+        class Forking(_Sum):
+            def finalize(self, states):
+                super().finalize(states)
+
+                def task(i):
+                    threads.add(threading.current_thread().name)
+                    return i * i
+
+                self.squares = scheduler.fork([lambda i=i: task(i) for i in range(40)])
+
+        p = Forking(np.arange(500), size=7)
+        scheduler.run_pipelines(p, n_threads)
+        assert p.total == np.arange(500).sum()
+        assert p.squares == [i * i for i in range(40)]
+        assert all(name.startswith(scheduler.WORKER_PREFIX) for name in threads) or (
+            n_threads == 1
+        )
+
+    def test_fork_outside_a_run_is_inline(self):
+        assert scheduler.fork([lambda: 1, lambda: 2]) == [1, 2]
+
+    @pytest.mark.parametrize("n_threads", [1, 4])
+    def test_fork_error_propagates(self, n_threads):
+        class Forking(_Sum):
+            def finalize(self, states):
+                def bad():
+                    raise ValueError("boom in task")
+
+                scheduler.fork([lambda: 1, bad, lambda: 3])
+
+        with pytest.raises(ValueError, match="boom in task"):
+            scheduler.run_pipelines(Forking(np.arange(50), size=5), n_threads)
+        again = _Sum(np.arange(100))
+        scheduler.run_pipelines(again, n_threads)
+        assert again.total == 4950
+
+    @pytest.mark.parametrize("n_threads", [1, 4])
+    def test_flush_runs_before_finalize(self, n_threads):
+        class Flushing(_Sum):
+            flushed = 0
+            flushed_at_finalize = None
+
+            def flush(self, state):
+                Flushing.flushed += 1
+
+            def finalize(self, states):
+                Flushing.flushed_at_finalize = Flushing.flushed
+                super().finalize(states)
+
+        p = Flushing(np.arange(300), size=7)
+        scheduler.run_pipelines(p, n_threads)
+        assert p.total == np.arange(300).sum()
+        # at least the worker that ran the last morsel flushed its state
+        assert Flushing.flushed_at_finalize >= 1
+        assert Flushing.flushed_at_finalize == Flushing.flushed
+
     def test_workers_are_named_and_nested_runs_stay_inline(self):
         inner_threads = []
 
@@ -346,6 +406,8 @@ def forced(monkeypatch):
 
     monkeypatch.setattr(jointree, "_MIN_ROWS", 0)
     monkeypatch.setattr(jointree, "get_morsel_size", lambda: 37)
+    monkeypatch.setattr(jointree, "_PARALLEL_COLLECT_MIN_ROWS", 0)
+    monkeypatch.setattr(jointree, "_PARALLEL_SPARSE_MIN_KEYS", 0)
     monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
     monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0)
     runs = []

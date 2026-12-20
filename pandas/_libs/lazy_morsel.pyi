@@ -85,6 +85,8 @@ def sparse_build(
     keys: np.ndarray,  # const int64_t[::1]
     kmin: int,
     pos: np.ndarray,  # int32_t[::1]
+    slot_lo: int = ...,
+    slot_hi: int = ...,
 ) -> bool: ...
 def probe_sparse(
     keys: np.ndarray,  # const int64_t[::1]

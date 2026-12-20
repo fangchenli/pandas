@@ -386,19 +386,27 @@ def sparse_build(
     const int64_t[::1] keys,
     int64_t kmin,
     int32_t[::1] pos,
+    int64_t slot_lo=0,
+    int64_t slot_hi=-1,
 ):
     """``pos[key - kmin] = row`` into a position array that is NOT cleared
     first: a slot is trusted only when the row it names has that key (see
     ``probe_sparse``), so whatever the array held before is harmless.
     Clearing costs more than the build when the keys are few for their
-    span. Returns False on a repeated key."""
+    span. Returns False on a repeated key. With ``slot_lo:slot_hi`` only
+    the keys of that slot range are placed, so threads can share a build
+    by ranges (equal keys always meet in one range)."""
     cdef Py_ssize_t i, n = keys.shape[0]
     cdef uint64_t k
     cdef uint64_t r
+    cdef uint64_t first = <uint64_t>slot_lo
+    cdef uint64_t last = <uint64_t>(pos.shape[0] if slot_hi < 0 else slot_hi)
     cdef bint dup = False
     cdef PyThreadState* save = _release(n)
     for i in range(n):
         k = <uint64_t>(keys[i] - kmin)
+        if k < first or k >= last:
+            continue
         r = <uint64_t>pos[k]
         # a row already placed in this build with the same key
         if r < <uint64_t>i and keys[r] == keys[i]:

@@ -75,9 +75,41 @@ class MorselPipeline:
         ``seq``) and hand the result to the sink's part in ``state``."""
         raise NotImplementedError
 
+    def flush(self, state: Any) -> None:
+        """Runs on a worker, with its own state, when it finds the source
+        exhausted after a morsel: work the state still holds back (a
+        partial batch) is done here, by several workers at once, not in
+        ``finalize``. Not every state is flushed: a worker that moved on
+        before the last morsel was claimed never comes back."""
+
     def finalize(self, states: list) -> None:
         """Runs once, on one thread, after the last morsel: merge the
-        workers' states into the pipeline's result."""
+        workers' states into the pipeline's result. Independent parts of
+        the merge go through ``fork`` to use the idle workers."""
+
+
+class _Group:
+    """The tasks of one ``fork`` call."""
+
+    __slots__ = ("error", "remaining", "results")
+
+    def __init__(self, n: int) -> None:
+        self.remaining = n
+        self.results: list = [None] * n
+        self.error: BaseException | None = None
+
+
+_current = threading.local()
+
+
+def fork(tasks: list) -> list:
+    """Run the zero-argument callables ``tasks`` and return their results
+    in order. Inside a scheduler run the idle workers take them (the
+    caller works too); elsewhere they run one after the other."""
+    run = getattr(_current, "run", None)
+    if run is None or len(tasks) < 2:
+        return [task() for task in tasks]
+    return run.fork(tasks)
 
 
 class _Node:
@@ -109,6 +141,48 @@ class _Run:
         self.ready: list[_Node] = []
         self.error: BaseException | None = None
         self.done = False
+        self.tasks: list = []
+        self.inline = False
+
+    def fork(self, tasks: list) -> list:
+        if self.inline:
+            return [task() for task in tasks]
+        group = _Group(len(tasks))
+        with self.cond:
+            self.tasks.extend(
+                (group, i, task) for i, task in enumerate(reversed(tasks))
+            )
+            self.cond.notify_all()
+        while True:
+            with self.cond:
+                while True:
+                    if self.tasks:
+                        item = self.tasks.pop()
+                        break
+                    if group.remaining == 0 or self.error is not None:
+                        item = None
+                        break
+                    self.cond.wait()
+            if item is None:
+                break
+            self._run_task(item)
+        if group.error is not None:
+            raise group.error
+        if self.error is not None:
+            raise self.error
+        return group.results[::-1]
+
+    def _run_task(self, item) -> None:
+        group, i, task = item
+        try:
+            group.results[i] = task()
+        except BaseException as exc:
+            if group.error is None:
+                group.error = exc
+        finally:
+            with self.cond:
+                group.remaining -= 1
+                self.cond.notify_all()
 
     def activate(self, node: _Node) -> None:
         """Prepare a node whose dependencies are done and make its morsels
@@ -149,12 +223,24 @@ class _Run:
             self.cond.notify_all()
 
     def work(self) -> None:
+        previous = getattr(_current, "run", None)
+        _current.run = self
+        try:
+            self._work()
+        finally:
+            _current.run = previous
+
+    def _work(self) -> None:
         ident = threading.get_ident()
         while True:
+            task = None
             with self.cond:
                 while True:
                     if self.error is not None or self.done:
                         return
+                    if self.tasks:
+                        task = self.tasks.pop()
+                        break
                     node = None
                     for cand in self.ready:
                         if cand.cursor < cand.n_morsels:
@@ -166,6 +252,9 @@ class _Run:
                         node.in_flight += 1
                         break
                     self.cond.wait()
+            if task is not None:
+                self._run_task(task)
+                continue
             try:
                 pipeline = node.pipeline
                 state = node.states.get(ident)
@@ -174,6 +263,9 @@ class _Run:
                 size = max(1, int(pipeline.morsel_size))
                 lo = seq * size
                 pipeline.run_morsel(state, seq, lo, min(lo + size, pipeline.n_rows))
+                if node.cursor >= node.n_morsels:
+                    # no morsel left to claim: this state is complete
+                    pipeline.flush(state)
                 with self.cond:
                     node.in_flight -= 1
                     last = (
@@ -215,6 +307,7 @@ def run_pipelines(root: MorselPipeline, n_threads: int | None = None) -> None:
         n_threads = worker_count()
     if n_threads <= 1 or on_worker():
         # nested or single-threaded: this thread is the only worker
+        run.inline = True
         run.work()
     else:
         pool = _pool()
