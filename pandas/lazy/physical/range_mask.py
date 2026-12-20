@@ -83,7 +83,14 @@ def as_range(node: Any) -> tuple[str, Any, Any] | None:
     return a[0], lo, hi
 
 
-def pair_ranges(parts: list[Any]) -> list:
+def _range_bound(node: Any) -> tuple[str, bool, bool, Any]:
+    """``_bound`` of a node known to be one side of a range."""
+    bound = _bound(node)
+    assert bound is not None
+    return bound
+
+
+def pair_ranges(parts: list[Any]) -> list[Any]:
     """Conjuncts with a column's lone lower bound and lone upper bound
     joined into one ``and_`` node (at the position of the first), so the
     pair is evaluated as a range."""
@@ -98,7 +105,7 @@ def pair_ranges(parts: list[Any]) -> list:
         if len(idxs) != 2:
             continue
         i, j = idxs
-        if _bound(parts[i])[1] == _bound(parts[j])[1]:
+        if _range_bound(parts[i])[1] == _range_bound(parts[j])[1]:
             continue  # two bounds on the same side
         out[i] = Call("and_", (parts[i], parts[j]))
         drop.add(j)
@@ -133,7 +140,7 @@ def merge_range_union(node: Any) -> Any:
         if rng is None or (column is not None and rng[0] != column):
             return node
         column = rng[0]
-        lo, hi = _bound(rng[1]), _bound(rng[2])
+        lo, hi = _range_bound(rng[1]), _range_bound(rng[2])
         if not (_is_number(lo[3]) and _is_number(hi[3])):
             return node
         if lo[3] != lo[3] or hi[3] != hi[3]:  # NaN bound
@@ -198,7 +205,7 @@ def _range_spec(arrays: ArrayDict, node: Any) -> Any:
     arr = arrays.get(rng[0])
     if not (isinstance(arr, np.ndarray) and arr.ndim == 1 and arr.flags.c_contiguous):
         return None
-    lo, hi = _bound(rng[1]), _bound(rng[2])
+    lo, hi = _range_bound(rng[1]), _range_bound(rng[2])
     if arr.dtype == np.int64 or arr.dtype.kind == "M":
         if arr.dtype.kind == "M":
             unit = np.datetime_data(arr.dtype)[0]
@@ -207,6 +214,8 @@ def _range_spec(arrays: ArrayDict, node: Any) -> Any:
             if lo_i is None or hi_i is None:
                 return None
             bounds = _int_bounds((lo_i, lo[2]), (hi_i, hi[2]))
+            if bounds is None:
+                return None
             # NaT is the smallest int64 and must stay False
             bounds = (max(bounds[0], _I64_MIN + 1), bounds[1])
             vals = arr.view(np.int64)
@@ -245,7 +254,7 @@ def range_mask(arrays: ArrayDict, node: Any) -> np.ndarray | None:
         range_mask_i8,
     )
 
-    fn = range_mask_i8 if spec[0] == "i8" else range_mask_f8
+    fn: Any = range_mask_i8 if spec[0] == "i8" else range_mask_f8
     params = spec[2:]
 
     def kernel(out: Any, start: Any, end: Any) -> None:
@@ -299,6 +308,7 @@ def range_rows(
                 sample < spec[3] if spec[5] else sample <= spec[3]
             )
         if codes is not None:
+            assert table is not None
             hit &= table[codes[:: n // 4096]]
         if np.count_nonzero(hit) > max_fraction * len(sample):
             return None
@@ -311,6 +321,7 @@ def range_rows(
     )
 
     params = spec[2:]
+    fn: Any
     if codes is not None:
         fn = range_code_rows_i8 if spec[0] == "i8" else range_code_rows_f8
         params = (*params, codes, np.ascontiguousarray(table).view(np.uint8))
@@ -394,7 +405,14 @@ def compare_rows(arrays: ArrayDict, node: Any) -> np.ndarray | None:
     list(
         run(
             lambda j: compare_rows_i8(
-                av, bv, starts[j], min(starts[j] + step, n), op, nat, out, offsets[j]
+                av,
+                bv,
+                starts[j],
+                min(starts[j] + step, n),
+                op,
+                nat,
+                out,
+                int(offsets[j]),
             ),
             range(len(starts)),
         )

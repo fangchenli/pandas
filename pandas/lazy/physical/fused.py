@@ -1485,8 +1485,8 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
 
         rj = self.reducer_join
         assert rj is not None
-        lname = (rj.on or rj.left_on)[0]
-        rname = (rj.on or rj.right_on)[0]
+        lname = (rj.on or rj.left_on or ())[0]
+        rname = (rj.on or rj.right_on or ())[0]
         present = reducer_arrays.get(rname)
         key = None
         for cols, idx in cols_idx:

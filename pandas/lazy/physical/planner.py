@@ -406,7 +406,7 @@ class PhysicalPlanner:
             isinstance(node, PhysicalHashJoin)
             and node.how in ("semi", "anti")
             and self._join_keys_integer(node)
-            and len(node.on or node.left_on) == 1
+            and len(node.on or node.left_on or ()) == 1
         ):
             inner = node.left
             if isinstance(inner, PhysicalMaterialize):
@@ -827,7 +827,7 @@ class PhysicalPlanner:
 
         # Collect the chain of fuseable operations
         operations: list[FusedOperation] = []
-        current = plan
+        current: PhysicalPlan = plan
         base_input = None
 
         while True:
@@ -1118,7 +1118,9 @@ def _mark_deferred_key_gathers(plan: Any) -> None:
         if not (isinstance(node, PhysicalHashAggregate) and node.dependent_keys):
             continue
         mat = node.input
-        proj = mat.input if isinstance(mat, PhysicalMaterialize) else None
+        if not isinstance(mat, PhysicalMaterialize):
+            continue
+        proj = mat.input
         deps = set(node.dependent_keys)
         if isinstance(proj, PhysicalJoinChain):
             # no projection in between
@@ -1128,7 +1130,9 @@ def _mark_deferred_key_gathers(plan: Any) -> None:
                 )
                 node.deferred_keys = True
             continue
-        chain = proj.input if isinstance(proj, PhysicalProject) else None
+        if not isinstance(proj, PhysicalProject):
+            continue
+        chain = proj.input
         if not isinstance(chain, PhysicalJoinChain) or chain.deferred:
             continue
         passthrough = {
@@ -1208,6 +1212,7 @@ def _mark_coded_key_gathers(plan: Any) -> None:
         mat = node.input
         below = mat.input if isinstance(mat, PhysicalMaterialize) else None
         projections: list[Any] = []  # top-down
+        chain: PhysicalPlan | None
         if isinstance(below, PhysicalProject):
             projections, chain = [below.exprs], below.input
         elif isinstance(below, PhysicalFusedPipeline):
@@ -1231,14 +1236,15 @@ def _mark_coded_key_gathers(plan: Any) -> None:
             blocked |= get_referenced_columns(chain.prefilter)
         pairs = []
         for e in node.group_by:
+            assert isinstance(e._ir, FieldRef)
             key = e._ir.name
             if key in read_by_aggs:
                 continue
             src: str | None = key
             for exprs in projections:
-                src = source_of(src, exprs)
                 if src is None:
                     break
+                src = source_of(src, exprs)
             if src is not None and src in chain_names and src not in blocked:
                 pairs.append((key, src))
         if len({src for _, src in pairs}) != len(pairs) or not pairs:
@@ -1293,7 +1299,7 @@ def _mark_chain_partials(plan: Any) -> None:
     for node in nodes:
         if not isinstance(node, PhysicalHashAggregate):
             continue
-        consumer = node.input
+        consumer: Any = node.input
         while isinstance(consumer, PhysicalMaterialize):
             if parents.get(id(consumer), 0) != 1:
                 break
@@ -1393,10 +1399,11 @@ def _mark_chain_selections(plan: Any) -> None:
                 if isinstance(base, PhysicalFusedPipeline) and (
                     _can_select_for_chain(base)
                 ):
-                    selecting = dataclasses.replace(base)
-                    selecting.chain_selection = True
+                    marked = dataclasses.replace(base)
+                    marked.chain_selection = True
+                    selecting: PhysicalPlan = marked
                     if wrapper is not None:
-                        selecting = dataclasses.replace(wrapper, input=selecting)
+                        selecting = dataclasses.replace(wrapper, input=marked)
                     setattr(node, side, selecting)
 
 

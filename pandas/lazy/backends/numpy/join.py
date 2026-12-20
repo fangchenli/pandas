@@ -9,7 +9,10 @@ Uses vectorized factorize-based composite key creation for performance.
 from __future__ import annotations
 
 import threading
-from typing import Any
+from typing import (
+    Any,
+    overload,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -854,6 +857,24 @@ def key_member_mask(
         )
     )
     return out.view(bool)
+
+
+@overload
+def inner_join_indexers_i8(
+    left_keys: np.ndarray,
+    right_keys: np.ndarray,
+    max_hit_fraction: None = None,
+    info: dict[Any, Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+@overload
+def inner_join_indexers_i8(
+    left_keys: np.ndarray,
+    right_keys: np.ndarray,
+    max_hit_fraction: float | None,
+    info: dict[Any, Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None: ...
 
 
 def inner_join_indexers_i8(

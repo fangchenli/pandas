@@ -123,7 +123,7 @@ def _bound_test(source: ArrayDict, part: Any) -> Any:
 _RANK = {"empty": 0, "i8": 1, "f8": 1, "code": 2, "expr": 3}
 
 
-def compile_tests(source: ArrayDict, irs: list[Any], schema: Any) -> list | None:
+def compile_tests(source: ArrayDict, irs: list[Any], schema: Any) -> list[Any] | None:
     """The filters ``irs`` (all must hold) as tests a morsel can run on its
     selection, cheapest first; None when some conjunct needs whole columns
     (a non-row-wise expression, a string column without codes)."""
@@ -187,7 +187,8 @@ def _run_test(test: Any, sel: Any, lo: int, n: int, out: Any) -> int:
     if kind == "i8":
         return lm.range_sel_i8(test[1], sel, lo, n, test[2], test[3], out)
     if kind == "f8":
-        return lm.range_sel_f8(test[1], sel, lo, n, *test[2:], out)
+        a, b, a_strict, b_strict = test[2:]
+        return lm.range_sel_f8(test[1], sel, lo, n, a, b, a_strict, b_strict, out)
     if kind == "code":
         return lm.code_sel(test[1], test[2], sel, lo, n, out)
     if kind == "empty":
@@ -285,7 +286,7 @@ _HASH_REGIONS_PER_THREAD = 4
 _HASH_MAX_REGIONS = 1 << 14
 
 
-def _run_tasks(tasks: list[Any]) -> list:
+def _run_tasks(tasks: list[Any]) -> list[Any]:
     """Run zero-argument ``tasks`` side by side: on the scheduler's idle
     workers from inside a run, else on the join pool."""
     from pandas.lazy.engine.morsel.scheduler import on_worker
@@ -434,7 +435,7 @@ _PARALLEL_COLLECT_MIN_ROWS = 100_000
 
 
 def _collect(
-    parts: list[Any], tasks: list, through: Any = None, source: Any = None
+    parts: list[Any], tasks: list[Any], through: Any = None, source: Any = None
 ) -> Any:
     """The concatenation of ``parts`` (arrays, or ``(lo, hi)`` for a row
     range), each row mapped through the index array ``through`` when
@@ -690,6 +691,7 @@ class _Edge:
 
     def rate(self) -> float:
         lookup = self.child.lookup
+        assert lookup is not None
         if not lookup.unique:
             # fan-out probes decide the order of the output rows, so they
             # keep their planned order (after every filtering probe)
@@ -815,6 +817,7 @@ class TablePipeline(MorselPipeline):
                 edges = sorted(edges, key=_Edge.rate)
             for edge in edges:
                 lookup = edge.child.lookup
+                assert lookup is not None
                 if n > st.cap:
                     st.grow(n)
                     buf = None
@@ -822,7 +825,9 @@ class TablePipeline(MorselPipeline):
                 packed = edge.child.pack
                 while True:
                     if packed is not None:
-                        lm.pack2(*edge.keys, sel, lo, n, *packed, st.keys)
+                        k1, k2 = edge.keys
+                        lo1, span1, lo2, span2 = packed
+                        lm.pack2(k1, k2, sel, lo, n, lo1, span1, lo2, span2, st.keys)
                         m = lookup.probe(st.keys, None, 0, n, out, st.pos, st.right)
                     else:
                         m = lookup.probe(
@@ -915,6 +920,7 @@ class TablePipeline(MorselPipeline):
         from pandas.lazy.backends.array_eval import ArrayEvaluator
         from pandas.lazy.backends.convert import selection_to_numpy
 
+        assert self.post is not None
         ir, schema, columns = self.post
         local = self._local_columns(columns, sel, lo, n, refs)
         mask = selection_to_numpy(
@@ -1001,12 +1007,13 @@ class TablePipeline(MorselPipeline):
         if self.build_keys is not None:
             self._build(whole, pieces, cols)
 
-    def _evaluate(self, pending: list[Any], out: list) -> None:
+    def _evaluate(self, pending: list[Any], out: list[Any]) -> None:
         """Evaluate the projection over the morsels ``pending`` (``(seq,
         rows, lo, sel, refs)``) at once; append each morsel's share of the
         result to ``out`` as ``(seq, columns)``."""
         if not pending:
             return
+        assert self.project is not None
         plan, columns = self.project
         total = sum(p[1] for p in pending)
         local = {}
@@ -1061,6 +1068,7 @@ class TablePipeline(MorselPipeline):
 
     def _ranks(self, pending: list[Any], total: int) -> np.ndarray:
         """The rank (see ``rank``) of each live row of ``pending``."""
+        assert self.rank is not None
         bases, radices = self.rank
         rank = np.zeros(total, dtype=np.int64)
         for base, radix in zip(bases, radices, strict=True):
@@ -1092,9 +1100,10 @@ class TablePipeline(MorselPipeline):
                     break
         return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
-    def _concat_computed(self, states: list[Any]) -> list:
+    def _concat_computed(self, states: list[Any]) -> list[Any]:
         from pandas.lazy.engine.morsel.project import concat_pieces
 
+        assert self.project is not None
         plan, columns = self.project
         done = [c for st in states for c in st.computed]
         self._evaluate([p for st in states for p in st.pending], done)
@@ -1124,6 +1133,7 @@ class TablePipeline(MorselPipeline):
         return [lambda name=name: column(name) for name in names]
 
     def _build(self, whole: bool, pieces: list[Any], cols: Any) -> None:
+        assert self.build_keys is not None
         if whole:
             cols = self.build_keys
         elif not pieces:
@@ -1221,7 +1231,8 @@ def plan_chain(steps: Any, base_arrays: list[Any]) -> tuple[Any, ...] | None:
             owner = col_map.get(ln)
             if owner is None:
                 return None
-            la, ra = datas[owner].get(ln), right.get(rn)
+            la: Any = datas[owner].get(ln)
+            ra: Any = right.get(rn)
             if not (_int_key(la) and _int_key(ra)):
                 return None
             if ln == rn and la.dtype != ra.dtype:
@@ -1516,7 +1527,7 @@ def _columns_order(columns: list[Any]) -> np.ndarray:
             break
         lead += 1
     lead = max(lead, 1)
-    rank = _fuse(columns[:lead]) if lead > 1 else columns[0]
+    rank: Any = _fuse(columns[:lead]) if lead > 1 else columns[0]
     rest_total = 1
     for span in spans[lead:]:
         rest_total *= span
@@ -1528,6 +1539,7 @@ def _restore_order(top: TablePipeline, bases: Any, radices: Any, reduced: bool) 
     """Put ``top``'s result (row indices and projected columns) in the
     order of the joins as written."""
     if reduced:
+        assert top.projected is not None
         rank = top.projected.pop(_ROW_RANK)
         n = len(rank)
     else:
@@ -1565,7 +1577,7 @@ def _restore_order(top: TablePipeline, bases: Any, radices: Any, reduced: bool) 
     if top.projected is not None:
         for name, arr in top.projected.items():
             jobs.append((top.projected, name, arr))
-    taken = []
+    taken: list[Any] = []
 
     def take(job: Any) -> None:
         into, key, arr = job

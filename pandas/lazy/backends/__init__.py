@@ -157,7 +157,7 @@ def dispatch_kernel(
     backend: Literal["arrow", "numpy"],
     *args: Any,
     **kwargs: Any,
-) -> ArrayLike:
+) -> Any:
     """
     Dispatch to the appropriate kernel implementation.
 

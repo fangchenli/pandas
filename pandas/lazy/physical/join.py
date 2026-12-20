@@ -116,7 +116,7 @@ def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
     return out
 
 
-def _parallel_take_many(jobs: list[Any]) -> list:
+def _parallel_take_many(jobs: list[Any]) -> list[Any]:
     """``[arr[idx] for arr, idx in jobs]`` as ONE batch of pool tasks.
 
     Chain steps re-index every base and the final gather takes every
@@ -147,7 +147,7 @@ def _parallel_take_many(jobs: list[Any]) -> list:
     pool = _get_elementwise_pool()
     piece = 262_144
     outs: list[Any] = []
-    tasks = []
+    tasks: list[tuple[Any, ...]] = []
     for j, (arr, idx) in enumerate(jobs):
         if isinstance(arr, np.ndarray) and isinstance(idx, np.ndarray):
             out = np.empty(len(idx), dtype=arr.dtype)
@@ -621,7 +621,7 @@ def take_all_columns(
         pool = _get_elementwise_pool()
         n_pieces = min(pool._max_workers, n_idx // (_SPLIT_STRING_TAKE_MIN_ROWS // 2))
         step = -(-n_idx // n_pieces)
-        tasks = []
+        tasks: list[tuple[Any, ...]] = []
         chunked = set()
         for name, arr in items:
             if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
@@ -812,6 +812,7 @@ class PhysicalHashJoin(PhysicalPlan):
             and self.how == "inner"
             and equi
         ):
+            assert context._spill_config is not None
             budget = context._spill_config.operator_budget_mb * 1024 * 1024
             in_memory_bytes = get_arrays_bytes(left_arrays) + get_arrays_bytes(
                 right_arrays
@@ -1078,8 +1079,8 @@ class PhysicalHashJoin(PhysicalPlan):
             keys = list(self.on)
             right_keys = keys
         else:
-            keys = list(self.left_on)
-            right_keys = list(self.right_on)
+            keys = list(self.left_on or ())
+            right_keys = list(self.right_on or ())
 
         join_type = "inner" if self.how == "inner" else "left outer"
         result = left_table.join(
@@ -1196,7 +1197,7 @@ class PhysicalHashJoin(PhysicalPlan):
         """
         if self.how != "inner":
             return None
-        right_get = right_arrays.get
+        right_get: Any = right_arrays.get
         if right_rows is not None:
 
             def right_get(name: Any) -> Any:
@@ -1354,7 +1355,7 @@ class PhysicalHashJoin(PhysicalPlan):
             left_idx = left_build[order]
             right_idx = right_probe[order]
 
-        out: ArrayDict = {}
+        out = {}
         raw_update(out, take_all_columns(left_cols, left_idx))
         right_gather = {n: a for n, a in right_cols.items() if n not in shared}
         raw_update(out, take_all_columns(right_gather, right_idx))
@@ -1472,7 +1473,7 @@ class PhysicalHashJoin(PhysicalPlan):
             return self._reorder_columns(fast)
 
         def to_frame(arrays: ArrayDict) -> DataFrame:
-            cols = {}
+            cols: dict[str, Any] = {}
             for name, arr in arrays.items():
                 if is_index_col(name):
                     continue
@@ -1503,16 +1504,16 @@ class PhysicalHashJoin(PhysicalPlan):
                 left_df,
                 right_df,
                 on=list(self.on),
-                how=self.how,
+                how=self.how,  # type: ignore[arg-type]
                 suffixes=self.suffix,
             )
         else:
             merged = pd.merge(
                 left_df,
                 right_df,
-                left_on=list(self.left_on),
-                right_on=list(self.right_on),
-                how=self.how,
+                left_on=list(self.left_on) if self.left_on else None,
+                right_on=list(self.right_on) if self.right_on else None,
+                how=self.how,  # type: ignore[arg-type]
                 suffixes=self.suffix,
             )
         out, _, _ = dataframe_to_arrays(merged)
@@ -1690,6 +1691,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
         # Determine number of partitions based on data size and memory budget
         spill_config = context._spill_config
+        assert spill_config is not None
         operator_budget = spill_config.operator_budget_mb * 1024 * 1024
 
         # Estimate size of left + right data
@@ -1776,7 +1778,7 @@ class PhysicalHashJoin(PhysicalPlan):
             on=self.on,
             left_on=self.left_on,
             right_on=self.right_on,
-            how=self.how,
+            how=self.how,  # type: ignore[arg-type]
             suffix=self.suffix,
             schema=self.schema,
         )
@@ -1800,7 +1802,7 @@ class PhysicalHashJoin(PhysicalPlan):
             result_df = left_df.merge(
                 right_df,
                 on=list(self.on),
-                how=self.how,
+                how=self.how,  # type: ignore[arg-type]
                 suffixes=self.suffix,
             )
         else:
@@ -1808,7 +1810,7 @@ class PhysicalHashJoin(PhysicalPlan):
                 right_df,
                 left_on=list(self.left_on) if self.left_on else None,
                 right_on=list(self.right_on) if self.right_on else None,
-                how=self.how,
+                how=self.how,  # type: ignore[arg-type]
                 suffixes=self.suffix,
             )
 
@@ -2053,10 +2055,12 @@ class PhysicalJoinChain(PhysicalPlan):
                 # Runtime-ineligible step: materialize and continue eagerly.
                 acc = comp.gather()
                 comp = None
+            assert acc is not None
             acc = step._join_arrays(context, acc, materialized(right))
 
         if comp is not None:
             return self._finish(context, comp)
+        assert acc is not None
         for d in self.deferred:
             if d in acc:
                 context.deferred_columns[d] = (acc.pop(d), None)

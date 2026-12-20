@@ -92,7 +92,7 @@ class _Group:
 _current = threading.local()
 
 
-def fork(tasks: list[Any]) -> list:
+def fork(tasks: list[Any]) -> list[Any]:
     """Run the zero-argument callables ``tasks`` and return their results
     in order. Inside a scheduler run the idle workers take them (the
     caller works too); elsewhere they run one after the other."""
@@ -134,7 +134,7 @@ class _Run:
         self.tasks: list[Any] = []
         self.inline = False
 
-    def fork(self, tasks: list[Any]) -> list:
+    def fork(self, tasks: list[Any]) -> list[Any]:
         if self.inline:
             return [task() for task in tasks]
         group = _Group(len(tasks))
@@ -188,9 +188,10 @@ class _Run:
                     self.cond.notify_all()
                 return
             pipeline.finalize([])
-            node = self._finished(node)
-            if node is None:
+            parent = self._finished(node)
+            if parent is None:
                 return
+            node = parent
 
     def _finished(self, node: _Node) -> _Node | None:
         """Record a finalized node; return its parent when that is now
@@ -245,6 +246,7 @@ class _Run:
             if task is not None:
                 self._run_task(task)
                 continue
+            assert node is not None
             try:
                 pipeline = node.pipeline
                 state = node.states.get(ident)

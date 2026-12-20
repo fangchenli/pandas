@@ -198,8 +198,8 @@ def _hash_key_int64(chunked: Any) -> Any:
             return None
         k = t.byte_width // 8  # 2 for decimal128, 4 for decimal256
         raw = np.frombuffer(bufs[1], dtype=np.int64, count=len(chunked) * k)
-        raw = raw.reshape(len(chunked), k)
-        return [np.ascontiguousarray(raw[:, j]) for j in range(k)]
+        limbs = raw.reshape(len(chunked), k)
+        return [np.ascontiguousarray(limbs[:, j]) for j in range(k)]
     return None
 
 
@@ -846,6 +846,7 @@ def _first_appearance_remap(raw: Any, space: Any) -> Any:
     remap[present[order]] = np.arange(len(present), dtype=np.int64)
     if all_valid:
         return remap[raw], len(present)
+    assert valid is not None
     return np.where(valid, remap[np.where(valid, raw, 0)], -1), len(present)
 
 
@@ -1218,7 +1219,7 @@ def _sorted_key_aggs(
         kmin, kmax = int(key[rows[0]]), int(key[rows[-1]])
     if kmax < kmin:
         return None
-    spans = {}  # n_unique columns (ordered set)
+    spans: dict[Any, Any] = {}  # n_unique columns (ordered set)
     reduce_cols = set()  # columns read by sum / min / max / mean
     for _, in_col, func in agg_specs:
         v = input_arrays.get(in_col)
@@ -1316,7 +1317,7 @@ def _sorted_key_aggs(
             if not (k[1:] >= k[:-1]).all():
                 return None
             starts = np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
-        res = {"__size__": np.diff(np.append(starts, hi - lo))}
+        res: dict[Any, np.ndarray] = {"__size__": np.diff(np.append(starts, hi - lo))}
         for c in spans:
             # distinct values per run, pairwise within short runs (Cython)
             counts = np.empty(len(starts), dtype=np.int64)
@@ -1540,7 +1541,8 @@ def _coded_grouped_arrays(
 
     nuniques: dict[str, np.ndarray] = {}
     for col, v in distinct.items():
-        res = _grouped_nunique(gid, valid, *_dense_value_codes(v), n_groups)
+        vcodes, n_values = _dense_value_codes(v)
+        res = _grouped_nunique(gid, valid, vcodes, n_values, n_groups)
         if res is None:
             return None
         nuniques[col] = res
@@ -1646,7 +1648,7 @@ def _rebatch_fixed(batches: Any, block_rows: int = 2_000_000) -> Iterator[Any]:
         for name in names:
             parts = [b[name] for b in buf]
             if isinstance(parts[0], (pa.Array, pa.ChunkedArray)):
-                chunks = []
+                chunks: list[Any] = []
                 for p in parts:
                     chunks.extend(p.chunks if isinstance(p, pa.ChunkedArray) else [p])
                 merged[name] = pa.chunked_array(chunks)
@@ -2478,7 +2480,8 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         values: ArrayDict = {}
         for out_name, col_name, _ in distinct:
-            res = _grouped_nunique(gid, valid, *value_codes[col_name], n_groups)
+            vcodes, n_values = value_codes[col_name]
+            res = _grouped_nunique(gid, valid, vcodes, n_values, n_groups)
             if res is None:
                 return self._execute_arrow_table_groupby(
                     input_arrays, group_cols, agg_specs, context

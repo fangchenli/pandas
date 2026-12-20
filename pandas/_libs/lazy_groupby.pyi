@@ -69,7 +69,7 @@ def dense_count_chunk(
     lo: int,
     hi: int,
     kmin: int,
-    selection: np.ndarray,
+    selection: np.ndarray | None,
     counts: np.ndarray,
     order: np.ndarray,
 ) -> int: ...
@@ -94,7 +94,7 @@ def dense_order_keep(
 def dense_count_order(
     keys: np.ndarray,
     kmin: int,
-    selection: np.ndarray,
+    selection: np.ndarray | None,
     counts: np.ndarray,
     order: np.ndarray,
 ) -> int: ...
