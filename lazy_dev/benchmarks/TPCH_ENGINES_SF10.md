@@ -382,3 +382,56 @@ about 52 ms, does nothing for q21, whose arrays are above the 32 MB cap).
   pool for large buffers, is the next step; both are larger changes.
 - q3 (98 vs 74): the join chain. q2, q4, q5, q15, q11 as listed above.
 - One compiled call per morsel, as its own project.
+
+## q21: the filter on the distinct count runs inside the aggregate (2026-12-20)
+
+Same host as the round above, a new pod, `NUMPY_MADVISE_HUGEPAGE=0` again
+for every engine. (The host had recovered by then: with the advice on,
+q21 read 133 / 138 ms best / median at 16 threads, 54K page faults.)
+
+q21 groups all of lineitem, and its late rows, by order and counts
+distinct suppliers, only to keep the orders with more than one supplier
+and with exactly one late supplier. Each aggregate wrote a row, a key and
+a count for every one of 15M orders; the filter above then copied the
+kept ones, and the join read nothing but the key.
+
+Now the planner moves a filter that compares an `n_unique` with an
+integer into the aggregate below it (`PhysicalHashAggregate.having`,
+switch `planner._GROUP_FILTERS`). Over one sorted int64 key the aggregate
+finds each run, counts its distinct values and tests the count in one
+pass (`runs_nunique_keep_i8`), writing only the groups that pass. When
+the aggregate builds a side of a join chain that reads only its key
+(`keys_only`), it writes the keys alone. Any other shape (unsorted key,
+other value types, Arrow storage) computes the aggregate as before and
+filters its result.
+
+### Lazy pandas alone at `86cf1421f8`, the change off and on in one session
+
+Best / median of 9 runs, ms, all 22 queries in order.
+
+| | 8 threads off | on | 16 threads off | on |
+|---|---:|---:|---:|---:|
+| q21 | 223 / 235 | 163 / 176 | 203 / 211 | 133 / 150 |
+| q21 system time | 706 | 311 | 738 | 240 |
+| q21 page faults | 349,697 | 131,129 | 378,599 | 127,266 |
+| total, 22 queries (best) | 1638 | 1566 | 1544 | 1480 |
+
+No other query's plan has this shape, so the rest move only by noise.
+
+### Four engines at `86cf1421f8` (best of 3, 22/22 valid)
+
+| engine | 8 threads total | geomean | 16 threads total | geomean |
+|---|---:|---:|---:|---:|
+| lazy pandas | 1717.8 | 68.0 | 1671.1 | 67.1 |
+| Polars | 4448.2 | 121.6 | 3440.8 | 97.1 |
+| DuckDB | 2251.4 | 80.1 | 1725.8 | 61.9 |
+| GooseDB | 4506.4 | 141.1 | 3759.3 | 123.5 |
+
+q21, lazy pandas / DuckDB: 162 / 139 at 16 threads, 180 / 185 at 8. (In
+this benchmark's process, which also holds the other engines' copies of
+the tables, lazy pandas runs q21 some 20-30 ms slower than alone.)
+
+Behind DuckDB at 16 threads now: q2 90 / 18, q3 104 / 67, q5 88 / 66,
+q4 79 / 62, q15 60 / 34, q21 162 / 139, q22 53 / 40, q11 23 / 11. What q21
+still maps per run is mostly the 38M kept rows of the late-lineitem
+filter (300 MB of row positions).
