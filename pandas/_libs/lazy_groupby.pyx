@@ -22,6 +22,8 @@ is Knuth §6.4.
 cimport cython
 from cython cimport Py_ssize_t
 from libc.stdint cimport (
+    int16_t,
+    int32_t,
     int64_t,
     uint8_t,
     uint16_t,
@@ -33,6 +35,7 @@ from libc.stdlib cimport (
     malloc,
     qsort,
 )
+from libc.string cimport memset
 
 import numpy as np
 
@@ -462,6 +465,95 @@ def runs_sum_f8(
             if acc != acc:
                 nan = True
     return nan
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def dense_count_chunk(
+    const int64_t[::1] keys,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t kmin,
+    const uint8_t[::1] selection,
+    int32_t[::1] counts,
+    int32_t[::1] order,
+):
+    """``dense_count_order`` for the rows ``lo:hi`` alone (fewer than 2**31),
+    one of several chunks counted side by side: ``counts`` (cleared here)
+    and the slots in the order they first occur in the chunk. Returns the
+    number of slots seen."""
+    cdef Py_ssize_t i, m = 0
+    cdef int64_t k
+    cdef int32_t c
+    cdef bint has_sel = selection is not None
+    with nogil:
+        memset(&counts[0], 0, counts.shape[0] * sizeof(int32_t))
+        if has_sel:
+            for i in range(lo, hi):
+                if selection[i]:
+                    k = keys[i] - kmin
+                    c = counts[k]
+                    if c == 0:
+                        order[m] = <int32_t>k
+                        m += 1
+                    counts[k] = c + 1
+        else:
+            for i in range(lo, hi):
+                k = keys[i] - kmin
+                c = counts[k]
+                if c == 0:
+                    order[m] = <int32_t>k
+                    m += 1
+                counts[k] = c + 1
+    return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def dense_count_merge(
+    list parts,
+    Py_ssize_t k0,
+    Py_ssize_t k1,
+    int64_t[::1] total,
+    int16_t[::1] owner,
+):
+    """For the slots ``k0:k1``: the sum of the chunks' counts and the first
+    chunk that saw the slot (-1: none)."""
+    cdef Py_ssize_t k, t, n_parts = len(parts)
+    cdef const int32_t[::1] part
+    cdef int32_t c
+    for k in range(k0, k1):
+        total[k] = 0
+        owner[k] = -1
+    # last chunk first: the earliest chunk's mark is written last
+    for t in range(n_parts - 1, -1, -1):
+        part = parts[t]
+        with nogil:
+            for k in range(k0, k1):
+                c = part[k]
+                if c:
+                    total[k] += c
+                    owner[k] = <int16_t>t
+    return None
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def dense_order_keep(
+    const int32_t[::1] order,
+    const int16_t[::1] owner,
+    int16_t chunk,
+    int64_t[::1] out,
+):
+    """The slots of a chunk's ``order`` that no earlier chunk saw, in
+    order; returns how many."""
+    cdef Py_ssize_t i, m = 0, n = order.shape[0]
+    with nogil:
+        for i in range(n):
+            if owner[order[i]] == chunk:
+                out[m] = order[i]
+                m += 1
+    return m
 
 
 @cython.boundscheck(False)

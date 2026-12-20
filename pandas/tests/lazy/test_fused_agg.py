@@ -545,3 +545,24 @@ def test_byte_histogram_and_present_bytes():
     assert first.tolist() == [65, 78, 82] and first.dtype == np.uint8
     assert present_bytes(values) is first  # remembered for this array
     assert present_bytes(values.copy()) is not first
+
+
+@pytest.mark.parametrize("n,span", [(1, 1), (10, 50), (5000, 300), (5000, 5000)])
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("threads", [2, 4])
+def test_dense_count_order_chunks_is_the_single_pass(n, span, selected, threads):
+    from pandas._libs.lazy_groupby import dense_count_order
+
+    import pandas as pd
+    from pandas.lazy.physical import groupby as gb
+
+    rng = np.random.default_rng(n + span)
+    keys = rng.integers(7, 7 + span, n)
+    sel8 = (rng.random(n) < 0.4).view(np.uint8) if selected else None
+    counts = np.zeros(span, dtype=np.int64)
+    slots = np.empty(span, dtype=np.int64)
+    m = dense_count_order(keys, 7, sel8, counts, slots)
+    with pd.option_context("compute.lazy.threads", threads):
+        got_counts, got_slots = gb._dense_count_order_chunks(keys, 7, span, sel8)
+    tm.assert_numpy_array_equal(got_counts, counts)
+    tm.assert_numpy_array_equal(got_slots, slots[:m])

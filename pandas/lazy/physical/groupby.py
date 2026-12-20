@@ -445,6 +445,70 @@ def _kernel_selection(selection) -> bool:
     )
 
 
+# Past that row count the fused count runs per row chunk on the pool, each
+# chunk with its own count array, while the arrays together hold at most
+# this many slots per row.
+_DENSE_COUNT_CHUNKS_MAX_SLOTS_PER_ROW = 4
+
+
+def _min_max(keys) -> tuple[int, int]:
+    """Smallest and largest of a non-empty NumPy column, per row chunk on
+    the pool when long (NumPy's reductions give up the GIL)."""
+    n = len(keys)
+    nt = thread_count()
+    if n < _PARALLEL_GROUPBY_MIN_ROWS or nt < 2:
+        return int(keys.min()), int(keys.max())
+    step = -(-n // nt)
+
+    def part(a):
+        chunk = keys[a : a + step]
+        return chunk.min(), chunk.max()
+
+    parts = list(_groupby_pool().map(part, range(0, n, step)))
+    return int(min(p[0] for p in parts)), int(max(p[1] for p in parts))
+
+
+def _dense_count_order_chunks(keys, kmin, span, sel8):
+    """``dense_count_order`` across threads: ``(counts, slots in the order
+    they first occur)``. Each row chunk counts into its own array and lists
+    its slots in order; a slot belongs to the first chunk that saw it, and
+    the chunks' lists, cut down to their own slots, follow one another."""
+    from pandas._libs import lazy_groupby as lg
+
+    n = len(keys)
+    nt = thread_count()
+    pool = _groupby_pool()
+    step = -(-n // nt)
+    starts = list(range(0, n, step))
+
+    def count(a):
+        counts = np.empty(span, dtype=np.int32)
+        order = np.empty(min(span, step), dtype=np.int32)
+        m = lg.dense_count_chunk(keys, a, min(n, a + step), kmin, sel8, counts, order)
+        return counts, order[:m]
+
+    parts = list(pool.map(count, starts))
+    counted = [p[0] for p in parts]
+    total = np.empty(span, dtype=np.int64)
+    owner = np.empty(span, dtype=np.int16)
+    k_step = -(-span // nt)
+    list(
+        pool.map(
+            lambda k: lg.dense_count_merge(
+                counted, k, min(span, k + k_step), total, owner
+            ),
+            range(0, span, k_step),
+        )
+    )
+
+    def keep(t):
+        order = parts[t][1]
+        out = np.empty(len(order), dtype=np.int64)
+        return out[: lg.dense_order_keep(order, owner, t, out)]
+
+    return total, np.concatenate(list(pool.map(keep, range(len(parts)))))
+
+
 def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs, selection=None):
     """Numpy-native dense direct-address grouped aggregate for a single bounded
     int key. Reads the NumPy input columns directly and returns a NumPy result
@@ -470,8 +534,8 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs, selectio
     if keys is None or len(keys) == 0:
         return None
     n = len(keys)
-    kmin = int(keys.min())
-    span = int(keys.max()) - kmin + 1
+    kmin, kmax = _min_max(keys)
+    span = kmax - kmin + 1
     if span <= 0 or span > _DIRECT_ADDRESS_MAX_SPAN or span > 2 * n:
         return None
 
@@ -505,19 +569,31 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs, selectio
     cols = list(fvals)
     nbins = span if selection is None else span + 1
     idx = None
-    if cols or n > _DENSE_COUNT_KERNEL_MAX_ROWS or not _kernel_selection(selection):
+    fused = _kernel_selection(selection) and (
+        n <= _DENSE_COUNT_KERNEL_MAX_ROWS
+        or (
+            thread_count() >= 2
+            and n < 2**31
+            and span * thread_count() <= _DENSE_COUNT_CHUNKS_MAX_SLOTS_PER_ROW * n
+        )
+    )
+    if cols or not fused:
         idx = keys - kmin
         if selection is not None:
             idx = np.where(selection, idx, span)
     ordered = False
-    if n <= _DENSE_COUNT_KERNEL_MAX_ROWS and _kernel_selection(selection):
+    if fused:
         # sizes and the groups in first-appearance order, in one fused pass
-        from pandas._libs.lazy_groupby import dense_count_order
-
-        counts = np.zeros(span, dtype=np.int64)
-        slots = np.empty(span, dtype=np.int64)
+        # (long inputs: a pass per row chunk, side by side, then merged)
         sel8 = None if selection is None else selection.view(np.uint8)
-        reps = slots[: dense_count_order(keys, kmin, sel8, counts, slots)]
+        if n <= _DENSE_COUNT_KERNEL_MAX_ROWS:
+            from pandas._libs.lazy_groupby import dense_count_order
+
+            counts = np.zeros(span, dtype=np.int64)
+            slots = np.empty(span, dtype=np.int64)
+            reps = slots[: dense_count_order(keys, kmin, sel8, counts, slots)]
+        else:
+            counts, reps = _dense_count_order_chunks(keys, kmin, span, sel8)
         ordered = True
         binned = _bincount_many([(idx, fvals[c]) for c in cols], nbins)
     else:
