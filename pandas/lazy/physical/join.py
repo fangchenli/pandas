@@ -1322,7 +1322,7 @@ class PhysicalHashJoin(PhysicalPlan):
             left_idx = left_build[order]
             right_idx = right_probe[order]
 
-        out = {}
+        out: ArrayDict = {}
         raw_update(out, take_all_columns(left_cols, left_idx))
         right_gather = {n: a for n, a in right_cols.items() if n not in shared}
         raw_update(out, take_all_columns(right_gather, right_idx))
