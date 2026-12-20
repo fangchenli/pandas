@@ -914,10 +914,7 @@ def numpy_rolling_apply(
     for i in range(min(window - 1, n)):
         if valid_counts[i] >= min_periods:
             window_data = arr[: i + 1]
-            try:
-                result[i] = func(window_data)
-            except Exception:
-                result[i] = np.nan
+            result[i] = func(window_data)
 
     # Main portion
     if n >= window:
@@ -925,10 +922,7 @@ def numpy_rolling_apply(
         for j, w in enumerate(windows):
             i = j + window - 1
             if valid_counts[i] >= min_periods:
-                try:
-                    result[i] = func(w)
-                except Exception:
-                    result[i] = np.nan
+                result[i] = func(w)
 
     return result
 

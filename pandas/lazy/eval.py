@@ -560,6 +560,17 @@ def _call_rolling_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return _convert_series_to_nullable(result)
 
 
+def _call_rolling_apply(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+    # float64 with NaN where the window is short, as eager returns it
+    return (
+        args[0]
+        .rolling(window, min_periods=min_periods)
+        .apply(node.kwargs["func"], raw=node.kwargs.get("raw", True))
+    )
+
+
 def _call_rolling_min(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
@@ -781,6 +792,7 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "rolling_std": _call_rolling_std,
     "rolling_var": _call_rolling_var,
     "rolling_median": _call_rolling_median,
+    "rolling_apply": _call_rolling_apply,
     "rolling_argmax": _call_rolling_argmax,
     "rolling_argmin": _call_rolling_argmin,
     "rolling_rank": _call_rolling_rank,

@@ -775,14 +775,11 @@ def _argsort(arr: np.ndarray) -> np.ndarray:
     argsort (`_radix_argsort`): thread-parallel above
     ``RADIX_PARALLEL_MIN_ROWS`` (~130 ms at 10M float64, beating Polars),
     serial below. The parallel k-way merge is the fallback if the kernel
-    is unavailable or raises, and ``np.argsort`` handles small or
+    declines, and ``np.argsort`` handles small or
     non-numeric arrays.
     """
     if len(arr) >= PARALLEL_SORT_MIN_ROWS and arr.dtype.kind in ("i", "u", "f"):
-        try:
-            result = _radix_argsort(arr)
-        except Exception:
-            result = None
+        result = _radix_argsort(arr)
         if result is not None:
             return result
         return _parallel_argsort(arr)

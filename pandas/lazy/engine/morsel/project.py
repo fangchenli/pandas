@@ -170,20 +170,17 @@ def plan_projection(
 
     steps: list[Any] = []
     need = computed
-    try:
-        for k in range(last, -1, -1):
-            exprs = [(n, maps[k][n]) for n in need]
-            refs: set[str] = set()
-            for _, e in exprs:
-                if not is_row_wise(e._ir):
-                    return None
-                refs |= get_referenced_columns(e)
-            steps.append((exprs, levels[k][1], schemas[k]))
-            need = sorted(refs)
-            if k and not refs <= set(maps[k - 1]):
+    for k in range(last, -1, -1):
+        exprs = [(n, maps[k][n]) for n in need]
+        refs: set[str] = set()
+        for _, e in exprs:
+            if not is_row_wise(e._ir):
                 return None
-    except Exception:
-        return None  # an expression the walkers cannot read
+            refs |= get_referenced_columns(e)
+        steps.append((exprs, levels[k][1], schemas[k]))
+        need = sorted(refs)
+        if k and not refs <= set(maps[k - 1]):
+            return None
     if not set(need) <= available:
         return None
     steps.reverse()

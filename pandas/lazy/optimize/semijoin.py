@@ -66,11 +66,8 @@ def _key_sources(
         return
     if not (isinstance(plan, Join) and plan.how == "inner"):
         return
-    try:
-        lnames = set(plan.left.resolve_schema().names)
-        rnames = set(plan.right.resolve_schema().names)
-    except Exception:
-        return
+    lnames = set(plan.left.resolve_schema().names)
+    rnames = set(plan.right.resolve_schema().names)
     if plan.on is not None:
         pairs = [(c, c) for c in plan.on]
     elif plan.left_on and plan.right_on:

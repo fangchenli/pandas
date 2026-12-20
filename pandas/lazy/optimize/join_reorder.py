@@ -207,27 +207,18 @@ class JoinReorder(PlanVisitor):
         key = id(rel)
         cached = self._COLS_CACHE.get(key)
         if cached is None:
-            try:
-                cached = frozenset(rel.resolve_schema().names)
-            except Exception:
-                cached = frozenset()
+            cached = frozenset(rel.resolve_schema().names)
             self._COLS_CACHE[key] = cached
         return cached
 
     # -- cardinality --------------------------------------------------------
     def _rows(self, rel: Any) -> int:
-        try:
-            n = rel.estimate_row_count()
-        except Exception:
-            n = None
+        n = rel.estimate_row_count()
         return max(1, n if n else _DEFAULT_ROWS)
 
     def _ndv(self, rel: Any, col: Any, rows: int) -> int:
         """NDV of ``col`` in ``rel``, capped at the relation's row count."""
-        try:
-            stats = rel.column_statistics(col)
-        except Exception:
-            stats = None
+        stats = rel.column_statistics(col)
         ndv = stats.ndv if stats is not None and stats.ndv else None
         if not ndv:
             # Unknown: assume moderately selective but never below 1 row.

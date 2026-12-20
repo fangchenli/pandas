@@ -57,11 +57,8 @@ def _as_anti_join(plan: LogicalPlan, used: set[str]) -> LogicalPlan | None:
     ):
         return None
     lk, rk = join.left_on[0], join.right_on[0]
-    try:
-        left_names = set(join.left.resolve_schema().names)
-        right_names = set(join.right.resolve_schema().names)
-    except Exception:
-        return None
+    left_names = set(join.left.resolve_schema().names)
+    right_names = set(join.right.resolve_schema().names)
     if (
         ir.args[0].name != rk
         or left_names & right_names  # suffixed columns: names shift

@@ -597,12 +597,8 @@ def can_push_predicate_through_join(
 
 def is_plain_int_key(plan: LogicalPlan, name: str) -> bool:
     """Is column ``name`` of ``plan`` a non-nullable NumPy integer: a key
-    the integer join and group-by kernels take as it is? False when the
-    schema cannot be resolved."""
-    try:
-        dt = plan.resolve_schema().fields.get(name)
-    except Exception:
-        return False
+    the integer join and group-by kernels take as it is?"""
+    dt = plan.resolve_schema().fields.get(name)
     return (
         dt is not None
         and dt.arrow_type is None

@@ -1684,13 +1684,10 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         # the narrow input's schema: the join's fields, minus the keys that
         # now hold codes
         fields: dict[str, Any] = {}
-        try:
-            for side in (self.join.left, self.join.right):
-                for n, t in side.output_schema.fields.items():
-                    if n in narrow and n not in dictionaries:
-                        fields.setdefault(n, t)
-        except Exception:
-            fields = {}
+        for side in (self.join.left, self.join.right):
+            for n, t in side.output_schema.fields.items():
+                if n in narrow and n not in dictionaries:
+                    fields.setdefault(n, t)
         bound = dataclasses.replace(
             self.agg, input=PrecomputedInput(narrow, schema=_Schema(fields))
         )

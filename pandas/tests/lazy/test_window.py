@@ -400,3 +400,39 @@ class TestWindowTypeInference:
         node = Call("cum_sum", (FieldRef("a"),))
         dtype = infer_expr_dtype(node, schema)
         assert dtype.category == "numeric"
+
+
+class TestRollingApply:
+    @pytest.mark.parametrize("physical", [False, True])
+    @pytest.mark.parametrize("min_periods", [None, 1])
+    @pytest.mark.parametrize("column", ["v", "i"])
+    def test_matches_eager(self, physical, min_periods, column):
+        df = pd.DataFrame(
+            {"v": [1.0, 2.0, np.nan, 4.0, 5.0, 6.0], "i": [1, 2, 3, 4, 5, 6]}
+        )
+        expr = col(column).rolling_apply(
+            window=3, func=np.nansum, min_periods=min_periods
+        )
+        result = df.lazy(expr.alias("r")).collect(use_physical_planner=physical)
+        expected = (
+            df[column]
+            .rolling(3, min_periods=min_periods)
+            .apply(np.nansum, raw=True)
+            .rename("r")
+        )
+        tm.assert_series_equal(result["r"], expected)
+
+    @pytest.mark.parametrize("physical", [False, True])
+    def test_error_in_function_is_raised(self, physical):
+        # the function's error is the user's to see, as in eager rolling().apply
+        # (the NumPy kernel used to turn it into NaN)
+        df = pd.DataFrame({"v": [1.0, 2.0, 3.0, 4.0]})
+
+        def bad(window):
+            if window[-1] == 3.0:
+                raise ValueError("boom")
+            return window.sum()
+
+        lazy = df.lazy(col("v").rolling_apply(window=2, func=bad).alias("r"))
+        with pytest.raises(ValueError, match="boom"):
+            lazy.collect(use_physical_planner=physical)

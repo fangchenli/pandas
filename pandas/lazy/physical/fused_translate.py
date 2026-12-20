@@ -46,18 +46,15 @@ def _column_dtypes(fused: Any) -> tuple[dict[str, str], dict[str, Any]]:
     semantics: its values are all there is)."""
     kinds: dict[str, str] = {}
     plain: dict[str, Any] = {}
-    try:
-        schema = fused.input.output_schema
-        for name in schema.names:
-            lazy_dtype = schema[name]
-            dt = getattr(lazy_dtype, "numpy_dtype", None)
-            if dt is not None:
-                dt = np.dtype(dt)
-                kinds[name] = dt.kind
-                if lazy_dtype.arrow_type is None and lazy_dtype.na_semantics == "nan":
-                    plain[name] = dt
-    except Exception:
-        pass
+    schema = fused.input.output_schema
+    for name in schema.names:
+        lazy_dtype = schema[name]
+        dt = getattr(lazy_dtype, "numpy_dtype", None)
+        if dt is not None:
+            dt = np.dtype(dt)
+            kinds[name] = dt.kind
+            if lazy_dtype.arrow_type is None and lazy_dtype.na_semantics == "nan":
+                plain[name] = dt
     return kinds, plain
 
 

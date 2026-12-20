@@ -339,11 +339,8 @@ class PhysicalPlanner:
     @staticmethod
     def _has_string_group_key(agg: Any, join: PhysicalHashJoin) -> bool:
         """Whether a group key is a plain Arrow string column of the join."""
-        try:
-            fields = {**join.right.output_schema.fields}
-            fields.update(join.left.output_schema.fields)
-        except Exception:
-            return False
+        fields = {**join.right.output_schema.fields}
+        fields.update(join.left.output_schema.fields)
         for e in agg.group_by:
             dt = fields.get(e._ir.name) if isinstance(e._ir, FieldRef) else None
             at = getattr(dt, "arrow_type", None)
@@ -471,17 +468,14 @@ class PhysicalPlanner:
             # pack into one int64 at runtime). Non-int composite keys keep
             # the nested joins so the decision layer can still route them
             # to acero (chains have no acero fallback inside).
-            try:
-                ls = node.left.output_schema
-                rs = node.right.output_schema
-                for ln, rn in pairs:
-                    for schema, name in ((ls, ln), (rs, rn)):
-                        dt = schema[name]
-                        np_dt = getattr(dt, "numpy_dtype", None)
-                        if np_dt is None or np_dt.kind not in "iu":
-                            return False
-            except Exception:
-                return False
+            ls = node.left.output_schema
+            rs = node.right.output_schema
+            for ln, rn in pairs:
+                for schema, name in ((ls, ln), (rs, rn)):
+                    dt = schema[name]
+                    np_dt = getattr(dt, "numpy_dtype", None)
+                    if np_dt is None or np_dt.kind not in "iu":
+                        return False
             return True
 
         def rewrite(node: PhysicalPlan) -> PhysicalPlan:
@@ -651,12 +645,9 @@ class PhysicalPlanner:
         if all(isinstance(g._ir, FieldRef) for g in node.group_by):
             from pandas.lazy.optimize.fd import dependent_group_keys
 
-            try:
-                found = dependent_group_keys(
-                    node.input, [g._ir.name for g in node.group_by]
-                )
-            except Exception:
-                found = None  # analysis only: never fail planning
+            found = dependent_group_keys(
+                node.input, [g._ir.name for g in node.group_by]
+            )
             if found is not None:
                 dependent, guards = found
         return PhysicalHashAggregate(
@@ -1063,34 +1054,31 @@ def _mark_chain_outputs(plan: Any) -> None:
         if not isinstance(chain, PhysicalJoinChain) or chain.outputs is not None:
             continue
         needed: set[str] = set()
-        try:
-            if isinstance(node, PhysicalHashAggregate):
-                if not _AGGREGATE_CHAIN_OUTPUTS or not node.group_by:
-                    continue
-                for e in (*node.group_by, *node.agg_exprs):
-                    needed |= get_referenced_columns(e)
-                needed |= set(node.dependent_keys or ())
-            elif isinstance(node, PhysicalProject):
-                for e in node.exprs:
-                    needed |= get_referenced_columns(e)
-            elif isinstance(node, PhysicalFusedPipeline):
-                projected = False
-                for op in node.operations:
-                    if op.op_type == "filter" and op.predicate is not None:
-                        needed |= get_referenced_columns(op.predicate)
-                    elif op.op_type == "project" and op.exprs:
-                        for e in op.exprs:
-                            needed |= get_referenced_columns(e)
-                        projected = True
-                        break
-                    else:
-                        break
-                if not projected:
-                    continue
-            else:
+        if isinstance(node, PhysicalHashAggregate):
+            if not _AGGREGATE_CHAIN_OUTPUTS or not node.group_by:
                 continue
-        except Exception:
-            continue  # an expression the walker cannot read: keep everything
+            for e in (*node.group_by, *node.agg_exprs):
+                needed |= get_referenced_columns(e)
+            needed |= set(node.dependent_keys or ())
+        elif isinstance(node, PhysicalProject):
+            for e in node.exprs:
+                needed |= get_referenced_columns(e)
+        elif isinstance(node, PhysicalFusedPipeline):
+            projected = False
+            for op in node.operations:
+                if op.op_type == "filter" and op.predicate is not None:
+                    needed |= get_referenced_columns(op.predicate)
+                elif op.op_type == "project" and op.exprs:
+                    for e in op.exprs:
+                        needed |= get_referenced_columns(e)
+                    projected = True
+                    break
+                else:
+                    break
+            if not projected:
+                continue
+        else:
+            continue
         if chain.prefilter is not None:
             needed |= get_referenced_columns(chain.prefilter)
         if not needed or not needed <= set(chain.schema.names):
@@ -1224,10 +1212,7 @@ def _mark_coded_key_gathers(plan: Any) -> None:
             chain = below
         if not isinstance(chain, PhysicalJoinChain) or chain.coded:
             continue
-        try:
-            chain_names = set(chain.schema.names)
-        except Exception:
-            continue
+        chain_names = set(chain.schema.names)
         read_by_aggs: set[str] = set()
         for e in node.agg_exprs:
             read_by_aggs |= get_referenced_columns(e)

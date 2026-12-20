@@ -348,13 +348,9 @@ class Optimizer:
         # Cost-based join reordering (``compute.lazy.join_reorder``, on by
         # default) only rewrites order-free blocks it is confident about
         # (see join_reorder.py).
-        join_reorder_enabled = False
-        try:
-            from pandas import get_option
+        from pandas import get_option
 
-            join_reorder_enabled = bool(get_option("compute.lazy.join_reorder"))
-        except Exception:
-            pass
+        join_reorder_enabled = bool(get_option("compute.lazy.join_reorder"))
 
         passes: list[OptimizationPass] = [
             # Phase 1: Normalize expressions
