@@ -367,6 +367,14 @@ def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return args[0].isin(values)
 
 
+def _call_between(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+    return args[0].between(
+        node.kwargs["left"],
+        node.kwargs["right"],
+        inclusive=node.kwargs.get("inclusive", "both"),
+    )
+
+
 def _call_str_contains(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     pattern = args[1]
     regex = node.kwargs.get("regex", True)
@@ -547,9 +555,9 @@ def _call_cum_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 def _call_rolling_sum(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
-    original_dtype = args[0].dtype
+    args[0].dtype
     result = args[0].rolling(window, min_periods=min_periods).sum()
-    return _convert_series_to_nullable(result, original_dtype)
+    return result
 
 
 def _call_rolling_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -557,7 +565,7 @@ def _call_rolling_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     min_periods = node.kwargs.get("min_periods")
     result = args[0].rolling(window, min_periods=min_periods).mean()
     # mean always produces floats
-    return _convert_series_to_nullable(result)
+    return result
 
 
 def _call_rolling_apply(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -574,17 +582,17 @@ def _call_rolling_apply(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 def _call_rolling_min(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
-    original_dtype = args[0].dtype
+    args[0].dtype
     result = args[0].rolling(window, min_periods=min_periods).min()
-    return _convert_series_to_nullable(result, original_dtype)
+    return result
 
 
 def _call_rolling_max(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
-    original_dtype = args[0].dtype
+    args[0].dtype
     result = args[0].rolling(window, min_periods=min_periods).max()
-    return _convert_series_to_nullable(result, original_dtype)
+    return result
 
 
 def _call_rolling_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -593,7 +601,7 @@ def _call_rolling_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
     result = args[0].rolling(window, min_periods=min_periods).std(ddof=ddof)
     # std always produces floats
-    return _convert_series_to_nullable(result)
+    return result
 
 
 def _call_rolling_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -602,7 +610,7 @@ def _call_rolling_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
     result = args[0].rolling(window, min_periods=min_periods).var(ddof=ddof)
     # var always produces floats
-    return _convert_series_to_nullable(result)
+    return result
 
 
 def _call_rolling_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -610,7 +618,7 @@ def _call_rolling_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     min_periods = node.kwargs.get("min_periods")
     result = args[0].rolling(window, min_periods=min_periods).median()
     # median always produces floats
-    return _convert_series_to_nullable(result)
+    return result
 
 
 def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -627,7 +635,7 @@ def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> Any:
         .rolling(window, min_periods=min_periods)
         .apply(rolling_argmax_func, raw=False)
     )
-    return _convert_series_to_nullable(result)
+    return result
 
 
 def _call_rolling_argmin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -644,29 +652,21 @@ def _call_rolling_argmin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
         .rolling(window, min_periods=min_periods)
         .apply(rolling_argmin_func, raw=False)
     )
-    return _convert_series_to_nullable(result)
+    return result
+
+
+def _rolling(node: Call, args: list[Any]) -> Any:
+    return args[0].rolling(
+        node.kwargs.get("window"), min_periods=node.kwargs.get("min_periods")
+    )
 
 
 def _call_rolling_rank(ev: Evaluator, node: Call, args: list[Any]) -> Any:
-    window: Any = node.kwargs.get("window")
-    min_periods = node.kwargs.get("min_periods")
-    pct = node.kwargs.get("pct", False)
+    return _rolling(node, args).rank(pct=node.kwargs.get("pct", False))
 
-    def rolling_rank_func(x: Any) -> Any:
-        if len(x.dropna()) < (min_periods or window):
-            return np.nan
-        # Rank of the last element within the window
-        rank = (x.values < x.values[-1]).sum() + 1
-        if pct:
-            return rank / len(x)
-        return rank
 
-    result = (
-        args[0]
-        .rolling(window, min_periods=min_periods)
-        .apply(rolling_rank_func, raw=False)
-    )
-    return _convert_series_to_nullable(result)
+def _call_rolling_quantile(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+    return _rolling(node, args).quantile(node.kwargs["quantile"])
 
 
 # How the pandas evaluator computes each function: ``rule(evaluator, node,
@@ -698,6 +698,7 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "is_null": _call_is_null,
     "is_not_null": _call_is_not_null,
     "isin": _call_isin,
+    "between": _call_between,
     # String operations
     "str_lower": lambda ev, node, args: args[0].str.lower(),
     "str_upper": lambda ev, node, args: args[0].str.upper(),
@@ -757,6 +758,8 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "dt_is_year_start": lambda ev, node, args: args[0].dt.is_year_start,
     "dt_is_year_end": lambda ev, node, args: args[0].dt.is_year_end,
     "dt_date": lambda ev, node, args: args[0].dt.date,
+    "dt_time": lambda ev, node, args: args[0].dt.time,
+    "dt_days_in_month": lambda ev, node, args: args[0].dt.days_in_month,
     # Conditional operations
     "case_when": lambda ev, node, args: ev._evaluate_case_when(node),
     # Null handling
@@ -796,4 +799,8 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "rolling_argmax": _call_rolling_argmax,
     "rolling_argmin": _call_rolling_argmin,
     "rolling_rank": _call_rolling_rank,
+    "rolling_quantile": _call_rolling_quantile,
+    "rolling_count": lambda ev, node, args: _rolling(node, args).count(),
+    "rolling_skew": lambda ev, node, args: _rolling(node, args).skew(),
+    "rolling_kurt": lambda ev, node, args: _rolling(node, args).kurt(),
 }

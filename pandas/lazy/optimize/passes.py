@@ -903,7 +903,7 @@ class ProjectionPruning(PlanVisitor):
             # Push projection requirements to all inputs
             new_inputs = tuple(self._prune(inp, needed) for inp in plan.inputs)
             if any(
-                new != old for new, old in zip(new_inputs, plan.inputs, strict=True)
+                new is not old for new, old in zip(new_inputs, plan.inputs, strict=True)
             ):
                 return Concat(new_inputs)
             return plan

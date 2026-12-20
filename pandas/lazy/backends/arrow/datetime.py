@@ -391,7 +391,9 @@ def arrow_dt_time(arr: PyArrowArray) -> PyArrowArray:
     PyArrowArray
         Time array (time64 type).
     """
-    return pc.cast(arr, pa.time64("ns"))
+    # the timestamp's own resolution, as ``Series.dt.time`` gives it
+    unit = arr.type.unit if pa.types.is_timestamp(arr.type) else "ns"
+    return pc.cast(arr, pa.time64(unit) if unit in ("us", "ns") else pa.time32(unit))
 
 
 @register_kernel("dt_normalize", "arrow")

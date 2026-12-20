@@ -436,3 +436,49 @@ class TestRollingApply:
         lazy = df.lazy(col("v").rolling_apply(window=2, func=bad).alias("r"))
         with pytest.raises(ValueError, match="boom"):
             lazy.collect(use_physical_planner=physical)
+
+
+class TestRollingMatchesEager:
+    """Every rolling statistic against ``Series.rolling``: values and dtype
+    (NumPy float64 whatever the storage), in both evaluators."""
+
+    @pytest.mark.parametrize("physical", [False, True])
+    @pytest.mark.parametrize("min_periods", [None, 1])
+    @pytest.mark.parametrize("column", ["f", "i"])
+    @pytest.mark.parametrize("storage", ["numpy", "masked", "arrow"])
+    @pytest.mark.parametrize(
+        "function",
+        [
+            "sum",
+            "mean",
+            "min",
+            "max",
+            "std",
+            "var",
+            "median",
+            "count",
+            "skew",
+            "kurt",
+            "rank",
+            "quantile",
+        ],
+    )
+    def test_rolling(self, function, storage, column, min_periods, physical):
+        if storage == "arrow":
+            pytest.importorskip("pyarrow")
+        rng = np.random.default_rng(3)
+        f = rng.normal(size=40).round(2)
+        f[rng.random(40) < 0.15] = np.nan
+        df = pd.DataFrame({"f": f, "i": rng.integers(-5, 5, 40)})
+        if storage == "masked":
+            df = df.astype({"f": "Float64", "i": "Int64"})
+        elif storage == "arrow":
+            df = df.convert_dtypes(dtype_backend="pyarrow")
+        extra = {"quantile": 0.25} if function == "quantile" else {}
+        expr = getattr(col(column), f"rolling_{function}")(
+            window=4, min_periods=min_periods, **extra
+        )
+        result = df.lazy(expr.alias("r")).collect(use_physical_planner=physical)
+        rolling = df[column].rolling(4, min_periods=min_periods)
+        expected = getattr(rolling, function)(*extra.values()).rename("r")
+        tm.assert_series_equal(result["r"], expected)

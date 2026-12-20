@@ -10,6 +10,7 @@ This module provides utilities for:
 
 from __future__ import annotations
 
+import datetime
 import json
 import sys
 import warnings
@@ -444,6 +445,20 @@ def broadcast_scalar(value: Any, length: int, dtype: LazyDtype | None = None) ->
     """
     if isinstance(value, pa.Scalar):
         value = value.as_py()
+    if dtype is not None and dtype.arrow_type is not None:
+        # an Arrow kernel's datetime/duration scalar is a Python object;
+        # eager broadcasts a Timestamp/Timedelta into a datetime64 column
+        unit: Any = getattr(dtype.arrow_type, "unit", "us")
+        if (
+            pa.types.is_timestamp(dtype.arrow_type)
+            and dtype.arrow_type.tz is None
+            and isinstance(value, datetime.datetime)
+        ):
+            return np.full(length, np.datetime64(value, unit))
+        if pa.types.is_duration(dtype.arrow_type) and isinstance(
+            value, datetime.timedelta
+        ):
+            return np.full(length, np.timedelta64(value, unit))
     if (
         dtype is not None
         and value is not None

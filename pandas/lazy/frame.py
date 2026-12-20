@@ -2139,6 +2139,10 @@ def _evaluate_aggregate(
                 "first": "first",
                 "last": "last",
                 "n_unique": "nunique",
+                "median": "median",
+                "any": "any",
+                "all": "all",
+                "product": "prod",
             }
 
             if ir.function not in func_map:

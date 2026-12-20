@@ -239,6 +239,25 @@ def _all_boolean(args: list[Any]) -> bool:
     return True
 
 
+def _reject_number_with_temporal(node: Any, args: list[Any]) -> None:
+    """Refuse ``datetime + 1`` as eager does. NumPy would add the bare
+    number as that many of the column's unit."""
+    if len(args) != 2:
+        return
+    for literal, other in ((node.args[0], args[1]), (node.args[1], args[0])):
+        if (
+            type(literal).__name__ == "Literal"
+            and isinstance(literal.value, (int, float, np.integer, np.floating))
+            and isinstance(other, np.ndarray)
+            and other.dtype.kind in "mM"
+        ):
+            kind = "datetime" if other.dtype.kind == "M" else "timedelta"
+            raise TypeError(
+                f"Addition/subtraction of a number and a {kind} column is not "
+                "supported. Add or subtract a Timedelta instead."
+            )
+
+
 class ArrayEvaluator:
     """
     Evaluates IR expressions directly on arrays.
@@ -513,6 +532,8 @@ class ArrayEvaluator:
             if result is not None:
                 return result
         args = [self.evaluate(arg) for arg in node.args]
+        if func in ("add", "subtract"):
+            _reject_number_with_temporal(node, args)
         if func in ("lag", "lead"):
             # The lag/lead kernels shift, but eager's lag/lead also make the
             # result masked (Int64/Float64) or fill it with ``default`` (a
@@ -752,7 +773,9 @@ class ArrayEvaluator:
             import pandas as pd
 
             s = pd.Series(arr)
-            result = getattr(s.dt, component)
+            # the accessor's current names for the two that were renamed
+            current = {"dayofyear": "day_of_year", "weekday": "day_of_week"}
+            result = getattr(s.dt, current.get(component, component))
             return result.to_numpy()
 
     def _evaluate_case_when(self, node: Any) -> ArrayLike:

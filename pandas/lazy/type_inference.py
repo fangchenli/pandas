@@ -481,16 +481,30 @@ def _dtype_string_to_bool(node: Call, schema: Schema) -> LazyDtype:
 
 
 def _dtype_datetime_component(node: Call, schema: Schema) -> LazyDtype:
-    return LazyDtype("numeric", np.dtype("int32"), None, True)
+    """year, month, ...: int64[pyarrow] for an Arrow timestamp, else NumPy
+    int32 (float64 when the column holds NaT)."""
+    inner = infer_expr_dtype(node.args[0], schema) if node.args else None
+    if inner is not None and inner.arrow_type is not None:
+        return LazyDtype("numeric", np.dtype("int64"), pa.int64(), True)
+    if inner is not None and not inner.nullable:
+        return LazyDtype("numeric", np.dtype("int32"), None, False)
+    return LazyDtype("numeric", np.dtype("float64"), None, True)
 
 
 def _dtype_datetime_flag(node: Call, schema: Schema) -> LazyDtype:
-    return LazyDtype("boolean", np.dtype("bool"), None, True)
+    inner = infer_expr_dtype(node.args[0], schema) if node.args else None
+    if inner is not None and inner.arrow_type is not None:
+        return LazyDtype("boolean", np.dtype("bool"), pa.bool_(), True)
+    return LazyDtype("boolean", np.dtype("bool"), None, False)
 
 
 def _dtype_date(node: Call, schema: Schema) -> LazyDtype:
-    # dt_date returns date (treat as datetime for now)
-    return LazyDtype("datetime", None, None, True)
+    """dt.date: date32[pyarrow] for an Arrow timestamp, else an object
+    column of ``datetime.date``."""
+    inner = infer_expr_dtype(node.args[0], schema) if node.args else None
+    if inner is not None and inner.arrow_type is not None:
+        return LazyDtype("datetime", None, pa.date32(), True)
+    return _OBJECT
 
 
 def _dtype_fill(node: Call, schema: Schema) -> LazyDtype:
@@ -558,6 +572,12 @@ def _dtype_rank(node: Call, schema: Schema) -> LazyDtype | None:
 
 def _dtype_row_number(node: Call, schema: Schema) -> LazyDtype:
     return LazyDtype("numeric", np.dtype("int64"), None, False)
+
+
+def _dtype_rolling(node: Call, schema: Schema) -> LazyDtype:
+    """Rolling statistics are NumPy float64 whatever the column's storage
+    (NaN where a window is short), as ``Series.rolling`` returns them."""
+    return LazyDtype("numeric", np.dtype("float64"), None, True)
 
 
 def _dtype_lag_lead(node: Call, schema: Schema) -> LazyDtype | None:
@@ -785,6 +805,24 @@ _CALL_DTYPE_RULES = {
     "window": _dtype_window,
     **_by_function(_dtype_rank, *_RANK_FUNCS),
     "row_number": _dtype_row_number,
+    **_by_function(
+        _dtype_rolling,
+        "rolling_sum",
+        "rolling_mean",
+        "rolling_min",
+        "rolling_max",
+        "rolling_std",
+        "rolling_var",
+        "rolling_median",
+        "rolling_rank",
+        "rolling_count",
+        "rolling_quantile",
+        "rolling_skew",
+        "rolling_kurt",
+        "rolling_apply",
+        "rolling_cov",
+        "rolling_corr",
+    ),
     **_by_function(_dtype_lag_lead, "lag", "lead"),
     **_by_function(_dtype_shift, "shift", "diff", "pct_change"),
     "case_when": _dtype_case_when,

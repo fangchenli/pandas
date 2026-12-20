@@ -609,177 +609,49 @@ def numpy_rolling_argmax(
     return _rolling_apply_vectorized(arr, window, min_periods, np.nanargmax)
 
 
+def _pandas_rolling(arr: np.ndarray, window: int, min_periods: int | None) -> Any:
+    """``arr`` as eager's rolling window, for the statistics computed by
+    pandas itself (their edge rules, such as how few values a skewness
+    needs, are pandas')."""
+    import pandas as pd
+
+    return pd.Series(arr).rolling(window, min_periods=min_periods)
+
+
 @register_kernel("rolling_rank", "numpy")
 def numpy_rolling_rank(
-    arr: np.ndarray, window: int, min_periods: int | None = None
+    arr: np.ndarray, window: int, min_periods: int | None = None, pct: bool = False
 ) -> np.ndarray:
-    """
-    Calculate rolling rank of each value within its window.
-
-    Requires Bottleneck's move_rank for efficient implementation.
-
-    Parameters
-    ----------
-    arr : np.ndarray
-        Input numeric array.
-    window : int
-        Size of the rolling window.
-    min_periods : int or None
-        Minimum number of observations required. Defaults to window size.
-
-    Returns
-    -------
-    np.ndarray
-        Rolling rank values.
-
-    Raises
-    ------
-    NotImplementedError
-        If Bottleneck is not installed.
-    """
-    if min_periods is None:
-        min_periods = window
-
-    # Try Bottleneck fast path
-    if use_bottleneck() and arr.dtype != object:
-        try:
-            arr_float = arr.astype(np.float64, copy=False)
-            return bn.move_rank(arr_float, window, min_count=min_periods)
-        except (TypeError, ValueError):
-            pass
-
-    # No pure NumPy fallback - require Bottleneck
-    raise NotImplementedError(
-        "rolling_rank requires Bottleneck. Install with: pip install bottleneck"
-    )
+    """Rank of each value within its window (ties share their average
+    rank; a fraction of the window's size with ``pct``), as
+    ``Series.rolling(window).rank``."""
+    return _pandas_rolling(arr, window, min_periods).rank(pct=pct).to_numpy()
 
 
 @register_kernel("rolling_count", "numpy")
 def numpy_rolling_count(
     arr: np.ndarray, window: int, min_periods: int | None = None
 ) -> np.ndarray:
-    """
-    Count non-null values in a rolling window.
-
-    Parameters
-    ----------
-    arr : np.ndarray
-        Input array.
-    window : int
-        Size of the rolling window.
-    min_periods : int or None
-        Minimum number of observations required. Defaults to 1.
-
-    Returns
-    -------
-    np.ndarray
-        Rolling count of non-null values.
-    """
-    if min_periods is None:
-        min_periods = 1
-
-    n = len(arr)
-    result = np.full(n, np.nan)
-
-    if n == 0 or window <= 0:
-        return result
-
-    # Use O(n) cumsum-based approach
-    valid_counts = _get_rolling_valid_counts(arr.astype(float), window)
-
-    # Apply min_periods
-    result = valid_counts.astype(float)
-    result[valid_counts < min_periods] = np.nan
-
-    return result
+    """Number of non-missing values in each window, as
+    ``Series.rolling(window).count``."""
+    return _pandas_rolling(arr, window, min_periods).count().to_numpy()
 
 
 @register_kernel("rolling_quantile", "numpy")
 def numpy_rolling_quantile(
     arr: np.ndarray, window: int, quantile: float, min_periods: int | None = None
 ) -> np.ndarray:
-    """
-    Calculate rolling quantile over a window.
-
-    Parameters
-    ----------
-    arr : np.ndarray
-        Input numeric array.
-    window : int
-        Size of the rolling window.
-    quantile : float
-        Quantile to compute (0.0 to 1.0).
-    min_periods : int or None
-        Minimum number of observations required. Defaults to window size.
-
-    Returns
-    -------
-    np.ndarray
-        Rolling quantile values.
-    """
-    if min_periods is None:
-        min_periods = window
-
-    def nanquantile_func(x: Any, axis: Any = None) -> Any:
-        if axis is None:
-            return np.nanquantile(x, quantile)
-        return np.nanquantile(x, quantile, axis=axis)
-
-    return _rolling_apply_vectorized(arr, window, min_periods, nanquantile_func)
+    """Quantile of each window (linear interpolation), as
+    ``Series.rolling(window).quantile``."""
+    return _pandas_rolling(arr, window, min_periods).quantile(quantile).to_numpy()
 
 
 @register_kernel("rolling_skew", "numpy")
 def numpy_rolling_skew(
     arr: np.ndarray, window: int, min_periods: int | None = None
 ) -> np.ndarray:
-    """
-    Calculate rolling skewness over a window.
-
-    Parameters
-    ----------
-    arr : np.ndarray
-        Input numeric array.
-    window : int
-        Size of the rolling window.
-    min_periods : int or None
-        Minimum number of observations required. Defaults to 3.
-
-    Returns
-    -------
-    np.ndarray
-        Rolling skewness values.
-    """
-    if min_periods is None:
-        min_periods = 3  # Need at least 3 values for skewness
-
-    n = len(arr)
-    arr = arr.astype(float)
-    result = np.full(n, np.nan)
-
-    if n == 0 or window <= 0:
-        return result
-
-    valid_counts = _get_rolling_valid_counts(arr, window)
-
-    # Ramp-up period
-    for i in range(min(window - 1, n)):
-        if valid_counts[i] >= min_periods:
-            window_data = arr[: i + 1]
-            valid_data = window_data[~np.isnan(window_data)]
-            if len(valid_data) >= 3:
-                result[i] = _compute_skewness(valid_data)
-
-    # Main portion using sliding_window_view
-    if n >= window:
-        windows = sliding_window_view(arr, window)
-        for j, w in enumerate(windows):
-            i = j + window - 1
-            if valid_counts[i] >= min_periods:
-                valid_data = w[~np.isnan(w)]
-                if len(valid_data) >= 3:
-                    result[i] = _compute_skewness(valid_data)
-
-    return result
+    """Unbiased skewness of each window, as ``Series.rolling(window).skew``."""
+    return _pandas_rolling(arr, window, min_periods).skew().to_numpy()
 
 
 def _compute_skewness(x: np.ndarray) -> float:
@@ -802,54 +674,9 @@ def _compute_skewness(x: np.ndarray) -> float:
 def numpy_rolling_kurt(
     arr: np.ndarray, window: int, min_periods: int | None = None
 ) -> np.ndarray:
-    """
-    Calculate rolling kurtosis over a window.
-
-    Parameters
-    ----------
-    arr : np.ndarray
-        Input numeric array.
-    window : int
-        Size of the rolling window.
-    min_periods : int or None
-        Minimum number of observations required. Defaults to 4.
-
-    Returns
-    -------
-    np.ndarray
-        Rolling kurtosis values (excess kurtosis, Fisher's definition).
-    """
-    if min_periods is None:
-        min_periods = 4  # Need at least 4 values for kurtosis
-
-    n = len(arr)
-    arr = arr.astype(float)
-    result = np.full(n, np.nan)
-
-    if n == 0 or window <= 0:
-        return result
-
-    valid_counts = _get_rolling_valid_counts(arr, window)
-
-    # Ramp-up period
-    for i in range(min(window - 1, n)):
-        if valid_counts[i] >= min_periods:
-            window_data = arr[: i + 1]
-            valid_data = window_data[~np.isnan(window_data)]
-            if len(valid_data) >= 4:
-                result[i] = _compute_kurtosis(valid_data)
-
-    # Main portion using sliding_window_view
-    if n >= window:
-        windows = sliding_window_view(arr, window)
-        for j, w in enumerate(windows):
-            i = j + window - 1
-            if valid_counts[i] >= min_periods:
-                valid_data = w[~np.isnan(w)]
-                if len(valid_data) >= 4:
-                    result[i] = _compute_kurtosis(valid_data)
-
-    return result
+    """Unbiased excess kurtosis of each window, as
+    ``Series.rolling(window).kurt``."""
+    return _pandas_rolling(arr, window, min_periods).kurt().to_numpy()
 
 
 def _compute_kurtosis(x: np.ndarray) -> float:

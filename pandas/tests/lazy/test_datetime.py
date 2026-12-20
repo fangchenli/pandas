@@ -374,7 +374,11 @@ class TestDatetimeTypeInference:
         dtype = infer_expr_dtype(node, schema)
         assert dtype.category == "boolean"
 
-    def test_dt_date_infers_datetime(self):
+    def test_dt_date_infers_eager_dtype(self):
+        # Series.dt.date: an object column of datetime.date for a NumPy
+        # datetime, date32[pyarrow] for an Arrow timestamp
+        import pyarrow as pa
+
         from pandas.lazy.ir import FieldRef
         from pandas.lazy.type_inference import infer_expr_dtype
         from pandas.lazy.types import (
@@ -382,10 +386,60 @@ class TestDatetimeTypeInference:
             Schema,
         )
 
-        schema = Schema({"ts": LazyDtype("datetime", None, None, False)})
         node = Call("dt_date", (FieldRef("ts"),))
-        dtype = infer_expr_dtype(node, schema)
-        assert dtype.category == "datetime"
+        schema = Schema({"ts": LazyDtype("datetime", None, None, False)})
+        assert infer_expr_dtype(node, schema).category == "object"
+        schema = Schema({"ts": LazyDtype("datetime", None, pa.timestamp("us"), True)})
+        assert infer_expr_dtype(node, schema).arrow_type == pa.date32()
+
+    @pytest.mark.parametrize("storage", ["numpy", "arrow"])
+    @pytest.mark.parametrize("missing", [False, True])
+    @pytest.mark.parametrize("physical", [False, True])
+    @pytest.mark.parametrize(
+        "part",
+        [
+            "year",
+            "month",
+            "day",
+            "hour",
+            "minute",
+            "second",
+            "weekday",
+            "dayofyear",
+            "quarter",
+            "is_month_start",
+            "is_month_end",
+            "is_year_start",
+            "is_year_end",
+            "date",
+            "time",
+            "days_in_month",
+        ],
+    )
+    def test_component_matches_eager(self, part, physical, missing, storage):
+        # values and dtype of Series.dt.<part>: int32 (float64 with NaT) or
+        # int64[pyarrow], bool or bool[pyarrow], and so on
+        values = pd.Series(
+            pd.to_datetime(
+                [
+                    "2020-01-31 05:06:07",
+                    "2021-12-31 23:00:00",
+                    "2022-03-01 00:00:00",
+                    "2020-02-29 12:00:00",
+                ]
+            )
+        )
+        if missing:
+            values = pd.concat([values, pd.Series([pd.NaT])], ignore_index=True)
+        if storage == "arrow":
+            values = values.astype("timestamp[us][pyarrow]")
+        df = pd.DataFrame({"d": values})
+        result = df.lazy(getattr(col("d").dt, part).alias("r")).collect(
+            use_physical_planner=physical
+        )
+        eager_name = {"weekday": "day_of_week", "dayofyear": "day_of_year"}
+        expected = getattr(df["d"].dt, eager_name.get(part, part)).rename("r")
+        tm.assert_series_equal(result["r"], expected)
 
 
 class TestDatetimeScalarComparison:

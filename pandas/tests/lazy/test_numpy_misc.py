@@ -547,15 +547,17 @@ class TestBottleneckFallbackParity:
             check_dtype=False,
         )
 
-    def test_rolling_rank_requires_bottleneck_without_it(self):
-        # rolling_rank is the one rolling kernel with no NumPy fallback.
+    @pytest.mark.parametrize("pct", [False, True])
+    def test_rolling_rank_does_not_need_bottleneck(self, pct):
+        # computed by pandas itself: ties share their average rank
         from pandas.lazy.backends import get_kernel
         from pandas.lazy.backends._bottleneck import set_use_bottleneck
 
         set_use_bottleneck(False)
-        kernel = get_kernel("rolling_rank", "numpy")
-        with pytest.raises(NotImplementedError, match="requires Bottleneck"):
-            kernel(np.array([1.0, 2.0, 3.0]), 2, 1)
+        arr = np.array([1.0, 2.0, 2.0, np.nan, 0.5, 2.0])
+        got = get_kernel("rolling_rank", "numpy")(arr, 3, 1, pct=pct)
+        expected = pd.Series(arr).rolling(3, min_periods=1).rank(pct=pct)
+        tm.assert_numpy_array_equal(got, expected.to_numpy())
 
     def test_option_follows_pd_set_option(self):
         from pandas.lazy.backends._bottleneck import (
