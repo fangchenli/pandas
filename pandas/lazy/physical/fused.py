@@ -10,7 +10,6 @@ from typing import (
     Literal,
 )
 
-import numpy as _np
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -50,6 +49,9 @@ from pandas.lazy.threads import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from pandas.lazy.ir import IRNode
+    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.join import PhysicalHashJoin
     from pandas.lazy.types import Schema
 
 # =============================================================================
@@ -117,6 +119,18 @@ class FusedOperation:
     predicate: Expr | None = None
     exprs: tuple[Expr, ...] | None = None
     limit_n: int | None = None
+
+    @property
+    def filter_ir(self) -> IRNode:
+        """The predicate of a filter operation."""
+        assert self.predicate is not None
+        return self.predicate._ir
+
+    @property
+    def projection(self) -> tuple[Expr, ...]:
+        """The expressions of a project operation."""
+        assert self.exprs is not None
+        return self.exprs
 
 
 # Conjunct-at-a-time filtering pays from this many rows.
@@ -561,7 +575,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
         if last.op_type == "project":
             # the projection's column order: index columns, then its own
             names = [c for c in names if is_index_col(c)]
-            names += [extract_output_name(e) for e in last.exprs]
+            names += [extract_output_name(e) for e in last.projection]
             if not all(c in input_arrays for c in names):
                 return None
         schema = self.input.output_schema
@@ -577,13 +591,13 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     range_rows,
                 )
 
-                rows = range_rows(input_arrays, filters[0].predicate._ir)
+                rows = range_rows(input_arrays, filters[0].filter_ir)
                 if rows is None:
-                    rows = compare_rows(input_arrays, filters[0].predicate._ir)
+                    rows = compare_rows(input_arrays, filters[0].filter_ir)
                 if rows is not None:
                     return rows
             for op in filters:
-                ir = op.predicate._ir
+                ir = op.filter_ir
                 new_mask = _conjunctive_mask(
                     input_arrays, ir, schema, initial=mask, rows_ok=op is filters[-1]
                 )
@@ -603,7 +617,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
             return SelectedArrays(
                 columns,
                 select=select,
-                filters=[op.predicate._ir for op in filters],
+                filters=[op.filter_ir for op in filters],
                 source=input_arrays,
                 filter_schema=schema,
             )
@@ -676,7 +690,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
         for i_op, op in enumerate(self.operations):
             if op.op_type == "filter":
-                if current_mask is not None and not is_row_wise(op.predicate._ir):
+                if current_mask is not None and not is_row_wise(op.filter_ir):
                     # an order- or whole-input-dependent predicate
                     # (cum_sum, x > x.mean()) must see only the rows the
                     # earlier filters kept, so apply their mask first
@@ -705,17 +719,17 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
                     new_mask = range_rows(
                         current_arrays,
-                        op.predicate._ir,
+                        op.filter_ir,
                         DEFER_SELECTION_MIN_FRACTION / 4
                         if self.defer_selection
                         else None,
                     )
                     if new_mask is None and not self.defer_selection:
                         # one column against another, straight to rows
-                        new_mask = compare_rows(current_arrays, op.predicate._ir)
+                        new_mask = compare_rows(current_arrays, op.filter_ir)
                 if new_mask is None:
                     new_mask = _conjunctive_mask(
-                        current_arrays, op.predicate._ir, schema, rows_ok=rows_ok
+                        current_arrays, op.filter_ir, schema, rows_ok=rows_ok
                     )
                 if (
                     new_mask is not None
@@ -729,7 +743,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
                         new_mask = np.zeros(n_rows, dtype=bool)
                         new_mask[rows] = True
                 if new_mask is None:
-                    pred_result = evaluator.evaluate(op.predicate._ir)
+                    pred_result = evaluator.evaluate(op.filter_ir)
                     # The mask is selection data (nulls -> False)
                     new_mask = selection_to_numpy(pred_result)
 
@@ -790,8 +804,8 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     arr_len = len(next(iter(current_arrays.values())))
                 else:
                     arr_len = 0
-                out_schema = _projected_schema(op.exprs, schema)
-                for expr in op.exprs:
+                out_schema = _projected_schema(op.projection, schema)
+                for expr in op.projection:
                     name = extract_output_name(expr)
                     value = evaluator.evaluate(expr._ir)
                     if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
@@ -813,6 +827,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
                 # Apply limit
                 limit_n = op.limit_n
+                assert limit_n is not None
                 if remaining is not None:
                     limit_n = min(limit_n, remaining)
 
@@ -900,13 +915,13 @@ def _any_nan(a: Any) -> bool:
     """``np.isnan(a).any()``, split across threads for large columns."""
     n = len(a)
     if n < 1_000_000:
-        return bool(_np.isnan(a).any())
+        return bool(np.isnan(a).any())
     from pandas.lazy.physical.groupby import _groupby_pool
 
     step = -(-n // 8)
     return any(
         _groupby_pool().map(
-            lambda lo: bool(_np.isnan(a[lo : lo + step]).any()), range(0, n, step)
+            lambda lo: bool(np.isnan(a[lo : lo + step]).any()), range(0, n, step)
         )
     )
 
@@ -941,7 +956,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
     """
 
     scan: PhysicalPlan
-    spec: object
+    spec: FusedAggSpec
     fallback: PhysicalPlan
     schema: Schema
     # Shape B (a projection of aggregates): one value per filtered row, as
@@ -968,7 +983,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         # returnflag/linestatus; dictionary_encode at 18M rows costs
         # ~194 ms, the buffer view is free).
         key_codes = []
-        key_decode = []  # ("int", minv) | ("byte",)
+        key_decode: list[tuple[Any, ...]] = []  # ("int", minv) | ("byte",)
         cards = []
         for name in spec.group_cols:
             arr = arrays.get(name)
@@ -986,14 +1001,14 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 # other Arrow keys: the decoded key would come back as
                 # NumPy, so leave them to the storage-native fallback
                 return None
-            a = _np.asarray(arr)
+            a = np.asarray(arr)
             if a.dtype.kind not in "iu":
                 return None
             mn, mx = int(a.min()), int(a.max())
             card = mx - mn + 1
             if card > 2_000_000:
                 return None
-            key_codes.append(a.astype(_np.int64) - mn)
+            key_codes.append(a.astype(np.int64) - mn)
             key_decode.append(("int", mn))
             cards.append(card)
         total_card = 1
@@ -1012,9 +1027,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             key_bytes, luts, cards, key_decode = [], [], [], []
             for k in key_codes:
                 present = present_bytes(k)
-                lut = _np.full(256, 255, dtype=_np.uint8)
-                lut[present] = _np.arange(len(present), dtype=_np.uint8)
-                key_bytes.append(_np.ascontiguousarray(k, dtype=_np.uint8))
+                lut = np.full(256, 255, dtype=np.uint8)
+                lut[present] = np.arange(len(present), dtype=np.uint8)
+                key_bytes.append(np.ascontiguousarray(k, dtype=np.uint8))
                 luts.append(lut)
                 cards.append(max(len(present), 1))
                 key_decode.append(("byte", present))
@@ -1023,7 +1038,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 total_card *= c
             return None, cards, key_decode, total_card, (key_bytes, luts)
         n = len(key_codes[0])
-        codes = _np.empty(n, dtype=_np.int64)
+        codes = np.empty(n, dtype=np.int64)
         step = max(1 << 18, -(-n // 8))
 
         def combine(lo: Any) -> None:
@@ -1062,7 +1077,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         key_cards = key_luts = None
         if key_bytes is not None:
             key_bytes, key_luts = key_bytes
-            key_cards = _np.asarray(cards, dtype=_np.int64)
+            key_cards = np.asarray(cards, dtype=np.int64)
 
         from pandas.lazy.physical.groupby import _groupby_pool
 
@@ -1101,28 +1116,28 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 counts += pc_
                 # parts are in row order: a later part only supplies the
                 # groups no earlier one has seen
-                first = _np.where(first < 0, pf, first)
+                first = np.where(first < 0, pf, first)
                 for k, kind in enumerate(kinds_arr):
                     if kind in (0, 1, 5, 6):
                         out[k] += po[k]
                     elif kind == 3:
-                        out[k] = _np.fmin(out[k], po[k])
+                        out[k] = np.fmin(out[k], po[k])
                     elif kind == 4:
-                        out[k] = _np.fmax(out[k], po[k])
+                        out[k] = np.fmax(out[k], po[k])
             for k, kind in enumerate(kinds_arr):
                 if kind == 2:
-                    out[k] = counts.astype(_np.float64)
+                    out[k] = counts.astype(np.float64)
 
-        idx = _np.flatnonzero(counts > 0)
+        idx = np.flatnonzero(counts > 0)
         if len(idx) == 0:
             return self.fallback.execute(context)
         # groups in order of first appearance among the kept rows, as every
         # other group-by path gives them (the ids are in key order)
-        idx = idx[_np.argsort(first[idx], kind="stable")]
+        idx = idx[np.argsort(first[idx], kind="stable")]
         for k, kind in enumerate(kinds_arr):
             # the kernel skips no NaN: a NaN sum means a NaN (or inf - inf)
             # among a group's kept rows, which the exact path handles
-            if kind in _SUM_KINDS and _np.isnan(out[k][idx]).any():
+            if kind in _SUM_KINDS and np.isnan(out[k][idx]).any():
                 return self.fallback.execute(context)
         built: dict[Any, Any] = {}
         rem = idx.copy()
@@ -1133,7 +1148,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if dec[0] == "int":
                 built[spec.group_cols[j]] = cj + dec[1]
             else:
-                built[spec.group_cols[j]] = _np.array(
+                built[spec.group_cols[j]] = np.array(
                     [chr(b) for b in dec[1][cj]], dtype=object
                 )
         slots = {}
@@ -1143,10 +1158,10 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if oname in spec.mean_outs or oname.startswith("__fused_"):
                 continue
             vals, knd = slots[oname]
-            built[oname] = vals.astype(_np.int64) if knd == 2 else vals
+            built[oname] = vals.astype(np.int64) if knd == 2 else vals
         for oname, (s_slot, c_slot) in spec.mean_outs.items():
             cnt = out[c_slot][idx]
-            built[oname] = _np.where(cnt > 0, out[s_slot][idx] / cnt, _np.nan)
+            built[oname] = np.where(cnt > 0, out[s_slot][idx] / cnt, np.nan)
         result: ArrayDict = {}
         for name in self.schema.names:
             if name in built:
@@ -1178,9 +1193,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 # the fused kernel reads NumPy buffers; an Arrow column keeps
                 # its storage and runs on the regular (fallback) path
                 return None
-            arr = _np.asarray(arr)
+            arr = np.asarray(arr)
             if arr.dtype.kind == "M":
-                return _np.ascontiguousarray(arr).view("int64")
+                return np.ascontiguousarray(arr).view("int64")
             return arr
 
         def planned(name: Any, dtype: Any) -> Any:
@@ -1188,16 +1203,16 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             written for at plan time (the bounds are in that dtype's
             values: a datetime's unit, a float's width), else None."""
             arr = arrays.get(name)
-            if not isinstance(arr, _np.ndarray) or arr.dtype != dtype:
+            if not isinstance(arr, np.ndarray) or arr.dtype != dtype:
                 return None
             return as_np(name)
 
         i64_cols, i64_lo, i64_hi = [], [], []
         for col, lo, hi, dtype in spec.i64_preds:
             a = planned(col, dtype)
-            if a is None or a.dtype != _np.int64:
+            if a is None or a.dtype != np.int64:
                 return self.fallback.execute(context)
-            i64_cols.append(_np.ascontiguousarray(a, dtype=_np.int64))
+            i64_cols.append(np.ascontiguousarray(a, dtype=np.int64))
             i64_lo.append(lo)
             i64_hi.append(hi)
         f64_cols, f64_lo, f64_hi = [], [], []
@@ -1207,10 +1222,13 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 return self.fallback.execute(context)
             # widening a float32 column is exact, and its bounds were
             # taken in float32 first
-            f64_cols.append(_np.ascontiguousarray(a, dtype=_np.float64))
+            f64_cols.append(np.ascontiguousarray(a, dtype=np.float64))
             f64_lo.append(lo)
             f64_hi.append(hi)
-        agg_kinds, agg_a, agg_b, agg_c = [], [], [], []
+        agg_kinds: list[int] = []
+        agg_a: list[Any] = []
+        agg_b: list[Any] = []
+        agg_c: list[Any] = []
         _f64_memo: dict[Any, Any] = {}
 
         # An ungrouped sum needs no NaN pre-pass over its columns: a NaN
@@ -1239,10 +1257,10 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 return _f64_memo[name, check]
             a = as_np(name)
             # float64 only: a float32 sum is a float32 in eager pandas
-            if a is None or a.dtype != _np.float64 or (check and _any_nan(a)):
+            if a is None or a.dtype != np.float64 or (check and _any_nan(a)):
                 res = None
             else:
-                res = _np.ascontiguousarray(a, dtype=_np.float64)
+                res = np.ascontiguousarray(a, dtype=np.float64)
             _f64_memo[name, check] = res
             return res
 
@@ -1255,8 +1273,8 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 counted = arrays.get(ca)
                 late = (
                     ca in summed
-                    and isinstance(counted, _np.ndarray)
-                    and counted.dtype == _np.float64
+                    and isinstance(counted, np.ndarray)
+                    and counted.dtype == np.float64
                 )
                 if ca is not None and not late and not _has_no_missing(counted):
                     return self.fallback.execute(context)
@@ -1264,7 +1282,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 agg_b.append(None)
                 agg_c.append(None)
             else:
-                cols = []
+                cols: list[Any] = []
                 for cn in (ca, cb, cc):
                     if cn is None:
                         cols.append(None)
@@ -1280,11 +1298,11 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         n = len(next(iter(arrays.values()))) if arrays else 0
         if n == 0:
             return self.fallback.execute(context)
-        kinds_arr = _np.asarray(agg_kinds, dtype=_np.int64)
-        il = _np.asarray(i64_lo, dtype=_np.int64)
-        ih = _np.asarray(i64_hi, dtype=_np.int64)
-        fl = _np.asarray(f64_lo, dtype=_np.float64)
-        fh = _np.asarray(f64_hi, dtype=_np.float64)
+        kinds_arr = np.asarray(agg_kinds, dtype=np.int64)
+        il = np.asarray(i64_lo, dtype=np.int64)
+        ih = np.asarray(i64_hi, dtype=np.int64)
+        fl = np.asarray(f64_lo, dtype=np.float64)
+        fh = np.asarray(f64_hi, dtype=np.float64)
 
         n_workers = thread_count()
 
@@ -1312,7 +1330,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if agg_a[k] is None and kind != 2:
                 return self.fallback.execute(context)
             if agg_a[k] is None:
-                agg_a[k] = _np.empty(0)
+                agg_a[k] = np.empty(0)
         if n < 1_000_000 or n_workers == 1:
             out, kept = fused_filter_aggs(
                 i64_cols, il, ih, f64_cols, fl, fh, kinds_arr, agg_a, agg_b, 0, n
@@ -1342,17 +1360,17 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 )
             )
             kept = sum(int(p[1]) for p in parts)
-            out = _np.zeros(len(agg_kinds))
+            out = np.zeros(len(agg_kinds))
             for k, kind in enumerate(agg_kinds):
                 vals = [p[0][k] for p in parts]
                 if kind in (0, 1):
-                    out[k] = _np.sum(vals)  # a NaN part stays NaN
+                    out[k] = np.sum(vals)  # a NaN part stays NaN
                 elif kind == 2:
-                    out[k] = _np.nansum(vals)
+                    out[k] = np.nansum(vals)
                 elif kind == 3:
-                    out[k] = _np.nanmin(vals)
+                    out[k] = np.nanmin(vals)
                 else:
-                    out[k] = _np.nanmax(vals)
+                    out[k] = np.nanmax(vals)
         if any(kind in (0, 1) and out[k] != out[k] for k, kind in enumerate(agg_kinds)):
             # a NaN among the summed rows (skipped by the exact aggregate),
             # or a sum that is NaN anyway: the exact path decides
@@ -1409,15 +1427,15 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
 
     left: PhysicalPlan
     right: PhysicalPlan
-    join: PhysicalPlan
-    agg: PhysicalPlan
+    join: PhysicalHashJoin
+    agg: PhysicalHashAggregate
     fallback: PhysicalPlan
     schema: Schema
     # A semi/anti join (``reducer_join``, on one int key) that sat between
     # the join and the aggregate, and its right input: applied to the join's
     # row indices, before anything is gathered.
     reducer: PhysicalPlan | None = None
-    reducer_join: PhysicalPlan | None = None
+    reducer_join: PhysicalHashJoin | None = None
     # Built for a shape the plain plan handles badly (a semi/anti join in
     # between, or string group keys to carry as codes): runs whatever the
     # ``FUSE_JOIN_AGG`` toggle says.
@@ -1466,6 +1484,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         from pandas.lazy.backends.numpy.join import key_member_mask
 
         rj = self.reducer_join
+        assert rj is not None
         lname = (rj.on or rj.left_on)[0]
         rname = (rj.on or rj.right_on)[0]
         present = reducer_arrays.get(rname)
@@ -1566,7 +1585,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         out: ArrayDict = {}
         dictionaries: dict[Any, Any] = {}
         codable = self._coded_key_names() if code_strings else set()
-        plain: tuple[dict[Any, Any], dict] = ({}, {})
+        plain: tuple[dict[Any, Any], dict[Any, Any]] = ({}, {})
         for c in needed:
             side = 0 if c in left_cols else 1
             arr = (left_cols, right_cols)[side][c]
@@ -1615,7 +1634,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
 
         # the narrow input's schema: the join's fields, minus the keys that
         # now hold codes
-        fields = {}
+        fields: dict[str, Any] = {}
         try:
             for side in (self.join.left, self.join.right):
                 for n, t in side.output_schema.fields.items():

@@ -1,3 +1,5 @@
+from typing import Any
+
 import numpy as np
 
 def range_sel_i8(
@@ -108,7 +110,7 @@ def slot_groups(comp: np.ndarray, total: int) -> np.ndarray: ...
 def slot_sums(
     comp: np.ndarray, values: np.ndarray, present: np.ndarray, total: int
 ) -> np.ndarray | None: ...
-def fill_parts(parts: list, out: np.ndarray, start: int) -> None: ...
+def fill_parts(parts: list[np.ndarray], out: np.ndarray, start: int) -> None: ...
 def minmax_i8(a: np.ndarray) -> tuple[int, int]: ...
 def member_build_range(
     keys: np.ndarray,  # const int64_t[::1]
@@ -132,5 +134,47 @@ def member_table(
     pieces: list[np.ndarray],  # const int64_t[::1] each
     max_slots: int,
 ) -> tuple[np.ndarray, int] | None: ...
-
 def _set_simd(enable: bool) -> None: ...
+def slot_mins(
+    comp: np.ndarray,
+    values: np.ndarray,
+    present: np.ndarray,
+    total: int,
+) -> np.ndarray: ...
+def is_ascending_i8(
+    a: np.ndarray,
+) -> bool: ...
+def rank_bucket_counts(
+    rank: np.ndarray,
+    lo: int,
+    hi: int,
+    base: int,
+    shift: int,
+    counts: np.ndarray,
+) -> None: ...
+def rank_bucket_scatter(
+    rank: np.ndarray,
+    lo: int,
+    hi: int,
+    base: int,
+    shift: int,
+    at: np.ndarray,
+    out_rank: np.ndarray,
+    out_pos: np.ndarray,
+) -> None: ...
+def rank_sort_buckets(
+    by_rank: np.ndarray,
+    by_pos: np.ndarray,
+    firsts: np.ndarray,
+    sizes: np.ndarray,
+    first: int,
+    last: int,
+    rest: list[Any],
+    lows: np.ndarray,
+    radices: np.ndarray,
+    order: np.ndarray,
+) -> None: ...
+def strictly_ascending_through(
+    a: np.ndarray,
+    order: np.ndarray,
+) -> bool: ...

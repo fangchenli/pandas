@@ -1,0 +1,101 @@
+from typing import Any
+
+import numpy as np
+
+def hash_string_col(
+    offsets: np.ndarray,
+    data: np.ndarray,
+    acc: np.ndarray,
+    acc2: np.ndarray,
+    first: bool,
+    lo: int,
+    hi: int,
+) -> None: ...
+def hash_int_col(
+    vals: np.ndarray,
+    acc: np.ndarray,
+    acc2: np.ndarray,
+    first: bool,
+    lo: int,
+    hi: int,
+) -> None: ...
+def bucket_factorize(
+    perm: np.ndarray,
+    lo: int,
+    hi: int,
+    h1: np.ndarray,
+    h2: np.ndarray,
+    codes: np.ndarray,
+) -> tuple[int, np.ndarray]: ...
+def partition_by_key(
+    keys: np.ndarray,
+    n_buckets: int,
+) -> tuple[np.ndarray, np.ndarray]: ...
+def first_appearance_codes(
+    raw: np.ndarray,
+    space: int,
+) -> tuple[np.ndarray, int]: ...
+def runs_nunique_i8(
+    vals: np.ndarray,
+    starts: np.ndarray,
+    out: np.ndarray,
+) -> None: ...
+def sorted_run_starts_i8(
+    keys: np.ndarray,
+    out: np.ndarray,
+) -> int: ...
+def sorted_run_starts_rows_i8(
+    keys: np.ndarray,
+    rows: np.ndarray,
+    lo: int,
+    hi: int,
+    out: np.ndarray,
+) -> int: ...
+def runs_nunique_rows_i8(
+    vals: np.ndarray,
+    rows: np.ndarray,
+    lo: int,
+    hi: int,
+    starts: np.ndarray,
+    out: np.ndarray,
+) -> None: ...
+def runs_sum_f8(
+    vals: np.ndarray,
+    starts: np.ndarray,
+    out: np.ndarray,
+) -> bool: ...
+def dense_count_chunk(
+    keys: np.ndarray,
+    lo: int,
+    hi: int,
+    kmin: int,
+    selection: np.ndarray,
+    counts: np.ndarray,
+    order: np.ndarray,
+) -> int: ...
+def dense_count_merge(
+    parts: list[Any],
+    k0: int,
+    k1: int,
+    total: np.ndarray,
+    owner: np.ndarray,
+) -> None: ...
+def strictly_increasing(
+    a: np.ndarray,
+    lo: int,
+    hi: int,
+) -> bool: ...
+def dense_order_keep(
+    order: np.ndarray,
+    owner: np.ndarray,
+    chunk: int,
+    out: np.ndarray,
+) -> int: ...
+def dense_count_order(
+    keys: np.ndarray,
+    kmin: int,
+    selection: np.ndarray,
+    counts: np.ndarray,
+    order: np.ndarray,
+) -> int: ...
+def dense_first_rows(keys: np.ndarray, kmin: int, span: int) -> np.ndarray: ...

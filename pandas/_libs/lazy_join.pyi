@@ -72,3 +72,88 @@ def dense_member_chunk(
     table: np.ndarray,
     out: np.ndarray,
 ) -> None: ...
+def region_counts(
+    keys: np.ndarray,
+    lo: int,
+    hi: int,
+    mask: int,
+    shift: int,
+    counts: np.ndarray,
+) -> None: ...
+def region_scatter(
+    keys: np.ndarray,
+    lo: int,
+    hi: int,
+    mask: int,
+    shift: int,
+    at: np.ndarray,
+    rows: np.ndarray,
+    listed: np.ndarray,
+) -> None: ...
+def region_insert(
+    listed: np.ndarray,
+    rows: np.ndarray,
+    firsts: np.ndarray,
+    r0: int,
+    r1: int,
+    width: int,
+    slots: np.ndarray,
+    spill: np.ndarray,
+    placed: np.ndarray,
+    repeats: np.ndarray,
+    spilled: np.ndarray,
+) -> None: ...
+def spill_insert(
+    listed: np.ndarray,
+    rows: np.ndarray,
+    spill: np.ndarray,
+    a: int,
+    b: int,
+    slots: np.ndarray,
+) -> int: ...
+def region_group(
+    listed: np.ndarray,
+    firsts: np.ndarray,
+    r0: int,
+    r1: int,
+    width: int,
+    bases: np.ndarray,
+    slots: np.ndarray,
+    gid: np.ndarray,
+    counts: np.ndarray,
+) -> None: ...
+def spill_group(
+    listed: np.ndarray,
+    spill: np.ndarray,
+    a: int,
+    b: int,
+    base: int,
+    slots: np.ndarray,
+    gid: np.ndarray,
+    counts: np.ndarray,
+) -> int: ...
+def region_fill(
+    rows: np.ndarray,
+    gid: np.ndarray,
+    a: int,
+    b: int,
+    cursor: np.ndarray,
+    group_rows: np.ndarray,
+) -> None: ...
+def partition_by_bucket(
+    keys: np.ndarray,
+    n_buckets: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+def join_gather_bucket_rm(
+    lkeys: np.ndarray,
+    lrows: np.ndarray,
+    llo: int,
+    lhi: int,
+    rkeys: np.ndarray,
+    rrows: np.ndarray,
+    rlo: int,
+    rhi: int,
+    rpay: np.ndarray,
+    out: np.ndarray,
+    out_lrow: np.ndarray,
+) -> int: ...

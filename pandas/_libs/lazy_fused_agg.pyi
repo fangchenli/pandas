@@ -13,6 +13,26 @@ def fused_filter_aggs(
     start: int,
     end: int,
 ) -> tuple[np.ndarray, int]: ...
+def fused_filter_group_aggs(
+    i64_cols: list[np.ndarray],
+    i64_lo: np.ndarray,
+    i64_hi: np.ndarray,
+    f64_cols: list[np.ndarray],
+    f64_lo: np.ndarray,
+    f64_hi: np.ndarray,
+    agg_kinds: np.ndarray,
+    agg_a: list[np.ndarray | None],
+    agg_b: list[np.ndarray | None],
+    agg_c: list[np.ndarray | None],
+    codes: np.ndarray | None,
+    n_groups: int,
+    start: int,
+    end: int,
+    key_bytes: list[np.ndarray] | None = ...,
+    key_cards: np.ndarray | None = ...,
+    key_luts: list[np.ndarray] | None = ...,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+def byte_histogram(values: np.ndarray) -> np.ndarray: ...  # const uint8_t[::1]
 def range_mask_i8(
     vals: np.ndarray,
     start: int,
@@ -89,6 +109,5 @@ def compare_rows_i8(
     out: np.ndarray,
     at: int,
 ) -> int: ...
-
 def simd_available() -> bool: ...
 def use_simd(enable: bool | None = ...) -> bool: ...

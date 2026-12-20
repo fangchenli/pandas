@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from typing import Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 
@@ -60,6 +63,11 @@ from pandas.lazy.plan import (
     TopK,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
+
+if TYPE_CHECKING:
+    from collections.abc import Set as AbstractSet
+
+    from pandas.lazy.types import Schema
 
 
 def _exprs_changed(new_exprs: tuple[Expr, ...], old_exprs: tuple[Expr, ...]) -> bool:
@@ -864,7 +872,7 @@ class ProjectionPruning(PlanVisitor):
 
         elif isinstance(plan, Aggregate):
             # Aggregates define their own column requirements
-            child_needed: set[str] = set()
+            child_needed = set()
             for expr in plan.group_by:
                 child_needed |= get_referenced_columns(expr)
             for expr in plan.agg_exprs:
@@ -923,7 +931,7 @@ class ProjectionPruning(PlanVisitor):
             return plan
 
         elif isinstance(plan, TopK):
-            sort_cols: set[str] = set()
+            sort_cols = set()
             for expr in plan.by:
                 sort_cols |= get_referenced_columns(expr)
             child_needed = needed | sort_cols
@@ -1154,7 +1162,7 @@ class CommonSubexpressionElimination(PlanVisitor):
     def __init__(self) -> None:
         self._cse_counter = 0
 
-    def _next_cse_name(self, reserved: set[str] = frozenset()) -> str:
+    def _next_cse_name(self, reserved: AbstractSet[str] = frozenset()) -> str:
         """Generate a CSE temp column name not present in ``reserved``.
 
         Without the reserved check a ``__cse_N`` name can collide with an
@@ -1559,7 +1567,7 @@ class ExpressionSimplification(PlanVisitor):
     """
 
     def __init__(self) -> None:
-        self._current_schema = None
+        self._current_schema: Schema | None = None
 
     def visit_project(self, plan: Project) -> LogicalPlan:
         new_input = self.visit(plan.input)
@@ -1713,33 +1721,33 @@ class ExpressionSimplification(PlanVisitor):
         # applied — it is unsafe for floating/nullable columns, where
         # NaN * 0 == NaN and inf * 0 == NaN (and NA * 0 == NA), not 0.
         if function == "multiply":
-            if right_is_lit:
+            if isinstance(right, Literal):
                 if right.value == 1:
                     return left  # x * 1 -> x
-            if left_is_lit:
+            if isinstance(left, Literal):
                 if left.value == 1:
                     return right  # 1 * x -> x
 
         # Division simplifications
         elif function == "divide":
-            if right_is_lit and right.value == 1:
+            if isinstance(right, Literal) and right.value == 1:
                 return left  # x / 1 -> x
 
         # Addition simplifications
         elif function == "add":
-            if right_is_lit and right.value == 0:
+            if isinstance(right, Literal) and right.value == 0:
                 return left  # x + 0 -> x
-            if left_is_lit and left.value == 0:
+            if isinstance(left, Literal) and left.value == 0:
                 return right  # 0 + x -> x
 
         # Subtraction simplifications
         elif function == "subtract":
-            if right_is_lit and right.value == 0:
+            if isinstance(right, Literal) and right.value == 0:
                 return left  # x - 0 -> x
 
         # Power simplifications
         elif function == "power":
-            if right_is_lit:
+            if isinstance(right, Literal):
                 if right.value == 1:
                     return left  # x ** 1 -> x
                 if right.value == 0:
@@ -1747,12 +1755,12 @@ class ExpressionSimplification(PlanVisitor):
 
         # Logical AND simplifications
         elif function == "and_":
-            if right_is_lit:
+            if isinstance(right, Literal):
                 if right.value is True:
                     return left  # x & True -> x
                 if right.value is False:
                     return Literal(False)  # x & False -> False
-            if left_is_lit:
+            if isinstance(left, Literal):
                 if left.value is True:
                     return right  # True & x -> x
                 if left.value is False:
@@ -1760,12 +1768,12 @@ class ExpressionSimplification(PlanVisitor):
 
         # Logical OR simplifications
         elif function == "or_":
-            if right_is_lit:
+            if isinstance(right, Literal):
                 if right.value is False:
                     return left  # x | False -> x
                 if right.value is True:
                     return Literal(True)  # x | True -> True
-            if left_is_lit:
+            if isinstance(left, Literal):
                 if left.value is False:
                     return right  # False | x -> x
                 if left.value is True:
@@ -1906,7 +1914,7 @@ class ExpressionSimplification(PlanVisitor):
 
         return False
 
-    def _ir_equal(self, a: IRNode, b: IRNode) -> bool:
+    def _ir_equal(self, a: IRNode, b: Any) -> bool:
         """
         Check if two IR nodes are structurally equal.
 

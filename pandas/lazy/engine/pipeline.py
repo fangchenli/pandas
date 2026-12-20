@@ -41,23 +41,18 @@ from typing import TYPE_CHECKING, Any
 
 from pandas.lazy.physical import (
     ExecutionContext,
-    PhysicalConcat,
     PhysicalCSVScan,
     PhysicalFilter,
-    PhysicalFusedFilterAgg,
-    PhysicalFusedJoinAgg,
     PhysicalFusedPipeline,
     PhysicalHashAggregate,
-    PhysicalHashJoin,
-    PhysicalJoinChain,
     PhysicalLimit,
     PhysicalMaterialize,
     PhysicalParquetScan,
     PhysicalPlan,
     PhysicalProject,
     PhysicalScan,
-    PhysicalSortMergeJoin,
 )
+from pandas.lazy.physical.children import with_inputs
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -183,25 +178,6 @@ class PrecomputedBatches:
     @property
     def output_schema(self) -> Schema:
         return self.schema  # type: ignore[return-value]
-
-
-def with_inputs(node: PhysicalPlan, inputs: list[PhysicalPlan]) -> PhysicalPlan:
-    """Return a copy of ``node`` with its plan input(s) replaced."""
-    if isinstance(node, PhysicalFusedJoinAgg) and len(inputs) > 2:
-        return dataclasses.replace(
-            node, left=inputs[0], right=inputs[1], reducer=inputs[2]
-        )
-    if isinstance(
-        node, (PhysicalHashJoin, PhysicalSortMergeJoin, PhysicalFusedJoinAgg)
-    ):
-        return dataclasses.replace(node, left=inputs[0], right=inputs[1])
-    if isinstance(node, PhysicalJoinChain):
-        return dataclasses.replace(node, bases=tuple(inputs))
-    if isinstance(node, PhysicalFusedFilterAgg):
-        return dataclasses.replace(node, scan=inputs[0])
-    if isinstance(node, PhysicalConcat):
-        return dataclasses.replace(node, inputs=tuple(inputs))
-    return dataclasses.replace(node, input=inputs[0])
 
 
 class Sink(ABC):

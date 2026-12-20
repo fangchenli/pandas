@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     )
 
 
-def _convert_series_to_nullable(series: Series, original_dtype: Any = None) -> Series:
+def _convert_series_to_nullable(series: Series, original_dtype: Any = None) -> Any:
     """
     Convert a Series with NaN to nullable dtype (using pd.NA).
 
@@ -213,6 +213,7 @@ class Evaluator:
         func_name = inner_node.function
 
         # Evaluate the column we're aggregating
+        col_series: Any
         if inner_node.args:
             col_series = self.evaluate(inner_node.args[0])
         else:
@@ -270,7 +271,7 @@ class Evaluator:
                 raise NotImplementedError(f"Window function not supported: {func_name}")
 
         # With partitions - group by then transform
-        partition_cols = []
+        partition_cols: list[Any] = []
         for p in partition_by:
             if isinstance(p, FieldRef):
                 partition_cols.append(p.name)
@@ -718,7 +719,7 @@ def _call_rolling_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 
 
 def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> Any:
-    window = node.kwargs.get("window")
+    window: Any = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
 
     def rolling_argmax_func(x: Any) -> Any:
@@ -735,7 +736,7 @@ def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 
 
 def _call_rolling_argmin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
-    window = node.kwargs.get("window")
+    window: Any = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
 
     def rolling_argmin_func(x: Any) -> Any:
@@ -752,7 +753,7 @@ def _call_rolling_argmin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 
 
 def _call_rolling_rank(ev: Evaluator, node: Call, args: list[Any]) -> Any:
-    window = node.kwargs.get("window")
+    window: Any = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     pct = node.kwargs.get("pct", False)
 

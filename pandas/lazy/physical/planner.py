@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-from dataclasses import replace
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -29,6 +28,7 @@ from pandas.lazy.physical.base import (
     PhysicalMaterialize,
     PhysicalPlan,
 )
+from pandas.lazy.physical.children import with_rewritten_children
 from pandas.lazy.physical.fused import (
     FUSE_JOIN_AGG,
     FusedOperation,
@@ -277,20 +277,7 @@ class PhysicalPlanner:
         max/mean of source columns; anything else leaves the plan
         untouched. The original subtree rides along as runtime fallback.
         """
-        children = plan.children()
-        if children:
-            new_children = [self._fuse_filter_aggregates(c) for c in children]
-            if any(n is not o for n, o in zip(new_children, children, strict=True)):
-                if isinstance(plan, PhysicalHashJoin):
-                    plan = dataclasses.replace(
-                        plan, left=new_children[0], right=new_children[1]
-                    )
-                elif isinstance(plan, PhysicalConcat):
-                    plan = dataclasses.replace(plan, inputs=tuple(new_children))
-                elif isinstance(plan, PhysicalJoinChain):
-                    plan = dataclasses.replace(plan, bases=tuple(new_children))
-                else:
-                    plan = dataclasses.replace(plan, input=new_children[0])
+        plan = with_rewritten_children(plan, self._fuse_filter_aggregates)
 
         # Shape A: scan -> fused(filter/project) -> HashAggregate.
         if isinstance(plan, PhysicalHashAggregate):
@@ -404,27 +391,7 @@ class PhysicalPlanner:
         resolved off one side. See PhysicalFusedJoinAgg /
         lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md.
         """
-        children = plan.children()
-        if children:
-            new_children = [self._fuse_join_aggregates(c) for c in children]
-            if any(n is not o for n, o in zip(new_children, children, strict=True)):
-                if isinstance(plan, PhysicalFusedJoinAgg) and len(new_children) > 2:
-                    plan = dataclasses.replace(
-                        plan,
-                        left=new_children[0],
-                        right=new_children[1],
-                        reducer=new_children[2],
-                    )
-                elif isinstance(plan, (PhysicalHashJoin, PhysicalFusedJoinAgg)):
-                    plan = dataclasses.replace(
-                        plan, left=new_children[0], right=new_children[1]
-                    )
-                elif isinstance(plan, PhysicalConcat):
-                    plan = dataclasses.replace(plan, inputs=tuple(new_children))
-                elif isinstance(plan, PhysicalJoinChain):
-                    plan = dataclasses.replace(plan, bases=tuple(new_children))
-                else:
-                    plan = dataclasses.replace(plan, input=new_children[0])
+        plan = with_rewritten_children(plan, self._fuse_join_aggregates)
 
         if not isinstance(plan, PhysicalHashAggregate) or not plan.group_by:
             return plan
@@ -539,19 +506,7 @@ class PhysicalPlanner:
                 if isinstance(node, PhysicalMaterialize):
                     return dataclasses.replace(node, input=chain)
                 return chain
-            children = node.children()
-            if not children:
-                return node
-            new_children = [rewrite(c) for c in children]
-            if all(n is o for n, o in zip(new_children, children, strict=True)):
-                return node
-            if isinstance(node, PhysicalHashJoin):
-                return dataclasses.replace(
-                    node, left=new_children[0], right=new_children[1]
-                )
-            if isinstance(node, PhysicalConcat):
-                return dataclasses.replace(node, inputs=tuple(new_children))
-            return dataclasses.replace(node, input=new_children[0])
+            return with_rewritten_children(node, rewrite)
 
         return rewrite(plan)
 
@@ -854,28 +809,7 @@ class PhysicalPlanner:
 
     def _apply_fusion_to_children(self, plan: PhysicalPlan) -> PhysicalPlan:
         """Recursively apply fusion to all children of a plan node."""
-        children = plan.children()
-        if not children:
-            return plan
-
-        # Recursively optimize children
-        new_children = [self._apply_fusion(child) for child in children]
-
-        # If no changes, return original
-        if all(new is old for new, old in zip(new_children, children, strict=True)):
-            return plan
-
-        # Create new node with optimized children
-        if hasattr(plan, "input") and len(new_children) == 1:
-            return replace(plan, input=new_children[0])
-        elif hasattr(plan, "left") and hasattr(plan, "right"):
-            if len(new_children) == 2:
-                return replace(plan, left=new_children[0], right=new_children[1])
-        elif hasattr(plan, "inputs"):
-            return replace(plan, inputs=tuple(new_children))
-        else:
-            # Unknown structure, return as-is
-            return plan
+        return with_rewritten_children(plan, self._apply_fusion)
 
     def _try_fuse(self, plan: PhysicalPlan) -> PhysicalPlan:
         """
