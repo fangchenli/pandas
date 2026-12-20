@@ -1,10 +1,9 @@
-# Query-execution systems survey — advanced techniques for the arrow-rs engine (2026-07-08)
+# Query-execution systems survey — advanced techniques (2026-07-08)
 
 A cited literature survey of advanced query-execution techniques, filtered
 through **our** engine and the **probe mission** (instrument to find/quantify
 substrate gaps; realistic ceiling on join-heavy shapes = parity with Polars, not
-domination). Companion to `RUST_ENGINE_DIRECTION.md` (engine shape + honest
-perf). Commissioned as a background research agent; every claim carries a primary
+domination). Commissioned as a background research agent; every claim carries a primary
 citation.
 
 ## The one-line diagnosis the literature confirms

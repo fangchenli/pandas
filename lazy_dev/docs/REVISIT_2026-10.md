@@ -3,8 +3,7 @@
 Second look at the "no path to parity" conclusion that closed the engine work
 in July 2026. Measured on the same box as the earlier campaigns (Apple M1,
 8 cores, 16 GB), SF-1, every result validated against DuckDB. Drivers:
-`benchmarks/bench_polars2_bar.py` (§3, `--sf`, `--skip-lz`) and
-`benchmarks/rust_engine_prototype/bench_all22.py` (§4); both build on
+`benchmarks/bench_polars2_bar.py` (§3, `--sf`, `--skip-lz`), which builds on
 `bench_tpch.py` and `translate_datafusion.py`.
 
 ## 1. The premise, corrected
@@ -15,15 +14,12 @@ against the Polars bar of the time (the 1.x **in-memory** engine):
 | Path | Status in July 2026 | Evidence |
 |---|---|---|
 | Owned Python/Cython engine | 0.45–0.48x geomean, plumbing levers exhausted | `PERF_CAMPAIGN_SUMMARY.md`, `ROADMAP.md` |
-| Owned Rust prototype (`lazy_engine_rs`) | 22/22 correct; beats Polars on aggregate shapes (q1 1.7x, q6 2.6x), parity on q3 (0.95x hand-tuned), **0.15x general** because multi-join chains fall to take-every-column materialization | `RUST_ENGINE_DIRECTION.md` |
 | LogicalPlan lowered into DataFusion | 22/22 correct; **geomean 1.00x (parity)** execute-only at SF-3 | `EXECUTION_RESEARCH_SURVEY.md` §5 |
 
 We stopped for positioning reasons, not technical ones: the API we built is a
 new Polars-style expression API (not pandas), so parity would not justify a
 product (`PROBE_CHARTER.md`); delegating execution to another engine was judged
-"not a winning strategy" (`ADOPTION.md`); and productizing the owned Rust
-engine is a multi-person-year commitment plus a Rust toolchain in the pandas
-build.
+"not a winning strategy" (`ADOPTION.md`).
 
 ## 2. What changed since July
 
@@ -105,7 +101,6 @@ Readings:
   5–20 ms queries where DataFusion's per-batch exchange overhead shows at SF-1.
   Both are DataFusion-side items with upstream work in flight, not our
   frontend.
-- **Owned Rust prototype:** see §4.
 
 ### 3a. SF-3 re-baseline: DataFusion lowering vs Polars 2.0 (the July comparison, re-run)
 
@@ -163,47 +158,7 @@ direction (first 54 run was discarded: Polars' own times doubled on several
 queries, the box was contended). The release upgrade is not a lever; the
 in-flight upstream work (subplan materialization #22676) is.
 
-## 4. Owned Rust prototype vs Polars 2.0 streaming (SF-1)
-
-Rebuilt `lazy_engine_rs` from the checkpoint source (maturin, release), plan
-compiled and Arrow tables built once per query outside the timed region,
-timed = Rust execute + `to_pandas`. **22/22 validate against DuckDB.**
-
-| q | RS (ms) | PLs (ms) | PLs/RS |
-|---|---:|---:|---:|
-| 1 | 116.1 | 42.5 | 0.37 |
-| 2 | 509.0 | 37.9 | 0.07 |
-| 3 | 338.6 | 21.2 | 0.06 |
-| 4 | 387.1 | 12.1 | 0.03 |
-| 5 | 198.4 | 26.8 | 0.13 |
-| 6 | 11.8 | 4.7 | 0.40 |
-| 7 | 362.8 | 55.2 | 0.15 |
-| 8 | 58.6 | 17.5 | 0.30 |
-| 9 | 161.5 | 58.2 | 0.36 |
-| 10 | 228.8 | 29.1 | 0.13 |
-| 11 | 187.8 | 9.8 | 0.05 |
-| 12 | 144.1 | 22.6 | 0.16 |
-| 13 | 172.0 | 36.2 | 0.21 |
-| 14 | 26.2 | 5.2 | 0.20 |
-| 15 | 52.4 | 8.9 | 0.17 |
-| 16 | 32.6 | 19.3 | 0.59 |
-| 17 | 412.2 | 57.6 | 0.14 |
-| 18 | 1349.7 | 81.1 | 0.06 |
-| 19 | 207.9 | 28.0 | 0.13 |
-| 20 | 531.2 | 81.0 | 0.15 |
-| 21 | 3345.5 | 462.8 | 0.14 |
-| 22 | 31.3 | 12.4 | 0.39 |
-| **geomean** | | | **0.16** |
-
-Same picture as the July checkpoint (0.15x vs in-memory at SF-3), now against
-the harder bar: correct everywhere, slow on every multi-join chain for the one
-known reason (take-every-column materialization between joins; only one
-join+aggregate pair is fused). The aggregate-bound shapes that beat Polars
-in-memory at SF-3 (q1, q6) no longer beat Polars streaming at SF-1
-(0.37x, 0.40x). The prototype remains what the checkpoint called it: proof
-that the architecture is not the barrier, not an engine.
-
-## 5. Assessment
+## 4. Assessment
 
 **Is there a path to parity with Polars?** Three different questions hide in
 that sentence, and they have different answers.
@@ -215,12 +170,9 @@ that sentence, and they have different answers.
    unchanged; nothing in this layer closes a 3x gap.
 
 2. *Can an owned native engine reach parity?* **Architecturally yes, as a
-   sustained program, not a project.** The Rust prototype already beats Polars
-   on aggregate-bound shapes and reached join parity on q3, and its general-path
-   deficit is a known, scoped gap (late materialization across join chains).
-   But "parity" is parity with a 2.0 release that is itself a new engine from a
+   sustained program, not a project.** "Parity" is parity with a 2.0 release that is itself a new engine from a
    funded team. Catching a moving target requires matching their rate of
-   investment, plus a Rust toolchain in pandas' build and a maintainer
+   investment, plus a native toolchain in pandas' build and a maintainer
    community that does not exist today. The July conclusion ("the engineering
    is not the blocker, the commitment is") stands.
 
@@ -240,15 +192,13 @@ product form with a reason to exist, and for that product the honest success
 metric is "how much faster than eager pandas, with no code changes", not
 "parity with Polars". By that metric even the current Cython engine is already
 a large win (Polars' own PDS-H run has eager pandas 94x behind Polars streaming
-at SF-10; we are ~3x behind). The frontend fork (`RUST_ENGINE_DIRECTION.md`
-§Frontend fork, option 6b) is where that project would start, and it is
+at SF-10; we are ~3x behind). A pandas-faithful frontend is where that project would start, and it is
 FireDucks/Bodo-sized.
 
-## 6. Recommendation
+## 5. Recommendation
 
 - **Do not reopen "owned engine to Polars parity."** The evidence base that
-  closed it is stronger after Polars 2.0, not weaker. Keep the Rust prototype
-  as the probe baseline it already is.
+  closed it is stronger after Polars 2.0, not weaker.
 - **If the lazy branch is to have a product future, change the goal, not the
   engine:** pandas-faithful frontend over a pluggable native backend, with
   DataFusion first and speed measured against eager pandas. Decide that

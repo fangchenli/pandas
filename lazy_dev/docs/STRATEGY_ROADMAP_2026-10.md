@@ -173,7 +173,7 @@ SF-100/300 beyond RAM).
 - [ ] If go: `pd.options.mode.deferred` (context manager), materialize at
       observation points, fallback to eager, order preserved via a row-id
       column and restored at collect (relaxed when unobservable), lower to
-      DataFusion first; the Rust engine stays a probe baseline.
+      DataFusion first.
 - [ ] Known semantic edges from the lowering work, to encode as tests: sort
       null placement, null-key joins, sum of all-null, integer division, shared
       subplans (DataFusion #22676), float-reduction bit nondeterminism under
@@ -191,7 +191,6 @@ Keep as the probe it is. Reuse map:
 | `translate_datafusion.py` (22/22) + `validate_datafusion.py` | the Python/Cython executor as an engine (0.30x) |
 | `differential_probe.py`, TPC-H/H2O harnesses, SF-100/300 validation | — |
 | `_libs/lazy_groupby.pyx`, `lazy_join.pyx`, `lazy_radix.pyx` → Phase 2 | — |
-| `rust_engine_prototype/` as reference baseline | — |
 | upstream hand-offs (`docs/upstream/`) | — |
 
 ## Sequencing and capacity

@@ -120,7 +120,7 @@ it, so the remaining direct calls were audited by hand (see below).
   (`pd.factorize` or `pc.dictionary_encode`), and the first occurrence of
   each code row is kept.
 - **Join.**
-  - `pd.merge` / Cython / Rust fast paths gather each column in its storage.
+  - `pd.merge` / Cython fast paths gather each column in its storage.
   - acero and the Arrow hash-join kernel run only when every data column on
     both sides is Arrow.
   - The indexer kernel serves NumPy and mixed inputs.
