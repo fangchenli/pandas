@@ -776,6 +776,274 @@ def ensure_backend(arr: ArrayLike, backend: Literal["arrow", "numpy"]) -> ArrayL
 # =============================================================================
 
 
+# One unified per-column conversion path for every backend mix.
+#
+# Two earlier designs were rejected for cause:
+# - pa.Table.to_pandas(types_mapper) for all-Arrow outputs: pyarrow's
+#   table_to_dataframe constructs DataFrame(BlockManager), which is
+#   deprecated in pandas (Pandas4Warning, soon an error) and varies by
+#   installed pyarrow build (broke CI while passing locally).
+# - arr.to_pandas() per Arrow column: round-tripped pass-through
+#   string columns through object arrays, which the DataFrame
+#   constructor re-inferred back to Arrow - two full copies of data
+#   no operation ever touched (~320 ms at 10M rows).
+#
+# The extension-array wraps below are zero-copy and never enter
+# pyarrow's pandas_compat.
+
+
+def _arrow_to_str(chunked):
+    """Arrow string chunked array -> pandas default ``str`` dtype.
+
+    Zero-copy: stays in Arrow storage, only the na_value semantics
+    change (na_value=NaN is the default ``str``; ArrowStringArray's
+    default is ``string`` with na_value=pd.NA).
+    """
+    import pandas as pd
+
+    from pandas.core.arrays.string_arrow import ArrowStringArray
+
+    try:
+        return ArrowStringArray(chunked).astype(pd.StringDtype(na_value=np.nan))
+    except (TypeError, ValueError):
+        return chunked.to_pandas().astype("str")
+
+
+def _legacy_pandas_array(arr, use_arrow_dtype: bool):
+    """Legacy representation for internal round-trips (schema=None)."""
+    import pandas as pd
+
+    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        if not use_arrow_dtype:
+            return arr.to_pandas()
+        chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
+        if pa.types.is_dictionary(chunked.type):
+            combined = chunked.combine_chunks()
+            return pd.Categorical.from_codes(
+                np.asarray(combined.indices.fill_null(-1)),
+                categories=combined.dictionary.to_pylist(),
+                ordered=combined.type.ordered,
+            )
+        if pa.types.is_string(chunked.type) or pa.types.is_large_string(chunked.type):
+            try:
+                from pandas.core.arrays.string_arrow import ArrowStringArray
+
+                return ArrowStringArray(chunked)
+            except (TypeError, ValueError):
+                pass
+        return pd.arrays.ArrowExtensionArray(chunked)
+
+    if isinstance(arr, np.ndarray) and arr.dtype.kind == "f":
+        mask = np.isnan(arr)
+        if mask.any():
+            return pd.array(arr, dtype=pd.Float64Dtype())
+    return arr
+
+
+def _masked_target(dt):
+    """The masked ``Int*``/``UInt*``/``Float*``/``boolean`` dtype of a
+    column with pandas NA semantics, or None."""
+    if (
+        dt is None
+        or dt.na_semantics != "na"
+        or dt.arrow_type is not None
+        or not (dt.is_boolean() or dt.is_numeric())
+        or dt.numpy_dtype is None
+    ):
+        return None
+    return dt.to_pandas_dtype()
+
+
+def _arrow_string_contract(chunked, dt):
+    """An Arrow string result as the string dtype the schema declares:
+    ``str``, ``string`` or ``ArrowDtype`` (zero-copy, except
+    ``string[python]``, which holds Python objects)."""
+    import pandas as pd
+
+    if dt is None or not dt.is_string() or dt.na_semantics == "nan":
+        return _arrow_to_str(chunked)
+    if dt.na_semantics == "arrow":
+        if dt.arrow_type is not None and chunked.type != dt.arrow_type:
+            # a kernel widened the offsets (a join key); the column is
+            # declared ``string``
+            chunked = chunked.cast(dt.arrow_type)
+        return pd.arrays.ArrowExtensionArray(chunked)
+    from pandas.core.arrays.string_arrow import ArrowStringArray
+
+    values = ArrowStringArray(chunked)
+    if dt.arrow_type is None:
+        record_conversion("output", "arrow->numpy", len(chunked))
+        return values.astype(dt.to_pandas_dtype())
+    return values
+
+
+def _contract_pandas_array(arr, dt):
+    """Enforce the output dtype contract for a user-facing column."""
+    import pandas as pd
+
+    # Restore pandas masked nullable dtypes (Int64/Float64/boolean) when
+    # the column has NA semantics. The eager path preserves them;
+    # converting to NumPy would turn pd.NA into NaN and silently change
+    # dtype (e.g. Int64 -> float64), which is data loss.
+    target = _masked_target(dt)
+    if target is not None:
+        if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+            chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
+            if pa.types.is_string(chunked.type) or pa.types.is_large_string(
+                chunked.type
+            ):
+                record_conversion("output", "arrow->numpy", len(chunked))
+                values = chunked.to_pandas()
+            else:
+                # Build the masked array straight from Arrow. to_numpy()
+                # would widen an int64/uint64+null column to float64 and
+                # lose integer precision above 2**53; going through
+                # ArrowExtensionArray keeps the values exact.
+                try:
+                    return pd.arrays.ArrowExtensionArray(chunked).astype(target)
+                except (TypeError, ValueError):
+                    record_conversion("output", "arrow->numpy", len(chunked))
+                    values = chunked.to_numpy(zero_copy_only=False)
+        else:
+            values = arr
+        try:
+            return pd.array(values, dtype=target)
+        except (TypeError, ValueError):
+            pass  # fall through to the standard branches
+
+    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
+        atype = chunked.type
+        if (
+            pa.types.is_dictionary(atype)
+            and dt is not None
+            and dt.category == "object"
+            and dt.arrow_type is not None
+            and pa.types.is_dictionary(dt.arrow_type)
+        ):
+            # an ArrowDtype(dictionary) column (e.g. dtype_backend=
+            # "pyarrow"); a pandas Categorical maps to a "string" or
+            # "numeric" category with a dictionary arrow type
+            return pd.arrays.ArrowExtensionArray(chunked)
+        if pa.types.is_dictionary(atype):
+            combined = chunked.combine_chunks()
+            return pd.Categorical.from_codes(
+                np.asarray(combined.indices.fill_null(-1)),
+                categories=combined.dictionary.to_pylist(),
+                ordered=combined.type.ordered,
+            )
+        if pa.types.is_string(atype) or pa.types.is_large_string(atype):
+            return _arrow_string_contract(chunked, dt)
+        # Genuine Arrow/extension input column: preserve zero-copy.
+        if dt is not None and dt.arrow_type is not None:
+            return pd.arrays.ArrowExtensionArray(chunked)
+        if (
+            dt is not None
+            and dt.category == "object"
+            and dt.numpy_dtype == np.dtype("object")
+            and (pa.types.is_integer(atype) or pa.types.is_floating(atype))
+        ):
+            # An object column eager builds from masked/Arrow parts (e.g.
+            # concat of Int64 with int64[pyarrow]) holds the values with
+            # pd.NA; to_numpy would make it float64.
+            record_conversion("output", "arrow->numpy", len(chunked))
+            return pd.arrays.ArrowExtensionArray(chunked).astype(object)
+        # Otherwise the Arrow backing is an internal kernel artifact
+        # (acero groupby/join); return the NumPy dtype eager would.
+        # Int columns with nulls widen to float64 (eager semantics);
+        # to_numpy(zero_copy_only=False) does exactly that.
+        record_conversion("output", "arrow->numpy", len(chunked))
+        np_arr = chunked.to_numpy(zero_copy_only=False)
+        if (
+            dt is not None
+            and dt.numpy_dtype is not None
+            and chunked.null_count == 0
+            and np_arr.dtype != dt.numpy_dtype
+        ):
+            try:
+                np_arr = np_arr.astype(dt.numpy_dtype, copy=False)
+            except (TypeError, ValueError):
+                pass
+        return np_arr
+
+    # NumPy / object arrays.
+    if dt is not None and dt.is_string():
+        if not (isinstance(arr, np.ndarray) and arr.dtype.kind == "U"):
+            try:
+                return pd.array(arr, dtype=dt.to_pandas_dtype())
+            except (TypeError, ValueError):
+                pass
+    if isinstance(arr, np.ndarray) and arr.dtype == object:
+        # the frame constructor infers ``str`` from an object array of
+        # strings (turning None into NaN), even wrapped in an extension
+        # array; eager keeps the object column. An object Series is kept.
+        return pd.Series(arr, dtype=object, copy=False)
+    # NumPy numeric/bool/float pass through unchanged: float nulls stay
+    # np.nan (matching eager). Masked dtypes were restored at the top.
+    return arr
+
+
+def _restore_index(df, index_cols, index_names, index_is_multi: bool) -> None:
+    """Set ``df.index`` from the stored index columns (a RangeIndex when
+    there is none)."""
+    import pandas as pd
+
+    from pandas.lazy.backends.types import (
+        INDEX_COL_NAME,
+        index_col_name,
+    )
+
+    if index_cols:
+        # Convert index arrays to pandas-compatible format
+        def to_pandas_index_array(arr):
+            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+                return arr.to_pandas()
+            return arr
+
+        if index_is_multi:
+            # Reconstruct MultiIndex from multiple index columns
+            levels = []
+            names = index_names if index_names else []
+            for i in range(len(names) if names else 0):
+                col_name = index_col_name(i)
+                if col_name in index_cols:
+                    levels.append(to_pandas_index_array(index_cols[col_name]))
+            if levels:
+                df.index = pd.MultiIndex.from_arrays(levels, names=names)
+            else:
+                df.index = pd.RangeIndex(len(df))
+        else:
+            # Reconstruct single Index
+            idx_arr = index_cols.get(INDEX_COL_NAME)
+            if idx_arr is not None:
+                idx_name = index_names[0] if index_names else None
+                df.index = pd.Index(to_pandas_index_array(idx_arr), name=idx_name)
+                # The Arrow round-trip carries index values but no frequency
+                # metadata, so a regular DatetimeIndex/TimedeltaIndex comes back
+                # with freq=None. Restore it by inference (a no-op for
+                # irregular indexes, where infer_freq returns None).
+                if (
+                    isinstance(df.index, (pd.DatetimeIndex, pd.TimedeltaIndex))
+                    and df.index.freq is None
+                ):
+                    try:
+                        # infer_freq emits a future-behavior (string vs offset)
+                        # warning that is irrelevant here — we only need to set
+                        # a consistent freq back on the index.
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            inferred = pd.infer_freq(df.index)
+                        if inferred is not None:
+                            df.index.freq = inferred
+                    except (ValueError, TypeError):
+                        pass
+            else:
+                df.index = pd.RangeIndex(len(df))
+    else:
+        # No index reconstruction - use fresh RangeIndex (Polars-style behavior)
+        df.index = pd.RangeIndex(len(df))
+
+
 def arrays_to_dataframe(
     arrays: ArrayDict,
     index_names: list[str | None] | None = None,
@@ -884,11 +1152,7 @@ def arrays_to_dataframe(
       https://pandas.pydata.org/docs/user_guide/pyarrow.html
     """
     import pandas as pd
-    from pandas.lazy.backends.types import (
-        INDEX_COL_NAME,
-        index_col_name,
-        is_index_col,
-    )
+    from pandas.lazy.backends.types import is_index_col
 
     # Separate index columns from data columns
     data_cols = {name: arr for name, arr in arrays.items() if not is_index_col(name)}
@@ -898,210 +1162,15 @@ def arrays_to_dataframe(
         # Empty DataFrame
         return pd.DataFrame()
 
-    # One unified per-column conversion path for every backend mix.
-    #
-    # Two earlier designs were rejected for cause:
-    # - pa.Table.to_pandas(types_mapper) for all-Arrow outputs: pyarrow's
-    #   table_to_dataframe constructs DataFrame(BlockManager), which is
-    #   deprecated in pandas (Pandas4Warning, soon an error) and varies by
-    #   installed pyarrow build (broke CI while passing locally).
-    # - arr.to_pandas() per Arrow column: round-tripped pass-through
-    #   string columns through object arrays, which the DataFrame
-    #   constructor re-inferred back to Arrow - two full copies of data
-    #   no operation ever touched (~320 ms at 10M rows).
-    #
-    # The extension-array wraps below are zero-copy and never enter
-    # pyarrow's pandas_compat.
-    def _arrow_to_str(chunked):
-        """Arrow string chunked array -> pandas default ``str`` dtype.
-
-        Zero-copy: stays in Arrow storage, only the na_value semantics
-        change (na_value=NaN is the default ``str``; ArrowStringArray's
-        default is ``string`` with na_value=pd.NA).
-        """
-        from pandas.core.arrays.string_arrow import ArrowStringArray
-
-        try:
-            return ArrowStringArray(chunked).astype(pd.StringDtype(na_value=np.nan))
-        except (TypeError, ValueError):
-            return chunked.to_pandas().astype("str")
-
-    def to_pandas_array_legacy(arr):
-        """Legacy representation for internal round-trips (schema=None)."""
-        if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-            if not use_arrow_dtype:
-                return arr.to_pandas()
-            chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
-            if pa.types.is_dictionary(chunked.type):
-                combined = chunked.combine_chunks()
-                return pd.Categorical.from_codes(
-                    np.asarray(combined.indices.fill_null(-1)),
-                    categories=combined.dictionary.to_pylist(),
-                    ordered=combined.type.ordered,
-                )
-            if pa.types.is_string(chunked.type) or pa.types.is_large_string(
-                chunked.type
-            ):
-                try:
-                    from pandas.core.arrays.string_arrow import ArrowStringArray
-
-                    return ArrowStringArray(chunked)
-                except (TypeError, ValueError):
-                    pass
-            return pd.arrays.ArrowExtensionArray(chunked)
-
-        if isinstance(arr, np.ndarray) and arr.dtype.kind == "f":
-            mask = np.isnan(arr)
-            if mask.any():
-                return pd.array(arr, dtype=pd.Float64Dtype())
-        return arr
-
-    def _masked_target(dt):
-        """The masked ``Int*``/``UInt*``/``Float*``/``boolean`` dtype of a
-        column with pandas NA semantics, or None."""
-        if (
-            dt is None
-            or dt.na_semantics != "na"
-            or dt.arrow_type is not None
-            or not (dt.is_boolean() or dt.is_numeric())
-            or dt.numpy_dtype is None
-        ):
-            return None
-        return dt.to_pandas_dtype()
-
-    def _arrow_string_contract(chunked, dt):
-        """An Arrow string result as the string dtype the schema declares:
-        ``str``, ``string`` or ``ArrowDtype`` (zero-copy, except
-        ``string[python]``, which holds Python objects)."""
-        if dt is None or not dt.is_string() or dt.na_semantics == "nan":
-            return _arrow_to_str(chunked)
-        if dt.na_semantics == "arrow":
-            if dt.arrow_type is not None and chunked.type != dt.arrow_type:
-                # a kernel widened the offsets (a join key); the column is
-                # declared ``string``
-                chunked = chunked.cast(dt.arrow_type)
-            return pd.arrays.ArrowExtensionArray(chunked)
-        from pandas.core.arrays.string_arrow import ArrowStringArray
-
-        values = ArrowStringArray(chunked)
-        if dt.arrow_type is None:
-            record_conversion("output", "arrow->numpy", len(chunked))
-            return values.astype(dt.to_pandas_dtype())
-        return values
-
-    def to_pandas_array_contract(arr, dt):
-        """Enforce the output dtype contract for a user-facing column."""
-        # Restore pandas masked nullable dtypes (Int64/Float64/boolean) when
-        # the column has NA semantics. The eager path preserves them;
-        # converting to NumPy would turn pd.NA into NaN and silently change
-        # dtype (e.g. Int64 -> float64), which is data loss.
-        target = _masked_target(dt)
-        if target is not None:
-            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
-                if pa.types.is_string(chunked.type) or pa.types.is_large_string(
-                    chunked.type
-                ):
-                    record_conversion("output", "arrow->numpy", len(chunked))
-                    values = chunked.to_pandas()
-                else:
-                    # Build the masked array straight from Arrow. to_numpy()
-                    # would widen an int64/uint64+null column to float64 and
-                    # lose integer precision above 2**53; going through
-                    # ArrowExtensionArray keeps the values exact.
-                    try:
-                        return pd.arrays.ArrowExtensionArray(chunked).astype(target)
-                    except (TypeError, ValueError):
-                        record_conversion("output", "arrow->numpy", len(chunked))
-                        values = chunked.to_numpy(zero_copy_only=False)
-            else:
-                values = arr
-            try:
-                return pd.array(values, dtype=target)
-            except (TypeError, ValueError):
-                pass  # fall through to the standard branches
-
-        if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-            chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
-            atype = chunked.type
-            if (
-                pa.types.is_dictionary(atype)
-                and dt is not None
-                and dt.category == "object"
-                and dt.arrow_type is not None
-                and pa.types.is_dictionary(dt.arrow_type)
-            ):
-                # an ArrowDtype(dictionary) column (e.g. dtype_backend=
-                # "pyarrow"); a pandas Categorical maps to a "string" or
-                # "numeric" category with a dictionary arrow type
-                return pd.arrays.ArrowExtensionArray(chunked)
-            if pa.types.is_dictionary(atype):
-                combined = chunked.combine_chunks()
-                return pd.Categorical.from_codes(
-                    np.asarray(combined.indices.fill_null(-1)),
-                    categories=combined.dictionary.to_pylist(),
-                    ordered=combined.type.ordered,
-                )
-            if pa.types.is_string(atype) or pa.types.is_large_string(atype):
-                return _arrow_string_contract(chunked, dt)
-            # Genuine Arrow/extension input column: preserve zero-copy.
-            if dt is not None and dt.arrow_type is not None:
-                return pd.arrays.ArrowExtensionArray(chunked)
-            if (
-                dt is not None
-                and dt.category == "object"
-                and dt.numpy_dtype == np.dtype("object")
-                and (pa.types.is_integer(atype) or pa.types.is_floating(atype))
-            ):
-                # An object column eager builds from masked/Arrow parts (e.g.
-                # concat of Int64 with int64[pyarrow]) holds the values with
-                # pd.NA; to_numpy would make it float64.
-                record_conversion("output", "arrow->numpy", len(chunked))
-                return pd.arrays.ArrowExtensionArray(chunked).astype(object)
-            # Otherwise the Arrow backing is an internal kernel artifact
-            # (acero groupby/join); return the NumPy dtype eager would.
-            # Int columns with nulls widen to float64 (eager semantics);
-            # to_numpy(zero_copy_only=False) does exactly that.
-            record_conversion("output", "arrow->numpy", len(chunked))
-            np_arr = chunked.to_numpy(zero_copy_only=False)
-            if (
-                dt is not None
-                and dt.numpy_dtype is not None
-                and chunked.null_count == 0
-                and np_arr.dtype != dt.numpy_dtype
-            ):
-                try:
-                    np_arr = np_arr.astype(dt.numpy_dtype, copy=False)
-                except (TypeError, ValueError):
-                    pass
-            return np_arr
-
-        # NumPy / object arrays.
-        if dt is not None and dt.is_string():
-            if not (isinstance(arr, np.ndarray) and arr.dtype.kind == "U"):
-                try:
-                    return pd.array(arr, dtype=dt.to_pandas_dtype())
-                except (TypeError, ValueError):
-                    pass
-        if isinstance(arr, np.ndarray) and arr.dtype == object:
-            # the frame constructor infers ``str`` from an object array of
-            # strings (turning None into NaN), even wrapped in an extension
-            # array; eager keeps the object column. An object Series is kept.
-            return pd.Series(arr, dtype=object, copy=False)
-        # NumPy numeric/bool/float pass through unchanged: float nulls stay
-        # np.nan (matching eager). Masked dtypes were restored at the top.
-        return arr
-
     if schema is not None:
         pandas_data = {
-            name: to_pandas_array_contract(
-                arr, schema[name] if name in schema else None
-            )
+            name: _contract_pandas_array(arr, schema[name] if name in schema else None)
             for name, arr in data_cols.items()
         }
     else:
         pandas_data = {
-            name: to_pandas_array_legacy(arr) for name, arr in data_cols.items()
+            name: _legacy_pandas_array(arr, use_arrow_dtype)
+            for name, arr in data_cols.items()
         }
     # copy=False skips block consolidation (pandas otherwise stacks same-dtype
     # columns into one 2D block, copying ~N*ncols*8 bytes - measured at 12-20 ms
@@ -1126,59 +1195,12 @@ def arrays_to_dataframe(
                 pandas_data[name] = values.copy()
     df = pd.DataFrame(pandas_data, copy=False)
 
-    # Index reconstruction
-    # Reconstruct index if preserve_index=True AND index columns exist
-    # The caller (execute_physical_plan) sets preserve_index=True if either:
-    # 1. User passed preserve_index=True to collect(), OR
-    # 2. User explicitly called set_index() (context.user_set_index=True)
     if preserve_index and index_cols:
-        # Convert index arrays to pandas-compatible format
-        def to_pandas_index_array(arr):
-            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                return arr.to_pandas()
-            return arr
-
-        if index_is_multi:
-            # Reconstruct MultiIndex from multiple index columns
-            levels = []
-            names = index_names if index_names else []
-            for i in range(len(names) if names else 0):
-                col_name = index_col_name(i)
-                if col_name in index_cols:
-                    levels.append(to_pandas_index_array(index_cols[col_name]))
-            if levels:
-                df.index = pd.MultiIndex.from_arrays(levels, names=names)
-            else:
-                df.index = pd.RangeIndex(len(df))
-        else:
-            # Reconstruct single Index
-            idx_arr = index_cols.get(INDEX_COL_NAME)
-            if idx_arr is not None:
-                idx_name = index_names[0] if index_names else None
-                df.index = pd.Index(to_pandas_index_array(idx_arr), name=idx_name)
-                # The Arrow round-trip carries index values but no frequency
-                # metadata, so a regular DatetimeIndex/TimedeltaIndex comes back
-                # with freq=None. Restore it by inference (a no-op for
-                # irregular indexes, where infer_freq returns None).
-                if (
-                    isinstance(df.index, (pd.DatetimeIndex, pd.TimedeltaIndex))
-                    and df.index.freq is None
-                ):
-                    try:
-                        # infer_freq emits a future-behavior (string vs offset)
-                        # warning that is irrelevant here — we only need to set
-                        # a consistent freq back on the index.
-                        with warnings.catch_warnings():
-                            warnings.simplefilter("ignore")
-                            inferred = pd.infer_freq(df.index)
-                        if inferred is not None:
-                            df.index.freq = inferred
-                    except (ValueError, TypeError):
-                        pass
-            else:
-                df.index = pd.RangeIndex(len(df))
+        # the caller sets preserve_index when the user asked for it in
+        # collect() or called set_index()
+        _restore_index(df, index_cols, index_names, index_is_multi)
     else:
-        # No index reconstruction - use fresh RangeIndex (Polars-style behavior)
+        # a fresh RangeIndex (Polars-style behavior)
         df.index = pd.RangeIndex(len(df))
 
     return df
