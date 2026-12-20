@@ -1439,3 +1439,38 @@ class TestMemberLookups:
         assert outputs() == [frozenset({"a", "x"})]
         monkeypatch.setattr(planner, "_AGGREGATE_CHAIN_OUTPUTS", False)
         assert outputs() == [None]
+
+
+class TestRankOrder:
+    """The sort that puts a join result back in the written order."""
+
+    @pytest.mark.parametrize("n", [0, 1, 2, 1000, 5000])
+    @pytest.mark.parametrize("high", [1, 3, 1000, 2**40, 2**61])
+    @pytest.mark.parametrize("threads", [1, 4])
+    def test_is_the_stable_argsort(self, n, high, threads, monkeypatch):
+        from pandas.lazy.engine.morsel import jointree
+
+        monkeypatch.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
+        monkeypatch.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
+        rng = np.random.default_rng(n + high % 97)
+        rank = rng.integers(0, high, n)
+        if n > 10:
+            # most ranks in a narrow band, a few far away
+            rank[: n // 10] += high
+        with pd.option_context("compute.lazy.threads", threads):
+            order = jointree._rank_order(rank)
+        tm.assert_numpy_array_equal(
+            np.asarray(order, dtype=np.int64),
+            np.argsort(rank, kind="stable").astype(np.int64),
+        )
+
+    def test_equal_ranks_everywhere(self, monkeypatch):
+        from pandas.lazy.engine.morsel import jointree
+
+        monkeypatch.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
+        rank = np.full(3000, 7, dtype=np.int64)
+        with pd.option_context("compute.lazy.threads", 4):
+            order = jointree._rank_order(rank)
+        tm.assert_numpy_array_equal(
+            np.asarray(order, dtype=np.int64), np.arange(3000, dtype=np.int64)
+        )

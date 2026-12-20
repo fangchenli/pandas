@@ -876,6 +876,61 @@ def fill_parts(list parts, int64_t[::1] out, Py_ssize_t start):
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def rank_bucket_counts(
+    const int64_t[::1] rank,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t base,
+    int shift,
+    int64_t[::1] counts,
+):
+    """Add to ``counts`` how many of ``rank[lo:hi]`` fall in each bucket
+    ``(rank - base) >> shift``."""
+    cdef Py_ssize_t i
+    cdef PyThreadState* save = _release(hi - lo)
+    for i in range(lo, hi):
+        counts[(rank[i] - base) >> shift] += 1
+    _restore(save)
+
+
+def rank_bucket_scatter(
+    const int64_t[::1] rank,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t base,
+    int shift,
+    int64_t[::1] at,
+    int64_t[::1] out_rank,
+    int64_t[::1] out_pos,
+):
+    """Write each of ``rank[lo:hi]`` and its position to the next free
+    place of its bucket (``at``, moved on as the rows are placed)."""
+    cdef Py_ssize_t i, j, b
+    cdef PyThreadState* save = _release(hi - lo)
+    for i in range(lo, hi):
+        b = (rank[i] - base) >> shift
+        j = at[b]
+        at[b] = j + 1
+        out_rank[j] = rank[i]
+        out_pos[j] = i
+    _restore(save)
+
+
+def strictly_ascending_through(
+    const int64_t[::1] a, const Py_ssize_t[::1] order
+):
+    """True when ``a`` read in ``order`` grows at every step."""
+    cdef Py_ssize_t i, n = order.shape[0]
+    cdef bint ok = True
+    cdef PyThreadState* save = _release(n)
+    for i in range(1, n):
+        if a[order[i]] <= a[order[i - 1]]:
+            ok = False
+            break
+    _restore(save)
+    return ok
+
+
 def minmax_i8(const int64_t[::1] a):
     """``(min, max)`` of a non-empty int64 column in one pass."""
     cdef Py_ssize_t i, n = a.shape[0]

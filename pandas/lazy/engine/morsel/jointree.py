@@ -1142,6 +1142,78 @@ def _rank_plan(sizes: list[int], links: list) -> tuple[list[int], list[int] | No
     return bases, [sizes[b] for b in bases]
 
 
+# Sorting the ranks: below _RANK_SORT_PARALLEL_MIN_ROWS one sort; above,
+# the ranks are split by value range into buckets of about
+# _RANK_BUCKET_ROWS rows (at most _RANK_MAX_BUCKETS) and the buckets are
+# sorted side by side.
+_RANK_SORT_PARALLEL_MIN_ROWS = 32_768
+_RANK_BUCKET_ROWS = 16_384
+_RANK_MAX_BUCKETS = 1024
+
+
+def _stable_order(rank: np.ndarray) -> np.ndarray:
+    """Stable argsort of ``rank``. Ranks seldom repeat, and NumPy's default
+    sort is several times faster than its stable one where the CPU has a
+    vector sort, so that one runs first and is kept when no rank repeats
+    (then every sort gives the same order)."""
+    order = np.argsort(rank)
+    if lm.strictly_ascending_through(rank, order):
+        return order
+    return np.argsort(rank, kind="stable")
+
+
+def _rank_order(rank: np.ndarray) -> np.ndarray:
+    """Stable argsort of the int64 ``rank``, across threads when long."""
+    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+    n = len(rank)
+    n_threads = worker_count()
+    if n < max(2, _RANK_SORT_PARALLEL_MIN_ROWS) or n_threads < 2:
+        return _stable_order(rank)
+    lo, hi = lm.minmax_i8(rank)
+    span = hi - lo
+    want = min(_RANK_MAX_BUCKETS, max(n_threads, n // _RANK_BUCKET_ROWS))
+    shift = max(0, span.bit_length() - (want - 1).bit_length())
+    n_buckets = (span >> shift) + 1
+    pool = _get_elementwise_pool()
+    step = -(-n // n_threads)
+    starts = list(range(0, n, step))
+    counts = np.zeros((len(starts), n_buckets), dtype=np.int64)
+
+    def count(i: int) -> None:
+        a = starts[i]
+        lm.rank_bucket_counts(rank, a, min(n, a + step), lo, shift, counts[i])
+
+    list(pool.map(count, range(len(starts))))
+    sizes = counts.sum(axis=0)
+    firsts = np.cumsum(sizes) - sizes
+    # a bucket holds its rows chunk after chunk: equal ranks stay in order
+    at = np.ascontiguousarray(firsts[None, :] + np.cumsum(counts, axis=0) - counts)
+    by_rank = np.empty(n, dtype=np.int64)
+    by_pos = np.empty(n, dtype=np.int64)
+
+    def scatter(i: int) -> None:
+        a = starts[i]
+        lm.rank_bucket_scatter(
+            rank, a, min(n, a + step), lo, shift, at[i], by_rank, by_pos
+        )
+
+    list(pool.map(scatter, range(len(starts))))
+    order = np.empty(n, dtype=np.int64)
+
+    def sort(b: int) -> None:
+        a = int(firsts[b])
+        e = a + int(sizes[b])
+        if e - a < 2:
+            order[a:e] = by_pos[a:e]
+            return
+        np.take(by_pos[a:e], _stable_order(by_rank[a:e]), out=order[a:e])
+
+    # longest first: a short one never waits behind them at the end
+    list(pool.map(sort, np.argsort(-sizes, kind="stable").tolist()))
+    return order
+
+
 def _restore_order(top: TablePipeline, bases, radices, reduced: bool) -> None:
     """Put ``top``'s result (row indices and projected columns) in the
     order of the joins as written."""
@@ -1173,20 +1245,36 @@ def _restore_order(top: TablePipeline, bases, radices, reduced: bool) -> None:
     else:
         if lm.is_ascending_i8(rank):
             return
-        from pandas.lazy.backends.numpy.core import _argsort
-
-        order = _argsort(rank)  # radix sort for a long result
+        order = _rank_order(rank)
+    jobs = []
     for b, idx in top.indices.items():
-        top.indices[b] = order if idx is None else idx.take(order)
+        if idx is None:
+            top.indices[b] = order
+        else:
+            jobs.append((top.indices, b, idx))
     if top.projected is not None:
-        taken = None
         for name, arr in top.projected.items():
-            if isinstance(arr, np.ndarray):
-                top.projected[name] = arr.take(order)
-            else:
-                if taken is None:
-                    taken = pa.array(order)
-                top.projected[name] = arr.take(taken)
+            jobs.append((top.projected, name, arr))
+    taken = []
+
+    def take(job) -> None:
+        into, key, arr = job
+        if isinstance(arr, np.ndarray):
+            into[key] = arr.take(order)
+        else:
+            if not taken:
+                taken.append(pa.array(order))
+            into[key] = arr.take(taken[0])
+
+    if n < _RANK_SORT_PARALLEL_MIN_ROWS or len(jobs) < 2 or worker_count() < 2:
+        for job in jobs:
+            take(job)
+    else:
+        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+        if any(not isinstance(job[2], np.ndarray) for job in jobs):
+            taken.append(pa.array(order))
+        list(_get_elementwise_pool().map(take, jobs))
 
 
 def _source(arrays) -> tuple[np.ndarray | None, list]:
