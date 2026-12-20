@@ -6,6 +6,7 @@ import threading
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import numpy as np
@@ -291,7 +292,7 @@ class PhysicalConcat(PhysicalPlan):
         else:
             input_results = [plan.execute(context) for plan in self.inputs]
 
-        all_arrays: dict[str, list] = {}
+        all_arrays: dict[str, list[Any]] = {}
         for batch in input_results:
             for name, arr in batch.items():
                 if name not in all_arrays:

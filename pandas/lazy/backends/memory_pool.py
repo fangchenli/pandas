@@ -73,7 +73,9 @@ class ArrowPoolBackend(Enum):
     SYSTEM = "system"
 
 
-def get_arrow_memory_pool(backend: ArrowPoolBackend | str = ArrowPoolBackend.DEFAULT):
+def get_arrow_memory_pool(
+    backend: ArrowPoolBackend | str = ArrowPoolBackend.DEFAULT,
+) -> pa.MemoryPool:
     """
     Get a PyArrow memory pool for the specified backend.
 

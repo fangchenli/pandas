@@ -13,12 +13,15 @@ from dataclasses import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
 )
 
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     import pyarrow as pa
 
     from pandas import DataFrame
@@ -78,7 +81,7 @@ class LazyDtype:
         return "nan"
 
     @classmethod
-    def from_pandas_dtype(cls, dtype, has_nulls: bool = False) -> LazyDtype:
+    def from_pandas_dtype(cls, dtype: Any, has_nulls: bool = False) -> LazyDtype:
         """
         Create LazyDtype from pandas/numpy dtype.
 
@@ -141,7 +144,7 @@ class LazyDtype:
                 )
             return cls(
                 "numeric",
-                np.dtype(cat_dtype),
+                np.dtype(cat_dtype),  # type: ignore[arg-type]
                 pa.dictionary(
                     pa.int32(), pa.from_numpy_dtype(cat_dtype), ordered=ordered
                 ),
@@ -185,7 +188,7 @@ class LazyDtype:
             return cls("object", np.dtype("object"), None, has_nulls)
 
     @classmethod
-    def from_arrow_type(cls, arrow_type) -> LazyDtype:
+    def from_arrow_type(cls, arrow_type: Any) -> LazyDtype:
         """Create LazyDtype from Arrow type."""
         import pyarrow as pa
 
@@ -326,7 +329,7 @@ class LazyDtype:
         return f"LazyDtype({', '.join(parts)})"
 
 
-def _cheap_has_nulls(ser) -> bool:
+def _cheap_has_nulls(ser: Any) -> bool:
     """
     Null presence from metadata only — never scans column data.
 
@@ -347,7 +350,7 @@ def _cheap_has_nulls(ser) -> bool:
     return False
 
 
-def _index_fields_from_index(index) -> dict[str, LazyDtype]:
+def _index_fields_from_index(index: Any) -> dict[str, LazyDtype]:
     """Model a DataFrame's index as the columns ``reset_index()`` would add.
 
     Each level maps to the name reset_index would give it: the level's name,
@@ -471,7 +474,7 @@ class Schema:
     def __contains__(self, name: str) -> bool:
         return name in self.fields
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[str]:
         return iter(self.fields)
 
     def __len__(self) -> int:

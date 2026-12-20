@@ -67,7 +67,7 @@ def _clamp_i64(lo: int, hi: int, first: int) -> tuple[int, int]:
     return (lo, hi)
 
 
-def _datetime_value(literal) -> tuple[int, int] | None:
+def _datetime_value(literal: Any) -> tuple[int, int] | None:
     """A naive datetime literal as (value, nanoseconds per its unit), in
     Python integers; None if it is not one, is NaT or has a time zone."""
     from pandas import (
@@ -93,7 +93,7 @@ def _datetime_value(literal) -> tuple[int, int] | None:
     return int(literal.view("i8")), _NS_PER_UNIT[unit]
 
 
-def closed_range(dtype, op: str, literal) -> tuple[Any, Any] | None:
+def closed_range(dtype: Any, op: str, literal: Any) -> tuple[Any, Any] | None:
     """``(lo, hi)`` such that ``lo <= x <= hi`` holds for exactly the stored
     values ``x`` of a ``dtype`` column with ``x <op> literal`` (``op`` one
     of ``OPS``), as eager pandas evaluates it; or None if there is no such

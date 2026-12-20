@@ -5,6 +5,10 @@ This module contains additional string operations.
 Note: Arrow is generally preferred for string ops - see router.py.
 """
 
+from typing import (
+    Any,
+    Literal,
+)
 import re
 
 import numpy as np
@@ -112,7 +116,7 @@ def numpy_str_get(arr: np.ndarray, index: int) -> np.ndarray:
         Array of single characters.
     """
 
-    def safe_get(s, i):
+    def safe_get(s: Any, i: int) -> Any:
         # Out-of-range indices (and null sources) are NaN in pandas, not "".
         try:
             return s[i]
@@ -135,7 +139,9 @@ def numpy_str_rjust(arr: np.ndarray, width: int, fillchar: str = " ") -> np.ndar
 
 
 @register_kernel("str_normalize", "numpy")
-def numpy_str_normalize(arr: np.ndarray, form: str = "NFC") -> np.ndarray:
+def numpy_str_normalize(
+    arr: np.ndarray, form: Literal["NFC", "NFD", "NFKC", "NFKD"] = "NFC"
+) -> np.ndarray:
     """
     Normalize Unicode strings.
 

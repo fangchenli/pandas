@@ -6,6 +6,11 @@ This module contains groupby aggregation operations.
 
 from __future__ import annotations
 
+from typing import (
+    Any,
+    Literal,
+)
+
 import numpy as np
 
 from pandas.lazy.backends import register_kernel
@@ -15,9 +20,7 @@ from pandas.lazy.backends import register_kernel
 
 
 @register_kernel("factorize", "numpy")
-def factorize(
-    arr: np.ndarray, sort: bool = False
-) -> tuple[np.ndarray, np.ndarray, int]:
+def factorize(arr: np.ndarray, sort: bool = False) -> tuple[np.ndarray, Any, int]:
     """
     Factorize a numpy array to integer codes.
 
@@ -78,7 +81,9 @@ def get_group_index(
 
 
 @register_kernel("duplicated", "numpy")
-def duplicated(values: np.ndarray, keep: str = "first") -> np.ndarray:
+def duplicated(
+    values: np.ndarray, keep: Literal["first", "last", False] = "first"
+) -> np.ndarray:
     """
     Find duplicate values in an array.
 
@@ -111,7 +116,7 @@ def _numpy_groupby_aggregate(
     keys: np.ndarray,
     values: np.ndarray,
     agg_func: str,
-    **kwargs,
+    **kwargs: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Internal helper for grouped aggregation using numpy.
@@ -156,6 +161,7 @@ def _numpy_groupby_aggregate(
             values = values[~nan_mask]
 
     # Aggregation functions mapping
+    result: np.ndarray
     if agg_func == "sum":
         # Use bincount for numeric sum (very fast)
         if np.issubdtype(values.dtype, np.floating):

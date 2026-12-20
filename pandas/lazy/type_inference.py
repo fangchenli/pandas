@@ -15,7 +15,10 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -73,9 +76,9 @@ def infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
     """Infer output dtype of an IR node."""
     if not isinstance(node, Call):
         return _infer_expr_dtype(node, schema)
-    memo = getattr(_INFERRING, "memo", None)
+    memo: dict[Any, Any] | None = getattr(_INFERRING, "memo", None)
     outermost = memo is None
-    if outermost:
+    if memo is None:
         memo = _INFERRING.memo = {}
     try:
         key = (id(node), id(schema))
@@ -220,7 +223,7 @@ def _unified_value_dtype(dtypes: list[LazyDtype]) -> LazyDtype | None:
     )
 
 
-def _numpy_arith_dtype(args, dtypes: list[LazyDtype]) -> np.dtype | None:
+def _numpy_arith_dtype(args: Any, dtypes: list[LazyDtype]) -> np.dtype | None:
     """NumPy's result dtype for arithmetic on NumPy/masked numeric operands.
 
     A Python int/float literal is weak (NEP 50): ``int8 * 2`` stays int8 and
@@ -374,8 +377,9 @@ def _dtype_divide(node: Call, schema: Schema) -> LazyDtype:
         node.args, [infer_expr_dtype(a, schema) for a in node.args]
     )
     width = np_dt if np_dt is not None and np_dt.kind == "f" else np.dtype("float64")
-    na = "na" if _na_operand(node, schema) else None
-    return LazyDtype("numeric", width, None, True, na)
+    return LazyDtype(
+        "numeric", width, None, True, "na" if _na_operand(node, schema) else None
+    )
 
 
 def _dtype_arithmetic(node: Call, schema: Schema) -> LazyDtype | None:
@@ -404,8 +408,13 @@ def _dtype_arithmetic(node: Call, schema: Schema) -> LazyDtype | None:
                 np_dtype.kind == "f" or left_dtype.nullable or right_dtype.nullable
             )
             category = "boolean" if np_dtype.kind == "b" else "numeric"
-            na = "na" if _na_operand(node, schema) else None
-            return LazyDtype(category, np_dtype, None, nullable, na)
+            return LazyDtype(
+                category,
+                np_dtype,
+                None,
+                nullable,
+                "na" if _na_operand(node, schema) else None,
+            )
     # If either is float, result is float
     if any(
         d.numpy_dtype is not None and np.issubdtype(d.numpy_dtype, np.floating)
@@ -699,7 +708,7 @@ def _dtype_from_first_argument(node: Call, schema: Schema) -> LazyDtype:
     return arg_dtype.with_nullable(nullable)
 
 
-def _by_function(handler, *functions: str) -> dict:
+def _by_function(handler: Any, *functions: str) -> dict[str, Any]:
     return dict.fromkeys(functions, handler)
 
 

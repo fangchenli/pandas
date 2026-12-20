@@ -21,6 +21,7 @@ from dataclasses import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
 )
 
@@ -785,7 +786,7 @@ def ensure_backend(arr: ArrayLike, backend: Literal["arrow", "numpy"]) -> ArrayL
 # pyarrow's pandas_compat.
 
 
-def _arrow_to_str(chunked):
+def _arrow_to_str(chunked: Any) -> Any:
     """Arrow string chunked array -> pandas default ``str`` dtype.
 
     Zero-copy: stays in Arrow storage, only the na_value semantics
@@ -801,7 +802,7 @@ def _arrow_to_str(chunked):
         return chunked.to_pandas().astype("str")
 
 
-def _legacy_pandas_array(arr, use_arrow_dtype: bool):
+def _legacy_pandas_array(arr: Any, use_arrow_dtype: bool) -> Any:
     """Legacy representation for internal round-trips (schema=None)."""
     import pandas as pd
 
@@ -832,7 +833,7 @@ def _legacy_pandas_array(arr, use_arrow_dtype: bool):
     return arr
 
 
-def _masked_target(dt):
+def _masked_target(dt: Any) -> Any:
     """The masked ``Int*``/``UInt*``/``Float*``/``boolean`` dtype of a
     column with pandas NA semantics, or None."""
     if (
@@ -846,7 +847,7 @@ def _masked_target(dt):
     return dt.to_pandas_dtype()
 
 
-def _arrow_string_contract(chunked, dt):
+def _arrow_string_contract(chunked: Any, dt: Any) -> Any:
     """An Arrow string result as the string dtype the schema declares:
     ``str``, ``string`` or ``ArrowDtype`` (zero-copy, except
     ``string[python]``, which holds Python objects)."""
@@ -869,7 +870,7 @@ def _arrow_string_contract(chunked, dt):
     return values
 
 
-def _contract_pandas_array(arr, dt):
+def _contract_pandas_array(arr: Any, dt: Any) -> Any:
     """Enforce the output dtype contract for a user-facing column."""
     import pandas as pd
 
@@ -975,7 +976,9 @@ def _contract_pandas_array(arr, dt):
     return arr
 
 
-def _restore_index(df, index_cols, index_names, index_is_multi: bool) -> None:
+def _restore_index(
+    df: Any, index_cols: Any, index_names: Any, index_is_multi: bool
+) -> None:
     """Set ``df.index`` from the stored index columns (a RangeIndex when
     there is none)."""
     import pandas as pd
@@ -986,7 +989,7 @@ def _restore_index(df, index_cols, index_names, index_is_multi: bool) -> None:
 
     if index_cols:
         # Convert index arrays to pandas-compatible format
-        def to_pandas_index_array(arr):
+        def to_pandas_index_array(arr: Any) -> Any:
             if isinstance(arr, (pa.Array, pa.ChunkedArray)):
                 return arr.to_pandas()
             return arr

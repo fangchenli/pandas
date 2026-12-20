@@ -6,6 +6,8 @@ This module contains groupby aggregation operations using PyArrow.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -173,7 +175,7 @@ def arrow_group_by(
             encoded_keys.append(key_name)
 
     # Build aggregation specs for pyarrow
-    agg_specs = []
+    agg_specs: list[tuple[Any, ...]] = []
     for output_name, input_col, agg_func in aggregations:
         pa_func, _ = agg_map.get(agg_func, (f"hash_{agg_func}", agg_func))
         # Use appropriate options for each aggregation type

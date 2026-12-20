@@ -50,7 +50,9 @@ _MIN_ROWS = 100_000
 _MAX_KEPT = 0.15
 
 
-def _key_sources(plan: LogicalPlan, name: str, out: list) -> None:
+def _key_sources(
+    plan: LogicalPlan, name: str, out: list[tuple[LogicalPlan, str]]
+) -> None:
     """Collect (relation, column) pairs whose values bound ``plan``'s column
     ``name``: the plan itself, and through inner joins the input it comes
     from and the other side's equal key."""
@@ -111,7 +113,7 @@ def _smallest_key_source(plan: LogicalPlan, name: str) -> tuple[LogicalPlan, str
     An inner join's keys are a subset of each side's keys, so q20's
     reduction can read the ~2k "forest" parts instead of their join with
     partsupp, and a join chain is not split by sharing its inner part."""
-    found: list = []
+    found: list[tuple[LogicalPlan, str]] = []
     _key_sources(plan, name, found)
     best = (plan, name)
     best_kept = 1.0
@@ -133,7 +135,7 @@ def _field(e: Expr) -> tuple[str, str] | None:
     return (out or ir.name, ir.name)
 
 
-def _reduce(plan: LogicalPlan, keys: dict[str, LogicalPlan]):
+def _reduce(plan: LogicalPlan, keys: dict[str, Project]) -> LogicalPlan | None:
     """Push ``key in other-side`` filters down to a grouped input.
 
     ``keys`` maps a column of ``plan`` to the (single-column) plan holding the
@@ -144,7 +146,7 @@ def _reduce(plan: LogicalPlan, keys: dict[str, LogicalPlan]):
         inner = _reduce(plan.input, keys)
         return None if inner is None else Filter(inner, plan.predicate)
     if isinstance(plan, Project):
-        down: dict[str, LogicalPlan] = {}
+        down: dict[str, Project] = {}
         for e in plan.exprs:
             f = _field(e)
             if f is not None and f[0] in keys:
@@ -191,7 +193,7 @@ def _reduce(plan: LogicalPlan, keys: dict[str, LogicalPlan]):
     # Filters (and plain column selections) go above the semi-join: it is
     # the cheaper test (a bitmap lookup) and usually the more selective, so
     # the filters then see few rows (q4's date comparison, q20's range).
-    layers: list[LogicalPlan] = []
+    layers: list[Filter | Project] = []
     base = target
     while isinstance(base, Filter) or (
         isinstance(base, Project)
@@ -232,7 +234,7 @@ def _reduce(plan: LogicalPlan, keys: dict[str, LogicalPlan]):
 
 
 def _reduce_base(
-    src: LogicalPlan, dst: LogicalPlan, keys: dict[str, LogicalPlan]
+    src: LogicalPlan, dst: LogicalPlan, keys: dict[str, Project]
 ) -> LogicalPlan | None:
     """Semi-join a large build-side table to a filtered relation that the
     probe side was already joined with on an equal key.
@@ -285,9 +287,10 @@ class SemiJoinReduction(PlanVisitor):
     """Filter an aggregate/distinct joined on its keys to the other side's keys."""
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        plan = super().visit_join(plan)
-        if not isinstance(plan, Join) or plan.how != "inner":
-            return plan
+        visited = super().visit_join(plan)
+        if not isinstance(visited, Join) or visited.how != "inner":
+            return visited
+        plan = visited
         if plan.on is not None:
             pairs = [(c, c) for c in plan.on]
         elif plan.left_on and plan.right_on:
@@ -297,7 +300,7 @@ class SemiJoinReduction(PlanVisitor):
         left, right = plan.left, plan.right
         for flip in (False, True):
             src, dst = (left, right) if not flip else (right, left)
-            keys: dict[str, LogicalPlan] = {}
+            keys: dict[str, Project] = {}
             for lk, rk in pairs:
                 a, b = (lk, rk) if not flip else (rk, lk)
                 if is_plain_int_key(src, a) and is_plain_int_key(dst, b):

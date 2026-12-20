@@ -185,7 +185,7 @@ def arrow_bfill(arr: PyArrowArray, limit: int | None = None) -> PyArrowArray:
 
 
 @register_kernel("clip", "arrow")
-def arrow_clip(arr: PyArrowArray, lower=None, upper=None) -> PyArrowArray:
+def arrow_clip(arr: PyArrowArray, lower: Any = None, upper: Any = None) -> PyArrowArray:
     """
     Clip (limit) array values to a given range.
 
@@ -213,7 +213,7 @@ def arrow_clip(arr: PyArrowArray, lower=None, upper=None) -> PyArrowArray:
 
 @register_kernel("between", "arrow")
 def arrow_between(
-    arr: PyArrowArray, left, right, inclusive: str = "both"
+    arr: PyArrowArray, left: Any, right: Any, inclusive: str = "both"
 ) -> PyArrowArray:
     """
     Check if values are between left and right bounds.

@@ -2,6 +2,7 @@
 Tests for pandas.lazy datetime operations.
 """
 
+import numpy as np
 import pytest
 
 import pandas as pd
@@ -435,3 +436,18 @@ class TestDatetimeScalarComparison:
         assert np.allclose(
             np.sort(out["v"].to_numpy()), np.sort(expected["v"].to_numpy())
         )
+
+
+@pytest.mark.parametrize(
+    "flag", ["is_month_start", "is_month_end", "is_year_start", "is_year_end"]
+)
+def test_numpy_calendar_flag_kernels(flag):
+    # the kernels called .to_numpy() on what is already an ndarray
+    from pandas.lazy.backends import get_kernel
+
+    values = pd.to_datetime(
+        ["2020-01-01", "2020-01-31", "2020-02-05", "2020-12-31"]
+    ).to_numpy()
+    result = get_kernel(f"dt_{flag}", "numpy")(values)
+    expected = np.asarray(getattr(pd.DatetimeIndex(values), flag))
+    tm.assert_numpy_array_equal(result, expected)

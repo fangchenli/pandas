@@ -23,9 +23,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 if TYPE_CHECKING:
+    from pandas import Series
     from pandas.lazy.ir import IRNode
 
 import numpy as np
@@ -91,7 +93,7 @@ class ColumnStats:
     histogram: object | None = None
 
 
-def _field_and_literal(ir) -> tuple[str, object, bool] | None:
+def _field_and_literal(ir: Call) -> tuple[str, object, bool] | None:
     """For a binary comparison, return (column, literal, field_is_left)."""
     if len(ir.args) != 2:
         return None
@@ -103,7 +105,7 @@ def _field_and_literal(ir) -> tuple[str, object, bool] | None:
     return None
 
 
-def _fraction_below(value, lo, hi, hist) -> float | None:
+def _fraction_below(value: float, lo: Any, hi: Any, hist: Any) -> float | None:
     """Fraction of rows with ``col < value``.
 
     Uses the equi-depth histogram when present (each bucket holds 1/B of the
@@ -129,7 +131,9 @@ def _fraction_below(value, lo, hi, hist) -> float | None:
     return min(1.0, max(0.0, (value - lo) / (hi - lo)))
 
 
-def _range_selectivity(fn, value, field_left, lo, hi, hist=None) -> float | None:
+def _range_selectivity(
+    fn: str, value: Any, field_left: bool, lo: Any, hi: Any, hist: Any = None
+) -> float | None:
     """Selectivity for ``col <op> value`` from histogram or [lo, hi]."""
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
@@ -199,7 +203,7 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
                 name, value, field_left = fl
                 st = stats(name)
                 if st is not None:
-                    sel = _range_selectivity(
+                    range_sel = _range_selectivity(
                         fn,
                         value,
                         field_left,
@@ -207,8 +211,8 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
                         st.max_val,
                         st.histogram,
                     )
-                    if sel is not None:
-                        return sel
+                    if range_sel is not None:
+                        return range_sel
         return SEL_RANGE
     if fn == "is_null":
         if stats is not None and len(ir.args) == 1:
@@ -231,7 +235,9 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
     return SEL_DEFAULT
 
 
-def compute_column_stats(series, sample_size: int = STATS_SAMPLE_SIZE):
+def compute_column_stats(
+    series: Series, sample_size: int = STATS_SAMPLE_SIZE
+) -> ColumnStats:
     """Sampled ``ColumnStats`` for an in-memory pandas Series.
 
     NDV is from a random sample (exact for low cardinality; linearly

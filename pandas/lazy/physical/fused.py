@@ -6,6 +6,7 @@ import dataclasses
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
 )
 
@@ -916,12 +917,17 @@ class FusedAggSpec:
     PhysicalPlanner._fuse_filter_aggregates; None fields mean untranslatable.
     """
 
-    def __init__(self):
-        self.i64_preds = []  # (col, lo, hi, dtype) closed int64 ranges
-        self.f64_preds = []  # (col, lo, hi, dtype) closed float64 ranges
-        self.aggs = []  # (out_name, kind, col_a, col_b, col_c)
-        self.mean_outs = {}  # out_name -> (sum_slot, count_slot)
-        self.group_cols = []  # source columns of the group keys (or empty)
+    def __init__(self) -> None:
+        # (col, lo, hi, dtype) closed int64 ranges
+        self.i64_preds: list[tuple[Any, ...]] = []
+        # (col, lo, hi, dtype) closed float64 ranges
+        self.f64_preds: list[tuple[Any, ...]] = []
+        # (out_name, kind, col_a, col_b, col_c)
+        self.aggs: list[tuple[Any, ...]] = []
+        # out_name -> (sum_slot, count_slot)
+        self.mean_outs: dict[str, tuple[int, int]] = {}
+        # source columns of the group keys (or empty)
+        self.group_cols: list[str] = []
 
 
 @dataclass

@@ -24,7 +24,10 @@ order-transparent
 
 from __future__ import annotations
 
-from typing import Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 from pandas.lazy.ir import (
     Alias,
@@ -34,6 +37,9 @@ from pandas.lazy.ir import (
     IRNode,
     Literal,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 # Functions whose output row i depends only on input row i.
 ROW_WISE_FUNCTIONS = frozenset(
@@ -209,7 +215,7 @@ ORDER_SENSITIVE_FUNCTIONS = frozenset(
 _LEAVES = (FieldRef, Literal)
 
 
-def _kwarg_nodes(value: Any):
+def _kwarg_nodes(value: Any) -> Iterator[IRNode]:
     """Yield IR nodes nested anywhere in a Call kwarg value."""
     if isinstance(value, IRNode):
         yield value
@@ -221,13 +227,13 @@ def _kwarg_nodes(value: Any):
             yield from _kwarg_nodes(v)
 
 
-def _call_children(ir: Call):
+def _call_children(ir: Call) -> Iterator[IRNode]:
     yield from ir.args
     for v in ir.kwargs.values():
         yield from _kwarg_nodes(v)
 
 
-def child_nodes(ir: IRNode):
+def child_nodes(ir: IRNode) -> tuple[IRNode, ...] | None:
     """Child IR nodes, or None for an unknown node type."""
     if isinstance(ir, _LEAVES):
         return ()

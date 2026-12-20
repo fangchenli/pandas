@@ -7,6 +7,8 @@ shape is not the kernel's: the operators then run as planned.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from pandas.lazy.expr import extract_output_name
@@ -38,12 +40,12 @@ _COMPARISONS = {
 _FLIPPED = {"ge": "le", "gt": "lt", "le": "ge", "lt": "gt", "eq": "eq"}
 
 
-def _column_dtypes(fused) -> tuple[dict, dict]:
+def _column_dtypes(fused: Any) -> tuple[dict[str, str], dict[str, Any]]:
     """``(kinds, plain)``: the NumPy kind of each input column that has
     one, and the dtype of each plain NumPy column (no Arrow storage, NaN
     semantics: its values are all there is)."""
-    kinds: dict = {}
-    plain: dict = {}
+    kinds: dict[str, str] = {}
+    plain: dict[str, Any] = {}
     try:
         schema = fused.input.output_schema
         for name in schema.names:
@@ -59,7 +61,7 @@ def _column_dtypes(fused) -> tuple[dict, dict]:
     return kinds, plain
 
 
-def _literal_value(ir):
+def _literal_value(ir: Any) -> Any:
     """``(value,)`` of a number or datetime literal, else None."""
     if not isinstance(ir, Literal):
         return None
@@ -73,7 +75,7 @@ def _literal_value(ir):
     return None
 
 
-def _conjuncts(ir, out: list) -> None:
+def _conjuncts(ir: Any, out: list[Any]) -> None:
     if isinstance(ir, Call) and ir.function == "and_":
         for a in ir.args:
             _conjuncts(a, out)
@@ -81,11 +83,11 @@ def _conjuncts(ir, out: list) -> None:
         out.append(ir)
 
 
-def _is_one(ir) -> bool:
+def _is_one(ir: Any) -> bool:
     return isinstance(ir, Literal) and ir.value == 1
 
 
-def _one_minus(x) -> str | None:
+def _one_minus(x: Any) -> str | None:
     """The column ``F`` of ``1 - F``."""
     if (
         isinstance(x, Call)
@@ -98,7 +100,7 @@ def _one_minus(x) -> str | None:
     return None
 
 
-def _one_plus(x) -> str | None:
+def _one_plus(x: Any) -> str | None:
     """The column ``F`` of ``1 + F`` or ``F + 1``."""
     if isinstance(x, Call) and x.function == "add" and len(x.args) == 2:
         a0, a1 = x.args
@@ -109,7 +111,7 @@ def _one_plus(x) -> str | None:
     return None
 
 
-def _classify(a) -> tuple | None:
+def _classify(a: Any) -> tuple[Any, ...] | None:
     """An aggregate's argument as ``(kind, col_a, col_b, col_c)``: a column,
     a product of two columns, ``F * (1 - F)`` or that times ``(1 + F)``."""
     if isinstance(a, FieldRef):
@@ -144,14 +146,14 @@ class _Translation:
     """The spec under construction: the columns in scope after each
     projection, and the range each filtered column is held to."""
 
-    def __init__(self, fused) -> None:
+    def __init__(self, fused: Any) -> None:
         self.spec = FusedAggSpec()
         self.col_kinds, self.col_dtypes = _column_dtypes(fused)
-        self.env: dict = {}
-        self.i64_ranges: dict = {}
-        self.f64_ranges: dict = {}
+        self.env: dict[str, Any] = {}
+        self.i64_ranges: dict[str, tuple[Any, Any]] = {}
+        self.f64_ranges: dict[str, tuple[Any, Any]] = {}
 
-    def resolve(self, ir):
+    def resolve(self, ir: Any) -> Any:
         """``ir`` over the scan's columns: projected names are replaced by
         what they stand for."""
         if isinstance(ir, Alias):
@@ -162,7 +164,7 @@ class _Translation:
             return Call(ir.function, tuple(self.resolve(a) for a in ir.args))
         return ir
 
-    def _add_range(self, col_ir, op: str, val: tuple) -> bool:
+    def _add_range(self, col_ir: Any, op: str, val: tuple[Any, ...]) -> bool:
         # A predicate becomes a closed range of the column's stored values
         # only where that is exact for the column's dtype (bounds.py):
         # `l_quantity < 24` over float64 is a float range, a float32 column
@@ -177,16 +179,17 @@ class _Translation:
         if rng is None:
             return False
         ranges = self.f64_ranges if dtype.kind == "f" else self.i64_ranges
-        ranges[name] = bounds.intersect(ranges.get(name, bounds.unbounded(dtype)), rng)
+        current: Any = ranges.get(name, bounds.unbounded(dtype))
+        ranges[name] = bounds.intersect(current, rng)
         return True
 
-    def add_filter(self, op) -> bool:
+    def add_filter(self, op: Any) -> bool:
         pred = getattr(op, "predicate", None)
         if pred is None:
             pred = getattr(op, "expr", None)
         if pred is None:
             return False
-        parts: list = []
+        parts: list[Any] = []
         _conjuncts(self.resolve(pred._ir), parts)
         for c in parts:
             if not (isinstance(c, Call) and len(c.args) == 2):
@@ -206,7 +209,7 @@ class _Translation:
                 return False
         return True
 
-    def add_project(self, op) -> None:
+    def add_project(self, op: Any) -> None:
         new_env = {}
         for e in op.exprs or ():
             ir = e._ir
@@ -216,7 +219,7 @@ class _Translation:
             new_env[name] = self.resolve(ir)
         self.env = new_env
 
-    def add_group_keys(self, agg) -> bool:
+    def add_group_keys(self, agg: Any) -> bool:
         for g in agg.group_by:
             g_ir = self.resolve(g._ir if not isinstance(g._ir, Alias) else g._ir.arg)
             if isinstance(g_ir, Alias):
@@ -226,7 +229,7 @@ class _Translation:
             self.spec.group_cols.append(g_ir.name)
         return True
 
-    def add_aggregate(self, e) -> bool:
+    def add_aggregate(self, e: Any) -> bool:
         spec = self.spec
         out_name = extract_output_name(e)
         if out_name.startswith("__fused_"):
@@ -303,7 +306,7 @@ class _Translation:
         return spec
 
 
-def translate(fused, agg) -> FusedAggSpec | None:
+def translate(fused: Any, agg: Any) -> FusedAggSpec | None:
     """The fused-kernel spec of ``agg`` over the filters and projections of
     ``fused``, or None when the kernel cannot run them."""
     work = _Translation(fused)

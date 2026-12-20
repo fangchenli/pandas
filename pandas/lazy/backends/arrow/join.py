@@ -4,6 +4,7 @@ Arrow Join kernel implementations.
 This module contains join operations (inner, left, right, outer, cross).
 """
 
+from typing import Any
 import pyarrow as pa
 
 from pandas.lazy.backends import register_kernel
@@ -74,6 +75,8 @@ def arrow_hash_join(
         raise ValueError(f"Join type '{join_type}' not supported by Arrow kernel")
 
     # Determine keys
+    join_keys: list[Any]
+    right_join_keys: list[Any] | None
     if keys is not None:
         join_keys = keys if isinstance(keys, list) else [keys]
         right_join_keys = None

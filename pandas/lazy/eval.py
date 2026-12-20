@@ -21,7 +21,10 @@ if TYPE_CHECKING:
         DataFrame,
         Series,
     )
-    from pandas.lazy.ir import IRNode
+    from pandas.lazy.ir import (
+        Call,
+        IRNode,
+    )
 
 
 def _convert_series_to_nullable(series: Series, original_dtype=None) -> Series:
@@ -462,123 +465,123 @@ class Evaluator:
         return result
 
 
-def _call_is_null(ev, node, args):
+def _call_is_null(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     import pandas as pd
 
     return pd.isna(args[0])
 
 
-def _call_is_not_null(ev, node, args):
+def _call_is_not_null(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     import pandas as pd
 
     return pd.notna(args[0])
 
 
-def _call_isin(ev, node, args):
+def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     values = node.kwargs.get("values", [])
     return args[0].isin(values)
 
 
-def _call_str_contains(ev, node, args):
+def _call_str_contains(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     pattern = args[1]
     regex = node.kwargs.get("regex", True)
     return args[0].str.contains(pattern, regex=regex)
 
 
-def _call_str_startswith(ev, node, args):
+def _call_str_startswith(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     pattern = args[1]
     return args[0].str.startswith(pattern)
 
 
-def _call_str_endswith(ev, node, args):
+def _call_str_endswith(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     pattern = args[1]
     return args[0].str.endswith(pattern)
 
 
-def _call_str_replace(ev, node, args):
+def _call_str_replace(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     pat = args[1]
     repl = args[2]
     regex = node.kwargs.get("regex", True)
     return args[0].str.replace(pat, repl, regex=regex)
 
 
-def _call_str_slice(ev, node, args):
+def _call_str_slice(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     start = node.kwargs.get("start")
     stop = node.kwargs.get("stop")
     return args[0].str.slice(start=start, stop=stop)
 
 
-def _call_str_center(ev, node, args):
+def _call_str_center(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     width = args[1]
     fillchar = args[2] if len(args) > 2 else " "
     return args[0].str.center(width, fillchar)
 
 
-def _call_str_pad(ev, node, args):
+def _call_str_pad(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     width = args[1]
     side = node.kwargs.get("side", "left")
     fillchar = node.kwargs.get("fillchar", " ")
     return args[0].str.pad(width, side=side, fillchar=fillchar)
 
 
-def _call_str_zfill(ev, node, args):
+def _call_str_zfill(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     width = args[1]
     return args[0].str.zfill(width)
 
 
-def _call_str_count(ev, node, args):
+def _call_str_count(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     pattern = args[1]
     return args[0].str.count(pattern)
 
 
-def _call_str_find(ev, node, args):
+def _call_str_find(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     sub = args[1]
     start = node.kwargs.get("start", 0)
     end = node.kwargs.get("end")
     return args[0].str.find(sub, start=start, end=end)
 
 
-def _call_str_match(ev, node, args):
+def _call_str_match(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     pattern = args[1]
     return args[0].str.match(pattern)
 
 
-def _call_str_split(ev, node, args):
+def _call_str_split(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     pattern = args[1]
     n = args[2] if len(args) > 2 else -1
     regex = node.kwargs.get("regex", False)
     return args[0].str.split(pattern, n=n, regex=regex)
 
 
-def _call_str_rsplit(ev, node, args):
+def _call_str_rsplit(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     pattern = args[1]
     n = args[2] if len(args) > 2 else -1
     return args[0].str.rsplit(pattern, n=n)
 
 
-def _call_std(ev, node, args):
+def _call_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
     return args[0].std(ddof=ddof)
 
 
-def _call_var(ev, node, args):
+def _call_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
     return args[0].var(ddof=ddof)
 
 
-def _call_ffill(ev, node, args):
+def _call_ffill(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     func = node.function
     return getattr(args[0], func)(limit=node.kwargs.get("limit"))
 
 
-def _call_row_number(ev, node, args):
+def _call_row_number(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     # Row number is 1-based
     from pandas import Series
 
     return Series(range(1, len(args[0]) + 1), index=args[0].index)
 
 
-def _call_row_index(ev, node, args):
+def _call_row_index(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     # Row index is 0-based by default, with optional offset.
     # Align to the input index so downstream DataFrame construction
     # does not misalign rows for non-RangeIndex inputs.
@@ -588,7 +591,7 @@ def _call_row_index(ev, node, args):
     return Series(range(offset, offset + len(ev._df)), index=ev._df.index)
 
 
-def _call_lag(ev, node, args):
+def _call_lag(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     n = node.kwargs.get("n", 1)
     default_node = node.kwargs.get("default")
     original_dtype = args[0].dtype
@@ -602,7 +605,7 @@ def _call_lag(ev, node, args):
     return result
 
 
-def _call_lead(ev, node, args):
+def _call_lead(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     n = node.kwargs.get("n", 1)
     default_node = node.kwargs.get("default")
     original_dtype = args[0].dtype
@@ -616,7 +619,7 @@ def _call_lead(ev, node, args):
     return result
 
 
-def _call_shift(ev, node, args):
+def _call_shift(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     # Parity with the physical evaluator's shift (was unimplemented in
     # the eager path). pandas Series.shift handles positive/negative
     # periods and the optional fill value directly.
@@ -631,23 +634,23 @@ def _call_shift(ev, node, args):
     return result
 
 
-def _call_clip(ev, node, args):
+def _call_clip(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     # Parity with the physical evaluator (was eager-unimplemented).
     return args[0].clip(node.kwargs.get("lower"), node.kwargs.get("upper"))
 
 
-def _call_diff(ev, node, args):
+def _call_diff(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     # Parity with the physical evaluator (was eager-unimplemented).
     return args[0].diff(node.kwargs.get("periods", 1))
 
 
-def _call_pct_change(ev, node, args):
+def _call_pct_change(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     # fill_method=None: no implicit forward-fill (pandas' default
     # going forward, and what the NumPy kernel computes)
     return args[0].pct_change(node.kwargs.get("periods", 1), fill_method=None)
 
 
-def _call_cum_mean(ev, node, args):
+def _call_cum_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     # pandas doesn't have cummean, compute manually
     from pandas import Series
 
@@ -656,7 +659,7 @@ def _call_cum_mean(ev, node, args):
     return cumsum / counts
 
 
-def _call_rolling_sum(ev, node, args):
+def _call_rolling_sum(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     original_dtype = args[0].dtype
@@ -664,7 +667,7 @@ def _call_rolling_sum(ev, node, args):
     return _convert_series_to_nullable(result, original_dtype)
 
 
-def _call_rolling_mean(ev, node, args):
+def _call_rolling_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     result = args[0].rolling(window, min_periods=min_periods).mean()
@@ -672,7 +675,7 @@ def _call_rolling_mean(ev, node, args):
     return _convert_series_to_nullable(result)
 
 
-def _call_rolling_min(ev, node, args):
+def _call_rolling_min(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     original_dtype = args[0].dtype
@@ -680,7 +683,7 @@ def _call_rolling_min(ev, node, args):
     return _convert_series_to_nullable(result, original_dtype)
 
 
-def _call_rolling_max(ev, node, args):
+def _call_rolling_max(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     original_dtype = args[0].dtype
@@ -688,7 +691,7 @@ def _call_rolling_max(ev, node, args):
     return _convert_series_to_nullable(result, original_dtype)
 
 
-def _call_rolling_std(ev, node, args):
+def _call_rolling_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     ddof = node.kwargs.get("ddof", 1)
@@ -697,7 +700,7 @@ def _call_rolling_std(ev, node, args):
     return _convert_series_to_nullable(result)
 
 
-def _call_rolling_var(ev, node, args):
+def _call_rolling_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     ddof = node.kwargs.get("ddof", 1)
@@ -706,7 +709,7 @@ def _call_rolling_var(ev, node, args):
     return _convert_series_to_nullable(result)
 
 
-def _call_rolling_median(ev, node, args):
+def _call_rolling_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     result = args[0].rolling(window, min_periods=min_periods).median()
@@ -714,7 +717,7 @@ def _call_rolling_median(ev, node, args):
     return _convert_series_to_nullable(result)
 
 
-def _call_rolling_argmax(ev, node, args):
+def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
 
@@ -731,7 +734,7 @@ def _call_rolling_argmax(ev, node, args):
     return _convert_series_to_nullable(result)
 
 
-def _call_rolling_argmin(ev, node, args):
+def _call_rolling_argmin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
 
@@ -748,7 +751,7 @@ def _call_rolling_argmin(ev, node, args):
     return _convert_series_to_nullable(result)
 
 
-def _call_rolling_rank(ev, node, args):
+def _call_rolling_rank(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     pct = node.kwargs.get("pct", False)

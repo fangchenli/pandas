@@ -77,9 +77,10 @@ class AntiJoinRewrite(PlanVisitor):
     """Rewrite left-join-then-null-filter under an aggregate or projection."""
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
-        plan = super().visit_aggregate(plan)
-        if not isinstance(plan, Aggregate):
-            return plan
+        visited = super().visit_aggregate(plan)
+        if not isinstance(visited, Aggregate):
+            return visited
+        plan = visited
         used: set[str] = set()
         for e in (*plan.group_by, *plan.agg_exprs):
             used |= get_referenced_columns(e)
@@ -89,9 +90,10 @@ class AntiJoinRewrite(PlanVisitor):
         return Aggregate(anti, plan.group_by, plan.agg_exprs)
 
     def visit_project(self, plan: Project) -> LogicalPlan:
-        plan = super().visit_project(plan)
-        if not isinstance(plan, Project):
-            return plan
+        visited = super().visit_project(plan)
+        if not isinstance(visited, Project):
+            return visited
+        plan = visited
         used: set[str] = set()
         for e in plan.exprs:
             used |= get_referenced_columns(e)

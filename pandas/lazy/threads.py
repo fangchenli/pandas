@@ -11,11 +11,21 @@ from __future__ import annotations
 
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import (
+    Future,
+    ThreadPoolExecutor,
+)
 from contextvars import copy_context
 from functools import partial
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 from pandas.lazy.cost import MAX_WORKERS
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # The option's value, kept here by its callback so that a hot path does not
 # go through ``get_option``. None: not set.
@@ -92,11 +102,13 @@ class LazyPool(ThreadPoolExecutor):
     and strict-mode ledgers, NumPy's error state) holds in its workers and
     never reaches another query's. Every pool of the engine is one."""
 
-    def submit(self, fn, /, *args, **kwargs):
+    def submit(
+        self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+    ) -> Future[Any]:
         return super().submit(copy_context().run, fn, *args, **kwargs)
 
 
-def in_context(fn):
+def in_context(fn: Callable[..., Any]) -> Callable[..., Any]:
     """``fn`` bound to a copy of the calling thread's context, for a thread
     started by hand."""
     return partial(copy_context().run, fn)

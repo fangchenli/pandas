@@ -484,7 +484,7 @@ def numpy_dt_is_month_start(arr: np.ndarray) -> np.ndarray:
     """Check if datetime is first day of month."""
     import pandas as pd
 
-    return pd.DatetimeIndex(arr).is_month_start.to_numpy()
+    return np.asarray(pd.DatetimeIndex(arr).is_month_start)
 
 
 @register_kernel("dt_is_month_end", "numpy")
@@ -492,7 +492,7 @@ def numpy_dt_is_month_end(arr: np.ndarray) -> np.ndarray:
     """Check if datetime is last day of month."""
     import pandas as pd
 
-    return pd.DatetimeIndex(arr).is_month_end.to_numpy()
+    return np.asarray(pd.DatetimeIndex(arr).is_month_end)
 
 
 @register_kernel("dt_is_year_start", "numpy")
@@ -500,7 +500,7 @@ def numpy_dt_is_year_start(arr: np.ndarray) -> np.ndarray:
     """Check if datetime is first day of year."""
     import pandas as pd
 
-    return pd.DatetimeIndex(arr).is_year_start.to_numpy()
+    return np.asarray(pd.DatetimeIndex(arr).is_year_start)
 
 
 @register_kernel("dt_is_year_end", "numpy")
@@ -508,7 +508,7 @@ def numpy_dt_is_year_end(arr: np.ndarray) -> np.ndarray:
     """Check if datetime is last day of year."""
     import pandas as pd
 
-    return pd.DatetimeIndex(arr).is_year_end.to_numpy()
+    return np.asarray(pd.DatetimeIndex(arr).is_year_end)
 
 
 @register_kernel("dt_days_in_month", "numpy")

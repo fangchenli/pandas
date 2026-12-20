@@ -6,6 +6,7 @@ import dataclasses
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
 )
 
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
 # =============================================================================
 
 
-def passed_late(exprs, input_arrays) -> dict:
+def passed_late(exprs: Any, input_arrays: Any) -> dict[int, Any]:
     """The expressions of ``exprs`` that pass a late column of
     ``input_arrays`` through unchanged, as ``{id(expr): (output name,
     LateColumn)}``; empty when another expression gives the same output
@@ -179,8 +180,8 @@ class PhysicalProject(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         context: ExecutionContext,
-        np,
-        pa,
+        np: Any,
+        pa: Any,
     ) -> ArrayDict:
         """Evaluate expressions sequentially."""
 
@@ -212,14 +213,14 @@ class PhysicalProject(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         context: ExecutionContext,
-        np,
-        pa,
+        np: Any,
+        pa: Any,
     ) -> ArrayDict:
         """Evaluate expressions in parallel using ThreadPoolExecutor."""
 
         arr_len = len(next(iter(input_arrays.values()))) if input_arrays else 0
 
-        def evaluate_expr(expr):
+        def evaluate_expr(expr: Expr) -> Any:
             """Evaluate a single expression (thread worker function)."""
             # Each thread gets its own evaluator to avoid contention
             evaluator = ArrayEvaluator(

@@ -45,7 +45,7 @@ def empty_schema_arrays(schema: Schema) -> ArrayDict:
     return arrays
 
 
-def get_ordered_columns(batches: list) -> list[str]:
+def get_ordered_columns(batches: list[Any]) -> list[str]:
     """
     Get column names in deterministic order from a list of batches.
 
@@ -254,7 +254,7 @@ class ExecutionContext:
     # cache this is deliberately SHARED across clone_for_subplan contexts -
     # concurrent feeders of different breakers may request the same shared
     # subplan; the lock serializes its first computation.
-    subplan_cache: dict[int, Any] = field(default_factory=dict)
+    subplan_cache: dict[Any, Any] = field(default_factory=dict)
     subplan_lock: Any = field(default_factory=threading.Lock)
 
     # Index metadata (populated by PhysicalScan)

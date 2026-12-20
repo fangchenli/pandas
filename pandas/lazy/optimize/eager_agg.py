@@ -47,9 +47,10 @@ class EagerCountAggregation(PlanVisitor):
     """Group-by-count over a join of a key to many rows: count, then join."""
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
-        plan = super().visit_aggregate(plan)
-        if not isinstance(plan, Aggregate):
-            return plan
+        visited = super().visit_aggregate(plan)
+        if not isinstance(visited, Aggregate):
+            return visited
+        plan = visited
         rewritten = self._rewrite(plan)
         return plan if rewritten is None else rewritten
 

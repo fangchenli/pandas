@@ -4,6 +4,7 @@ Arrow additional String kernel implementations.
 This module contains additional string operations beyond the core.
 """
 
+from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -99,7 +100,7 @@ def arrow_str_rsplit(
     null_mask = pc.is_null(arr)
 
     # Rebuild lists with reversed order, preserving nulls
-    result_lists = []
+    result_lists: list[Any] = []
     for i in range(len(offsets) - 1):
         if null_mask[i].as_py():
             result_lists.append(None)

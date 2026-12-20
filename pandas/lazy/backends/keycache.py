@@ -21,6 +21,8 @@ hit the fast path from the second query on.
 
 from __future__ import annotations
 
+from typing import Any
+
 from collections import OrderedDict
 
 import pyarrow as pa
@@ -36,11 +38,11 @@ MAX_ENTRIES = 32
 # data is provably identical. A buffer address cannot be recycled while
 # an entry pins its source array, so (length, first-buffer-address) is
 # collision-free for live entries.
-_cache: OrderedDict[tuple, tuple[object, object]] = OrderedDict()
-_seen: OrderedDict[tuple, object] = OrderedDict()
+_cache: OrderedDict[tuple[int, int], tuple[object, object]] = OrderedDict()
+_seen: OrderedDict[tuple[int, int], object] = OrderedDict()
 
 
-def _identity_key(arr) -> tuple | None:
+def _identity_key(arr: Any) -> tuple[int, int] | None:
     first = arr.chunk(0) if isinstance(arr, pa.ChunkedArray) else arr
     if len(first) == 0:
         return None
@@ -50,7 +52,7 @@ def _identity_key(arr) -> tuple | None:
     return (len(arr), addr)
 
 
-def maybe_dictionary_encode(arr):
+def maybe_dictionary_encode(arr: Any) -> Any:
     """Return a dictionary-encoded version of a string key array when
     the cache policy says it pays; otherwise return ``arr`` unchanged.
     """

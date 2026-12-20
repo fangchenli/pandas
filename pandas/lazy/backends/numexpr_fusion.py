@@ -162,7 +162,7 @@ def can_fuse_expression(node: IRNode, arrays: ArrayDict | None = None) -> bool:
     # Count operations and check if all are fuseable
     op_count = 0
 
-    def check_node(n) -> bool:
+    def check_node(n: IRNode) -> bool:
         nonlocal op_count
 
         if isinstance(n, FieldRef):
@@ -343,7 +343,7 @@ def count_fuseable_ops(node: IRNode) -> int:
 
     count = 0
 
-    def visit(n):
+    def visit(n: IRNode) -> None:
         nonlocal count
         if isinstance(n, Call):
             if n.function in FUSEABLE_OPS:

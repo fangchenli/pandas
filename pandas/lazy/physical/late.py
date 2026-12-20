@@ -161,7 +161,7 @@ class LateColumns(dict):
         return (dict, (dict(dict.items(self)),))
 
 
-def raw_items(arrays):
+def raw_items(arrays: Any) -> Any:
     """``arrays.items()`` without gathering late columns."""
     if isinstance(arrays, LateColumns):
         return arrays.raw_items()
