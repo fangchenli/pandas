@@ -64,3 +64,11 @@ def probe_unique_chunk(
     out_left: np.ndarray,  # int64_t[::1]
     out_right: np.ndarray,  # int64_t[::1]
 ) -> int: ...
+def dense_member_chunk(
+    keys: np.ndarray,
+    lo: int,
+    hi: int,
+    kmin: int,
+    table: np.ndarray,
+    out: np.ndarray,
+) -> None: ...

@@ -235,6 +235,234 @@ class TestJoinChainComposition:
             .join(e.lazy(), left_on="k1", right_on="m")
         )
 
+    @pytest.fixture
+    def selections(self, monkeypatch):
+        """Hand filters under a chain over as kept rows at any size, and
+        record what each one returned."""
+        from pandas.lazy.physical import fused
+
+        monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
+        seen = []
+        orig = fused.PhysicalFusedPipeline._execute_selected
+
+        def spy(self, arrays):
+            out = orig(self, arrays)
+            seen.append(out)
+            return out
+
+        monkeypatch.setattr(fused.PhysicalFusedPipeline, "_execute_selected", spy)
+        return seen
+
+    def _chain_tables(self, rng):
+        n = 6000
+        a = pd.DataFrame(
+            {
+                "k1": rng.integers(0, 300, n),
+                "k2": rng.integers(0, 80, n),
+                "v": rng.standard_normal(n),
+            }
+        )
+        b = pd.DataFrame(
+            {
+                "k1": np.arange(300),
+                "w": rng.standard_normal(300),
+                "g": rng.integers(0, 5, 300),
+            }
+        )
+        c = pd.DataFrame({"k2": np.arange(80), "x": rng.standard_normal(80)})
+        return a, b, c
+
+    @pytest.mark.parametrize("project", [False, True])
+    def test_filtered_bases_hand_over_kept_rows(self, rng, selections, project):
+        # a filter feeding the chain leaves its columns in place and passes
+        # the kept rows; the chain gathers the key there and the payloads
+        # once at the end. Left-most, middle and last base alike.
+        from pandas.lazy.physical.join import SelectedArrays
+
+        a, b, c = self._chain_tables(rng)
+        la = a.lazy().filter((col("v") > -0.3) & (col("k2") < 70))
+        lb = b.lazy().filter(col("g") != 2)
+        lc = c.lazy().filter(col("x") < 0.8)
+        if project:
+            la = la.select(col("v"), col("k1"), col("k2"))
+            lb = lb.select(col("k1"), col("w"))
+        self._check(la.join(lb, on="k1").join(lc, on="k2"))
+        assert sum(isinstance(s, SelectedArrays) for s in selections) == 3
+
+    def test_filtered_bases_edge_selections(self, rng, selections):
+        # a filter keeping every row hands over plain columns; one keeping
+        # none an empty selection; a string payload is gathered by the
+        # chain like any other
+        from pandas.lazy.physical.join import SelectedArrays
+
+        a, b, c = self._chain_tables(rng)
+        b["s"] = pd.array([f"s{i % 7}" for i in range(300)], dtype="string[pyarrow]")
+        la = a.lazy().filter(col("v") > -100.0)
+        lb = b.lazy().filter(col("g") != 2)
+        self._check(la.join(lb, on="k1").join(c.lazy(), on="k2"))
+        assert sum(isinstance(s, SelectedArrays) for s in selections) == 1
+        selections.clear()
+        lc = c.lazy().filter(col("x") > 100.0)
+        self._check(
+            a.lazy().filter(col("v") > 0).join(b.lazy(), on="k1").join(lc, on="k2")
+        )
+        assert sum(isinstance(s, SelectedArrays) for s in selections) == 2
+
+    def test_filtered_base_selection_is_materialized_off_the_chain_path(
+        self, rng, selections
+    ):
+        # a step the chain cannot compose (float key) joins the gathered
+        # rows instead, and so does a context that keeps the row index
+        a, b, c = self._chain_tables(rng)
+        c["k2"] = c["k2"].astype("float64")
+        a2 = a.assign(k2=a["k2"].astype("float64"))
+        self._check(
+            a2.lazy()
+            .filter(col("v") > 0)
+            .join(b.lazy().filter(col("g") != 2), on="k1")
+            .join(c.lazy().filter(col("x") < 0.8), on="k2")
+        )
+        a3 = a.set_index(pd.Index(np.arange(len(a))[::-1], name="idx"))
+        self._check(
+            a3.lazy()
+            .filter(col("v") > 0)
+            .join(b.lazy().filter(col("g") != 2), on="k1")
+            .join(self._chain_tables(rng)[2].lazy(), on="k2")
+        )
+
+    @pytest.fixture
+    def pending(self, monkeypatch, selections):
+        """Leave filters under a chain pending at any size, and record the
+        membership masks the chain narrows them with."""
+        from pandas.lazy.physical import (
+            fused,
+            join,
+        )
+
+        monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0)
+        monkeypatch.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
+        reduced = []
+        orig = join.SelectedArrays.reduce
+
+        def spy(self, member):
+            reduced.append((len(member), int(member.sum())))
+            return orig(self, member)
+
+        monkeypatch.setattr(join.SelectedArrays, "reduce", spy)
+        return reduced
+
+    def _fact_and_dims(self, rng, n=8000):
+        fact = pd.DataFrame(
+            {
+                "k": rng.integers(-50, 900, n),
+                "d": rng.integers(0, 40, n),
+                "v": rng.standard_normal(n),
+                "s": pd.array(
+                    rng.choice(["R", "A", "N", None], n), dtype="string[pyarrow]"
+                ),
+            }
+        )
+        small = pd.DataFrame(
+            {
+                "k": rng.permutation(np.arange(-100, 1000))[:300],
+                "w": rng.standard_normal(300),
+            }
+        )
+        dim = pd.DataFrame({"d": np.arange(40), "x": rng.standard_normal(40)})
+        return fact, small, dim
+
+    @pytest.mark.parametrize(
+        "predicate",
+        [
+            col("v") > -0.2,
+            (col("v") > -0.2) & (col("v") < 1.5),
+            col("s") == "R",
+            (col("s").isin(["R", "A"])) & (col("v") > -0.5),
+            (col("s").str.contains("R|N")) & (col("d") < 30),
+            col("v") > col("v").mean(),
+        ],
+        ids=["num", "range", "str_eq", "str_isin_num", "regex_num", "not_row_wise"],
+    )
+    def test_pending_filter_narrowed_to_the_other_sides_keys(
+        self, rng, pending, predicate
+    ):
+        # the filter of a large base waits for the chain, which first drops
+        # the rows whose key the small side lacks (keys outside its range
+        # and negative keys included); the result is the plain join's
+        fact, small, dim = self._fact_and_dims(rng)
+        # the big base on the right of the step ...
+        self._check(
+            small.lazy()
+            .join(fact.lazy().filter(predicate), on="k")
+            .join(dim.lazy(), on="d")
+        )
+        assert pending and pending[0][0] == len(fact), pending
+        assert 0 < pending[0][1] < len(fact)
+        # ... and as the chain's left-most base
+        pending.clear()
+        self._check(
+            fact.lazy()
+            .filter(predicate)
+            .join(small.lazy().filter(col("w") > -1.0), on="k")
+            .join(dim.lazy(), on="d")
+        )
+        assert pending and pending[0][0] == len(fact), pending
+
+    def test_pending_filter_edge_cases(self, rng, pending):
+        fact, small, dim = self._fact_and_dims(rng)
+        # no key in common: every row is dropped before the filter runs
+        far = small.assign(k=small["k"] + 5000)
+        tail = dim.lazy()
+        self._check(
+            far.lazy().join(fact.lazy().filter(col("v") > 0), on="k").join(tail, on="d")
+        )
+        assert pending == [(len(fact), 0)]
+        # the other side is not small: the filter runs on every row
+        pending.clear()
+        big = pd.DataFrame({"k": np.arange(-50, 900), "w": 1.0})
+        big = pd.concat([big] * 3, ignore_index=True)
+        self._check(
+            big.lazy().join(fact.lazy().filter(col("v") > 0), on="k").join(tail, on="d")
+        )
+        assert pending == []
+        # a key range too wide for a table: likewise
+        wide = small.copy()
+        wide.loc[0, "k"] = 10**12
+        self._check(
+            wide.lazy()
+            .join(fact.lazy().filter(col("v") > 0), on="k")
+            .join(tail, on="d")
+        )
+        assert pending == []
+        # a filter keeping every row, and two filters in a row
+        self._check(
+            small.lazy()
+            .join(fact.lazy().filter(col("v") > -100.0), on="k")
+            .join(dim.lazy().filter(col("x") > -100.0), on="d")
+        )
+        pending.clear()
+        self._check(
+            small.lazy()
+            .join(fact.lazy().filter(col("v") > -0.5).filter(col("d") != 3), on="k")
+            .join(tail, on="d")
+        )
+        assert len(pending) == 1
+
+    def test_key_member_mask(self, rng):
+        from pandas.lazy.physical.join import _key_member_mask
+
+        keys = rng.integers(-500, 5000, 20_011)
+        present = rng.integers(-300, 3000, 700)
+        tm.assert_numpy_array_equal(
+            _key_member_mask(keys, present), np.isin(keys, present)
+        )
+        tm.assert_numpy_array_equal(
+            _key_member_mask(keys.astype(np.int32), present.astype(np.int16)),
+            np.isin(keys, present),
+        )
+        assert not _key_member_mask(keys, present[:0]).any()
+        assert _key_member_mask(keys[:10], np.array([0, 10**11])) is None
+
     def test_chain_under_projection_gathers_only_read_columns(self, rng):
         from pandas.lazy.physical.join import PhysicalJoinChain
         from pandas.lazy.physical.planner import PhysicalPlanner

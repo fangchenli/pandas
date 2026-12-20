@@ -33,7 +33,10 @@ from pandas.lazy.physical.base import (
 )
 from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import Call
-from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.physical.join import (
+    SelectedArrays,
+    take_all_columns,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -118,6 +121,15 @@ _CONJUNCT_GATHER_BELOW = 0.03
 _PARALLEL_NONZERO_MIN_ROWS = 2_000_000
 
 
+# Below this many input rows a filter under a join chain gathers its rows
+# itself: the columns are small enough that a second gather costs nothing.
+_CHAIN_SELECTION_MIN_ROWS = 100_000
+# From this many rows the filter itself waits for the chain, which may first
+# narrow it to the rows whose join key the other side has (q10: a string
+# test on 6M lineitem rows, 4% of which belong to the quarter's orders).
+_CHAIN_PENDING_MIN_ROWS = 1_000_000
+
+
 def _flatnonzero(mask: np.ndarray) -> np.ndarray:
     """``np.flatnonzero`` of a boolean mask, by row slices on the
     elementwise pool for large masks (3.5 ms serial at 6M rows)."""
@@ -199,7 +211,9 @@ def _masked_string_test(arrays: ArrayDict, part, mask: np.ndarray):
     return string_literals_mask(arr, values, mask)
 
 
-def _conjunctive_mask(arrays: ArrayDict, ir, schema) -> np.ndarray | None:
+def _conjunctive_mask(
+    arrays: ArrayDict, ir, schema, initial: np.ndarray | None = None
+) -> np.ndarray | None:
     """Selection mask of an AND of row-wise predicates, evaluating the cheap
     conjuncts first and the rest only on the rows still kept.
 
@@ -209,6 +223,10 @@ def _conjunctive_mask(arrays: ArrayDict, ir, schema) -> np.ndarray | None:
     rows only skips most of their scans. Each conjunct is row-wise, so its
     value on a kept row does not depend on the other rows. None when the
     predicate is not a multi-conjunct AND worth splitting.
+
+    ``initial`` is a mask the result is ANDed with, as if a first conjunct
+    had produced it (a join-key membership test): every conjunct, even a
+    single one, then runs on the rows it keeps where that is cheaper.
     """
     from pandas.lazy.engine.parallel import _expr_is_morsel_safe
 
@@ -219,21 +237,27 @@ def _conjunctive_mask(arrays: ArrayDict, ir, schema) -> np.ndarray | None:
     )
 
     parts = _conjuncts(ir)
-    if len(parts) < 2 or not arrays:
+    if not arrays:
         return None
     n = len(next(iter(arrays.values())))
-    if n < _CONJUNCT_MIN_ROWS or not all(_expr_is_morsel_safe(p) for p in parts):
+    if initial is None and (len(parts) < 2 or n < _CONJUNCT_MIN_ROWS):
+        return None
+    if not all(_expr_is_morsel_safe(p) for p in parts):
         return None
     # ranges on one column run in one pass: an OR of overlapping ranges is
     # the range it covers, and a lower and an upper bound become one test
     parts = pair_ranges([merge_range_union(p) for p in parts])
     costs = [_conjunct_cost(p, schema) for p in parts]
-    if len(set(costs)) == 1:
+    if initial is None and len(set(costs)) == 1:
+        if len(parts) == 1:
+            # a lower and an upper bound on one column: one pass (None when
+            # it is not a plain range, and the evaluator runs it)
+            return range_mask(arrays, parts[0])
         return None  # nothing cheaper to run first
     order = sorted(range(len(parts)), key=costs.__getitem__)
     from pandas.lazy.optimize.utils import _collect_columns
 
-    mask: np.ndarray | None = None
+    mask: np.ndarray | None = initial
     idx: np.ndarray | None = None  # kept rows, once gathered
     for i in order:
         part = parts[i]
@@ -328,6 +352,11 @@ class PhysicalFusedPipeline(PhysicalPlan):
     # selection mask (SELECTION_COL) instead of gathered rows. A dense filter
     # then leaves the rows in place, so the columns are not copied.
     defer_selection: bool = False
+    # Set by the planner on a filter (plus a projection of plain columns)
+    # that feeds a join chain directly: ``execute`` then returns the columns
+    # in place with the kept rows (``SelectedArrays``) and the chain gathers
+    # payload columns once, after its joins.
+    chain_selection: bool = False
 
     @property
     def supports_streaming(self) -> bool:
@@ -337,7 +366,56 @@ class PhysicalFusedPipeline(PhysicalPlan):
     def execute(self, context: ExecutionContext) -> ArrayDict:
         """Execute fused pipeline on full input."""
         input_arrays = self.input.execute(context)
+        if self.chain_selection:
+            selected = self._execute_selected(input_arrays)
+            if selected is not None:
+                return selected
         return self._execute_fused(input_arrays, context)
+
+    def _execute_selected(self, input_arrays: ArrayDict) -> ArrayDict | None:
+        """The pipeline's output as unfiltered columns plus the kept rows,
+        for a join chain (``chain_selection``). None when the input is too
+        small to matter."""
+        if not input_arrays:
+            return None
+        n = len(next(iter(input_arrays.values())))
+        if n < _CHAIN_SELECTION_MIN_ROWS:
+            return None
+        names = list(input_arrays)
+        last = self.operations[-1]
+        if last.op_type == "project":
+            # the projection's column order: index columns, then its own
+            names = [c for c in names if is_index_col(c)]
+            names += [extract_output_name(e) for e in last.exprs]
+            if not all(c in input_arrays for c in names):
+                return None
+        schema = self.input.output_schema
+        filters = [op for op in self.operations if op.op_type == "filter"]
+
+        def select(member):
+            # ``member``: rows an inner join can keep at all; each filter
+            # (row-wise or not, it reads the whole input) is ANDed onto it
+            mask = member
+            for op in filters:
+                ir = op.predicate._ir
+                new_mask = _conjunctive_mask(input_arrays, ir, schema, initial=mask)
+                if new_mask is None:
+                    evaluator = ArrayEvaluator(
+                        input_arrays, preferred_backend="auto", schema=schema
+                    )
+                    new_mask = selection_to_numpy(evaluator.evaluate(ir))
+                    if mask is not None:
+                        new_mask = mask & new_mask
+                mask = new_mask
+            return _flatnonzero(np.asarray(mask))
+
+        columns = {c: input_arrays[c] for c in names}
+        if n >= _CHAIN_PENDING_MIN_ROWS:
+            return SelectedArrays(columns, select=select)
+        rows = select(None)
+        if len(rows) == n:
+            return columns  # every row kept: nothing to select
+        return SelectedArrays(columns, rows)
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
         """Stream fused pipeline with early termination for limits."""

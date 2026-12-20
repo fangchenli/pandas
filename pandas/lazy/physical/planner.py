@@ -205,6 +205,7 @@ class PhysicalPlanner:
         _mark_deferred_key_gathers(physical_plan)
         _mark_chain_prefilters(physical_plan)
         _mark_chain_outputs(physical_plan)
+        _mark_chain_selections(physical_plan)
 
         # PhysicalCachedSubplan is childless (the pipeline compiler must
         # treat it as a source), so the tree-walking post-passes above never
@@ -223,6 +224,7 @@ class PhysicalPlanner:
             _mark_deferred_key_gathers(wrapper.inner)
             _mark_chain_prefilters(wrapper.inner)
             _mark_chain_outputs(wrapper.inner)
+            _mark_chain_selections(wrapper.inner)
 
         return physical_plan
 
@@ -1448,6 +1450,63 @@ def _mark_deferred_key_gathers(plan) -> None:
             ),
         )
         node.deferred_keys = True
+
+
+def _can_select_for_chain(fused) -> bool:
+    """Filters, then at most a projection of plain columns under their own
+    names: the output is the input's columns at the rows kept. Every filter
+    after the first must be row-wise, since it is evaluated on all rows."""
+    from pandas.lazy.expr import extract_output_name
+    from pandas.lazy.expr_props import is_row_wise
+    from pandas.lazy.ir import FieldRef
+
+    ops = fused.operations
+    if not ops or ops[0].op_type != "filter" or fused.defer_selection:
+        return False
+    n_filters = 0
+    for op in ops:
+        if op.op_type != "filter":
+            break
+        if n_filters and not is_row_wise(op.predicate._ir):
+            return False
+        n_filters += 1
+    rest = ops[n_filters:]
+    if not rest:
+        return True
+    if len(rest) > 1 or rest[0].op_type != "project" or not rest[0].exprs:
+        return False
+    return all(
+        isinstance(e._ir, FieldRef) and e._ir.name == extract_output_name(e)
+        for e in rest[0].exprs
+    )
+
+
+def _mark_chain_selections(plan) -> None:
+    """Let a filter that feeds a join chain directly hand over its kept
+    rows instead of gathered columns (``chain_selection``): the chain
+    gathers the join key only and each payload column once, after the
+    joins."""
+    from pandas.lazy.physical.base import PhysicalMaterialize
+    from pandas.lazy.physical.fused import PhysicalFusedPipeline
+    from pandas.lazy.physical.join import PhysicalJoinChain
+
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(node.children())
+        if isinstance(node, PhysicalJoinChain):
+            for base in node.bases:
+                if isinstance(base, PhysicalMaterialize):
+                    # a pass-through over an already materialized input
+                    base = base.input
+                if isinstance(base, PhysicalFusedPipeline) and (
+                    _can_select_for_chain(base)
+                ):
+                    base.chain_selection = True
 
 
 def _can_defer_selection(fused) -> bool:

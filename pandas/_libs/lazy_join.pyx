@@ -28,6 +28,7 @@ from cython cimport Py_ssize_t
 from libc.stdint cimport (
     int32_t,
     int64_t,
+    uint8_t,
     uint64_t,
 )
 from libc.stdlib cimport (
@@ -490,6 +491,27 @@ def dense_probe_count(
             if k < span and pos[k] >= 0:
                 n_hit += 1
     return n_hit
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def dense_member_chunk(
+    const int64_t[::1] keys,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t kmin,
+    const uint8_t[::1] table,
+    uint8_t[::1] out,
+):
+    """``out[i] = table[keys[i] - kmin]`` for rows ``lo:hi`` (0 for a key
+    outside the table): membership of each key in the set ``table`` marks."""
+    cdef Py_ssize_t i
+    cdef uint64_t span = <uint64_t>table.shape[0]
+    cdef uint64_t k
+    with nogil:
+        for i in range(lo, hi):
+            k = <uint64_t>(keys[i] - kmin)
+            out[i] = table[k] if k < span else 0
 
 
 @cython.boundscheck(False)

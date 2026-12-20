@@ -112,10 +112,23 @@ def _parallel_take_many(jobs: list) -> list:
     on the shared elementwise pool (leaf tasks: nothing waits on the pool
     from inside it).
     """
+    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
     total = sum(len(idx) for _, idx in jobs)
     if total < 500_000 or len(jobs) == 0:
+        # sparse gathers out of columns far larger than the cache are bound
+        # by cache misses: one task per column (q10: 115K rows out of three
+        # 48 MB lineitem columns)
+        n_big = sum(
+            isinstance(arr, np.ndarray)
+            and arr.nbytes >= _PARALLEL_INDEX_BIG_SOURCE
+            and len(idx) >= _PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE // 2
+            for arr, idx in jobs
+        )
+        if n_big >= 2:
+            pool = _get_elementwise_pool()
+            return list(pool.map(lambda job: _take_one(*job), jobs))
         return [_take_one(arr, idx) for arr, idx in jobs]
-    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
     pool = _get_elementwise_pool()
     piece = 262_144
@@ -139,6 +152,11 @@ def _parallel_take_many(jobs: list) -> list:
 
     list(pool.map(run, tasks))
     return outs
+
+
+def _selected(rows: np.ndarray | None, idx: np.ndarray) -> np.ndarray:
+    """Positions ``idx`` into a selection's kept rows as source positions."""
+    return idx if rows is None else _parallel_index(rows, idx)
 
 
 def _take_one(arr, idx):
@@ -178,6 +196,125 @@ def _dense_membership_keep(left: Any, right: Any, semi: bool) -> np.ndarray | No
     return np.flatnonzero(_parallel_index(bitmap, left))
 
 
+class SelectedArrays(dict):
+    """A filter's output left in place for a join chain: the unfiltered
+    columns plus ``rows``, the ascending positions of the rows kept.
+
+    The chain gathers only the join key at ``rows`` and composes ``rows``
+    into its row indices, so a payload column is gathered once, for the
+    rows that survive the joins, instead of once by the filter and again
+    by the chain. Produced only by a ``PhysicalFusedPipeline`` the planner
+    marked ``chain_selection``; a consumer that cannot use the selection
+    calls ``materialize()`` for the filtered columns.
+
+    A large input comes with its filter still ``pending``: ``select`` runs
+    it on first use of ``rows``. Until then the chain may pass
+    ``reduce(member)``, a mask of the rows whose join key the other side
+    has, and the filter tests only those rows (an inner join drops the
+    others whatever the filter says).
+    """
+
+    def __init__(self, arrays: ArrayDict, rows=None, select=None) -> None:
+        super().__init__(arrays)
+        self._rows = rows
+        self._select = select
+
+    @property
+    def pending(self) -> bool:
+        return self._rows is None
+
+    @property
+    def rows(self) -> np.ndarray:
+        if self._rows is None:
+            self._rows = self._select(None)
+        return self._rows
+
+    def reduce(self, member: np.ndarray) -> None:
+        """Run the pending filter on the rows ``member`` marks only."""
+        assert self._rows is None
+        self._rows = self._select(member)
+
+    def materialize(self) -> ArrayDict:
+        return take_all_columns(dict(self), self.rows)
+
+
+def _selected_rows(arrays: ArrayDict) -> np.ndarray | None:
+    """The rows a ``SelectedArrays`` keeps; None for plain columns or a
+    selection that keeps every row."""
+    if not isinstance(arrays, SelectedArrays):
+        return None
+    rows = arrays.rows
+    if arrays and len(rows) == len(next(iter(arrays.values()))):
+        return None
+    return rows
+
+
+# A pending filter is narrowed to the other side's join keys when that side
+# has at most 1/_MEMBER_RATIO of its rows and the keys span a range a byte
+# table covers cheaply.
+_MEMBER_RATIO = 8
+_MEMBER_MAX_SPAN = 1 << 27
+
+
+def _key_member_mask(keys: np.ndarray, present: np.ndarray) -> np.ndarray | None:
+    """Bool mask of the ``keys`` rows whose value occurs in ``present``
+    (both NumPy integers), through a byte table over ``present``'s range;
+    None when that range is too wide."""
+    from pandas._libs.lazy_join import dense_member_chunk
+
+    from pandas.lazy.backends.numpy.join import _join_pool
+
+    n = len(keys)
+    if not len(present):
+        return np.zeros(n, dtype=bool)
+    kmin, kmax = int(present.min()), int(present.max())
+    span = kmax - kmin + 1
+    if span > min(_MEMBER_MAX_SPAN, 8 * n):
+        return None
+    table = np.zeros(span, dtype=np.uint8)
+    table[present - kmin] = 1
+    keys = np.ascontiguousarray(keys, dtype=np.int64)
+    out = np.empty(n, dtype=np.uint8)
+    n_threads = min(8, os.cpu_count() or 1)
+    step = max(-(-n // n_threads), 1)
+    list(
+        _join_pool().map(
+            lambda lo: dense_member_chunk(
+                keys, lo, min(lo + step, n), kmin, table, out
+            ),
+            range(0, n, step),
+        )
+    )
+    return out.view(bool)
+
+
+def _reduce_pending(pending, key: str, present) -> None:
+    """Narrow ``pending``'s filter to the rows whose ``key`` occurs in
+    ``present`` (the other side's join keys), when that side is small
+    enough for it to pay."""
+    keys = pending.get(key)
+    if not (
+        isinstance(keys, np.ndarray)
+        and isinstance(present, np.ndarray)
+        and keys.dtype.kind in "iu"
+        and present.dtype.kind in "iu"
+        and keys.dtype != np.dtype("uint64")
+        and present.dtype != np.dtype("uint64")
+        and len(present) * _MEMBER_RATIO <= len(keys)
+    ):
+        return
+    member = _key_member_mask(keys, present)
+    if member is not None:
+        pending.reduce(member)
+
+
+def materialized(arrays: ArrayDict) -> ArrayDict:
+    """``arrays`` with a pending row selection (if any) applied."""
+    if isinstance(arrays, SelectedArrays):
+        return arrays.materialize()
+    return arrays
+
+
 class _CompositeJoin:
     """Late-materialized join-chain result: bases + row indices, no payloads.
 
@@ -201,7 +338,7 @@ class _CompositeJoin:
     @classmethod
     def from_arrays(cls, arrays: ArrayDict) -> _CompositeJoin:
         data = {n: a for n, a in arrays.items() if not is_index_col(n)}
-        return cls([data], [None], dict.fromkeys(data, 0))
+        return cls([data], [_selected_rows(arrays)], dict.fromkeys(data, 0))
 
     def column(self, name: str):
         """The (gathered) values of one column — used for join keys only."""
@@ -346,6 +483,9 @@ def zero_copy_frame(arrays: ArrayDict) -> DataFrame:
     )
 
 
+_PARALLEL_STRING_TAKE_MIN_ROWS = 10_000
+
+
 def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
     """
     Apply gather indices to every column, in parallel for large data.
@@ -382,7 +522,12 @@ def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
         isinstance(a, np.ndarray) and a.nbytes >= _PARALLEL_INDEX_BIG_SOURCE
         for a in input_arrays.values()
     )
-    if len(items) >= 2 and (n_idx >= PARALLEL_TAKE_MIN_ROWS or big_source):
+    # Arrow gathers variable-width values row by row, ~30x a fixed-width
+    # row (q10: five string keys at 38K groups, 7 ms on one core).
+    strings = n_idx >= _PARALLEL_STRING_TAKE_MIN_ROWS and (
+        sum(backend == "arrow" for backend in backends.values()) >= 2
+    )
+    if len(items) >= 2 and (n_idx >= PARALLEL_TAKE_MIN_ROWS or big_source or strings):
         import threading
 
         from pandas.lazy.backends.arrow.core import _get_elementwise_pool
@@ -772,6 +917,20 @@ class PhysicalHashJoin(PhysicalPlan):
         out: ArrayDict = {name: result.column(name) for name in result.column_names}
         return self._reorder_columns(out)
 
+    def _single_key_pair(self) -> tuple[str, str] | None:
+        """(left name, right name) of an inner join on one key pair."""
+        if self.how != "inner":
+            return None
+        if self.on is not None:
+            return (self.on[0], self.on[0]) if len(self.on) == 1 else None
+        if (
+            self.left_on is not None
+            and self.right_on is not None
+            and len(self.left_on) == len(self.right_on) == 1
+        ):
+            return self.left_on[0], self.right_on[0]
+        return None
+
     def _join_key_arrays_i64(self, left_get, right_get):
         """Resolve this join's key pair(s) to one int64 array per side.
 
@@ -840,6 +999,7 @@ class PhysicalHashJoin(PhysicalPlan):
         left_comp: _CompositeJoin,
         right_arrays: ArrayDict,
         preserve_order: bool = True,
+        right_rows: np.ndarray | None = None,
     ) -> _CompositeJoin | None:
         """Late-materialization chain step: join without gathering payloads.
 
@@ -851,10 +1011,24 @@ class PhysicalHashJoin(PhysicalPlan):
 
         Eligibility per step mirrors ``_try_cython_join``: inner, single
         NumPy-int key, no overlapping payload names.
+
+        ``right_rows`` is the right side's pending selection (see
+        ``SelectedArrays``): its key is gathered at those rows and the
+        step's right row indices are mapped through them, so
+        ``right_arrays`` stays unfiltered.
         """
         if self.how != "inner":
             return None
-        resolved = self._join_key_arrays_i64(left_comp.column, right_arrays.get)
+        right_get = right_arrays.get
+        if right_rows is not None:
+
+            def right_get(name):
+                arr = right_arrays.get(name)
+                if not isinstance(arr, np.ndarray):
+                    return None  # the driver materializes this side
+                return _parallel_index(arr, right_rows)
+
+        resolved = self._join_key_arrays_i64(left_comp.column, right_get)
         if resolved is None:
             return None
         lk64, rk64, key_pairs = resolved
@@ -874,13 +1048,16 @@ class PhysicalHashJoin(PhysicalPlan):
             # natural direction needs no order-restoring sort. Only up to 8x:
             # past that the hash build on the small left wins (q3, q5).
             dense = _dense_unique_join(lk64, rk64, None)
-        if dense is None and not preserve_order and len(lk64) <= len(rk64):
+        if dense is None and not preserve_order and len(lk64) <= 8 * len(rk64):
             # order-free: a unique, dense chain key (q5's customer keys)
             # builds a position array and the right side probes it, skipping
-            # the hash build over the larger, duplicated right keys
+            # the hash build over the duplicated right keys. Also when the
+            # chain is the larger side (q10: 150K customers against 57K
+            # filtered orders, 6 ms hashed and 0.2 ms this way).
             swapped = _dense_unique_join(rk64, lk64, None)
             if swapped is not None:
                 right_idx, chain_rows = swapped
+                right_idx = _selected(right_rows, right_idx)
                 return left_comp.extend(chain_rows, right_arrays, right_idx, shared)
         info: dict = {}
         if dense is not None:
@@ -895,6 +1072,7 @@ class PhysicalHashJoin(PhysicalPlan):
             # the chain's rows in order (a fact table against a dimension's
             # primary key), so nothing is re-mapped and base columns stay
             # zero-copy.
+            right_idx = _selected(right_rows, right_idx)
             return left_comp.extend(None, right_arrays, right_idx, shared)
         if dense is not None or len(rk64) <= 4 * len(lk64):
             pass
@@ -907,6 +1085,7 @@ class PhysicalHashJoin(PhysicalPlan):
             # Order-free chain: keep the kernel's probe-major order.
             right_idx, chain_rows = inner_join_indexers_i8(rk64, lk64)
 
+        right_idx = _selected(right_rows, right_idx)
         return left_comp.extend(chain_rows, right_arrays, right_idx, shared)
 
     def _try_cython_join(
@@ -1621,17 +1800,41 @@ class PhysicalJoinChain(PhysicalPlan):
             and not context.user_set_index
         )
         acc: ArrayDict | None = None
+        first = base_arrays[0]
+        if compose_ok and getattr(first, "pending", False) and self.steps:
+            # the left-most base's filter is still pending: test only the
+            # rows whose key the first step's (small) right side has
+            pair = self.steps[0]._single_key_pair()
+            right = base_arrays[1]
+            if pair is not None and (
+                len(right.get(pair[1], ())) * _MEMBER_RATIO
+                <= len(first.get(pair[0], ()))
+            ):
+                present = right.get(pair[1])
+                rows = _selected_rows(right)  # runs a small side's own filter
+                if rows is not None and isinstance(present, np.ndarray):
+                    present = _parallel_index(present, rows)
+                _reduce_pending(first, pair[0], present)
         comp: _CompositeJoin | None = (
             _CompositeJoin.from_arrays(base_arrays[0]) if compose_ok else None
         )
         if not compose_ok:
-            acc = base_arrays[0]
+            acc = materialized(base_arrays[0])
 
         for step, right in zip(self.steps, base_arrays[1:], strict=True):
             if comp is not None:
+                if getattr(right, "pending", False):
+                    pair = step._single_key_pair()
+                    if pair is not None and (
+                        comp.n_rows() * _MEMBER_RATIO <= len(right.get(pair[1], ()))
+                    ):
+                        _reduce_pending(right, pair[1], comp.column(pair[0]))
                 right_data = {n: a for n, a in right.items() if not is_index_col(n)}
                 extended = step._compose_step(
-                    comp, right_data, preserve_order=not self.order_free
+                    comp,
+                    right_data,
+                    preserve_order=not self.order_free,
+                    right_rows=_selected_rows(right),
                 )
                 if extended is not None:
                     comp = extended
@@ -1639,7 +1842,7 @@ class PhysicalJoinChain(PhysicalPlan):
                 # Runtime-ineligible step: materialize and continue eagerly.
                 acc = comp.gather()
                 comp = None
-            acc = step._join_arrays(context, acc, right)
+            acc = step._join_arrays(context, acc, materialized(right))
 
         if comp is not None and self.prefilter is not None:
             self._apply_prefilter(comp)
