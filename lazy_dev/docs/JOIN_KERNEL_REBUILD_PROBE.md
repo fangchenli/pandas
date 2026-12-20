@@ -1,5 +1,7 @@
 # Joins DO yield to kernels — and a Rust kernel BEATS Polars (June 2026)
 
+> **Note (2026-12-20):** the Rust prototype code this document describes (`benchmarks/rust_engine_prototype/`, `benchmarks/rust_join_prototype/`, and the `PANDAS_LAZY_RUST_JOIN` hook in the engine) has been removed from the branch. It is in the git history before that date. The measurements below are kept as a record.
+
 > **TL;DR (final):** the join gap is **not** architectural and **not** the
 > engine's column-major data model — it was the **Cython/no-OpenMP toolchain**
 > (no real threads, no fused SIMD gather). A **Rust (PyO3 + rayon)** fused

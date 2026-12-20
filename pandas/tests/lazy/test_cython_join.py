@@ -703,11 +703,9 @@ class TestPayloadAwareGate:
     """
 
     def _run(self, left, right, **jkw):
-        """Return (fast_path_used, phys, eager). Detects EITHER fast path — the
-        Rust index-gen (preferred when available) or the Cython indexer — since
-        either avoids pd.merge. Spying the module attributes catches the calls."""
+        """Return (fast_path_used, phys, eager): whether the Cython indexer
+        ran (it avoids pd.merge), seen by spying on the module attribute."""
         import pandas.lazy.backends.numpy.join as J
-        import pandas.lazy.physical.join as P
 
         calls = []
         orig = J.inner_join_indexers_i8
@@ -717,15 +715,6 @@ class TestPayloadAwareGate:
             return orig(*a, **k)
 
         J.inner_join_indexers_i8 = spy
-        rust_active = P._RUST_JOIN and P._rust_join is not None
-        if rust_active:
-            orig_r = P._rust_join.join_indices_i64
-
-            def spy_r(*a, **k):
-                calls.append(1)
-                return orig_r(*a, **k)
-
-            P._rust_join.join_indices_i64 = spy_r
         try:
             phys = (left.lazy().join(right.lazy(), **jkw)).collect(
                 use_physical_planner=True
@@ -735,8 +724,6 @@ class TestPayloadAwareGate:
             )
         finally:
             J.inner_join_indexers_i8 = orig
-            if rust_active:
-                P._rust_join.join_indices_i64 = orig_r
         return bool(calls), phys, eager
 
     def test_narrow_large_join_uses_kernel_and_matches(self, rng):
