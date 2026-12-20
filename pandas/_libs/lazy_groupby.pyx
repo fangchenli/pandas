@@ -547,6 +547,93 @@ def runs_nunique_rows_i8(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def factorize_part_i8(
+    const int64_t[::1] keys,
+    Py_ssize_t part,
+    Py_ssize_t n_parts,
+    int64_t[::1] codes,
+):
+    """Factorize the keys of one part: a key belongs to part ``hash(key) *
+    n_parts >> 32``, so ``n_parts`` calls, one per thread, cover every row
+    and never write the same element of ``codes``. Each of the part's rows
+    gets the rank of its key among the part's distinct keys, in order of
+    first appearance; returns the row where each of those keys first
+    appears (increasing). ``remap_part_i8`` then turns the ranks into
+    codes over all the parts."""
+    cdef Py_ssize_t i, n = keys.shape[0], owned = 0
+    cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
+    cdef uint64_t h, slot, cap = 16, mask
+    cdef int shift = 60
+    cdef int64_t key, n_unique = 0
+    cdef int64_t* table = NULL
+    cdef int64_t* firsts = NULL
+    cdef bint oom = False
+    cdef cnp.ndarray[int64_t, ndim=1] out
+    with nogil:
+        for i in range(n):
+            h = ((<uint64_t>keys[i] * GOLDEN) >> 32) * parts >> 32
+            owned += <Py_ssize_t>(h == want)
+        while cap < 2 * <uint64_t>owned:
+            cap <<= 1
+            shift -= 1
+        mask = cap - 1
+        # slot j: table[2j] the key, table[2j + 1] its rank (-1 = empty)
+        table = <int64_t*>malloc(2 * cap * sizeof(int64_t))
+        firsts = <int64_t*>malloc((owned + 1) * sizeof(int64_t))
+        if table == NULL or firsts == NULL:
+            oom = True
+        else:
+            memset(table, 0xFF, 2 * cap * sizeof(int64_t))
+            for i in range(n):
+                key = keys[i]
+                h = ((<uint64_t>key * GOLDEN) >> 32) * parts >> 32
+                if h != want:
+                    continue
+                # (the low bits: the high ones chose the part)
+                slot = (<uint64_t>key * GOLDEN2) >> shift
+                while table[2 * slot + 1] != -1 and table[2 * slot] != key:
+                    slot = (slot + 1) & mask
+                if table[2 * slot + 1] == -1:
+                    table[2 * slot] = key
+                    table[2 * slot + 1] = n_unique
+                    firsts[n_unique] = i
+                    n_unique += 1
+                codes[i] = table[2 * slot + 1]
+    if oom:
+        free(table)
+        free(firsts)
+        raise MemoryError
+    out = np.empty(n_unique, dtype=np.int64)
+    for i in range(n_unique):
+        out[i] = firsts[i]
+    free(table)
+    free(firsts)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def remap_part_i8(
+    const int64_t[::1] keys,
+    Py_ssize_t part,
+    Py_ssize_t n_parts,
+    int64_t[::1] codes,
+    const int64_t[::1] new_codes,
+):
+    """``codes[i] = new_codes[codes[i]]`` for the rows of one part (see
+    ``factorize_part_i8``)."""
+    cdef Py_ssize_t i, n = keys.shape[0]
+    cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
+    cdef uint64_t h
+    with nogil:
+        for i in range(n):
+            h = ((<uint64_t>keys[i] * GOLDEN) >> 32) * parts >> 32
+            if h == want:
+                codes[i] = new_codes[codes[i]]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def pairs_nunique_part(
     const int64_t[::1] gid,
     const int64_t[::1] vals,

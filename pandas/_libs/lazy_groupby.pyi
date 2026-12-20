@@ -59,6 +59,19 @@ def runs_nunique_rows_i8(
     starts: np.ndarray,
     out: np.ndarray,
 ) -> None: ...
+def factorize_part_i8(
+    keys: np.ndarray,
+    part: int,
+    n_parts: int,
+    codes: np.ndarray,
+) -> np.ndarray: ...
+def remap_part_i8(
+    keys: np.ndarray,
+    part: int,
+    n_parts: int,
+    codes: np.ndarray,
+    new_codes: np.ndarray,
+) -> None: ...
 def pairs_nunique_part(
     gid: np.ndarray,
     vals: np.ndarray,

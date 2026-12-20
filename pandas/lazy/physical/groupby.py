@@ -944,6 +944,41 @@ def _chunk_byte_codes(ch: Any, bufs: Any) -> Any:
     return np.frombuffer(bufs[2], dtype=np.uint8)[start:stop]
 
 
+_PARALLEL_FACTORIZE_MIN_ROWS = 100_000
+
+
+def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
+    """First-appearance codes of contiguous int64 ``keys`` and the number
+    of distinct keys, with each thread hashing the keys of its own part
+    (``pd.factorize`` on one core: 14 of TPC-H q3's 100 ms at SF-10, for
+    305K joined rows).
+
+    Each part ranks its keys in its own order of first appearance and
+    reports the rows where they first appear; a key's code is the number
+    of first appearances before its own."""
+    from pandas._libs.lazy_groupby import (
+        factorize_part_i8,
+        remap_part_i8,
+    )
+
+    n = len(keys)
+    nt = thread_count()
+    codes = np.empty(n, dtype=np.int64)
+    pool = _groupby_pool()
+    firsts = list(pool.map(lambda p: factorize_part_i8(keys, p, nt, codes), range(nt)))
+    is_first = np.zeros(n, dtype=np.uint8)
+    for rows in firsts:
+        is_first[rows] = 1
+    rank = np.cumsum(is_first, dtype=np.int64)
+    rank -= 1
+    list(
+        pool.map(
+            lambda p: remap_part_i8(keys, p, nt, codes, rank[firsts[p]]), range(nt)
+        )
+    )
+    return codes, int(rank[-1]) + 1 if n else 0
+
+
 def _first_appearance_key_codes(arr: Any, ordered: bool = True) -> Any:
     """(int64 codes with -1 for a null key, code space), computed in the key's
     storage; None when the key is not supported.
@@ -967,6 +1002,14 @@ def _first_appearance_key_codes(arr: Any, ordered: bool = True) -> Any:
                 # bounded int key: direct-addressed, no hashing
                 raw = arr.astype(np.int64) - kmin
                 return _first_appearance_remap(raw, space) if ordered else (raw, space)
+        if (
+            arr.dtype == np.int64
+            and arr.flags.c_contiguous
+            and len(arr) >= _PARALLEL_FACTORIZE_MIN_ROWS
+            and thread_count() > 1
+            and not on_engine_thread()
+        ):
+            return _parallel_factorize(arr)
         import pandas as pd
 
         codes, uniques = pd.factorize(arr, sort=False)  # NaN/None/NaT -> -1
