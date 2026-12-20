@@ -870,6 +870,10 @@ class Expr:
         """
         Compute rank of values within each partition.
 
+        Equal values share the smallest of their ranks and the next rank
+        skips ahead (SQL ``RANK()``), which is ``Series.rank(method="min")``
+        in eager pandas, not its default ``method="average"``.
+
         Returns
         -------
         Expr

@@ -629,6 +629,80 @@ def _dtype_shift(node: Call, schema: Schema) -> LazyDtype:
     return _OBJECT
 
 
+def _dtype_diff(node: Call, schema: Schema) -> LazyDtype:
+    """diff: the type of ``x - x.shift()``, so a datetime column gives a
+    timedelta; nulls at the edges as for ``shift``."""
+    if not node.args:
+        return _OBJECT
+    inner = infer_expr_dtype(node.args[0], schema)
+    temporal = _temporal_arith_dtype("subtract", [inner, inner])
+    return (temporal or inner).after_introducing_nulls()
+
+
+def _dtype_pct_change(node: Call, schema: Schema) -> LazyDtype:
+    """pct_change is a float ratio whatever the column holds."""
+    inner = _first_arg(node, schema)
+    if inner is not None and inner.arrow_type is not None:
+        return LazyDtype("numeric", np.dtype("float64"), pa.float64(), True)
+    if inner is not None and inner.na_semantics == "na":
+        return LazyDtype("numeric", np.dtype("float64"), None, True, "na")
+    return _NULLABLE_FLOAT
+
+
+def _dtype_cumulative(node: Call, schema: Schema) -> LazyDtype:
+    """cum_sum / cum_prod keep the operand's type, a boolean counting as
+    an integer; cum_mean is a float."""
+    inner = _first_arg(node, schema)
+    if inner is None:
+        return _NULLABLE_FLOAT
+    arrow = inner.arrow_type is not None
+    if node.function == "cum_mean":
+        if _temporal_kind(inner):
+            return inner
+        masked = not arrow and inner.na_semantics == "na"
+        return LazyDtype(
+            "numeric",
+            np.dtype("float64"),
+            pa.float64() if arrow else None,
+            True,
+            "na" if masked else None,
+        )
+    if inner.is_boolean():
+        return LazyDtype(
+            "numeric",
+            np.dtype("int64"),
+            pa.int64() if arrow else None,
+            inner.nullable,
+            "na" if inner.nullable and not arrow else None,
+        )
+    return inner
+
+
+def _dtype_between(node: Call, schema: Schema) -> LazyDtype:
+    """between: the type of a comparison of the column with a scalar (the
+    bounds are scalars)."""
+    return _dtype_comparison(Call("greater_equal", node.args[:1]), schema)
+
+
+def _dtype_time(node: Call, schema: Schema) -> LazyDtype:
+    """dt.time: time64[pyarrow] for an Arrow timestamp, else an object
+    column of ``datetime.time``."""
+    inner = _first_arg(node, schema)
+    if (
+        inner is not None
+        and inner.arrow_type is not None
+        and pa.types.is_timestamp(inner.arrow_type)
+    ):
+        unit = inner.arrow_type.unit
+        return LazyDtype(
+            "object",
+            None,
+            pa.time32(unit) if unit in ("s", "ms") else pa.time64(unit),
+            True,
+        )
+    return _OBJECT
+
+
 def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     cases = node.kwargs.get("cases", ())
     otherwise_node = node.kwargs.get("otherwise")
@@ -678,6 +752,15 @@ def _dtype_aggregate(node: Call, schema: Schema) -> LazyDtype | None:
         # float64, or float32 for a float32 column; Float64/Float32 for a
         # masked one (NumPy scalars of that width outside a group-by)
         in_dts = _operand_dtypes(node, schema)
+        kind = _temporal_kind(in_dts[0]) if in_dts else None
+        if kind and node.function != "var":
+            # the mean of datetimes is a datetime; a standard deviation of
+            # datetimes or timedeltas is a timedelta
+            temporal = in_dts[0]
+            spread = None
+            if node.function == "std" and kind == "M":
+                spread = _temporal_arith_dtype("subtract", [temporal, temporal])
+            return (spread or temporal).with_nullable(True)
         in_dt = in_dts[0].numpy_dtype if in_dts else None
         single = in_dt is not None and np.dtype(in_dt) == np.float32
         if arrow_value:
@@ -745,16 +828,8 @@ def _by_function(handler: Any, *functions: str) -> dict[str, Any]:
 _CALL_DTYPE_RULES = {
     **_by_function(_dtype_numpy_bool, "isin", "is_null", "is_not_null"),
     **_by_function(_dtype_comparison, *_COMPARISONS, "and_", "or_", "invert"),
-    **_by_function(
-        _dtype_of_operand_or_float,
-        "negate",
-        "abs",
-        "cum_sum",
-        "cum_min",
-        "cum_max",
-        "cum_mean",
-        "cum_prod",
-    ),
+    **_by_function(_dtype_of_operand_or_float, "negate", "abs", "cum_min", "cum_max"),
+    **_by_function(_dtype_cumulative, "cum_sum", "cum_prod", "cum_mean"),
     "divide": _dtype_divide,
     **_by_function(
         _dtype_arithmetic,
@@ -779,8 +854,22 @@ _CALL_DTYPE_RULES = {
         _dtype_string_to_int, "str_len", "str_find", "str_rfind", "str_count"
     ),
     **_by_function(
-        _dtype_string_to_bool, "str_contains", "str_startswith", "str_endswith"
+        _dtype_string_to_bool,
+        "str_contains",
+        "str_startswith",
+        "str_endswith",
+        "str_match",
+        "str_is_alnum",
+        "str_is_alpha",
+        "str_is_decimal",
+        "str_is_digit",
+        "str_is_lower",
+        "str_is_numeric",
+        "str_is_space",
+        "str_is_title",
+        "str_is_upper",
     ),
+    "between": _dtype_between,
     **_by_function(
         _dtype_datetime_component,
         "dt_year",
@@ -792,7 +881,9 @@ _CALL_DTYPE_RULES = {
         "dt_weekday",
         "dt_dayofyear",
         "dt_quarter",
+        "dt_days_in_month",
     ),
+    "dt_time": _dtype_time,
     **_by_function(
         _dtype_datetime_flag,
         "dt_is_month_start",
@@ -822,9 +913,13 @@ _CALL_DTYPE_RULES = {
         "rolling_apply",
         "rolling_cov",
         "rolling_corr",
+        "rolling_argmax",
+        "rolling_argmin",
     ),
     **_by_function(_dtype_lag_lead, "lag", "lead"),
-    **_by_function(_dtype_shift, "shift", "diff", "pct_change"),
+    "shift": _dtype_shift,
+    "diff": _dtype_diff,
+    "pct_change": _dtype_pct_change,
     "case_when": _dtype_case_when,
 }
 
