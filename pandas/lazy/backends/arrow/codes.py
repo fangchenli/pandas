@@ -182,7 +182,7 @@ def column_codes(arr: Any, *, peek: bool = False) -> CodedColumn | None:
     entry = _CACHE.get(key)
     if entry is not None and entry[0]() is not arr:
         entry = None
-    state = entry[1] if entry is not None else 0
+    state: Any = entry[1] if entry is not None else 0
     if isinstance(state, CodedColumn):
         return state if _enabled() else None
     if state is False or peek or not _enabled():

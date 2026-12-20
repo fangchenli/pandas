@@ -356,7 +356,7 @@ class Optimizer:
         except Exception:
             pass
 
-        passes = [
+        passes: list[OptimizationPass] = [
             # Phase 1: Normalize expressions
             ConstantFolding(),
             ExpressionSimplification(),

@@ -175,7 +175,7 @@ def n_rows(arrays: Any) -> int:
     return 0
 
 
-def with_late(arrays: dict[Any, Any]) -> dict:
+def with_late(arrays: dict[Any, Any]) -> dict[Any, Any]:
     """``arrays`` as ``LateColumns`` when it holds a late column."""
     if any(isinstance(a, LateColumn) for a in dict.values(arrays)):
         return arrays if isinstance(arrays, LateColumns) else LateColumns(arrays)

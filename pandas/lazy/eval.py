@@ -288,7 +288,7 @@ class Evaluator:
                 col_name = inner_node.args[0].name
 
             if col_name:
-                return grouped[col_name].transform(func_name)
+                return grouped[col_name].transform(func_name)  # type: ignore[no-untyped-call]
             else:
                 # If it's a computed column, we need a different approach
                 return col_series.groupby(

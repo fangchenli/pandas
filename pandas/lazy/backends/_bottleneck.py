@@ -14,11 +14,13 @@ Usage
 
 from __future__ import annotations
 
+from typing import Any
+
 from pandas._config import get_option
 from pandas.compat._optional import import_optional_dependency
 
 # Import bottleneck if available (warns if not installed)
-bn = import_optional_dependency("bottleneck", errors="warn")
+bn: Any = import_optional_dependency("bottleneck", errors="warn")
 BOTTLENECK_INSTALLED = bn is not None
 
 # Explicit override for the pandas ``compute.use_bottleneck`` option.

@@ -98,7 +98,11 @@ class ProjectionPlan:
         from pandas.lazy.physical.fused import _projected_schema
 
         for exprs, backend, schema in self.steps:
-            evaluator = ArrayEvaluator(local, preferred_backend=backend, schema=schema)
+            evaluator = ArrayEvaluator(
+                local,
+                preferred_backend=backend,  # type: ignore[arg-type]
+                schema=schema,
+            )
             out: ArrayDict = {}
             out_schema = None
             for name, expr in exprs:
@@ -271,7 +275,7 @@ _PARTIAL_SLOTS_PER_ROW = 4
 
 
 def reduce_sums(
-    keys: list[Any], values: list, n: int, order: Any = None
+    keys: list[Any], values: list[Any], n: int, order: Any = None
 ) -> tuple[Any, ...] | None:
     """One row per group of ``n`` rows: ``(keys, sums, first)``, groups in
     key order; ``first`` is each group's smallest value of ``order`` (the

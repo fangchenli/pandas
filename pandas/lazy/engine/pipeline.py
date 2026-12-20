@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.engine.decisions import PipelineDecisions
     from pandas.lazy.types import Schema
 
 # Nodes that are pipeline sources (no plan inputs).
@@ -227,10 +228,11 @@ class NodeSink(Sink):
     def finalize(self, context: ExecutionContext) -> ArrayDict:
         if self._result is None:
             children = self.node.children()
-            inputs: list[PhysicalPlan] = [
+            # PrecomputedBatches stands in for a plan without being one
+            inputs: list[Any] = [
                 (
                     PrecomputedBatches(
-                        batches=m.batches,
+                        batches=m.batches,  # type: ignore[union-attr]
                         schema=child.output_schema,
                     )
                     if m.batches is not None  # type: ignore[union-attr]
@@ -261,7 +263,7 @@ class Pipeline:
     sink: Sink
     sink_slot: int
     # Set by the decision layer (engine/decisions.py)
-    decisions: object | None = None
+    decisions: PipelineDecisions | None = None
 
     def describe(self) -> str:
         if self.source_node is not None:
@@ -276,7 +278,7 @@ class Pipeline:
             dst = f"{type(self.sink.node).__name__}Sink"
         text = f"P{self.pid}: {src} -> [{ops}] -> {dst}[slot {self.sink_slot}]"
         if self.decisions is not None:
-            text += f"\n      {self.decisions.describe()}"  # type: ignore[attr-defined]
+            text += f"\n      {self.decisions.describe()}"
         return text
 
 
@@ -616,7 +618,8 @@ class PipelineExecutor:
         else:
             if pipeline.source_node is not None:
                 if _takes_selection(pipeline):
-                    arrays = pipeline.source_node.execute_selection(ctx)
+                    # only a shared subplan is asked for its selection
+                    arrays = pipeline.source_node.execute_selection(ctx)  # type: ignore[attr-defined]
                 else:
                     arrays = pipeline.source_node.execute(ctx)
             else:

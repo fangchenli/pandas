@@ -741,7 +741,7 @@ def to_numpy(arr: ArrayLike) -> np.ndarray:
     ):
         arr = arr._pa_array
     record_conversion("data", "arrow->numpy", len(arr))
-    return arr.to_numpy(zero_copy_only=False)
+    return arr.to_numpy(zero_copy_only=False)  # type: ignore[union-attr]
 
 
 def ensure_backend(arr: ArrayLike, backend: Literal["arrow", "numpy"]) -> ArrayLike:

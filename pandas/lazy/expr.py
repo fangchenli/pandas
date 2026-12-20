@@ -2758,7 +2758,7 @@ class When:
         value_expr = _to_expr(value)
         # Update the last case with the value
         updated_cases = (*self._cases[:-1], (self._cases[-1][0], value_expr))
-        return Then(updated_cases)
+        return Then(updated_cases)  # type: ignore[arg-type]
 
 
 class Then:

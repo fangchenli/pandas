@@ -258,7 +258,7 @@ class JoinReorder(PlanVisitor):
         for _, _, lk, rk in edges:
             key_cols.add(lk)
             key_cols.add(rk)
-        seen = {}
+        seen: dict[Any, Any] = {}
         for r in relations:
             for c in self._cols(r):
                 if c in key_cols:

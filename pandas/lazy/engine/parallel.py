@@ -87,10 +87,10 @@ def _op_is_morsel_safe(op: Any) -> bool:
         for fop in op.operations:
             if fop.op_type == "limit":
                 return False
-            if fop.op_type == "filter" and not _expr_is_morsel_safe(fop.predicate._ir):
+            if fop.op_type == "filter" and not _expr_is_morsel_safe(fop.filter_ir):
                 return False
             if fop.op_type == "project" and not all(
-                _expr_is_morsel_safe(e._ir) for e in fop.exprs
+                _expr_is_morsel_safe(e._ir) for e in fop.projection
             ):
                 return False
         return True
@@ -164,12 +164,10 @@ def _chain_has_compute_bound(pipeline: Pipeline) -> bool:
                 return True
         elif isinstance(op, PhysicalFusedPipeline):
             for fop in op.operations:
-                if fop.op_type == "filter" and _expr_has_compute_bound(
-                    fop.predicate._ir
-                ):
+                if fop.op_type == "filter" and _expr_has_compute_bound(fop.filter_ir):
                     return True
                 if fop.op_type == "project" and any(
-                    _expr_has_compute_bound(e._ir) for e in fop.exprs
+                    _expr_has_compute_bound(e._ir) for e in fop.projection
                 ):
                     return True
     return False
@@ -206,7 +204,7 @@ def compile_chain(pipeline: Pipeline) -> Any:
     wrapper that M3's gate measured as the dominant serial fraction,
     with zero semantic divergence: it is literally the same logic.
     """
-    appliers = []
+    appliers: list[Any] = []
     for op in _morsel_operators(pipeline):
         if isinstance(op, PhysicalFusedPipeline):
             appliers.append(op._execute_fused)
@@ -306,5 +304,5 @@ def run_morsel_parallel(
         # consumer unconcatenated — the aggregate's streaming path
         # partial-aggregates them (on the calling thread, after the
         # workers finish) instead of paying a full-width materialization.
-        return [r for r in results if r]  # type: ignore[list-item]
+        return [r for r in results if r]
     return concat_morsel_results(results)  # type: ignore[arg-type]

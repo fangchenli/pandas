@@ -1914,7 +1914,7 @@ class ExpressionSimplification(PlanVisitor):
 
         return False
 
-    def _ir_equal(self, a: IRNode, b: Any) -> bool:
+    def _ir_equal(self, a: Any, b: Any) -> bool:
         """
         Check if two IR nodes are structurally equal.
 

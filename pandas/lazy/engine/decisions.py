@@ -186,11 +186,11 @@ def _op_is_order_transparent(op: Any) -> bool:
             if fop.op_type == "limit":
                 return False
             if fop.op_type == "filter" and not _expr_is_order_transparent(
-                fop.predicate._ir
+                fop.filter_ir
             ):
                 return False
             if fop.op_type == "project" and not all(
-                _expr_is_order_transparent(e._ir) for e in fop.exprs
+                _expr_is_order_transparent(e._ir) for e in fop.projection
             ):
                 return False
         return True

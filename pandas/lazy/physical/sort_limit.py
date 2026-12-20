@@ -469,6 +469,7 @@ class PhysicalSort(PhysicalPlan):
 
         # Get operator budget from spill config
         spill_config = context._spill_config
+        assert spill_config is not None
 
         # Create external sorter (ExternalSorter takes megabytes, converting
         # to bytes internally).
@@ -878,7 +879,7 @@ class PhysicalTopK(PhysicalPlan):
                             "sort_indices", backend, arr, descending=descending
                         )
 
-                    result: ArrayDict = {}
+                    result = {}
                     for name, col_arr in input_arrays.items():
                         col_backend = get_array_backend(col_arr)
                         result[name] = dispatch_kernel(
@@ -902,7 +903,7 @@ class PhysicalTopK(PhysicalPlan):
 
             sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
 
-            result: ArrayDict = {}
+            result = {}
             for name, arr in input_arrays.items():
                 backend = get_array_backend(arr)
                 result[name] = dispatch_kernel("take", backend, arr, sort_indices)
@@ -938,7 +939,7 @@ class PhysicalTopK(PhysicalPlan):
                         sort_keys=[("", order)],
                     )
 
-                result: ArrayDict = {}
+                result = {}
                 for name, col_arr in input_arrays.items():
                     col_backend = get_array_backend(col_arr)
                     result[name] = dispatch_kernel(
@@ -963,7 +964,7 @@ class PhysicalTopK(PhysicalPlan):
 
         sort_indices = topk_multikey_indices(sort_key_arrays, self.descending, self.k)
 
-        result: ArrayDict = {}
+        result = {}
         for name, arr in input_arrays.items():
             backend = get_array_backend(arr)
             result[name] = dispatch_kernel("take", backend, arr, sort_indices)
@@ -1273,7 +1274,7 @@ class PhysicalDistinct(PhysicalPlan):
         unique_indices = np.sort(unique_indices)
 
         # Apply indices to all arrays
-        result: ArrayDict = {}
+        result = {}
         for name, arr in input_arrays.items():
             backend = get_array_backend(arr)
             result[name] = dispatch_kernel("take", backend, arr, unique_indices)

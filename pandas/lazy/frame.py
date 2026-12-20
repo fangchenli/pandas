@@ -15,7 +15,10 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas import DataFrame
     from pandas.lazy.backends.spill import SpillConfig
@@ -1323,10 +1326,8 @@ class LazyDataFrame:
                 user_set_index = True
                 keys = list(plan.keys)
                 if len(keys) == 1:
-                    result = input_df.set_index(keys[0], drop=plan.drop)
-                else:
-                    result = input_df.set_index(keys, drop=plan.drop)
-                return result
+                    return input_df.set_index(keys[0], drop=plan.drop)
+                return input_df.set_index(keys, drop=plan.drop)
 
             elif isinstance(plan, ResetIndex):
                 input_df = evaluate(plan.input)
@@ -2042,8 +2043,8 @@ class LazyGroupBy:
 
         agg_node = Aggregate(source, group_by, tuple(leaf_exprs))
         group_cols = tuple(col(extract_output_name(g)) for g in group_by)
-        new_plan = Project(agg_node, group_cols + tuple(post_exprs))
-        return LazyDataFrame(new_plan, new_plan.resolve_schema())
+        projected = Project(agg_node, group_cols + tuple(post_exprs))
+        return LazyDataFrame(projected, projected.resolve_schema())
 
     def head(self, n: int = 5) -> LazyDataFrame:
         """
@@ -2108,7 +2109,7 @@ def _evaluate_aggregate(
 
     # Group-by aggregation using pandas native groupby for performance
     # Build aggregation spec: {input_col: [(pandas_func, output_name), ...]}
-    agg_spec: dict[str, list[tuple[str | callable, str]]] = {}
+    agg_spec: dict[str, list[tuple[str | Callable[..., Any], str]]] = {}
     result_names: list[tuple[str, str]] = []  # (input_col, output_name)
 
     for expr in plan.agg_exprs:
@@ -2145,7 +2146,7 @@ def _evaluate_aggregate(
                     f"Aggregation function not supported: {ir.function}"
                 )
 
-            pandas_func: str | callable = func_map[ir.function]
+            pandas_func: str | Callable[..., Any] = func_map[ir.function]
 
             # Handle ddof for std/var
             if ir.function in ("std", "var") and ir.kwargs.get("ddof", 1) != 1:
@@ -2174,18 +2175,18 @@ def _evaluate_aggregate(
             named_agg[output_name] = (col_name, pandas_func)
 
     # Perform the aggregation with named output columns
-    result = grouped.agg(**named_agg)
+    aggregated = grouped.agg(**named_agg)
 
     if preserve_index:
         # Group keys become the index (pandas-style, matches physical planner)
-        return result[[name for _, name in result_names]]
+        return aggregated[[name for _, name in result_names]]
 
     # Reset index to get group columns as regular columns
-    result = result.reset_index()
+    aggregated = aggregated.reset_index()
 
     # Ensure correct column order
     ordered_cols = group_names + [name for _, name in result_names]
-    return result[ordered_cols]
+    return aggregated[ordered_cols]
 
 
 def _evaluate_sort(df: DataFrame, plan: Sort) -> DataFrame:

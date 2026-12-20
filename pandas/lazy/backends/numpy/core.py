@@ -114,7 +114,7 @@ _REFLECTED = {
 }
 
 
-def _compare(op: Any, left: Any, right: Any) -> np.ndarray:
+def _compare(op: Any, left: Any, right: Any) -> Any:
     """``op(left, right)``; an object operand compares as eager compares it.
 
     NumPy's object comparison calls each element's operator, which raises for
@@ -222,7 +222,7 @@ def numpy_coalesce(*args: Any) -> Any:
     import pandas as pd
 
     result = None
-    missing = None
+    missing: Any = None
     for arg in args:
         if not isinstance(arg, np.ndarray) and (
             hasattr(arg, "__arrow_c_array__") or hasattr(arg, "__arrow_c_stream__")
@@ -470,7 +470,7 @@ def numpy_quantile(
     scalar
         Quantile value.
     """
-    return np.nanquantile(arr, q, method=interpolation)
+    return np.nanquantile(arr, q, method=interpolation)  # type: ignore[call-overload]
 
 
 @register_kernel("product", "numpy")
@@ -643,7 +643,7 @@ _SIGN64 = np.uint64(0x8000000000000000)
 RADIX_PARALLEL_MIN_ROWS = 1_000_000
 _RADIX_BITS = 11
 _RADIX_BUCKETS = 1 << _RADIX_BITS
-_RADIX_MASK = np.uint64(_RADIX_BUCKETS - 1)
+_RADIX_MASK = _RADIX_BUCKETS - 1
 _RADIX_PASSES = (64 + _RADIX_BITS - 1) // _RADIX_BITS
 
 
@@ -1091,7 +1091,7 @@ def numpy_rank(
     """
     from pandas.core.algorithms import rank
 
-    return rank(arr, method=method, ascending=ascending)
+    return rank(arr, method=method, ascending=ascending)  # type: ignore[arg-type]
 
 
 @register_kernel("dense_rank", "numpy")

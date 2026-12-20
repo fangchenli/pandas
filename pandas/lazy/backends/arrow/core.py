@@ -178,7 +178,7 @@ def string_literals_mask(arr: Any, literals: list[str], mask: np.ndarray) -> Any
     encoded = [v.encode("utf-8") for v in literals]
     out = mask.copy().view(np.uint8)
     # most rows still kept: test every row without branching on the mask
-    dense = np.count_nonzero(mask) * _MASKED_STRING_DENSE_DIV >= len(mask)
+    dense = bool(np.count_nonzero(mask) * _MASKED_STRING_DENSE_DIV >= len(mask))
     pos = 0
     for ch in chunks:
         n = len(ch)
@@ -377,7 +377,7 @@ def parallel_elementwise(func: Any, *operands: Any) -> Any:
     results = list(_get_elementwise_pool().map(run, range(0, n, step)))
     if not all(isinstance(r, (pa.Array, pa.ChunkedArray)) for r in results):
         return func(*operands)  # not elementwise after all
-    chunks = []
+    chunks: list[Any] = []
     for r in results:
         chunks.extend(r.chunks if isinstance(r, pa.ChunkedArray) else [r])
     return pa.chunked_array(chunks, type=results[0].type)

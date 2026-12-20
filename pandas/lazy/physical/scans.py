@@ -191,7 +191,7 @@ class PhysicalScan(PhysicalPlan):
                 arrays[col_name] = extract_array(self.df.index.get_level_values(i))
         else:
             context.index_is_multi = False
-            context.index_names = [self.df.index.name]
+            context.index_names = [self.df.index.name]  # type: ignore[list-item]
             arrays[index_col_name()] = extract_array(self.df.index)
 
         return arrays
@@ -268,6 +268,7 @@ class PhysicalParquetScan(PhysicalPlan):
         file_list = [paths] if isinstance(paths, str) else list(paths)
         columns = list(self.columns) if self.columns else None
         remaining = self.limit
+        assert remaining is not None
         row_offset = 0
 
         for path in file_list:
@@ -350,6 +351,7 @@ class PhysicalParquetScan(PhysicalPlan):
         if fallback_predicate is not None:
             from pandas.lazy.optimize.utils import get_referenced_columns
 
+            assert self.predicate is not None
             fallback_columns = sorted(get_referenced_columns(self.predicate))
 
         rows_yielded = 0
@@ -531,7 +533,7 @@ class PhysicalParquetScan(PhysicalPlan):
         if func == "isin" and len(ir.args) >= 1:
             col = self._ir_to_arrow_expr(ir.args[0])
             # Values can be in args[1] or kwargs["values"]
-            values = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("values")
+            values: Any = ir.args[1] if len(ir.args) > 1 else ir.kwargs.get("values")
             if col is None or values is None:
                 return None
             try:

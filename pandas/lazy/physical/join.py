@@ -1735,7 +1735,8 @@ class PhysicalHashJoin(PhysicalPlan):
             )
 
         # Perform join across all partition pairs
-        result = joiner.join(how=self.how)
+        # the caller sends only inner joins here
+        result = joiner.join(how=self.how)  # type: ignore[arg-type]
 
         # Add back left index columns if present
         # Note: index ordering may not be preserved in partitioned join

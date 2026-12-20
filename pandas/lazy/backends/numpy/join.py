@@ -117,7 +117,10 @@ def _get_join_indexers(
     from pandas.core.reshape.merge import get_join_indexers
 
     left_idx, right_idx = get_join_indexers(
-        left_keys, right_keys, sort=False, how=join_type
+        left_keys,
+        right_keys,
+        sort=False,
+        how=join_type,  # type: ignore[arg-type]
     )
     if left_idx is None:
         left_idx = np.arange(n_left, dtype=np.intp)

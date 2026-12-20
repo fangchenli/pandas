@@ -146,7 +146,7 @@ _ARITHMETIC = frozenset(
 )
 
 
-def _arrow_bool_scalars(args: list[Any]) -> list:
+def _arrow_bool_scalars(args: list[Any]) -> list[Any]:
     """Box a Python bool operand as the numeric Arrow operand's type.
 
     Arrow has no ``add(int16, bool)`` kernel; eager pandas boxes the scalar
@@ -290,6 +290,9 @@ class ArrayEvaluator:
         """
         self._arrays = arrays
         self._schema = schema
+        # set on the evaluator of a coded test's values, which must not
+        # look for codes again
+        self._no_codes = False
         self._dtype_cache: dict[int, LazyDtype | None] = {}
         self._preferred_backend = preferred_backend
         self._use_numexpr = use_numexpr
@@ -415,7 +418,7 @@ class ArrayEvaluator:
         ]
         if not dtypes or any(d is None for d in dtypes):
             return None
-        return any(d.na_semantics == "nan" for d in dtypes)
+        return any(d is not None and d.na_semantics == "nan" for d in dtypes)
 
     def _eager_call(
         self, node: Any, args: list[Any], reason: str, kind: str = "coverage"
@@ -439,7 +442,7 @@ class ArrayEvaluator:
 
         record_fallback(node.function, reason, kind)  # type: ignore[arg-type]
         columns = {}
-        new_args = []
+        new_args: list[Any] = []
         for i, arg in enumerate(args):
             if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray)):
                 name = f"__eager_arg_{i}__"
@@ -475,7 +478,7 @@ class ArrayEvaluator:
         on the column's distinct values (plus a null, if it has one) with
         the ordinary kernels, so its result per row is a table lookup. None
         for any other node (see ``backends.arrow.codes``)."""
-        if getattr(self, "_no_codes", False):
+        if self._no_codes:
             return None
         from pandas.lazy.backends.arrow.codes import (
             coded_test_column,
@@ -672,13 +675,11 @@ class ArrayEvaluator:
         else:
             return self._eager_call(node, args, f"no {backend} kernel")
 
-    def _cast_array(self, arr: ArrayLike, target_dtype: Any) -> ArrayLike:
+    def _cast_array(self, arr: Any, target_dtype: Any) -> ArrayLike:
         """Cast array to target dtype."""
         if is_arrow_backed(arr):
             # Arrow casting
             pa_type = self._dtype_to_arrow(target_dtype)
-            if isinstance(arr, pa.ChunkedArray):
-                return arr.cast(pa_type)
             return arr.cast(pa_type)
         else:
             # NumPy casting
@@ -859,7 +860,9 @@ class ArrayEvaluator:
         position, matching pandas). The previous inline code used plain
         np.cumsum / pc.cumulative_* with NaN-propagation, diverging from pandas.
         """
-        backend = "arrow" if is_arrow_backed(arr) else "numpy"
+        backend: Literal["arrow", "numpy"] = (
+            "arrow" if is_arrow_backed(arr) else "numpy"
+        )
         kernel = get_kernel(f"cumulative_{agg}", backend)
         if kernel is None:
             raise NotImplementedError(f"cumulative_{agg} has no {backend} kernel")
@@ -1033,7 +1036,7 @@ class ArrayEvaluator:
             return None
 
         # Check if all args are numpy arrays or scalars
-        numpy_args = []
+        numpy_args: list[Any] = []
         size = None
         dt_unit = None
         for arg in args:

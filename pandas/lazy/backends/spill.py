@@ -71,6 +71,7 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
 )
 
 import numpy as np
@@ -930,6 +931,7 @@ class SpillManager:
             One spill file per partition.
         """
         import pandas as pd
+        from pandas.core.util.hashing import hash_pandas_object
         from pandas.lazy.backends.convert import (
             array_to_pandas,
             selection_to_arrow,
@@ -942,7 +944,7 @@ class SpillManager:
         canon = _canonical_hash_input(arrays[partition_key])
         if canon is None:
             canon = pd.Series(array_to_pandas(arrays[partition_key]), copy=False)
-        hashes = pd.util.hash_pandas_object(
+        hashes = hash_pandas_object(
             pd.Series(canon, copy=False), index=False
         ).to_numpy()
         partition_ids = (hashes % np.uint64(num_partitions)).astype(np.int32)
@@ -1038,7 +1040,9 @@ class SpillManager:
     def __enter__(self) -> Any:
         return self
 
-    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> bool:
+    def __exit__(
+        self, exc_type: object, exc_val: object, exc_tb: object
+    ) -> Literal[False]:
         self.close()
         return False
 
@@ -1085,7 +1089,7 @@ class ExternalSorter:
         self.run_size_bytes = run_size_mb * 1024 * 1024
         self.name = name
 
-        self._current_batch: ArrayDict = {}
+        self._current_batch: dict[str, Any] = {}
         self._current_size: int = 0
         self._run_count: int = 0
         self._total_rows: int = 0
@@ -1338,7 +1342,7 @@ class GraceHashJoiner:
             "skew_ratio": self._max_partition_size / avg_size if avg_size > 0 else 0,
         }
 
-    def join(self, how: str = "inner") -> ArrayDict:
+    def join(self, how: Literal["inner"] = "inner") -> ArrayDict:
         """
         Perform join across all partition pairs.
 
@@ -1397,7 +1401,7 @@ class GraceHashJoiner:
         }
 
     def _join_partition(
-        self, left: ArrayDict, right: ArrayDict, how: str
+        self, left: ArrayDict, right: ArrayDict, how: Literal["inner"]
     ) -> ArrayDict | None:
         """Join a single partition pair in memory via pd.merge.
 
