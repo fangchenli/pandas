@@ -569,6 +569,10 @@ def factorize_part_i8(
     cdef int64_t* firsts = NULL
     cdef bint oom = False
     cdef cnp.ndarray[int64_t, ndim=1] out
+    if codes.shape[0] < n:
+        raise ValueError("codes is shorter than keys")
+    if n_parts < 1 or part < 0 or part >= n_parts:
+        raise ValueError("part outside the parts")
     with nogil:
         for i in range(n):
             h = ((<uint64_t>keys[i] * GOLDEN) >> 32) * parts >> 32
@@ -625,11 +629,20 @@ def remap_part_i8(
     cdef Py_ssize_t i, n = keys.shape[0]
     cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
     cdef uint64_t h
+    cdef Py_ssize_t n_new = new_codes.shape[0]
+    cdef bint bad = False
+    if codes.shape[0] < n:
+        raise ValueError("codes is shorter than keys")
     with nogil:
         for i in range(n):
             h = ((<uint64_t>keys[i] * GOLDEN) >> 32) * parts >> 32
             if h == want:
+                if <uint64_t>codes[i] >= <uint64_t>n_new:
+                    bad = True
+                    break
                 codes[i] = new_codes[codes[i]]
+    if bad:
+        raise IndexError("rank outside the part's distinct keys")
 
 
 @cython.boundscheck(False)
@@ -656,7 +669,12 @@ def pairs_nunique_part(
     cdef int shift = 60
     cdef int64_t pair
     cdef int64_t* table = NULL
-    cdef bint oom = False
+    cdef bint oom = False, bad = False
+    cdef Py_ssize_t n_groups = out.shape[0]
+    if vals.shape[0] != n or (masked and keep.shape[0] != n):
+        raise ValueError("columns must agree in length")
+    if n_parts < 1 or part < 0 or part >= n_parts:
+        raise ValueError("part outside the parts")
     with nogil:
         for i in range(n):
             h = ((<uint64_t>gid[i] * GOLDEN) >> 32) * parts >> 32
@@ -674,6 +692,10 @@ def pairs_nunique_part(
                 h = ((<uint64_t>gid[i] * GOLDEN) >> 32) * parts >> 32
                 if h != want or (masked and not keep[i]):
                     continue
+                if <uint64_t>gid[i] >= <uint64_t>n_groups or vals[i] < 0:
+                    # (a negative value would read as an empty slot)
+                    bad = True
+                    break
                 pair = gid[i] * k + vals[i]
                 slot = (<uint64_t>pair * GOLDEN) >> shift
                 while table[slot] != -1 and table[slot] != pair:
@@ -684,6 +706,8 @@ def pairs_nunique_part(
             free(table)
     if oom:
         raise MemoryError
+    if bad:
+        raise IndexError("group or value code out of range")
 
 
 @cython.boundscheck(False)
@@ -715,8 +739,10 @@ def runs_nunique_keep_i8(
     cdef Py_ssize_t cap = 0
     cdef bint through = rows is not None
     cdef bint counted = out_counts is not None
-    cdef bint seen, keep, oom = False, unsorted = False
+    cdef bint seen, keep, oom = False, unsorted = False, bad = False
     cdef int64_t key, nxt
+    cdef Py_ssize_t r
+    cdef size_t n_source = <size_t>keys.shape[0]
     cdef int64_t w[32]
     cdef int64_t* buf = NULL
     if op < 0 or op > 5:
@@ -729,16 +755,32 @@ def runs_nunique_keep_i8(
         raise ValueError("out is too short")
     with nogil:
         while pos < hi:
-            key = keys[rows[pos]] if through else keys[pos]
+            # (every row is read here before its value is: a row outside
+            # the columns stops the pass)
+            if through:
+                r = rows[pos]
+                if <size_t>r >= n_source:
+                    bad = True
+                    break
+                key = keys[r]
+            else:
+                key = keys[pos]
             end = pos + 1
             while end < hi:
-                nxt = keys[rows[end]] if through else keys[end]
+                if through:
+                    r = rows[end]
+                    if <size_t>r >= n_source:
+                        bad = True
+                        break
+                    nxt = keys[r]
+                else:
+                    nxt = keys[end]
                 if nxt != key:
                     if nxt < key:
                         unsorted = True
                     break
                 end += 1
-            if unsorted:
+            if unsorted or bad:
                 break
             length = end - pos
             if length <= _RUN_PAIRWISE_MAX:
@@ -786,6 +828,8 @@ def runs_nunique_keep_i8(
         free(buf)
     if oom:
         raise MemoryError
+    if bad:
+        raise IndexError("row outside the columns")
     return -1 if unsorted else m
 
 

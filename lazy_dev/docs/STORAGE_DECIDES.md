@@ -290,10 +290,10 @@ and the NumPy `count` kernel counted NaT and `pd.NA`; masked `x ** 0` and
   output contract.
 - **Eager's `Series.median()` and `groupby().median()` disagree on
   `float64[pyarrow]` NaN.** The lazy engine follows the group-by.
-- **Dead routing config remains.** `filter_arrow_threshold`, the
+- **The dead routing config is gone.** `filter_arrow_threshold`, the
   `should_use_arrow_*` methods on `ThresholdConfig`, and the adaptive
-  filter/group-by thresholds no longer drive any decision. They are still
-  registered as options with tests, so removing them is a separate cleanup.
+  filter/group-by thresholds drove no decision after this change and
+  were removed in a later cleanup.
 
 ## Performance
 

@@ -933,6 +933,7 @@ def inner_join_indexers_i8(
     right_keys: np.ndarray,
     max_hit_fraction: None = None,
     info: dict[Any, Any] | None = None,
+    _prescreen: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
@@ -942,6 +943,7 @@ def inner_join_indexers_i8(
     right_keys: np.ndarray,
     max_hit_fraction: float | None,
     info: dict[Any, Any] | None = None,
+    _prescreen: bool = True,
 ) -> tuple[np.ndarray, np.ndarray] | None: ...
 
 
@@ -950,6 +952,7 @@ def inner_join_indexers_i8(
     right_keys: np.ndarray,
     max_hit_fraction: float | None = None,
     info: dict[Any, Any] | None = None,
+    _prescreen: bool = True,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """``(left_idx, right_idx)`` for an inner join on int64 keys.
 
@@ -982,7 +985,8 @@ def inner_join_indexers_i8(
         return None if dense is _BAIL else dense
 
     if (
-        n_left >= _PRESCREEN_MIN_ROWS
+        _prescreen
+        and n_left >= _PRESCREEN_MIN_ROWS
         and n_left >= _PRESCREEN_RATIO * len(right_keys)
         and left_keys.dtype.kind in "iu"
         and right_keys.dtype.kind in "iu"
@@ -1008,8 +1012,12 @@ def inner_join_indexers_i8(
             if not len(hits):
                 empty = np.empty(0, dtype=np.int64)
                 return empty, empty
+            # (every one of these rows has a match: no second screen)
             sub_left, right_idx = inner_join_indexers_i8(
-                np.ascontiguousarray(left_keys[hits]), right_keys, info=info
+                np.ascontiguousarray(left_keys[hits]),
+                right_keys,
+                info=info,
+                _prescreen=False,
             )
             return hits[sub_left], right_idx
 

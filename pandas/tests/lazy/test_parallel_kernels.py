@@ -558,3 +558,68 @@ class TestGroupsKeptByDistinctCount:
             .collect(use_physical_planner=True)
         )
         assert list(got.columns) == ["order", "n"] and len(got) == 0
+
+
+class TestKernelInputChecks:
+    """The kernels run without bounds checks: an input that would read or
+    write outside an array is refused before the pass, not trusted."""
+
+    def test_factorize_part_refuses_short_codes(self):
+        from pandas._libs.lazy_groupby import factorize_part_i8
+
+        keys = np.arange(10, dtype=np.int64)
+        with pytest.raises(ValueError, match="shorter"):
+            factorize_part_i8(keys, 0, 1, np.empty(9, dtype=np.int64))
+        with pytest.raises(ValueError, match="part"):
+            factorize_part_i8(keys, 2, 2, np.empty(10, dtype=np.int64))
+
+    def test_remap_part_refuses_a_rank_outside_the_table(self):
+        from pandas._libs.lazy_groupby import remap_part_i8
+
+        keys = np.arange(4, dtype=np.int64)
+        codes = np.array([0, 1, 5, 0], dtype=np.int64)
+        with pytest.raises(IndexError, match="rank"):
+            remap_part_i8(keys, 0, 1, codes, np.arange(2, dtype=np.int64))
+
+    @pytest.mark.parametrize(
+        "gid, vals", [([0, 3], [0, 0]), ([0, -1], [0, 0]), ([0, 1], [0, -1])]
+    )
+    def test_pairs_nunique_refuses_codes_out_of_range(self, gid, vals):
+        from pandas._libs.lazy_groupby import pairs_nunique_part
+
+        out = np.zeros(2, dtype=np.int64)
+        with pytest.raises(IndexError, match="out of range"):
+            pairs_nunique_part(
+                np.array(gid, dtype=np.int64),
+                np.array(vals, dtype=np.int64),
+                None,
+                4,
+                0,
+                1,
+                out,
+            )
+
+    def test_pairs_nunique_refuses_columns_of_different_length(self):
+        from pandas._libs.lazy_groupby import pairs_nunique_part
+
+        with pytest.raises(ValueError, match="length"):
+            pairs_nunique_part(
+                np.zeros(3, dtype=np.int64),
+                np.zeros(2, dtype=np.int64),
+                None,
+                4,
+                0,
+                1,
+                np.zeros(1, dtype=np.int64),
+            )
+
+    @pytest.mark.parametrize("row", [-1, 4])
+    def test_runs_nunique_keep_refuses_a_row_outside_the_columns(self, row):
+        from pandas._libs.lazy_groupby import runs_nunique_keep_i8
+
+        keys = np.array([1, 1, 2, 2], dtype=np.int64)
+        rows = np.array([0, 1, row], dtype=np.intp)
+        with pytest.raises(IndexError, match="outside"):
+            runs_nunique_keep_i8(
+                keys, keys, rows, 0, 3, 3, 1, np.empty(3, dtype=np.int64), None
+            )

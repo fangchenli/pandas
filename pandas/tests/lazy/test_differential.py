@@ -174,6 +174,55 @@ def _low_gates(mp):
     # aggregates); column-against-column filters write rows directly
     mp.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
     mp.setattr(range_mask, "_COMPARE_ROWS_MIN_ROWS", 0)
+    # every other size gate that picks a code path for long inputs
+    from pandas.lazy.backends import array_eval
+    from pandas.lazy.engine import pipeline
+    from pandas.lazy.physical import sort_limit
+
+    for mod, names in (
+        (gb, ("_PARALLEL_NUNIQUE_MIN_ROWS", "_PARALLEL_FACTORIZE_MIN_ROWS")),
+        (
+            jointree,
+            (
+                "_PARALLEL_MEMBER_MIN_KEYS",
+                "_PARALLEL_BUILD_MIN_SLOTS",
+                "_FLUSH_MIN_ROWS",
+                "_EVAL_MIN_ROWS",
+            ),
+        ),
+        (range_mask, ("_COMPARE_KEEP_PARALLEL_MIN_ROWS", "_PARALLEL_RANGE_MIN_ROWS")),
+        (
+            njoin,
+            ("_SORTED_PROBE_MIN_ROWS", "_PRESCREEN_MIN_ROWS", "_SHARED_BUILD_MIN_KEYS"),
+        ),
+        (
+            pjoin,
+            (
+                "_PARALLEL_INDEX_MIN_ROWS",
+                "_PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE",
+                "_PARALLEL_STRING_TAKE_MIN_ROWS",
+                "_CODE_KEYS_MIN_ROWS",
+            ),
+        ),
+        (
+            sort_limit,
+            (
+                "_TOPK_PREFILTER_MIN_ROWS",
+                "_RANK_BY_VALUE_MIN_ROWS",
+                "ARROW_MULTIKEY_SORT_MIN_ROWS",
+            ),
+        ),
+        (codes, ("_PARALLEL_MIN_ROWS",)),
+        (pipeline, ("_CONCURRENT_INPUT_MIN_ROWS",)),
+        (array_eval, ("_PARALLEL_UFUNC_MIN_ROWS",)),
+        (acore, ("_PARALLEL_ELEMENTWISE_MIN_ROWS",)),
+        (fused, ("_PARALLEL_NONZERO_MIN_ROWS", "_CHAIN_PENDING_MIN_ROWS")),
+        (ncore, ("_ISIN_TABLE_MIN_ROWS",)),
+    ):
+        for name in names:
+            mp.setattr(mod, name, 1)
+    mp.setattr(pjoin, "_SPLIT_STRING_TAKE_MIN_ROWS", 2)
+    mp.setattr(ncore, "_TAKE_CLIP_MIN_ROWS", 1)
 
 
 def _low_optimizer_gates(mp):
@@ -209,6 +258,54 @@ CONFIGS = {
     ),
     "unoptimized": None,  # collect(optimize=False)
 }
+
+
+# Size gates the lowered configurations leave alone, on purpose.
+_GATES_NOT_LOWERED = {
+    # the definitions; lowered in the modules that import them
+    ("pandas.lazy.cost", "PARALLEL_SORT_MIN_ROWS"),
+    ("pandas.lazy.cost", "PARALLEL_TAKE_MIN_ROWS"),
+    ("pandas.lazy.cost", "ARROW_MULTIKEY_SORT_MIN_ROWS"),
+    # the numexpr evaluator has tests of its own (it is an optional install)
+    ("pandas.lazy.backends.array_eval", "_NUMEXPR_MIN_ELEMENTS"),
+}
+
+
+def test_all_low_lowers_every_size_gate(monkeypatch):
+    """A code path behind a ``..._MIN_ROWS`` gate runs on test-sized data
+    only if ``all_low`` lowers that gate. Twenty-two newer gates were
+    missing here, so the matrix and the seeded pipelines never reached the
+    paths behind them: a new gate is lowered in ``_low_gates`` or listed
+    above with its reason."""
+    import importlib
+    import pathlib
+    import re
+
+    import pandas.lazy
+
+    root = pathlib.Path(pandas.lazy.__file__).parent
+    pattern = re.compile(
+        r"^(_?[A-Z][A-Z_]*MIN_(?:ROWS|KEYS|ELEMENTS)[A-Z_]*) = ", re.MULTILINE
+    )
+    gates = []
+    for path in sorted(root.rglob("*.py")):
+        parts = path.relative_to(root).with_suffix("").parts
+        module = ".".join(("pandas.lazy", *parts)).removesuffix(".__init__")
+        gates.extend(
+            (module, name) for name in pattern.findall(path.read_text(encoding="utf-8"))
+        )
+    assert len(gates) > 30
+    before = {
+        gate: getattr(importlib.import_module(gate[0]), gate[1]) for gate in gates
+    }
+    with contextlib.ExitStack() as stack:
+        CONFIGS["all_low"](monkeypatch, stack)
+        unchanged = {
+            gate
+            for gate in gates
+            if getattr(importlib.import_module(gate[0]), gate[1]) == before[gate]
+        }
+    assert unchanged == _GATES_NOT_LOWERED
 
 
 def _collect(query, optimize=True):
