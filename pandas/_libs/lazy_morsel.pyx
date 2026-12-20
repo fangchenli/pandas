@@ -588,3 +588,57 @@ def slot_sums(
     _restore(save)
     free(acc)
     return None if bad else out
+
+
+# ---------------------------------------------------------------------------
+# Putting a pipeline's output together (jointree._collect)
+# ---------------------------------------------------------------------------
+
+from libc.string cimport memcpy
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def fill_parts(list parts, int64_t[::1] out, Py_ssize_t start):
+    """Write ``parts`` one after the other into ``out`` from ``start``: an
+    int64 array is copied, a ``(lo, hi)`` tuple stands for the row numbers
+    ``lo..hi-1``. The GIL is given up for the copying, so several workers
+    fill one output (NumPy's slice assignment keeps it)."""
+    cdef Py_ssize_t i, j, n, lo, hi, at = start
+    cdef const int64_t[::1] src
+    cdef PyThreadState* save
+    for i in range(len(parts)):
+        part = parts[i]
+        if isinstance(part, tuple):
+            lo = part[0]
+            hi = part[1]
+            n = hi - lo
+            save = _release(n)
+            for j in range(n):
+                out[at + j] = lo + j
+            _restore(save)
+        else:
+            src = part
+            n = src.shape[0]
+            if n:
+                save = _release(n)
+                memcpy(&out[at], &src[0], n * sizeof(int64_t))
+                _restore(save)
+        at += n
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def minmax_i8(const int64_t[::1] a):
+    """``(min, max)`` of a non-empty int64 column in one pass."""
+    cdef Py_ssize_t i, n = a.shape[0]
+    cdef int64_t lo = a[0], hi = a[0], v
+    cdef PyThreadState* save = _release(n)
+    for i in range(1, n):
+        v = a[i]
+        if v < lo:
+            lo = v
+        if v > hi:
+            hi = v
+    _restore(save)
+    return lo, hi

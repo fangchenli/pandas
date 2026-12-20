@@ -295,7 +295,26 @@ def _collect(parts: list, tasks: list, through=None, source=None):
     out = np.empty(total, dtype=np.intp if given is None else given.dtype)
     n_tasks = worker_count() if total >= _PARALLEL_COLLECT_MIN_ROWS else 1
 
+    # plain int64 copies go through a kernel that gives up the GIL
+    fast = (
+        through is None
+        and out.dtype == np.int64
+        and (given is None or given.flags.c_contiguous)
+        and all(
+            isinstance(p, tuple) or (p.dtype == np.int64 and p.flags.c_contiguous)
+            for p in parts
+        )
+    )
+
     def fill(first: int, last: int, start: int) -> None:
+        if fast:
+            chunk = parts[first:last]
+            if given is not None:
+                chunk = [
+                    given[p[0] : p[1]] if isinstance(p, tuple) else p for p in chunk
+                ]
+            lm.fill_parts(chunk, out, start)
+            return
         for part, size in zip(parts[first:last], sizes[first:last], strict=True):
             dest = out[start : start + size]
             if isinstance(part, tuple):
@@ -338,8 +357,12 @@ class Lookup:
         self._scratch = None
         if n == 0:
             return
-        kmin = int(keys.min())
-        span = int(keys.max()) - kmin + 1
+        if keys.dtype == np.int64 and keys.flags.c_contiguous:
+            kmin, kmax = lm.minmax_i8(keys)
+        else:
+            kmin, kmax = int(keys.min()), int(keys.max())
+        kmin = int(kmin)
+        span = int(kmax) - kmin + 1
         limit = min(
             nj._DENSE_JOIN_MAX_SLOTS,
             max(_DENSE_MIN_SLOTS, nj._DENSE_JOIN_SLOTS_PER_ROW * n),

@@ -32,6 +32,7 @@ from abc import (
     abstractmethod,
 )
 import dataclasses
+import threading
 from dataclasses import (
     dataclass,
     field,
@@ -371,6 +372,114 @@ class PipelineCompiler:
         self._next_pid += 1
 
 
+# An input of a multi-input sink gets its own thread when it does real work
+# over at least this many rows (see ``_subtree_rows``).
+_CONCURRENT_INPUT_MIN_ROWS = 100_000
+
+
+def _plan_rows(node, counted: set[int], top: bool = True) -> int:
+    """Rows of the largest scan that ``node``'s subtree does real work on;
+    0 for a bare scan under projections, and for a shared subplan already
+    counted for another input (it runs once; the other input waits)."""
+    from pandas.lazy.physical.base import PhysicalMaterialize
+    from pandas.lazy.physical.project_filter import PhysicalProject
+    from pandas.lazy.physical.reshape import PhysicalCachedSubplan
+    from pandas.lazy.physical.scans import PhysicalScan
+
+    if isinstance(node, PhysicalCachedSubplan):
+        if id(node.inner) in counted:
+            return 0
+        counted.add(id(node.inner))
+        return _plan_rows(node.inner, counted, top=False) or _scan_rows(node.inner)
+    if isinstance(node, PhysicalScan):
+        return 0
+    children = node.children()
+    if isinstance(node, (PhysicalMaterialize, PhysicalProject)):
+        return max((_plan_rows(c, counted, False) for c in children), default=0)
+    if getattr(node, "chain_selection", False):
+        from pandas.lazy.physical import fused
+
+        # the join chain above runs this filter; here it stays pending
+        if _scan_rows(node) >= fused._CHAIN_PENDING_MIN_ROWS:
+            return 0
+    return _scan_rows(node)
+
+
+def _scan_rows(node) -> int:
+    from pandas.lazy.physical.scans import PhysicalScan
+
+    best = 0
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, PhysicalScan):
+            best = max(best, len(cur.df))
+        inner = getattr(cur, "inner", None)
+        if inner is not None and not cur.children():
+            stack.append(inner)
+        stack.extend(cur.children())
+    return best
+
+
+def _subtree_rows(feeder, producers: dict, counted: set[int]) -> int:
+    """``_plan_rows`` over the pipelines that feed ``feeder``."""
+    best = 0
+    stack = [feeder]
+    while stack:
+        p = stack.pop()
+        if p.source_sink is not None:
+            stack.extend(producers.get(id(p.source_sink), []))
+            node = getattr(p.source_sink, "node", None)
+            if node is not None:
+                # a breaker (join, aggregate, sort...) over its inputs
+                best = max(best, _breaker_rows(node, counted))
+        elif p.source_node is not None and p.operators:
+            rows = _plan_rows(p.source_node, counted) or _scan_rows(p.source_node)
+            work = [op for op in p.operators if _plan_rows_op(op, rows) > 0]
+            if work:
+                best = max(best, rows)
+        elif p.source_node is not None:
+            best = max(best, _plan_rows(p.source_node, counted))
+    return best
+
+
+def _plan_rows_op(op, rows: int) -> int:
+    """``rows`` when the streaming operator ``op`` does work on them."""
+    from pandas.lazy.physical.base import PhysicalMaterialize
+    from pandas.lazy.physical.project_filter import PhysicalProject
+
+    if isinstance(op, (PhysicalMaterialize, PhysicalProject)):
+        return 0
+    if getattr(op, "chain_selection", False):
+        from pandas.lazy.physical import fused
+
+        if rows >= fused._CHAIN_PENDING_MIN_ROWS:
+            return 0
+    return rows
+
+
+def _breaker_rows(node, counted: set[int]) -> int:
+    return _scan_rows(node)
+
+
+_INPUTS_POOL = None
+_INPUTS_POOL_LOCK = threading.Lock()
+
+
+def _inputs_pool():
+    """Threads for the inputs of multi-input sinks (see ``run_inputs``)."""
+    global _INPUTS_POOL
+    if _INPUTS_POOL is None:
+        with _INPUTS_POOL_LOCK:
+            if _INPUTS_POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                _INPUTS_POOL = ThreadPoolExecutor(
+                    max_workers=8, thread_name_prefix="lazy-inputs"
+                )
+    return _INPUTS_POOL
+
+
 class PipelineExecutor:
     """Run a PipelineGraph.
 
@@ -402,7 +511,6 @@ class PipelineExecutor:
         input), so concurrent subtrees share no mutable execution state
         except the shared-subplan cache, which is per-key locked.
         """
-        import threading
 
         producers: dict[int, list[Pipeline]] = {}
         for p in graph.pipelines:
@@ -433,14 +541,39 @@ class PipelineExecutor:
                 except BaseException as exc:  # re-raised on the caller
                     errors.append(exc)
 
-            # the first input runs here; the rest on their own threads
-            # (no pool, so a thread never waits on a pool it occupies)
-            threads = [threading.Thread(target=side, args=(f,)) for f in feeders[1:]]
-            for t in threads:
-                t.start()
-            side(feeders[0])
-            for t in threads:
-                t.join()
+            # Only inputs with real work over many rows are worth a thread:
+            # a bare scan or a small filter is Python glue, and two threads
+            # of that only hand the GIL back and forth (q11, q14, q12 and
+            # q13 were ~10% slower with every input on its own thread).
+            counted: set[int] = set()
+            heavy = [
+                f
+                for f in feeders
+                if _subtree_rows(f, producers, counted) >= _CONCURRENT_INPUT_MIN_ROWS
+            ]
+            if len(heavy) < 2:
+                for f in feeders:
+                    side(f)
+                    if errors:
+                        raise errors[0]
+                return
+            # the first heavy input and the light ones run here, the other
+            # heavy ones on a kept pool (starting a thread per input cost
+            # ~0.2 ms each). An input the pool has not started by the time
+            # this thread is free is taken back and run here, so a thread
+            # never waits on a pool it occupies.
+            pool = _inputs_pool()
+            futures = [(f, pool.submit(side, f)) for f in heavy[1:]]
+            side(heavy[0])
+            for f in feeders:
+                if not any(f is h for h in heavy):
+                    side(f)
+            for f, fut in reversed(futures):
+                if fut.cancel():
+                    side(f)
+            for _, fut in futures:
+                if not fut.cancelled():
+                    fut.result()
             if errors:
                 raise errors[0]
 

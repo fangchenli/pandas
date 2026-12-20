@@ -43,6 +43,16 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture(autouse=True)
+def _threaded_inputs(monkeypatch):
+    """Test frames are small: give every input of a multi-input sink its own
+    thread, as inputs with real work over many rows get (the row floor
+    would leave concurrent execution untested)."""
+    from pandas.lazy.engine import pipeline
+
+    monkeypatch.setattr(pipeline, "_CONCURRENT_INPUT_MIN_ROWS", 0)
+
+
+@pytest.fixture(autouse=True)
 def _storage_decides(request):
     with conversion_ledger() as ledger:
         yield

@@ -332,6 +332,50 @@ class TestKernels:
 # ---------------------------------------------------------------------------
 
 
+class TestCollectKernels:
+    def test_fill_parts(self):
+        out = np.full(12, -1, dtype=np.int64)
+        lm.fill_parts(
+            [np.array([7, 8], dtype=np.int64), (3, 6), np.empty(0, dtype=np.int64)],
+            out,
+            2,
+        )
+        assert out.tolist() == [-1, -1, 7, 8, 3, 4, 5, -1, -1, -1, -1, -1]
+
+    def test_fill_parts_long(self, rng):
+        parts = [rng.integers(0, 100, 9000), (10, 9000), rng.integers(0, 100, 5)]
+        out = np.empty(sum(9000 if i != 2 else 5 for i in range(3)) - 10, np.int64)
+        lm.fill_parts(parts, out, 0)
+        want = np.concatenate([parts[0], np.arange(10, 9000), parts[2]])
+        assert (out == want).all()
+
+    def test_minmax(self, rng):
+        a = rng.integers(-(2**40), 2**40, 10_000)
+        assert lm.minmax_i8(a) == (a.min(), a.max())
+        assert lm.minmax_i8(a[:1].copy()) == (a[0], a[0])
+
+    @pytest.mark.parametrize("floor", [0, 10**9])
+    def test_collect(self, rng, monkeypatch, floor):
+        monkeypatch.setattr(jointree, "_PARALLEL_COLLECT_MIN_ROWS", floor)
+        parts = [rng.integers(0, 50, 30), (5, 25), rng.integers(0, 50, 7)]
+        flat = np.concatenate([parts[0], np.arange(5, 25), parts[2]])
+        through = rng.integers(0, 1000, 50)
+        source = rng.integers(0, 1000, 50)
+        for kwargs, want in [
+            ({}, flat),
+            ({"through": through}, through[flat]),
+            (
+                {"source": source},
+                np.concatenate([parts[0], source[5:25], parts[2]]),
+            ),
+        ]:
+            tasks: list = []
+            out = jointree._collect(parts, tasks, **kwargs)
+            for task in tasks:
+                task()
+            assert (out == want).all()
+
+
 class TestCompiledTests:
     def _frame(self, rng, n=500):
         return pd.DataFrame(
@@ -1086,3 +1130,55 @@ class TestPartialAggregates:
         for _ in range(8):
             again = lazy.collect(use_physical_planner=True)
             assert again["net"].tolist() == first["net"].tolist()
+
+
+class TestInputThreads:
+    """Inputs of a multi-input sink get threads only when they do real work
+    over many rows."""
+
+    def _run(self, monkeypatch, floor):
+        from pandas.lazy.engine import pipeline
+
+        monkeypatch.setattr(pipeline, "_CONCURRENT_INPUT_MIN_ROWS", floor)
+        submitted = []
+        pool = pipeline._inputs_pool()
+        orig = pool.submit
+
+        def spy(fn, *args):
+            submitted.append(args)
+            return orig(fn, *args)
+
+        monkeypatch.setattr(pool, "submit", spy)
+        left = pd.DataFrame({"k": np.arange(400) % 50, "v": np.arange(400.0)})
+        right = pd.DataFrame({"k": np.arange(50), "w": np.arange(50.0)})
+        lazy = (
+            left.lazy()
+            .filter(col("v") > 10)
+            .group_by("k")
+            .agg(col("v").sum().alias("v"))
+            .join(
+                right.lazy()
+                .filter(col("w") < 45)
+                .group_by("k")
+                .agg(col("w").sum().alias("w")),
+                on="k",
+            )
+            .sort("k")
+        )
+        got = lazy.collect(use_physical_planner=True)
+        want = (
+            left[left["v"] > 10]
+            .groupby("k", as_index=False)["v"]
+            .sum()
+            .merge(right[right["w"] < 45].groupby("k", as_index=False)["w"].sum())
+            .sort_values("k")
+            .reset_index(drop=True)
+        )
+        tm.assert_frame_equal(got.reset_index(drop=True), want, check_dtype=False)
+        return submitted
+
+    def test_small_inputs_run_on_the_caller(self, monkeypatch):
+        assert not self._run(monkeypatch, 100_000)
+
+    def test_inputs_with_work_get_threads(self, monkeypatch):
+        assert self._run(monkeypatch, 0)
