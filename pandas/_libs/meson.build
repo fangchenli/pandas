@@ -107,9 +107,15 @@ libs_sources = {
     },
     'lazy_groupby': {'sources': ['lazy_groupby.pyx']},
     'lazy_join': {'sources': ['lazy_join.pyx']},
-    'lazy_morsel': {'sources': ['lazy_morsel.pyx']},
+    'lazy_morsel': {
+        'sources': ['lazy_morsel.pyx'],
+        'deps': [lazy_select_dep],
+    },
     'lazy_radix': {'sources': ['lazy_radix.pyx']},
-    'lazy_string': {'sources': ['lazy_string.pyx']},
+    'lazy_string': {
+        'sources': ['lazy_string.pyx'],
+        'deps': [lazy_strfind_dep],
+    },
     'lib': {
         'sources': ['lib.pyx'],
         'deps': [tokenizer_dep],

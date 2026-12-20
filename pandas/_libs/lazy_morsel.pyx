@@ -51,6 +51,38 @@ cdef extern from *:
     """
     void LAZY_PREFETCH(const void* p) noexcept nogil
 
+cdef extern from "pandas/lazy_select.h":
+    int pandas_lazy_select_simd() noexcept nogil
+    size_t pandas_lazy_range_rows_i64(
+        const int64_t* vals, size_t start, size_t end,
+        int64_t lo, int64_t hi, Py_ssize_t* out,
+    ) noexcept nogil
+    size_t pandas_lazy_range_rows_f64(
+        const double* vals, size_t start, size_t end, double lo, double hi,
+        int lo_strict, int hi_strict, Py_ssize_t* out,
+    ) noexcept nogil
+    size_t pandas_lazy_listed_rows_i64(
+        const int64_t* vals, const Py_ssize_t* sel, size_t n,
+        int64_t lo, int64_t hi, Py_ssize_t* out,
+    ) noexcept nogil
+    size_t pandas_lazy_listed_rows_f64(
+        const double* vals, const Py_ssize_t* sel, size_t n,
+        double lo, double hi, int lo_strict, int hi_strict, Py_ssize_t* out,
+    ) noexcept nogil
+
+# Whether the range tests hand their rows to the vector implementation
+# (pandas/_libs/simd/lazy_select.cpp); switched together with
+# ``lazy_fused_agg.use_simd``.
+cdef bint _simd = pandas_lazy_select_simd() != 0
+# Below this many rows the plain loop is as fast as setting the vectors up.
+DEF _SIMD_MIN = 32
+
+
+def _set_simd(enable):
+    global _simd
+    _simd = bool(enable) and pandas_lazy_select_simd() != 0
+
+
 # How far ahead the probes fetch: a live row's key sits in a column far
 # larger than the cache (one row in twenty of a 48 MB column is a miss per
 # key), and so may its slot in the build side's table. The key is asked
@@ -102,7 +134,12 @@ def range_sel_i8(
     cdef Py_ssize_t i, row, k = 0
     cdef bint has_sel = sel is not None
     cdef PyThreadState* save = _release(n)
-    if has_sel:
+    if _simd and n >= _SIMD_MIN:
+        if has_sel:
+            k = pandas_lazy_listed_rows_i64(&vals[0], &sel[0], n, a, b, &out[0])
+        else:
+            k = pandas_lazy_range_rows_i64(&vals[0], lo, lo + n, a, b, &out[0])
+    elif has_sel:
         for i in range(n):
             row = sel[i]
             out[k] = row
@@ -134,6 +171,17 @@ def range_sel_f8(
     cdef bint has_sel = sel is not None
     cdef double v
     cdef PyThreadState* save = _release(n)
+    if _simd and n >= _SIMD_MIN:
+        if has_sel:
+            k = pandas_lazy_listed_rows_f64(
+                &vals[0], &sel[0], n, a, b, a_strict, b_strict, &out[0]
+            )
+        else:
+            k = pandas_lazy_range_rows_f64(
+                &vals[0], lo, lo + n, a, b, a_strict, b_strict, &out[0]
+            )
+        _restore(save)
+        return k
     for i in range(n):
         row = sel[i] if has_sel else lo + i
         v = vals[row]

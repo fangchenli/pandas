@@ -35,6 +35,33 @@ cimport numpy as cnp
 
 cnp.import_array()
 
+cdef extern from "pandas/lazy_strfind.h":
+    int pandas_lazy_strfind_simd() noexcept nogil
+    void pandas_lazy_literal_chain_match(
+        const int64_t* offsets, const uint8_t* data,
+        const uint8_t** literals, const int64_t* lengths, size_t k,
+        size_t start, size_t stop, uint8_t* out, int dotted,
+    ) noexcept nogil
+
+# Whether ``literal_chain_match`` searches the rows' bytes as one run with
+# the vector kernel (pandas/_libs/simd/lazy_strfind.cpp) or row by row.
+cdef bint _simd = pandas_lazy_strfind_simd() != 0
+
+
+def simd_available():
+    """Does this build have the vector literal search?"""
+    return pandas_lazy_strfind_simd() != 0
+
+
+def use_simd(enable=None):
+    """Is the vector literal search in use? With an argument, switch it
+    (on only where available) and return the previous setting."""
+    global _simd
+    cdef bint before = _simd
+    if enable is not None:
+        _simd = bool(enable) and pandas_lazy_strfind_simd() != 0
+    return before
+
 
 cdef inline const uint8_t* _find(
     const uint8_t* h, Py_ssize_t n, const uint8_t* needle, Py_ssize_t m
@@ -83,6 +110,7 @@ def literal_chain_match(
         int64_t[::1] lens = np.empty(k, dtype=np.int64)
         const uint8_t** ptrs
         bytes b
+        bint plain = not _simd
     if k == 0 or k > 16:
         raise ValueError("1 to 16 literals")
     cdef const uint8_t* ptr_buf[16]
@@ -92,6 +120,20 @@ def literal_chain_match(
         lits[j] = b
         lens[j] = len(b)
         ptrs[j] = <const uint8_t*><char*>b
+        if lens[j] == 0:
+            plain = True
+    if stop <= start:
+        return
+    if start < 0 or stop > out.shape[0] or stop >= offsets.shape[0]:
+        raise ValueError("rows do not fit the column")
+    if not plain:
+        # offsets of a string column are in order and inside ``data``
+        with nogil:
+            pandas_lazy_literal_chain_match(
+                &offsets[0], base, ptrs, &lens[0], k, start, stop, &out[0],
+                dotted,
+            )
+        return
     with nogil:
         for i in range(start, stop):
             row = base + offsets[i]

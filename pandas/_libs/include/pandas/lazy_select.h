@@ -45,6 +45,16 @@ size_t pandas_lazy_range_code_rows_f64(const double *vals, size_t start,
                                        const uint8_t *codes,
                                        const uint8_t *table, intptr_t *out);
 
+/// The range tests over the `n` rows listed in `sel` (each inside the
+/// column) instead of a range of rows. `out` has room for `n` and may be
+/// `sel` itself.
+size_t pandas_lazy_listed_rows_i64(const int64_t *vals, const intptr_t *sel,
+                                   size_t n, int64_t lo, int64_t hi,
+                                   intptr_t *out);
+size_t pandas_lazy_listed_rows_f64(const double *vals, const intptr_t *sel,
+                                   size_t n, double lo, double hi,
+                                   int lo_strict, int hi_strict, intptr_t *out);
+
 /// Rows `i` in `start:end` with `a[i] <op> b[i]` (`op`: 0 `<`, 1 `<=`,
 /// 2 `>`, 3 `>=`, 4 `==`, 5 `!=`); with `nat` the smallest int64 is NaT.
 /// `out` null: only counts. Otherwise writes exactly the kept rows to `out`

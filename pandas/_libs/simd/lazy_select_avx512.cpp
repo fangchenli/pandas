@@ -33,6 +33,23 @@ size_t pandas_lazy_avx512_range_rows_f64(const double *vals, size_t start,
                                            codes, table, out);
 }
 
+size_t pandas_lazy_avx512_listed_rows_i64(const int64_t *vals,
+                                          const intptr_t *sel, size_t n,
+                                          int64_t lo, int64_t hi,
+                                          intptr_t *out) {
+  return lazy_select::range_rows_i64<arch>(vals, 0, n, lo, hi, nullptr, nullptr,
+                                           out, sel);
+}
+
+size_t pandas_lazy_avx512_listed_rows_f64(const double *vals,
+                                          const intptr_t *sel, size_t n,
+                                          double lo, double hi, int lo_strict,
+                                          int hi_strict, intptr_t *out) {
+  return lazy_select::range_rows_f64<arch>(vals, 0, n, lo, hi, lo_strict != 0,
+                                           hi_strict != 0, nullptr, nullptr,
+                                           out, sel);
+}
+
 size_t pandas_lazy_avx512_compare_rows_i64(const int64_t *a, const int64_t *b,
                                            size_t start, size_t end, int op,
                                            int nat, intptr_t *out,

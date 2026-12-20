@@ -72,7 +72,10 @@ def use_simd(enable=None):
     global _simd
     cdef bint before = _simd
     if enable is not None:
+        from pandas._libs import lazy_morsel
+
         _simd = bool(enable) and pandas_lazy_select_simd() != 0
+        lazy_morsel._set_simd(_simd)
     return before
 
 
@@ -175,6 +178,9 @@ cdef cnp.int64_t _run(
     # form paid a scalar pass over every row per column (q6: 2% kept).
     # Rows are still summed in row order.
     cdef cnp.uint16_t idx[CHUNK]
+    # the vector kernel's rows of a chunk, before they shrink to ``idx``
+    cdef cnp.intp_t rows[CHUNK]
+    cdef bint simd = _simd
     cdef Py_ssize_t c, i, j, k, m, p, a, r
     cdef cnp.int64_t kept = 0
     cdef cnp.int64_t* icol
@@ -195,16 +201,28 @@ cdef cnp.int64_t _run(
             icol = ip[0] + c
             lo_i = ilo[0]
             hi_i = ihi[0]
-            for i in range(m):
-                idx[k] = <cnp.uint16_t>i
-                k += (icol[i] >= lo_i) & (icol[i] <= hi_i)
+            if simd:
+                k = pandas_lazy_range_rows_i64(icol, 0, m, lo_i, hi_i, rows)
+                for i in range(k):
+                    idx[i] = <cnp.uint16_t>rows[i]
+            else:
+                for i in range(m):
+                    idx[k] = <cnp.uint16_t>i
+                    k += (icol[i] >= lo_i) & (icol[i] <= hi_i)
         elif n_f64 > 0:
             fcol = fp[0] + c
             lo_f = flo[0]
             hi_f = fhi[0]
-            for i in range(m):
-                idx[k] = <cnp.uint16_t>i
-                k += (fcol[i] >= lo_f) & (fcol[i] <= hi_f)
+            if simd:
+                k = pandas_lazy_range_rows_f64(
+                    fcol, 0, m, lo_f, hi_f, 0, 0, rows
+                )
+                for i in range(k):
+                    idx[i] = <cnp.uint16_t>rows[i]
+            else:
+                for i in range(m):
+                    idx[k] = <cnp.uint16_t>i
+                    k += (fcol[i] >= lo_f) & (fcol[i] <= hi_f)
         else:
             for i in range(m):
                 idx[i] = <cnp.uint16_t>i

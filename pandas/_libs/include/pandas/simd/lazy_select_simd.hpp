@@ -93,30 +93,72 @@ std::size_t select_rows(const T *vals, std::size_t start, std::size_t end,
   return k;
 }
 
+/// `select_rows` over the rows listed in `sel` (`n` of them) instead of a
+/// range: their values are gathered. `out` may be `sel` itself.
+template <class Arch, class T, class Keep>
+std::size_t select_listed_rows(const T *vals, const std::intptr_t *sel,
+                               std::size_t n, std::intptr_t *out, Keep keep) {
+  using value_batch = xsimd::batch<T, Arch>;
+  using row_bool = xsimd::batch_bool<std::int64_t, Arch>;
+  constexpr std::size_t step = value_batch::size;
+  static_assert(step == rows_batch<Arch>::size);
+  static_assert(sizeof(std::intptr_t) == sizeof(std::int64_t));
+
+  const auto *src = reinterpret_cast<const std::int64_t *>(sel);
+  auto *dst = reinterpret_cast<std::int64_t *>(out);
+  std::size_t k = 0;
+  std::size_t i = 0;
+  for (; i + step <= n; i += step) {
+    const auto rows = rows_batch<Arch>::load_unaligned(src + i);
+    const std::uint64_t bits = keep(value_batch::gather(vals, rows)).mask();
+    xsimd::compress(rows, row_bool::from_mask(bits)).store_unaligned(dst + k);
+    k += static_cast<std::size_t>(popcount(bits));
+  }
+  for (; i < n; i++) {
+    const std::int64_t row = src[i];
+    const bool kept = keep(vals[row]);
+    dst[k] = row;
+    k += kept;
+  }
+  return k;
+}
+
+template <class Arch, class T, class Keep>
+std::size_t select_either(const T *vals, const std::intptr_t *sel,
+                          std::size_t start, std::size_t end,
+                          const std::uint8_t *codes, const std::uint8_t *table,
+                          std::intptr_t *out, Keep keep) {
+  if (sel != nullptr) {
+    return select_listed_rows<Arch, T>(vals, sel, end - start, out, keep);
+  }
+  return select_rows<Arch, T>(vals, start, end, codes, table, out, keep);
+}
+
 template <class Arch>
 std::size_t range_rows_f64(const double *vals, std::size_t start,
                            std::size_t end, double lo, double hi,
                            bool lo_strict, bool hi_strict,
                            const std::uint8_t *codes,
-                           const std::uint8_t *table, std::intptr_t *out) {
+                           const std::uint8_t *table, std::intptr_t *out,
+                           const std::intptr_t *sel = nullptr) {
   // comparisons with NaN are false, so NaN is never kept
   if (lo_strict && hi_strict) {
-    return select_rows<Arch, double>(
-        vals, start, end, codes, table, out,
+    return select_either<Arch, double>(
+        vals, sel, start, end, codes, table, out,
         [=](auto v) { return (v > decltype(v)(lo)) & (v < decltype(v)(hi)); });
   }
   if (lo_strict) {
-    return select_rows<Arch, double>(
-        vals, start, end, codes, table, out,
+    return select_either<Arch, double>(
+        vals, sel, start, end, codes, table, out,
         [=](auto v) { return (v > decltype(v)(lo)) & (v <= decltype(v)(hi)); });
   }
   if (hi_strict) {
-    return select_rows<Arch, double>(
-        vals, start, end, codes, table, out,
+    return select_either<Arch, double>(
+        vals, sel, start, end, codes, table, out,
         [=](auto v) { return (v >= decltype(v)(lo)) & (v < decltype(v)(hi)); });
   }
-  return select_rows<Arch, double>(
-      vals, start, end, codes, table, out,
+  return select_either<Arch, double>(
+      vals, sel, start, end, codes, table, out,
       [=](auto v) { return (v >= decltype(v)(lo)) & (v <= decltype(v)(hi)); });
 }
 
@@ -124,9 +166,10 @@ template <class Arch>
 std::size_t range_rows_i64(const std::int64_t *vals, std::size_t start,
                            std::size_t end, std::int64_t lo, std::int64_t hi,
                            const std::uint8_t *codes,
-                           const std::uint8_t *table, std::intptr_t *out) {
-  return select_rows<Arch, std::int64_t>(
-      vals, start, end, codes, table, out,
+                           const std::uint8_t *table, std::intptr_t *out,
+                           const std::intptr_t *sel = nullptr) {
+  return select_either<Arch, std::int64_t>(
+      vals, sel, start, end, codes, table, out,
       [=](auto v) { return (v >= decltype(v)(lo)) & (v <= decltype(v)(hi)); });
 }
 

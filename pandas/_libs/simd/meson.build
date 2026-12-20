@@ -79,3 +79,23 @@ lazy_select_dep = declare_dependency(
     link_with: lazy_select_lib,
     include_directories: [inc_pd],
 )
+
+# The lazy engine's literal search over string buffers, for the baseline
+# architecture (where xsimd has one).
+lazy_strfind_args = []
+if simd_target != 'scalar'
+    lazy_strfind_args += ['-DPANDAS_LAZY_STRFIND_SIMD']
+endif
+
+lazy_strfind_lib = static_library(
+    'lazy_strfind',
+    'lazy_strfind.cpp',
+    include_directories: [inc_pd],
+    dependencies: moments_deps,
+    cpp_args: strict_c_args + lazy_strfind_args,
+)
+
+lazy_strfind_dep = declare_dependency(
+    link_with: lazy_strfind_lib,
+    include_directories: [inc_pd],
+)

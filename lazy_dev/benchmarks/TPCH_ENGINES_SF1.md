@@ -498,6 +498,31 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
   q19, q20 within noise. Measured and dropped in the same round: 4-byte
   dates (3.0 vs 3.7 ms per 6M-row scan) and a parallel dense count for
   q13 (no gain).
+- More kernels on xsimd (654 / 26.3 ms against Polars 1,207 / 37.7 and
+  DuckDB 851 / 32.7 on the same run, a slow one for the other engines):
+  picked by CPU time summed over all threads and all 22 queries (a
+  sampler over the innermost Python frame of every running thread).
+  - q13's `str.contains` chain (89 ms of CPU, the largest filter):
+    `literal_chain_match` searched row by row with `memchr`, and `s`,
+    the first byte of `special`, is in most rows. Now
+    `pandas/_libs/simd/lazy_strfind.cpp` searches the first literal in
+    the rows' bytes as one run: a position is a candidate when its byte
+    equals the literal's first and the byte `len - 1` further its last,
+    sixteen positions per step, and only a hit is mapped back to its row
+    (a hit that runs into the next row is none) for the rest of the
+    chain. Built for the baseline architecture (SSE2 / NEON), so it
+    needs no CPU check and helps ARM too. q13 50.5 -> 37.0 ms median
+    (alternating in one process); q16 and q9 unchanged.
+  - The join chains' range tests (`lazy_morsel.range_sel_i8/f8`, 59 ms
+    of CPU) use the AVX-512 kernels: a range of rows as before, the rows
+    a selection vector lists through a gather (`select_listed_rows`).
+    One thread, 6M rows: 5.6 -> 2.5 ms; 1.8M listed rows 3.5 -> 2.6.
+    Medians q3 25.3 vs 28.0, q8 25.7 vs 28.3, q5/q7/q10 within noise.
+  - q6's ungrouped filter-aggregate takes its first range test from the
+    same kernel (sums still in row order): 8.9 -> 7.0 ms median.
+  - Not tried: the probes (`probe_dense`, `probe_sparse`,
+    `probe_member`, 150 ms of CPU together). They wait on cache misses,
+    which a gather does not shorten; untested judgement.
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k

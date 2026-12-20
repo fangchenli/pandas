@@ -51,6 +51,20 @@ size_t pandas_lazy_range_code_rows_f64(const double *vals, size_t start,
                                            hi_strict, codes, table, out);
 }
 
+size_t pandas_lazy_listed_rows_i64(const int64_t *vals, const intptr_t *sel,
+                                   size_t n, int64_t lo, int64_t hi,
+                                   intptr_t *out) {
+  return pandas_lazy_avx512_listed_rows_i64(vals, sel, n, lo, hi, out);
+}
+
+size_t pandas_lazy_listed_rows_f64(const double *vals, const intptr_t *sel,
+                                   size_t n, double lo, double hi,
+                                   int lo_strict, int hi_strict,
+                                   intptr_t *out) {
+  return pandas_lazy_avx512_listed_rows_f64(vals, sel, n, lo, hi, lo_strict,
+                                            hi_strict, out);
+}
+
 size_t pandas_lazy_compare_rows_i64(const int64_t *a, const int64_t *b,
                                     size_t start, size_t end, int op, int nat,
                                     intptr_t *out, size_t room) {
@@ -84,6 +98,16 @@ size_t pandas_lazy_range_code_rows_i64(const int64_t *, size_t, size_t,
 size_t pandas_lazy_range_code_rows_f64(const double *, size_t, size_t, double,
                                        double, int, int, const uint8_t *,
                                        const uint8_t *, intptr_t *) {
+  return 0;
+}
+
+size_t pandas_lazy_listed_rows_i64(const int64_t *, const intptr_t *, size_t,
+                                   int64_t, int64_t, intptr_t *) {
+  return 0;
+}
+
+size_t pandas_lazy_listed_rows_f64(const double *, const intptr_t *, size_t,
+                                   double, double, int, int, intptr_t *) {
   return 0;
 }
 

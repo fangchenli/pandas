@@ -154,3 +154,169 @@ def test_range_rows_rejects_bad_bounds(simd):
             np.ones(256, dtype=np.uint8),
             np.empty(100, dtype=np.intp),
         )
+
+
+@pytest.mark.parametrize("n", [0, 5, 31, 32, 33, 100, 4097])
+@pytest.mark.parametrize("listed", [False, True])
+def test_morsel_range_sel(simd, n, listed):
+    # the join chains' range tests: a range of rows, or the rows a
+    # selection vector lists (narrowed in place when out is the vector)
+    from pandas._libs import lazy_morsel
+
+    rng = np.random.default_rng(n)
+    size = 2 * n + 3
+    ints = rng.integers(-5, 6, size)
+    floats = ints.astype(np.float64)
+    floats[rng.random(size) < 0.1] = np.nan
+    if listed:
+        sel = np.sort(rng.choice(size, n, replace=False)).astype(np.intp)
+        lo = 0
+        rows = sel
+    else:
+        sel = None
+        lo = int(rng.integers(0, size - n + 1))
+        rows = np.arange(lo, lo + n, dtype=np.intp)
+    for a, b in [(-2, 3), (0, 0), (-9, 9), (4, 5)]:
+        out = np.empty(n, dtype=np.intp)
+        k = lazy_morsel.range_sel_i8(ints, sel, lo, n, a, b, out)
+        keep = (ints[rows] >= a) & (ints[rows] <= b)
+        tm.assert_numpy_array_equal(out[:k], rows[keep])
+        if listed:
+            again = sel.copy()
+            k = lazy_morsel.range_sel_i8(ints, again, lo, n, a, b, again)
+            tm.assert_numpy_array_equal(again[:k], rows[keep])
+        for a_strict in (False, True):
+            for b_strict in (False, True):
+                v = floats[rows]
+                keep = (v > a if a_strict else v >= a) & (v < b if b_strict else v <= b)
+                k = lazy_morsel.range_sel_f8(
+                    floats, sel, lo, n, float(a), float(b), a_strict, b_strict, out
+                )
+                tm.assert_numpy_array_equal(out[:k], rows[keep])
+
+
+@pytest.mark.parametrize("first", ["ints", "floats"])
+def test_fused_filter_aggs_first_predicate(simd, first):
+    # the ungrouped filter-aggregate takes its first range test from the
+    # vector kernel; sums stay in row order, so they are equal exactly
+    rng = np.random.default_rng(7)
+    n = 20_000
+    i1 = rng.integers(0, 100, n)
+    f1 = rng.uniform(0, 1, n)
+    f1[::11] = np.nan
+    a = rng.standard_normal(n)
+    keep = (f1 >= 0.2) & (f1 <= 0.9)
+    i_cols, i_lo, i_hi = [], [], []
+    if first == "ints":
+        i_cols, i_lo, i_hi = [i1], [10], [60]
+        keep &= (i1 >= 10) & (i1 <= 60)
+    for start, end in [(0, n), (4_090, 12_301), (5, 5)]:
+        out, kept = kernels.fused_filter_aggs(
+            i_cols,
+            np.array(i_lo, dtype=np.int64),
+            np.array(i_hi, dtype=np.int64),
+            [f1],
+            np.array([0.2]),
+            np.array([0.9]),
+            np.array([0, 2], dtype=np.int64),
+            [a, None],
+            [None, None],
+            start,
+            end,
+        )
+        rows = np.flatnonzero(keep[start:end]) + start
+        assert kept == len(rows)
+        total = 0.0
+        for chunk in range(start, end, 4096):
+            part = rows[(rows >= chunk) & (rows < chunk + 4096)]
+            acc = 0.0
+            for r in part:
+                acc += a[r]
+            total += acc
+        assert out[0] == total
+        assert out[1] == len(rows)
+
+
+@pytest.fixture(params=[True, False], ids=["vector", "rows"])
+def string_simd(request):
+    from pandas._libs import lazy_string
+
+    if request.param and not lazy_string.simd_available():
+        pytest.skip("no vector literal search in this build")
+    before = lazy_string.use_simd(request.param)
+    yield lazy_string
+    lazy_string.use_simd(before)
+
+
+def _string_column(rows):
+    offsets = np.zeros(len(rows) + 1, dtype=np.int64)
+    offsets[1:] = np.cumsum([len(r) for r in rows])
+    data = np.frombuffer(b"".join(rows) + b" ", dtype=np.uint8)
+    return offsets, data
+
+
+def _chain_status(row, literals, dotted):
+    pos = 0
+    first = None
+    for lit in literals:
+        hit = row.find(lit, pos)
+        if hit < 0:
+            return 0
+        if first is None:
+            first = hit
+        pos = hit + len(lit)
+    if dotted and b"\n" in row[first:pos]:
+        return 2
+    return 1
+
+
+@pytest.mark.parametrize("dotted", [False, True])
+def test_literal_chain_match(string_simd, dotted):
+    rng = np.random.default_rng(3)
+    pieces = [
+        b"special",
+        b"requests",
+        b"spec",
+        b"s",
+        b"ial",
+        b"\n",
+        b"x" * 40,
+        b"re",
+        b"quests",
+        b"",
+        b"al req",
+    ]
+    rows = [
+        b"".join(pieces[j] for j in rng.integers(0, len(pieces), rng.integers(0, 8)))
+        for _ in range(600)
+    ]
+    # a literal split over two rows is in neither
+    rows += [b"xxspec", b"ial requests", b"", b"special", b"", b"requests"]
+    offsets, data = _string_column(rows)
+    n = len(rows)
+    for literals in [
+        [b"special"],
+        [b"special", b"requests"],
+        [b"s"],
+        [b"s", b"s", b"s"],
+        [b"al req", b"re"],
+        [b"x" * 40, b"special"],
+        [b"\n"],
+    ]:
+        for start, stop in [(0, n), (17, 400), (n - 6, n), (50, 50)]:
+            out = np.full(n, 9, dtype=np.uint8)
+            string_simd.literal_chain_match(
+                offsets, data, literals, start, stop, out, dotted
+            )
+            want = np.full(n, 9, dtype=np.uint8)
+            want[start:stop] = [
+                _chain_status(r, literals, dotted) for r in rows[start:stop]
+            ]
+            tm.assert_numpy_array_equal(out, want)
+
+
+def test_literal_chain_match_bad_rows(string_simd):
+    offsets, data = _string_column([b"ab", b"cd"])
+    out = np.zeros(2, dtype=np.uint8)
+    with pytest.raises(ValueError, match="do not fit"):
+        string_simd.literal_chain_match(offsets, data, [b"a"], 0, 3, out, False)
