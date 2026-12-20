@@ -12,6 +12,7 @@ from pandas.lazy.threads import (
 )
 
 from dataclasses import dataclass
+import threading
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -1138,6 +1139,28 @@ def _bincount_many(jobs, n_groups):
     return [sum(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
 
 
+_INCREASING_CHUNK_ROWS = 1_000_000
+
+
+def _strictly_increasing(arr: np.ndarray) -> bool:
+    """Whether each value of int column ``arr`` exceeds the one before it:
+    row chunks are checked side by side, without a row-sized temporary."""
+    from pandas._libs import lazy_groupby as lg
+
+    n = len(arr)
+    if arr.dtype != np.int64 or not arr.flags.c_contiguous:
+        return bool((arr[1:] > arr[:-1]).all())
+    n_chunks = min(thread_count(), n // _INCREASING_CHUNK_ROWS)
+    if n_chunks < 2 or threading.current_thread().name.startswith("lazy-"):
+        return bool(lg.strictly_increasing(arr, 0, n))
+    step = (n + n_chunks - 1) // n_chunks
+    checks = _groupby_pool().map(
+        lambda lo: lg.strictly_increasing(arr, lo, min(n, lo + step + 1)),
+        range(0, n - 1, step),
+    )
+    return all(list(checks))
+
+
 def _source_key_unique(df, name) -> bool:
     """Whether NumPy int column ``name`` of source frame ``df`` holds no
     duplicate (checked at execution, as the frame may have changed since
@@ -1145,8 +1168,8 @@ def _source_key_unique(df, name) -> bool:
     arr = df[name].to_numpy() if name in df.columns else None
     if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iu" or len(arr) < 1:
         return False
-    if len(arr) < 2 or bool((arr[1:] > arr[:-1]).all()):
-        return True  # strictly increasing: the usual primary-key layout
+    if len(arr) < 2 or _strictly_increasing(arr):
+        return True  # the usual primary-key layout
     lo, hi = int(arr.min()), int(arr.max())
     if hi - lo + 1 <= 4 * len(arr):
         return int(np.bincount(arr - lo).max()) <= 1

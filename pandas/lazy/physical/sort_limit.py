@@ -239,6 +239,73 @@ def multikey_sort_indices(sort_key_arrays: list, descending) -> np.ndarray | pa.
     return np.lexsort(codes[::-1])
 
 
+# Rows per first-key candidate search below which the full multi-key sort
+# is as fast; and how many of the rows may tie with the k-th first key
+# before the search is not worth its pass.
+_TOPK_PREFILTER_MIN_ROWS = 65_536
+_TOPK_PREFILTER_MIN_RATIO = 16
+_TOPK_PREFILTER_CHUNK_ROWS = 262_144
+
+
+def _kth_smallest(key: np.ndarray, k: int):
+    """The ``k``-th smallest value of ``key`` (1-based): the k smallest of
+    each row chunk are found side by side, and the answer is among them."""
+    import threading
+
+    from pandas.lazy.threads import thread_count
+
+    n = len(key)
+    n_chunks = min(thread_count(), n // max(_TOPK_PREFILTER_CHUNK_ROWS, k * 4))
+    if n_chunks < 2 or threading.current_thread().name.startswith("lazy-"):
+        return np.partition(key, k - 1)[k - 1]
+    from pandas.lazy.backends.numpy.join import _join_pool
+
+    step = (n + n_chunks - 1) // n_chunks
+
+    def smallest(lo):
+        return np.partition(key[lo : lo + step], k - 1)[:k]
+
+    parts = np.concatenate(list(_join_pool().map(smallest, range(0, n, step))))
+    return np.partition(parts, k - 1)[k - 1]
+
+
+def topk_multikey_indices(sort_key_arrays: list, descending, k: int):
+    """The first ``k`` entries of ``multikey_sort_indices``.
+
+    With a NumPy number as first key and far more rows than ``k``, only
+    rows whose first key is no later than the k-th one can be in the
+    answer: they are found in one pass and only they are sorted over all
+    keys (q3 at SF-10: 10 of 1.1M groups by revenue, then date). The
+    candidates stay in row order, so ties resolve as in the full stable
+    sort.
+    """
+    descending = tuple(descending)
+    first = sort_key_arrays[0] if sort_key_arrays else None
+    n = len(first) if first is not None else 0
+    if (
+        isinstance(first, np.ndarray)
+        and first.dtype.kind in "if"
+        and first.ndim == 1
+        and 0 < k
+        and n >= _TOPK_PREFILTER_MIN_ROWS
+        and n >= k * _TOPK_PREFILTER_MIN_RATIO
+    ):
+        key = -first if descending[0] else first
+        kth = _kth_smallest(key, k)
+        if kth == kth:  # a NaN k-th value means every row is a candidate
+            candidates = np.flatnonzero(key <= kth)
+            if len(candidates) * 2 <= n:
+                subset = [
+                    arr[candidates]
+                    if isinstance(arr, np.ndarray)
+                    else arr.take(pa.array(candidates))
+                    for arr in sort_key_arrays
+                ]
+                order = multikey_sort_indices(subset, descending)
+                return candidates[np.asarray(order[:k])]
+    return multikey_sort_indices(sort_key_arrays, descending)[:k]
+
+
 def _composite_key(codes: list) -> np.ndarray | None:
     """Integer order codes of several keys packed into one int64 key, most
     significant first, so one stable sort replaces a pass per key (q16: a
@@ -892,9 +959,7 @@ class PhysicalTopK(PhysicalPlan):
             else:
                 sort_key_arrays.append(evaluator.evaluate(ir))
 
-        # Multi-column: use lexsort to get full ordering, then take top k
-        sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
-        sort_indices = sort_indices[: self.k]
+        sort_indices = topk_multikey_indices(sort_key_arrays, self.descending, self.k)
 
         result: ArrayDict = {}
         for name, arr in input_arrays.items():

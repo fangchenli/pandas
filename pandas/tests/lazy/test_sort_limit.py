@@ -2,6 +2,7 @@
 Tests for pandas.lazy sort and limit operations.
 """
 
+import numpy as np
 import pytest
 
 import pandas as pd
@@ -336,3 +337,54 @@ class TestSortByExpression:
         # -a = [-1, -3, -2], sorted: row1, row2, row0
         expected = df.iloc[[1, 2, 0]].reset_index(drop=True)
         tm.assert_frame_equal(result, expected)
+
+
+class TestTopKCandidates:
+    """``topk_multikey_indices`` is the head of the full multi-key sort."""
+
+    @pytest.mark.parametrize("seed", range(40))
+    def test_is_the_head_of_the_full_sort(self, seed, monkeypatch):
+        import pyarrow as pa
+
+        from pandas.lazy.physical import sort_limit as sl
+
+        rng = np.random.default_rng(seed)
+        if seed % 2:
+            monkeypatch.setattr(sl, "_TOPK_PREFILTER_MIN_ROWS", 0)
+            monkeypatch.setattr(sl, "_TOPK_PREFILTER_CHUNK_ROWS", 64)
+        n = int(rng.choice([40, 3_000, 70_000]))
+        k = int(rng.choice([1, 3, 10, 100]))
+        kind = seed % 4
+        if kind == 0:
+            first = rng.integers(0, int(rng.choice([3, 50, 10**6])), n)
+        elif kind == 1:
+            first = rng.random(n).round(int(rng.choice([1, 3, 9])))
+        elif kind == 2:
+            first = rng.random(n)
+            first[rng.random(n) < rng.choice([0.01, 0.999])] = np.nan
+        else:
+            first = rng.integers(-5, 5, n).astype(float)
+        second = rng.integers(0, 5, n)
+        third = pa.array(rng.integers(0, 3, n)) if seed % 3 else rng.random(n)
+        descending = tuple(bool(x) for x in rng.integers(0, 2, 3))
+        keys = [first, second, third]
+        got = np.asarray(sl.topk_multikey_indices(keys, descending, k))
+        want = np.asarray(sl.multikey_sort_indices(keys, descending)[:k])
+        tm.assert_numpy_array_equal(got, want)
+
+    @pytest.mark.parametrize("threads", [1, 4])
+    def test_strictly_increasing_chunks(self, threads, monkeypatch):
+        import pandas as pd
+        from pandas.lazy.physical import groupby as gb
+
+        monkeypatch.setattr(gb, "_INCREASING_CHUNK_ROWS", 7)
+        with pd.option_context("compute.lazy.threads", threads):
+            for n in (2, 3, 29, 64, 1001):
+                arr = np.arange(n, dtype=np.int64) * 3
+                assert gb._strictly_increasing(arr)
+                assert gb._strictly_increasing(arr.astype(np.int32))
+                assert gb._strictly_increasing(arr[::-1][::-1][: n // 2 + 1])
+                for at in range(1, n, max(1, n // 13)):
+                    bad = arr.copy()
+                    bad[at] = bad[at - 1]
+                    assert not gb._strictly_increasing(bad)

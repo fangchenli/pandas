@@ -539,6 +539,20 @@ def dense_count_merge(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def strictly_increasing(const int64_t[::1] a, Py_ssize_t lo, Py_ssize_t hi):
+    """True when ``a[lo:hi]`` grows at every step."""
+    cdef Py_ssize_t i
+    cdef bint ok = True
+    with nogil:
+        for i in range(lo + 1, hi):
+            if a[i] <= a[i - 1]:
+                ok = False
+                break
+    return ok
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def dense_order_keep(
     const int32_t[::1] order,
     const int16_t[::1] owner,
