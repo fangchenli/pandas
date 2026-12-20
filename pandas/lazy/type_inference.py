@@ -314,6 +314,27 @@ def _temporal_arith_dtype(func: str, dtypes: list[LazyDtype]) -> LazyDtype | Non
     return LazyDtype("object", np.dtype(f"m8[{unit}]"), None, nullable)
 
 
+def _is_zoned(dtype: LazyDtype) -> bool:
+    """Whether ``dtype`` is a timezone-aware pandas datetime."""
+    import pandas as pd
+
+    return isinstance(dtype.pandas_dtype, pd.DatetimeTZDtype)
+
+
+def _zoned_arith_dtype(func: str, dtypes: list[LazyDtype]) -> LazyDtype | None:
+    """Result dtype of ``+`` / ``-`` with a timezone-aware datetime
+    operand: the difference of two is a timedelta, anything else keeps the
+    zoned dtype. None when no operand is zoned."""
+    zoned = [d for d in dtypes if _is_zoned(d)]
+    if not zoned or func not in ("add", "subtract"):
+        return None
+    if func == "subtract" and len(zoned) == 2:
+        return LazyDtype(
+            "object", np.dtype(f"m8[{zoned[0].pandas_dtype.unit}]"), None, True
+        )
+    return zoned[0]
+
+
 _RANK_FUNCS = frozenset({"rank", "dense_rank"})
 
 
@@ -341,6 +362,14 @@ _COMPARISONS = frozenset(
 
 def _first_arg(node: Call, schema: Schema) -> LazyDtype | None:
     return infer_expr_dtype(node.args[0], schema) if node.args else None
+
+
+def _dtype_isin(node: Call, schema: Schema) -> LazyDtype:
+    """isin: a NumPy boolean mask, or ``boolean`` for a masked column."""
+    dtypes = _operand_dtypes(node, schema)
+    if dtypes and dtypes[0].na_semantics == "na" and not dtypes[0].is_string():
+        return _masked_bool()
+    return _NUMPY_BOOL
 
 
 def _dtype_numpy_bool(node: Call, schema: Schema) -> LazyDtype:
@@ -390,6 +419,9 @@ def _dtype_arithmetic(node: Call, schema: Schema) -> LazyDtype | None:
     right_dtype = (
         infer_expr_dtype(node.args[1], schema) if len(node.args) > 1 else left_dtype
     )
+    zoned = _zoned_arith_dtype(node.function, [left_dtype, right_dtype])
+    if zoned is not None:
+        return zoned
     temporal = _temporal_arith_dtype(node.function, [left_dtype, right_dtype])
     if temporal is not None:
         return temporal
@@ -442,6 +474,8 @@ def _dtype_string_to_string(node: Call, schema: Schema) -> LazyDtype:
         return _OBJECT
     if inner.is_string():
         return replace(inner, nullable=True)
+    if inner.arrow_type is None and inner.numpy_dtype == np.dtype("object"):
+        return _OBJECT
     return LazyDtype("string", None, None, True)
 
 
@@ -473,6 +507,9 @@ def _dtype_string_to_int(node: Call, schema: Schema) -> LazyDtype:
 
 def _dtype_string_to_bool(node: Call, schema: Schema) -> LazyDtype:
     inner = _first_arg(node, schema)
+    if inner is not None and inner.category == "object":
+        # an object column's missing rows stay missing
+        return _OBJECT
     if inner is not None and _is_arrow_string(inner):
         return LazyDtype("boolean", np.dtype("bool"), pa.bool_(), True)
     if inner is not None and inner.na_semantics == "na":
@@ -615,6 +652,43 @@ def _dtype_lag_lead(node: Call, schema: Schema) -> LazyDtype | None:
     return inner.after_introducing_nulls()
 
 
+def _dtype_clip(node: Call, schema: Schema) -> LazyDtype:
+    """clip: the column's type; a NumPy integer column clipped to a
+    fractional bound becomes float64."""
+    inner = infer_expr_dtype(node.args[0], schema) if node.args else _OBJECT
+    fractional = any(
+        isinstance(bound, (float, np.floating)) and not float(bound).is_integer()
+        for bound in (node.kwargs or {}).values()
+    )
+    if (
+        fractional
+        and inner.arrow_type is None
+        and inner.na_semantics != "na"
+        and inner.numpy_dtype is not None
+        and np.dtype(inner.numpy_dtype).kind in "iu"
+    ):
+        return LazyDtype("numeric", np.dtype("float64"), None, inner.nullable)
+    return inner
+
+
+def _dtype_split(node: Call, schema: Schema) -> LazyDtype:
+    """str.split / rsplit: a list per row. An Arrow string column gives an
+    Arrow list column, any other string column Python lists."""
+    inner = infer_expr_dtype(node.args[0], schema) if node.args else _OBJECT
+    if _is_arrow_string(inner):
+        return LazyDtype("object", None, pa.list_(inner.arrow_type), True, "arrow")
+    return _OBJECT
+
+
+def _dtype_strftime(node: Call, schema: Schema) -> LazyDtype:
+    """dt.strftime: text in the column's storage (an Arrow string for an
+    Arrow timestamp, ``str`` otherwise)."""
+    inner = infer_expr_dtype(node.args[0], schema) if node.args else _OBJECT
+    if inner.arrow_type is not None:
+        return LazyDtype("string", None, pa.string(), True, "arrow")
+    return LazyDtype("string", None, pa.large_string(), True, "nan")
+
+
 def _dtype_shift(node: Call, schema: Schema) -> LazyDtype:
     """shift, diff, pct_change.
 
@@ -636,12 +710,28 @@ def _dtype_diff(node: Call, schema: Schema) -> LazyDtype:
         return _OBJECT
     inner = infer_expr_dtype(node.args[0], schema)
     temporal = _temporal_arith_dtype("subtract", [inner, inner])
+    if (
+        temporal is None
+        and inner.arrow_type is None
+        and inner.na_semantics != "na"
+        and inner.numpy_dtype is not None
+        and np.dtype(inner.numpy_dtype) in (np.dtype("int8"), np.dtype("int16"))
+    ):
+        # eager's difference of a NumPy int8 / int16 column is float32
+        return LazyDtype("numeric", np.dtype("float32"), None, True)
     return (temporal or inner).after_introducing_nulls()
 
 
 def _dtype_pct_change(node: Call, schema: Schema) -> LazyDtype:
     """pct_change is a float ratio whatever the column holds."""
     inner = _first_arg(node, schema)
+    if (
+        inner is not None
+        and inner.numpy_dtype is not None
+        and np.dtype(inner.numpy_dtype) == np.float32
+    ):
+        # a float32 column's ratio stays float32
+        return inner.with_nullable(True)
     if inner is not None and inner.arrow_type is not None:
         return LazyDtype("numeric", np.dtype("float64"), pa.float64(), True)
     if inner is not None and inner.na_semantics == "na":
@@ -660,6 +750,8 @@ def _dtype_cumulative(node: Call, schema: Schema) -> LazyDtype:
         if _temporal_kind(inner):
             return inner
         masked = not arrow and inner.na_semantics == "na"
+        if arrow and pa.types.is_float32(inner.arrow_type):
+            return inner
         return LazyDtype(
             "numeric",
             np.dtype("float64"),
@@ -675,6 +767,12 @@ def _dtype_cumulative(node: Call, schema: Schema) -> LazyDtype:
             inner.nullable,
             "na" if inner.nullable and not arrow else None,
         )
+    kind = np.dtype(inner.numpy_dtype).kind if inner.numpy_dtype is not None else ""
+    if not arrow and kind and kind in "iu" and not _temporal_kind(inner):
+        # a NumPy or masked integer accumulates in 64 bits (an Arrow one
+        # keeps its width)
+        wide = np.dtype("uint64" if kind == "u" else "int64")
+        return LazyDtype("numeric", wide, None, inner.nullable, inner.na_semantics)
     return inner
 
 
@@ -722,9 +820,64 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     return result_dtype.with_nullable(True)
 
 
+def _broadcast_scalar_dtype(result: LazyDtype) -> LazyDtype:
+    """The dtype of a whole-column aggregate's column: eager reduces to a
+    scalar (a Python or NumPy one whatever the column's storage) and a
+    column made of it is a NumPy one, or ``str``."""
+    if result.pandas_dtype is not None:
+        return result
+    if result.is_string():
+        return LazyDtype("string", None, pa.large_string(), True, "nan")
+    arrow = result.arrow_type
+    if arrow is None:
+        return _scalar_agg_dtype(result)
+    if pa.types.is_boolean(arrow):
+        return _NUMPY_BOOL
+    if pa.types.is_integer(arrow):
+        return LazyDtype("numeric", np.dtype("int64"), None, False)
+    if pa.types.is_floating(arrow):
+        return _NULLABLE_FLOAT
+    if pa.types.is_timestamp(arrow) and arrow.tz is None:
+        return LazyDtype("datetime", np.dtype(f"M8[{arrow.unit}]"), None, True)
+    if pa.types.is_duration(arrow):
+        return LazyDtype("datetime", np.dtype(f"m8[{arrow.unit}]"), None, True)
+    return result
+
+
+def _in_storage(numpy_dtype: str, arrow_type: Any, like: LazyDtype) -> LazyDtype:
+    """A numeric dtype in the storage of ``like`` (Arrow, masked or NumPy)."""
+    if like.arrow_type is not None:
+        return LazyDtype("numeric", np.dtype(numpy_dtype), arrow_type, True)
+    if like.na_semantics == "na":
+        return LazyDtype("numeric", np.dtype(numpy_dtype), None, True, "na")
+    return LazyDtype("numeric", np.dtype(numpy_dtype), None, like.nullable)
+
+
+def _dtype_truth_aggregate(node: Call, schema: Schema) -> LazyDtype:
+    """``any`` / ``all``: a boolean in the column's storage (a NumPy one
+    for strings and for temporal columns)."""
+    arg = _operand_dtypes(node, schema)[0]
+    if _arrow_operand(node, schema):
+        return LazyDtype("boolean", np.dtype("bool"), pa.bool_(), True)
+    if arg.na_semantics == "na" and not arg.is_string():
+        return _masked_bool()
+    return _NUMPY_BOOL
+
+
 def _dtype_aggregate(node: Call, schema: Schema) -> LazyDtype | None:
     """Aggregations; None for one this does not know and that has no
     argument."""
+    result = _grouped_aggregate_dtype(node, schema)
+    if result is None or _GROUPED.get() or not node.args:
+        return result
+    if node.function in {"n_unique", "nunique", "count_distinct", "count"}:
+        return result
+    return _broadcast_scalar_dtype(result)
+
+
+def _grouped_aggregate_dtype(node: Call, schema: Schema) -> LazyDtype | None:
+    """The dtype of an aggregate in a group-by (the whole-column form is
+    derived from it)."""
     if node.function in {"n_unique", "nunique", "count_distinct"}:
         # eager nunique is NumPy int64 whatever the input storage
         return LazyDtype("numeric", np.dtype("int64"), None, False)
@@ -752,6 +905,11 @@ def _dtype_aggregate(node: Call, schema: Schema) -> LazyDtype | None:
         # float64, or float32 for a float32 column; Float64/Float32 for a
         # masked one (NumPy scalars of that width outside a group-by)
         in_dts = _operand_dtypes(node, schema)
+        if in_dts and _is_zoned(in_dts[0]) and node.function != "var":
+            if node.function == "mean":
+                return in_dts[0]
+            unit = in_dts[0].pandas_dtype.unit
+            return LazyDtype("object", np.dtype(f"m8[{unit}]"), None, True)
         kind = _temporal_kind(in_dts[0]) if in_dts else None
         if kind and node.function != "var":
             # the mean of datetimes is a datetime; a standard deviation of
@@ -765,7 +923,7 @@ def _dtype_aggregate(node: Call, schema: Schema) -> LazyDtype | None:
         single = in_dt is not None and np.dtype(in_dt) == np.float32
         if arrow_value:
             # a grouped mean of a float32 Arrow column stays float32
-            single = single and grouped and node.function == "mean"
+            single = single and grouped
             return LazyDtype(
                 "numeric",
                 np.dtype("float32" if single else "float64"),
@@ -784,6 +942,24 @@ def _dtype_aggregate(node: Call, schema: Schema) -> LazyDtype | None:
     # a masked Int64 column stays nullable — keeping ``nullable`` a
     # reliable masked-vs-NumPy signal for the output dtype contract.
     arg_dtype = infer_expr_dtype(node.args[0], schema)
+    if node.function in {"any", "all"}:
+        return _dtype_truth_aggregate(node, schema)
+    kind = (
+        np.dtype(arg_dtype.numpy_dtype).kind
+        if arg_dtype.numpy_dtype is not None and not _temporal_kind(arg_dtype)
+        else ""
+    )
+    if node.function == "quantile" and kind and kind in "iubf":
+        # a float64 whatever the column's width
+        return _in_storage("float64", pa.float64(), arg_dtype).with_nullable(True)
+    if node.function == "median" and kind and kind in "iub":
+        # the median of integers or booleans is a float
+        return _in_storage("float64", pa.float64(), arg_dtype).with_nullable(True)
+    if node.function == "product" and kind and kind in "iub":
+        # a product is 64 bits wide, as a sum
+        wide = "uint64" if kind == "u" else "int64"
+        arrow_wide = pa.uint64() if kind == "u" else pa.int64()
+        return _in_storage(wide, arrow_wide, arg_dtype)
     if node.function == "sum" and arg_dtype.is_boolean():
         # eager sums booleans as integers
         arrow = pa.int64() if arg_dtype.arrow_type is not None else None
@@ -826,7 +1002,8 @@ def _by_function(handler: Any, *functions: str) -> dict[str, Any]:
 # shape is not its own (an operator without arguments); the call then goes
 # on to the aggregate rule and the first-argument rule.
 _CALL_DTYPE_RULES = {
-    **_by_function(_dtype_numpy_bool, "isin", "is_null", "is_not_null"),
+    "isin": _dtype_isin,
+    **_by_function(_dtype_numpy_bool, "is_null", "is_not_null"),
     **_by_function(_dtype_comparison, *_COMPARISONS, "and_", "or_", "invert"),
     **_by_function(_dtype_of_operand_or_float, "negate", "abs", "cum_min", "cum_max"),
     **_by_function(_dtype_cumulative, "cum_sum", "cum_prod", "cum_mean"),
@@ -918,6 +1095,9 @@ _CALL_DTYPE_RULES = {
     ),
     **_by_function(_dtype_lag_lead, "lag", "lead"),
     "shift": _dtype_shift,
+    **_by_function(_dtype_split, "str_split", "str_rsplit"),
+    "dt_strftime": _dtype_strftime,
+    "clip": _dtype_clip,
     "diff": _dtype_diff,
     "pct_change": _dtype_pct_change,
     "case_when": _dtype_case_when,

@@ -52,6 +52,9 @@ def _convert_series_to_nullable(series: Series, original_dtype: Any = None) -> A
 
     if not series.isna().any():
         return series
+    if isinstance(original_dtype, pd.ArrowDtype) and original_dtype.kind == "f":
+        # an Arrow float holds its own nulls
+        return series
 
     # Determine the appropriate nullable dtype
     if original_dtype is not None:
@@ -257,9 +260,7 @@ class Evaluator:
         if func_name in _WINDOW_CUMULATIVE:
             return getattr(col_series, _WINDOW_CUMULATIVE[func_name])()
         if func_name == "cum_mean":
-            cumsum = col_series.cumsum()
-            counts = Series(range(1, len(col_series) + 1), index=col_series.index)
-            return cumsum / counts
+            return _cumulative_mean(col_series)
         raise NotImplementedError(f"Window function not supported: {func_name}")
 
     def _partitioned_window(
@@ -306,9 +307,10 @@ class Evaluator:
         if func_name in _WINDOW_CUMULATIVE:
             return getattr(column_groups(), _WINDOW_CUMULATIVE[func_name])()
         if func_name == "cum_mean":
-            # cumulative mean from cumsum and cumcount
-            groups = column_groups()
-            return groups.cumsum() / (groups.cumcount() + 1)
+            # the group's values so far that are not missing
+            keys = [self._df[c] if isinstance(c, str) else c for c in partition_cols]
+            seen = col_series.notna().groupby(keys, sort=False).cumsum()
+            return column_groups().cumsum() / seen
         raise NotImplementedError(f"Window function not supported: {func_name}")
 
     def _evaluate_fill_null(self, series: Any, fill_value: Any) -> Any:
@@ -543,13 +545,29 @@ def _call_pct_change(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return args[0].pct_change(node.kwargs.get("periods", 1), fill_method=None)
 
 
-def _call_cum_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
-    # pandas doesn't have cummean, compute manually
-    from pandas import Series
+def _cumulative_mean(values: Any) -> Any:
+    """The mean of the values so far that are not missing; a missing row
+    stays missing, as in ``cumsum`` (pandas has no ``cummean``)."""
+    return values.cumsum() / values.notna().cumsum()
 
-    cumsum = args[0].cumsum()
-    counts = Series(range(1, len(args[0]) + 1), index=args[0].index)
-    return cumsum / counts
+
+def _first_valid(values: Any, last: bool = False) -> Any:
+    """The first (last) value that is not missing, as a grouped ``first``."""
+    valid = values.dropna()
+    if len(valid) == 0:
+        return None
+    return valid.iloc[-1 if last else 0]
+
+
+def _call_quantile(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+    return args[0].quantile(
+        node.kwargs.get("q", 0.5),
+        interpolation=node.kwargs.get("interpolation", "linear"),
+    )
+
+
+def _call_cum_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+    return _cumulative_mean(args[0])
 
 
 def _call_rolling_sum(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -715,6 +733,11 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "str_title": lambda ev, node, args: args[0].str.title(),
     "str_swapcase": lambda ev, node, args: args[0].str.swapcase(),
     "str_center": _call_str_center,
+    "str_ljust": lambda ev, node, args: args[0].str.ljust(args[1], *args[2:3]),
+    "str_rjust": lambda ev, node, args: args[0].str.rjust(args[1], *args[2:3]),
+    "str_repeat": lambda ev, node, args: args[0].str.repeat(args[1]),
+    "str_get": lambda ev, node, args: args[0].str.get(args[1]),
+    "str_normalize": lambda ev, node, args: args[0].str.normalize(args[1]),
     "str_pad": _call_str_pad,
     "str_zfill": _call_str_zfill,
     "str_count": _call_str_count,
@@ -740,8 +763,13 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "count": lambda ev, node, args: args[0].count(),
     "std": _call_std,
     "var": _call_var,
-    "first": lambda ev, node, args: args[0].iloc[0] if len(args[0]) > 0 else None,
-    "last": lambda ev, node, args: args[0].iloc[-1] if len(args[0]) > 0 else None,
+    "first": lambda ev, node, args: _first_valid(args[0]),
+    "last": lambda ev, node, args: _first_valid(args[0], last=True),
+    "median": lambda ev, node, args: args[0].median(),
+    "any": lambda ev, node, args: args[0].any(),
+    "all": lambda ev, node, args: args[0].all(),
+    "product": lambda ev, node, args: args[0].prod(),
+    "quantile": _call_quantile,
     "n_unique": lambda ev, node, args: args[0].nunique(),
     # Datetime operations
     "dt_year": lambda ev, node, args: args[0].dt.year,
@@ -760,6 +788,11 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "dt_date": lambda ev, node, args: args[0].dt.date,
     "dt_time": lambda ev, node, args: args[0].dt.time,
     "dt_days_in_month": lambda ev, node, args: args[0].dt.days_in_month,
+    "dt_floor": lambda ev, node, args: args[0].dt.floor(node.kwargs["unit"]),
+    "dt_ceil": lambda ev, node, args: args[0].dt.ceil(node.kwargs["unit"]),
+    "dt_round": lambda ev, node, args: args[0].dt.round(node.kwargs["unit"]),
+    "dt_normalize": lambda ev, node, args: args[0].dt.normalize(),
+    "dt_strftime": lambda ev, node, args: args[0].dt.strftime(node.kwargs["format"]),
     # Conditional operations
     "case_when": lambda ev, node, args: ev._evaluate_case_when(node),
     # Null handling

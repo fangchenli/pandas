@@ -1,0 +1,640 @@
+"""
+The two evaluators, the plan and eager pandas agree.
+
+``collect()`` runs the default evaluator (pandas operations);
+``collect(use_physical_planner=True)`` runs the physical engine (kernels
+over NumPy and Arrow arrays). Every case here runs through both, and through
+the physical engine without the optimizer, and is compared with eager pandas
+where pandas has the same operation (with the default evaluator otherwise).
+The planned dtype of the output is compared with the result's.
+"""
+
+import warnings
+
+import numpy as np
+import pytest
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy import (
+    col,
+    lit,
+)
+
+pa = pytest.importorskip("pyarrow")
+
+pytestmark = pytest.mark.filterwarnings("ignore")
+
+MODES = {
+    "default": {},
+    "physical": {"use_physical_planner": True},
+    "unoptimized": {"use_physical_planner": True, "optimize": False},
+}
+STORAGES = ("numpy", "arrow", "masked")
+
+
+def _base(n=40):
+    r = np.random.default_rng(0)
+    return pd.DataFrame(
+        {
+            "i": r.integers(1, 9, n),
+            "f": np.where(r.random(n) < 0.2, np.nan, r.random(n)),
+            "s": pd.array(r.choice(["ab", "b c", "Xy1", None], n), dtype="str"),
+            "so": pd.Series(r.choice(["ab", "b c", "Xy1", None], n), dtype=object),
+            "b": r.random(n) < 0.5,
+            "g": r.integers(0, 4, n),
+            "d": pd.Series(pd.to_datetime(r.integers(0, 9600, n), unit="h")).where(
+                r.random(n) > 0.1
+            ),
+            "td": pd.Series(pd.to_timedelta(r.integers(0, 400, n), unit="h")).where(
+                r.random(n) > 0.1
+            ),
+            "i8": r.integers(1, 5, n).astype("int8"),
+            "f4": r.random(n).astype("float32"),
+        }
+    )
+
+
+def _frame(storage):
+    base = _base()
+    if storage == "numpy":
+        return base
+    base = base.drop(columns="so")
+    if storage == "arrow":
+        return base.convert_dtypes(dtype_backend="pyarrow")
+    return base.convert_dtypes()
+
+
+def _outcome(func):
+    """The frame ``func`` returns, or the exception it raises."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            return func()
+        except Exception as err:
+            return err
+
+
+def _assert_same(got, expected, label):
+    if isinstance(expected, Exception):
+        assert isinstance(got, Exception), f"{label}: returned, reference raises"
+        return
+    assert not isinstance(got, Exception), f"{label}: raised {got!r}"
+    tm.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True))
+
+
+def check(lazy_frame, expected=None, plan=True):
+    """Every mode gives ``expected`` (the default evaluator's result when
+    None), and the plan names the result's dtypes."""
+    results = {
+        mode: _outcome(lambda kw=kw: lazy_frame.collect(**kw))
+        for mode, kw in MODES.items()
+    }
+    if expected is None:
+        expected = results["default"]
+    for mode, got in results.items():
+        _assert_same(got, expected, mode)
+    if plan and not isinstance(expected, Exception):
+        planned = {
+            name: str(dtype.to_pandas_dtype())
+            for name, dtype in lazy_frame.schema.fields.items()
+        }
+        assert planned == {name: str(dt) for name, dt in expected.dtypes.items()}
+
+
+AGGREGATES = [
+    *("sum", "mean", "min", "max", "count", "first", "last"),
+    *("std", "var", "median", "n_unique", "any", "all", "product"),
+]
+COLUMNS = ["i", "f", "s", "b", "d", "td", "i8", "f4"]
+
+
+class TestAggregates:
+    """The plan, the default evaluator and the physical engine agree on
+    every aggregate of every column type, grouped and over a whole column."""
+
+    @pytest.mark.parametrize("storage", STORAGES)
+    @pytest.mark.parametrize("func", AGGREGATES)
+    @pytest.mark.parametrize("column", COLUMNS)
+    def test_whole_column(self, storage, func, column):
+        df = _frame(storage)
+        check(df.lazy().select(getattr(col(column), func)().alias("o")))
+
+    @pytest.mark.parametrize("storage", STORAGES)
+    @pytest.mark.parametrize("func", AGGREGATES)
+    @pytest.mark.parametrize("column", COLUMNS)
+    def test_grouped(self, storage, func, column):
+        df = _frame(storage)
+        name = {"n_unique": "nunique", "product": "prod"}.get(func, func)
+        expected = _outcome(
+            lambda: (
+                getattr(df.groupby("g", sort=False)[column], name)()
+                .rename("o")
+                .reset_index()
+            )
+        )
+        check(
+            df.lazy().group_by("g").agg(getattr(col(column), func)().alias("o")),
+            expected,
+        )
+
+    @pytest.mark.parametrize("storage", STORAGES)
+    @pytest.mark.parametrize("func", ["std", "var"])
+    @pytest.mark.parametrize("ddof", [0, 2])
+    @pytest.mark.parametrize("column", ["i", "f", "i8"])
+    def test_grouped_ddof(self, storage, func, ddof, column):
+        df = _frame(storage)
+        expected = (
+            getattr(df.groupby("g", sort=False)[column], func)(ddof=ddof)
+            .rename("o")
+            .reset_index()
+        )
+        check(
+            df.lazy()
+            .group_by("g")
+            .agg(getattr(col(column), func)(ddof=ddof).alias("o")),
+            expected,
+        )
+
+    @pytest.mark.parametrize("storage", ["arrow", "masked"])
+    def test_grouped_std_is_not_null(self, storage):
+        # acero ignored the options object and returned a null per group
+        df = _frame(storage)
+        out = (
+            df.lazy()
+            .group_by("g")
+            .agg(col("f").std().alias("sd"), col("i").var().alias("vr"))
+            .collect(use_physical_planner=True)
+        )
+        assert out["sd"].notna().all()
+        assert out["vr"].notna().all()
+
+    @pytest.mark.parametrize("storage", STORAGES)
+    @pytest.mark.parametrize("column", ["i", "f", "i8", "f4", "d", "td"])
+    def test_quantile(self, storage, column):
+        df = _frame(storage)
+        value = df[column].quantile(0.3)
+        check(
+            df.lazy().select(col(column).quantile(0.3).alias("o")),
+            pd.DataFrame({"o": [value] * len(df)}),
+        )
+
+    @pytest.mark.parametrize("mode", list(MODES))
+    def test_n_unique_does_not_count_missing(self, mode):
+        df = pd.DataFrame(
+            {
+                "f": [1.0, np.nan, 1.0, 2.0, np.nan],
+                "d": pd.to_datetime(["2020", None, "2020", "2021", None]),
+                "o": pd.Series(["a", None, "a", "b", None], dtype=object),
+            }
+        )
+        out = (
+            df.lazy()
+            .select(*(col(c).n_unique().alias(c) for c in df.columns))
+            .collect(**MODES[mode])
+        )
+        assert out.iloc[0].tolist() == [2, 2, 2]
+
+    @pytest.mark.parametrize("mode", list(MODES))
+    def test_min_of_no_rows(self, mode):
+        df = pd.DataFrame({"a": [1.5, 2.5], "b": [1, 2]})
+        out = (
+            df.lazy()
+            .filter(col("b") > 5)
+            .select(col("a").min().alias("lo"), col("a").max().alias("hi"))
+            .collect(**MODES[mode])
+        )
+        assert len(out) == 0
+
+
+def _lazy_str(method, *args):
+    return lambda c: getattr(col(c).str, method)(*args)
+
+
+def _eager_str(method, *args):
+    return lambda s: getattr(s.str, method)(*args)
+
+
+NUMBERS = ["i", "f", "b", "i8", "f4"]
+TEXT = ["s", "so"]
+TIMES = ["d", "td"]
+EVERY = ["i", "f", "s", "so", "b", "d", "td", "i8", "f4"]
+
+# name: (lazy expression of a column, eager function of a Series or None,
+# the columns it runs on)
+ELEMENTWISE = {
+    "shift": (lambda c: col(c).shift(1), lambda s: s.shift(1), EVERY),
+    "shift_back": (lambda c: col(c).shift(-2), lambda s: s.shift(-2), EVERY),
+    "ffill": (lambda c: col(c).ffill(), lambda s: s.ffill(), EVERY),
+    "bfill": (lambda c: col(c).bfill(), lambda s: s.bfill(), EVERY),
+    "diff": (lambda c: col(c).diff(), lambda s: s.diff(), NUMBERS + TIMES),
+    "pct_change": (lambda c: col(c).pct_change(), None, ["i", "f", "i8", "f4"]),
+    "floor": (lambda c: col(c).dt.floor("D"), lambda s: s.dt.floor("D"), TIMES),
+    "ceil": (lambda c: col(c).dt.ceil("h"), lambda s: s.dt.ceil("h"), TIMES),
+    "round": (lambda c: col(c).dt.round("D"), lambda s: s.dt.round("D"), TIMES),
+    "normalize": (
+        lambda c: col(c).dt.normalize(),
+        lambda s: s.dt.normalize(),
+        ["d"],
+    ),
+    "strftime": (
+        lambda c: col(c).dt.strftime("%Y-%m-%d"),
+        lambda s: s.dt.strftime("%Y-%m-%d"),
+        ["d"],
+    ),
+    "cum_sum": (lambda c: col(c).cum_sum(), lambda s: s.cumsum(), [*NUMBERS, "td"]),
+    "cum_min": (lambda c: col(c).cum_min(), lambda s: s.cummin(), NUMBERS + TIMES),
+    "cum_max": (lambda c: col(c).cum_max(), lambda s: s.cummax(), NUMBERS + TIMES),
+    "cum_prod": (
+        lambda c: col(c).cum_prod(),
+        lambda s: s.cumprod(),
+        ["f", "b", "f4"],
+    ),
+    "cum_mean": (lambda c: col(c).cum_mean(), None, NUMBERS),
+    "isalnum": (_lazy_str("isalnum"), _eager_str("isalnum"), TEXT),
+    "isupper": (_lazy_str("isupper"), _eager_str("isupper"), TEXT),
+    "match": (_lazy_str("match", "a"), _eager_str("match", "a"), TEXT),
+    "between_text": (
+        lambda c: col(c).between("a", "c"),
+        lambda s: s.between("a", "c"),
+        TEXT,
+    ),
+    "between": (
+        lambda c: col(c).between(2, 5),
+        lambda s: s.between(2, 5),
+        ["i", "f", "i8"],
+    ),
+    "lag": (lambda c: col(c).lag(1), None, EVERY),
+    "lead": (lambda c: col(c).lead(2), None, EVERY),
+    "lag_over": (lambda c: col(c).lag(1).over("g"), None, NUMBERS),
+    "split": (_lazy_str("split", " "), _eager_str("split", " "), TEXT),
+    "rsplit": (_lazy_str("rsplit", " "), _eager_str("rsplit", " "), TEXT),
+    "get": (_lazy_str("get", 1), _eager_str("get", 1), TEXT),
+    "ljust": (_lazy_str("ljust", 5, "*"), _eager_str("ljust", 5, "*"), TEXT),
+    "rjust": (_lazy_str("rjust", 5, "*"), _eager_str("rjust", 5, "*"), TEXT),
+    "center": (_lazy_str("center", 6, "*"), _eager_str("center", 6, "*"), TEXT),
+    "zfill": (_lazy_str("zfill", 5), _eager_str("zfill", 5), TEXT),
+    "repeat": (_lazy_str("repeat", 2), _eager_str("repeat", 2), TEXT),
+    "normalize_text": (
+        _lazy_str("normalize", "NFC"),
+        _eager_str("normalize", "NFC"),
+        TEXT,
+    ),
+    "pad": (
+        _lazy_str("pad", 6, "left", "*"),
+        _eager_str("pad", 6, "left", "*"),
+        TEXT,
+    ),
+    "clip": (
+        lambda c: col(c).clip(2, 5),
+        lambda s: s.clip(2, 5),
+        ["i", "f", "i8", "f4"],
+    ),
+    "clip_fraction": (
+        lambda c: col(c).clip(0.2, 0.7),
+        lambda s: s.clip(0.2, 0.7),
+        ["i", "f", "f4"],
+    ),
+    "isin": (
+        lambda c: col(c).isin([1, 2, 3]),
+        lambda s: s.isin([1, 2, 3]),
+        ["i", "f", "i8"],
+    ),
+    "isin_text": (lambda c: col(c).isin(["ab"]), lambda s: s.isin(["ab"]), TEXT),
+    "fill_null": (
+        lambda c: col(c).fill_null(1),
+        lambda s: s.fillna(1),
+        ["i", "f", "i8", "f4"],
+    ),
+    "fill_null_text": (
+        lambda c: col(c).fill_null("z"),
+        lambda s: s.fillna("z"),
+        TEXT,
+    ),
+    "rank": (
+        lambda c: col(c).rank(),
+        lambda s: s.rank(method="min"),
+        NUMBERS + TIMES,
+    ),
+}
+
+# eager pandas itself has no such operation on the column, or raises a
+# different error class than the kernels do
+_NO_EAGER_OPERATION = {
+    ("cum_sum", "arrow", "b"),
+    ("cum_min", "arrow", "b"),
+    ("cum_max", "arrow", "b"),
+    ("cum_prod", "arrow", "b"),
+    ("cum_mean", "arrow", "b"),
+}
+
+
+def _elementwise_cases():
+    for name, (_, _, columns) in ELEMENTWISE.items():
+        for storage in STORAGES:
+            for column in columns:
+                if column == "so" and storage != "numpy":
+                    continue
+                yield pytest.param(
+                    name, storage, column, id=f"{name}-{storage}-{column}"
+                )
+
+
+class TestElementwise:
+    @pytest.mark.parametrize("name,storage,column", list(_elementwise_cases()))
+    def test_matches_eager(self, name, storage, column):
+        lazy_expr, eager, _ = ELEMENTWISE[name]
+        df = _frame(storage)
+        expected = None
+        if eager is not None:
+            expected = _outcome(lambda: eager(df[column]).rename("o").to_frame())
+        check(
+            df.lazy().select(lazy_expr(column).alias("o")),
+            expected,
+            plan=(name, storage, column) not in _NO_EAGER_OPERATION,
+        )
+
+    @pytest.mark.parametrize("storage", STORAGES)
+    def test_cum_mean_skips_missing_rows(self, storage):
+        df = pd.DataFrame(
+            {"a": [np.nan, 1.5, 2.5, np.nan, 2.0, 4.0], "g": [1, 1, 1, 1, 2, 2]}
+        )
+        if storage == "arrow":
+            df = df.convert_dtypes(dtype_backend="pyarrow")
+        elif storage == "masked":
+            df = df.convert_dtypes()
+        lf = df.lazy().select(
+            col("a").cum_mean().alias("whole"),
+            col("a").cum_mean().over("g").alias("grouped"),
+        )
+        for kw in MODES.values():
+            out = lf.collect(**kw).astype("float64")
+            # the mean of the values seen so far; a missing row stays missing
+            expected = pd.DataFrame(
+                {
+                    "whole": [np.nan, 1.5, 2.0, np.nan, 2.0, 2.5],
+                    "grouped": [np.nan, 1.5, 2.0, np.nan, 2.0, 3.0],
+                }
+            )
+            tm.assert_frame_equal(out, expected)
+
+
+def _division_frame(storage, n=500):
+    r = np.random.default_rng(0)
+    df = pd.DataFrame(
+        {
+            "x": r.integers(-9, 9, n),
+            "z": r.integers(0, 3, n),
+            "u": r.integers(0, 3, n).astype("uint8"),
+            "f": r.integers(0, 3, n).astype(float),
+            "nz": r.integers(1, 4, n),
+        }
+    )
+    if storage == "arrow":
+        return df.convert_dtypes(dtype_backend="pyarrow")
+    if storage == "masked":
+        return df.convert_dtypes()
+    return df
+
+
+DIVISIONS = {
+    "floordiv": (col("x") // col("z"), lambda d: d.x // d.z),
+    "mod": (col("x") % col("z"), lambda d: d.x % d.z),
+    "floordiv_zero": (col("x") // 0, lambda d: d.x // 0),
+    "mod_zero": (col("x") % 0, lambda d: d.x % 0),
+    "scalar_floordiv": (lit(5) // col("z"), lambda d: 5 // d.z),
+    "floordiv_unsigned": (col("x") // col("u"), lambda d: d.x // d.u),
+    "mod_unsigned": (col("u") % col("u"), lambda d: d.u % d.u),
+    "floordiv_float": (col("x") // col("f"), lambda d: d.x // d.f),
+    "mod_float": (col("x") % col("f"), lambda d: d.x % d.f),
+    "floordiv_nonzero": (col("x") // col("nz"), lambda d: d.x // d.nz),
+    "truediv": (col("x") / col("z"), lambda d: d.x / d.z),
+}
+
+
+class TestDivisionByZero:
+    """An integer divided by zero is inf or NaN in a float column (eager),
+    not 0."""
+
+    @pytest.mark.parametrize("storage", STORAGES)
+    @pytest.mark.parametrize("name", list(DIVISIONS))
+    def test_matches_eager(self, storage, name):
+        expr, eager = DIVISIONS[name]
+        df = _division_frame(storage)
+        expected = _outcome(lambda: eager(df).rename("o").to_frame())
+        check(df.lazy().select(expr.alias("o")), expected, plan=False)
+
+
+def _text_frame(kind, n=400):
+    r = np.random.default_rng(0)
+    values = r.choice(["x", "y", "zz", None], n)
+    other = r.choice(["x", "y", None], n)
+    dtype = "str" if kind == "str" else object
+    if kind == "mixed":
+        values = np.where(r.random(n) < 0.5, 1, values)
+    return pd.DataFrame(
+        {
+            "o": pd.Series(values, dtype=dtype),
+            "p": pd.Series(other, dtype=dtype),
+            "x": r.integers(0, 5, n),
+        }
+    )
+
+
+OBJECT_CASES = {
+    "eq_self": (
+        lambda f: f.filter(col("o") == col("o")),
+        lambda d: d[d.o == d.o],
+    ),
+    "ne_self": (
+        lambda f: f.filter(col("o") != col("o")),
+        lambda d: d[d.o != d.o],
+    ),
+    "eq_column": (
+        lambda f: f.filter(col("o") == col("p")),
+        lambda d: d[d.o == d.p],
+    ),
+    "ne_column": (
+        lambda f: f.filter(col("o") != col("p")),
+        lambda d: d[d.o != d.p],
+    ),
+    "eq_literal": (lambda f: f.filter(col("o") == "x"), lambda d: d[d.o == "x"]),
+    "ne_literal": (lambda f: f.filter(col("o") != "x"), lambda d: d[d.o != "x"]),
+    "is_null": (lambda f: f.filter(col("o").is_null()), lambda d: d[d.o.isna()]),
+    "comparison_columns": (
+        lambda f: f.select(
+            (col("o") == col("p")).alias("e"), (col("o") != "x").alias("n")
+        ),
+        lambda d: pd.DataFrame({"e": d.o == d.p, "n": d.o != "x"}),
+    ),
+    "isin": (
+        lambda f: f.filter(col("o").isin(["x", "zz"])),
+        lambda d: d[d.o.isin(["x", "zz"])],
+    ),
+    "upper": (
+        lambda f: f.select(
+            col("p").str.upper().alias("u"), col("p").str.len().alias("l")
+        ),
+        lambda d: pd.DataFrame({"u": d.p.str.upper(), "l": d.p.str.len()}),
+    ),
+    "fill_null": (
+        lambda f: f.select(col("o").fill_null("q").alias("u")),
+        lambda d: pd.DataFrame({"u": d.o.fillna("q")}),
+    ),
+    "distinct": (
+        lambda f: f.select("o", "p").distinct(),
+        lambda d: d[["o", "p"]].drop_duplicates(),
+    ),
+    "first_per_group": (
+        lambda f: f.group_by("x").agg(
+            col("p").first().alias("fp"), col("p").n_unique().alias("u")
+        ),
+        lambda d: (
+            d.groupby("x", sort=False).agg(fp=("p", "first"), u=("p", "nunique"))
+        ).reset_index(),
+    ),
+}
+
+
+class TestObjectColumns:
+    """An object column keeps its dtype, and its missing values are equal
+    to nothing."""
+
+    @pytest.mark.parametrize("kind", ["object", "str", "mixed"])
+    @pytest.mark.parametrize("name", list(OBJECT_CASES))
+    def test_matches_eager(self, kind, name):
+        build, eager = OBJECT_CASES[name]
+        df = _text_frame(kind)
+        expected = _outcome(lambda: eager(df))
+        check(build(df.lazy()), expected, plan=False)
+
+
+def _extension_frame(n=300):
+    r = np.random.default_rng(0)
+    days = pd.to_datetime(r.integers(0, 50, n), unit="D")
+    return pd.DataFrame(
+        {
+            "tz": days.tz_localize("UTC"),
+            "tzn": pd.Series(days.tz_localize("UTC")).where(r.random(n) > 0.2),
+            "per": pd.period_range("2020-01", periods=12, freq="M")[
+                r.integers(0, 12, n)
+            ],
+            "x": r.integers(0, 5, n),
+            "g": r.integers(0, 4, n),
+        }
+    )
+
+
+_INSTANT = pd.Timestamp("1970-01-20", tz="UTC")
+
+EXTENSION_CASES = {
+    "select": (lambda f, c: f.select(c, "x"), lambda d, c: d[[c, "x"]]),
+    "filter": (
+        lambda f, c: f.filter(col("x") > 1).select(c, "x"),
+        lambda d, c: d[d.x > 1][[c, "x"]],
+    ),
+    "sort": (
+        lambda f, c: f.select(c, "x").sort(c, "x"),
+        lambda d, c: d[[c, "x"]].sort_values([c, "x"], kind="stable"),
+    ),
+    "group_by_it": (
+        lambda f, c: f.group_by(c).agg(col("x").sum().alias("s")),
+        lambda d, c: d.groupby(c, sort=False).agg(s=("x", "sum")).reset_index(),
+    ),
+    "aggregates": (
+        lambda f, c: f.group_by("g").agg(
+            col(c).min().alias("lo"),
+            col(c).max().alias("hi"),
+            col(c).count().alias("n"),
+            col(c).n_unique().alias("u"),
+        ),
+        lambda d, c: (
+            d.groupby("g", sort=False)
+            .agg(lo=(c, "min"), hi=(c, "max"), n=(c, "count"), u=(c, "nunique"))
+            .reset_index()
+        ),
+    ),
+    "distinct": (
+        lambda f, c: f.select(c).distinct(),
+        lambda d, c: d[[c]].drop_duplicates(),
+    ),
+    "is_null": (
+        lambda f, c: f.filter(col(c).is_null()).select(c, "x"),
+        lambda d, c: d[d[c].isna()][[c, "x"]],
+    ),
+    "eq_self": (
+        lambda f, c: f.filter(col(c) == col(c)).select(c, "x"),
+        lambda d, c: d[d[c] == d[c]][[c, "x"]],
+    ),
+    "shift": (
+        lambda f, c: f.select(col(c).shift(1).alias("s")),
+        lambda d, c: pd.DataFrame({"s": d[c].shift(1)}),
+    ),
+    "ffill": (
+        lambda f, c: f.select(col(c).ffill().alias("s")),
+        lambda d, c: pd.DataFrame({"s": d[c].ffill()}),
+    ),
+}
+ZONED_CASES = {
+    "compare": (
+        lambda f, c: f.filter(col(c) > _INSTANT).select(c, "x"),
+        lambda d, c: d[d[c] > _INSTANT][[c, "x"]],
+    ),
+    "year": (
+        lambda f, c: f.select(col(c).dt.year.alias("y"), col(c).dt.hour.alias("h")),
+        lambda d, c: pd.DataFrame({"y": d[c].dt.year, "h": d[c].dt.hour}),
+    ),
+    "plus": (
+        lambda f, c: f.select(
+            (col(c) + pd.Timedelta("1h")).alias("p"), (col(c) - col(c)).alias("z")
+        ),
+        lambda d, c: pd.DataFrame({"p": d[c] + pd.Timedelta("1h"), "z": d[c] - d[c]}),
+    ),
+    "grouped_mean": (
+        lambda f, c: f.group_by("g").agg(col(c).mean().alias("m")),
+        lambda d, c: d.groupby("g", sort=False).agg(m=(c, "mean")).reset_index(),
+    ),
+}
+
+
+class TestExtensionColumns:
+    """Timezone-aware datetime and Period columns keep their dtype."""
+
+    @pytest.mark.parametrize("column", ["tz", "tzn", "per"])
+    @pytest.mark.parametrize("name", list(EXTENSION_CASES))
+    def test_matches_eager(self, column, name):
+        build, eager = EXTENSION_CASES[name]
+        df = _extension_frame()
+        check(
+            build(df.lazy(), column),
+            _outcome(lambda: eager(df, column)),
+            plan=False,
+        )
+
+    @pytest.mark.parametrize("column", ["tz", "tzn"])
+    @pytest.mark.parametrize("name", list(ZONED_CASES))
+    def test_zoned_matches_eager(self, column, name):
+        build, eager = ZONED_CASES[name]
+        df = _extension_frame()
+        check(
+            build(df.lazy(), column),
+            _outcome(lambda: eager(df, column)),
+            plan=False,
+        )
+
+
+class TestUnsignedKeys:
+    @pytest.mark.parametrize("how", ["semi", "anti", "inner", "left"])
+    def test_keys_above_int64(self, how):
+        big = np.uint64(2**63)
+        left = pd.DataFrame(
+            {"k": np.array([1, 2, big, big + 5], dtype="uint64"), "v": [1, 2, 3, 4]}
+        )
+        right = pd.DataFrame({"k": np.array([2, big + 5, 9], dtype="uint64")})
+        if how == "semi":
+            expected = left[left.k.isin(right.k)]
+        elif how == "anti":
+            expected = left[~left.k.isin(right.k)]
+        else:
+            expected = left.merge(right, on="k", how=how)
+        check(left.lazy().join(right.lazy(), on="k", how=how), expected, plan=False)

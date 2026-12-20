@@ -378,6 +378,15 @@ def array_to_pandas(arr: ArrayLike, dtype: LazyDtype | None = None) -> Any:
     ``string`` or ``ArrowDtype`` rather than ``str``, and a masked column
     (stored in Arrow) becomes its masked array again (a copy of the values).
     """
+    if (
+        dtype is not None
+        and dtype.pandas_dtype is not None
+        and isinstance(arr, np.ndarray)
+        and arr.dtype == object
+    ):
+        import pandas as pd
+
+        return pd.array(arr, dtype=dtype.pandas_dtype)
     if dtype is not None and dtype.na_semantics != "nan":
         wrapped = _wrap_declared(arr, dtype)
         if wrapped is not None:
@@ -868,6 +877,17 @@ def _arrow_string_contract(chunked: Any, dt: Any) -> Any:
     ``string[python]``, which holds Python objects)."""
     import pandas as pd
 
+    if (
+        dt is not None
+        and dt.category == "object"
+        and dt.arrow_type is None
+        and dt.numpy_dtype == np.dtype("object")
+    ):
+        # an object column of strings that a kernel carried as Arrow (a
+        # join, a string function): eager keeps the object dtype and None
+        record_conversion("output", "arrow->numpy", len(chunked))
+        values = chunked.to_numpy(zero_copy_only=False)
+        return pd.Series(values.astype(object, copy=False), dtype=object, copy=False)
     if dt is None or not dt.is_string() or dt.na_semantics == "nan":
         return _arrow_to_str(chunked)
     if dt.na_semantics == "arrow":
@@ -918,6 +938,18 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
     # the column has NA semantics. The eager path preserves them;
     # converting to NumPy would turn pd.NA into NaN and silently change
     # dtype (e.g. Int64 -> float64), which is data loss.
+    if (
+        dt is not None
+        and dt.pandas_dtype is not None
+        and isinstance(arr, np.ndarray)
+        and arr.dtype == object
+    ):
+        # a timezone-aware datetime, period or interval column, carried as
+        # Python objects: back to its own dtype
+        try:
+            return pd.array(arr, dtype=dt.pandas_dtype)
+        except (TypeError, ValueError):
+            pass
     target = _masked_target(dt)
     if target is not None:
         if isinstance(arr, (pa.Array, pa.ChunkedArray)):
@@ -934,6 +966,12 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
                 # ArrowExtensionArray keeps the values exact.
                 try:
                     return pd.arrays.ArrowExtensionArray(chunked).astype(target)
+                except OverflowError:
+                    # an integer divided by a masked zero is inf: eager's
+                    # result is Float64 where the plan said an integer
+                    if not pa.types.is_floating(chunked.type):
+                        raise
+                    return pd.arrays.ArrowExtensionArray(chunked).astype("Float64")
                 except (TypeError, ValueError):
                     record_conversion("output", "arrow->numpy", len(chunked))
                     values = chunked.to_numpy(zero_copy_only=False)

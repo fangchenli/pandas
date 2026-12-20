@@ -147,8 +147,10 @@ def numpy_cumulative_mean(arr: np.ndarray, skip_nulls: bool = True) -> np.ndarra
         filled = np.where(mask, arr, 0.0)
         cum_sum = np.cumsum(filled)
         cum_count = np.cumsum(mask.astype(np.float64))
-        # Avoid division by zero
-        result = np.where(cum_count > 0, cum_sum / cum_count, np.nan)
+        # a missing row stays missing, as in the other cumulative functions
+        with np.errstate(invalid="ignore", divide="ignore"):
+            result = cum_sum / cum_count
+        result[~mask] = np.nan
         return result
     # For non-floating point or no skip_nulls: cumsum / position
     cum_sum = np.cumsum(arr.astype(np.float64))

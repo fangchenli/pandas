@@ -838,7 +838,8 @@ def key_member_mask(
         return np.zeros(n, dtype=bool)
     kmin, kmax = int(present.min()), int(present.max())
     span = kmax - kmin + 1
-    if span > max_span:
+    if span > max_span or kmax > np.iinfo(np.int64).max:
+        # (uint64 keys past the int64 range: the kernel reads int64)
         return None
     table = np.zeros(span, dtype=np.uint8)
     table[present - kmin] = 1

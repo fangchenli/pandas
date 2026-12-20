@@ -968,19 +968,25 @@ def numpy_shift(
     dtype = arr.dtype
 
     # Determine fill value
+    fill_val: Any
     if fill_value is None:
-        if np.issubdtype(dtype, np.floating):
+        if dtype.kind in "mM":
+            fill_val = np.array("NaT", dtype=dtype)[()]
+        elif np.issubdtype(dtype, np.floating):
             fill_val = np.nan
         elif np.issubdtype(dtype, np.integer):
             # Convert to float to support NaN
             arr = arr.astype(float)
             fill_val = np.nan
         else:
-            fill_val = None
+            # an object column, as eager: NaN beside booleans, None
+            # beside anything else
+            fill_val = np.nan if dtype.kind == "b" else None
+            arr = arr.astype(object)
     else:
         fill_val = fill_value
 
-    result = np.empty(n, dtype=arr.dtype if fill_val is not None else object)
+    result = np.empty(n, dtype=arr.dtype)
 
     if periods > 0:
         result[:periods] = fill_val

@@ -186,6 +186,10 @@ def arrow_group_by(
         elif agg_func in ("count_distinct", "nunique", "n_unique"):
             # count_distinct doesn't use ScalarAggregateOptions
             agg_specs.append((input_col, pa_func))
+        elif agg_func in ("std", "var"):
+            # the sample statistic, as pandas (ddof=1); acero defaults to
+            # ddof=0 and ignores an options object of another class
+            agg_specs.append((input_col, pa_func, pc.VarianceOptions(ddof=1)))
         else:
             agg_specs.append((input_col, pa_func, pc.ScalarAggregateOptions()))
 

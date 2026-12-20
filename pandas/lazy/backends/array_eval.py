@@ -13,6 +13,8 @@ Unlike the DataFrame-based Evaluator, this evaluator:
 
 from __future__ import annotations
 
+import operator
+
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -239,6 +241,129 @@ def _all_boolean(args: list[Any]) -> bool:
     return True
 
 
+_ZERO_DIVISION_OPS = {"floor_divide": operator.floordiv, "modulo": operator.mod}
+
+
+_PANDAS_REDUCTIONS = frozenset({"any", "all", "median", "product", "quantile"})
+_TEMPORAL_KERNEL_REDUCTIONS = frozenset({"count", "n_unique"})
+
+
+def _reduces_in_pandas(func: str, values: Any) -> bool:
+    """Whether a whole-column aggregate is left to pandas: one of
+    ``_PANDAS_REDUCTIONS``, or any but a count over a temporal column."""
+    if func in _PANDAS_REDUCTIONS:
+        return True
+    if func in _TEMPORAL_KERNEL_REDUCTIONS:
+        return False
+    if isinstance(values, np.ndarray):
+        return values.dtype.kind in "mM"
+    if isinstance(values, (pa.Array, pa.ChunkedArray)):
+        return pa.types.is_temporal(values.type)
+    return False
+
+
+_MISSING_IS_FALSE = frozenset(
+    {
+        "between",
+        "str_match",
+        *(
+            f"str_is_{kind}"
+            for kind in (
+                *("alnum", "alpha", "decimal", "digit", "lower"),
+                *("numeric", "space", "title", "upper"),
+            )
+        ),
+    }
+)
+_WIDE_NUMBER_FUNCTIONS = frozenset(
+    {"diff", "pct_change", "cum_sum", "cum_prod", "cum_min", "cum_max", "cum_mean"}
+)
+_FILL_FUNCTIONS = frozenset({"ffill", "bfill"})
+_TIME_ROUNDING_FUNCTIONS = frozenset({"dt_floor", "dt_ceil", "dt_round"})
+
+
+def _computes_in_pandas(func: str, values: Any) -> bool:
+    """Whether ``func`` over ``values`` is left to pandas: the cumulative
+    and difference kernels compute on float64 / int64 only, the fill
+    kernels on floats (NumPy) or any Arrow column, and the time rounding
+    kernels on NumPy datetimes."""
+    numpy = isinstance(values, np.ndarray)
+    arrow = isinstance(values, (pa.Array, pa.ChunkedArray))
+    if not (numpy or arrow):
+        return False
+    if func in _WIDE_NUMBER_FUNCTIONS:
+        if numpy:
+            return values.dtype not in (np.dtype("float64"), np.dtype("int64"))
+        return values.type not in (pa.float64(), pa.int64())
+    if func in _FILL_FUNCTIONS:
+        return numpy and values.dtype.kind != "f"
+    if func == "clip":
+        # NumPy's clip follows eager's result type; Arrow's widens
+        return arrow and values.type not in (pa.float64(), pa.int64())
+    if func in _TIME_ROUNDING_FUNCTIONS:
+        return arrow or values.dtype.kind != "M"
+    return False
+
+
+def _clips_integers_to_fractions(values: Any, bounds: Any) -> bool:
+    """Whether a clip has a fractional bound on an integer column."""
+    if isinstance(values, np.ndarray):
+        integers = values.dtype.kind in "iu"
+    elif isinstance(values, (pa.Array, pa.ChunkedArray)):
+        integers = pa.types.is_integer(values.type)
+    else:
+        return False
+    return integers and any(
+        isinstance(bound, (float, np.floating)) and not float(bound).is_integer()
+        for bound in (bounds or {}).values()
+    )
+
+
+def _is_numpy_integer(value: Any) -> bool:
+    if isinstance(value, np.ndarray):
+        return value.dtype.kind in "iub"
+    return isinstance(value, (int, np.integer, np.bool_))
+
+
+def _has_zero(divisor: Any) -> bool:
+    """Whether an Arrow array or a scalar divisor holds a zero."""
+    if isinstance(divisor, (pa.Array, pa.ChunkedArray)):
+        if not (
+            pa.types.is_integer(divisor.type) or pa.types.is_floating(divisor.type)
+        ):
+            return False
+        return bool(pc.any(pc.equal(divisor, 0)).as_py())
+    if isinstance(divisor, pa.Scalar):
+        divisor = divisor.as_py()
+    return isinstance(divisor, (int, float, np.number)) and divisor == 0
+
+
+def _integers_divided_by_zero(func: str, left: Any, right: Any) -> np.ndarray | None:
+    """``left // right`` or ``left % right`` of NumPy integers when a
+    divisor is zero, as eager pandas gives it: a float64 result with
+    ``inf`` / ``-inf`` / ``NaN`` in those rows (NumPy alone returns 0
+    there). None when no divisor is zero or an operand is not a NumPy
+    integer; the kernels then keep the integer result."""
+    if not (
+        _is_numpy_integer(left)
+        and _is_numpy_integer(right)
+        and (isinstance(left, np.ndarray) or isinstance(right, np.ndarray))
+    ):
+        return None
+    if isinstance(right, np.ndarray):
+        if right.all():
+            return None
+    elif right != 0:
+        return None
+    from pandas.core.ops.missing import dispatch_fill_zeros
+
+    ufunc = np.floor_divide if func == "floor_divide" else np.mod
+    with np.errstate(all="ignore"):
+        result = ufunc(left, right)
+    fill: Any = dispatch_fill_zeros
+    return fill(_ZERO_DIVISION_OPS[func], left, right, result)
+
+
 def _reject_number_with_temporal(node: Any, args: list[Any]) -> None:
     """Refuse ``datetime + 1`` as eager does. NumPy would add the bare
     number as that many of the column's unit."""
@@ -377,7 +502,16 @@ class ArrayEvaluator:
                 result = self._try_numexpr_fusion(node)
                 if result is not None:
                     return result
-            return self._evaluate_call(node)
+            result = self._evaluate_call(node)
+            if (
+                node.function in _MISSING_IS_FALSE
+                and isinstance(result, (pa.Array, pa.ChunkedArray))
+                and result.null_count
+                and self._two_valued(node)
+            ):
+                # a test of a ``str`` column is False on a missing row
+                result = pc.fill_null(result, False)
+            return result
 
         elif isinstance(node, Cast):
             result = self.evaluate(node.arg)
@@ -466,7 +600,11 @@ class ArrayEvaluator:
             if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray)):
                 name = f"__eager_arg_{i}__"
                 dtype = self._node_dtype(node.args[i]) if i < len(node.args) else None
-                columns[name] = array_to_pandas(arg, dtype)
+                wrapped = array_to_pandas(arg, dtype)
+                if isinstance(wrapped, np.ndarray) and wrapped.dtype == object:
+                    # stays an object column (a frame would infer ``str``)
+                    wrapped = pd.Series(wrapped, dtype=object, copy=False)
+                columns[name] = wrapped
                 new_args.append(FieldRef(name))
             else:
                 if isinstance(arg, pa.Scalar):
@@ -483,6 +621,16 @@ class ArrayEvaluator:
             is_aggregate=node.is_aggregate,
         )
         result = Evaluator(df).evaluate(call)
+        if result is pd.NaT:
+            # typed by the plan (a bare NaT has no unit, nor a kind)
+            planned = self._node_dtype(node)
+            numpy_dtype = planned.numpy_dtype if planned is not None else None
+            if numpy_dtype is not None and np.dtype(numpy_dtype).kind in "mM":
+                return np.array("NaT", dtype=numpy_dtype)[()]
+        elif isinstance(result, pd.Timedelta) or (
+            isinstance(result, pd.Timestamp) and result.tz is None
+        ):
+            result = result.to_numpy()
         if isinstance(result, np.generic):
             # a reduction's NumPy scalar: broadcast by the caller (as a 0-d
             # array it would pass for a column)
@@ -534,6 +682,42 @@ class ArrayEvaluator:
         args = [self.evaluate(arg) for arg in node.args]
         if func in ("add", "subtract"):
             _reject_number_with_temporal(node, args)
+        if any(
+            d is not None and d.pandas_dtype is not None
+            for d in map(self._node_dtype, node.args)
+        ):
+            # a timezone-aware datetime, period or interval column travels
+            # as Python objects, which no kernel computes on
+            return self._eager_call(node, args, "extension dtype operand")
+        if (func.startswith("str_") or func == "between") and node.args:
+            first = self._node_dtype(node.args[0])
+            if first is not None and first.category == "object":
+                # text in an object column: pandas' own missing-value rules
+                return self._eager_call(node, args, "text in an object column")
+        if node.is_aggregate and args and _reduces_in_pandas(func, args[0]):
+            # a reduction whose result type follows pandas' rules more
+            # than the values': a truth test, a median, a product, or any
+            # statistic of datetimes and timedeltas
+            return self._eager_call(node, args, "reduction with pandas' result type")
+        if args and _computes_in_pandas(func, args[0]):
+            # the kernels of these functions compute on 64-bit numbers;
+            # other value types follow pandas' own rules (a difference of
+            # datetimes is a timedelta, an int8 keeps its width, ...)
+            return self._eager_call(node, args, "value type without a kernel")
+        if func == "clip" and _clips_integers_to_fractions(args[0], node.kwargs):
+            # eager's own rule (a float column for NumPy, an error for a
+            # masked or Arrow integer column)
+            return self._eager_call(node, args, "integers clipped to fractions")
+        if func in ("str_split", "str_rsplit"):
+            planned = self._node_dtype(node)
+            if planned is not None and planned.arrow_type is None:
+                # Python lists per row (and the column's own missing value):
+                # only an Arrow string column gives an Arrow list column
+                return self._eager_call(node, args, "lists of a non-Arrow string")
+        if func in _ZERO_DIVISION_OPS and len(args) == 2:
+            divided = _integers_divided_by_zero(func, args[0], args[1])
+            if divided is not None:
+                return divided
         if func in ("lag", "lead"):
             # The lag/lead kernels shift, but eager's lag/lead also make the
             # result masked (Int64/Float64) or fill it with ``default`` (a
@@ -569,6 +753,16 @@ class ArrayEvaluator:
 
         kwargs = node.kwargs
         if func in _TWO_VALUED_FUNCS or func == "isin":
+            if (
+                backend == "numpy"
+                and func in ("equal", "not_equal")
+                and len(args) == 2
+                and all(isinstance(a, np.ndarray) for a in args)
+                and any(a.dtype == object for a in args)
+            ):
+                # two object columns: NumPy calls None equal to None, eager
+                # calls a missing value equal to nothing
+                return self._eager_call(node, args, "object column comparison")
             if backend == "numpy" and any(
                 d is not None and d.is_string() and d.na_semantics == "na"
                 for d in map(self._node_dtype, node.args)
@@ -580,6 +774,20 @@ class ArrayEvaluator:
                 two_valued = self._two_valued(node)
                 if two_valued is not None:
                     kwargs = {**kwargs, "two_valued": two_valued}
+
+        if (
+            func in _ZERO_DIVISION_OPS
+            and backend == "arrow"
+            and len(args) == 2
+            and any(
+                d is not None and d.na_semantics == "na"
+                for d in map(self._node_dtype, node.args)
+            )
+            and _has_zero(args[1])
+        ):
+            # A masked integer divided by zero is 0 in eager pandas (and a
+            # scalar divided by a masked zero is inf); Arrow raises.
+            return self._eager_call(node, args, "masked division by zero")
 
         if (
             func == "power"

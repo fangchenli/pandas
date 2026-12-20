@@ -380,15 +380,27 @@ def numpy_mean(arr: np.ndarray) -> Any:
     return np.nanmean(arr)
 
 
+def _missing_extreme(arr: np.ndarray) -> Any:
+    """The minimum / maximum of no values, as eager pandas gives it: NaT
+    for datetimes and timedeltas, else NaN (NumPy raises)."""
+    if arr.dtype.kind in "mM":
+        return arr.dtype.type("NaT")
+    return np.nan
+
+
 @register_kernel("min", "numpy")
 def numpy_min(arr: np.ndarray) -> Any:
     """Minimum of array elements (ignoring NaN)."""
+    if arr.size == 0:
+        return _missing_extreme(arr)
     return np.nanmin(arr)
 
 
 @register_kernel("max", "numpy")
 def numpy_max(arr: np.ndarray) -> Any:
     """Maximum of array elements (ignoring NaN)."""
+    if arr.size == 0:
+        return _missing_extreme(arr)
     return np.nanmax(arr)
 
 
@@ -425,7 +437,17 @@ def numpy_var(arr: np.ndarray, *, ddof: int = 1) -> Any:
 
 @register_kernel("n_unique", "numpy")
 def numpy_n_unique(arr: np.ndarray) -> int:
-    """Count unique values."""
+    """Count distinct values; missing ones are not counted (eager ``nunique``)."""
+    if arr.dtype.kind == "O":
+        from pandas import unique
+        from pandas.core.dtypes.missing import isna
+
+        distinct = unique(arr)
+        return int(len(distinct) - isna(distinct).sum())
+    if arr.dtype.kind == "f":
+        arr = arr[~np.isnan(arr)]
+    elif arr.dtype.kind in "mM":
+        arr = arr[~np.isnat(arr)]
     return len(np.unique(arr))
 
 

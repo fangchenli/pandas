@@ -1862,6 +1862,16 @@ def relevant_storage(storages: set[str]) -> str:
     return next(iter(storages))
 
 
+def _with_arguments(func: str, arguments: dict[str, Any]) -> Any:
+    """A pandas aggregation by name, called with keyword arguments."""
+
+    def aggregate(values: Any) -> Any:
+        return getattr(values, func)(**arguments)
+
+    aggregate.__name__ = func
+    return aggregate
+
+
 # Aggregations the pandas groupby path runs, as pandas names.
 _PANDAS_AGG_NAMES = {
     "sum": "sum",
@@ -1875,6 +1885,7 @@ _PANDAS_AGG_NAMES = {
     "var": "var",
     "median": "median",
     "prod": "prod",
+    "product": "prod",
     "any": "any",
     "all": "all",
     "nunique": "nunique",
@@ -2410,6 +2421,14 @@ class PhysicalHashAggregate(PhysicalPlan):
         as regular data columns, mimicking pandas groupby behavior.
         """
 
+        if self._agg_arguments():
+            # an argument the kernels do not take (``std(ddof=0)``): pandas
+            # groups, with the argument
+            if selection is not None:
+                input_arrays = _apply_selection(input_arrays, selection)
+            return self._execute_pandas_groupby(
+                input_arrays, group_cols, agg_specs, context
+            )
         if selection is not None:
             if backend == "numpy":
                 da = _direct_address_grouped_arrays(
@@ -2434,14 +2453,18 @@ class PhysicalHashAggregate(PhysicalPlan):
             if self._can_use_arrow_groupby(agg_specs):
                 # count-distinct: acero's hash_count_distinct is slow; the
                 # hybrid path factorizes in Arrow and counts by codes.
-                if any(spec[2] in _CODED_DISTINCT_AGGS for spec in agg_specs):
-                    return self._execute_hybrid_groupby(
+                try:
+                    if any(spec[2] in _CODED_DISTINCT_AGGS for spec in agg_specs):
+                        return self._execute_hybrid_groupby(
+                            input_arrays, group_cols, agg_specs, context
+                        )
+                    return self._execute_arrow_table_groupby(
                         input_arrays, group_cols, agg_specs, context
                     )
-
-                return self._execute_arrow_table_groupby(
-                    input_arrays, group_cols, agg_specs, context
-                )
+                except pa.ArrowNotImplementedError:
+                    # no acero kernel for this column type (the sum of a
+                    # duration, any() of an integer): pandas groups it
+                    pass
             # An aggregation acero lacks (e.g. median): pandas groups the
             # Arrow columns itself.
             return self._execute_pandas_groupby(
@@ -2504,6 +2527,21 @@ class PhysicalHashAggregate(PhysicalPlan):
                 out[name] = arr
         return out
 
+    def _agg_arguments(self) -> dict[str, dict[str, Any]]:
+        """Per output, the arguments of its aggregate that differ from the
+        defaults the kernels compute with (``ddof`` other than 1)."""
+        found: dict[str, dict[str, Any]] = {}
+        for expr in self.agg_exprs:
+            ir = expr._ir
+            if isinstance(ir, Alias):
+                ir = ir.arg
+            if not (isinstance(ir, Call) and ir.is_aggregate):
+                continue
+            ddof = ir.kwargs.get("ddof", 1) if ir.kwargs else 1
+            if ir.function in ("std", "var") and ddof != 1:
+                found[extract_output_name(expr)] = {"ddof": ddof}
+        return found
+
     def _execute_pandas_groupby(
         self,
         input_arrays: ArrayDict,
@@ -2549,7 +2587,11 @@ class PhysicalHashAggregate(PhysicalPlan):
                 raise NotImplementedError(
                     f"groupby aggregation not supported: {agg_func}"
                 )
-            named[output_name] = (col_name, func)
+            arguments = self._agg_arguments().get(output_name)
+            if arguments:
+                named[output_name] = (col_name, _with_arguments(func, arguments))
+            else:
+                named[output_name] = (col_name, func)
         grouped = df.groupby(group_cols, sort=False).agg(**named)
 
         result: ArrayDict = {}

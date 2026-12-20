@@ -60,6 +60,10 @@ class LazyDtype:
     arrow_type: pa.DataType | None  # Arrow type if known
     nullable: bool  # Whether nulls are possible
     na_semantics: NASemantics | None = None
+    # The column's pandas extension dtype when the engine has no storage of
+    # its own for it (timezone-aware datetimes, periods, intervals): the
+    # values travel as Python objects and the result gets this dtype back.
+    pandas_dtype: Any = None
 
     def __post_init__(self) -> None:
         if self.na_semantics is None:
@@ -167,7 +171,7 @@ class LazyDtype:
             elif pd.api.types.is_bool_dtype(dtype):
                 return cls("boolean", numpy_dtype, None, True)
             else:
-                return cls("object", np.dtype("object"), None, True)
+                return cls("object", np.dtype("object"), None, True, None, dtype)
 
         # Handle numpy/pandas numeric types
         if pd.api.types.is_integer_dtype(dtype):
@@ -229,6 +233,8 @@ class LazyDtype:
         import pandas as pd
 
         na = self.na_semantics
+        if self.pandas_dtype is not None:
+            return self.pandas_dtype
         if self.arrow_type is not None and na == "arrow":
             return pd.ArrowDtype(self.arrow_type)
         if self.arrow_type is not None and pa.types.is_dictionary(self.arrow_type):

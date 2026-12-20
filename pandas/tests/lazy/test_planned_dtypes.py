@@ -177,13 +177,11 @@ FIRST_ARGUMENT_TYPED = {
     *("all", "any", "count", "first", "last", "max", "mean", "median", "min"),
     *("n_unique", "product", "quantile", "std", "sum", "var"),
     # same type as the input
-    *("bfill", "ffill", "clip"),
+    *("bfill", "ffill"),
     *("dt_ceil", "dt_floor", "dt_round", "dt_normalize"),
     *("str_capitalize", "str_center", "str_get", "str_ljust", "str_normalize"),
     *("str_pad", "str_repeat", "str_reverse", "str_rjust", "str_swapcase"),
     *("str_title", "str_zfill"),
-    # known gaps: a list per row, and text from a datetime
-    *("str_split", "str_rsplit", "dt_strftime"),
 }
 
 
