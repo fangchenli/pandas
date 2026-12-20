@@ -316,6 +316,38 @@ def _():
     )
 
 
+@case("groups_kept_by_distinct_count")
+def _():
+    return (
+        lambda f, d, d2: (
+            f.group_by("gi").agg(col("x").n_unique().alias("nx")).filter(col("nx") > 2)
+        ),
+        lambda f, d, d2: _agg(f, "gi", nx=("x", "nunique")).loc[lambda t: t["nx"] > 2],
+    )
+
+
+@case("join_to_groups_kept_by_distinct_count")
+def _():
+    def counts(f):
+        return f.group_by("gi").agg(col("x").n_unique().alias("nx"))
+
+    def eager(f, d, d2):
+        nx = _agg(f, "gi", nx=("x", "nunique"))
+        joined = f[["rid", "k", "gi"]].merge(nx[nx["nx"] <= 3], on="gi")
+        return _agg(joined.merge(d, on="k"), "w", n=("rid", "count"))
+
+    return (
+        lambda f, d, d2: (
+            f.select("rid", "k", "gi")
+            .join(counts(f).filter(col("nx") <= 3), on="gi")
+            .join(d, on="k")
+            .group_by("w")
+            .agg(col("rid").count().alias("n"))
+        ),
+        eager,
+    )
+
+
 @case("join_subset_distinct")
 def _():
     return (

@@ -277,8 +277,27 @@ class TestSharedFilter:
             return original(arrays, group_cols, agg_specs, rows=rows)
 
         monkeypatch.setattr(gb, "_sorted_key_aggs", spy)
+        # (the filter on the count stays above the aggregate)
+        monkeypatch.setattr(planner, "_GROUP_FILTERS", False)
         _collect(self._query(line, supplier))
         assert (SelectedArrays, True) in seen
+
+    def test_filtered_aggregate_reads_rows_in_place(self, rng, small, monkeypatch):
+        # the filter on the count runs inside the aggregate, which reads
+        # the shared filter's rows in place and writes the kept keys only
+        line, supplier = _frames(rng)
+        seen = []
+        original = gb._sorted_key_having
+
+        def spy(key, vals, rows, op, bound, with_counts):
+            got = original(key, vals, rows, op, bound, with_counts)
+            seen.append((rows is not None, with_counts, got is not None))
+            return got
+
+        monkeypatch.setattr(gb, "_sorted_key_having", spy)
+        got = _collect(self._query(line, supplier))
+        assert seen == [(True, False, True)]
+        self._same(got, self._expected(line, supplier), ["name"])
 
     @pytest.mark.parametrize("func", ["sum", "n_unique", "max", "median"])
     @pytest.mark.parametrize("key", ["order", "supp"])

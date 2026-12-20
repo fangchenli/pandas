@@ -688,6 +688,109 @@ def pairs_nunique_part(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def runs_nunique_keep_i8(
+    const int64_t[::1] keys,
+    const int64_t[::1] vals,
+    const Py_ssize_t[::1] rows,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int op,
+    int64_t bound,
+    int64_t[::1] out_keys,
+    int64_t[::1] out_counts,
+):
+    """Group by a sorted key, count distinct values, keep the groups that
+    pass a test on the count: all in one pass that writes only the kept
+    groups.
+
+    The rows are ``rows[lo:hi]`` (positions in ``keys`` and ``vals``), or
+    ``lo:hi`` themselves when ``rows`` is None. Each run of equal keys is a
+    group; its distinct ``vals`` are counted (pairwise within short runs,
+    sorted otherwise) and compared with ``bound`` (``op``: 0 ``<``, 1
+    ``<=``, 2 ``>``, 3 ``>=``, 4 ``==``, 5 ``!=``). A kept group's key goes
+    to ``out_keys`` and, unless ``out_counts`` is None, its count there;
+    both need room for one entry per row. Returns the number of kept
+    groups, or -1 when a key is smaller than the one before it."""
+    cdef Py_ssize_t i, j, m = 0, pos = lo, end, length, d
+    cdef Py_ssize_t cap = 0
+    cdef bint through = rows is not None
+    cdef bint counted = out_counts is not None
+    cdef bint seen, keep, oom = False, unsorted = False
+    cdef int64_t key, nxt
+    cdef int64_t w[32]
+    cdef int64_t* buf = NULL
+    if op < 0 or op > 5:
+        raise ValueError("unknown comparison")
+    if lo < 0 or hi > (rows.shape[0] if through else keys.shape[0]):
+        raise ValueError("rows outside the columns")
+    if vals.shape[0] != keys.shape[0]:
+        raise ValueError("columns must agree in length")
+    if out_keys.shape[0] < hi - lo or (counted and out_counts.shape[0] < hi - lo):
+        raise ValueError("out is too short")
+    with nogil:
+        while pos < hi:
+            key = keys[rows[pos]] if through else keys[pos]
+            end = pos + 1
+            while end < hi:
+                nxt = keys[rows[end]] if through else keys[end]
+                if nxt != key:
+                    if nxt < key:
+                        unsorted = True
+                    break
+                end += 1
+            if unsorted:
+                break
+            length = end - pos
+            if length <= _RUN_PAIRWISE_MAX:
+                for i in range(length):
+                    w[i] = vals[rows[pos + i]] if through else vals[pos + i]
+                d = 1
+                for i in range(1, length):
+                    seen = False
+                    for j in range(i):
+                        seen |= w[j] == w[i]
+                    d += not seen
+            else:
+                if length > cap:
+                    free(buf)
+                    cap = length
+                    buf = <int64_t*>malloc(cap * sizeof(int64_t))
+                    if buf == NULL:
+                        oom = True
+                        break
+                for i in range(length):
+                    buf[i] = vals[rows[pos + i]] if through else vals[pos + i]
+                qsort(buf, length, sizeof(int64_t), _cmp_i8)
+                d = 1
+                for i in range(1, length):
+                    if buf[i] != buf[i - 1]:
+                        d += 1
+            if op == 0:
+                keep = d < bound
+            elif op == 1:
+                keep = d <= bound
+            elif op == 2:
+                keep = d > bound
+            elif op == 3:
+                keep = d >= bound
+            elif op == 4:
+                keep = d == bound
+            else:
+                keep = d != bound
+            if keep:
+                out_keys[m] = key
+                if counted:
+                    out_counts[m] = d
+                m += 1
+            pos = end
+        free(buf)
+    if oom:
+        raise MemoryError
+    return -1 if unsorted else m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def runs_sum_f8(
     const double[::1] vals,
     const int64_t[::1] starts,

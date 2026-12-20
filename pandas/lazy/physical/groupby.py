@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import weakref
+import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +37,7 @@ from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
+    Literal,
 )
 from pandas.lazy.naming import (
     fresh_name,
@@ -1572,6 +1574,108 @@ def _sorted_key_aggs(
     return _sorted_key_outputs(input_arrays, agg_specs, merged, reduce_cols), reps
 
 
+_HAVING_OPS = {
+    "less": 0,
+    "less_equal": 1,
+    "greater": 2,
+    "greater_equal": 3,
+    "equal": 4,
+    "not_equal": 5,
+}
+
+
+class _GroupsFiltered(dict[Any, Any]):
+    """An aggregate's result whose ``having`` filter is already applied."""
+
+
+def _sorted_key_having(
+    key: Any,
+    vals: Any,
+    rows: np.ndarray | None,
+    op: int,
+    bound: int,
+    with_counts: bool,
+) -> tuple[np.ndarray, np.ndarray | None] | None:
+    """``n_unique`` of ``vals`` per run of the sorted int64 ``key``, for the
+    groups whose count passes ``op bound`` only: ``(keys, counts)`` of the
+    kept groups in key order (``counts`` None unless ``with_counts``).
+
+    One pass per key range that writes nothing for a dropped group, where
+    ``_sorted_key_aggs`` followed by a filter wrote every group's row,
+    key and count and then copied the kept ones (TPC-H q21 at SF-10: two
+    aggregates of 15M groups that only feed a filter on the count; a
+    gigabyte of fresh arrays a run).
+
+    ``rows`` are the ascending positions a filter kept, as in
+    ``_sorted_key_aggs``. None when the shape does not apply or the key is
+    not sorted."""
+    if not (
+        isinstance(key, np.ndarray)
+        and isinstance(vals, np.ndarray)
+        and key.dtype == np.int64
+        and vals.dtype == np.int64
+        and key.ndim == 1
+        and key.shape == vals.shape
+        and key.flags.c_contiguous
+        and vals.flags.c_contiguous
+        and (
+            rows is None
+            or (
+                isinstance(rows, np.ndarray)
+                and rows.dtype == np.intp
+                and rows.flags.c_contiguous
+            )
+        )
+    ):
+        return None
+    n = len(key) if rows is None else len(rows)
+    nt = thread_count()
+    if n == 0 or n < _PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
+        return None
+    from pandas._libs.lazy_groupby import runs_nunique_keep_i8
+
+    cuts = _sorted_key_cuts(key, rows, n, nt)
+
+    def piece(j: int) -> Any:
+        lo, hi = cuts[j], cuts[j + 1]
+        if rows is None:
+            if lo and key[lo - 1] >= key[lo]:
+                return None
+        elif lo and key[rows[lo - 1]] >= key[rows[lo]]:
+            return None
+        # room for a group per row; only the pages written are touched
+        keys_out = np.empty(hi - lo, dtype=np.int64)
+        counts_out = np.empty(hi - lo, dtype=np.int64) if with_counts else None
+        m = runs_nunique_keep_i8(
+            key, vals, rows, lo, hi, op, bound, keys_out, counts_out
+        )
+        if m < 0:
+            return None
+        return keys_out[:m], None if counts_out is None else counts_out[:m]
+
+    pool = _groupby_pool()
+    parts = list(pool.map(piece, range(len(cuts) - 1)))
+    if any(p is None for p in parts):
+        return None
+    offsets = np.concatenate(([0], np.cumsum([len(p[0]) for p in parts])))
+    total = int(offsets[-1])
+    keys = np.empty(total, dtype=np.int64)
+    counts = np.empty(total, dtype=np.int64) if with_counts else None
+
+    def place(j: int) -> None:
+        lo, hi = int(offsets[j]), int(offsets[j + 1])
+        keys[lo:hi] = parts[j][0]
+        if counts is not None:
+            counts[lo:hi] = parts[j][1]
+
+    if total >= _PARALLEL_GROUPBY_MIN_ROWS and len(parts) > 1:
+        list(pool.map(place, range(len(parts))))
+    else:
+        for j in range(len(parts)):
+            place(j)
+    return keys, counts
+
+
 def _coded_grouped_arrays(
     input_arrays: Any, group_cols: Any, agg_specs: Any, selection: Any = None
 ) -> Any:
@@ -1886,6 +1990,15 @@ class PhysicalHashAggregate(PhysicalPlan):
     # int codes (PhysicalJoinChain.coded); a key whose dictionary is in the
     # context after the input ran is decoded in the result.
     coded_keys: tuple[tuple[str, str], ...] = ()
+    # A filter on the aggregates' outputs that sat right above (moved here
+    # by the planner): the result holds the groups that pass it. A path
+    # that can skip the other groups as it goes does so
+    # (``_sorted_key_having``); every other path filters its result.
+    having: Expr | None = None
+    # With ``having``: nothing above reads the aggregates' outputs (set by
+    # the planner, which then lists only the keys in ``schema``), so the
+    # result has the group keys only.
+    keys_only: bool = False
 
     def _relevant_columns(
         self, group_cols: list[str], agg_specs: list[tuple[str, str, str]]
@@ -1906,6 +2019,8 @@ class PhysicalHashAggregate(PhysicalPlan):
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         result = self._execute(context)
+        if self.having is not None:
+            result = self._apply_having(result, context)
         if self.coded_keys:
             dictionaries = {
                 key: context.key_dictionaries.pop(src)
@@ -1917,6 +2032,80 @@ class PhysicalHashAggregate(PhysicalPlan):
 
                 result = decode_group_keys(result, dictionaries)
         return result
+
+    def _apply_having(self, result: ArrayDict, context: ExecutionContext) -> ArrayDict:
+        """Keep the groups that pass ``having`` (unless the path that made
+        ``result`` already did) and drop the aggregates' outputs when only
+        the keys are read."""
+        if not isinstance(result, _GroupsFiltered):
+            # the filter that sat above, run as it would have been
+            from pandas.lazy.engine.pipeline import PrecomputedInput
+            from pandas.lazy.physical.fused import (
+                FusedOperation,
+                PhysicalFusedPipeline,
+            )
+
+            assert self.having is not None
+            result = PhysicalFusedPipeline(
+                input=PrecomputedInput(result, schema=self.schema),
+                operations=(FusedOperation("filter", predicate=self.having),),
+                schema=self.schema,
+            ).execute(context)
+        if self.keys_only:
+            outputs = {extract_output_name(e) for e in self.agg_exprs}
+            result = {k: v for k, v in result.items() if k not in outputs}
+        return result
+
+    def _having_test(self, agg_specs: Any) -> tuple[int, int] | None:
+        """``(op, bound)`` when ``having`` compares the one ``n_unique``
+        aggregate with an integer (the shape ``_sorted_key_having`` runs)."""
+        if self.having is None or len(agg_specs) != 1 or len(self.agg_exprs) != 1:
+            return None
+        out_name, _, func = agg_specs[0]
+        ir = self.having._ir
+        if not (
+            func in _CODED_DISTINCT_AGGS
+            and isinstance(ir, Call)
+            and ir.function in _HAVING_OPS
+            and not ir.kwargs
+            and len(ir.args) == 2
+            and isinstance(ir.args[0], FieldRef)
+            and ir.args[0].name == out_name
+            and isinstance(ir.args[1], Literal)
+            and type(ir.args[1].value) is int
+            and abs(ir.args[1].value) < 2**62
+        ):
+            return None
+        return _HAVING_OPS[ir.function], ir.args[1].value
+
+    def _try_sorted_having(
+        self,
+        arrays: Any,
+        group_cols: Any,
+        agg_specs: Any,
+        rows: Any,
+        context: ExecutionContext,
+    ) -> ArrayDict | None:
+        """The result through ``_sorted_key_having``, or None."""
+        test = self._having_test(agg_specs)
+        if test is None or len(group_cols) != 1:
+            return None
+        out_name, in_col, _ = agg_specs[0]
+        got = _sorted_key_having(
+            arrays.get(group_cols[0]),
+            arrays.get(in_col),
+            rows,
+            test[0],
+            test[1],
+            with_counts=not self.keys_only,
+        )
+        if got is None:
+            return None
+        keys, counts = got
+        result: ArrayDict = {group_cols[0]: keys}
+        if counts is not None:
+            result[out_name] = counts
+        return _GroupsFiltered(self._place_group_keys(result, group_cols, context))
 
     def _execute(self, context: ExecutionContext) -> ArrayDict:
         # Extract group-by column names and aggregation specs early
@@ -2057,6 +2246,9 @@ class PhysicalHashAggregate(PhysicalPlan):
         if not all(isinstance(selected.get(c), np.ndarray) for c in relevant):
             return None
         rows = selected.rows
+        kept = self._try_sorted_having(selected, group_cols, agg_specs, rows, context)
+        if kept is not None:
+            return kept
         fast = _sorted_key_aggs(selected, group_cols, agg_specs, rows=rows)
         if fast is None:
             return None
@@ -2258,6 +2450,11 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         if backend == "numpy":
             # one sorted int key: fused, parallel per key range
+            kept = self._try_sorted_having(
+                input_arrays, group_cols, agg_specs, None, context
+            )
+            if kept is not None:
+                return kept
             fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
             if fast is not None:
                 values, reps = fast
@@ -3045,6 +3242,14 @@ class PhysicalHashAggregate(PhysicalPlan):
 
     @property
     def output_schema(self) -> Schema:
+        if self.keys_only:
+            outputs = {extract_output_name(e) for e in self.agg_exprs}
+            return dataclasses.replace(
+                self.schema,
+                fields={
+                    n: t for n, t in self.schema.fields.items() if n not in outputs
+                },
+            )
         return self.schema
 
     @property

@@ -327,3 +327,234 @@ class TestGatheredStringCodes:
     def test_not_a_string_column(self):
         idx = np.arange(3)
         assert pj.gathered_string_codes(pa.array([1, 2, 3]), idx) is None
+
+
+COMPARE = [np.less, np.less_equal, np.greater, np.greater_equal, np.equal, np.not_equal]
+
+
+def _plan_nodes(query):
+    from pandas.lazy.physical.planner import PhysicalPlanner
+
+    out = []
+    stack = [PhysicalPlanner().plan(query._get_optimized_plan())]
+    while stack:
+        node = stack.pop()
+        out.append(node)
+        stack.extend(node.children())
+    return out
+
+
+def _aggregates(query):
+    return [n for n in _plan_nodes(query) if isinstance(n, gb.PhysicalHashAggregate)]
+
+
+class TestGroupsKeptByDistinctCount:
+    """A filter on a distinct count runs inside the aggregate."""
+
+    @pytest.mark.parametrize("seed", range(24))
+    def test_kernel_matches_pandas(self, seed):
+        rng = np.random.default_rng(seed)
+        n = int(rng.integers(1, 3000))
+        # short runs, and runs past the pairwise limit of 32 rows
+        per_key = int(rng.choice([1, 3, 8, 60, 200]))
+        key = np.sort(rng.integers(0, max(1, n // per_key), n)).astype(np.int64)
+        vals = rng.integers(0, int(rng.integers(1, 50)), n).astype(np.int64)
+        rows = None
+        if seed % 2:
+            rows = np.flatnonzero(rng.random(n) < 0.6)
+            if not len(rows):
+                rows = np.array([0], dtype=np.intp)
+        op, bound = seed % 6, int(rng.integers(0, 6))
+        m_rows = n if rows is None else len(rows)
+        keys_out = np.empty(m_rows, dtype=np.int64)
+        counts_out = np.empty(m_rows, dtype=np.int64) if seed % 3 else None
+        m = lg.runs_nunique_keep_i8(
+            key, vals, rows, 0, m_rows, op, bound, keys_out, counts_out
+        )
+        frame = pd.DataFrame({"k": key, "v": vals})
+        if rows is not None:
+            frame = frame.iloc[rows]
+        counts = frame.groupby("k")["v"].nunique()
+        counts = counts[COMPARE[op](counts, bound)]
+        tm.assert_numpy_array_equal(keys_out[:m], counts.index.to_numpy())
+        if counts_out is not None:
+            tm.assert_numpy_array_equal(counts_out[:m], counts.to_numpy())
+
+    def test_kernel_row_range(self, rng):
+        key = np.repeat(np.arange(100, dtype=np.int64), 3)
+        vals = rng.integers(0, 2, 300).astype(np.int64)
+        out = np.empty(60, dtype=np.int64)
+        m = lg.runs_nunique_keep_i8(key, vals, None, 30, 90, 3, 1, out, None)
+        tm.assert_numpy_array_equal(out[:m], np.arange(10, 30, dtype=np.int64))
+
+    def test_kernel_refuses(self):
+        key = np.array([1, 1, 3, 2], dtype=np.int64)
+        out = np.empty(4, dtype=np.int64)
+        assert lg.runs_nunique_keep_i8(key, key, None, 0, 4, 2, 0, out, None) == -1
+        with pytest.raises(ValueError, match="comparison"):
+            lg.runs_nunique_keep_i8(key, key, None, 0, 4, 6, 0, out, None)
+        with pytest.raises(ValueError, match="outside"):
+            lg.runs_nunique_keep_i8(key, key, None, 0, 5, 2, 0, out, None)
+        with pytest.raises(ValueError, match="too short"):
+            lg.runs_nunique_keep_i8(key, key, None, 0, 4, 2, 0, out[:3], None)
+        with pytest.raises(ValueError, match="length"):
+            lg.runs_nunique_keep_i8(key, key[:3].copy(), None, 0, 4, 2, 0, out, None)
+
+    @pytest.mark.parametrize("seed", range(8))
+    def test_pieces_match_aggregate_then_filter(self, seed, monkeypatch):
+        rng = np.random.default_rng(seed)
+        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        n = int(rng.integers(50, 4000))
+        key = np.sort(rng.integers(0, max(2, n // 4), n)).astype(np.int64)
+        vals = rng.integers(0, 6, n).astype(np.int64)
+        rows = np.flatnonzero(rng.random(n) < 0.7) if seed % 2 else None
+        op, bound = seed % 6, int(rng.integers(1, 4))
+        arrays = {"k": key, "v": vals}
+        values, reps = gb._sorted_key_aggs(
+            arrays, ["k"], [("n", "v", "n_unique")], rows=rows
+        )
+        keep = COMPARE[op](values["n"], bound)
+        keys, counts = gb._sorted_key_having(key, vals, rows, op, bound, True)
+        tm.assert_numpy_array_equal(keys, key[reps][keep])
+        tm.assert_numpy_array_equal(counts, values["n"][keep])
+        only_keys, none = gb._sorted_key_having(key, vals, rows, op, bound, False)
+        assert none is None
+        tm.assert_numpy_array_equal(only_keys, keys)
+
+    def test_pieces_decline(self, rng, monkeypatch):
+        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        key = np.sort(rng.integers(0, 50, 400)).astype(np.int64)
+        vals = rng.integers(0, 5, 400).astype(np.int64)
+        having = gb._sorted_key_having
+        assert having(key, vals, None, 2, 1, True) is not None
+        assert having(rng.permutation(key), vals, None, 2, 1, True) is None
+        assert having(key.astype(np.int32), vals, None, 2, 1, True) is None
+        assert having(key, vals.astype(np.float64), None, 2, 1, True) is None
+        assert having(key, vals, np.arange(3, dtype=np.int32), 2, 1, True) is None
+        assert having(key, vals, np.empty(0, dtype=np.intp), 2, 1, True) is None
+
+    @staticmethod
+    def _frames(rng, sorted_key=True, n=3000):
+        order = rng.integers(0, 700, n)
+        line = pd.DataFrame(
+            {
+                "order": np.sort(order) if sorted_key else order,
+                "supp": rng.integers(0, 5, n),
+                "qty": rng.integers(1, 50, n),
+            }
+        )
+        supplier = pd.DataFrame({"supp": np.arange(5), "name": list("abcde")})
+        return line, supplier
+
+    def test_plan_moves_the_filter(self, rng):
+        c = pd.lazy.col
+        line, _ = self._frames(rng)
+        counts = line.lazy().group_by("order").agg(c("supp").n_unique().alias("n"))
+        (agg,) = _aggregates(counts.filter(c("n") > 1))
+        assert agg.having is not None and not agg.keys_only
+        # another aggregate, a float bound, a test on the key: left above
+        sums = line.lazy().group_by("order").agg(c("qty").sum().alias("n"))
+        for query in (
+            sums.filter(c("n") > 1),
+            counts.filter(c("n") > 1.5),
+            counts.filter(c("order") > 1),
+        ):
+            assert all(a.having is None for a in _aggregates(query))
+
+    def test_plan_drops_the_count_a_chain_does_not_read(self, rng):
+        c = pd.lazy.col
+        line, supplier = self._frames(rng)
+        lazy = line.lazy()
+        counts = lazy.group_by("order").agg(c("supp").n_unique().alias("n"))
+        joined = lazy.join(counts.filter(c("n") == 2), on="order").join(
+            supplier.lazy(), on="supp"
+        )
+        unread = joined.group_by("name").agg(c("order").count().alias("waits"))
+        read = joined.group_by("name").agg(c("n").sum().alias("waits"))
+        flags = {
+            name: [a.keys_only for a in _aggregates(q) if a.having is not None]
+            for name, q in (("unread", unread), ("read", read))
+        }
+        assert flags == {"unread": [True], "read": [False]}
+
+    @pytest.mark.parametrize("sorted_key", [True, False])
+    @pytest.mark.parametrize("pushed", [True, False])
+    @pytest.mark.parametrize("op", ["==", ">", "<=", "!="])
+    def test_query_matches_eager(self, rng, monkeypatch, sorted_key, pushed, op):
+        from pandas.lazy.physical import planner
+
+        monkeypatch.setattr(planner, "_GROUP_FILTERS", pushed)
+        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        c = pd.lazy.col
+        line, supplier = self._frames(rng, sorted_key)
+        test = {
+            "==": lambda n: n == 2,
+            ">": lambda n: n > 2,
+            "<=": lambda n: n <= 1,
+            "!=": lambda n: n != 3,
+        }[op]
+        lazy = line.lazy()
+        counts = lazy.group_by("order").agg(c("supp").n_unique().alias("n"))
+        kept = counts.filter(test(c("n")))
+        eager_counts = line.groupby("order", sort=False).agg(n=("supp", "nunique"))
+        eager_counts = eager_counts.reset_index()
+        eager_kept = eager_counts[test(eager_counts["n"])]
+
+        # the groups themselves, count included
+        got = kept.collect(use_physical_planner=True)
+        tm.assert_frame_equal(
+            got.sort_values("order", ignore_index=True),
+            eager_kept.sort_values("order", ignore_index=True),
+            check_dtype=False,
+        )
+        # as a side of a join chain that reads only the key
+        got = (
+            lazy.join(kept, on="order")
+            .join(supplier.lazy(), on="supp")
+            .group_by("name")
+            .agg(c("qty").sum().alias("total"))
+            .collect(use_physical_planner=True)
+        )
+        want = (
+            line.merge(eager_kept, on="order")
+            .merge(supplier, on="supp")
+            .groupby("name", as_index=False)
+            .agg(total=("qty", "sum"))
+        )
+        tm.assert_frame_equal(
+            got.sort_values("name", ignore_index=True), want, check_dtype=False
+        )
+
+    @pytest.mark.parametrize("dtype", ["int32", "float64", "string[pyarrow]"])
+    def test_other_value_types_filter_the_result(self, rng, monkeypatch, dtype):
+        # not the one-pass kernel's shape: the aggregate filters its result
+        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        c = pd.lazy.col
+        line, _ = self._frames(rng)
+        line["supp"] = line["supp"].astype("int64").astype(dtype)
+        query = (
+            line.lazy()
+            .group_by("order")
+            .agg(c("supp").n_unique().alias("n"))
+            .filter(c("n") >= 3)
+        )
+        assert [a.having is not None for a in _aggregates(query)] == [True]
+        got = query.collect(use_physical_planner=True)
+        want = line.groupby("order", as_index=False).agg(n=("supp", "nunique"))
+        want = want[want["n"] >= 3].reset_index(drop=True)
+        tm.assert_frame_equal(
+            got.sort_values("order", ignore_index=True), want, check_dtype=False
+        )
+
+    def test_keeps_nothing(self, rng, monkeypatch):
+        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        c = pd.lazy.col
+        line, _ = self._frames(rng)
+        got = (
+            line.lazy()
+            .group_by("order")
+            .agg(c("supp").n_unique().alias("n"))
+            .filter(c("n") > 99)
+            .collect(use_physical_planner=True)
+        )
+        assert list(got.columns) == ["order", "n"] and len(got) == 0
