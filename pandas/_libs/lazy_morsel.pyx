@@ -788,6 +788,52 @@ def slot_sums(
     return None if bad else out
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def slot_mins(
+    const Py_ssize_t[::1] comp,
+    const int64_t[::1] values,
+    const Py_ssize_t[::1] present,
+    Py_ssize_t total,
+):
+    """The smallest of ``values`` per slot of ``present``."""
+    cdef Py_ssize_t i, n = comp.shape[0], m = present.shape[0]
+    cdef int64_t* acc = <int64_t*>malloc(
+        (total if total > 0 else 1) * sizeof(int64_t)
+    )
+    cdef cnp.ndarray[int64_t, ndim=1] out
+    cdef PyThreadState* save
+    if acc == NULL:
+        raise MemoryError
+    out = np.empty(m, dtype=np.int64)
+    save = _release_long(n)
+    for i in range(m):
+        acc[present[i]] = INT64_MAX
+    for i in range(n):
+        if values[i] < acc[comp[i]]:
+            acc[comp[i]] = values[i]
+    for i in range(m):
+        out[i] = acc[present[i]]
+    _restore(save)
+    free(acc)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def is_ascending_i8(const int64_t[::1] a):
+    """True when no value of ``a`` is smaller than the one before it."""
+    cdef Py_ssize_t i, n = a.shape[0]
+    cdef bint ok = True
+    cdef PyThreadState* save = _release_long(n)
+    for i in range(1, n):
+        if a[i] < a[i - 1]:
+            ok = False
+            break
+    _restore(save)
+    return ok
+
+
 # ---------------------------------------------------------------------------
 # Putting a pipeline's output together (jointree._collect)
 # ---------------------------------------------------------------------------

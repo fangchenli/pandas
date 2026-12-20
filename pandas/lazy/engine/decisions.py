@@ -400,6 +400,10 @@ class DecisionLayer:
                         p.decisions.sink_decision = (
                             p.decisions.sink_decision or "join-chain"
                         ) + " -> order-free composition"
+                else:
+                    # the order is seen: the chain may still run in the
+                    # join engine's order and put its rows back
+                    sink.node.restore_order = True
                 continue
             if not (
                 isinstance(sink, NodeSink) and isinstance(sink.node, PhysicalHashJoin)

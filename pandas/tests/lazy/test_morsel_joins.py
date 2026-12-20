@@ -638,18 +638,15 @@ class TestJoinChains:
             _same_rows(lazy, fact.merge(da, on="a").merge(db, on="b"))
         assert not forced
 
-    def test_ordered_output_keeps_the_whole_column_chain(self, rng, forced):
+    def test_ordered_output_is_put_back_in_written_order(self, rng, forced):
         fact, da, db, _, _ = self._star(rng, n=300)
         lazy = fact.lazy().join(da.lazy(), on="a").join(db.lazy(), on="b")
         got = lazy.collect(use_physical_planner=True)
         eager = fact.merge(da, on="a").merge(db, on="b")
         tm.assert_frame_equal(got.reset_index(drop=True), eager, check_dtype=False)
-        assert not forced
+        assert forced
 
-    @pytest.mark.parametrize(
-        "seed", range(int(os.environ.get("LAZY_MORSEL_SEEDS", "40")))
-    )
-    def test_random_trees(self, seed, forced):
+    def _random_tree(self, seed):
         rng = np.random.default_rng(1000 + seed)
         n_tables = int(rng.integers(2, 6))
         sizes = [int(rng.choice([0, 3, 40, 300, 1500])) for _ in range(n_tables)]
@@ -690,7 +687,70 @@ class TestJoinChains:
                 lazy = lazy.join(lz, on=on)
                 eager = eager.merge(eg, on=on)
             joined |= set(frame.columns)
+        return lazy, eager
+
+    @pytest.mark.parametrize(
+        "seed", range(int(os.environ.get("LAZY_MORSEL_SEEDS", "40")))
+    )
+    def test_random_trees(self, seed, forced):
+        lazy, eager = self._random_tree(seed)
         _same_rows(lazy, eager)
+
+    def test_long_result_keeps_the_order_keeping_joins(self, rng, forced, monkeypatch):
+        # putting rows back pays only for a result much shorter than the
+        # table scanned: a few sampled runs of rows estimate its length
+        monkeypatch.setattr(jointree, "_PILOT_RUNS", 4)
+        monkeypatch.setattr(jointree, "_PILOT_RUN_ROWS", 16)
+        monkeypatch.setattr(jointree, "_RESTORE_MAX_ROWS", 0)
+        fact, da, db, _, _ = self._star(rng, n=3000)
+        lazy = da.lazy().join(fact.lazy(), on="a").join(db.lazy(), on="b")
+        eager = da.merge(fact, on="a").merge(db, on="b")
+        estimates = []
+        orig = jointree.TablePipeline.estimate_rows
+
+        def spy(self):
+            estimates.append((orig(self), self.n_rows))
+            return estimates[-1][0]
+
+        monkeypatch.setattr(jointree.TablePipeline, "estimate_rows", spy)
+        got = lazy.collect(use_physical_planner=True)
+        tm.assert_frame_equal(got, eager, check_dtype=False)
+        ((estimate, scanned),) = estimates
+        assert scanned == 3000
+        assert 0.5 * len(eager) < estimate < 1.5 * len(eager)
+        # only the children ran before the chain went back to its own joins
+        assert all(root.build_keys is not None for root in forced)
+
+        # a selective filter makes the result short: the join engine runs
+        short = (
+            da.lazy()
+            .join(fact.lazy().filter(col("c") == 3), on="a")
+            .join(db.lazy(), on="b")
+        )
+        monkeypatch.setattr(jointree, "_RESTORE_MAX_FRACTION", 0.2)
+        forced.clear()
+        got = short.collect(use_physical_planner=True)
+        want = da.merge(fact[fact["c"] == 3], on="a").merge(db, on="b")
+        tm.assert_frame_equal(got, want.reset_index(drop=True), check_dtype=False)
+        assert any(root.build_keys is None for root in forced)
+
+    @pytest.mark.parametrize("how", ["rank", "compare", "no_unique_check"])
+    @pytest.mark.parametrize(
+        "seed", range(int(os.environ.get("LAZY_MORSEL_SEEDS", "40")))
+    )
+    def test_random_trees_in_written_order(self, seed, how, forced, monkeypatch):
+        # nothing above the joins hides their order: the join engine runs
+        # them in its own and puts the rows back where eager has them
+        monkeypatch.setattr(jointree, "_RESTORE_SKIPS_FILTERED_FIRST_JOIN", False)
+        if how == "compare":
+            # as if the rank did not fit a number
+            monkeypatch.setattr(jointree, "_RANK_LIMIT", 1)
+        elif how == "no_unique_check":
+            monkeypatch.setattr(jointree, "_UNIQUE_CHECK_ROWS", 0)
+            monkeypatch.setattr(jointree, "_UNIQUE_CHECK_MAX_ROWS", 0)
+        lazy, eager = self._random_tree(seed)
+        got = lazy.collect(use_physical_planner=True)
+        tm.assert_frame_equal(got, eager.reset_index(drop=True), check_dtype=False)
 
 
 # ---------------------------------------------------------------------------
@@ -865,16 +925,28 @@ class TestProjectedChains:
         tm.assert_frame_equal(_sorted(got), _sorted(eager), check_dtype=False)
         assert len(projected) == 1
 
-    def test_ordered_output_is_not_projected_here(self, rng, forced, projected):
+    def test_ordered_output_is_projected_and_put_back(self, rng, forced, projected):
         fact, da, db = self._tables(rng, n=300)
         got = self._lazy(fact, da, db).collect(use_physical_planner=True)
         tm.assert_frame_equal(
             got.reset_index(drop=True), self._eager(fact, da, db), check_dtype=False
         )
-        assert not projected
+        assert projected
 
 
 class TestReduceSums:
+    def test_first_rank_per_group(self, rng):
+        from pandas.lazy.engine.morsel.project import reduce_sums
+
+        n = 1000
+        k = rng.integers(0, 9, n)
+        order = rng.permutation(n).astype(np.int64) * 3 + 5
+        keys, _, first = reduce_sums([k], [rng.random(n)], n, order=order)
+        expected = pd.Series(order).groupby(k).min()
+        assert keys[0].tolist() == expected.index.tolist()
+        assert first.dtype == np.int64
+        assert first.tolist() == expected.tolist()
+
     @pytest.mark.parametrize(
         "dtype", ["i8", "i4", "i2", "i1", "u4", "u1", "M8[ns]", "m8[s]", "bool"]
     )
@@ -885,7 +957,8 @@ class TestReduceSums:
         k1 = rng.integers(0, 2 if dtype == "bool" else 7, n).astype(dtype)
         k2 = rng.integers(-3, 4, n)
         v1, v2 = rng.random(n), rng.random(n) - 0.5
-        keys, sums = reduce_sums([k1, k2], [v1, v2], n)
+        keys, sums, first = reduce_sums([k1, k2], [v1, v2], n)
+        assert first is None
         assert keys[0].dtype == k1.dtype and keys[1].dtype == k2.dtype
         got = pd.DataFrame({"a": keys[0], "b": keys[1], "s": sums[0], "t": sums[1]})
         want = (
@@ -900,7 +973,7 @@ class TestReduceSums:
 
         k = rng.integers(0, 3, 500)
         v = rng.random(500) * 10.0 ** rng.integers(-8, 8, 500)
-        _, sums = reduce_sums([k], [v], 500)
+        _, sums, _ = reduce_sums([k], [v], 500)
         want = [0.0, 0.0, 0.0]
         for key, value in zip(k.tolist(), v.tolist(), strict=True):
             want[key] += value  # plain left-to-right addition
@@ -929,7 +1002,7 @@ class TestReduceSums:
         assert reduce_sums([nat], [v], n) is None
         inf_only = v.copy()
         inf_only[0] = np.inf
-        keys, sums = reduce_sums([k], [inf_only], n)
+        keys, sums, _ = reduce_sums([k], [inf_only], n)
         assert np.isinf(sums[0][k[0]])
 
 
@@ -942,8 +1015,8 @@ class TestPartialAggregates:
         calls = []
         orig = jointree.reduce_sums
 
-        def spy(keys, values, n):
-            out = orig(keys, values, n)
+        def spy(keys, values, n, **kwargs):
+            out = orig(keys, values, n, **kwargs)
             calls.append((n, None if out is None else len(out[0][0])))
             return out
 
@@ -1020,6 +1093,51 @@ class TestPartialAggregates:
         assert reduced
         if morsel >= 1000:
             assert all(out is not None and out < n for n, out in reduced)
+
+    @pytest.mark.parametrize("morsel", [2, 37, 1000, 100_000])
+    @pytest.mark.parametrize("how", ["rank", "compare"])
+    def test_group_order_is_eagers(
+        self, rng, forced, reduced, monkeypatch, morsel, how
+    ):
+        # the small table first: the join engine starts from the large one,
+        # and the aggregate above must still meet its groups in eager's
+        # order (each reduced row carries its group's first rank)
+        monkeypatch.setattr(jointree, "get_morsel_size", lambda: morsel)
+        if how == "compare":
+            monkeypatch.setattr(jointree, "_RANK_LIMIT", 1)
+        fact, da, db = self._tables(rng)
+        da = pd.concat([da, da.iloc[:20]], ignore_index=True)  # fan-out
+        select = [
+            col("grp"),
+            col("day").dt.year.alias("year"),
+            (col("price") * (1 - col("disc"))).alias("amount"),
+        ]
+        lazy = (
+            da.lazy()
+            .join(fact.lazy(), on="a")
+            .join(db.lazy(), on="b")
+            .select(*select)
+            .group_by("grp", "year")
+            .agg(col("amount").sum().alias("total"))
+        )
+        joined = da.merge(fact, on="a").merge(db, on="b")
+        joined["year"] = joined["day"].dt.year
+        joined["amount"] = joined["price"] * (1 - joined["disc"])
+        eager = joined.groupby(["grp", "year"], sort=False, as_index=False).agg(
+            total=("amount", "sum")
+        )
+        got = lazy.collect(use_physical_planner=True)
+        tm.assert_frame_equal(got, eager, check_dtype=False)
+        tm.assert_frame_equal(
+            lazy.head(3).collect(use_physical_planner=True),
+            eager.head(3),
+            check_dtype=False,
+        )
+        assert forced
+        if how == "rank":
+            assert reduced
+        else:
+            assert not reduced  # no single number for a reduced row to carry
 
     def test_string_key(self, rng, forced, reduced, monkeypatch):
         from pandas.lazy.physical import (

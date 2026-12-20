@@ -589,10 +589,36 @@ class TablePipeline(MorselPipeline):
         # the projection's only reader is a sums-only aggregate
         self.partial: tuple | None = None
         self.projected: dict | None = None
+        # (bases, radices): each row's place in the row order of the joins
+        # as written is the number these bases' row indices spell in the
+        # mixed radix; the reduced rows of ``partial`` carry it (_ROW_RANK)
+        self.rank: tuple | None = None
+        # the children were run ahead of this pipeline (run_chain)
+        self.children_done = False
 
     @property
     def deps(self):  # type: ignore[override]
+        if self.children_done:
+            return ()
         return tuple(e.child for e in self.edges)
+
+    def estimate_rows(self) -> int:
+        """About how many rows this pipeline will give, from a few short
+        runs of rows spread over the table (its children are built)."""
+        n = self.n_rows
+        if n <= _PILOT_RUNS * _PILOT_RUN_ROWS:
+            return n
+        st = self.new_state()
+        project, self.project = self.project, None
+        try:
+            step = n // _PILOT_RUNS
+            for i in range(_PILOT_RUNS):
+                lo = i * step
+                self.run_morsel(st, i, lo, lo + _PILOT_RUN_ROWS)
+        finally:
+            self.project = project
+        kept = sum((p[2] - p[1]) if p[3] is None else len(p[3]) for p in st.pieces)
+        return int(kept * (n / (_PILOT_RUNS * _PILOT_RUN_ROWS)))
 
     def new_state(self) -> _State:
         return _State(self.morsel_size)
@@ -820,12 +846,15 @@ class TablePipeline(MorselPipeline):
                 local[name] = arr.take(pa.array(idx))
         result = plan.evaluate(local, total)
         partial = self.partial
+        ranked = partial is not None and self.rank is not None
         if partial is not None:
             # the aggregate above reads only its keys and summed columns
             result = {
                 name: result[name] if source is None else local[source]
                 for name, source in partial[1]
             }
+            if ranked:
+                result[_ROW_RANK] = self._ranks(pending, total)
         elif len(pending) == 1:
             out.append((pending[0][0], result))
             return
@@ -838,14 +867,33 @@ class TablePipeline(MorselPipeline):
             if partial is not None:
                 spec = partial[0]
                 reduced = reduce_sums(
-                    [share[k] for k in spec.keys], [share[v] for v in spec.sums], n
+                    [share[k] for k in spec.keys],
+                    [share[v] for v in spec.sums],
+                    n,
+                    order=share[_ROW_RANK] if ranked else None,
                 )
                 if reduced is not None:
                     share = dict(
                         zip(spec.keys + spec.sums, reduced[0] + reduced[1], strict=True)
                     )
+                    if ranked:
+                        # a group's rows stand where its first row stood
+                        share[_ROW_RANK] = reduced[2]
             out.append((seq, share))
             start += n
+
+    def _ranks(self, pending: list, total: int) -> np.ndarray:
+        """The rank (see ``rank``) of each live row of ``pending``."""
+        bases, radices = self.rank
+        rank = np.zeros(total, dtype=np.int64)
+        for base, radix in zip(bases, radices, strict=True):
+            rows = self._pending_rows(base, pending)
+            if isinstance(rows, slice):
+                rows = np.arange(rows.start, rows.stop, dtype=np.int64)
+            if radix != 1:
+                rank *= radix
+            rank += rows
+        return rank
 
     def _pending_rows(self, base: int, pending: list):
         """The rows of ``base`` behind the live rows of ``pending``'s
@@ -883,6 +931,8 @@ class TablePipeline(MorselPipeline):
                     name: result[name] if source is None else local[source]
                     for name, source in self.partial[1]
                 }
+                if self.rank is not None:
+                    result[_ROW_RANK] = np.empty(0, dtype=np.int64)
             done = [(0, result)]
         self.projected = projected = {}
 
@@ -892,6 +942,8 @@ class TablePipeline(MorselPipeline):
         names = plan.computed
         if self.partial is not None:
             names = [name for name, _ in self.partial[1]]
+            if self.rank is not None:
+                names.append(_ROW_RANK)
         return [lambda name=name: column(name) for name in names]
 
     def _build(self, whole: bool, pieces: list, cols) -> None:
@@ -1016,6 +1068,127 @@ def plan_chain(steps, base_arrays: list) -> tuple | None:
     return datas, col_map, links, root
 
 
+# The reduced rows' rank column (not a name a frame's column can have).
+_ROW_RANK = "\0rank"
+
+# Restoring the written order: a base found to hold each of its join keys
+# once is left out of the rank (its row follows from an earlier base's).
+# The check is made for bases up to _UNIQUE_CHECK_ROWS rows, and for larger
+# ones (up to _UNIQUE_CHECK_MAX_ROWS) only when the rank would not fit.
+_UNIQUE_CHECK_ROWS = 65_536
+_UNIQUE_CHECK_MAX_ROWS = 2_000_000
+_RANK_LIMIT = 2**62
+_RESTORE_SKIPS_FILTERED_FIRST_JOIN = True
+# Putting rows back costs a sort of the result and scattered gathers after
+# it (about 50 ns a row), which the join engine earns only on a result much
+# shorter than the table it scans: 571K rows out of 6M lost 5 ms to the
+# order-keeping joins, 6M out of 6M 80 ms; TPC-H q2's 159K out of 800K won
+# 9 ms. The result's length is estimated from _PILOT_RUNS runs of
+# _PILOT_RUN_ROWS rows before the scan starts.
+_RESTORE_MAX_ROWS = 250_000
+_RESTORE_MAX_FRACTION = 1 / 16
+_PILOT_RUNS = 32
+_PILOT_RUN_ROWS = 256
+
+
+def _keys_unique(keys: list) -> bool:
+    from pandas import (
+        Index,
+        MultiIndex,
+    )
+
+    if len(keys) == 1:
+        return bool(Index(keys[0]).is_unique)
+    return bool(MultiIndex.from_arrays(keys).is_unique)
+
+
+def _rank_plan(sizes: list[int], links: list) -> tuple[list[int], list[int] | None]:
+    """How to number the result's rows in the order the joins as written
+    give them (eager's): ``(bases, radices)``. That order is the bases'
+    row indices compared base by base, in the order the bases are joined:
+    an inner join keeps its left side's order and gives each left row its
+    matches in the right side's order. A base whose join keys are unique
+    adds nothing (one match, fixed by the earlier base it joins to).
+    ``radices`` is None when the mixed-radix number does not fit an int64:
+    the rows are then ordered by comparing the index columns themselves."""
+    unique: dict[int, bool] = {}
+
+    def is_unique(i: int) -> bool:
+        if i not in unique:
+            unique[i] = _keys_unique(links[i - 1][2])
+        return unique[i]
+
+    def product(bases) -> int:
+        total = 1
+        for b in bases:
+            total *= sizes[b]
+        return total
+
+    bases = [0] + [
+        i
+        for i in range(1, len(sizes))
+        if not (sizes[i] <= _UNIQUE_CHECK_ROWS and is_unique(i))
+    ]
+    if product(bases) >= _RANK_LIMIT:
+        for i in sorted(bases[1:], key=sizes.__getitem__):
+            if sizes[i] > _UNIQUE_CHECK_MAX_ROWS:
+                break
+            if is_unique(i):
+                bases.remove(i)
+                if product(bases) < _RANK_LIMIT:
+                    break
+    if product(bases) >= _RANK_LIMIT:
+        return bases, None
+    return bases, [sizes[b] for b in bases]
+
+
+def _restore_order(top: TablePipeline, bases, radices, reduced: bool) -> None:
+    """Put ``top``'s result (row indices and projected columns) in the
+    order of the joins as written."""
+    if reduced:
+        rank = top.projected.pop(_ROW_RANK)
+        n = len(rank)
+    else:
+        n = top.n_out
+        columns = []
+        for b in bases:
+            idx = top.indices[b]
+            if idx is None:
+                idx = np.arange(n, dtype=np.int64)
+            columns.append(idx)
+        if radices is None:
+            rank = None
+        else:
+            rank = np.zeros(n, dtype=np.int64)
+            for idx, radix in zip(columns, radices, strict=True):
+                if radix != 1:
+                    rank *= radix
+                rank += idx
+    if n < 2:
+        return
+    if rank is None:
+        order = np.lexsort(columns[::-1])
+        if lm.is_ascending_i8(np.ascontiguousarray(order, dtype=np.int64)):
+            return
+    else:
+        if lm.is_ascending_i8(rank):
+            return
+        from pandas.lazy.backends.numpy.core import _argsort
+
+        order = _argsort(rank)  # radix sort for a long result
+    for b, idx in top.indices.items():
+        top.indices[b] = order if idx is None else idx.take(order)
+    if top.projected is not None:
+        taken = None
+        for name, arr in top.projected.items():
+            if isinstance(arr, np.ndarray):
+                top.projected[name] = arr.take(order)
+            else:
+                if taken is None:
+                    taken = pa.array(order)
+                top.projected[name] = arr.take(taken)
+
+
 def _source(arrays) -> tuple[np.ndarray | None, list]:
     """A base's row selection as ``(rows resolved up front, tests to run
     per morsel)``."""
@@ -1056,12 +1229,14 @@ def run_chain(
     partial=None,
     coded=(),
     encode=None,
+    restore: bool = False,
 ) -> tuple[Any, bool, Any] | None:
     """The chain's result as ``(composite, prefiltered, projected)``; None
     when the chain has to run whole-column. The composite is a
     ``_CompositeJoin`` in no particular row order; ``prefiltered`` says
     whether ``prefilter`` (a row-wise predicate over the joined columns)
-    was applied.
+    was applied. With ``restore`` the rows are in the order the joins as
+    written give them (eager's).
 
     ``names``: the only columns the caller will read (None: all). The
     composite then holds just the bases that own one.
@@ -1087,6 +1262,24 @@ def run_chain(
     if planned is None:
         return None
     datas, col_map, links, root = planned
+    rank_bases: list[int] = []
+    radices: list[int] | None = None
+    if restore and root == 0 and _RESTORE_SKIPS_FILTERED_FIRST_JOIN:
+        from pandas.lazy.physical.join import SelectedArrays
+
+        if isinstance(base_arrays[1], SelectedArrays):
+            # the written order starts at the largest table and its first
+            # join is to a filtered one: the order-keeping joins shrink
+            # the large table in that one step, measured faster than the
+            # morsels' probes (TPC-H q17, q20)
+            return None
+    if restore:
+        rank_bases, radices = _rank_plan(
+            [len(next(iter(dict.values(d)))) for d in datas], links
+        )
+        if radices is None:
+            # no single number per row for the reduced rows to carry
+            partial = None
 
     post = None
     if prefilter is not None:
@@ -1163,6 +1356,10 @@ def run_chain(
 
     top = pipelines[root]
     top.post = post
+    names_wanted = wanted
+    if restore and wanted is not None and reduce is None:
+        # the row indices the order is restored from
+        wanted = wanted | set(rank_bases)
     carried = wanted
     if plan is not None:
         inputs = [(c, datas[col_map[c]][c], col_map[c]) for c in plan.inputs]
@@ -1173,15 +1370,31 @@ def run_chain(
             # a morsel reaches the inputs through its build-row vectors;
             # the result still reports only the wanted bases
             carried = carried | {b for _, _, b in inputs}
+    if restore and reduce is not None:
+        top.rank = (rank_bases, radices)
+        if carried is not None:
+            carried = carried | set(rank_bases)
     _mark_carried(top, carried)
     top.wanted = wanted
     try:
+        if restore:
+            for edge in top.edges:
+                run_pipelines(edge.child)
+            top.children_done = True
+            if top.estimate_rows() > max(
+                _RESTORE_MAX_ROWS, top.n_rows * _RESTORE_MAX_FRACTION
+            ):
+                return None
         run_pipelines(top)
     except Ineligible:
         return None
     finally:
         top.release()
+    if restore:
+        _restore_order(top, rank_bases, radices, reduce is not None)
     keep = sorted(range(len(datas)) if wanted is None else wanted)
+    if restore and reduce is None and names_wanted is not None:
+        keep = sorted(names_wanted)
     place = {b: i for i, b in enumerate(keep)}
     comp = _CompositeJoin(
         [datas[b] for b in keep],

@@ -1903,6 +1903,11 @@ class PhysicalHashJoin(PhysicalPlan):
         return True
 
 
+# Switch for the morsel join engine on chains whose row order is seen
+# (``PhysicalJoinChain.restore_order``).
+_RESTORE_ORDER = True
+
+
 @dataclass
 class PhysicalJoinChain(PhysicalPlan):
     """Late-materialization chain of inner joins (one breaker, N base inputs).
@@ -1933,6 +1938,10 @@ class PhysicalJoinChain(PhysicalPlan):
     # the big base - the difference between losing and winning on full-hit
     # chains (measured: q18 1.83x loss order-preserving -> win order-free).
     order_free: bool = False
+    # The row order is seen downstream: the morsel join engine may still
+    # run the chain in its own order and put the rows back in the order
+    # of the joins as written (set by engine/decisions.py).
+    restore_order: bool = False
     # Columns left ungathered for an aggregate that only needs them at each
     # group's first row (its dependent keys): published to the context as
     # (base array, row indices) instead of gathered for every output row.
@@ -1998,7 +2007,13 @@ class PhysicalJoinChain(PhysicalPlan):
         acc: ArrayDict | None = None
         first = base_arrays[0]
         comp: _CompositeJoin | None = None
-        if compose_ok and self.order_free and self.steps and _morsel_pipelines():
+        restore = self.restore_order and not self.order_free and _RESTORE_ORDER
+        if (
+            compose_ok
+            and (self.order_free or restore)
+            and self.steps
+            and _morsel_pipelines()
+        ):
             from pandas.lazy.engine.morsel.jointree import run_chain
 
             names = None
@@ -2015,6 +2030,7 @@ class PhysicalJoinChain(PhysicalPlan):
                 partial=self.partial,
                 coded=self.coded,
                 encode=string_codes,
+                restore=restore,
             )
             if ran is not None:
                 comp, prefiltered, projected = ran

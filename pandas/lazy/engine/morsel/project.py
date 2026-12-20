@@ -268,9 +268,11 @@ def partial_sums(aggregate) -> PartialSums | None:
 _PARTIAL_SLOTS_PER_ROW = 4
 
 
-def reduce_sums(keys: list, values: list, n: int) -> tuple[list, list] | None:
-    """One row per group of ``n`` rows: ``(keys, sums)``, groups in key
-    order. None when the rows are better handed on as they are: keys that
+def reduce_sums(keys: list, values: list, n: int, order=None) -> tuple | None:
+    """One row per group of ``n`` rows: ``(keys, sums, first)``, groups in
+    key order; ``first`` is each group's smallest value of ``order`` (the
+    rows' int64 ranks in the result's row order), None without it. The
+    whole result is None when the rows are better handed on as they are: keys that
     are not integer-like NumPy columns or too spread out to address
     directly, values that are not float64, too many groups, or a sum that
     is not a number (the aggregate skips missing values row by row, which
@@ -325,4 +327,7 @@ def reduce_sums(keys: list, values: list, n: int) -> tuple[list, list] | None:
         else:
             key = key.astype(a.dtype, copy=False)
         out_keys[i] = key
-    return out_keys, sums
+    first = None
+    if order is not None:
+        first = lm.slot_mins(comp, order, present, total)
+    return out_keys, sums, first

@@ -466,6 +466,17 @@ pandas, nothing sorted before the comparison).
   that ends the query place tied rows freely. The logical join reordering
   uses the same rule and additionally refuses aggregates and expressions
   that read row order (`first`, `shift`).
+- **A join whose order is seen can still run in the join engine**
+  (`PhysicalJoinChain.restore_order`, `jointree._rank_plan` /
+  `_restore_order`). The engine numbers every result row by its place in
+  the order of the joins as written (the bases' row indices as one
+  mixed-radix int64) and sorts the result's index columns by it before
+  the columns are gathered; rows reduced per morsel for a sums-only
+  aggregate carry their group's smallest number. Gates, both measured:
+  not when the written order already starts at the largest table and its
+  first join is to a filtered table, and not when a sampled estimate
+  says the result is long (over 250K rows and over a sixteenth of the
+  scanned table).
 - **Group order in the fused aggregate.** The kernel records the first
   kept row of every group; chunks merge by minimum and the groups are
   emitted in that order, whatever the key's storage.

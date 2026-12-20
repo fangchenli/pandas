@@ -6,37 +6,37 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 23.0 | 50.0 | 64.6 | 60.6 |
-| q2 | 24.9 | 35.8 | 12.0 | 20.4 |
-| q3 | 40.3 | 35.0 | 30.2 | 33.3 |
-| q4 | 23.8 | 18.3 | 22.8 | 31.7 |
-| q5 | 66.6 | 37.2 | 25.7 | 26.4 |
-| q6 | 6.7 | 7.2 | 9.9 | 15.5 |
-| q7 | 23.1 | 60.9 | 25.3 | 34.9 |
-| q8 | 20.6 | 27.9 | 27.3 | 26.3 |
-| q9 | 41.4 | 75.8 | 78.6 | 60.4 |
-| q10 | 31.8 | 46.6 | 59.1 | 104.5 |
-| q11 | 11.3 | 8.9 | 6.1 | 4.5 |
-| q12 | 25.5 | 27.7 | 21.4 | 50.8 |
-| q13 | 23.7 | 51.2 | 50.1 | 31.4 |
-| q14 | 10.2 | 7.6 | 16.3 | 13.5 |
-| q15 | 11.3 | 8.1 | 10.1 | 17.4 |
-| q16 | 13.3 | 11.5 | 24.5 | 18.9 |
-| q17 | 11.9 | 64.6 | 20.2 | 31.4 |
-| q18 | 74.1 | 74.2 | 54.8 | 51.4 |
-| q19 | 14.8 | 32.2 | 33.3 | 44.9 |
-| q20 | 15.3 | 31.4 | 23.5 | 53.9 |
-| q21 | 75.8 | 299.8 | 71.7 | 105.9 |
-| q22 | 15.8 | 20.2 | 25.7 | 9.7 |
+| q1 | 26.2 | 43.5 | 55.6 | 50.3 |
+| q2 | 17.8 | 27.7 | 10.3 | 20.4 |
+| q3 | 23.7 | 27.7 | 25.9 | 28.1 |
+| q4 | 20.5 | 17.5 | 20.7 | 28.0 |
+| q5 | 37.3 | 37.9 | 25.4 | 26.7 |
+| q6 | 6.3 | 6.7 | 9.9 | 16.8 |
+| q7 | 24.7 | 61.5 | 28.6 | 38.0 |
+| q8 | 18.5 | 25.4 | 26.4 | 26.5 |
+| q9 | 42.4 | 63.0 | 79.9 | 51.6 |
+| q10 | 40.6 | 36.8 | 67.4 | 87.4 |
+| q11 | 9.7 | 12.2 | 6.1 | 5.4 |
+| q12 | 26.9 | 30.0 | 23.5 | 50.2 |
+| q13 | 23.2 | 42.7 | 51.4 | 35.7 |
+| q14 | 12.0 | 10.0 | 23.2 | 15.6 |
+| q15 | 15.0 | 11.1 | 13.2 | 21.1 |
+| q16 | 18.5 | 15.0 | 29.9 | 25.4 |
+| q17 | 14.6 | 63.4 | 25.0 | 33.9 |
+| q18 | 37.5 | 75.5 | 56.4 | 58.2 |
+| q19 | 19.2 | 37.1 | 37.4 | 48.7 |
+| q20 | 18.9 | 28.9 | 24.7 | 60.5 |
+| q21 | 78.6 | 257.4 | 59.4 | 97.3 |
+| q22 | 17.2 | 25.7 | 29.0 | 8.7 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 605.2 | 22.1 | 1.00x |
-| Polars | 1032.3 | 30.6 | 0.72x |
-| DuckDB | 713.4 | 26.4 | 0.84x |
-| GooseDB | 847.8 | 30.3 | 0.73x |
+| lazy pandas | 549.3 | 21.6 | 1.00x |
+| Polars | 956.6 | 30.6 | 0.71x |
+| DuckDB | 729.4 | 27.5 | 0.78x |
+| GooseDB | 834.5 | 31.0 | 0.70x |
 
 
 ## Notes
@@ -532,9 +532,41 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
   value) and q2, q20 lost the order-free join engine and run the
   order-preserving joins again: q3 about 25 -> 40 ms, q5 35 -> 67,
   q18 45 -> 74 in this table, q10 within noise. `collect(order="relaxed")`
-  still takes the fast path for them. Getting it back under the default
-  contract needs the order-free engine to carry each row's position in
-  eager's order (not built).
+  still takes the fast path for them. The next entry gets it back
+  under the default contract.
+- The join engine on chains whose order is seen (549 / 21.6 ms against
+  Polars 957 / 30.6 and DuckDB 729 / 27.5): such a chain runs in the
+  morsel join engine's own order and its rows are then put back where
+  the joins as written have them (`PhysicalJoinChain.restore_order`).
+  Eager's order is the bases' row indices compared base by base (an
+  inner join keeps its left side's order and gives each left row its
+  matches in the right side's order), so each row gets that tuple as one
+  mixed-radix int64, the rank; a base whose join keys are unique is left
+  out (its row follows from an earlier base's). The result's index
+  columns are sorted by rank before anything is gathered. Rows a morsel
+  reduced to one per group for a sums-only aggregate carry the group's
+  smallest rank (`slot_mins`), so the aggregate still meets its groups in
+  eager's order. A rank that does not fit 62 bits falls back to comparing
+  the index columns, without the per-morsel reduction.
+  - Alternating in one process, on / off: q5 39.5 / 81.3 ms median, q18
+    33.5 / 78.5, q3 25.8 / 36.8, q2 22.2 / 29.0, q10 31.7 / 35.1, q11
+    9.3 / 11.7.
+  - Where it does not pay, measured: q17 and q20 (the written order
+    starts at the largest table and its first join is to a filtered one;
+    the order-keeping joins shrink the large table in that one step:
+    22.6 vs 15.9 and 21.5 vs 18.5 before the gate), and long results
+    (the sort and the scattered gathers after it cost about 50 ns a row:
+    6M rows out of 6M 746 vs 460 ms with NumPy's sort, 515 vs 430 with
+    the radix sort; 571K out of 6M 64 vs 58). So the chain keeps the old
+    joins in the first case, and in the second a pilot (32 runs of 256
+    rows, 0.2 ms, 592K estimated for 571K) decides before the scan: the
+    engine runs when the estimate is at most 250K rows or a sixteenth of
+    the scanned table. The pilot needs the children built, so a chain
+    that goes back to the old joins has paid for them (5-7 ms of 60 in
+    the 571K case, about 35 of 450 in the 6M one).
+  - Checked against pandas in exact row order: 4,500 random join trees
+    (rank, index comparison, no uniqueness check), the semantic matrix,
+    the lazy suite (5,389), 1,500 differential seeds.
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k
