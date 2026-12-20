@@ -285,3 +285,100 @@ no clear gain. The page-fault and serial-section samplers inflate q21 to
   10 ms on one core. q3: key factorize 11 ms. q2, q11, q15, q22: small
   queries where fixed costs dominate.
 - One compiled call per morsel, as its own project.
+
+## q21, q16, q12, q3 round (2026-12-20, after the gaps round)
+
+Measured on a fourth rented machine of the same type (Threadripper 7960X,
+16 vCPUs = 8 cores with two hardware threads each). Compare within this
+section only.
+
+**This host needed `NUMPY_MADVISE_HUGEPAGE=0`.** Its memory was fragmented
+(`compact_stall` in `/proc/vmstat` near 2 million), so NumPy's huge-page
+advice made the kernel compact memory inside the page fault: q21 took
+16-18 s of system time and 2.5 s of wall time per run with the advice on,
+280 ms with it off. Every number below was taken with it off, for all
+engines. On a healthy host the advice is still worth keeping (see the gaps
+round). Page faults stay costly here even so: a query's time moves with
+whether its buffers come back from the allocator already mapped (q16
+54 or 97 ms in one session, by the queries run before it), so before and
+after were run in the same query order.
+
+### Lazy pandas alone, before (`60a30598b9`) and after (`5782718669`)
+
+Best / median of 7 runs, ms, all 22 queries in order.
+
+| | 8 threads before | after | 16 threads before | after |
+|---|---:|---:|---:|---:|
+| total, 22 queries (best) | 1814 | 1646 | 1723 | 1567 |
+| q16 | 103 / 108 | 45 / 47 | 104 / 105 | 52 / 53 |
+| q12 | 101 / 113 | 62 / 62 | 97 / 99 | 59 / 61 |
+| q21 | 278 / 296 | 220 / 238 | 245 / 275 | 189 / 204 |
+| q21 page faults | 494,566 | 422,073 | 444,431 | 288,785 |
+| q3 | 111 / 116 | 108 / 112 | 98 / 105 | 99 / 104 |
+| q18 | 129 / 133 | 124 / 130 | 100 / 117 | 92 / 97 |
+
+No query moved the other way by more than this host's run-to-run spread
+(q1, untouched, read 72 and 90 ms at 8 threads in the two runs).
+
+### Four engines at `5782718669` (best of 3, 22/22 valid)
+
+| engine | 8 threads total | geomean | 16 threads total | geomean |
+|---|---:|---:|---:|---:|
+| lazy pandas | 1732.6 | 67.4 | 1731.0 | 67.7 |
+| Polars | 4294.6 | 117.6 | 3529.4 | 97.6 |
+| DuckDB | 2228.4 | 78.4 | 1705.1 | 61.5 |
+| GooseDB | 4399.4 | 139.1 | 3689.1 | 123.8 |
+
+Per query at 16 threads, lazy pandas / DuckDB: q21 216 / 138, q16 52 / 56,
+q12 61 / 60, q3 98 / 74; at 8 threads q21 239 / 194, q16 50 / 64,
+q12 65 / 83, q3 109 / 89. Still behind DuckDB at 16 threads beyond those:
+q2 87 / 17, q4 93 / 57, q5 102 / 63, q15 55 / 31, q11 22 / 11.
+
+### What changed
+
+1. **q16** ran 96% of its time on one core, 57 of 108 ms sorting 1.2M
+   (group, value) pairs to count distinct suppliers. Each thread now
+   counts the groups whose id hashes to it in a hash set of its own
+   (`pairs_nunique_part`), so no two threads write the same group. The
+   gathers after its join (two index arrays, the group-key codes, the
+   plain columns) go out as one batch of row pieces, and a string key with
+   one-byte codes is gathered as bytes and widened after, not widened for
+   every row of `part` first.
+2. **q12** joined 15M orders to 311K kept lineitems by marking the
+   lineitem keys in a byte table over the 60M-wide key range (26 ms, most
+   of it faulting the table in) and probing the hits (18 ms), all on one
+   core. When the much larger side's keys are strictly increasing, as a
+   primary key usually is, each key of the small side is now looked up by
+   binary search across the threads (`_sorted_unique_join`). Its two date
+   comparisons on the rows the range test kept run in one kernel that
+   reads both values in place (`compare_keep_rows`), where gathering both
+   columns, comparing and indexing took 12 ms on one core.
+3. **q21**: the membership table over 7.3M order keys is cleared and
+   marked by slot range across the workers (20 ms on one thread before).
+   The two sorted-key aggregates (15M groups each) find their runs first
+   and then write group rows and distinct counts straight into the
+   outputs; the run sizes are made only for `count` and `mean`. Before,
+   every piece returned its arrays and a second pass copied them
+   together: 64 bytes of fresh memory per group, now 24.
+4. **q3**: the group codes of 305K joined rows (wide-range order keys)
+   came from `pd.factorize` on one core, 14 ms. Each thread now hashes the
+   keys of its own part and a prefix count over the first appearances
+   gives the codes in pandas' order (`_parallel_factorize`). The query's
+   one-core share fell from 27% to 17% of its wall time; the time itself
+   did not move, the join chain is what is left.
+
+Tried and dropped: running every single join through the morsel join
+chain (q12 at SF-1 22 to 36 ms: it loses the fused join-aggregate paths);
+a pre-sized serial factorize kernel (no faster than pandas' own); glibc's
+`MALLOC_MMAP_THRESHOLD_` / `MALLOC_TRIM_THRESHOLD_` (steadies q16 at
+about 52 ms, does nothing for q21, whose arrays are above the 32 MB cap).
+
+### Still open
+
+- q21 (216 vs DuckDB 138 at 16 threads) still maps about 1.2 GB of fresh
+  arrays per run: the 38M kept rows of the late-lineitem filter (300 MB)
+  and the outputs of two 15M-group aggregates that only feed a filter on
+  the distinct count. A semi / anti-join form of those aggregates, or a
+  pool for large buffers, is the next step; both are larger changes.
+- q3 (98 vs 74): the join chain. q2, q4, q5, q15, q11 as listed above.
+- One compiled call per morsel, as its own project.
