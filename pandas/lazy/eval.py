@@ -15,6 +15,8 @@ from typing import (
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas import (
         DataFrame,
         Series,
@@ -147,437 +149,11 @@ class Evaluator:
 
     def _evaluate_call(self, node) -> Any:
         """Evaluate a Call node."""
-
-        func = node.function
         args = [self.evaluate(arg) for arg in node.args]
-
-        # Arithmetic operations
-        if func == "add":
-            return args[0] + args[1]
-        elif func == "subtract":
-            return args[0] - args[1]
-        elif func == "multiply":
-            return args[0] * args[1]
-        elif func == "divide":
-            return args[0] / args[1]
-        elif func == "floor_divide":
-            return args[0] // args[1]
-        elif func == "modulo":
-            return args[0] % args[1]
-        elif func == "power":
-            return args[0] ** args[1]
-
-        # Unary operations
-        elif func == "negate":
-            return -args[0]
-        elif func == "abs":
-            return np.abs(args[0])
-
-        # Comparison operations
-        elif func == "equal":
-            return args[0] == args[1]
-        elif func == "not_equal":
-            return args[0] != args[1]
-        elif func == "less":
-            return args[0] < args[1]
-        elif func == "less_equal":
-            return args[0] <= args[1]
-        elif func == "greater":
-            return args[0] > args[1]
-        elif func == "greater_equal":
-            return args[0] >= args[1]
-
-        # Logical operations
-        elif func == "and_":
-            return args[0] & args[1]
-        elif func == "or_":
-            return args[0] | args[1]
-        elif func == "invert":
-            return ~args[0]
-
-        # Null checks
-        elif func == "is_null":
-            import pandas as pd
-
-            return pd.isna(args[0])
-        elif func == "is_not_null":
-            import pandas as pd
-
-            return pd.notna(args[0])
-
-        elif func == "isin":
-            values = node.kwargs.get("values", [])
-            return args[0].isin(values)
-
-        # String operations
-        elif func == "str_lower":
-            return args[0].str.lower()
-        elif func == "str_upper":
-            return args[0].str.upper()
-        elif func == "str_len":
-            return args[0].str.len()
-        elif func == "str_strip":
-            return args[0].str.strip()
-        elif func == "str_lstrip":
-            return args[0].str.lstrip()
-        elif func == "str_rstrip":
-            return args[0].str.rstrip()
-        elif func == "str_contains":
-            pattern = args[1]
-            regex = node.kwargs.get("regex", True)
-            return args[0].str.contains(pattern, regex=regex)
-        elif func == "str_startswith":
-            pattern = args[1]
-            return args[0].str.startswith(pattern)
-        elif func == "str_endswith":
-            pattern = args[1]
-            return args[0].str.endswith(pattern)
-        elif func == "str_replace":
-            pat = args[1]
-            repl = args[2]
-            regex = node.kwargs.get("regex", True)
-            return args[0].str.replace(pat, repl, regex=regex)
-        elif func == "str_slice":
-            start = node.kwargs.get("start")
-            stop = node.kwargs.get("stop")
-            return args[0].str.slice(start=start, stop=stop)
-        elif func == "str_capitalize":
-            return args[0].str.capitalize()
-        elif func == "str_title":
-            return args[0].str.title()
-        elif func == "str_swapcase":
-            return args[0].str.swapcase()
-        elif func == "str_center":
-            width = args[1]
-            fillchar = args[2] if len(args) > 2 else " "
-            return args[0].str.center(width, fillchar)
-        elif func == "str_pad":
-            width = args[1]
-            side = node.kwargs.get("side", "left")
-            fillchar = node.kwargs.get("fillchar", " ")
-            return args[0].str.pad(width, side=side, fillchar=fillchar)
-        elif func == "str_zfill":
-            width = args[1]
-            return args[0].str.zfill(width)
-        elif func == "str_count":
-            pattern = args[1]
-            return args[0].str.count(pattern)
-        elif func == "str_find":
-            sub = args[1]
-            start = node.kwargs.get("start", 0)
-            end = node.kwargs.get("end")
-            return args[0].str.find(sub, start=start, end=end)
-        elif func == "str_match":
-            pattern = args[1]
-            return args[0].str.match(pattern)
-        elif func == "str_reverse":
-            return args[0].str[::-1]
-        elif func == "str_is_alnum":
-            return args[0].str.isalnum()
-        elif func == "str_is_alpha":
-            return args[0].str.isalpha()
-        elif func == "str_is_digit":
-            return args[0].str.isdigit()
-        elif func == "str_is_decimal":
-            return args[0].str.isdecimal()
-        elif func == "str_is_space":
-            return args[0].str.isspace()
-        elif func == "str_is_lower":
-            return args[0].str.islower()
-        elif func == "str_is_upper":
-            return args[0].str.isupper()
-        elif func == "str_is_title":
-            return args[0].str.istitle()
-        elif func == "str_is_numeric":
-            return args[0].str.isnumeric()
-        elif func == "str_split":
-            pattern = args[1]
-            n = args[2] if len(args) > 2 else -1
-            regex = node.kwargs.get("regex", False)
-            return args[0].str.split(pattern, n=n, regex=regex)
-        elif func == "str_rsplit":
-            pattern = args[1]
-            n = args[2] if len(args) > 2 else -1
-            return args[0].str.rsplit(pattern, n=n)
-
-        # Aggregation operations
-        elif func == "sum":
-            return args[0].sum()
-        elif func == "mean":
-            return args[0].mean()
-        elif func == "min":
-            return args[0].min()
-        elif func == "max":
-            return args[0].max()
-        elif func == "count":
-            return args[0].count()
-        elif func == "std":
-            ddof = node.kwargs.get("ddof", 1)
-            return args[0].std(ddof=ddof)
-        elif func == "var":
-            ddof = node.kwargs.get("ddof", 1)
-            return args[0].var(ddof=ddof)
-        elif func == "first":
-            return args[0].iloc[0] if len(args[0]) > 0 else None
-        elif func == "last":
-            return args[0].iloc[-1] if len(args[0]) > 0 else None
-        elif func == "n_unique":
-            return args[0].nunique()
-
-        # Datetime operations
-        elif func == "dt_year":
-            return args[0].dt.year
-        elif func == "dt_month":
-            return args[0].dt.month
-        elif func == "dt_day":
-            return args[0].dt.day
-        elif func == "dt_hour":
-            return args[0].dt.hour
-        elif func == "dt_minute":
-            return args[0].dt.minute
-        elif func == "dt_second":
-            return args[0].dt.second
-        elif func == "dt_weekday":
-            return args[0].dt.day_of_week
-        elif func == "dt_dayofyear":
-            return args[0].dt.day_of_year
-        elif func == "dt_quarter":
-            return args[0].dt.quarter
-        elif func == "dt_is_month_start":
-            return args[0].dt.is_month_start
-        elif func == "dt_is_month_end":
-            return args[0].dt.is_month_end
-        elif func == "dt_is_year_start":
-            return args[0].dt.is_year_start
-        elif func == "dt_is_year_end":
-            return args[0].dt.is_year_end
-        elif func == "dt_date":
-            return args[0].dt.date
-
-        # Conditional operations
-        elif func == "case_when":
-            return self._evaluate_case_when(node)
-
-        # Null handling
-        elif func == "fill_null":
-            return self._evaluate_fill_null(args[0], args[1])
-
-        elif func == "coalesce":
-            return self._evaluate_coalesce(args)
-
-        elif func in ("ffill", "bfill"):
-            return getattr(args[0], func)(limit=node.kwargs.get("limit"))
-
-        elif func == "interpolate_linear":
-            return args[0].interpolate(method="linear")
-
-        # Window functions
-        elif func == "window":
-            return self._evaluate_window(node)
-
-        elif func == "rank":
-            return args[0].rank(method="min")
-
-        elif func == "dense_rank":
-            return args[0].rank(method="dense")
-
-        elif func == "row_number":
-            # Row number is 1-based
-            from pandas import Series
-
-            return Series(range(1, len(args[0]) + 1), index=args[0].index)
-
-        elif func == "row_index":
-            # Row index is 0-based by default, with optional offset.
-            # Align to the input index so downstream DataFrame construction
-            # does not misalign rows for non-RangeIndex inputs.
-            from pandas import Series
-
-            offset = node.kwargs.get("offset", 0)
-            return Series(range(offset, offset + len(self._df)), index=self._df.index)
-
-        elif func == "lag":
-            n = node.kwargs.get("n", 1)
-            default_node = node.kwargs.get("default")
-            original_dtype = args[0].dtype
-            result = args[0].shift(n)
-            if default_node is not None:
-                default_val = self.evaluate(default_node)
-                result = result.fillna(default_val)
-            else:
-                # Convert to nullable dtype, preserving original type
-                result = _convert_series_to_nullable(result, original_dtype)
-            return result
-
-        elif func == "lead":
-            n = node.kwargs.get("n", 1)
-            default_node = node.kwargs.get("default")
-            original_dtype = args[0].dtype
-            result = args[0].shift(-n)
-            if default_node is not None:
-                default_val = self.evaluate(default_node)
-                result = result.fillna(default_val)
-            else:
-                # Convert to nullable dtype, preserving original type
-                result = _convert_series_to_nullable(result, original_dtype)
-            return result
-
-        elif func == "shift":
-            # Parity with the physical evaluator's shift (was unimplemented in
-            # the eager path). pandas Series.shift handles positive/negative
-            # periods and the optional fill value directly.
-            periods = node.kwargs.get("periods", 1)
-            fill_value = node.kwargs.get("fill_value")
-            # Pass fill_value to shift() so only the shifted-in gap is filled;
-            # a trailing fillna() would also overwrite pre-existing nulls.
-            if fill_value is not None:
-                result = args[0].shift(periods, fill_value=fill_value)
-            else:
-                result = args[0].shift(periods)
-            return result
-
-        elif func == "clip":
-            # Parity with the physical evaluator (was eager-unimplemented).
-            return args[0].clip(node.kwargs.get("lower"), node.kwargs.get("upper"))
-
-        elif func == "diff":
-            # Parity with the physical evaluator (was eager-unimplemented).
-            return args[0].diff(node.kwargs.get("periods", 1))
-
-        elif func == "pct_change":
-            # fill_method=None: no implicit forward-fill (pandas' default
-            # going forward, and what the NumPy kernel computes)
-            return args[0].pct_change(node.kwargs.get("periods", 1), fill_method=None)
-
-        elif func == "cum_sum":
-            return args[0].cumsum()
-
-        elif func == "cum_min":
-            return args[0].cummin()
-
-        elif func == "cum_max":
-            return args[0].cummax()
-
-        elif func == "cum_mean":
-            # pandas doesn't have cummean, compute manually
-            from pandas import Series
-
-            cumsum = args[0].cumsum()
-            counts = Series(range(1, len(args[0]) + 1), index=args[0].index)
-            return cumsum / counts
-
-        elif func == "cum_prod":
-            return args[0].cumprod()
-
-        # Rolling window operations - convert to nullable dtype if NaN introduced
-        # Operations that preserve dtype: sum, min, max
-        # Operations that produce floats: mean, std, var, median
-        elif func == "rolling_sum":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-            original_dtype = args[0].dtype
-            result = args[0].rolling(window, min_periods=min_periods).sum()
-            return _convert_series_to_nullable(result, original_dtype)
-
-        elif func == "rolling_mean":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-            result = args[0].rolling(window, min_periods=min_periods).mean()
-            # mean always produces floats
-            return _convert_series_to_nullable(result)
-
-        elif func == "rolling_min":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-            original_dtype = args[0].dtype
-            result = args[0].rolling(window, min_periods=min_periods).min()
-            return _convert_series_to_nullable(result, original_dtype)
-
-        elif func == "rolling_max":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-            original_dtype = args[0].dtype
-            result = args[0].rolling(window, min_periods=min_periods).max()
-            return _convert_series_to_nullable(result, original_dtype)
-
-        elif func == "rolling_std":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-            ddof = node.kwargs.get("ddof", 1)
-            result = args[0].rolling(window, min_periods=min_periods).std(ddof=ddof)
-            # std always produces floats
-            return _convert_series_to_nullable(result)
-
-        elif func == "rolling_var":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-            ddof = node.kwargs.get("ddof", 1)
-            result = args[0].rolling(window, min_periods=min_periods).var(ddof=ddof)
-            # var always produces floats
-            return _convert_series_to_nullable(result)
-
-        elif func == "rolling_median":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-            result = args[0].rolling(window, min_periods=min_periods).median()
-            # median always produces floats
-            return _convert_series_to_nullable(result)
-
-        elif func == "rolling_argmax":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-
-            def rolling_argmax_func(x):
-                if len(x.dropna()) < (min_periods or window):
-                    return np.nan
-                return x.values.argmax()
-
-            result = (
-                args[0]
-                .rolling(window, min_periods=min_periods)
-                .apply(rolling_argmax_func, raw=False)
-            )
-            return _convert_series_to_nullable(result)
-
-        elif func == "rolling_argmin":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-
-            def rolling_argmin_func(x):
-                if len(x.dropna()) < (min_periods or window):
-                    return np.nan
-                return x.values.argmin()
-
-            result = (
-                args[0]
-                .rolling(window, min_periods=min_periods)
-                .apply(rolling_argmin_func, raw=False)
-            )
-            return _convert_series_to_nullable(result)
-
-        elif func == "rolling_rank":
-            window = node.kwargs.get("window")
-            min_periods = node.kwargs.get("min_periods")
-            pct = node.kwargs.get("pct", False)
-
-            def rolling_rank_func(x):
-                if len(x.dropna()) < (min_periods or window):
-                    return np.nan
-                # Rank of the last element within the window
-                rank = (x.values < x.values[-1]).sum() + 1
-                if pct:
-                    return rank / len(x)
-                return rank
-
-            result = (
-                args[0]
-                .rolling(window, min_periods=min_periods)
-                .apply(rolling_rank_func, raw=False)
-            )
-            return _convert_series_to_nullable(result)
-
-        else:
-            raise NotImplementedError(f"Function not implemented: {func}")
+        rule = _CALLS.get(node.function)
+        if rule is None:
+            raise NotImplementedError(f"Function not implemented: {node.function}")
+        return rule(self, node, args)
 
     def _evaluate_case_when(self, node) -> Any:
         """Evaluate a case_when (when/then/otherwise) expression."""
@@ -884,3 +460,440 @@ class Evaluator:
                 result = result.fillna(arg)
 
         return result
+
+
+def _call_is_null(ev, node, args):
+    import pandas as pd
+
+    return pd.isna(args[0])
+
+
+def _call_is_not_null(ev, node, args):
+    import pandas as pd
+
+    return pd.notna(args[0])
+
+
+def _call_isin(ev, node, args):
+    values = node.kwargs.get("values", [])
+    return args[0].isin(values)
+
+
+def _call_str_contains(ev, node, args):
+    pattern = args[1]
+    regex = node.kwargs.get("regex", True)
+    return args[0].str.contains(pattern, regex=regex)
+
+
+def _call_str_startswith(ev, node, args):
+    pattern = args[1]
+    return args[0].str.startswith(pattern)
+
+
+def _call_str_endswith(ev, node, args):
+    pattern = args[1]
+    return args[0].str.endswith(pattern)
+
+
+def _call_str_replace(ev, node, args):
+    pat = args[1]
+    repl = args[2]
+    regex = node.kwargs.get("regex", True)
+    return args[0].str.replace(pat, repl, regex=regex)
+
+
+def _call_str_slice(ev, node, args):
+    start = node.kwargs.get("start")
+    stop = node.kwargs.get("stop")
+    return args[0].str.slice(start=start, stop=stop)
+
+
+def _call_str_center(ev, node, args):
+    width = args[1]
+    fillchar = args[2] if len(args) > 2 else " "
+    return args[0].str.center(width, fillchar)
+
+
+def _call_str_pad(ev, node, args):
+    width = args[1]
+    side = node.kwargs.get("side", "left")
+    fillchar = node.kwargs.get("fillchar", " ")
+    return args[0].str.pad(width, side=side, fillchar=fillchar)
+
+
+def _call_str_zfill(ev, node, args):
+    width = args[1]
+    return args[0].str.zfill(width)
+
+
+def _call_str_count(ev, node, args):
+    pattern = args[1]
+    return args[0].str.count(pattern)
+
+
+def _call_str_find(ev, node, args):
+    sub = args[1]
+    start = node.kwargs.get("start", 0)
+    end = node.kwargs.get("end")
+    return args[0].str.find(sub, start=start, end=end)
+
+
+def _call_str_match(ev, node, args):
+    pattern = args[1]
+    return args[0].str.match(pattern)
+
+
+def _call_str_split(ev, node, args):
+    pattern = args[1]
+    n = args[2] if len(args) > 2 else -1
+    regex = node.kwargs.get("regex", False)
+    return args[0].str.split(pattern, n=n, regex=regex)
+
+
+def _call_str_rsplit(ev, node, args):
+    pattern = args[1]
+    n = args[2] if len(args) > 2 else -1
+    return args[0].str.rsplit(pattern, n=n)
+
+
+def _call_std(ev, node, args):
+    ddof = node.kwargs.get("ddof", 1)
+    return args[0].std(ddof=ddof)
+
+
+def _call_var(ev, node, args):
+    ddof = node.kwargs.get("ddof", 1)
+    return args[0].var(ddof=ddof)
+
+
+def _call_ffill(ev, node, args):
+    func = node.function
+    return getattr(args[0], func)(limit=node.kwargs.get("limit"))
+
+
+def _call_row_number(ev, node, args):
+    # Row number is 1-based
+    from pandas import Series
+
+    return Series(range(1, len(args[0]) + 1), index=args[0].index)
+
+
+def _call_row_index(ev, node, args):
+    # Row index is 0-based by default, with optional offset.
+    # Align to the input index so downstream DataFrame construction
+    # does not misalign rows for non-RangeIndex inputs.
+    from pandas import Series
+
+    offset = node.kwargs.get("offset", 0)
+    return Series(range(offset, offset + len(ev._df)), index=ev._df.index)
+
+
+def _call_lag(ev, node, args):
+    n = node.kwargs.get("n", 1)
+    default_node = node.kwargs.get("default")
+    original_dtype = args[0].dtype
+    result = args[0].shift(n)
+    if default_node is not None:
+        default_val = ev.evaluate(default_node)
+        result = result.fillna(default_val)
+    else:
+        # Convert to nullable dtype, preserving original type
+        result = _convert_series_to_nullable(result, original_dtype)
+    return result
+
+
+def _call_lead(ev, node, args):
+    n = node.kwargs.get("n", 1)
+    default_node = node.kwargs.get("default")
+    original_dtype = args[0].dtype
+    result = args[0].shift(-n)
+    if default_node is not None:
+        default_val = ev.evaluate(default_node)
+        result = result.fillna(default_val)
+    else:
+        # Convert to nullable dtype, preserving original type
+        result = _convert_series_to_nullable(result, original_dtype)
+    return result
+
+
+def _call_shift(ev, node, args):
+    # Parity with the physical evaluator's shift (was unimplemented in
+    # the eager path). pandas Series.shift handles positive/negative
+    # periods and the optional fill value directly.
+    periods = node.kwargs.get("periods", 1)
+    fill_value = node.kwargs.get("fill_value")
+    # Pass fill_value to shift() so only the shifted-in gap is filled;
+    # a trailing fillna() would also overwrite pre-existing nulls.
+    if fill_value is not None:
+        result = args[0].shift(periods, fill_value=fill_value)
+    else:
+        result = args[0].shift(periods)
+    return result
+
+
+def _call_clip(ev, node, args):
+    # Parity with the physical evaluator (was eager-unimplemented).
+    return args[0].clip(node.kwargs.get("lower"), node.kwargs.get("upper"))
+
+
+def _call_diff(ev, node, args):
+    # Parity with the physical evaluator (was eager-unimplemented).
+    return args[0].diff(node.kwargs.get("periods", 1))
+
+
+def _call_pct_change(ev, node, args):
+    # fill_method=None: no implicit forward-fill (pandas' default
+    # going forward, and what the NumPy kernel computes)
+    return args[0].pct_change(node.kwargs.get("periods", 1), fill_method=None)
+
+
+def _call_cum_mean(ev, node, args):
+    # pandas doesn't have cummean, compute manually
+    from pandas import Series
+
+    cumsum = args[0].cumsum()
+    counts = Series(range(1, len(args[0]) + 1), index=args[0].index)
+    return cumsum / counts
+
+
+def _call_rolling_sum(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+    original_dtype = args[0].dtype
+    result = args[0].rolling(window, min_periods=min_periods).sum()
+    return _convert_series_to_nullable(result, original_dtype)
+
+
+def _call_rolling_mean(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+    result = args[0].rolling(window, min_periods=min_periods).mean()
+    # mean always produces floats
+    return _convert_series_to_nullable(result)
+
+
+def _call_rolling_min(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+    original_dtype = args[0].dtype
+    result = args[0].rolling(window, min_periods=min_periods).min()
+    return _convert_series_to_nullable(result, original_dtype)
+
+
+def _call_rolling_max(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+    original_dtype = args[0].dtype
+    result = args[0].rolling(window, min_periods=min_periods).max()
+    return _convert_series_to_nullable(result, original_dtype)
+
+
+def _call_rolling_std(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+    ddof = node.kwargs.get("ddof", 1)
+    result = args[0].rolling(window, min_periods=min_periods).std(ddof=ddof)
+    # std always produces floats
+    return _convert_series_to_nullable(result)
+
+
+def _call_rolling_var(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+    ddof = node.kwargs.get("ddof", 1)
+    result = args[0].rolling(window, min_periods=min_periods).var(ddof=ddof)
+    # var always produces floats
+    return _convert_series_to_nullable(result)
+
+
+def _call_rolling_median(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+    result = args[0].rolling(window, min_periods=min_periods).median()
+    # median always produces floats
+    return _convert_series_to_nullable(result)
+
+
+def _call_rolling_argmax(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+
+    def rolling_argmax_func(x):
+        if len(x.dropna()) < (min_periods or window):
+            return np.nan
+        return x.values.argmax()
+
+    result = (
+        args[0]
+        .rolling(window, min_periods=min_periods)
+        .apply(rolling_argmax_func, raw=False)
+    )
+    return _convert_series_to_nullable(result)
+
+
+def _call_rolling_argmin(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+
+    def rolling_argmin_func(x):
+        if len(x.dropna()) < (min_periods or window):
+            return np.nan
+        return x.values.argmin()
+
+    result = (
+        args[0]
+        .rolling(window, min_periods=min_periods)
+        .apply(rolling_argmin_func, raw=False)
+    )
+    return _convert_series_to_nullable(result)
+
+
+def _call_rolling_rank(ev, node, args):
+    window = node.kwargs.get("window")
+    min_periods = node.kwargs.get("min_periods")
+    pct = node.kwargs.get("pct", False)
+
+    def rolling_rank_func(x):
+        if len(x.dropna()) < (min_periods or window):
+            return np.nan
+        # Rank of the last element within the window
+        rank = (x.values < x.values[-1]).sum() + 1
+        if pct:
+            return rank / len(x)
+        return rank
+
+    result = (
+        args[0]
+        .rolling(window, min_periods=min_periods)
+        .apply(rolling_rank_func, raw=False)
+    )
+    return _convert_series_to_nullable(result)
+
+
+# How the pandas evaluator computes each function: ``rule(evaluator, node,
+# args)`` with ``args`` the evaluated arguments.
+_CALLS: dict[str, Callable[..., Any]] = {
+    # Arithmetic operations
+    "add": lambda ev, node, args: args[0] + args[1],
+    "subtract": lambda ev, node, args: args[0] - args[1],
+    "multiply": lambda ev, node, args: args[0] * args[1],
+    "divide": lambda ev, node, args: args[0] / args[1],
+    "floor_divide": lambda ev, node, args: args[0] // args[1],
+    "modulo": lambda ev, node, args: args[0] % args[1],
+    "power": lambda ev, node, args: args[0] ** args[1],
+    # Unary operations
+    "negate": lambda ev, node, args: -args[0],
+    "abs": lambda ev, node, args: np.abs(args[0]),
+    # Comparison operations
+    "equal": lambda ev, node, args: args[0] == args[1],
+    "not_equal": lambda ev, node, args: args[0] != args[1],
+    "less": lambda ev, node, args: args[0] < args[1],
+    "less_equal": lambda ev, node, args: args[0] <= args[1],
+    "greater": lambda ev, node, args: args[0] > args[1],
+    "greater_equal": lambda ev, node, args: args[0] >= args[1],
+    # Logical operations
+    "and_": lambda ev, node, args: args[0] & args[1],
+    "or_": lambda ev, node, args: args[0] | args[1],
+    "invert": lambda ev, node, args: ~args[0],
+    # Null checks
+    "is_null": _call_is_null,
+    "is_not_null": _call_is_not_null,
+    "isin": _call_isin,
+    # String operations
+    "str_lower": lambda ev, node, args: args[0].str.lower(),
+    "str_upper": lambda ev, node, args: args[0].str.upper(),
+    "str_len": lambda ev, node, args: args[0].str.len(),
+    "str_strip": lambda ev, node, args: args[0].str.strip(),
+    "str_lstrip": lambda ev, node, args: args[0].str.lstrip(),
+    "str_rstrip": lambda ev, node, args: args[0].str.rstrip(),
+    "str_contains": _call_str_contains,
+    "str_startswith": _call_str_startswith,
+    "str_endswith": _call_str_endswith,
+    "str_replace": _call_str_replace,
+    "str_slice": _call_str_slice,
+    "str_capitalize": lambda ev, node, args: args[0].str.capitalize(),
+    "str_title": lambda ev, node, args: args[0].str.title(),
+    "str_swapcase": lambda ev, node, args: args[0].str.swapcase(),
+    "str_center": _call_str_center,
+    "str_pad": _call_str_pad,
+    "str_zfill": _call_str_zfill,
+    "str_count": _call_str_count,
+    "str_find": _call_str_find,
+    "str_match": _call_str_match,
+    "str_reverse": lambda ev, node, args: args[0].str[::-1],
+    "str_is_alnum": lambda ev, node, args: args[0].str.isalnum(),
+    "str_is_alpha": lambda ev, node, args: args[0].str.isalpha(),
+    "str_is_digit": lambda ev, node, args: args[0].str.isdigit(),
+    "str_is_decimal": lambda ev, node, args: args[0].str.isdecimal(),
+    "str_is_space": lambda ev, node, args: args[0].str.isspace(),
+    "str_is_lower": lambda ev, node, args: args[0].str.islower(),
+    "str_is_upper": lambda ev, node, args: args[0].str.isupper(),
+    "str_is_title": lambda ev, node, args: args[0].str.istitle(),
+    "str_is_numeric": lambda ev, node, args: args[0].str.isnumeric(),
+    "str_split": _call_str_split,
+    "str_rsplit": _call_str_rsplit,
+    # Aggregation operations
+    "sum": lambda ev, node, args: args[0].sum(),
+    "mean": lambda ev, node, args: args[0].mean(),
+    "min": lambda ev, node, args: args[0].min(),
+    "max": lambda ev, node, args: args[0].max(),
+    "count": lambda ev, node, args: args[0].count(),
+    "std": _call_std,
+    "var": _call_var,
+    "first": lambda ev, node, args: args[0].iloc[0] if len(args[0]) > 0 else None,
+    "last": lambda ev, node, args: args[0].iloc[-1] if len(args[0]) > 0 else None,
+    "n_unique": lambda ev, node, args: args[0].nunique(),
+    # Datetime operations
+    "dt_year": lambda ev, node, args: args[0].dt.year,
+    "dt_month": lambda ev, node, args: args[0].dt.month,
+    "dt_day": lambda ev, node, args: args[0].dt.day,
+    "dt_hour": lambda ev, node, args: args[0].dt.hour,
+    "dt_minute": lambda ev, node, args: args[0].dt.minute,
+    "dt_second": lambda ev, node, args: args[0].dt.second,
+    "dt_weekday": lambda ev, node, args: args[0].dt.day_of_week,
+    "dt_dayofyear": lambda ev, node, args: args[0].dt.day_of_year,
+    "dt_quarter": lambda ev, node, args: args[0].dt.quarter,
+    "dt_is_month_start": lambda ev, node, args: args[0].dt.is_month_start,
+    "dt_is_month_end": lambda ev, node, args: args[0].dt.is_month_end,
+    "dt_is_year_start": lambda ev, node, args: args[0].dt.is_year_start,
+    "dt_is_year_end": lambda ev, node, args: args[0].dt.is_year_end,
+    "dt_date": lambda ev, node, args: args[0].dt.date,
+    # Conditional operations
+    "case_when": lambda ev, node, args: ev._evaluate_case_when(node),
+    # Null handling
+    "fill_null": lambda ev, node, args: ev._evaluate_fill_null(args[0], args[1]),
+    "coalesce": lambda ev, node, args: ev._evaluate_coalesce(args),
+    "ffill": _call_ffill,
+    "bfill": _call_ffill,
+    "interpolate_linear": lambda ev, node, args: args[0].interpolate(method="linear"),
+    # Window functions
+    "window": lambda ev, node, args: ev._evaluate_window(node),
+    "rank": lambda ev, node, args: args[0].rank(method="min"),
+    "dense_rank": lambda ev, node, args: args[0].rank(method="dense"),
+    "row_number": _call_row_number,
+    "row_index": _call_row_index,
+    "lag": _call_lag,
+    "lead": _call_lead,
+    "shift": _call_shift,
+    "clip": _call_clip,
+    "diff": _call_diff,
+    "pct_change": _call_pct_change,
+    "cum_sum": lambda ev, node, args: args[0].cumsum(),
+    "cum_min": lambda ev, node, args: args[0].cummin(),
+    "cum_max": lambda ev, node, args: args[0].cummax(),
+    "cum_mean": _call_cum_mean,
+    "cum_prod": lambda ev, node, args: args[0].cumprod(),
+    # Rolling window operations - convert to nullable dtype if NaN introduced
+    # Operations that preserve dtype: sum, min, max
+    # Operations that produce floats: mean, std, var, median
+    "rolling_sum": _call_rolling_sum,
+    "rolling_mean": _call_rolling_mean,
+    "rolling_min": _call_rolling_min,
+    "rolling_max": _call_rolling_max,
+    "rolling_std": _call_rolling_std,
+    "rolling_var": _call_rolling_var,
+    "rolling_median": _call_rolling_median,
+    "rolling_argmax": _call_rolling_argmax,
+    "rolling_argmin": _call_rolling_argmin,
+    "rolling_rank": _call_rolling_rank,
+}
