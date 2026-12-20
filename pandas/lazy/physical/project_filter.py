@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from pandas.lazy.threads import thread_count
+from pandas.lazy.threads import (
+    LazyPool,
+    thread_count,
+)
 
 from dataclasses import dataclass
 from typing import (
@@ -215,7 +218,6 @@ class PhysicalProject(PhysicalPlan):
         pa,
     ) -> ArrayDict:
         """Evaluate expressions in parallel using ThreadPoolExecutor."""
-        from concurrent.futures import ThreadPoolExecutor
 
         arr_len = len(next(iter(input_arrays.values()))) if input_arrays else 0
 
@@ -247,7 +249,7 @@ class PhysicalProject(PhysicalPlan):
             n_workers = min(thread_count(), len(self.exprs))
 
         result: ArrayDict = {}
-        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+        with LazyPool(max_workers=n_workers) as executor:
             futures = [executor.submit(evaluate_expr, expr) for expr in self.exprs]
             for future in futures:
                 name, value = future.result()

@@ -9,6 +9,9 @@ it and rebuilt when it changes (``sized_pool``).
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from functools import partial
 import os
 import threading
 
@@ -63,6 +66,22 @@ def _on_option_change(key: str) -> None:
     _set_configured(get_option(key))
 
 
+class LazyPool(ThreadPoolExecutor):
+    """Thread pool whose tasks run in a copy of the submitting thread's
+    context, so what a query scopes with context variables (its conversion
+    and strict-mode ledgers, NumPy's error state) holds in its workers and
+    never reaches another query's. Every pool of the engine is one."""
+
+    def submit(self, fn, /, *args, **kwargs):
+        return super().submit(copy_context().run, fn, *args, **kwargs)
+
+
+def in_context(fn):
+    """``fn`` bound to a copy of the calling thread's context, for a thread
+    started by hand."""
+    return partial(copy_context().run, fn)
+
+
 def sized_pool(current, prefix: str, limit: int | None = None):
     """``current`` if it is a pool of ``thread_count()`` workers (at most
     ``limit``), else a new one with thread names starting with ``prefix``.
@@ -74,8 +93,6 @@ def sized_pool(current, prefix: str, limit: int | None = None):
     if current is not None and current._max_workers == want:
         return current
     with _lock:
-        from concurrent.futures import ThreadPoolExecutor
-
         if current is not None:
             current.shutdown(wait=False)
-        return ThreadPoolExecutor(max_workers=want, thread_name_prefix=prefix)
+        return LazyPool(max_workers=want, thread_name_prefix=prefix)

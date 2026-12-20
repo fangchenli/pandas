@@ -63,15 +63,74 @@ from pandas.lazy.physical import (
     relevant_storage,
 )
 
-# Sinks whose output does not depend on their input's row order: a join
-# feeding one of these may run through acero's order-destroying parallel
-# hash join. Aggregates and distinct emit groups in first-appearance
-# order, so they qualify only when their own output order is
-# unobservable (see output_order_unobservable).
+# Sorts and top-k are stable, so rows that tie on the sort keys keep their
+# input order: such a sink hides its input's order only when its keys cannot
+# tie, which is known when they cover a set of columns that identifies each
+# input row (the group keys of an aggregate below it, or every column after
+# a whole-row distinct). Aggregates and distinct emit groups in
+# first-appearance order, so they qualify only when their own output order
+# is unobservable (see output_order_unobservable).
 _ORDER_FREE_SINKS = (
     PhysicalSort,
     PhysicalTopK,
 )
+
+
+def _plain_name(expr) -> tuple[str, str] | None:
+    """(source column, output name) of a bare (possibly renamed) column."""
+    ir = expr._ir
+    out = None
+    if isinstance(ir, Alias):
+        out = ir.name
+        ir = ir.arg
+    if isinstance(ir, FieldRef):
+        return ir.name, out if out is not None else ir.name
+    return None
+
+
+def _keys_through_project(keys: frozenset[str], exprs) -> frozenset[str] | None:
+    """Row-identifying columns as named after a projection, or None when
+    one of them is dropped or recomputed."""
+    renamed: dict[str, str] = {}
+    for e in exprs:
+        pair = _plain_name(e)
+        if pair is not None and pair[0] in keys:
+            renamed.setdefault(pair[0], pair[1])
+    if len(renamed) != len(keys):
+        return None
+    return frozenset(renamed.values())
+
+
+def _keys_through_op(keys: frozenset[str] | None, op) -> frozenset[str] | None:
+    """Row-identifying columns that survive a streaming operator (filters
+    keep them; projections keep them only as bare columns)."""
+    if keys is None:
+        return None
+    if isinstance(op, PhysicalProject):
+        return _keys_through_project(keys, op.exprs)
+    if isinstance(op, PhysicalFusedPipeline):
+        for fop in op.operations:
+            if fop.op_type == "project":
+                keys = _keys_through_project(keys, fop.exprs)
+                if keys is None:
+                    return None
+        return keys
+    if isinstance(op, (PhysicalFilter, PhysicalMaterialize)):
+        return keys
+    return None
+
+
+def _sort_cannot_tie(node, keys: frozenset[str] | None) -> bool:
+    """True when the sort keys include columns that identify each row."""
+    if keys is None:
+        return False
+    by = set()
+    for e in node.by:
+        pair = _plain_name(e)
+        if pair is not None:
+            by.add(pair[0])
+    return keys <= by
+
 
 if TYPE_CHECKING:
     from pandas.lazy.types import Schema
@@ -253,7 +312,9 @@ class DecisionLayer:
                     _pipeline_output_schema(p)
                 )
 
-        def output_order_unobservable(sink: NodeSink, relaxed: bool) -> bool:
+        def output_order_unobservable(
+            sink: NodeSink, relaxed: bool, keys: frozenset[str] | None = None
+        ) -> bool:
             """Walk downstream: is this sink's output row order observable?
 
             True when every operator between here and an order-free
@@ -263,30 +324,61 @@ class DecisionLayer:
             whose own output order is likewise unobservable. When
             ``relaxed``, reaching the terminal collect output also
             counts as unobservable.
+
+            ``keys`` are columns known to identify each row of this sink's
+            output (None when unknown): a stable sort hides its input's
+            order only when its keys cover them.
             """
             p = consumer_pipeline.get(id(sink))
             if p is None:
                 return False  # no consumer pipeline (defensive): observable
             if not all(_op_is_order_transparent(op) for op in p.operators):
                 return False
+            for op in p.operators:
+                keys = _keys_through_op(keys, op)
             nxt = p.sink
             if isinstance(nxt, NodeSink):
                 node = nxt.node
-                if isinstance(node, (PhysicalHashAggregate, PhysicalDistinct)):
+                if isinstance(node, PhysicalDistinct):
+                    if node.subset:
+                        # Keeps the first row of each subset value: which
+                        # row that is depends on the input's order.
+                        return False
+                    # Whole-row distinct: equal rows are interchangeable,
+                    # the output is in first-appearance order and every
+                    # column together identifies a row.
+                    names = frozenset(node.output_schema.names)
+                    return output_order_unobservable(nxt, relaxed, names)
+                if isinstance(node, PhysicalHashAggregate):
                     # Values do not depend on input order (unless an
                     # aggregate is first/last), but group order is first
                     # appearance, so the output order is unobservable only
                     # if it is unobservable downstream too.
-                    if isinstance(node, PhysicalHashAggregate):
-                        if not all(
-                            _expr_is_order_transparent(e._ir) for e in node.agg_exprs
-                        ):
-                            return False
-                        if not node.group_by:
-                            return True  # one row
-                    return output_order_unobservable(nxt, relaxed)
+                    if not all(
+                        _expr_is_order_transparent(e._ir) for e in node.agg_exprs
+                    ):
+                        return False
+                    if not node.group_by:
+                        return True  # one row
+                    return output_order_unobservable(
+                        nxt,
+                        relaxed,
+                        frozenset(extract_output_name(e) for e in node.group_by),
+                    )
                 if isinstance(node, _ORDER_FREE_SINKS):
-                    return True
+                    if _sort_cannot_tie(node, keys):
+                        return True
+                    # Tied rows keep their input order. Relaxed mode gives
+                    # that up as well when the sort feeds the result
+                    # directly (for a top-k: which of the tied rows are
+                    # kept).
+                    after = consumer_pipeline.get(id(nxt))
+                    return (
+                        relaxed
+                        and after is not None
+                        and not isinstance(after.sink, NodeSink)
+                        and all(_op_is_order_transparent(op) for op in after.operators)
+                    )
                 if isinstance(
                     nxt.node, (PhysicalHashJoin, PhysicalConcat, PhysicalJoinChain)
                 ):

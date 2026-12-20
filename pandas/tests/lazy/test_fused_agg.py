@@ -416,7 +416,7 @@ class TestGroupedKernel:
             extra = (gid, n_groups, lo, hi)
         cols = {0: (a,), 1: (a, b), 2: (), 3: (a,), 4: (a,), 5: (a, b), 6: (a, b, c)}
         args = [cols[k] + (None,) * (3 - len(cols[k])) for k in kinds]
-        out, counts = fused_filter_group_aggs(
+        out, counts, first = fused_filter_group_aggs(
             [np.ascontiguousarray(date, dtype=np.int64)],
             np.array([10], dtype=np.int64),
             np.array([80], dtype=np.int64),
@@ -434,6 +434,12 @@ class TestGroupedKernel:
         tm.assert_numpy_array_equal(
             counts, np.bincount(gid[live], minlength=n_groups).astype(np.int64)
         )
+        # each group's first kept row, -1 for a group with none
+        want_first = np.full(n_groups, -1, dtype=np.int64)
+        rows = np.flatnonzero(live)
+        ids, at = np.unique(gid[rows], return_index=True)
+        want_first[ids] = rows[at]
+        tm.assert_numpy_array_equal(first, want_first)
         addend = {0: a, 1: a * b, 5: a * (1 - b), 6: a * (1 - b) * (1 + c)}
         for k, kind in enumerate(kinds):
             if kind == 2:
@@ -474,7 +480,7 @@ class TestGroupedKernel:
 
         a = np.array([1.0, np.nan, 2.0, 4.0])
         gid = np.array([0, 1, 0, 2], dtype=np.int64)
-        out, counts = fused_filter_group_aggs(
+        out, counts, first = fused_filter_group_aggs(
             [],
             np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.int64),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pandas.lazy.threads import (
+    LazyPool,
     thread_count,
 )
 
@@ -271,7 +272,6 @@ class PhysicalConcat(PhysicalPlan):
         For better memory efficiency, prefer using execute_batches()
         in downstream operators.
         """
-        from concurrent.futures import ThreadPoolExecutor
 
         if len(self.inputs) > 1:
             # Each input gets an independent context: scans/set_index mutate
@@ -279,7 +279,7 @@ class PhysicalConcat(PhysicalPlan):
             # The first input's metadata wins, matching Concat.resolve_schema.
             input_contexts = [context.clone_for_subplan() for _ in self.inputs]
             n_workers = min(thread_count(), len(self.inputs))
-            with ThreadPoolExecutor(n_workers) as ex:
+            with LazyPool(n_workers) as ex:
                 input_results = list(
                     ex.map(
                         lambda pair: pair[0].execute(pair[1]),

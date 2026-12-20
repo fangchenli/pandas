@@ -1076,7 +1076,12 @@ class ArrayEvaluator:
                         a = a.to_datetime64()
                     if np.isnat(a):
                         return None
-                    lit = a.astype(f"datetime64[{dt_unit}]")
+                    try:
+                        lit = a.astype(f"datetime64[{dt_unit}]")
+                    except OverflowError:
+                        # outside the column unit's range: left to the
+                        # general comparison
+                        return None
                     if lit.astype(a.dtype) != a:
                         return None
                     a = lit

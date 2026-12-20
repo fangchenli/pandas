@@ -916,8 +916,8 @@ class FusedAggSpec:
     """
 
     def __init__(self):
-        self.i64_preds = []  # (col, lo, hi) closed int64 ranges
-        self.f64_preds = []  # (col, lo, hi) closed float64 ranges
+        self.i64_preds = []  # (col, lo, hi, dtype) closed int64 ranges
+        self.f64_preds = []  # (col, lo, hi, dtype) closed float64 ranges
         self.aggs = []  # (out_name, kind, col_a, col_b, col_c)
         self.mean_outs = {}  # out_name -> (sum_slot, count_slot)
         self.group_cols = []  # source columns of the group keys (or empty)
@@ -1085,7 +1085,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             )
 
         if n < 1_000_000 or n_workers == 1:
-            out, counts = run((0, n))
+            out, counts, first = run((0, n))
         else:
             bounds = [
                 (i * n // n_workers, (i + 1) * n // n_workers) for i in range(n_workers)
@@ -1093,8 +1093,12 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             parts = list(_groupby_pool().map(run, bounds))
             out = parts[0][0]
             counts = parts[0][1]
-            for po, pc_ in parts[1:]:
+            first = parts[0][2]
+            for po, pc_, pf in parts[1:]:
                 counts += pc_
+                # parts are in row order: a later part only supplies the
+                # groups no earlier one has seen
+                first = _np.where(first < 0, pf, first)
                 for k, kind in enumerate(kinds_arr):
                     if kind in (0, 1, 5, 6):
                         out[k] += po[k]
@@ -1109,6 +1113,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         idx = _np.flatnonzero(counts > 0)
         if len(idx) == 0:
             return self.fallback.execute(context)
+        # groups in order of first appearance among the kept rows, as every
+        # other group-by path gives them (the ids are in key order)
+        idx = idx[_np.argsort(first[idx], kind="stable")]
         for k, kind in enumerate(kinds_arr):
             # the kernel skips no NaN: a NaN sum means a NaN (or inf - inf)
             # among a group's kept rows, which the exact path handles
@@ -1161,39 +1168,44 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 return self.fallback.execute(context)
 
         def as_np(name):
-            """(int64/float64 view, ns_per_unit) — datetime literals are
-            baked in NANOSECONDS at plan time; columns may be us/ms/s."""
+            """The column as the kernel reads it (a datetime as its int64
+            values), or None."""
             arr = arrays.get(name)
             if arr is None:
-                return None, 1
+                return None
             if isinstance(arr, (pa.Array, pa.ChunkedArray)):
                 # the fused kernel reads NumPy buffers; an Arrow column keeps
                 # its storage and runs on the regular (fallback) path
-                return None, 1
+                return None
             arr = _np.asarray(arr)
             if arr.dtype.kind == "M":
-                unit = _np.datetime_data(arr.dtype)[0]
-                scale = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 10**9}.get(unit)
-                if scale is None:
-                    return None, 1
-                return _np.ascontiguousarray(arr).view("int64"), scale
-            return arr, 1
+                return _np.ascontiguousarray(arr).view("int64")
+            return arr
+
+        def planned(name, dtype):
+            """``as_np`` if the column still has the dtype its range was
+            written for at plan time (the bounds are in that dtype's
+            values: a datetime's unit, a float's width), else None."""
+            arr = arrays.get(name)
+            if not isinstance(arr, _np.ndarray) or arr.dtype != dtype:
+                return None
+            return as_np(name)
 
         i64_cols, i64_lo, i64_hi = [], [], []
-        for col, lo, hi in spec.i64_preds:
-            a, scale = as_np(col)
+        for col, lo, hi, dtype in spec.i64_preds:
+            a = planned(col, dtype)
             if a is None or a.dtype != _np.int64:
                 return self.fallback.execute(context)
             i64_cols.append(_np.ascontiguousarray(a, dtype=_np.int64))
-            # ns-baked bounds -> column unit; ceil for lo, floor for hi so
-            # the closed range stays exact for whole-unit boundaries.
-            i64_lo.append(-(-lo // scale) if lo > -(2**62) else lo)
-            i64_hi.append(hi // scale if hi < 2**62 else hi)
+            i64_lo.append(lo)
+            i64_hi.append(hi)
         f64_cols, f64_lo, f64_hi = [], [], []
-        for col, lo, hi in spec.f64_preds:
-            a, _ = as_np(col)
+        for col, lo, hi, dtype in spec.f64_preds:
+            a = planned(col, dtype)
             if a is None or a.dtype.kind != "f":
                 return self.fallback.execute(context)
+            # widening a float32 column is exact, and its bounds were
+            # taken in float32 first
             f64_cols.append(_np.ascontiguousarray(a, dtype=_np.float64))
             f64_lo.append(lo)
             f64_hi.append(hi)
@@ -1224,8 +1236,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             check = kind not in late_kinds
             if (name, check) in _f64_memo:
                 return _f64_memo[name, check]
-            a, _ = as_np(name)
-            if a is None or a.dtype.kind != "f" or (check and _any_nan(a)):
+            a = as_np(name)
+            # float64 only: a float32 sum is a float32 in eager pandas
+            if a is None or a.dtype != _np.float64 or (check and _any_nan(a)):
                 res = None
             else:
                 res = _np.ascontiguousarray(a, dtype=_np.float64)

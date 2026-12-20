@@ -243,12 +243,18 @@ class DataFrameSource(LogicalPlan):
         # clearly at construction instead.
         from pandas.lazy.backends.types import INDEX_COL_PREFIX
 
-        reserved = [c for c in self.df.columns if str(c).startswith(INDEX_COL_PREFIX)]
+        # "__lazy_selection__" is the key under which operators hand a
+        # deferred filter along with the columns (physical.base.SELECTION_COL)
+        reserved = [
+            c
+            for c in self.df.columns
+            if str(c).startswith(INDEX_COL_PREFIX) or str(c) == "__lazy_selection__"
+        ]
         if reserved:
             raise NotImplementedError(
                 f"lazy pandas reserves the {INDEX_COL_PREFIX!r} column-name "
-                f"prefix for internal use; rename these columns before going "
-                f"lazy: {reserved}."
+                f"prefix and the name '__lazy_selection__' for internal use; "
+                f"rename these columns before going lazy: {reserved}."
             )
         self._cached_schema = None
         self._stats_cache: dict[str, object] = {}

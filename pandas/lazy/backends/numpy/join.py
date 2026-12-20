@@ -9,6 +9,7 @@ Uses vectorized factorize-based composite key creation for performance.
 from __future__ import annotations
 
 from pandas.lazy.threads import (
+    LazyPool,
     sized_pool,
     thread_count,
 )
@@ -1213,7 +1214,6 @@ def partitioned_join_gather(
     The unique-build assumption is NOT checked here (the engine gates on it /
     falls back); a non-unique build produces wrong counts.
     """
-    from concurrent.futures import ThreadPoolExecutor
 
     from pandas._libs.lazy_join import (
         join_gather_bucket_rm,
@@ -1255,7 +1255,7 @@ def partitioned_join_gather(
         parts = [r for r in map(_bucket, range(n_buckets)) if r is not None]
     else:
         n_workers = min(8, n_buckets)
-        with ThreadPoolExecutor(n_workers) as ex:
+        with LazyPool(n_workers) as ex:
             parts = [r for r in ex.map(_bucket, range(n_buckets)) if r is not None]
 
     if not parts:

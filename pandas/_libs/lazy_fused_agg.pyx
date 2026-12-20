@@ -325,7 +325,9 @@ def fused_filter_group_aggs(
     column is written or read. A byte whose code is not below the key's
     cardinality raises ValueError. Agg kinds: 0 sum(a), 1 sum(a*b), 2 count, 3
     min(a), 4 max(a), 5 sum(a*(1-b)), 6 sum(a*(1-b)*(1+c)). Returns
-    (out[n_aggs, n_groups], counts[n_groups]).
+    (out[n_aggs, n_groups], counts[n_groups], first[n_groups]), ``first``
+    being the first kept row of each group (-1: none): group-by output
+    is in order of first appearance, which the ids' order is not.
 
     A NaN among the kept rows of a summed column makes its group's sum
     NaN (nothing is skipped): callers that need skip-NaN sums check the
@@ -407,6 +409,8 @@ def fused_filter_group_aggs(
     cdef cnp.ndarray[cnp.float64_t, ndim=2] out_v = out
     cdef cnp.ndarray[cnp.int64_t, ndim=2] cnt_v = counts
     cdef cnp.ndarray[cnp.float64_t, ndim=3] acc_v = acc
+    first = np.full(n_groups + 1, -1, dtype=np.int64)
+    cdef cnp.ndarray[cnp.int64_t, ndim=1] first_v = first
     try:
         for k in range(n_i64):
             arr = i64_cols[k]
@@ -451,6 +455,7 @@ def fused_filter_group_aggs(
                 code_p, kb, kl, card_p, n_kb,
                 n_groups, start, end, <double*>out_v.data,
                 <cnp.int64_t*>cnt_v.data, <double*>acc_v.data, n_sums, lanes,
+                <cnp.int64_t*>first_v.data,
             )
             if not failed:
                 # the lanes' tables, added up in lane order
@@ -472,7 +477,7 @@ def fused_filter_group_aggs(
             raise MemoryError()
         if failed:
             raise ValueError("a key byte is not below its cardinality")
-        return out, counts[0, :n_groups]
+        return out, counts[0, :n_groups], first[:n_groups]
     finally:
         free(ip)
         free(fp)
@@ -494,6 +499,7 @@ cdef int _run_grouped(
     Py_ssize_t n_kb,
     Py_ssize_t n_groups, Py_ssize_t start, Py_ssize_t end, double* out,
     cnp.int64_t* cnt, double* acc, Py_ssize_t n_sums, Py_ssize_t lanes,
+    cnp.int64_t* first,
 ) noexcept nogil:
     """Returns 1 when the scratch buffers could not be had, 2 when a key
     byte is not below its cardinality (the sums are then meaningless), 0
@@ -530,6 +536,10 @@ cdef int _run_grouped(
     cdef double lo_f, hi_f
     cdef cnp.int64_t kk
     cdef cnp.int64_t spare = n_groups
+    # groups whose first kept row is still to be found; ids that never
+    # occur keep this above zero and the check below on for every chunk
+    # (a predictable branch per row)
+    cdef Py_ssize_t unseen = n_groups
 
     addends = <double*>malloc(CHUNK * sizeof(double))
     if addends == NULL:
@@ -577,6 +587,12 @@ cdef int _run_grouped(
                 return 2
         for i in range(m):
             gid[i] = spare + mask[i] * (gid[i] - spare)
+        if unseen > 0:
+            for i in range(m):
+                g = gid[i]
+                if first[g] < 0:
+                    first[g] = c + i
+                    unseen -= g != spare
         if lanes > 1:
             # (``lanes`` is a power of two: a mask, not a division per row)
             for i in range(m):

@@ -21,6 +21,10 @@ if TYPE_CHECKING:
     from pandas.lazy.types import Schema
 
 
+from pandas.lazy.naming import (
+    fresh_name,
+    fresh_names,
+)
 from pandas.lazy.expr import (
     Expr,
     col,
@@ -1029,8 +1033,11 @@ class LazyDataFrame:
             joins route to acero's parallel hash join (substantially faster
             on large keyed joins). Intermediate order-dependent values
             (``shift``/``cum_*``) are still computed over a well-defined
-            order — only the terminal output order is relaxed. Requires
-            use_physical_planner=True; ignored when preserve_index=True.
+            order — only the terminal output order is relaxed. A sort or
+            top-k that ends the query may then also place rows with equal
+            keys in any order (a top-k may keep any of the rows that tie at
+            its cut-off). Requires use_physical_planner=True; ignored when
+            preserve_index=True.
         spill_config : SpillConfig or None, default None
             Configuration for disk spilling when memory pressure is detected.
             When enabled, intermediate results from memory-intensive operations
@@ -1997,7 +2004,19 @@ class LazyGroupBy:
         # then evaluate the surrounding expression on the grouped result.
         from itertools import count
 
-        counter = count()
+        # numbers for the helper columns ``__pre_N__`` / ``__agg_N__`` of
+        # the decomposition, skipping any an input column, key or output
+        # already has as its label
+        taken = {
+            *schema.names,
+            *(extract_output_name(g) for g in group_by),
+            *(extract_output_name(e) for e in exprs),
+        }
+        counter = (
+            i
+            for i in count()
+            if f"__pre_{i}__" not in taken and f"__agg_{i}__" not in taken
+        )
         pre: dict[str, Expr] = {}
         leaf_exprs: list[Expr] = []
         post_exprs: list[Expr] = []
@@ -2201,7 +2220,7 @@ def _evaluate_sort(df: DataFrame, plan: Sort) -> DataFrame:
             sort_keys.append(ir.name)
         else:
             # Complex expression - evaluate and add as temp column
-            temp_name = f"__sort_key_{i}__"
+            temp_name = fresh_name(f"__sort_key_{i}__", set(df.columns))
             df = df.copy()
             df[temp_name] = evaluator.evaluate(ir)
             sort_keys.append(temp_name)
@@ -2303,7 +2322,7 @@ def _evaluate_topk(df: DataFrame, plan) -> DataFrame:
             sort_keys.append(ir.name)
         else:
             # Complex expression - evaluate and add as temp column
-            temp_name = f"__sort_key_{i}__"
+            temp_name = fresh_name(f"__sort_key_{i}__", set(df.columns))
             df = df.copy()
             df[temp_name] = evaluator.evaluate(ir)
             sort_keys.append(temp_name)
@@ -2366,7 +2385,10 @@ def _evaluate_join(
         # pd.merge discards the index, so carry the left index through
         # the merge as temporary columns and restore it afterwards.
         index_names = list(left_df.index.names)
-        index_cols = [f"__left_index_{i}__" for i in range(left_df.index.nlevels)]
+        index_cols = fresh_names(
+            [f"__left_index_{i}__" for i in range(left_df.index.nlevels)],
+            {*map(str, left_df.columns), *map(str, right_df.columns)},
+        )
         left_df = left_df.copy()
         for i, tmp_name in enumerate(index_cols):
             left_df[tmp_name] = left_df.index.get_level_values(i)

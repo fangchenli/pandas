@@ -12,7 +12,10 @@ This module contains basic operations:
 - If-else / where operations
 """
 
-from pandas.lazy.threads import thread_count
+from pandas.lazy.threads import (
+    LazyPool,
+    thread_count,
+)
 
 import operator
 
@@ -126,7 +129,18 @@ def _compare(op, left, right) -> np.ndarray:
         from pandas.core.ops.array_ops import comparison_op
 
         return comparison_op(right, left, _REFLECTED[op])
-    return op(left, right)
+    try:
+        return op(left, right)
+    except OverflowError:
+        # a datetime literal outside the range of the column's unit: NumPy
+        # cannot convert it; eager's datetime comparison can order the two
+        from pandas import Series
+
+        if isinstance(left, np.ndarray) and left.dtype.kind == "M":
+            return np.asarray(op(Series(left, copy=False), right), dtype=bool)
+        if isinstance(right, np.ndarray) and right.dtype.kind == "M":
+            return np.asarray(op(left, Series(right, copy=False)), dtype=bool)
+        raise
 
 
 @register_kernel("equal", "numpy")
@@ -575,7 +589,6 @@ def _parallel_argsort(arr: np.ndarray) -> np.ndarray:
     ~6.5x vs ~3.5x for cascading two-way at 8 threads; here the segment
     merge is one parallel compare-heavy pass plus one concatenation.
     """
-    from concurrent.futures import ThreadPoolExecutor
 
     n_chunks = thread_count()
     bounds = np.linspace(0, len(arr), n_chunks + 1, dtype=np.int64)
@@ -584,7 +597,7 @@ def _parallel_argsort(arr: np.ndarray) -> np.ndarray:
         lo, hi = bounds[i], bounds[i + 1]
         return np.argsort(arr[lo:hi], kind="stable") + lo
 
-    with ThreadPoolExecutor(n_chunks) as ex:
+    with LazyPool(n_chunks) as ex:
         runs = list(ex.map(sort_chunk, range(n_chunks)))
 
     # Pivots: evenly spaced sample from the first run's sorted values.
@@ -614,7 +627,7 @@ def _parallel_argsort(arr: np.ndarray) -> np.ndarray:
         order = np.argsort(arr[candidates], kind="stable")
         return candidates[order]
 
-    with ThreadPoolExecutor(n_segments) as ex:
+    with LazyPool(n_segments) as ex:
         segments = list(ex.map(merge_segment, range(n_segments)))
 
     return np.concatenate(segments)
@@ -646,7 +659,6 @@ def _radix_sort_parallel(keys: np.ndarray, n_threads: int) -> np.ndarray:
     The nogil phase kernels live in ``pandas._libs.lazy_radix``; the GIL is
     released for their hot loops, so the worker threads run concurrently.
     """
-    from concurrent.futures import ThreadPoolExecutor
 
     from pandas._libs.lazy_radix import (
         histogram_chunk,
@@ -661,7 +673,7 @@ def _radix_sort_parallel(keys: np.ndarray, n_threads: int) -> np.ndarray:
     kb = np.empty(n, dtype=np.uint64)
     ib = np.empty(n, dtype=np.int64)
 
-    with ThreadPoolExecutor(p) as ex:
+    with LazyPool(p) as ex:
         for chunk_pass in range(_RADIX_PASSES):
             shift = chunk_pass * _RADIX_BITS
             local_hist = np.zeros((p, _RADIX_BUCKETS), dtype=np.int64)

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from pandas.lazy.naming import (
+    fresh_name,
+    fresh_names,
+)
 from pandas.lazy.threads import (
     sized_pool,
     thread_count,
@@ -359,8 +363,10 @@ def _string_hash_grouped_table(table, group_cols, agg_specs):
         return None
     codes, reps = _factorize_from_classified(int_like, strings, n)
 
-    code_name = "__lazy_grp_code__"
     value_cols = list(dict.fromkeys(in_col for _, in_col, _ in agg_specs))
+    code_name = fresh_name(
+        "__lazy_grp_code__", {*value_cols, *(out for out, _, _ in agg_specs)}
+    )
     cols = {code_name: pa.array(codes)}
     for vc in value_cols:
         cols[vc] = table.column(vc)
@@ -1485,6 +1491,15 @@ _PANDAS_AGG_NAMES = {
 _FIRST_ROW = "__first_row__"
 
 
+def _first_row_name(columns, group_cols, agg_specs) -> str:
+    """A name for the first-input-row helper column that no input column,
+    key or aggregate output has (``__first_row__`` is a label a user may
+    use too)."""
+    return fresh_name(
+        _FIRST_ROW, {*columns, *group_cols, *(out for out, _, _ in agg_specs)}
+    )
+
+
 def _rebatch_fixed(batches, block_rows: int = 2_000_000):
     """Re-slice a batch stream into EXACT fixed-size blocks.
 
@@ -2143,6 +2158,8 @@ class PhysicalHashAggregate(PhysicalPlan):
         # for few groups Arrow's single group_by is already fast and the full
         # comb + partition would be pure overhead (the q1 low-card case).
         n = len(key_arrays[0])
+        if n == 0:
+            return single()
         step = max(1, n // 8192)
         samp = _combine_partition_keys([a[::step] for a in key_arrays])
         if len(np.unique(samp)) / len(samp) < _PARALLEL_GROUPBY_MIN_RATIO:
@@ -2223,16 +2240,17 @@ class PhysicalHashAggregate(PhysicalPlan):
         # and the partitioned parallel paths do not keep eager's
         # first-appearance group order, so it is restored from this.
         n = len(next(iter(columns.values()))) if columns else 0
-        columns[_FIRST_ROW] = pa.array(np.arange(n, dtype=np.int64))
+        first_row = _first_row_name(columns, group_cols, agg_specs)
+        columns[first_row] = pa.array(np.arange(n, dtype=np.int64))
         table = pa.table(columns)
 
         # Execute groupby using Arrow's native group_by (single-threaded), or the
         # parallel partitioned path on large high-cardinality inputs.
         result_table = self._grouped_arrow_table(
-            table, group_cols, [*agg_specs, (_FIRST_ROW, _FIRST_ROW, "min")]
+            table, group_cols, [*agg_specs, (first_row, first_row, "min")]
         )
-        order = pc.sort_indices(result_table.column(_FIRST_ROW))
-        result_table = result_table.take(order).drop_columns([_FIRST_ROW])
+        order = pc.sort_indices(result_table.column(first_row))
+        result_table = result_table.take(order).drop_columns([first_row])
 
         # Convert result table back to ArrayDict
         # Combine chunks for consistency (Table.column returns ChunkedArray)
@@ -2348,14 +2366,17 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         other = [s for s in agg_specs if s[2] not in _CODED_DISTINCT_AGGS]
         if other:
-            cols = {"__gid__": selection_to_arrow(gid)}
+            gid_name = fresh_name(
+                "__gid__", {name for out, col, _ in other for name in (out, col)}
+            )
+            cols = {gid_name: selection_to_arrow(gid)}
             for _, col_name, _ in other:
                 cols[col_name] = input_arrays[col_name]
             table = pa.table(cols)
             if not all_valid:
                 table = table.filter(selection_to_arrow(valid))
-            grouped = dispatch_kernel("group_by", "arrow", table, ["__gid__"], other)
-            grouped = grouped.take(pc.sort_indices(grouped.column("__gid__")))
+            grouped = dispatch_kernel("group_by", "arrow", table, [gid_name], other)
+            grouped = grouped.take(pc.sort_indices(grouped.column(gid_name)))
             for out_name, _, _ in other:
                 values[out_name] = grouped.column(out_name)
 
@@ -2424,6 +2445,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         group_cols: list[str],
         agg_specs: list[tuple[str, str, str]],
         row_offset: int | None = None,
+        first_row: str = "",
     ) -> pa.Table:
         """The relevant columns of a streamed batch as an Arrow table.
 
@@ -2443,7 +2465,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             # first-appearance group order (Arrow's threaded hash
             # aggregate does not keep it across chunks or partials)
             n = len(next(iter(batch.values())))
-            columns[_FIRST_ROW] = pa.array(
+            columns[first_row] = pa.array(
                 np.arange(row_offset, row_offset + n, dtype=np.int64)
             )
         table = pa.table(columns)
@@ -2498,11 +2520,26 @@ class PhysicalHashAggregate(PhysicalPlan):
         # Build per-batch aggregation specs
         # For mean, we need to compute sum and count, then divide at the end
         batch_agg_specs: list[tuple[str, str, str]] = list(direct_aggs)
+        # helper columns of this operator, under names no input column,
+        # key or output has: each mean's partial sum and count, and each
+        # group's first input row
+        taken = {
+            *self._relevant_columns(group_cols, agg_specs),
+            *group_cols,
+            *(out for out, _, _ in agg_specs),
+        }
+        mean_parts: dict[str, tuple[str, str]] = {}
         for output_name, col_name in mean_aggs:
-            batch_agg_specs.append((f"__sum_{output_name}__", col_name, "sum"))
-            batch_agg_specs.append((f"__count_{output_name}__", col_name, "count"))
+            sum_name, count_name = fresh_names(
+                [f"__sum_{output_name}__", f"__count_{output_name}__"], taken
+            )
+            taken.update((sum_name, count_name))
+            mean_parts[output_name] = (sum_name, count_name)
+            batch_agg_specs.append((sum_name, col_name, "sum"))
+            batch_agg_specs.append((count_name, col_name, "count"))
+        first_row = fresh_name(_FIRST_ROW, taken)
 
-        batch_agg_specs.append((_FIRST_ROW, _FIRST_ROW, "min"))
+        batch_agg_specs.append((first_row, first_row, "min"))
 
         # Phase 1: Per-batch aggregation
         partial_tables: list[pa.Table] = []
@@ -2515,7 +2552,11 @@ class PhysicalHashAggregate(PhysicalPlan):
                 continue
 
             batch_table = self._arrow_batch_table(
-                batch, group_cols, agg_specs, row_offset=rows_seen
+                batch,
+                group_cols,
+                agg_specs,
+                row_offset=rows_seen,
+                first_row=first_row,
             )
             rows_seen += len(first_arr)
 
@@ -2556,7 +2597,14 @@ class PhysicalHashAggregate(PhysicalPlan):
             partial_tables.append(partial)
 
         return self._merge_streaming_partials(
-            partial_tables, group_cols, agg_specs, mean_aggs, direct_aggs, context
+            partial_tables,
+            group_cols,
+            agg_specs,
+            mean_aggs,
+            direct_aggs,
+            context,
+            mean_parts,
+            first_row,
         )
 
     def _merge_streaming_partials(
@@ -2567,8 +2615,13 @@ class PhysicalHashAggregate(PhysicalPlan):
         mean_aggs: list[tuple[str, str]],
         direct_aggs: list[tuple[str, str, str]],
         context: ExecutionContext,
+        mean_parts: dict[str, tuple[str, str]],
+        first_row: str,
     ) -> ArrayDict:
-        """Phase 2 of streaming aggregation: merge partials and finish."""
+        """Phase 2 of streaming aggregation: merge partials and finish.
+        ``mean_parts`` names each mean's partial sum and count columns and
+        ``first_row`` the first-input-row column of the partials."""
+        helpers = {first_row, *(n for pair in mean_parts.values() for n in pair)}
         # Handle empty result
         if not partial_tables:
             return self._make_empty_aggregate_result(group_cols, agg_specs, context)
@@ -2588,13 +2641,10 @@ class PhysicalHashAggregate(PhysicalPlan):
                 merge_specs.append((output_name, output_name, merge_func))
             for output_name, _ in mean_aggs:
                 # Sum the partial sums, sum the partial counts
-                merge_specs.append(
-                    (f"__sum_{output_name}__", f"__sum_{output_name}__", "sum")
-                )
-                merge_specs.append(
-                    (f"__count_{output_name}__", f"__count_{output_name}__", "sum")
-                )
-            merge_specs.append((_FIRST_ROW, _FIRST_ROW, "min"))
+                sum_name, count_name = mean_parts[output_name]
+                merge_specs.append((sum_name, sum_name, "sum"))
+                merge_specs.append((count_name, count_name, "sum"))
+            merge_specs.append((first_row, first_row, "min"))
 
             # Re-aggregate with merge functions
             result_table = dispatch_kernel(
@@ -2602,8 +2652,8 @@ class PhysicalHashAggregate(PhysicalPlan):
             )
 
         # first-appearance group order, as every other group-by path
-        order = pc.sort_indices(result_table.column(_FIRST_ROW))
-        result_table = result_table.take(order).drop_columns([_FIRST_ROW])
+        order = pc.sort_indices(result_table.column(first_row))
+        result_table = result_table.take(order).drop_columns([first_row])
 
         # Post-process: compute mean from sum/count
         if mean_aggs:
@@ -2611,12 +2661,13 @@ class PhysicalHashAggregate(PhysicalPlan):
             result_columns = {
                 name: result_table.column(name)
                 for name in result_table.column_names
-                if not name.startswith("__")
+                if name not in helpers
             }
 
             for output_name, _ in mean_aggs:
-                sum_col = result_table.column(f"__sum_{output_name}__")
-                count_col = result_table.column(f"__count_{output_name}__")
+                sum_name, count_name = mean_parts[output_name]
+                sum_col = result_table.column(sum_name)
+                count_col = result_table.column(count_name)
                 # Compute mean (handle chunked arrays)
 
                 mean_arr = pc.divide(

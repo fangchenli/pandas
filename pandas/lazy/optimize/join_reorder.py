@@ -63,6 +63,7 @@ def _order_free_joins(plan: LogicalPlan) -> set[int]:
     are then fully ordered by a sort or top-k on all of its group keys
     (TPC-H q7). Group order otherwise follows first appearance, which a
     different join order would change."""
+    from pandas.lazy.expr_props import is_order_transparent
     from pandas.lazy.ir import (
         Alias,
         FieldRef,
@@ -99,10 +100,18 @@ def _order_free_joins(plan: LogicalPlan) -> set[int]:
         group_keys = {name(e) for e in agg.group_by}
         if None in group_keys or not group_keys <= sort_keys:
             continue
+        # first/last and the like read the join's row order
+        if not all(is_order_transparent(e._ir) for e in agg.agg_exprs):
+            continue
         child = agg.input
+        transparent = True
         while isinstance(child, (Filter, Project)):
+            exprs = child.exprs if isinstance(child, Project) else (child.predicate,)
+            transparent = transparent and all(
+                is_order_transparent(e._ir) for e in exprs
+            )
             child = child.input
-        if isinstance(child, Join):
+        if transparent and isinstance(child, Join):
             out.add(id(child))
     return out
 

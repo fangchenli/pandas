@@ -39,6 +39,7 @@ from dataclasses import (
 )
 from typing import TYPE_CHECKING
 
+from pandas.lazy.threads import LazyPool
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalConcat,
@@ -497,11 +498,7 @@ def _inputs_pool():
     if _INPUTS_POOL is None:
         with _INPUTS_POOL_LOCK:
             if _INPUTS_POOL is None:
-                from concurrent.futures import ThreadPoolExecutor
-
-                _INPUTS_POOL = ThreadPoolExecutor(
-                    max_workers=8, thread_name_prefix="lazy-inputs"
-                )
+                _INPUTS_POOL = LazyPool(max_workers=8, thread_name_prefix="lazy-inputs")
     return _INPUTS_POOL
 
 

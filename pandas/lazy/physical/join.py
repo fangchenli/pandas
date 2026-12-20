@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from pandas.lazy.naming import fresh_name
 from pandas.lazy.threads import (
+    LazyPool,
     arrow_use_threads,
     thread_count,
 )
@@ -533,7 +535,6 @@ def take_all_columns(input_arrays: ArrayDict, indices, late: bool = True) -> Arr
     (physical/late.py) unless ``late`` is False: their values are gathered
     when somebody reads them.
     """
-    from concurrent.futures import ThreadPoolExecutor
 
     from pandas.lazy.physical.late import (
         LateColumn,
@@ -660,7 +661,7 @@ def take_all_columns(input_arrays: ArrayDict, indices, late: bool = True) -> Arr
             # leaf tasks on the shared pool (no pool per call)
             return dict(_get_elementwise_pool().map(take_one, items))
         n_workers = min(thread_count(), len(items))
-        with ThreadPoolExecutor(n_workers) as ex:
+        with LazyPool(n_workers) as ex:
             return dict(ex.map(take_one, items))
     return dict(map(take_one, items))
 
@@ -1003,7 +1004,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
         # Keep-positions are computed from the key columns only, in their
         # storage; every left column is then gathered in its own storage.
-        pos = "__semi_pos__"
+        pos = fresh_name("__semi_pos__", {*lkeys, *rkeys})
         n_left = len(next(iter(left_data.values()))) if left_data else 0
         positions = np.arange(n_left, dtype=np.int64)
         lk = {k: left_data[k] for k in lkeys}
@@ -1861,7 +1862,6 @@ class PhysicalHashJoin(PhysicalPlan):
         when modifying index metadata. The left side's index metadata is
         preserved in the main context for index preservation during joins.
         """
-        from concurrent.futures import ThreadPoolExecutor
 
         # Create separate contexts for each side to avoid race conditions,
         # carrying over the parent's configuration (backend, thresholds,
@@ -1876,7 +1876,7 @@ class PhysicalHashJoin(PhysicalPlan):
             return self.right.execute(right_context)
 
         # Use ThreadPoolExecutor with 2 workers for left and right
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        with LazyPool(max_workers=2) as executor:
             left_future = executor.submit(execute_left)
             right_future = executor.submit(execute_right)
 
@@ -1975,13 +1975,12 @@ class PhysicalJoinChain(PhysicalPlan):
         return True
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        from concurrent.futures import ThreadPoolExecutor
 
         # Materialize all base relations (in parallel — they are independent;
         # mirrors _execute_sides_parallel, left-most context wins for index
         # metadata like nested joins did).
         contexts = [context.clone_for_subplan() for _ in self.bases]
-        with ThreadPoolExecutor(max_workers=min(4, len(self.bases))) as ex:
+        with LazyPool(max_workers=min(4, len(self.bases))) as ex:
             base_arrays = list(
                 ex.map(
                     lambda bc: bc[0].execute(bc[1]),

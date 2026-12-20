@@ -487,19 +487,27 @@ class PhysicalPlanner:
     def _translate_fused_agg(fused, agg):
         import numpy as _np
 
-        INT_MIN, INT_MAX = -(2**63) + 1, 2**63 - 1
+        from pandas.lazy.physical import bounds
 
-        # Predicate slot (int64 vs float64) follows the COLUMN dtype, not
-        # the literal: `l_quantity < 24` is an int literal over a float64
-        # column — int-range semantics (hi = 23) would silently change the
-        # result, and the runtime dtype check would bail to the fallback.
+        # A predicate becomes a closed range of the column's stored values
+        # only where that is exact for the column's dtype (bounds.py):
+        # `l_quantity < 24` over float64 is a float range, a float32 column
+        # compares in float32, a datetime bound is in the column's unit.
         col_kinds: dict = {}
+        col_dtypes: dict = {}
         try:
             schema = fused.input.output_schema
             for name in schema.names:
-                dt = getattr(schema[name], "numpy_dtype", None)
+                lazy_dtype = schema[name]
+                dt = getattr(lazy_dtype, "numpy_dtype", None)
                 if dt is not None:
+                    dt = _np.dtype(dt)
                     col_kinds[name] = dt.kind
+                    if lazy_dtype.arrow_type is None and (
+                        lazy_dtype.na_semantics == "nan"
+                    ):
+                        # a plain NumPy column: its values are all there is
+                        col_dtypes[name] = dt
         except Exception:
             pass
 
@@ -507,16 +515,12 @@ class PhysicalPlanner:
             if not isinstance(ir, IRLiteral):
                 return None
             v = ir.value
-            if hasattr(v, "value") and hasattr(v, "tz"):  # Timestamp
-                return ("i", int(v.value)) if v.tz is None else None
-            if isinstance(v, _np.datetime64):
-                return ("i", int(_np.datetime64(v, "ns").view("int64")))
-            if isinstance(v, (bool,)):
+            if isinstance(v, (bool, _np.bool_)) or v is None:
                 return None
-            if isinstance(v, (int, _np.integer)):
-                return ("n", int(v))
-            if isinstance(v, (float, _np.floating)):
-                return ("f", float(v))
+            if hasattr(v, "tz") or isinstance(
+                v, (int, float, _np.integer, _np.floating, _np.datetime64)
+            ):
+                return (v,)
             return None
 
         env: dict = {}
@@ -537,46 +541,18 @@ class PhysicalPlanner:
         def add_range(col_ir, op, val):
             if not isinstance(col_ir, FieldRef):
                 return False
-            kind, v = val
             name = col_ir.name
-            ck = col_kinds.get(name)
-            if ck == "f" and kind in ("n", "f"):
-                kind = "f"
-            elif ck in ("i", "m", "M") and kind == "n":
-                kind = "i"
-            elif ck is None:
+            dtype = col_dtypes.get(name)
+            if dtype is None:
                 return False
-            if kind == "i" or (kind == "n" and op in ("ge", "gt", "le", "lt", "eq")):
-                lo, hi = i64r.get(name, (INT_MIN, INT_MAX))
-                iv = int(v)
-                if op == "ge":
-                    lo = max(lo, iv)
-                elif op == "gt":
-                    lo = max(lo, iv + 1)
-                elif op == "le":
-                    hi = min(hi, iv)
-                elif op == "lt":
-                    hi = min(hi, iv - 1)
-                else:
-                    lo, hi = max(lo, iv), min(hi, iv)
-                i64r[name] = (lo, hi)
-                return True
-            if kind in ("f", "n"):
-                lo, hi = f64r.get(name, (-_np.inf, _np.inf))
-                fv = float(v)
-                if op == "ge":
-                    lo = max(lo, fv)
-                elif op == "gt":
-                    lo = max(lo, _np.nextafter(fv, _np.inf))
-                elif op == "le":
-                    hi = min(hi, fv)
-                elif op == "lt":
-                    hi = min(hi, _np.nextafter(fv, -_np.inf))
-                else:
-                    lo, hi = max(lo, fv), min(hi, fv)
-                f64r[name] = (lo, hi)
-                return True
-            return False
+            rng = bounds.closed_range(dtype, op, val[0])
+            if rng is None:
+                return False
+            ranges = f64r if dtype.kind == "f" else i64r
+            ranges[name] = bounds.intersect(
+                ranges.get(name, bounds.unbounded(dtype)), rng
+            )
+            return True
 
         CMP = {
             "greater_equal": "ge",
@@ -642,6 +618,9 @@ class PhysicalPlanner:
         AGGK = {"sum": 0, "count": 2, "min": 3, "max": 4}
         for e in agg.agg_exprs:
             out_name = extract_output_name(e)
+            if out_name.startswith("__fused_"):
+                # the prefix of this path's own helper columns
+                return None
             ir = e._ir
             if isinstance(ir, Alias):
                 ir = ir.arg
@@ -714,7 +693,15 @@ class PhysicalPlanner:
                 # count(col) excludes nulls; remember the counted column so the
                 # kernel can fall back when it actually contains NaNs (a bare
                 # count()/count(*) or count(expr) keeps the row-count path).
-                count_col = cls[1] if (cls is not None and cls[0] == 0) else None
+                if cls is not None and cls[0] == 0:
+                    count_col = cls[1]
+                elif isinstance(arg, IRLiteral) and arg.value is not None:
+                    # a constant is counted once per kept row
+                    count_col = None
+                else:
+                    # count(expr) counts the rows where expr is not missing,
+                    # which the kernel cannot tell for a computed value
+                    return None
                 spec.aggs.append((out_name, 2, count_col, None, None))
             elif fn == "sum":
                 if cls is None:
@@ -737,9 +724,11 @@ class PhysicalPlanner:
             else:
                 return None
         for name, (lo, hi) in i64r.items():
-            spec.i64_preds.append((name, lo, hi))
+            if lo > hi:
+                lo, hi = bounds.EMPTY_I64
+            spec.i64_preds.append((name, lo, hi, col_dtypes[name]))
         for name, (lo, hi) in f64r.items():
-            spec.f64_preds.append((name, lo, hi))
+            spec.f64_preds.append((name, lo, hi, col_dtypes[name]))
         if not spec.aggs:
             return None
         if not spec.group_cols and any(a[1] in (5, 6) for a in spec.aggs):

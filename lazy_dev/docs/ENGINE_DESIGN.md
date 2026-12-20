@@ -448,6 +448,52 @@ input pipelines) can together exceed the count.
 
 Types: [TYPE_SYSTEM.md](TYPE_SYSTEM.md).
 
+## Row order and query scope (correctness review, December 2026)
+
+Rules the review of d4d784e turned into code; the tests are
+`pandas/tests/lazy/test_correctness_review.py` (one section per finding)
+and `test_semantic_matrix.py` (every execution mode against plain eager
+pandas, nothing sorted before the comparison).
+
+- **When a join's row order is hidden** (`decisions.py`,
+  `output_order_unobservable`). A join may run order-free only if nothing
+  downstream can see its order. A subset `distinct` sees it (it keeps the
+  first row per value). A sort or top-k sees it too unless its keys cannot
+  tie, because the sorts are stable: the walk carries the columns known to
+  identify a row (an aggregate's group keys, every column after a
+  whole-row distinct, followed through renames) and a sort hides the
+  order only when its keys cover them. `order="relaxed"` also lets a sort
+  that ends the query place tied rows freely. The logical join reordering
+  uses the same rule and additionally refuses aggregates and expressions
+  that read row order (`first`, `shift`).
+- **Group order in the fused aggregate.** The kernel records the first
+  kept row of every group; chunks merge by minimum and the groups are
+  emitted in that order, whatever the key's storage.
+- **Predicate lowering** lives in `physical/bounds.py`:
+  `closed_range(dtype, op, literal)` returns the closed range that selects
+  exactly eager's rows, or None, and the planner then does not fuse. No
+  sentinel stands for "unbounded" (INT64 min is a value; NaT is excluded
+  by the range of a datetime column), a datetime literal is converted to
+  the column's unit as an exact fraction at plan time, a float literal
+  follows NumPy's rule for the column's dtype, and comparisons NumPy
+  itself answers inexactly (int64 against a float of 2**53 or more) are
+  declined. A fused plan runs only on columns whose runtime dtype is the
+  planned one.
+- **`count(expr)`** fuses only for a bare column (or a literal); any
+  computed argument takes the ordinary path, which counts its non-missing
+  values.
+- **Helper columns** get their names from `pandas.lazy.naming.fresh_name`
+  against the columns in play, so a user column called `__first_row__`
+  is data like any other. `__lazy_selection__` and the `__index` prefix
+  stay reserved and are refused when the frame goes lazy.
+- **Query scope.** The conversion and strict-mode ledgers are a context
+  variable, not a process-wide list: a query records to the ledgers open
+  in its own thread. Every pool of the engine is a
+  `pandas.lazy.threads.LazyPool`, which runs each task in a copy of the
+  submitting thread's context (hand-started threads use `in_context`), so
+  a worker reports to the query it works for. A test fails if a bare
+  `ThreadPoolExecutor` appears in `pandas/lazy`.
+
 ## Relationship to existing documents
 
 - [PLANNING.md](PLANNING.md) describes the **current** planner; it gains

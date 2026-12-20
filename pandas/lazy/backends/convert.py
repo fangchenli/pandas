@@ -11,6 +11,7 @@ This module provides utilities for:
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import (
     dataclass,
     field,
@@ -133,7 +134,14 @@ class ConversionLedger:
         return [e for e in self.events if e.kind == "selection"]
 
 
-_LEDGERS: list[ConversionLedger] = []
+# Ledgers open around the running query, innermost last. A context variable:
+# each thread (and each asyncio task) that collects has its own, and the
+# engine's pools run their tasks in a copy of the submitting context
+# (pandas.lazy.threads.LazyPool), so a worker reports to the ledgers of the
+# query it works for and to no other.
+_LEDGERS: ContextVar[tuple[ConversionLedger, ...]] = ContextVar(
+    "pandas_lazy_ledgers", default=()
+)
 
 
 class DataConversionError(AssertionError):
@@ -163,11 +171,11 @@ def conversion_ledger(
     ledger = ConversionLedger(
         raise_on_data=raise_on_data, raise_on_fallback=raise_on_fallback
     )
-    _LEDGERS.append(ledger)
+    token = _LEDGERS.set((*_LEDGERS.get(), ledger))
     try:
         yield ledger
     finally:
-        _LEDGERS.remove(ledger)
+        _LEDGERS.reset(token)
 
 
 def record_conversion(
@@ -175,13 +183,14 @@ def record_conversion(
     direction: Literal["numpy->arrow", "arrow->numpy"],
     length: int,
 ) -> None:
-    if not _LEDGERS:
+    ledgers = _LEDGERS.get()
+    if not ledgers:
         return
     # Caller of the public helper (skip record_conversion and the helper itself).
     frame = sys._getframe(2)
     site = f"{frame.f_code.co_filename}:{frame.f_lineno}"
     event = ConversionEvent(kind, direction, length, site)
-    for ledger in _LEDGERS:
+    for ledger in ledgers:
         ledger.events.append(event)
         if kind == "data" and ledger.raise_on_data:
             raise DataConversionError(f"{direction} data conversion at {site}")
@@ -205,10 +214,11 @@ def record_fallback(op: str, reason: str, kind: FallbackKind = "coverage") -> No
     ``FallbackKind``), ``"coverage"`` when their one storage lacks a kernel.
     """
     event = FallbackEvent(op, reason, kind)
-    for ledger in _LEDGERS:
+    ledgers = _LEDGERS.get()
+    for ledger in ledgers:
         ledger.fallback_events.append(event)
     message = f"lazy: {op!r} evaluated by eager pandas ({reason})"
-    if any(ledger.raise_on_fallback for ledger in _LEDGERS):
+    if any(ledger.raise_on_fallback for ledger in ledgers):
         raise StrictModeError(message)
     warnings.warn(
         message,
