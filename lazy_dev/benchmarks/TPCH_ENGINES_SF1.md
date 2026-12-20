@@ -474,6 +474,30 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     row, which hid the gain until it became a mask. Kernel on one
     thread 100 -> 70-78 ms for 6M rows, on four 35 -> 20 ms; q1 alone
     65 -> 24 ms best, 76 -> 26 median (same process, before and after).
+- Vector selection kernels on pandas' xsimd (the run after the q1 round;
+  664 / 27.0 ms against Polars 1,118 / 36.6 and DuckDB 799 / 30.6 on the
+  same run): the filter and projection pipelines were measured first and
+  are not short of cores; their scans keep four threads busy at 2-4 ns
+  per row. What a scan does per row is the lever. pandas already ships
+  xsimd for its moments kernels, built for one fixed baseline (SSE2 or
+  NEON). The selection kernels (`range_rows_i8/f8`,
+  `range_code_rows_i8/f8`, `compare_count_i8`, `compare_rows_i8`) now
+  have an xsimd implementation in `pandas/_libs/simd/`
+  (`lazy_select_simd.hpp`): compare eight rows to a bit mask, then
+  `xsimd::compress` packs the kept row numbers. xsimd has `compress`
+  only for AVX-512F, so `lazy_select_avx512.cpp` alone is compiled with
+  `-mavx512f` and `lazy_select.cpp` (baseline flags) asks
+  `xsimd::available_architectures()` once at run time; elsewhere
+  (older x86, ARM) the Cython loops run as before.
+  `lazy_fused_agg.use_simd(False)` switches to them for A/B and tests.
+  One thread, 6M rows, warm: range 5.5 -> 2.7 ms, range + code 11.2 ->
+  4.6, double range 15.3 -> 2.5, compare count 11.6 -> 4.2, compare rows
+  17.0 -> 6.2. In queries the scans are cold and memory-bound, so less
+  arrives: alternating on/off in one process, medians q12 30.3 vs 33.2,
+  q14 15.1 vs 17.9, q15 17.2 vs 20.6, q21 76.4 vs 81.8; q6, q3, q10,
+  q19, q20 within noise. Measured and dropped in the same round: 4-byte
+  dates (3.0 vs 3.7 ms per 6M-row scan) and a parallel dense count for
+  q13 (no gain).
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k

@@ -1,0 +1,59 @@
+/*
+Copyright (c) 2026, PyData Development Team
+All rights reserved.
+
+Distributed under the terms of the BSD Simplified License.
+
+The full license is in the LICENSE file, distributed with this software.
+*/
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// Selection kernels of the lazy engine with a vector implementation picked
+/// at run time. `pandas_lazy_select_simd` says whether this CPU has one
+/// (today: AVX-512F, where a compare leaves a bit mask and one instruction
+/// packs the kept row numbers); without it the other functions must not be
+/// called and the callers keep their portable loops.
+int pandas_lazy_select_simd(void);
+
+/// Rows `i` in `start:end` with `lo <= vals[i] <= hi`, written in order to
+/// the start of `out` (room for `end - start`). Returns their count.
+size_t pandas_lazy_range_rows_i64(const int64_t *vals, size_t start, size_t end,
+                                  int64_t lo, int64_t hi, intptr_t *out);
+
+/// The same for doubles; a strict bound excludes its value. NaN is not kept.
+size_t pandas_lazy_range_rows_f64(const double *vals, size_t start, size_t end,
+                                  double lo, double hi, int lo_strict,
+                                  int hi_strict, intptr_t *out);
+
+/// The range tests above restricted to rows whose one-byte code `table`
+/// (256 entries, nonzero keeps) keeps.
+size_t pandas_lazy_range_code_rows_i64(const int64_t *vals, size_t start,
+                                       size_t end, int64_t lo, int64_t hi,
+                                       const uint8_t *codes,
+                                       const uint8_t *table, intptr_t *out);
+size_t pandas_lazy_range_code_rows_f64(const double *vals, size_t start,
+                                       size_t end, double lo, double hi,
+                                       int lo_strict, int hi_strict,
+                                       const uint8_t *codes,
+                                       const uint8_t *table, intptr_t *out);
+
+/// Rows `i` in `start:end` with `a[i] <op> b[i]` (`op`: 0 `<`, 1 `<=`,
+/// 2 `>`, 3 `>=`, 4 `==`, 5 `!=`); with `nat` the smallest int64 is NaT.
+/// `out` null: only counts. Otherwise writes exactly the kept rows to `out`
+/// (nothing beyond them, so threads can fill adjacent ranges) and stops
+/// with SIZE_MAX if there are more than `room`.
+size_t pandas_lazy_compare_rows_i64(const int64_t *a, const int64_t *b,
+                                    size_t start, size_t end, int op, int nat,
+                                    intptr_t *out, size_t room);
+
+#ifdef __cplusplus
+}
+#endif

@@ -101,7 +101,10 @@ libs_sources = {
         'sources': ['join.pyx'],
         'deps': _khash_primitive_helper_dep,
     },
-    'lazy_fused_agg': {'sources': ['lazy_fused_agg.pyx']},
+    'lazy_fused_agg': {
+        'sources': ['lazy_fused_agg.pyx'],
+        'deps': [lazy_select_dep],
+    },
     'lazy_groupby': {'sources': ['lazy_groupby.pyx']},
     'lazy_join': {'sources': ['lazy_join.pyx']},
     'lazy_morsel': {'sources': ['lazy_morsel.pyx']},

@@ -30,6 +30,52 @@ cimport numpy as cnp
 
 cnp.import_array()
 
+cdef extern from "pandas/lazy_select.h":
+    int pandas_lazy_select_simd() noexcept nogil
+    size_t pandas_lazy_range_rows_i64(
+        const cnp.int64_t* vals, size_t start, size_t end,
+        cnp.int64_t lo, cnp.int64_t hi, cnp.intp_t* out,
+    ) noexcept nogil
+    size_t pandas_lazy_range_rows_f64(
+        const double* vals, size_t start, size_t end, double lo, double hi,
+        int lo_strict, int hi_strict, cnp.intp_t* out,
+    ) noexcept nogil
+    size_t pandas_lazy_range_code_rows_i64(
+        const cnp.int64_t* vals, size_t start, size_t end,
+        cnp.int64_t lo, cnp.int64_t hi,
+        const cnp.uint8_t* codes, const cnp.uint8_t* table, cnp.intp_t* out,
+    ) noexcept nogil
+    size_t pandas_lazy_range_code_rows_f64(
+        const double* vals, size_t start, size_t end, double lo, double hi,
+        int lo_strict, int hi_strict,
+        const cnp.uint8_t* codes, const cnp.uint8_t* table, cnp.intp_t* out,
+    ) noexcept nogil
+    size_t pandas_lazy_compare_rows_i64(
+        const cnp.int64_t* a, const cnp.int64_t* b, size_t start, size_t end,
+        int op, int nat, cnp.intp_t* out, size_t room,
+    ) noexcept nogil
+
+# Whether the selection kernels below hand their rows to the vector
+# implementation (pandas/_libs/simd/lazy_select.cpp, chosen for this CPU at
+# run time) or run their portable loops.
+cdef bint _simd = pandas_lazy_select_simd() != 0
+
+
+def simd_available():
+    """Does this build have vector selection kernels for this CPU?"""
+    return pandas_lazy_select_simd() != 0
+
+
+def use_simd(enable=None):
+    """Are the vector selection kernels in use? With an argument, switch
+    them (on only where available) and return the previous setting."""
+    global _simd
+    cdef bint before = _simd
+    if enable is not None:
+        _simd = bool(enable) and pandas_lazy_select_simd() != 0
+    return before
+
+
 DEF CHUNK = 4096
 # Grouped sums over at most LANES_MAX_GROUPS groups keep LANES copies of
 # their tables (see ``_run_grouped``).
@@ -601,6 +647,15 @@ def byte_histogram(const cnp.uint8_t[::1] values):
 # ---------------------------------------------------------------------------
 
 
+cdef int _check_rows_out(
+    Py_ssize_t n, Py_ssize_t start, Py_ssize_t end, Py_ssize_t room
+) except -1:
+    # the kernels write a row number for every row they read
+    if start < 0 or end > n or (end > start and room < end - start):
+        raise ValueError("bounds or out do not fit the column")
+    return 0
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def range_rows_i8(
@@ -616,6 +671,13 @@ def range_rows_i8(
     their count. One pass, no branch: the mask and the scan for its set
     bytes in one."""
     cdef Py_ssize_t i, k = 0
+    _check_rows_out(vals.shape[0], start, end, out.shape[0])
+    if _simd:
+        with nogil:
+            k = pandas_lazy_range_rows_i64(
+            &vals[0], start, end, lo, hi, &out[0]
+        )
+        return k
     with nogil:
         for i in range(start, end):
             out[k] = i
@@ -680,6 +742,12 @@ def compare_count_i8(
     cdef Py_ssize_t c, i, m, k = 0
     if b.shape[0] != a.shape[0] or start < 0 or end > a.shape[0]:
         raise ValueError("columns and bounds must agree")
+    if _simd and start < end:
+        with nogil:
+            k = pandas_lazy_compare_rows_i64(
+            &a[0], &b[0], start, end, op, nat, NULL, 0
+        )
+        return k
     with nogil:
         for c in range(start, end, CHUNK):
             m = end - c
@@ -710,8 +778,17 @@ def compare_rows_i8(
     cdef cnp.uint8_t mask[CHUNK]
     cdef cnp.intp_t rows[CHUNK + 1]
     cdef Py_ssize_t c, i, m, k, pos = at
+    cdef size_t found
     if b.shape[0] != a.shape[0] or start < 0 or end > a.shape[0]:
         raise ValueError("columns and bounds must agree")
+    if _simd and start < end and 0 <= at < out.shape[0]:
+        with nogil:
+            found = pandas_lazy_compare_rows_i64(
+                &a[0], &b[0], start, end, op, nat, &out[at], out.shape[0] - at
+            )
+        if found == <size_t>-1:
+            raise ValueError("out is too short")
+        return found
     with nogil:
         for c in range(start, end, CHUNK):
             m = end - c
@@ -754,6 +831,15 @@ def range_code_rows_i8(
     cdef Py_ssize_t c, i, m, k = 0
     if table.shape[0] < 256:
         raise ValueError("table must have 256 entries")
+    _check_rows_out(vals.shape[0], start, end, out.shape[0])
+    if codes.shape[0] < end:
+        raise ValueError("codes are too short")
+    if _simd:
+        with nogil:
+            k = pandas_lazy_range_code_rows_i64(
+            &vals[0], start, end, lo, hi, &codes[0], &table[0], &out[0]
+        )
+        return k
     with nogil:
         for c in range(start, end, CHUNK):
             m = end - c
@@ -789,6 +875,16 @@ def range_code_rows_f8(
     cdef Py_ssize_t c, i, m, k = 0
     if table.shape[0] < 256:
         raise ValueError("table must have 256 entries")
+    _check_rows_out(vals.shape[0], start, end, out.shape[0])
+    if codes.shape[0] < end:
+        raise ValueError("codes are too short")
+    if _simd:
+        with nogil:
+            k = pandas_lazy_range_code_rows_f64(
+            &vals[0], start, end, lo, hi, lo_strict, hi_strict,
+            &codes[0], &table[0], &out[0]
+        )
+        return k
     with nogil:
         for c in range(start, end, CHUNK):
             m = end - c
@@ -829,6 +925,13 @@ def range_rows_f8(
     """``range_rows_i8`` for doubles with strict or inclusive bounds; NaN
     is never kept."""
     cdef Py_ssize_t i, k = 0
+    _check_rows_out(vals.shape[0], start, end, out.shape[0])
+    if _simd:
+        with nogil:
+            k = pandas_lazy_range_rows_f64(
+            &vals[0], start, end, lo, hi, lo_strict, hi_strict, &out[0]
+        )
+        return k
     with nogil:
         if lo_strict and hi_strict:
             for i in range(start, end):
