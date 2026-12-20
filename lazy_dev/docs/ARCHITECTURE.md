@@ -115,9 +115,8 @@ populated via `@register_kernel("add", "numpy")`-style decorators in
 (`backends/router.py`) decides the backend per operation:
 
 - **Arrow-preferred ops** (string ops, null handling) always route to Arrow.
-- **Neutral ops** (arithmetic, comparison, aggregation) follow the input
-  format, with threshold-based switching for large data (see
-  [THRESHOLDS.md](THRESHOLDS.md)).
+- **Neutral ops** (arithmetic, comparison, aggregation) follow the input's
+  storage (see [STORAGE_DECIDES.md](STORAGE_DECIDES.md)).
 - **Bottleneck** accelerates rolling-window and ffill/bfill kernels when
   installed and `compute.use_bottleneck` is enabled
   (`backends/_bottleneck.py`).

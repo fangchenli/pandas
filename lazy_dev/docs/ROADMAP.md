@@ -912,9 +912,6 @@ grouped top-k (`GroupByHead`). Remaining, roughly by value:
   `NotImplementedError`.
 - **Partition-aware execution** — parallel processing of pre-partitioned
   (e.g. hive-partitioned Parquet) data.
-- **Adaptive thresholds maturation** — the EMA tuner (`optimize/adaptive.py`)
-  is experimental and off by default; the cost model (`cost.py`) is the
-  natural calibration target.
 - **RangeIndex preservation** — `preserve_index=True` materializes a
   RangeIndex as int64 values; could carry the range representation through.
 - **Compute-bound kernel classes** — morsel parallelism recognizes `str_*`

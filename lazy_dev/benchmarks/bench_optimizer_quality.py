@@ -43,7 +43,6 @@ from pandas.lazy.optimize import (
 )
 from pandas.lazy.plan import (
     Aggregate,
-    Convert,
     CSVSource,
     DataFrameSource,
     Distinct,
@@ -75,7 +74,6 @@ class PlanMetrics:
     aggregate_nodes: int = 0
     join_nodes: int = 0
     scan_nodes: int = 0
-    convert_nodes: int = 0
     distinct_nodes: int = 0
 
     # Expression metrics
@@ -97,7 +95,6 @@ class PlanMetrics:
             "aggregate_nodes": self.aggregate_nodes,
             "join_nodes": self.join_nodes,
             "scan_nodes": self.scan_nodes,
-            "convert_nodes": self.convert_nodes,
             "distinct_nodes": self.distinct_nodes,
             "total_filter_predicates": self.total_filter_predicates,
             "total_project_exprs": self.total_project_exprs,
@@ -138,8 +135,6 @@ def analyze_plan(plan: LogicalPlan) -> PlanMetrics:
             # Track columns available at scan
             if hasattr(node, "schema") and node.schema:
                 metrics.columns_at_scan = set(node.schema.names)
-        elif isinstance(node, Convert):
-            metrics.convert_nodes += 1
         elif isinstance(node, Distinct):
             metrics.distinct_nodes += 1
 

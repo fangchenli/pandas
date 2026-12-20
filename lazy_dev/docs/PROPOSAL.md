@@ -172,9 +172,7 @@ The deeper documents, in reading order for a design review:
    safety rules (lineage tracking, dependency DAGs, required-columns)
 4. [KERNELS.md](KERNELS.md) — which op runs on which backend, with
    performance notes
-5. [THRESHOLDS.md](THRESHOLDS.md) — the cost-model knobs
-   (`pd.set_option("compute.lazy.*")`), calibration, adaptive tuning
-6. [ROADMAP.md](ROADMAP.md) — known gaps and what we'd build next
+5. [ROADMAP.md](ROADMAP.md) — known gaps and what we'd build next
 
 A runnable tour lives in [`examples.py`](examples.py) (stdlib + pandas +
 pyarrow only):

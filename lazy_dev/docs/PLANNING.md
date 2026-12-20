@@ -172,14 +172,11 @@ stay at runtime where actual sizes are known.
 optimizer), materialization boundaries, fusion grouping, scan pushdowns,
 join row estimates.
 
-**Decided at run time** (via `ExecutionContext` + the threshold system, see
-[THRESHOLDS.md](THRESHOLDS.md)):
+**Decided at run time** (from the sizes and storage actually seen; each
+column runs on the kernels of its storage, see
+[STORAGE_DECIDES.md](STORAGE_DECIDES.md) and
+[ENGINE_DESIGN.md](ENGINE_DESIGN.md)):
 
-- Filter backend: Arrow vs NumPy by row count (`filter_arrow_threshold`)
-- GroupBy backend: `groupby_prefers_arrow` — Arrow/acero when every aggregation
-  has an Arrow kernel **and** (a relevant column is Arrow-backed **or** all
-  relevant columns are numeric); `median` (no Arrow kernel) forces the exact
-  NumPy path. Row/cardinality thresholds are a secondary factor.
 - Join strategy: in-memory equi-joins use `pd.merge` (eager-correct, fastest);
   acero for order-free sinks; the indexer hash join for index-observing joins
   (build on the smaller side by estimate, re-checked against materialized
@@ -189,11 +186,11 @@ join row estimates.
   spill enabled still take `pd.merge`). After partitioning, **skew statistics
   are inspected and the join falls back to sort-merge** when partitions are
   pathological (high skew ratio or a partition exceeding the budget)
-- Expression parallelism: thread pool only above `parallel_expr_threshold`
 - NumExpr fusion of arithmetic subtrees by array size
+  (`compute.lazy.numexpr_min_elements`)
 
 `ExecutionContext` carries this state: preferred backend, strict mode,
-threshold config, index metadata (`index_names`, `user_set_index`,
+index metadata (`index_names`, `user_set_index`,
 `preserve_index`), batch size, spill manager, worker count, and a CSE cache.
 
 ## Known limitations (honest notes)

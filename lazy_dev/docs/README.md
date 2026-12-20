@@ -51,7 +51,6 @@ lazy frame supports: **manipulation verbs** `rename`, `drop`, `drop_nulls`,
 | [STORAGE_DECIDES.md](STORAGE_DECIDES.md) | **Execution rule**: each column runs on the kernels of its storage, no NumPy↔Arrow casting; conversion ledger, eager fallbacks, per-operator behaviour |
 | [OPTIMIZER.md](OPTIMIZER.md) | Query optimizer: passes, ordering rationale, safety rules |
 | [KERNELS.md](KERNELS.md) | Kernel reference: which operations run on which backend (Arrow/NumPy/Bottleneck) and how they perform |
-| [THRESHOLDS.md](THRESHOLDS.md) | Historical: the removed threshold/adaptive-tuning system (superseded) |
 | [ROADMAP.md](ROADMAP.md) | Known gaps, open questions, and future work |
 | [COMPETITIVE_RESEARCH.md](COMPETITIVE_RESEARCH.md) | Researched answer to "can this compete with Polars/DuckDB?" — prior-art post-mortems, ranked directions |
 | [ADOPTION.md](ADOPTION.md) | How the competitive directions map onto the prototype: pluggable engine backends, then transparent capture — phased plan |

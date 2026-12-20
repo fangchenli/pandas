@@ -107,9 +107,9 @@ of the dependency DAG, where:
 The optimizer makes no backend decisions. At execution each column runs on
 the kernels of its storage, and mixed-storage operations go to eager pandas.
 See [STORAGE_DECIDES.md](STORAGE_DECIDES.md). The former `optimize/engine.py`
-(`BackendRequirements`, `EngineSelection`, `Convert` nodes) is removed. The
-routing thresholds in [THRESHOLDS.md](THRESHOLDS.md) (`filter_arrow_threshold`
-and the adaptive group-by/filter thresholds) no longer drive any decision.
+(`BackendRequirements`, `EngineSelection`, `Convert` nodes) is removed, and so
+are the routing thresholds (`filter_arrow_threshold`, the adaptive
+group-by/filter thresholds) and their calibration scripts.
 
 ## explain()
 
