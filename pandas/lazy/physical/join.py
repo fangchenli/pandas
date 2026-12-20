@@ -666,6 +666,33 @@ def string_codes(arr: Any) -> Any:
     return codes.astype(np.int64, copy=False), encoded.dictionary
 
 
+def gathered_string_codes(arr: Any, idx: np.ndarray) -> Any:
+    """``string_codes(arr)`` at the rows ``idx``, as ``(gather job, finish,
+    dictionary)``: the job is an ``(array, idx)`` pair for
+    ``_parallel_take_many`` and ``finish`` turns what it gathered into the
+    int64 codes. A column with kept one-byte codes is gathered as bytes
+    and widened after, where widening the whole column first wrote eight
+    bytes for every row of the base (q16 at SF-10: 2M part rows, 7 ms on
+    one core in each run). None when the column cannot be coded."""
+    from pandas.lazy.backends.arrow.codes import column_codes
+
+    coded = column_codes(arr)
+    if coded is not None:
+        has_null = coded.has_null
+
+        def widen(taken: np.ndarray) -> np.ndarray:
+            codes = taken.astype(np.int64)
+            if has_null:
+                codes[taken == 255] = -1
+            return codes
+
+        return (coded.codes, idx), widen, coded.dictionary
+    res = string_codes(arr)
+    if res is None:
+        return None
+    return (res[0], idx), (lambda taken: taken), res[1]
+
+
 def _cached_string_codes(arr: Any) -> Any:
     """``string_codes`` from the column's kept one-byte codes, when it has
     them (``backends.arrow.codes``); None otherwise."""

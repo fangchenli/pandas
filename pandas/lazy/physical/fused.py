@@ -37,8 +37,10 @@ from pandas.lazy.physical.base import (
 from pandas.lazy.physical.join import (
     _CODE_KEYS_MIN_ROWS,
     SelectedArrays,
+    _parallel_index,
+    _parallel_take_many,
     decode_group_keys,
-    string_codes,
+    gathered_string_codes,
     take_all_columns,
 )
 from pandas.lazy.threads import (
@@ -1557,7 +1559,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             and present.dtype != np.dtype("uint64")
         ):
             return None
-        at_rows = key[rows]
+        at_rows = _parallel_index(key, rows)
         member = key_member_mask(at_rows, present, 1 << 27)
         if member is None:
             member = np.isin(at_rows, present)
@@ -1630,7 +1632,9 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             )
             if keep is None:
                 return None
-            left_idx, right_idx = left_idx[keep], right_idx[keep]
+            left_idx, right_idx = _parallel_take_many(
+                [(left_idx, keep), (right_idx, keep)]
+            )
 
         # A string group key gathered for many more rows than its side has
         # travels as codes: the side's rows are coded once and the codes
@@ -1640,6 +1644,11 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         dictionaries: dict[Any, Any] = {}
         codable = self._coded_key_names() if code_strings else set()
         plain: tuple[dict[Any, Any], dict[Any, Any]] = ({}, {})
+        # every NumPy gather (codes and plain columns) goes out as one
+        # batch of row pieces: one at a time, each ran on one core (q16 at
+        # SF-10: 1.2M joined rows, 20 ms)
+        jobs: list[tuple[Any, Any]] = []
+        finish: list[tuple[str, Any]] = []
         for c in needed:
             side = 0 if c in left_cols else 1
             arr = (left_cols, right_cols)[side][c]
@@ -1649,12 +1658,22 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
                 len(idx) >= max(_CODE_KEYS_MIN_ROWS, len(arr) // 2)
                 or column_codes(arr, peek=True) is not None
             ):
-                coded = string_codes(arr)
-            if coded is None:
-                plain[side][c] = arr
+                coded = gathered_string_codes(arr, idx)
+            if coded is not None:
+                job, widen, dictionaries[c] = coded
+                jobs.append(job)
+                finish.append((c, widen))
+            elif (
+                isinstance(arr, np.ndarray)
+                and arr.ndim == 1
+                and arr.dtype.kind in ("iufbmM")
+            ):
+                jobs.append((arr, idx))
+                finish.append((c, None))
             else:
-                codes, dictionaries[c] = coded
-                out[c] = codes[idx]
+                plain[side][c] = arr
+        for (c, widen), taken in zip(finish, _parallel_take_many(jobs), strict=True):
+            out[c] = taken if widen is None else widen(taken)
         # (grouped on next: gathered now)
         out.update(take_all_columns(plain[0], left_idx, late=False))
         out.update(take_all_columns(plain[1], right_idx, late=False))

@@ -1024,8 +1024,18 @@ class TestStringGroupKeysAsCodes:
                 seen.append(len(arr))
             return out
 
+        gathered = join.gathered_string_codes
+
+        def gather_spy(arr, idx):
+            # (a column with kept one-byte codes is not coded again)
+            before = len(seen)
+            out = gathered(arr, idx)
+            if out is not None and len(seen) == before:
+                seen.append(len(arr))
+            return out
+
         monkeypatch.setattr(join, "string_codes", spy)
-        monkeypatch.setattr(fused, "string_codes", spy)
+        monkeypatch.setattr(fused, "gathered_string_codes", gather_spy)
         return seen
 
     @staticmethod
