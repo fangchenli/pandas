@@ -483,3 +483,28 @@ def dense_count_order(
                     m += 1
                 counts[k] = c + 1
     return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def dense_first_rows(const int64_t[::1] keys, int64_t kmin, Py_ssize_t span):
+    """The row of each distinct key's first occurrence, ascending, for keys
+    in ``[kmin, kmin + span)``: one forward pass over a byte per slot. The
+    NumPy route (a reversed scatter of row numbers into a key-sized table,
+    a compaction and a sort) is 5x slower on 1.5M rows."""
+    cdef Py_ssize_t i, n = keys.shape[0], m = 0
+    cdef int64_t k
+    cdef cnp.ndarray[uint8_t, ndim=1] seen_arr = np.zeros(span, dtype=np.uint8)
+    cdef uint8_t[::1] seen = seen_arr
+    cdef cnp.ndarray[int64_t, ndim=1] out_arr = np.empty(
+        min(n, span), dtype=np.int64
+    )
+    cdef int64_t[::1] out = out_arr
+    with nogil:
+        for i in range(n):
+            k = keys[i] - kmin
+            if not seen[k]:
+                seen[k] = 1
+                out[m] = i
+                m += 1
+    return out_arr[:m]

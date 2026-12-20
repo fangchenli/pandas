@@ -1073,7 +1073,9 @@ def _int_first_occurrence(arr):
     if arr.dtype.kind not in "iu" or arr.dtype == np.dtype("uint64") or len(arr) < 2:
         return None
     n = len(arr)
-    if (arr[1:] >= arr[:-1]).all():
+    # an unsorted column usually shows it within the first rows
+    head = arr[:1025]
+    if (head[1:] >= head[:-1]).all() and (arr[1:] >= arr[:-1]).all():
         idx = np.empty(n, dtype=bool)
         idx[0] = True
         np.not_equal(arr[1:], arr[:-1], out=idx[1:])
@@ -1082,12 +1084,10 @@ def _int_first_occurrence(arr):
     span = hi - lo + 1
     if span > max(4 * n, 1 << 20):
         return None
-    first = np.full(span, n, dtype=np.int64)
-    rel = arr.astype(np.int64) - lo
-    first[rel[::-1]] = np.arange(n - 1, -1, -1, dtype=np.int64)
-    first = first[first < n]
-    first.sort()
-    return first
+    from pandas._libs.lazy_groupby import dense_first_rows
+
+    keys = np.ascontiguousarray(arr, dtype=np.int64)
+    return dense_first_rows(keys, lo, span)
 
 
 @dataclass
@@ -1127,8 +1127,9 @@ class PhysicalDistinct(PhysicalPlan):
             else:
                 # first occurrence of each equality code (Arrow hashing)
                 _, unique_indices = np.unique(_distinct_codes(arr), return_index=True)
-            # Sort indices to maintain original order
-            unique_indices = np.sort(unique_indices)
+            if fast is None:
+                # Sort indices to maintain original order
+                unique_indices = np.sort(unique_indices)
 
             # Apply indices to all arrays
             result: ArrayDict = {}

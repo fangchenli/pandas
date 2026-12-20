@@ -1175,10 +1175,32 @@ def _sorted_key_aggs(input_arrays, group_cols, agg_specs):
     parts = list(_groupby_pool().map(piece, range(len(cuts) - 1)))
     if any(p is None for p in parts):
         return None
-    reps = np.concatenate([p[0] for p in parts])
+    # every piece copies its share of each output: the copies, and the
+    # first touch of the outputs' pages, run side by side (q18: two
+    # 12 MB concatenations were 7 ms on one thread)
+    counts = [len(p[0]) for p in parts]
+    offsets = np.concatenate(([0], np.cumsum(counts)))
+    total = int(offsets[-1])
+    reps = np.empty(total, dtype=parts[0][0].dtype)
+    merged = {
+        name: np.empty(total, dtype=np.result_type(*[p[1][name] for p in parts]))
+        for name in parts[0][1]
+    }
+
+    def place(j):
+        lo, hi = int(offsets[j]), int(offsets[j + 1])
+        reps[lo:hi] = parts[j][0]
+        for name, out_arr in merged.items():
+            out_arr[lo:hi] = parts[j][1][name]
+
+    if total >= _PARALLEL_GROUPBY_MIN_ROWS and len(parts) > 1:
+        list(_groupby_pool().map(place, range(len(parts))))
+    else:
+        for j in range(len(parts)):
+            place(j)
 
     def joined(name):
-        return np.concatenate([p[1][name] for p in parts])
+        return merged[name]
 
     sizes = joined("__size__").astype(np.int64, copy=False)
     out: ArrayDict = {}
@@ -1815,7 +1837,11 @@ class PhysicalHashAggregate(PhysicalPlan):
             fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
             if fast is not None:
                 values, reps = fast
-                keys = {group_cols[0]: input_arrays[group_cols[0]][reps]}
+                from pandas.lazy.physical.join import _parallel_index
+
+                keys = {
+                    group_cols[0]: _parallel_index(input_arrays[group_cols[0]], reps)
+                }
                 return self._place_group_keys({**keys, **values}, group_cols, context)
 
         if backend == "numpy" and _DIRECT_ADDRESS_GROUPBY:
