@@ -6,37 +6,37 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 76.1 | 51.2 | 70.5 | 62.8 |
-| q2 | 48.4 | 37.1 | 14.7 | 29.6 |
-| q3 | 29.0 | 35.9 | 31.3 | 36.7 |
-| q4 | 30.1 | 19.1 | 29.0 | 36.7 |
-| q5 | 46.1 | 50.9 | 37.8 | 36.1 |
-| q6 | 11.3 | 8.0 | 14.0 | 21.2 |
-| q7 | 37.4 | 77.5 | 38.3 | 46.7 |
-| q8 | 32.0 | 30.8 | 32.1 | 34.2 |
-| q9 | 59.8 | 78.0 | 90.9 | 61.6 |
-| q10 | 39.8 | 52.0 | 75.3 | 96.3 |
-| q11 | 22.2 | 10.7 | 8.4 | 7.0 |
-| q12 | 38.3 | 37.3 | 31.3 | 61.4 |
-| q13 | 43.4 | 74.1 | 62.4 | 41.4 |
-| q14 | 19.3 | 9.8 | 21.4 | 19.1 |
-| q15 | 23.1 | 13.3 | 16.3 | 19.8 |
-| q16 | 19.8 | 16.0 | 31.5 | 25.8 |
-| q17 | 19.0 | 74.9 | 23.9 | 39.1 |
-| q18 | 54.1 | 79.0 | 63.4 | 85.0 |
-| q19 | 26.6 | 49.5 | 47.1 | 60.3 |
-| q20 | 26.6 | 46.8 | 28.2 | 68.1 |
-| q21 | 118.6 | 269.2 | 74.0 | 120.6 |
-| q22 | 26.8 | 28.7 | 28.2 | 11.2 |
+| q1 | 61.8 | 55.7 | 65.8 | 62.7 |
+| q2 | 39.3 | 33.1 | 13.5 | 24.7 |
+| q3 | 29.0 | 30.3 | 26.3 | 30.9 |
+| q4 | 23.4 | 17.6 | 20.8 | 28.9 |
+| q5 | 37.8 | 43.9 | 31.8 | 29.3 |
+| q6 | 7.8 | 7.4 | 9.9 | 16.1 |
+| q7 | 25.4 | 66.4 | 29.5 | 36.2 |
+| q8 | 25.2 | 24.0 | 25.9 | 28.0 |
+| q9 | 58.3 | 63.0 | 77.6 | 54.2 |
+| q10 | 38.9 | 41.9 | 55.9 | 85.9 |
+| q11 | 13.9 | 11.5 | 7.6 | 6.3 |
+| q12 | 31.6 | 33.3 | 23.1 | 58.2 |
+| q13 | 42.3 | 47.5 | 66.4 | 40.8 |
+| q14 | 16.7 | 12.4 | 18.6 | 18.8 |
+| q15 | 19.7 | 11.8 | 14.3 | 20.4 |
+| q16 | 18.3 | 16.5 | 26.6 | 21.3 |
+| q17 | 16.1 | 69.4 | 23.6 | 31.4 |
+| q18 | 40.5 | 70.5 | 54.1 | 61.1 |
+| q19 | 20.4 | 42.2 | 43.0 | 53.6 |
+| q20 | 24.1 | 35.2 | 26.2 | 70.8 |
+| q21 | 109.6 | 251.1 | 58.3 | 106.0 |
+| q22 | 19.6 | 28.2 | 28.6 | 11.1 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 847.7 | 33.5 | 1.00x |
-| Polars | 1149.9 | 37.1 | 0.90x |
-| DuckDB | 870.2 | 33.3 | 1.01x |
-| GooseDB | 1020.8 | 38.0 | 0.88x |
+| lazy pandas | 719.5 | 27.7 | 1.00x |
+| Polars | 1013.0 | 33.3 | 0.83x |
+| DuckDB | 747.3 | 28.5 | 0.97x |
+| GooseDB | 896.7 | 33.3 | 0.83x |
 
 ## Notes
 
@@ -340,6 +340,31 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     (q2, q11, q20), filter-aggregate pipelines without joins and the
     other operators on the same scheduler (they keep their own pools),
     partial aggregates other than sums.
+  - 720 / 27.7 ms (2026-12-20, serial work around the pipelines; Polars
+    1,013 / 33.3 and DuckDB 747 / 28.5 in the same run). A sampling
+    profile of the time with one busy thread, and a per-operator
+    timeline, named the single-thread blocks. Fixed: the sorted-key
+    aggregate (q18, q21) concatenated its pieces' outputs on one thread
+    (two 12 MB arrays, 7 ms, mostly page faults); every piece now copies
+    its share of preallocated outputs and the key gather is split (q18's
+    aggregate 33 -> 19 ms). `distinct` on a dense integer key is one
+    forward pass over a byte per key (q22: 13 -> 5 ms; NumPy needed a
+    reversed scatter, a compaction and a sort). The pipelines' output
+    merges copy through a kernel that gives up the GIL (NumPy slice
+    assignment keeps it, so the "parallel" finalize ran one worker at a
+    time), and a lookup build finds its key range in one pass. Inputs of
+    a multi-input operator run on a kept pool (a thread per input per
+    query was ~0.2 ms each), and only inputs that do real work over
+    100K+ rows get a thread; the rest run on the caller.
+    Measured and left: building, optimizing and planning a query is 55
+    ms over the 22 queries (7%), spread over thirteen passes with no
+    item above 3%. q2's chain (19 ms) is string gathers for 159K rows of
+    which the query keeps 100; q10's aggregate gathers six dependent
+    keys for 38K groups and keeps 20 (both want late gathers under a
+    top-k). Changing the interpreter's switch interval does nothing.
+    Method note: A/B by running the two settings alternately in one
+    process (`collect` with an option toggled every run); block-wise A/B
+    showed 10-15% differences between identical code paths.
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k
