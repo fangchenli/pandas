@@ -88,6 +88,17 @@ def _convert_series_to_nullable(series: Series, original_dtype: Any = None) -> A
     return series
 
 
+# Window functions (the inner call of ``.over()``) by how they are computed.
+_WINDOW_AGGREGATES = frozenset({"sum", "mean", "min", "max", "count", "std", "var"})
+_WINDOW_RANKS = {"rank": "min", "dense_rank": "dense"}
+_WINDOW_CUMULATIVE = {
+    "cum_sum": "cumsum",
+    "cum_min": "cummin",
+    "cum_max": "cummax",
+    "cum_prod": "cumprod",
+}
+
+
 class Evaluator:
     """
     Evaluates IR expressions against a DataFrame context.
@@ -197,11 +208,7 @@ class Evaluator:
 
     def _evaluate_window(self, node: Any) -> Any:
         """Evaluate a window function (aggregation with .over())."""
-        from pandas import Series
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
-        )
+        from pandas.lazy.ir import Call
 
         inner_node = node.args[0]
         partition_by = node.kwargs.get("partition_by", ())
@@ -209,8 +216,6 @@ class Evaluator:
         # Get the inner function to apply
         if not isinstance(inner_node, Call):
             raise ValueError("Window function requires an aggregation or window op")
-
-        func_name = inner_node.function
 
         # Evaluate the column we're aggregating
         col_series: Any
@@ -220,57 +225,50 @@ class Evaluator:
             # For row_number, we don't have a column
             col_series = None
 
-        # No partition - global window
         if not partition_by:
-            if func_name in {"sum", "mean", "min", "max", "count", "std", "var"}:
-                agg_value = getattr(col_series, func_name)()
-                return Series([agg_value] * len(self._df), index=self._df.index)
-            elif func_name == "rank":
-                return col_series.rank(method="min")
-            elif func_name == "dense_rank":
-                return col_series.rank(method="dense")
-            elif func_name == "row_number":
-                return Series(range(1, len(self._df) + 1), index=self._df.index)
-            elif func_name == "lag":
-                n = inner_node.kwargs.get("n", 1)
-                default_node = inner_node.kwargs.get("default")
-                original_dtype = col_series.dtype
-                result = col_series.shift(n)
-                if default_node is not None:
-                    default_val = self.evaluate(default_node)
-                    result = result.fillna(default_val)
-                else:
-                    result = _convert_series_to_nullable(result, original_dtype)
-                return result
-            elif func_name == "lead":
-                n = inner_node.kwargs.get("n", 1)
-                default_node = inner_node.kwargs.get("default")
-                original_dtype = col_series.dtype
-                result = col_series.shift(-n)
-                if default_node is not None:
-                    default_val = self.evaluate(default_node)
-                    result = result.fillna(default_val)
-                else:
-                    result = _convert_series_to_nullable(result, original_dtype)
-                return result
-            elif func_name == "cum_sum":
-                return col_series.cumsum()
-            elif func_name == "cum_min":
-                return col_series.cummin()
-            elif func_name == "cum_max":
-                return col_series.cummax()
-            elif func_name == "cum_mean":
-                from pandas import Series
+            return self._global_window(inner_node, col_series)
+        return self._partitioned_window(inner_node, col_series, partition_by)
 
-                cumsum = col_series.cumsum()
-                counts = Series(range(1, len(col_series) + 1), index=col_series.index)
-                return cumsum / counts
-            elif func_name == "cum_prod":
-                return col_series.cumprod()
-            else:
-                raise NotImplementedError(f"Window function not supported: {func_name}")
+    def _shifted(self, shifted: Any, inner_node: Call, original_dtype: Any) -> Any:
+        """A lag/lead result with its gaps filled by the default, or (with
+        no default) as the nullable dtype that can hold them."""
+        default_node = inner_node.kwargs.get("default")
+        if default_node is not None:
+            return shifted.fillna(self.evaluate(default_node))
+        return _convert_series_to_nullable(shifted, original_dtype)
 
-        # With partitions - group by then transform
+    def _global_window(self, inner_node: Call, col_series: Any) -> Any:
+        """A window function over the whole frame (no partition)."""
+        from pandas import Series
+
+        func_name = inner_node.function
+        if func_name in _WINDOW_AGGREGATES:
+            agg_value = getattr(col_series, func_name)()
+            return Series([agg_value] * len(self._df), index=self._df.index)
+        if func_name in _WINDOW_RANKS:
+            return col_series.rank(method=_WINDOW_RANKS[func_name])
+        if func_name == "row_number":
+            return Series(range(1, len(self._df) + 1), index=self._df.index)
+        if func_name in ("lag", "lead"):
+            n = inner_node.kwargs.get("n", 1)
+            original_dtype = col_series.dtype
+            shifted = col_series.shift(n if func_name == "lag" else -n)
+            return self._shifted(shifted, inner_node, original_dtype)
+        if func_name in _WINDOW_CUMULATIVE:
+            return getattr(col_series, _WINDOW_CUMULATIVE[func_name])()
+        if func_name == "cum_mean":
+            cumsum = col_series.cumsum()
+            counts = Series(range(1, len(col_series) + 1), index=col_series.index)
+            return cumsum / counts
+        raise NotImplementedError(f"Window function not supported: {func_name}")
+
+    def _partitioned_window(
+        self, inner_node: Call, col_series: Any, partition_by: Any
+    ) -> Any:
+        """A window function within each partition: group, then transform."""
+        from pandas.lazy.ir import FieldRef
+
+        func_name = inner_node.function
         partition_cols: list[Any] = []
         for p in partition_by:
             if isinstance(p, FieldRef):
@@ -281,151 +279,37 @@ class Evaluator:
 
         grouped = self._df.groupby(partition_cols, sort=False)
 
-        if func_name in {"sum", "mean", "min", "max", "count", "std", "var"}:
+        def column_groups() -> Any:
+            """The windowed column, grouped: the frame's own groups for a
+            plain column, else the computed series grouped the same way."""
+            arg = inner_node.args[0]
+            if isinstance(arg, FieldRef) and arg.name:
+                return grouped[arg.name]
+            return col_series.groupby(
+                [self._df[c] if isinstance(c, str) else c for c in partition_cols],
+                sort=False,
+            )
+
+        if func_name in _WINDOW_AGGREGATES:
             # Use transform to broadcast aggregate back to each row
-            col_name = None
-            if isinstance(inner_node.args[0], FieldRef):
-                col_name = inner_node.args[0].name
-
-            if col_name:
-                return grouped[col_name].transform(func_name)  # type: ignore[no-untyped-call]
-            else:
-                # If it's a computed column, we need a different approach
-                return col_series.groupby(
-                    [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                    sort=False,
-                ).transform(func_name)
-
-        elif func_name == "rank":
-            col_name = (
-                inner_node.args[0].name
-                if isinstance(inner_node.args[0], FieldRef)
-                else None
-            )
-            if col_name:
-                return grouped[col_name].rank(method="min")
-            return col_series.groupby(
-                [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                sort=False,
-            ).rank(method="min")
-
-        elif func_name == "dense_rank":
-            col_name = (
-                inner_node.args[0].name
-                if isinstance(inner_node.args[0], FieldRef)
-                else None
-            )
-            if col_name:
-                return grouped[col_name].rank(method="dense")
-            return col_series.groupby(
-                [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                sort=False,
-            ).rank(method="dense")
-
-        elif func_name == "row_number":
+            return column_groups().transform(func_name)
+        if func_name in _WINDOW_RANKS:
+            return column_groups().rank(method=_WINDOW_RANKS[func_name])
+        if func_name == "row_number":
             # Row number within each group
             return grouped.cumcount() + 1
-
-        elif func_name in {"lag", "lead"}:
+        if func_name in ("lag", "lead"):
             n = inner_node.kwargs.get("n", 1)
-            if func_name == "lead":
-                n = -n
-            default_node = inner_node.kwargs.get("default")
             original_dtype = col_series.dtype
-
-            col_name = (
-                inner_node.args[0].name
-                if isinstance(inner_node.args[0], FieldRef)
-                else None
-            )
-            if col_name:
-                result = grouped[col_name].shift(n)
-            else:
-                result = col_series.groupby(
-                    [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                    sort=False,
-                ).shift(n)
-
-            if default_node is not None:
-                default_val = self.evaluate(default_node)
-                result = result.fillna(default_val)
-            else:
-                result = _convert_series_to_nullable(result, original_dtype)
-            return result
-
-        elif func_name == "cum_sum":
-            col_name = (
-                inner_node.args[0].name
-                if isinstance(inner_node.args[0], FieldRef)
-                else None
-            )
-            if col_name:
-                return grouped[col_name].cumsum()
-            return col_series.groupby(
-                [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                sort=False,
-            ).cumsum()
-
-        elif func_name == "cum_min":
-            col_name = (
-                inner_node.args[0].name
-                if isinstance(inner_node.args[0], FieldRef)
-                else None
-            )
-            if col_name:
-                return grouped[col_name].cummin()
-            return col_series.groupby(
-                [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                sort=False,
-            ).cummin()
-
-        elif func_name == "cum_max":
-            col_name = (
-                inner_node.args[0].name
-                if isinstance(inner_node.args[0], FieldRef)
-                else None
-            )
-            if col_name:
-                return grouped[col_name].cummax()
-            return col_series.groupby(
-                [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                sort=False,
-            ).cummax()
-
-        elif func_name == "cum_mean":
-            col_name = (
-                inner_node.args[0].name
-                if isinstance(inner_node.args[0], FieldRef)
-                else None
-            )
-            if col_name:
-                # GroupBy cumulative mean - compute from cumsum and cumcount
-                cumsum = grouped[col_name].cumsum()
-                cumcount = grouped[col_name].cumcount() + 1
-                return cumsum / cumcount
-            series_grouped = col_series.groupby(
-                [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                sort=False,
-            )
-            cumsum = series_grouped.cumsum()
-            cumcount = series_grouped.cumcount() + 1
-            return cumsum / cumcount
-
-        elif func_name == "cum_prod":
-            col_name = (
-                inner_node.args[0].name
-                if isinstance(inner_node.args[0], FieldRef)
-                else None
-            )
-            if col_name:
-                return grouped[col_name].cumprod()
-            return col_series.groupby(
-                [self._df[c] if isinstance(c, str) else c for c in partition_cols],
-                sort=False,
-            ).cumprod()
-
-        else:
-            raise NotImplementedError(f"Window function not supported: {func_name}")
+            shifted = column_groups().shift(n if func_name == "lag" else -n)
+            return self._shifted(shifted, inner_node, original_dtype)
+        if func_name in _WINDOW_CUMULATIVE:
+            return getattr(column_groups(), _WINDOW_CUMULATIVE[func_name])()
+        if func_name == "cum_mean":
+            # cumulative mean from cumsum and cumcount
+            groups = column_groups()
+            return groups.cumsum() / (groups.cumcount() + 1)
+        raise NotImplementedError(f"Window function not supported: {func_name}")
 
     def _evaluate_fill_null(self, series: Any, fill_value: Any) -> Any:
         """Evaluate fill_null operation."""
