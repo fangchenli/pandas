@@ -595,3 +595,15 @@ def test_run_kernels_through_rows_match_the_gathered_ones(seed):
         got_counts = np.empty(want, dtype=np.int64)
         lg.runs_nunique_rows_i8(vals, rows, lo, hi, starts, got_counts)
         tm.assert_numpy_array_equal(got_counts, want_counts)
+
+
+def test_string_hash_groupby_declines_an_empty_table():
+    # the sampled cardinality gate divided by the sample's length
+    import pyarrow as pa
+
+    from pandas.lazy.physical import groupby as gb
+
+    table = pa.table(
+        {"k": pa.array([], type=pa.string()), "v": pa.array([], pa.int64())}
+    )
+    assert gb._string_hash_grouped_table(table, ["k"], [("v_sum", "v", "sum")]) is None

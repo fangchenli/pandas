@@ -325,6 +325,8 @@ def _string_hash_grouped_table(table, group_cols, agg_specs):
     groups (e.g. q1) don't pay to touch the full key columns.
     """
     n = table.num_rows
+    if n == 0:
+        return None
 
     # Cheap pre-check: any string key at all? (schema only, no data touched.)
     schema = table.schema
@@ -2041,12 +2043,9 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         if selection is not None:
             if backend == "numpy":
-                try:
-                    da = _direct_address_grouped_arrays(
-                        input_arrays, group_cols, agg_specs, selection=selection
-                    )
-                except Exception:
-                    da = None  # any failure must not change results
+                da = _direct_address_grouped_arrays(
+                    input_arrays, group_cols, agg_specs, selection=selection
+                )
                 if da is not None:
                     return self._place_group_keys(da, group_cols, context)
             coded = None
@@ -2095,10 +2094,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         if backend == "numpy":
             # Dense single-int-key sum/count/mean over high-card groups:
             # np.bincount on the NumPy columns, NumPy out (lazy_dev/docs/Q18_DECOMP.md).
-            try:
-                da = _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs)
-            except Exception:
-                da = None  # any failure must not change results
+            da = _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs)
             if da is not None:
                 return self._place_group_keys(da, group_cols, context)
 
@@ -2258,12 +2254,9 @@ class PhysicalHashAggregate(PhysicalPlan):
         # the parallel factorize kernel instead (no-op/fall-through for all-
         # numeric keys, which _partition_key_arrays handles).
         if _STRING_HASH_GROUPBY:
-            try:
-                res = _string_hash_grouped_table(table, group_cols, agg_specs)
-                if res is not None:
-                    return res
-            except Exception:
-                pass  # any failure must not change results
+            res = _string_hash_grouped_table(table, group_cols, agg_specs)
+            if res is not None:
+                return res
 
         key_arrays = _partition_key_arrays(table, group_cols)
         if key_arrays is None:
@@ -2315,8 +2308,9 @@ class PhysicalHashAggregate(PhysicalPlan):
             # Groups are disjoint across buckets, so a plain concat is the full
             # result — no re-aggregation/merge needed.
             return pa.concat_tables(parts)
-        except Exception:
-            # Any failure (kernel, take, concat) must not change results.
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+            # a kernel Arrow lacks for a bucket's types: the one-table call
+            # reports it (or handles what the bucketed form could not)
             return single()
 
     def _execute_arrow_table_groupby(
