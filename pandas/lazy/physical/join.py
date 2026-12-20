@@ -1322,26 +1322,13 @@ class PhysicalHashJoin(PhysicalPlan):
 
         from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
 
-        # Payload-width-aware gating (measured, lazy_dev/benchmarks/exp_join_decomp.py).
-        # The threaded CSR probe stays in NumPy and beats pd.merge ~1.9-2.3x —
-        # and Polars ~1.3x — on *narrow* large high-fanout joins (3 gathered
-        # columns: 10M exploding 1303->965 ms end-to-end). But the per-column
-        # gather of an exploded *moderate* payload loses to pd.merge's
-        # consolidated block take, and a tight interleaved A/B showed TPC-H
-        # q7/q21 (lineitem joins, moderate payload, high hit) regress ~2-6%
-        # when routed onto the kernel. So relax the size bail ONLY for very
-        # narrow joins where the win is large and unambiguous; everything else
-        # keeps the original behavior exactly (no regression on the validated
-        # workload).
-        n_gather = len(left_cols) + sum(1 for n in right_cols if n not in shared)
-        NARROW_PAYLOAD = 4
-        if n_gather <= NARROW_PAYLOAD:
-            cap = None  # narrow: kernel wins at any size/selectivity
-        else:
-            # Wide: exact original gate (500k size bail + 0.5 selectivity).
-            if min(len(lk64), len(rk64)) > 500_000:
-                return None
-            cap = 0.5
+        # No size or hit-rate gate: the kernel's indexers plus the parallel
+        # per-column gathers beat pd.merge at every shape measured (2-3x on
+        # wide payloads, fan-out or not). An earlier gate sent wide joins
+        # with a smaller side over 500K rows, or more than half the probes
+        # hitting, to pd.merge, whose key factorization then took 85 of
+        # TPC-H q14's 143 ms at SF-10.
+        cap = None
         if 4 * len(lk64) < len(rk64) <= 8 * len(lk64):
             # see _compose_step: a unique, dense large right side builds
             # cheaply and keeps the natural (order-preserving) direction

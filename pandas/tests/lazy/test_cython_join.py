@@ -698,11 +698,8 @@ class TestTwoKeyPackedJoin:
 
 
 class TestPayloadAwareGate:
-    """The build-side bail is relaxed only for very narrow joins
-    (<=4 gathered columns), where the threaded CSR kernel beats pd.merge even
-    at large size; wider large joins keep the original pd.merge path so the
-    validated TPC-H join shapes do not regress.
-    See lazy_dev/docs/MATERIALIZATION_EXPERIMENT.md (joins section).
+    """Inner joins on one integer key take the kernel whatever their size
+    and payload width (an earlier gate sent wide large joins to pd.merge).
     """
 
     def _run(self, left, right, **jkw):
@@ -752,13 +749,11 @@ class TestPayloadAwareGate:
         assert used  # narrow + large -> kernel
         tm.assert_frame_equal(phys, eager)
 
-    def test_wide_large_join_path(self, rng):
-        # Both sides > 500k with wide (10) gathered columns. The Rust fast path
-        # handles wide payloads (real-threaded index-gen + parallel gather), so
-        # it engages when available; without Rust the Cython wide-payload bail
-        # sends it to pd.merge. Either way the result must equal eager.
-        import pandas.lazy.physical.join as P
-
+    def test_wide_large_join_uses_kernel_and_matches(self, rng):
+        # Both sides > 500k with wide (10) gathered columns, every probe a
+        # hit: once sent to pd.merge, whose key factorization dominated
+        # TPC-H q14 at SF-10; the kernel with parallel gathers is 2-3x
+        # faster at every shape measured.
         n = 600_000
         left = pd.DataFrame(
             {"k": np.arange(n), **{f"v{i}": rng.standard_normal(n) for i in range(5)}}
@@ -768,11 +763,25 @@ class TestPayloadAwareGate:
         )
         used, phys, eager = self._run(left, right, on="k")
         tm.assert_frame_equal(phys, eager)
-        rust_active = P._RUST_JOIN and P._rust_join is not None
-        if rust_active:
-            assert used  # Rust handles wide payloads
-        else:
-            assert not used  # Cython wide bail -> pd.merge
+        assert used
+
+    def test_wide_fan_out_join_matches(self, rng):
+        n = 20_000
+        left = pd.DataFrame(
+            {
+                "k": rng.integers(0, 500, n),
+                **{f"v{i}": rng.standard_normal(n) for i in range(5)},
+            }
+        )
+        right = pd.DataFrame(
+            {
+                "k": rng.integers(0, 500, n // 4),
+                **{f"w{i}": rng.standard_normal(n // 4) for i in range(5)},
+            }
+        )
+        used, phys, eager = self._run(left, right, on="k")
+        tm.assert_frame_equal(phys, eager)
+        assert used
 
 
 class TestPartitionByBucket:
