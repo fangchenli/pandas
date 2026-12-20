@@ -1,0 +1,200 @@
+# The type system of lazy pandas
+
+What the lazy engine knows about a column's type, where that knowledge
+comes from, what uses it, and the contract it serves: **a lazy query
+returns the dtypes the same operations give in eager pandas**. Code:
+`pandas/lazy/types.py` (`LazyDtype`, `Schema`),
+`pandas/lazy/type_inference.py` (expressions),
+`pandas/lazy/backends/convert.py` (`arrays_to_dataframe`, the output side).
+
+## Why it is not just "the pandas dtype"
+
+pandas has several dtypes for the same values, and they differ in how a
+missing value behaves, not in what is stored:
+
+- 64-bit integers: `int64`, `Int64`, `int64[pyarrow]`;
+- strings: `str`, `string[pyarrow]`, `string[pyarrow]` as an `ArrowDtype`,
+  `object` — the first three all store Arrow strings.
+
+The engine works on bare arrays (NumPy arrays, Arrow arrays, in one
+`ArrayDict`), so the array alone does not say which of these a column is.
+Two questions have to be answered separately:
+
+1. **Storage**: is the column a NumPy array or an Arrow array? This picks
+   kernels (the planner's backend decisions, the fused and morsel paths).
+2. **Missing-value semantics**: what does eager pandas do with a missing
+   value of this column in a comparison, in arithmetic, in an aggregate,
+   and what dtype does the result have?
+
+`LazyDtype` carries both.
+
+## `LazyDtype`
+
+| field | meaning |
+|---|---|
+| `category` | `"numeric"`, `"string"`, `"datetime"`, `"boolean"`, `"object"` — coarse class used by rewrites and kernel choice |
+| `numpy_dtype` | the NumPy dtype of the values, when there is one |
+| `arrow_type` | the Arrow type, when the column is stored in Arrow; `storage_backend` is `"arrow"` exactly when this is set |
+| `nullable` | whether a missing value is possible; advisory (see below) |
+| `na_semantics` | `"nan"`, `"na"` or `"arrow"` |
+
+`na_semantics` is the part the storage does not tell:
+
+- `"nan"`: NumPy dtypes, `str`, `Categorical`. A comparison gives a NumPy
+  `bool`; a missing value compares False (`!=`: True).
+- `"na"`: masked `Int*` / `Float*` / `boolean`, and `string` (`pd.NA`).
+  Kleene logic; results are masked.
+- `"arrow"`: `ArrowDtype`. Kleene logic; results are `ArrowDtype`.
+
+Left unset it is derived: a nullable NumPy int/bool is masked, a
+`large_string` or a dictionary is `str` / `Categorical`, any other Arrow
+type is `ArrowDtype`. `Float64` sets it explicitly, since a NumPy float is
+nullable too.
+
+### What each eager dtype becomes
+
+Read from `Schema.from_dataframe` on the current tree; the last column is
+the dtype a query that passes the column through returns.
+
+| eager dtype | category | numpy | arrow | nullable | na | returned as |
+|---|---|---|---|---|---|---|
+| `int64` | numeric | int64 | | no | nan | `int64` |
+| `float64` | numeric | float64 | | yes | nan | `float64` |
+| `bool` | boolean | bool | | no | nan | `bool` |
+| `Int64` | numeric | int64 | | yes | na | `Int64` |
+| `Float64` | numeric | float64 | | yes | na | `Float64` |
+| `boolean` | boolean | bool | | yes | na | `boolean` |
+| `str` | string | | large_string | yes | nan | `str` |
+| `string[pyarrow]` | string | | large_string | yes | na | `string` |
+| `object` | object | object | | no | nan | `object` |
+| `category` (of strings) | string | | dictionary(int32, large_string) | yes | nan | `category` |
+| `datetime64[us]` | datetime | datetime64[us] | | no | nan | `datetime64[us]` |
+| `timedelta64[us]` | object | timedelta64[us] | | no | nan | `timedelta64[us]` |
+| `int64[pyarrow]` | numeric | int64 | int64 | yes | arrow | `int64[pyarrow]` |
+| `ArrowDtype(string)` | string | | string | yes | arrow | `string[pyarrow]` |
+
+Notes on the odd rows:
+
+- `object` is never treated as string: it can hold anything.
+- `timedelta64` has category `"object"` but keeps its NumPy dtype, which is
+  what temporal arithmetic is typed from.
+- A `Categorical` is an Arrow dictionary in the engine (zero-copy, and
+  Arrow aggregates dictionary keys several times faster than strings).
+  `to_pandas_dtype` cannot name its categories, so it maps back to
+  `object`; the output side restores the real categorical from the array.
+
+### `nullable` is advisory
+
+`Schema.from_dataframe` must cost O(1) per column (it runs on every
+`df.lazy()` and again at the start of every `collect`, because the frame
+may have changed in between). So `nullable` comes from what is free to
+read: Arrow null counts, the mask of a masked array, and the fact that a
+NumPy int/bool array has no missing values. A NumPy `float` or `object`
+column reports what its dtype allows, without a scan.
+
+Consequences:
+
+- `nullable=True` means "may hold a missing value", never "does".
+- Rewrites that are only valid without missing values (`col - col -> 0`)
+  check it; operators that can add missing values (the null side of an
+  outer join, `shift`, a mixed concat) call `as_nullable()` or
+  `after_introducing_nulls()` so that it stays truthful downstream. The
+  latter also models eager's widening: a NumPy int that gains a NaN is
+  `float64`, a NumPy bool is `object`.
+- Kernels never trust it for correctness on floats: a NaN check is part of
+  the kernel (for example the grouped sums check their results for NaN
+  and fall back).
+
+## Typing expressions
+
+`infer_expr_dtype(node, schema)` types an IR node:
+
+- a column reference is its schema entry; a literal is typed from its
+  Python value (an `int` is `int64`, a `Timestamp` is `M8[unit]`);
+- a `Cast` is its target;
+- a `Call` goes through `_infer_call_dtype`, which decides by the
+  operands' `na_semantics` first — any `"arrow"` operand makes the result
+  `ArrowDtype`, else any `"na"` operand makes it masked, else NumPy rules
+  (`_numpy_arith_dtype`, `_temporal_arith_dtype`) apply.
+
+Two details that exist because eager pandas has them:
+
+- **Grouped vs whole-column aggregates.** A grouped aggregate of a masked
+  column is masked (`Int64` sum stays `Int64`); the same aggregate over
+  the whole column is a NumPy scalar. `grouped_aggregates()` is the
+  context a group-by or window types its aggregates in.
+- **Memo per outermost call.** The helpers each infer operands again, so
+  inference is memoised for the duration of one outermost call (q19's
+  predicate: 6,300 inferences down to 28).
+
+Checked against eager on the current tree:
+
+| expression | result dtype (lazy = eager) |
+|---|---|
+| `int64 > 2` | `bool` |
+| `Int64 > 2` | `boolean`, `<NA>` where missing |
+| `int64[pyarrow] > 2` | `bool[pyarrow]`, `<NA>` where missing |
+| `str == "a"` | `bool`, False where missing |
+| `string == "a"` | `bool[pyarrow]`, `<NA>` where missing |
+| `int64 + Int64` | `Int64` |
+| `int64 / 2` | `float64` |
+| group-by `sum` / `mean` of `int64` | `int64` / `float64` |
+| group-by `sum` / `mean` of `Int64` | `Int64` / `Float64` |
+| group-by `sum` of `int64[pyarrow]` | `int64[pyarrow]` |
+| group-by `count` | `int64` |
+| group-by `max` of `str` | `str` |
+
+## Schemas through a plan
+
+Every logical node resolves a `Schema` (`resolve_schema`, cached per node;
+`invalidate_schema_cache` clears it before optimisation). Sources read the
+frame; `Project` / `with_columns` type their expressions against the input
+schema; joins merge the two sides and mark the null-adding side; an
+aggregate types keys and aggregates in the grouped context.
+
+The schema is used for three things:
+
+1. **Validation** at plan-build time (unknown column, wrong operand type).
+2. **Decisions**: which backend runs a node, whether a fused or morsel
+   path applies (those need NumPy-stored numeric or datetime columns, or
+   dictionary-coded strings), whether a rewrite is valid.
+3. **The output contract**, below.
+
+## The output contract
+
+Operators pick whatever array form is fastest: a string comparison may run
+on Arrow and produce an Arrow boolean, a masked sum may run on the NumPy
+values plus a mask. What the user gets must not depend on that. So
+`arrays_to_dataframe(..., schema=...)` converts each output column to the
+dtype its `LazyDtype` stands for (`to_pandas_dtype`, with the array itself
+deciding what the model cannot name, such as categories):
+
+- numeric / bool with `"nan"` semantics: NumPy;
+- `"na"`: the masked dtype, mask taken from the array's nulls;
+- strings: default `str` by reinterpreting the Arrow buffers (no copy);
+  `string` and `ArrowDtype` strings keep their dtype;
+- genuine `ArrowDtype` and `Categorical` columns are preserved.
+
+Internal round trips (a join that falls back to `pd.merge`, spill files)
+pass no schema and keep the engine's representation.
+
+## How it is tested
+
+- `pandas/tests/lazy/test_differential.py`: random pipelines over frames
+  with every dtype family above, compared with eager including dtypes.
+- Dtype-contract tests beside each operator's tests (joins, group-by,
+  string functions, temporal arithmetic).
+- The TPC-H benchmark validates each result against DuckDB.
+
+## Known gaps
+
+- Timezone-aware datetimes, intervals, periods and sparse columns fall
+  into `"object"`: they work through generic paths and get no fast
+  kernels.
+- A dictionary type maps back to `object` in `to_pandas_dtype`; code that
+  needs the categorical must look at the array.
+- `nullable` for NumPy floats is always True, so rewrites that need "no
+  missing values" never fire on float columns even when there are none.
+- Derived data is cached only for Arrow arrays (immutable). NumPy columns
+  can be written in place, so nothing derived from them is cached across
+  queries; this is why dates are not stored as 4-byte values.

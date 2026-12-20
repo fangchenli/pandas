@@ -409,6 +409,45 @@ aggregates as partial/final pairs, and one thread budget shared with the
 Arrow and group-by pools. History and numbers:
 `benchmarks/TPCH_ENGINES_SF1.md`.
 
+### Vector kernels and one thread count (December 2026)
+
+**Vector kernels.** Once the scans kept every thread busy, what a scan
+does per row was the remaining lever. pandas already vendors xsimd for
+its moments kernels, compiled for one fixed baseline (SSE2 on x86-64,
+NEON on arm64). The lazy engine adds two things in `pandas/_libs/simd/`:
+
+- `lazy_select.cpp` + `lazy_select_avx512.cpp`: range tests and
+  column-to-column comparisons that write kept row numbers (compare to a
+  bit mask, `xsimd::compress` the row numbers; a gather variant for rows
+  listed by a selection vector). xsimd has `compress` only for AVX-512F,
+  so that one file is compiled with `-mavx512f` and the baseline file
+  asks `xsimd::available_architectures()` once. Elsewhere the Cython
+  loops run. The templates sit in an anonymous namespace so the linker
+  cannot pick an AVX-512 instance of an inline function for baseline
+  code.
+- `lazy_strfind.cpp`: the literal search behind `str.contains`, over a
+  string column's bytes as one run (first-and-last-byte filter, sixteen
+  positions per step). Baseline only: it is bound by memory, not by
+  vector width.
+
+Each has a switch for A/B runs and tests (`lazy_fused_agg.use_simd`,
+`lazy_string.use_simd`), and `tests/lazy/test_simd_select.py` runs every
+kernel both ways against NumPy.
+
+**One thread count.** Parallel stages used to size themselves with
+`min(8, os.cpu_count())` at some thirty sites and five pools. They now
+ask `pandas.lazy.threads.thread_count()`: the `compute.lazy.threads`
+option, else the CPUs the process may run on (its affinity mask), capped
+at 8. The shared pools are rebuilt when the count changes
+(`sized_pool`). Arrow keeps its own pool; `arrow_use_threads()` lets an
+Arrow group-by or join use it only from the calling thread, never from
+inside one of the engine's `lazy-*` workers, so the two pools do not
+multiply. What is still not shared: the engine's pools are separate
+objects of the same size, so two stages running at once (concurrent
+input pipelines) can together exceed the count.
+
+Types: [TYPE_SYSTEM.md](TYPE_SYSTEM.md).
+
 ## Relationship to existing documents
 
 - [PLANNING.md](PLANNING.md) describes the **current** planner; it gains

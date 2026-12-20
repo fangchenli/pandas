@@ -192,11 +192,19 @@ class LazyDtype:
 
         if pa.types.is_integer(arrow_type):
             return cls(
-                "numeric", arrow_type.to_pandas_dtype(), arrow_type, True, "arrow"
+                "numeric",
+                np.dtype(arrow_type.to_pandas_dtype()),
+                arrow_type,
+                True,
+                "arrow",
             )
         elif pa.types.is_floating(arrow_type):
             return cls(
-                "numeric", arrow_type.to_pandas_dtype(), arrow_type, True, "arrow"
+                "numeric",
+                np.dtype(arrow_type.to_pandas_dtype()),
+                arrow_type,
+                True,
+                "arrow",
             )
         elif pa.types.is_boolean(arrow_type):
             return cls("boolean", np.dtype("bool"), arrow_type, True, "arrow")
