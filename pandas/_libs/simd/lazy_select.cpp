@@ -12,6 +12,19 @@ The full license is in the LICENSE file, distributed with this software.
 
 #include "pandas/lazy_select.h"
 
+#include <algorithm>
+
+void pandas_lazy_sort_key_pos(int64_t *pairs, size_t n) {
+  struct KeyPos {
+    int64_t key;
+    int64_t pos;
+  };
+  KeyPos *first = reinterpret_cast<KeyPos *>(pairs);
+  std::sort(first, first + n, [](const KeyPos &a, const KeyPos &b) {
+    return a.key < b.key || (a.key == b.key && a.pos < b.pos);
+  });
+}
+
 #ifdef PANDAS_LAZY_SELECT_AVX512
 #include "lazy_select_impl.h"
 #include "xsimd/xsimd.hpp" // IWYU pragma: keep

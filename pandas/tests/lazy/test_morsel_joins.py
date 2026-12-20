@@ -1474,3 +1474,35 @@ class TestRankOrder:
         tm.assert_numpy_array_equal(
             np.asarray(order, dtype=np.int64), np.arange(3000, dtype=np.int64)
         )
+
+    @pytest.mark.parametrize("n", [2, 7, 1000, 6000])
+    @pytest.mark.parametrize(
+        "highs",
+        [
+            (2**21, 2**24, 2**26),  # one number per narrow band of ranks
+            (2**40, 2**41, 50),  # the first column alone leads
+            (2**61, 2**61, 2**61),  # nothing fits together
+            (3, 2**61, 2**61, 4),
+            (1, 2**45, 2**45),
+        ],
+    )
+    @pytest.mark.parametrize("threads", [1, 4])
+    @pytest.mark.parametrize("ties", [False, True])
+    def test_columns_order_is_lexsort(self, n, highs, threads, ties, monkeypatch):
+        from pandas.lazy.engine.morsel import jointree
+
+        monkeypatch.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
+        monkeypatch.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
+        rng = np.random.default_rng(n + len(highs))
+        columns = [rng.integers(0, high, n) for high in highs]
+        if ties:
+            # few distinct values per column, far apart
+            columns = [
+                (rng.integers(0, 3, n) * (high // 3)).astype(np.int64) for high in highs
+            ]
+        with pd.option_context("compute.lazy.threads", threads):
+            order = jointree._columns_order(columns)
+        tm.assert_numpy_array_equal(
+            np.asarray(order, dtype=np.int64),
+            np.lexsort(columns[::-1]).astype(np.int64),
+        )

@@ -53,6 +53,7 @@ cdef extern from *:
 
 cdef extern from "pandas/lazy_select.h":
     int pandas_lazy_select_simd() noexcept nogil
+    void pandas_lazy_sort_key_pos(int64_t* pairs, size_t n) noexcept nogil
     size_t pandas_lazy_range_rows_i64(
         const int64_t* vals, size_t start, size_t end,
         int64_t lo, int64_t hi, Py_ssize_t* out,
@@ -914,6 +915,70 @@ def rank_bucket_scatter(
         out_rank[j] = rank[i]
         out_pos[j] = i
     _restore(save)
+
+
+def rank_sort_buckets(
+    const int64_t[::1] by_rank,
+    const int64_t[::1] by_pos,
+    const int64_t[::1] firsts,
+    const int64_t[::1] sizes,
+    Py_ssize_t first,
+    Py_ssize_t last,
+    list rest,
+    const int64_t[::1] lows,
+    const int64_t[::1] radices,
+    int64_t[::1] order,
+):
+    """Sort the rows of the buckets ``first:last`` (bucket ``b`` holds
+    ``sizes[b]`` rows from ``firsts[b]`` of ``by_rank`` / ``by_pos``) by
+    rank, then by the columns ``rest`` at their positions (column ``c``
+    counted from ``lows[c]``, with ``radices[c]`` values), then by
+    position, and write the positions to ``order``. One call does a whole
+    task without the GIL. The caller guarantees that a bucket's band of
+    ranks times the radices fits an int64."""
+    cdef Py_ssize_t b, j, c, a, n, widest = 0, k = len(rest)
+    cdef int64_t low, key, p
+    cdef const int64_t[::1] col
+    cdef const int64_t** cols = <const int64_t**>malloc(
+        (k if k > 0 else 1) * sizeof(int64_t*)
+    )
+    cdef int64_t* pairs
+    cdef PyThreadState* save
+    if cols == NULL:
+        raise MemoryError
+    for c in range(k):
+        col = rest[c]
+        cols[c] = &col[0]
+    for b in range(first, last):
+        if sizes[b] > widest:
+            widest = sizes[b]
+    pairs = <int64_t*>malloc((2 * widest if widest > 0 else 1) * sizeof(int64_t))
+    if pairs == NULL:
+        free(cols)
+        raise MemoryError
+    save = PyEval_SaveThread()
+    for b in range(first, last):
+        a = firsts[b]
+        n = sizes[b]
+        if n == 0:
+            continue
+        low = by_rank[a]
+        for j in range(1, n):
+            if by_rank[a + j] < low:
+                low = by_rank[a + j]
+        for j in range(n):
+            p = by_pos[a + j]
+            key = by_rank[a + j] - low
+            for c in range(k):
+                key = key * radices[c] + (cols[c][p] - lows[c])
+            pairs[2 * j] = key
+            pairs[2 * j + 1] = p
+        pandas_lazy_sort_key_pos(pairs, n)
+        for j in range(n):
+            order[a + j] = pairs[2 * j + 1]
+    PyEval_RestoreThread(save)
+    free(pairs)
+    free(cols)
 
 
 def strictly_ascending_through(

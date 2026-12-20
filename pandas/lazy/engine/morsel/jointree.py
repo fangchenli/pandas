@@ -1149,6 +1149,10 @@ def _rank_plan(sizes: list[int], links: list) -> tuple[list[int], list[int] | No
 _RANK_SORT_PARALLEL_MIN_ROWS = 32_768
 _RANK_BUCKET_ROWS = 16_384
 _RANK_MAX_BUCKETS = 1024
+# With more columns to sort by than fit one number, up to this many buckets
+# are made so that a bucket's band of ranks is narrow enough for one number
+# to hold it and the remaining columns.
+_RANK_MAX_NARROW_BUCKETS = 4096
 
 
 def _stable_order(rank: np.ndarray) -> np.ndarray:
@@ -1162,18 +1166,84 @@ def _stable_order(rank: np.ndarray) -> np.ndarray:
     return np.argsort(rank, kind="stable")
 
 
-def _rank_order(rank: np.ndarray) -> np.ndarray:
-    """Stable argsort of the int64 ``rank``, across threads when long."""
+def _fuse(columns: list, parallel: bool = True) -> np.ndarray | None:
+    """One int64 per row that compares as ``columns`` do, left to right
+    (each column counted from its smallest value); None when the number
+    does not fit. Long columns are put together across threads
+    (``parallel`` False from inside a pool task: it must not wait on the
+    pool it runs on)."""
+    lows = []
+    radices = []
+    total = 1
+    for c in columns:
+        lo, hi = lm.minmax_i8(c)
+        lows.append(int(lo))
+        radices.append(int(hi) - int(lo) + 1)
+        total *= radices[-1]
+    if total >= _RANK_LIMIT:
+        return None
+    n = len(columns[0])
+    rank = np.empty(n, dtype=np.int64)
+
+    def fill(a: int, b: int) -> None:
+        out = rank[a:b]
+        np.subtract(columns[0][a:b], lows[0], out=out)
+        for c, lo, radix in zip(columns[1:], lows[1:], radices[1:], strict=True):
+            if radix != 1:
+                out *= radix
+                out += c[a:b]
+                out -= lo
+
+    n_threads = worker_count()
+    if not parallel or n < _RANK_SORT_PARALLEL_MIN_ROWS or n_threads < 2:
+        fill(0, n)
+    else:
+        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+        step = -(-n // n_threads)
+        list(
+            _get_elementwise_pool().map(
+                lambda a: fill(a, min(n, a + step)), range(0, n, step)
+            )
+        )
+    return rank
+
+
+def _order_within(rank: np.ndarray, pos: np.ndarray | None, rest: list) -> np.ndarray:
+    """Stable argsort of the rows ``pos`` by (``rank``, then the columns
+    ``rest`` at ``pos``)."""
+    if not rest:
+        return _stable_order(rank)
+    keys = [rank] + [c if pos is None else c.take(pos) for c in rest]
+    fused = _fuse(keys, parallel=False)
+    if fused is not None:
+        return _stable_order(fused)
+    return np.lexsort(keys[::-1])
+
+
+def _rank_order(
+    rank: np.ndarray, rest: list | tuple = (), band: int | None = None
+) -> np.ndarray:
+    """Stable argsort by the int64 ``rank`` (then by the int64 columns
+    ``rest``, left to right), across threads when long. ``band``: how many
+    rank values a bucket may span for one number to hold it and ``rest``."""
     from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
+    rest = list(rest)
     n = len(rank)
     n_threads = worker_count()
-    if n < max(2, _RANK_SORT_PARALLEL_MIN_ROWS) or n_threads < 2:
-        return _stable_order(rank)
+    if n < max(2, _RANK_SORT_PARALLEL_MIN_ROWS) or (n_threads < 2 and not rest):
+        if n < 2:
+            return np.arange(n, dtype=np.int64)
+        return _order_within(rank, None, rest)
     lo, hi = lm.minmax_i8(rank)
     span = hi - lo
     want = min(_RANK_MAX_BUCKETS, max(n_threads, n // _RANK_BUCKET_ROWS))
     shift = max(0, span.bit_length() - (want - 1).bit_length())
+    if band is not None and band >> shift == 0:
+        narrow = max(0, band.bit_length() - 1)
+        if (span >> narrow) < _RANK_MAX_NARROW_BUCKETS:
+            shift = narrow
     n_buckets = (span >> shift) + 1
     pool = _get_elementwise_pool()
     step = -(-n // n_threads)
@@ -1201,17 +1271,77 @@ def _rank_order(rank: np.ndarray) -> np.ndarray:
     list(pool.map(scatter, range(len(starts))))
     order = np.empty(n, dtype=np.int64)
 
-    def sort(b: int) -> None:
-        a = int(firsts[b])
-        e = a + int(sizes[b])
-        if e - a < 2:
-            order[a:e] = by_pos[a:e]
-            return
-        np.take(by_pos[a:e], _stable_order(by_rank[a:e]), out=order[a:e])
+    lows = np.empty(len(rest), dtype=np.int64)
+    radices = np.empty(len(rest), dtype=np.int64)
+    in_one = bool(rest)
+    if rest:
+        band = 1 << shift
+        for i, c in enumerate(rest):
+            c_lo, c_hi = lm.minmax_i8(c)
+            band *= int(c_hi) - int(c_lo) + 1
+            if band >= _RANK_LIMIT:
+                in_one = False
+                break
+            lows[i] = c_lo
+            radices[i] = int(c_hi) - int(c_lo) + 1
+    firsts = np.ascontiguousarray(firsts, dtype=np.int64)
+    sizes = np.ascontiguousarray(sizes, dtype=np.int64)
 
+    def sort(first: int, last: int) -> None:
+        if in_one:
+            # one number per row holds its place in the bucket's band and
+            # the remaining columns: a whole task in one call
+            lm.rank_sort_buckets(
+                by_rank, by_pos, firsts, sizes, first, last, rest, lows, radices, order
+            )
+            return
+        for b in range(first, last):
+            a = int(firsts[b])
+            e = a + int(sizes[b])
+            if e - a < 2:
+                order[a:e] = by_pos[a:e]
+                continue
+            pos = by_pos[a:e]
+            np.take(pos, _order_within(by_rank[a:e], pos, rest), out=order[a:e])
+
+    # a task: neighbouring buckets of about _RANK_BUCKET_ROWS rows together
+    tasks = []
+    first = rows = 0
+    for b in range(n_buckets):
+        rows += int(sizes[b])
+        if rows >= _RANK_BUCKET_ROWS or b == n_buckets - 1:
+            tasks.append((rows, first, b + 1))
+            first = b + 1
+            rows = 0
     # longest first: a short one never waits behind them at the end
-    list(pool.map(sort, np.argsort(-sizes, kind="stable").tolist()))
+    tasks.sort(key=lambda t: -t[0])
+    list(pool.map(lambda t: sort(t[1], t[2]), tasks))
     return order
+
+
+def _columns_order(columns: list) -> np.ndarray:
+    """Stable argsort of rows by int64 ``columns`` compared left to right,
+    for columns whose joint number does not fit an int64: the leading
+    columns that do fit make the rank the rows are split by, and each
+    bucket (a narrow band of that rank) is sorted by the rest."""
+    spans = []
+    for c in columns:
+        lo, hi = lm.minmax_i8(c)
+        spans.append(int(hi) - int(lo) + 1)
+    total = 1
+    lead = 0
+    for span in spans:
+        total *= span
+        if total >= _RANK_LIMIT:
+            break
+        lead += 1
+    lead = max(lead, 1)
+    rank = _fuse(columns[:lead]) if lead > 1 else columns[0]
+    rest_total = 1
+    for span in spans[lead:]:
+        rest_total *= span
+    band = _RANK_LIMIT // rest_total
+    return _rank_order(rank, columns[lead:], band if band > 1 else None)
 
 
 def _restore_order(top: TablePipeline, bases, radices, reduced: bool) -> None:
@@ -1227,7 +1357,7 @@ def _restore_order(top: TablePipeline, bases, radices, reduced: bool) -> None:
             idx = top.indices[b]
             if idx is None:
                 idx = np.arange(n, dtype=np.int64)
-            columns.append(idx)
+            columns.append(np.ascontiguousarray(idx, dtype=np.int64))
         if radices is None:
             rank = None
         else:
@@ -1239,8 +1369,8 @@ def _restore_order(top: TablePipeline, bases, radices, reduced: bool) -> None:
     if n < 2:
         return
     if rank is None:
-        order = np.lexsort(columns[::-1])
-        if lm.is_ascending_i8(np.ascontiguousarray(order, dtype=np.int64)):
+        order = _columns_order(columns)
+        if lm.is_ascending_i8(order):
             return
     else:
         if lm.is_ascending_i8(rank):

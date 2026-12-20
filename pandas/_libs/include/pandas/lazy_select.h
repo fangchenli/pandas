@@ -64,6 +64,10 @@ size_t pandas_lazy_compare_rows_i64(const int64_t *a, const int64_t *b,
                                     size_t start, size_t end, int op, int nat,
                                     intptr_t *out, size_t room);
 
+/// Sort `n` (key, position) pairs, laid out one after the other in
+/// `pairs`, by key and then by position.
+void pandas_lazy_sort_key_pos(int64_t *pairs, size_t n);
+
 #ifdef __cplusplus
 }
 #endif
