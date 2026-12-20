@@ -1316,34 +1316,32 @@ def _run_reduction(v: np.ndarray, func: str, starts: np.ndarray) -> Any:
     return func, np.maximum.reduceat(v, starts)
 
 
-def _merge_run_pieces(parts: list[Any], rows: Any) -> tuple[np.ndarray, dict[Any, Any]]:
-    """Concatenate the pieces' run starts (as source row positions) and
-    per-run results. Every piece copies its share of each output: the
-    copies, and the first touch of the outputs' pages, run side by side
-    (q18: two 12 MB concatenations were 7 ms on one thread)."""
-    offsets = np.concatenate(([0], np.cumsum([len(p[0]) for p in parts])))
+def _merge_run_reductions(
+    parts: list[dict[Any, np.ndarray]], offsets: np.ndarray
+) -> dict[Any, np.ndarray]:
+    """Concatenate the pieces' per-run reductions. Every piece copies its
+    share of each output: the copies, and the first touch of the outputs'
+    pages, run side by side (q18: two 12 MB concatenations were 7 ms on
+    one thread)."""
     total = int(offsets[-1])
-    reps = np.empty(total, dtype=parts[0][0].dtype if rows is None else rows.dtype)
     merged = {
-        name: np.empty(total, dtype=np.result_type(*[p[1][name] for p in parts]))
-        for name in parts[0][1]
+        name: np.empty(total, dtype=np.result_type(*[p[name] for p in parts]))
+        for name in parts[0]
     }
+    if not merged:
+        return merged
 
     def place(j: int) -> None:
         lo, hi = int(offsets[j]), int(offsets[j + 1])
-        if rows is None:
-            reps[lo:hi] = parts[j][0]
-        else:
-            np.take(rows, parts[j][0], out=reps[lo:hi], mode="clip")
         for name, out_arr in merged.items():
-            out_arr[lo:hi] = parts[j][1][name]
+            out_arr[lo:hi] = parts[j][name]
 
     if total >= _PARALLEL_GROUPBY_MIN_ROWS and len(parts) > 1:
         list(_groupby_pool().map(place, range(len(parts))))
     else:
         for j in range(len(parts)):
             place(j)
-    return reps, merged
+    return merged
 
 
 def _sorted_key_outputs(
@@ -1351,7 +1349,7 @@ def _sorted_key_outputs(
 ) -> ArrayDict:
     """The output column of every aggregate, from the merged per-run
     results."""
-    sizes = merged["__size__"].astype(np.int64, copy=False)
+    sizes = merged.get("__size__")  # only made for count / mean
     out: ArrayDict = {}
     for out_name, in_col, func in agg_specs:
         if func in _CODED_DISTINCT_AGGS:
@@ -1464,38 +1462,70 @@ def _sorted_key_aggs(
             return None
         return np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
 
-    def piece(j: int) -> Any:
+    def piece_starts(j: int) -> np.ndarray | None:
         lo, hi = cuts[j], cuts[j + 1]
         if rows is None:
             if lo and key[lo - 1] >= key[lo]:
                 return None
         elif lo and key[rows[lo - 1]] >= key[rows[lo]]:
             return None
-        starts = run_starts(lo, hi)
-        if starts is None:
-            return None
-        res: dict[Any, np.ndarray] = {"__size__": np.diff(np.append(starts, hi - lo))}
+        return run_starts(lo, hi)
+
+    pool = _groupby_pool()
+    pieces = range(len(cuts) - 1)
+    all_starts = list(pool.map(piece_starts, pieces))
+    if any(st is None for st in all_starts):
+        return None
+    # The runs of every piece are known: each piece writes its group rows,
+    # sizes and distinct counts straight into its range of the outputs.
+    # (Returning them per piece and copying them together wrote each
+    # twice, and the sizes even when no aggregate read them: q21 at SF-10
+    # has 15M groups, 64 bytes of fresh memory a group, and page faults
+    # to match.)
+    offsets = np.concatenate(([0], np.cumsum([len(st) for st in all_starts])))
+    total = int(offsets[-1])
+    reps = np.empty(total, dtype=np.int64 if rows is None else rows.dtype)
+    merged: dict[Any, np.ndarray] = {
+        (c, "nunique"): np.empty(total, dtype=np.int64) for c in spans
+    }
+    if any(func in ("count", "mean") for _, _, func in agg_specs):
+        merged["__size__"] = np.empty(total, dtype=np.int64)
+
+    def piece(j: int) -> dict[Any, np.ndarray] | None:
+        lo, hi = cuts[j], cuts[j + 1]
+        at, end = int(offsets[j]), int(offsets[j + 1])
+        starts = all_starts[j]
+        assert starts is not None
+        if rows is None:
+            np.add(starts, lo, out=reps[at:end])
+        else:
+            np.take(rows[lo:hi], starts, out=reps[at:end], mode="clip")
+        if "__size__" in merged and end > at:
+            sizes = merged["__size__"][at:end]
+            np.subtract(starts[1:], starts[:-1], out=sizes[:-1])
+            sizes[-1] = hi - lo - starts[-1]
+        starts64 = starts.astype(np.int64, copy=False)
         for c in spans:
             # distinct values per run, pairwise within short runs (Cython)
-            counts = np.empty(len(starts), dtype=np.int64)
+            counts = merged[(c, "nunique")][at:end]
             source = input_arrays[c]
             if through_rows and source.dtype == np.int64 and source.flags.c_contiguous:
-                runs_nunique_rows_i8(source, rows, lo, hi, starts, counts)
+                runs_nunique_rows_i8(source, rows, lo, hi, starts64, counts)
             else:
                 vals = np.ascontiguousarray(column(c, lo, hi), dtype=np.int64)
-                runs_nunique_i8(vals, starts.astype(np.int64, copy=False), counts)
-            res[(c, "nunique")] = counts
+                runs_nunique_i8(vals, starts64, counts)
+        res: dict[Any, np.ndarray] = {}
         for c, func in reduce_cols:
             reduced = _run_reduction(column(c, lo, hi), func, starts)
             if reduced is None:
                 return None
             res[(c, reduced[0])] = reduced[1]
-        return starts + lo, res
+        return res
 
-    parts = list(_groupby_pool().map(piece, range(len(cuts) - 1)))
+    parts = list(pool.map(piece, pieces))
     if any(p is None for p in parts):
         return None
-    reps, merged = _merge_run_pieces(parts, rows)
+    merged.update(_merge_run_reductions(parts, offsets))
     return _sorted_key_outputs(input_arrays, agg_specs, merged, reduce_cols), reps
 
 

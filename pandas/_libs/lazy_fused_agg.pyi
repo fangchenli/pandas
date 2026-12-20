@@ -99,6 +99,16 @@ def compare_count_i8(
     op: int,
     nat: bool,
 ) -> int: ...
+def compare_keep_rows_i8(
+    a: np.ndarray,
+    b: np.ndarray,
+    rows: np.ndarray,
+    start: int,
+    end: int,
+    op: int,
+    nat: bool,
+    out: np.ndarray,
+) -> int: ...
 def compare_rows_i8(
     a: np.ndarray,
     b: np.ndarray,

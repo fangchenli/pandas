@@ -346,12 +346,9 @@ def range_rows(
     return kernel(0).copy()
 
 
-def compare_rows(arrays: ArrayDict, node: Any) -> np.ndarray | None:
-    """Ascending positions of the rows where one column compares true to
-    another (``l_receiptdate > l_commitdate``), without the row-sized mask:
-    a count per row slice, then every slice writes its rows into its range
-    of one output. None unless ``node`` compares two NumPy columns of one
-    dtype, int64 or datetime64 / timedelta64 (NaT compares as NumPy's)."""
+def _compared_columns(arrays: ArrayDict, node: Any) -> Any:
+    """``(a, b, op, nat)`` when ``node`` compares two NumPy columns of one
+    dtype, int64 or datetime64 / timedelta64, as int64 views; else None."""
     if not (
         isinstance(node, Call)
         and node.function in _COMPARE_OPS
@@ -373,14 +370,60 @@ def compare_rows(arrays: ArrayDict, node: Any) -> np.ndarray | None:
         and b.flags.c_contiguous
     ):
         return None
-    n = len(a)
+    nat = a.dtype.kind in "mM"
+    return a.view(np.int64), b.view(np.int64), _COMPARE_OPS[node.function], nat
+
+
+_COMPARE_KEEP_PARALLEL_MIN_ROWS = 100_000
+
+
+def compare_keep_rows(
+    arrays: ArrayDict, node: Any, idx: np.ndarray
+) -> np.ndarray | None:
+    """The rows of ``idx`` (positions in the columns) where one column
+    compares true to another, in order: the two values of each row are
+    read in place, slice by slice across the threads, where gathering both
+    columns, comparing and indexing ``idx`` by the result ran three
+    row-sized passes on one core (q12 at SF-10: 12 ms). None unless
+    ``node`` is such a comparison (see ``_compared_columns``)."""
+    got = _compared_columns(arrays, node)
+    if got is None or idx.dtype != np.intp or not idx.flags.c_contiguous:
+        return None
+    av, bv, op, nat = got
+    from pandas._libs.lazy_fused_agg import compare_keep_rows_i8
+
+    n = len(idx)
+
+    def kernel(start: int) -> np.ndarray:
+        end = min(start + step, n)
+        out = np.empty(end - start, dtype=np.intp)
+        return out[: compare_keep_rows_i8(av, bv, idx, start, end, op, nat, out)]
+
+    if n >= _COMPARE_KEEP_PARALLEL_MIN_ROWS and not on_elementwise_thread():
+        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+        pool = _get_elementwise_pool()
+        step = -(-n // pool._max_workers)
+        return np.concatenate(list(pool.map(kernel, range(0, n, step))))
+    step = max(n, 1)
+    return kernel(0).copy()
+
+
+def compare_rows(arrays: ArrayDict, node: Any) -> np.ndarray | None:
+    """Ascending positions of the rows where one column compares true to
+    another (``l_receiptdate > l_commitdate``), without the row-sized mask:
+    a count per row slice, then every slice writes its rows into its range
+    of one output. None unless ``node`` compares two NumPy columns of one
+    dtype, int64 or datetime64 / timedelta64 (NaT compares as NumPy's)."""
+    got = _compared_columns(arrays, node)
+    if got is None:
+        return None
+    av, bv, op, nat = got
+    n = len(av)
     if n < _COMPARE_ROWS_MIN_ROWS:
         return None
     if n == 0:
         return np.empty(0, dtype=np.intp)
-    nat = a.dtype.kind in "mM"
-    op = _COMPARE_OPS[node.function]
-    av, bv = a.view(np.int64), b.view(np.int64)
 
     from pandas._libs.lazy_fused_agg import (
         compare_count_i8,

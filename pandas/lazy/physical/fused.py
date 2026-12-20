@@ -344,6 +344,7 @@ def _conjunctive_mask(
     from pandas.lazy.engine.parallel import _expr_is_morsel_safe
     from pandas.lazy.physical.range_mask import (
         as_range,
+        compare_keep_rows,
         merge_range_union,
         pair_ranges,
         range_mask,
@@ -456,6 +457,10 @@ def _conjunctive_mask(
             continue
         if not len(idx):
             break
+        kept = compare_keep_rows(arrays, part, idx)
+        if kept is not None:
+            idx = kept
+            continue
         keep = _coded_rows(arrays, part, schema, idx)
         if keep is None:
             cols: set[str] = set()

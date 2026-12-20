@@ -795,6 +795,53 @@ def compare_count_i8(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def compare_keep_rows_i8(
+    const cnp.int64_t[::1] a,
+    const cnp.int64_t[::1] b,
+    const cnp.intp_t[::1] rows,
+    Py_ssize_t start,
+    Py_ssize_t end,
+    int op,
+    bint nat,
+    cnp.intp_t[::1] out,
+):
+    """Of ``rows[start:end]`` (positions in ``a`` and ``b``), those where
+    ``a`` compares true to ``b``, written in order to the front of ``out``
+    (room for ``end - start``); returns their count. The two values of each
+    row are gathered a chunk at a time, so no row-sized temporary is made."""
+    cdef cnp.int64_t av[CHUNK]
+    cdef cnp.int64_t bv[CHUNK]
+    cdef cnp.uint8_t mask[CHUNK]
+    cdef Py_ssize_t c, i, m, r, k = 0
+    cdef Py_ssize_t n = a.shape[0]
+    cdef bint bad = False
+    if b.shape[0] != n or start < 0 or end > rows.shape[0]:
+        raise ValueError("columns and bounds must agree")
+    if out.shape[0] < end - start:
+        raise ValueError("out is too short")
+    with nogil:
+        for c in range(start, end, CHUNK):
+            m = end - c
+            if m > CHUNK:
+                m = CHUNK
+            for i in range(m):
+                r = rows[c + i]
+                if r < 0 or r >= n:
+                    bad = True
+                    r = 0
+                av[i] = a[r]
+                bv[i] = b[r]
+            _compare_chunk(av, bv, m, op, nat, mask)
+            for i in range(m):
+                out[k] = rows[c + i]
+                k += mask[i]
+    if bad:
+        raise IndexError("row outside the columns")
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def compare_rows_i8(
     const cnp.int64_t[::1] a,
     const cnp.int64_t[::1] b,
