@@ -59,6 +59,15 @@ def runs_nunique_rows_i8(
     starts: np.ndarray,
     out: np.ndarray,
 ) -> None: ...
+def pairs_nunique_part(
+    gid: np.ndarray,
+    vals: np.ndarray,
+    keep: np.ndarray | None,
+    k: int,
+    part: int,
+    n_parts: int,
+    out: np.ndarray,
+) -> None: ...
 def runs_sum_f8(
     vals: np.ndarray,
     starts: np.ndarray,

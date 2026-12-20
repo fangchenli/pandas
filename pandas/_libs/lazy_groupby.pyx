@@ -547,6 +547,60 @@ def runs_nunique_rows_i8(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def pairs_nunique_part(
+    const int64_t[::1] gid,
+    const int64_t[::1] vals,
+    const uint8_t[::1] keep,
+    int64_t k,
+    Py_ssize_t part,
+    Py_ssize_t n_parts,
+    int64_t[::1] out,
+):
+    """Distinct ``vals`` (codes in ``0..k-1``) per group for the groups of
+    one part: a group belongs to part ``hash(group) * n_parts >> 32``, so
+    the parts' writes into ``out`` (zeros on entry) never overlap and
+    ``n_parts`` calls, one per thread, count every group. ``keep`` (or
+    None) masks rows out. The part's (group, value) pairs go into one
+    open-addressing set sized for its rows."""
+    cdef Py_ssize_t i, n = gid.shape[0], owned = 0
+    cdef bint masked = keep is not None
+    cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
+    cdef uint64_t h, slot, cap = 16, mask
+    cdef int shift = 60
+    cdef int64_t pair
+    cdef int64_t* table = NULL
+    cdef bint oom = False
+    with nogil:
+        for i in range(n):
+            h = ((<uint64_t>gid[i] * GOLDEN) >> 32) * parts >> 32
+            owned += <Py_ssize_t>(h == want)
+        while cap < 2 * <uint64_t>owned:
+            cap <<= 1
+            shift -= 1
+        mask = cap - 1
+        table = <int64_t*>malloc(cap * sizeof(int64_t))
+        if table == NULL:
+            oom = True
+        else:
+            memset(table, 0xFF, cap * sizeof(int64_t))  # every slot -1
+            for i in range(n):
+                h = ((<uint64_t>gid[i] * GOLDEN) >> 32) * parts >> 32
+                if h != want or (masked and not keep[i]):
+                    continue
+                pair = gid[i] * k + vals[i]
+                slot = (<uint64_t>pair * GOLDEN) >> shift
+                while table[slot] != -1 and table[slot] != pair:
+                    slot = (slot + 1) & mask
+                if table[slot] == -1:
+                    table[slot] = pair
+                    out[gid[i]] += 1
+            free(table)
+    if oom:
+        raise MemoryError
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def runs_sum_f8(
     const double[::1] vals,
     const int64_t[::1] starts,

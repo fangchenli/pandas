@@ -862,6 +862,71 @@ def key_member_mask(
     return out.view(bool)
 
 
+_SORTED_PROBE_MIN_ROWS = 20_000
+_INCREASING_CHUNK_ROWS = 1_000_000
+
+
+def _strictly_increasing(keys: np.ndarray) -> bool:
+    """Whether each of the contiguous int64 ``keys`` exceeds the one before
+    it, checked in row chunks side by side."""
+    from pandas._libs.lazy_groupby import strictly_increasing
+
+    n = len(keys)
+    n_chunks = min(thread_count(), n // _INCREASING_CHUNK_ROWS)
+    if n_chunks < 2:
+        return bool(strictly_increasing(keys, 0, n))
+    step = (n + n_chunks - 1) // n_chunks
+    checks = _join_pool().map(
+        lambda lo: strictly_increasing(keys, lo, min(n, lo + step + 1)),
+        range(0, n - 1, step),
+    )
+    return all(list(checks))
+
+
+def _sorted_unique_join(
+    left_keys: np.ndarray, right_keys: np.ndarray
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Inner join indexers when the (much larger) left keys are strictly
+    increasing, as a primary key usually is: each right key is looked up by
+    binary search, so the left side is read once (the order check) and no
+    table over it is built. None when the left keys are not in that order.
+
+    TPC-H q12 at SF-10 (15M orders, 311K kept lineitems): the byte table
+    over the order keys' range and the probe of its hits took 44 ms on one
+    core."""
+    if not (
+        left_keys.dtype == np.int64
+        and right_keys.dtype == np.int64
+        and left_keys.flags.c_contiguous
+        and _strictly_increasing(left_keys)
+    ):
+        return None
+    n_left, n_right = len(left_keys), len(right_keys)
+    step = n_right
+
+    def search(lo: int) -> np.ndarray:
+        return left_keys.searchsorted(right_keys[lo : lo + step])
+
+    if n_right >= _SORTED_PROBE_MIN_ROWS and thread_count() > 1:
+        step = max(-(-n_right // thread_count()), 1)
+        pos = np.concatenate(list(_join_pool().map(search, range(0, n_right, step))))
+    else:
+        pos = search(0)
+    np.minimum(pos, n_left - 1, out=pos)
+    hit = left_keys[pos] == right_keys
+    if hit.all():
+        right_idx = np.arange(n_right, dtype=np.int64)
+    else:
+        right_idx = np.flatnonzero(hit)
+        pos = pos[right_idx]
+    if len(pos) > 1 and not bool((pos[1:] >= pos[:-1]).all()):
+        # left-row-major, a left row's matches in right order
+        order = np.argsort(pos, kind="stable")
+        pos = pos[order]
+        right_idx = right_idx[order]
+    return pos, right_idx
+
+
 @overload
 def inner_join_indexers_i8(
     left_keys: np.ndarray,
@@ -922,6 +987,13 @@ def inner_join_indexers_i8(
         and left_keys.dtype.kind in "iu"
         and right_keys.dtype.kind in "iu"
     ):
+        found = _sorted_unique_join(left_keys, right_keys)
+        if found is not None:
+            if max_hit_fraction is not None and len(found[0]) > (
+                max_hit_fraction * n_left
+            ):
+                return None
+            return found
         member = key_member_mask(
             left_keys,
             right_keys,

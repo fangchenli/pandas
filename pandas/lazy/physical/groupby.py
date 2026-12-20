@@ -662,6 +662,9 @@ def _grouped_min_max(gid: Any, v: Any, n_groups: Any, func: Any) -> Any:
     return out[:, 0]
 
 
+_PARALLEL_NUNIQUE_MIN_ROWS = 200_000
+
+
 def _grouped_nunique(gid: Any, valid: Any, vcodes: Any, k: Any, n_groups: Any) -> Any:
     """Distinct non-null values per group (pandas ``nunique`` with dropna),
     from (group, value-code) pairs. ``vcodes`` are int64 value codes with -1
@@ -671,6 +674,31 @@ def _grouped_nunique(gid: Any, valid: Any, vcodes: Any, k: Any, n_groups: Any) -
     if n_groups * k >= 2**62:
         return None
     keep = valid & (vcodes >= 0)
+    nt = thread_count()
+    if (
+        len(gid) >= _PARALLEL_NUNIQUE_MIN_ROWS
+        and nt > 1
+        and not on_engine_thread()
+        and gid.dtype == np.int64
+        and vcodes.dtype == np.int64
+        and gid.flags.c_contiguous
+        and vcodes.flags.c_contiguous
+        and not _is_sorted(gid)
+    ):
+        # scattered groups: each thread counts the groups that hash to it
+        # in a set of its own (q16 at SF-10: sorting 1.2M pairs took 57 ms
+        # of the query's 108 on one core)
+        from pandas._libs.lazy_groupby import pairs_nunique_part
+
+        mask = None if keep.all() else keep.view(np.uint8)
+        out = np.zeros(n_groups, dtype=np.int64)
+        list(
+            _groupby_pool().map(
+                lambda part: pairs_nunique_part(gid, vcodes, mask, k, part, nt, out),
+                range(nt),
+            )
+        )
+        return out
     if keep.all():
         g = gid
         pairs = gid * k + vcodes
@@ -680,7 +708,6 @@ def _grouped_nunique(gid: Any, valid: Any, vcodes: Any, k: Any, n_groups: Any) -
     # Stable (radix) sort + diff dedup: O(n) on int64, ~2x over hashing the
     # near-unique pairs of TPC-H q21 (see numpy groupby_n_unique).
     n = len(pairs)
-    nt = thread_count()
     if n >= _PARALLEL_GROUPBY_MIN_ROWS and nt > 1 and _is_sorted(g):
         # Clustered groups (rows arrive ordered by the key, as lineitem by
         # l_orderkey): pieces cut at group boundaries hold disjoint, increasing
