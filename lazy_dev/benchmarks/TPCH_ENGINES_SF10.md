@@ -106,3 +106,63 @@ At commit `6ae808aee5`, best of 5, total / geomean in ms:
   89 ms.
 - Smaller: q12 (fused pipeline 45 ms, hash join 29 ms), q4 (hash join
   36 ms), q15 (fused pipeline 30 ms, aggregate 23 ms).
+
+## Thread-scaling round (2026-12-20, after the tables above)
+
+Measured with `profile_thread_scaling.py` (wall time and cores per query and
+operator) and `profile_serial_sections.py` (where a query runs on one core)
+on a second rented instance: 16 vCPUs that are 8 cores of an AMD EPYC 9575F
+with two hardware threads each. From 8 to 16 threads an engine can therefore
+gain about what hyper-threading gives (DuckDB 1.23x and Polars 1.22x in the
+tables above), not 2x. The full four-engine tables have not been rerun yet;
+the numbers here are lazy pandas only, best of 3 or 4.
+
+Totals over the 22 queries (ms):
+
+| threads | before | after the sort and hash-build fixes |
+|---:|---:|---:|
+| 4 | 2679 | 2225 |
+| 8 | 2448 | 2194 |
+| 16 | 2391 | 2364 |
+
+What was found and changed:
+
+- Join chains were half the time and did not scale (1146 / 1051 / 1272 ms
+  at 4 / 8 / 16 threads), for three reasons.
+- The row order after the joins was restored by one `np.lexsort` whenever
+  the mixed-radix row number passed 62 bits, which SF-10's table sizes do
+  (84-123 ms on one core in q5 and q10). The rows are now bucketed by the
+  leading columns that fit and each bucket sorted by one number, a task per
+  kernel call. q10 188 to 118 ms, q5 226 to 156 ms at 4 threads.
+- A build side whose keys spread too widely for a position array (900K
+  filtered orders over a span of 60M keys) went through the serial hash
+  build, 40-90 ms per join. The table is now built across threads in
+  cache-sized slot regions (4.3x on 4 cores for 7.3M keys). q7 132 to 82 ms,
+  q8 70 to 50 ms at 4 threads.
+- Per-morsel Python work queues for the interpreter lock, so with 131K-row
+  morsels more threads made these queries slower. ms at 4 / 8 / 12 / 16
+  threads:
+
+  | query | 131K rows | 524K rows | 2M rows |
+  |---|---|---|---|
+  | q5 | 154 / 167 / 160 / 194 | 175 / 152 / 140 / 142 | 210 / 192 / 148 / 144 |
+  | q7 | 83 / 119 / 137 / 148 | 88 / 57 / 62 / 64 | 93 / 86 / 80 / 68 |
+  | q8 | 58 / 46 / 76 / 69 | 41 / 38 / 40 / 47 | 45 / 44 / 46 / 41 |
+  | q9 | 181 / 164 / 166 / 189 | 174 / 150 / 128 / 137 | 168 / 125 / 115 / 110 |
+  | q10 | 135 / 119 / 111 / 111 | 140 / 114 / 89 / 103 | 137 / 125 / 123 / 106 |
+
+  Join pipelines now take a default morsel of half the 131K default per
+  thread past 4 threads (524K rows at 8, 1M at 16). Not yet measured as a
+  whole at SF-10.
+- q13's count per customer over 15M rows left the one-pass kernel at 2M rows
+  for four NumPy passes, much of them on one core; it now counts per row
+  chunk across threads (255 to 81 ms for that shape on 4 cores in
+  isolation). Not yet measured at SF-10.
+
+Still open: q5 spends 170-570 ms of system time per run at SF-10 (page
+faults: its arrays pass the allocator's mmap threshold, so every run maps
+and faults them anew; not seen at SF-1); q3's top-k sort, key factorize
+and key-uniqueness check (35 ms on one core); q7's and q4's string coding
+(17-24 ms); q16 (84% of its time on one core). The root cause behind the
+morsel-size finding stands: a morsel's kernels are called one by one from
+Python.
