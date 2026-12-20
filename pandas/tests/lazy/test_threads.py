@@ -30,24 +30,22 @@ def test_option_rejects(bad):
         pd.set_option("compute.lazy.threads", bad)
 
 
-def test_sized_pool_follows_the_option():
-    pool = None
+def test_shared_pool_follows_the_option():
     try:
         with pd.option_context("compute.lazy.threads", 2):
-            pool = threads.sized_pool(pool, "lazy-test")
+            pool = threads.shared_pool("lazy-test")
             assert pool._max_workers == 2
-            assert threads.sized_pool(pool, "lazy-test") is pool
-            capped = threads.sized_pool(None, "lazy-test", 1)
-            assert capped._max_workers == 1
-            capped.shutdown()
+            assert threads.shared_pool("lazy-test") is pool
+            assert threads.shared_pool("lazy-test-capped", 1)._max_workers == 1
+            assert threads.shared_pool("lazy-test-fixed", workers=5)._max_workers == 5
         with pd.option_context("compute.lazy.threads", 3):
-            again = threads.sized_pool(pool, "lazy-test")
+            again = threads.shared_pool("lazy-test")
             assert again is not pool
             assert again._max_workers == 3
-            pool = again
+            assert threads.shared_pool("lazy-test-fixed", workers=5)._max_workers == 5
     finally:
-        if pool is not None:
-            pool.shutdown()
+        for name in ("lazy-test", "lazy-test-capped", "lazy-test-fixed"):
+            threads._pools.pop(name).shutdown()
 
 
 @pytest.mark.parametrize("n", [1, 2, 5])

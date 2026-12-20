@@ -4,7 +4,7 @@ Every parallel stage (the morsel scheduler, the join, group-by and
 elementwise pools, the per-call fan-outs) asks ``thread_count()``. It is
 the ``compute.lazy.threads`` option when set, else the CPUs this process
 may run on, capped at ``cost.MAX_WORKERS``. The shared pools are sized by
-it and rebuilt when it changes (``sized_pool``).
+it and rebuilt when it changes (``shared_pool``).
 """
 
 from __future__ import annotations
@@ -102,17 +102,28 @@ def in_context(fn):
     return partial(copy_context().run, fn)
 
 
-def sized_pool(current, prefix: str, limit: int | None = None):
-    """``current`` if it is a pool of ``thread_count()`` workers (at most
-    ``limit``), else a new one with thread names starting with ``prefix``.
-    The caller stores the result; a replaced pool finishes its running
-    tasks and winds down."""
-    want = thread_count()
-    if limit is not None:
-        want = min(want, limit)
-    if current is not None and current._max_workers == want:
-        return current
+_pools: dict[str, LazyPool] = {}
+
+
+def shared_pool(
+    prefix: str, limit: int | None = None, workers: int | None = None
+) -> LazyPool:
+    """The engine's pool whose threads are named ``prefix...``, created on
+    first use. It has ``thread_count()`` workers (at most ``limit``), or
+    ``workers`` when given, and is replaced when that number changes: the
+    old pool finishes its running tasks and winds down."""
+    if workers is None:
+        workers = thread_count()
+        if limit is not None:
+            workers = min(workers, limit)
+    pool = _pools.get(prefix)
+    if pool is not None and pool._max_workers == workers:
+        return pool
     with _lock:
-        if current is not None:
-            current.shutdown(wait=False)
-        return LazyPool(max_workers=want, thread_name_prefix=prefix)
+        pool = _pools.get(prefix)
+        if pool is None or pool._max_workers != workers:
+            if pool is not None:
+                pool.shutdown(wait=False)
+            pool = LazyPool(max_workers=workers, thread_name_prefix=prefix)
+            _pools[prefix] = pool
+        return pool

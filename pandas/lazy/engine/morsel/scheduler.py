@@ -15,7 +15,7 @@ so the thread budget holds however many pipelines are in flight.
 from __future__ import annotations
 
 from pandas.lazy.threads import (
-    sized_pool,
+    shared_pool,
     thread_count,
 )
 
@@ -27,9 +27,6 @@ from typing import Any
 # before fanning out stays single-threaded inside a morsel.
 WORKER_PREFIX = "lazy-arrow-elementwise-morsel"
 
-_POOL = None
-_POOL_LOCK = threading.Lock()
-
 
 def worker_count() -> int:
     return thread_count()
@@ -40,12 +37,7 @@ def on_worker() -> bool:
 
 
 def _pool():
-    global _POOL
-    pool = _POOL
-    if pool is None or pool._max_workers != thread_count():
-        with _POOL_LOCK:
-            _POOL = pool = sized_pool(_POOL, WORKER_PREFIX)
-    return pool
+    return shared_pool(WORKER_PREFIX)
 
 
 class MorselPipeline:

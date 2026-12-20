@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pandas.lazy.threads import (
     LazyPool,
-    sized_pool,
+    shared_pool,
     thread_count,
 )
 
@@ -805,16 +805,11 @@ _DENSE_JOIN_MAX_SLOTS = 1 << 28
 _BAIL = object()
 
 
-_JOIN_POOL = None
-
-
 def _join_pool():
     """One persistent pool for the join kernels' chunk tasks (all leaf
     tasks: nothing waits on this pool from inside it). A pool per call
     cost ~1 ms of thread start-up for each build and probe."""
-    global _JOIN_POOL
-    _JOIN_POOL = sized_pool(_JOIN_POOL, "lazy-join")
-    return _JOIN_POOL
+    return shared_pool("lazy-join")
 
 
 # Position arrays are scratch: built, probed and dropped inside one join.

@@ -15,7 +15,7 @@ This module contains basic operations:
 
 from pandas.lazy.threads import (
     on_elementwise_thread,
-    sized_pool,
+    shared_pool,
     thread_count,
 )
 
@@ -340,13 +340,10 @@ def arrow_coalesce(*arrays: PyArrowArray) -> PyArrowArray:
 # never nests inside an already-parallel stage. Measured on TPC-H SF-1:
 # string ``isin``/``==`` over 6M-row columns (q12, q19).
 _PARALLEL_ELEMENTWISE_MIN_ROWS = 1_000_000
-_elementwise_pool = None
 
 
 def _get_elementwise_pool():
-    global _elementwise_pool
-    _elementwise_pool = sized_pool(_elementwise_pool, "lazy-arrow-elementwise")
-    return _elementwise_pool
+    return shared_pool("lazy-arrow-elementwise")
 
 
 def parallel_elementwise(func, *operands):

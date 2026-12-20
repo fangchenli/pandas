@@ -439,7 +439,7 @@ kernel both ways against NumPy.
 ask `pandas.lazy.threads.thread_count()`: the `compute.lazy.threads`
 option, else the CPUs the process may run on (its affinity mask), capped
 at 8. The shared pools are rebuilt when the count changes
-(`sized_pool`). Arrow keeps its own pool; `arrow_use_threads()` lets an
+(`shared_pool`). Arrow keeps its own pool; `arrow_use_threads()` lets an
 Arrow group-by or join use it only from the calling thread, never from
 inside one of the engine's `lazy-*` workers, so the two pools do not
 multiply. What is still not shared: the engine's pools are separate

@@ -8,7 +8,7 @@ from pandas.lazy.naming import (
 )
 from pandas.lazy.threads import (
     on_engine_thread,
-    sized_pool,
+    shared_pool,
     thread_count,
 )
 
@@ -89,14 +89,11 @@ _PARALLEL_GROUPBY_MIN_ROWS = 300_000
 # Minimum sampled distinct-key ratio to go parallel: few groups => Arrow's
 # single group_by is already fast and partitioning is pure overhead.
 _PARALLEL_GROUPBY_MIN_RATIO = 0.15
-_GROUPBY_POOL = None
 
 
 def _groupby_pool():
     """Shared thread pool for per-bucket Arrow group_by (created once)."""
-    global _GROUPBY_POOL
-    _GROUPBY_POOL = sized_pool(_GROUPBY_POOL, "lazy-groupby", _PARALLEL_GROUPBY_BUCKETS)
-    return _GROUPBY_POOL
+    return shared_pool("lazy-groupby", _PARALLEL_GROUPBY_BUCKETS)
 
 
 def _partition_key_arrays(table, group_cols: list[str]):

@@ -39,7 +39,7 @@ from dataclasses import (
 )
 from typing import TYPE_CHECKING
 
-from pandas.lazy.threads import LazyPool
+from pandas.lazy.threads import shared_pool
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalConcat,
@@ -488,18 +488,11 @@ def _breaker_rows(node, counted: set[int]) -> int:
     return _scan_rows(node)
 
 
-_INPUTS_POOL = None
-_INPUTS_POOL_LOCK = threading.Lock()
-
-
 def _inputs_pool():
-    """Threads for the inputs of multi-input sinks (see ``run_inputs``)."""
-    global _INPUTS_POOL
-    if _INPUTS_POOL is None:
-        with _INPUTS_POOL_LOCK:
-            if _INPUTS_POOL is None:
-                _INPUTS_POOL = LazyPool(max_workers=8, thread_name_prefix="lazy-inputs")
-    return _INPUTS_POOL
+    """Threads for the inputs of multi-input sinks (see ``run_inputs``).
+    They mostly wait on the pools their inputs use, so their number does
+    not follow the thread count."""
+    return shared_pool("lazy-inputs", workers=8)
 
 
 class PipelineExecutor:
