@@ -6,6 +6,7 @@ from pandas.lazy.naming import fresh_name
 from pandas.lazy.threads import (
     LazyPool,
     arrow_use_threads,
+    on_elementwise_thread,
     thread_count,
 )
 
@@ -615,9 +616,8 @@ def take_all_columns(input_arrays: ArrayDict, indices, late: bool = True) -> Arr
     # ... and a lone string column is gathered in row pieces (q4: 57K order
     # priorities, q14: 76K part types, 3 ms each on one core)
     split = n_idx >= _SPLIT_STRING_TAKE_MIN_ROWS and n_strings >= 1
-    import threading
 
-    on_pool = threading.current_thread().name.startswith("lazy-arrow-elementwise")
+    on_pool = on_elementwise_thread()
     if split and not on_pool and isinstance(pa_indices, pa.Array):
         from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 

@@ -40,6 +40,26 @@ def thread_count() -> int:
     return min(MAX_WORKERS, usable_cpus())
 
 
+# Every pool of the engine names its threads ``lazy-...``; the elementwise
+# pool and the morsel scheduler share the longer prefix below (a kernel
+# inside a morsel must not fan out again).
+_ENGINE_PREFIX = "lazy-"
+_ELEMENTWISE_PREFIX = "lazy-arrow-elementwise"
+
+
+def on_engine_thread() -> bool:
+    """Is the caller a worker of one of the lazy engine's pools? Such a
+    caller runs its work inline: waiting on a pool from inside it can
+    deadlock, and its siblings already hold the cores."""
+    return threading.current_thread().name.startswith(_ENGINE_PREFIX)
+
+
+def on_elementwise_thread() -> bool:
+    """Is the caller a worker of the elementwise pool or the morsel
+    scheduler?"""
+    return threading.current_thread().name.startswith(_ELEMENTWISE_PREFIX)
+
+
 def arrow_use_threads() -> bool:
     """May an Arrow call made here use Arrow's own thread pool?
 
@@ -52,7 +72,7 @@ def arrow_use_threads() -> bool:
     """
     if thread_count() <= 1:
         return False
-    return not threading.current_thread().name.startswith("lazy-")
+    return not on_engine_thread()
 
 
 def _set_configured(value: int | None) -> None:

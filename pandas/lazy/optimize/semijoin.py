@@ -19,15 +19,16 @@ and a semi-join need not, and integers have none.
 
 from __future__ import annotations
 
-import numpy as np
-
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
     Alias,
     FieldRef,
 )
 from pandas.lazy.optimize.base import PlanVisitor
-from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.optimize.utils import (
+    get_referenced_columns,
+    is_plain_int_key,
+)
 from pandas.lazy.plan import (
     Aggregate,
     DataFrameSource,
@@ -47,20 +48,6 @@ _MIN_ROWS = 100_000
 # ... and only by a side that keeps at most this share of its table's keys:
 # q21's "status F" orders (half of them) cost more to test than they save.
 _MAX_KEPT = 0.15
-
-
-def _int_key(plan: LogicalPlan, name: str) -> bool:
-    try:
-        dt = plan.resolve_schema().fields.get(name)
-    except Exception:
-        return False
-    return (
-        dt is not None
-        and dt.arrow_type is None
-        and not dt.nullable
-        and dt.numpy_dtype is not None
-        and np.dtype(dt.numpy_dtype).kind in "iu"
-    )
 
 
 def _key_sources(plan: LogicalPlan, name: str, out: list) -> None:
@@ -187,7 +174,7 @@ def _reduce(plan: LogicalPlan, keys: dict[str, LogicalPlan]):
         return None
     best = None
     for name, other in down.items():
-        if not _int_key(target, name):
+        if not is_plain_int_key(target, name):
             continue
         other_rows = other.estimate_row_count()
         if other_rows is None or other_rows * _RATIO > rows:
@@ -275,7 +262,7 @@ def _reduce_base(
     best = None
     for name, other in keys.items():
         rel = other.input  # Project(rel, key)
-        if id(rel) in direct or not _int_key(dst, name):
+        if id(rel) in direct or not is_plain_int_key(dst, name):
             continue
         other_rows = other.estimate_row_count()
         if other_rows is None or other_rows * _RATIO > rows:
@@ -313,7 +300,7 @@ class SemiJoinReduction(PlanVisitor):
             keys: dict[str, LogicalPlan] = {}
             for lk, rk in pairs:
                 a, b = (lk, rk) if not flip else (rk, lk)
-                if _int_key(src, a) and _int_key(dst, b):
+                if is_plain_int_key(src, a) and is_plain_int_key(dst, b):
                     rel, c = _smallest_key_source(src, a)
                     if _kept_fraction(rel) <= _MAX_KEPT:
                         keys[b] = Project(rel, (Expr(FieldRef(c)),))

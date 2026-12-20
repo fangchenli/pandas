@@ -21,8 +21,10 @@ from pandas.lazy.ir import (
     FieldRef,
 )
 from pandas.lazy.optimize.base import PlanVisitor
-from pandas.lazy.optimize.semijoin import _int_key
-from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.optimize.utils import (
+    get_referenced_columns,
+    is_plain_int_key,
+)
 from pandas.lazy.plan import (
     Aggregate,
     Filter,
@@ -64,8 +66,8 @@ def _as_anti_join(plan: LogicalPlan, used: set[str]) -> LogicalPlan | None:
         ir.args[0].name != rk
         or left_names & right_names  # suffixed columns: names shift
         or not used <= left_names
-        or not _int_key(join.left, lk)
-        or not _int_key(join.right, rk)
+        or not is_plain_int_key(join.left, lk)
+        or not is_plain_int_key(join.right, rk)
     ):
         return None
     return Join(join.left, join.right, left_on=(lk,), right_on=(rk,), how="anti")

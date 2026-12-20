@@ -250,13 +250,14 @@ _TOPK_PREFILTER_CHUNK_ROWS = 262_144
 def _kth_smallest(key: np.ndarray, k: int):
     """The ``k``-th smallest value of ``key`` (1-based): the k smallest of
     each row chunk are found side by side, and the answer is among them."""
-    import threading
-
-    from pandas.lazy.threads import thread_count
+    from pandas.lazy.threads import (
+        on_engine_thread,
+        thread_count,
+    )
 
     n = len(key)
     n_chunks = min(thread_count(), n // max(_TOPK_PREFILTER_CHUNK_ROWS, k * 4))
-    if n_chunks < 2 or threading.current_thread().name.startswith("lazy-"):
+    if n_chunks < 2 or on_engine_thread():
         return np.partition(key, k - 1)[k - 1]
     from pandas.lazy.backends.numpy.join import _join_pool
 

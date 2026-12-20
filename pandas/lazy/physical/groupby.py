@@ -7,12 +7,12 @@ from pandas.lazy.naming import (
     fresh_names,
 )
 from pandas.lazy.threads import (
+    on_engine_thread,
     sized_pool,
     thread_count,
 )
 
 from dataclasses import dataclass
-import threading
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -1151,7 +1151,7 @@ def _strictly_increasing(arr: np.ndarray) -> bool:
     if arr.dtype != np.int64 or not arr.flags.c_contiguous:
         return bool((arr[1:] > arr[:-1]).all())
     n_chunks = min(thread_count(), n // _INCREASING_CHUNK_ROWS)
-    if n_chunks < 2 or threading.current_thread().name.startswith("lazy-"):
+    if n_chunks < 2 or on_engine_thread():
         return bool(lg.strictly_increasing(arr, 0, n))
     step = (n + n_chunks - 1) // n_chunks
     checks = _groupby_pool().map(

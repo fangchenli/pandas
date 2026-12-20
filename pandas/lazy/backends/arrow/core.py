@@ -14,11 +14,11 @@ This module contains basic operations:
 """
 
 from pandas.lazy.threads import (
+    on_elementwise_thread,
     sized_pool,
     thread_count,
 )
 
-import threading
 
 import numpy as np
 import pyarrow as pa
@@ -144,11 +144,7 @@ def _run_rows(kernel, n: int) -> None:
     """``kernel(lo, hi)`` over row ranges of ``0..n``, on the elementwise
     pool when large (not from inside the pool: waiting on it there can
     deadlock)."""
-    if (
-        n > 0
-        and n >= 2 * _CHAIN_MIN_ROWS
-        and not threading.current_thread().name.startswith("lazy-arrow-elementwise")
-    ):
+    if n > 0 and n >= 2 * _CHAIN_MIN_ROWS and not on_elementwise_thread():
         pool = _get_elementwise_pool()
         step = max(_CHAIN_MIN_ROWS, -(-n // pool._max_workers))
         list(pool.map(lambda lo: kernel(lo, min(lo + step, n)), range(0, n, step)))
@@ -364,7 +360,7 @@ def parallel_elementwise(func, *operands):
         or n_threads < 2
         or len(arrays[0]) < _PARALLEL_ELEMENTWISE_MIN_ROWS
         # not from inside the pool: waiting on it there can deadlock
-        or threading.current_thread().name.startswith("lazy-arrow-elementwise")
+        or on_elementwise_thread()
         or any(len(a) != len(arrays[0]) for a in arrays)
     ):
         return func(*operands)

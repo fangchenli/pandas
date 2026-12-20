@@ -21,12 +21,13 @@ that lives for one query) is never encoded.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import threading
 import weakref
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+
+from pandas.lazy.threads import on_elementwise_thread
 
 # Columns shorter than this are tested as strings (fast enough as they are).
 _MIN_ROWS = 50_000
@@ -79,7 +80,7 @@ class CodedColumn:
         codes = self.codes
         n = len(codes)
         out = np.empty(n, dtype=np.uint8)
-        if n >= _PARALLEL_MIN_ROWS and not _on_pool():
+        if n >= _PARALLEL_MIN_ROWS and not on_elementwise_thread():
             pool = _pool()
             step = -(-n // pool._max_workers)
             list(
@@ -97,10 +98,6 @@ def _pool():
     from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
     return _get_elementwise_pool()
-
-
-def _on_pool() -> bool:
-    return threading.current_thread().name.startswith("lazy-arrow-elementwise")
 
 
 def _enabled() -> bool:
@@ -129,7 +126,7 @@ def _encode(values: pa.Array) -> CodedColumn | None:
         sample = values.take(pa.array(np.arange(0, n, n // _SAMPLE)))
         if len(pc.unique(sample)) > _MAX_VALUES + 1:
             return None
-    if n >= _PARALLEL_MIN_ROWS and not _on_pool():
+    if n >= _PARALLEL_MIN_ROWS and not on_elementwise_thread():
         pool = _pool()
         step = -(-n // pool._max_workers)
         parts = list(

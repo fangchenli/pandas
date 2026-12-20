@@ -24,8 +24,6 @@ which pd.merge would match to each other) is rewritten.
 
 from __future__ import annotations
 
-import numpy as np
-
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
     Alias,
@@ -33,6 +31,7 @@ from pandas.lazy.ir import (
     FieldRef,
 )
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.utils import is_plain_int_key
 from pandas.lazy.plan import (
     Aggregate,
     Join,
@@ -42,20 +41,6 @@ from pandas.lazy.plan import (
 
 # Pre-aggregating pays off only when the right side is large.
 _MIN_RIGHT_ROWS = 100_000
-
-
-def _int_key(plan: LogicalPlan, name: str) -> bool:
-    try:
-        dt = plan.resolve_schema().fields.get(name)
-    except Exception:
-        return False
-    return (
-        dt is not None
-        and dt.arrow_type is None
-        and not dt.nullable
-        and dt.numpy_dtype is not None
-        and np.dtype(dt.numpy_dtype).kind in "iu"
-    )
 
 
 class EagerCountAggregation(PlanVisitor):
@@ -85,7 +70,7 @@ class EagerCountAggregation(PlanVisitor):
         rnames = right.resolve_schema().names
         if lk not in lnames or rk not in rnames or rk in lnames:
             return None
-        if not (_int_key(left, lk) and _int_key(right, rk)):
+        if not (is_plain_int_key(left, lk) and is_plain_int_key(right, rk)):
             return None
         rows = right.estimate_row_count()
         if rows is None or rows < _MIN_RIGHT_ROWS:

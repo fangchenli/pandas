@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
     from pandas.lazy.plan import (
         Join,
+        LogicalPlan,
         Project,
     )
 
@@ -590,3 +591,22 @@ def can_push_predicate_through_join(
         can_push_right = False
 
     return (can_push_left, can_push_right, left_refs, right_refs)
+
+
+def is_plain_int_key(plan: LogicalPlan, name: str) -> bool:
+    """Is column ``name`` of ``plan`` a non-nullable NumPy integer: a key
+    the integer join and group-by kernels take as it is? False when the
+    schema cannot be resolved."""
+    import numpy as np
+
+    try:
+        dt = plan.resolve_schema().fields.get(name)
+    except Exception:
+        return False
+    return (
+        dt is not None
+        and dt.arrow_type is None
+        and not dt.nullable
+        and dt.numpy_dtype is not None
+        and np.dtype(dt.numpy_dtype).kind in "iu"
+    )

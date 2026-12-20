@@ -18,7 +18,6 @@ not exactly a range, so callers fall back to the ordinary evaluator.
 
 from __future__ import annotations
 
-import threading
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,6 +25,7 @@ from typing import (
 
 import numpy as np
 
+from pandas.lazy.threads import on_elementwise_thread
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -228,10 +228,6 @@ def _range_spec(arrays: ArrayDict, node):
     return None
 
 
-def _on_pool() -> bool:
-    return threading.current_thread().name.startswith("lazy-arrow-elementwise")
-
-
 def range_mask(arrays: ArrayDict, node) -> np.ndarray | None:
     """Boolean mask of a range predicate (see ``as_range``) over a NumPy
     int64 / datetime64 / float64 column, in one pass; None when ``node`` is
@@ -256,7 +252,7 @@ def range_mask(arrays: ArrayDict, node) -> np.ndarray | None:
         fn(vals, start, end, *params, out)
 
     out = np.empty(n, dtype=np.uint8)
-    if n >= _PARALLEL_RANGE_MIN_ROWS and not _on_pool():
+    if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
         from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
         pool = _get_elementwise_pool()
@@ -327,7 +323,7 @@ def range_rows(
         out = np.empty(end - start, dtype=np.intp)
         return out[: fn(vals, start, end, *params, out)]
 
-    if n >= _PARALLEL_RANGE_MIN_ROWS and not _on_pool():
+    if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
         from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
         pool = _get_elementwise_pool()
@@ -380,7 +376,7 @@ def compare_rows(arrays: ArrayDict, node) -> np.ndarray | None:
         compare_rows_i8,
     )
 
-    if n >= _PARALLEL_RANGE_MIN_ROWS and not _on_pool():
+    if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
         from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
         pool = _get_elementwise_pool()

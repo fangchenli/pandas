@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from pandas.lazy.threads import thread_count
+from pandas.lazy.threads import (
+    on_elementwise_thread,
+    thread_count,
+)
 
 import dataclasses
 from dataclasses import dataclass
@@ -151,13 +154,12 @@ def _is_dense(mask: np.ndarray) -> bool:
 def _flatnonzero(mask: np.ndarray) -> np.ndarray:
     """``np.flatnonzero`` of a boolean mask, by row slices on the
     elementwise pool for large masks (3.5 ms serial at 6M rows)."""
-    import threading
 
     n = len(mask)
     if (
         n < _PARALLEL_NONZERO_MIN_ROWS
         or mask.dtype != np.bool_
-        or threading.current_thread().name.startswith("lazy-arrow-elementwise")
+        or on_elementwise_thread()
     ):
         return np.flatnonzero(mask)
     from pandas.lazy.backends.arrow.core import _get_elementwise_pool
