@@ -154,6 +154,10 @@ def _low_gates(mp):
     mp.setattr(ncore, "PARALLEL_SORT_MIN_ROWS", 0)
     mp.setattr(ncore, "RADIX_PARALLEL_MIN_ROWS", 0)
     mp.setattr(acore, "_CHAIN_MIN_ROWS", 0)
+    from pandas.lazy.engine.morsel import jointree
+
+    mp.setattr(jointree, "_MIN_ROWS", 0)
+    mp.setattr(jointree, "get_morsel_size", lambda: 5)
 
 
 def _low_optimizer_gates(mp):

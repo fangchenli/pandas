@@ -1,0 +1,83 @@
+import numpy as np
+
+def range_sel_i8(
+    vals: np.ndarray,  # const int64_t[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    a: int,
+    b: int,
+    out: np.ndarray,  # intp_t[::1]
+) -> int: ...
+def range_sel_f8(
+    vals: np.ndarray,  # const double[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    a: float,
+    b: float,
+    a_strict: bool,
+    b_strict: bool,
+    out: np.ndarray,  # intp_t[::1]
+) -> int: ...
+def code_sel(
+    codes: np.ndarray,  # const uint8_t[::1]
+    table: np.ndarray,  # const uint8_t[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    out: np.ndarray,  # intp_t[::1]
+) -> int: ...
+def mask_sel(
+    mask: np.ndarray,  # const uint8_t[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    out: np.ndarray,  # intp_t[::1]
+) -> int: ...
+def pack2(
+    k1: np.ndarray,  # const int64_t[::1]
+    k2: np.ndarray,  # const int64_t[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    lo1: int,
+    span1: int,
+    lo2: int,
+    span2: int,
+    out: np.ndarray,  # int64_t[::1]
+) -> None: ...
+def probe_dense(
+    keys: np.ndarray,  # const int64_t[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    pos: np.ndarray,  # const int32_t[::1]
+    kmin: int,
+    out_sel: np.ndarray,  # intp_t[::1]
+    out_pos: np.ndarray,  # intp_t[::1]
+    out_right: np.ndarray,  # intp_t[::1]
+) -> int: ...
+def probe_unique(
+    keys: np.ndarray,  # const int64_t[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    slots: np.ndarray,  # const int64_t[::1]
+    out_sel: np.ndarray,  # intp_t[::1]
+    out_pos: np.ndarray,  # intp_t[::1]
+    out_right: np.ndarray,  # intp_t[::1]
+) -> int: ...
+def probe_multi(
+    keys: np.ndarray,  # const int64_t[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    slots: np.ndarray,  # const int64_t[::1]
+    counts: np.ndarray,  # const int64_t[::1]
+    offsets: np.ndarray,  # const int64_t[::1]
+    group_rows: np.ndarray,  # const int64_t[::1]
+    out_sel: np.ndarray,  # intp_t[::1]
+    out_pos: np.ndarray,  # intp_t[::1]
+    out_right: np.ndarray,  # intp_t[::1]
+) -> int: ...

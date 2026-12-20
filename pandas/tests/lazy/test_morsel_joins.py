@@ -1,0 +1,585 @@
+"""
+Tests for the morsel engine: the scheduler (``engine/morsel/scheduler``),
+the selection-vector kernels (``pandas._libs.lazy_morsel``) and join chains
+run as morsel pipelines (``engine/morsel/jointree``).
+
+The contract of the join pipelines: the same rows as the whole-column chain
+(and as eager ``merge``), in an unspecified order. They run only where the
+order cannot be observed, so every comparison here sorts first.
+"""
+
+import os
+import threading
+
+import numpy as np
+import pytest
+
+from pandas._libs import lazy_morsel as lm
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy import col
+from pandas.lazy.engine.morsel import (
+    jointree,
+    scheduler,
+)
+
+
+@pytest.fixture
+def rng():
+    return np.random.default_rng(7)
+
+
+# ---------------------------------------------------------------------------
+# Scheduler
+# ---------------------------------------------------------------------------
+
+
+class _Sum(scheduler.MorselPipeline):
+    """Sums ``values`` (plus every dependency's total) morsel by morsel."""
+
+    def __init__(self, values, deps=(), size=5, fail_at=None):
+        self.values = values
+        self.deps = tuple(deps)
+        self.size = size
+        self.fail_at = fail_at
+        self.total = None
+        self.prepared = 0
+        self.seqs = []
+        self.threads = set()
+
+    def prepare(self):
+        assert all(d.total is not None for d in self.deps)
+        self.prepared += 1
+        self.n_rows = len(self.values)
+        self.morsel_size = self.size
+
+    def new_state(self):
+        return [0]
+
+    def run_morsel(self, state, seq, lo, hi):
+        if seq == self.fail_at:
+            raise ValueError("boom")
+        self.threads.add(threading.current_thread().name)
+        self.seqs.append((seq, lo, hi))
+        state[0] += int(self.values[lo:hi].sum())
+
+    def finalize(self, states):
+        assert self.total is None
+        self.total = sum(s[0] for s in states) + sum(d.total for d in self.deps)
+
+
+class TestScheduler:
+    @pytest.mark.parametrize("n_threads", [None, 1, 3])
+    def test_runs_every_morsel_once(self, n_threads):
+        values = np.arange(1003)
+        p = _Sum(values, size=10)
+        scheduler.run_pipelines(p, n_threads)
+        assert p.total == values.sum()
+        assert p.prepared == 1
+        assert sorted(p.seqs) == [
+            (i, 10 * i, min(10 * i + 10, 1003)) for i in range(101)
+        ]
+
+    def test_dependencies_finish_first(self):
+        leaves = [_Sum(np.arange(50 + i)) for i in range(4)]
+        mid = [_Sum(np.arange(7), deps=leaves[:2]), _Sum(np.arange(0), deps=leaves[2:])]
+        root = _Sum(np.arange(31), deps=mid)
+        scheduler.run_pipelines(root)
+        expected = sum(np.arange(50 + i).sum() for i in range(4))
+        expected += np.arange(7).sum() + np.arange(31).sum()
+        assert root.total == expected
+
+    def test_empty_pipelines(self):
+        root = _Sum(np.arange(0), deps=[_Sum(np.arange(0))])
+        scheduler.run_pipelines(root)
+        assert root.total == 0
+
+    @pytest.mark.parametrize("n_threads", [1, 4])
+    def test_error_propagates(self, n_threads):
+        root = _Sum(np.arange(10), deps=[_Sum(np.arange(100), fail_at=3)])
+        with pytest.raises(ValueError, match="boom"):
+            scheduler.run_pipelines(root, n_threads)
+        assert root.total is None
+        # the pool is still usable
+        again = _Sum(np.arange(100))
+        scheduler.run_pipelines(again, n_threads)
+        assert again.total == 4950
+
+    def test_workers_are_named_and_nested_runs_stay_inline(self):
+        inner_threads = []
+
+        class Outer(_Sum):
+            def run_morsel(self, state, seq, lo, hi):
+                assert scheduler.on_worker()
+                inner = _Sum(np.arange(20), size=3)
+                scheduler.run_pipelines(inner)
+                inner_threads.append(inner.threads)
+                state[0] += inner.total
+
+        outer = Outer(np.arange(40), size=4)
+        scheduler.run_pipelines(outer, 4)
+        assert outer.total == 10 * 190
+        me = {t for names in inner_threads for t in names}
+        assert all(t.startswith(scheduler.WORKER_PREFIX) for t in me)
+        assert all(len(names) == 1 for names in inner_threads)
+
+
+# ---------------------------------------------------------------------------
+# Kernels
+# ---------------------------------------------------------------------------
+
+
+def _sels(rng, n):
+    """(sel, lo, count) cases over a column of ``n`` rows."""
+    some = np.sort(rng.choice(n, n // 3, replace=False)).astype(np.intp)
+    return [
+        (None, 0, n),
+        (None, 5, n - 9),
+        (some, 0, len(some)),
+        (some, 0, 0),
+        (np.empty(0, dtype=np.intp), 0, 0),
+    ]
+
+
+def _live(sel, lo, count):
+    return np.arange(lo, lo + count) if sel is None else sel[:count]
+
+
+class TestKernels:
+    def test_range_i8(self, rng):
+        vals = rng.integers(-50, 50, 400)
+        for sel, lo, count in _sels(rng, 400):
+            out = np.empty(400, dtype=np.intp)
+            k = lm.range_sel_i8(vals, sel, lo, count, -10, 20, out)
+            live = _live(sel, lo, count)
+            want = live[(vals[live] >= -10) & (vals[live] <= 20)]
+            tm.assert_numpy_array_equal(out[:k], want.astype(np.intp))
+
+    @pytest.mark.parametrize("a_strict", [True, False])
+    @pytest.mark.parametrize("b_strict", [True, False])
+    def test_range_f8(self, rng, a_strict, b_strict):
+        vals = rng.integers(-5, 6, 400).astype(np.float64)
+        vals[::17] = np.nan
+        for sel, lo, count in _sels(rng, 400):
+            out = np.empty(400, dtype=np.intp)
+            k = lm.range_sel_f8(
+                vals, sel, lo, count, -2.0, 3.0, a_strict, b_strict, out
+            )
+            live = _live(sel, lo, count)
+            v = vals[live]
+            with np.errstate(invalid="ignore"):
+                keep = (v > -2.0 if a_strict else v >= -2.0) & (
+                    v < 3.0 if b_strict else v <= 3.0
+                )
+            tm.assert_numpy_array_equal(out[:k], live[keep].astype(np.intp))
+
+    def test_range_f8_infinite_bounds(self):
+        vals = np.array([-np.inf, -1.0, np.nan, 2.0, np.inf])
+        out = np.empty(5, dtype=np.intp)
+        k = lm.range_sel_f8(vals, None, 0, 5, -np.inf, 2.0, False, True, out)
+        assert out[:k].tolist() == [0, 1]
+        k = lm.range_sel_f8(vals, None, 0, 5, -1.0, np.inf, True, False, out)
+        assert out[:k].tolist() == [3, 4]
+
+    def test_code_and_mask(self, rng):
+        codes = rng.integers(0, 256, 300).astype(np.uint8)
+        table = (rng.random(256) < 0.4).astype(np.uint8)
+        for sel, lo, count in _sels(rng, 300):
+            out = np.empty(300, dtype=np.intp)
+            live = _live(sel, lo, count)
+            k = lm.code_sel(codes, table, sel, lo, count, out)
+            tm.assert_numpy_array_equal(
+                out[:k], live[table[codes[live]] != 0].astype(np.intp)
+            )
+            mask = (rng.random(count) < 0.5).astype(np.uint8)
+            k = lm.mask_sel(mask, sel, lo, count, out)
+            tm.assert_numpy_array_equal(out[:k], live[mask != 0].astype(np.intp))
+
+    def test_pack2(self, rng):
+        k1 = rng.integers(0, 12, 300)
+        k2 = rng.integers(-3, 9, 300)
+        for sel, lo, count in _sels(rng, 300):
+            out = np.empty(300, dtype=np.int64)
+            lm.pack2(k1, k2, sel, lo, count, 2, 8, -1, 7, out)
+            live = _live(sel, lo, count)
+            a, b = k1[live] - 2, k2[live] + 1
+            ok = (a >= 0) & (a < 8) & (b >= 0) & (b < 7)
+            tm.assert_numpy_array_equal(out[:count], np.where(ok, a * 7 + b, -1))
+
+    @pytest.mark.parametrize("kind", ["dense", "unique", "multi", "empty"])
+    @pytest.mark.parametrize("wide", [False, True])
+    def test_lookup_probe(self, rng, kind, wide, monkeypatch):
+        span = 3_000_000 if wide else 500
+        if kind == "empty":
+            build = np.empty(0, dtype=np.int64)
+        elif kind == "multi":
+            build = rng.integers(0, span, 300) - 40
+            build[:50] = build[50:100]
+        else:
+            build = rng.choice(span, 300, replace=False) - 40
+        if kind == "unique":
+            monkeypatch.setattr(jointree, "_DENSE_MIN_SLOTS", 0)
+            from pandas.lazy.backends.numpy import join as nj
+
+            monkeypatch.setattr(nj, "_DENSE_JOIN_SLOTS_PER_ROW", 0)
+        lookup = jointree.Lookup(np.ascontiguousarray(build, dtype=np.int64))
+        try:
+            assert lookup.kind == kind
+            keys = rng.integers(-60, span + 20, 2000)
+            keys[::3] = rng.choice(build, len(keys[::3])) if len(build) else 0
+            rows_of: dict = {}
+            for row, key in enumerate(build.tolist()):
+                rows_of.setdefault(key, []).append(row)
+            for sel, lo, count in _sels(rng, 2000):
+                cap = 4 * 2000
+                out_sel = np.empty(cap, dtype=np.intp)
+                out_pos = np.empty(cap, dtype=np.intp)
+                out_right = np.empty(cap, dtype=np.intp)
+                m = lookup.probe(keys, sel, lo, count, out_sel, out_pos, out_right)
+                live = _live(sel, lo, count)
+                want = [
+                    (row, i, r)
+                    for i, row in enumerate(live.tolist())
+                    for r in rows_of.get(int(keys[row]), ())
+                ]
+                got = list(
+                    zip(
+                        out_sel[:m].tolist(),
+                        out_pos[:m].tolist(),
+                        out_right[:m].tolist(),
+                        strict=True,
+                    )
+                )
+                assert got == want
+        finally:
+            lookup.release()
+
+    def test_probe_multi_reports_short_buffers(self):
+        build = np.repeat(np.arange(5, dtype=np.int64), 4)
+        lookup = jointree.Lookup(build)
+        assert lookup.kind == "multi"
+        keys = np.arange(5, dtype=np.int64)
+        short = np.full(10, -7, dtype=np.intp)
+        m = lookup.probe(keys, None, 0, 5, short, short.copy(), short.copy())
+        assert m == -20
+        assert (short == -7).all()
+
+
+# ---------------------------------------------------------------------------
+# Filters as morsel tests
+# ---------------------------------------------------------------------------
+
+
+class TestCompiledTests:
+    def _frame(self, rng, n=500):
+        return pd.DataFrame(
+            {
+                "i": rng.integers(-20, 20, n),
+                "f": np.where(rng.random(n) < 0.1, np.nan, rng.standard_normal(n)),
+                "d": pd.Timestamp("2020-01-01")
+                + pd.to_timedelta(rng.integers(0, 400, n), unit="D"),
+                "j": rng.integers(-20, 20, n),
+            }
+        )
+
+    @pytest.mark.parametrize(
+        "pred",
+        [
+            lambda: col("i") > 3,
+            lambda: col("i") <= -2,
+            lambda: (col("i") >= -5) & (col("i") < 7),
+            lambda: col("f") < 0.25,
+            lambda: (col("f") > -1.0) & (col("f") <= 1.0),
+            lambda: col("d") >= pd.Timestamp("2020-06-01"),
+            lambda: (
+                (col("d") > pd.Timestamp("2020-03-01"))
+                & (col("d") < pd.Timestamp("2020-09-01"))
+            ),
+            lambda: col("i") < col("j"),
+            lambda: (col("i") + col("j") > 0) & (col("f") < 0.5) & (col("i") != 4),
+            lambda: (col("i") > 5) & (col("i") < 2),
+        ],
+    )
+    def test_matches_whole_column_filter(self, rng, pred):
+        df = self._frame(rng)
+        df.loc[::23, "d"] = pd.NaT
+        arrays = {c: df[c].to_numpy() for c in df.columns}
+        tests = jointree.compile_tests(arrays, [pred()._ir], None)
+        assert tests is not None
+        want = np.flatnonzero(
+            df.lazy().with_columns(pred().alias("keep")).collect()["keep"].to_numpy()
+        )
+        for sel, lo, count in _sels(rng, len(df)):
+            live = _live(sel, lo, count)
+            cur, n = sel, count
+            for t in tests:
+                out = np.empty(len(df), dtype=np.intp)
+                n = jointree._run_test(t, cur, lo, n, out)
+                cur = out
+            got = cur[:n] if tests else live
+            tm.assert_numpy_array_equal(
+                np.asarray(got), np.intersect1d(live, want).astype(np.intp)
+            )
+
+    def test_string_column_without_codes_is_not_compiled(self):
+        s = pd.array(["a", "b", "c"] * 10, dtype="string[pyarrow]")
+        arrays = {"s": s._pa_array, "i": np.arange(30)}
+        assert jointree.compile_tests(arrays, [(col("s") == "a")._ir], None) is None
+
+    def test_non_row_wise_is_not_compiled(self):
+        arrays = {"i": np.arange(30)}
+        pred = col("i").cum_sum() > 10
+        assert jointree.compile_tests(arrays, [pred._ir], None) is None
+
+
+# ---------------------------------------------------------------------------
+# Join chains
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def forced(monkeypatch):
+    """Send every order-free chain through tiny morsels and count runs."""
+    from pandas.lazy.physical import fused
+
+    monkeypatch.setattr(jointree, "_MIN_ROWS", 0)
+    monkeypatch.setattr(jointree, "get_morsel_size", lambda: 37)
+    monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
+    monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0)
+    runs = []
+    orig = jointree.run_pipelines
+
+    def spy(root, *args):
+        runs.append(root)
+        return orig(root, *args)
+
+    monkeypatch.setattr(jointree, "run_pipelines", spy)
+    return runs
+
+
+def _sorted(df):
+    cols = sorted(df.columns)
+    return df[cols].sort_values(cols).reset_index(drop=True)
+
+
+def _same_rows(lazy, eager):
+    got = lazy.collect(order="relaxed", use_physical_planner=True)
+    tm.assert_frame_equal(_sorted(got), _sorted(eager), check_dtype=False)
+
+
+class TestJoinChains:
+    def _star(self, rng, n=4000):
+        fact = pd.DataFrame(
+            {
+                "a": rng.integers(0, 200, n),
+                "b": rng.integers(0, 60, n),
+                "c": rng.integers(0, 30, n),
+                "v": rng.standard_normal(n),
+                "d": pd.Timestamp("2021-01-01")
+                + pd.to_timedelta(rng.integers(0, 300, n), unit="D"),
+            }
+        )
+        da = pd.DataFrame(
+            {"a": rng.permutation(260)[:180], "x": rng.standard_normal(180)}
+        )
+        da["g"] = da["a"] % 9
+        db = pd.DataFrame({"b": np.arange(60), "y": rng.integers(0, 5, 60)})
+        dc = pd.DataFrame({"c": np.arange(30), "z": rng.standard_normal(30)})
+        dg = pd.DataFrame({"g": np.arange(9), "w": rng.standard_normal(9)})
+        return fact, da, db, dc, dg
+
+    def test_star_with_filters(self, rng, forced):
+        fact, da, db, dc, dg = self._star(rng)
+        lazy = (
+            fact.lazy()
+            .filter(col("d") >= pd.Timestamp("2021-03-01"))
+            .join(da.lazy().filter(col("x") > -0.5), on="a")
+            .join(db.lazy(), on="b")
+            .join(dc.lazy().filter(col("z") < 1.0), on="c")
+            .join(dg.lazy(), on="g")
+        )
+        eager = (
+            fact[fact["d"] >= pd.Timestamp("2021-03-01")]
+            .merge(da[da["x"] > -0.5], on="a")
+            .merge(db, on="b")
+            .merge(dc[dc["z"] < 1.0], on="c")
+            .merge(dg, on="g")
+        )
+        _same_rows(lazy, eager)
+        assert forced
+
+    def test_root_is_not_the_first_table(self, rng, forced):
+        fact, da, db, dc, _ = self._star(rng)
+        lazy = (
+            dc.lazy()
+            .join(fact.lazy().filter(col("v") > 0), on="c")
+            .join(da.lazy(), on="a")
+            .join(db.lazy().filter(col("y") != 2), on="b")
+        )
+        eager = (
+            dc.merge(fact[fact["v"] > 0], on="c")
+            .merge(da, on="a")
+            .merge(db[db["y"] != 2], on="b")
+        )
+        _same_rows(lazy, eager)
+        assert forced
+
+    def test_repeated_build_keys_fan_out(self, rng, forced):
+        fact, da, _, _, _ = self._star(rng, n=1500)
+        dup = pd.DataFrame(
+            {"a": rng.integers(0, 200, 700), "u": rng.standard_normal(700)}
+        )
+        lazy = fact.lazy().join(dup.lazy(), on="a").join(da.lazy(), on="a")
+        eager = fact.merge(dup, on="a").merge(da, on="a")
+        _same_rows(lazy, eager)
+        assert forced
+        kinds = {
+            e.child.lookup.kind for root in forced for e in root.edges if e.child.lookup
+        }
+        assert "multi" in kinds
+
+    def test_two_key_step(self, rng, forced):
+        n = 3000
+        fact = pd.DataFrame(
+            {
+                "p": rng.integers(0, 40, n),
+                "s": rng.integers(0, 25, n),
+                "v": rng.standard_normal(n),
+            }
+        )
+        pairs = pd.DataFrame(
+            {"p": np.repeat(np.arange(40), 10), "s": np.tile(np.arange(10), 40)}
+        )
+        pairs["cost"] = rng.standard_normal(len(pairs))
+        dim = pd.DataFrame({"p": np.arange(40), "name": rng.integers(0, 4, 40)})
+        lazy = (
+            fact.lazy()
+            .join(pairs.lazy().filter(col("cost") > -1.0), on=["p", "s"])
+            .join(dim.lazy(), on="p")
+        )
+        eager = fact.merge(pairs[pairs["cost"] > -1.0], on=["p", "s"]).merge(
+            dim, on="p"
+        )
+        _same_rows(lazy, eager)
+        assert forced
+
+    def test_no_match_and_empty_filter(self, rng, forced):
+        fact, da, db, _, _ = self._star(rng, n=500)
+        lazy = (
+            fact.lazy()
+            .join(da.lazy().filter(col("x") > 1e9), on="a")
+            .join(db.lazy(), on="b")
+        )
+        eager = fact.merge(da[da["x"] > 1e9], on="a").merge(db, on="b")
+        _same_rows(lazy, eager)
+        far = db.assign(b=db["b"] + 1000)
+        lazy = fact.lazy().join(da.lazy(), on="a").join(far.lazy(), on="b")
+        _same_rows(lazy, fact.merge(da, on="a").merge(far, on="b"))
+
+    def test_string_payload_and_grouped_consumer(self, rng, forced):
+        fact, da, db, _, _ = self._star(rng)
+        da["name"] = pd.array(
+            [f"n{i % 11}" for i in range(len(da))], dtype="string[pyarrow]"
+        )
+        lazy = (
+            fact.lazy()
+            .filter(col("v") < 1.0)
+            .join(da.lazy(), on="a")
+            .join(db.lazy(), on="b")
+            .group_by("name", "y")
+            .agg(col("v").sum().alias("total"), col("v").count().alias("n"))
+            .sort("name", "y")
+        )
+        joined = fact[fact["v"] < 1.0].merge(da, on="a").merge(db, on="b")
+        eager = (
+            joined.groupby(["name", "y"], as_index=False)
+            .agg(total=("v", "sum"), n=("v", "count"))
+            .sort_values(["name", "y"])
+            .reset_index(drop=True)
+        )
+        got = lazy.collect(use_physical_planner=True)
+        tm.assert_frame_equal(got.reset_index(drop=True), eager, check_dtype=False)
+        assert forced
+
+    def test_filter_over_the_joined_columns(self, rng, forced):
+        fact, da, db, _, _ = self._star(rng)
+        lazy = (
+            fact.lazy()
+            .join(da.lazy(), on="a")
+            .join(db.lazy(), on="b")
+            .filter(col("g") % 5 == col("y"))
+            .group_by("g")
+            .agg(col("v").sum().alias("total"))
+            .sort("g")
+        )
+        joined = fact.merge(da, on="a").merge(db, on="b")
+        joined = joined[joined["g"] % 5 == joined["y"]]
+        eager = joined.groupby("g", as_index=False).agg(total=("v", "sum"))
+        tm.assert_frame_equal(
+            lazy.collect(use_physical_planner=True).reset_index(drop=True),
+            eager,
+            check_dtype=False,
+        )
+        assert any(root.post is not None for root in forced)
+
+    def test_option_turns_the_pipelines_off(self, rng, forced):
+        fact, da, db, _, _ = self._star(rng, n=300)
+        lazy = fact.lazy().join(da.lazy(), on="a").join(db.lazy(), on="b")
+        with pd.option_context("compute.lazy.morsel_pipelines", False):
+            _same_rows(lazy, fact.merge(da, on="a").merge(db, on="b"))
+        assert not forced
+
+    def test_ordered_output_keeps_the_whole_column_chain(self, rng, forced):
+        fact, da, db, _, _ = self._star(rng, n=300)
+        lazy = fact.lazy().join(da.lazy(), on="a").join(db.lazy(), on="b")
+        got = lazy.collect(use_physical_planner=True)
+        eager = fact.merge(da, on="a").merge(db, on="b")
+        tm.assert_frame_equal(got.reset_index(drop=True), eager, check_dtype=False)
+        assert not forced
+
+    @pytest.mark.parametrize(
+        "seed", range(int(os.environ.get("LAZY_MORSEL_SEEDS", "40")))
+    )
+    def test_random_trees(self, seed, forced):
+        rng = np.random.default_rng(1000 + seed)
+        n_tables = int(rng.integers(2, 6))
+        sizes = [int(rng.choice([0, 3, 40, 300, 1500])) for _ in range(n_tables)]
+        sizes[int(rng.integers(n_tables))] = 2500
+        frames = [
+            pd.DataFrame({f"v{t}": rng.integers(0, 100, n)})
+            for t, n in enumerate(sizes)
+        ]
+        key_id = 0
+        for t in range(1, n_tables):
+            # attach to an earlier table through fresh key column(s)
+            other = int(rng.integers(t))
+            for _ in range(2 if rng.random() < 0.2 else 1):
+                name = f"k{key_id}"
+                key_id += 1
+                domain = int(rng.choice([5, 60, 5000]))
+                for f in (frames[other], frames[t]):
+                    if rng.random() < 0.4 and len(f) <= domain:
+                        f[name] = rng.permutation(domain)[: len(f)]
+                    else:
+                        f[name] = rng.integers(0, domain, len(f))
+        lazy = eager = None
+        joined: set[str] = set()
+        for t, frame in enumerate(frames):
+            lz, eg = frame.lazy(), frame
+            if rng.random() < 0.6:
+                cut = int(rng.integers(0, 100))
+                lz = lz.filter(col(f"v{t}") >= cut)
+                eg = frame[frame[f"v{t}"] >= cut]
+            if t == 0:
+                lazy, eager = lz, eg
+            else:
+                on = sorted(set(frame.columns) & joined)
+                counts = eager.groupby(on).size().rename("l").to_frame()
+                counts = counts.join(eg.groupby(on).size().rename("r"), how="inner")
+                if (counts["l"] * counts["r"]).sum() > 200_000:
+                    pytest.skip("fan-out too large")
+                lazy = lazy.join(lz, on=on)
+                eager = eager.merge(eg, on=on)
+            joined |= set(frame.columns)
+        _same_rows(lazy, eager)

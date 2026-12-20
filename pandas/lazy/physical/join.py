@@ -227,10 +227,24 @@ class SelectedArrays(dict):
     others whatever the filter says).
     """
 
-    def __init__(self, arrays: ArrayDict, rows=None, select=None) -> None:
+    def __init__(
+        self,
+        arrays: ArrayDict,
+        rows=None,
+        select=None,
+        filters=None,
+        source=None,
+        filter_schema=None,
+    ) -> None:
         super().__init__(arrays)
         self._rows = rows
         self._select = select
+        # the pending filter itself (its predicates, the unprojected input
+        # they read and its schema), for a consumer that runs it morsel by
+        # morsel instead of calling ``select``
+        self.filters = filters
+        self.source = source
+        self.filter_schema = filter_schema
 
     @property
     def pending(self) -> bool:
@@ -289,6 +303,12 @@ def _reduce_pending(pending, key: str, present) -> None:
     member = key_member_mask(keys, present, min(_MEMBER_MAX_SPAN, 8 * len(keys)))
     if member is not None:
         pending.reduce(member)
+
+
+def _morsel_pipelines() -> bool:
+    from pandas import get_option
+
+    return bool(get_option("compute.lazy.morsel_pipelines"))
 
 
 def materialized(arrays: ArrayDict) -> ArrayDict:
@@ -1896,6 +1916,22 @@ class PhysicalJoinChain(PhysicalPlan):
         )
         acc: ArrayDict | None = None
         first = base_arrays[0]
+        comp: _CompositeJoin | None = None
+        if compose_ok and self.order_free and self.steps and _morsel_pipelines():
+            from pandas.lazy.engine.morsel.jointree import run_chain
+
+            names = None
+            if self.outputs is not None:
+                names = set(self.outputs) | set(self.deferred) | set(self.coded)
+            ran = run_chain(
+                self.steps,
+                base_arrays,
+                names=names,
+                prefilter=None if self.prefilter is None else self.prefilter._ir,
+                schema=self.schema,
+            )
+            if ran is not None:
+                return self._finish(context, ran[0], prefiltered=ran[1])
         if compose_ok and getattr(first, "pending", False) and self.steps:
             # the left-most base's filter is still pending: test only the
             # rows whose key the first step's (small) right side has
@@ -1910,9 +1946,7 @@ class PhysicalJoinChain(PhysicalPlan):
                 if rows is not None and isinstance(present, np.ndarray):
                     present = _parallel_index(present, rows)
                 _reduce_pending(first, pair[0], present)
-        comp: _CompositeJoin | None = (
-            _CompositeJoin.from_arrays(base_arrays[0]) if compose_ok else None
-        )
+        comp = _CompositeJoin.from_arrays(base_arrays[0]) if compose_ok else None
         if not compose_ok:
             acc = materialized(base_arrays[0])
 
@@ -1939,40 +1973,49 @@ class PhysicalJoinChain(PhysicalPlan):
                 comp = None
             acc = step._join_arrays(context, acc, materialized(right))
 
-        if comp is not None and self.prefilter is not None:
-            self._apply_prefilter(comp)
         if comp is not None:
-            deferred = [d for d in self.deferred if d in comp.col_map]
-            for d in deferred:
-                b = comp.col_map.pop(d)
-                context.deferred_columns[d] = (comp.bases[b][d], comp.indices[b])
-            coded: ArrayDict = {}
-            for d in self.coded:
-                b = comp.col_map.get(d)
-                idx = None if b is None else comp.indices[b]
-                if idx is None:
-                    continue
-                arr = comp.bases[b][d]
-                if len(idx) < max(_CODE_KEYS_MIN_ROWS, 2 * len(arr)):
-                    continue
-                res = string_codes(arr)
-                if res is None:
-                    continue
-                codes, context.key_dictionaries[d] = res
-                coded[d] = _parallel_index(codes, idx)
-                del comp.col_map[d]
-            names = self.outputs
-            if names is not None:
-                names = names - set(coded)
-            if names is not None and not (names and names <= set(comp.col_map)):
-                names = None
-            out = self.steps[-1]._reorder_columns(comp.gather(names))
-            out.update(coded)
-            return out
+            return self._finish(context, comp)
         for d in self.deferred:
             if d in acc:
                 context.deferred_columns[d] = (acc.pop(d), None)
         return acc
+
+    def _finish(
+        self,
+        context: ExecutionContext,
+        comp: _CompositeJoin,
+        prefiltered: bool = False,
+    ) -> ArrayDict:
+        """Gather the chain's output columns out of its composite."""
+        if self.prefilter is not None and not prefiltered:
+            self._apply_prefilter(comp)
+        deferred = [d for d in self.deferred if d in comp.col_map]
+        for d in deferred:
+            b = comp.col_map.pop(d)
+            context.deferred_columns[d] = (comp.bases[b][d], comp.indices[b])
+        coded: ArrayDict = {}
+        for d in self.coded:
+            b = comp.col_map.get(d)
+            idx = None if b is None else comp.indices[b]
+            if idx is None:
+                continue
+            arr = comp.bases[b][d]
+            if len(idx) < max(_CODE_KEYS_MIN_ROWS, 2 * len(arr)):
+                continue
+            res = string_codes(arr)
+            if res is None:
+                continue
+            codes, context.key_dictionaries[d] = res
+            coded[d] = _parallel_index(codes, idx)
+            del comp.col_map[d]
+        names = self.outputs
+        if names is not None:
+            names = names - set(coded)
+        if names is not None and not (names and names <= set(comp.col_map)):
+            names = None
+        out = self.steps[-1]._reorder_columns(comp.gather(names))
+        out.update(coded)
+        return out
 
     def _apply_prefilter(self, comp: _CompositeJoin) -> None:
         from pandas.lazy.backends.array_eval import ArrayEvaluator

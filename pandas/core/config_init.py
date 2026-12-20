@@ -125,6 +125,14 @@ lazy_concurrent_pipelines_doc = """
     preserving the index. Valid values: True, False
 """
 
+lazy_morsel_pipelines_doc = """
+: bool
+    Let the lazy engine run a chain of inner joins as morsel pipelines: each
+    table streams through its filter and its join probes in morsels on one
+    shared worker pool (default True). Applies where the join's output order
+    cannot be observed. Valid values: True, False
+"""
+
 lazy_string_code_cache_doc = """
 : bool
     Let the lazy engine keep one-byte dictionary codes of low-cardinality
@@ -134,7 +142,6 @@ lazy_string_code_cache_doc = """
     column's Arrow array.
     Valid values: True, False
 """
-
 
 
 def _is_positive_int_or_none(value: object) -> None:
@@ -179,6 +186,12 @@ with cf.config_prefix("compute.lazy"):
         "string_code_cache",
         True,
         lazy_string_code_cache_doc,
+        validator=is_bool,
+    )
+    cf.register_option(
+        "morsel_pipelines",
+        True,
+        lazy_morsel_pipelines_doc,
         validator=is_bool,
     )
 

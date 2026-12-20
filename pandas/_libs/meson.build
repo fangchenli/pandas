@@ -104,6 +104,7 @@ libs_sources = {
     'lazy_fused_agg': {'sources': ['lazy_fused_agg.pyx']},
     'lazy_groupby': {'sources': ['lazy_groupby.pyx']},
     'lazy_join': {'sources': ['lazy_join.pyx']},
+    'lazy_morsel': {'sources': ['lazy_morsel.pyx']},
     'lazy_radix': {'sources': ['lazy_radix.pyx']},
     'lazy_string': {'sources': ['lazy_string.pyx']},
     'lib': {

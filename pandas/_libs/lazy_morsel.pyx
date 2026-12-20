@@ -1,0 +1,347 @@
+"""
+Selection-vector kernels for the lazy engine's morsel pipelines
+(``pandas/lazy/engine/morsel``).
+
+A morsel is a row range ``lo : lo + n`` of a table whose columns stay in
+place, plus an optional selection vector ``sel``: the ascending absolute
+positions of the rows still alive. Every kernel here reads a column at the
+live rows and writes the rows that survive, so a filter or a join probe
+never copies a column. ``sel=None`` means every row of the range is alive.
+
+A filter kernel may write its output over its own input selection (the
+write position never passes the read position). The fan-out probe may not.
+"""
+
+cimport cython
+from cython cimport Py_ssize_t
+from libc.stdint cimport (
+    int32_t,
+    int64_t,
+    uint8_t,
+    uint64_t,
+)
+
+import numpy as np
+
+cimport numpy as cnp
+
+cnp.import_array()
+
+cdef extern from *:
+    """
+    #if defined(__GNUC__) || defined(__clang__)
+    #define LAZY_PREFETCH(p) __builtin_prefetch((const void *)(p))
+    #else
+    #define LAZY_PREFETCH(p) ((void)0)
+    #endif
+    """
+    void LAZY_PREFETCH(const void* p) noexcept nogil
+
+# How far ahead the probes fetch: a live row's key sits in a column far
+# larger than the cache (one row in twenty of a 48 MB column is a miss per
+# key), and so may its slot in the build side's table. The key is asked
+# for ``_AHEAD`` rows early and its slot ``_AHEAD_SLOT`` rows early, once
+# the key itself has arrived.
+DEF _AHEAD = 24
+DEF _AHEAD_SLOT = 8
+
+
+cdef inline uint64_t _hash(int64_t key) noexcept nogil:
+    # the hash of pandas._libs.lazy_join: its tables are probed here
+    cdef uint64_t h = <uint64_t>key
+    h *= <uint64_t>0x9E3779B97F4A7C15
+    h ^= h >> 32
+    return h
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def range_sel_i8(
+    const int64_t[::1] vals,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    int64_t a,
+    int64_t b,
+    Py_ssize_t[::1] out,
+):
+    """Live rows with ``a <= vals[row] <= b``; returns their count."""
+    cdef Py_ssize_t i, row, k = 0
+    cdef bint has_sel = sel is not None
+    with nogil:
+        if has_sel:
+            for i in range(n):
+                row = sel[i]
+                out[k] = row
+                k += (vals[row] >= a) & (vals[row] <= b)
+        else:
+            for row in range(lo, lo + n):
+                out[k] = row
+                k += (vals[row] >= a) & (vals[row] <= b)
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def range_sel_f8(
+    const double[::1] vals,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    double a,
+    double b,
+    bint a_strict,
+    bint b_strict,
+    Py_ssize_t[::1] out,
+):
+    """Live rows with ``vals[row]`` between ``a`` and ``b`` (each bound
+    strict or not; NaN never passes); returns their count."""
+    cdef Py_ssize_t i, row, k = 0
+    cdef bint has_sel = sel is not None
+    cdef double v
+    with nogil:
+        for i in range(n):
+            row = sel[i] if has_sel else lo + i
+            v = vals[row]
+            out[k] = row
+            k += ((v > a) | ((not a_strict) & (v == a))) & (
+                (v < b) | ((not b_strict) & (v == b))
+            )
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def code_sel(
+    const uint8_t[::1] codes,
+    const uint8_t[::1] table,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    Py_ssize_t[::1] out,
+):
+    """Live rows whose one-byte code ``table`` (256 entries) keeps."""
+    cdef Py_ssize_t i, row, k = 0
+    cdef bint has_sel = sel is not None
+    with nogil:
+        for i in range(n):
+            row = sel[i] if has_sel else lo + i
+            out[k] = row
+            k += table[codes[row]] != 0
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def mask_sel(
+    const uint8_t[::1] mask,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    Py_ssize_t[::1] out,
+):
+    """Live rows whose entry of ``mask`` is set. ``mask`` has one entry per
+    LIVE row (``n`` of them), in order."""
+    cdef Py_ssize_t i, row, k = 0
+    cdef bint has_sel = sel is not None
+    with nogil:
+        for i in range(n):
+            row = sel[i] if has_sel else lo + i
+            out[k] = row
+            k += mask[i] != 0
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def pack2(
+    const int64_t[::1] k1,
+    const int64_t[::1] k2,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    int64_t lo1,
+    int64_t span1,
+    int64_t lo2,
+    int64_t span2,
+    int64_t[::1] out,
+):
+    """One key per live row out of two columns: ``(k1 - lo1) * span2 +
+    (k2 - lo2)``, or -1 when either part lies outside its span (such a row
+    matches nothing: the other side's keys all lie inside)."""
+    cdef Py_ssize_t i, row
+    cdef bint has_sel = sel is not None
+    cdef uint64_t a, b
+    with nogil:
+        for i in range(n):
+            if has_sel and i + _AHEAD < n:
+                LAZY_PREFETCH(&k1[sel[i + _AHEAD]])
+                LAZY_PREFETCH(&k2[sel[i + _AHEAD]])
+            row = sel[i] if has_sel else lo + i
+            a = <uint64_t>(k1[row] - lo1)
+            b = <uint64_t>(k2[row] - lo2)
+            if a < <uint64_t>span1 and b < <uint64_t>span2:
+                out[i] = <int64_t>(a * <uint64_t>span2 + b)
+            else:
+                out[i] = -1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def probe_dense(
+    const int64_t[::1] keys,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const int32_t[::1] pos,
+    int64_t kmin,
+    Py_ssize_t[::1] out_sel,
+    Py_ssize_t[::1] out_pos,
+    Py_ssize_t[::1] out_right,
+):
+    """Probe the live rows' keys against a position array (``pos[key -
+    kmin]`` = build row, -1 = absent). For each match, in order: the row
+    (``out_sel``), its place among the live rows (``out_pos``) and the
+    build row (``out_right``). Returns the number of matches."""
+    cdef Py_ssize_t i, row, m = 0
+    cdef bint has_sel = sel is not None
+    cdef uint64_t span = <uint64_t>pos.shape[0]
+    cdef uint64_t k
+    cdef int32_t r
+    cdef bint far = span > 262144  # a megabyte of slots: past the cache
+    with nogil:
+        if has_sel:
+            for i in range(n):
+                if i + _AHEAD < n:
+                    LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
+                    if far:
+                        k = <uint64_t>(keys[sel[i + _AHEAD_SLOT]] - kmin)
+                        if k < span:
+                            LAZY_PREFETCH(&pos[k])
+                row = sel[i]
+                k = <uint64_t>(keys[row] - kmin)
+                r = pos[k] if k < span else -1
+                out_sel[m] = row
+                out_pos[m] = i
+                out_right[m] = r
+                m += r >= 0
+        else:
+            for i in range(n):
+                if far and i + _AHEAD_SLOT < n:
+                    k = <uint64_t>(keys[lo + i + _AHEAD_SLOT] - kmin)
+                    if k < span:
+                        LAZY_PREFETCH(&pos[k])
+                row = lo + i
+                k = <uint64_t>(keys[row] - kmin)
+                r = pos[k] if k < span else -1
+                out_sel[m] = row
+                out_pos[m] = i
+                out_right[m] = r
+                m += r >= 0
+    return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def probe_unique(
+    const int64_t[::1] keys,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const int64_t[::1] slots,
+    Py_ssize_t[::1] out_sel,
+    Py_ssize_t[::1] out_pos,
+    Py_ssize_t[::1] out_right,
+):
+    """``probe_dense`` against a hash table built on unique keys (a key's
+    group id is its build row)."""
+    cdef uint64_t mask = <uint64_t>(slots.shape[0] // 2 - 1)
+    cdef Py_ssize_t i, j, row, m = 0
+    cdef bint has_sel = sel is not None
+    cdef int64_t key, gid
+    with nogil:
+        for i in range(n):
+            if i + _AHEAD < n:
+                if has_sel:
+                    LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
+                    key = keys[sel[i + _AHEAD_SLOT]]
+                else:
+                    key = keys[lo + i + _AHEAD_SLOT]
+                LAZY_PREFETCH(&slots[2 * <Py_ssize_t>(_hash(key) & mask)])
+            row = sel[i] if has_sel else lo + i
+            key = keys[row]
+            j = <Py_ssize_t>(_hash(key) & mask)
+            while True:
+                gid = slots[2 * j + 1]
+                if gid == -1:
+                    break
+                if slots[2 * j] == key:
+                    out_sel[m] = row
+                    out_pos[m] = i
+                    out_right[m] = gid
+                    m += 1
+                    break
+                j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+    return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def probe_multi(
+    const int64_t[::1] keys,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const int64_t[::1] slots,
+    const int64_t[::1] counts,
+    const int64_t[::1] offsets,
+    const int64_t[::1] group_rows,
+    Py_ssize_t[::1] out_sel,
+    Py_ssize_t[::1] out_pos,
+    Py_ssize_t[::1] out_right,
+):
+    """``probe_dense`` against a hash table whose keys repeat: a live row
+    yields one output per build row with its key, in build order. Returns
+    the number of outputs, or minus that number when the output buffers
+    are too short (nothing is written then). The outputs must not overlap
+    ``sel``."""
+    cdef uint64_t mask = <uint64_t>(slots.shape[0] // 2 - 1)
+    cdef Py_ssize_t i, j, row, m = 0
+    cdef Py_ssize_t cap = out_sel.shape[0]
+    cdef bint has_sel = sel is not None
+    cdef int64_t key, gid, total = 0, off, cnt, c
+    with nogil:
+        for i in range(n):
+            row = sel[i] if has_sel else lo + i
+            key = keys[row]
+            j = <Py_ssize_t>(_hash(key) & mask)
+            while True:
+                gid = slots[2 * j + 1]
+                if gid == -1:
+                    break
+                if slots[2 * j] == key:
+                    total += counts[gid]
+                    break
+                j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+        if total <= cap:
+            for i in range(n):
+                row = sel[i] if has_sel else lo + i
+                key = keys[row]
+                j = <Py_ssize_t>(_hash(key) & mask)
+                while True:
+                    gid = slots[2 * j + 1]
+                    if gid == -1:
+                        break
+                    if slots[2 * j] == key:
+                        off = offsets[gid]
+                        cnt = counts[gid]
+                        for c in range(cnt):
+                            out_sel[m] = row
+                            out_pos[m] = i
+                            out_right[m] = group_rows[off + c]
+                            m += 1
+                        break
+                    j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+    if total > cap:
+        return -total
+    return m

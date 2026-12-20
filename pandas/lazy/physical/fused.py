@@ -579,7 +579,13 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
         columns = {c: input_arrays[c] for c in names}
         if n >= _CHAIN_PENDING_MIN_ROWS:
-            return SelectedArrays(columns, select=select)
+            return SelectedArrays(
+                columns,
+                select=select,
+                filters=[op.predicate._ir for op in filters],
+                source=input_arrays,
+                filter_schema=schema,
+            )
         rows = select(None)
         if len(rows) == n:
             return columns  # every row kept: nothing to select
