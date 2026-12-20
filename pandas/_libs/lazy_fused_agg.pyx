@@ -113,8 +113,14 @@ cdef cnp.int64_t _run(
     cnp.int64_t* kinds, double** ap, double** bp, Py_ssize_t n_aggs,
     Py_ssize_t start, Py_ssize_t end, double* out,
 ) noexcept nogil:
-    cdef cnp.uint8_t mask[CHUNK]
-    cdef Py_ssize_t c, i, m, p, a
+    # Kept rows of a chunk travel as positions, not as a byte mask: the
+    # first predicate writes them without branching, each further predicate
+    # and each aggregate then touches only the survivors.  A reduction over
+    # doubles cannot be vectorised without reordering the sum, so the mask
+    # form paid a scalar pass over every row per column (q6: 2% kept).
+    # Rows are still summed in row order.
+    cdef cnp.uint16_t idx[CHUNK]
+    cdef Py_ssize_t c, i, j, k, m, p, a, r
     cdef cnp.int64_t kept = 0
     cdef cnp.int64_t* icol
     cdef double* fcol
@@ -129,57 +135,86 @@ cdef cnp.int64_t _run(
         m = end - c
         if m > CHUNK:
             m = CHUNK
-        for i in range(m):
-            mask[i] = 1
-        for p in range(n_i64):
+        k = 0
+        if n_i64 > 0:
+            icol = ip[0] + c
+            lo_i = ilo[0]
+            hi_i = ihi[0]
+            for i in range(m):
+                idx[k] = <cnp.uint16_t>i
+                k += (icol[i] >= lo_i) & (icol[i] <= hi_i)
+        elif n_f64 > 0:
+            fcol = fp[0] + c
+            lo_f = flo[0]
+            hi_f = fhi[0]
+            for i in range(m):
+                idx[k] = <cnp.uint16_t>i
+                k += (fcol[i] >= lo_f) & (fcol[i] <= hi_f)
+        else:
+            for i in range(m):
+                idx[i] = <cnp.uint16_t>i
+            k = m
+        for p in range(1, n_i64):
+            if k == 0:
+                break
             icol = ip[p] + c
             lo_i = ilo[p]
             hi_i = ihi[p]
-            for i in range(m):
-                mask[i] &= (icol[i] >= lo_i) & (icol[i] <= hi_i)
-        for p in range(n_f64):
+            j = 0
+            for i in range(k):
+                r = idx[i]
+                idx[j] = <cnp.uint16_t>r
+                j += (icol[r] >= lo_i) & (icol[r] <= hi_i)
+            k = j
+        for p in range(0 if n_i64 > 0 else 1, n_f64):
+            if k == 0:
+                break
             fcol = fp[p] + c
             lo_f = flo[p]
             hi_f = fhi[p]
-            for i in range(m):
-                mask[i] &= (fcol[i] >= lo_f) & (fcol[i] <= hi_f)
+            j = 0
+            for i in range(k):
+                r = idx[i]
+                idx[j] = <cnp.uint16_t>r
+                j += (fcol[r] >= lo_f) & (fcol[r] <= hi_f)
+            k = j
+        if k == 0:
+            continue
         for a in range(n_aggs):
             acol = ap[a] + c if ap[a] != NULL else NULL
             if kinds[a] == 0:  # sum(a)
                 acc = 0.0
-                for i in range(m):
-                    acc += acol[i] if mask[i] else 0.0
+                for i in range(k):
+                    acc += acol[idx[i]]
                 out[a] += acc
             elif kinds[a] == 1:  # sum(a*b)
                 bcol = bp[a] + c
                 acc = 0.0
-                for i in range(m):
-                    acc += acol[i] * bcol[i] if mask[i] else 0.0
+                for i in range(k):
+                    r = idx[i]
+                    acc += acol[r] * bcol[r]
                 out[a] += acc
             elif kinds[a] == 2:  # count
                 pass  # counted once below
             elif kinds[a] == 3:  # min(a)
                 first = out[a] != out[a]  # NaN sentinel means "unset"
                 mn = out[a]
-                for i in range(m):
-                    if mask[i]:
-                        v = acol[i]
-                        if first or v < mn:
-                            mn = v
-                            first = 0
+                for i in range(k):
+                    v = acol[idx[i]]
+                    if first or v < mn:
+                        mn = v
+                        first = 0
                 out[a] = mn
             elif kinds[a] == 4:  # max(a)
                 first = out[a] != out[a]
                 mx = out[a]
-                for i in range(m):
-                    if mask[i]:
-                        v = acol[i]
-                        if first or v > mx:
-                            mx = v
-                            first = 0
+                for i in range(k):
+                    v = acol[idx[i]]
+                    if first or v > mx:
+                        mx = v
+                        first = 0
                 out[a] = mx
-        for i in range(m):
-            kept += mask[i]
+        kept += k
     for a in range(n_aggs):
         if kinds[a] == 2:
             out[a] = <double>kept
@@ -380,6 +415,63 @@ cdef void _run_grouped(
 # over two row-sized masks; here it is one read and one write (the loops are
 # branch-free, so the compiler vectorizes them).
 # ---------------------------------------------------------------------------
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def range_rows_i8(
+    const cnp.int64_t[::1] vals,
+    Py_ssize_t start,
+    Py_ssize_t end,
+    cnp.int64_t lo,
+    cnp.int64_t hi,
+    cnp.intp_t[::1] out,
+):
+    """Positions ``i`` in ``start:end`` with ``lo <= vals[i] <= hi``, written
+    in order to the start of ``out`` (room for ``end - start``); returns
+    their count. One pass, no branch: the mask and the scan for its set
+    bytes in one."""
+    cdef Py_ssize_t i, k = 0
+    with nogil:
+        for i in range(start, end):
+            out[k] = i
+            k += (vals[i] >= lo) & (vals[i] <= hi)
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def range_rows_f8(
+    const double[::1] vals,
+    Py_ssize_t start,
+    Py_ssize_t end,
+    double lo,
+    double hi,
+    bint lo_strict,
+    bint hi_strict,
+    cnp.intp_t[::1] out,
+):
+    """``range_rows_i8`` for doubles with strict or inclusive bounds; NaN
+    is never kept."""
+    cdef Py_ssize_t i, k = 0
+    with nogil:
+        if lo_strict and hi_strict:
+            for i in range(start, end):
+                out[k] = i
+                k += (vals[i] > lo) & (vals[i] < hi)
+        elif lo_strict:
+            for i in range(start, end):
+                out[k] = i
+                k += (vals[i] > lo) & (vals[i] <= hi)
+        elif hi_strict:
+            for i in range(start, end):
+                out[k] = i
+                k += (vals[i] >= lo) & (vals[i] < hi)
+        else:
+            for i in range(start, end):
+                out[k] = i
+                k += (vals[i] >= lo) & (vals[i] <= hi)
+    return k
 
 
 @cython.boundscheck(False)

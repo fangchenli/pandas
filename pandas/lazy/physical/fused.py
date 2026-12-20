@@ -133,6 +133,16 @@ _CHAIN_SELECTION_MIN_ROWS = 100_000
 _CHAIN_PENDING_MIN_ROWS = 1_000_000
 
 
+def _is_dense(mask: np.ndarray) -> bool:
+    """Whether a filter keeps enough rows to hand its mask downstream.
+    Kept rows given as positions (a lone range filter) are sparse by
+    construction."""
+    return bool(
+        mask.dtype == bool
+        and np.count_nonzero(mask) >= DEFER_SELECTION_MIN_FRACTION * len(mask)
+    )
+
+
 def _flatnonzero(mask: np.ndarray) -> np.ndarray:
     """``np.flatnonzero`` of a boolean mask, by row slices on the
     elementwise pool for large masks (3.5 ms serial at 6M rows)."""
@@ -399,6 +409,12 @@ class PhysicalFusedPipeline(PhysicalPlan):
             # ``member``: rows an inner join can keep at all; each filter
             # (row-wise or not, it reads the whole input) is ANDed onto it
             mask = member
+            if member is None and len(filters) == 1:
+                from pandas.lazy.physical.range_mask import range_rows
+
+                rows = range_rows(input_arrays, filters[0].predicate._ir)
+                if rows is not None:
+                    return rows
             for op in filters:
                 ir = op.predicate._ir
                 new_mask = _conjunctive_mask(input_arrays, ir, schema, initial=mask)
@@ -482,7 +498,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
         # the dtypes of current_arrays, for the evaluators
         schema: Schema | None = self.input.output_schema
 
-        for op in self.operations:
+        for i_op, op in enumerate(self.operations):
             if op.op_type == "filter":
                 if current_mask is not None and not is_row_wise(op.predicate._ir):
                     # an order- or whole-input-dependent predicate
@@ -494,7 +510,35 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 evaluator = ArrayEvaluator(
                     current_arrays, preferred_backend="auto", schema=schema
                 )
-                new_mask = _conjunctive_mask(current_arrays, op.predicate._ir, schema)
+                new_mask = None
+                if current_mask is None and (
+                    i_op + 1 == len(self.operations)
+                    or self.operations[i_op + 1].op_type != "filter"
+                ):
+                    # a lone range predicate: the kept rows directly, in
+                    # place of a mask (``_apply_mask`` takes either). A
+                    # pipeline that may hand its mask downstream does so
+                    # for a dense filter, which stays a mask.
+                    from pandas.lazy.physical.range_mask import range_rows
+
+                    new_mask = range_rows(
+                        current_arrays,
+                        op.predicate._ir,
+                        DEFER_SELECTION_MIN_FRACTION / 4
+                        if self.defer_selection
+                        else None,
+                    )
+                    if new_mask is not None and self.defer_selection:
+                        n_rows = len(next(iter(current_arrays.values())))
+                        if len(new_mask) >= DEFER_SELECTION_MIN_FRACTION * n_rows:
+                            # the sample was wrong: back to a mask
+                            rows = new_mask
+                            new_mask = np.zeros(n_rows, dtype=bool)
+                            new_mask[rows] = True
+                if new_mask is None:
+                    new_mask = _conjunctive_mask(
+                        current_arrays, op.predicate._ir, schema
+                    )
                 if new_mask is None:
                     pred_result = evaluator.evaluate(op.predicate._ir)
                     # The mask is selection data (nulls -> False)
@@ -510,8 +554,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 if (
                     current_mask is not None
                     and self.defer_selection
-                    and np.count_nonzero(current_mask)
-                    >= DEFER_SELECTION_MIN_FRACTION * len(current_mask)
+                    and _is_dense(current_mask)
                 ):
                     # Dense filter feeding a grouped aggregate: evaluate the
                     # projection on every row and hand the mask downstream
@@ -591,10 +634,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
         if self.defer_selection:
             # every batch carries the column, so materialized batches concat
-            if current_mask is not None and (
-                np.count_nonzero(current_mask)
-                >= DEFER_SELECTION_MIN_FRACTION * len(current_mask)
-            ):
+            if current_mask is not None and _is_dense(current_mask):
                 current_arrays = {**current_arrays, SELECTION_COL: current_mask}
                 current_mask = None
             else:
@@ -623,7 +663,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
         threshold-gated parallel fan-out across columns.
         """
 
-        indices = _flatnonzero(np.asarray(mask))
+        mask = np.asarray(mask)
+        # a boolean mask, or the kept rows themselves (a lone range filter)
+        indices = _flatnonzero(mask) if mask.dtype == bool else mask
         return take_all_columns(arrays, indices)
 
     def _slice_arrays(self, arrays: ArrayDict, start: int, end: int) -> ArrayDict:
@@ -934,18 +976,25 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         agg_kinds, agg_a, agg_b, agg_c = [], [], [], []
         _f64_memo: dict = {}
 
-        def fetch_f64(name):
+        # An ungrouped sum needs no NaN pre-pass over its columns: a NaN
+        # among the kept rows makes the kernel's sum NaN, which is checked
+        # below and sent to the exact path (q6: two 6M-row passes saved).
+        # Grouped kernels and min/max keep the pre-pass.
+        nan_checked_later = not spec.group_cols
+
+        def fetch_f64(name, kind):
             # Memoized per column: q1 references the same 4 columns from
             # ~10 agg slots — repeating the isnan pass and the arrow->numpy
             # copy per slot cost more than the fused kernel itself.
-            if name in _f64_memo:
-                return _f64_memo[name]
+            check = not (nan_checked_later and kind in (0, 1))
+            if (name, check) in _f64_memo:
+                return _f64_memo[name, check]
             a, _ = as_np(name)
-            if a is None or a.dtype.kind != "f" or _any_nan(a):
+            if a is None or a.dtype.kind != "f" or (check and _any_nan(a)):
                 res = None
             else:
                 res = _np.ascontiguousarray(a, dtype=_np.float64)
-            _f64_memo[name] = res
+            _f64_memo[name, check] = res
             return res
 
         for _out, kind, ca, cb, cc in spec.aggs:
@@ -965,7 +1014,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                     if cn is None:
                         cols.append(None)
                         continue
-                    f = fetch_f64(cn)
+                    f = fetch_f64(cn, kind)
                     if f is None:
                         return self.fallback.execute(context)
                     cols.append(f)
@@ -982,7 +1031,6 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         fl = _np.asarray(f64_lo, dtype=_np.float64)
         fh = _np.asarray(f64_hi, dtype=_np.float64)
 
-        from concurrent.futures import ThreadPoolExecutor
         import os as _os
 
         n_workers = min(8, _os.cpu_count() or 1)
@@ -1020,35 +1068,42 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             bounds = [
                 (i * n // n_workers, (i + 1) * n // n_workers) for i in range(n_workers)
             ]
-            with ThreadPoolExecutor(n_workers) as ex:
-                parts = list(
-                    ex.map(
-                        lambda s: fused_filter_aggs(
-                            i64_cols,
-                            il,
-                            ih,
-                            f64_cols,
-                            fl,
-                            fh,
-                            kinds_arr,
-                            agg_a,
-                            agg_b,
-                            s[0],
-                            s[1],
-                        ),
-                        bounds,
-                    )
+            from pandas.lazy.physical.groupby import _groupby_pool
+
+            parts = list(
+                _groupby_pool().map(
+                    lambda s: fused_filter_aggs(
+                        i64_cols,
+                        il,
+                        ih,
+                        f64_cols,
+                        fl,
+                        fh,
+                        kinds_arr,
+                        agg_a,
+                        agg_b,
+                        s[0],
+                        s[1],
+                    ),
+                    bounds,
                 )
+            )
             kept = sum(int(p[1]) for p in parts)
             out = _np.zeros(len(agg_kinds))
             for k, kind in enumerate(agg_kinds):
                 vals = [p[0][k] for p in parts]
-                if kind in (0, 1, 2):
+                if kind in (0, 1):
+                    out[k] = _np.sum(vals)  # a NaN part stays NaN
+                elif kind == 2:
                     out[k] = _np.nansum(vals)
                 elif kind == 3:
                     out[k] = _np.nanmin(vals)
                 else:
                     out[k] = _np.nanmax(vals)
+        if any(kind in (0, 1) and out[k] != out[k] for k, kind in enumerate(agg_kinds)):
+            # a NaN among the summed rows (skipped by the exact aggregate),
+            # or a sum that is NaN anyway: the exact path decides
+            return self.fallback.execute(context)
         length = int(kept) if self.broadcast else 1
         result: ArrayDict = {}
         slots = {}

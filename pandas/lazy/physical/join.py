@@ -74,7 +74,7 @@ def _stable_row_order(rows: np.ndarray, n: int) -> np.ndarray:
 
 _PARALLEL_INDEX_MIN_ROWS = 1_000_000
 _PARALLEL_INDEX_BIG_SOURCE = 16 << 20  # bytes
-_PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE = 100_000
+_PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE = 20_000
 
 
 def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
@@ -169,9 +169,9 @@ def _take_one(arr, idx):
 
 def _dense_membership_keep(left: Any, right: Any, semi: bool) -> np.ndarray | None:
     """Positions of ``left`` whose value is (semi) / is not (anti) in
-    ``right``, through a bitmap over ``left``'s value range; None unless
-    both are NumPy integer arrays and ``left`` is non-negative with a range
-    small next to the inputs."""
+    ``right``, through a byte table over ``right``'s value range; None
+    unless both are NumPy integer arrays and that range is small next to
+    the inputs."""
     if not (
         isinstance(left, np.ndarray)
         and isinstance(right, np.ndarray)
@@ -184,16 +184,29 @@ def _dense_membership_keep(left: Any, right: Any, semi: bool) -> np.ndarray | No
         return np.empty(0, dtype=np.intp) if semi else np.arange(n, dtype=np.intp)
     if n == 0:
         return np.empty(0, dtype=np.intp)
-    lmin, lmax = int(left.min()), int(left.max())
-    if lmin < 0 or lmax > max(4 * (n + len(right)), 1 << 16):
-        return None
-    # bitmap over the probe's own range: index it with the probe as is
-    bitmap = np.zeros(lmax + 1, dtype=bool)
-    r = right[(right >= 0) & (right <= lmax)] if len(right) else right
-    bitmap[r] = True
+    # A byte table over the build side's value range, probed by row slices
+    # on the join pool, then the kept positions by row slices as well (q4:
+    # 6M lineitem keys against 57K orders, 17 ms when min/max, the bitmap
+    # gather and flatnonzero each ran on one core).
+    from pandas.lazy.backends.numpy.join import key_member_mask
+    from pandas.lazy.physical.fused import _flatnonzero
+
+    max_span = max(4 * (n + len(right)), 1 << 16)
+    member = key_member_mask(left, right, max_span)
+    if member is None:
+        # a stray build value far from the rest: only the build values
+        # inside the probe's own range can match
+        lmin, lmax = left.min(), left.max()
+        inside = right[(right >= lmin) & (right <= lmax)]
+        if len(inside) == 0:
+            member = np.zeros(n, dtype=bool)
+        else:
+            member = key_member_mask(left, inside, max_span)
+            if member is None:
+                return None
     if not semi:
-        np.logical_not(bitmap, out=bitmap)
-    return np.flatnonzero(_parallel_index(bitmap, left))
+        np.logical_not(member, out=member)
+    return _flatnonzero(member)
 
 
 class SelectedArrays(dict):
@@ -454,6 +467,7 @@ def zero_copy_frame(arrays: ArrayDict) -> DataFrame:
 
 
 _PARALLEL_STRING_TAKE_MIN_ROWS = 10_000
+_SPLIT_STRING_TAKE_MIN_ROWS = 20_000
 
 
 def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
@@ -485,6 +499,17 @@ def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
 
     items = list(input_arrays.items())
     n_idx = len(indices)
+    if (
+        n_idx
+        and isinstance(np_indices, np.ndarray)
+        and all(len(a) == n_idx for a in input_arrays.values())
+        and np_indices[0] == 0
+        and np_indices[n_idx - 1] == n_idx - 1
+        and bool((np_indices[1:] > np_indices[:-1]).all())
+    ):
+        # every row, in order (a join that matched each row once): nothing
+        # to gather (q15: three supplier string columns)
+        return dict(input_arrays)
     # A sparse gather out of columns far larger than the cache is bound by
     # cache misses, so it fans out much earlier (q19: 128K of 6M rows, five
     # columns, 8.4 ms on one core).
@@ -494,15 +519,54 @@ def take_all_columns(input_arrays: ArrayDict, indices) -> ArrayDict:
     )
     # Arrow gathers variable-width values row by row, ~30x a fixed-width
     # row (q10: five string keys at 38K groups, 7 ms on one core).
-    strings = n_idx >= _PARALLEL_STRING_TAKE_MIN_ROWS and (
-        sum(backend == "arrow" for backend in backends.values()) >= 2
-    )
-    if len(items) >= 2 and (n_idx >= PARALLEL_TAKE_MIN_ROWS or big_source or strings):
-        import threading
+    n_strings = sum(backend == "arrow" for backend in backends.values())
+    strings = n_idx >= _PARALLEL_STRING_TAKE_MIN_ROWS and n_strings >= 2
+    # ... and a lone string column is gathered in row pieces (q4: 57K order
+    # priorities, q14: 76K part types, 3 ms each on one core)
+    split = n_idx >= _SPLIT_STRING_TAKE_MIN_ROWS and n_strings >= 1
+    import threading
 
+    on_pool = threading.current_thread().name.startswith("lazy-arrow-elementwise")
+    if split and not on_pool and isinstance(pa_indices, pa.Array):
         from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
-        if not threading.current_thread().name.startswith("lazy-arrow-elementwise"):
+        pool = _get_elementwise_pool()
+        n_pieces = min(pool._max_workers, n_idx // (_SPLIT_STRING_TAKE_MIN_ROWS // 2))
+        step = -(-n_idx // n_pieces)
+        tasks = []
+        chunked = set()
+        for name, arr in items:
+            if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
+                chunked.add(name)
+                arr = arr.chunk(0)
+            if backends[name] == "arrow" and isinstance(arr, pa.Array):
+                tasks.extend((name, arr, lo) for lo in range(0, n_idx, step))
+            else:
+                tasks.append((name, arr, None))
+
+        def run(task):
+            name, arr, lo = task
+            if lo is None:
+                return take_one((name, arr))
+            return name, dispatch_kernel(
+                "take", "arrow", arr, pa_indices.slice(lo, step)
+            )
+
+        pieces: dict = {}
+        for name, part in pool.map(run, tasks):
+            pieces.setdefault(name, []).append(part)
+        out = {}
+        for name, _ in items:
+            parts = pieces[name]
+            col = parts[0] if len(parts) == 1 else pa.concat_arrays(parts)
+            if name in chunked and isinstance(col, pa.Array):
+                col = pa.chunked_array([col])
+            out[name] = col
+        return out
+    if len(items) >= 2 and (n_idx >= PARALLEL_TAKE_MIN_ROWS or big_source or strings):
+        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+        if not on_pool:
             # leaf tasks on the shared pool (no pool per call)
             return dict(_get_elementwise_pool().map(take_one, items))
         n_workers = min(8, os.cpu_count() or 4, len(items))

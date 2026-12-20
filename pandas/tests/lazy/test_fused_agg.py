@@ -63,6 +63,86 @@ class TestFusedFilterAgg:
         eager = float(plan.collect(use_physical_planner=False)["s"].iloc[0])
         assert np.isclose(phys, eager, rtol=1e-12)
 
+    @pytest.mark.parametrize("kept_row", [True, False])
+    def test_nan_among_summed_rows_only_matters_when_kept(self, kept_row):
+        # no NaN pre-pass for an ungrouped sum: a NaN the filter drops
+        # leaves the kernel's sum exact, a NaN it keeps sends the query to
+        # the exact path (which skips it)
+        df = self._frame(60_000)
+        df["qty"] = np.where(np.arange(len(df)) % 2 == 0, 10.0, 40.0)
+        df.loc[100 if kept_row else 101, "px"] = np.nan
+        plan = (
+            df.lazy()
+            .filter(col("qty") < 24)
+            .select(col("px").alias("s"), (col("px") * col("disc")).alias("p"))
+            .sum()
+        )
+        got = plan.collect(use_physical_planner=True)
+        sel = df[df["qty"] < 24]
+        assert np.isclose(got["s"].iloc[0], sel["px"].sum(), rtol=1e-12)
+        assert np.isclose(got["p"].iloc[0], (sel["px"] * sel["disc"]).sum(), rtol=1e-12)
+
+    def test_kernel_matches_numpy_for_every_aggregate(self):
+        from pandas._libs.lazy_fused_agg import fused_filter_aggs
+
+        rng = np.random.default_rng(4)
+        n = 20_000  # several 4096-row chunks and a partial one
+        i1 = rng.integers(0, 100, n)
+        i2 = rng.integers(0, 10, n)
+        f1 = rng.uniform(0, 1, n)
+        a = rng.standard_normal(n)
+        b = rng.standard_normal(n)
+        keep = (i1 >= 10) & (i1 <= 60) & (i2 >= 2) & (i2 <= 7) & (f1 >= 0.2)
+        keep &= f1 <= 0.9
+        kinds = np.array([0, 1, 2, 3, 4], dtype=np.int64)
+        for start, end in [(0, n), (5_000, 13_000), (4_096, 4_096)]:
+            out, kept = fused_filter_aggs(
+                [i1, i2],
+                np.array([10, 2], dtype=np.int64),
+                np.array([60, 7], dtype=np.int64),
+                [f1],
+                np.array([0.2]),
+                np.array([0.9]),
+                kinds,
+                [a, a, None, a, b],
+                [None, b, None, None, None],
+                start,
+                end,
+            )
+            k = keep[start:end]
+            assert kept == k.sum()
+            if not kept:
+                continue
+            ak, bk = a[start:end][k], b[start:end][k]
+            want = [ak.sum(), (ak * bk).sum(), kept, ak.min(), bk.max()]
+            tm.assert_almost_equal(list(out), [float(w) for w in want])
+
+    def test_kernel_with_float_predicates_only(self):
+        from pandas._libs.lazy_fused_agg import fused_filter_aggs
+
+        rng = np.random.default_rng(6)
+        n = 9_000
+        f1 = rng.uniform(0, 1, n)
+        f2 = rng.uniform(0, 1, n)
+        f2[::7] = np.nan  # a NaN fails a range test
+        a = rng.standard_normal(n)
+        out, kept = fused_filter_aggs(
+            [],
+            np.array([], dtype=np.int64),
+            np.array([], dtype=np.int64),
+            [f1, f2],
+            np.array([0.1, 0.3]),
+            np.array([0.8, 0.6]),
+            np.array([0], dtype=np.int64),
+            [a],
+            [None],
+            0,
+            n,
+        )
+        keep = (f1 >= 0.1) & (f1 <= 0.8) & (f2 >= 0.3) & (f2 <= 0.6)
+        assert kept == keep.sum()
+        tm.assert_almost_equal(out[0], a[keep].sum())
+
 
 class TestScalarAggSelectFusion:
     """Shape B: ungrouped `filter().select(col.agg())` (a reducing project at

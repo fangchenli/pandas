@@ -177,10 +177,11 @@ def _datetime_value(value, unit: str) -> int | None:
     return int(lit.astype(np.int64))
 
 
-def range_mask(arrays: ArrayDict, node) -> np.ndarray | None:
-    """Boolean mask of a range predicate (see ``as_range``) over a NumPy
-    int64 / datetime64 / float64 column, in one pass; None when ``node`` is
-    not such a range."""
+def _range_spec(arrays: ArrayDict, node):
+    """A range predicate (see ``as_range``) over a NumPy int64 /
+    datetime64 / float64 column as ``("i8", vals, lo, hi)``,
+    ``("f8", vals, lo, hi, lo_strict, hi_strict)`` or ``("empty", vals)``;
+    None when ``node`` is not such a range."""
     rng = as_range(node)
     if rng is None:
         return None
@@ -188,13 +189,6 @@ def range_mask(arrays: ArrayDict, node) -> np.ndarray | None:
     if not (isinstance(arr, np.ndarray) and arr.ndim == 1 and arr.flags.c_contiguous):
         return None
     lo, hi = _bound(rng[1]), _bound(rng[2])
-    n = len(arr)
-
-    from pandas._libs.lazy_fused_agg import (
-        range_mask_f8,
-        range_mask_i8,
-    )
-
     if arr.dtype == np.int64 or arr.dtype.kind == "M":
         if arr.dtype.kind == "M":
             unit = np.datetime_data(arr.dtype)[0]
@@ -212,28 +206,47 @@ def range_mask(arrays: ArrayDict, node) -> np.ndarray | None:
                 return None
             vals = arr
         if bounds[0] > bounds[1]:
-            return np.zeros(n, dtype=bool)
-
-        def kernel(out, start, end):
-            range_mask_i8(vals, start, end, bounds[0], bounds[1], out)
-
-    elif arr.dtype == np.float64:
+            return ("empty", vals)
+        return ("i8", vals, bounds[0], bounds[1])
+    if arr.dtype == np.float64:
         if not (_is_number(lo[3]) and _is_number(hi[3])):
             return None
         lo_f, hi_f = float(lo[3]), float(hi[3])
         if lo_f != lo[3] or hi_f != hi[3]:  # inexact int -> float, or NaN
             return None
+        return ("f8", arr, lo_f, hi_f, lo[2], hi[2])
+    return None
 
-        def kernel(out, start, end):
-            range_mask_f8(arr, start, end, lo_f, hi_f, lo[2], hi[2], out)
 
-    else:
+def _on_pool() -> bool:
+    return threading.current_thread().name.startswith("lazy-arrow-elementwise")
+
+
+def range_mask(arrays: ArrayDict, node) -> np.ndarray | None:
+    """Boolean mask of a range predicate (see ``as_range``) over a NumPy
+    int64 / datetime64 / float64 column, in one pass; None when ``node`` is
+    not such a range."""
+    spec = _range_spec(arrays, node)
+    if spec is None:
         return None
+    vals = spec[1]
+    n = len(vals)
+    if spec[0] == "empty":
+        return np.zeros(n, dtype=bool)
+
+    from pandas._libs.lazy_fused_agg import (
+        range_mask_f8,
+        range_mask_i8,
+    )
+
+    fn = range_mask_i8 if spec[0] == "i8" else range_mask_f8
+    params = spec[2:]
+
+    def kernel(out, start, end):
+        fn(vals, start, end, *params, out)
 
     out = np.empty(n, dtype=np.uint8)
-    if n >= _PARALLEL_RANGE_MIN_ROWS and not threading.current_thread().name.startswith(
-        "lazy-arrow-elementwise"
-    ):
+    if n >= _PARALLEL_RANGE_MIN_ROWS and not _on_pool():
         from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
         pool = _get_elementwise_pool()
@@ -242,3 +255,59 @@ def range_mask(arrays: ArrayDict, node) -> np.ndarray | None:
     else:
         kernel(out, 0, n)
     return out.view(bool)
+
+
+def range_rows(
+    arrays: ArrayDict, node, max_fraction: float | None = None
+) -> np.ndarray | None:
+    """Ascending positions of the rows a range predicate keeps: what
+    ``np.flatnonzero(range_mask(...))`` returns, without the mask. None
+    when ``node`` is not such a range, or when a sample of the column
+    keeps more than ``max_fraction`` of its rows.
+
+    A filter that is one range (a date window) otherwise wrote a row-sized
+    mask and scanned it again for the kept rows; here each row slice
+    writes its positions directly (q14, q15: 6M rows, about 1% kept).
+    """
+    spec = _range_spec(arrays, node)
+    if spec is None:
+        return None
+    vals = spec[1]
+    n = len(vals)
+    if spec[0] == "empty" or n == 0:
+        return np.empty(0, dtype=np.intp)
+    if max_fraction is not None and n > 65_536:
+        sample = vals[:: n // 4096]
+        if spec[0] == "i8":
+            hit = (sample >= spec[2]) & (sample <= spec[3])
+        else:
+            hit = (sample > spec[2] if spec[4] else sample >= spec[2]) & (
+                sample < spec[3] if spec[5] else sample <= spec[3]
+            )
+        if np.count_nonzero(hit) > max_fraction * len(sample):
+            return None
+
+    from pandas._libs.lazy_fused_agg import (
+        range_rows_f8,
+        range_rows_i8,
+    )
+
+    fn = range_rows_i8 if spec[0] == "i8" else range_rows_f8
+    params = spec[2:]
+
+    def kernel(start):
+        end = min(start + step, n)
+        # room for every row; only the pages actually written are touched
+        out = np.empty(end - start, dtype=np.intp)
+        return out[: fn(vals, start, end, *params, out)]
+
+    if n >= _PARALLEL_RANGE_MIN_ROWS and not _on_pool():
+        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+
+        pool = _get_elementwise_pool()
+        step = -(-n // pool._max_workers)
+        parts = list(pool.map(kernel, range(0, n, step)))
+        return np.concatenate(parts)
+    step = n
+    # a copy, so the row-sized buffer is released
+    return kernel(0).copy()

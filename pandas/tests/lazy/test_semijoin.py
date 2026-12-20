@@ -189,13 +189,38 @@ class TestDenseMembership:
             keep, np.flatnonzero(member if semi else ~member).astype(keep.dtype)
         )
 
-    def test_declines_negative_or_wide_probe(self):
+    def test_negative_and_wide_probe(self):
         from pandas.lazy.physical.join import _dense_membership_keep
 
         right = np.arange(10)
-        assert _dense_membership_keep(np.array([-1, 2]), right, True) is None
+        tm.assert_numpy_array_equal(
+            _dense_membership_keep(np.array([-1, 2]), right, True),
+            np.array([1], dtype=np.intp),
+        )
+        tm.assert_numpy_array_equal(
+            _dense_membership_keep(np.array([1, 10**12]), right, False),
+            np.array([1], dtype=np.intp),
+        )
+
+    def test_declines_wide_ranges_and_floats(self):
+        from pandas.lazy.physical.join import _dense_membership_keep
+
+        right = np.array([0, 5, 10**12])
         assert _dense_membership_keep(np.array([1, 10**12]), right, True) is None
-        assert _dense_membership_keep(np.array([1.0, 2.0]), right, True) is None
+        assert _dense_membership_keep(np.array([1.0, 2.0]), np.arange(10), True) is None
+
+    def test_large_probe_runs_by_row_slices(self):
+        from pandas.lazy.physical.join import _dense_membership_keep
+
+        rng = np.random.default_rng(3)
+        left = rng.integers(-1_000, 3_000_000, 2_500_000)
+        right = rng.integers(0, 3_000_000, 40_000)
+        for semi in (True, False):
+            member = np.isin(left, right)
+            tm.assert_numpy_array_equal(
+                _dense_membership_keep(left, right, semi),
+                np.flatnonzero(member if semi else ~member),
+            )
 
     def test_empty_sides(self):
         from pandas.lazy.physical.join import _dense_membership_keep

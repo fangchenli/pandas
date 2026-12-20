@@ -15,6 +15,7 @@ from pandas.lazy.physical.range_mask import (
     merge_range_union,
     pair_ranges,
     range_mask,
+    range_rows,
 )
 
 pa = pytest.importorskip("pyarrow")
@@ -279,3 +280,131 @@ def test_parallel_flatnonzero_matches_numpy(monkeypatch):
     monkeypatch.setattr(fused, "_PARALLEL_NONZERO_MIN_ROWS", 1000)
     mask = np.random.default_rng(6).random(10_007) < 0.3
     tm.assert_numpy_array_equal(fused._flatnonzero(mask), np.flatnonzero(mask))
+
+
+class TestRangeRows:
+    """Kept rows of a lone range filter, without the mask."""
+
+    @pytest.mark.parametrize("lo_op", ["ge", "gt"])
+    @pytest.mark.parametrize("hi_op", ["le", "lt"])
+    @pytest.mark.parametrize("n", [0, 1000, 1_200_000])  # serial; parallel
+    def test_matches_flatnonzero_of_the_mask(self, lo_op, hi_op, n):
+        rng = np.random.default_rng(1)
+        floats = rng.uniform(-50, 50, n)
+        floats[::97] = np.nan
+        arrays = {
+            "i": rng.integers(-50, 50, n),
+            "f": floats,
+            "d": (
+                pd.Timestamp("1994-01-01").as_unit("us").value
+                + rng.integers(-40, 40, n) * 86_400_000_000
+            ).view("datetime64[us]"),
+        }
+        arrays["d"][::89] = np.datetime64("NaT", "us")
+        bounds = {
+            "i": (-7, 21),
+            "f": (-7, 21),
+            "d": (pd.Timestamp("1993-12-25"), pd.Timestamp("1994-01-21")),
+        }
+        for name in arrays:
+            c = col(name)
+            lo_v, hi_v = bounds[name]
+            lo = c >= lo_v if lo_op == "ge" else c > lo_v
+            hi = c <= hi_v if hi_op == "le" else c < hi_v
+            node = _ir(lo & hi)
+            got = range_rows(arrays, node)
+            assert got.dtype == np.intp
+            tm.assert_numpy_array_equal(got, np.flatnonzero(range_mask(arrays, node)))
+
+    def test_empty_range_and_non_range(self):
+        arrays = {"i": np.arange(10), "s": pa.array(["a"] * 10)}
+        assert len(range_rows(arrays, _ir((col("i") > 5) & (col("i") < 3)))) == 0
+        assert range_rows(arrays, _ir(col("i") > 5)) is None
+        assert range_rows(arrays, _ir((col("s") >= "a") & (col("s") <= "b"))) is None
+
+    def test_declines_a_dense_range_when_asked(self):
+        arrays = {"i": np.arange(200_000) % 100}
+        dense = _ir((col("i") >= 0) & (col("i") < 90))
+        sparse = _ir((col("i") >= 0) & (col("i") < 5))
+        assert range_rows(arrays, dense, max_fraction=0.125) is None
+        assert len(range_rows(arrays, sparse, max_fraction=0.125)) == 10_000
+        assert len(range_rows(arrays, dense)) == 180_000
+
+    @pytest.mark.parametrize("hi", [3, 80])  # sparse: rows; dense: mask
+    def test_range_filter_under_group_by_matches_eager(self, hi):
+        rng = np.random.default_rng(5)
+        n = 150_000
+        df = pd.DataFrame(
+            {
+                "k": rng.integers(0, 40, n),
+                "d": rng.integers(0, 100, n),
+                "v": rng.standard_normal(n),
+            }
+        )
+        got = (
+            df.lazy()
+            .filter((col("d") >= 1) & (col("d") < hi))
+            .group_by("k")
+            .agg(col("v").sum().alias("s"), col("v").count().alias("c"))
+            .collect(use_physical_planner=True)
+        )
+        sel = df[(df["d"] >= 1) & (df["d"] < hi)]
+        want = sel.groupby("k", sort=False).agg(s=("v", "sum"), c=("v", "count"))
+        tm.assert_frame_equal(got, want.reset_index(), check_dtype=False)
+
+    def test_range_filter_then_projection_matches_eager(self):
+        df = pd.DataFrame(
+            {"d": np.arange(1000) % 50, "v": np.arange(1000.0)},
+            index=np.arange(1000)[::-1],
+        )
+        got = (
+            df.lazy()
+            .filter((col("d") >= 10) & (col("d") <= 12))
+            .select((col("v") * 2).alias("w"))
+            .collect(use_physical_planner=True)
+        )
+        want = (df.loc[(df["d"] >= 10) & (df["d"] <= 12), "v"] * 2).to_frame("w")
+        tm.assert_frame_equal(got, want.reset_index(drop=True))
+
+
+class TestTakeAllColumns:
+    def test_lone_string_column_is_gathered_in_pieces(self, monkeypatch):
+        import pandas.lazy.physical.join as join_mod
+
+        rng = np.random.default_rng(2)
+        n = 5_000
+        words = pa.array(
+            [None if i % 53 == 0 else f"w{i % 700}" for i in range(n)],
+            type=pa.large_string(),
+        )
+        arrays = {
+            "s": pa.chunked_array([words]),
+            "t": words,
+            "x": np.arange(n),
+        }
+        idx = rng.integers(0, n, 3_000)
+        want = join_mod.take_all_columns(arrays, idx)
+        monkeypatch.setattr(join_mod, "_SPLIT_STRING_TAKE_MIN_ROWS", 64)
+        got = join_mod.take_all_columns(arrays, idx)
+        assert list(got) == list(want)
+        assert isinstance(got["s"], pa.ChunkedArray)
+        assert got["s"].num_chunks == 1
+        assert got["s"].equals(want["s"])
+        assert isinstance(got["t"], pa.Array)
+        assert got["t"].equals(want["t"])
+        tm.assert_numpy_array_equal(got["x"], want["x"])
+
+    def test_every_row_in_order_is_not_gathered(self):
+        from pandas.lazy.physical.join import take_all_columns
+
+        arrays = {"x": np.arange(100.0), "s": pa.array([str(i) for i in range(100)])}
+        out = take_all_columns(arrays, np.arange(100))
+        assert out["x"] is arrays["x"]
+        assert out["s"] is arrays["s"]
+        # same ends, different order in between: a real gather
+        idx = np.arange(100)
+        idx[[40, 41]] = [41, 40]
+        out = take_all_columns(arrays, idx)
+        tm.assert_numpy_array_equal(out["x"], arrays["x"][idx])
+        # a prefix is a gather too
+        assert len(take_all_columns(arrays, np.arange(50))["x"]) == 50

@@ -330,7 +330,7 @@ def _cheap_has_nulls(ser) -> bool:
     - NumPy float/object/datetime: would require an O(n) scan; report
       False and let kernels handle actual NaN values at execution time
     """
-    arr = ser.array
+    arr = getattr(ser, "array", ser)
     pa_arr = getattr(arr, "_pa_array", None)
     if pa_arr is not None:
         return pa_arr.null_count > 0
@@ -395,7 +395,17 @@ class Schema:
         handling happens in the kernels, not the schema.
         """
         fields = {}
-        for col in df.columns:
+        columns = df.columns
+        if columns.is_unique:
+            # column arrays straight from the block manager: building a
+            # Series per column cost ~1 ms per 16-column frame, on every
+            # df.lazy() (a tenth of a 10 ms query)
+            for col, arr in zip(columns, df._iter_column_arrays(), strict=True):
+                fields[str(col)] = LazyDtype.from_pandas_dtype(
+                    arr.dtype, _cheap_has_nulls(arr)
+                )
+            return cls(fields, index_fields=_index_fields_from_index(df.index))
+        for col in columns:
             ser = df[col]
             dtype = ser.dtype
             fields[str(col)] = LazyDtype.from_pandas_dtype(dtype, _cheap_has_nulls(ser))
