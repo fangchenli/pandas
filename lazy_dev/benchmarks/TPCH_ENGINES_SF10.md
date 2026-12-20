@@ -212,3 +212,76 @@ Join chains went from 1146 / 1051 / 1272 ms at 4 / 8 / 16 threads to
   one core); q12 and q15 fused pipelines at 3-4 cores of 8.
 - The root cause behind the morsel-size finding stands: a morsel's kernels
   are called one by one from Python.
+
+## Gaps round (2026-12-20, after the thread-scaling round)
+
+Measured on a third rented machine: Threadripper 7960X, 16 vCPUs that are
+8 cores with two hardware threads each, on a shared host under load (its
+numbers run 5-15% above the EPYC machine of the round above, so compare
+within this section only).
+
+### Lazy pandas alone, before (`aa5856cae3`) and after (`51e2920c86`)
+
+Best of 7 runs, ms; system time and page faults are of the best run.
+
+| | 8 threads before | after | 16 threads before | after |
+|---|---:|---:|---:|---:|
+| total, 22 queries | 1723 | 1628 | 1741 | 1623 |
+| q5 | 146 | 82 | 157 | 86 |
+| q5 system time | 415 | 17 | 608 | 71 |
+| q5 page faults | 60,135 | 2,852 | 68,790 | 19,936 |
+| q3 | 124 | 104 | 120 | 99 |
+| q4 | 73 | 66 | 76 | 63 |
+| q9 | 137 | 128 | 137 | 126 |
+| q7 | 61 | 63 | 70 | 62 |
+| q12 | 92 | 101 | 88 | 95 |
+| q21 | 208 | 217 | 230 | 228 |
+
+q12 and q21 move by more than their change between two runs of the same
+code on this host, so each change was also switched off and on in one
+session (8 threads, best / median ms): q21 224 / 255 off, 200 / 207 on;
+q12 110 / 116 off, 106 / 109 on; q4 81 / 85 off, 68 / 78 on.
+
+### Four engines at `51e2920c86` (best of 3, 22/22 valid)
+
+| engine | 8 threads total | geomean | 16 threads total | geomean |
+|---|---:|---:|---:|---:|
+| lazy pandas | 1880.0 | 73.2 | 1825.0 | 70.9 |
+| Polars | 5179.5 | 134.2 | 3962.8 | 107.1 |
+| DuckDB | 2296.6 | 81.9 | 1783.2 | 63.8 |
+| GooseDB | 4593.3 | 142.9 | 3728.4 | 122.3 |
+
+Per query at 16 threads, lazy pandas / DuckDB: q21 254 / 145, q16 105 / 63,
+q12 99 / 69, q3 100 / 63, q5 90 / 66, q2 66 / 18, q22 58 / 37, q15 48 / 32,
+q11 22 / 12; lazy pandas leads on q1, q8, q9, q10, q13, q17, q18, q19, q20.
+
+### What changed
+
+1. **q5's page faults** were one array: the 240 MB position array over the
+   order keys, above the 64 MB limit of the join's buffer pool, so every
+   join mapped and faulted it again. The pool now keeps arrays up to
+   256 MB (512 MB together).
+2. **q3**: the top-k over several keys sorts only the rows whose first key
+   is no later than the k-th one (1.1M rows, k = 10: 65 to 2 ms alone);
+   the key-uniqueness check runs by row chunk without a temporary.
+3. **q4, q12**: `inner_join_indexers_i8` uses the morsel joins' parallel
+   hash build from 100K build keys. **q7**: string columns are coded in
+   parallel from 64K rows.
+4. **q21**: the sorted-key aggregates read a filtered piece's keys and
+   distinct-count values through the kept rows instead of gathering two
+   300 MB arrays per run.
+
+Numpy's huge-page advice is worth keeping (`NUMPY_MADVISE_HUGEPAGE=0`: q21
+226 to 340 ms, five times the faults); glibc's mmap-threshold settings gave
+no clear gain. The page-fault and serial-section samplers inflate q21 to
+1.7 s, so its wall time under them means nothing.
+
+### Still open
+
+- q21 (254 vs DuckDB 145 at 16 threads): 300-500 ms of system time a run
+  remains, from result arrays allocated per run (aggregate outputs, the
+  range-mask rows, join gathers).
+- q16 (105 vs 63): unchanged, mostly one core. q12: `_conjunctive_mask`
+  10 ms on one core. q3: key factorize 11 ms. q2, q11, q15, q22: small
+  queries where fixed costs dominate.
+- One compiled call per morsel, as its own project.
