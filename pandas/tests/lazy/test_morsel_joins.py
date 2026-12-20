@@ -8,6 +8,7 @@ The contract of the join pipelines: the same rows as the whole-column chain
 order cannot be observed, so every comparison here sorts first.
 """
 
+import itertools
 import os
 import threading
 
@@ -1182,3 +1183,141 @@ class TestInputThreads:
 
     def test_inputs_with_work_get_threads(self, monkeypatch):
         assert self._run(monkeypatch, 0)
+
+
+# ---------------------------------------------------------------------------
+# Membership lookups (a build side nothing reads a column of)
+# ---------------------------------------------------------------------------
+
+
+class TestMemberLookups:
+    def _probe(self, lookup, keys, sel, lo, count):
+        out_sel = np.empty(len(keys), dtype=np.intp)
+        out_pos = np.empty(len(keys), dtype=np.intp)
+        out_right = np.empty(len(keys), dtype=np.intp)
+        m = lookup.probe(keys, sel, lo, count, out_sel, out_pos, out_right)
+        return out_sel[:m].tolist(), out_pos[:m].tolist()
+
+    @pytest.mark.parametrize("pieces", [False, True])
+    @pytest.mark.parametrize("span", [500, 3_000_000])
+    def test_probe_matches_dense(self, rng, pieces, span):
+        build = np.ascontiguousarray(
+            rng.choice(span, 300, replace=False) - 40, dtype=np.int64
+        )
+        if pieces:
+            cuts = [0, 0, 7, 150, 150, 300]
+            parts = [build[a:b] for a, b in itertools.pairwise(cuts)]
+            lookup = jointree.Lookup.member_of(parts)
+        else:
+            lookup = jointree.Lookup(build, member=True)
+        assert lookup.kind == "member" and lookup.unique and lookup.n == 300
+        present = set(build.tolist())
+        keys = rng.integers(-60, span + 20, 2000)
+        keys[::3] = rng.choice(build, len(keys[::3]))
+        for sel, lo, count in _sels(rng, 2000):
+            live = _live(sel, lo, count)
+            want = [
+                (row, i) for i, row in enumerate(live.tolist()) if keys[row] in present
+            ]
+            got_sel, got_pos = self._probe(lookup, keys, sel, lo, count)
+            assert list(zip(got_sel, got_pos, strict=True)) == want
+        lookup.release()
+
+    def test_repeated_key_is_not_a_member_lookup(self):
+        build = np.array([5, 9, 5, 2], dtype=np.int64)
+        lookup = jointree.Lookup(build, member=True)
+        assert lookup.kind == "multi" and not lookup.unique
+        assert jointree.Lookup.member_of([build[:2], build[2:]]) is None
+
+    def test_wide_span_and_empty_decline(self, monkeypatch):
+        from pandas.lazy.backends.numpy import join as nj
+
+        monkeypatch.setattr(jointree, "_DENSE_MIN_SLOTS", 0)
+        monkeypatch.setattr(nj, "_DENSE_JOIN_SLOTS_PER_ROW", 0)
+        build = np.array([1, 10**12], dtype=np.int64)
+        assert jointree.Lookup.member_of([build]) is None
+        assert jointree.Lookup(build, member=True).kind == "unique"
+        assert jointree.Lookup.member_of([build[:0]]) is None
+        assert jointree.Lookup(build[:0], member=True).kind == "empty"
+
+    def test_extreme_keys(self):
+        lo, hi = np.iinfo(np.int64).min, np.iinfo(np.int64).max
+        assert lm.member_table([np.array([lo, hi], dtype=np.int64)], 1 << 20) is None
+        table, kmin = lm.member_table([np.array([hi - 2, hi], dtype=np.int64)], 8)
+        assert kmin == hi - 2 and table.tolist() == [1, 0, 1]
+        with pytest.raises(ValueError, match="no keys"):
+            lm.member_table([], 8)
+
+    def test_build_range_kernel(self, rng):
+        keys = np.ascontiguousarray(rng.choice(1000, 400, replace=False)) + 7
+        table = np.full(1000, 9, dtype=np.uint8)
+        assert not lm.member_build_range(keys[:200], 7, 0, 600, table)
+        assert not lm.member_build_range(keys[:200], 7, 600, 1000, table)
+        assert not lm.member_build_range(keys[200:], 7, 0, 1000, table, False)
+        want = np.zeros(1000, dtype=np.uint8)
+        want[keys - 7] = 1
+        tm.assert_numpy_array_equal(table, want)
+        assert lm.member_build_range(keys[:1], 7, 0, 1000, table, False)
+        with pytest.raises(ValueError, match="outside"):
+            lm.member_build_range(keys, 7, 0, 1001, table)
+
+    @pytest.mark.parametrize("member", [True, False])
+    def test_chain_under_an_aggregate(self, rng, forced, monkeypatch, member):
+        # the aggregate reads the fact's columns only: both dimensions
+        # just filter, the one with repeated keys still fans out
+        monkeypatch.setattr(jointree, "_MEMBER_LOOKUPS", member)
+        n = 3000
+        fact = pd.DataFrame(
+            {
+                "a": rng.integers(0, 200, n),
+                "b": rng.integers(0, 60, n),
+                "g": rng.integers(0, 7, n),
+                "v": rng.integers(0, 100, n),
+            }
+        )
+        da = pd.DataFrame({"a": rng.permutation(260)[:150], "x": rng.random(150)})
+        db = pd.DataFrame({"b": rng.integers(0, 80, 90), "y": rng.integers(0, 5, 90)})
+        lazy = (
+            fact.lazy()
+            .join(da.lazy().filter(col("x") > 0.2), on="a")
+            .join(db.lazy().filter(col("y") != 2), on="b")
+            .group_by("g")
+            .agg(col("v").sum().alias("s"), col("v").count().alias("n"))
+        )
+        joined = fact.merge(da[da["x"] > 0.2], on="a").merge(db[db["y"] != 2], on="b")
+        eager = joined.groupby("g", sort=False).agg(s=("v", "sum"), n=("v", "count"))
+        _same_rows(lazy, eager.reset_index())
+        assert forced
+        kinds = sorted(
+            e.child.lookup.kind for root in forced for e in root.edges if e.child.lookup
+        )
+        assert kinds == (["member", "multi"] if member else ["dense", "multi"])
+
+    def test_aggregate_names_the_chain_outputs(self, rng, monkeypatch):
+        from pandas.lazy.physical import planner
+        from pandas.lazy.physical.join import PhysicalJoinChain
+
+        fact = pd.DataFrame({"a": rng.integers(0, 9, 50), "v": rng.random(50)})
+        da = pd.DataFrame({"a": np.arange(9), "x": rng.random(9)})
+        db = pd.DataFrame({"a": np.arange(9), "y": rng.random(9)})
+        query = (
+            fact.lazy()
+            .join(da.lazy(), on="a")
+            .join(db.lazy(), on="a")
+            .group_by("a")
+            .agg(col("x").sum().alias("s"))
+        )
+
+        def outputs():
+            plan = planner.PhysicalPlanner().plan(query._get_optimized_plan())
+            found, stack = [], [plan]
+            while stack:
+                node = stack.pop()
+                stack.extend(node.children())
+                if isinstance(node, PhysicalJoinChain):
+                    found.append(node.outputs)
+            return found
+
+        assert outputs() == [frozenset({"a", "x"})]
+        monkeypatch.setattr(planner, "_AGGREGATE_CHAIN_OUTPUTS", False)
+        assert outputs() == [None]

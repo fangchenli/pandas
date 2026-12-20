@@ -276,6 +276,12 @@ def _sparse_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
     )
 
 
+# A build side nothing reads a column of is a filter on its keys: its lookup
+# is a byte per key slot (``Lookup(member=True)``), a quarter of a position
+# array to write and to probe.
+_MEMBER_LOOKUPS = True
+
+
 # Outputs this long are put together by several workers.
 _PARALLEL_COLLECT_MIN_ROWS = 100_000
 
@@ -346,7 +352,9 @@ def _collect(parts: list, tasks: list, through=None, source=None):
 class Lookup:
     """Key -> build row(s) of one built table."""
 
-    def __init__(self, keys: np.ndarray) -> None:
+    def __init__(self, keys: np.ndarray, member: bool = False) -> None:
+        # ``member``: the probes only ask whether a key is present (they
+        # get no build rows back)
         from pandas._libs.lazy_join import build_join_table_i8
 
         from pandas.lazy.backends.numpy import join as nj
@@ -367,6 +375,16 @@ class Lookup:
             nj._DENSE_JOIN_MAX_SLOTS,
             max(_DENSE_MIN_SLOTS, nj._DENSE_JOIN_SLOTS_PER_ROW * n),
         )
+        if member and _MEMBER_LOOKUPS and span <= limit:
+            # one call: a byte per slot is a millisecond for 6M slots and
+            # 1.3M keys, less than handing slot ranges to the workers costs
+            table = np.empty(span, dtype=np.uint8)
+            if not lm.member_build_range(keys, kmin, 0, span, table):
+                self.kind = "member"
+                self.table = table
+                self.kmin = kmin
+                return
+            # a repeated key fans out: the general lookups count matches
         if span <= limit and n < 2**31 - 1:
             scratch = nj._take_pos(span)
             pos = scratch[:span]
@@ -397,8 +415,40 @@ class Lookup:
         self.offsets = offsets
         self.group_rows = group_rows
 
+    @classmethod
+    def member_of(cls, pieces: list) -> Lookup | None:
+        """A membership lookup over the keys in ``pieces`` (contiguous
+        int64 arrays), marked piece by piece so the keys are never put
+        together; None when their span is too wide or a key repeats."""
+        from pandas.lazy.backends.numpy import join as nj
+
+        pieces = [p for p in pieces if len(p)]
+        n = sum(len(p) for p in pieces)
+        if not (n and _MEMBER_LOOKUPS):
+            return None
+        limit = min(
+            nj._DENSE_JOIN_MAX_SLOTS,
+            max(_DENSE_MIN_SLOTS, nj._DENSE_JOIN_SLOTS_PER_ROW * n),
+        )
+        built = lm.member_table(pieces, limit)
+        if built is None:
+            return None
+        table, kmin = built
+        self = cls.__new__(cls)
+        self.n = n
+        self.kind = "member"
+        self.unique = True
+        self._scratch = None
+        self.table = table
+        self.kmin = kmin
+        return self
+
     def probe(self, keys, sel, lo, n, out_sel, out_pos, out_right) -> int:
         kind = self.kind
+        if kind == "member":
+            return lm.probe_member(
+                keys, sel, lo, n, self.table, self.kmin, out_sel, out_pos
+            )
         if kind == "dense":
             return lm.probe_dense(
                 keys, sel, lo, n, self.pos, self.kmin, out_sel, out_pos, out_right
@@ -521,6 +571,9 @@ class TablePipeline(MorselPipeline):
         self.build_keys: list[np.ndarray] | None = None  # set on a child
         self.pack: tuple[int, int, int, int] | None = None
         self.lookup: Lookup | None = None
+        # nothing above reads this table's columns (or those below it):
+        # its lookup only answers whether a key is present
+        self.member_only = False
         self.indices: dict[int, np.ndarray | None] = {}
         self.n_out = 0
         # the bases whose row indices the result reports (None: all)
@@ -717,7 +770,16 @@ class TablePipeline(MorselPipeline):
         if self.project is not None:
             tasks.extend(self._concat_computed(states))
         cols = None
-        if self.build_keys is not None and not whole and pieces:
+        member = None
+        if self.member_only and self.build_keys is not None and pieces and not whole:
+            if len(self.build_keys) == 1:
+                key = self.build_keys[0]
+                member = [key[p[1] : p[2]] if p[5] is None else p[5][0] for p in pieces]
+        if member is not None and not all(
+            m.dtype == np.int64 and m.flags.c_contiguous for m in member
+        ):
+            member = None
+        if self.build_keys is not None and not whole and pieces and member is None:
             cols = [
                 _collect(
                     [(p[1], p[2]) if p[5] is None else p[5][i] for p in pieces],
@@ -727,6 +789,12 @@ class TablePipeline(MorselPipeline):
                 for i, k in enumerate(self.build_keys)
             ]
         fork(tasks)
+        if member is not None:
+            # a filter on the keys: marked piece by piece
+            self.lookup = Lookup.member_of(member)
+            if self.lookup is not None:
+                return
+            cols = [np.concatenate(member)]
         if self.build_keys is not None:
             self._build(whole, pieces, cols)
 
@@ -832,7 +900,9 @@ class TablePipeline(MorselPipeline):
         elif not pieces:
             cols = [k[:0] for k in self.build_keys]
         if len(cols) == 1:
-            self.lookup = Lookup(np.ascontiguousarray(cols[0], dtype=np.int64))
+            self.lookup = Lookup(
+                np.ascontiguousarray(cols[0], dtype=np.int64), self.member_only
+            )
             return
         k1, k2 = cols
         if not len(k1):
@@ -845,7 +915,7 @@ class TablePipeline(MorselPipeline):
         if span1 > (2**62) // span2:
             raise Ineligible
         self.pack = (lo1, span1, lo2, span2)
-        self.lookup = Lookup((k1 - lo1) * span2 + (k2 - lo2))
+        self.lookup = Lookup((k1 - lo1) * span2 + (k2 - lo2), self.member_only)
 
     def release(self) -> None:
         if self.lookup is not None:
@@ -970,6 +1040,7 @@ def _mark_carried(pipeline: TablePipeline, wanted: set[int] | None) -> bool:
     any_wanted = wanted is None or pipeline.base in wanted
     for edge in pipeline.edges:
         edge.carry = _mark_carried(edge.child, wanted)
+        edge.child.member_only = not edge.carry
         any_wanted = any_wanted or edge.carry
     return any_wanted
 

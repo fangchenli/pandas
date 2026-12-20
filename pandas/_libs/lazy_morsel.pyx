@@ -15,11 +15,19 @@ write position never passes the read position). The fan-out probe may not.
 cimport cython
 from cython cimport Py_ssize_t
 from libc.stdint cimport (
+    INT64_MAX,
+    INT64_MIN,
     int32_t,
     int64_t,
     uint8_t,
     uint64_t,
 )
+
+from libc.stdlib cimport (
+    free,
+    malloc,
+)
+from libc.string cimport memset
 
 from cpython.pystate cimport PyThreadState
 
@@ -214,6 +222,148 @@ def pack2(
         else:
             out[i] = -1
     _restore(save)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def member_build_range(
+    const int64_t[::1] keys,
+    int64_t kmin,
+    int64_t lo,
+    int64_t hi,
+    uint8_t[::1] table,
+    bint clear=True,
+):
+    """The ``[lo, hi)`` slot range of a membership table (``table[key -
+    kmin]`` = 1 when the key is present): clear it (unless ``clear`` is
+    False: more keys for a table already begun), then mark every key
+    whose slot lies in it. Each key has one slot, so threads on disjoint
+    ranges share ``table``. Returns True on a repeated key."""
+    cdef Py_ssize_t i, n = keys.shape[0]
+    cdef uint64_t k
+    cdef uint64_t width = <uint64_t>(hi - lo)
+    cdef int64_t off = kmin + lo
+    cdef uint8_t dup = 0
+    if lo < 0 or hi > table.shape[0] or lo > hi:
+        raise ValueError("slot range outside the table")
+    with nogil:
+        if clear:
+            memset(&table[0] + lo, 0, <size_t>width)
+        for i in range(n):
+            k = <uint64_t>(keys[i] - off)
+            if k < width:
+                dup |= table[lo + k]
+                table[lo + k] = 1
+    return bool(dup)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def member_table(list pieces, Py_ssize_t max_slots):
+    """The membership table (see ``member_build_range``) of the keys in
+    ``pieces`` (contiguous int64 arrays, at least one key in all) as
+    ``(table, kmin)``; None when the keys span more than ``max_slots`` or
+    one repeats. One call for all the pieces: the bounds are read with
+    the GIL held and the marking gives it up once, where a call per piece
+    queued for the GIL again after each (0.3 ms a time beside busy
+    workers)."""
+    cdef Py_ssize_t n_pieces = len(pieces)
+    cdef Py_ssize_t p, i, n
+    cdef const int64_t[::1] view
+    cdef const int64_t* keys
+    cdef const int64_t** starts
+    cdef Py_ssize_t* lengths
+    cdef int64_t kmin = INT64_MAX, kmax = INT64_MIN, v
+    cdef uint64_t span, k
+    cdef uint8_t dup = 0
+    cdef uint8_t[::1] table
+    cdef uint8_t* slots
+    starts = <const int64_t**>malloc(n_pieces * sizeof(void*))
+    lengths = <Py_ssize_t*>malloc(n_pieces * sizeof(Py_ssize_t))
+    if starts == NULL or lengths == NULL:
+        free(starts)
+        free(lengths)
+        raise MemoryError
+    try:
+        for p in range(n_pieces):
+            view = pieces[p]
+            lengths[p] = view.shape[0]
+            starts[p] = &view[0] if view.shape[0] else NULL
+        for p in range(n_pieces):
+            keys = starts[p]
+            for i in range(lengths[p]):
+                v = keys[i]
+                if v < kmin:
+                    kmin = v
+                if v > kmax:
+                    kmax = v
+        if kmax < kmin:
+            raise ValueError("no keys")
+        span = <uint64_t>kmax - <uint64_t>kmin + 1
+        if span == 0 or span > <uint64_t>max_slots:
+            return None
+        out = np.empty(span, dtype=np.uint8)
+        table = out
+        slots = &table[0]
+        with nogil:
+            memset(slots, 0, <size_t>span)
+            for p in range(n_pieces):
+                keys = starts[p]
+                n = lengths[p]
+                for i in range(n):
+                    k = <uint64_t>(keys[i] - kmin)
+                    dup |= slots[k]
+                    slots[k] = 1
+    finally:
+        free(starts)
+        free(lengths)
+    if dup:
+        return None
+    return out, kmin
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def probe_member(
+    const int64_t[::1] keys,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const uint8_t[::1] table,
+    int64_t kmin,
+    Py_ssize_t[::1] out_sel,
+    Py_ssize_t[::1] out_pos,
+):
+    """``probe_dense`` for a build side nothing is read from: the live
+    rows whose key ``table`` (see ``member_build_range``) holds, as the
+    row (``out_sel``) and its place among the live rows (``out_pos``).
+    Returns their number."""
+    cdef Py_ssize_t i, row, m = 0
+    cdef bint has_sel = sel is not None
+    cdef uint64_t span = <uint64_t>table.shape[0]
+    cdef uint64_t k
+    cdef uint8_t hit
+    cdef PyThreadState* save = _release(n)
+    if has_sel:
+        for i in range(n):
+            if i + _AHEAD < n:
+                LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
+            row = sel[i]
+            k = <uint64_t>(keys[row] - kmin)
+            hit = table[k] if k < span else 0
+            out_sel[m] = row
+            out_pos[m] = i
+            m += hit
+    else:
+        for i in range(n):
+            row = lo + i
+            k = <uint64_t>(keys[row] - kmin)
+            hit = table[k] if k < span else 0
+            out_sel[m] = row
+            out_pos[m] = i
+            m += hit
+    _restore(save)
+    return m
 
 
 @cython.boundscheck(False)
@@ -594,7 +744,10 @@ def slot_sums(
 # Putting a pipeline's output together (jointree._collect)
 # ---------------------------------------------------------------------------
 
-from libc.string cimport memcpy
+from libc.string cimport (
+    memcpy,
+    memset,
+)
 
 
 @cython.boundscheck(False)

@@ -1386,6 +1386,11 @@ def _mark_chain_prefilters(plan) -> None:
         node.input = dataclasses.replace(chain, prefilter=pred)
 
 
+# An aggregate right above a join chain names the chain's outputs (off: the
+# chain gathers every column).
+_AGGREGATE_CHAIN_OUTPUTS = True
+
+
 def _mark_chain_outputs(plan) -> None:
     """Tell a join chain which columns the projection right above it reads
     (``PhysicalJoinChain.outputs``), so its final gather skips the others.
@@ -1395,7 +1400,9 @@ def _mark_chain_outputs(plan) -> None:
     import dataclasses
 
     from pandas.lazy.optimize.utils import get_referenced_columns
+    from pandas.lazy.physical.base import PhysicalMaterialize
     from pandas.lazy.physical.fused import PhysicalFusedPipeline
+    from pandas.lazy.physical.groupby import PhysicalHashAggregate
     from pandas.lazy.physical.join import PhysicalJoinChain
     from pandas.lazy.physical.project_filter import PhysicalProject
 
@@ -1408,11 +1415,23 @@ def _mark_chain_outputs(plan) -> None:
         seen.add(id(node))
         stack.extend(node.children())
         chain = getattr(node, "input", None)
+        owner = node
+        if isinstance(node, PhysicalHashAggregate) and isinstance(
+            chain, PhysicalMaterialize
+        ):
+            # an aggregate right above the chain reads its keys and inputs
+            owner, chain = chain, chain.input
         if not isinstance(chain, PhysicalJoinChain) or chain.outputs is not None:
             continue
         needed: set[str] = set()
         try:
-            if isinstance(node, PhysicalProject):
+            if isinstance(node, PhysicalHashAggregate):
+                if not _AGGREGATE_CHAIN_OUTPUTS or not node.group_by:
+                    continue
+                for e in (*node.group_by, *node.agg_exprs):
+                    needed |= get_referenced_columns(e)
+                needed |= set(node.dependent_keys or ())
+            elif isinstance(node, PhysicalProject):
                 for e in node.exprs:
                     needed |= get_referenced_columns(e)
             elif isinstance(node, PhysicalFusedPipeline):
@@ -1437,7 +1456,7 @@ def _mark_chain_outputs(plan) -> None:
             needed |= get_referenced_columns(chain.prefilter)
         if not needed or not needed <= set(chain.schema.names):
             continue
-        node.input = dataclasses.replace(chain, outputs=frozenset(needed))
+        owner.input = dataclasses.replace(chain, outputs=frozenset(needed))
 
 
 def _mark_deferred_key_gathers(plan) -> None:

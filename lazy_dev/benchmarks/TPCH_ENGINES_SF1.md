@@ -6,37 +6,38 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, pygoose 0
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | GooseDB (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 58.6 | 46.3 | 56.8 | 56.6 |
-| q2 | 25.1 | 27.0 | 12.0 | 19.7 |
-| q3 | 24.9 | 30.9 | 24.5 | 29.7 |
-| q4 | 28.3 | 16.8 | 22.5 | 29.1 |
-| q5 | 33.2 | 42.1 | 31.3 | 27.9 |
-| q6 | 8.0 | 7.7 | 10.7 | 16.1 |
-| q7 | 26.3 | 61.2 | 31.7 | 41.9 |
-| q8 | 23.3 | 26.1 | 27.8 | 29.2 |
-| q9 | 49.9 | 62.3 | 71.4 | 49.6 |
-| q10 | 24.4 | 36.3 | 63.2 | 91.6 |
-| q11 | 14.4 | 13.7 | 11.1 | 7.5 |
-| q12 | 33.4 | 32.3 | 25.0 | 60.7 |
-| q13 | 40.4 | 54.5 | 65.0 | 36.5 |
-| q14 | 16.6 | 9.2 | 22.7 | 18.3 |
-| q15 | 20.6 | 12.6 | 15.3 | 21.3 |
-| q16 | 20.2 | 15.1 | 29.4 | 21.5 |
-| q17 | 15.0 | 65.0 | 24.5 | 39.2 |
-| q18 | 38.1 | 89.8 | 55.6 | 68.1 |
-| q19 | 23.7 | 40.9 | 41.2 | 50.8 |
-| q20 | 22.0 | 37.5 | 23.3 | 71.8 |
-| q21 | 97.3 | 236.3 | 61.4 | 99.3 |
-| q22 | 15.3 | 23.7 | 27.7 | 9.4 |
+| q1 | 69.7 | 48.0 | 61.9 | 56.3 |
+| q2 | 33.1 | 34.3 | 11.2 | 19.0 |
+| q3 | 26.1 | 31.3 | 27.4 | 29.3 |
+| q4 | 26.8 | 16.9 | 20.5 | 28.1 |
+| q5 | 38.3 | 43.9 | 29.6 | 30.7 |
+| q6 | 9.0 | 7.8 | 11.5 | 17.7 |
+| q7 | 29.2 | 65.9 | 33.5 | 43.5 |
+| q8 | 22.9 | 26.9 | 28.1 | 27.5 |
+| q9 | 53.9 | 65.1 | 72.4 | 54.7 |
+| q10 | 26.9 | 37.4 | 61.2 | 92.0 |
+| q11 | 13.4 | 12.2 | 7.9 | 6.2 |
+| q12 | 27.0 | 32.6 | 24.7 | 58.2 |
+| q13 | 43.5 | 45.8 | 60.5 | 36.7 |
+| q14 | 18.0 | 9.5 | 19.8 | 17.9 |
+| q15 | 18.2 | 11.1 | 13.3 | 22.1 |
+| q16 | 18.4 | 16.2 | 28.2 | 22.5 |
+| q17 | 14.6 | 62.6 | 24.2 | 33.7 |
+| q18 | 35.5 | 77.4 | 53.3 | 57.5 |
+| q19 | 18.8 | 37.6 | 38.0 | 48.3 |
+| q20 | 22.1 | 32.5 | 24.4 | 58.6 |
+| q21 | 76.4 | 243.7 | 59.0 | 91.3 |
+| q22 | 15.4 | 20.8 | 22.2 | 9.5 |
 
 Queries valid on every engine: 22/22. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) | geomean vs lazy pandas |
 |---|---:|---:|---:|
-| lazy pandas | 659.0 | 25.9 | 1.00x |
-| Polars | 987.4 | 32.3 | 0.80x |
-| DuckDB | 754.3 | 29.4 | 0.88x |
-| GooseDB | 895.8 | 33.3 | 0.78x |
+| lazy pandas | 657.3 | 26.0 | 1.00x |
+| Polars | 979.6 | 31.9 | 0.81x |
+| DuckDB | 732.9 | 28.1 | 0.92x |
+| GooseDB | 861.3 | 32.3 | 0.80x |
+
 
 ## Notes
 
@@ -416,6 +417,30 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
     ranged 77-97 ms over three runs. Its critical path is still the
     filter, then the second aggregate, then the join chain, one after
     the other.
+  - Filter-only build sides, 2026-12-20 (this table: 657 / 26.0 ms
+    against Polars 980 / 31.9 and DuckDB 733 / 28.1; within noise of
+    the previous entry's). q21's join chain probes three tables keyed
+    on `l_orderkey` that only filter (orders with status F, orders with
+    several suppliers, orders with one late supplier): 0.7-1.3M keys
+    each over 6M slots, built as 24 MB position arrays in 3-6 ms
+    apiece. Two changes. An aggregate right above a chain now names the
+    chain's outputs as a projection does (`_mark_chain_outputs`), so
+    the chain knows nothing reads those tables' columns. A build side
+    nothing is read from then gets a membership lookup
+    (`Lookup.member_of`, Cython `member_table` / `probe_member`): a
+    byte per key slot, marked straight from each morsel's kept keys in
+    one call, with no gathered key column and no build rows carried
+    through the probes; a repeated key (a fan-out) falls back to the
+    general lookups. Built alone it takes 1.7 ms for 1.3M keys (the
+    position array 3-4 ms). Alternating A/B of both changes (30 runs
+    each, three repeats): q21 2-7 ms faster at the median (81 vs 83,
+    75 vs 80, 81 vs 88) and 5 ms at best (69 vs 75); the other
+    twenty-one within noise, results identical. The gain in the query
+    is smaller than the kernels' because a pipeline's `finalize` is
+    Python that queues for the interpreter lock beside the workers
+    running the next pipeline: marking piece by piece (24 short calls
+    that each gave the lock up) took 7-9 ms there, the single call
+    3-4 ms, against 1.7 ms alone.
 - Profile (same machine): lazy pandas uses 1.0-1.6 of the 4 cores where
   Polars uses 3-3.8, and does 1.1-3.6x the CPU work. The largest
   remaining levers: the CSR hash build is serial (~45 ms per 800k

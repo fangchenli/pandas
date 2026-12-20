@@ -110,3 +110,25 @@ def slot_sums(
 ) -> np.ndarray | None: ...
 def fill_parts(parts: list, out: np.ndarray, start: int) -> None: ...
 def minmax_i8(a: np.ndarray) -> tuple[int, int]: ...
+def member_build_range(
+    keys: np.ndarray,  # const int64_t[::1]
+    kmin: int,
+    lo: int,
+    hi: int,
+    table: np.ndarray,  # uint8_t[::1]
+    clear: bool = ...,
+) -> bool: ...
+def probe_member(
+    keys: np.ndarray,  # const int64_t[::1]
+    sel: np.ndarray | None,  # const intp_t[::1]
+    lo: int,
+    n: int,
+    table: np.ndarray,  # const uint8_t[::1]
+    kmin: int,
+    out_sel: np.ndarray,  # intp_t[::1]
+    out_pos: np.ndarray,  # intp_t[::1]
+) -> int: ...
+def member_table(
+    pieces: list[np.ndarray],  # const int64_t[::1] each
+    max_slots: int,
+) -> tuple[np.ndarray, int] | None: ...
