@@ -36,7 +36,7 @@ _ENCODE_AT_TEST = 2
 _MAX_VALUES = 255
 _NULL_CODE = 255
 _SAMPLE = 4096
-_PARALLEL_MIN_ROWS = 500_000
+_PARALLEL_MIN_ROWS = 64_000
 
 # id(array) -> (weakref to the array, state); state is a CodedColumn, False
 # (too many distinct values) or the number of tests seen so far.

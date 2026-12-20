@@ -1186,3 +1186,37 @@ class TestStringGroupKeysAsCodes:
             .agg(col("v").sum().alias("t"))
         )
         self._check(plan, ["name"])
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_shared_build_join_is_the_serial_build_join(seed, monkeypatch):
+    """The join on the hash table built across threads returns the pairs of
+    the join on the one-thread table, in the same order."""
+    from pandas.lazy.backends.numpy import join as nj
+    from pandas.lazy.engine.morsel import jointree as jt
+
+    rng = np.random.default_rng(seed)
+    monkeypatch.setattr(jt, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
+    if seed % 2:
+        monkeypatch.setattr(jt, "_HASH_REGION_SLOTS", 16)
+    n_left = int(rng.choice([1, 50, 5_000, 250_000]))
+    n_right = int(rng.choice([1, 40, 3_000]))
+    span = int(rng.choice([10**4, 10**9, 10**15]))
+    if seed % 3:
+        right = rng.integers(-span, span, n_right)
+    else:
+        right = rng.permutation(np.arange(n_right) * 10**7)
+    left = rng.choice(right, n_left) if seed % 5 else rng.integers(-span, span, n_left)
+    hit = None if seed % 4 else 0.5
+    got = []
+    for gate in (10**12, 0):
+        monkeypatch.setattr(nj, "_SHARED_BUILD_MIN_KEYS", gate)
+        info: dict = {}
+        with pd.option_context("compute.lazy.threads", 4):
+            got.append((nj.inner_join_indexers_i8(left, right, hit, info=info), info))
+    (old, old_info), (new, new_info) = got
+    assert old_info == new_info
+    assert (old is None) == (new is None)
+    if old is not None:
+        tm.assert_numpy_array_equal(new[0], old[0])
+        tm.assert_numpy_array_equal(new[1], old[1])

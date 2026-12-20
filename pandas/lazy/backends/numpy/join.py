@@ -1090,6 +1090,16 @@ def inner_join_indexers_i8(
             )
             return hits[sub_left], right_idx
 
+    if (
+        len(right_keys) >= _SHARED_BUILD_MIN_KEYS
+        and thread_count() >= 2
+        and left_keys.dtype == np.int64
+        and right_keys.dtype == np.int64
+        and left_keys.flags.c_contiguous
+        and right_keys.flags.c_contiguous
+    ):
+        return _shared_build_join(left_keys, right_keys, max_hit_fraction, info)
+
     slot_key, slot_gid, counts, offsets, group_rows = build_join_table_i8(right_keys)
 
     if max_hit_fraction is not None and n_left > 200_000:
@@ -1189,6 +1199,110 @@ def inner_join_indexers_i8(
         )
     )
     return out_left, out_right
+
+
+# A build side of this many keys is hashed across the threads (the morsel
+# joins' table: q4 at SF-10 builds 570K filtered orders, 8.5 ms on one core).
+_SHARED_BUILD_MIN_KEYS = 100_000
+
+
+def _shared_build_join(left_keys, right_keys, max_hit_fraction, info):
+    """``inner_join_indexers_i8`` past its shortcuts, on the hash table the
+    morsel joins build across threads. Same output: left rows in order,
+    a left row's matches in right order."""
+    from pandas._libs import lazy_morsel as lm
+
+    from pandas.lazy.engine.morsel.jointree import _hash_build
+
+    n_left = len(left_keys)
+    slots, counts, offsets, group_rows = _hash_build(right_keys)
+    unique = counts is None
+    none = np.empty(0, dtype=np.intp)
+
+    def probe(lo, hi, cap):
+        """Matches of rows ``lo:hi`` as (left, right), or the row count
+        the buffers lacked."""
+        out_l = np.empty(cap, dtype=np.intp)
+        out_r = np.empty(cap, dtype=np.intp)
+        if unique:
+            m = lm.probe_unique(
+                left_keys, None, lo, hi - lo, slots, out_l, out_l, out_r
+            )
+            # the kernel's second output, the place within lo:hi, was
+            # written over the row
+            out_l[:m] += lo
+        else:
+            m = lm.probe_multi(
+                left_keys,
+                None,
+                lo,
+                hi - lo,
+                slots,
+                counts,
+                offsets,
+                group_rows,
+                out_l,
+                np.empty(cap, dtype=np.intp),
+                out_r,
+            )
+            if m < 0:
+                return -m
+        return out_l[:m], out_r[:m]
+
+    def matches(lo, hi):
+        if unique:
+            return probe(lo, hi, hi - lo)
+        got = probe(lo, hi, (hi - lo) * len(right_keys) // len(counts) + 16)
+        return got if isinstance(got, tuple) else probe(lo, hi, got)
+
+    if max_hit_fraction is not None and n_left > 200_000:
+        # the sampled selectivity pre-screen of the caller above
+        step = max(1, n_left // 65_536)
+        samp = np.ascontiguousarray(left_keys[::step])
+        if unique:
+            est = lm.probe_unique(
+                samp,
+                None,
+                0,
+                len(samp),
+                slots,
+                np.empty(len(samp), dtype=np.intp),
+                np.empty(len(samp), dtype=np.intp),
+                np.empty(len(samp), dtype=np.intp),
+            )
+        else:
+            est = abs(
+                lm.probe_multi(
+                    samp,
+                    None,
+                    0,
+                    len(samp),
+                    slots,
+                    counts,
+                    offsets,
+                    group_rows,
+                    none,
+                    none,
+                    none,
+                )
+            )
+        if est / len(samp) > max_hit_fraction:
+            return None
+
+    if unique and info is not None:
+        info["right_unique"] = True
+    n_threads = thread_count()
+    if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
+        return matches(0, n_left)
+    bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
+    spans = [
+        (int(bounds[i]), int(bounds[i + 1]))
+        for i in range(n_threads)
+        if bounds[i] < bounds[i + 1]
+    ]
+    ex = _join_pool()
+    parts = list(ex.map(lambda sp: matches(*sp), spans))
+    return _parallel_concat_pairs(parts, ex)
 
 
 def partitioned_join_gather(
