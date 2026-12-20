@@ -243,7 +243,6 @@ def get_array_bytes(arr: Any) -> int:
 
     Handles NumPy arrays, Arrow arrays, and ChunkedArrays.
     """
-    import numpy as np
     import pyarrow as pa
 
     if isinstance(arr, np.ndarray):
@@ -945,7 +944,6 @@ class SpillManager:
         list of SpillFile
             One spill file per partition.
         """
-        import numpy as np
         import pyarrow as pa
 
         import pandas as pd
@@ -1138,8 +1136,6 @@ class ExternalSorter:
 
     def _flush_run(self, sort_keys: list[str]) -> None:
         """Sort current batch and spill as a run."""
-        import numpy as np
-
         if not self._current_batch:
             return
 
@@ -1164,8 +1160,6 @@ class ExternalSorter:
 
     def _sort_arrays(self, arrays: ArrayDict, sort_keys: list[str]) -> ArrayDict:
         """Sort arrays by keys."""
-        import numpy as np
-
         # Get sort indices using lexsort (sorts by last key first)
         keys_for_sort = [arrays[k] for k in reversed(sort_keys)]
         indices = np.lexsort(keys_for_sort)
@@ -1179,8 +1173,6 @@ class ExternalSorter:
 
         Performs k-way merge of all sorted runs.
         """
-
-        import numpy as np
 
         # Flush any remaining data
         if self._current_batch:

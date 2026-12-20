@@ -416,13 +416,7 @@ class _CompositeJoin:
             if names is None
             else {n: b for n, b in self.col_map.items() if n in names}
         )
-        from pandas.lazy.physical.late import (
-            _LATE_MIN_ROWS,
-            LateColumn,
-            late_source,
-            raw_items,
-            with_late,
-        )
+        from pandas.lazy.physical.late import _LATE_MIN_ROWS, LateColumn, late_source
 
         out: ArrayDict = {}
         jobs = []
@@ -920,8 +914,6 @@ class PhysicalHashJoin(PhysicalPlan):
 
     def _reorder_columns(self, result: ArrayDict) -> ArrayDict:
         """Reorder result columns to match schema order."""
-        from pandas.lazy.physical.late import with_late
-
         schema_cols = self.schema.names
         raw = dict.__getitem__  # late columns stay late
         # Filter to only columns that exist in result
@@ -2146,7 +2138,6 @@ class PhysicalJoinChain(PhysicalPlan):
 
     def _apply_prefilter(self, comp: _CompositeJoin) -> None:
         from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.backends.convert import selection_to_numpy
         from pandas.lazy.optimize.utils import get_referenced_columns
 
         names = get_referenced_columns(self.prefilter)

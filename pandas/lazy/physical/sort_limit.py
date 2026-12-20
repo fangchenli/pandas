@@ -620,8 +620,6 @@ def _topk_with_late(node, input_arrays, context) -> ArrayDict:
     kept = node._topk_rows(plain, context)
     rows = kept.pop(_LATE_ROWS)
     if not isinstance(rows, np.ndarray):
-        from pandas.lazy.backends.convert import selection_to_numpy
-
         rows = selection_to_numpy(rows)
     out = {
         name: late[name].take(rows) if name in late else kept[name]

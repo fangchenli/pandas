@@ -675,8 +675,6 @@ class ArrayEvaluator:
         """Cast array to target dtype."""
         if is_arrow_backed(arr):
             # Arrow casting
-            import pyarrow as pa
-
             pa_type = self._dtype_to_arrow(target_dtype)
             if isinstance(arr, pa.ChunkedArray):
                 return arr.cast(pa_type)
@@ -687,9 +685,6 @@ class ArrayEvaluator:
 
     def _dtype_to_arrow(self, dtype):
         """Convert pandas/numpy dtype to Arrow type."""
-        import numpy as np
-        import pyarrow as pa
-
         dtype_str = str(dtype)
         mapping = {
             "int64": pa.int64(),
@@ -720,8 +715,6 @@ class ArrayEvaluator:
 
     def _evaluate_datetime(self, func: str, arr: ArrayLike) -> ArrayLike:
         """Evaluate datetime accessor operations."""
-        import pyarrow.compute as pc
-
         component = func[3:]  # Remove "dt_" prefix
 
         if is_arrow_backed(arr):
@@ -791,8 +784,6 @@ class ArrayEvaluator:
         # Apply cases in reverse order
         for condition, value in evaluated:
             if backend == "arrow":
-                import pyarrow.compute as pc
-
                 # A null condition must fall through to the otherwise branch
                 # (treat null as False), matching pandas when() semantics.
                 condition = selection_to_arrow(condition)
@@ -867,8 +858,6 @@ class ArrayEvaluator:
         position, matching pandas). The previous inline code used plain
         np.cumsum / pc.cumulative_* with NaN-propagation, diverging from pandas.
         """
-        from pandas.lazy.backends import get_kernel
-
         backend = "arrow" if is_arrow_backed(arr) else "numpy"
         kernel = get_kernel(f"cumulative_{agg}", backend)
         if kernel is None:

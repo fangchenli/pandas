@@ -1630,8 +1630,6 @@ def _rebatch_fixed(batches, block_rows: int = 2_000_000):
     shared subquery was computed twice. Fixed block boundaries make the
     summation order a pure function of the row stream.
     """
-    import numpy as np
-
     buf: list = []
     rows = 0
 

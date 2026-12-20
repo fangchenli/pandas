@@ -45,8 +45,6 @@ def _fresh_range_index_fields(data_names) -> dict[str, LazyDtype]:
     eager pandas). The column is named ``"index"`` unless that name is already
     taken by a data column, in which case pandas falls back to ``"level_0"``.
     """
-    import numpy as np
-
     name = "index" if "index" not in data_names else "level_0"
     return {name: LazyDtype("numeric", np.dtype("int64"), None, False)}
 

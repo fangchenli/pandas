@@ -228,12 +228,6 @@ class PhysicalPlanner:
     @staticmethod
     def _find_shared_subplans(plan: LogicalPlan) -> set[int]:
         """ids of non-source logical nodes referenced by 2+ parents."""
-        from pandas.lazy.plan import (
-            CSVSource,
-            DataFrameSource,
-            ParquetSource,
-        )
-
         counts: dict[int, int] = {}
 
         def walk(node) -> None:
@@ -1078,12 +1072,8 @@ def execute_physical_plan(
 def _mark_chain_prefilters(plan) -> None:
     """Hand a fused pipeline's leading row-wise filter to the join chain
     right below it (``PhysicalJoinChain.prefilter``)."""
-    import dataclasses
-
     from pandas.lazy.engine.parallel import _expr_is_morsel_safe
     from pandas.lazy.optimize.utils import get_referenced_columns
-    from pandas.lazy.physical.fused import PhysicalFusedPipeline
-    from pandas.lazy.physical.join import PhysicalJoinChain
 
     seen: set[int] = set()
     stack = [plan]
@@ -1120,14 +1110,7 @@ def _mark_chain_outputs(plan) -> None:
     Applies under a ``PhysicalProject``, or a fused pipeline whose
     operations reach a projection (filters before it add their columns);
     any other consumer keeps every column."""
-    import dataclasses
-
     from pandas.lazy.optimize.utils import get_referenced_columns
-    from pandas.lazy.physical.base import PhysicalMaterialize
-    from pandas.lazy.physical.fused import PhysicalFusedPipeline
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
-    from pandas.lazy.physical.join import PhysicalJoinChain
-    from pandas.lazy.physical.project_filter import PhysicalProject
 
     seen: set[int] = set()
     stack = [plan]
@@ -1188,12 +1171,6 @@ def _mark_deferred_key_gathers(plan) -> None:
     whose project (if any) passes those keys through unchanged, the chain leaves
     them ungathered and the aggregate takes them at each group's first row
     (q10: six customer/nation strings for 37k groups, not 115k rows)."""
-    import dataclasses
-
-    from pandas.lazy.physical.base import PhysicalMaterialize
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
-    from pandas.lazy.physical.join import PhysicalJoinChain
-    from pandas.lazy.physical.project_filter import PhysicalProject
     from pandas.lazy.optimize.utils import get_referenced_columns
     from pandas.lazy.types import Schema
 
@@ -1256,13 +1233,7 @@ def _mark_coded_key_gathers(plan) -> None:
     ``PhysicalHashAggregate.coded_keys``. Whether a column is actually
     coded is decided at run time (a string gathered for many more rows
     than its base has)."""
-    from pandas.lazy.ir import Alias
     from pandas.lazy.optimize.utils import get_referenced_columns
-    from pandas.lazy.physical.base import PhysicalMaterialize
-    from pandas.lazy.physical.fused import PhysicalFusedPipeline
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
-    from pandas.lazy.physical.join import PhysicalJoinChain
-    from pandas.lazy.physical.project_filter import PhysicalProject
 
     def source_of(name: str, exprs) -> str | None:
         """The input column ``name`` passes through from, if no other
@@ -1348,10 +1319,7 @@ def _mark_chain_projections(plan) -> None:
     (``PhysicalJoinChain.projection``), so a chain run as morsel pipelines
     can compute them inside its morsels. Runs after every other pass that
     rewrites a chain or its consumer."""
-    import dataclasses
-
     from pandas.lazy.engine.morsel.project import projection_levels
-    from pandas.lazy.physical.join import PhysicalJoinChain
 
     seen: set[int] = set()
     stack = [plan]
@@ -1374,12 +1342,7 @@ def _mark_chain_partials(plan) -> None:
     is read only by a grouped aggregate made of sums to reduce its morsels
     for that aggregate (``PhysicalJoinChain.partial``). Runs after
     ``_mark_chain_projections``."""
-    import dataclasses
-
     from pandas.lazy.engine.morsel.project import partial_sums
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
-    from pandas.lazy.physical.join import PhysicalJoinChain
-    from pandas.lazy.physical.base import PhysicalMaterialize
 
     parents: dict[int, int] = {}
     nodes = []
@@ -1421,9 +1384,7 @@ def _can_select_for_chain(fused) -> bool:
     """Filters, then at most a projection of plain columns under their own
     names: the output is the input's columns at the rows kept. Every filter
     after the first must be row-wise, since it is evaluated on all rows."""
-    from pandas.lazy.expr import extract_output_name
     from pandas.lazy.expr_props import is_row_wise
-    from pandas.lazy.ir import FieldRef
 
     ops = fused.operations
     if not ops or ops[0].op_type != "filter" or fused.defer_selection:
@@ -1455,8 +1416,6 @@ def _mark_shared_selection(inner) -> None:
     (``shared_selection``): a join chain or an aggregate over a sorted key
     reads the columns in place, and ``PhysicalCachedSubplan.execute``
     gathers them once for any other consumer."""
-    from pandas.lazy.physical.fused import PhysicalFusedPipeline
-
     if (
         _SHARED_SELECTION
         and isinstance(inner, PhysicalFusedPipeline)
@@ -1472,13 +1431,6 @@ def _mark_chain_selections(plan) -> None:
     rows instead of gathered columns (``chain_selection``): the chain
     gathers the join key only and each payload column once, after the
     joins."""
-    from pandas.lazy.physical.base import PhysicalMaterialize
-    from pandas.lazy.physical.fused import (
-        PhysicalFusedJoinAgg,
-        PhysicalFusedPipeline,
-    )
-    from pandas.lazy.physical.join import PhysicalJoinChain
-
     seen: set[int] = set()
     stack = [plan]
     while stack:
@@ -1544,10 +1496,6 @@ def _mark_deferred_selections(plan) -> None:
     ``HashAggregate <- Materialize <- FusedPipeline`` whose pipeline filters
     and has no limit. The aggregate's coded group-by drops unselected rows
     itself (and any other path gathers them first)."""
-    from pandas.lazy.physical.base import PhysicalMaterialize
-    from pandas.lazy.physical.fused import PhysicalFusedPipeline
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
-
     seen: set[int] = set()
     stack = [plan]
     while stack:
