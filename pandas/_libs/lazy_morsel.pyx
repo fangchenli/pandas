@@ -373,6 +373,101 @@ def member_table(list pieces, Py_ssize_t max_slots):
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def pieces_bounds(list pieces):
+    """``(min, max)`` over the keys in ``pieces`` (contiguous int64 arrays,
+    at least one key in all), read in one call without the GIL."""
+    cdef Py_ssize_t n_pieces = len(pieces)
+    cdef Py_ssize_t p, i
+    cdef const int64_t[::1] view
+    cdef const int64_t* keys
+    cdef const int64_t** starts
+    cdef Py_ssize_t* lengths
+    cdef int64_t kmin = INT64_MAX, kmax = INT64_MIN, v
+    starts = <const int64_t**>malloc(n_pieces * sizeof(void*))
+    lengths = <Py_ssize_t*>malloc(n_pieces * sizeof(Py_ssize_t))
+    if starts == NULL or lengths == NULL:
+        free(starts)
+        free(lengths)
+        raise MemoryError
+    try:
+        for p in range(n_pieces):
+            view = pieces[p]
+            lengths[p] = view.shape[0]
+            starts[p] = &view[0] if view.shape[0] else NULL
+        with nogil:
+            for p in range(n_pieces):
+                keys = starts[p]
+                for i in range(lengths[p]):
+                    v = keys[i]
+                    if v < kmin:
+                        kmin = v
+                    if v > kmax:
+                        kmax = v
+    finally:
+        free(starts)
+        free(lengths)
+    if kmax < kmin:
+        raise ValueError("no keys")
+    return kmin, kmax
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def member_pieces_range(
+    list pieces,
+    int64_t kmin,
+    int64_t lo,
+    int64_t hi,
+    uint8_t[::1] table,
+):
+    """``member_build_range`` over the keys of every array in ``pieces``:
+    clear slots ``[lo, hi)`` of ``table`` and mark the keys that fall in
+    them, in one call without the GIL. Threads on disjoint slot ranges
+    share ``table``. Returns True on a repeated key."""
+    cdef Py_ssize_t n_pieces = len(pieces)
+    cdef Py_ssize_t p, i, n
+    cdef const int64_t[::1] view
+    cdef const int64_t* keys
+    cdef const int64_t** starts
+    cdef Py_ssize_t* lengths
+    cdef uint64_t k
+    cdef uint64_t width = <uint64_t>(hi - lo)
+    cdef int64_t off = kmin + lo
+    cdef uint8_t dup = 0
+    cdef uint8_t* slots
+    if lo < 0 or hi > table.shape[0] or lo > hi:
+        raise ValueError("slot range outside the table")
+    starts = <const int64_t**>malloc(n_pieces * sizeof(void*))
+    lengths = <Py_ssize_t*>malloc(n_pieces * sizeof(Py_ssize_t))
+    if starts == NULL or lengths == NULL:
+        free(starts)
+        free(lengths)
+        raise MemoryError
+    try:
+        for p in range(n_pieces):
+            view = pieces[p]
+            lengths[p] = view.shape[0]
+            starts[p] = &view[0] if view.shape[0] else NULL
+        if width:
+            slots = &table[0] + lo
+            with nogil:
+                memset(slots, 0, <size_t>width)
+                for p in range(n_pieces):
+                    keys = starts[p]
+                    n = lengths[p]
+                    for i in range(n):
+                        k = <uint64_t>(keys[i] - off)
+                        if k < width:
+                            dup |= slots[k]
+                            slots[k] = 1
+    finally:
+        free(starts)
+        free(lengths)
+    return bool(dup)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def probe_member(
     const int64_t[::1] keys,
     const Py_ssize_t[::1] sel,

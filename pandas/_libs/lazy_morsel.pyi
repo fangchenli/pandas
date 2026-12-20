@@ -134,6 +134,16 @@ def member_table(
     pieces: list[np.ndarray],  # const int64_t[::1] each
     max_slots: int,
 ) -> tuple[np.ndarray, int] | None: ...
+def pieces_bounds(
+    pieces: list[np.ndarray],  # const int64_t[::1] each
+) -> tuple[int, int]: ...
+def member_pieces_range(
+    pieces: list[np.ndarray],  # const int64_t[::1] each
+    kmin: int,
+    lo: int,
+    hi: int,
+    table: np.ndarray,  # uint8_t[::1]
+) -> bool: ...
 def _set_simd(enable: bool) -> None: ...
 def slot_mins(
     comp: np.ndarray,

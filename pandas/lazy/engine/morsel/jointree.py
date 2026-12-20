@@ -255,6 +255,9 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
     return not any(dups)
 
 
+# Membership tables over this many keys are built across the workers.
+_PARALLEL_MEMBER_MIN_KEYS = 500_000
+
 # Sparse builds of this many keys are shared by the workers.
 _PARALLEL_SPARSE_MIN_KEYS = 50_000
 
@@ -597,10 +600,32 @@ class Lookup:
             nj._DENSE_JOIN_MAX_SLOTS,
             max(_DENSE_MIN_SLOTS, nj._DENSE_JOIN_SLOTS_PER_ROW * n),
         )
-        built = lm.member_table(pieces, limit)
-        if built is None:
-            return None
-        table, kmin = built
+        threads = worker_count()
+        if n >= _PARALLEL_MEMBER_MIN_KEYS and threads > 1:
+            # a long table is cleared and marked by slot range across the
+            # workers (q21 at SF-10: 7.3M order keys over a 60M span took
+            # 20 ms on one thread)
+            kmin, kmax = lm.pieces_bounds(pieces)
+            span = kmax - kmin + 1
+            if span > limit:
+                return None
+            table = np.empty(span, dtype=np.uint8)
+            bounds = np.linspace(0, span, threads + 1).astype(np.int64)
+            dups = _run_tasks(
+                [
+                    lambda i=i: lm.member_pieces_range(
+                        pieces, kmin, int(bounds[i]), int(bounds[i + 1]), table
+                    )
+                    for i in range(threads)
+                ]
+            )
+            if any(dups):
+                return None
+        else:
+            built = lm.member_table(pieces, limit)
+            if built is None:
+                return None
+            table, kmin = built
         self = cls.__new__(cls)
         self.n = n
         self.kind = "member"
