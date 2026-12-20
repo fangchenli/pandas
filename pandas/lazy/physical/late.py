@@ -168,12 +168,6 @@ def raw_items(arrays):
     return arrays.items()
 
 
-def raw_values(arrays):
-    """``arrays.values()`` without gathering late columns (a ``LateColumn``
-    has a length)."""
-    return dict.values(arrays)
-
-
 def n_rows(arrays) -> int:
     """Row count of an ``ArrayDict`` without gathering anything."""
     for arr in dict.values(arrays):

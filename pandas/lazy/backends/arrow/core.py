@@ -1009,24 +1009,6 @@ def arrow_unique(arr: PyArrowArray) -> PyArrowArray:
     return pc.unique(arr)
 
 
-@register_kernel("dictionary_encode", "arrow")
-def arrow_dictionary_encode(arr: PyArrowArray) -> PyArrowArray:
-    """
-    Dictionary-encode an array (useful for deduplication).
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        Input array.
-
-    Returns
-    -------
-    PyArrowArray
-        Dictionary-encoded array.
-    """
-    return pc.dictionary_encode(arr)
-
-
 # =============================================================================
 # Set Membership Operations
 # =============================================================================
@@ -1053,29 +1035,6 @@ def arrow_is_in(
         Boolean array indicating membership.
     """
     return pc.is_in(arr, value_set)
-
-
-@register_kernel("index_in", "arrow")
-def arrow_index_in(
-    arr: PyArrowArray,
-    value_set: PyArrowArray,
-) -> PyArrowArray:
-    """
-    Return the index of each element in value_set, or null if not found.
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        Input array.
-    value_set : PyArrowArray
-        Set of values to find indices for.
-
-    Returns
-    -------
-    PyArrowArray
-        Index of each element in value_set, or null.
-    """
-    return pc.index_in(arr, value_set)
 
 
 # =============================================================================
@@ -1165,38 +1124,6 @@ def arrow_select_k_unstable(
         order = sort_keys[0][1]
     indices = pc.array_sort_indices(arr, order=order)
     return indices[:k]
-
-
-# =============================================================================
-# Cast/Type Conversion Operations
-# =============================================================================
-
-
-@register_kernel("cast", "arrow")
-def arrow_cast(
-    arr: PyArrowArray,
-    target_type: pa.DataType,
-    *,
-    safe: bool = True,
-) -> PyArrowArray:
-    """
-    Cast array to a different type.
-
-    Parameters
-    ----------
-    arr : PyArrowArray
-        Input array.
-    target_type : pa.DataType
-        Target Arrow data type.
-    safe : bool, default True
-        If True, check for overflows and invalid casts.
-
-    Returns
-    -------
-    PyArrowArray
-        Cast array.
-    """
-    return pc.cast(arr, target_type, safe=safe)
 
 
 # =============================================================================

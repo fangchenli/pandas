@@ -1098,33 +1098,6 @@ def numpy_dense_rank(arr: np.ndarray) -> np.ndarray:
     return numpy_rank(arr, method="dense")
 
 
-@register_kernel("argpartition", "numpy")
-def numpy_argpartition(
-    arr: np.ndarray,
-    k: int,
-) -> np.ndarray:
-    """
-    Return indices of k smallest elements (unordered).
-
-    Useful for TopK operations - faster than full sort.
-
-    Parameters
-    ----------
-    arr : np.ndarray
-        Input array.
-    k : int
-        Number of elements.
-
-    Returns
-    -------
-    np.ndarray
-        Indices of k smallest elements (not sorted).
-    """
-    if k >= len(arr):
-        return np.arange(len(arr))
-    return np.argpartition(arr, k)[:k]
-
-
 @register_kernel("select_k_unstable", "numpy")
 def numpy_select_k(
     arr: np.ndarray,
@@ -1167,39 +1140,6 @@ def numpy_select_k(
     ties = np.flatnonzero(arr == boundary)[: k - len(better)]
     selected = np.sort(np.concatenate([better, ties]))
     return selected[_stable_order(arr[selected], descending)]
-
-
-# =============================================================================
-# Cast/Type Conversion Operations
-# =============================================================================
-
-
-@register_kernel("cast", "numpy")
-def numpy_cast(
-    arr: np.ndarray,
-    target_type: np.dtype,
-    *,
-    safe: bool = True,
-) -> np.ndarray:
-    """
-    Cast array to a different type.
-
-    Parameters
-    ----------
-    arr : np.ndarray
-        Input array.
-    target_type : np.dtype
-        Target NumPy data type.
-    safe : bool, default True
-        If True, use safe casting mode.
-
-    Returns
-    -------
-    np.ndarray
-        Cast array.
-    """
-    casting = "safe" if safe else "unsafe"
-    return arr.astype(target_type, casting=casting, copy=True)
 
 
 # =============================================================================

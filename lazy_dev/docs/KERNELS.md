@@ -12,7 +12,7 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 | `PhysicalParquetScan` | PyArrow Parquet | N/A | Lazy Parquet with pushdown |
 | `PhysicalFilter` | Arrow/NumPy kernel | pandas DataFrame | Uses `filter` kernel |
 | `PhysicalProject` | Arrow/NumPy kernel | pandas Evaluator | Expression evaluation |
-| `PhysicalHashAggregate` | Arrow/NumPy kernel | pandas groupby | Uses `groupby_*` kernels |
+| `PhysicalHashAggregate` | Cython group-by kernels / Arrow `group_by` | pandas groupby | See `physical/groupby.py`; the Arrow path uses the `group_by` kernel |
 | `PhysicalSort` | Cython radix argsort / radix lexsort | `np.lexsort` | Numeric keys via `pandas._libs.lazy_radix` (single-key parallel radix, multi-key + factorized-string lexsort); Arrow/`np.lexsort` fallback |
 | `PhysicalTopK` | Arrow/NumPy kernel | Full sort | Uses `select_k_unstable` kernel |
 | `PhysicalLimit` | Direct slicing | N/A | No kernel needed |
@@ -98,18 +98,10 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 
 ### GroupBy Aggregations
 
-| Kernel | NumPy | Arrow | Performance Notes |
-|--------|-------|-------|-------------------|
-| `groupby_sum` | `np.bincount` | `pa.Table.group_by` | Arrow faster for many groups |
-| `groupby_mean` | bincount + divide | `pa.Table.group_by` | Arrow faster |
-| `groupby_min` | `np.minimum.at` | `pa.Table.group_by` | Equivalent |
-| `groupby_max` | `np.maximum.at` | `pa.Table.group_by` | Equivalent |
-| `groupby_count` | `np.bincount` | `pa.Table.group_by` | Equivalent |
-| `groupby_std` | Two-pass algorithm | `pa.Table.group_by` | Equivalent |
-| `groupby_var` | Two-pass algorithm | `pa.Table.group_by` | Equivalent |
-| `groupby_median` | pandas grouped median | *(no Arrow kernel)* | Exact; forces the NumPy path (Arrow has only approximate t-digest) |
-| `groupby_first` | Index-based | `pa.Table.group_by` | Equivalent |
-| `groupby_last` | Index-based | `pa.Table.group_by` | Equivalent |
+Grouped aggregation has no per-function kernels: `PhysicalHashAggregate`
+(`physical/groupby.py`) picks a coded, direct-address, sorted-key or fused
+Cython path, or the Arrow `group_by` kernel. The `groupby_*` and
+`hash_aggregate` kernels of earlier versions were unreachable and are gone.
 
 ### Rolling Window Operations
 
@@ -152,10 +144,6 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 | Kernel | NumPy | Arrow | Performance Notes |
 |--------|-------|-------|-------------------|
 | `hash_join` | Factorize-based | `pa.Table.join` | Fallback only — the primary in-memory path is `pd.merge` (see below) |
-| `inner_join` | Via hash_join | Via hash_join | Equivalent |
-| `left_join` | Via hash_join | Via hash_join | Equivalent |
-| `right_join` | Via hash_join | Via hash_join | Equivalent |
-| `outer_join` | Via hash_join | Via hash_join | Equivalent |
 | `semi_join` | N/A | `pa.Table.join` | **Arrow only** |
 | `anti_join` | N/A | `pa.Table.join` | **Arrow only** |
 | `cross_join` | DataFrame fallback | DataFrame fallback | Always uses pandas |
