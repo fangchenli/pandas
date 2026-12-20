@@ -41,6 +41,8 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
 
 ## Notes
 
+- SF-10 and 16-thread results from a larger machine are in
+  `TPCH_ENGINES_SF10.md`.
 - Data: `tpchgen-cli parquet -s 1` (SF-1). DuckDB and GooseDB run the
   standard TPC-H SQL in `tpch_sql/`; lazy pandas and Polars run the
   hand translations in `bench_tpch.py`.
