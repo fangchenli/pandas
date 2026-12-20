@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
 )
 
@@ -731,7 +732,7 @@ class LazyDataFrame:
         new_plan = Filter(self._plan, predicate)
         return LazyDataFrame(new_plan, self._schema)
 
-    def fill_null(self, value) -> LazyDataFrame:
+    def fill_null(self, value: Any) -> LazyDataFrame:
         """
         Fill null values in every column with ``value``.
 
@@ -748,7 +749,7 @@ class LazyDataFrame:
         new_plan = Project(self._plan, exprs)
         return LazyDataFrame(new_plan, new_plan.resolve_schema())
 
-    def cast(self, dtypes: dict) -> LazyDataFrame:
+    def cast(self, dtypes: dict[Any, Any]) -> LazyDataFrame:
         """
         Cast columns to new dtypes.
 
@@ -773,7 +774,7 @@ class LazyDataFrame:
         new_plan = Project(self._plan, exprs)
         return LazyDataFrame(new_plan, new_plan.resolve_schema())
 
-    def pipe(self, func, *args, **kwargs):
+    def pipe(self, func: Any, *args: Any, **kwargs: Any) -> Any:
         """
         Apply ``func(self, *args, **kwargs)`` — functional chaining.
 
@@ -1609,8 +1610,8 @@ class LazyDataFrame:
         """JSON format explain output for programmatic use."""
         plan, plan_type = self._get_plan_for_explain(optimized)
 
-        def plan_to_dict(plan_node: LogicalPlan) -> dict:
-            node_dict: dict = {
+        def plan_to_dict(plan_node: LogicalPlan) -> dict[Any, Any]:
+            node_dict: dict[Any, Any] = {
                 "type": type(plan_node).__name__,
             }
 
@@ -1687,7 +1688,7 @@ class LazyDataFrame:
         lines.append("  [BREAKER] = pipeline breaker (materializes input)")
         lines.append("-" * 40)
 
-        def format_node(node, indent: int = 0) -> None:
+        def format_node(node: Any, indent: int = 0) -> None:
             prefix = "  " * indent
 
             # Build node description
@@ -1754,7 +1755,7 @@ class LazyDataFrame:
 
         return _get_parquet_row_group_stats(source.path)
 
-    def _find_source_node(self, plan: LogicalPlan):
+    def _find_source_node(self, plan: LogicalPlan) -> Any:
         """Recursively find the source node in the plan tree."""
 
         if isinstance(plan, ParquetSource):
@@ -1785,7 +1786,7 @@ def _get_parquet_row_group_stats(path: str) -> DataFrame:
     """
     from pandas import DataFrame as PdDataFrame
 
-    records: list[dict] = []
+    records: list[dict[Any, Any]] = []
 
     # Resolve glob patterns
     if "*" in path or "?" in path:
@@ -1844,7 +1845,7 @@ def _plan_has_file_source(plan: LogicalPlan) -> bool:
     return any(_plan_has_file_source(child) for child in plan.children())
 
 
-def _is_trivial_agg(ir) -> bool:
+def _is_trivial_agg(ir: Any) -> bool:
     """True if ``ir`` is an aggregate over bare column refs (optionally aliased).
 
     These need no rewrite - the Aggregate node handles them directly. Anything
@@ -1860,7 +1861,7 @@ def _is_trivial_agg(ir) -> bool:
     )
 
 
-def _expr_contains_aggregate(ir) -> bool:
+def _expr_contains_aggregate(ir: Any) -> bool:
     """True if any aggregate call appears anywhere in the expression tree."""
     if isinstance(ir, Call):
         if ir.is_aggregate:
@@ -1871,7 +1872,7 @@ def _expr_contains_aggregate(ir) -> bool:
     return False
 
 
-def _extract_agg_leaves(ir, counter, leaves, pre):
+def _extract_agg_leaves(ir: Any, counter: Any, leaves: Any, pre: Any) -> Any:
     """Replace each aggregate-call subtree with a FieldRef to a temp column.
 
     Returns the rewritten (aggregate-free) expression. ``leaves`` collects
@@ -1930,7 +1931,7 @@ class LazyGroupBy:
         self._group_by = group_by
         self._schema = schema
 
-    def _materialize_computed_keys(self):
+    def _materialize_computed_keys(self) -> Any:
         """Return ``(base_plan, group_by, schema)`` with any computed group key
         projected into a real column so both engines can group by name.
 
@@ -2266,7 +2267,7 @@ def _evaluate_limit(df: DataFrame, plan: Limit) -> DataFrame:
         return df.head(plan.n)
 
 
-def _evaluate_distinct(df: DataFrame, plan) -> DataFrame:
+def _evaluate_distinct(df: DataFrame, plan: Any) -> DataFrame:
     """
     Evaluate a Distinct plan node.
 
@@ -2286,7 +2287,7 @@ def _evaluate_distinct(df: DataFrame, plan) -> DataFrame:
     return df.drop_duplicates(subset=subset)
 
 
-def _evaluate_topk(df: DataFrame, plan) -> DataFrame:
+def _evaluate_topk(df: DataFrame, plan: Any) -> DataFrame:
     """
     Evaluate a TopK plan node.
 
@@ -2356,7 +2357,7 @@ def _evaluate_topk(df: DataFrame, plan) -> DataFrame:
 
 
 def _evaluate_join(
-    left_df: DataFrame, right_df: DataFrame, plan, *, preserve_index: bool = False
+    left_df: DataFrame, right_df: DataFrame, plan: Any, *, preserve_index: bool = False
 ) -> DataFrame:
     """
     Evaluate a Join plan node.
@@ -2379,7 +2380,7 @@ def _evaluate_join(
         The joined result.
     """
     index_cols: list[str] = []
-    index_names: list = []
+    index_names: list[Any] = []
     if preserve_index:
         # pd.merge discards the index, so carry the left index through
         # the merge as temporary columns and restore it afterwards.

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import itertools
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pandas.lazy.cost import get_morsel_size
 from pandas.lazy.ir import (
@@ -73,12 +73,12 @@ MAX_WORKERS = _cost.MAX_WORKERS
 ORDER_SENSITIVE_FUNCTIONS = _expr_props.ORDER_SENSITIVE_FUNCTIONS
 
 
-def _expr_is_morsel_safe(ir) -> bool:
+def _expr_is_morsel_safe(ir: Any) -> bool:
     """True if an expression IR is row-wise (safe to apply per morsel)."""
     return _expr_props.is_row_wise(ir)
 
 
-def _op_is_morsel_safe(op) -> bool:
+def _op_is_morsel_safe(op: Any) -> bool:
     if isinstance(op, PhysicalFilter):
         return _expr_is_morsel_safe(op.predicate._ir)
     if isinstance(op, PhysicalProject):
@@ -119,7 +119,7 @@ def _op_is_morsel_safe(op) -> bool:
 _COMPUTE_BOUND_PREFIXES: tuple[str, ...] = ()
 
 
-def _expr_has_compute_bound(ir) -> bool:
+def _expr_has_compute_bound(ir: Any) -> bool:
     if (
         _COMPUTE_BOUND_PREFIXES
         and isinstance(ir, Call)
@@ -130,7 +130,7 @@ def _expr_has_compute_bound(ir) -> bool:
     return any(_expr_has_compute_bound(c) for c in children)
 
 
-def _morsel_operators(pipeline: Pipeline) -> list:
+def _morsel_operators(pipeline: Pipeline) -> list[Any]:
     """The operators to run per morsel.
 
     A *trailing* ``PhysicalMaterialize`` is transparent to morsel
@@ -196,7 +196,7 @@ def pipeline_is_morsel_parallel(pipeline: Pipeline) -> bool:
     return _chain_has_compute_bound(pipeline)
 
 
-def compile_chain(pipeline: Pipeline):
+def compile_chain(pipeline: Pipeline) -> Any:
     """Compile the operator chain into lean per-morsel appliers, once.
 
     Each applier is the node's existing arrays-level core method
@@ -223,7 +223,7 @@ def _slice_arrays(arrays: ArrayDict, start: int, end: int) -> ArrayDict:
     return {name: arr[start:end] for name, arr in arrays.items()}
 
 
-def _concat_column(parts: list):
+def _concat_column(parts: list[Any]) -> Any:
     """Concatenate one column's morsel results, storage-preserving."""
     from pandas.lazy.backends.convert import concat_parts
 
@@ -247,7 +247,7 @@ def run_morsel_parallel(
     context: ExecutionContext,
     n_rows: int,
     return_batches: bool = False,
-):
+) -> Any:
     """Run the pipeline's operator chain morsel-parallel over ``arrays``.
 
     Workers self-dispatch: each claims the next morsel index from a

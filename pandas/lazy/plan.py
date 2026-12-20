@@ -10,7 +10,7 @@ from __future__ import annotations
 import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -45,7 +45,7 @@ from pandas.lazy.types import (
 )
 
 
-def _fresh_range_index_fields(data_names) -> dict[str, LazyDtype]:
+def _fresh_range_index_fields(data_names: Any) -> dict[str, LazyDtype]:
     """Index metadata for an operator that emits a fresh default RangeIndex.
 
     Aggregate and Join produce a brand-new positional index, which a later
@@ -71,7 +71,7 @@ def _unify_concat_dtypes(dtypes: list[LazyDtype]) -> LazyDtype:
     first = dtypes[0]
     nullable = any(d.nullable for d in dtypes)
 
-    def _npdt(d: LazyDtype):
+    def _npdt(d: LazyDtype) -> Any:
         # ``numpy_dtype`` may be a numpy scalar *type* (from Arrow's
         # to_pandas_dtype) rather than a np.dtype; normalize it.
         return np.dtype(d.numpy_dtype) if d.numpy_dtype is not None else None
@@ -178,7 +178,7 @@ class LogicalPlan:
         # Default: unknown
         return None
 
-    def column_statistics(self, name: str):
+    def column_statistics(self, name: str) -> Any:
         """Best-effort `ColumnStats` for a source column, or None.
 
         Sources compute statistics (sampled for in-memory frames, metadata for
@@ -202,10 +202,10 @@ class LogicalPlan:
 # and is recomputed when either changes. An in-place value edit is not
 # detected, which is acceptable because the statistics only feed cardinality
 # estimates (plan choice), never results.
-_FRAME_STATS: dict[int, tuple[weakref.ref, dict]] = {}
+_FRAME_STATS: dict[int, tuple[weakref.ref[Any], dict[Any, Any]]] = {}
 
 
-def _frame_column_stats(df: DataFrame, name):
+def _frame_column_stats(df: DataFrame, name: Any) -> Any:
     from pandas.lazy.optimize.cardinality import compute_column_stats
 
     key = id(df)
@@ -273,7 +273,7 @@ class DataFrameSource(LogicalPlan):
     def _estimate_row_count_impl(self) -> int | None:
         return len(self.df)
 
-    def column_statistics(self, name: str):
+    def column_statistics(self, name: str) -> Any:
         if name not in self.df.columns:
             return None
         if name not in self._stats_cache:
@@ -286,7 +286,7 @@ class DataFrameSource(LogicalPlan):
 
 
 def _eager_scan_schema(
-    arrow_schema, dtype_backend, null_columns: frozenset[str] = frozenset()
+    arrow_schema: Any, dtype_backend: Any, null_columns: frozenset[str] = frozenset()
 ) -> Schema:
     """The lazy schema of a file scan: the dtypes eager pandas would read.
 
@@ -311,7 +311,7 @@ def _eager_scan_schema(
     return Schema(fields)
 
 
-def _parquet_null_columns(files) -> frozenset[str]:
+def _parquet_null_columns(files: Any) -> frozenset[str]:
     """Columns with a null in any row group, from Parquet footer statistics
     (no data is read). A column without statistics is not included."""
     names: set[str] = set()
@@ -453,7 +453,7 @@ class ParquetSource(LogicalPlan):
         except Exception:
             return None
 
-    def column_statistics(self, name: str):
+    def column_statistics(self, name: str) -> Any:
         """`ColumnStats` from Parquet row-group metadata, or None.
 
         Min/max and null counts are aggregated across all row groups (and
@@ -467,7 +467,7 @@ class ParquetSource(LogicalPlan):
             object.__setattr__(self, "_col_stats_cache", cache)
         return cache.get(name)
 
-    def _read_column_statistics(self) -> dict:
+    def _read_column_statistics(self) -> dict[Any, Any]:
         from pandas.lazy.optimize.cardinality import ColumnStats
 
         path = self.path
@@ -480,7 +480,7 @@ class ParquetSource(LogicalPlan):
 
         # Per column: running min/max (numeric only), summed null_count, and
         # flags for whether every chunk supplied each statistic.
-        acc: dict[str, dict] = {}
+        acc: dict[str, dict[Any, Any]] = {}
         total_rows = 0
         try:
             for fp in files:
@@ -747,7 +747,7 @@ class Project(LogicalPlan):
         # Projection doesn't change row count
         return self.input.estimate_row_count()
 
-    def column_statistics(self, name: str):
+    def column_statistics(self, name: str) -> Any:
         # A column reaches the output unchanged only if it is projected by a
         # plain column reference; computed columns have an unknown
         # distribution. Delegate pass-throughs to the input.
@@ -884,7 +884,7 @@ class Aggregate(LogicalPlan):
         # Fallback heuristic: cardinality reduces by ~sqrt(n).
         return max(1, min(input_count, int(math.sqrt(input_count) * 10)))
 
-    def column_statistics(self, name: str):
+    def column_statistics(self, name: str) -> None:
         # Output columns are group keys and aggregates whose distributions
         # differ from the input; do not propagate stats.
         return None

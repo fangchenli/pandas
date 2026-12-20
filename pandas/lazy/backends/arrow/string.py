@@ -5,6 +5,7 @@ This module contains additional string operations beyond the core.
 """
 
 from typing import Any
+
 import pyarrow as pa
 import pyarrow.compute as pc
 

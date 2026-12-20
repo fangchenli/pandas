@@ -13,6 +13,8 @@ This module contains basic operations:
 - If-else / case-when operations
 """
 
+from typing import Any
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -107,7 +109,7 @@ def _literal_chain(pattern: str) -> list[bytes] | None:
     return [p.encode("utf-8") for p in pieces]
 
 
-def _string_buffers(ch):
+def _string_buffers(ch: Any) -> Any:
     """(int64 offsets, uint8 data) of a string / large_string chunk."""
     n = len(ch)
     bufs = ch.buffers()
@@ -128,7 +130,7 @@ def _string_buffers(ch):
     return offsets, data
 
 
-def _string_chunks(arr):
+def _string_chunks(arr: Any) -> Any:
     """The chunks of a plain string array, or None."""
     chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
     if not all(
@@ -138,7 +140,7 @@ def _string_chunks(arr):
     return chunks
 
 
-def _run_rows(kernel, n: int) -> None:
+def _run_rows(kernel: Any, n: int) -> None:
     """``kernel(lo, hi)`` over row ranges of ``0..n``, on the elementwise
     pool when large (not from inside the pool: waiting on it there can
     deadlock)."""
@@ -150,7 +152,7 @@ def _run_rows(kernel, n: int) -> None:
         kernel(0, n)
 
 
-def _bool_result(arr, chunks_out):
+def _bool_result(arr: Any, chunks_out: Any) -> Any:
     if isinstance(arr, pa.ChunkedArray):
         return pa.chunked_array(chunks_out, type=pa.bool_())
     return chunks_out[0]
@@ -161,7 +163,7 @@ def _bool_result(arr, chunks_out):
 _MASKED_STRING_DENSE_DIV = 16
 
 
-def string_literals_mask(arr, literals: list[str], mask: np.ndarray):
+def string_literals_mask(arr: Any, literals: list[str], mask: np.ndarray) -> Any:
     """``mask & (arr equals one of literals)`` as a new NumPy bool mask, for
     a plain string array, reading only the rows ``mask`` still keeps; None
     when the input is not a plain string array. A null string is False (a
@@ -194,7 +196,7 @@ def string_literals_mask(arr, literals: list[str], mask: np.ndarray):
     return out.view(bool)
 
 
-def _contains_literal_chain(arr, pattern: str, literals: list[bytes]):
+def _contains_literal_chain(arr: Any, pattern: str, literals: list[bytes]) -> Any:
     """``match_substring_regex`` for a literal-chain pattern through the
     Cython search (see pandas/_libs/lazy_string.pyx); None when the input is
     not a plain string array."""
@@ -320,7 +322,7 @@ def arrow_is_not_null(arr: PyArrowArray) -> PyArrowArray:
 
 
 @register_kernel("fill_null", "arrow")
-def arrow_fill_null(arr: PyArrowArray, fill_value) -> PyArrowArray:
+def arrow_fill_null(arr: PyArrowArray, fill_value: Any) -> PyArrowArray:
     """Fill null values with a scalar or array."""
     return pc.fill_null(arr, fill_value)
 
@@ -340,11 +342,11 @@ def arrow_coalesce(*arrays: PyArrowArray) -> PyArrowArray:
 _PARALLEL_ELEMENTWISE_MIN_ROWS = 1_000_000
 
 
-def _get_elementwise_pool():
+def _get_elementwise_pool() -> Any:
     return shared_pool("lazy-arrow-elementwise")
 
 
-def parallel_elementwise(func, *operands):
+def parallel_elementwise(func: Any, *operands: Any) -> Any:
     """``func(*operands)`` for an elementwise Arrow kernel, split by rows
     across threads when the array operands are large. Scalars and
     non-Arrow operands are passed to every slice unchanged."""
@@ -362,7 +364,7 @@ def parallel_elementwise(func, *operands):
     n = len(arrays[0])
     step = -(-n // n_threads)
 
-    def run(lo):
+    def run(lo: Any) -> Any:
         return func(
             *(
                 op.slice(lo, step)
@@ -382,7 +384,7 @@ def parallel_elementwise(func, *operands):
 
 
 @register_kernel("isin", "arrow")
-def arrow_isin(arr: PyArrowArray, *, values: list) -> PyArrowArray:
+def arrow_isin(arr: PyArrowArray, *, values: list[Any]) -> PyArrowArray:
     """
     Check if values are contained in a set of values.
 
@@ -410,7 +412,7 @@ def arrow_isin(arr: PyArrowArray, *, values: list) -> PyArrowArray:
 # =============================================================================
 
 
-def _is_string_type(val) -> bool:
+def _is_string_type(val: Any) -> bool:
     """Check if value is a string type (Arrow array, scalar, or Python str)."""
     if isinstance(val, str):
         return True
@@ -421,7 +423,7 @@ def _is_string_type(val) -> bool:
     return False
 
 
-def _get_string_type(val) -> pa.DataType | None:
+def _get_string_type(val: Any) -> pa.DataType | None:
     """Get the string type of a value, or None if not string."""
     if isinstance(val, (pa.Array, pa.ChunkedArray)):
         if pa.types.is_large_string(val.type):
@@ -436,7 +438,7 @@ def _get_string_type(val) -> pa.DataType | None:
     return None
 
 
-def _to_string_scalar(val, target_type: pa.DataType):
+def _to_string_scalar(val: Any, target_type: pa.DataType) -> Any:
     """Convert a value to a string scalar of the target type."""
     if isinstance(val, str):
         return pa.scalar(val, type=target_type)
@@ -506,18 +508,18 @@ def arrow_multiply(
     return pc.multiply(left, right)
 
 
-def _is_int_arrow(x) -> bool:
+def _is_int_arrow(x: Any) -> bool:
     return isinstance(x, (pa.Array, pa.ChunkedArray)) and pa.types.is_integer(x.type)
 
 
-def _both_integer(left, right) -> bool:
-    def _int(x):
+def _both_integer(left: Any, right: Any) -> bool:
+    def _int(x: Any) -> Any:
         return _is_int_arrow(x) or (isinstance(x, int) and not isinstance(x, bool))
 
     return _int(left) and _int(right)
 
 
-def _as_float64(x):
+def _as_float64(x: Any) -> Any:
     return pc.cast(x, pa.float64(), safe=False) if _is_int_arrow(x) else float(x)
 
 
@@ -532,7 +534,7 @@ def arrow_divide(left: PyArrowArray, right: PyArrowArray | float | int) -> PyArr
     return pc.divide(left, right)
 
 
-def _true_floor_quotient(left, right):
+def _true_floor_quotient(left: Any, right: Any) -> Any:
     """floor(left / right) rounded toward -inf (pandas), not toward zero.
 
     pc.divide truncates toward zero for integer operands and pc.floor on an
@@ -592,7 +594,7 @@ def arrow_abs(arr: PyArrowArray) -> PyArrowArray:
 # =============================================================================
 
 
-def _two_valued_operand(*operands) -> bool:
+def _two_valued_operand(*operands: Any) -> bool:
     """Whether a comparison has eager NumPy-bool semantics, by Arrow type.
 
     The fallback when the caller does not pass ``two_valued`` (the dtype
@@ -610,7 +612,13 @@ def _two_valued_operand(*operands) -> bool:
     return False
 
 
-def _compare(func, left, right, missing: bool = False, two_valued: bool | None = None):
+def _compare(
+    func: Any,
+    left: Any,
+    right: Any,
+    missing: bool = False,
+    two_valued: bool | None = None,
+) -> Any:
     result = parallel_elementwise(func, left, right)
     if two_valued is None:
         two_valued = _two_valued_operand(left, right)
@@ -619,7 +627,9 @@ def _compare(func, left, right, missing: bool = False, two_valued: bool | None =
     return result
 
 
-def _order_compare(func, left, right, two_valued: bool | None = None):
+def _order_compare(
+    func: Any, left: Any, right: Any, two_valued: bool | None = None
+) -> Any:
     if any(
         isinstance(getattr(op, "type", None), pa.DataType)
         and pa.types.is_dictionary(op.type)
@@ -734,21 +744,21 @@ def _skipna(arr: PyArrowArray) -> PyArrowArray:
 
 
 @register_kernel("sum", "arrow")
-def arrow_sum(arr: PyArrowArray):
+def arrow_sum(arr: PyArrowArray) -> Any:
     """Sum of array elements."""
     result = pc.sum(_skipna(arr))
     return result.as_py()
 
 
 @register_kernel("mean", "arrow")
-def arrow_mean(arr: PyArrowArray):
+def arrow_mean(arr: PyArrowArray) -> Any:
     """Mean of array elements."""
     result = pc.mean(_skipna(arr))
     return result.as_py()
 
 
 @register_kernel("min", "arrow")
-def arrow_min(arr: PyArrowArray):
+def arrow_min(arr: PyArrowArray) -> Any:
     """Minimum of array elements."""
     if pa.types.is_dictionary(arr.type):
         # eager takes an ordered categorical's min in category order (and
@@ -759,7 +769,7 @@ def arrow_min(arr: PyArrowArray):
 
 
 @register_kernel("max", "arrow")
-def arrow_max(arr: PyArrowArray):
+def arrow_max(arr: PyArrowArray) -> Any:
     """Maximum of array elements."""
     if pa.types.is_dictionary(arr.type):
         # eager takes an ordered categorical's max in category order (and
@@ -777,14 +787,14 @@ def arrow_count(arr: PyArrowArray) -> int:
 
 
 @register_kernel("std", "arrow")
-def arrow_std(arr: PyArrowArray, *, ddof: int = 1):
+def arrow_std(arr: PyArrowArray, *, ddof: int = 1) -> Any:
     """Standard deviation."""
     result = pc.stddev(_skipna(arr), ddof=ddof)
     return result.as_py()
 
 
 @register_kernel("var", "arrow")
-def arrow_var(arr: PyArrowArray, *, ddof: int = 1):
+def arrow_var(arr: PyArrowArray, *, ddof: int = 1) -> Any:
     """Variance."""
     result = pc.variance(_skipna(arr), ddof=ddof)
     return result.as_py()
@@ -799,7 +809,7 @@ def arrow_n_unique(arr: PyArrowArray) -> int:
 
 
 @register_kernel("median", "arrow")
-def arrow_median(arr: PyArrowArray):
+def arrow_median(arr: PyArrowArray) -> Any:
     """Median of array elements (exact, skipping nulls/NaN)."""
     # pc.approximate_median is a t-digest approximation; pandas median is
     # exact. pc.quantile is exact and skips nulls and NaN, so the column stays
@@ -825,7 +835,9 @@ def arrow_all(arr: PyArrowArray) -> bool:
 
 
 @register_kernel("quantile", "arrow")
-def arrow_quantile(arr: PyArrowArray, q: float = 0.5, interpolation: str = "linear"):
+def arrow_quantile(
+    arr: PyArrowArray, q: float = 0.5, interpolation: str = "linear"
+) -> Any:
     """
     Compute quantile of array elements.
 
@@ -851,14 +863,14 @@ def arrow_quantile(arr: PyArrowArray, q: float = 0.5, interpolation: str = "line
 
 
 @register_kernel("product", "arrow")
-def arrow_product(arr: PyArrowArray):
+def arrow_product(arr: PyArrowArray) -> Any:
     """Product of array elements."""
     result = pc.product(arr)
     return result.as_py()
 
 
 @register_kernel("first", "arrow")
-def arrow_first(arr: PyArrowArray):
+def arrow_first(arr: PyArrowArray) -> Any:
     """Get first non-null value."""
     # Find first non-null
     if len(arr) == 0:
@@ -871,7 +883,7 @@ def arrow_first(arr: PyArrowArray):
 
 
 @register_kernel("last", "arrow")
-def arrow_last(arr: PyArrowArray):
+def arrow_last(arr: PyArrowArray) -> Any:
     """Get last non-null value."""
     if len(arr) == 0:
         return None
@@ -1157,7 +1169,7 @@ def arrow_if_else(
 
 @register_kernel("case_when", "arrow")
 def arrow_case_when(
-    *args,
+    *args: Any,
 ) -> PyArrowArray:
     """
     Case-when expression (multiple conditions).

@@ -247,7 +247,7 @@ def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
     return common.pyarrow_dtype if isinstance(common, pd.ArrowDtype) else None
 
 
-def concat_parts(parts: list, op: str = "concat"):
+def concat_parts(parts: list[Any], op: str = "concat") -> Any:
     """Concatenate one column's parts, keeping their storage.
 
     All-Arrow parts become one ChunkedArray (no copy when the types agree;
@@ -288,7 +288,7 @@ def concat_parts(parts: list, op: str = "concat"):
     return extract_array(combined)
 
 
-def csv_convert_options():
+def csv_convert_options() -> Any:
     """The pyarrow CSV conversion ``read_csv(engine="pyarrow")`` uses: pandas'
     default NA strings, and an empty string field is missing."""
     from pandas._libs.parsers import STR_NA_VALUES
@@ -298,7 +298,7 @@ def csv_convert_options():
     )
 
 
-def eager_csv_nulls(table, dtype_backend=None):
+def eager_csv_nulls(table: Any, dtype_backend: Any = None) -> Any:
     """Cast all-null CSV columns to float64, as ``read_csv(engine="pyarrow")``
     does for the default backend. Takes and returns a schema, a table or a
     batch."""
@@ -313,7 +313,7 @@ def eager_csv_nulls(table, dtype_backend=None):
     return schema if isinstance(table, pa.Schema) else table.cast(schema)
 
 
-def eager_source_frame(table, dtype_backend=None):
+def eager_source_frame(table: Any, dtype_backend: Any = None) -> Any:
     """
     An Arrow table/batch from a file scan, in the dtypes eager pandas reads.
 
@@ -349,7 +349,7 @@ def eager_source_frame(table, dtype_backend=None):
     return frame
 
 
-def eager_source_columns(table, dtype_backend=None) -> ArrayDict:
+def eager_source_columns(table: Any, dtype_backend: Any = None) -> ArrayDict:
     """Scanned Arrow columns as engine arrays in eager's dtypes (``source``)."""
     df = eager_source_frame(table, dtype_backend)
     out = {name: extract_array(df[name]) for name in df.columns}
@@ -359,7 +359,7 @@ def eager_source_columns(table, dtype_backend=None) -> ArrayDict:
     return out
 
 
-def array_to_pandas(arr: ArrayLike, dtype: LazyDtype | None = None):
+def array_to_pandas(arr: ArrayLike, dtype: LazyDtype | None = None) -> Any:
     """
     Wrap an engine array as a pandas array without changing its storage.
 
@@ -406,7 +406,7 @@ def array_to_pandas(arr: ArrayLike, dtype: LazyDtype | None = None):
     return arr
 
 
-def _wrap_declared(arr: ArrayLike, dtype: LazyDtype):
+def _wrap_declared(arr: ArrayLike, dtype: LazyDtype) -> Any:
     """``arr`` as a pandas array of ``dtype`` (``string``, masked or
     ``ArrowDtype``), or None when the storage does not fit it."""
     import pandas as pd
@@ -434,7 +434,7 @@ def _wrap_declared(arr: ArrayLike, dtype: LazyDtype):
     return None
 
 
-def broadcast_scalar(value, length: int, dtype: LazyDtype | None = None):
+def broadcast_scalar(value: Any, length: int, dtype: LazyDtype | None = None) -> Any:
     """A scalar result (a whole-column aggregate) repeated over ``length``
     rows.
 
@@ -459,7 +459,7 @@ def broadcast_scalar(value, length: int, dtype: LazyDtype | None = None):
     return np.full(length, value)
 
 
-def selection_to_numpy(sel) -> np.ndarray:
+def selection_to_numpy(sel: Any) -> np.ndarray:
     """
     A selection vector (boolean mask or take indices) as a NumPy array.
 
@@ -476,7 +476,7 @@ def selection_to_numpy(sel) -> np.ndarray:
     return np.asarray(sel)
 
 
-def selection_to_arrow(sel) -> pa.Array:
+def selection_to_arrow(sel: Any) -> pa.Array:
     """A selection vector (boolean mask or take indices) as an Arrow array."""
     if isinstance(sel, pa.ChunkedArray):
         return sel.combine_chunks() if sel.num_chunks != 1 else sel.chunk(0)
@@ -566,7 +566,7 @@ def get_array_backend(arr: ArrayLike) -> Literal["arrow", "numpy"]:
 # =============================================================================
 
 
-def extract_array(obj) -> ArrayLike:
+def extract_array(obj: Any) -> ArrayLike:
     """
     Extract underlying array from pandas object.
 
@@ -1044,9 +1044,9 @@ def arrays_to_dataframe(
     index_is_multi: bool = False,
     preserve_index: bool = False,
     use_arrow_dtype: bool = True,
-    schema=None,
+    schema: Any = None,
     materialized_output: bool = False,
-):
+) -> Any:
     """
     Convert ArrayDict back to pandas DataFrame with proper index.
 
@@ -1200,7 +1200,7 @@ def arrays_to_dataframe(
     return df
 
 
-def dataframe_to_arrays(df) -> tuple[ArrayDict, list[str | None], bool]:
+def dataframe_to_arrays(df: Any) -> tuple[ArrayDict, list[str | None], bool]:
     """
     Convert DataFrame to ArrayDict, extracting index.
 

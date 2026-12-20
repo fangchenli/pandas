@@ -34,14 +34,14 @@ if TYPE_CHECKING:
 pa = import_optional_dependency("pyarrow")
 
 
-class Projected(dict):
+class Projected(dict[Any, Any]):
     """The finished output of the projection ``levels`` (see
     ``projection_levels``), handed over by the operator below it."""
 
-    levels: tuple = ()
+    levels: tuple[Any, ...] = ()
 
 
-def projection_levels(node) -> tuple | None:
+def projection_levels(node: Any) -> tuple[Any, ...] | None:
     """The projections ``node`` applies, innermost first, as
     ``((exprs, backend), ...)``; None when ``node`` is not a plain
     projection (or a fused run of projections)."""
@@ -59,7 +59,7 @@ def projection_levels(node) -> tuple | None:
     return None
 
 
-def same_levels(a, b) -> bool:
+def same_levels(a: Any, b: Any) -> bool:
     return (
         a is not None
         and b is not None
@@ -68,7 +68,7 @@ def same_levels(a, b) -> bool:
     )
 
 
-def take_finished(node, arrays) -> ArrayDict | None:
+def take_finished(node: Any, arrays: Any) -> ArrayDict | None:
     """``arrays`` as ``node``'s output when it is the ``Projected`` result
     of exactly ``node``'s projections; None for ordinary input."""
     if not isinstance(arrays, Projected):
@@ -87,7 +87,7 @@ class ProjectionPlan:
     inputs: list[str]
     # per level: (expressions to evaluate as (name, ir), backend, the
     # level's input schema)
-    steps: list[tuple[list, str, Any]]
+    steps: list[tuple[list[Any], str, Any]]
     computed: list[str]
 
     def evaluate(self, local: ArrayDict, n: int) -> ArrayDict:
@@ -113,7 +113,9 @@ class ProjectionPlan:
         return local
 
 
-def plan_projection(levels, schema, available: set[str]) -> ProjectionPlan | None:
+def plan_projection(
+    levels: Any, schema: Any, available: set[str]
+) -> ProjectionPlan | None:
     """Split the outputs of ``levels`` over a source with columns
     ``available`` (and ``schema``) into passed-through and computed; None
     when nothing is computed or an expression is not row-wise."""
@@ -162,7 +164,7 @@ def plan_projection(levels, schema, available: set[str]) -> ProjectionPlan | Non
         nxt = None if schemas[-1] is None else _projected_schema(exprs, schemas[-1])
         schemas.append(nxt)
 
-    steps: list = []
+    steps: list[Any] = []
     need = computed
     try:
         for k in range(last, -1, -1):
@@ -184,7 +186,7 @@ def plan_projection(levels, schema, available: set[str]) -> ProjectionPlan | Non
     return ProjectionPlan(final_names, passthrough, need, steps, computed)
 
 
-def concat_pieces(pieces: list):
+def concat_pieces(pieces: list[Any]) -> Any:
     """One column out of its per-morsel pieces, in order."""
     if all(isinstance(p, np.ndarray) for p in pieces):
         return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
@@ -225,7 +227,7 @@ class PartialSums:
     sums: tuple[str, ...]
 
 
-def partial_sums(aggregate) -> PartialSums | None:
+def partial_sums(aggregate: Any) -> PartialSums | None:
     """``aggregate`` (a ``PhysicalHashAggregate``) as ``PartialSums`` when
     every aggregate is a plain sum of a column and the group keys are
     columns read as they are; None otherwise."""
@@ -268,7 +270,9 @@ def partial_sums(aggregate) -> PartialSums | None:
 _PARTIAL_SLOTS_PER_ROW = 4
 
 
-def reduce_sums(keys: list, values: list, n: int, order=None) -> tuple | None:
+def reduce_sums(
+    keys: list[Any], values: list, n: int, order: Any = None
+) -> tuple[Any, ...] | None:
     """One row per group of ``n`` rows: ``(keys, sums, first)``, groups in
     key order; ``first`` is each group's smallest value of ``order`` (the
     rows' int64 ranks in the result's row order), None without it. The
@@ -314,7 +318,7 @@ def reduce_sums(keys: list, values: list, n: int, order=None) -> tuple | None:
         if s is None:
             return None
         sums.append(s)
-    out_keys: list = [None] * len(parts)
+    out_keys: list[Any] = [None] * len(parts)
     rest = present
     for i in range(len(parts) - 1, -1, -1):
         lo, span, v = parts[i]

@@ -5,6 +5,7 @@ This module contains join operations (inner, left, right, outer, cross).
 """
 
 from typing import Any
+
 import pyarrow as pa
 
 from pandas.lazy.backends import register_kernel

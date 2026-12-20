@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import glob as glob_module
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyarrow as pa
@@ -77,7 +77,11 @@ def _masked_arrow_type(dt: LazyDtype) -> pa.DataType | None:
 
 
 def _scanned_arrays(
-    batch, dtype_backend, row_offset: int, columns=None, schema=None
+    batch: Any,
+    dtype_backend: Any,
+    row_offset: int,
+    columns: Any = None,
+    schema: Any = None,
 ) -> ArrayDict:
     """One scanned Arrow batch as engine arrays, in eager pandas' dtypes.
 
@@ -423,7 +427,7 @@ class PhysicalParquetScan(PhysicalPlan):
 
         return _concat_scanned(batches)
 
-    def _build_arrow_filters(self, predicate: Expr):
+    def _build_arrow_filters(self, predicate: Expr) -> Any:
         """
         Convert a lazy predicate to a PyArrow dataset filter expression.
 
@@ -446,7 +450,7 @@ class PhysicalParquetScan(PhysicalPlan):
         dt = self.schema.fields.get(name)
         return dt is None or dt.na_semantics == "nan"
 
-    def _nan_fields(self, ir) -> list[str]:
+    def _nan_fields(self, ir: Any) -> list[str]:
         """The NaN-semantics columns a leaf predicate's arguments reference."""
         return [
             a.name
@@ -462,7 +466,7 @@ class PhysicalParquetScan(PhysicalPlan):
             and np.dtype(dt.numpy_dtype).kind == "f"
         )
 
-    def _ir_to_arrow_expr(self, ir, negated: bool = False):
+    def _ir_to_arrow_expr(self, ir: Any, negated: bool = False) -> Any:
         """Convert an IR predicate to a PyArrow compute expression.
 
         The filter keeps rows where the expression is True, so null acts as
@@ -575,7 +579,7 @@ class PhysicalParquetScan(PhysicalPlan):
         # Cannot convert this expression
         return None
 
-    def _two_valued(self, expr, ir, negated: bool):
+    def _two_valued(self, expr: Any, ir: Any, negated: bool) -> Any:
         """``expr`` with a missing value as False where eager has no null.
 
         Only needed under an inversion: elsewhere a null result is already

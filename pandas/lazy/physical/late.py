@@ -52,7 +52,7 @@ class LateColumn:
     def __len__(self) -> int:
         return len(self.rows)
 
-    def take(self, idx) -> LateColumn:
+    def take(self, idx: Any) -> LateColumn:
         if not isinstance(idx, np.ndarray):
             from pandas.lazy.backends.convert import selection_to_numpy
 
@@ -67,7 +67,7 @@ class LateColumn:
         return take_all_columns({"c": self.source}, self.rows, late=False)["c"]
 
 
-def late_source(arr) -> bool:
+def late_source(arr: Any) -> bool:
     """Is ``arr`` a column whose gather is worth putting off (an Arrow
     string column in one piece), and is ``compute.lazy.late_gather`` on?"""
     from pandas import get_option
@@ -83,24 +83,24 @@ def late_source(arr) -> bool:
     )
 
 
-class LateColumns(dict):
+class LateColumns(dict[Any, Any]):
     """An ``ArrayDict`` some of whose columns are ``LateColumn``s (see the
     module docstring)."""
 
     # -- for code that moves rows around ---------------------------------
 
-    def raw_items(self):
+    def raw_items(self) -> Any:
         return dict.items(self)
 
-    def raw_get(self, name, default=None):
+    def raw_get(self, name: Any, default: Any = None) -> Any:
         return dict.get(self, name, default)
 
-    def late_names(self) -> list:
+    def late_names(self) -> list[Any]:
         return [n for n, a in dict.items(self) if isinstance(a, LateColumn)]
 
     # -- every ordinary read gathers --------------------------------------
 
-    def _gathered(self, name, value):
+    def _gathered(self, name: Any, value: Any) -> Any:
         if isinstance(value, LateColumn):
             value = value.gather()
             if dict.__contains__(self, name):
@@ -111,23 +111,23 @@ class LateColumns(dict):
         for name in self.late_names():
             self._gathered(name, dict.__getitem__(self, name))
 
-    def __getitem__(self, name):
+    def __getitem__(self, name: Any) -> Any:
         return self._gathered(name, dict.__getitem__(self, name))
 
-    def get(self, name, default=None):
+    def get(self, name: Any, default: Any = None) -> Any:
         if dict.__contains__(self, name):
             return self[name]
         return default
 
-    def items(self):
+    def items(self) -> Any:
         self.gather_all()
         return dict.items(self)
 
-    def values(self):
+    def values(self) -> Any:
         self.gather_all()
         return dict.values(self)
 
-    def pop(self, name, *default):
+    def pop(self, name: Any, *default: Any) -> Any:
         if dict.__contains__(self, name):
             value = self[name]
             dict.__delitem__(self, name)
@@ -136,27 +136,27 @@ class LateColumns(dict):
             return default[0]
         raise KeyError(name)
 
-    def popitem(self):
+    def popitem(self) -> Any:
         self.gather_all()
         return dict.popitem(self)
 
-    def setdefault(self, name, default=None):
+    def setdefault(self, name: Any, default: Any = None) -> Any:
         if dict.__contains__(self, name):
             return self[name]
         dict.__setitem__(self, name, default)
         return default
 
-    def copy(self):
+    def copy(self) -> Any:
         self.gather_all()
         return dict(dict.items(self))
 
     # Overriding ``__iter__`` (even with the same behaviour) makes
     # ``dict(d)``, ``{**d}`` and ``other.update(d)`` read through
     # ``__getitem__`` instead of copying the stored values behind our back.
-    def __iter__(self):
+    def __iter__(self) -> Any:
         return dict.__iter__(self)
 
-    def __reduce__(self):
+    def __reduce__(self) -> Any:
         self.gather_all()
         return (dict, (dict(dict.items(self)),))
 
@@ -168,21 +168,21 @@ def raw_items(arrays: Any) -> Any:
     return arrays.items()
 
 
-def n_rows(arrays) -> int:
+def n_rows(arrays: Any) -> int:
     """Row count of an ``ArrayDict`` without gathering anything."""
     for arr in dict.values(arrays):
         return len(arr)
     return 0
 
 
-def with_late(arrays: dict) -> dict:
+def with_late(arrays: dict[Any, Any]) -> dict:
     """``arrays`` as ``LateColumns`` when it holds a late column."""
     if any(isinstance(a, LateColumn) for a in dict.values(arrays)):
         return arrays if isinstance(arrays, LateColumns) else LateColumns(arrays)
     return arrays
 
 
-def raw_update(out: dict, other) -> None:
+def raw_update(out: dict[Any, Any], other: Any) -> None:
     """``out.update(other)`` that keeps ``other``'s late columns late. The
     result must be handed on through ``with_late``."""
     for name, arr in raw_items(other):

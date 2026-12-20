@@ -13,6 +13,7 @@ This module contains basic operations:
 """
 
 import operator
+from typing import Any
 
 import numpy as np
 
@@ -113,7 +114,7 @@ _REFLECTED = {
 }
 
 
-def _compare(op, left, right) -> np.ndarray:
+def _compare(op: Any, left: Any, right: Any) -> np.ndarray:
     """``op(left, right)``; an object operand compares as eager compares it.
 
     NumPy's object comparison calls each element's operator, which raises for
@@ -211,7 +212,7 @@ def numpy_invert(arr: np.ndarray) -> np.ndarray:
 
 
 @register_kernel("coalesce", "numpy")
-def numpy_coalesce(*args):
+def numpy_coalesce(*args: Any) -> Any:
     """The first non-missing value per row, as ``pc.coalesce``.
 
     Missing is NaN/NaT/None (``numpy_is_null``); NumPy int and bool arrays
@@ -271,7 +272,7 @@ def numpy_is_not_null(arr: np.ndarray) -> np.ndarray:
 
 
 @register_kernel("fill_null", "numpy")
-def numpy_fill_null(arr: np.ndarray, fill_value) -> np.ndarray:
+def numpy_fill_null(arr: np.ndarray, fill_value: Any) -> np.ndarray:
     """Fill null values with a scalar or array."""
     result = arr.copy()
     mask = numpy_is_null(arr)
@@ -283,7 +284,7 @@ def numpy_fill_null(arr: np.ndarray, fill_value) -> np.ndarray:
 
 
 @register_kernel("isin", "numpy")
-def numpy_isin(arr: np.ndarray, *, values: list) -> np.ndarray:
+def numpy_isin(arr: np.ndarray, *, values: list[Any]) -> np.ndarray:
     """
     Check if values are contained in a set of values.
 
@@ -307,7 +308,7 @@ _ISIN_TABLE_MIN_ROWS = 4096
 _ISIN_TABLE_MAX_SPAN = 1 << 16
 
 
-def _small_int_isin(arr: np.ndarray, values) -> np.ndarray | None:
+def _small_int_isin(arr: np.ndarray, values: Any) -> np.ndarray | None:
     """``np.isin`` of an integer column against a few integers close
     together, through a byte table over their range (one read per row;
     ``np.isin`` took 1.8 ms for 200K part sizes against 8 values). None
@@ -357,7 +358,7 @@ def _small_int_isin(arr: np.ndarray, values) -> np.ndarray | None:
 
 
 @register_kernel("sum", "numpy")
-def numpy_sum(arr: np.ndarray):
+def numpy_sum(arr: np.ndarray) -> Any:
     """Sum of array elements (ignoring NaN).
 
     On float data with Bottleneck enabled, route by NaN presence: the plain
@@ -372,7 +373,7 @@ def numpy_sum(arr: np.ndarray):
 
 
 @register_kernel("mean", "numpy")
-def numpy_mean(arr: np.ndarray):
+def numpy_mean(arr: np.ndarray) -> Any:
     """Mean of array elements (ignoring NaN)."""
     if use_bottleneck() and arr.dtype.kind == "f":
         return bn.nanmean(arr) if _has_nan(arr) else arr.mean()
@@ -380,13 +381,13 @@ def numpy_mean(arr: np.ndarray):
 
 
 @register_kernel("min", "numpy")
-def numpy_min(arr: np.ndarray):
+def numpy_min(arr: np.ndarray) -> Any:
     """Minimum of array elements (ignoring NaN)."""
     return np.nanmin(arr)
 
 
 @register_kernel("max", "numpy")
-def numpy_max(arr: np.ndarray):
+def numpy_max(arr: np.ndarray) -> Any:
     """Maximum of array elements (ignoring NaN)."""
     return np.nanmax(arr)
 
@@ -407,7 +408,7 @@ def numpy_count(arr: np.ndarray) -> int:
 
 
 @register_kernel("std", "numpy")
-def numpy_std(arr: np.ndarray, *, ddof: int = 1):
+def numpy_std(arr: np.ndarray, *, ddof: int = 1) -> Any:
     """Standard deviation (ignoring NaN)."""
     if use_bottleneck() and arr.dtype.kind == "f":
         return bn.nanstd(arr, ddof=ddof) if _has_nan(arr) else arr.std(ddof=ddof)
@@ -415,7 +416,7 @@ def numpy_std(arr: np.ndarray, *, ddof: int = 1):
 
 
 @register_kernel("var", "numpy")
-def numpy_var(arr: np.ndarray, *, ddof: int = 1):
+def numpy_var(arr: np.ndarray, *, ddof: int = 1) -> Any:
     """Variance (ignoring NaN)."""
     if use_bottleneck() and arr.dtype.kind == "f":
         return bn.nanvar(arr, ddof=ddof) if _has_nan(arr) else arr.var(ddof=ddof)
@@ -429,7 +430,7 @@ def numpy_n_unique(arr: np.ndarray) -> int:
 
 
 @register_kernel("median", "numpy")
-def numpy_median(arr: np.ndarray):
+def numpy_median(arr: np.ndarray) -> Any:
     """Median of array elements (ignoring NaN)."""
     if use_bottleneck() and arr.dtype.kind == "f":
         return bn.nanmedian(arr) if _has_nan(arr) else np.median(arr)
@@ -449,7 +450,9 @@ def numpy_all(arr: np.ndarray) -> bool:
 
 
 @register_kernel("quantile", "numpy")
-def numpy_quantile(arr: np.ndarray, q: float = 0.5, interpolation: str = "linear"):
+def numpy_quantile(
+    arr: np.ndarray, q: float = 0.5, interpolation: str = "linear"
+) -> Any:
     """
     Compute quantile of array elements.
 
@@ -471,13 +474,13 @@ def numpy_quantile(arr: np.ndarray, q: float = 0.5, interpolation: str = "linear
 
 
 @register_kernel("product", "numpy")
-def numpy_product(arr: np.ndarray):
+def numpy_product(arr: np.ndarray) -> Any:
     """Product of array elements (ignoring NaN)."""
     return np.nanprod(arr)
 
 
 @register_kernel("first", "numpy")
-def numpy_first(arr: np.ndarray):
+def numpy_first(arr: np.ndarray) -> Any:
     """Get first non-null value."""
     if len(arr) == 0:
         return None
@@ -494,7 +497,7 @@ def numpy_first(arr: np.ndarray):
 
 
 @register_kernel("last", "numpy")
-def numpy_last(arr: np.ndarray):
+def numpy_last(arr: np.ndarray) -> Any:
     """Get last non-null value."""
     if len(arr) == 0:
         return None
@@ -1174,7 +1177,7 @@ def numpy_if_else(
 
 @register_kernel("case_when", "numpy")
 def numpy_case_when(
-    *args,
+    *args: Any,
 ) -> np.ndarray:
     """
     Case-when expression (multiple conditions).

@@ -37,7 +37,7 @@ from dataclasses import (
     dataclass,
     field,
 )
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pandas.lazy.physical import (
     ExecutionContext,
@@ -61,6 +61,8 @@ from pandas.lazy.physical import (
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.types import Schema
 
@@ -95,8 +97,8 @@ class Morsel:
     seq: int = 0
     # G4: when set, the producing pipeline skipped concatenation and the
     # consuming (aggregate) sink streams these batches instead.
-    batches: list | None = None
-    index_names: list | None = None
+    batches: list[Any] | None = None
+    index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
 
@@ -118,7 +120,7 @@ class PrecomputedInput(PhysicalPlan):
 
     arrays: ArrayDict
     schema: Schema | None = None
-    index_names: list | None = None
+    index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
 
@@ -150,7 +152,7 @@ class PrecomputedBatches:
     yield to amortize per-batch aggregation overhead.
     """
 
-    batches: list
+    batches: list[Any]
     schema: Schema | None = None
     COALESCE_ROWS = 2_000_000
 
@@ -161,10 +163,10 @@ class PrecomputedBatches:
 
         return concat_morsel_results(self.batches) if self.batches else {}
 
-    def execute_batches(self, context: ExecutionContext):
+    def execute_batches(self, context: ExecutionContext) -> Iterator[Any]:
         from pandas.lazy.engine.parallel import concat_morsel_results
 
-        group: list = []
+        group: list[Any] = []
         rows = 0
         for b in self.batches:
             group.append(b)
@@ -378,7 +380,7 @@ class PipelineCompiler:
 _CONCURRENT_INPUT_MIN_ROWS = 100_000
 
 
-def _plan_rows(node, counted: set[int], top: bool = True) -> int:
+def _plan_rows(node: Any, counted: set[int], top: bool = True) -> int:
     """Rows of the largest scan that ``node``'s subtree does real work on;
     0 for a bare scan under projections, and for a shared subplan already
     counted for another input (it runs once; the other input waits)."""
@@ -409,7 +411,7 @@ def _plan_rows(node, counted: set[int], top: bool = True) -> int:
     return _scan_rows(node)
 
 
-def _scan_rows(node) -> int:
+def _scan_rows(node: Any) -> int:
     from pandas.lazy.physical.scans import PhysicalScan
 
     best = 0
@@ -425,7 +427,7 @@ def _scan_rows(node) -> int:
     return best
 
 
-def _subtree_rows(feeder, producers: dict, counted: set[int]) -> int:
+def _subtree_rows(feeder: Any, producers: dict[Any, Any], counted: set[int]) -> int:
     """``_plan_rows`` over the pipelines that feed ``feeder``."""
     best = 0
     stack = [feeder]
@@ -447,7 +449,7 @@ def _subtree_rows(feeder, producers: dict, counted: set[int]) -> int:
     return best
 
 
-def _plan_rows_op(op, rows: int) -> int:
+def _plan_rows_op(op: Any, rows: int) -> int:
     """``rows`` when the streaming operator ``op`` does work on them."""
     from pandas.lazy.physical.base import PhysicalMaterialize
     from pandas.lazy.physical.project_filter import PhysicalProject
@@ -462,7 +464,7 @@ def _plan_rows_op(op, rows: int) -> int:
     return rows
 
 
-def _takes_selection(pipeline) -> bool:
+def _takes_selection(pipeline: Any) -> bool:
     """Whether ``pipeline`` carries a shared subplan's result straight to
     a consumer that reads a row selection (``SelectedArrays``): a join
     chain, or an aggregate that may group the kept rows in place."""
@@ -484,11 +486,11 @@ def _takes_selection(pipeline) -> bool:
     )
 
 
-def _breaker_rows(node, counted: set[int]) -> int:
+def _breaker_rows(node: Any, counted: set[int]) -> int:
     return _scan_rows(node)
 
 
-def _inputs_pool():
+def _inputs_pool() -> Any:
     """Threads for the inputs of multi-input sinks (see ``run_inputs``).
     They mostly wait on the pools their inputs use, so their number does
     not follow the thread count."""

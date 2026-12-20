@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from typing import Any
 
 import numpy as np
 
@@ -186,7 +187,7 @@ class ConstantFolding(PlanVisitor):
 
         return node
 
-    def _cast_literal(self, value, target_dtype):
+    def _cast_literal(self, value: Any, target_dtype: Any) -> Any:
         """Cast a literal value to a target dtype."""
 
         if hasattr(target_dtype, "numpy_dtype"):
@@ -201,7 +202,7 @@ class ConstantFolding(PlanVisitor):
 
         return None
 
-    def _kwargs_are_constant(self, kwargs: dict) -> bool:
+    def _kwargs_are_constant(self, kwargs: dict[Any, Any]) -> bool:
         """
         Check if all kwargs values are constant (no non-Literal IR nodes).
 
@@ -223,7 +224,10 @@ class ConstantFolding(PlanVisitor):
         return True
 
     def _fold_call(
-        self, function: str, args: tuple[IRNode, ...], kwargs: dict | None = None
+        self,
+        function: str,
+        args: tuple[IRNode, ...],
+        kwargs: dict[Any, Any] | None = None,
     ) -> IRNode | None:
         """Try to fold a function call with literal arguments."""
         # Extract values from literals
@@ -240,7 +244,7 @@ class ConstantFolding(PlanVisitor):
 
         return None
 
-    def _evaluate_function(self, function: str, values: list):
+    def _evaluate_function(self, function: str, values: list[Any]) -> Any:
         """Evaluate a function with literal values."""
         if len(values) == 0:
             return None
@@ -367,7 +371,7 @@ class PredicatePushdown(PlanVisitor):
         return self._push_filter(new_input, plan.predicate)
 
     @staticmethod
-    def _flatten_ir(ir, function: str) -> list:
+    def _flatten_ir(ir: Any, function: str) -> list[Any]:
         """Flatten a binary and_/or_ tree into its operand list."""
         if isinstance(ir, Call) and ir.function == function:
             out = []
@@ -376,7 +380,7 @@ class PredicatePushdown(PlanVisitor):
             return out
         return [ir]
 
-    def _derive_or_predicate(self, predicate: Expr, side_columns) -> Expr | None:
+    def _derive_or_predicate(self, predicate: Expr, side_columns: Any) -> Expr | None:
         """Side-only predicate implied by an OR of conjunctions, or None.
 
         For ``(a1 & b1) | (a2 & b2) | ...`` where the ``a`` parts reference only
@@ -563,7 +567,7 @@ class PredicatePushdown(PlanVisitor):
                 remainder = []
                 changed = False
 
-                def _mapped(ir, side_columns):
+                def _mapped(ir: Any, side_columns: Any) -> Any:
                     mapping = {
                         out: inp for out, inp in side_columns.items() if out != inp
                     }
@@ -715,7 +719,7 @@ class ProjectionPruning(PlanVisitor):
         self._parent_counts: dict[int, int] = {}
         seen: set[int] = set()
 
-        def walk(n) -> None:
+        def walk(n: Any) -> None:
             nid = id(n)
             self._parent_counts[nid] = self._parent_counts.get(nid, 0) + 1
             if nid in seen:
@@ -1319,7 +1323,7 @@ class CommonSubexpressionElimination(PlanVisitor):
         else:
             return repr(ir)
 
-    def _fingerprint_value(self, value) -> str:
+    def _fingerprint_value(self, value: Any) -> str:
         """Fingerprint a kwargs value, which may be an IR node, a (nested)
         tuple/list of values, or a plain Python value."""
         if isinstance(value, IRNode):
@@ -1680,7 +1684,7 @@ class ExpressionSimplification(PlanVisitor):
         )
 
     def _simplify_call(
-        self, function: str, args: tuple[IRNode, ...], kwargs: dict
+        self, function: str, args: tuple[IRNode, ...], kwargs: dict[Any, Any]
     ) -> IRNode | None:
         """Try to simplify a function call algebraically."""
         if len(args) != 2:

@@ -288,7 +288,7 @@ class Expr:
         """Check if values are not null/NA: col("a").is_not_null()"""
         return Expr(Call("is_not_null", (self._node,)))
 
-    def isin(self, values: list | tuple | set) -> Expr:
+    def isin(self, values: list[Any] | tuple[Any, ...] | set[Any]) -> Expr:
         """
         Check if values are contained in a set of values.
 
@@ -338,7 +338,7 @@ class Expr:
         """
         return Expr(Call("fill_null", (self._node, _to_expr(value)._node)))
 
-    def cast(self, dtype) -> Expr:
+    def cast(self, dtype: Any) -> Expr:
         """
         Cast expression to a different dtype.
 
@@ -650,7 +650,7 @@ class Expr:
     # General transforms
     # -------------------------------------------------------------------------
 
-    def clip(self, lower=None, upper=None) -> Expr:
+    def clip(self, lower: Any = None, upper: Any = None) -> Expr:
         """
         Clip (limit) values to a given range.
 
@@ -738,7 +738,7 @@ class Expr:
             Call("shift", (self._node,), {"periods": periods, "fill_value": fill_value})
         )
 
-    def between(self, left, right, inclusive: str = "both") -> Expr:
+    def between(self, left: Any, right: Any, inclusive: str = "both") -> Expr:
         """
         Check if values are between left and right bounds.
 
@@ -845,7 +845,7 @@ class Expr:
         """
         # Normalize partition_by to a tuple of IR nodes
         if partition_by is None:
-            partition_nodes: tuple = ()
+            partition_nodes: tuple[Any, ...] = ()
         elif isinstance(partition_by, str):
             partition_nodes = (FieldRef(partition_by),)
         elif isinstance(partition_by, Expr):
@@ -1449,7 +1449,7 @@ class Expr:
         )
 
     def rolling_apply(
-        self, window: int, func, min_periods: int | None = None, raw: bool = True
+        self, window: int, func: Any, min_periods: int | None = None, raw: bool = True
     ) -> Expr:
         """
         Apply a custom function to a rolling window.

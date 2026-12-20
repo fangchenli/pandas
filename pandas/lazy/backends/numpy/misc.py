@@ -145,7 +145,7 @@ def _rolling_apply_vectorized(
     arr: np.ndarray,
     window: int,
     min_periods: int,
-    agg_func,
+    agg_func: Any,
     handle_nan: bool = True,
 ) -> np.ndarray:
     """
@@ -720,7 +720,7 @@ def numpy_rolling_quantile(
     if min_periods is None:
         min_periods = window
 
-    def nanquantile_func(x, axis=None):
+    def nanquantile_func(x: Any, axis: Any = None) -> Any:
         if axis is None:
             return np.nanquantile(x, quantile)
         return np.nanquantile(x, quantile, axis=axis)
@@ -872,7 +872,7 @@ def _compute_kurtosis(x: np.ndarray) -> float:
 def numpy_rolling_apply(
     arr: np.ndarray,
     window: int,
-    func,
+    func: Any,
     min_periods: int | None = None,
     raw: bool = True,
 ) -> np.ndarray:
@@ -1365,7 +1365,7 @@ def numpy_bfill(arr: np.ndarray, limit: int | None = None) -> np.ndarray:
 
 
 @register_kernel("clip", "numpy")
-def numpy_clip(arr: np.ndarray, lower=None, upper=None) -> np.ndarray:
+def numpy_clip(arr: np.ndarray, lower: Any = None, upper: Any = None) -> np.ndarray:
     """
     Clip (limit) array values to a given range.
 
@@ -1387,7 +1387,9 @@ def numpy_clip(arr: np.ndarray, lower=None, upper=None) -> np.ndarray:
 
 
 @register_kernel("between", "numpy")
-def numpy_between(arr: np.ndarray, left, right, inclusive: str = "both") -> np.ndarray:
+def numpy_between(
+    arr: np.ndarray, left: Any, right: Any, inclusive: str = "both"
+) -> np.ndarray:
     """
     Check if values are between left and right bounds.
 

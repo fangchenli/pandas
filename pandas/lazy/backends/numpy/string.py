@@ -5,11 +5,11 @@ This module contains additional string operations.
 Note: Arrow is generally preferred for string ops - see router.py.
 """
 
+import re
 from typing import (
     Any,
     Literal,
 )
-import re
 
 import numpy as np
 

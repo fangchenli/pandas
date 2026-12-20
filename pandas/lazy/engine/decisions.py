@@ -34,7 +34,7 @@ from dataclasses import (
     dataclass,
     field,
 )
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pandas.lazy.engine.pipeline import (
     NodeSink,
@@ -76,7 +76,7 @@ _ORDER_FREE_SINKS = (
 )
 
 
-def _plain_name(expr) -> tuple[str, str] | None:
+def _plain_name(expr: Any) -> tuple[str, str] | None:
     """(source column, output name) of a bare (possibly renamed) column."""
     ir = expr._ir
     out = None
@@ -88,7 +88,7 @@ def _plain_name(expr) -> tuple[str, str] | None:
     return None
 
 
-def _keys_through_project(keys: frozenset[str], exprs) -> frozenset[str] | None:
+def _keys_through_project(keys: frozenset[str], exprs: Any) -> frozenset[str] | None:
     """Row-identifying columns as named after a projection, or None when
     one of them is dropped or recomputed."""
     renamed: dict[str, str] = {}
@@ -101,7 +101,7 @@ def _keys_through_project(keys: frozenset[str], exprs) -> frozenset[str] | None:
     return frozenset(renamed.values())
 
 
-def _keys_through_op(keys: frozenset[str] | None, op) -> frozenset[str] | None:
+def _keys_through_op(keys: frozenset[str] | None, op: Any) -> frozenset[str] | None:
     """Row-identifying columns that survive a streaming operator (filters
     keep them; projections keep them only as bare columns)."""
     if keys is None:
@@ -120,7 +120,7 @@ def _keys_through_op(keys: frozenset[str] | None, op) -> frozenset[str] | None:
     return None
 
 
-def _sort_cannot_tie(node, keys: frozenset[str] | None) -> bool:
+def _sort_cannot_tie(node: Any, keys: frozenset[str] | None) -> bool:
     """True when the sort keys include columns that identify each row."""
     if keys is None:
         return False
@@ -164,14 +164,14 @@ def _pipeline_output_schema(pipeline: Pipeline) -> Schema | None:
     return None
 
 
-def _expr_is_order_transparent(ir) -> bool:
+def _expr_is_order_transparent(ir: Any) -> bool:
     """True if evaluating this expression cannot observe row order."""
     from pandas.lazy.expr_props import is_order_transparent
 
     return is_order_transparent(ir)
 
 
-def _op_is_order_transparent(op) -> bool:
+def _op_is_order_transparent(op: Any) -> bool:
     """True if this streaming operator neither observes nor depends on
     its input's row order (limits observe it; window/cumulative
     expressions depend on it; plain filters and projects do not)."""
@@ -433,7 +433,7 @@ class DecisionLayer:
                 left_keys = list(node.left_on or ())
                 right_keys = list(node.right_on or ())
 
-            def keys_safe(schema, names) -> bool:
+            def keys_safe(schema: Any, names: Any) -> bool:
                 for name in names:
                     if name not in schema:
                         return False

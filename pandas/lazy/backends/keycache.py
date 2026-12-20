@@ -21,9 +21,8 @@ hit the fast path from the second query on.
 
 from __future__ import annotations
 
-from typing import Any
-
 from collections import OrderedDict
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.compute as pc

@@ -13,7 +13,7 @@ from abc import (
     ABC,
     abstractmethod,
 )
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from pandas.lazy.plan import LogicalPlan
@@ -162,11 +162,11 @@ class PlanVisitor(OptimizationPass):
     # Default visit methods - subclasses override these
     # ==========================================================================
 
-    def visit_source(self, plan) -> LogicalPlan:
+    def visit_source(self, plan: Any) -> LogicalPlan:
         """Visit a DataFrameSource node. Default: return unchanged."""
         return plan
 
-    def visit_project(self, plan) -> LogicalPlan:
+    def visit_project(self, plan: Any) -> LogicalPlan:
         """Visit a Project node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -175,7 +175,7 @@ class PlanVisitor(OptimizationPass):
             return Project(new_input, plan.exprs)
         return plan
 
-    def visit_filter(self, plan) -> LogicalPlan:
+    def visit_filter(self, plan: Any) -> LogicalPlan:
         """Visit a Filter node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -184,7 +184,7 @@ class PlanVisitor(OptimizationPass):
             return Filter(new_input, plan.predicate)
         return plan
 
-    def visit_aggregate(self, plan) -> LogicalPlan:
+    def visit_aggregate(self, plan: Any) -> LogicalPlan:
         """Visit an Aggregate node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -193,7 +193,7 @@ class PlanVisitor(OptimizationPass):
             return Aggregate(new_input, plan.group_by, plan.agg_exprs)
         return plan
 
-    def visit_sort(self, plan) -> LogicalPlan:
+    def visit_sort(self, plan: Any) -> LogicalPlan:
         """Visit a Sort node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -202,7 +202,7 @@ class PlanVisitor(OptimizationPass):
             return Sort(new_input, plan.by, plan.descending)
         return plan
 
-    def visit_limit(self, plan) -> LogicalPlan:
+    def visit_limit(self, plan: Any) -> LogicalPlan:
         """Visit a Limit node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -211,7 +211,7 @@ class PlanVisitor(OptimizationPass):
             return Limit(new_input, plan.n, plan.offset)
         return plan
 
-    def visit_distinct(self, plan) -> LogicalPlan:
+    def visit_distinct(self, plan: Any) -> LogicalPlan:
         """Visit a Distinct node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -220,7 +220,7 @@ class PlanVisitor(OptimizationPass):
             return Distinct(new_input, plan.subset)
         return plan
 
-    def visit_group_by_head(self, plan) -> LogicalPlan:
+    def visit_group_by_head(self, plan: Any) -> LogicalPlan:
         """Visit a GroupByHead node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -229,7 +229,7 @@ class PlanVisitor(OptimizationPass):
             return GroupByHead(new_input, plan.group_by, plan.n)
         return plan
 
-    def visit_join(self, plan) -> LogicalPlan:
+    def visit_join(self, plan: Any) -> LogicalPlan:
         """Visit a Join node. Default: recurse into both inputs."""
         new_left = self.visit(plan.left)
         new_right = self.visit(plan.right)
@@ -247,7 +247,7 @@ class PlanVisitor(OptimizationPass):
             )
         return plan
 
-    def visit_topk(self, plan) -> LogicalPlan:
+    def visit_topk(self, plan: Any) -> LogicalPlan:
         """Visit a TopK node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -256,7 +256,7 @@ class PlanVisitor(OptimizationPass):
             return TopK(new_input, plan.k, plan.by, plan.descending)
         return plan
 
-    def visit_set_index(self, plan) -> LogicalPlan:
+    def visit_set_index(self, plan: Any) -> LogicalPlan:
         """Visit a SetIndex node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -265,7 +265,7 @@ class PlanVisitor(OptimizationPass):
             return SetIndex(new_input, plan.keys, plan.drop)
         return plan
 
-    def visit_reset_index(self, plan) -> LogicalPlan:
+    def visit_reset_index(self, plan: Any) -> LogicalPlan:
         """Visit a ResetIndex node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
@@ -274,7 +274,7 @@ class PlanVisitor(OptimizationPass):
             return ResetIndex(new_input, plan.drop)
         return plan
 
-    def visit_concat(self, plan) -> LogicalPlan:
+    def visit_concat(self, plan: Any) -> LogicalPlan:
         """Visit a Concat node. Default: recurse into all inputs."""
         new_inputs = tuple(self.visit(inp) for inp in plan.inputs)
         if any(a is not b for a, b in zip(new_inputs, plan.inputs, strict=True)):

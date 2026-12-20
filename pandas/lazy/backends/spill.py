@@ -92,7 +92,7 @@ if TYPE_CHECKING:
 _NS_PER = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
 
 
-def _canonical_hash_input(arr):
+def _canonical_hash_input(arr: Any) -> Any:
     """A NumPy hash input on which merge-equal keys are equal, or None to hash
     the key as is (strings, objects).
 
@@ -218,7 +218,7 @@ class SpillConfig:
     max_spill_files: int = 1024
     cleanup_on_exit: bool = True
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.spill_dir is not None:
             self.spill_dir = Path(self.spill_dir)
 
@@ -442,7 +442,7 @@ class SpillFileManager:
     Handles creation, tracking, and cleanup of spill files.
     """
 
-    def __init__(self, config: SpillConfig):
+    def __init__(self, config: SpillConfig) -> None:
         self.config = config
         self._files: dict[str, SpillFile] = {}
         self._spill_dir: Path | None = None
@@ -515,7 +515,7 @@ class SpillFileManager:
         """Total size of all spill files."""
         return sum(f.size_bytes for f in self._files.values())
 
-    def __del__(self):
+    def __del__(self) -> None:
         """Cleanup on garbage collection."""
         if self.config.cleanup_on_exit:
             self.cleanup()
@@ -529,7 +529,7 @@ class SpillFileManager:
 _STORAGE_KEY = b"pandas.lazy.storage"
 
 
-def _spill_table(arrays: ArrayDict):
+def _spill_table(arrays: ArrayDict) -> Any:
     """
     Arrays as an Arrow table for IPC/Parquet spill files.
 
@@ -555,7 +555,7 @@ def _spill_table(arrays: ArrayDict):
     return table.replace_schema_metadata(meta)
 
 
-def _unspill_table(table) -> ArrayDict:
+def _unspill_table(table: Any) -> ArrayDict:
     """Arrays from a spill table, each restored to its original storage."""
     from pandas.lazy.backends.convert import record_conversion
 
@@ -680,7 +680,7 @@ class SpillManager:
     >>> manager.close()
     """
 
-    def __init__(self, config: SpillConfig | None = None):
+    def __init__(self, config: SpillConfig | None = None) -> None:
         self.config = config or SpillConfig()
         self._tracker = MemoryTracker(self.config)
         self._file_manager = SpillFileManager(self.config)
@@ -1035,10 +1035,10 @@ class SpillManager:
             "spilled_count": len(self._spilled),
         }
 
-    def __enter__(self):
+    def __enter__(self) -> Any:
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> bool:
         self.close()
         return False
 
@@ -1080,7 +1080,7 @@ class ExternalSorter:
         spill_manager: SpillManager,
         run_size_mb: int = 256,
         name: str = "external_sort",
-    ):
+    ) -> None:
         self.spill_manager = spill_manager
         self.run_size_bytes = run_size_mb * 1024 * 1024
         self.name = name
@@ -1219,7 +1219,7 @@ class GraceHashJoiner:
         name: str = "grace_join",
         max_partition_skew_ratio: float = 10.0,
         suffix: tuple[str, str] = ("_x", "_y"),
-    ):
+    ) -> None:
         self.spill_manager = spill_manager
         self.num_partitions = num_partitions
         self.name = name
@@ -1323,7 +1323,7 @@ class GraceHashJoiner:
 
         return False
 
-    def get_stats(self) -> dict:
+    def get_stats(self) -> dict[Any, Any]:
         """Get statistics about the join for debugging/monitoring."""
         all_sizes = self._left_partition_sizes + self._right_partition_sizes
         non_empty = [s for s in all_sizes if s > 0]

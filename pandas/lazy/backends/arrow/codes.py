@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import weakref
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -41,7 +42,7 @@ _PARALLEL_MIN_ROWS = 64_000
 
 # id(array) -> (weakref to the array, state); state is a CodedColumn, False
 # (too many distinct values) or the number of tests seen so far.
-_CACHE: dict[int, tuple[weakref.ref, object]] = {}
+_CACHE: dict[int, tuple[weakref.ref[Any], object]] = {}
 
 
 @dataclass
@@ -94,7 +95,7 @@ class CodedColumn:
         return out.view(bool)
 
 
-def _pool():
+def _pool() -> Any:
     from pandas.lazy.backends.arrow.core import _get_elementwise_pool
 
     return _get_elementwise_pool()
@@ -106,7 +107,7 @@ def _enabled() -> bool:
     return bool(get_option("compute.lazy.string_code_cache"))
 
 
-def _plain_strings(arr) -> pa.Array | None:
+def _plain_strings(arr: Any) -> pa.Array | None:
     """The single chunk of a plain string array; None for anything else."""
     if isinstance(arr, pa.ChunkedArray):
         if arr.num_chunks != 1:
@@ -168,7 +169,7 @@ def _encode(values: pa.Array) -> CodedColumn | None:
     return CodedColumn(codes, dictionary, has_null)
 
 
-def column_codes(arr, *, peek: bool = False) -> CodedColumn | None:
+def column_codes(arr: Any, *, peek: bool = False) -> CodedColumn | None:
     """The cached codes of a string column, encoding it when its turn has
     come (see the module docstring); None when the column is not coded.
 
@@ -227,7 +228,7 @@ _CODED_TESTS = frozenset(
 _COMBINATORS = frozenset({"and_", "or_", "invert"})
 
 
-def coded_test_column(node) -> str | None:
+def coded_test_column(node: Any) -> str | None:
     """The column of ``node`` when it is a test a coded column can answer
     from its dictionary: ``f(column, literals...)`` with ``f`` in
     ``_CODED_TESTS``, or such tests of ONE column joined by and/or/not."""
@@ -254,7 +255,7 @@ def coded_test_column(node) -> str | None:
     return first.name
 
 
-def spread(result, coded: CodedColumn, chunked: bool):
+def spread(result: Any, coded: CodedColumn, chunked: bool) -> Any:
     """A test's result on ``coded.test_values()`` as its result per row, in
     the storage the test itself returned; None when the result is not a
     boolean array."""
@@ -275,7 +276,7 @@ def spread(result, coded: CodedColumn, chunked: bool):
     return pa.chunked_array([out]) if chunked else out
 
 
-def selection_table(result, coded: CodedColumn) -> np.ndarray | None:
+def selection_table(result: Any, coded: CodedColumn) -> np.ndarray | None:
     """A test's result on ``coded.test_values()`` as a 256-entry bool table
     indexed by code, a null result selecting nothing; None when the result
     is not a boolean array."""
@@ -293,7 +294,7 @@ def selection_table(result, coded: CodedColumn) -> np.ndarray | None:
     return table
 
 
-def selection(result, coded: CodedColumn) -> np.ndarray | None:
+def selection(result: Any, coded: CodedColumn) -> np.ndarray | None:
     """``spread`` as a NumPy selection mask: a null result selects nothing.
     None when the result is not a boolean array."""
     table = selection_table(result, coded)

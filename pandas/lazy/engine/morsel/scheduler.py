@@ -35,7 +35,7 @@ def on_worker() -> bool:
     return threading.current_thread().name.startswith(WORKER_PREFIX)
 
 
-def _pool():
+def _pool() -> Any:
     return shared_pool(WORKER_PREFIX)
 
 
@@ -72,7 +72,7 @@ class MorselPipeline:
         ``finalize``. Not every state is flushed: a worker that moved on
         before the last morsel was claimed never comes back."""
 
-    def finalize(self, states: list) -> None:
+    def finalize(self, states: list[Any]) -> None:
         """Runs once, on one thread, after the last morsel: merge the
         workers' states into the pipeline's result. Independent parts of
         the merge go through ``fork`` to use the idle workers."""
@@ -85,14 +85,14 @@ class _Group:
 
     def __init__(self, n: int) -> None:
         self.remaining = n
-        self.results: list = [None] * n
+        self.results: list[Any] = [None] * n
         self.error: BaseException | None = None
 
 
 _current = threading.local()
 
 
-def fork(tasks: list) -> list:
+def fork(tasks: list[Any]) -> list:
     """Run the zero-argument callables ``tasks`` and return their results
     in order. Inside a scheduler run the idle workers take them (the
     caller works too); elsewhere they run one after the other."""
@@ -131,10 +131,10 @@ class _Run:
         self.ready: list[_Node] = []
         self.error: BaseException | None = None
         self.done = False
-        self.tasks: list = []
+        self.tasks: list[Any] = []
         self.inline = False
 
-    def fork(self, tasks: list) -> list:
+    def fork(self, tasks: list[Any]) -> list:
         if self.inline:
             return [task() for task in tasks]
         group = _Group(len(tasks))
@@ -162,7 +162,7 @@ class _Run:
             raise self.error
         return group.results[::-1]
 
-    def _run_task(self, item) -> None:
+    def _run_task(self, item: Any) -> None:
         group, i, task = item
         try:
             group.results[i] = task()

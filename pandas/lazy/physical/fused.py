@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 # =============================================================================
 
 
-def _has_no_missing(arr) -> bool:
+def _has_no_missing(arr: Any) -> bool:
     """Whether ``arr`` provably holds no missing value (null, NaN, NaT, None)."""
     if arr is None:
         return False
@@ -78,7 +78,7 @@ def _has_no_missing(arr) -> bool:
     return False
 
 
-def _projected_schema(exprs, schema: Schema | None) -> Schema | None:
+def _projected_schema(exprs: Any, schema: Schema | None) -> Schema | None:
     """The schema after a projection, or None when it cannot be inferred."""
     if schema is None:
         return None
@@ -168,7 +168,7 @@ def _flatnonzero(mask: np.ndarray) -> np.ndarray:
     pool = _get_elementwise_pool()
     step = -(-n // pool._max_workers)
 
-    def run(lo):
+    def run(lo: Any) -> Any:
         part = np.flatnonzero(mask[lo : lo + step])
         part += lo
         return part
@@ -176,13 +176,13 @@ def _flatnonzero(mask: np.ndarray) -> np.ndarray:
     return np.concatenate(list(pool.map(run, range(0, n, step))))
 
 
-def _conjuncts(ir) -> list:
+def _conjuncts(ir: Any) -> list[Any]:
     if isinstance(ir, Call) and ir.function == "and_" and not ir.kwargs:
         return [c for a in ir.args for c in _conjuncts(a)]
     return [ir]
 
 
-def _coded_mask(arrays: ArrayDict, part, schema) -> np.ndarray | None:
+def _coded_mask(arrays: ArrayDict, part: Any, schema: Any) -> np.ndarray | None:
     """Selection mask of a test on a dictionary-coded string column (one
     byte per row); None when ``part`` is not such a test."""
     from pandas.lazy.backends.arrow.codes import selection
@@ -195,7 +195,7 @@ def _coded_mask(arrays: ArrayDict, part, schema) -> np.ndarray | None:
     return selection(got[1], got[0])
 
 
-def _conjunct_cost(ir, schema, arrays: ArrayDict | None = None) -> int:
+def _conjunct_cost(ir: Any, schema: Any, arrays: ArrayDict | None = None) -> int:
     """0: compares numbers/dates to literals, or tests a dictionary-coded
     string column; 1: compares columns to each other; 2: touches a string
     or object column (hashing, byte scans)."""
@@ -220,7 +220,7 @@ def _conjunct_cost(ir, schema, arrays: ArrayDict | None = None) -> int:
     return 0 if len(cols) <= 1 else 1
 
 
-def _masked_string_test(arrays: ArrayDict, part, mask: np.ndarray):
+def _masked_string_test(arrays: ArrayDict, part: Any, mask: np.ndarray) -> Any:
     """``mask & part`` for ``col == "literal"`` or ``col.isin([literals])``
     on an Arrow string column, testing only the rows ``mask`` keeps; None
     when ``part`` is not that shape."""
@@ -276,7 +276,7 @@ def _gather_columns(columns: ArrayDict, idx: np.ndarray) -> ArrayDict:
     return {name: out[name] for name in columns}
 
 
-def _coded_rows(arrays: ArrayDict, part, schema, idx: np.ndarray):
+def _coded_rows(arrays: ArrayDict, part: Any, schema: Any, idx: np.ndarray) -> Any:
     """``_coded_mask`` for the rows ``idx`` only (their codes gathered: one
     byte each); None when ``part`` is not a test on a coded column."""
     from pandas.lazy.backends.arrow.codes import (
@@ -304,8 +304,8 @@ def _coded_rows(arrays: ArrayDict, part, schema, idx: np.ndarray):
 
 def _conjunctive_mask(
     arrays: ArrayDict,
-    ir,
-    schema,
+    ir: Any,
+    schema: Any,
     initial: np.ndarray | None = None,
     rows_ok: bool = False,
 ) -> np.ndarray | None:
@@ -372,7 +372,7 @@ def _conjunctive_mask(
     )
     from pandas.lazy.optimize.utils import _collect_columns
 
-    def coded(part):
+    def coded(part: Any) -> bool:
         name = coded_test_column(part)
         return name is not None and (
             column_codes(arrays.get(name), peek=True) is not None
@@ -567,7 +567,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
         schema = self.input.output_schema
         filters = [op for op in self.operations if op.op_type == "filter"]
 
-        def select(member):
+        def select(member: Any) -> Any:
             # ``member``: rows an inner join can keep at all; each filter
             # (row-wise or not, it reads the whole input) is ANDed onto it
             mask = member
@@ -896,7 +896,7 @@ FUSE_JOIN_AGG = False
 _SUM_KINDS = (0, 1, 5, 6)
 
 
-def _any_nan(a) -> bool:
+def _any_nan(a: Any) -> bool:
     """``np.isnan(a).any()``, split across threads for large columns."""
     n = len(a)
     if n < 1_000_000:
@@ -956,7 +956,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         return self.schema
 
     @staticmethod
-    def _derive_group_codes(arrays, spec):
+    def _derive_group_codes(arrays: Any, spec: Any) -> Any:
         """(codes, cards, key_decode, total_card, key_bytes) or None (bail
         to fallback). When every key is a one-byte string, ``codes`` is
         None and ``key_bytes`` holds the keys' uint8 arrays and the code
@@ -1026,7 +1026,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         codes = _np.empty(n, dtype=_np.int64)
         step = max(1 << 18, -(-n // 8))
 
-        def combine(lo):
+        def combine(lo: Any) -> None:
             hi = min(lo + step, n)
             out = codes[lo:hi]
             out[:] = key_codes[0][lo:hi]
@@ -1039,23 +1039,23 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
 
     def _execute_grouped_fused(
         self,
-        arrays,
-        spec,
-        group_info,
-        i64_cols,
-        il,
-        ih,
-        f64_cols,
-        fl,
-        fh,
-        kinds_arr,
-        agg_a,
-        agg_b,
-        agg_c,
-        n,
-        n_workers,
-        context,
-    ):
+        arrays: Any,
+        spec: Any,
+        group_info: Any,
+        i64_cols: Any,
+        il: Any,
+        ih: Any,
+        f64_cols: Any,
+        fl: Any,
+        fh: Any,
+        kinds_arr: Any,
+        agg_a: Any,
+        agg_b: Any,
+        agg_c: Any,
+        n: Any,
+        n_workers: Any,
+        context: Any,
+    ) -> Any:
         from pandas._libs.lazy_fused_agg import fused_filter_group_aggs
 
         codes, cards, key_decode, total_card, key_bytes = group_info
@@ -1066,7 +1066,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
 
         from pandas.lazy.physical.groupby import _groupby_pool
 
-        def run(s):
+        def run(s: Any) -> Any:
             return fused_filter_group_aggs(
                 i64_cols,
                 il,
@@ -1124,7 +1124,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             # among a group's kept rows, which the exact path handles
             if kind in _SUM_KINDS and _np.isnan(out[k][idx]).any():
                 return self.fallback.execute(context)
-        built: dict = {}
+        built: dict[Any, Any] = {}
         rem = idx.copy()
         for j in range(len(spec.group_cols) - 1, -1, -1):
             cj = rem % cards[j]
@@ -1168,7 +1168,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if group_info is None:
                 return self.fallback.execute(context)
 
-        def as_np(name):
+        def as_np(name: Any) -> Any:
             """The column as the kernel reads it (a datetime as its int64
             values), or None."""
             arr = arrays.get(name)
@@ -1183,7 +1183,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 return _np.ascontiguousarray(arr).view("int64")
             return arr
 
-        def planned(name, dtype):
+        def planned(name: Any, dtype: Any) -> Any:
             """``as_np`` if the column still has the dtype its range was
             written for at plan time (the bounds are in that dtype's
             values: a datetime's unit, a float's width), else None."""
@@ -1211,7 +1211,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             f64_lo.append(lo)
             f64_hi.append(hi)
         agg_kinds, agg_a, agg_b, agg_c = [], [], [], []
-        _f64_memo: dict = {}
+        _f64_memo: dict[Any, Any] = {}
 
         # An ungrouped sum needs no NaN pre-pass over its columns: a NaN
         # among the kept rows makes the kernel's sum NaN, which is checked
@@ -1230,7 +1230,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             if name is not None
         }
 
-        def fetch_f64(name, kind):
+        def fetch_f64(name: Any, kind: Any) -> Any:
             # Memoized per column: q1 references the same 4 columns from
             # ~10 agg slots — repeating the isnan pass and the arrow->numpy
             # copy per slot cost more than the fused kernel itself.
@@ -1460,7 +1460,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             keys -= get_referenced_columns(e)
         return keys
 
-    def _reduce_rows(self, cols_idx, reducer_arrays):
+    def _reduce_rows(self, cols_idx: Any, reducer_arrays: Any) -> Any:
         """Positions of the joined rows the semi/anti join keeps, or None
         when its key is not a NumPy integer column of one join side."""
         from pandas.lazy.backends.numpy.join import key_member_mask
@@ -1496,7 +1496,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         right_arrays: ArrayDict,
         reducer_arrays: ArrayDict | None = None,
         code_strings: bool = True,
-    ) -> tuple[ArrayDict, dict] | None:
+    ) -> tuple[ArrayDict, dict[Any, Any]] | None:
         """Join indices + gather of only the referenced columns, each in its
         own storage. Returns the narrow columns and, for each string group
         key gathered as int codes, its dictionary."""
@@ -1564,9 +1564,9 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         # gathered, instead of gathering and then hashing a string per
         # joined row (q16: brand and type of 30K parts for 118K rows).
         out: ArrayDict = {}
-        dictionaries: dict = {}
+        dictionaries: dict[Any, Any] = {}
         codable = self._coded_key_names() if code_strings else set()
-        plain: tuple[dict, dict] = ({}, {})
+        plain: tuple[dict[Any, Any], dict] = ({}, {})
         for c in needed:
             side = 0 if c in left_cols else 1
             arr = (left_cols, right_cols)[side][c]

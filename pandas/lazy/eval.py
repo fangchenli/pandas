@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     )
 
 
-def _convert_series_to_nullable(series: Series, original_dtype=None) -> Series:
+def _convert_series_to_nullable(series: Series, original_dtype: Any = None) -> Series:
     """
     Convert a Series with NaN to nullable dtype (using pd.NA).
 
@@ -150,7 +150,7 @@ class Evaluator:
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")
 
-    def _evaluate_call(self, node) -> Any:
+    def _evaluate_call(self, node: Any) -> Any:
         """Evaluate a Call node."""
         args = [self.evaluate(arg) for arg in node.args]
         rule = _CALLS.get(node.function)
@@ -158,7 +158,7 @@ class Evaluator:
             raise NotImplementedError(f"Function not implemented: {node.function}")
         return rule(self, node, args)
 
-    def _evaluate_case_when(self, node) -> Any:
+    def _evaluate_case_when(self, node: Any) -> Any:
         """Evaluate a case_when (when/then/otherwise) expression."""
 
         cases = node.kwargs.get("cases", ())
@@ -195,7 +195,7 @@ class Evaluator:
 
         return result
 
-    def _evaluate_window(self, node) -> Any:
+    def _evaluate_window(self, node: Any) -> Any:
         """Evaluate a window function (aggregation with .over())."""
         from pandas import Series
         from pandas.lazy.ir import (
@@ -426,7 +426,7 @@ class Evaluator:
         else:
             raise NotImplementedError(f"Window function not supported: {func_name}")
 
-    def _evaluate_fill_null(self, series, fill_value) -> Any:
+    def _evaluate_fill_null(self, series: Any, fill_value: Any) -> Any:
         """Evaluate fill_null operation."""
         import pandas as pd
 
@@ -437,7 +437,7 @@ class Evaluator:
             # fill_value is a scalar
             return series.fillna(fill_value)
 
-    def _evaluate_coalesce(self, args: list) -> Any:
+    def _evaluate_coalesce(self, args: list[Any]) -> Any:
         """Evaluate coalesce operation - return first non-null value."""
         import pandas as pd
         from pandas import Series
@@ -721,7 +721,7 @@ def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
 
-    def rolling_argmax_func(x):
+    def rolling_argmax_func(x: Any) -> Any:
         if len(x.dropna()) < (min_periods or window):
             return np.nan
         return x.values.argmax()
@@ -738,7 +738,7 @@ def _call_rolling_argmin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
 
-    def rolling_argmin_func(x):
+    def rolling_argmin_func(x: Any) -> Any:
         if len(x.dropna()) < (min_periods or window):
             return np.nan
         return x.values.argmin()
@@ -756,7 +756,7 @@ def _call_rolling_rank(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     min_periods = node.kwargs.get("min_periods")
     pct = node.kwargs.get("pct", False)
 
-    def rolling_rank_func(x):
+    def rolling_rank_func(x: Any) -> Any:
         if len(x.dropna()) < (min_periods or window):
             return np.nan
         # Rank of the last element within the window
