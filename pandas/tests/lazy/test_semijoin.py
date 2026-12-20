@@ -465,3 +465,99 @@ def test_order_free_chain_builds_on_unique_left_keys():
         .reset_index(drop=True)
     )
     tm.assert_frame_equal(result.reset_index(drop=True), expected, check_exact=False)
+
+
+class TestAntiJoinRewrite:
+    """left join + "right key is null" under a consumer of left columns."""
+
+    @pytest.fixture
+    def frames(self):
+        rng = np.random.default_rng(21)
+        left = pd.DataFrame(
+            {
+                "k": rng.integers(0, 60, 500),
+                "g": rng.integers(0, 4, 500),
+                "v": rng.standard_normal(500),
+            }
+        )
+        right = pd.DataFrame({"rk": rng.integers(0, 60, 45), "w": 1.0})
+        return left, right
+
+    @staticmethod
+    def _join_hows(plan):
+        from pandas.lazy.plan import Join
+
+        out = []
+
+        def walk(node):
+            if isinstance(node, Join):
+                out.append(node.how)
+            for name in ("input", "left", "right"):
+                child = getattr(node, name, None)
+                if child is not None:
+                    walk(child)
+
+        walk(plan._get_optimized_plan())
+        return out
+
+    def _check(self, plan, hows):
+        assert self._join_hows(plan) == hows
+        phys = plan.collect(use_physical_planner=True)
+        eager = plan.collect(use_physical_planner=False)
+        tm.assert_frame_equal(phys, eager)
+        return phys
+
+    def test_under_group_by_and_projection(self, frames):
+        left, right = frames
+        base = (
+            left.lazy()
+            .join(right.lazy(), left_on="k", right_on="rk", how="left")
+            .filter(col("rk").is_null())
+        )
+        out = self._check(
+            base.group_by("g").agg(
+                col("v").sum().alias("s"), col("k").count().alias("n")
+            ),
+            ["anti"],
+        )
+        kept = left[~left["k"].isin(right["rk"])]
+        expected = kept.groupby("g", sort=False)["v"].sum()
+        tm.assert_almost_equal(
+            np.sort(out["s"].to_numpy()), np.sort(expected.to_numpy())
+        )
+        out = self._check(base.select(col("k"), (col("v") * 2).alias("v2")), ["anti"])
+        tm.assert_numpy_array_equal(out["k"].to_numpy(), kept["k"].to_numpy())
+
+    def test_kept_as_written_when_not_exact(self, frames):
+        left, right = frames
+        joined = left.lazy().join(right.lazy(), left_on="k", right_on="rk", how="left")
+        # the consumer reads a right-side column
+        self._check(
+            joined.filter(col("rk").is_null()).select(col("k"), col("w")), ["left"]
+        )
+        # the null test is on a right payload column, not the key
+        self._check(joined.filter(col("w").is_null()).select(col("k")), ["left"])
+        # an inner join's key is never null
+        inner = left.lazy().join(right.lazy(), left_on="k", right_on="rk")
+        self._check(inner.filter(col("rk").is_null()).select(col("k")), ["inner"])
+        # a float right key can itself be missing
+        fright = right.assign(rk=right["rk"].astype("float64"))
+        fright.loc[3, "rk"] = np.nan
+        fleft = left.assign(k=left["k"].astype("float64"))
+        plan = (
+            fleft.lazy()
+            .join(fright.lazy(), left_on="k", right_on="rk", how="left")
+            .filter(col("rk").is_null())
+            .select(col("k"))
+        )
+        self._check(plan, ["left"])
+        # a right column sharing a left name is pruned before the rewrite
+        # when nothing reads it, so there is no suffix to get wrong
+        shared = right.rename(columns={"w": "v"})
+        plan = (
+            left.lazy()
+            .join(shared.lazy(), left_on="k", right_on="rk", how="left")
+            .filter(col("rk").is_null())
+            .select(col("k"))
+        )
+        self._check(plan, ["anti"])

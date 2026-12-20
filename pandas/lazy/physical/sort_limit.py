@@ -147,12 +147,43 @@ def _arrow_rank_key(arr, desc: bool) -> np.ndarray:
         if desc:
             return np.where(codes < 0, 1, -codes)  # nulls last
         return np.where(codes < 0, k, codes)
-    ranks = pc.rank(
-        arr,
-        sort_keys="descending" if desc else "ascending",
-        tiebreaker="dense",
-    )
+    order = "descending" if desc else "ascending"
+    by_value = _string_rank_by_distinct_value(arr, order)
+    if by_value is not None:
+        return by_value
+    ranks = pc.rank(arr, sort_keys=order, tiebreaker="dense")
     return selection_to_numpy(ranks).astype(np.int64, copy=False)
+
+
+# A string key with few distinct values is ranked by hashing the rows and
+# sorting the distinct values only (q16: 18K rows, 25 brands and 150 types).
+_RANK_BY_VALUE_MIN_ROWS = 1024
+_RANK_BY_VALUE_MAX_DISTINCT = 0.25
+
+
+def _string_rank_by_distinct_value(arr, order: str) -> np.ndarray | None:
+    """Dense order codes of a string key through its distinct values (nulls
+    last, as ``pc.rank`` places them); None when it has many distinct
+    values, several chunks, or is not a string."""
+    if isinstance(arr, pa.ChunkedArray):
+        if arr.num_chunks != 1:
+            return None
+        arr = arr.chunk(0)
+    if (
+        not (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type))
+        or len(arr) < _RANK_BY_VALUE_MIN_ROWS
+    ):
+        return None
+    encoded = pc.dictionary_encode(arr)
+    k = len(encoded.dictionary)
+    if k > _RANK_BY_VALUE_MAX_DISTINCT * len(arr):
+        return None
+    value_rank = selection_to_numpy(
+        pc.rank(encoded.dictionary, sort_keys=order, tiebreaker="dense")
+    ).astype(np.int64, copy=False)
+    codes = selection_to_numpy(encoded.indices.fill_null(k))
+    # a null row ranks after every value
+    return np.append(value_rank, k + 1)[codes]
 
 
 def _sort_key_codes(arr, desc: bool) -> np.ndarray:

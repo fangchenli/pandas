@@ -964,6 +964,59 @@ def _parallel_concat_pairs(parts, ex):
     return out_l, out_r
 
 
+# A probe side this many times the build side is first screened against a
+# byte table over the build keys' range, and only the hits are probed: a
+# hash probe that misses costs ~25 ns, a table lookup under 1 (q12: 1.5M
+# orders against the 31K lineitem rows a filter kept, 15 ms -> 3).
+_PRESCREEN_RATIO = 8
+_PRESCREEN_MIN_ROWS = 200_000
+_PRESCREEN_MAX_SPAN = 1 << 27
+_PRESCREEN_MAX_HIT = 0.25
+
+
+def key_member_mask(
+    keys: np.ndarray,
+    present: np.ndarray,
+    max_span: int,
+    max_hit: float | None = None,
+) -> np.ndarray | None:
+    """Bool mask of the ``keys`` rows whose value occurs in ``present``
+    (both NumPy integers), through a byte table over ``present``'s range.
+    None when that range is wider than ``max_span``, or a sample of
+    ``keys`` hits more often than ``max_hit``."""
+    import os
+
+    from pandas._libs.lazy_join import dense_member_chunk
+
+    n = len(keys)
+    if not len(present):
+        return np.zeros(n, dtype=bool)
+    kmin, kmax = int(present.min()), int(present.max())
+    span = kmax - kmin + 1
+    if span > max_span:
+        return None
+    table = np.zeros(span, dtype=np.uint8)
+    table[present - kmin] = 1
+    if max_hit is not None and n > 65_536:
+        sample = keys[:: n // 4096].astype(np.int64) - kmin
+        inside = sample[(sample >= 0) & (sample < span)]
+        if np.count_nonzero(table[inside]) > max_hit * len(sample):
+            return None
+    keys = np.ascontiguousarray(keys, dtype=np.int64)
+    out = np.empty(n, dtype=np.uint8)
+    n_threads = min(8, os.cpu_count() or 1)
+    step = max(-(-n // n_threads), 1)
+    list(
+        _join_pool().map(
+            lambda lo: dense_member_chunk(
+                keys, lo, min(lo + step, n), kmin, table, out
+            ),
+            range(0, n, step),
+        )
+    )
+    return out.view(bool)
+
+
 def inner_join_indexers_i8(
     left_keys: np.ndarray,
     right_keys: np.ndarray,
@@ -1000,6 +1053,31 @@ def inner_join_indexers_i8(
         if info is not None and dense is not _BAIL:
             info["right_unique"] = True
         return None if dense is _BAIL else dense
+
+    if (
+        n_left >= _PRESCREEN_MIN_ROWS
+        and n_left >= _PRESCREEN_RATIO * len(right_keys)
+        and left_keys.dtype.kind in "iu"
+        and right_keys.dtype.kind in "iu"
+    ):
+        member = key_member_mask(
+            left_keys,
+            right_keys,
+            min(_PRESCREEN_MAX_SPAN, 8 * n_left),
+            _PRESCREEN_MAX_HIT,
+        )
+        if member is not None:
+            # probe the hits only; they stay in left row order
+            hits = np.flatnonzero(member)
+            if max_hit_fraction is not None and len(hits) > max_hit_fraction * n_left:
+                return None
+            if not len(hits):
+                empty = np.empty(0, dtype=np.int64)
+                return empty, empty
+            sub_left, right_idx = inner_join_indexers_i8(
+                np.ascontiguousarray(left_keys[hits]), right_keys, info=info
+            )
+            return hits[sub_left], right_idx
 
     slot_key, slot_gid, counts, offsets, group_rows = build_join_table_i8(right_keys)
 

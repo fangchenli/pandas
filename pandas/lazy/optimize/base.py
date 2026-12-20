@@ -328,6 +328,7 @@ class Optimizer:
         run, so no pass inserts NumPy <-> Arrow conversions.
         """
         # Import here to avoid circular imports
+        from pandas.lazy.optimize.antijoin import AntiJoinRewrite
         from pandas.lazy.optimize.join_reorder import JoinReorder
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
         from pandas.lazy.optimize.semijoin import SemiJoinReduction
@@ -373,6 +374,9 @@ class Optimizer:
             ProjectionPruning(),
             LimitPushdown(),
             SortLimitToTopK(),
+            # left join + "right key is null" under a consumer that reads
+            # only left columns is an anti-join
+            AntiJoinRewrite(),
             # After pruning, so the reducing side carries only the columns
             # the join already needs
             SemiJoinReduction(),

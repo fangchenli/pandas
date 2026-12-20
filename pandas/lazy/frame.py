@@ -2371,7 +2371,22 @@ def _evaluate_join(
         for i, tmp_name in enumerate(index_cols):
             left_df[tmp_name] = left_df.index.get_level_values(i)
 
-    if plan.on is not None:
+    if plan.how in ("semi", "anti"):
+        # the left rows with (semi) / without (anti) a match, left columns
+        # only; pd.merge has no such join, so test key membership
+        left_keys = list(plan.on if plan.on is not None else plan.left_on)
+        right_keys = list(plan.on if plan.on is not None else plan.right_on)
+        if len(left_keys) == 1:
+            member = left_df[left_keys[0]].isin(right_df[right_keys[0]]).to_numpy()
+        else:
+            from pandas import MultiIndex
+
+            member = MultiIndex.from_frame(left_df[left_keys]).isin(
+                MultiIndex.from_frame(right_df[right_keys])
+            )
+        keep = member if plan.how == "semi" else ~member
+        result = left_df[keep].reset_index(drop=True)
+    elif plan.on is not None:
         # Same column name(s) in both DataFrames
         result = left_df.merge(
             right_df,

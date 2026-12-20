@@ -449,19 +449,50 @@ class TestJoinChainComposition:
         assert len(pending) == 1
 
     def test_key_member_mask(self, rng):
-        from pandas.lazy.physical.join import _key_member_mask
+        from pandas.lazy.backends.numpy.join import key_member_mask
 
-        keys = rng.integers(-500, 5000, 20_011)
+        keys = rng.integers(-500, 5000, 80_011)
         present = rng.integers(-300, 3000, 700)
+        expected = np.isin(keys, present)
+        tm.assert_numpy_array_equal(key_member_mask(keys, present, 1 << 20), expected)
         tm.assert_numpy_array_equal(
-            _key_member_mask(keys, present), np.isin(keys, present)
+            key_member_mask(keys.astype(np.int32), present.astype(np.int16), 1 << 20),
+            expected,
         )
+        assert not key_member_mask(keys, present[:0], 1 << 20).any()
+        # a range wider than allowed, or a sample that mostly hits: no mask
+        assert key_member_mask(keys, np.array([0, 10**11]), 1 << 20) is None
+        many = rng.integers(-500, 5000, 20_000)
+        assert key_member_mask(keys, many, 1 << 20, max_hit=0.25) is None
+        few = present[:20]
         tm.assert_numpy_array_equal(
-            _key_member_mask(keys.astype(np.int32), present.astype(np.int16)),
-            np.isin(keys, present),
+            key_member_mask(keys, few, 1 << 20, max_hit=0.25), np.isin(keys, few)
         )
-        assert not _key_member_mask(keys, present[:0]).any()
-        assert _key_member_mask(keys[:10], np.array([0, 10**11])) is None
+
+    @pytest.mark.parametrize("unique_right", [True, False])
+    def test_large_probe_is_screened_before_hashing(
+        self, rng, monkeypatch, unique_right
+    ):
+        # a probe side much larger than the build side is tested against a
+        # key table first and only the hits are hashed: same pairs, same
+        # (left-major) order as the unscreened kernel
+        from pandas.lazy.backends.numpy import join as J
+
+        left = rng.integers(-1000, 2_000_000, 300_000)
+        right = rng.integers(0, 1_500_000, 3000)
+        if unique_right:
+            right = np.unique(right)
+            rng.shuffle(right)
+        screened = J.inner_join_indexers_i8(left, right)
+        monkeypatch.setattr(J, "_PRESCREEN_MIN_ROWS", 1 << 60)
+        plain = J.inner_join_indexers_i8(left, right)
+        tm.assert_numpy_array_equal(screened[0], plain[0])
+        tm.assert_numpy_array_equal(screened[1], plain[1])
+        assert len(plain[0]) > 0
+        # no key in common
+        monkeypatch.setattr(J, "_PRESCREEN_MIN_ROWS", 200_000)
+        none = J.inner_join_indexers_i8(left, right + 5_000_000)
+        assert len(none[0]) == 0 and len(none[1]) == 0
 
     def test_chain_under_projection_gathers_only_read_columns(self, rng):
         from pandas.lazy.physical.join import PhysicalJoinChain

@@ -256,38 +256,6 @@ _MEMBER_RATIO = 8
 _MEMBER_MAX_SPAN = 1 << 27
 
 
-def _key_member_mask(keys: np.ndarray, present: np.ndarray) -> np.ndarray | None:
-    """Bool mask of the ``keys`` rows whose value occurs in ``present``
-    (both NumPy integers), through a byte table over ``present``'s range;
-    None when that range is too wide."""
-    from pandas._libs.lazy_join import dense_member_chunk
-
-    from pandas.lazy.backends.numpy.join import _join_pool
-
-    n = len(keys)
-    if not len(present):
-        return np.zeros(n, dtype=bool)
-    kmin, kmax = int(present.min()), int(present.max())
-    span = kmax - kmin + 1
-    if span > min(_MEMBER_MAX_SPAN, 8 * n):
-        return None
-    table = np.zeros(span, dtype=np.uint8)
-    table[present - kmin] = 1
-    keys = np.ascontiguousarray(keys, dtype=np.int64)
-    out = np.empty(n, dtype=np.uint8)
-    n_threads = min(8, os.cpu_count() or 1)
-    step = max(-(-n // n_threads), 1)
-    list(
-        _join_pool().map(
-            lambda lo: dense_member_chunk(
-                keys, lo, min(lo + step, n), kmin, table, out
-            ),
-            range(0, n, step),
-        )
-    )
-    return out.view(bool)
-
-
 def _reduce_pending(pending, key: str, present) -> None:
     """Narrow ``pending``'s filter to the rows whose ``key`` occurs in
     ``present`` (the other side's join keys), when that side is small
@@ -303,7 +271,9 @@ def _reduce_pending(pending, key: str, present) -> None:
         and len(present) * _MEMBER_RATIO <= len(keys)
     ):
         return
-    member = _key_member_mask(keys, present)
+    from pandas.lazy.backends.numpy.join import key_member_mask
+
+    member = key_member_mask(keys, present, min(_MEMBER_MAX_SPAN, 8 * len(keys)))
     if member is not None:
         pending.reduce(member)
 
