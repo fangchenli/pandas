@@ -427,6 +427,20 @@ def _col_has_missing(arr) -> bool:
     return True  # Arrow: the direct-address path is NumPy-only
 
 
+# Up to this many rows the fused single-thread count kernel beats the
+# threaded bincount + first-position scatter (1.5M rows: ~3 ms vs ~9 ms).
+_DENSE_COUNT_KERNEL_MAX_ROWS = 2_000_000
+
+
+def _kernel_selection(selection) -> bool:
+    """Whether a deferred selection (or none) can go to the Cython kernel."""
+    return selection is None or (
+        isinstance(selection, np.ndarray)
+        and selection.dtype == np.bool_
+        and selection.flags.c_contiguous
+    )
+
+
 def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs, selection=None):
     """Numpy-native dense direct-address grouped aggregate for a single bounded
     int key. Reads the NumPy input columns directly and returns a NumPy result
@@ -457,11 +471,15 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs, selectio
     if span <= 0 or span > _DIRECT_ADDRESS_MAX_SPAN or span > 2 * n:
         return None
 
-    # Cardinality gate on a cheap strided sample: skip low-card (Arrow wins).
-    step = max(1, n // 8192)
-    samp = keys[::step]
-    if len(np.unique(samp)) / len(samp) < _PARALLEL_GROUPBY_MIN_RATIO:
-        return None
+    # Cardinality gate on a cheap strided sample: skip low-card (the coded
+    # path's hash wins) - unless the key range is small enough that the
+    # count array stays in cache, where addressing it directly always wins
+    # (q13's 150K rows by a count in 0..41: 0.5 ms vs 7.7 ms sort-based).
+    if span > _SMALL_SPACE:
+        step = max(1, n // 8192)
+        samp = keys[::step]
+        if len(np.unique(samp)) / len(samp) < _PARALLEL_GROUPBY_MIN_RATIO:
+            return None
 
     fvals: dict[str, np.ndarray] = {}
     for _, in_col, func in agg_specs:
@@ -480,32 +498,44 @@ def _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs, selectio
             return None
         fvals[in_col] = v
 
-    idx = keys - kmin
-    nbins = span
-    if selection is not None:
-        idx = np.where(selection, idx, span)
-        nbins = span + 1
     cols = list(fvals)
-    binned = _bincount_many([(idx, None)] + [(idx, fvals[c]) for c in cols], nbins)
-    counts = binned[0][:span]
-    present = counts > 0
-    reps = np.nonzero(present)[0]
-    sums = {c: b[:span] for c, b in zip(cols, binned[1:], strict=True)}
+    nbins = span if selection is None else span + 1
+    idx = None
+    if cols or n > _DENSE_COUNT_KERNEL_MAX_ROWS or not _kernel_selection(selection):
+        idx = keys - kmin
+        if selection is not None:
+            idx = np.where(selection, idx, span)
+    ordered = False
+    if n <= _DENSE_COUNT_KERNEL_MAX_ROWS and _kernel_selection(selection):
+        # sizes and the groups in first-appearance order, in one fused pass
+        from pandas._libs.lazy_groupby import dense_count_order
+
+        counts = np.zeros(span, dtype=np.int64)
+        slots = np.empty(span, dtype=np.int64)
+        sel8 = None if selection is None else selection.view(np.uint8)
+        reps = slots[: dense_count_order(keys, kmin, sel8, counts, slots)]
+        ordered = True
+        binned = _bincount_many([(idx, fvals[c]) for c in cols], nbins)
+    else:
+        binned = _bincount_many([(idx, None)] + [(idx, fvals[c]) for c in cols], nbins)
+        counts = binned.pop(0)[:span]
+        reps = np.nonzero(counts > 0)[0]
+    sums = {c: b[:span] for c, b in zip(cols, binned, strict=True)}
 
     # NumPy in, NumPy out: the grouped result stays in its inputs' storage.
     out: ArrayDict = {}
     out[group_cols[0]] = (reps + kmin).astype(key_in.dtype, copy=False)
     for out_name, in_col, func in agg_specs:
         if func == "count":
-            out[out_name] = counts[present]
+            out[out_name] = counts[reps]
         elif func == "sum":
             # eager keeps the value dtype (float32 sums stay float32)
-            out[out_name] = sums[in_col][present].astype(
+            out[out_name] = sums[in_col][reps].astype(
                 input_arrays[in_col].dtype, copy=False
             )
         else:  # mean
-            out[out_name] = sums[in_col][present] / counts[present]
-    if not _is_sorted(keys):
+            out[out_name] = sums[in_col][reps] / counts[reps]
+    if not ordered and not _is_sorted(keys):
         # groups come out in key order; eager's is first appearance. A
         # reversed scatter leaves each slot's first position (the last
         # write of a repeated index wins).

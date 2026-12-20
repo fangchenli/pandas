@@ -50,6 +50,9 @@ def small_morsels(monkeypatch):
     import pandas.lazy.engine.parallel as par
 
     monkeypatch.setattr(par, "MIN_PARALLEL_ROWS", 2 * MORSEL)
+    # no kernel class takes the morsel path by default (string kernels split
+    # their own rows); route string chains there so the path stays tested
+    monkeypatch.setattr(par, "_COMPUTE_BOUND_PREFIXES", ("str_",))
     with pd.option_context("compute.lazy.morsel_size", MORSEL):
         yield
 

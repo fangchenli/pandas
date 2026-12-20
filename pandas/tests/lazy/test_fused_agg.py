@@ -222,3 +222,22 @@ class TestGroupedStringKeyFusion:
             df.lazy().filter(col("v") > 10).group_by("k").agg(col("v").sum().alias("s"))
         )
         assert "FusedFilterAgg" not in plan.explain(physical=True)
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_dense_count_order_sizes_and_first_appearance(selected):
+    from pandas._libs.lazy_groupby import dense_count_order
+
+    rng = np.random.default_rng(13)
+    keys = rng.integers(100, 160, 5_000).astype(np.int64)
+    keep = rng.random(len(keys)) < 0.4 if selected else np.ones(len(keys), dtype=bool)
+    counts = np.zeros(60, dtype=np.int64)
+    order = np.empty(60, dtype=np.int64)
+    n = dense_count_order(
+        keys, 100, keep.view(np.uint8) if selected else None, counts, order
+    )
+    kept = pd.Series(keys[keep])
+    expected = kept.groupby(kept, sort=False).size()
+    tm.assert_numpy_array_equal(order[:n] + 100, expected.index.to_numpy())
+    tm.assert_numpy_array_equal(counts[order[:n]], expected.to_numpy())
+    assert counts.sum() == keep.sum()

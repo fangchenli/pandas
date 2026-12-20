@@ -2,6 +2,7 @@
 Tests for pandas.lazy string operations.
 """
 
+import numpy as np
 import pytest
 
 import pandas as pd
@@ -546,3 +547,39 @@ class TestStrFindOffsets:
             use_physical_planner=True
         )["r"]
         assert got.tolist() == pd.Series(data).str.find("bc", 3).tolist()
+
+
+@pytest.mark.parametrize(
+    "kernel, args, kwargs",
+    [
+        ("str_lower", (), {}),
+        ("str_upper", (), {}),
+        ("str_len", (), {}),
+        ("str_strip", (), {}),
+        ("str_lstrip", (), {}),
+        ("str_rstrip", (), {}),
+        ("str_contains", ("b.*d",), {}),
+        ("str_contains", ("bc",), {"regex": False}),
+        ("str_startswith", (" a",), {}),
+        ("str_endswith", ("d ",), {}),
+        ("str_replace", ("b", "xx"), {}),
+        ("str_slice", (), {"start": 1, "stop": 4}),
+    ],
+)
+def test_string_kernels_split_by_rows_match_serial(monkeypatch, kernel, args, kwargs):
+    # large inputs are split across threads inside the kernel; the pieces
+    # must concatenate to exactly what one call gives, nulls included
+    import pyarrow as pa
+
+    from pandas.lazy.backends import dispatch_kernel
+    from pandas.lazy.backends.arrow import core
+
+    rng = np.random.default_rng(11)
+    words = np.array([" aBcd ", "bcD", "", "xyz ", " abd", None], dtype=object)
+    arr = pa.array(words[rng.integers(0, len(words), 10_007)], type=pa.large_string())
+    serial = dispatch_kernel(kernel, "arrow", arr, *args, **kwargs)
+    monkeypatch.setattr(core, "_PARALLEL_ELEMENTWISE_MIN_ROWS", 1000)
+    split = dispatch_kernel(kernel, "arrow", arr, *args, **kwargs)
+    as_list = lambda a: a.to_pylist()
+    assert as_list(split) == as_list(serial)
+    assert split.type == serial.type

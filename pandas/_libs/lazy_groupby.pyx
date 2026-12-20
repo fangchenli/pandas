@@ -439,3 +439,47 @@ def runs_sum_f8(
             if acc != acc:
                 nan = True
     return nan
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def dense_count_order(
+    const int64_t[::1] keys,
+    int64_t kmin,
+    const uint8_t[::1] selection,
+    int64_t[::1] counts,
+    int64_t[::1] order,
+):
+    """Group sizes and first-appearance order for a dense int key in one
+    pass: ``counts[key - kmin] += 1`` over the rows ``selection`` keeps (all
+    rows when it is None), and each slot is appended to ``order`` the first
+    time it occurs. Returns the number of groups. ``counts`` must come in
+    zeroed and ``order`` have room for ``len(counts)`` slots; every key must
+    lie in ``[kmin, kmin + len(counts))``.
+
+    Replaces a row-sized index array, a bincount, a reversed scatter and a
+    reorder (four passes and two row-sized temporaries) for group-bys on a
+    dense key.
+    """
+    cdef Py_ssize_t i, n = keys.shape[0], m = 0
+    cdef int64_t k, c
+    cdef bint has_sel = selection is not None
+    with nogil:
+        if has_sel:
+            for i in range(n):
+                if selection[i]:
+                    k = keys[i] - kmin
+                    c = counts[k]
+                    if c == 0:
+                        order[m] = k
+                        m += 1
+                    counts[k] = c + 1
+        else:
+            for i in range(n):
+                k = keys[i] - kmin
+                c = counts[k]
+                if c == 0:
+                    order[m] = k
+                    m += 1
+                counts[k] = c + 1
+    return m

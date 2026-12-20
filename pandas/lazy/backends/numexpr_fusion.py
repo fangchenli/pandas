@@ -115,14 +115,21 @@ OP_TO_NUMEXPR = {
 }
 
 
-def is_numexpr_available() -> bool:
-    """Check if NumExpr is installed and available."""
-    try:
-        import numexpr
+_NUMEXPR_AVAILABLE: bool | None = None
 
-        return numexpr is not None
-    except ImportError:
-        return False
+
+def is_numexpr_available() -> bool:
+    """Check if NumExpr is installed and available (checked once: a failing
+    import searches the whole path again on every call)."""
+    global _NUMEXPR_AVAILABLE
+    if _NUMEXPR_AVAILABLE is None:
+        try:
+            import numexpr
+
+            _NUMEXPR_AVAILABLE = numexpr is not None
+        except ImportError:
+            _NUMEXPR_AVAILABLE = False
+    return _NUMEXPR_AVAILABLE
 
 
 def can_fuse_expression(node: IRNode, arrays: ArrayDict | None = None) -> bool:

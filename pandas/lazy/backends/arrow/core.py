@@ -33,37 +33,37 @@ from pandas.lazy.backends.types import PyArrowArray
 @register_kernel("str_lower", "arrow")
 def arrow_str_lower(arr: PyArrowArray) -> PyArrowArray:
     """Convert strings to lowercase."""
-    return pc.utf8_lower(arr)
+    return parallel_elementwise(pc.utf8_lower, arr)
 
 
 @register_kernel("str_upper", "arrow")
 def arrow_str_upper(arr: PyArrowArray) -> PyArrowArray:
     """Convert strings to uppercase."""
-    return pc.utf8_upper(arr)
+    return parallel_elementwise(pc.utf8_upper, arr)
 
 
 @register_kernel("str_len", "arrow")
 def arrow_str_len(arr: PyArrowArray) -> PyArrowArray:
     """Get string lengths."""
-    return pc.utf8_length(arr)
+    return parallel_elementwise(pc.utf8_length, arr)
 
 
 @register_kernel("str_strip", "arrow")
 def arrow_str_strip(arr: PyArrowArray) -> PyArrowArray:
     """Strip whitespace from both ends."""
-    return pc.utf8_trim_whitespace(arr)
+    return parallel_elementwise(pc.utf8_trim_whitespace, arr)
 
 
 @register_kernel("str_lstrip", "arrow")
 def arrow_str_lstrip(arr: PyArrowArray) -> PyArrowArray:
     """Strip whitespace from left."""
-    return pc.utf8_ltrim_whitespace(arr)
+    return parallel_elementwise(pc.utf8_ltrim_whitespace, arr)
 
 
 @register_kernel("str_rstrip", "arrow")
 def arrow_str_rstrip(arr: PyArrowArray) -> PyArrowArray:
     """Strip whitespace from right."""
-    return pc.utf8_rtrim_whitespace(arr)
+    return parallel_elementwise(pc.utf8_rtrim_whitespace, arr)
 
 
 @register_kernel("str_contains", "arrow")
@@ -81,9 +81,11 @@ def arrow_str_contains(
         if literals is not None:
             result = _contains_literal_chain(arr, pattern, literals)
         if result is None:
-            result = pc.match_substring_regex(arr, pattern)
+            result = parallel_elementwise(
+                lambda a: pc.match_substring_regex(a, pattern), arr
+            )
     else:
-        result = pc.match_substring(arr, pattern)
+        result = parallel_elementwise(lambda a: pc.match_substring(a, pattern), arr)
     return _str_predicate(arr, result, two_valued)
 
 
@@ -232,7 +234,8 @@ def arrow_str_startswith(
     arr: PyArrowArray, pattern: str, *, two_valued: bool | None = None
 ) -> PyArrowArray:
     """Check if strings start with pattern."""
-    return _str_predicate(arr, pc.starts_with(arr, pattern), two_valued)
+    result = parallel_elementwise(lambda a: pc.starts_with(a, pattern), arr)
+    return _str_predicate(arr, result, two_valued)
 
 
 @register_kernel("str_endswith", "arrow")
@@ -240,7 +243,8 @@ def arrow_str_endswith(
     arr: PyArrowArray, pattern: str, *, two_valued: bool | None = None
 ) -> PyArrowArray:
     """Check if strings end with pattern."""
-    return _str_predicate(arr, pc.ends_with(arr, pattern), two_valued)
+    result = parallel_elementwise(lambda a: pc.ends_with(a, pattern), arr)
+    return _str_predicate(arr, result, two_valued)
 
 
 def _str_predicate(
@@ -269,8 +273,12 @@ def arrow_str_replace(
 ) -> PyArrowArray:
     """Replace pattern in strings."""
     if regex:
-        return pc.replace_substring_regex(arr, pattern, replacement)
-    return pc.replace_substring(arr, pattern, replacement)
+        return parallel_elementwise(
+            lambda a: pc.replace_substring_regex(a, pattern, replacement), arr
+        )
+    return parallel_elementwise(
+        lambda a: pc.replace_substring(a, pattern, replacement), arr
+    )
 
 
 @register_kernel("str_slice", "arrow")
@@ -283,10 +291,10 @@ def arrow_str_slice(
     """Slice strings."""
     start = start or 0
     if stop is None:
-        return pc.utf8_slice_codeunits(arr, start)
+        return parallel_elementwise(lambda a: pc.utf8_slice_codeunits(a, start), arr)
     # utf8_slice_codeunits' third positional arg is the stop index, not a
     # length -- passing (stop - start) truncated every slice.
-    return pc.utf8_slice_codeunits(arr, start, stop)
+    return parallel_elementwise(lambda a: pc.utf8_slice_codeunits(a, start, stop), arr)
 
 
 # =============================================================================
@@ -357,6 +365,8 @@ def parallel_elementwise(func, *operands):
         not arrays
         or n_threads < 2
         or len(arrays[0]) < _PARALLEL_ELEMENTWISE_MIN_ROWS
+        # not from inside the pool: waiting on it there can deadlock
+        or threading.current_thread().name.startswith("lazy-arrow-elementwise")
         or any(len(a) != len(arrays[0]) for a in arrays)
     ):
         return func(*operands)

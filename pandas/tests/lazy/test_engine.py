@@ -345,7 +345,10 @@ class TestMorselParallelism:
         graph = annotate_decisions(compile_graph(ldf))
         assert not any(pipeline_is_morsel_parallel(p) for p in graph.pipelines)
 
-    def test_string_chains_are_parallel_eligible(self):
+    def test_string_chains_are_parallel_eligible(self, monkeypatch):
+        # eligible once their kernel class is routed to morsels (none is by
+        # default: the Arrow string kernels split their own rows)
+        import pandas.lazy.engine.parallel as par
         from pandas.lazy.engine.parallel import (
             pipeline_is_morsel_parallel,
         )
@@ -357,9 +360,11 @@ class TestMorselParallelism:
             df.lazy().filter(col("v") > 0).with_columns(col("s").str.upper().alias("S"))
         )
         graph = compile_graph(ldf)
+        assert not any(pipeline_is_morsel_parallel(p) for p in graph.pipelines)
+        monkeypatch.setattr(par, "_COMPUTE_BOUND_PREFIXES", ("str_",))
         assert any(pipeline_is_morsel_parallel(p) for p in graph.pipelines)
 
-    def test_trailing_materialize_is_morsel_transparent(self):
+    def test_trailing_materialize_is_morsel_transparent(self, monkeypatch):
         # A compute-bound (str_) chain that feeds a breaker (here a join
         # build side) carries a trailing PhysicalMaterialize. That op is not
         # itself morsel-safe, but it only concatenates the batches — exactly
@@ -374,6 +379,9 @@ class TestMorselParallelism:
         )
         from pandas.lazy.physical import PhysicalMaterialize
 
+        monkeypatch.setattr(
+            "pandas.lazy.engine.parallel._COMPUTE_BOUND_PREFIXES", ("str_",)
+        )
         left = pd.DataFrame({"id": np.arange(1000), "v": np.arange(1000)})
         right = pd.DataFrame({"id": np.arange(1000), "s": pd.array(["special"] * 1000)})
         ldf = left.lazy().join(
@@ -556,14 +564,23 @@ class TestDirectAddressGroupBy:
         assert (
             _direct_address_grouped_arrays(ia_int, ["k"], [("s", "vi", "sum")]) is None
         )
-        # low-card (few groups) -> None (Arrow's tiny-hash path wins)
-        low = np.zeros(n, dtype=np.int64)
+        # low-card (few groups) over a wide key range -> None (hash wins)
+        low = np.where(np.arange(n) % 2 == 0, 0, 150_000).astype(np.int64)
         assert (
             _direct_address_grouped_arrays(
                 {"k": low, "v": vals}, ["k"], [("s", "v", "sum")]
             )
             is None
         )
+        # ... but a small key range is always addressed directly
+        few = (np.arange(n) % 3).astype(np.int64)[::-1].copy()
+        got = _direct_address_grouped_arrays(
+            {"k": few, "v": vals}, ["k"], [("s", "v", "sum"), ("c", "v", "count")]
+        )
+        want = pd.Series(vals).groupby(few, sort=False).agg(["sum", "count"])
+        tm.assert_numpy_array_equal(got["k"], want.index.to_numpy())
+        tm.assert_numpy_array_equal(got["c"], want["count"].to_numpy())
+        assert np.allclose(got["s"], want["sum"].to_numpy(), rtol=1e-9)
         # huge sparse span -> None (dense accumulator too big)
         sparse = np.arange(n, dtype=np.int64) * 100_000
         assert (

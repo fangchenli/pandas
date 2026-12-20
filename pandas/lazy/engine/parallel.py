@@ -103,11 +103,23 @@ def _op_is_morsel_safe(op) -> bool:
 # therefore kernel-CLASS, not op count: parallelize only chains that
 # contain at least one compute-bound kernel. Extend this tuple as new
 # kernel classes are measured (regex, date parsing are candidates).
-_COMPUTE_BOUND_PREFIXES = ("str_",)
+#
+# The Arrow string kernels now split their rows across threads themselves
+# (``parallel_elementwise`` and the Cython searches in
+# pandas/lazy/backends/arrow/core.py), which gives the same parallel
+# compute without slicing, gathering and re-concatenating every column per
+# morsel, and keeps a dense filter's mask deferred (TPC-H q13: 75 -> 60 ms
+# off the morsel path). So no kernel class is routed here by default; the
+# path stays for kernels that hold a thread but cannot split themselves.
+_COMPUTE_BOUND_PREFIXES: tuple[str, ...] = ()
 
 
 def _expr_has_compute_bound(ir) -> bool:
-    if isinstance(ir, Call) and ir.function.startswith(_COMPUTE_BOUND_PREFIXES):
+    if (
+        _COMPUTE_BOUND_PREFIXES
+        and isinstance(ir, Call)
+        and ir.function.startswith(_COMPUTE_BOUND_PREFIXES)
+    ):
         return True
     children = _expr_props.child_nodes(ir) or ()
     return any(_expr_has_compute_bound(c) for c in children)
