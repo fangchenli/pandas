@@ -4,8 +4,11 @@ Why this benchmark is here: the lazy engine was tuned on TPC-H, one query
 at a time, and it is ahead of Polars there. ClickBench is 43 queries over
 one wide table of web analytics events (105 columns, many of them text)
 that nothing in the engine was written for. It shows how much of the
-TPC-H result carries over. Very little does: **lazy pandas is about ten
-times slower than the other three engines here.**
+TPC-H result carries over. On the first run very little did: lazy pandas
+was about ten times slower than the other three engines. After one round
+on the group-by paths (below) **it is about three to four times slower
+on an in-memory table, and still five to seven times slower when the
+query reads Parquet.**
 
 Script: `lazy_dev/benchmarks/bench_clickbench.py` (its docstring has the
 data download, the SQL download and how results are validated). The SQL
@@ -24,58 +27,58 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, chdb 4.5.
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | ClickHouse (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 9.0 | 0.6 | 0.7 | 1.2 |
-| q2 | 4.9 | 0.7 | 1.7 | 1.5 |
-| q3 | 14.6 | 0.7 | 1.8 | 3.6 |
-| q4 | 36.2 | 0.9 | 3.0 | 3.8 \* |
-| q5 | 77.9 | 7.5 | 8.4 | 5.7 |
-| q6 | 87.2 | 17.7 | 15.4 | 12.1 |
-| q7 | 39.5 | 0.9 | 1.8 | 3.2 |
-| q8 | 46.9 | 1.6 | 2.2 | 4.1 |
-| q9 | 101.3 | 12.7 | 11.5 | 11.7 |
-| q10 | 158.9 | 13.6 | 18.9 | 13.9 |
-| q11 | 84.6 | 5.5 | 6.5 | 6.7 |
-| q12 | 75.8 | 5.2 | 7.2 | 7.7 |
-| q13 | 204.0 | 16.6 | 12.6 | 19.7 |
-| q14 | 172.7 | 11.7 | 17.2 | 25.6 |
-| q15 | 194.5 | 11.8 | 11.6 | 17.8 |
-| q16 | 79.9 | 9.4 | 9.5 | 8.8 |
-| q17 | 220.6 | 32.2 | 24.4 | 25.8 |
-| q18 | 228.4 | 29.0 | 19.7 | 3.9 |
-| q19 | 358.3 | 67.0 | 43.3 | 33.3 |
-| q20 | 3.6 | 0.8 | 1.2 | 1.2 |
-| q21 | 94.0 | 14.9 | 21.9 | 12.7 |
-| q22 | 106.1 | 18.3 | 14.5 | 10.1 |
-| q23 | 258.7 | 32.1 | 18.3 | 24.0 |
-| q24 | 93.4 | 17.6 | 14.4 | 41.5 |
-| q25 | 33.4 | 4.4 | 2.5 | 4.5 |
-| q26 | 57.2 | 5.2 | 4.6 | 5.2 |
-| q27 | 104.0 | 5.6 | 2.7 | 4.7 |
-| q28 | 80.6 | 8.4 | 11.5 | 5.7 |
-| q29 | 663.7 | 164.3 | 365.2 | 67.3 \* |
-| q30 | 643.0 | 20.2 | 10.9 | 14.9 |
-| q31 | 170.8 | 10.3 | 10.8 | 12.1 |
-| q32 | 372.9 | 8.0 | 13.1 | 16.8 |
-| q33 | 882.9 | 59.9 | 72.7 | 39.7 |
-| q34 | 650.3 | 96.5 | 68.5 | 70.2 |
-| q35 | 593.7 | 85.5 | 75.7 | 71.5 |
-| q36 | 293.9 | 20.1 | 10.4 | 8.4 |
-| q37 | 325.8 | 47.6 | 31.3 | 39.5 |
-| q38 | 210.7 | 20.6 | 13.2 | 23.0 |
-| q39 | 83.5 | 7.3 | 6.7 | 22.3 |
-| q40 | 460.1 | 88.4 | 54.4 | 90.7 |
-| q41 | 89.3 | 6.2 | 6.0 | 11.9 |
-| q42 | 83.7 | 5.3 | 4.2 | 9.3 |
-| q43 | 40.6 | 5.3 | 5.3 | 10.1 |
+| q1 | 1.4 | 0.3 | 0.6 | 1.1 |
+| q2 | 3.0 | 0.6 | 1.3 | 1.1 |
+| q3 | 2.8 | 0.7 | 1.6 | 3.0 |
+| q4 | 3.0 | 0.9 | 2.6 | 2.8 \* |
+| q5 | 14.4 | 7.4 | 7.6 | 4.3 |
+| q6 | 31.6 | 10.5 | 10.8 | 9.6 |
+| q7 | 5.2 | 0.6 | 1.4 | 2.7 |
+| q8 | 3.8 | 1.2 | 1.7 | 3.1 |
+| q9 | 76.4 | 10.7 | 8.8 | 9.2 |
+| q10 | 98.7 | 12.9 | 17.4 | 12.2 |
+| q11 | 11.4 | 4.1 | 5.1 | 4.5 |
+| q12 | 12.5 | 4.3 | 5.9 | 5.5 |
+| q13 | 34.1 | 11.5 | 9.6 | 15.7 |
+| q14 | 43.1 | 11.8 | 15.0 | 18.5 |
+| q15 | 36.4 | 12.3 | 11.5 | 17.4 |
+| q16 | 55.8 | 9.8 | 9.0 | 8.4 |
+| q17 | 79.6 | 27.3 | 22.4 | 18.2 |
+| q18 | 66.8 | 25.8 | 18.4 | 3.7 |
+| q19 | 126.5 | 59.7 | 42.9 | 31.4 |
+| q20 | 3.3 | 0.9 | 1.4 | 1.8 |
+| q21 | 13.4 | 14.9 | 22.7 | 13.4 |
+| q22 | 22.2 | 17.5 | 14.7 | 11.4 |
+| q23 | 40.1 | 34.0 | 20.2 | 25.1 |
+| q24 | 15.5 | 18.5 | 15.1 | 38.7 |
+| q25 | 29.0 | 4.4 | 2.4 | 3.7 |
+| q26 | 56.7 | 5.6 | 4.2 | 4.5 |
+| q27 | 102.8 | 5.5 | 2.7 | 4.1 |
+| q28 | 83.4 | 8.5 | 12.3 | 5.4 |
+| q29 | 659.1 | 162.6 | 366.0 | 63.5 \* |
+| q30 | 281.6 | 21.9 | 10.8 | 13.1 |
+| q31 | 26.3 | 7.4 | 11.3 | 13.1 |
+| q32 | 70.8 | 7.0 | 12.0 | 17.6 |
+| q33 | 210.9 | 57.0 | 65.3 | 31.8 |
+| q34 | 174.4 | 91.4 | 64.6 | 66.2 |
+| q35 | 191.2 | 85.3 | 71.9 | 67.2 |
+| q36 | 102.4 | 22.9 | 10.1 | 10.1 |
+| q37 | 99.4 | 36.3 | 23.7 | 42.3 |
+| q38 | 75.3 | 15.6 | 11.6 | 19.8 |
+| q39 | 24.6 | 5.5 | 5.4 | 18.5 |
+| q40 | 180.2 | 63.5 | 51.5 | 74.2 |
+| q41 | 20.9 | 5.6 | 4.3 | 10.4 |
+| q42 | 15.8 | 4.3 | 3.8 | 9.1 |
+| q43 | 26.2 | 4.6 | 4.6 | 9.5 |
 
 Queries valid on every engine: 43/43. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) |
 |---|---:|---:|
-| lazy pandas | 8591.1 | 111.1 |
-| Polars | 998.3 | 10.1 |
-| DuckDB | 1057.1 | 10.2 |
-| ClickHouse | 827.5 | 11.5 |
+| lazy pandas | 3232.1 | 33.6 |
+| Polars | 913.0 | 8.9 |
+| DuckDB | 1006.3 | 9.3 |
+| ClickHouse | 746.8 | 10.2 |
 
 Failures and differences:
 
@@ -90,58 +93,58 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, chdb 4.5.
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | ClickHouse (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 66.6 | 0.7 | 4.7 | 5.2 |
-| q2 | 36.9 | 2.0 | 5.9 | 6.1 |
-| q3 | 96.0 | 2.8 | 6.7 | 7.7 |
-| q4 | 112.7 | 3.8 | 8.6 | 8.1 \* |
-| q5 | 162.4 | 12.2 | 15.5 | 9.9 |
-| q6 | 146.5 | 24.6 | 28.4 | 15.7 |
-| q7 | 223.3 | 1.7 | 3.8 | 3.3 |
-| q8 | 41.9 | 2.9 | 6.3 | 6.7 |
-| q9 | 143.5 | 15.8 | 19.6 | 14.0 |
-| q10 | 212.4 | 18.9 | 26.6 | 18.6 |
-| q11 | 57.9 | 6.1 | 11.2 | 9.3 |
-| q12 | 51.1 | 7.2 | 11.3 | 8.8 |
-| q13 | 122.8 | 25.1 | 31.9 | 21.1 |
-| q14 | 107.1 | 28.5 | 38.1 | 27.5 |
-| q15 | 124.4 | 23.2 | 29.4 | 21.7 |
-| q16 | 143.3 | 13.2 | 21.8 | 11.6 |
-| q17 | 332.0 | 44.4 | 45.3 | 32.5 |
-| q18 | 324.6 | 42.0 | 41.7 | 22.5 |
-| q19 | 539.0 | 75.7 | 62.3 | 38.0 |
-| q20 | 25.4 | 3.4 | 7.2 | 5.7 |
-| q21 | 157.8 | 67.7 | 80.1 | 48.0 |
-| q22 | 156.5 | 73.4 | 66.0 | 52.9 |
-| q23 | 305.9 | 87.6 | 100.1 | 57.4 |
-| q24 | 644.6 | 253.6 | 250.3 | 119.3 |
-| q25 | 78.6 | 15.7 | 26.4 | 17.6 |
-| q26 | 122.9 | 14.5 | 22.2 | 22.2 |
-| q27 | 179.8 | 21.1 | 29.1 | 21.0 |
-| q28 | 350.4 | 72.3 | 75.9 | 65.5 |
-| q29 | 1968.9 | 209.9 | 462.8 | 79.9 \* |
-| q30 | 1649.8 | 22.6 | 17.5 | 18.8 |
-| q31 | 98.0 | 18.6 | 31.4 | 23.0 |
-| q32 | 111.7 | 17.4 | 32.5 | 24.3 |
-| q33 | 710.9 | 52.9 | 67.3 | 35.9 |
-| q34 | 574.9 | 129.3 | 121.6 | 70.7 |
-| q35 | 729.4 | 145.9 | 128.7 | 76.2 |
-| q36 | 411.6 | 21.2 | 15.5 | 9.6 |
-| q37 | 243.0 | 92.4 | 86.5 | 55.7 |
-| q38 | 125.8 | 22.2 | 27.6 | 23.7 |
-| q39 | 111.3 | 58.6 | 51.0 | 41.6 |
-| q40 | 487.1 | 194.9 | 199.9 | 125.7 |
-| q41 | 67.2 | 11.0 | 17.4 | 19.1 |
-| q42 | 48.5 | 8.2 | 11.9 | 15.3 |
-| q43 | 67.2 | 8.2 | 15.7 | 13.2 |
+| q1 | 43.4 | 0.6 | 3.9 | 4.7 |
+| q2 | 30.4 | 2.0 | 5.5 | 4.6 |
+| q3 | 60.2 | 2.4 | 6.8 | 6.6 |
+| q4 | 50.3 | 3.1 | 8.3 | 8.1 \* |
+| q5 | 68.0 | 10.2 | 14.4 | 8.9 |
+| q6 | 79.9 | 17.7 | 26.2 | 14.6 |
+| q7 | 146.9 | 1.4 | 4.1 | 3.4 |
+| q8 | 32.9 | 2.7 | 6.1 | 5.7 |
+| q9 | 141.0 | 14.9 | 17.9 | 13.7 |
+| q10 | 186.7 | 18.2 | 27.2 | 17.4 |
+| q11 | 53.1 | 6.1 | 12.7 | 9.5 |
+| q12 | 60.8 | 6.7 | 16.1 | 10.7 |
+| q13 | 81.2 | 19.0 | 26.0 | 20.0 |
+| q14 | 94.0 | 22.1 | 37.2 | 25.9 |
+| q15 | 97.7 | 23.2 | 28.4 | 22.2 |
+| q16 | 125.0 | 14.7 | 16.2 | 10.9 |
+| q17 | 186.9 | 41.6 | 40.2 | 23.9 |
+| q18 | 178.9 | 38.4 | 35.8 | 21.1 |
+| q19 | 195.1 | 56.9 | 56.2 | 33.0 |
+| q20 | 22.9 | 3.0 | 7.3 | 5.5 |
+| q21 | 151.4 | 67.5 | 81.9 | 44.4 |
+| q22 | 157.1 | 69.9 | 60.9 | 45.9 |
+| q23 | 294.3 | 79.8 | 90.5 | 58.0 |
+| q24 | 627.3 | 248.3 | 246.4 | 123.0 |
+| q25 | 82.1 | 15.4 | 26.1 | 17.2 |
+| q26 | 104.5 | 9.7 | 18.6 | 17.1 |
+| q27 | 150.3 | 16.2 | 29.4 | 17.9 |
+| q28 | 273.4 | 66.4 | 64.1 | 59.6 |
+| q29 | 1970.3 | 204.5 | 451.7 | 81.3 \* |
+| q30 | 1370.3 | 26.1 | 17.7 | 22.2 |
+| q31 | 98.8 | 19.9 | 32.8 | 26.7 |
+| q32 | 100.4 | 20.9 | 36.1 | 29.7 |
+| q33 | 289.4 | 65.9 | 70.8 | 39.6 |
+| q34 | 366.5 | 153.5 | 143.5 | 75.1 |
+| q35 | 363.0 | 130.2 | 122.4 | 71.0 |
+| q36 | 146.1 | 22.3 | 15.2 | 11.2 |
+| q37 | 165.2 | 85.2 | 98.3 | 53.7 |
+| q38 | 115.8 | 22.0 | 27.7 | 24.4 |
+| q39 | 115.5 | 61.2 | 61.2 | 44.7 |
+| q40 | 237.8 | 152.9 | 157.7 | 110.4 |
+| q41 | 45.6 | 10.2 | 14.9 | 17.0 |
+| q42 | 41.2 | 7.7 | 12.6 | 15.0 |
+| q43 | 61.7 | 7.1 | 14.0 | 12.0 |
 
 Queries valid on every engine: 43/43. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) |
 |---|---:|---:|
-| lazy pandas | 12471.7 | 170.3 |
-| Polars | 1973.3 | 21.0 |
-| DuckDB | 2363.6 | 29.4 |
-| ClickHouse | 1330.6 | 21.3 |
+| lazy pandas | 9263.3 | 125.5 |
+| Polars | 1867.5 | 19.4 |
+| DuckDB | 2290.8 | 28.5 |
+| ClickHouse | 1287.3 | 20.5 |
 
 Failures and differences:
 
@@ -152,26 +155,19 @@ Failures and differences:
 
 - All 43 queries run on lazy pandas and agree with DuckDB (for a top-N
   that ties make ambiguous, on the ordering column).
-- 27 of the 43 queries leave the engine for eager pandas' group-by,
-  with `LazyFallbackWarning`:
-  - 16 with "no mixed group-by kernel" (q6, q13, q15, q17, q18, q19,
-    q22, q23, q28, q29, q34, q35, q37 to q40): a text column among the
-    keys or the aggregated columns.
-  - 11 with "no numpy group-by kernel" (q4, q7, q10, q16, q31, q32,
-    q33, q36, q41, q42, q43): `count`, `mean` or `n_unique` over integer
-    keys with many distinct values, such as `UserID` or `WatchID`. The
-    engine's group-by kernels were built for TPC-H's shapes: sums over
-    a few dense keys.
-- Aggregates over the whole table (q1 to q7, q30) had no API at all:
-  `select` of an aggregate repeats it on every row. `LazyDataFrame.agg`
-  was added for them and is a group-by on a constant key, so q4, an
-  average of one integer column, takes 36 ms against 1 to 4 ms
-  elsewhere, and q30, ninety sums of one column, 643 ms against 11 to 20.
+- 4 of the 43 queries still leave the engine for eager pandas' group-by
+  (`LazyFallbackWarning`, "no mixed group-by kernel"): q22, q23, q28 and
+  q29, which take the `min` or the distinct count of a text column, or
+  the mean of a text length, per group.
+- In memory the slowest queries are now q29 (a regular expression
+  replace on every referer, then a group-by on the text), q30 (ninety
+  sums of `ResolutionWidth + k`, each a pass over the column; DuckDB and
+  ClickHouse rewrite them to one sum and a count), q33 (two million
+  groups, one per row) and the group-bys on long text (q34, q35, q40).
 - Reading Parquet costs lazy pandas about 65 ms even for `count(*)`
   (q1), where the others answer from the file's metadata or read one
-  column. Some queries are nevertheless faster from Parquet than from
-  the pandas frame (q13 123 against 204 ms, q32 112 against 373), so the
-  in-memory path has a cost of its own for a 105-column frame with text.
+  column, and the scan dominates most queries from Parquet. That path
+  was not touched in this round.
 - `str.len()` counts characters; the SQL's length is in bytes (q28,
   q29). There is no byte length in the expression API.
 
@@ -179,3 +175,37 @@ Known differences that are the other engine's behaviour, not the
 query's: ClickHouse's `AVG` of an Int64 column wraps (q4), and its
 regular expression treats a few referers differently (q29). Both are
 reported by the script and still counted as valid.
+
+## First run and what changed
+
+The first run (commit 813e3cfd32, same machine and data):
+
+| source | lazy pandas total (ms) | geomean (ms) | now total (ms) | now geomean (ms) |
+|---|---:|---:|---:|---:|
+| in-memory table | 8,591 | 111.1 | 3,232 | 33.6 |
+| Parquet | 12,472 | 170.3 | 9,263 | 125.5 |
+
+27 of the 43 queries fell back to eager pandas' group-by then. What was
+behind it, and what was changed:
+
+- 21 of the 27 fallbacks were one guard: a `count` of a column with
+  large values (`WatchID`, `UserID`) was refused because a float sum of
+  it would not be exact, although a count never sums. Counts and means
+  no longer take that guard; only sums do.
+- A query on an in-memory frame carried all 105 columns through its
+  filter. The optimizer now narrows a `DataFrameSource` to the columns
+  the query uses, as it already did for Parquet scans.
+- `LazyDataFrame.agg` was a group-by on a constant key. It is a global
+  aggregate now (q4 36 to 2 ms), and gives one row for an empty frame,
+  as SQL does.
+- Group keys: several keys with a wide one among them (large integer
+  ids, text) are coded by one parallel 128-bit hash pass over the key
+  tuple, where each key had its own hash table and the tuple one more;
+  a long text key alone takes the same path in place of Arrow's
+  single-threaded dictionary encode. The text hash reads eight bytes a
+  step (was one).
+- `str.contains(literal, regex=False)` uses the engine's vector search;
+  whole-column distinct counts use a hash table past 4,096 rows; the
+  per-collect check that a source key is unique is parallel.
+
+TPC-H is unchanged by these (22/22 valid, same total within noise).

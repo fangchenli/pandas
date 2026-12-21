@@ -154,8 +154,11 @@ class TestLazyDataFrameExplain:
     def test_explain_shows_project(self):
         df = pd.DataFrame({"a": [1], "b": [2]})
         ldf = df.lazy("a")
-        result = ldf.explain()
+        # optimized, the projection becomes a narrowed source
+        result = ldf.explain(optimized=False)
         assert "Project" in result
+        assert "Project" not in ldf.explain()
+        assert "DataFrameSource(columns=['a']" in ldf.explain()
 
     def test_explain_shows_source(self):
         df = pd.DataFrame({"a": [1]})
@@ -184,7 +187,7 @@ class TestLazyDataFrameExplain:
     def test_explain_tree_format_with_children(self):
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
         ldf = df.lazy("a")
-        result = ldf.explain(format="tree")
+        result = ldf.explain(format="tree", optimized=False)
         # Should have connector for child node
         assert "└─" in result or "├─" in result
 

@@ -999,6 +999,17 @@ def _chunk_byte_codes(ch: pa.Array, bufs: list[Any]) -> np.ndarray | None:
 _PARALLEL_FACTORIZE_MIN_ROWS = 100_000
 
 
+def _parallel_factorize_fits(keys: np.ndarray) -> bool:
+    """Whether ``_parallel_factorize`` takes ``keys`` and pays for them."""
+    return (
+        keys.dtype == np.int64
+        and keys.flags.c_contiguous
+        and len(keys) >= _PARALLEL_FACTORIZE_MIN_ROWS
+        and thread_count() > 1
+        and not on_engine_thread()
+    )
+
+
 def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
     """First-appearance codes of contiguous int64 ``keys`` and the number
     of distinct keys, with each thread hashing the keys of its own part
@@ -1031,6 +1042,84 @@ def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
     return codes, int(rank[-1]) + 1 if n else 0
 
 
+# Arrow's dictionary encode is one thread; long text keys (URLs, titles) are
+# coded faster by hashing row ranges in parallel. Short keys are not.
+_HASHED_STRING_KEY_MIN_BYTES = 24
+
+
+def _hashed_string_key_codes(
+    arr: pa.Array | pa.ChunkedArray, ordered: bool
+) -> tuple[np.ndarray, int] | None:
+    """Codes of a long, null-free text key from the parallel hash factorize;
+    None when the key is small, short, has nulls or threads are not free."""
+    n = len(arr)
+    if (
+        n < _PARALLEL_FACTORIZE_MIN_ROWS
+        or arr.null_count
+        or thread_count() <= 1
+        or on_engine_thread()
+        or arr.nbytes < _HASHED_STRING_KEY_MIN_BYTES * n
+    ):
+        return None
+    if isinstance(arr, pa.ChunkedArray):
+        arr = arr.combine_chunks()
+    buffers = _hash_str_buffers(arr)
+    if buffers is None:
+        return None
+    codes, reps = _factorize_from_classified([], [("key", buffers)], n)
+    if ordered:
+        return _first_appearance_remap(codes, len(reps))
+    return codes, len(reps)
+
+
+def _hashed_key_tuple_codes(
+    keys: list[ArrayLike], n: int
+) -> tuple[np.ndarray, int] | None:
+    """First-appearance group ids of several keys from ONE parallel hash
+    factorize of the key tuple, in place of coding each key and combining
+    the codes (one hash table a key, then one more for the tuple).
+
+    Taken when a key is wide (an int range too large to address directly, or
+    text longer than a byte), where the per-key codes each cost a hash table.
+    None when the keys are few, small, hold nulls or are of another kind."""
+    if (
+        len(keys) < 2
+        or n < _PARALLEL_FACTORIZE_MIN_ROWS
+        or thread_count() <= 1
+        or on_engine_thread()
+    ):
+        return None
+    int_like: list[tuple[str, np.ndarray]] = []
+    strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]] = []
+    wide = False
+    for i, key in enumerate(keys):
+        name = str(i)
+        if isinstance(key, np.ndarray):
+            if key.dtype.kind not in "iu" or key.dtype == np.dtype("uint64"):
+                return None
+            if not wide:
+                wide = int(key.max()) - int(key.min()) + 1 > max(4 * n, 1 << 16)
+            int_like.append((name, np.ascontiguousarray(key, dtype=np.int64)))
+            continue
+        if not isinstance(key, (pa.Array, pa.ChunkedArray)):
+            return None
+        if not (pa.types.is_string(key.type) or pa.types.is_large_string(key.type)):
+            return None
+        if key.null_count:
+            return None
+        if isinstance(key, pa.ChunkedArray):
+            key = key.combine_chunks()
+        buffers = _hash_str_buffers(key)
+        if buffers is None:
+            return None
+        wide = wide or len(buffers[1]) > n
+        strings.append((name, buffers))
+    if not wide:
+        return None
+    codes, reps = _factorize_from_classified(int_like, strings, n)
+    return _first_appearance_remap(codes, len(reps))
+
+
 def _first_appearance_key_codes(
     arr: ArrayLike, ordered: bool = True
 ) -> tuple[np.ndarray, int] | None:
@@ -1056,14 +1145,10 @@ def _first_appearance_key_codes(
                 # bounded int key: direct-addressed, no hashing
                 raw = arr.astype(np.int64) - kmin
                 return _first_appearance_remap(raw, space) if ordered else (raw, space)
-        if (
-            arr.dtype == np.int64
-            and arr.flags.c_contiguous
-            and len(arr) >= _PARALLEL_FACTORIZE_MIN_ROWS
-            and thread_count() > 1
-            and not on_engine_thread()
-        ):
-            return _parallel_factorize(arr)
+        if arr.dtype.kind in "iu" and arr.dtype != np.dtype("uint64"):
+            wide = np.ascontiguousarray(arr, dtype=np.int64)
+            if _parallel_factorize_fits(wide):
+                return _parallel_factorize(wide)
         import pandas as pd
 
         codes, uniques = pd.factorize(arr, sort=False)  # NaN/None/NaT -> -1
@@ -1079,6 +1164,9 @@ def _first_appearance_key_codes(
         flags = single_byte_string_codes(arr)
         if flags is not None:
             return _first_appearance_remap(flags, 256) if ordered else (flags, 256)
+        hashed = _hashed_string_key_codes(arr, ordered)
+        if hashed is not None:
+            return hashed
     encoded = pc.dictionary_encode(arr)  # nulls -> null indices
     chunks = encoded.chunks if isinstance(encoded, pa.ChunkedArray) else [encoded]
     if not chunks:
@@ -1146,6 +1234,8 @@ def _combine_key_codes(
         return _first_appearance_remap(comp, space)
     # large key space: hash the composite of the rows with no null key
     if not null.any():
+        if _parallel_factorize_fits(comp):
+            return _parallel_factorize(comp)
         gid, uniques = pd.factorize(comp, sort=False)
         return gid.astype(np.int64, copy=False), len(uniques)
     gid = np.full(n, -1, dtype=np.int64)
@@ -1311,6 +1401,8 @@ def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
     lo, hi = int(arr.min()), int(arr.max())
     if hi - lo + 1 <= 4 * len(arr):
         return int(np.bincount(arr - lo).max()) <= 1
+    if _parallel_factorize_fits(arr):
+        return _parallel_factorize(arr)[1] == len(arr)
     import pandas as pd
 
     return bool(pd.Index(arr).is_unique)
@@ -1804,16 +1896,18 @@ def _coded_grouped_arrays(
     if n == 0:
         return None
 
-    code_list, n_list = [], []
-    for k in group_cols:
-        res = _first_appearance_key_codes(input_arrays[k], len(group_cols) == 1)
-        if res is None:
-            return None
-        code_list.append(res[0])
-        n_list.append(res[1])
-    combined = _combine_key_codes(code_list, n_list, n)
+    combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
     if combined is None:
-        return None
+        code_list, n_list = [], []
+        for k in group_cols:
+            res = _first_appearance_key_codes(input_arrays[k], len(group_cols) == 1)
+            if res is None:
+                return None
+            code_list.append(res[0])
+            n_list.append(res[1])
+        combined = _combine_key_codes(code_list, n_list, n)
+        if combined is None:
+            return None
     gid, n_groups = combined
     known_reps = None
     if selection is not None:
@@ -1854,13 +1948,17 @@ def _coded_grouped_arrays(
     trash = n_groups
     g_all = gid if all_valid else np.where(valid, gid, trash)
     sizes_job = None  # group sizes over non-null keys, shared by NaN-free columns
+    # a column that is only counted needs no sum, and a mean is a float
+    # anyway: only an integer ``sum`` has to come out exact
+    summed = {c for _, c, f in agg_specs if f in ("sum", "mean")}
+    exact = {c for _, c, f in agg_specs if f == "sum"}
     for col, v in values.items():
         nan = None
         if v.dtype.kind == "f":
             nan = np.isnan(v)
             if not nan.any():
                 nan = None
-        elif v.dtype.kind in "iu":
+        elif v.dtype.kind in "iu" and col in exact:
             # Python ints: np.abs(int64.min) overflows
             vmax = max(abs(int(v.min())), abs(int(v.max()))) if len(v) else 0
             if vmax and vmax * n >= 2**53:  # float accumulation not exact
@@ -1876,17 +1974,26 @@ def _coded_grouped_arrays(
             g, w = np.where(nan, trash, g_all), v
             count_job[col] = len(jobs)
             jobs.append((g, None))
-        sum_job[col] = len(jobs)
-        jobs.append((g, w.astype(np.float64, copy=False)))
+        if col in summed:
+            sum_job[col] = len(jobs)
+            jobs.append((g, w.astype(np.float64, copy=False)))
     results = [r[:n_groups] for r in _bincount_many(jobs, n_groups + 1)]
     as_counts = {j: results[j].astype(np.int64) for j in set(count_job.values())}
 
     sums: dict[str, np.ndarray] = {}
     wide_sums: dict[str, np.ndarray] = {}
+    float_sums: dict[str, np.ndarray] = {}
     counts: dict[str, np.ndarray] = {}
     for col, v in values.items():
         counts[col] = as_counts[count_job[col]]
+        if col not in summed:
+            continue
         total = results[sum_job[col]]
+        if v.dtype.kind in "iub" and col not in exact:
+            # only averaged: the float total is what the mean divides, and
+            # it may be past what an int64 holds
+            float_sums[col] = total
+            continue
         if v.dtype.kind == "b":
             total = np.rint(total).astype(np.int64)
         elif v.dtype.kind in "iu":
@@ -1926,7 +2033,9 @@ def _coded_grouped_arrays(
             arr = sums[in_col]
         else:  # mean
             with np.errstate(invalid="ignore", divide="ignore"):
-                if in_col in wide_sums:
+                if in_col in float_sums:
+                    arr = float_sums[in_col] / counts[in_col]
+                elif in_col in wide_sums:
                     arr = (wide_sums[in_col] / counts[in_col]).astype(
                         sums[in_col].dtype, copy=False
                     )

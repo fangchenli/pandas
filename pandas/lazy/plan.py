@@ -253,9 +253,15 @@ def _frame_column_stats(df: DataFrame, name: str) -> ColumnStats:
 
 @dataclass
 class DataFrameSource(LogicalPlan):
-    """Source node wrapping an eager DataFrame."""
+    """Source node wrapping an eager DataFrame.
+
+    ``columns`` narrows it to those columns of ``df`` (in the frame's
+    order); None is all of them. Column pruning sets it, so that a filter
+    over a wide frame does not gather columns nothing reads.
+    """
 
     df: DataFrame
+    columns: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         # Duplicate labels make column lookup return a DataFrame instead of a
@@ -291,7 +297,25 @@ class DataFrameSource(LogicalPlan):
 
     def _resolve_schema_impl(self) -> Schema:
 
-        return Schema.from_dataframe(self.df)
+        schema = Schema.from_dataframe(self.df)
+        if self.columns is None:
+            return schema
+        return Schema(
+            {name: schema.fields[name] for name in self.columns},
+            index_fields=schema.index_fields,
+        )
+
+    def narrowed(self, columns: tuple[str, ...]) -> DataFrameSource:
+        """This source with only ``columns``, sharing its statistics."""
+        source = DataFrameSource(self.df, columns)
+        source._stats_cache = self._stats_cache
+        return source
+
+    def frame(self) -> DataFrame:
+        """The frame this source stands for (a narrowed one selects)."""
+        if self.columns is None:
+            return self.df
+        return self.df.loc[:, list(self.columns)]
 
     def children(self) -> list[LogicalPlan]:
         return []
@@ -307,7 +331,7 @@ class DataFrameSource(LogicalPlan):
         return self._stats_cache[name]
 
     def __repr__(self) -> str:
-        cols = list(self.df.columns)
+        cols = list(self.df.columns if self.columns is None else self.columns)
         return f"DataFrameSource(columns={cols}, rows={len(self.df)})"
 
 

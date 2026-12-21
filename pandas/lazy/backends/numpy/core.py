@@ -454,6 +454,11 @@ def numpy_n_unique(arr: np.ndarray) -> int:
         arr = arr[~np.isnan(arr)]
     elif arr.dtype.kind in "mM":
         arr = arr[~np.isnat(arr)]
+    if len(arr) > 4096:
+        # a hash table, not a sort: several times faster on many rows
+        from pandas import unique
+
+        return len(unique(arr))
     return len(np.unique(arr))
 
 

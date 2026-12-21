@@ -97,7 +97,7 @@ class _PlanInterpreter:
         raise NotImplementedError(f"Unknown plan type: {type(plan)}")
 
     def _source(self, plan: DataFrameSource) -> DataFrame:
-        return plan.df.copy()
+        return plan.frame().copy()
 
     def _project(self, plan: Project) -> DataFrame:
         from pandas import (

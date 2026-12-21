@@ -610,6 +610,7 @@ class PhysicalPlanner:
         return PhysicalScan(
             df=node.df,
             schema=node.resolve_schema(),
+            columns=node.columns,
         )
 
     def _plan_parquet_scan(self, node: ParquetSource) -> PhysicalParquetScan:

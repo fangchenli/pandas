@@ -35,7 +35,10 @@ from libc.stdlib cimport (
     malloc,
     qsort,
 )
-from libc.string cimport memset
+from libc.string cimport (
+    memcpy,
+    memset,
+)
 
 import numpy as np
 
@@ -70,12 +73,14 @@ cdef uint64_t GOLDEN = <uint64_t>0x9E3779B97F4A7C15
 # compare separates them).
 # ---------------------------------------------------------------------------
 
-# FNV-1a constants for hashing variable-length string key bytes (two seeds for
-# the independent second hash).
-cdef uint64_t FNV_OFFSET = <uint64_t>1469598103934665603
-cdef uint64_t FNV_PRIME = <uint64_t>1099511628211
-cdef uint64_t FNV_OFFSET2 = <uint64_t>14695981039346656037ULL
-cdef uint64_t FNV_PRIME2 = <uint64_t>0x100000001B3
+# String key bytes are hashed eight at a time, in two independent streams
+# with the mixing step of MurmurHash64A (Appleby) and a different multiplier,
+# shift and seed in each. A byte-at-a-time FNV-1a, which this replaces, took
+# most of the time of a group-by on long text keys (URLs, page titles).
+cdef uint64_t STR_M1 = <uint64_t>0xC6A4A7935BD1E995ULL
+cdef uint64_t STR_M2 = <uint64_t>0x9FB21C651E98DF25ULL
+cdef uint64_t STR_SEED1 = <uint64_t>0x8445D61A4E774912ULL
+cdef uint64_t STR_SEED2 = <uint64_t>0x2D358DCCAA6C78A5ULL
 # Column-mix multipliers (large odd constants) to combine per-column hashes into
 # a single row hash: acc = acc * MIX + col_hash.
 cdef uint64_t MIX = <uint64_t>1000000007
@@ -94,30 +99,48 @@ def hash_string_col(
     Py_ssize_t lo,
     Py_ssize_t hi,
 ):
-    """Fold one Arrow string column's per-row 128-bit FNV-1a hash into
+    """Fold one Arrow string column's per-row 128-bit hash into
     ``(acc, acc2)[lo:hi]``.
 
     ``offsets`` are int64 (length n+1) into the ``data`` byte buffer; both
-    hashes are computed in one byte pass. If ``first``, the slots are set;
-    otherwise mixed in. The ``[lo, hi)`` row range lets the driver hash disjoint
-    ranges on separate threads (the body is ``nogil``).
+    hashes are computed in one pass over the bytes, a word at a time. If
+    ``first``, the slots are set; otherwise mixed in. The ``[lo, hi)`` row
+    range lets the driver hash disjoint ranges on separate threads (the body
+    is ``nogil``).
     """
     cdef:
-        Py_ssize_t i, j, start, end
-        uint64_t h, h2
-        uint8_t b
+        Py_ssize_t i, start, left
+        uint64_t h, h2, k, k2, word
+        const uint8_t* at
+        const uint8_t* base = NULL
+    if data.shape[0]:
+        base = &data[0]
     with nogil:
         for i in range(lo, hi):
             start = offsets[i]
-            end = offsets[i + 1]
-            h = FNV_OFFSET
-            h2 = FNV_OFFSET2
-            for j in range(start, end):
-                b = data[j]
-                h ^= b
-                h *= FNV_PRIME
-                h2 ^= b
-                h2 *= FNV_PRIME2
+            left = offsets[i + 1] - start
+            at = base + start
+            # the length goes in first: a tail word is padded with zeros,
+            # which a string ending in zero bytes would otherwise match
+            h = STR_SEED1 ^ (<uint64_t>left * STR_M1)
+            h2 = STR_SEED2 ^ (<uint64_t>left * STR_M2)
+            while left > 0:
+                word = 0
+                memcpy(&word, at, 8 if left >= 8 else left)
+                at += 8
+                left -= 8
+                k = word * STR_M1
+                k ^= k >> 47
+                h = (h ^ (k * STR_M1)) * STR_M1
+                k2 = word * STR_M2
+                k2 ^= k2 >> 44
+                h2 = (h2 ^ (k2 * STR_M2)) * STR_M2
+            h ^= h >> 47
+            h *= STR_M1
+            h ^= h >> 47
+            h2 ^= h2 >> 44
+            h2 *= STR_M2
+            h2 ^= h2 >> 44
             if first:
                 acc[i] = h
                 acc2[i] = h2

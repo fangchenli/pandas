@@ -170,6 +170,8 @@ class PhysicalScan(PhysicalPlan):
 
     df: DataFrame
     schema: Schema
+    # the columns to read (None: all), set by column pruning
+    columns: tuple[str, ...] | None = None
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         import pandas as pd
@@ -177,7 +179,7 @@ class PhysicalScan(PhysicalPlan):
         arrays: ArrayDict = {}
 
         # Extract data columns
-        for col in self.df.columns:
+        for col in self.df.columns if self.columns is None else self.columns:
             arrays[col] = extract_array(self.df[col])
 
         # Always extract source index as special column(s)

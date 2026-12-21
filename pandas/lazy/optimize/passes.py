@@ -764,8 +764,18 @@ class ProjectionPruning(PlanVisitor):
         """Recursively prune the plan."""
 
         if isinstance(plan, DataFrameSource):
-            # Can't prune source in logical plan
-            return plan
+            # Narrow the source to what is read: a filter above it gathers
+            # every column it is handed, which on a wide frame costs far
+            # more than the query itself.
+            have = plan.resolve_schema().names
+            keep = tuple(name for name in have if name in needed)
+            if not keep:
+                # nothing is read (a bare row count): one column carries
+                # the row count
+                keep = tuple(have[:1])
+            if len(keep) == len(have):
+                return plan
+            return plan.narrowed(keep)
 
         elif isinstance(plan, ParquetSource):
             # Push column selection into ParquetSource

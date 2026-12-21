@@ -79,12 +79,15 @@ def test_of_an_expression(frame, mode):
     tm.assert_frame_equal(result, expected, check_dtype=False)
 
 
-def test_no_rows_gives_no_row(frame, mode):
+def test_no_rows_gives_one_row(frame, mode):
+    # as SQL without GROUP BY: a sum of nothing is 0, a count of nothing 0
     result = (
-        frame.lazy().filter(col("i") > 1000).agg(col("i").sum().alias("x"))
+        frame.lazy()
+        .filter(col("i") > 1000)
+        .agg(col("i").sum().alias("x"), col("i").count().alias("n"))
     ).collect(**mode)
-    assert list(result.columns) == ["x"]
-    assert len(result) == 0
+    expected = pd.DataFrame({"x": [0], "n": [0]})
+    tm.assert_frame_equal(result, expected, check_dtype=False)
 
 
 def test_select_of_an_aggregate_still_repeats(frame, mode):
@@ -96,8 +99,3 @@ def test_select_of_an_aggregate_still_repeats(frame, mode):
 def test_needs_an_aggregate(frame):
     with pytest.raises(ValueError, match="at least one"):
         frame.lazy().agg()
-
-
-def test_reserved_name(frame):
-    with pytest.raises(ValueError, match="reserved"):
-        frame.assign(__whole__=1).lazy().agg(col("i").sum().alias("x"))

@@ -15,6 +15,7 @@ This module contains basic operations:
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -97,7 +98,14 @@ def arrow_str_contains(
                 lambda a: pc.match_substring_regex(a, pattern), arr
             )
     else:
-        result = parallel_elementwise(lambda a: pc.match_substring(a, pattern), arr)
+        # a literal is a chain of one: the same search, nothing to recheck
+        result = None
+        if pattern:
+            result = _contains_literal_chain(
+                arr, re.escape(pattern), [pattern.encode()]
+            )
+        if result is None:
+            result = parallel_elementwise(lambda a: pc.match_substring(a, pattern), arr)
     return _str_predicate(arr, result, two_valued)
 
 
