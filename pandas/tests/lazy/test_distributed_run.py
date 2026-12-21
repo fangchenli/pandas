@@ -20,13 +20,15 @@ pytest.importorskip("pyarrow")
 
 from pandas.lazy.distributed import plan_distributed
 from pandas.lazy.distributed.frames import together
-from pandas.lazy.distributed.plan import Exchange
-from pandas.lazy.distributed.positions import carries_positions
-from pandas.lazy.distributed.simulate import (
-    _by_hash,
-    _range_worker,
-    simulate,
+from pandas.lazy.distributed.exchange import (
+    by_hash,
+    by_position,
+    by_range,
+    range_ends,
+    sample,
 )
+from pandas.lazy.distributed.positions import carries_positions
+from pandas.lazy.distributed.simulate import simulate
 from pandas.lazy.distributed.split import split_node
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.plan import DataFrameSource
@@ -439,7 +441,7 @@ def test_equal_keys_of_any_type_go_to_one_worker():
     ]
     where = set()
     for frame in frames:
-        parts = _by_hash(frame, ("a", "t"), 5)
+        parts = by_hash(frame, ("a", "t"), 5)
         where.add(tuple(tuple(part.index) for part in parts))
         assert sorted(i for part in parts for i in part.index) == [0, 1, 2, 3]
     assert len(where) == 1
@@ -450,15 +452,63 @@ def test_ranges_follow_the_sort(descending):
     frame = pd.DataFrame({"a": [3.0, np.nan, 1.0, 2.0, 3.0, 5.0, 1.0]})
     # the ranges are the same however the rows are cut into partitions
     frames = [frame[:2], frame[2:2], frame[2:]]
-    exchange = Exchange(None, "range", ("a",), descending=(descending,))
-    worker = np.concatenate(_range_worker(frames, exchange, 3))
-    parts = [frame[worker == i] for i in range(3)]
+    ends = range_ends([sample(f, ["a"]) for f in frames], 3)
+    cut = [by_range(f, "a", descending, ends["a"], 3) for f in frames]
+    parts = [pd.concat(shares) for shares in zip(*cut, strict=True)]
     together = pd.concat([p.sort_values("a", ascending=not descending) for p in parts])
     expected = frame.sort_values("a", ascending=not descending)
     assert together["a"].tolist()[:-1] == expected["a"].tolist()[:-1]
     assert np.isnan(together["a"].iloc[-1])
     # equal keys share a worker
     assert all(sum((p["a"] == v).any() for p in parts) == 1 for v in (1, 2, 3, 5))
+
+
+@pytest.mark.parametrize("descending", [True, False])
+@pytest.mark.parametrize("dtype", ["Int64", "str", "datetime64[us]", "category"])
+def test_ranges_of_other_types(dtype, descending):
+    values = pd.Series(np.random.default_rng(0).integers(0, 50, 300))
+    if dtype == "category":
+        # sorted in the order of the categories, which is not that of the text
+        order = pd.CategoricalDtype([str(v) for v in range(50)][::-1])
+        values = values.astype("str").astype(order)
+    else:
+        values = values.astype(dtype)
+    frame = pd.DataFrame({"a": values.mask(np.arange(300) % 7 == 0)})
+    frames = [frame[:100], frame[100:]]
+    ends = range_ends([sample(f, ["a"]) for f in frames], 4)
+    cut = [by_range(f, "a", descending, ends["a"], 4) for f in frames]
+    parts = [pd.concat(shares) for shares in zip(*cut, strict=True)]
+    assert min(map(len, parts)) > 30
+    ordered = [p.sort_values("a", ascending=not descending) for p in parts]
+    expected = frame.sort_values("a", ascending=not descending)
+    tm.assert_series_equal(pd.concat(ordered)["a"], expected["a"], check_index=False)
+
+
+def test_categories_of_another_order_are_not_sorted_by():
+    frames = [
+        pd.DataFrame({"a": pd.Categorical(["x", "y"], categories=categories)})
+        for categories in (["x", "y"], ["y", "x"])
+    ]
+    with pytest.raises(NotImplementedError, match="different categories"):
+        range_ends([sample(f, ["a"]) for f in frames], 2)
+
+
+def test_ranges_of_positions():
+    # rows of three partitions with positions of two columns, many of them
+    # with the same first one
+    rng = np.random.default_rng(1)
+    whole = pd.DataFrame({"p": rng.integers(0, 4, 500), "q": rng.integers(0, 90, 500)})
+    frames = [
+        whole[i::3].sort_values(["p", "q"]).reset_index(drop=True) for i in range(3)
+    ]
+    ends = range_ends([sample(f, ["p", "q"]) for f in frames], 5)
+    cut = [by_position(f, ("p", "q"), ends, 5) for f in frames]
+    parts = [
+        pd.concat(shares).sort_values(["p", "q"]) for shares in zip(*cut, strict=True)
+    ]
+    assert min(map(len, parts)) > 70
+    expected = whole.sort_values(["p", "q"], ignore_index=True)
+    tm.assert_frame_equal(pd.concat(parts, ignore_index=True), expected)
 
 
 def test_partitions_of_different_types_are_refused():
