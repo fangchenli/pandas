@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import glob as glob_module
+import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    TypeVar,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -41,6 +46,7 @@ from pandas.lazy.physical.base import (
     empty_schema_arrays,
     get_ordered_columns,
 )
+from pandas.lazy.threads import arrow_use_threads
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -157,6 +163,41 @@ def _empty_scanned(schema: Schema) -> ArrayDict:
     arrays = empty_schema_arrays(schema)
     arrays[INDEX_COL_NAME] = np.array([], dtype=np.int64)
     return arrays
+
+
+_Rows = TypeVar("_Rows", pa.Table, pa.RecordBatch)
+
+# The share of the machine's memory the columns of a scan may take to be
+# read in one piece (see ``PhysicalParquetScan.reads_whole``)
+_WHOLE_READ_MEMORY_SHARE = 0.25
+
+
+def _whole_read_budget() -> int | None:
+    """Bytes a scan read in one piece may decode to; None when the machine's
+    memory is not known."""
+    try:
+        total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, ValueError, OSError):
+        return None
+    return int(total * _WHOLE_READ_MEMORY_SHARE) if total > 0 else None
+
+
+def _decoded_size(metadata: pq.FileMetaData, columns: tuple[str, ...] | None) -> int:
+    """About the bytes the ``columns`` of one Parquet file decode to: the
+    first row group's uncompressed size for them, scaled to the file's rows."""
+    if metadata.num_row_groups == 0 or metadata.num_rows == 0:
+        return 0
+    group = metadata.row_group(0)
+    if columns is None:
+        size = group.total_byte_size
+    else:
+        wanted = set(columns)
+        size = 0
+        for i in range(group.num_columns):
+            chunk = group.column(i)
+            if chunk.path_in_schema.split(".")[0] in wanted:
+                size += chunk.total_uncompressed_size
+    return int(size * metadata.num_rows / max(group.num_rows, 1))
 
 
 @dataclass
@@ -311,16 +352,19 @@ class PhysicalParquetScan(PhysicalPlan):
             Batches of data from the Parquet file(s).
         """
 
+        if (
+            not context.stop_early
+            and not context.streaming_enabled
+            and self.reads_whole()
+        ):
+            yield self._read_whole(context)
+            return
+
         # Resolve file paths
         paths = self._resolve_paths()
 
         # Create dataset (handles single file, list of files, or directory)
         dataset = ds.dataset(paths, format="parquet")
-
-        # Build scanner with pushdown optimizations
-        filter_expr = None
-        if self.predicate is not None:
-            filter_expr = self._build_arrow_filters(self.predicate)
 
         # Small unfiltered limits bypass the Dataset scanner entirely:
         # the scanner pays ~50 ms of fixed startup on a multi-file
@@ -336,27 +380,7 @@ class PhysicalParquetScan(PhysicalPlan):
             yield from self._execute_small_limit_batches(paths, context)
             return
 
-        scanner = dataset.scanner(
-            columns=list(self.columns) if self.columns else None,
-            filter=filter_expr,
-            batch_size=context.batch_size,
-        )
-
-        # Pushdown is BEST-EFFORT: _build_arrow_filters returns None for
-        # predicates Arrow dataset expressions can't represent (e.g. regex
-        # contains). The Filter node was already removed from the plan by
-        # the optimizer, so when conversion fails the predicate MUST be
-        # applied here per batch — silently dropping it returned every row
-        # (TPC-H q16/q13 through scans gave wrong results).
-        fallback_predicate = (
-            self.predicate._ir
-            if self.predicate is not None and filter_expr is None
-            else None
-        )
-        fallback_columns = None
-        if fallback_predicate is not None:
-            assert self.predicate is not None
-            fallback_columns = sorted(get_referenced_columns(self.predicate))
+        scanner, fallback_predicate = self._dataset_scanner(dataset, context.batch_size)
 
         rows_yielded = 0
         row_offset = 0  # Track row offset for index generation
@@ -367,21 +391,7 @@ class PhysicalParquetScan(PhysicalPlan):
                 continue
 
             if fallback_predicate is not None:
-                # evaluate on the columns as eager reads them, so a missing
-                # value compares as eager's NaN/NaT does, not as Arrow null
-                cols0 = _scanned_arrays(
-                    batch,
-                    self.dtype_backend,
-                    0,
-                    columns=fallback_columns,
-                    schema=self.schema,
-                )
-                mask = ArrayEvaluator(cols0, schema=self.schema).evaluate(
-                    fallback_predicate
-                )
-                if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
-                    mask = np.full(batch_len, bool(mask))
-                batch = batch.filter(selection_to_arrow(mask))
+                batch = self._keep_matching(batch, fallback_predicate)
                 batch_len = batch.num_rows
                 if batch_len == 0:
                     continue
@@ -420,6 +430,9 @@ class PhysicalParquetScan(PhysicalPlan):
         a single ArrayDict.
         """
 
+        if not context.stop_early and self.reads_whole():
+            return self._read_whole(context)
+
         # Collect all batches
         batches = list(self.execute_batches(context))
 
@@ -430,6 +443,88 @@ class PhysicalParquetScan(PhysicalPlan):
             return batches[0]
 
         return _concat_scanned(batches)
+
+    def _dataset_scanner(
+        self, dataset: ds.Dataset, batch_size: int
+    ) -> tuple[ds.Scanner, IRNode | None]:
+        """The Arrow scanner of this scan, and the predicate it could not
+        take (to be applied to what it yields)."""
+        filter_expr = None
+        if self.predicate is not None:
+            filter_expr = self._build_arrow_filters(self.predicate)
+        scanner = dataset.scanner(
+            columns=list(self.columns) if self.columns else None,
+            filter=filter_expr,
+            batch_size=batch_size,
+            use_threads=arrow_use_threads(),
+        )
+        # Pushdown is BEST-EFFORT: _build_arrow_filters returns None for
+        # predicates Arrow dataset expressions can't represent (e.g. regex
+        # contains). The Filter node was already removed from the plan by
+        # the optimizer, so when conversion fails the predicate MUST be
+        # applied to the scanned rows: silently dropping it returned every
+        # row (TPC-H q16/q13 through scans gave wrong results).
+        left_over = (
+            self.predicate._ir
+            if self.predicate is not None and filter_expr is None
+            else None
+        )
+        return scanner, left_over
+
+    def _keep_matching(self, rows: _Rows, predicate: IRNode) -> _Rows:
+        """The rows of an Arrow batch or table that ``predicate`` keeps."""
+        assert self.predicate is not None
+        # evaluate on the columns as eager reads them, so a missing
+        # value compares as eager's NaN/NaT does, not as Arrow null
+        cols0 = _scanned_arrays(
+            rows,
+            self.dtype_backend,
+            0,
+            columns=sorted(get_referenced_columns(self.predicate)),
+            schema=self.schema,
+        )
+        mask = ArrayEvaluator(cols0, schema=self.schema).evaluate(predicate)
+        if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
+            mask = np.full(rows.num_rows, bool(mask))
+        return rows.filter(selection_to_arrow(mask))
+
+    def reads_whole(self) -> bool:
+        """Whether the scan is read in one piece: Arrow decodes the row
+        groups and columns on all cores, and the result is converted once.
+
+        Not with a limit, where reading batch by batch stops early, and not
+        when the columns read would take more than a share of the machine's
+        memory, where batches let a filter above shrink them as they come."""
+        if self.limit is not None:
+            return False
+        budget = _whole_read_budget()
+        if budget is None:
+            return True
+        dataset = ds.dataset(self._resolve_paths(), format="parquet")
+        size = 0
+        for fragment in dataset.get_fragments():
+            size += _decoded_size(fragment.metadata, self.columns)
+            if size > budget:
+                return False
+        return True
+
+    def _read_whole(self, context: ExecutionContext) -> ArrayDict:
+        dataset = ds.dataset(self._resolve_paths(), format="parquet")
+        scanner, left_over = self._dataset_scanner(dataset, context.batch_size)
+        table = scanner.to_table()
+        if left_over is not None and table.num_rows:
+            table = self._keep_matching(table, left_over)
+        context.index_is_multi = False
+        context.index_names = [None]
+        if table.num_rows == 0:
+            return _empty_scanned(self.schema)
+        arrays = _scanned_arrays(table, self.dtype_backend, 0, schema=self.schema)
+        for name, arr in arrays.items():
+            if isinstance(arr, pa.ChunkedArray):
+                arrays[name] = (
+                    arr.chunk(0) if arr.num_chunks == 1 else arr.combine_chunks()
+                )
+        return arrays
 
     def _build_arrow_filters(self, predicate: Expr) -> Any:
         """

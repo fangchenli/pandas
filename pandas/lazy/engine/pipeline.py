@@ -83,6 +83,23 @@ if TYPE_CHECKING:
 # Nodes that are pipeline sources (no plan inputs).
 SOURCE_TYPES = (PhysicalScan, PhysicalParquetScan, PhysicalCSVScan)
 
+
+def _scan_reads_whole(pipeline: Pipeline) -> bool:
+    """Whether a file-scan pipeline reads its file in one piece and then
+    runs as a pipeline over an in-memory source does (morsel-parallel
+    operators, partial aggregates): a Parquet scan that agrees to
+    (``PhysicalParquetScan.reads_whole``) under operators that work row by
+    row. A limit among them wants the batches, to stop the read early."""
+    return (
+        isinstance(pipeline.source_node, PhysicalParquetScan)
+        and all(
+            isinstance(op, (PhysicalProject, PhysicalFilter))
+            for op in pipeline.operators
+        )
+        and pipeline.source_node.reads_whole()
+    )
+
+
 # Nodes that stream morsel-by-morsel and therefore chain inside one
 # pipeline. Everything else terminates a pipeline as a sink.
 # PhysicalMaterialize is included: with a PrecomputedInput input its
@@ -572,8 +589,10 @@ class PipelineExecutor:
         # glob must not read every file). Materializing the scan via
         # execute() before applying the chain — M1's original shape —
         # read 4 files completely for 1000 rows (2,788 ms vs 137 ms).
-        if pipeline.source_node is not None and isinstance(
-            pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan)
+        if (
+            pipeline.source_node is not None
+            and isinstance(pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan))
+            and not _scan_reads_whole(pipeline)
         ):
             node: PhysicalPlan = pipeline.source_node
             for op in pipeline.operators:

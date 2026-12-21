@@ -314,6 +314,9 @@ class ExecutionContext:
     batch_size: int = 65536
     # Whether streaming execution is enabled
     streaming_enabled: bool = False
+    # Set by a limit while it draws batches from its input: a file scan
+    # below then yields batches, so that the read stops with the limit
+    stop_early: bool = False
 
     # Spill configuration for out-of-core processing
     # When enabled, intermediate results can be spilled to disk under memory pressure

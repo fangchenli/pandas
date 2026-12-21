@@ -996,37 +996,44 @@ class PhysicalLimit(PhysicalPlan):
         rows_seen = 0
         rows_yielded = 0
 
-        for batch in self.input.execute_batches(context):
-            if not batch:
-                continue
+        # a file scan below reads batch by batch while the limit draws
+        before, context.stop_early = context.stop_early, True
+        try:
+            for batch in self.input.execute_batches(context):
+                if not batch:
+                    continue
 
-            first_arr = next(iter(batch.values()))
-            batch_len = len(first_arr)
+                first_arr = next(iter(batch.values()))
+                batch_len = len(first_arr)
 
-            if batch_len == 0:
-                continue
+                if batch_len == 0:
+                    continue
 
-            # Handle offset (skip rows)
-            if self.offset > 0 and rows_seen + batch_len <= self.offset:
-                # Skip entire batch
+                # Handle offset (skip rows)
+                if self.offset > 0 and rows_seen + batch_len <= self.offset:
+                    # Skip entire batch
+                    rows_seen += batch_len
+                    continue
+
+                # Calculate what to keep from this batch
+                skip_start = max(0, self.offset - rows_seen) if self.offset > 0 else 0
+                keep_count = min(batch_len - skip_start, self.n - rows_yielded)
+
+                if keep_count > 0:
+                    # Slice the batch
+                    sliced = self._slice_batch(
+                        batch, skip_start, skip_start + keep_count
+                    )
+                    yield sliced
+                    rows_yielded += keep_count
+
                 rows_seen += batch_len
-                continue
 
-            # Calculate what to keep from this batch
-            skip_start = max(0, self.offset - rows_seen) if self.offset > 0 else 0
-            keep_count = min(batch_len - skip_start, self.n - rows_yielded)
-
-            if keep_count > 0:
-                # Slice the batch
-                sliced = self._slice_batch(batch, skip_start, skip_start + keep_count)
-                yield sliced
-                rows_yielded += keep_count
-
-            rows_seen += batch_len
-
-            # Early termination - we have enough rows!
-            if rows_yielded >= self.n:
-                return
+                # Early termination - we have enough rows!
+                if rows_yielded >= self.n:
+                    return
+        finally:
+            context.stop_early = before
 
     def _tail_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
         """Yield the last ``n`` rows of the input, keeping only the batches

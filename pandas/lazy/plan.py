@@ -351,8 +351,7 @@ def _eager_scan_schema(
 
     frame = eager_source_frame(arrow_schema.empty_table(), dtype_backend)
     fields = {}
-    for i, name in enumerate(frame.columns):
-        dtype = frame.dtypes.iloc[i]
+    for name, dtype in zip(frame.columns, frame.dtypes.tolist(), strict=True):
         if name in null_columns and isinstance(dtype, np.dtype):
             if dtype.kind in "iu":
                 dtype = np.dtype("float64")
