@@ -1118,6 +1118,18 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
         # types as Arrow (a window count over an Arrow string column, any /
         # all of an Arrow duration)
         return pd.arrays.ArrowExtensionArray(pa.array(arr, type=dt.arrow_type))
+    if (
+        isinstance(arr, np.ndarray)
+        and arr.dtype.kind == "f"
+        and dt is not None
+        and dt.arrow_type is not None
+        and pa.types.is_floating(dt.arrow_type)
+    ):
+        # a rolling statistic computed in NumPy for an Arrow column: NaN
+        # (a short window) is a missing value
+        return pd.arrays.ArrowExtensionArray(
+            pa.array(arr, type=dt.arrow_type, from_pandas=True)
+        )
     # Other NumPy numeric/bool/float pass through unchanged: float nulls
     # stay np.nan (matching eager). Masked dtypes were restored at the top.
     return arr

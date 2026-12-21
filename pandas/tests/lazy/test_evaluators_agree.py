@@ -75,6 +75,16 @@ def _outcome(func):
             return err
 
 
+def _storage(dtype):
+    if isinstance(dtype, pd.ArrowDtype):
+        return "arrow"
+    if isinstance(dtype, pd.StringDtype):
+        return f"string-{dtype.storage}-{dtype.na_value}"
+    if isinstance(dtype, pd.api.extensions.ExtensionDtype):
+        return "masked"
+    return "numpy"
+
+
 def _as_lazy_types(name, source, expected):
     """The eager reference in the types lazy gives where it does not copy
     eager (lazy_dev/docs/EAGER_DIFFERENCES.md): a shifted or differenced
@@ -84,6 +94,18 @@ def _as_lazy_types(name, source, expected):
         return expected
     column = expected.columns[0]
     result = expected[column].dtype
+    stored = _storage(source)
+    if name.startswith("isin") and (
+        stored in ("arrow", "masked") or stored.endswith("<NA>")
+    ):
+        # a mask in the column's storage (eager: NumPy for Arrow columns)
+        mask = "bool[pyarrow]" if stored == "arrow" else "boolean"
+        return expected.astype({column: mask})
+    if name.startswith("rolling_") and result == np.float64:
+        # float64 in the column's storage (eager: always NumPy)
+        target = {"arrow": "double[pyarrow]", "masked": "Float64"}.get(stored)
+        if target:
+            return expected.astype({column: target})
     moved = name.startswith(("shift", "diff", "lag", "lead"))
     if moved and source == np.dtype(bool) and result == object:
         return expected.astype({column: "boolean"})
@@ -106,6 +128,19 @@ def _bool_arrow_reference(name, series, eager):
     result = eager(series.astype("boolean"))
     target = "bool[pyarrow]" if name in ("cum_min", "cum_max") else "int64[pyarrow]"
     return result.astype(target).rename("o").to_frame()
+
+
+def _clip_reference(name, series, eager):
+    """The reference for a masked or Arrow integer column clipped to
+    fractional bounds, which eager refuses: the clipped float column in the
+    same storage. None for any other call."""
+    stored = _storage(series.dtype)
+    if name not in ("clip_fraction", "clip-float") or stored == "numpy":
+        return None
+    if getattr(series.dtype, "kind", "") not in "iu":
+        return None
+    floats = "double[pyarrow]" if stored == "arrow" else "Float64"
+    return eager(series.astype(floats)).rename("o").to_frame()
 
 
 def _assert_same(got, expected, label):
@@ -135,21 +170,31 @@ def check(lazy_frame, expected=None, plan=True):
         assert planned == {name: str(dt) for name, dt in expected.dtypes.items()}
 
 
-def _storage(dtype):
-    if isinstance(dtype, pd.ArrowDtype):
-        return "arrow"
-    if isinstance(dtype, pd.StringDtype):
-        return f"string-{dtype.storage}-{dtype.na_value}"
-    if isinstance(dtype, pd.api.extensions.ExtensionDtype):
-        return "masked"
-    return "numpy"
-
-
 AGGREGATES = [
     *("sum", "mean", "min", "max", "count", "first", "last"),
     *("std", "var", "median", "n_unique", "any", "all", "product"),
 ]
 COLUMNS = ["i", "f", "s", "b", "d", "td", "i8", "f4"]
+
+
+def _text_truth(func, series):
+    """Whether the call is any / all of a text column, after checking that
+    it is refused when the query is built, grouped or not. (Eager answers
+    for ``str``, for a masked string only when grouped, and raises for an
+    Arrow one.)"""
+    dtype = series.dtype
+    text = isinstance(dtype, pd.StringDtype) or (
+        isinstance(dtype, pd.ArrowDtype) and pd.api.types.is_string_dtype(dtype)
+    )
+    if func not in ("any", "all") or not text:
+        return False
+    frame = series.rename("s").to_frame().assign(g=1).lazy()
+    expr = getattr(col("s"), func)().alias("o")
+    with pytest.raises(TypeError, match="no truth value"):
+        frame.select(expr)
+    with pytest.raises(TypeError, match="no truth value"):
+        frame.group_by("g").agg(expr)
+    return True
 
 
 class TestAggregates:
@@ -161,6 +206,8 @@ class TestAggregates:
     @pytest.mark.parametrize("column", COLUMNS)
     def test_whole_column(self, storage, func, column):
         df = _frame(storage)
+        if _text_truth(func, df[column]):
+            return
         check(df.lazy().select(getattr(col(column), func)().alias("o")))
 
     @pytest.mark.parametrize("storage", STORAGES)
@@ -168,6 +215,8 @@ class TestAggregates:
     @pytest.mark.parametrize("column", COLUMNS)
     def test_grouped(self, storage, func, column):
         df = _frame(storage)
+        if _text_truth(func, df[column]):
+            return
         name = {"n_unique": "nunique", "product": "prod"}.get(func, func)
         expected = _outcome(
             lambda: (
@@ -416,6 +465,8 @@ class TestElementwise:
         expected = None
         if eager is not None:
             expected = _bool_arrow_reference(name, df[column], eager)
+            if expected is None:
+                expected = _clip_reference(name, df[column], eager)
             if expected is None:
                 expected = _outcome(lambda: eager(df[column]).rename("o").to_frame())
             expected = _as_lazy_types(name, df[column].dtype, expected)
@@ -871,6 +922,8 @@ class TestOperandKinds:
                 expected = _fill_reference(name, df[column], eager)
             elif _bool_arrow_reference(name, df[column], eager) is not None:
                 expected = _bool_arrow_reference(name, df[column], eager)
+            elif _clip_reference(name, df[column], eager) is not None:
+                expected = _clip_reference(name, df[column], eager)
             else:
                 expected = _outcome(
                     lambda c=column: eager(df[c]).rename("o").to_frame()

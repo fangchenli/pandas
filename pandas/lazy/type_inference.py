@@ -363,11 +363,26 @@ def _first_arg(node: Call, schema: Schema) -> LazyDtype | None:
     return infer_expr_dtype(node.args[0], schema) if node.args else None
 
 
+# any / all of text: eager answers for ``str`` and object columns (Python
+# truth of a string), for a masked string only when grouped, and raises for
+# an Arrow one
+TEXT_TRUTH_MESSAGE = "{function}: a text column has no truth value"
+
+
 def _dtype_isin(node: Call, schema: Schema) -> LazyDtype:
-    """isin: a NumPy boolean mask, or ``boolean`` for a masked column."""
+    """isin: a boolean mask in the column's storage (``bool[pyarrow]`` for
+    an Arrow column, ``boolean`` for a masked one, NumPy otherwise). Eager
+    gives a NumPy mask for an Arrow column and for a masked string one."""
     dtypes = _operand_dtypes(node, schema)
-    if dtypes and dtypes[0].na_semantics == "na" and not dtypes[0].is_string():
+    if not dtypes:
+        return _NUMPY_BOOL
+    column = dtypes[0]
+    if column.na_semantics == "na":
         return _masked_bool()
+    if column.arrow_type is not None and not (
+        column.is_string() and str(column.to_pandas_dtype()) == "str"
+    ):
+        return LazyDtype("boolean", np.dtype("bool"), pa.bool_(), True)
     return _NUMPY_BOOL
 
 
@@ -645,9 +660,13 @@ def _dtype_row_number(node: Call, schema: Schema) -> LazyDtype:
 
 
 def _dtype_rolling(node: Call, schema: Schema) -> LazyDtype:
-    """Rolling statistics are NumPy float64 whatever the column's storage
-    (NaN where a window is short), as ``Series.rolling`` returns them."""
-    return LazyDtype("numeric", np.dtype("float64"), None, True)
+    """Rolling statistics are float64 in the column's storage (missing
+    where a window is short). ``Series.rolling`` returns a NumPy float64
+    column whatever the storage."""
+    inner = _first_arg(node, schema)
+    if inner is None or inner.pandas_dtype is not None or inner.is_string():
+        return LazyDtype("numeric", np.dtype("float64"), None, True)
+    return _in_storage("float64", pa.float64(), inner).with_nullable(True)
 
 
 def _dtype_lag_lead(node: Call, schema: Schema) -> LazyDtype | None:
@@ -688,21 +707,21 @@ def _dtype_lag_lead(node: Call, schema: Schema) -> LazyDtype | None:
 
 
 def _dtype_clip(node: Call, schema: Schema) -> LazyDtype:
-    """clip: the column's type; a NumPy integer column clipped to a
-    fractional bound becomes float64."""
+    """clip: the column's type; an integer column clipped to a fractional
+    bound becomes float64 in the column's storage (eager raises for a
+    masked or Arrow integer column)."""
     inner = infer_expr_dtype(node.args[0], schema) if node.args else _OBJECT
     fractional = any(
         isinstance(bound, (float, np.floating)) and not float(bound).is_integer()
         for bound in (node.kwargs or {}).values()
     )
-    if (
-        fractional
-        and inner.arrow_type is None
-        and inner.na_semantics != "na"
-        and inner.numpy_dtype is not None
+    integers = (
+        inner.numpy_dtype is not None
+        and inner.pandas_dtype is None
         and np.dtype(inner.numpy_dtype).kind in "iu"
-    ):
-        return LazyDtype("numeric", np.dtype("float64"), None, inner.nullable)
+    )
+    if fractional and integers:
+        return _in_storage("float64", pa.float64(), inner)
     return inner
 
 
@@ -882,6 +901,8 @@ def _dtype_truth_aggregate(node: Call, schema: Schema) -> LazyDtype:
     """``any`` / ``all``: a boolean in the column's storage (a NumPy one
     for strings and for temporal columns)."""
     arg = _operand_dtypes(node, schema)[0]
+    if arg.is_string():
+        raise TypeError(TEXT_TRUTH_MESSAGE.format(function=node.function))
     if _arrow_operand(node, schema, temporal=True):
         return LazyDtype("boolean", np.dtype("bool"), pa.bool_(), True)
     if arg.na_semantics == "na" and not arg.is_string():

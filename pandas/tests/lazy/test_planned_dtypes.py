@@ -125,7 +125,11 @@ def test_row_wise_dtype_is_the_planned_one(name, storage):
     planned = query.schema["out"].to_pandas_dtype()
     result = query.collect()["out"]
     assert result.dtype == planned
-    tm.assert_series_equal(result, eager(df).rename("out"), check_index=False)
+    expected = eager(df).rename("out")
+    if name.startswith("rolling_"):
+        # eager's rolling result is NumPy float64 whatever the storage
+        expected = expected.astype(planned)
+    tm.assert_series_equal(result, expected, check_index=False)
 
 
 @pytest.mark.parametrize("name", PREDICATES)

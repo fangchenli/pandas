@@ -172,7 +172,14 @@ class Evaluator:
         rule = _CALLS.get(node.function)
         if rule is None:
             raise NotImplementedError(f"Function not implemented: {node.function}")
-        return rule(self, node, args)
+        result = rule(self, node, args)
+        if node.function in _ROLLING_FLOAT and args:
+            # float64 in the column's storage (eager: always NumPy)
+            source = getattr(args[0], "dtype", None)
+            target = _storage_dtype(source, "", "Float64", "double[pyarrow]")
+            if target and getattr(result, "dtype", None) == np.float64:
+                return result.astype(target)
+        return result
 
     def _evaluate_case_when(self, node: Any) -> Any:
         """Evaluate a case_when (when/then/otherwise) expression."""
@@ -398,9 +405,54 @@ def _call_is_not_null(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return pd.notna(args[0])
 
 
+_ROLLING_FLOAT = frozenset(
+    {
+        *("rolling_sum", "rolling_mean", "rolling_min", "rolling_max"),
+        *("rolling_std", "rolling_var", "rolling_median", "rolling_rank"),
+        *("rolling_count", "rolling_quantile", "rolling_skew", "rolling_kurt"),
+        *("rolling_apply", "rolling_cov", "rolling_corr"),
+        *("rolling_argmax", "rolling_argmin"),
+    }
+)
+
+
+def _storage_dtype(dtype: Any, numpy: str, masked: str, arrow: str) -> str:
+    """The name of a result dtype in the storage of ``dtype``."""
+    import pandas as pd
+
+    if isinstance(dtype, pd.ArrowDtype):
+        return arrow
+    if isinstance(dtype, pd.StringDtype):
+        return masked if dtype.na_value is pd.NA else numpy
+    if isinstance(dtype, pd.api.extensions.ExtensionDtype) and hasattr(
+        dtype, "numpy_dtype"
+    ):
+        return masked
+    return numpy
+
+
 def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     values = node.kwargs.get("values", [])
-    return args[0].isin(values)
+    result = args[0].isin(values)
+    dtype = getattr(args[0], "dtype", None)
+    # a mask in the column's storage (eager: NumPy for an Arrow column)
+    return result.astype(_storage_dtype(dtype, "bool", "boolean", "bool[pyarrow]"))
+
+
+def _text_truth(function: str) -> Any:
+    def call(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+        import pandas as pd
+
+        from pandas.lazy.type_inference import TEXT_TRUTH_MESSAGE
+
+        dtype = getattr(args[0], "dtype", None)
+        if isinstance(dtype, pd.StringDtype) or (
+            isinstance(dtype, pd.ArrowDtype) and dtype.kind in "OSU"
+        ):
+            raise TypeError(TEXT_TRUTH_MESSAGE.format(function=function))
+        return getattr(args[0], function)()
+
+    return call
 
 
 def _call_between(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -597,7 +649,20 @@ def _typed_missing(result: Any, source: Any) -> Any:
 
 def _call_clip(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     # Parity with the physical evaluator (was eager-unimplemented).
-    return args[0].clip(node.kwargs.get("lower"), node.kwargs.get("upper"))
+    values = args[0]
+    lower, upper = node.kwargs.get("lower"), node.kwargs.get("upper")
+    dtype = getattr(values, "dtype", None)
+    fractional = any(
+        isinstance(bound, (float, np.floating)) and not float(bound).is_integer()
+        for bound in (lower, upper)
+    )
+    if fractional and getattr(dtype, "kind", "") in "iu":
+        # a float column in the same storage (eager raises for a masked or
+        # Arrow integer column)
+        values = values.astype(
+            _storage_dtype(dtype, "float64", "Float64", "double[pyarrow]")
+        )
+    return values.clip(lower, upper)
 
 
 def _call_diff(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -836,8 +901,8 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "first": lambda ev, node, args: _first_valid(args[0]),
     "last": lambda ev, node, args: _first_valid(args[0], last=True),
     "median": lambda ev, node, args: _arrow_bool_as_int(args[0]).median(),
-    "any": lambda ev, node, args: args[0].any(),
-    "all": lambda ev, node, args: args[0].all(),
+    "any": _text_truth("any"),
+    "all": _text_truth("all"),
     "product": lambda ev, node, args: args[0].prod(),
     "quantile": _call_quantile,
     "n_unique": lambda ev, node, args: args[0].nunique(),

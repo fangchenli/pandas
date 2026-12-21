@@ -43,6 +43,7 @@ NumPy 2.5.3.
 | P5 | `diff` of int8 / int16 is float32, of int32 / int64 / uint8 / uint16 float64, of bool object | result dtype | — | **known: #45562 (open).** Do not file; add the unsigned case as a comment if it is not there |
 | P7 | An object column holding only strings comes back as `str` when it is a group key (`reset_index`) or the result of `groupby.min()`; `drop_duplicates` keeps object | value-dependent inference | 4 | none found; probably a consequence of string inference on `Index`. Ask before filing |
 | P10 | `Int64 + "z"` and `int64 + "z"` raise NumPy's `UFuncTypeError` (a `TypeError` subclass with a ufunc-loop message); `int64[pyarrow] + "z"` raises a pandas `TypeError` naming the dtype | error message | 4 | not searched |
+| P11 | `Series.rolling(...)` statistics of a masked or Arrow column come back as NumPy `float64` with `NaN`, dropping the storage (`Int64` / `double[pyarrow]` in, `float64` out) | result dtype | 3 | not searched; likely covered by the umbrella #66626. Search before filing |
 
 ### Output
 
@@ -178,7 +179,8 @@ The rules the engine follows where it does not mirror eager are in
 | P5 | Does **not** mirror: float64 for every integer width; a NumPy bool column gives masked `boolean` |
 | P6 | Does **not** mirror: `TypeError` on every storage, whatever the data |
 | P7 | Does **not** mirror: an object key stays object |
-| P8 | Mirrors eager |
-| P9 | Mirrors eager |
+| P8 | Does **not** mirror: float64 in the column's storage on every storage |
+| P9 | Does **not** mirror: the mask is stored as the column is (`bool[pyarrow]`, `boolean`) |
+| P11 | Does **not** mirror: `Float64` / `double[pyarrow]`, missing for a short window |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

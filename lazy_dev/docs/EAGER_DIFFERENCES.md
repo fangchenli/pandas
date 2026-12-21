@@ -25,6 +25,10 @@ before a test passes.
 | whole-column `std`, `var`, `median` of `bool[pyarrow]` | raise (the grouped forms work) | `double[pyarrow]`, the values of the masked column | Series and group-by disagree in eager (record P3) |
 | grouped or whole-column `any` / `all` of `duration[pyarrow]` | NumPy `bool` | `bool[pyarrow]` | Every other Arrow column gives `bool[pyarrow]` (record P4) |
 | a whole-column aggregate in `select` / `with_columns` (`col("x").sum()` broadcast over the rows) on a masked or Arrow column | a NumPy column, since eager reduces to a Python scalar first | the storage of the grouped aggregate: `Int64` / `Float64` / `boolean`, or the Arrow type. A sum of integers is 64 bits wide; `count` is `Int64` or `int64[pyarrow]`; `n_unique` stays NumPy `int64` | `select(col("x").sum())` and `group_by(...).agg(col("x").sum())` give the same storage |
+| `isin` on an Arrow column or a masked string column | NumPy `bool` (a masked number gives `boolean`) | `bool[pyarrow]` for Arrow, `boolean` for every masked column | A mask is stored as its column is, as `str.contains` and comparisons are (record P9) |
+| `clip` of an integer column to fractional bounds | `float64` for NumPy; masked and Arrow raise `TypeError` | float64 in the column's storage (`Float64`, `double[pyarrow]`) | `clip` is a min / max with a number, and arithmetic with a float promotes on every storage (record P8) |
+| rolling statistics (`rolling_sum`, `rolling_mean`, ...) of a masked or Arrow column | NumPy `float64`, `NaN` for a short window | `Float64` or `double[pyarrow]`, missing for a short window | `Series.rolling` has no extension-array path |
+| `any` / `all` of a text column (`str`, `string`, Arrow string) | answers for `str` (Python truth of a string), for a masked string only when grouped, raises for Arrow | `TypeError` when the query is built, grouped or not. An object column is still answered | Truth of a string is a Python accident, and eager disagrees with itself |
 | group key or `min` / `max` of an object column of strings | `str` (inferred from the values) | object | A type cannot depend on the values |
 | join with suffixes that produce duplicate column names | warns (deprecated) | raises `MergeError` | Lazy refuses duplicate labels |
 
@@ -35,14 +39,13 @@ decision.
 
 - `lag` / `lead` of a NumPy integer column give a masked integer column
   (eager `shift` gives `float64`). This one is lazy's own choice, kept.
-- A rolling function with window 0 returns values instead of raising.
+- A rolling function with window 0 returns values instead of raising (a sum
+  of 0, a missing mean), the same on every storage.
 - A string test (`str.contains`, ...) on an object column gives `None` for a
   missing row.
-- `clip` of an integer column to fractional bounds: `float64` for NumPy, an
-  error for masked and Arrow (record P8).
-- `isin` is `boolean` for a masked column and NumPy `bool` for an Arrow one
-  (record P9).
-- `any` / `all` of a string column: the grouped form works for `str` and
-  masked strings, the whole-column form raises.
+- `fill_null` of an integer column with a fractional float raises, while
+  `clip` to a fractional bound promotes to float. The fill rule keeps the
+  column's type; changing it would make a NumPy integer column (which has no
+  missing rows) and a masked one answer with different types.
 - Aggregates of an object column that holds booleans and `None` are typed
   from the values (the plan says object).

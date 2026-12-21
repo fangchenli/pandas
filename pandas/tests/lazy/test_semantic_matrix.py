@@ -741,8 +741,10 @@ def _():
         lambda f, d, d2: (
             f[f["x"] > -30]
             .assign(
-                rm=lambda t: t["f"].rolling(4, min_periods=2).mean(),
-                rs=lambda t: t["x"].rolling(3).sum(),
+                rm=lambda t: _stored_like(
+                    t["f"], t["f"].rolling(4, min_periods=2).mean(), "double"
+                ),
+                rs=lambda t: _stored_like(t["x"], t["x"].rolling(3).sum(), "double"),
             )[["rid", "rm", "rs"]]
             .head(25)
         ),
@@ -1086,7 +1088,8 @@ def _stored_like(column: pd.Series, values, kind: str | None = None) -> pd.Serie
         return result
     if kind is None:
         return result.astype(dtype)
-    return result.astype({"int64": "Int64", "uint64": "UInt64"}.get(kind, kind))
+    masked = {"int64": "Int64", "uint64": "UInt64", "double": "Float64"}
+    return result.astype(masked.get(kind, kind))
 
 
 def _global_aggregates(t: pd.DataFrame) -> pd.DataFrame:

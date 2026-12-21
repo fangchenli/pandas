@@ -439,8 +439,8 @@ class TestRollingApply:
 
 
 class TestRollingMatchesEager:
-    """Every rolling statistic against ``Series.rolling``: values and dtype
-    (NumPy float64 whatever the storage), in both evaluators."""
+    """Every rolling statistic against ``Series.rolling``: values, as
+    float64 in the column's storage, in both evaluators."""
 
     @pytest.mark.parametrize("physical", [False, True])
     @pytest.mark.parametrize("min_periods", [None, 1])
@@ -481,4 +481,9 @@ class TestRollingMatchesEager:
         result = df.lazy(expr.alias("r")).collect(use_physical_planner=physical)
         rolling = df[column].rolling(4, min_periods=min_periods)
         expected = getattr(rolling, function)(*extra.values()).rename("r")
+        # eager's result is NumPy float64 whatever the storage; lazy keeps
+        # the column's (lazy_dev/docs/EAGER_DIFFERENCES.md)
+        target = {"masked": "Float64", "arrow": "double[pyarrow]"}.get(storage)
+        if target:
+            expected = expected.astype(target)
         tm.assert_series_equal(result["r"], expected)
