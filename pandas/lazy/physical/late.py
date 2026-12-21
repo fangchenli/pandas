@@ -31,6 +31,8 @@ from pandas.compat._optional import import_optional_dependency
 from pandas.lazy.backends.convert import selection_to_numpy
 
 if TYPE_CHECKING:
+    from collections.abc import Hashable
+
     from pandas.lazy.backends.types import ArrayDict, ArrayLike, PyArrowArray
 
 
@@ -68,6 +70,16 @@ class LateColumn:
         stats["gathered"] += 1
         stats["rows"] += len(self.rows)
         return take_all_columns({"c": self.source}, self.rows, late=False)["c"]
+
+    def batch_key(self) -> Hashable | None:
+        """Late columns with equal keys are gathered in one go by
+        ``gather_together`` (a Parquet read of several columns at the same
+        rows); None gathers this one alone."""
+        return None
+
+    @staticmethod
+    def gather_together(columns: list[LateColumn]) -> list[ArrayLike]:
+        return [c.gather() for c in columns]
 
 
 def late_source(arr: ArrayLike) -> bool:
@@ -111,8 +123,24 @@ class LateColumns(dict[Any, Any]):
         return value
 
     def gather_all(self) -> None:
+        batches: dict[Any, list[tuple[str, LateColumn]]] = {}
         for name in self.late_names():
-            self._gathered(name, dict.__getitem__(self, name))
+            column = dict.get(self, name)
+            if not isinstance(column, LateColumn):
+                # gathered meanwhile (by another thread reading it)
+                continue
+            key = column.batch_key()
+            if key is None:
+                self._gathered(name, column)
+            else:
+                batches.setdefault(key, []).append((name, column))
+        for members in batches.values():
+            if len(members) == 1:
+                self._gathered(*members[0])
+                continue
+            values = members[0][1].gather_together([c for _, c in members])
+            for (name, _), value in zip(members, values, strict=True):
+                dict.__setitem__(self, name, value)
 
     def __getitem__(self, name: str) -> ArrayLike:
         return self._gathered(name, dict.__getitem__(self, name))

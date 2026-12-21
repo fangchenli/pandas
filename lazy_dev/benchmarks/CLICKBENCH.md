@@ -314,3 +314,17 @@ other pattern take the ordinary kernel): q29 about 650 to 410 ms in memory
 and 750 to 590 ms from Parquet, timed old and new alternately. Measurements
 and the possible Arrow change are in
 `lazy_dev/docs/upstream/A23-arrow-regex-replace-cost.md`.
+
+The q24 round: `SELECT *` of 105 columns where the URL holds "google",
+top 10 by time. From Parquet the scan decoded every column of every row
+(about 470 ms) to keep 232 rows, then 10. Under a top-k, a filtered
+Parquet scan whose other columns are at least twice as wide as the
+predicate's now reads the predicate's columns first and hands the rest on
+as late columns (`pandas/lazy/physical/parquet_late.py`): the sort key is
+read for the 232 matching rows, and the 103 other columns for the 10 kept
+rows, from the one row group holding them, in one read. q24 from Parquet
+592 to 328 ms (old and new timed alternately, best of 12; Polars about
+290). Without a top-k above, the same plan slowed nine queries by up to
+twice: every matching row is read in the end, the filtered read already
+skips row groups by their statistics, and the first pass only adds work.
+So it is taken only under a top-k; no other query moved.

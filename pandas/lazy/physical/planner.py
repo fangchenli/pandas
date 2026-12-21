@@ -729,8 +729,10 @@ class PhysicalPlanner:
 
     def _plan_topk(self, node: TopK) -> PhysicalTopK:
         """Plan a TopK."""
+        planned = self._plan_recursive(node.input)
+        _mark_rows_dropped_above(planned)
         return PhysicalTopK(
-            input=self._plan_recursive(node.input),
+            input=planned,
             k=node.k,
             by=node.by,
             descending=node.descending,
@@ -1591,3 +1593,13 @@ def _mark_deferred_selections(plan: PhysicalPlan) -> None:
                 if _can_defer_selection(fused):
                     fused.defer_selection = True
         stack.extend(node.children())
+
+
+def _mark_rows_dropped_above(plan: PhysicalPlan) -> None:
+    """Tell a Parquet scan under a top-k (through projections and filters)
+    that most of its rows are dropped above it, so its columns the predicate
+    does not read may be read late (``PhysicalParquetScan.top_k_above``)."""
+    while isinstance(plan, (PhysicalProject, PhysicalFilter)):
+        plan = plan.input
+    if isinstance(plan, PhysicalParquetScan):
+        plan.top_k_above = True

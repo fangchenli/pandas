@@ -476,7 +476,8 @@ class PhysicalMaterialize(PhysicalPlan):
         batches: list[ArrayDict] = list(self.input.execute_batches(context))
 
         if not batches:
-            return {}
+            # nothing passed (a filter matched no row): the columns stay
+            return empty_schema_arrays(self.output_schema)
 
         if len(batches) == 1:
             return batches[0]

@@ -26,6 +26,7 @@ from pandas.lazy.backends.convert import (
     eager_source_columns,
     extract_array,
     selection_to_arrow,
+    selection_to_numpy,
 )
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
@@ -40,18 +41,21 @@ from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
 from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.physical import parquet_late
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
     empty_schema_arrays,
     get_ordered_columns,
 )
+from pandas.lazy.physical.late import with_late
 from pandas.lazy.threads import arrow_use_threads
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from pandas import DataFrame
+    from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.expr import Expr
     from pandas.lazy.ir import IRNode
     from pandas.lazy.types import (
@@ -166,6 +170,9 @@ def _empty_scanned(schema: Schema) -> ArrayDict:
 
 
 _Rows = TypeVar("_Rows", pa.Table, pa.RecordBatch)
+
+# The row-number column added to find the positions of matching rows
+_ROW_NUMBER = "__lazy_scan_row__"
 
 # The share of the machine's memory the columns of a scan may take to be
 # read in one piece (see ``PhysicalParquetScan.reads_whole``)
@@ -288,6 +295,9 @@ class PhysicalParquetScan(PhysicalPlan):
     limit: int | None = None
     # As read_parquet's: None (eager defaults), "numpy_nullable" or "pyarrow"
     dtype_backend: str | None = None
+    # Set by the planner when a top-k above keeps few of the scanned rows:
+    # the columns the predicate does not read may then be read late
+    top_k_above: bool = False
 
     @property
     def supports_streaming(self) -> bool:
@@ -473,6 +483,11 @@ class PhysicalParquetScan(PhysicalPlan):
 
     def _keep_matching(self, rows: _Rows, predicate: IRNode) -> _Rows:
         """The rows of an Arrow batch or table that ``predicate`` keeps."""
+        return rows.filter(selection_to_arrow(self._matching_mask(rows, predicate)))
+
+    def _matching_mask(self, rows: _Rows, predicate: IRNode) -> ArrayLike:
+        """The mask of the rows of an Arrow batch or table that
+        ``predicate`` keeps."""
         assert self.predicate is not None
         # evaluate on the columns as eager reads them, so a missing
         # value compares as eager's NaN/NaT does, not as Arrow null
@@ -486,7 +501,7 @@ class PhysicalParquetScan(PhysicalPlan):
         mask = ArrayEvaluator(cols0, schema=self.schema).evaluate(predicate)
         if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
             mask = np.full(rows.num_rows, bool(mask))
-        return rows.filter(selection_to_arrow(mask))
+        return mask
 
     def reads_whole(self) -> bool:
         """Whether the scan is read in one piece: Arrow decodes the row
@@ -510,15 +525,93 @@ class PhysicalParquetScan(PhysicalPlan):
 
     def _read_whole(self, context: ExecutionContext) -> ArrayDict:
         dataset = ds.dataset(self._resolve_paths(), format="parquet")
+        context.index_is_multi = False
+        context.index_names = [None]
+        first = self._read_filtered_first(dataset)
+        if first is not None:
+            return first
         scanner, left_over = self._dataset_scanner(dataset, context.batch_size)
         table = scanner.to_table()
         if left_over is not None and table.num_rows:
             table = self._keep_matching(table, left_over)
-        context.index_is_multi = False
-        context.index_names = [None]
         if table.num_rows == 0:
             return _empty_scanned(self.schema)
         arrays = _scanned_arrays(table, self.dtype_backend, 0, schema=self.schema)
+        for name, arr in arrays.items():
+            if isinstance(arr, pa.ChunkedArray):
+                arrays[name] = (
+                    arr.chunk(0) if arr.num_chunks == 1 else arr.combine_chunks()
+                )
+        return arrays
+
+    def _read_filtered_first(self, dataset: ds.Dataset) -> ArrayDict | None:
+        """The scan read as the predicate's columns first and the other
+        columns late, for the rows a top-k above keeps only
+        (physical/parquet_late.py). None when that does not pay: no
+        predicate, no top-k above, or narrow other columns.
+
+        Without a top-k above, all matching rows are read in the end, and
+        the row groups without a match are already skipped by the filtered
+        read through their statistics: reading the predicate's columns
+        first only adds a pass."""
+        from pandas import get_option
+
+        if (
+            self.predicate is None
+            or not self.top_k_above
+            or not get_option("compute.lazy.late_gather")
+        ):
+            return None
+        names = list(self.columns) if self.columns else dataset.schema.names
+        tested = sorted(get_referenced_columns(self.predicate))
+        rest = [n for n in names if n not in tested]
+        if not rest or any(n not in dataset.schema.names for n in tested):
+            return None
+        fragments = list(dataset.get_fragments())
+        width = sum(_decoded_size(f.metadata, tuple(rest)) for f in fragments)
+        tested_width = sum(_decoded_size(f.metadata, tuple(tested)) for f in fragments)
+        if width < parquet_late.LATE_MIN_WIDTH * max(tested_width, 1):
+            return None
+        table = dataset.to_table(columns=tested, use_threads=arrow_use_threads())
+        file_rows = parquet_late.ParquetRows.of(dataset, self._convert_read)
+        if table.num_rows != file_rows.num_rows:
+            return None
+        filter_expr = self._build_arrow_filters(self.predicate)
+        if filter_expr is not None:
+            numbered = table.append_column(
+                _ROW_NUMBER, pa.array(np.arange(table.num_rows, dtype=np.int64))
+            )
+            rows = (
+                numbered.filter(filter_expr)
+                .column(_ROW_NUMBER)
+                .to_numpy()
+                .astype(np.intp, copy=False)
+            )
+        else:
+            rows = np.flatnonzero(
+                selection_to_numpy(self._matching_mask(table, self.predicate._ir))
+            )
+        if len(rows) == 0:
+            return _empty_scanned(self.schema)
+        tested_out = [n for n in names if n in tested]
+        arrays: dict[str, Any] = {}
+        if tested_out:
+            arrays.update(
+                self._convert_read(
+                    parquet_late.take_sorted(table.select(tested_out), rows),
+                    tested_out,
+                )
+            )
+            arrays.pop(INDEX_COL_NAME, None)
+        for name in rest:
+            arrays[name] = parquet_late.ParquetLateColumn(file_rows, rows, name)
+        out = {name: arrays[name] for name in names}
+        out[INDEX_COL_NAME] = np.arange(len(rows), dtype=np.int64)
+        return with_late(out)
+
+    def _convert_read(self, table: pa.Table, names: list[str]) -> ArrayDict:
+        """Columns of a read Arrow table as the scan converts them."""
+        arrays = _scanned_arrays(table, self.dtype_backend, 0, names, self.schema)
         for name, arr in arrays.items():
             if isinstance(arr, pa.ChunkedArray):
                 arrays[name] = (
