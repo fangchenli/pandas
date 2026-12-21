@@ -103,10 +103,10 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 9,122 ms | 1,023 ms | 506 ms |
-| TPC-H SF-1, geometric mean | 207 ms | 37 ms | 21 ms |
-| ClickBench 2M rows, total | 10,263 ms | 2,711 ms | 1,893 ms |
-| ClickBench 2M rows, geometric mean | 81 ms | 33 ms | 24 ms |
+| TPC-H SF-1, total | 9,069 ms | 811 ms | 470 ms |
+| TPC-H SF-1, geometric mean | 204 ms | 31 ms | 19 ms |
+| ClickBench 2M rows, total | 10,113 ms | 2,678 ms | 1,881 ms |
+| ClickBench 2M rows, geometric mean | 80 ms | 33 ms | 23 ms |
 
 One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
 results). What is left between captured and by hand:
@@ -120,11 +120,12 @@ results). What is left between captured and by hand:
 - About 3 ms a query of fixed cost, which shows on the ones eager answers in
   under 5 ms.
 
-TPC-H q3, q7, q10 and q21 are 2.4 to 4 times the hand-written time. For q3 the
-cause is a selection of columns between two joins, which stops the engine from
-running the chain of joins as one step: the hand-written q3 goes from 21 to 53
-ms with one. The other three have such selections too. Reported to the engine
-with a repro (`perf_projection_between_joins.py`). q4 is a semi join with a large
+TPC-H q7, q9 and q10 are 2.2 to 2.9 times the hand-written time. A selection of
+columns between two joins used to stop the engine from running the chain of
+joins as one step. It now lifts such selections (`optimize/project_lift.py`),
+if they are plain columns and not aliases (`as_output` in `rows.py`): q3 went
+from 69 to 39 ms. In a chain of three or more joins it still misses every other
+one, which is reported (q7 would go from 60 to 26 ms). q4 is a semi join with a large
 right side, which the engine hashes whole (`perf_between_and_semi_join.py`).
 
 `between` is planned as two comparisons, which is what eager does and which the

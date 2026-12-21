@@ -100,6 +100,15 @@ class Unsupported(Exception):
     """The call has no plan with eager's answer: run it in eager pandas."""
 
 
+def as_output(expr: Expr, name: str) -> Expr:
+    """``expr`` as an output column. A column that has the name stays as it is:
+    the optimizer moves a selection of plain columns, not one of aliases."""
+    node = expr._ir
+    return (
+        expr if isinstance(node, FieldRef) and node.name == name else expr.alias(name)
+    )
+
+
 @dataclass(frozen=True)
 class RowIndex:
     """Which index the rows have (see the module docstring)."""
@@ -431,7 +440,7 @@ class Rows:
         ``by_label``: ``op`` reads the labels.
         """
         names = stored_names(columns)
-        exprs = [expr.alias(names[label]) for label, expr in columns.items()]
+        exprs = [as_output(expr, names[label]) for label, expr in columns.items()]
         new = {label: col(name) for label, name in names.items()}
         if self.index.kind == "range" and keeps_labels:
             plain = self._with_flags(self.plain, exprs)
@@ -471,7 +480,7 @@ class Rows:
         rest = [key for key in groups.keys if key not in by]
         order, down = [*by, *rest], [*descending, *(False for _ in rest)]
         exprs = [
-            expr.alias(name)
+            as_output(expr, name)
             for expr, name in zip(
                 columns.values(), stored_names(columns).values(), strict=True
             )
@@ -500,7 +509,7 @@ class Rows:
             and self._by_row(columns.values())
         ):
             exprs = [
-                expr.alias(name)
+                as_output(expr, name)
                 for expr, name in zip(
                     columns.values(), stored_names(columns).values(), strict=True
                 )
@@ -556,7 +565,8 @@ class Rows:
         labels = [] if self.given is not None else list(self.index.columns)
         names = [f"out{i}" for i in range(len(columns))]
         exprs = [
-            expr.alias(name) for name, expr in zip(names, columns.values(), strict=True)
+            as_output(expr, name)
+            for name, expr in zip(names, columns.values(), strict=True)
         ]
         query = self._with_flags(self._labelled_to_run(), exprs)
         query = query.select(*(col(name) for name in labels), *exprs)
@@ -619,8 +629,8 @@ class Rows:
         }
         known = self._computed
         if missing:
-            named = [part.alias(f"out{i}") for i, part in enumerate(missing.values())]
-            out = run(self.reading(list(missing.values())).agg(*named))
+            outputs = [part.alias(f"out{i}") for i, part in enumerate(missing.values())]
+            out = run(self.reading(list(missing.values())).agg(*outputs))
             new = [out[name].iloc[0] for name in out.columns]
             known = {**known, **dict(zip(missing, new, strict=True))}
             self._computed.update(
@@ -834,13 +844,15 @@ def _places(
         shared = _collect(source.filter(key.isin(values)))
         plan = DataFrameSource(shared)
         source = type(source)(plan, plan.resolve_schema())
-        if len(shared) < _FEW_ROWS and unique:
-            lower = [
-                (((key == row[0]) & _comes_before(rest, row[1:])).sum()).alias(f"n{i}")
-                for i, row in enumerate(rows)
-            ]
-            more = _collect(source.agg(*lower)).iloc[0]
-            return [before[row[0]] + int(n) for row, n in zip(rows, more, strict=True)]
+        if len(shared) < _FEW_ROWS:
+            tests = [(key == row[0]) & _comes_before(rest, row[1:]) for row in rows]
+            if not unique:
+                tests += [_equal(keys, row) for row in rows]
+            counts = [test.sum().alias(f"n{i}") for i, test in enumerate(tests)]
+            found = [int(n) for n in _collect(source.agg(*counts)).iloc[0]]
+            if any(count != 1 for count in found[len(rows) :]):
+                return None
+            return [before[row[0]] + n for row, n in zip(rows, found, strict=False)]
     positions = [0] * len(rows)
     for value in values:
         at = [i for i, row in enumerate(rows) if row[0] == value]
@@ -856,6 +868,11 @@ def _places(
         for i, n in zip(at, inner, strict=True):
             positions[i] = before[value] + n
     return positions
+
+
+def _equal(keys: tuple[str, ...], values: tuple[object, ...]) -> Expr:
+    first = col(keys[0]) == values[0]
+    return first if len(keys) == 1 else first & _equal(keys[1:], values[1:])
 
 
 def _comes_before(keys: tuple[str, ...], values: tuple[object, ...]) -> Expr:

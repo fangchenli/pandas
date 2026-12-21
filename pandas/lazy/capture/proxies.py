@@ -49,6 +49,7 @@ from pandas.lazy.capture.rows import (
     Rows,
     Unsupported,
     share_statistics,
+    as_output,
     stored_names,
 )
 from pandas.lazy.expr import (
@@ -876,7 +877,7 @@ class CaptureFrame(_Proxy):
             for name, stored in zip(names, index.columns, strict=True)
         ]
         names_left = stored_names(left)
-        exprs = [expr.alias(names_left[label]) for label, expr in left.items()]
+        exprs = [as_output(expr, names_left[label]) for label, expr in left.items()]
         out = rows.reading([*labels, *exprs]).select(*labels, *exprs)
         return CaptureFrame(
             self._session,
@@ -995,7 +996,7 @@ class CaptureFrame(_Proxy):
             names = stored_names(columns)
             if any(name != label for label, name in names.items()):
                 raise Unsupported("column labels that are not strings")
-            exprs = [expr.alias(names[label]) for label, expr in columns.items()]
+            exprs = [as_output(expr, names[label]) for label, expr in columns.items()]
             frames.append(rows.reading(exprs).select(*exprs))
         if not all(
             name in frame.columns
@@ -1791,7 +1792,7 @@ class CaptureGroupBy:
         for column, func in outputs.values():
             _reduce(rows, columns[column], func)
         ldf = rows.reading(self._keys.values()).select(
-            *(expr.alias(name) for name, expr in {**stored, **values}.items())
+            *(as_output(expr, name) for name, expr in {**stored, **values}.items())
         )
         # eager leaves out rows with a missing key
         for name in stored:

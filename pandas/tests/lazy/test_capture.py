@@ -994,3 +994,20 @@ def test_between(inclusive, dtype):
     tm.assert_series_equal(got.to_pandas(), expected)
     with pytest.raises(ValueError, match="Inclusive has to be"):
         cap.frame(df)["x"].between(2, 4, inclusive="no")
+
+
+def test_merges_select_plain_columns():
+    # the optimizer lifts these above the next join, but not aliases
+    from pandas.lazy.ir import FieldRef
+    from pandas.lazy.plan import Project
+
+    cap = Capture()
+    a = cap.frame(pd.DataFrame({"k": [1, 2], "s": [1, 2]}))
+    b = cap.frame(pd.DataFrame({"k": [1, 2], "o": [1, 2]}))
+    c = cap.frame(pd.DataFrame({"o": [1, 2], "p": [1.0, 2.0]}))
+    out = a.merge(b, on="k")[["o", "s"]].merge(c, on="o")
+    selection = out._rows.plain._plan.left
+    assert isinstance(selection, Project)
+    assert all(isinstance(expr._ir, FieldRef) for expr in selection.exprs)
+    expected = pd.DataFrame({"o": [1, 2], "s": [1, 2], "p": [1.0, 2.0]})
+    tm.assert_frame_equal(out.to_pandas(), expected)

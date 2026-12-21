@@ -19,6 +19,7 @@ from pandas.lazy.capture.proxies import (
 from pandas.lazy.capture.rows import (
     Rows,
     Unsupported,
+    as_output,
     stored_names,
 )
 from pandas.lazy.expr import col
@@ -119,7 +120,9 @@ class CapturedPandas:
                 names = stored_names(columns)
                 if any(name != label for label, name in names.items()):
                     raise Unsupported("column labels that are not strings")
-                exprs = [expr.alias(names[label]) for label, expr in columns.items()]
+                exprs = [
+                    as_output(expr, names[label]) for label, expr in columns.items()
+                ]
                 plans.append(rows.reading(exprs).select(*exprs))
             if any(
                 list(plan.columns) != list(plans[0].columns)
