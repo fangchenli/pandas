@@ -12,7 +12,10 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
+from pandas.lazy import (
+    col,
+    cost,
+)
 from pandas.lazy.engine import (
     CollectSink,
     NodeSink,
@@ -323,7 +326,7 @@ class TestMorselParallelism:
 
         q = self._wide_query()
         # shrink morsels so the parallel path runs on test-sized data
-        monkeypatch.setattr(par, "MORSEL_SIZE", 256)
+        monkeypatch.setattr(cost, "MORSEL_SIZE", 256)
         monkeypatch.setattr(par, "MIN_PARALLEL_ROWS", 512)
 
         result_par = q.collect(use_physical_planner=True)
@@ -441,7 +444,7 @@ class TestMorselParallelism:
         # uneven tail morsel + mixed result backends must concat cleanly
         import pandas.lazy.engine.parallel as par
 
-        monkeypatch.setattr(par, "MORSEL_SIZE", 300)  # 1000 rows -> 4 morsels
+        monkeypatch.setattr(cost, "MORSEL_SIZE", 300)  # 1000 rows -> 4 morsels
         monkeypatch.setattr(par, "MIN_PARALLEL_ROWS", 600)
         df = pd.DataFrame(
             {
@@ -1159,7 +1162,6 @@ class TestCostModel:
         from pandas.lazy.backends.numpy import core
         from pandas.lazy.engine import parallel
 
-        assert parallel.MORSEL_SIZE is cost.MORSEL_SIZE
         assert parallel.MAX_WORKERS is cost.MAX_WORKERS
         assert core.PARALLEL_SORT_MIN_ROWS is cost.PARALLEL_SORT_MIN_ROWS
         assert keycache.MIN_ENCODE_ROWS is cost.MIN_ENCODE_ROWS

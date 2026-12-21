@@ -336,7 +336,6 @@ def _conjunctive_mask(
     (an integer array) instead of a boolean mask, when the tests ended up
     running on gathered rows.
     """
-    from pandas.lazy.engine.parallel import expr_is_morsel_safe
     from pandas.lazy.physical.range_mask import (
         as_range,
         compare_keep_rows,
@@ -352,7 +351,7 @@ def _conjunctive_mask(
     n = len(next(iter(arrays.values())))
     if initial is None and (len(parts) < 2 or n < _CONJUNCT_MIN_ROWS):
         return None
-    if not all(expr_is_morsel_safe(p) for p in parts):
+    if not all(is_row_wise(p) for p in parts):
         return None
     # ranges on one column run in one pass: an OR of overlapping ranges is
     # the range it covers, and a lower and an upper bound become one test
@@ -532,6 +531,13 @@ class PhysicalFusedPipeline(PhysicalPlan):
     # instead of staying pending for one join chain to narrow.
     shared_selection: bool = False
 
+    def projection_levels(self) -> tuple[Any, ...] | None:
+        if self.defer_selection or self.chain_selection or not self.operations:
+            return None
+        if any(op.op_type != "project" or not op.exprs for op in self.operations):
+            return None
+        return tuple((op.exprs, "auto") for op in self.operations)
+
     @property
     def supports_streaming(self) -> bool:
         # Fused pipeline supports streaming if input does
@@ -540,7 +546,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
     def execute(self, context: ExecutionContext) -> ArrayDict:
         """Execute fused pipeline on full input."""
         input_arrays = self.input.execute(context)
-        from pandas.lazy.engine.morsel.project import take_finished
+        from pandas.lazy.physical.base import take_finished
 
         finished = take_finished(self, input_arrays)
         if finished is not None:
@@ -1674,7 +1680,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         # parallel kernel, index/result formatting) is reused unchanged — the
         # result is identical to grouping a materialized join, the only
         # difference is that the discarded payload columns were never gathered.
-        from pandas.lazy.engine.pipeline import PrecomputedInput
+        from pandas.lazy.physical.base import PrecomputedInput
         from pandas.lazy.types import Schema as _Schema
 
         # the narrow input's schema: the join's fields, minus the keys that

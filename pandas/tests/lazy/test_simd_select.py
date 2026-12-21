@@ -7,9 +7,8 @@ import operator
 import numpy as np
 import pytest
 
-from pandas._libs import lazy_fused_agg as kernels
-
 import pandas._testing as tm
+from pandas._libs import lazy_fused_agg as kernels
 
 NAT = np.iinfo(np.int64).min
 OPS = [

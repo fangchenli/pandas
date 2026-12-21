@@ -37,8 +37,9 @@ from dataclasses import (
     dataclass,
     field,
 )
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
+from pandas.lazy import engine_entry
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalCSVScan,
@@ -53,7 +54,10 @@ from pandas.lazy.physical import (
     PhysicalScan,
     fused,
 )
-from pandas.lazy.physical.base import empty_schema_arrays
+from pandas.lazy.physical.base import (
+    PrecomputedInput,
+    empty_schema_arrays,
+)
 from pandas.lazy.physical.children import with_inputs
 from pandas.lazy.physical.join import PhysicalJoinChain
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
@@ -101,45 +105,6 @@ class Morsel:
     index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
-
-
-@dataclass
-class PrecomputedInput(PhysicalPlan):
-    """Adapter: a plan node whose execution result is already known.
-
-    This is the universal plumbing trick of M1 — any existing node runs
-    inside the pipeline engine by replacing its plan input(s) with one
-    of these, reusing the node's own execute() unchanged. When the
-    producing pipeline ran in an isolated sub-context, the captured
-    index metadata is replayed into whatever context this adapter is
-    executed under — multi-input nodes execute their inputs inside
-    per-side context clones and then merge metadata by their own rules
-    (join: left wins; concat: first input wins), so replaying here lets
-    that existing merge logic run unchanged.
-    """
-
-    result_is_ready: ClassVar[bool] = True
-
-    arrays: ArrayDict
-    schema: Schema | None = None
-    index_names: list[Any] | None = None
-    index_is_multi: bool = False
-    user_set_index: bool = False
-
-    def execute(self, context: ExecutionContext) -> ArrayDict:
-        if self.index_names is not None:
-            context.index_names = self.index_names
-            context.index_is_multi = self.index_is_multi
-        if self.user_set_index:
-            context.user_set_index = True
-        return self.arrays
-
-    def children(self) -> list[PhysicalPlan]:
-        return []
-
-    @property
-    def output_schema(self) -> Schema:
-        return self.schema  # type: ignore[return-value]
 
 
 @dataclasses.dataclass
@@ -635,7 +600,7 @@ class PipelineExecutor:
             )
 
             operators = pipeline.operators
-            from pandas.lazy.engine.morsel.project import take_finished
+            from pandas.lazy.physical.base import take_finished
 
             if operators:
                 # the source may hand over its consumer's finished output
@@ -724,3 +689,6 @@ def render_pipelines(plan: PhysicalPlan) -> str:
     from pandas.lazy.engine.decisions import annotate_decisions
 
     return annotate_decisions(PipelineCompiler().compile(plan)).describe()
+
+
+engine_entry.execute_plan = execute_as_pipelines

@@ -33,8 +33,12 @@ from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import Alias, Call, FieldRef
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize.utils import get_referenced_columns
-from pandas.lazy.physical.fused import PhysicalFusedPipeline, projected_schema
-from pandas.lazy.physical.project_filter import PhysicalProject
+from pandas.lazy.physical.base import (  # noqa: F401
+    Projected,
+    same_levels,
+    take_finished,
+)
+from pandas.lazy.physical.fused import projected_schema
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
@@ -42,46 +46,9 @@ if TYPE_CHECKING:
 pa = import_optional_dependency("pyarrow")
 
 
-class Projected(dict[Any, Any]):
-    """The finished output of the projection ``levels`` (see
-    ``projection_levels``), handed over by the operator below it."""
-
-    levels: tuple[Any, ...] = ()
-
-
 def projection_levels(node: Any) -> tuple[Any, ...] | None:
-    """The projections ``node`` applies, innermost first, as
-    ``((exprs, backend), ...)``; None when ``node`` is not a plain
-    projection (or a fused run of projections)."""
-
-    if isinstance(node, PhysicalProject):
-        return ((node.exprs, node.backend),)
-    if isinstance(node, PhysicalFusedPipeline):
-        if node.defer_selection or node.chain_selection or not node.operations:
-            return None
-        if any(op.op_type != "project" or not op.exprs for op in node.operations):
-            return None
-        return tuple((op.exprs, "auto") for op in node.operations)
-    return None
-
-
-def same_levels(a: Any, b: Any) -> bool:
-    return (
-        a is not None
-        and b is not None
-        and len(a) == len(b)
-        and all(x[0] is y[0] for x, y in zip(a, b, strict=True))
-    )
-
-
-def take_finished(node: Any, arrays: Any) -> ArrayDict | None:
-    """``arrays`` as ``node``'s output when it is the ``Projected`` result
-    of exactly ``node``'s projections; None for ordinary input."""
-    if not isinstance(arrays, Projected):
-        return None
-    if not same_levels(arrays.levels, projection_levels(node)):
-        raise RuntimeError("a finished projection reached the wrong operator")
-    return dict(arrays)
+    """``node.projection_levels()`` (see ``PhysicalPlan``)."""
+    return node.projection_levels()
 
 
 @dataclass

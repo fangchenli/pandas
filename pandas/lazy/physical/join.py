@@ -14,6 +14,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy import engine_entry
 from pandas.lazy.backends import (
     KernelUnavailable,
     dispatch_kernel,
@@ -2024,12 +2025,10 @@ class PhysicalJoinChain(PhysicalPlan):
             and self.steps
             and _morsel_pipelines()
         ):
-            from pandas.lazy.engine.morsel.jointree import run_chain
-
             names = None
             if self.outputs is not None:
                 names = set(self.outputs) | set(self.deferred) | set(self.coded)
-            ran = run_chain(
+            ran = engine_entry.run_chain(
                 self.steps,
                 base_arrays,
                 names=names,
@@ -2105,7 +2104,7 @@ class PhysicalJoinChain(PhysicalPlan):
         """The finished output of the projection above (``self.projection``):
         its computed columns came out of the morsels; the columns it passes
         through are gathered here."""
-        from pandas.lazy.engine.morsel.project import Projected
+        from pandas.lazy.physical.base import Projected
 
         if len(projected) == 3:
             # reduced for the sums-only aggregate above: its keys and

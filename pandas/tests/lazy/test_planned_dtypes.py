@@ -17,8 +17,8 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
 import pandas.lazy.expr as expr_module
+from pandas.lazy import col
 from pandas.lazy.type_inference import _CALL_DTYPE_RULES
 
 pytest.importorskip("pyarrow")

@@ -108,6 +108,12 @@ class PhysicalPlan(ABC):
     # it is not worth a thread
     result_is_ready: ClassVar[bool] = False
 
+    def projection_levels(self) -> tuple[Any, ...] | None:
+        """The projections this node applies, innermost first, as
+        ``((exprs, backend), ...)``; None when it is not a plain projection
+        (or a fused run of projections)."""
+        return None
+
     @abstractmethod
     def execute(self, context: ExecutionContext) -> ArrayDict:
         """
@@ -497,3 +503,69 @@ class PhysicalMaterialize(PhysicalPlan):
     def supports_streaming(self) -> bool:
         """Materialize does not support streaming output."""
         return False
+
+
+class Projected(dict[Any, Any]):
+    """The finished output of the projection ``levels`` (see
+    ``PhysicalPlan.projection_levels``), handed over by the operator below
+    it."""
+
+    levels: tuple[Any, ...] = ()
+
+
+def same_levels(a: Any, b: Any) -> bool:
+    return (
+        a is not None
+        and b is not None
+        and len(a) == len(b)
+        and all(x[0] is y[0] for x, y in zip(a, b, strict=True))
+    )
+
+
+def take_finished(node: PhysicalPlan, arrays: Any) -> ArrayDict | None:
+    """``arrays`` as ``node``'s output when it is the ``Projected`` result
+    of exactly ``node``'s projections; None for ordinary input."""
+    if not isinstance(arrays, Projected):
+        return None
+    if not same_levels(arrays.levels, node.projection_levels()):
+        raise RuntimeError("a finished projection reached the wrong operator")
+    return dict(arrays)
+
+
+@dataclass
+class PrecomputedInput(PhysicalPlan):
+    """Adapter: a plan node whose execution result is already known.
+
+    Any existing node runs inside the pipeline engine by replacing its plan
+    input(s) with one
+    of these, reusing the node's own execute() unchanged. When the
+    producing pipeline ran in an isolated sub-context, the captured
+    index metadata is replayed into whatever context this adapter is
+    executed under — multi-input nodes execute their inputs inside
+    per-side context clones and then merge metadata by their own rules
+    (join: left wins; concat: first input wins), so replaying here lets
+    that existing merge logic run unchanged.
+    """
+
+    result_is_ready: ClassVar[bool] = True
+
+    arrays: ArrayDict
+    schema: Schema | None = None
+    index_names: list[Any] | None = None
+    index_is_multi: bool = False
+    user_set_index: bool = False
+
+    def execute(self, context: ExecutionContext) -> ArrayDict:
+        if self.index_names is not None:
+            context.index_names = self.index_names
+            context.index_is_multi = self.index_is_multi
+        if self.user_set_index:
+            context.user_set_index = True
+        return self.arrays
+
+    def children(self) -> list[PhysicalPlan]:
+        return []
+
+    @property
+    def output_schema(self) -> Schema:
+        return self.schema  # type: ignore[return-value]

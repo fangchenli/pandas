@@ -1002,7 +1002,6 @@ def execute_physical_plan(
 def _mark_chain_prefilters(plan: Any) -> None:
     """Hand a fused pipeline's leading row-wise filter to the join chain
     right below it (``PhysicalJoinChain.prefilter``)."""
-    from pandas.lazy.engine.parallel import expr_is_morsel_safe
 
     seen: set[int] = set()
     stack = [plan]
@@ -1021,7 +1020,7 @@ def _mark_chain_prefilters(plan: Any) -> None:
         if first is None or first.op_type != "filter" or first.predicate is None:
             continue
         pred = first.predicate
-        if not expr_is_morsel_safe(pred._ir):
+        if not is_row_wise(pred._ir):
             continue
         if not get_referenced_columns(pred) <= set(chain.schema.names):
             continue

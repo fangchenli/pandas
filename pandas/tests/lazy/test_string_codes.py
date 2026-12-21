@@ -245,8 +245,7 @@ class TestCodedPaths:
         assert len(q()) == 10
 
     def test_group_by_a_coded_key_after_a_join(self, coded_everywhere, monkeypatch):
-        from pandas.lazy.physical import fused
-        from pandas.lazy.physical import join
+        from pandas.lazy.physical import fused, join
 
         monkeypatch.setattr(join, "_CODE_KEYS_MIN_ROWS", 0)
         monkeypatch.setattr(fused, "_CODE_KEYS_MIN_ROWS", 0)

@@ -18,6 +18,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.lazy import engine_entry
 from pandas.lazy.backends import (
     dispatch_kernel,
     register_kernel,
@@ -1150,10 +1151,9 @@ def _shared_build_join(
     morsel joins build across threads. Same output: left rows in order,
     a left row's matches in right order."""
     from pandas._libs import lazy_morsel as lm
-    from pandas.lazy.engine.morsel.jointree import hash_build
 
     n_left = len(left_keys)
-    slots, counts, offsets, group_rows = hash_build(right_keys)
+    slots, counts, offsets, group_rows = engine_entry.hash_build(right_keys)
     unique = counts is None
     none = np.empty(0, dtype=np.intp)
 

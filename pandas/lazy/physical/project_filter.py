@@ -91,6 +91,9 @@ class PhysicalProject(PhysicalPlan):
     schema: Schema
     backend: Literal["auto", "arrow", "numpy"] = "auto"
 
+    def projection_levels(self) -> tuple[Any, ...] | None:
+        return ((self.exprs, self.backend),)
+
     @property
     def supports_streaming(self) -> bool:
         return self.input.supports_streaming
@@ -166,7 +169,7 @@ class PhysicalProject(PhysicalPlan):
         Delegates to _project_batch for the actual projection logic.
         """
         input_arrays = self.input.execute(context)
-        from pandas.lazy.engine.morsel.project import take_finished
+        from pandas.lazy.physical.base import take_finished
 
         finished = take_finished(self, input_arrays)
         if finished is not None:

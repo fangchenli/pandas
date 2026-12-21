@@ -13,9 +13,11 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.physical import (
     fused,
-    groupby as gb,
     planner,
     range_mask,
+)
+from pandas.lazy.physical import (
+    groupby as gb,
 )
 from pandas.lazy.physical.join import SelectedArrays
 

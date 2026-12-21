@@ -531,7 +531,6 @@ class TestGroupedKernel:
 
 def test_byte_histogram_and_present_bytes():
     from pandas._libs.lazy_fused_agg import byte_histogram
-
     from pandas.lazy.physical.groupby import present_bytes
 
     rng = np.random.default_rng(8)
@@ -551,9 +550,8 @@ def test_byte_histogram_and_present_bytes():
 @pytest.mark.parametrize("selected", [False, True])
 @pytest.mark.parametrize("threads", [2, 4])
 def test_dense_count_order_chunks_is_the_single_pass(n, span, selected, threads):
-    from pandas._libs.lazy_groupby import dense_count_order
-
     import pandas as pd
+    from pandas._libs.lazy_groupby import dense_count_order
     from pandas.lazy.physical import groupby as gb
 
     rng = np.random.default_rng(n + span)

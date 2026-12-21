@@ -5,8 +5,8 @@ Tests the disk spilling infrastructure for handling memory pressure
 during physical plan execution.
 """
 
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa

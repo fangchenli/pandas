@@ -11,6 +11,7 @@ from typing import (
 
 import numpy as np
 
+from pandas.lazy import engine_entry
 from pandas.lazy.backends.convert import concat_parts
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
@@ -92,9 +93,7 @@ class PhysicalCachedSubplan(PhysicalPlan):
                 # Execute the inner subtree through the full pipeline engine
                 # (not direct recursion) so it keeps morsel parallelism and
                 # the decision layer — direct execution cost q15 3.5x.
-                from pandas.lazy.engine.pipeline import execute_as_pipelines
-
-                context.subplan_cache[self.key] = execute_as_pipelines(
+                context.subplan_cache[self.key] = engine_entry.execute_plan(
                     self.inner, context
                 )
             return context.subplan_cache[self.key]

@@ -9,7 +9,11 @@ import pandas as pd
 import pandas._testing as tm
 from pandas._libs import (
     lazy_fused_agg as lf,
+)
+from pandas._libs import (
     lazy_groupby as lg,
+)
+from pandas._libs import (
     lazy_morsel as lm,
 )
 from pandas.lazy.backends.numpy import join as nj
@@ -20,7 +24,11 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.physical import (
     groupby as gb,
+)
+from pandas.lazy.physical import (
     join as pj,
+)
+from pandas.lazy.physical import (
     range_mask,
 )
 

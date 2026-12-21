@@ -64,7 +64,6 @@ from pandas.lazy import (
 )
 from pandas.lazy.backends.convert import concat_parts
 
-MORSEL_SIZE = _cost.MORSEL_SIZE
 MIN_PARALLEL_ROWS = _cost.MIN_PARALLEL_ROWS
 MAX_WORKERS = _cost.MAX_WORKERS
 

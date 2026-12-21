@@ -14,13 +14,19 @@ single ~8k-line ``physical.py`` module; the submodules are:
 - ``reshape`` — convert, set/reset index, concat, cached subplan.
 - ``fused`` — fused pipeline / filter-agg / join-agg nodes.
 - ``sort_limit`` — sort, top-k, limit, distinct, group-by-head.
-- ``planner`` — :class:`PhysicalPlanner` and :func:`execute_physical_plan`.
+- ``planner`` — :class:`PhysicalPlanner` and :func:`execute_physical_plan`
+  (above the pipeline engine; loaded on first use).
 
 Everything public is re-exported here, so ``from pandas.lazy.physical import X``
 keeps working unchanged.
 """
 
 from __future__ import annotations
+
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 from pandas.lazy.physical.base import (
     ExecutionContext,
@@ -41,10 +47,6 @@ from pandas.lazy.physical.join import (
     PhysicalHashJoin,
     PhysicalJoinChain,
     PhysicalSortMergeJoin,
-)
-from pandas.lazy.physical.planner import (
-    PhysicalPlanner,
-    execute_physical_plan,
 )
 from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
@@ -68,6 +70,24 @@ from pandas.lazy.physical.sort_limit import (
     PhysicalSort,
     PhysicalTopK,
 )
+
+if TYPE_CHECKING:
+    from pandas.lazy.physical.planner import (
+        PhysicalPlanner,
+        execute_physical_plan,
+    )
+
+
+def __getattr__(name: str) -> Any:
+    # The planner sits above the pipeline engine, which sits above the
+    # operators of this package: importing it here would make every
+    # operator module depend on the engine.
+    if name in ("PhysicalPlanner", "execute_physical_plan"):
+        from pandas.lazy.physical import planner
+
+        return getattr(planner, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ExecutionContext",

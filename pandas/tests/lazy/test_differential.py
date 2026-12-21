@@ -107,8 +107,8 @@ def _tiny_morsels(mp, stack):
     """Force every row-wise pipeline morsel-parallel in 97-row morsels and
     stream aggregation inputs in small ragged blocks."""
     import pandas.lazy.engine.parallel as par
-    from pandas.lazy.engine.pipeline import PrecomputedBatches
     import pandas.lazy.physical.groupby as gb
+    from pandas.lazy.engine.pipeline import PrecomputedBatches
 
     mp.setattr(par, "MIN_PARALLEL_ROWS", 64)
     mp.setattr(par, "_chain_has_compute_bound", lambda p: True)
@@ -136,11 +136,10 @@ def _low_gates(mp):
     import pandas.lazy.backends.arrow.core as acore
     import pandas.lazy.backends.numpy.core as ncore
     import pandas.lazy.backends.numpy.join as njoin
-    from pandas.lazy.physical import fused
     import pandas.lazy.physical.groupby as gb
     import pandas.lazy.physical.join as pjoin
-
     from pandas.lazy.backends.arrow import codes
+    from pandas.lazy.physical import fused
 
     mp.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
     mp.setattr(fused, "_CONJUNCT_GATHER_BELOW", 0.5)
@@ -228,9 +227,7 @@ def _low_gates(mp):
 def _low_optimizer_gates(mp):
     """Let the size-gated rewrites (semi-join reduction, count-before-join,
     join reordering) fire on test-sized data."""
-    from pandas.lazy.optimize import eager_agg
-    from pandas.lazy.optimize import join_reorder
-    from pandas.lazy.optimize import semijoin
+    from pandas.lazy.optimize import eager_agg, join_reorder, semijoin
 
     mp.setattr(semijoin, "_MIN_ROWS", 0)
     mp.setattr(semijoin, "_MAX_KEPT", 1.0)

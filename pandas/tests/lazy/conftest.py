@@ -1,8 +1,8 @@
 """Shared fixtures and setup for lazy pandas tests."""
 
-from collections import Counter
 import contextlib
 import warnings
+from collections import Counter
 
 import pytest
 

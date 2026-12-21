@@ -38,7 +38,7 @@ MAX_WORKERS = 8
 
 def get_morsel_size() -> int:
     """Morsel size: the ``compute.lazy.morsel_size`` option when set,
-    else the module default (which tests may monkeypatch)."""
+    else ``MORSEL_SIZE`` (which tests may monkeypatch on this module)."""
     try:
         import pandas as pd
 
@@ -46,10 +46,7 @@ def get_morsel_size() -> int:
     except (ImportError, KeyError, OSError):
         value = None
     if value is None:
-        # Late import so monkeypatched module globals are respected
-        from pandas.lazy.engine import parallel
-
-        return parallel.MORSEL_SIZE
+        return MORSEL_SIZE
     return int(value)
 
 

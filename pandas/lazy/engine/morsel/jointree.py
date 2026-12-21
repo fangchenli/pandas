@@ -28,6 +28,10 @@ import numpy as np
 
 from pandas._libs import lazy_morsel as lm
 from pandas.compat._optional import import_optional_dependency
+from pandas.lazy import (
+    cost,
+    engine_entry,
+)
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.codes import (
     coded_test_column,
@@ -37,7 +41,6 @@ from pandas.lazy.backends.arrow.codes import (
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.numpy.join import give_pos, join_pool
 from pandas.lazy.cost import get_morsel_size
-from pandas.lazy.engine import parallel
 from pandas.lazy.engine.morsel.project import (
     concat_pieces,
     plan_projection,
@@ -540,7 +543,7 @@ def _morsel_rows() -> int:
 
     size = get_morsel_size()
     threads = worker_count()
-    if size == parallel.MORSEL_SIZE and threads > _MORSEL_GROWTH_THREADS:
+    if size == cost.MORSEL_SIZE and threads > _MORSEL_GROWTH_THREADS:
         size = size * threads // 2
     return size
 
@@ -2052,3 +2055,7 @@ def run_chain(
     elif plan is not None:
         projected = (plan, top.projected)
     return comp, post is not None, projected
+
+
+engine_entry.run_chain = run_chain
+engine_entry.hash_build = hash_build

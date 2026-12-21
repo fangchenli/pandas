@@ -15,10 +15,9 @@ import threading
 import numpy as np
 import pytest
 
-from pandas._libs import lazy_morsel as lm
-
 import pandas as pd
 import pandas._testing as tm
+from pandas._libs import lazy_morsel as lm
 from pandas.lazy import col
 from pandas.lazy.engine.morsel import (
     jointree,
@@ -1339,6 +1338,8 @@ class TestPartialAggregates:
     def test_string_key(self, rng, forced, reduced, monkeypatch):
         from pandas.lazy.physical import (
             fused,
+        )
+        from pandas.lazy.physical import (
             join as pjoin,
         )
 
@@ -1733,7 +1734,6 @@ class TestParallelHashBuild:
     @pytest.mark.parametrize("threads", [2, 4])
     def test_same_lookups_as_serial(self, n, kind, region_slots, threads, monkeypatch):
         from pandas._libs import lazy_join
-
         from pandas.lazy.engine.morsel import jointree
 
         monkeypatch.setattr(jointree, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
@@ -1765,15 +1765,15 @@ class TestParallelHashBuild:
 
 class TestMorselRows:
     def test_default_grows_with_threads(self):
-        from pandas.lazy.engine import parallel
+        from pandas.lazy import cost
         from pandas.lazy.engine.morsel import jointree
 
         with pd.option_context("compute.lazy.threads", 4):
-            assert jointree._morsel_rows() == parallel.MORSEL_SIZE
+            assert jointree._morsel_rows() == cost.MORSEL_SIZE
         with pd.option_context("compute.lazy.threads", 8):
-            assert jointree._morsel_rows() == 4 * parallel.MORSEL_SIZE
+            assert jointree._morsel_rows() == 4 * cost.MORSEL_SIZE
         with pd.option_context("compute.lazy.threads", 16):
-            assert jointree._morsel_rows() == 8 * parallel.MORSEL_SIZE
+            assert jointree._morsel_rows() == 8 * cost.MORSEL_SIZE
 
     def test_a_set_size_is_kept(self):
         from pandas.lazy.engine.morsel import jointree

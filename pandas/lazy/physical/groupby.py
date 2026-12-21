@@ -2050,7 +2050,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         the keys are read."""
         if not isinstance(result, _GroupsFiltered):
             # the filter that sat above, run as it would have been
-            from pandas.lazy.engine.pipeline import PrecomputedInput
+            from pandas.lazy.physical.base import PrecomputedInput
             from pandas.lazy.physical.fused import (
                 FusedOperation,
                 PhysicalFusedPipeline,

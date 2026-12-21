@@ -7,11 +7,11 @@ pandas and runs the query through the public lazy API.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import itertools
-from pathlib import Path
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import pytest
