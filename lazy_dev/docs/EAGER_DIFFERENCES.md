@@ -37,6 +37,8 @@ before a test passes.
 | whole-column `first` / `last` / `min` / `max` of a categorical column in `select` | the value, broadcast as a `str` (or number) column | a categorical column with the input's categories | A whole-column aggregate keeps its column's storage, as for masked and Arrow columns |
 | `concat` of categoricals with different categories | one plain column typed from the data (`int64` for integer categories without a missing value, `float64` with one; object for bools) | one plain column that can hold a missing value: `str`, `float64`, masked `boolean` | A categorical can hold a missing value whatever its categories; a type cannot depend on the values |
 | join with suffixes that produce duplicate column names | warns (deprecated) | raises `MergeError` | Lazy refuses duplicate labels |
+| `diff` of a 64-bit integer column | subtracts in the column's type, so it wraps: `[2**63 - 1, -2**63]` gives 1.0, a uint64 `[5, 2]` gives 1.8e19 | the exact difference as float64: int64 subtraction where it does not overflow, float subtraction where it does, uint64 in the direction that does not wrap | A difference is a value, not an overflow accident (record P22) |
+| a NumPy column of the other byte order (`>i8`) | kept; `df[mask]` and `take` of the frame raise `ValueError` | read in the machine's byte order (`int64`), same values | Every operation then works (record P23) |
 
 ## Eager behaviour lazy still copies
 
@@ -58,3 +60,11 @@ decision.
   missing rows) and a masked one answer with different types.
 - Aggregates of an object column that holds booleans and `None` are typed
   from the values (the plan says object).
+- `fill_null` of an Arrow timestamp or duration column with a value of a
+  finer unit (`timestamp[s]` filled with half a second) truncates the value,
+  as eager does; a NumPy column widens its unit to hold it (record P24).
+- Rolling windows read `inf` and `-inf` as missing values, as eager does
+  on every storage: `rolling_max(2)` of `[inf, 1.0]` is missing at the
+  second row, not `inf`. Sums, means and deviations use pandas' own
+  rolling kernels on NumPy columns, so a window after an `inf` or a very
+  large value is not spoiled by a running total.

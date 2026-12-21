@@ -1331,6 +1331,10 @@ class LazyDataFrame:
                     f"left_on and right_on must have same length, "
                     f"got {len(left_on_tuple)} and {len(right_on_tuple)}"
                 )
+            if left_on_tuple == right_on_tuple:
+                # the same names on both sides: pandas.merge collapses each
+                # key to one column, as an ``on`` join does
+                on_tuple, left_on_tuple, right_on_tuple = left_on_tuple, None, None
         elif how == "cross":
             on_tuple = None
             left_on_tuple = None

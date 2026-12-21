@@ -16,7 +16,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas._libs.algos import groupsort_indexer
-
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.codes import (
     coded_test_column,

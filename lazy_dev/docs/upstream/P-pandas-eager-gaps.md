@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P21) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P24) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
@@ -58,6 +58,9 @@ NumPy 2.5.3.
 | P19 | (speculative) `\s`, `\d`, `\w` could stay on RE2 as Unicode classes (`\p{Nd}`, ...) instead of falling back to Python | performance | 4 | unverified: the classes must equal Python's exactly. #70991 (closed) chose Python for `\s` because RE2's `\s` misses `\v` and `\x1c`-`\x1f` |
 | P20 | Result types follow the data: a left join's right-side NumPy `int64` column stays `int64` when every row matched and becomes `float64` when one did not (`bool` stays `bool` or becomes object); `concat` of two integer categoricals with different categories is `int64`, or `float64` when one holds a missing value | value-dependent inference | 4 | long-standing design (#15332 "type conversions on merges", closed); record only |
 | P21 | Error class of an unsupported aggregate: grouped `std` of an object column of strings raises `ValueError: could not convert string to float`, `Series.std` of it `TypeError`, grouped `std` of `str` `TypeError` | error class | 4 | fits #59580 (open, "consistent error messages for unsupported reduction operations") |
+| P22 | `diff` of 64-bit integers wraps: `Series([2**63 - 1, -2**63]).diff()` is `[NaN, 1.0]`, and a uint64 column that goes down (`[5, 2]`) gives `1.8e19` instead of `-3.0` (uint8 `[5, 2]` gives `253.0`). The subtraction is done in the input's integer type before the cast to float | wrong values | 2 | not searched (found 2026-12-21 by the lazy engine's capture tests) |
+| P23 | A NumPy column of the other byte order (`>i8` on x86) breaks `DataFrame.take`, so `df[mask]`, `df.loc[mask]` and `df.take` raise `ValueError: Big-endian buffer not supported on little-endian compiler`; `Series` boolean indexing works | missing implementation | 3 | not searched |
+| P24 | `fillna` of `timestamp[s][pyarrow]` with `Timestamp("2021-01-01 00:00:00.5")` silently drops the half second; the NumPy `datetime64[s]` column widens to `datetime64[us]` and keeps it (same for durations) | silent truncation, storage inconsistency | 3 | not searched |
 
 ### Output
 
@@ -272,5 +275,8 @@ The rules the engine follows where it does not mirror eager are in
 | P18 | Mirrors eager: RE2 on `ArrowDtype`, Python's semantics on `str` / `string[pyarrow]` |
 | P20 | Does **not** mirror: always the type that can hold a missing row (see `../EAGER_DIFFERENCES.md`) |
 | P21 | Default evaluator raises `ValueError` as eager; the physical engine raises `TypeError` |
+| P22 | Does **not** mirror: the exact difference (integers subtracted exactly, float only where int64 overflows; uint64 in the direction that does not wrap) |
+| P23 | Does **not** mirror: a lazy source reads such a column in native byte order, so every operation works (`plan._in_native_byte_order`) |
+| P24 | NumPy columns widen as eager does; the Arrow column still truncates, as eager (see `../EAGER_DIFFERENCES.md`, "still copies") |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

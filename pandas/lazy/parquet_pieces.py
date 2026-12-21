@@ -10,11 +10,11 @@ schema, which the first file sets) and what a reader needs to open the files.
 
 from __future__ import annotations
 
+import glob
 from dataclasses import (
     dataclass,
     replace,
 )
-import glob
 from typing import TYPE_CHECKING
 
 import pyarrow.dataset as ds

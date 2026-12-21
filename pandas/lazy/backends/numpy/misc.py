@@ -29,91 +29,6 @@ from pandas.lazy.backends._bottleneck import (
 # =============================================================================
 
 
-def _rolling_sum_cumsum(arr: np.ndarray, window: int, min_periods: int) -> np.ndarray:
-    """
-    Rolling sum using cumsum difference - O(n) time complexity.
-
-    This is much faster than sliding_window_view + nansum approach.
-    """
-    n = len(arr)
-    result = np.full(n, np.nan)
-
-    if n == 0 or window <= 0:
-        return result
-
-    # Replace NaN with 0 for cumsum, track valid counts separately
-    is_nan = np.isnan(arr)
-    arr_filled = np.where(is_nan, 0.0, arr)
-
-    # Compute cumsum of values and valid counts
-    cumsum = np.cumsum(arr_filled)
-    valid_cumsum = np.cumsum(~is_nan)
-
-    # Rolling sum = cumsum[i] - cumsum[i - window]
-    # For indices >= window: sum = cumsum[i] - cumsum[i - window]
-    # For indices < window: sum = cumsum[i] (partial window)
-
-    # Full windows (indices >= window - 1)
-    if n >= window:
-        # Prepend 0 to handle the subtraction cleanly
-        cumsum_padded = np.concatenate([[0], cumsum])
-        valid_padded = np.concatenate([[0], valid_cumsum])
-
-        rolling_sums = cumsum_padded[window:] - cumsum_padded[:-window]
-        valid_counts = valid_padded[window:] - valid_padded[:-window]
-
-        # Apply min_periods mask
-        mask = valid_counts >= min_periods
-        result[window - 1 :] = np.where(mask, rolling_sums, np.nan)
-
-    # Partial windows (ramp-up period)
-    for i in range(min(window - 1, n)):
-        valid_count = valid_cumsum[i]
-        if valid_count >= min_periods:
-            result[i] = cumsum[i]
-
-    return result
-
-
-def _rolling_mean_cumsum(arr: np.ndarray, window: int, min_periods: int) -> np.ndarray:
-    """
-    Rolling mean using cumsum difference - O(n) time complexity.
-    """
-    n = len(arr)
-    result = np.full(n, np.nan)
-
-    if n == 0 or window <= 0:
-        return result
-
-    is_nan = np.isnan(arr)
-    arr_filled = np.where(is_nan, 0.0, arr)
-
-    cumsum = np.cumsum(arr_filled)
-    valid_cumsum = np.cumsum(~is_nan)
-
-    if n >= window:
-        cumsum_padded = np.concatenate([[0], cumsum])
-        valid_padded = np.concatenate([[0], valid_cumsum])
-
-        rolling_sums = cumsum_padded[window:] - cumsum_padded[:-window]
-        valid_counts = valid_padded[window:] - valid_padded[:-window]
-
-        # Mean = sum / count (avoiding division by zero)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            rolling_means = rolling_sums / valid_counts
-
-        mask = valid_counts >= min_periods
-        result[window - 1 :] = np.where(mask, rolling_means, np.nan)
-
-    # Partial windows
-    for i in range(min(window - 1, n)):
-        valid_count = valid_cumsum[i]
-        if valid_count >= min_periods:
-            result[i] = cumsum[i] / valid_count
-
-    return result
-
-
 def _get_rolling_valid_counts(arr: np.ndarray, window: int) -> np.ndarray:
     """
     Compute rolling count of valid (non-NaN) values using O(n) cumsum.
@@ -198,7 +113,9 @@ def numpy_rolling_sum(
     """
     Calculate rolling sum over a window.
 
-    Uses Bottleneck's move_sum when available, otherwise O(n) cumsum-based algorithm.
+    Eager's algorithm, which keeps what rounding loses: a difference of
+    running totals (Bottleneck's too) stays wrong after one inf or one very
+    large value.
 
     Parameters
     ----------
@@ -214,20 +131,7 @@ def numpy_rolling_sum(
     np.ndarray
         Rolling sum values.
     """
-    if min_periods is None:
-        min_periods = window
-
-    # Try Bottleneck fast path
-    if use_bottleneck() and arr.dtype != object:
-        try:
-            arr_float = arr.astype(np.float64, copy=False)
-            return bn.move_sum(arr_float, window, min_count=min_periods)
-        except (TypeError, ValueError):
-            pass  # Fall through to NumPy implementation
-
-    # NumPy fallback
-    arr = arr.astype(float)
-    return _rolling_sum_cumsum(arr, window, min_periods)
+    return _pandas_rolling(arr, window, min_periods).sum().to_numpy()
 
 
 @register_kernel("rolling_mean", "numpy")
@@ -237,7 +141,9 @@ def numpy_rolling_mean(
     """
     Calculate rolling mean over a window.
 
-    Uses Bottleneck's move_mean when available, otherwise O(n) cumsum-based algorithm.
+    Eager's algorithm, which keeps what rounding loses: a difference of
+    running totals (Bottleneck's too) stays wrong after one inf or one very
+    large value.
 
     Parameters
     ----------
@@ -253,20 +159,18 @@ def numpy_rolling_mean(
     np.ndarray
         Rolling mean values.
     """
-    if min_periods is None:
-        min_periods = window
+    return _pandas_rolling(arr, window, min_periods).mean().to_numpy()
 
-    # Try Bottleneck fast path
-    if use_bottleneck() and arr.dtype != object:
-        try:
-            arr_float = arr.astype(np.float64, copy=False)
-            return bn.move_mean(arr_float, window, min_count=min_periods)
-        except (TypeError, ValueError):
-            pass  # Fall through to NumPy implementation
 
-    # NumPy fallback
-    arr = arr.astype(float)
-    return _rolling_mean_cumsum(arr, window, min_periods)
+def _infinite_as_missing(arr: np.ndarray) -> np.ndarray:
+    """A float column with +-inf as NaN: eager's rolling windows read an
+    infinite value as missing (on every storage), so a window holding one
+    has one value fewer."""
+    if arr.dtype.kind == "f":
+        inf = np.isinf(arr)
+        if inf.any():
+            return np.where(inf, np.nan, arr)
+    return arr
 
 
 @register_kernel("rolling_min", "numpy")
@@ -294,6 +198,7 @@ def numpy_rolling_min(
     """
     if min_periods is None:
         min_periods = window
+    arr = _infinite_as_missing(arr)
 
     # Try Bottleneck fast path
     if use_bottleneck() and arr.dtype != object:
@@ -332,6 +237,7 @@ def numpy_rolling_max(
     """
     if min_periods is None:
         min_periods = window
+    arr = _infinite_as_missing(arr)
 
     # Try Bottleneck fast path
     if use_bottleneck() and arr.dtype != object:
@@ -345,71 +251,6 @@ def numpy_rolling_max(
     return _rolling_apply_vectorized(arr, window, min_periods, np.nanmax)
 
 
-def _rolling_var_cumsum(
-    arr: np.ndarray, window: int, min_periods: int, ddof: int = 1
-) -> np.ndarray:
-    """
-    Rolling variance using cumsum - O(n) time complexity.
-
-    Uses the formula: Var(X) = E[X²] - E[X]²
-    Adjusted for sample variance with ddof.
-    """
-    n = len(arr)
-    result = np.full(n, np.nan)
-
-    if n == 0 or window <= 0:
-        return result
-
-    # Replace NaN with 0 for cumsum, track valid counts separately
-    is_nan = np.isnan(arr)
-    arr_filled = np.where(is_nan, 0.0, arr)
-    arr_sq_filled = np.where(is_nan, 0.0, arr**2)
-
-    # Cumulative sums
-    cumsum = np.cumsum(arr_filled)
-    cumsum_sq = np.cumsum(arr_sq_filled)
-    valid_cumsum = np.cumsum(~is_nan)
-
-    # Full windows (indices >= window - 1)
-    if n >= window:
-        # Prepend 0 to handle the subtraction cleanly
-        cumsum_padded = np.concatenate([[0], cumsum])
-        cumsum_sq_padded = np.concatenate([[0], cumsum_sq])
-        valid_padded = np.concatenate([[0], valid_cumsum])
-
-        rolling_sums = cumsum_padded[window:] - cumsum_padded[:-window]
-        rolling_sums_sq = cumsum_sq_padded[window:] - cumsum_sq_padded[:-window]
-        valid_counts = valid_padded[window:] - valid_padded[:-window]
-
-        # Variance = (sum_sq - sum² / n) / (n - ddof)
-        # This is the sample variance formula
-        with np.errstate(invalid="ignore", divide="ignore"):
-            mean_sq = (rolling_sums / valid_counts) ** 2
-            mean_of_sq = rolling_sums_sq / valid_counts
-            # Var = E[X²] - E[X]² adjusted for sample variance
-            # sample_var = n / (n - ddof) * (E[X²] - E[X]²)
-            variance = (valid_counts / (valid_counts - ddof)) * (mean_of_sq - mean_sq)
-            # Ensure non-negative (numerical precision issues)
-            variance = np.maximum(variance, 0.0)
-
-        # Apply min_periods mask and ddof requirement
-        mask = (valid_counts >= min_periods) & (valid_counts > ddof)
-        result[window - 1 :] = np.where(mask, variance, np.nan)
-
-    # Partial windows (ramp-up period)
-    for i in range(min(window - 1, n)):
-        valid_count = valid_cumsum[i]
-        if valid_count >= min_periods and valid_count > ddof:
-            sum_val = cumsum[i]
-            sum_sq_val = cumsum_sq[i]
-            mean_sq = (sum_val / valid_count) ** 2
-            mean_of_sq = sum_sq_val / valid_count
-            var = (valid_count / (valid_count - ddof)) * (mean_of_sq - mean_sq)
-            result[i] = max(var, 0.0)
-
-    return result
-
-
 @register_kernel("rolling_std", "numpy")
 def numpy_rolling_std(
     arr: np.ndarray, window: int, min_periods: int | None = None, ddof: int = 1
@@ -417,7 +258,9 @@ def numpy_rolling_std(
     """
     Calculate rolling standard deviation over a window.
 
-    Uses Bottleneck's move_std when available, otherwise O(n) cumsum-based algorithm.
+    Eager's algorithm, which keeps what rounding loses: a difference of
+    running totals (Bottleneck's too) stays wrong after one inf or one very
+    large value.
 
     Parameters
     ----------
@@ -435,22 +278,7 @@ def numpy_rolling_std(
     np.ndarray
         Rolling standard deviation values.
     """
-    if min_periods is None:
-        min_periods = window
-
-    # Try Bottleneck fast path
-    # Note: Bottleneck defaults to ddof=0, so we must pass ddof explicitly
-    if use_bottleneck() and arr.dtype != object:
-        try:
-            arr_float = arr.astype(np.float64, copy=False)
-            return bn.move_std(arr_float, window, min_count=min_periods, ddof=ddof)
-        except (TypeError, ValueError):
-            pass  # Fall through to NumPy implementation
-
-    # NumPy fallback
-    arr = arr.astype(float)
-    variance = _rolling_var_cumsum(arr, window, min_periods, ddof)
-    return np.sqrt(variance)
+    return _pandas_rolling(arr, window, min_periods).std(ddof=ddof).to_numpy()
 
 
 @register_kernel("rolling_var", "numpy")
@@ -460,7 +288,9 @@ def numpy_rolling_var(
     """
     Calculate rolling variance over a window.
 
-    Uses Bottleneck's move_var when available, otherwise O(n) cumsum-based algorithm.
+    Eager's algorithm, which keeps what rounding loses: a difference of
+    running totals (Bottleneck's too) stays wrong after one inf or one very
+    large value.
 
     Parameters
     ----------
@@ -478,21 +308,7 @@ def numpy_rolling_var(
     np.ndarray
         Rolling variance values.
     """
-    if min_periods is None:
-        min_periods = window
-
-    # Try Bottleneck fast path
-    # Note: Bottleneck defaults to ddof=0, so we must pass ddof explicitly
-    if use_bottleneck() and arr.dtype != object:
-        try:
-            arr_float = arr.astype(np.float64, copy=False)
-            return bn.move_var(arr_float, window, min_count=min_periods, ddof=ddof)
-        except (TypeError, ValueError):
-            pass  # Fall through to NumPy implementation
-
-    # NumPy fallback
-    arr = arr.astype(float)
-    return _rolling_var_cumsum(arr, window, min_periods, ddof)
+    return _pandas_rolling(arr, window, min_periods).var(ddof=ddof).to_numpy()
 
 
 @register_kernel("rolling_median", "numpy")
@@ -520,6 +336,7 @@ def numpy_rolling_median(
     """
     if min_periods is None:
         min_periods = window
+    arr = _infinite_as_missing(arr)
 
     # Try Bottleneck fast path
     if use_bottleneck() and arr.dtype != object:
@@ -1270,16 +1087,40 @@ def numpy_diff(arr: np.ndarray, periods: int = 1) -> np.ndarray:
     np.ndarray
         Array of differences.
     """
-    arr = arr.astype(float)
+    if arr.dtype.kind not in "iu":
+        arr = arr.astype(float)
     n = len(arr)
     result = np.full(n, np.nan)
 
     if periods > 0 and periods < n:
-        result[periods:] = arr[periods:] - arr[:-periods]
+        result[periods:] = _difference(arr[periods:], arr[:-periods])
     elif periods < 0 and -periods < n:
-        result[:periods] = arr[:periods] - arr[-periods:]
+        result[:periods] = _difference(arr[:periods], arr[-periods:])
 
     return result
+
+
+def _difference(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """``x - y`` as float64, the integers subtracted exactly first.
+
+    Casting to float first loses the difference of two integers above
+    2**53 (``2**53 + 1 - 2**53`` would be 0). Signed integers subtract in
+    int64; where that overflows, the floats are subtracted instead. An
+    unsigned 64-bit difference is taken in the direction that does not wrap.
+    """
+    if x.dtype.kind == "f":
+        return x - y
+    if x.dtype == np.uint64:
+        ge = x >= y
+        return np.where(ge, (x - y).astype(np.float64), -(y - x).astype(np.float64))
+    x = x.astype(np.int64, copy=False)
+    y = y.astype(np.int64, copy=False)
+    d = x - y
+    out = d.astype(np.float64)
+    overflow = ((x ^ y) & (x ^ d)) < 0
+    if overflow.any():
+        out[overflow] = x[overflow].astype(np.float64) - y[overflow].astype(np.float64)
+    return out
 
 
 @register_kernel("pct_change", "numpy")

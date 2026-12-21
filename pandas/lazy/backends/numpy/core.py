@@ -19,6 +19,8 @@ from typing import Any
 
 import numpy as np
 
+from pandas._libs.missing import NA
+from pandas._libs.tslibs import NaT
 from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
@@ -275,9 +277,36 @@ def numpy_is_not_null(arr: np.ndarray) -> np.ndarray:
     return ~numpy_is_null(arr)
 
 
+def _time_scalar(value: object, kind: str) -> np.datetime64 | np.timedelta64 | None:
+    """A datetime (``kind`` "M") or timedelta ("m") fill value as NumPy's
+    scalar in its own unit; None for NaT or any other value."""
+    to_numpy = getattr(
+        value, "to_datetime64" if kind == "M" else "to_timedelta64", None
+    )
+    scalar = to_numpy() if callable(to_numpy) else value
+    if (
+        isinstance(scalar, (np.datetime64, np.timedelta64))
+        and scalar.dtype.kind == kind
+        and not np.isnat(scalar)
+    ):
+        return scalar
+    return None
+
+
 @register_kernel("fill_null", "numpy")
 def numpy_fill_null(arr: np.ndarray, fill_value: Any) -> np.ndarray:
-    """Fill null values with a scalar or array."""
+    """Fill null values with a scalar or array.
+
+    A datetime or timedelta column whose unit cannot hold the fill value
+    exactly takes the finer unit of the two, as eager does: filling
+    ``datetime64[s]`` with half a second must not drop the half second.
+    """
+    if arr.dtype.kind in "mM" and not isinstance(fill_value, np.ndarray):
+        value = _time_scalar(fill_value, arr.dtype.kind)
+        if value is not None:
+            if value.astype(arr.dtype) != value:
+                arr = arr.astype(np.result_type(arr.dtype, value.dtype))
+            fill_value = value.astype(arr.dtype)
     result = arr.copy()
     mask = numpy_is_null(arr)
     if isinstance(fill_value, np.ndarray):
@@ -305,7 +334,46 @@ def numpy_isin(arr: np.ndarray, *, values: list[Any]) -> np.ndarray:
         Boolean array indicating membership.
     """
     table = _small_int_isin(arr, values)
-    return table if table is not None else np.isin(arr, values)
+    if table is not None:
+        return table
+    exact = _integer_members(arr, values)
+    if exact is not None:
+        return np.isin(arr, exact)
+    return np.isin(arr, values)
+
+
+def _integer_members(arr: np.ndarray, values: object) -> np.ndarray | None:
+    """The numbers among ``values`` that an integer column can hold, as
+    that column's dtype, or None when ``arr`` is not an integer column or a
+    value is not a number.
+
+    ``np.isin`` of int64 against a float compares both as float64, so
+    ``2**53 + 1`` matched ``float(2**53)``. A float equals an integer
+    only when it is integral, so it is turned into that integer exactly;
+    a value the dtype cannot hold, text and a missing value match no row.
+    """
+    if not (
+        isinstance(arr, np.ndarray)
+        and arr.dtype.kind in "iu"
+        and isinstance(values, (list, tuple))
+    ):
+        return None
+    info = np.iinfo(arr.dtype)
+    kept: list[int] = []
+    for v in values:
+        if isinstance(v, (bool, np.bool_, int, np.integer)):
+            iv = int(v)
+        elif isinstance(v, (float, np.floating)):
+            if not np.isfinite(v) or not float(v).is_integer():
+                continue
+            iv = int(v)
+        elif v is None or v is NA or v is NaT or isinstance(v, (str, bytes)):
+            continue
+        else:
+            return None
+        if info.min <= iv <= info.max:
+            kept.append(iv)
+    return np.array(kept, dtype=arr.dtype)
 
 
 _ISIN_TABLE_MIN_ROWS = 4096

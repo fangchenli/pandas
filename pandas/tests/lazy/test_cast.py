@@ -5,7 +5,11 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
+from pandas.lazy import (
+    col,
+    lit,
+)
+from pandas.lazy.ir import Literal
 
 pytest.importorskip("pyarrow")
 
@@ -80,3 +84,27 @@ def test_cast_to_category_takes_its_categories_from_the_values():
         got = query.collect(**kwargs)["z"]
         assert got.dtype == pd.CategoricalDtype(["p", "q"])
         assert got.tolist() == ["p", "q"]
+
+
+@pytest.mark.parametrize("mode", list(MODES))
+@pytest.mark.parametrize(
+    "value, dtype",
+    [
+        (lit(1), "Int64"),
+        (lit(1), "float32"),
+        (lit(1.5), "double[pyarrow]"),
+        (lit("a"), "str"),
+        (lit(None), "float64"),
+        (lit(pd.Timestamp("2020-01-01")), "datetime64[ns]"),
+        (lit(pd.Timedelta(1)), "timedelta64[ns]"),
+        (col("a").sum(), "Int64"),
+        (col("s").max(), "string"),
+    ],
+)
+def test_cast_of_one_value_is_a_column(value, dtype, mode):
+    df = pd.DataFrame({"a": [1, 2, 3], "s": ["x", "y", "z"]})
+    one = value._ir.value if isinstance(value._ir, Literal) else None
+    if one is None and dtype != "float64":
+        one = 6 if dtype == "Int64" else "z"
+    result = df.lazy().select("a", value.cast(dtype).alias("o")).collect(**MODES[mode])
+    tm.assert_series_equal(result["o"], pd.Series([one] * 3, name="o").astype(dtype))
