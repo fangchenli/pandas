@@ -24,7 +24,11 @@ import numpy as np
 
 from pandas.lazy.ir import (
     Alias,
+    Call,
     FieldRef,
+)
+from pandas.lazy.ir import (
+    Literal as IRLiteral,
 )
 from pandas.lazy.plan import (
     DataFrameSource,
@@ -36,6 +40,7 @@ from pandas.lazy.plan import (
 
 if TYPE_CHECKING:
     from pandas import DataFrame
+    from pandas.lazy.ir import IRNode
 
 # (determinant column, determined columns, guards)
 _FD = tuple[str, frozenset[str], tuple[Any, ...]]
@@ -68,6 +73,8 @@ def _fds(plan: LogicalPlan, candidates: set[str]) -> list[_FD] | None:
         if inner is None:
             return None
         rename: dict[str, str] = {}  # input name -> output name
+        # (input column, output name) of columns computed from one column
+        computed: list[tuple[str, str]] = []
         for e in plan.exprs:
             ir = e._ir
             out_name = ir.name if isinstance(ir, Alias) else None
@@ -75,6 +82,10 @@ def _fds(plan: LogicalPlan, candidates: set[str]) -> list[_FD] | None:
                 ir = ir.arg
             if isinstance(ir, FieldRef):
                 rename.setdefault(ir.name, out_name or ir.name)
+            elif out_name is not None:
+                source = _shifted_int_column(ir, plan.input)
+                if source is not None:
+                    computed.append((source, out_name))
         # a dropped column stays as a hidden name (unique to this node, so
         # it cannot meet an output name): a projection may drop the join
         # keys a dependency chain runs through
@@ -83,10 +94,14 @@ def _fds(plan: LogicalPlan, candidates: set[str]) -> list[_FD] | None:
         def name(c: str) -> str:
             return rename.get(c, hidden + c)
 
-        return [
+        out = [
             (name(det), frozenset(name(d) for d in deps), guards)
             for det, deps, guards in inner
         ]
+        # a column computed from one other column is determined by it
+        # exactly (no guard needed)
+        out.extend((name(src), frozenset({dst}), ()) for src, dst in computed)
+        return out
     if isinstance(plan, Join):
         if plan.how != "inner":
             return None
@@ -106,6 +121,39 @@ def _fds(plan: LogicalPlan, candidates: set[str]) -> list[_FD] | None:
                 out.append((rk, frozenset({lk}), ()))
         return out
     return None
+
+
+def _shifted_int_column(ir: IRNode, input_plan: LogicalPlan) -> str | None:
+    """The column ``c`` of ``c + k``, ``k + c`` or ``c - k`` for an integer
+    column and an integer literal (ClickBench q36 groups by ``ClientIP``,
+    ``ClientIP - 1``, ...): determined by ``c`` and missing exactly where
+    ``c`` is, so it drops the same rows from a group-by. None otherwise."""
+    if not isinstance(ir, Call) or ir.function not in ("add", "subtract"):
+        return None
+    if len(ir.args) != 2 or ir.kwargs:
+        return None
+    left, right = ir.args
+    if isinstance(left, FieldRef) and isinstance(right, IRLiteral):
+        field, literal = left, right
+    elif (
+        ir.function == "add"
+        and isinstance(left, IRLiteral)
+        and isinstance(right, FieldRef)
+    ):
+        field, literal = right, left
+    else:
+        return None
+    value = literal.value
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        return None
+    schema = input_plan.resolve_schema()
+    if field.name not in schema:
+        return None
+    dtype = schema[field.name]
+    kind = dtype.numpy_dtype.kind if dtype.numpy_dtype is not None else None
+    if kind not in ("i", "u"):
+        return None
+    return field.name
 
 
 def _closure(det: str, fds: list[_FD]) -> tuple[set[str], list[tuple[DataFrame, str]]]:
@@ -146,17 +194,16 @@ def dependent_group_keys(
     wanted = set(group_names)
     for det in group_names:
         closure, guards = _closure(det, fds)
-        if not (wanted <= closure and guards):
+        if not wanted <= closure:
             continue
         # drop guards the cover does not need (each costs a uniqueness
         # check, and a sampled "key" such as l_orderkey would fail it)
         for guard in list(dict.fromkeys((id(df), c) for df, c in guards)):
             trial = [fd for fd in fds if not any((id(d), c) == guard for d, c in fd[2])]
             t_closure, t_guards = _closure(det, trial)
-            if wanted <= t_closure and t_guards:
+            if wanted <= t_closure:
                 fds, guards = trial, t_guards
-        if guards:
-            deps_out = tuple(c for c in group_names if c != det)
-            unique_guards = tuple({(id(df), c): (df, c) for df, c in guards}.values())
-            return deps_out, unique_guards
+        deps_out = tuple(c for c in group_names if c != det)
+        unique_guards = tuple({(id(df), c): (df, c) for df, c in guards}.values())
+        return deps_out, unique_guards
     return None

@@ -350,3 +350,38 @@ In memory, old and new timed alternately (best of 16): q33 190 to 84 ms
 (Polars about 55), and the other many-group queries gained 10 to 25%
 (q9 87 to 73, q17 72 to 58, q19 129 to 101, q34 119 to 95, q36 98 to 74);
 43-query total 2,403 to 2,170 ms. TPC-H timing unchanged.
+
+The next round took the largest remaining gaps of a full in-memory run
+(lazy 2,452 ms against Polars 1,127, DuckDB 1,140, ClickHouse 878):
+
+- Distinct counts of wide ids per group (q9, q10). The ids were first
+  coded with `pd.factorize` on one thread, then the (group, value-code)
+  pairs counted by threads that each owned some groups, so one region
+  holding most rows loaded one thread. The pairs of raw values are now
+  counted in per-thread sets split by pair hash, each thread with its own
+  count array (Cython `pairs_nunique_raw_part`).
+- Character length of text (q28). Arrow's `utf8_length` decodes every
+  character (about 40 ns a URL on one thread); the count is now the bytes
+  less the UTF-8 continuation bytes, eight bytes a step, split across the
+  threads (`utf8_char_lengths` in `lazy_string.pyx`).
+- Groups of a sorted key over the rows a filter keeps (q28's CounterID).
+  Renumbering tried two prefixes of the rows, each followed by a pass over
+  all rows, and then fell back to the general remap. A key whose codes
+  ascend with the rows keeps them ascending after the filter, so the
+  groups left are renumbered by rank in one pass
+  (`_reorder_selected_in_order`); when the prefixes are tried, the number
+  of groups to find is now counted first.
+- Keys computed from another key (q36 groups by `ClientIP`,
+  `ClientIP - 1`, `- 2`, `- 3`). `k + c`, `c + k` and `k - c` of an
+  integer key with an integer literal are now functional dependencies
+  (`optimize/fd.py`), so the group-by hashes `ClientIP` alone and reads
+  the other three at each group's first row.
+- The parallel int factorize (q16, q36) turned each part's first rows
+  into codes with a cumulative sum over every row; a merge of the parts'
+  first rows (`merge_ranks`) does it in one pass over the distinct keys.
+
+Old and new timed alternately (best of 16): q9 74 to 45 ms, q10 83 to 55,
+q28 115 to 65, q16 60 to 49, q43 33 to 25; 43-query total 2,019 to
+1,902 ms. Queries that looked slower in one run (q33, q35, q37, q38) were
+not when timed alternately again. TPC-H unchanged (476 vs 484 ms over 22
+queries, noise).

@@ -260,3 +260,56 @@ def lookup_u8(
     with nogil:
         for i in range(start, stop):
             out[i] = table[codes[i]]
+
+
+cdef inline int64_t _continuation_bytes(const uint8_t* p, Py_ssize_t n) noexcept nogil:
+    """The UTF-8 continuation bytes (``10xxxxxx``) among ``p[0:n]``, eight
+    bytes a step: a byte is one when its top bit is set and the next is
+    not. The hits add up per byte lane and the lanes are summed by a
+    multiply every 31 steps, before a lane can pass 255."""
+    cdef:
+        Py_ssize_t j = 0, steps = 0
+        uint64_t w, lanes = 0
+        int64_t count = 0
+    while j + 8 <= n:
+        memcpy(&w, p + j, 8)
+        lanes += (w & ~(w << 1) & <uint64_t>0x8080808080808080ULL) >> 7
+        j += 8
+        steps += 1
+        if steps == 31:
+            count += <int64_t>((lanes * <uint64_t>0x0101010101010101ULL) >> 56)
+            lanes = 0
+            steps = 0
+    count += <int64_t>((lanes * <uint64_t>0x0101010101010101ULL) >> 56)
+    while j < n:
+        count += (p[j] & 0xC0) == 0x80
+        j += 1
+    return count
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def utf8_char_lengths(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    int64_t[::1] out,
+) -> None:
+    """Write the length in characters (code points) of rows
+    ``start:stop`` of a valid UTF-8 string column: its bytes less its
+    continuation bytes. Without the GIL, so callers split the rows across
+    threads."""
+    cdef:
+        Py_ssize_t i
+        const uint8_t* base = &data[0] if data.shape[0] else NULL
+        int64_t lo, hi
+    if stop <= start:
+        return
+    if start < 0 or stop > out.shape[0] or stop >= offsets.shape[0]:
+        raise ValueError("rows do not fit the column")
+    with nogil:
+        for i in range(start, stop):
+            lo = offsets[i]
+            hi = offsets[i + 1]
+            out[i] = (hi - lo) - _continuation_bytes(base + lo, hi - lo)

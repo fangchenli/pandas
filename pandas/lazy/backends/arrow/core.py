@@ -66,8 +66,39 @@ def arrow_str_upper(arr: PyArrowArray) -> PyArrowArray:
 
 @register_kernel("str_len", "arrow")
 def arrow_str_len(arr: PyArrowArray) -> PyArrowArray:
-    """Get string lengths."""
+    """Get string lengths (in characters)."""
+    counted = _char_lengths(arr)
+    if counted is not None:
+        return counted
     return parallel_elementwise(pc.utf8_length, arr)
+
+
+def _char_lengths(arr: PyArrowArray) -> PyArrowArray | None:
+    """``pc.utf8_length`` through the Cython count (bytes less UTF-8
+    continuation bytes, pandas/_libs/lazy_string.pyx), split across threads:
+    Arrow's kernel decodes each character (~40 ns a URL on one thread).
+    The type and the nulls are Arrow's. None for an array of another type."""
+    from pandas._libs.lazy_string import utf8_char_lengths
+
+    chunks = _string_chunks(arr)
+    if chunks is None:
+        return None
+    out_chunks = []
+    for ch in chunks:
+        n = len(ch)
+        offsets, data = _string_buffers(ch)
+        lengths = np.empty(n, dtype=np.int64)
+        _run_rows(lambda lo, hi: utf8_char_lengths(offsets, data, lo, hi, lengths), n)
+        out_type = pa.int64() if pa.types.is_large_string(ch.type) else pa.int32()
+        mask = ch.is_null().to_numpy(zero_copy_only=False) if ch.null_count else None
+        out_chunks.append(
+            pa.array(lengths.astype(out_type.to_pandas_dtype(), copy=False), mask=mask)
+        )
+    if isinstance(arr, pa.ChunkedArray):
+        return pa.chunked_array(
+            out_chunks, type=out_chunks[0].type if out_chunks else pa.int32()
+        )
+    return out_chunks[0]
 
 
 @register_kernel("str_strip", "arrow")

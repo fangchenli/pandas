@@ -575,3 +575,211 @@ class TestParallelPartition:
         expected_perm, expected_off = partition_by_key(keys, n_buckets)
         tm.assert_numpy_array_equal(perm, expected_perm)
         tm.assert_numpy_array_equal(off, expected_off)
+
+
+class TestDistinctCountOfWideValues:
+    """Distinct wide ids per group count raw (group, value) pairs split by
+    pair hash across the threads (no value codes first)."""
+
+    @pytest.fixture
+    def low(self, monkeypatch):
+        monkeypatch.setattr(physical_groupby, "_PARALLEL_NUNIQUE_MIN_ROWS", 16)
+
+    @pytest.mark.parametrize("seed", range(4))
+    @pytest.mark.parametrize("skew", [False, True])
+    def test_matches_eager(self, seed, skew, threads, low, mode):
+        rng = np.random.default_rng(seed)
+        n = 3000
+        region = rng.integers(0, 40, n)
+        if skew:
+            region[: n * 3 // 4] = 7  # one group holds most rows
+        frame = pd.DataFrame(
+            {
+                "region": rng.permutation(region),
+                "user": rng.choice(rng.integers(-(2**62), 2**62, 500), n),
+                "big": rng.choice(
+                    rng.integers(2**63, 2**64 - 1, 300, dtype=np.uint64), n
+                ),
+            }
+        )
+        result = (
+            frame.lazy()
+            .group_by("region")
+            .agg(
+                col("user").n_unique().alias("u"),
+                col("big").n_unique().alias("b"),
+                col("user").count().alias("n"),
+            )
+            .collect(**mode)
+        )
+        expected = frame.groupby("region", as_index=False, sort=False).agg(
+            u=("user", "nunique"), b=("big", "nunique"), n=("user", "count")
+        )
+        tm.assert_frame_equal(result, expected, check_dtype=False)
+
+    def test_rows_masked_out(self, threads):
+        from pandas._libs.lazy_groupby import pairs_nunique_raw_part
+
+        gid = np.array([0, 1, 0, 1, 0, -1, 2], dtype=np.int64)
+        vals = np.array([5, 5, 5, 6, 2**62, 9, 1], dtype=np.int64)
+        keep = (gid >= 0).view(np.uint8)
+        outs = np.zeros((3, 3), dtype=np.int64)
+        for part in range(3):
+            pairs_nunique_raw_part(gid, vals, keep, part, 3, outs[part])
+        tm.assert_numpy_array_equal(outs.sum(axis=0), np.array([2, 2, 1]))
+        with pytest.raises(IndexError, match="group out of range"):
+            pairs_nunique_raw_part(gid, vals, None, 0, 1, outs[0])
+
+
+class TestFactorizeRanks:
+    @pytest.mark.parametrize("n", [0, 1, 7, 5000])
+    def test_parallel_factorize_matches_pandas(self, n, threads):
+        keys = np.random.default_rng(n).integers(0, max(n // 3, 1), n)
+        codes, n_keys = physical_groupby._parallel_factorize(keys)
+        expected, uniques = pd.factorize(keys)
+        tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
+        assert n_keys == len(uniques)
+
+    def test_merge_ranks(self):
+        from pandas._libs.lazy_groupby import merge_ranks
+
+        runs = [[0, 4, 9], [], [1, 2, 10], [3]]
+        rows = np.array([r for run in runs for r in run], dtype=np.int64)
+        bounds = np.cumsum([0] + [len(r) for r in runs]).astype(np.int64)
+        ranks = np.empty(len(rows), dtype=np.int64)
+        merge_ranks(rows, bounds, ranks)
+        tm.assert_numpy_array_equal(ranks, np.argsort(np.argsort(rows)))
+
+
+class TestSortedKeyAfterFilter:
+    """A sorted key's groups over the rows a filter keeps: renumbered by
+    rank, keys read at each run's start."""
+
+    @pytest.mark.parametrize("keep_share", [0.0, 0.01, 0.5, 1.0])
+    def test_matches_eager(self, keep_share, threads, mode):
+        rng = np.random.default_rng(3)
+        n = 5000
+        frame = pd.DataFrame(
+            {
+                "counter": np.sort(rng.integers(0, 2000, n)),
+                "url": rng.choice(["", "a", "bé", "http://x/y"], n),
+                "w": rng.integers(0, 9, n),
+                "u": rng.random(n),
+            }
+        )
+        query = (
+            frame.lazy()
+            .filter((col("u") < keep_share) & (col("url") != ""))
+            .group_by("counter")
+            .agg(
+                col("url").str.len().mean().alias("l"),
+                col("w").sum().alias("s"),
+                col("w").count().alias("c"),
+            )
+        )
+        result = query.collect(**mode)
+        kept = frame[(frame["u"] < keep_share) & (frame["url"] != "")]
+        expected = (
+            kept.assign(l=kept["url"].str.len())
+            .groupby("counter", as_index=False, sort=False)
+            .agg(l=("l", "mean"), s=("w", "sum"), c=("w", "count"))
+        )
+        tm.assert_frame_equal(
+            result.reset_index(drop=True),
+            expected.reset_index(drop=True),
+            check_dtype=False,
+            check_index_type=False,
+        )
+
+    def test_renumbering(self):
+        gid = np.array([0, 0, 1, 1, 2, 3, 3, 4], dtype=np.int64)
+        masked = np.array([-1, 0, -1, -1, 2, 3, -1, 4], dtype=np.int64)
+        out, k, first = physical_groupby._reorder_selected_in_order(gid, masked, 5)
+        tm.assert_numpy_array_equal(out, np.array([-1, 0, -1, -1, 1, 2, -1, 3]))
+        assert k == 4
+        # each group's key row: where its run starts in the codes
+        tm.assert_numpy_array_equal(first, np.array([0, 4, 5, 7]))
+
+
+class TestKeysComputedFromAKey:
+    """``k + 1``, ``1 + k`` and ``k - 3`` of an integer key are determined by
+    it: the group-by groups by ``k`` alone and reads the others at each
+    group's first row."""
+
+    @pytest.mark.parametrize("dtype", ["int32", "int64", "Int64", "int64[pyarrow]"])
+    def test_matches_eager(self, dtype, mode):
+        rng = np.random.default_rng(1)
+        ip = pd.array(rng.integers(-50, 50, 3000), dtype=dtype)
+        if dtype in ("Int64", "int64[pyarrow]"):
+            ip[::13] = pd.NA
+        frame = pd.DataFrame({"ip": ip, "x": rng.integers(0, 5, 3000)})
+        result = (
+            frame.lazy()
+            .with_columns(
+                (col("ip") - 1).alias("ip1"),
+                (1 + col("ip")).alias("ip2"),
+                (col("ip") + 3).alias("ip3"),
+            )
+            .group_by("ip", "ip1", "ip2", "ip3")
+            .agg(col("x").count().alias("c"), col("x").sum().alias("s"))
+            .collect(**mode)
+        )
+        eager = frame.assign(
+            ip1=frame["ip"] - 1, ip2=1 + frame["ip"], ip3=frame["ip"] + 3
+        )
+        expected = eager.groupby(
+            ["ip", "ip1", "ip2", "ip3"], as_index=False, sort=False
+        ).agg(c=("x", "count"), s=("x", "sum"))
+        tm.assert_frame_equal(result, expected, check_dtype=False)
+
+    def test_planned_as_dependent(self):
+        from pandas.lazy.optimize.fd import dependent_group_keys
+
+        frame = pd.DataFrame({"ip": np.arange(10), "f": np.arange(10.0)})
+        lazy = frame.lazy().with_columns(
+            (col("ip") - 1).alias("ip1"),
+            (col("f") - 1).alias("f1"),
+            (col("ip") * 2).alias("ip2"),
+        )
+        plan = lazy._plan
+        assert dependent_group_keys(plan, ["ip", "ip1"]) == (("ip1",), ())
+        # a float column and a product are left alone
+        assert dependent_group_keys(plan, ["f", "f1"]) is None
+        assert dependent_group_keys(plan, ["ip", "ip2"]) is None
+
+
+class TestCharLengths:
+    VALUES = [
+        "",
+        "a",
+        "héllo",
+        "日本語テキスト",
+        None,
+        "x" * 17 + "é" * 9,
+        "🙂🙂abc",
+        "abcdefgh",
+        "é" * 600,
+        "aé" * 300,
+    ]
+
+    @pytest.mark.parametrize("large", [False, True])
+    @pytest.mark.parametrize("piece", ["whole", "sliced", "chunked"])
+    def test_matches_arrow(self, large, piece):
+        import pyarrow.compute as pc
+
+        from pandas.lazy.backends.arrow.core import _char_lengths
+
+        arr = pa.array(self.VALUES * 50, type=pa.large_string() if large else None)
+        if piece == "sliced":
+            arr = arr.slice(3, 300)
+        elif piece == "chunked":
+            arr = pa.chunked_array([arr.slice(0, 7), arr.slice(7)])
+        got = _char_lengths(arr)
+        assert got.equals(pc.utf8_length(arr))
+
+    @pytest.mark.parametrize("dtype", ["str", "string[pyarrow]"])
+    def test_query_matches_eager(self, dtype, mode):
+        frame = pd.DataFrame({"s": pd.array(self.VALUES * 3, dtype=dtype)})
+        result = frame.lazy().select(col("s").str.len().alias("n")).collect(**mode)
+        expected = frame["s"].str.len().rename("n").to_frame()
+        tm.assert_frame_equal(result, expected, check_dtype=False)

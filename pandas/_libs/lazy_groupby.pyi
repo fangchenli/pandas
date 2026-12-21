@@ -101,6 +101,19 @@ def remap_part_i8(
     codes: np.ndarray,
     new_codes: np.ndarray,
 ) -> None: ...
+def merge_ranks(
+    rows: np.ndarray,
+    bounds: np.ndarray,
+    ranks: np.ndarray,
+) -> None: ...
+def pairs_nunique_raw_part(
+    gid: np.ndarray,
+    vals: np.ndarray,
+    keep: np.ndarray | None,
+    part: int,
+    n_parts: int,
+    out: np.ndarray,
+) -> None: ...
 def pairs_nunique_part(
     gid: np.ndarray,
     vals: np.ndarray,
