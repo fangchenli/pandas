@@ -722,7 +722,9 @@ def _random_program(seed):
 
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("seed", range(int(os.environ.get("CAPTURE_SEEDS", "25"))))
-def test_random_programs(kind, seed):
+def test_random_programs(monkeypatch, kind, seed):
+    if seed % 2:  # small frames too find the labels of top rows by counting
+        monkeypatch.setattr("pandas.lazy.capture.rows._MIN_GROUPS_TO_RANK", 0)
     # results are compared after the whole program, so later steps may not
     # change what an earlier one gives
     df = _frame(kind)
@@ -740,3 +742,100 @@ def test_random_programs(kind, seed):
             tm.assert_series_equal(a, b, check_dtype=False)
         else:
             tm.assert_almost_equal(a, b)
+
+
+# --- the top rows of a group-by, labelled without sorting the groups ---
+
+
+def _groups_frame(rng, storage):
+    n = 400
+    df = pd.DataFrame(
+        {
+            "i": rng.integers(-9, 9, n) * 10**17,
+            "s": rng.choice(["", "a", "B", "ab", "é", "z\x00", "日本", "~"], n),
+            "t": pd.Timestamp("2020-01-01")
+            + pd.to_timedelta(rng.integers(0, 9, n), "h"),
+            "f": rng.integers(-3, 3, n) / 2,
+            "v": rng.integers(0, 3, n),
+            "w": np.where(rng.random(n) < 0.8, np.nan, rng.integers(0, 3, n)),
+        }
+    )
+    df["z"] = df["t"].dt.tz_localize("Asia/Tokyo")
+    df["c"] = df["s"].astype(pd.CategoricalDtype(sorted(set(df["s"]))[::-1]))
+    if storage == "numpy":
+        return df
+    return df.convert_dtypes(dtype_backend=storage)
+
+
+_TOPS = {
+    "head": lambda g: g.sort_values("n", ascending=False, kind="stable").head(7),
+    "ascending": lambda g: g.sort_values("n", kind="stable").head(12),
+    "offset": lambda g: g.sort_values("n", kind="stable").iloc[5:9],
+    "past the end": lambda g: g.sort_values("n", kind="stable").iloc[100000:100009],
+    "none": lambda g: g.sort_values("n", kind="stable").head(0),
+    "two columns": lambda g: g.sort_values(
+        ["n", "m"], ascending=[False, True], kind="stable"
+    ).head(9),
+    "missing values": lambda g: g.sort_values("d", kind="stable").head(60),
+    "nlargest": lambda g: g.nlargest(6, "n"),
+    "columns after": lambda g: (
+        g.sort_values("n", kind="stable").head(9).assign(x=lambda d: d["n"] * 2)
+    ),
+    "columns before": lambda g: (
+        g.assign(x=g["n"] > 4).sort_values(["x", "m"], kind="stable").head(9)[["x"]]
+    ),
+    "running total before": lambda g: (
+        g.assign(x=g["n"].cumsum()).sort_values("m", kind="stable").head(9)
+    ),
+    "running total between": lambda g: (
+        g.sort_values("m", kind="stable").assign(x=lambda d: d["n"].cumsum()).head(9)
+    ),
+    "filter before": lambda g: g[g["n"] > 2].sort_values("m", kind="stable").head(9),
+    "labels to a column": lambda g: (
+        g.sort_values("n", kind="stable").head(9).reset_index()
+    ),
+    "used twice": lambda g: _top_used_twice(g),
+}
+
+
+def _top_used_twice(g):
+    top = g.sort_values("n", ascending=False, kind="stable").head(9)
+    return pd.DataFrame({"sum": [top["n"].sum(), len(top), len(top[top["m"] > 1])]})
+
+
+@pytest.mark.parametrize("keys", ["i", "s", "t", "z", "f", "c", "is", "sti", "fsi"])
+@pytest.mark.parametrize("storage", ["numpy", "numpy_nullable", "pyarrow"])
+@pytest.mark.parametrize("top", _TOPS)
+def test_top_of_groups(monkeypatch, keys, storage, top):
+    from pandas.lazy.capture import rows
+
+    monkeypatch.setattr(rows, "_MIN_GROUPS_TO_RANK", 0)
+    placed = []
+    original = rows._Resorted.top
+
+    def spy(self, *args):
+        out = original(self, *args)
+        placed.append(out is not None)
+        return out
+
+    monkeypatch.setattr(rows._Resorted, "top", spy)
+    df = _groups_frame(np.random.default_rng(len(keys)), storage)
+
+    def program(df, _, as_index=False):
+        groups = df.groupby(list(keys), as_index=as_index).agg(
+            n=("v", "sum"), m=("v", "max"), d=("w", "max")
+        )
+        return _TOPS[top](groups)
+
+    got, session = _run(program, df, None)
+    tm.assert_frame_equal(got, program(df, None), check_dtype=False)
+    if top in ("head", "offset", "nlargest", "two columns", "columns after"):
+        # floats, categories and pandas' own time zone type keep the sort
+        kept_sorted = "fc" if storage == "pyarrow" else "fcz"
+        assert placed == [not set(keys) & set(kept_sorted)]
+    if top.startswith("running total"):
+        assert True not in placed
+
+    # keys as labels: no numbers to find, one sort all the same
+    got, session = _run(lambda *args: program(*args, as_index=True), df, None)
+    tm.assert_frame_equal(got, program(df, None, as_index=True), check_dtype=False)

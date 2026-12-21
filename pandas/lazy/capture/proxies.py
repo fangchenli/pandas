@@ -44,6 +44,7 @@ from pandas.core.window.rolling import BaseWindow
 
 from pandas.lazy.capture.rows import (
     RANGE,
+    Groups,
     RowIndex,
     Rows,
     Unsupported,
@@ -753,21 +754,21 @@ class CaptureFrame(_Proxy):
             descending = [not up for up in ascending]
             if len(descending) != len(by):
                 raise Unsupported("ascending of another length")
-        out = self._derived(lambda ldf: ldf.sort(*by, descending=descending))
+        rows, columns = self._plan()
+        out = CaptureFrame(self._session, *rows.sort(columns, by, descending))
         return out.reset_index(drop=True) if ignore_index else out
 
     @captured
     def head(self, n: int = 5) -> Any:
         if not isinstance(n, int) or n < 0:
             raise Unsupported("a negative count")
-        self._plan()
-        return self._derived(lambda ldf: ldf.head(n), keeps_labels=True)
+        rows, columns = self._plan()
+        return CaptureFrame(self._session, *rows.slice(columns, 0, n))
 
     @captured
     def _slice(self, start: int, length: int | None) -> Any:
-        return self._derived(
-            lambda ldf: ldf.slice(start, length), keeps_labels=start == 0
-        )
+        rows, columns = self._plan()
+        return CaptureFrame(self._session, *rows.slice(columns, start, length))
 
     @captured
     def rename_axis(self, mapper: Any) -> Any:
@@ -779,7 +780,14 @@ class CaptureFrame(_Proxy):
             raise Unsupported("an index of several levels")
         index = RowIndex("columns", (mapper,), index.columns)
         return CaptureFrame(
-            self._session, Rows(labelled, labelled, index), dict(columns)
+            self._session,
+            Rows(
+                labelled,
+                labelled,
+                index,
+                groups=rows.groups if rows.index.kind == "columns" else None,
+            ),
+            dict(columns),
         )
 
     @captured
@@ -797,11 +805,12 @@ class CaptureFrame(_Proxy):
         return self._extreme(n, columns, descending=False)
 
     def _extreme(self, n: int, columns: object, *, descending: bool) -> CaptureFrame:
-        rows, _ = self._plan()
+        rows, values = self._plan()
         by = [self._stored(name) for name in _names(columns)]
         if n < 0 or not all(_dtype(rows, col(name)).is_numeric() for name in by):
             raise Unsupported("columns that are not numbers")
-        return self._derived(lambda ldf: ldf.sort(*by, descending=descending).head(n))
+        rows, values = rows.sort(values, by, [descending] * len(by))
+        return CaptureFrame(self._session, *rows.slice(values, 0, n))
 
     @captured
     def drop_duplicates(self, subset: Any = None, *, ignore_index: bool = False) -> Any:
@@ -830,7 +839,7 @@ class CaptureFrame(_Proxy):
         rows, columns = self._plan()
         if drop:
             return CaptureFrame(
-                self._session, Rows.unlabelled(rows.plain), dict(columns)
+                self._session, Rows.unlabelled(rows.plain, rows.groups), dict(columns)
             )
         labelled, index = rows.with_labels()
         labels: dict[Hashable, Expr] = {}
@@ -846,8 +855,10 @@ class CaptureFrame(_Proxy):
             raise Unsupported("an index name that is taken")
         if not all(_is_label(label) for label in labels):
             raise Unsupported("an index name that is not a label")
+        # the labels of groups are their keys, so they are among the columns
+        groups = rows.groups if rows.index.kind == "columns" else None
         return CaptureFrame(
-            self._session, Rows.unlabelled(labelled), {**labels, **columns}
+            self._session, Rows.unlabelled(labelled, groups), {**labels, **columns}
         )
 
     @captured
@@ -1789,16 +1800,19 @@ class CaptureGroupBy:
             for i, (_, func) in enumerate(outputs.values())
         ]
         ldf = ldf.group_by(*stored).agg(*reduced)
+        groups = None
         if self._sort:
+            groups = Groups.of(ldf, stored)
             ldf = ldf.sort(*stored)
         named = {name: col(f"out{i}") for i, name in enumerate(outputs)}
         session = self._frame._session
         if self._as_index:
-            return CaptureFrame(session, Rows(ldf, ldf, index), named)
+            return CaptureFrame(session, Rows(ldf, ldf, index, groups=groups), named)
         keys = {k: col(s) for k, s in zip(self._keys, stored, strict=True)}
         if keys.keys() & named.keys():
             raise Unsupported("an aggregate named like a key")
-        return CaptureFrame(session, Rows(ldf, ldf, RANGE), {**keys, **named})
+        rows = Rows(ldf, ldf, RANGE, groups=groups)
+        return CaptureFrame(session, rows, {**keys, **named})
 
     def _size_dtype(self) -> Any:
         """How a count of rows is stored: as the one column it is asked of."""

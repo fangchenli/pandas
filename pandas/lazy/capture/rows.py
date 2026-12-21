@@ -41,6 +41,7 @@ import weakref
 import numpy as np
 
 from pandas import (
+    CategoricalDtype,
     DataFrame,
     Index,
     MultiIndex,
@@ -51,6 +52,7 @@ from pandas import (
 )
 
 from pandas.lazy.backends.convert import LazyFallbackWarning
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.expr import (
     Expr,
     col,
@@ -83,6 +85,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.ir import IRNode
+    from pandas.lazy.types import LazyDtype
 
 INDEX_PREFIX = "__capture_index_"
 _MEMBER_PREFIX = "__capture_member_"
@@ -179,6 +182,28 @@ class _Slot:
     kept: DataFrame | None = None
 
 
+@dataclass(frozen=True)
+class Groups:
+    """The rows of a group-by before eager's sort by key.
+
+    ``ldf`` sorted by ``keys`` is the same rows in eager's order. No two rows
+    have the same keys, so ``keys`` also settle the ties of any other sort.
+    """
+
+    ldf: LazyDataFrame
+    keys: tuple[str, ...]
+
+    @classmethod
+    def of(cls, ldf: LazyDataFrame, keys: Iterable[str]) -> Groups:
+        _mark(ldf)
+        return cls(ldf, tuple(keys))
+
+
+# Sorting this few groups is as fast as finding the positions of the top rows.
+_MIN_GROUPS_TO_RANK = 20_000
+_MAX_ROWS_TO_RANK = 64
+
+
 class Rows:
     """One set of rows (see the module docstring)."""
 
@@ -190,6 +215,7 @@ class Rows:
         *,
         given: Index | None = None,
         source: DataFrame | None = None,
+        groups: Groups | None = None,
     ) -> None:
         self.plain = plain
         self._labelled = labelled
@@ -203,6 +229,12 @@ class Rows:
         # the rows these were filtered from, and the filter: enough to count them
         self._filtered: tuple[LazyDataFrame, Expr] | None = None
         self._numbered: LazyDataFrame | None = None
+        # the same rows unsorted, if they are groups in the order of their keys
+        self.groups = groups
+        # those and the sort, if these rows are groups sorted by something else
+        self._resorted: _Resorted | None = None
+        # finds the labels of a few rows at the top of such a sort
+        self._top: Callable[[], DataFrame | None] | None = None
         # tests of membership in other rows' values: flag -> (key, values)
         self._members: dict[str, tuple[Expr, LazyDataFrame]] = {}
         if given is None:  # a source's columns are there already
@@ -254,9 +286,9 @@ class Rows:
         return rows, {label: col(name) for label, name in columns.items()}
 
     @classmethod
-    def unlabelled(cls, ldf: LazyDataFrame) -> Rows:
+    def unlabelled(cls, ldf: LazyDataFrame, groups: Groups | None = None) -> Rows:
         """Rows with a default index."""
-        return cls(ldf, ldf, RANGE)
+        return cls(ldf, ldf, RANGE, groups=groups)
 
     # --- columns ---
 
@@ -283,6 +315,12 @@ class Rows:
             self._labelled = labelled.with_columns(added)
             _mark(self._labelled)
         self._added.append(added)
+        if self.groups is not None:
+            self.groups = (
+                Groups.of(self.groups.ldf.with_columns(added), self.groups.keys)
+                if self._by_row([added])
+                else None
+            )
         self._numbered = None
         return stored
 
@@ -399,6 +437,76 @@ class Rows:
         plain = self._with_flags(self.plain, exprs)
         return Rows(op(plain).select(*exprs), with_labels, index), new
 
+    def _by_row(self, exprs: Iterable[Expr]) -> bool:
+        """Whether ``exprs`` read one row at a time, and no ``member`` flag."""
+        return all(
+            is_row_wise(expr._ir)
+            and not get_referenced_columns(expr) & self._members.keys()
+            for expr in exprs
+        )
+
+    def sort(
+        self, columns: dict[Hashable, Expr], by: list[str], descending: list[bool]
+    ) -> tuple[Rows, dict[Hashable, Expr]]:
+        """These rows sorted; ties keep their order."""
+        out, new = self.derive(
+            columns, lambda ldf: ldf.sort(*by, descending=descending)
+        )
+        groups = self.groups
+        if groups is None or not self._by_row(columns.values()):
+            return out, new
+        # one sort instead of two: eager's order by key only settles the ties
+        rest = [key for key in groups.keys if key not in by]
+        order, down = [*by, *rest], [*descending, *(False for _ in rest)]
+        exprs = [
+            expr.alias(name)
+            for expr, name in zip(
+                columns.values(), stored_names(columns).values(), strict=True
+            )
+        ]
+        ldf = groups.ldf.sort(*order, descending=down)
+        if self.index.kind == "columns":
+            labels = [col(name) for name in self.index.columns]
+            ldf = ldf.select(*labels, *exprs)
+            return Rows(ldf, ldf, self.index), new
+        rows = Rows(ldf.select(*exprs), out._labelled, out.index)
+        rows._resorted = _Resorted(groups, order, down, exprs)
+        return rows, new
+
+    def slice(
+        self, columns: dict[Hashable, Expr], start: int, length: int | None
+    ) -> tuple[Rows, dict[Hashable, Expr]]:
+        """``length`` of these rows, from position ``start``."""
+        out, new = self.derive(
+            columns, lambda ldf: ldf.slice(start, length), keeps_labels=start == 0
+        )
+        if (
+            self._resorted is not None
+            and not self._added
+            and length is not None
+            and length <= _MAX_ROWS_TO_RANK
+            and self._by_row(columns.values())
+        ):
+            exprs = [
+                expr.alias(name)
+                for expr, name in zip(
+                    columns.values(), stored_names(columns).values(), strict=True
+                )
+            ]
+            (label,) = out.index.columns
+            out._top = functools.partial(
+                self._resorted.top, start, length, exprs, label
+            )
+        return out, new
+
+    def _labelled_to_run(self) -> LazyDataFrame:
+        """``labelled``, for a query that runs now."""
+        if self._top is not None and callable(self._labelled):
+            top = self._top()
+            if top is not None:
+                self._labelled = self._with_added(top.lazy())  # type: ignore[no-untyped-call]
+        return self.labelled
+
     def filter(
         self, columns: dict[Hashable, Expr], mask: Expr
     ) -> tuple[Rows, dict[Hashable, Expr]]:
@@ -438,7 +546,7 @@ class Rows:
         exprs = [
             expr.alias(name) for name, expr in zip(names, columns.values(), strict=True)
         ]
-        query = self._with_flags(self.labelled, exprs)
+        query = self._with_flags(self._labelled_to_run(), exprs)
         query = query.select(*(col(name) for name in labels), *exprs)
         out = run(query)
         self._keep(dict(zip(names, columns.values(), strict=True)), labels, out)
@@ -455,7 +563,8 @@ class Rows:
             return self.given
         if self.index.kind == "range":
             return RangeIndex(self.count())
-        out = run(self.labelled.select(*(col(name) for name in self.index.columns)))
+        labels = (col(name) for name in self.index.columns)
+        out = run(self._labelled_to_run().select(*labels))
         return self.index.build(out).index
 
     def _keep(
@@ -505,6 +614,99 @@ class Rows:
             # the sum of a nullable mask without a valid value is missing
             self._count = 0 if isna(count) else int(count)
         return self._count
+
+
+@dataclass(frozen=True)
+class _Resorted:
+    """Groups that eager sorts by key, numbers, and sorts by something else."""
+
+    groups: Groups
+    by: list[str]  # the keys come last, for the ties
+    descending: list[bool]
+    exprs: list[Expr]
+
+    def top(
+        self, start: int, length: int, exprs: list[Expr], label: str
+    ) -> DataFrame | None:
+        """Some of the first rows, numbered by their place in the order by key.
+
+        None if there are too few groups for this to be faster than sorting
+        them. Otherwise only the rows of the result are placed: by counting,
+        for each, the groups whose keys come before.
+        """
+        from pandas.lazy.frame import LazyDataFrame
+
+        groups, keys = self.groups.ldf, self.groups.keys
+        if not all(_has_simple_order(groups.schema[key]) for key in keys):
+            return None
+        read = {*self.by, *keys}.union(*map(get_referenced_columns, self.exprs))
+        kept = _keep_columns(groups._plan, read)
+        if len(kept) < _MIN_GROUPS_TO_RANK:
+            return None
+        plan = DataFrameSource(kept)
+        source = LazyDataFrame(plan, plan.resolve_schema())
+        places = [f"{INDEX_PREFIX}key_{i}" for i in range(len(keys))]
+        first = _first_rows(source, self.by, self.descending, start + length)
+        out = _collect(
+            first.lazy()  # type: ignore[no-untyped-call]
+            .slice(start, length)
+            .select(
+                *(col(key).alias(p) for key, p in zip(keys, places, strict=True)),
+                *self.exprs,
+            )
+            .select(*(col(p) for p in places), *exprs)
+        )
+        before = [
+            _comes_before(keys, values).sum().alias(f"n{i}")
+            for i, values in enumerate(
+                zip(*(out[p].tolist() for p in places), strict=True)
+            )
+        ]
+        positions = _collect(source.agg(*before)).iloc[0].tolist() if before else []
+        out = out.drop(columns=places)
+        out.insert(0, label, np.array(positions, dtype="int64"))
+        return out
+
+
+def _first_rows(
+    rows: LazyDataFrame, by: list[str], descending: list[bool], n: int
+) -> DataFrame:
+    """The first ``n`` rows of a sort by several columns.
+
+    Counts are often equal for most groups, and then a top-k by all columns
+    sorts nearly everything. So this takes the ``n``-th value of the first
+    column: rows before it are in, and only those equal to it need the rest.
+    """
+    top = rows.sort(*by, descending=descending).head(n)
+    if len(by) == 1 or n == 0 or not _has_simple_order(rows.schema[by[0]]):
+        return _collect(top)
+    first, down = col(by[0]), descending[0]
+    values = _collect(rows.select(first).sort(by[0], descending=down).head(n))
+    last = values.iloc[-1, 0] if len(values) else None
+    if last is None or isna(last):
+        return _collect(top)
+    better = first > last if down else first < last
+    certain = _collect(rows.filter(better).sort(*by, descending=descending))
+    tied = _first_rows(
+        rows.filter(first == last), by[1:], descending[1:], n - len(certain)
+    )
+    return concat([certain, tied], ignore_index=True)
+
+
+def _has_simple_order(dtype: LazyDtype) -> bool:
+    """Whether ``<`` with a scalar orders values as a sort does."""
+    kind = getattr(dtype.numpy_dtype, "kind", "O")
+    return not isinstance(dtype.to_pandas_dtype(), CategoricalDtype) and (
+        kind in "iu" or dtype.is_string() or dtype.is_datetime()
+    )
+
+
+def _comes_before(keys: tuple[str, ...], values: tuple[object, ...]) -> Expr:
+    """Whether a row's ``keys`` are lower than ``values``, in lexical order."""
+    first, value = col(keys[0]), values[0]
+    if len(keys) == 1:
+        return first < value
+    return (first < value) | ((first == value) & _comes_before(keys[1:], values[1:]))
 
 
 # --- running a query, with results reused across queries ---

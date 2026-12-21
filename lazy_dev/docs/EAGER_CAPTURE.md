@@ -103,24 +103,30 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 9,618 ms | 1,184 ms | 542 ms |
-| TPC-H SF-1, geometric mean | 218 ms | 44 ms | 22 ms |
-| ClickBench 2M rows, total | 10,158 ms | 4,686 ms | 1,993 ms |
-| ClickBench 2M rows, geometric mean | 82 ms | 43 ms | 25 ms |
+| TPC-H SF-1, total | 9,542 ms | 1,107 ms | 515 ms |
+| TPC-H SF-1, geometric mean | 217 ms | 42 ms | 21 ms |
+| ClickBench 2M rows, total | 10,664 ms | 3,536 ms | 2,036 ms |
+| ClickBench 2M rows, geometric mean | 87 ms | 41 ms | 26 ms |
 
 One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
 results). What is left between captured and by hand:
 
-- **Eager sorts the groups.** `groupby` sorts by its keys, and the row labels
-  after `reset_index` are positions in that order, so a top 10 by count needs
-  all groups sorted first. With `sort=False` in the query, captured times fall
-  from 677 to 146 ms (q35), 616 to 160 (q40), 312 to 112 (q19). A top-k that
-  takes its rows first and then ranks only those would keep the labels without
-  the sort. TPC-H q3, q7 and q21 have another cause, not looked into.
 - **Scalars are one query each.** q30 takes 90 sums, each forced where it is
   written: 522 ms, eager 207, by hand 27.
 - About 3 ms a query of fixed cost, which shows on the ones eager answers in
   under 5 ms.
+
+TPC-H q3, q7, q10 and q21 are 2.4 to 4 times the hand-written time; why has not
+been looked into beyond the sort of the groups in q3 and q10.
+
+**Top rows of a group-by.** Eager's `groupby` sorts by its keys, and the row
+labels after `reset_index` are positions in that order. So a top 10 by count
+used to sort every group for the labels of ten rows (q35 677 ms, q40 616). Now
+`Rows.groups` keeps the unsorted groups. No two have the same keys, so sorting
+by count and then the keys gives eager's rows, ties included, and the label of
+a row is the number of groups whose keys come before its own, which is a count
+per row kept (q35 202 ms, q40 around 240). It applies from 20,000 groups and up
+to 64 rows, with integer, text and time keys; others sort as before.
 
 `isin` with another column's values is planned as a semi or anti join when it
 filters, and as a flag from a left join elsewhere. Missing values match each
