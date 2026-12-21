@@ -346,8 +346,10 @@ class Optimizer:
             ProjectionPruning,
             SortLimitToTopK,
         )
+        from pandas.lazy.optimize.project_lift import ProjectAboveJoin
         from pandas.lazy.optimize.semijoin import SemiJoinReduction
         from pandas.lazy.optimize.shifted_sums import ShiftedSumRewrite
+        from pandas.lazy.optimize.unseen_sort import UnseenSortRemoval
 
         join_reorder_enabled = bool(get_option("compute.lazy.join_reorder"))
 
@@ -357,6 +359,11 @@ class Optimizer:
             ExpressionSimplification(),
             # Phase 2: Push filters toward sources
             FilterFusion(),
+            # a selection between two joins hides the join chain (before
+            # pushdown, so filters above the selection reach the joins)
+            ProjectAboveJoin(),
+            # a sort under a join's right side that no row order shows
+            UnseenSortRemoval(),
             PredicatePushdown(),
             AggregatePushdown(),
             # sum(x + c) for several constants c: one sum and one count
