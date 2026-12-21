@@ -1,0 +1,181 @@
+# Record: eager pandas gaps found by comparing the lazy engine with eager
+
+**For:** a fresh agent or the maintainer. Read `README.md` first. **Target
+projects:** `pandas-dev/pandas` (P1 to P10) and `apache/arrow` (A21, A22).
+
+This is a **record, not a set of filed issues**. Nothing here has been posted
+anywhere. Each item needs the README gates (latest release, `main`, a proper
+duplicate search, human approval) before anything is filed.
+
+## Where these came from
+
+The evaluators-agree rounds (commits `ed6f973822`, `1f920cd98c`) ran about
+3,000 calls through the default evaluator, the physical engine and eager
+pandas, on NumPy, masked and Arrow storage
+(`pandas/tests/lazy/test_evaluators_agree.py`). Most differences were bugs in
+the lazy engine. The ones below are places where **eager pandas itself** is
+inconsistent between storages or between `Series` and `groupby`, so matching
+it meant copying a gap.
+
+Rule for the engine (maintainer, 2026-12-20): eager pandas is a reference, not
+ground truth. A difference from eager is reported, not automatically "fixed" in
+the engine.
+
+## Reproducer
+
+`lazy_dev/benchmarks/pandas_eager_gaps_repro.py` (plain pandas and pyarrow, no
+`pandas.lazy`). Output below is from this branch's build, pandas
+`3.2.0.dev0+1552.gda921bd` (upstream `main` as of 2026-12-18; the branch adds
+`pandas/lazy` and does not change the code paths involved), pyarrow 26.0.1,
+NumPy 2.5.3.
+
+## pandas items
+
+| Id | Gap | Kind | Priority | Tracker (first pass, 2026-12-20) |
+|---|---|---|---|---|
+| P2 | `cumsum` / `cumprod` / `cummin` / `cummax` raise on `bool[pyarrow]`; NumPy `bool` and masked `boolean` work | missing implementation | **1** | none found |
+| P3 | `Series.std()` / `Series.median()` raise on `bool[pyarrow]`; `groupby.std()` / `groupby.median()` of the same column work, and so does masked `boolean` | Series vs groupby | **1** | none found |
+| P1 | `boolean & bool[pyarrow]` with a missing value raises `TypeError: boolean value of NA is ambiguous`; `bool[pyarrow] & boolean` works | operand order | **1** | related: #70685 (open), #61713 (closed). Check whether either covers the binary operator |
+| P4 | `groupby.any()` of `duration[pyarrow]` returns NumPy `bool`, every other Arrow column returns `bool[pyarrow]`; `groupby.any()` of a `string` column works while `Series.any()` raises | result dtype, Series vs groupby | 2 | none specific; umbrella #66626 "NumPy/object fallbacks in Arrow-backed arrays" (open) |
+| P9 | `isin` returns `boolean` for a masked column and NumPy `bool` for an Arrow column | result dtype | 3 | #52474 (closed) is about strictness, not the dtype |
+| P8 | `clip(2.5, 7.5)` of an integer column: NumPy gives float64, `Int64` and `int64[pyarrow]` raise `TypeError: Invalid value` | storage inconsistency | 3 | likely intended (#39584, no silent upcast); ask before filing |
+| P6 | `fillna` with a value of another type: NumPy and `str` columns silently become object, `Float64` raises `TypeError`, `double[pyarrow]` raises `ArrowInvalid`. `string.fillna(1)` also becomes object although the dtype is NA-backed | storage inconsistency | 3 | related #39584 (closed); none open for `fillna` |
+| P5 | `diff` of int8 / int16 is float32, of int32 / int64 / uint8 / uint16 float64, of bool object | result dtype | — | **known: #45562 (open).** Do not file; add the unsigned case as a comment if it is not there |
+| P7 | An object column holding only strings comes back as `str` when it is a group key (`reset_index`) or the result of `groupby.min()`; `drop_duplicates` keeps object | value-dependent inference | 4 | none found; probably a consequence of string inference on `Index`. Ask before filing |
+| P10 | `Int64 + "z"` and `int64 + "z"` raise NumPy's `UFuncTypeError` (a `TypeError` subclass with a ufunc-loop message); `int64[pyarrow] + "z"` raises a pandas `TypeError` naming the dtype | error message | 4 | not searched |
+
+### Output
+
+```
+## P1 boolean & bool[pyarrow] with NA: one order raises
+  boolean & bool[pyarrow]: RAISES TypeError: boolean value of NA is ambiguous
+  bool[pyarrow] & boolean: [True, <NA>, False] dtype=bool[pyarrow]
+
+## P2 cumulative functions on bool[pyarrow]
+  bool.cumsum: [1, 1, 2] dtype=int64
+  boolean.cumsum: [1, 1, 2] dtype=Int64
+  boolean.cummin: [True, False, False] dtype=boolean
+  bool[pyarrow].cumsum: RAISES TypeError: dtype 'bool[pyarrow]' does not support operation 'cumsum'
+  bool[pyarrow].cummin: RAISES TypeError: dtype 'bool[pyarrow]' does not support operation 'cummin'
+
+## P3 std / median of bool[pyarrow]: Series raises, groupby works
+  Series.std(): RAISES TypeError: dtype 'bool[pyarrow]' does not support operation 'std' with pyarrow version 26.0.1 ...
+  Series.median(): RAISES TypeError: dtype 'bool[pyarrow]' does not support operation 'median' ...
+  groupby.std(): [0.7071067811865476, 0.0] dtype=double[pyarrow]
+  groupby.median(): [0.5, 1.0] dtype=double[pyarrow]
+  boolean Series.std(): 0.5
+  boolean Series.median(): 1.0
+
+## P4 groupby.any result dtype by column type
+  int64[pyarrow] groupby.any: [True, True] dtype=bool[pyarrow]
+  bool[pyarrow] groupby.any: [True, True] dtype=bool[pyarrow]
+  duration[us][pyarrow] groupby.any: [True, True] dtype=bool
+  string (NA) groupby.any: [True, True] dtype=bool
+  string (NA) Series.any: RAISES TypeError: dtype 'string' does not support operation 'any'
+
+## P5 Series.diff result dtype by integer width
+  int8: float32   int16: float32   int32: float64   int64: float64
+  uint8: float64  uint16: float64  bool: object
+
+## P6 fillna with a value of another type
+  float64.fillna('z'): [1.0, 'z'] dtype=object
+  Float64.fillna('z'): RAISES TypeError: Invalid value 'z' for dtype 'Float64'
+  double[pyarrow].fillna('z'): RAISES ArrowInvalid: Could not convert 'z' with type str: tried to convert to double
+  str.fillna(1): ['a', 1] dtype=object
+  string.fillna(1): ['a', 1] dtype=object
+
+## P7 an object column of strings becomes str as a group key
+  groupby(k).sum().reset_index().k: ['a', 'b'] dtype=str
+  groupby(v).k.min(): ['a', 'b', 'a'] dtype=str
+  drop_duplicates('k').k: ['a', 'b'] dtype=object
+
+## P8 clip an integer column to fractional bounds
+  int64: [2.5, 5.0, 7.5] dtype=float64
+  Int64: RAISES TypeError: Invalid value '2.5' for dtype 'Int64'
+  int64[pyarrow]: RAISES TypeError: Invalid value '2.5' for dtype 'int64[pyarrow]'
+
+## P9 isin result dtype
+  float64: [True, False] dtype=bool
+  Int64: [True, False] dtype=boolean
+  int64[pyarrow]: [True, False] dtype=bool
+  string: [True, False] dtype=bool
+```
+
+### Notes per item
+
+- **P2, P3** are the cleanest. Both are a missing branch for booleans in
+  `ArrowExtensionArray` (`_accumulate`, `_reduce_pyarrow`): the masked array
+  and the groupby path already define the answer (count booleans as 0 / 1),
+  so a fix has a reference to test against. They could be one PR.
+- **P1**: the failing order goes through `BooleanArray._logical_method`, which
+  does not recognise an Arrow operand and falls into a scalar path. Returning
+  `NotImplemented` for an `ArrowExtensionArray` operand would defer to the
+  reflected method, which works.
+- **P4**: the duration case is one more instance of #66626. Worth a comment
+  there with the repro rather than a new issue.
+- **P6, P8** are API questions more than bugs: pandas has moved to "no silent
+  upcast" for setitem-like operations (#39584) but `fillna` and `clip` on
+  NumPy columns still upcast. Raise as a question, not as a bug report.
+
+## Arrow items
+
+| Id | Gap | Kind | Priority | Tracker (first pass) |
+|---|---|---|---|---|
+| A21 | A grouped aggregate given the options object of another function returns **all nulls, silently**: `Table.group_by(...).aggregate([("f", "stddev", pc.ScalarAggregateOptions())])` gives `[None, None]`; so does `("f", "sum", pc.VarianceOptions(ddof=1))`. The scalar function validates (`pc.stddev(..., options=ScalarAggregateOptions())` raises `TypeError`) | silent wrong result | **1** | none found |
+| A22 | `cumulative_sum` / `cumulative_min` / `cumulative_max` have no kernel for boolean, duration, timestamp or string input | missing kernels | 4 | #39233 "duration add missing kernels" (closed): check whether it covered the cumulative functions |
+
+```
+## A21 pyarrow: a hash aggregate given another function's options
+  stddev, VarianceOptions(ddof=1): [0.7071067811865476, 1.4142135623730951]
+  stddev, ScalarAggregateOptions(): [None, None]
+  stddev, CountOptions(): [None, None]
+  sum, VarianceOptions(ddof=1): [None, None]
+  scalar pc.stddev, ScalarAggregateOptions(): RAISES TypeError: Function 'stddev' expected a VarianceOptions parameter ...
+
+## A22 pyarrow: cumulative kernels by type
+  cumulative_sum: {'bool': 'no kernel', 'duration': 'no kernel', 'timestamp': 'no kernel', 'string': 'no kernel', 'int8': 'ok'}
+```
+
+**A21 is how the engine's own bug happened**: `backends/arrow/groupby.py`
+passed `ScalarAggregateOptions()` to every aggregate, so grouped `std` and
+`var` of every Arrow or masked column were null until `ed6f973822`. The
+expected behaviour is the scalar function's: raise for an options object of
+the wrong class. The check probably belongs where `TableGroupBy.aggregate`
+(Python) or the hash-aggregate kernel `Init` (C++) resolves options.
+
+## Code in the engine that may be worth offering to pandas
+
+Not assessed in this round. Recorded so it is not lost; each needs a benchmark
+against the current pandas implementation before it is a candidate.
+
+- Whole-column `nunique` that skips missing values without building a hash
+  table for sorted or dense integer input (`pandas/_libs/lazy_groupby.pyx`).
+- First-appearance codes and parallel factorize for wide-span int64 keys
+  (`factorize_part_i8`, `remap_part_i8`), related to hand-off **E**.
+- `np.take(..., out=, mode="clip")`: the default `mode="raise"` buffers the
+  output and serialises threads. pandas' own `take` paths could be checked for
+  the same cost.
+
+## Gates before filing any of this
+
+- [ ] Re-run the reproducer on the latest pandas and pyarrow releases and on
+      both projects' `main`.
+- [ ] Duplicate search per item with the README's method (the searches above
+      were a single keyword pass each).
+- [ ] Human approval. Per `AGENTS.md`, an agent does not open or comment on
+      `pandas-dev/pandas` issues or pull requests.
+
+## Engine status for each item
+
+| Id | What the lazy engine does today |
+|---|---|
+| P2 | Mirrors eager: raises on `bool[pyarrow]` (both evaluators). Should compute once pandas does, or sooner by maintainer's call |
+| P3 | Grouped: computes (pandas groupby). Whole column: raises, as eager |
+| P4 | Mirrors eager's NumPy `bool` for durations |
+| P5 | Mirrors eager (float32 for int8 / int16) |
+| P6 | Mirrors eager (object column for NumPy and `str`, error for masked and Arrow) |
+| P7 | Does **not** mirror: an object key stays object |
+| P8 | Mirrors eager |
+| P9 | Mirrors eager |
+| A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
+| A22 | Falls back to pandas for those types |
