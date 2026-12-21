@@ -222,7 +222,7 @@ def test_running_total_after_a_shuffle(tables, all_large):
     other = tables["other"].select("k", "y")
     frame = tables["big"].join(other, on="k").select(col("y").cum_sum().alias("c"))
     # neighbouring rows are apart after the join
-    assert moves(frame) == ["hash", "hash", "range"]
+    assert moves(frame) == ["hash", "hash", "range", "summary"]
 
 
 def test_compare_with_whole_column_mean(tables):

@@ -119,6 +119,8 @@ class Needs:
     carries: list[str] = field(default_factory=list)
     # whole-column aggregates, whose one value goes to every row
     aggregates: list[str] = field(default_factory=list)
+    # False when one of them is the first or last value in row order
+    aggregates_order_free: bool = True
     # the partition keys of each window
     windows: list[frozenset[str]] = field(default_factory=list)
     # functions that need every row in one place
@@ -148,6 +150,8 @@ def _add_needs(ir: IRNode, needs: Needs) -> None:
     elif ir.is_aggregate:
         if ir.function in MERGEABLE_AGGREGATES and all(map(is_row_wise, children)):
             needs.aggregates.append(ir.function)
+            if not is_order_transparent(ir):
+                needs.aggregates_order_free = False
         else:
             needs.everything.append(ir.function)
     elif ir.function in ROW_WISE_FUNCTIONS:

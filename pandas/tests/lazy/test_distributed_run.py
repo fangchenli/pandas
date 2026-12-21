@@ -19,12 +19,12 @@ from pandas.lazy import (
 pytest.importorskip("pyarrow")
 
 from pandas.lazy.distributed import plan_distributed
+from pandas.lazy.distributed.frames import together
 from pandas.lazy.distributed.plan import Exchange
 from pandas.lazy.distributed.positions import carries_positions
 from pandas.lazy.distributed.simulate import (
     _by_hash,
     _range_worker,
-    _together,
     simulate,
 )
 from pandas.lazy.distributed.split import split_node
@@ -106,7 +106,7 @@ def in_halves(node, df, cuts):
         run(halves.partial(DataFrameSource(df[a:b].reset_index(drop=True)), ()))
         for a, b in itertools.pairwise(cuts)
     ]
-    return run(halves.merge(DataFrameSource(_together(states)), ()))
+    return run(halves.merge(DataFrameSource(together(states)), ()))
 
 
 @pytest.mark.parametrize("cuts", CUTS)
@@ -414,7 +414,6 @@ def test_positions_that_are_refused(fact, dim, monkeypatch):
 def test_what_it_cannot_run_raises(tables, fact):
     small = pd.DataFrame({"id": [1], "k": [2]})
     cases = {
-        "summary": fact.select(col("x").cum_sum().alias("c")),
         "CSV": scan(str(tables / "fact.csv")),
         "index": fact.set_index("k"),
         "beside": concat([fact.select("id", "k"), small.lazy()]).agg(
@@ -465,6 +464,6 @@ def test_ranges_follow_the_sort(descending):
 def test_partitions_of_different_types_are_refused():
     frames = [pd.DataFrame({"a": [1]}), pd.DataFrame({"a": [1.5]})]
     with pytest.raises(NotImplementedError, match="'a': int64 and float64"):
-        _together(frames)
+        together(frames)
     # one without rows has no say
-    assert _together([frames[0], frames[1][:0]])["a"].dtype == "int64"
+    assert together([frames[0], frames[1][:0]])["a"].dtype == "int64"

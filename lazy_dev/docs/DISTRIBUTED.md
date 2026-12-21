@@ -22,6 +22,7 @@ own rows between those points.
 | `plan.py` | Steps, exchanges, the cut into stages, the text and JSON output. |
 | `split.py` | A node as two ordinary logical plans: a first half per partition and a second half that merges. |
 | `positions.py` | A step over one partition's rows, with the columns that keep row order across partitions. |
+| `summary.py` | A step whose functions read other rows: what each partition returns, how the summaries are combined, and what each partition gets back. |
 | `simulate.py` | Runs a plan in one process. Not used by `explain`. |
 
 Exchanges are `hash`, `range`, `broadcast`, `gather`, and `summary` (rows stay;
@@ -81,12 +82,36 @@ on whether any file has a null in it.
 - Float sums are added in another order than on one machine, so their last
   digits can differ.
 
+## Functions that read other rows
+
+Running totals, shifts, fills, rolling windows and `x - x.mean()` keep the rows
+where they are. Every partition returns a small summary, one worker combines
+them, and every partition gets back what it is missing:
+
+- a whole-column aggregate comes back as one value, computed in two halves like
+  a grouped one;
+- `shift`, `diff`, `lag`, `lead`, `pct_change` and row-count windows get the few
+  rows before or after their own, as many as they reach. Those can come from
+  several partitions when partitions are small;
+- a function of all rows before gets one value in their place: the largest so
+  far for `cum_max`, the last known value for `ffill`, the total so far for a
+  running total.
+
+The engine then runs an ordinary plan over the partition's rows plus the rows
+it got, and those are dropped afterwards. When the partitions are not runs of
+consecutive rows, a range exchange on the row positions comes first.
+
+Not summed up, so every row goes to one worker: `rank`, `median`, `quantile`
+and `n_unique` of a whole column, running totals of text, and means of dates.
+
+A running total of floats is added in another order than on one machine, so its
+last digits can differ.
+
 ## What the simulator covers
 
 Every result is either equal to the single-node engine's or refused with
 `NotImplementedError`. Refused so far:
 
-- the `summary` exchange (running totals, shifts, aggregates inside `select`);
 - CSV sources, `set_index` / `reset_index`, a range of a computed key, and an
   in-memory frame concatenated with a file;
 - the row order of an outer join (sorted by key) or of a time window over

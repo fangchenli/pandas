@@ -10,6 +10,7 @@ workers than the plan says.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import (
     dataclass,
     replace,
@@ -23,6 +24,7 @@ from pandas.core.util.hashing import hash_array
 import pandas as pd
 from pandas.lazy.backends.convert import extract_array
 from pandas.lazy.backends.spill import canonical_hash_input
+from pandas.lazy.distributed.frames import together
 from pandas.lazy.distributed.plan import (
     ROW_POSITION,
     Exchange,
@@ -34,12 +36,18 @@ from pandas.lazy.distributed.positions import (
     first_position,
     position_names,
 )
+from pandas.lazy.distributed.summary import (
+    Received,
+    Summary,
+    summary_of,
+)
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.parquet_pieces import find_pieces
 from pandas.lazy.plan import (
     CSVSource,
     DataFrameSource,
     ParquetSource,
+    Project,
     ResetIndex,
     SetIndex,
 )
@@ -94,6 +102,7 @@ class _Run:
         # what each finished stage returned
         self.outputs: dict[int, _Frames] = {}
         self._moved: dict[int, _Frames] = {}
+        self._summed_up: dict[int, tuple[Summary, list[Received]]] = {}
         self._pieces: dict[str, list[ParquetPieces]] = {}
 
     def stage(self, root: Step) -> None:
@@ -120,8 +129,32 @@ class _Run:
             raise NotImplementedError("a CSV file read in parts")
         if isinstance(node, (SetIndex, ResetIndex)):
             raise NotImplementedError("an index carried between workers")
+        (item, *others) = step.inputs
+        if isinstance(item, Exchange) and item.kind == "summary":
+            assert not others
+            return self._with_summary(step, item, partition)
         inputs = [self._input(step, item, partition) for item in step.inputs]
         return computed(step, inputs, partition)
+
+    def _with_summary(self, step: Step, exchange: Exchange, partition: int) -> Rows:
+        """``step`` over the partition's rows, which stay where they are, and
+        what it receives for the summary of them."""
+        sent = self.outputs[id(exchange.input)]
+        if id(exchange) not in self._summed_up:
+            self._summed_up[id(exchange)] = _sum_up(step.node, sent)
+        summary, received = self._summed_up[id(exchange)]
+        rows, back = sent.rows(partition), received[partition]
+        if summary.reads_neighbours:
+            return Rows(summary.computed(rows.plan, back))
+        # each row from itself and the aggregates, positions included
+        exprs = summary.with_values(back.values)
+        node = summary.node
+        if isinstance(node, Project):
+            typed = summary.typed(exprs, summary.schema)
+            node = replace(node, exprs=tuple(typed))
+        else:
+            node = replace(node, predicate=exprs[0])
+        return computed(replace(step, node=node), [rows], partition)
 
     def _input(self, step: Step, item: Step | Exchange, partition: int) -> Rows:
         if isinstance(item, Exchange):
@@ -149,8 +182,6 @@ class _Run:
 
     def _exchange(self, exchange: Exchange) -> _Frames:
         kind = exchange.kind
-        if kind == "summary" or ROW_POSITION in exchange.keys:
-            raise NotImplementedError("a summary passed between partitions")
         sent = self.outputs[id(exchange.input)]
         if kind in ("gather", "broadcast"):
             whole = _in_order(sent.frames, sent.positions)
@@ -158,6 +189,10 @@ class _Run:
             return _Frames([whole] * (self.n if kind == "broadcast" else 1))
         if exchange.with_positions and not sent.positions:
             sent = _numbered(sent.frames)
+        if ROW_POSITION in exchange.keys:
+            whole = _in_order(sent.frames, sent.positions)
+            whole = whole.drop(columns=list(sent.positions))
+            return _Frames(_runs(whole, self.n))
         if kind == "hash":
             shares = [_by_hash(frame, exchange.keys, self.n) for frame in sent.frames]
         else:
@@ -174,6 +209,30 @@ class _Run:
         return _Frames(received, sent.positions)
 
 
+def _sum_up(node: LogicalPlan, sent: _Frames) -> tuple[Summary, list[Received]]:
+    """The summary for ``node`` over the partitions ``sent``, and what each
+    of them gets back."""
+    summary = summary_of(node)
+    assert summary is not None
+    summaries = [
+        {
+            name: _run_plan(plan)
+            for name, plan in summary.summaries(sent.rows(partition).plan).items()
+        }
+        for partition in range(len(sent.frames))
+    ]
+    aggregates = None
+    if summary.aggregates:
+        aggregates = _run_plan(summary.merged_aggregates(summaries))
+    return summary, summary.received(summaries, aggregates)
+
+
+def _runs(whole: DataFrame, n: int) -> list[DataFrame]:
+    """``n`` runs of consecutive rows of about equal length."""
+    ends = [len(whole) * i // n for i in range(n + 1)]
+    return [whole[a:b].reset_index(drop=True) for a, b in itertools.pairwise(ends)]
+
+
 def _numbered(frames: list[DataFrame]) -> _Frames:
     """Partitions of consecutive rows with a position for each row."""
     (name,) = names = position_names(1)
@@ -187,7 +246,7 @@ def _numbered(frames: list[DataFrame]) -> _Frames:
 def _in_order(frames: list[DataFrame], positions: tuple[str, ...]) -> DataFrame:
     """The rows of ``frames`` by their positions, or one frame after the
     other when they have none."""
-    whole = _together(frames)
+    whole = together(frames)
     if not positions:
         return whole
     # stable, for the rows that share a position: they are on one worker
@@ -201,26 +260,6 @@ def _run_plan(plan: LogicalPlan) -> DataFrame:
     result = frame.collect(use_physical_planner=True, optimize=False)
     assert isinstance(result, pd.DataFrame)
     return result
-
-
-def _together(frames: list[DataFrame]) -> DataFrame:
-    """The rows of ``frames``, one frame after the other."""
-    # a frame without rows may not have the types that values would give it
-    filled = [frame for frame in frames if len(frame)]
-    if len(filled) <= 1:
-        return (filled or frames)[0].reset_index(drop=True)
-    first = filled[0].dtypes
-    for frame in filled[1:]:
-        if not frame.dtypes.equals(first):
-            differ = [
-                f"{name!r}: {first[name]} and {frame.dtypes[name]}"
-                for name in first.index
-                if frame.dtypes[name] != first[name]
-            ]
-            raise NotImplementedError(
-                f"partitions that disagree about the types of {', '.join(differ)}"
-            )
-    return pd.concat(filled, ignore_index=True)
 
 
 def _by_hash(frame: DataFrame, keys: tuple[str, ...], n: int) -> list[DataFrame]:
@@ -245,7 +284,7 @@ def _range_worker(
     key, descending = exchange.keys[0], exchange.descending[0]
     if key not in frames[0].columns:
         raise NotImplementedError("a range of a computed key")
-    codes, uniques = pd.factorize(_together(frames)[key])
+    codes, uniques = pd.factorize(together(frames)[key])
     rank = pd.Series(uniques).rank(method="first", ascending=not descending)
     worker = (rank.to_numpy(dtype=np.float64) - 1) * n // max(len(uniques), 1)
     # missing keys sort last
