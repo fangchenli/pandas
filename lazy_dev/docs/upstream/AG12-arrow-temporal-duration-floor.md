@@ -1,5 +1,7 @@
 # AG12 — Arrow temporal unit downcast has no floor rounding (duration kernel missing)
 
+> **STATUS (2026-12-21): gap #1 FIXED UPSTREAM.** #50395 was closed (completed) on 2026-07-31 by PR #50675 "GH-50395: [C++] Support duration inputs in temporal rounding" (not ours). Nothing to comment. Gap #2 (no rounding mode on `cast`) still has no issue.
+
 **Status:** verified on pyarrow 23.0.1; **duplicate exists for the core gap →
 apache/arrow#50395 (open).** Do NOT file a duplicate. Candidate action is a
 data-point comment (and optionally the C++ kernel PR). Human go-ahead required

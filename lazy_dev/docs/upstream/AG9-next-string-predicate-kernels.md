@@ -1,5 +1,7 @@
 # Hand-off: AG9-next — `string_view`/`binary_view` support for scalar string predicate kernels
 
+> **STATUS (2026-12-21): still OPEN.** PR #50479 not merged; last activity 2026-11-10. From a 2026-09-27 copy of the page: `zanmato1984` +1 ("Thanks for working on this!"); `pitrou` "looks mostly good" with two suggestions: a BinaryView variant of the new test in `scalar_string_test.cc`, and a `GenerateTypeAgnosticVarBinaryViewBase` helper so the view kernels can be registered in a loop (`scalar_string_ascii.cc`). Next on our side: confirm both are done and ask `pitrou` for a re-review. The July table below is history.
+
 > ## ✅ EXECUTED — FILED as [PR #50479](https://github.com/apache/arrow/pull/50479) (issue GH-50478), **OPEN / in review**
 >
 > **Status as of 2026-07-24** (re-verified live via `gh`):

@@ -1,5 +1,7 @@
 # Hand-off: AG18 — Arrow's Substrait consumer silently returns 0 rows for every `LIMIT`
 
+> **STATUS (2026-12-21): still OPEN.** OUR PR #50635 is not merged (last activity 2026-11-10; issue #50634 updated 2026-11-25). Review so far (from a 2026-09-27 copy of the page): `kou` questioned the "Critical Fix" label and asked about Arrow's AI-generated-code guidance, and asked whether the `ARROW_FLIGHT_SQL` and `ARROW_SUBSTRAIT` clauses in `ThirdpartyToolchain.cmake` can be unified. No approval. No other fix for the FetchRel `count_mode` found on Arrow.
+
 > ## ✅ EXECUTED — FILED as [PR #50635](https://github.com/apache/arrow/pull/50635) (issue GH-50634), **OPEN / draft**
 >
 > **Status as of 2026-07-25** (verified live via `gh`). Filed by fangchenli; marked

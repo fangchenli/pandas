@@ -1,5 +1,7 @@
 # A23: Arrow regex replace cost (ClickBench q29)
 
+> **STATUS (2026-12-21): still reproduces on pyarrow 27.0.0.** Synthetic 300,000 URLs, one thread, pattern `^https?://(?:www\.)?([^/]+)/.*$`: default 729 ns a row, `max_replacements=1` 1,456 ns a row, same result. Second search of apache/arrow (`replace_substring_regex performance`, `... max_replacements slow`) found nothing. Nothing filed.
+
 **Status:** recorded 2026-12-21, measured on pyarrow 26.0.1, first-pass
 search for existing reports found none, cause found and worked around in
 lazy pandas the same day. **Nothing filed.** Any outward

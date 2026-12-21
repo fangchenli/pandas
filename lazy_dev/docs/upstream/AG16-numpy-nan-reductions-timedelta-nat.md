@@ -1,5 +1,7 @@
 # Hand-off: AG16 — NumPy `nansum`/`nanmean` don't skip `NaT` on `timedelta64` (silent `NaT`)
 
+> **STATUS (2026-12-21): ✅ RESOLVED UPSTREAM, do not file.** numpy PR #33212 "ENH: consistent handling of NaT across all nan-aware functions" (closes #33207, not ours) merged 2026-11-12. On NumPy 2.6.0rc1 `nansum` / `nanmean` / `nancumsum` skip `NaT` on `timedelta64`; 2.5.5 still returns `NaT`.
+
 **For:** a fresh agent. Read `README.md` first. **Target project: `numpy/numpy`.**
 **Priority: 2** — a small, sharp, mechanistically-pinned bug with a clear fix and
 a precedent (#5222); silent-wrong-result class. File-worthy after a latest-version

@@ -1,5 +1,7 @@
 # E — Parallel sorted merge-join indexer (GH#51364), GIL vs free-threaded
 
+> **STATUS (2026-12-21): unchanged, unfiled.** #51364 still open. On the fork only `perf-parallel-join-driver` and `perf-parallel-libjoin` exist; `bug-read-csv-interpreter-shutdown` and `cln-shared-worker-count` are not on the fork (they were local branches and may be lost). Related, merged since: OUR #72267 (wrap Arrow libjoin output directly) and #66498 (run-end-encoded Arrow intersections); open: OUR #72271.
+
 **Target:** pandas core — `pandas/_libs/join.pyx` + `Index._inner_indexer`.
 GH issue [#51364](https://github.com/pandas-dev/pandas/issues/51364) ("PERF:
 parallelize libjoin calls"; open, no activity since 2023-02, no open PR).
