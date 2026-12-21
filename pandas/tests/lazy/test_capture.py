@@ -807,10 +807,12 @@ def _top_used_twice(g):
 @pytest.mark.parametrize("keys", ["i", "s", "t", "z", "f", "c", "is", "sti", "fsi"])
 @pytest.mark.parametrize("storage", ["numpy", "numpy_nullable", "pyarrow"])
 @pytest.mark.parametrize("top", _TOPS)
-def test_top_of_groups(monkeypatch, keys, storage, top):
+@pytest.mark.parametrize("few", [0, 10_000])
+def test_top_of_groups(monkeypatch, keys, storage, top, few):
     from pandas.lazy.capture import rows
 
     monkeypatch.setattr(rows, "_MIN_GROUPS_TO_RANK", 0)
+    monkeypatch.setattr(rows, "_FEW_ROWS", few)
     placed = []
     original = rows._Resorted.top
 
@@ -962,3 +964,33 @@ def test_top_of_groups_told_apart_by_the_first_key(monkeypatch, unique, by):
         tm.assert_frame_equal(got, program(df, None, n), check_dtype=False)
         assert not session.fallbacks
         assert (placed.pop() is not None) == unique
+
+
+def test_groups_too_few_to_rank_are_computed_once(monkeypatch):
+    df = pd.DataFrame({"a": [3, 1, 3, 2], "v": [1, 2, 3, 4]})
+    queries = _count_queries(monkeypatch)
+
+    def program(d):
+        sizes = d.groupby("a").size().reset_index(name="n")
+        return sizes.sort_values("n", ascending=False, kind="stable").head(2)
+
+    got = program(Capture().frame(df)).to_pandas()
+    tm.assert_frame_equal(got, program(df))
+    grouped = [q for q in queries if "Aggregate" in q.explain()]
+    assert len(grouped) == 1
+
+
+@pytest.mark.parametrize("inclusive", ["both", "neither", "left", "right"])
+@pytest.mark.parametrize("dtype", ["int64", "float64", "Int64", "int64[pyarrow]"])
+def test_between(inclusive, dtype):
+    x = pd.Series([1, 2, 3, 4, 5], dtype=dtype)
+    if dtype != "int64":
+        x[3] = pd.NA if dtype != "float64" else np.nan
+    df = pd.DataFrame({"x": x})
+    cap = Capture()
+    got = cap.frame(df)["x"].between(2, 4, inclusive=inclusive)
+    expected = df["x"].between(2, 4, inclusive=inclusive)
+    assert not cap.fallbacks
+    tm.assert_series_equal(got.to_pandas(), expected)
+    with pytest.raises(ValueError, match="Inclusive has to be"):
+        cap.frame(df)["x"].between(2, 4, inclusive="no")

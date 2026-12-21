@@ -103,10 +103,10 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 9,309 ms | 1,109 ms | 521 ms |
-| TPC-H SF-1, geometric mean | 215 ms | 42 ms | 21 ms |
-| ClickBench 2M rows, total | 10,113 ms | 2,769 ms | 1,909 ms |
-| ClickBench 2M rows, geometric mean | 80 ms | 34 ms | 24 ms |
+| TPC-H SF-1, total | 9,122 ms | 1,023 ms | 506 ms |
+| TPC-H SF-1, geometric mean | 207 ms | 37 ms | 21 ms |
+| ClickBench 2M rows, total | 10,263 ms | 2,711 ms | 1,893 ms |
+| ClickBench 2M rows, geometric mean | 81 ms | 33 ms | 24 ms |
 
 One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
 results). What is left between captured and by hand:
@@ -120,11 +120,15 @@ results). What is left between captured and by hand:
 - About 3 ms a query of fixed cost, which shows on the ones eager answers in
   under 5 ms.
 
-TPC-H q3, q7, q10 and q21 are 2.8 to 3.7 times the hand-written time. For q3 the
+TPC-H q3, q7, q10 and q21 are 2.4 to 4 times the hand-written time. For q3 the
 cause is a selection of columns between two joins, which stops the engine from
 running the chain of joins as one step: the hand-written q3 goes from 21 to 53
 ms with one. The other three have such selections too. Reported to the engine
-with a repro (`perf_projection_between_joins.py`).
+with a repro (`perf_projection_between_joins.py`). q4 is a semi join with a large
+right side, which the engine hashes whole (`perf_between_and_semi_join.py`).
+
+`between` is planned as two comparisons, which is what eager does and which the
+engine runs faster than its own `between` (q6 30 to 10 ms, q7 100 to 66).
 
 **Top rows of a group-by.** Eager's `groupby` sorts by its keys, and the row
 labels after `reset_index` are positions in that order. So a top 10 by count

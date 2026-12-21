@@ -1274,8 +1274,13 @@ class CaptureSeries(_Proxy):
     @captured
     def between(self, left: Any, right: Any, inclusive: str = "both") -> Any:
         _literal(left), _literal(right)
-        expr = self._plan()[1].between(left, right, inclusive=inclusive)
-        return self._with(expr, self.name)
+        self._plan()
+        if inclusive not in ("both", "neither", "left", "right"):
+            raise Unsupported("an unknown kind of bounds")
+        # as eager does; the engine has a faster path for these than for between
+        above = self >= left if inclusive in ("both", "left") else self > left
+        below = self <= right if inclusive in ("both", "right") else self < right
+        return above & below
 
     @captured
     def fillna(self, value: Any) -> Any:

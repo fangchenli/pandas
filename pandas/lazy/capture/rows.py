@@ -196,16 +196,24 @@ class Groups:
 
     ldf: LazyDataFrame
     keys: tuple[str, ...]
+    computed: LazyDataFrame  # ``ldf`` before columns were added
 
     @classmethod
     def of(cls, ldf: LazyDataFrame, keys: Iterable[str]) -> Groups:
         _mark(ldf)
-        return cls(ldf, tuple(keys))
+        return cls(ldf, tuple(keys), ldf)
+
+    def with_column(self, added: Expr) -> Groups:
+        ldf = self.ldf.with_columns(added)
+        _mark(ldf)
+        return Groups(ldf, self.keys, self.computed)
 
 
 # Sorting this few groups is as fast as finding the positions of the top rows.
 _MIN_GROUPS_TO_RANK = 20_000
 _MAX_ROWS_TO_RANK = 64
+# Few enough rows to compare with every row that is placed.
+_FEW_ROWS = 10_000
 
 
 class Rows:
@@ -323,9 +331,7 @@ class Rows:
         self._added.append(added)
         if self.groups is not None:
             self.groups = (
-                Groups.of(self.groups.ldf.with_columns(added), self.groups.keys)
-                if self._by_row([added])
-                else None
+                self.groups.with_column(added) if self._by_row([added]) else None
             )
         self._numbered = None
         return stored
@@ -696,9 +702,13 @@ class _Resorted:
         if not first_keys:
             return None
         read = {*self.by, *keys}.union(*map(get_referenced_columns, self.exprs))
-        kept = _keep_columns(groups._plan, read)
-        if len(kept) < _MIN_GROUPS_TO_RANK:
+        # kept where the plan that sorts them finds them too
+        computed = self.groups.computed
+        if len(_keep_columns(computed._plan, set(computed.columns))) < (
+            _MIN_GROUPS_TO_RANK
+        ):
             return None
+        kept = _keep_columns(groups._plan, read)
         plan = DataFrameSource(kept)
         source = LazyDataFrame(plan, plan.resolve_schema())
         places = [f"{INDEX_PREFIX}key_{i}" for i in range(len(first_keys))]
@@ -713,18 +723,14 @@ class _Resorted:
             .select(*(col(p) for p in places), *exprs)
         )
         rows = list(zip(*(out[p].tolist() for p in places), strict=True))
-        counts = [
-            _comes_before(first_keys, values).sum().alias(f"n{i}")
-            for i, values in enumerate(rows)
-        ]
-        if len(first_keys) < len(keys):
-            counts += [
-                _equal(first_keys, values).sum().alias(f"same{i}")
-                for i, values in enumerate(rows)
-            ]
-        found = _collect(source.agg(*counts)).iloc[0].tolist() if counts else []
-        positions, same = found[: len(rows)], found[len(rows) :]
-        if any(count != 1 for count in same):
+        positions = _places(
+            source.select(*first_keys),
+            first_keys,
+            rows,
+            total=len(kept),
+            unique=len(first_keys) == len(keys),
+        )
+        if positions is None:
             return None
         out = out.drop(columns=places)
         out.insert(0, label, np.array(positions, dtype="int64"))
@@ -794,17 +800,70 @@ def _has_simple_order(dtype: LazyDtype) -> bool:
     )
 
 
+def _places(
+    source: LazyDataFrame,
+    keys: tuple[str, ...],
+    rows: list[tuple[object, ...]],
+    *,
+    total: int,
+    unique: bool,
+) -> list[int] | None:
+    """For each of ``rows``, how many of ``source`` come before it by ``keys``.
+
+    ``source`` has ``total`` rows. By the first key, and then the others among
+    the rows that share it. None if ``keys`` are not ``unique`` and one of
+    ``rows`` turns out not to be alone.
+    """
+    if not rows:
+        return []
+    values = list(dict.fromkeys(row[0] for row in rows))
+    key, rest = col(keys[0]), keys[1:]
+    counts = [(key < value).sum().alias(f"n{i}") for i, value in enumerate(values)]
+    if rest or not unique:
+        counts += [(key == v).sum().alias(f"same{i}") for i, v in enumerate(values)]
+    found = [int(n) for n in _collect(source.agg(*counts)).iloc[0]]
+    equal = found[len(values) :]
+    if not rest and any(count != 1 for count in equal):
+        return None
+    before = dict(zip(values, found, strict=False))
+    if not rest:
+        return [before[row[0]] for row in rows]
+    alike = len(values) == 1 and equal[0] == total
+    if len(values) > 1:
+        # one pass for the rows of all values, which are often few
+        shared = _collect(source.filter(key.isin(values)))
+        plan = DataFrameSource(shared)
+        source = type(source)(plan, plan.resolve_schema())
+        if len(shared) < _FEW_ROWS and unique:
+            lower = [
+                (((key == row[0]) & _comes_before(rest, row[1:])).sum()).alias(f"n{i}")
+                for i, row in enumerate(rows)
+            ]
+            more = _collect(source.agg(*lower)).iloc[0]
+            return [before[row[0]] + int(n) for row, n in zip(rows, more, strict=True)]
+    positions = [0] * len(rows)
+    for value in values:
+        at = [i for i, row in enumerate(rows) if row[0] == value]
+        inner = _places(
+            (source if alike else source.filter(key == value)).select(*rest),
+            rest,
+            [rows[i][1:] for i in at],
+            total=equal[values.index(value)],
+            unique=unique,
+        )
+        if inner is None:
+            return None
+        for i, n in zip(at, inner, strict=True):
+            positions[i] = before[value] + n
+    return positions
+
+
 def _comes_before(keys: tuple[str, ...], values: tuple[object, ...]) -> Expr:
     """Whether a row's ``keys`` are lower than ``values``, in lexical order."""
     first, value = col(keys[0]), values[0]
     if len(keys) == 1:
         return first < value
     return (first < value) | ((first == value) & _comes_before(keys[1:], values[1:]))
-
-
-def _equal(keys: tuple[str, ...], values: tuple[object, ...]) -> Expr:
-    first = col(keys[0]) == values[0]
-    return first if len(keys) == 1 else first & _equal(keys[1:], values[1:])
 
 
 # --- running a query, with results reused across queries ---
