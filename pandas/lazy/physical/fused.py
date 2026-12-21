@@ -15,6 +15,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas._libs.algos import groupsort_indexer
+
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.codes import (
     coded_test_column,
@@ -174,6 +176,12 @@ class FusedOperation:
         """The expressions of a project operation."""
         assert self.exprs is not None
         return self.exprs
+
+    @property
+    def is_row_wise(self) -> bool:
+        """Whether its expressions may run on each batch of rows alone."""
+        exprs = (self.predicate,) if self.predicate is not None else self.exprs
+        return all(is_row_wise(e._ir) for e in exprs or ())
 
 
 # Conjunct-at-a-time filtering pays from this many rows.
@@ -576,8 +584,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
     @property
     def supports_streaming(self) -> bool:
-        # Fused pipeline supports streaming if input does
-        return self.input.supports_streaming
+        return self.input.supports_streaming and all(
+            op.is_row_wise for op in self.operations
+        )
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         """Execute fused pipeline on full input."""
@@ -656,6 +665,10 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
         """Stream fused pipeline with early termination for limits."""
+        if not self.supports_streaming:
+            yield self.execute(context)
+            return
+
         # Check if we have a limit operation
         limit_n = None
         for op in self.operations:
@@ -1474,9 +1487,10 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     surviving columns straight off the indices (Arrow ``take``), then runs the
     unchanged group path on the narrow result.
 
-    Safe because a hash aggregate is order-insensitive — it reorders rows
-    anyway — so there is no eager row-order contract to preserve across the
-    join (unlike a join feeding a sort/limit/plain collect). Probed in
+    The aggregate sees the join's row order: groups come where their first row
+    is, and ``first``/``last`` read it. A join built on its smaller left side
+    has its row indices put back in the left's order, unless ``order_free``
+    (set by the decision layer) says that nothing sees either. Probed in
     lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md: ~0.43x->1.0x vs Polars on the agg-terminated
     shape; scoped to a low-cardinality final group (high-card falls through to
     the same parallel-groupby kernel the plain path uses, since the group runs
@@ -1500,6 +1514,8 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     # row indices, before anything is gathered.
     reducer: PhysicalPlan | None = None
     reducer_join: PhysicalHashJoin | None = None
+    # neither the aggregates nor anything downstream see the join's order
+    order_free: bool = False
     # Built for a shape the plain plan handles badly (a semi/anti join in
     # between, or string group keys to carry as codes): runs whatever the
     # ``FUSE_JOIN_AGG`` toggle says.
@@ -1614,12 +1630,20 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
                 return None
             left_idx, right_idx = res
         else:
-            # Build on the (smaller) left, probe with the right — no reorder
-            # pass, the downstream group is order-insensitive.
+            # Build on the (smaller) left, probe with the right
             res = inner_join_indexers_i8(rk64, lk64, max_hit_fraction=None)
             if res is None:
                 return None
             right_idx, left_idx = res
+            if not self.order_free:
+                # a counting sort, which keeps each left row's matches in
+                # the right's order
+                order, _ = groupsort_indexer(
+                    left_idx.astype(np.intp, copy=False), len(lk64)
+                )
+                left_idx, right_idx = parallel_take_many(
+                    [(left_idx, order), (right_idx, order)]
+                )
 
         if left_rows is not None:
             left_idx = left_rows[left_idx]

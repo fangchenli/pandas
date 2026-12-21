@@ -12,6 +12,7 @@ correct and shows up in ``DistributedPlan.fallbacks``.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pandas.lazy import cost
@@ -29,7 +30,10 @@ from pandas.lazy.distributed.properties import (
     plain_columns,
 )
 from pandas.lazy.distributed.split import split_node
-from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.expr_props import (
+    is_order_transparent,
+    is_row_wise,
+)
 from pandas.lazy.plan import (
     Aggregate,
     AsofJoin,
@@ -113,8 +117,11 @@ class _Planner:
         inputs: tuple[Step | Exchange, ...],
         placement: Placement,
         role: Role = "whole",
+        ordered: bool | None = None,
     ) -> Step:
-        return Step(node, inputs, placement, role, node.estimate_row_count())
+        if ordered is None:
+            ordered = self._observed[id(node)]
+        return Step(node, inputs, placement, role, node.estimate_row_count(), ordered)
 
     def move(
         self,
@@ -129,7 +136,7 @@ class _Planner:
         """Move ``step``'s output. ``ordered`` says whether its row order is
         seen downstream; None looks its node up."""
         if ordered is None:
-            ordered = self._observed[id(step.node)]
+            ordered = step.ordered
         return Exchange(step, kind, tuple(keys), ordered, why, descending)
 
     def _on_one(self, node: LogicalPlan, reason: str) -> Step:
@@ -138,9 +145,8 @@ class _Planner:
             self.move(step, "gather") if step.placement.split else step
             for step in map(self.step, node.children())
         )
-        return Step(
-            node, inputs, ONE_WORKER, "whole", node.estimate_row_count(), reason
-        )
+        step = self._whole(node, inputs, ONE_WORKER)
+        return replace(step, fallback=reason)
 
     def _merged(
         self,
@@ -150,15 +156,15 @@ class _Planner:
         """``node`` on each partition, then once more over those results:
         on one worker, or on every worker for the ``keys`` hashed to it."""
         ordered = self._observed[id(node.input)]
-        partial = self._whole(
-            node, (self.step(node.input),), Placement(True), "partial"
-        )
+        source = self.step(node.input)
+        placement = Placement(True, in_order=source.placement.in_order)
+        partial = self._whole(node, (source,), placement, "partial", ordered)
         keys = tuple(keys)
         small = partial.rows is not None and partial.rows <= cost.MERGE_ON_ONE_MAX_ROWS
         if not keys or small:
-            moved = self.move(partial, "gather", ordered=ordered)
+            moved = self.move(partial, "gather")
             return self._whole(node, (moved,), ONE_WORKER, "merge")
-        moved = self.move(partial, "hash", keys, ordered=ordered)
+        moved = self.move(partial, "hash", keys)
         return self._whole(node, (moved,), moved.placement, "merge")
 
     def _computed(
@@ -236,7 +242,10 @@ class _Planner:
         if keys and _placed_within(source.placement, keys):
             # every group is on one worker already
             return self._whole(node, (source,), _renamed(source.placement, renames))
-        if split_node(node) is not None:
+        # the first value of a group is not in the partition with the group's
+        # first row when that one is missing there
+        order_free = all(is_order_transparent(e._ir) for e in node.agg_exprs)
+        if split_node(node) is not None and (source.placement.in_order or order_free):
             return self._merged(node, (name for _, name in renames))
         if not keys:
             return self._on_one(node, "an aggregate over all rows that does not merge")

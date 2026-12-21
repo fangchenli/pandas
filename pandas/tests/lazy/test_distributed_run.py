@@ -19,9 +19,11 @@ from pandas.lazy import (
 pytest.importorskip("pyarrow")
 
 from pandas.lazy.distributed import plan_distributed
+from pandas.lazy.distributed.plan import Exchange
+from pandas.lazy.distributed.positions import carries_positions
 from pandas.lazy.distributed.simulate import (
     _by_hash,
-    _by_range,
+    _range_worker,
     _together,
     simulate,
 )
@@ -101,10 +103,10 @@ def run(plan):
 def in_halves(node, df, cuts):
     halves = split_node(node)
     states = [
-        run(halves.partial(DataFrameSource(df[a:b].reset_index(drop=True))))
+        run(halves.partial(DataFrameSource(df[a:b].reset_index(drop=True)), ()))
         for a, b in itertools.pairwise(cuts)
     ]
-    return run(halves.merge(DataFrameSource(_together(states))))
+    return run(halves.merge(DataFrameSource(_together(states)), ()))
 
 
 @pytest.mark.parametrize("cuts", CUTS)
@@ -198,13 +200,15 @@ def dim(tables):
     return scan(str(tables / "dim.parquet"))
 
 
-@pytest.fixture(params=["small", "large"])
+@pytest.fixture(params=["small", "medium", "large"])
 def sizes(request, monkeypatch):
     """With "large" nothing is small enough to broadcast or to merge on one
-    worker, so that rows are hashed and sorted in ranges."""
-    if request.param == "large":
-        monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", 0)
-        monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", 0)
+    worker, so that rows are hashed and sorted in ranges. With "medium" some
+    inputs are."""
+    limit = {"medium": 45, "large": 0}.get(request.param)
+    if limit is not None:
+        monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", limit)
+        monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", limit)
     return request.param
 
 
@@ -274,19 +278,11 @@ def _shared(f):
     return totals.join(best, left_on="s", right_on="best").select("k", "s")
 
 
-# queries whose rows have to carry their positions once they are hashed
-CARRY_POSITIONS = {"left_join", "shared"}
-
-
 @pytest.mark.parametrize("n", [1, 3, 11, 30])
 @pytest.mark.parametrize("name", list(QUERIES))
 def test_simulated_query_is_the_query(fact, dim, sizes, name, n):
     query = QUERIES[name](fact, dim)
     plan = staged(query)
-    if sizes == "large" and name in CARRY_POSITIONS:
-        with pytest.raises(NotImplementedError, match="positions"):
-            simulate(plan, n)
-        return
     whole = query.collect(use_physical_planner=True)
     tm.assert_frame_equal(simulate(plan, n), whole, rtol=1e-9)
 
@@ -312,14 +308,107 @@ def test_row_order_of_consecutive_partitions(fact, query, n):
     tm.assert_frame_equal(simulate(staged(query(fact)), n), whole)
 
 
-def test_concat_is_not_in_row_order(fact):
-    # a partition has a run of rows of each input
-    both = concat([fact, fact])
-    with pytest.raises(NotImplementedError, match="positions"):
-        simulate(staged(both), 3)
-    counted = both.group_by("g").agg(col("id").count().alias("n")).sort("g")
-    whole = counted.collect(use_physical_planner=True)
-    tm.assert_frame_equal(simulate(staged(counted), 3), whole)
+# Queries that show where each row is, over inputs whose rows are hashed.
+# "k" repeats on both sides of the joins with ``f``, so that a position needs
+# the rows of both.
+ROW_ORDER = {
+    "inner": lambda f, d: f.join(d, on="k"),
+    "many": lambda f, d: f.join(_other(f), on="k"),
+    "left": lambda f, d: f.join(_other(f), on="k", how="left"),
+    "right": lambda f, d: f.join(_other(f), on="k", how="right"),
+    "semi": lambda f, d: f.join(d, on="k", how="semi"),
+    "anti": lambda f, d: f.join(d, on="k", how="anti"),
+    # the small left input is the one sent to every worker
+    "small_left": lambda f, d: _other(f).head(9).join(f, on="k"),
+    "small_left_group": lambda f, d: (
+        _other(f).head(9).join(f, on="k").group_by("g").agg(col("x").first().alias("a"))
+    ),
+    "chain": lambda f, d: f.join(_other(f), on="k").join(
+        d, left_on="name2", right_on="name"
+    ),
+    "right_then_left": lambda f, d: d.join(_other(f), on="k", how="right").join(
+        f.select("k", col("id").alias("id3")).head(90), on="k", how="left"
+    ),
+    "self": lambda f, d: f.join(f.select("k", col("x").alias("x2")), on="k"),
+    "group": lambda f, d: (
+        f.join(_other(f), on="k").group_by("name2").agg(col("x").sum().alias("s"))
+    ),
+    "group_first": lambda f, d: (
+        f.join(_other(f), on="k")
+        .group_by("name2")
+        .agg(col("x").first().alias("a"), col("id2").last().alias("b"))
+    ),
+    "group_not_split": lambda f, d: (
+        f.join(d, on="k").group_by("g").agg(col("x").median().alias("m"))
+    ),
+    "group_twice": lambda f, d: (
+        f.group_by("k", "g")
+        .agg(col("x").sum().alias("s"))
+        .group_by("g")
+        .agg(col("s").first().alias("first"), col("s").max().alias("hi"))
+    ),
+    "distinct": lambda f, d: f.join(d, on="k").select("g", "name").distinct(),
+    "distinct_on": lambda f, d: f.join(d, on="k").distinct("name"),
+    "sort_ties": lambda f, d: f.join(_other(f), on="k").sort("g"),
+    "top_ties": lambda f, d: f.join(d, on="k").top_k(30, by="name"),
+    "head": lambda f, d: f.join(_other(f), on="k").head(70),
+    "tail": lambda f, d: f.join(_other(f), on="k").tail(70),
+    "group_head": lambda f, d: f.join(d, on="k").group_by("name").head(2),
+    "filter_select": lambda f, d: (
+        f.join(d, on="k")
+        .filter(col("x") > 0)
+        .select("id", (col("x") * 2).alias("twice"))
+    ),
+    "concat": lambda f, d: concat([f, f]),
+    "concat_of_joins": lambda f, d: concat(
+        [
+            f.select("id", "k"),
+            f.join(_other(f), on="k").select("id", "k"),
+            f.join(d, on="k").select("id", "k"),
+        ]
+    ),
+    "concat_group": lambda f, d: (
+        concat([f, f]).group_by("g").agg(col("id").count().alias("n"))
+    ),
+}
+
+
+def _other(f):
+    return f.filter(col("i32") < 40).select(
+        "k", col("id").alias("id2"), (col("i32") % 7).alias("name2")
+    )
+
+
+@pytest.mark.parametrize("n", [1, 3, 30])
+@pytest.mark.parametrize("name", list(ROW_ORDER))
+def test_rows_come_back_in_order(fact, dim, sizes, name, n):
+    query = ROW_ORDER[name](fact, dim)
+    whole = query.collect(use_physical_planner=True)
+    assert len(whole)
+    tm.assert_frame_equal(simulate(staged(query), n), whole, rtol=1e-9)
+
+
+def test_only_ordered_steps_have_positions(fact, dim, monkeypatch):
+    monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", 0)
+    joined = fact.join(dim, on="k")
+    sorts = joined.sort("id", "name").select("id")
+    assert carries_positions(staged(joined).root)
+    totals = joined.agg(col("x").sum().alias("s"))
+    for query in (fact, totals):
+        assert not any(map(carries_positions, staged(query).steps))
+    # the sort sees the order of the join, and nothing above the sort does
+    by_node = {type(s.node).__name__: s for s in staged(sorts).steps}
+    assert carries_positions(by_node["Join"])
+    assert not carries_positions(by_node["Sort"])
+
+
+def test_positions_that_are_refused(fact, dim, monkeypatch):
+    monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", 0)
+    with pytest.raises(NotImplementedError, match="order of an outer join"):
+        simulate(staged(fact.join(dim, on="k", how="outer")), 3)
+    clash = fact.select("k", col("id").alias("__row_position_0__"))
+    with pytest.raises(NotImplementedError, match="starts with"):
+        simulate(staged(clash.join(dim, on="k")), 3)
 
 
 def test_what_it_cannot_run_raises(tables, fact):
@@ -360,7 +449,11 @@ def test_equal_keys_of_any_type_go_to_one_worker():
 @pytest.mark.parametrize("descending", [True, False])
 def test_ranges_follow_the_sort(descending):
     frame = pd.DataFrame({"a": [3.0, np.nan, 1.0, 2.0, 3.0, 5.0, 1.0]})
-    parts = _by_range(frame, "a", descending, 3)
+    # the ranges are the same however the rows are cut into partitions
+    frames = [frame[:2], frame[2:2], frame[2:]]
+    exchange = Exchange(None, "range", ("a",), descending=(descending,))
+    worker = np.concatenate(_range_worker(frames, exchange, 3))
+    parts = [frame[worker == i] for i in range(3)]
     together = pd.concat([p.sort_values("a", ascending=not descending) for p in parts])
     expected = frame.sort_values("a", ascending=not descending)
     assert together["a"].tolist()[:-1] == expected["a"].tolist()[:-1]
@@ -371,7 +464,7 @@ def test_ranges_follow_the_sort(descending):
 
 def test_partitions_of_different_types_are_refused():
     frames = [pd.DataFrame({"a": [1]}), pd.DataFrame({"a": [1.5]})]
-    with pytest.raises(TypeError, match="'a': int64 and float64"):
+    with pytest.raises(NotImplementedError, match="'a': int64 and float64"):
         _together(frames)
     # one without rows has no say
     assert _together([frames[0], frames[1][:0]])["a"].dtype == "int64"

@@ -70,6 +70,7 @@ class Step:
 
     ``role`` is "whole" for the node itself, "partial" for its first half on
     each partition and "merge" for the half that combines those.
+    ``ordered`` is True when something downstream sees the order of its rows.
     ``fallback`` says why a node that could not be split runs on one worker.
     """
 
@@ -78,6 +79,7 @@ class Step:
     placement: Placement
     role: Role = "whole"
     rows: int | None = None
+    ordered: bool = True
     fallback: str | None = None
 
     def describe(self) -> str:

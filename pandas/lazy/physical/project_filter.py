@@ -29,6 +29,7 @@ from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import Alias, FieldRef
 from pandas.lazy.physical.base import (
     ExecutionContext,
@@ -102,7 +103,10 @@ class PhysicalProject(PhysicalPlan):
 
     @property
     def supports_streaming(self) -> bool:
-        return self.input.supports_streaming
+        # a row index or an x - x.mean() needs all rows at once
+        return self.input.supports_streaming and all(
+            is_row_wise(e._ir) for e in self.exprs
+        )
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
         """
@@ -115,6 +119,9 @@ class PhysicalProject(PhysicalPlan):
         ArrayDict
             Projected batches from the input.
         """
+        if not self.supports_streaming:
+            yield self.execute(context)
+            return
         for batch in self.input.execute_batches(context):
             yield self._project_batch(batch, context)
 
@@ -297,7 +304,7 @@ class PhysicalFilter(PhysicalPlan):
 
     @property
     def supports_streaming(self) -> bool:
-        return self.input.supports_streaming
+        return self.input.supports_streaming and is_row_wise(self.predicate._ir)
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
         """
@@ -311,6 +318,9 @@ class PhysicalFilter(PhysicalPlan):
         ArrayDict
             Filtered batches from the input.
         """
+        if not self.supports_streaming:
+            yield self.execute(context)
+            return
         for batch in self.input.execute_batches(context):
             filtered = self._filter_batch(batch, context)
             # Skip empty batches

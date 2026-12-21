@@ -21,6 +21,7 @@ own rows between those points.
 | `planner.py` | The strategy of each logical node, from where its input's rows are. |
 | `plan.py` | Steps, exchanges, the cut into stages, the text and JSON output. |
 | `split.py` | A node as two ordinary logical plans: a first half per partition and a second half that merges. |
+| `positions.py` | A step over one partition's rows, with the columns that keep row order across partitions. |
 | `simulate.py` | Runs a plan in one process. Not used by `explain`. |
 
 Exchanges are `hash`, `range`, `broadcast`, `gather`, and `summary` (rows stay;
@@ -33,9 +34,30 @@ Rules an executor has to keep:
 - All hash exchanges of a query make the same number of partitions, and hash a
   canonical value, so that keys that compare equal across dtypes meet. The
   spilling join has such a hash (`backends/spill.py`).
-- An exchange marked "with row positions" has to restore eager's row order.
-  (partition number, position in the partition) is enough.
+- An exchange marked "with row positions" has to restore the engine's row
+  order. See the next section.
 - An input whose unmatched rows are in the result is never broadcast.
+
+## Row order
+
+The engine returns rows in a defined order (a join's left rows in order, a
+group where its first row is), and `first`, `head` and ties in a sort depend on
+it. Hashing rows to workers loses it. A step has position columns when all of
+these hold: something downstream sees its row order, its rows are on several
+workers, and the partitions are not runs of consecutive rows.
+
+- Positions are int64 columns compared one after the other. A scan's row gets
+  one, partition number and row number, the first time it is hashed.
+- A join's row has the left row's positions and then the right row's; a group
+  has its first row's; a concat puts the input's number in front.
+- Rows inside a partition are always in the order of their positions, so no
+  operator of the engine changed: they are extra columns in ordinary plans.
+  Rows are sorted by them only where an exchange brings partitions together.
+- A sort ends them: its output is in runs again.
+- **Cost:** 8 bytes a row for each input of a chain of joins, for as long as the
+  order is seen. How much that costs on a real network is not measured. A query
+  that ends in a sort without ties, or that is collected with
+  `order="relaxed"`, would not need them; the planner does not use either yet.
 
 ## Parts of a file
 
@@ -64,18 +86,24 @@ on whether any file has a null in it.
 Every result is either equal to the single-node engine's or refused with
 `NotImplementedError`. Refused so far:
 
-- a hash exchange whose row order is seen downstream ("with row positions");
 - the `summary` exchange (running totals, shifts, aggregates inside `select`);
 - CSV sources, `set_index` / `reset_index`, a range of a computed key, and an
-  in-memory frame concatenated with a file.
+  in-memory frame concatenated with a file;
+- the row order of an outer join (sorted by key) or of a time window over
+  hashed rows;
+- partitions whose types disagree: the type of a running total over missing
+  keys depends on the values, and a partition may have none.
 
 TPC-H at SF-0.1 in 24 row groups, on 1, 3 and 8 partitions, floats compared to
 1e-9:
 
-| Sizes | Equal | Refused (row positions) |
-|---|---|---|
-| The planner's thresholds | 18 | q3, q5, q10, q18 |
-| Nothing small enough to broadcast or to merge on one worker | 12 | q2, q3, q5, q10, q11, q14, q15, q17, q18, q20 |
+| Sizes | Equal |
+|---|---|
+| The planner's thresholds | 22 of 22 |
+| Nothing small enough to broadcast or to merge on one worker | 22 of 22 |
+
+`test_distributed_random.py` does the same for random queries of up to five
+steps over small files.
 
 ## The 22 TPC-H queries
 

@@ -10,7 +10,10 @@ workers than the plan says.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -25,27 +28,20 @@ from pandas.lazy.distributed.plan import (
     Exchange,
     Step,
 )
-from pandas.lazy.distributed.split import split_node
+from pandas.lazy.distributed.positions import (
+    Rows,
+    computed,
+    first_position,
+    position_names,
+)
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.parquet_pieces import find_pieces
 from pandas.lazy.plan import (
-    Aggregate,
-    AsofJoin,
-    Concat,
     CSVSource,
     DataFrameSource,
-    Distinct,
-    Filter,
-    GroupByHead,
-    Join,
-    Limit,
     ParquetSource,
-    Project,
     ResetIndex,
     SetIndex,
-    Sort,
-    TimeRolling,
-    TopK,
 )
 
 if TYPE_CHECKING:
@@ -53,18 +49,6 @@ if TYPE_CHECKING:
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.parquet_pieces import ParquetPieces
     from pandas.lazy.plan import LogicalPlan
-
-_ONE_INPUT = (
-    Aggregate,
-    Distinct,
-    Filter,
-    GroupByHead,
-    Limit,
-    Project,
-    Sort,
-    TimeRolling,
-    TopK,
-)
 
 
 def simulate(plan: DistributedPlan, n_partitions: int) -> DataFrame:
@@ -86,60 +70,67 @@ def simulate(plan: DistributedPlan, n_partitions: int) -> DataFrame:
     for stage in plan.stages:
         run.stage(stage.root)
     if plan.result is not None:
-        (result,) = run.exchanged(plan.result)
+        (result,) = run.exchanged(plan.result).frames
         return result
-    (result,) = run.outputs[id(plan.root)]
+    (result,) = run.outputs[id(plan.root)].frames
     return result
+
+
+@dataclass
+class _Frames:
+    """One frame per partition, and the columns that are row positions."""
+
+    frames: list[DataFrame]
+    positions: tuple[str, ...] = ()
+
+    def rows(self, partition: int) -> Rows:
+        return Rows(DataFrameSource(self.frames[partition]), self.positions)
 
 
 class _Run:
     def __init__(self, plan: DistributedPlan, n_partitions: int) -> None:
         self.n = n_partitions
         self.stage_roots = {id(stage.root) for stage in plan.stages}
-        # what each finished stage returned, one frame per partition
-        self.outputs: dict[int, list[DataFrame]] = {}
-        self._moved: dict[int, list[DataFrame]] = {}
+        # what each finished stage returned
+        self.outputs: dict[int, _Frames] = {}
+        self._moved: dict[int, _Frames] = {}
         self._pieces: dict[str, list[ParquetPieces]] = {}
 
     def stage(self, root: Step) -> None:
         """Run the stage that ends in ``root`` on each of its partitions."""
         frames = []
+        positions: tuple[str, ...] = ()
         for partition in range(self.n if root.placement.split else 1):
-            fragment = self._fragment(root, partition)
-            frames.append(_run_plan(fragment))
-        self.outputs[id(root)] = frames
+            rows = self._fragment(root, partition)
+            positions = rows.positions
+            frames.append(_run_plan(rows.plan))
+        self.outputs[id(root)] = _Frames(frames, positions)
 
     # -- a stage as a logical plan -----------------------------------------
 
-    def _fragment(self, step: Step, partition: int) -> LogicalPlan:
+    def _fragment(self, step: Step, partition: int) -> Rows:
         """The plan of ``step`` and the steps before it in its stage, reading
         this partition's share of what the stage reads."""
         node = step.node
         if isinstance(node, ParquetSource):
-            return node.part(self._parts(node)[partition])
+            return Rows(node.part(self._parts(node)[partition]))
         if isinstance(node, DataFrameSource):
-            return node
+            return Rows(node)
         if isinstance(node, CSVSource):
             raise NotImplementedError("a CSV file read in parts")
         if isinstance(node, (SetIndex, ResetIndex)):
             raise NotImplementedError("an index carried between workers")
         inputs = [self._input(step, item, partition) for item in step.inputs]
-        if step.role == "whole":
-            return _with_inputs(node, inputs)
-        halves = split_node(node)
-        assert halves is not None
-        (source,) = inputs
-        return (
-            halves.partial(source) if step.role == "partial" else halves.merge(source)
-        )
+        return computed(step, inputs, partition)
 
-    def _input(self, step: Step, item: Step | Exchange, partition: int) -> LogicalPlan:
+    def _input(self, step: Step, item: Step | Exchange, partition: int) -> Rows:
         if isinstance(item, Exchange):
-            return DataFrameSource(self.exchanged(item)[partition])
+            rows = self.exchanged(item).rows(partition)
+            return replace(rows, everywhere=not item.placement.split)
         if item.placement.split != step.placement.split:
             raise NotImplementedError("an input on one worker beside split ones")
         if id(item) in self.stage_roots:
-            return DataFrameSource(self.outputs[id(item)][partition])
+            return self.outputs[id(item)].rows(partition)
         return self._fragment(item, partition)
 
     def _parts(self, source: ParquetSource) -> list[ParquetPieces]:
@@ -150,31 +141,58 @@ class _Run:
 
     # -- exchanges ---------------------------------------------------------
 
-    def exchanged(self, exchange: Exchange) -> list[DataFrame]:
+    def exchanged(self, exchange: Exchange) -> _Frames:
         """What each partition receives."""
         if id(exchange) not in self._moved:
             self._moved[id(exchange)] = self._exchange(exchange)
         return self._moved[id(exchange)]
 
-    def _exchange(self, exchange: Exchange) -> list[DataFrame]:
-        frames = self.outputs[id(exchange.input)]
+    def _exchange(self, exchange: Exchange) -> _Frames:
         kind = exchange.kind
         if kind == "summary" or ROW_POSITION in exchange.keys:
             raise NotImplementedError("a summary passed between partitions")
-        # frames are put together in the order of their partitions, which is
-        # the row order when each is a run of consecutive rows
-        in_order = kind != "hash" and exchange.input.placement.in_order
-        if exchange.with_positions and not in_order:
-            raise NotImplementedError("rows that carry their positions")
-        if kind == "gather":
-            return [_together(frames)]
-        if kind == "broadcast":
-            return [_together(frames)] * self.n
-        if kind == "range":
-            key = exchange.keys[0]
-            return _by_range(_together(frames), key, exchange.descending[0], self.n)
-        shares = [_by_hash(frame, exchange.keys, self.n) for frame in frames]
-        return [_together(list(parts)) for parts in zip(*shares, strict=True)]
+        sent = self.outputs[id(exchange.input)]
+        if kind in ("gather", "broadcast"):
+            whole = _in_order(sent.frames, sent.positions)
+            whole = whole.drop(columns=list(sent.positions))
+            return _Frames([whole] * (self.n if kind == "broadcast" else 1))
+        if exchange.with_positions and not sent.positions:
+            sent = _numbered(sent.frames)
+        if kind == "hash":
+            shares = [_by_hash(frame, exchange.keys, self.n) for frame in sent.frames]
+        else:
+            # where the ranges end depends on all rows
+            cut = _range_worker(sent.frames, exchange, self.n)
+            shares = [
+                [frame[of_row == i] for i in range(self.n)]
+                for frame, of_row in zip(sent.frames, cut, strict=True)
+            ]
+        received = [
+            _in_order(list(parts), sent.positions)
+            for parts in zip(*shares, strict=True)
+        ]
+        return _Frames(received, sent.positions)
+
+
+def _numbered(frames: list[DataFrame]) -> _Frames:
+    """Partitions of consecutive rows with a position for each row."""
+    (name,) = names = position_names(1)
+    numbered = [
+        frame.assign(**{name: first_position(i) + np.arange(len(frame))})
+        for i, frame in enumerate(frames)
+    ]
+    return _Frames(numbered, names)
+
+
+def _in_order(frames: list[DataFrame], positions: tuple[str, ...]) -> DataFrame:
+    """The rows of ``frames`` by their positions, or one frame after the
+    other when they have none."""
+    whole = _together(frames)
+    if not positions:
+        return whole
+    # stable, for the rows that share a position: they are on one worker
+    order = np.lexsort([whole[name].to_numpy() for name in reversed(positions)])
+    return whole.take(order).reset_index(drop=True)
 
 
 def _run_plan(plan: LogicalPlan) -> DataFrame:
@@ -183,17 +201,6 @@ def _run_plan(plan: LogicalPlan) -> DataFrame:
     result = frame.collect(use_physical_planner=True, optimize=False)
     assert isinstance(result, pd.DataFrame)
     return result
-
-
-def _with_inputs(node: LogicalPlan, inputs: list[LogicalPlan]) -> LogicalPlan:
-    if isinstance(node, (Join, AsofJoin)):
-        left, right = inputs
-        return replace(node, left=left, right=right)
-    if isinstance(node, Concat):
-        return replace(node, inputs=tuple(inputs))
-    if not isinstance(node, _ONE_INPUT):
-        raise NotImplementedError(f"the inputs of {type(node).__name__}")
-    return replace(node, input=inputs[0])
 
 
 def _together(frames: list[DataFrame]) -> DataFrame:
@@ -210,8 +217,8 @@ def _together(frames: list[DataFrame]) -> DataFrame:
                 for name in first.index
                 if frame.dtypes[name] != first[name]
             ]
-            raise TypeError(
-                f"partitions disagree about the types of {', '.join(differ)}"
+            raise NotImplementedError(
+                f"partitions that disagree about the types of {', '.join(differ)}"
             )
     return pd.concat(filled, ignore_index=True)
 
@@ -229,15 +236,18 @@ def _by_hash(frame: DataFrame, keys: tuple[str, ...], n: int) -> list[DataFrame]
     return [frame[worker == i] for i in range(n)]
 
 
-def _by_range(frame: DataFrame, key: str, descending: bool, n: int) -> list[DataFrame]:
-    """The rows for each of ``n`` workers, in their order: the first ones of
-    the sort by ``key`` to the first worker. Rows with equal keys share a
-    worker, where the other keys of the sort order them."""
-    if key not in frame.columns:
+def _range_worker(
+    frames: list[DataFrame], exchange: Exchange, n: int
+) -> list[np.ndarray]:
+    """The worker of each row of each frame: the first rows of the sort go to
+    the first worker. Rows with equal first keys share a worker, where the
+    other keys of the sort order them."""
+    key, descending = exchange.keys[0], exchange.descending[0]
+    if key not in frames[0].columns:
         raise NotImplementedError("a range of a computed key")
-    codes, uniques = pd.factorize(frame[key])
+    codes, uniques = pd.factorize(_together(frames)[key])
     rank = pd.Series(uniques).rank(method="first", ascending=not descending)
     worker = (rank.to_numpy(dtype=np.float64) - 1) * n // max(len(uniques), 1)
     # missing keys sort last
     of_row = np.append(worker, n - 1)[codes]
-    return [frame[of_row == i] for i in range(n)]
+    return np.split(of_row, np.cumsum([len(frame) for frame in frames])[:-1])

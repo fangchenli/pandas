@@ -14,7 +14,10 @@ from dataclasses import (
     dataclass,
     replace,
 )
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    TypeAlias,
+)
 
 import numpy as np
 
@@ -74,12 +77,16 @@ _ONE = _PREFIX + "one__"
 _ROWS = _PREFIX + "rows__"
 
 
+_Half: TypeAlias = "Callable[[LogicalPlan, tuple[str, ...]], LogicalPlan]"
+
+
 @dataclass(frozen=True)
 class SplitNode:
-    """The two halves, each given its input."""
+    """The two halves, each given its input and the columns of it that are
+    row positions (``positions.py``), which its output has too."""
 
-    partial: Callable[[LogicalPlan], LogicalPlan]
-    merge: Callable[[LogicalPlan], LogicalPlan]
+    partial: _Half
+    merge: _Half
 
 
 def split_node(node: LogicalPlan) -> SplitNode | None:
@@ -87,26 +94,32 @@ def split_node(node: LogicalPlan) -> SplitNode | None:
     group (or of the input) at once."""
     if isinstance(node, Aggregate):
         return _split_aggregate(node)
-    if isinstance(node, (Distinct, GroupByHead, TopK)):
-        # its result over some of the rows has every row of those that its
-        # result over all of them needs
-        return SplitNode(
-            lambda source: replace(node, input=source),
-            lambda states: replace(node, input=states),
-        )
+    if isinstance(node, Distinct):
+        # equal rows have different positions
+        subset = node.subset or tuple(node.input.resolve_schema().names)
+        return _twice(replace(node, subset=subset))
+    if isinstance(node, (GroupByHead, TopK)):
+        return _twice(node)
     if isinstance(node, Limit) and node.offset < 0:
         # the last ``n`` rows are among the last ``n`` of each partition
-        return SplitNode(
-            lambda source: replace(node, input=source),
-            lambda states: replace(node, input=states),
-        )
+        return _twice(node)
     if isinstance(node, Limit):
-        first = replace(node, n=node.n + node.offset, offset=0)
-        return SplitNode(
-            lambda source: replace(first, input=source),
-            lambda states: replace(node, input=states),
-        )
+        return _twice(node, replace(node, n=node.n + node.offset, offset=0))
     return None
+
+
+def _twice(
+    node: Distinct | GroupByHead | Limit | TopK,
+    first: Distinct | GroupByHead | Limit | TopK | None = None,
+) -> SplitNode:
+    """``node`` (or ``first``) on each partition and ``node`` once more: the
+    result over some rows has all of them that the result over every row
+    needs. They keep their columns, positions included."""
+    partial = first if first is not None else node
+    return SplitNode(
+        lambda source, positions: replace(partial, input=source),
+        lambda states, positions: replace(node, input=states),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -295,23 +308,24 @@ def _split_aggregate(node: Aggregate) -> SplitNode | None:
         read |= get_referenced_columns(expr)
     kept = [name for name in schema.names if name in read]
 
-    def partial(source: LogicalPlan) -> LogicalPlan:
-        source = _with_columns(source, kept, states.inputs)
+    def partial(source: LogicalPlan, positions: tuple[str, ...]) -> LogicalPlan:
+        source = _with_columns(source, (*kept, *positions), states.inputs)
         aggregates = tuple(e.alias(name) for name, e in states.partial.items())
+        aggregates += _of_first_row(positions)
         result: LogicalPlan = Aggregate(source, node.group_by, aggregates)
         return result if keys else Filter(result, col(_ROWS) > 0)
 
-    def merge(source: LogicalPlan) -> LogicalPlan:
+    def merged(source: LogicalPlan, positions: tuple[str, ...]) -> Aggregate:
         for columns in states.derived:
             source = _with_columns(source, source.resolve_schema().names, columns)
         by = tuple(map(col, keys))
         aggregates = tuple(e.alias(name) for name, e in states.merged.items())
-        return Aggregate(source, by, aggregates)
+        return Aggregate(source, by, aggregates + _of_first_row(positions))
 
     # a value computed in float64 goes back to the type the node has. That is
     # decided by the planned types: the smallest of no integers is a NaN in
     # the states, and stays one
-    planned = merge(partial(node.input)).resolve_schema()
+    planned = merged(partial(node.input, ()), ()).resolve_schema()
     out = node.resolve_schema()
     exprs = [col(key) for key in keys]
     for name, value in finals:
@@ -319,4 +333,14 @@ def _split_aggregate(node: Aggregate) -> SplitNode | None:
         if infer_expr_dtype(value._ir, planned).to_pandas_dtype() != wanted:
             value = value.cast(wanted)
         exprs.append(value.alias(name))
-    return SplitNode(partial, lambda states: Project(merge(states), tuple(exprs)))
+
+    def merge(source: LogicalPlan, positions: tuple[str, ...]) -> LogicalPlan:
+        return Project(merged(source, positions), (*exprs, *map(col, positions)))
+
+    return SplitNode(partial, merge)
+
+
+def _of_first_row(positions: tuple[str, ...]) -> tuple[Expr, ...]:
+    """A group's position: its first row's. Rows are in the order of their
+    positions within a partition."""
+    return tuple(col(name).first().alias(name) for name in positions)

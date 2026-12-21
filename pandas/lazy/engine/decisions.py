@@ -52,6 +52,7 @@ from pandas.lazy.physical import (
     PhysicalConcat,
     PhysicalDistinct,
     PhysicalFilter,
+    PhysicalFusedJoinAgg,
     PhysicalFusedPipeline,
     PhysicalHashAggregate,
     PhysicalHashJoin,
@@ -346,6 +347,11 @@ class DecisionLayer:
                     sink.node.restore_order = True
                 continue
             node = sink.node
+            if isinstance(node, PhysicalFusedJoinAgg):
+                node.order_free = _aggregate_hides_order(
+                    consumer_pipeline, sink, node.agg, order_relaxed
+                )
+                continue
             if not isinstance(node, PhysicalHashJoin):
                 continue
             if node.planned_acero:  # already planned via the other feeder
@@ -377,6 +383,24 @@ class DecisionLayer:
                     p.decisions.sink_decision = (
                         p.decisions.sink_decision or "join"
                     ) + f" -> acero ({reason})"
+
+
+def _aggregate_hides_order(
+    consumer_pipeline: dict[int, Pipeline],
+    sink: NodeSink,
+    node: PhysicalHashAggregate,
+    relaxed: bool,
+) -> bool:
+    """Whether nothing sees the order of the rows ``node`` (``sink``'s
+    aggregate) groups. Its values do not depend on it (unless one is
+    first/last), but group order is first appearance, so that has to be
+    unobservable downstream too."""
+    if not all(_expr_is_order_transparent(e._ir) for e in node.agg_exprs):
+        return False
+    if not node.group_by:
+        return True  # one row
+    keys = frozenset(extract_output_name(e) for e in node.group_by)
+    return output_order_unobservable(consumer_pipeline, sink, relaxed, keys)
 
 
 def output_order_unobservable(
@@ -421,20 +445,7 @@ def output_order_unobservable(
             names = frozenset(node.output_schema.names)
             return output_order_unobservable(consumer_pipeline, nxt, relaxed, names)
         if isinstance(node, PhysicalHashAggregate):
-            # Values do not depend on input order (unless an
-            # aggregate is first/last), but group order is first
-            # appearance, so the output order is unobservable only
-            # if it is unobservable downstream too.
-            if not all(_expr_is_order_transparent(e._ir) for e in node.agg_exprs):
-                return False
-            if not node.group_by:
-                return True  # one row
-            return output_order_unobservable(
-                consumer_pipeline,
-                nxt,
-                relaxed,
-                frozenset(extract_output_name(e) for e in node.group_by),
-            )
+            return _aggregate_hides_order(consumer_pipeline, nxt, node, relaxed)
         if isinstance(node, _ORDER_FREE_SINKS):
             if _sort_cannot_tie(node, keys):
                 return True
