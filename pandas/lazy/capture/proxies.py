@@ -14,6 +14,7 @@ import datetime
 import functools
 import inspect
 import operator
+import re
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -55,14 +56,12 @@ from pandas.lazy.expr import (
     when,
 )
 from pandas.lazy.ir import FieldRef
-from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
     import builtins
     from collections.abc import (
         Callable,
-        Iterable,
         Iterator,
     )
 
@@ -179,10 +178,27 @@ def _literal(value: object) -> Expr:
     return lit(value)
 
 
+def _count_dtype(dtype: Any) -> Any:
+    """How eager stores a count of rows of a column of type ``dtype``."""
+    if isinstance(dtype, ArrowDtype):
+        return ArrowDtype(pa.int64())
+    if isinstance(dtype, BaseMaskedDtype) or (
+        isinstance(dtype, StringDtype) and dtype.na_value is NA
+    ):
+        return Int64Dtype()
+    return np.dtype("int64")
+
+
 def _check_sort_kind(kind: object) -> None:
     """Every sort is stable here, whichever algorithm eager would use."""
     if kind not in ("quicksort", "mergesort", "heapsort", "stable"):
         raise Unsupported("an unknown kind of sort")
+
+
+def _may_miss(dtype: LazyDtype) -> bool:
+    """Whether a column may have missing values: a plan does not say for all."""
+    kind = getattr(dtype.numpy_dtype, "kind", "O")
+    return dtype.nullable or (kind in "mMO" and not dtype.is_string())
 
 
 def _number(dtype: LazyDtype, value: object) -> None:
@@ -190,16 +206,8 @@ def _number(dtype: LazyDtype, value: object) -> None:
         raise Unsupported("something that is not a number")
 
 
-def _plan_with(rows: Rows, exprs: Iterable[Expr]) -> LazyDataFrame:
-    """The plan of ``rows`` that has what ``exprs`` read: labels only if asked."""
-    labels = set(rows.index.columns)
-    if labels and any(get_referenced_columns(expr) & labels for expr in exprs):
-        return rows.labelled
-    return rows.plain
-
-
 def _dtype(rows: Rows, expr: Expr) -> LazyDtype:
-    plan = _plan_with(rows, [expr])
+    plan = rows.reading([expr])
     schema = Schema.from_exprs((expr.alias("value"),), plan.schema)
     return schema["value"]
 
@@ -326,6 +334,10 @@ class _Proxy:
         return wrap(self._session, result)
 
 
+def _bounds(key: slice) -> tuple[Any, Any]:
+    return key.start, key.stop
+
+
 class _Indexer:
     """``loc`` / ``iloc`` / ``at`` / ``iat``."""
 
@@ -346,6 +358,14 @@ class _Indexer:
             ):
                 out = owner._filter(rows)
                 return out if columns is None else out[columns]
+        if (
+            self._name == "iloc"
+            and isinstance(key, slice)
+            and key.step is None
+            and all(b is None or (type(b) is int and b >= 0) for b in _bounds(key))
+        ):
+            start, stop = key.start or 0, key.stop
+            return owner._slice(start, None if stop is None else max(stop - start, 0))
         owner._session._record(
             "fallback", f"{owner._kind}.{self._name}[]", "not captured"
         )
@@ -744,6 +764,25 @@ class CaptureFrame(_Proxy):
         return self._derived(lambda ldf: ldf.head(n), keeps_labels=True)
 
     @captured
+    def _slice(self, start: int, length: int | None) -> Any:
+        return self._derived(
+            lambda ldf: ldf.slice(start, length), keeps_labels=start == 0
+        )
+
+    @captured
+    def rename_axis(self, mapper: Any) -> Any:
+        rows, columns = self._plan()
+        if not _is_label(mapper):
+            raise Unsupported("a name that is not a label")
+        labelled, index = rows.with_labels()
+        if len(index.names) != 1:
+            raise Unsupported("an index of several levels")
+        index = RowIndex("columns", (mapper,), index.columns)
+        return CaptureFrame(
+            self._session, Rows(labelled, labelled, index), dict(columns)
+        )
+
+    @captured
     def tail(self, n: int = 5) -> Any:
         if not isinstance(n, int) or n < 0:
             raise Unsupported("a negative count")
@@ -760,7 +799,7 @@ class CaptureFrame(_Proxy):
     def _extreme(self, n: int, columns: object, *, descending: bool) -> CaptureFrame:
         rows, _ = self._plan()
         by = [self._stored(name) for name in _names(columns)]
-        if n < 0 or not all(rows.plain.schema[name].is_numeric() for name in by):
+        if n < 0 or not all(_dtype(rows, col(name)).is_numeric() for name in by):
             raise Unsupported("columns that are not numbers")
         return self._derived(lambda ldf: ldf.sort(*by, descending=descending).head(n))
 
@@ -827,7 +866,7 @@ class CaptureFrame(_Proxy):
         ]
         names_left = stored_names(left)
         exprs = [expr.alias(names_left[label]) for label, expr in left.items()]
-        out = rows.plain.select(*labels, *exprs)
+        out = rows.reading([*labels, *exprs]).select(*labels, *exprs)
         return CaptureFrame(
             self._session,
             Rows(out, out, index),
@@ -946,7 +985,7 @@ class CaptureFrame(_Proxy):
             if any(name != label for label, name in names.items()):
                 raise Unsupported("column labels that are not strings")
             exprs = [expr.alias(names[label]) for label, expr in columns.items()]
-            frames.append(rows.plain.select(*exprs))
+            frames.append(rows.reading(exprs).select(*exprs))
         if not all(
             name in frame.columns
             for frame, side in zip(frames, ("left_on", "right_on"), strict=True)
@@ -1188,10 +1227,38 @@ class CaptureSeries(_Proxy):
 
     @captured
     def isin(self, values: Any) -> Any:
+        if isinstance(values, (CaptureSeries, Series, Index, np.ndarray)):
+            return self._is_among(values)
         items = list(values) if isinstance(values, (list, tuple, set)) else None
         if items is None or not all(_fits(self._dtype(), item) for item in items):
             raise Unsupported("values that are not a list of the column's type")
         return self._with(self._plan()[1].isin(items), self.name)
+
+    def _is_among(self, values: Any) -> CaptureSeries:
+        """Membership in the values of another column or array."""
+        rows, expr = self._plan()
+        if not isinstance(values, CaptureSeries) or values._rows is None:
+            if getattr(values, "ndim", 1) != 1:
+                raise Unsupported("values that are not one column")
+            column = Series(unwrap(values)).to_frame("value").reset_index(drop=True)
+            values = CaptureFrame(self._session, eager=column)["value"]
+        source, value = values._plan()
+        dtypes = self._dtype(), values._dtype()
+        if dtypes[0].to_pandas_dtype() != dtypes[1].to_pandas_dtype():
+            raise Unsupported("values of another type")
+        masked = isinstance(dtypes[0].to_pandas_dtype(), BaseMaskedDtype)
+        if not masked and all(_may_miss(dtype) for dtype in dtypes):
+            # They match each other in eager, except in masked columns, and in
+            # no join. Whether there are any takes a query.
+            self._session._record("run", "Series.isin", "missing values among them?")
+            if source.aggregate([value.is_null().any()])[0]:
+                raise Unsupported("missing values among the values")
+        plan = source.reading([value]).select(value.alias("value"))
+        if _may_miss(dtypes[1]):
+            # a left join, unlike a semi join, pairs missing keys
+            plan = plan.filter(col("value").is_not_null())
+        test = rows.member(expr, plan)
+        return self._with(test.cast("boolean") if masked else test, self.name)
 
     @captured
     def between(self, left: Any, right: Any, inclusive: str = "both") -> Any:
@@ -1349,6 +1416,14 @@ class CaptureSeries(_Proxy):
         return self._through("tail", n)
 
     @captured
+    def _slice(self, start: int, length: int | None) -> Any:
+        return self._through("_slice", start, length)
+
+    @captured
+    def rename_axis(self, mapper: Any) -> Any:
+        return self._through("rename_axis", mapper)
+
+    @captured
     def sort_values(
         self, *, ascending: bool = True, kind: builtins.str = "stable"
     ) -> Any:
@@ -1383,13 +1458,13 @@ class CaptureSeries(_Proxy):
             raise Unsupported("a categorical")
         index = RowIndex.of([self.name])
         key = index.columns[0]
-        counts = (
-            rows.plain.select(expr.alias(key))
-            .filter(col(key).is_not_null())
-            .group_by(key)
-            .agg(col(key).count().alias("count"))
-            .sort("count", descending=True)
-        )
+        # not a count of the key, which may be long text
+        keys = rows.reading([expr]).select(expr.alias(key), lit(1).alias("one"))
+        if _may_miss(keys.schema[key]):
+            keys = keys.filter(col(key).is_not_null())
+        counts = keys.group_by(key).agg(col("one").count().alias("count"))
+        count = col("count").cast(_count_dtype(self.dtype)).alias("count")
+        counts = counts.select(col(key), count).sort("count", descending=True)
         return CaptureSeries(
             self._session, "count", Rows(counts, counts, index), col("count")
         )
@@ -1488,15 +1563,21 @@ class _Accessor:
             dtype = series._dtype()
             if self._kind == "dt" and name in self._DT and dtype.is_datetime():
                 return series._with(getattr(series._expr.dt, name), series.name)
-            method = getattr(_StrMethods, name, None) if self._kind == "str" else None
-            if method is not None and dtype.is_string():
+            methods = _StrMethods if self._kind == "str" else _DtMethods
+            method = getattr(methods, name, None)
+            if method is not None and (
+                dtype.is_string()
+                if self._kind == "str"
+                else dtype.is_datetime()
+                and not isinstance(dtype.to_pandas_dtype(), DatetimeTZDtype)
+            ):
 
                 def call(*args: Any, **kwargs: Any) -> Any:
                     try:
                         inspect.signature(method).bind(series._expr, *args, **kwargs)
-                    except TypeError:
+                        expr = method(series._expr, *args, **kwargs)
+                    except (TypeError, Unsupported):
                         return self._eager(name)(*unwrap(args), **unwrap(kwargs))
-                    expr = method(series._expr, *args, **kwargs)
                     return series._with(expr, series.name)
 
                 return call
@@ -1512,7 +1593,35 @@ class _Accessor:
         return lambda *args, **kwargs: wrap(series._session, value(*args, **kwargs))
 
     def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, slice) and key.step is None and self._kind == "str":
+            return self.slice(key.start, key.stop)
         return self._eager("__getitem__")(key)
+
+
+class _DtMethods:
+    """The ``.dt`` methods that are captured, for times without a time zone."""
+
+    @staticmethod
+    def _unit(freq: object) -> str:
+        if not isinstance(freq, str) or not re.fullmatch(r"\d*(D|h|min|s)", freq):
+            raise Unsupported("a frequency that is not a fixed length of time")
+        return freq
+
+    @staticmethod
+    def floor(time: Expr, freq: Any) -> Expr:
+        return time.dt.floor(_DtMethods._unit(freq))
+
+    @staticmethod
+    def ceil(time: Expr, freq: Any) -> Expr:
+        return time.dt.ceil(_DtMethods._unit(freq))
+
+    @staticmethod
+    def round(time: Expr, freq: Any) -> Expr:
+        return time.dt.round(_DtMethods._unit(freq))
+
+    @staticmethod
+    def normalize(time: Expr) -> Expr:
+        return time.dt.normalize()
 
 
 class _StrMethods:
@@ -1665,16 +1774,12 @@ class CaptureGroupBy:
         values = {f"v{i}": columns[c] for i, (c, _) in enumerate(outputs.values())}
         for column, func in outputs.values():
             _reduce(rows, columns[column], func)
-        ldf = _plan_with(rows, self._keys.values()).select(
+        ldf = rows.reading(self._keys.values()).select(
             *(expr.alias(name) for name, expr in {**stored, **values}.items())
         )
         # eager leaves out rows with a missing key
         for name in stored:
-            # a plan does not say that a time or an object may be missing
-            kind = getattr(ldf.schema[name].numpy_dtype, "kind", "O")
-            may_miss = ldf.schema[name].nullable or (
-                kind in "mMO" and not ldf.schema[name].is_string()
-            )
+            may_miss = _may_miss(ldf.schema[name])
             if may_miss and not self._dropna:
                 raise Unsupported("dropna=False with keys that may be missing")
             if ldf.schema[name].nullable:
@@ -1698,13 +1803,7 @@ class CaptureGroupBy:
     def _size_dtype(self) -> Any:
         """How a count of rows is stored: as the one column it is asked of."""
         if self._one_column():
-            dtype = self._frame[self._selection].dtype
-            if isinstance(dtype, ArrowDtype):
-                return ArrowDtype(pa.int64())
-            if isinstance(dtype, StringDtype) and dtype.na_value is NA:
-                return Int64Dtype()
-            if isinstance(dtype, BaseMaskedDtype):
-                return Int64Dtype()
+            return _count_dtype(self._frame[self._selection].dtype)
         return np.dtype("int64")
 
     def _one_column(self) -> bool:
@@ -1749,11 +1848,10 @@ class CaptureGroupBy:
         try:
             if not self._as_index:
                 raise Unsupported("size with as_index=False")
-            # any key serves: rows with a missing key are not counted
             frame = CaptureFrame(
                 self._frame._session,
                 self._frame._rows,
-                {"value": next(iter(self._keys.values()))},
+                {"value": lit(1)},
             )
             grouped = CaptureGroupBy(
                 frame,

@@ -28,7 +28,9 @@ from dataclasses import (
     dataclass,
     fields,
 )
+import functools
 import itertools
+import operator
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -49,8 +51,16 @@ from pandas import (
 )
 
 from pandas.lazy.backends.convert import LazyFallbackWarning
-from pandas.lazy.expr import col
-from pandas.lazy.ir import FieldRef
+from pandas.lazy.expr import (
+    Expr,
+    col,
+    lit,
+)
+from pandas.lazy.ir import (
+    Call,
+    Cast,
+    FieldRef,
+)
 from pandas.lazy.optimize import (
     Optimizer,
     ProjectionPruning,
@@ -71,10 +81,11 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
+    from pandas.lazy.ir import IRNode
 
 INDEX_PREFIX = "__capture_index_"
+_MEMBER_PREFIX = "__capture_member_"
 _SLOT = "_capture_slot"
 
 
@@ -116,6 +127,12 @@ class RowIndex:
 
 
 RANGE = RowIndex("range")
+
+
+def _conjuncts(ir: IRNode) -> list[IRNode]:
+    if isinstance(ir, Call) and ir.function == "and_":
+        return [part for arg in ir.args for part in _conjuncts(arg)]
+    return [ir]
 
 
 def stored_names(labels: Iterable[Hashable]) -> dict[Hashable, str]:
@@ -186,6 +203,8 @@ class Rows:
         # the rows these were filtered from, and the filter: enough to count them
         self._filtered: tuple[LazyDataFrame, Expr] | None = None
         self._numbered: LazyDataFrame | None = None
+        # tests of membership in other rows' values: flag -> (key, values)
+        self._members: dict[str, tuple[Expr, LazyDataFrame]] = {}
         if given is None:  # a source's columns are there already
             _mark(plain)
             if not callable(labelled):
@@ -203,7 +222,7 @@ class Rows:
 
     def _with_added(self, ldf: LazyDataFrame) -> LazyDataFrame:
         for expr in self._added:
-            ldf = ldf.with_columns(expr)
+            ldf = self._with_flags(ldf, [expr]).with_columns(expr)
         _mark(ldf)
         return ldf
 
@@ -255,16 +274,96 @@ class Rows:
             stored = f"{name.strip('_')}__v{n}"
         shared = self._one_plan
         added = expr.alias(stored)
-        self.plain = self.plain.with_columns(added)
+        self.plain = self._with_flags(self.plain, [added]).with_columns(added)
         _mark(self.plain)
         if shared:
             self._labelled = self.plain
         elif not callable(self._labelled):
-            self._labelled = self._labelled.with_columns(added)
+            labelled = self._with_flags(self._labelled, [added])
+            self._labelled = labelled.with_columns(added)
             _mark(self._labelled)
         self._added.append(added)
         self._numbered = None
         return stored
+
+    def member(self, key: Expr, values: LazyDataFrame) -> Expr:
+        """Whether ``key`` is among the values of a one-column plan.
+
+        No plan has this as an expression. A filter on it is a semi or anti
+        join (see ``filter``), any other use a left join that adds a flag.
+        """
+        flag = f"{_MEMBER_PREFIX}{len(self._members)}"
+        self._members[flag] = key, values
+        return col(flag).is_not_null()
+
+    def _flag(self, ir: IRNode) -> str | None:
+        """The flag ``ir`` tests, if it is an expression of ``member``."""
+        if isinstance(ir, Cast):  # to another storage of true and false
+            ir = ir.arg
+        if isinstance(ir, Call) and ir.function == "is_not_null":
+            (arg,) = ir.args
+            if isinstance(arg, FieldRef) and arg.name in self._members:
+                return arg.name
+        return None
+
+    def _with_flags(self, ldf: LazyDataFrame, exprs: Iterable[Expr]) -> LazyDataFrame:
+        """``ldf`` with the flags of ``member`` that ``exprs`` read."""
+        if not self._members:
+            return ldf
+        read = set().union(*(get_referenced_columns(expr) for expr in exprs))
+        for flag in self._members.keys() & read - set(ldf.columns):
+            key, (values, name) = self._members[flag][0], self._values(flag)
+            ldf, on = self._key_column(ldf, flag, key)
+            unique = values.distinct().with_columns(lit(1).alias(flag))
+            columns = [col(c) for c in ldf.columns]
+            ldf = ldf.join(unique, left_on=on, right_on=name, how="left")
+            ldf = ldf.select(*columns, col(flag))
+        return ldf
+
+    def _values(self, flag: str) -> tuple[LazyDataFrame, str]:
+        values = self._members[flag][1]
+        name = f"{flag}_value"
+        return values.select(col(values.columns[0]).alias(name)), name
+
+    @staticmethod
+    def _key_column(
+        ldf: LazyDataFrame, flag: str, key: Expr
+    ) -> tuple[LazyDataFrame, str]:
+        if isinstance(key._ir, FieldRef):
+            return ldf, key._ir.name
+        name = f"{flag}_key"
+        return ldf.with_columns(key.alias(name)), name
+
+    def _filtered_by(self, ldf: LazyDataFrame, mask: Expr) -> LazyDataFrame:
+        """``ldf`` filtered, by joins where the mask tests membership."""
+        joins: list[tuple[str, Literal["semi", "anti"]]] = []
+        rest: list[Expr] = []
+        for ir in _conjuncts(mask._ir):
+            inverted = isinstance(ir, Call) and ir.function == "invert"
+            flag = self._flag(ir.args[0] if inverted else ir)  # type: ignore[attr-defined]
+            if flag is None:
+                rest.append(Expr(ir))
+            else:
+                joins.append((flag, "anti" if inverted else "semi"))
+        if rest:
+            other = functools.reduce(operator.and_, rest)
+            ldf = self._with_flags(ldf, [other]).filter(other)
+        for flag, how in joins:
+            ldf, on = self._key_column(ldf, flag, self._members[flag][0])
+            values, name = self._values(flag)
+            ldf = ldf.join(values, left_on=on, right_on=name, how=how)  # type: ignore[arg-type]
+        return ldf
+
+    def reading(self, exprs: Iterable[Expr]) -> LazyDataFrame:
+        """A plan of these rows with all that ``exprs`` read.
+
+        It has the labels only if one of them does.
+        """
+        exprs = list(exprs)
+        labels = set(self.index.columns)
+        if labels and any(get_referenced_columns(expr) & labels for expr in exprs):
+            return self._with_flags(self.labelled, exprs)
+        return self._with_flags(self.plain, exprs)
 
     # --- row operations ---
 
@@ -285,23 +384,26 @@ class Rows:
         exprs = [expr.alias(names[label]) for label, expr in columns.items()]
         new = {label: col(name) for label, name in names.items()}
         if self.index.kind == "range" and keeps_labels:
-            return Rows.unlabelled(op(self.plain).select(*exprs)), new
+            plain = self._with_flags(self.plain, exprs)
+            return Rows.unlabelled(op(plain).select(*exprs)), new
         index = self._labels_index()
         labels = [col(name) for name in index.columns]
 
         def with_labels() -> LazyDataFrame:
-            return op(self.with_labels()[0]).select(*labels, *exprs)
+            labelled = self._with_flags(self.with_labels()[0], exprs)
+            return op(labelled).select(*labels, *exprs)
 
         if by_label or (self.index.kind == "columns" and self._one_plan):
             one = with_labels()
             return Rows(one, one, index), new
-        return Rows(op(self.plain).select(*exprs), with_labels, index), new
+        plain = self._with_flags(self.plain, exprs)
+        return Rows(op(plain).select(*exprs), with_labels, index), new
 
     def filter(
         self, columns: dict[Hashable, Expr], mask: Expr
     ) -> tuple[Rows, dict[Hashable, Expr]]:
-        out, new = self.derive(columns, lambda ldf: ldf.filter(mask))
-        out._filtered = (self.plain, mask)
+        out, new = self.derive(columns, lambda ldf: self._filtered_by(ldf, mask))
+        out._filtered = (self._with_flags(self.plain, [mask]), mask)
         return out, new
 
     def _labels_index(self) -> RowIndex:
@@ -336,7 +438,8 @@ class Rows:
         exprs = [
             expr.alias(name) for name, expr in zip(names, columns.values(), strict=True)
         ]
-        query = self.labelled.select(*(col(name) for name in labels), *exprs)
+        query = self._with_flags(self.labelled, exprs)
+        query = query.select(*(col(name) for name in labels), *exprs)
         out = run(query)
         self._keep(dict(zip(names, columns.values(), strict=True)), labels, out)
         if self.given is not None:
@@ -378,7 +481,7 @@ class Rows:
     def aggregate(self, exprs: list[Expr]) -> list[object]:
         """One value per expression, computed over the rows."""
         named = [expr.alias(f"out{i}") for i, expr in enumerate(exprs)]
-        out = run(self.plain.agg(*named))
+        out = run(self.reading(exprs).agg(*named))
         return [out[name].iloc[0] for name in out.columns]
 
     def count(self) -> int:

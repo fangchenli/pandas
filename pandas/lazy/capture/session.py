@@ -120,7 +120,7 @@ class CapturedPandas:
                 if any(name != label for label, name in names.items()):
                     raise Unsupported("column labels that are not strings")
                 exprs = [expr.alias(names[label]) for label, expr in columns.items()]
-                plans.append(rows.plain.select(*exprs))
+                plans.append(rows.reading(exprs).select(*exprs))
             if any(
                 list(plan.columns) != list(plans[0].columns)
                 or plan.schema.fields != plans[0].schema.fields
@@ -139,9 +139,19 @@ class CapturedPandas:
         )
 
 
+def _captured(session: Capture, value: Any) -> Any:
+    if type(value) in (list, tuple):
+        return type(value)(_captured(session, item) for item in value)
+    if type(value) is dict:
+        return {key: _captured(session, item) for key, item in value.items()}
+    return wrap(session, value)
+
+
 def capture(func: Callable[..., Any]) -> Callable[..., Any]:
     """
     Decorator: run ``func`` with its DataFrame arguments captured.
+
+    That includes DataFrames in a dict, list or tuple, such as named tables.
 
     The result is an ordinary DataFrame, Series or scalar. The ``Capture`` of
     the last call is left on ``func.last_capture``.
@@ -160,8 +170,8 @@ def capture(func: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         session = Capture()
         wrapper.last_capture = session  # type: ignore[attr-defined]
-        args = tuple(wrap(session, arg) for arg in args)
-        kwargs = {name: wrap(session, arg) for name, arg in kwargs.items()}
+        args = tuple(_captured(session, arg) for arg in args)
+        kwargs = {name: _captured(session, arg) for name, arg in kwargs.items()}
         return unwrap(func(*args, **kwargs))
 
     return wrapper

@@ -134,6 +134,14 @@ def _having(df, other):
 
 
 # name -> program; each must run on plans alone
+def _membership_columns(df, other):
+    known = df["k"].isin(other["k"])
+    df["known"] = known
+    df["twice"] = known & (df["w"] > 0)
+    kept = df[~known]
+    return kept.assign(n=kept["k"].isin(kept["k"].head(3)))
+
+
 def _integer_labels(df):
     df.columns = [0, 1, 2, 3, 4]
     return df[df[0] > 1].groupby(0)[3].max().reset_index()
@@ -216,6 +224,47 @@ PLANNED = {
     "mask made before a column": _mask_made_before_a_column,
     "caller keeps its frame": _caller_keeps_its_frame,
     "group then change": _group_then_change,
+    "isin column": lambda df, other: df[df["k"].isin(other["k"])],
+    "not in column": lambda df, other: df[~df["k"].isin(other["k"])],
+    "isin and more": lambda df, other: (
+        df[(df["v"] > 0) & ~df["k"].isin(other["k"]) & (df["w"] > -30)]
+        .sort_values(["w", "t"])
+        .reset_index(drop=True)
+    ),
+    "isin or more": lambda df, other: df[(df["w"] > 20) | df["k"].isin(other["k"])],
+    "isin filtered values": lambda df, other: df.loc[
+        df["k"].isin(df.loc[df["w"] > 30, "k"]), ["w", "k"]
+    ],
+    "isin twice": lambda df, other: df[
+        df["k"].isin(other["k"]) & df["k"].isin(df["k"].head(9))
+    ]["v"],
+    "isin computed": lambda df, other: df[(df["k"] + 1).isin(other["k"])],
+    "isin as a column": lambda df, other: _membership_columns(df, other),
+    "isin as a key": lambda df, other: (
+        df.assign(m=df["k"].isin(other["k"])).groupby("m")["w"].sum()
+    ),
+    "group of filtered isin": lambda df, other: (
+        df[df["k"].isin(other["k"])].groupby("k")["v"].mean()
+    ),
+    "row slice": lambda df, other: df[df["w"] > 0].iloc[2:5],
+    "first rows": lambda df, other: df.iloc[:4]["w"],
+    "rows from": lambda df, other: df["w"].iloc[3:],
+    "empty slice": lambda df, other: df.iloc[5:2],
+    "slice of top": lambda df, other: df.sort_values(["w", "t"], ascending=False).iloc[
+        2:6
+    ],
+    "floor": lambda df, other: df["t"].dt.floor("2D"),
+    "group by floor": lambda df, other: (
+        df.groupby(df["t"].dt.floor("7D").rename("week")).size().reset_index(name="n")
+    ),
+    "text slice": lambda df, other: df["g"].str[:1],
+    "count table": lambda df, other: (
+        df["k"]
+        .value_counts()
+        .rename_axis("key")
+        .reset_index(name="n")
+        .sort_values(["n", "key"])
+    ),
     # lazy's types: a column that could get missing values is float
     "merge outer": lambda df, other: df[["k", "v"]].merge(other, how="outer"),
     "merge right": lambda df, other: df[["k", "v"]].merge(other, on="k", how="right"),
@@ -261,7 +310,7 @@ MIXED = {
     "apply": lambda df, other: df.assign(a=df["w"].apply(lambda x: x + 1)),
     "other rows": lambda df, other: df.assign(z=other["k"]),
     "array column": lambda df, other: df.assign(z=np.arange(len(df)))[["z", "k"]],
-    "iloc": lambda df, other: df.iloc[2:5],
+    "iloc": lambda df, other: df.iloc[[2, 1]] if len(df) else df.iloc[-1:],
     "ufunc": lambda df, other: np.sqrt(df["w"].abs()),
     "inplace": lambda df, other: _inplace(df),
     "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.max()),
@@ -363,6 +412,54 @@ def test_reductions(frames, func):
     else:
         tm.assert_almost_equal(got, expected)
     assert session.fallbacks == []
+
+
+@pytest.mark.parametrize("dtype", ["float64", "Float64", "double[pyarrow]", "str"])
+@pytest.mark.parametrize("values", [[1.0, 3.0, 3.0], [None, 1.0], [None], []])
+def test_isin_with_missing_values(dtype, values):
+    a = pd.Series([1.0, None, 2.0, 1.0, 3.0]).astype(dtype)
+    df = pd.DataFrame({"a": a, "b": range(5)})
+    other = pd.DataFrame({"a": pd.Series(values, dtype="float64").astype(dtype)})
+
+    def program(df, other):
+        known = df["a"].isin(other["a"])
+        return df[known], df[~known], df[known | (df["b"] == 0)], known, known.sum()
+
+    got, session = _run(program, df, other)
+    *expected, count = program(df, other)
+    for x, y in zip(got[:-1], expected, strict=True):
+        _assert_same(x, y)
+    assert got[-1] == count
+    # missing values match each other in eager, except in masked columns
+    assert bool(session.fallbacks) == (None in values and dtype != "Float64")
+
+
+def test_isin_with_an_array():
+    df = _frame("plain")
+
+    def program(df, _):
+        return df[df["k"].isin(df.loc[df["w"] > 40, "k"].unique())]
+
+    got, session = _run(program, df, None)
+    tm.assert_frame_equal(got, program(df, None))
+    assert session.fallbacks == ["Series.unique"]
+
+
+def test_a_membership_test_leaves_the_plan_of_its_frame_alone():
+    session, cap = _captured(_frame("plain"))
+    cap["k"].isin(cap["k"].head(3))
+    assert "Join" not in cap._rows.plain.explain()
+
+
+def test_tables_in_a_dict_are_captured():
+    tables = {"a": _frame("plain"), "b": [_frame("missing")]}
+
+    def program(t):
+        return t["a"].merge(t["b"][0], on="k")["w_x"].sum()
+
+    captured = capture(program)
+    assert captured(tables) == program(tables)
+    assert captured.last_capture.fallbacks == []
 
 
 @pytest.mark.parametrize("sort", [True, False])
