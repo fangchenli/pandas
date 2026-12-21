@@ -139,7 +139,7 @@ joins. The enumeration is the easy part; cardinality is the real work.
 | Category | Standing | Driver |
 |----------|----------|--------|
 | string | **2.38x avg — wins** (`str.lower` 5.93x; re-measured June 2026) | pass-through fix + compute-bound morsel parallelism |
-| aggregation | **wins** (H2O group-by: 6/10 beat Polars, string-key sums up to ~7x, `corr` ~3x) | `groupby_prefers_arrow` routing (numeric + arrow-string → acero) + post-aggregation projection |
+| aggregation | **wins** (H2O group-by: 6/10 beat Polars, string-key sums up to ~7x, `corr` ~3x) | `PhysicalHashAggregate._can_use_arrow_groupby` routing (numeric + arrow-string → acero) + post-aggregation projection |
 | parquet scan | 0.88x avg — glob `head()` **wins 1.5x** | limit pushdown into scans + direct ParquetFile path + vectorized index |
 | join | **`pd.merge` path** (eager-correct, fastest — 5x over acero on this shape). H2O single joins 0.48–0.83x int-key (re-verified June 2026); the microbenchmark's *many-to-many* ~100M-row-result join is ~0.4x (result materialization, where Polars parallelizes); string-key/left joins lag — see H2O_BENCHMARK.md | `pd.merge` in-memory equi-join; acero/Grace fallbacks |
 | sort | string-key multi-sort **wins 1.09x at 10M**; numeric ~parity (0.91–0.97x at 10M); smaller sorts and full mixed sort gather-bound (0.4–0.8x) | radix argsort + radix lexsort (numeric & factorized string keys) + breaker copy-free output; string payload gather is the wall |
@@ -754,8 +754,9 @@ upstream; masked-`Float64` storage flag; chain build caps at scale.
   WORSE through an unexplained mechanism**: not the shared aggregate itself
   (52 ms standalone, strict==relaxed), not morsel-parallelism loss, not the
   Aggregate root (gating it changed nothing — the shared root is a Project).
-  Off via `physical._SUBPLAN_CACHE_ENABLED` until diagnosed; repro: toggle
-  the flag, q15 at SF-3 goes 112 → 399 ms.
+  Was off via `physical._SUBPLAN_CACHE_ENABLED` while this was diagnosed (q15
+  at SF-3 went 112 → 399 ms with it on). *The flag is gone: shared subplans
+  now always execute once (`PhysicalCachedSubplan`).*
   build caps at scale.
 - **P3 — Cardinality, then reorder default-on.** Exact NDV for small relations
   (dimensions are cheap to count exactly), HyperLogLog-class sketches for fact
@@ -938,7 +939,7 @@ grouped top-k (`GroupByHead`). Remaining, roughly by value:
   2026 and found to be a **memory-bandwidth wall on the `large_string`
   layout**, not a missing parallelization:
   - A custom parallel gather (validated in numba) scales only 3.3x (1→8
-    threads, 568→173 ms), tapering after 4. `_take_all_columns` already
+    threads, 568→173 ms), tapering after 4. `take_all_columns` already
     overlaps string columns across cores, so a per-column parallel kernel
     oversubscribes and doesn't cleanly win the multi-string-column case.
   - No free pyarrow threading: chunked input (313 ms) and `Table.take`
@@ -1001,7 +1002,7 @@ Newest first. Detail in the git log and the docs above.
   Polars; see `docs/BENCHMARK_SUITES.md`). It immediately exposed that
   integer-keyed aggregation ran the slow pandas NumPy path (q4 0.06x vs
   Polars). Fixed by routing numeric-keyed aggregation to acero
-  (`groupby_prefers_arrow`): **q4 226→19 ms (0.06x→0.68x), q5 0.76x→1.16x**.
+  (`PhysicalHashAggregate._can_use_arrow_groupby`): **q4 226→19 ms (0.06x→0.68x), q5 0.76x→1.16x**.
   A benchmark-methodology fix (warm-up before timing, vs the original 2-run
   convention) then showed the apparent string-key group-by gap was a pure
   measurement artifact — string keys are `str`-dtype/arrow-backed and already

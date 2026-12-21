@@ -16,6 +16,11 @@ from typing import Literal as TypingLiteral
 import numpy as np
 
 from pandas.lazy.backends import domain
+from pandas.lazy.backends.grouped import (
+    ELEMENT_INTERPOLATIONS,
+    bools_as_integers,
+    float32_as_float64,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -34,6 +39,7 @@ if TYPE_CHECKING:
         DataFrame,
         Series,
     )
+    from pandas._libs.missing import NAType
     from pandas._typing import DtypeObj
     from pandas.api.extensions import ExtensionArray
     from pandas.lazy.ir import (
@@ -705,11 +711,28 @@ def _first_valid(values: pd.Series, last: bool = False) -> Any:
     return valid.iloc[-1 if last else 0]
 
 
+def _accumulated(values: pd.Series, func: str) -> float | np.floating | NAType:
+    """The sum or mean of a column; of a float32 one, added up in float64
+    and rounded once (see ``float32_as_float64``)."""
+    import pandas as pd
+
+    wide = float32_as_float64(values)
+    result = getattr(wide, func)()
+    if wide is not values and str(values.dtype) != "float[pyarrow]":
+        return result if result is pd.NA else np.float32(result)
+    return result
+
+
 def _call_quantile(ev: Evaluator, node: Call, args: list[Any]) -> Any:
-    return args[0].quantile(
-        node.kwargs.get("q", 0.5),
-        interpolation=node.kwargs.get("interpolation", "linear"),
-    )
+    import pandas as pd
+
+    interpolation = node.kwargs.get("interpolation", "linear")
+    values = bools_as_integers(args[0])
+    result = values.quantile(node.kwargs.get("q", 0.5), interpolation=interpolation)
+    if values is not args[0] and interpolation in ELEMENT_INTERPOLATIONS:
+        # a boolean column: the value it holds there, not 0 / 1
+        return result if pd.isna(result) else bool(result)
+    return result
 
 
 def _call_cum_mean(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
@@ -902,8 +925,8 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "str_split": _call_str_split,
     "str_rsplit": _call_str_rsplit,
     # Aggregation operations
-    "sum": lambda ev, node, args: args[0].sum(),
-    "mean": lambda ev, node, args: args[0].mean(),
+    "sum": lambda ev, node, args: _accumulated(args[0], "sum"),
+    "mean": lambda ev, node, args: _accumulated(args[0], "mean"),
     "min": lambda ev, node, args: args[0].min(),
     "max": lambda ev, node, args: args[0].max(),
     "count": lambda ev, node, args: args[0].count(),

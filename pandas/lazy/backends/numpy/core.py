@@ -367,6 +367,9 @@ def numpy_sum(arr: np.ndarray) -> Any:
     ``bn.anynan`` probe short-circuits, so the check is cheap. Both branches
     equal ``np.nansum`` (0.0 for empty/all-NaN).
     """
+    if arr.dtype == np.float32:
+        # added up in float64 and rounded once: the float32 nearest the sum
+        return np.float32(np.nansum(arr, dtype=np.float64))
     if use_bottleneck() and arr.dtype.kind == "f":
         return bn.nansum(arr) if _has_nan(arr) else arr.sum()
     return np.nansum(arr)
@@ -375,6 +378,9 @@ def numpy_sum(arr: np.ndarray) -> Any:
 @register_kernel("mean", "numpy")
 def numpy_mean(arr: np.ndarray) -> Any:
     """Mean of array elements (ignoring NaN)."""
+    if arr.dtype == np.float32:
+        # as the sum: float64 accumulation, one rounding
+        return np.float32(np.nanmean(arr, dtype=np.float64))
     if use_bottleneck() and arr.dtype.kind == "f":
         return bn.nanmean(arr) if _has_nan(arr) else arr.mean()
     return np.nanmean(arr)

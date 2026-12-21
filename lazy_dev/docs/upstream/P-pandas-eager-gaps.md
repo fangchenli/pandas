@@ -44,6 +44,9 @@ NumPy 2.5.3.
 | P7 | An object column holding only strings comes back as `str` when it is a group key (`reset_index`) or the result of `groupby.min()`; `drop_duplicates` keeps object | value-dependent inference | 4 | none found; probably a consequence of string inference on `Index`. Ask before filing |
 | P10 | `Int64 + "z"` and `int64 + "z"` raise NumPy's `UFuncTypeError` (a `TypeError` subclass with a ufunc-loop message); `int64[pyarrow] + "z"` raises a pandas `TypeError` naming the dtype | error message | 4 | not searched |
 | P11 | `Series.rolling(...)` statistics of a masked or Arrow column come back as NumPy `float64` with `NaN`, dropping the storage (`Int64` / `double[pyarrow]` in, `float64` out) | result dtype | 3 | not searched; likely covered by the umbrella #66626. Search before filing |
+| P12 | `groupby.quantile` result dtype depends on storage and differs from `Series.quantile`: with `interpolation="lower"` a grouped NumPy `uint8` / `int16` column gives `int64` and a grouped NumPy `float32` gives `float64` (the whole-column call keeps the dtype); with "linear" a grouped `Float32` / `float[pyarrow]` stays float32 while NumPy gives `float64` | result dtype | 3 | not searched |
+| P13 | `quantile` of booleans: a NumPy `bool` column raises `TypeError` grouped and whole; `Series.quantile` of `boolean` / `bool[pyarrow]` raises, while the grouped call on the same columns answers (0 / 1) | missing implementation | 4 | not searched |
+| P14 | `groupby.sum` / `mean` (and `Series.sum`) of float32 accumulate in float32: against the exactly rounded result, 18 of 50 group sums and 26 of 50 group means of a 200K-row column were off in the last bits. Accumulating in float64 and rounding once costs nothing in the Cython kernels | precision | 4 | not searched; NumPy's pairwise float32 sum has the same character, so this may be judged intended |
 
 ### Output
 
@@ -182,5 +185,8 @@ The rules the engine follows where it does not mirror eager are in
 | P8 | Does **not** mirror: float64 in the column's storage on every storage |
 | P9 | Does **not** mirror: the mask is stored as the column is (`bool[pyarrow]`, `boolean`) |
 | P11 | Does **not** mirror: `Float64` / `double[pyarrow]`, missing for a short window |
+| P12 | Does **not** mirror: element interpolations keep the column's dtype, the others give float64 in the column's storage |
+| P13 | Does **not** mirror: booleans count as 0 / 1 on every storage, grouped or not |
+| P14 | Does **not** mirror: adds in float64, rounds to float32 once |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

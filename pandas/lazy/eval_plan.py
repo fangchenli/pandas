@@ -19,6 +19,12 @@ import numpy as np
 
 from pandas._libs import lib
 from pandas.lazy.backends.convert import scalar_column
+from pandas.lazy.backends.grouped import (
+    NamedAggregates,
+    Quantiles,
+    grouped_in_pandas,
+    quantile_arguments,
+)
 from pandas.lazy.eval import Evaluator
 from pandas.lazy.ir import (
     Alias,
@@ -232,6 +238,7 @@ def _evaluate_aggregate(
     # Build aggregation spec: {input_col: [(pandas_func, output_name), ...]}
     agg_spec: dict[str, list[tuple[str | Callable[..., Any], str]]] = {}
     result_names: list[tuple[str, str]] = []  # (input_col, output_name)
+    quantiles: Quantiles = {}
 
     for expr in plan.agg_exprs:
         output_name = extract_output_name(expr)
@@ -266,6 +273,10 @@ def _evaluate_aggregate(
                 "product": "prod",
             }
 
+            if ir.function == "quantile":
+                quantiles[output_name] = (col_name, *quantile_arguments(ir))
+                result_names.append((col_name, output_name))
+                continue
             if ir.function not in func_map:
                 raise NotImplementedError(
                     f"Aggregation function not supported: {ir.function}"
@@ -289,18 +300,19 @@ def _evaluate_aggregate(
         else:
             raise ValueError(f"Expected aggregation expression, got: {ir}")
 
-    # Use pandas native groupby for efficient hash-based grouping
-    grouped = df.groupby(group_names, sort=False)
-
     # Use pandas named aggregation for clean output names
     # Format: output_name=(col, func)
-    named_agg = {}
+    named_agg: NamedAggregates = {}
     for col_name, aggs in agg_spec.items():
         for pandas_func, output_name in aggs:
             named_agg[output_name] = (col_name, pandas_func)
 
     # Perform the aggregation with named output columns
-    aggregated = grouped.agg(**named_agg)
+    planned = {
+        name: field.to_pandas_dtype()
+        for name, field in plan.resolve_schema().fields.items()
+    }
+    aggregated = grouped_in_pandas(df, group_names, named_agg, quantiles, planned)
     for name, field in plan.resolve_schema().fields.items():
         # any / all of an Arrow duration: pandas hands back a NumPy bool
         if (

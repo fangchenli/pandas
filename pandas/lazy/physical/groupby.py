@@ -23,6 +23,13 @@ from pandas.lazy.backends.convert import (
     selection_to_numpy,
     to_arrow,
 )
+from pandas.lazy.backends.grouped import (
+    NamedAggregates,
+    QuantileInterpolation,
+    Quantiles,
+    grouped_in_pandas,
+    quantile_arguments,
+)
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     AggSpec,
@@ -1875,6 +1882,7 @@ def _coded_grouped_arrays(
     as_counts = {j: results[j].astype(np.int64) for j in set(count_job.values())}
 
     sums: dict[str, np.ndarray] = {}
+    wide_sums: dict[str, np.ndarray] = {}
     counts: dict[str, np.ndarray] = {}
     for col, v in values.items():
         counts[col] = as_counts[count_job[col]]
@@ -1884,6 +1892,8 @@ def _coded_grouped_arrays(
         elif v.dtype.kind in "iu":
             total = _sum_in_eager_dtype(np.rint(total).astype(np.int64), v.dtype)
         else:
+            # the mean divides the float64 total: one rounding to float32
+            wide_sums[col] = total
             total = total.astype(v.dtype, copy=False)
         sums[col] = total
 
@@ -1916,7 +1926,12 @@ def _coded_grouped_arrays(
             arr = sums[in_col]
         else:  # mean
             with np.errstate(invalid="ignore", divide="ignore"):
-                arr = sums[in_col] / counts[in_col]
+                if in_col in wide_sums:
+                    arr = (wide_sums[in_col] / counts[in_col]).astype(
+                        sums[in_col].dtype, copy=False
+                    )
+                else:
+                    arr = sums[in_col] / counts[in_col]
         # shared buffers (NaN-free counts, a column summed twice) must not
         # become aliased output columns
         if id(arr) in used:
@@ -2492,7 +2507,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         as regular data columns, mimicking pandas groupby behavior.
         """
 
-        if self._agg_arguments():
+        if self._agg_arguments() or self._quantiles():
             # an argument the kernels do not take (``std(ddof=0)``): pandas
             # groups, with the argument
             if selection is not None:
@@ -2610,6 +2625,17 @@ class PhysicalHashAggregate(PhysicalPlan):
                 found[extract_output_name(expr)] = {"ddof": ddof}
         return found
 
+    def _quantiles(self) -> dict[str, tuple[float, QuantileInterpolation]]:
+        """Per quantile output, its ``(q, interpolation)``."""
+        found = {}
+        for expr in self.agg_exprs:
+            ir = expr._ir
+            if isinstance(ir, Alias):
+                ir = ir.arg
+            if isinstance(ir, Call) and ir.function == "quantile":
+                found[extract_output_name(expr)] = quantile_arguments(ir)
+        return found
+
     def _execute_pandas_groupby(
         self,
         input_arrays: ArrayDict,
@@ -2648,8 +2674,15 @@ class PhysicalHashAggregate(PhysicalPlan):
             {c: array_to_pandas(input_arrays[c], fields.get(c)) for c in needed},
             copy=False,
         )
-        named: dict[str, tuple[str, str | Callable[..., Any]]] = {}
+        named: NamedAggregates = {}
+        quantiles: Quantiles = {}
         for output_name, col_name, agg_func in agg_specs:
+            if agg_func == "quantile":
+                quantiles[output_name] = (
+                    col_name,
+                    *self._quantiles()[output_name],
+                )
+                continue
             func = _PANDAS_AGG_NAMES.get(agg_func)
             if func is None:
                 raise NotImplementedError(
@@ -2660,7 +2693,10 @@ class PhysicalHashAggregate(PhysicalPlan):
                 named[output_name] = (col_name, _with_arguments(func, arguments))
             else:
                 named[output_name] = (col_name, func)
-        grouped = df.groupby(group_cols, sort=False).agg(**named)
+        planned = {
+            name: field.to_pandas_dtype() for name, field in self.schema.fields.items()
+        }
+        grouped = grouped_in_pandas(df, group_cols, named, quantiles, planned)
 
         result: ArrayDict = {}
         index = grouped.index

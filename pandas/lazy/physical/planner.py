@@ -193,13 +193,7 @@ class PhysicalPlanner:
         # Common-subplan detection: LazyFrame reuse makes the logical plan a
         # DAG (preserved through optimization by PlanVisitor's visit memo);
         # shared non-source subtrees can be planned once and wrapped in an
-        # execute-once PhysicalCachedSubplan. DEFAULT-OFF pending diagnosis:
-        # the wrapper wins modestly where expected (q21 0.96x) but makes
-        # q15's *surrounding* graph ~3.5x slower through a mechanism not yet
-        # understood (probed and ruled out: the aggregate itself, the order
-        # contract, morsel-parallelism loss — inner runs through the full
-        # pipeline engine). See ROADMAP "common-subplan caching".
-        # shared subplans execute once (PhysicalCachedSubplan)
+        # execute-once PhysicalCachedSubplan.
         self._shared_ids = self._find_shared_subplans(logical_plan)
         self._shared_wrappers: dict[int, PhysicalCachedSubplan] = {}
 

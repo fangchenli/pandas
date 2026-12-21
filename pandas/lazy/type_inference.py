@@ -24,6 +24,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends import domain
+from pandas.lazy.backends.grouped import ELEMENT_INTERPOLATIONS
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -996,7 +997,9 @@ def _grouped_aggregate_dtype(node: Call, schema: Schema) -> LazyDtype | None:
         else ""
     )
     if node.function == "quantile" and kind and kind in "iubf":
-        # a float64 whatever the column's width
+        if node.kwargs.get("interpolation", "linear") in ELEMENT_INTERPOLATIONS:
+            return arg_dtype  # one of the column's own values
+        # interpolated: a float64 whatever the column's width
         return _in_storage("float64", pa.float64(), arg_dtype).with_nullable(True)
     if node.function == "median" and kind and kind in "iub":
         # the median of integers or booleans is a float
