@@ -47,6 +47,12 @@ concatenate as ChunkedArray, commit `596fee591c`.)
 
 ## Status
 
+Checked 2026-12-21: Issue 1 is AG1, a duplicate of apache/arrow #25822
+(still open, reopened, last activity 2026-11-20): add the repro there as a
+comment rather than filing. Issue 2 is AG2: no matching issue found (search
+`hash aggregate length_error abort string`), still unfiled. See
+`README.md` for the full backlog.
+
 - [ ] Synthesize standalone repro scripts (~2.5 GB strings each; runnable
       on a 16 GB machine)
 - [ ] File both against apache/arrow, linking GH-44336 (view-type kernel

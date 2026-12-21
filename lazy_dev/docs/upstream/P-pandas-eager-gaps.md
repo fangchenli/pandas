@@ -1,10 +1,14 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P10) and `apache/arrow` (A21, A22).
+projects:** `pandas-dev/pandas` (P1 to P21) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
-anywhere. Each item needs the README gates (latest release, `main`, a proper
+anywhere from this record (P2 and P3 are covered by the maintainer's own
+pandas PR #71106, opened separately).
+
+**Last checked 2026-12-21** (trackers, duplicates and the release re-run
+below). Each item needs the README gates (latest release, `main`, a proper
 duplicate search, human approval) before anything is filed.
 
 ## Where these came from
@@ -33,25 +37,27 @@ NumPy 2.5.3.
 
 | Id | Gap | Kind | Priority | Tracker (first pass, 2026-12-20) |
 |---|---|---|---|---|
-| P2 | `cumsum` / `cumprod` / `cummin` / `cummax` raise on `bool[pyarrow]`; NumPy `bool` and masked `boolean` work | missing implementation | **1** | none found |
-| P3 | `Series.std()` / `Series.median()` raise on `bool[pyarrow]`; `groupby.std()` / `groupby.median()` of the same column work, and so does masked `boolean` | Series vs groupby | **1** | none found |
-| P1 | `boolean & bool[pyarrow]` with a missing value raises `TypeError: boolean value of NA is ambiguous`; `bool[pyarrow] & boolean` works | operand order | **1** | related: #70685 (open), #61713 (closed). Check whether either covers the binary operator |
-| P4 | `groupby.any()` of `duration[pyarrow]` returns NumPy `bool`, every other Arrow column returns `bool[pyarrow]`; `groupby.any()` of a `string` column works while `Series.any()` raises | result dtype, Series vs groupby | 2 | none specific; umbrella #66626 "NumPy/object fallbacks in Arrow-backed arrays" (open) |
-| P9 | `isin` returns `boolean` for a masked column and NumPy `bool` for an Arrow column | result dtype | 3 | #52474 (closed) is about strictness, not the dtype |
-| P8 | `clip(2.5, 7.5)` of an integer column: NumPy gives float64, `Int64` and `int64[pyarrow]` raise `TypeError: Invalid value` | storage inconsistency | 3 | likely intended (#39584, no silent upcast); ask before filing |
-| P6 | `fillna` with a value of another type: NumPy and `str` columns silently become object, `Float64` raises `TypeError`, `double[pyarrow]` raises `ArrowInvalid`. `string.fillna(1)` also becomes object although the dtype is NA-backed | storage inconsistency | 3 | related #39584 (closed); none open for `fillna` |
+| P2 | `cumsum` / `cumprod` / `cummin` / `cummax` raise on `bool[pyarrow]`; NumPy `bool` and masked `boolean` work | missing implementation | — | **covered by OUR open PR #71106** "BUG: treat ArrowDtype boolean as numeric" (cumsum / cumprod as int64, cummin / cummax as bool). Do not file |
+| P3 | `Series.std()` / `Series.median()` raise on `bool[pyarrow]`; `groupby.std()` / `groupby.median()` of the same column work, and so does masked `boolean` | Series vs groupby | — | **covered by OUR open PR #71106** (median / std / var / sem / skew / kurt reduce booleans as int64). Do not file |
+| P1 | `boolean & bool[pyarrow]` with a missing value raises `TypeError: boolean value of NA is ambiguous`; `bool[pyarrow] & boolean` works | operand order | **1** | related: #70685 (open, `all`/`any(skipna=False)` on `bool[pyarrow]`), #61713 (closed). Neither covers the binary operator; second search (2026-12-21) found nothing else |
+| P4 | `groupby.any()` of `duration[pyarrow]` returns NumPy `bool`, every other Arrow column returns `bool[pyarrow]`; `groupby.any()` of a `string` column works while `Series.any()` raises | result dtype, Series vs groupby | 2 | none specific; fits OUR umbrella issue #66626 "NumPy/object fallbacks in Arrow-backed arrays" (open) |
+| P9 | `isin` returns `boolean` for a masked column and NumPy `bool` for an Arrow column | result dtype | 3 | #52474 (closed) is about strictness, not the dtype. Related open: #72356 (`bool[pyarrow]` isin matches truthy values), #53322 (Arrow isin vs `pc.is_in`) |
+| P8 | `clip(2.5, 7.5)` of an integer column: NumPy gives float64, `Int64` and `int64[pyarrow]` raise `TypeError: Invalid value` | storage inconsistency | 3 | likely intended (#39584, no silent upcast); related open #72504 (where/mask still upcast); ask before filing. **In the 3.1.2 release `int64[pyarrow]` silently truncates to `[2, 5, 7]`** (main raises) |
+| P6 | `fillna` with a value of another type: NumPy and `str` columns silently become object, `Float64` raises `TypeError`, `double[pyarrow]` raises `ArrowInvalid`. `string.fillna(1)` also becomes object although the dtype is NA-backed | storage inconsistency | 3 | related #39584 (closed), #72504 (open, where/mask); none open for `fillna` |
 | P5 | `diff` of int8 / int16 is float32, of int32 / int64 / uint8 / uint16 float64, of bool object | result dtype | — | **known: #45562 (open).** Do not file; add the unsigned case as a comment if it is not there |
 | P7 | An object column holding only strings comes back as `str` when it is a group key (`reset_index`) or the result of `groupby.min()`; `drop_duplicates` keeps object | value-dependent inference | 4 | none found; probably a consequence of string inference on `Index`. Ask before filing |
 | P10 | `Int64 + "z"` and `int64 + "z"` raise NumPy's `UFuncTypeError` (a `TypeError` subclass with a ufunc-loop message); `int64[pyarrow] + "z"` raises a pandas `TypeError` naming the dtype | error message | 4 | not searched |
-| P11 | `Series.rolling(...)` statistics of a masked or Arrow column come back as NumPy `float64` with `NaN`, dropping the storage (`Int64` / `double[pyarrow]` in, `float64` out) | result dtype | 3 | not searched; likely covered by the umbrella #66626. Search before filing |
-| P12 | `groupby.quantile` result dtype depends on storage and differs from `Series.quantile`: with `interpolation="lower"` a grouped NumPy `uint8` / `int16` column gives `int64` and a grouped NumPy `float32` gives `float64` (the whole-column call keeps the dtype); with "linear" a grouped `Float32` / `float[pyarrow]` stays float32 while NumPy gives `float64` | result dtype | 3 | not searched |
-| P13 | `quantile` of booleans: a NumPy `bool` column raises `TypeError` grouped and whole; `Series.quantile` of `boolean` / `bool[pyarrow]` raises, while the grouped call on the same columns answers (0 / 1) | missing implementation | 4 | not searched |
-| P14 | `groupby.sum` / `mean` (and `Series.sum`) of float32 accumulate in float32: against the exactly rounded result, 18 of 50 group sums and 26 of 50 group means of a 200K-row column were off in the last bits. Accumulating in float64 and rounding once costs nothing in the Cython kernels | precision | 4 | not searched; NumPy's pairwise float32 sum has the same character, so this may be judged intended |
-| P15 | Regex on `str` / `string[pyarrow]`: a pattern with `$` goes to the Python loop for the WHOLE column when any value contains a newline (`_needs_python_regex`), but RE2 and Python only differ on a value that ENDS in a newline | performance (results unchanged) | **2** | not searched |
-| P16 | Same check, by column instead of by row: for `$` and for `\w` / `\d` / `\b` the difference depends on the row (ends in a newline / not ASCII), yet one such value sends every row through Python | performance (results unchanged) | 3 | not searched |
-| P17 | `str.replace` of a pattern `^<head>.*$` runs RE2's capture search over the whole tail; capturing over the head only (Polars `MatchesToEnd`) gives the same result 2.6x faster | performance (results unchanged) | 3 | better in Arrow (A23); not searched |
-| P18 | Regex results depend on the string dtype: `ArrowDtype` strings get RE2 semantics (no check), `str` / `string[pyarrow]` get Python's; RE2-only failures raise `ArrowInvalid` on `ArrowDtype` only (`str.count("a(?=b)")`) | storage inconsistency | 3 | not searched; a behaviour change, discuss before filing |
-| P19 | (speculative) `\s`, `\d`, `\w` could stay on RE2 as Unicode classes (`\p{Nd}`, ...) instead of falling back to Python | performance | 4 | unverified: the classes must equal Python's exactly |
+| P11 | `Series.rolling(...)` statistics of a masked or Arrow column come back as NumPy `float64` with `NaN`, dropping the storage (`Int64` / `double[pyarrow]` in, `float64` out) | result dtype | — | **duplicate: #61144** (open, "rolling sum with pyarrow types results in float64"). Add the masked case there at most |
+| P12 | `groupby.quantile` result dtype depends on storage and differs from `Series.quantile`: with `interpolation="lower"` a grouped NumPy `uint8` / `int16` column gives `int64` and a grouped NumPy `float32` gives `float64` (the whole-column call keeps the dtype); with "linear" a grouped `Float32` / `float[pyarrow]` stays float32 while NumPy gives `float64` | result dtype | 3 | searched 2026-12-21, none found |
+| P13 | `quantile` of booleans: a NumPy `bool` column raises `TypeError` grouped and whole; `Series.quantile` of `boolean` / `bool[pyarrow]` raises, while the grouped call on the same columns answers (0 / 1) | missing implementation | 4 | searched 2026-12-21, none found. OUR PR #71106 makes `bool[pyarrow]` Series.quantile raise `TypeError` (as NumPy bool) instead of leaking `ArrowNotImplementedError`; the grouped call still answers |
+| P14 | `groupby.sum` / `mean` (and `Series.sum`) of float32 accumulate in float32: against the exactly rounded result, 18 of 50 group sums and 26 of 50 group means of a 200K-row column were off in the last bits. Accumulating in float64 and rounding once costs nothing in the Cython kernels | precision | 4 | searched 2026-12-21, none found; NumPy's pairwise float32 sum has the same character, so this may be judged intended |
+| P15 | Regex on `str` / `string[pyarrow]`: a pattern with `$` goes to the Python loop for the WHOLE column when any value contains a newline (`_needs_python_regex`), but RE2 and Python only differ on a value that ENDS in a newline | performance (results unchanged) | **2** | belongs under #63683 (open, "differences in regex operations because of engine"); no issue on the newline check itself |
+| P16 | Same check, by column instead of by row: for `$` and for `\w` / `\d` / `\b` the difference depends on the row (ends in a newline / not ASCII), yet one such value sends every row through Python | performance (results unchanged) | 3 | under #63683; #70773 added the non-ASCII fallback, #70991 (closed) the `\s` one |
+| P17 | `str.replace` of a pattern `^<head>.*$` runs RE2's capture search over the whole tail; capturing over the head only (Polars `MatchesToEnd`) gives the same result 2.6x faster | performance (results unchanged) | 3 | better in Arrow (A23); searched 2026-12-21, none found |
+| P18 | Regex results depend on the string dtype: `ArrowDtype` strings get RE2 semantics (no check), `str` / `string[pyarrow]` get Python's; RE2-only failures raise `ArrowInvalid` on `ArrowDtype` only (`str.count("a(?=b)")`) | storage inconsistency | 3 | **under #63683** (open), which already discusses Python vs RE2 by dtype; comment there, do not file |
+| P19 | (speculative) `\s`, `\d`, `\w` could stay on RE2 as Unicode classes (`\p{Nd}`, ...) instead of falling back to Python | performance | 4 | unverified: the classes must equal Python's exactly. #70991 (closed) chose Python for `\s` because RE2's `\s` misses `\v` and `\x1c`-`\x1f` |
+| P20 | Result types follow the data: a left join's right-side NumPy `int64` column stays `int64` when every row matched and becomes `float64` when one did not (`bool` stays `bool` or becomes object); `concat` of two integer categoricals with different categories is `int64`, or `float64` when one holds a missing value | value-dependent inference | 4 | long-standing design (#15332 "type conversions on merges", closed); record only |
+| P21 | Error class of an unsupported aggregate: grouped `std` of an object column of strings raises `ValueError: could not convert string to float`, `Series.std` of it `TypeError`, grouped `std` of `str` `TypeError` | error class | 4 | fits #59580 (open, "consistent error messages for unsupported reduction operations") |
 
 ### Output
 
@@ -110,9 +116,34 @@ NumPy 2.5.3.
   string: [True, False] dtype=bool
 ```
 
+### Re-run on the releases, 2026-12-21
+
+pandas 3.1.2, pyarrow 27.0.0 (released that day), NumPy 2.5.5, plain venv,
+same script. Every item above reproduces, with these differences from the
+`main` output:
+
+- **P8:** `int64[pyarrow].clip(2.5, 7.5)` gives `[2, 5, 7]` (`int64[pyarrow]`)
+  in 3.1.2: the bounds are truncated silently. `main` raises `TypeError`, so
+  this is fixed for the next release (the fixing PR was not identified).
+- **P9:** `int64[pyarrow].isin([...])` raises `ArrowTypeError: Expected bytes,
+  got a 'int' object` in 3.1.2; fixed on `main` by #70300.
+- P2, P3, P4: same behaviour, the error messages are worded differently.
+- A21 and A22 are unchanged on pyarrow 27.0.0.
+
+P20 and P21 output (3.1.2):
+
+```
+left join w: int64 c: bool        # every row matched
+left join w: float64 c: object    # one row did not
+concat cats no NA: int64 with NA: float64
+grouped std object str: ValueError could not convert string to float: 'a'
+Series std object str: TypeError Could not convert 'a' to numeric
+grouped std str: TypeError dtype 'str' does not support operation 'std'
+```
+
 ### Notes per item
 
-- **P2, P3** are the cleanest. Both are a missing branch for booleans in
+- **P2, P3** are the cleanest, and OUR PR #71106 now does exactly this. Both are a missing branch for booleans in
   `ArrowExtensionArray` (`_accumulate`, `_reduce_pyarrow`): the masked array
   and the groupby path already define the answer (count booleans as 0 / 1),
   so a fix has a reference to test against. They could be one PR.
@@ -209,10 +240,11 @@ against the current pandas implementation before it is a candidate.
 
 ## Gates before filing any of this
 
-- [ ] Re-run the reproducer on the latest pandas and pyarrow releases and on
-      both projects' `main`.
-- [ ] Duplicate search per item with the README's method (the searches above
-      were a single keyword pass each).
+- [x] Re-run the reproducer on the latest pandas and pyarrow releases
+      (2026-12-21: pandas 3.1.2, pyarrow 27.0.0). `main`: pandas as of
+      2026-12-18 (this branch); Arrow `main` not checked.
+- [ ] Duplicate search per item with the README's method (a second keyword
+      pass was done 2026-12-21 for every item; still not the full method).
 - [ ] Human approval. Per `AGENTS.md`, an agent does not open or comment on
       `pandas-dev/pandas` issues or pull requests.
 
@@ -238,5 +270,7 @@ The rules the engine follows where it does not mirror eager are in
 | P15-P16 | The engine answers with Python's semantics on `str` / `string[pyarrow]`, by row (`backends/arrow/regex_compat.py`) |
 | P17 | Done in the engine (`backends/arrow/regex_tail.py`) |
 | P18 | Mirrors eager: RE2 on `ArrowDtype`, Python's semantics on `str` / `string[pyarrow]` |
+| P20 | Does **not** mirror: always the type that can hold a missing row (see `../EAGER_DIFFERENCES.md`) |
+| P21 | Default evaluator raises `ValueError` as eager; the physical engine raises `TypeError` |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

@@ -1,5 +1,7 @@
 # Hand-off: AG15 — NumPy `StringDType` string ufuncs handle NA (`na_object`) inconsistently
 
+> **STATUS (2026-12-21): still not filed; partly changed.** On NumPy 2.5.5 and 2.6.0rc1 the NA policy is unchanged (`np.strings.upper` still leaks `descriptor 'upper' for 'str' objects doesn't apply to a 'NoneType' object`; `str_len` and `add` raise `ValueError`). `np.strings.partition` now works on `StringDType` in 2.6.0rc1 and raises `ValueError: Null values are not supported in _partition` with NA, so the "partition unimplemented" half is resolved. Re-run the full matrix on 2.6.0 before filing.
+
 **For:** a fresh agent. Read `README.md` first. **Target project: `numpy/numpy`**
 (NOT Arrow/DataFusion). **Priority: 3** — a real, reproducible, pandas-relevant
 substrate gap with a sharp concrete bug inside it; likely file-worthy after a

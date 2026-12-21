@@ -1,5 +1,7 @@
 # Hand-off: AG19 — Arrow's Substrait consumer doesn't map standard string functions (kernels exist)
 
+> **STATUS (2026-12-21): MOSTLY FIXED UPSTREAM (not by us).** Arrow PR #50989 (GH-50988, merged 2026-09-28) maps `starts_with`, `ends_with` and `match_substring` (as Substrait `contains`) in both directions; on pyarrow 27.0.0 all three round-trip through `serialize_expressions` / `deserialize_expressions`. **Still unmapped:** `substring` (`utf8_slice_codeunits` gives `No conversion function exists`) and the `count(distinct)` invocation. Only the `substring` piece is left to file.
+
 > **Scope note (revised after a spec check):** of the 5 functions that first
 > looked like one Arrow gap, only **3 are standard Substrait** (`starts_with`,
 > `ends_with`, `substring`) and belong to Arrow; the other 2 (`date_part`,

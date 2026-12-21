@@ -1,5 +1,10 @@
 # Arrow substrate gaps — consolidated registry
 
+> Renumbered 2026-12-21: the decimal `product` gap is **AG24** (was AG20) and
+> the `pc.scatter` note **AG25** (was AG21), because `upstream/README.md`
+> already uses AG20 (DataFusion Substrait) and A21. Upstream status of every
+> item as of 2026-12-21 is in `upstream/README.md` ("Status check").
+
 Canonical list of Arrow/Acero gaps the probe (`PROBE_CHARTER.md`) surfaced,
 gathered from the docs where they were found. This is the **Arrow contribution
 backlog**: each gap has a claim, the measured evidence + source doc, an honest
@@ -12,7 +17,7 @@ worked-around** (real, we route around it) · **observed**.
 
 | # | Gap | Status | Leverage | Source |
 |---|---|---|---|---|
-| AG1 | `take` **segfaults** on >2 GB int32-offset string data (should raise `ArrowInvalid`) | **dup → comment on #25822** | high | upstream/UPSTREAM_ISSUES.md #1 |
+| AG1 | `take` **segfaults** on >2 GB int32-offset string data (should raise `ArrowInvalid`) | **dup → comment on #25822** (still open, last activity 2026-11-20) | high | upstream/UPSTREAM_ISSUES.md #1 |
 | AG2 | acero `hash_aggregate` **aborts (SIGABRT, uncatchable)** on >2 GB string keys | non-dup, repro pending | high | upstream/UPSTREAM_ISSUES.md #2 |
 | AG3 | ~~`Table.group_by()` doesn't parallelize~~ **REFUTED (pyarrow 24: 4.3× at low card, chunking irrelevant, 2026-07-09)**; residual high-card-scaling saturation folds into AG5'/#38372 | **resolved/closed** | — | upstream/AG3-table-groupby-parallelism.md |
 | AG4 | acero **raw-string key hashing 3.5–10x slower than dict-encoding** the same keys (and ~3.8x slower than Polars per-thread) | **VERIFIED (standalone)** | med-high | ENGINE_DESIGN.md M4; `benchmarks/bench_arrow_string_groupby.py` |
@@ -20,10 +25,10 @@ worked-around** (real, we route around it) · **observed**.
 | AG6 | Acero **per-node overhead** — filter→reduce catastrophic, per-join-node overhead at filtered scale | quantified / worked-around | med | MATERIALIZATION_EXPERIMENT.md I & III |
 | AG7 | Acero join/agg wins **die at the Arrow→NumPy round-trip** (boundary tax) | quantified (structural) | high | MATERIALIZATION_EXPERIMENT.md II; PERF_CEILING.md |
 | AG8 | **Gandiva**: optional/often-unshipped pyarrow + **not wired into Acero** (expression codegen unavailable in practice) | observed | low-med | MATERIALIZATION_EXPERIMENT.md F4 (corrected below) |
-| AG9 | `string_view` **kernel coverage** (at-scale/string gains) | **active contribution — OUR PR #50224 merged 2026-07-07** (Grouper view keys, GH-50223); **OUR PR #50479 (GH-50478) OPEN/in review 2026-07-14** (scalar string predicate kernels — the LIKE/substring family; see upstream/AG9-next-string-predicate-kernels.md); #44336 + #50164 open; #50166 + #49964 (view comparison kernels, Periecle) merged | high | upstream/STRING_VIEW_CONTRIBUTION_PLAN.md; upstream/AG9-next-string-predicate-kernels.md |
-| AG20 | Decimal **`product` never widens precision** while `sum` was fixed in pyarrow 21 — a product returns an array whose values need more digits than its own declared type, then **wraps silently** past the physical width | **non-dup, file-able — the unfixed half of #35166** (closed; its PR #44184 covered `sum` only) | med-high (correctness, downstream pandas) | Detail below; pandas PR #63416 |
-| AG21 | `pc.scatter` unusable for placing group results until **pyarrow 23** — absent before 20, and no `max_index` until 23, so it cannot scatter into an output longer than the input (missing/unobserved groups) | **not a defect — API maturity, already fixed upstream**; do NOT file | low (consumer-side, unblocks when min pyarrow ≥ 23) | Detail below; pandas PR #63416 |
-| AG12 | Temporal unit **downcast has no floor rounding** — `*_temporal` kernels lack a `duration` kernel; `cast(safe=False)` truncates toward zero, `safe=True` refuses (numpy floors toward −∞) | **dup for gap #1 → #50395 (open)**; gap #2 (rounding-mode on `cast`) no issue | med (correctness, downstream pandas) | upstream/AG12-arrow-temporal-duration-floor.md |
+| AG9 | `string_view` **kernel coverage** (at-scale/string gains) | **active contribution — OUR PR #50224 merged 2026-07-07** (Grouper view keys, GH-50223); **OUR PR #50479 (GH-50478) still OPEN 2026-12-21** (see upstream/README.md) (scalar string predicate kernels — the LIKE/substring family; see upstream/AG9-next-string-predicate-kernels.md); #44336 + #50164 open; #50166 + #49964 (view comparison kernels, Periecle) merged | high | upstream/STRING_VIEW_CONTRIBUTION_PLAN.md; upstream/AG9-next-string-predicate-kernels.md |
+| AG24 | Decimal **`product` never widens precision** while `sum` was fixed in pyarrow 21 — a product returns an array whose values need more digits than its own declared type, then **wraps silently** past the physical width | **non-dup, file-able — the unfixed half of #35166** (closed; its PR #44184 covered `sum` only) | med-high (correctness, downstream pandas) | Detail below; pandas PR #63416 |
+| AG25 | `pc.scatter` unusable for placing group results until **pyarrow 23** — absent before 20, and no `max_index` until 23, so it cannot scatter into an output longer than the input (missing/unobserved groups) | **not a defect — API maturity, already fixed upstream**; do NOT file | low (consumer-side, unblocks when min pyarrow ≥ 23) | Detail below; pandas PR #63416 |
+| AG12 | Temporal unit **downcast has no floor rounding** — `*_temporal` kernels lack a `duration` kernel; `cast(safe=False)` truncates toward zero, `safe=True` refuses (numpy floors toward −∞) | **gap #1 fixed upstream: #50395 closed 2026-07-31 by PR #50675 (not ours)**; gap #2 (rounding-mode on `cast`) no issue | med (correctness, downstream pandas) | upstream/AG12-arrow-temporal-duration-floor.md |
 
 ## Upstream duplicate-search results (apache/arrow, 2026-06-18)
 
@@ -158,7 +163,7 @@ enhancement worth scoping (currently characterization-stage, not hand-off-ready)
 
 ## Detail for the non-obvious gaps
 
-- **AG20 (decimal `product` doesn't widen precision).** Measured 2026-07-28 in
+- **AG24 (decimal `product` doesn't widen precision).** Measured 2026-07-28 in
   fresh per-version `uv` envs (`Table.group_by("g").aggregate([("v", "sum"),
   ("v", "product")])` over `decimal128(10, 2)` and `decimal256(40, 2)`):
   **`hash_sum` keeps the input precision through pyarrow 20 and widens to the
@@ -206,7 +211,7 @@ enhancement worth scoping (currently characterization-stage, not hand-off-ready)
     released-artifact mirage is plausible here precisely because `sum` was fixed
     once already), then explicit human go-ahead per `upstream/README.md`.
 
-- **AG21 (`pc.scatter` maturity — why the pandas groupby path scatters in
+- **AG25 (`pc.scatter` maturity — why the pandas groupby path scatters in
   NumPy).** Placing per-group aggregates back into group order is exactly
   `scatter(values, group_ids, max_index=ngroups - 1)`, but measured 2026-07-28
   across versions:

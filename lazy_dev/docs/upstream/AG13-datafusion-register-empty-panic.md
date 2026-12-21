@@ -1,5 +1,7 @@
 # Hand-off: AG13 — DataFusion-Python `register_record_batches` panics on an empty table
 
+> **STATUS (2026-12-21): RELEASED.** The fix shipped from datafusion 54.1.0 (2026-10-05). On 56.0.0 an empty table raises `ValueError: Cannot register record batches without a schema: the provided partitions contain no record batches.` instead of panicking, so the engine's empty-frame guard is still needed (it now avoids an error, not a crash).
+
 **For:** a fresh agent. Read `README.md` first. **Target project:
 `apache/datafusion-python`** (the pyo3 binding, NOT `apache/datafusion` core or
 `apache/arrow`). **Priority: 2** — crash-class, root cause pinned to one line,

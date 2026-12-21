@@ -1,5 +1,7 @@
 # Hand-off: AG20 — DataFusion Substrait producer omits aggregate `output_type` + `phase` (the live salvage of AG17)
 
+> **STATUS (2026-12-21): PARTLY FIXED UPSTREAM (not by us), do not file.** Aggregate `output_type`: PR #25090 merged 2026-09-23 (closes #25049). `phase: UNSPECIFIED`: issue **#25100** (open, by another contributor) describes it; its PR #25146 was closed unmerged on 2026-10-27. LIKE/ILIKE `output_type` was not re-checked. At most, add our causal proof (both fields needed for Acero) to #25100 as a data point.
+
 **For:** a fresh agent. Read `README.md` first. **Target project:
 `apache/datafusion`** (`datafusion-substrait` producer). **Priority: 2** — the
 genuine, **verified-on-main** producer defect that AG17 should have been: the

@@ -1,5 +1,7 @@
 # Hand-off: AG11 — DataFusion `CrossJoinExec` mismatches schema metadata
 
+> **STATUS (2026-12-21): ✅ MERGED.** PR #23442 was closed by the stale bot on 2026-09-16; OUR replacement **PR #27081** (same title) **merged 2026-12-16** and closed issue #23434. Follow-up by a maintainer: #28397 (docs on the logical `Join` output schema, merged 2026-12-20). Keep our workaround until a DataFusion release carries #27081 (56.0.0 was cut 2026-12-19; not checked whether it includes it).
+
 **For:** a fresh agent. Read `README.md` first. **Target project: `apache/datafusion`.**
 **Priority: 2** — root cause pinned to one line; repro verified on latest; not a
 duplicate. Ready to file pending human go-ahead.

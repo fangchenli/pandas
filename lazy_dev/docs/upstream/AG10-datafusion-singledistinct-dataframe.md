@@ -1,5 +1,7 @@
 # Hand-off: AG10 — DataFusion `SingleDistinctToGroupBy` doesn't fire for the DataFrame API
 
+> **STATUS (2026-12-21): ACTION NEEDED.** PR #23403 was closed by the stale bot on 2026-09-15 (not merged). OUR replacement PR **#27080** ("fix: apply SingleDistinctToGroupBy to aggregates that carry an alias", opened 2026-11-04, closes #23401) got **changes requested** from `kosiew` on 2026-11-30: the generated field names (`alias1`, `count(alias1)`) can collide with existing grouping columns and make valid aliased queries fail; use collision-free names or skip the rewrite. Two optional nits: insert each rewritten producer into the `IndexSet` as it is built; give the two count aliases different field metadata and assert both survive. The bot marked the PR **draft on 2026-12-15**. Issue #23401 is still open. Related, merged meanwhile: #24859 (a non-distinct count alongside the single distinct aggregate).
+
 **For:** a fresh agent. Read `README.md` first. **Target project: `apache/datafusion`**
 (NOT `apache/arrow` like AG1–AG9). **Priority: 2** — sharp, reproducible, single
 root cause, likely a small fix.
