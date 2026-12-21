@@ -905,6 +905,11 @@ def _in_storage(
     return LazyDtype("numeric", np.dtype(numpy_dtype), None, like.nullable)
 
 
+def float_in_storage(like: LazyDtype) -> LazyDtype:
+    """float64 that may be missing, in the storage of ``like``."""
+    return replace(_in_storage("float64", pa.float64(), like), nullable=True)
+
+
 def _dtype_truth_aggregate(node: Call, schema: Schema) -> LazyDtype:
     """``any`` / ``all``: a boolean in the column's storage (a NumPy one
     for strings and for temporal columns)."""

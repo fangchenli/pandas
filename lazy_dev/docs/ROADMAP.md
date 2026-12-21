@@ -886,8 +886,10 @@ grouped top-k (`GroupByHead`). Remaining, roughly by value:
   through it. `group_by_dynamic` landed too: the window label is
   `dt.floor` / `dt.ceil` of the time column, then an ordinary group-by, so
   it runs on the engine's own group-by (fixed-length windows only).
-  Remaining: `rolling` (time-windowed aggregation per row), calendar
-  windows (months).
+  `rolling(index_column, period=...).agg(...)` landed as well (logical
+  `TimeRolling`, pandas' rolling kernels under both evaluators, statistics
+  as float64 in the column's storage). Remaining: calendar windows
+  (months), an engine kernel for the as-of join and the rolling window.
 - **Row ops** — landed (Dec 2026): `top_k`/`bottom_k`, `reverse`, `slice`,
   `gather_every`, composed from sort / head / tail and a temporary row index
   (`LazyDataFrame._by_position`). `gather` (rows by an index list) is not.

@@ -1,0 +1,157 @@
+"""Rolling time windows (``LazyDataFrame.rolling``): every mode gives
+``df.rolling(period, on=...)``, a grouped one put back in the input order,
+with each statistic a float64 in its column's storage."""
+
+import numpy as np
+import pytest
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy import col
+
+pytest.importorskip("pyarrow")
+
+MODES = {
+    "default": {},
+    "default unoptimized": {"optimize": False},
+    "physical": {"use_physical_planner": True},
+    "physical unoptimized": {"use_physical_planner": True, "optimize": False},
+}
+STORAGES = {
+    "numpy": {},
+    "masked": {"v": "Float64", "i": "Int64", "k": "string"},
+    "arrow": {
+        "t": "timestamp[us][pyarrow]",
+        "k": "string[pyarrow]",
+        "v": "double[pyarrow]",
+        "i": "int64[pyarrow]",
+    },
+}
+FLOAT = {"numpy": "float64", "masked": "Float64", "arrow": "double[pyarrow]"}
+FUNCTIONS = ["sum", "mean", "min", "max", "count", "std", "var", "median"]
+
+
+def _frame():
+    rng = np.random.default_rng(1)
+    rows = 800
+    seconds = np.sort(rng.choice(np.arange(0, 86400, 60), rows))
+    frame = pd.DataFrame(
+        {
+            "t": pd.Timestamp("2024-01-01") + pd.to_timedelta(seconds, unit="s"),
+            "k": rng.choice(list("abc"), rows),
+            "v": rng.normal(size=rows),
+            "i": rng.integers(0, 9, rows),
+        }
+    )
+    frame.loc[rng.random(rows) < 0.1, "v"] = np.nan
+    return frame
+
+
+@pytest.mark.parametrize("storage", STORAGES)
+@pytest.mark.parametrize("period", ["5min", "1h"])
+@pytest.mark.parametrize("closed", ["right", "left", "both", "neither"])
+@pytest.mark.parametrize("by", [None, "k"])
+@pytest.mark.parametrize("func", FUNCTIONS)
+def test_matches_eager_rolling(storage, period, closed, by, func):
+    numpy_frame = _frame()
+    frame = numpy_frame.astype(STORAGES[storage])
+    if by is None:
+        windows = numpy_frame.rolling(period, on="t", closed=closed)[["v", "i"]]
+        eager = getattr(windows, func)()
+        keys = {}
+    else:
+        windows = numpy_frame.groupby("k", sort=False)[["t", "v", "i"]].rolling(
+            period, on="t", closed=closed
+        )
+        eager = getattr(windows, func)().droplevel(0).sort_index()
+        keys = {"k": frame["k"]}
+    expected = pd.DataFrame(
+        {
+            **keys,
+            "t": frame["t"],
+            "a": eager["v"].astype(FLOAT[storage]),
+            "b": eager["i"].astype(FLOAT[storage]),
+        }
+    )
+    query = (
+        frame.lazy()
+        .rolling("t", period=period, by=by, closed=closed)
+        .agg(getattr(col("v"), func)().alias("a"), getattr(col("i"), func)().alias("b"))
+    )
+    planned = {
+        name: str(field.to_pandas_dtype())
+        for name, field in query.schema.fields.items()
+    }
+    assert planned == {name: str(dtype) for name, dtype in expected.dtypes.items()}
+    for mode, kwargs in MODES.items():
+        tm.assert_frame_equal(query.collect(**kwargs), expected, obj=mode)
+
+
+def test_inside_a_larger_query():
+    frame = _frame()
+    query = (
+        frame.lazy()
+        .filter(col("i") > 2)
+        .rolling("t", period="30min", by="k")
+        .agg(col("v").mean().alias("m"))
+        .filter(col("m") > 0)
+        .group_by("k")
+        .agg(col("m").max().alias("top"))
+        .sort("k")
+    )
+    kept = frame[frame["i"] > 2].reset_index(drop=True)
+    rolled = (
+        kept.groupby("k", sort=False)[["t", "v"]]
+        .rolling("30min", on="t")
+        .mean()
+        .droplevel(0)
+        .sort_index()
+    )
+    kept["m"] = rolled["v"]
+    expected = (
+        kept[kept["m"] > 0]
+        .groupby("k", as_index=False)
+        .agg(top=("m", "max"))
+        .sort_values("k", ignore_index=True)
+    )
+    for mode, kwargs in MODES.items():
+        got = query.collect(**kwargs).reset_index(drop=True)
+        tm.assert_frame_equal(got, expected, check_dtype=False, obj=mode)
+
+
+def test_unsorted_time_is_refused():
+    query = (
+        _frame()
+        .lazy()
+        .sort("i")
+        .rolling("t", period="1h")
+        .agg(col("v").sum().alias("s"))
+    )
+    for kwargs in MODES.values():
+        with pytest.raises(ValueError, match="must be monotonic"):
+            query.collect(**kwargs)
+
+
+def test_invalid_arguments():
+    lazy_frame = _frame().lazy()
+    with pytest.raises(KeyError, match="no column 'nope'"):
+        lazy_frame.rolling("nope", period="1h")
+    with pytest.raises(TypeError, match="must be a datetime column"):
+        lazy_frame.rolling("v", period="1h")
+    with pytest.raises(ValueError, match="window of fixed length"):
+        lazy_frame.rolling("t", period="1ME")
+    with pytest.raises(ValueError, match="unknown closed"):
+        lazy_frame.rolling("t", period="1h", closed="middle")
+    with pytest.raises(KeyError, match="no columns"):
+        lazy_frame.rolling("t", period="1h", by="nope")
+    windows = lazy_frame.rolling("t", period="1h", by="k")
+    with pytest.raises(ValueError, match="at least one aggregation"):
+        windows.agg()
+    with pytest.raises(NotImplementedError, match="statistics of a column"):
+        windows.agg((col("v") + 1).sum().alias("s"))
+    with pytest.raises(NotImplementedError, match="statistics of a column"):
+        windows.agg(col("v").std(ddof=0).alias("s"))
+    with pytest.raises(TypeError, match="not a statistic of numbers"):
+        lazy_frame.rolling("t", period="1h").agg(col("k").max().alias("s"))
+    with pytest.raises(ValueError, match="duplicate output name"):
+        windows.agg(col("v").sum().alias("k"))

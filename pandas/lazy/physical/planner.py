@@ -65,6 +65,7 @@ from pandas.lazy.physical.reshape import (
     PhysicalConcat,
     PhysicalResetIndex,
     PhysicalSetIndex,
+    PhysicalTimeRolling,
 )
 from pandas.lazy.physical.scans import (
     PhysicalCSVScan,
@@ -95,6 +96,7 @@ from pandas.lazy.plan import (
     ResetIndex,
     SetIndex,
     Sort,
+    TimeRolling,
     TopK,
 )
 from pandas.lazy.types import Schema
@@ -570,6 +572,13 @@ class PhysicalPlanner:
 
         elif isinstance(logical_plan, GroupByHead):
             return self._plan_group_by_head(logical_plan)
+
+        elif isinstance(logical_plan, TimeRolling):
+            return PhysicalTimeRolling(
+                input=self._plan_recursive(logical_plan.input),
+                spec=logical_plan.spec,
+                schema=logical_plan.resolve_schema(),
+            )
 
         elif isinstance(logical_plan, AsofJoin):
             return PhysicalAsofJoin(

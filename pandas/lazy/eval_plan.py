@@ -26,6 +26,7 @@ from pandas.lazy.backends.grouped import (
     grouped_in_pandas,
     quantile_arguments,
 )
+from pandas.lazy.backends.rolling_time import rolling_in_pandas
 from pandas.lazy.eval import Evaluator
 from pandas.lazy.ir import (
     Alias,
@@ -52,6 +53,7 @@ from pandas.lazy.plan import (
     ResetIndex,
     SetIndex,
     Sort,
+    TimeRolling,
     TopK,
 )
 
@@ -164,6 +166,13 @@ class _PlanInterpreter:
         }
         return asof_join_in_pandas(left, right, plan.spec, planned)
 
+    def _time_rolling(self, plan: TimeRolling) -> DataFrame:
+        planned = {
+            name: field.to_pandas_dtype()
+            for name, field in plan.resolve_schema().fields.items()
+        }
+        return rolling_in_pandas(self.evaluate(plan.input), plan.spec, planned)
+
     def _concat(self, plan: Concat) -> DataFrame:
         import pandas as pd
 
@@ -207,6 +216,7 @@ _NODE_RULES: dict[type, Callable[[_PlanInterpreter, Any], DataFrame]] = {
     ResetIndex: _PlanInterpreter._reset_index,
     GroupByHead: _PlanInterpreter._group_head,
     AsofJoin: _PlanInterpreter._asof_join,
+    TimeRolling: _PlanInterpreter._time_rolling,
 }
 
 

@@ -58,6 +58,7 @@ from pandas.lazy.physical.reshape import (
     PhysicalConcat,
     PhysicalResetIndex,
     PhysicalSetIndex,
+    PhysicalTimeRolling,
 )
 from pandas.lazy.physical.scans import (
     PhysicalCSVScan,
@@ -117,6 +118,7 @@ __all__ = [
     "PhysicalSetIndex",
     "PhysicalSort",
     "PhysicalSortMergeJoin",
+    "PhysicalTimeRolling",
     "PhysicalTopK",
     "execute_physical_plan",
     "relevant_storage",

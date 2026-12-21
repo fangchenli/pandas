@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         Timedelta,
     )
     from pandas.lazy.backends.spill import SpillConfig
+    from pandas.lazy.backends.types import AggSpec
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import PhysicalPlan
     from pandas.lazy.types import Schema
@@ -44,6 +45,11 @@ from pandas.lazy.backends.convert import (
     StrictModeError,
     arrays_to_dataframe,
     conversion_ledger,
+)
+from pandas.lazy.backends.rolling_time import (
+    ROLLING_FUNCTIONS,
+    RollingClosed,
+    TimeRollingSpec,
 )
 from pandas.lazy.engine import render_pipelines
 from pandas.lazy.eval_plan import evaluate_plan
@@ -84,6 +90,7 @@ from pandas.lazy.plan import (
     ResetIndex,
     SetIndex,
     Sort,
+    TimeRolling,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
 
@@ -576,9 +583,9 @@ class LazyDataFrame:
 
         Examples
         --------
-        >>> ldf.group_by_dynamic("time", every="1h").agg(col("v").mean())
+        >>> ldf.group_by_dynamic("time", every="1h").agg(col("v").mean().alias("mean"))
         >>> ldf.group_by_dynamic("time", every="15min", by="ticker").agg(
-        ...     col("price").max()
+        ...     col("price").max().alias("high")
         ... )
         """
         from pandas import Timedelta
@@ -615,6 +622,68 @@ class LazyDataFrame:
         return self.with_columns(window.alias(index_column)).group_by(
             *keys, index_column
         )
+
+    def rolling(
+        self,
+        index_column: str,
+        *,
+        period: str,
+        by: str | list[str] | None = None,
+        closed: RollingClosed = "right",
+    ) -> LazyRolling:
+        """
+        For each row, a window of time ending at that row.
+
+        Parameters
+        ----------
+        index_column : str
+            The datetime column, sorted (within each ``by`` group).
+        period : str
+            Length of the window, as a fixed frequency (``"1h"``, ``"7D"``).
+        by : str or list of str, optional
+            Columns to group by: a window holds rows of its own group only.
+        closed : {"right", "left", "both", "neither"}, default "right"
+            The ends of ``(time - period, time]`` the window includes.
+
+        Returns
+        -------
+        LazyRolling
+            Call ``.agg()`` on it with statistics of columns
+            (``col("v").sum().alias("total")``; sum, mean, min, max, count, std, var,
+            median). The result has one row per input row, in the input
+            order: the ``by`` columns, ``index_column`` and the statistics,
+            equal to ``df.rolling(period, on=index_column)`` (to
+            ``df.groupby(by).rolling(...)`` put back in the input order).
+            A statistic is a float64 in its column's storage.
+
+        Examples
+        --------
+        >>> ldf.rolling("time", period="1h").agg(col("v").mean().alias("mean"))
+        >>> ldf.rolling("time", period="7D", by="ticker").agg(
+        ...     col("price").max().alias("high")
+        ... )
+        """
+        from pandas import Timedelta
+
+        if closed not in ("right", "left", "both", "neither"):
+            raise ValueError(f"unknown closed {closed!r}")
+        if index_column not in self.columns:
+            raise KeyError(f"rolling: no column {index_column!r}")
+        if self._schema.fields[index_column].to_pandas_dtype().kind != "M":
+            raise TypeError(f"rolling: {index_column!r} must be a datetime column")
+        keys = _names(by)
+        unknown = [name for name in keys if name not in self.columns]
+        if unknown:
+            raise KeyError(f"rolling: no columns {unknown}")
+        if index_column in keys:
+            raise ValueError(f"{index_column!r} cannot also be a 'by' column")
+        try:
+            Timedelta(period)
+        except ValueError as err:
+            raise ValueError(
+                f"period must be a window of fixed length such as '1h', got {period!r}"
+            ) from err
+        return LazyRolling(self, index_column, period, keys, closed)
 
     def sort(
         self,
@@ -2153,6 +2222,83 @@ def _extract_agg_leaves(
     if isinstance(ir, Alias):
         return Alias(_extract_agg_leaves(ir.arg, counter, leaves, pre), ir.name)
     return ir
+
+
+class LazyRolling:
+    """A rolling time window awaiting its statistics (``LazyDataFrame.rolling``)."""
+
+    def __init__(
+        self,
+        frame: LazyDataFrame,
+        index_column: str,
+        period: str,
+        by: tuple[str, ...],
+        closed: RollingClosed,
+    ) -> None:
+        self._frame = frame
+        self._index_column = index_column
+        self._period = period
+        self._by = by
+        self._closed = closed
+
+    def agg(self, *aggs: Expr) -> LazyDataFrame:
+        """
+        Statistics over each row's window.
+
+        Parameters
+        ----------
+        *aggs : Expr
+            A statistic of a column each, named:
+            ``col("v").sum().alias("total")``.
+
+        Returns
+        -------
+        LazyDataFrame
+            The ``by`` columns, the time column and one column per statistic.
+        """
+        if not aggs:
+            raise ValueError("agg() requires at least one aggregation")
+        taken = {*self._by, self._index_column}
+        specs: list[AggSpec] = []
+        for expr in aggs:
+            node = expr._ir
+            name = extract_output_name(expr)
+            if isinstance(node, Alias):
+                node = node.arg
+            if not (
+                isinstance(node, Call)
+                and node.is_aggregate
+                and node.function in ROLLING_FUNCTIONS
+                and len(node.args) == 1
+                and isinstance(node.args[0], FieldRef)
+                and node.kwargs in ({}, {"ddof": 1})
+            ):
+                raise NotImplementedError(
+                    "rolling().agg() takes statistics of a column "
+                    f"({sorted(ROLLING_FUNCTIONS)}), got {expr!r}"
+                )
+            column = node.args[0].name
+            if column not in self._frame.columns:
+                raise KeyError(f"rolling: no column {column!r}")
+            dtype = self._frame._schema.fields[column].to_pandas_dtype()
+            if dtype.kind not in "iufb":
+                raise TypeError(
+                    f"rolling: {node.function} of {column!r} ({dtype}) is not "
+                    "a statistic of numbers"
+                )
+            if name in taken:
+                raise ValueError(f"rolling: duplicate output name {name!r}")
+            taken.add(name)
+            specs.append((name, column, node.function))
+        spec = TimeRollingSpec(
+            index_column=self._index_column,
+            period=self._period,
+            aggregates=tuple(specs),
+            by=self._by,
+            closed=self._closed,
+        )
+        new_plan = TimeRolling(self._frame._plan, spec)
+        return LazyDataFrame(new_plan, new_plan.resolve_schema())
 
 
 class LazyGroupBy:

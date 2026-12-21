@@ -191,6 +191,28 @@ operands when needed. It integrates:
   chained arithmetic); `ArrowPoolBackend` selects the Arrow allocator
   (mimalloc default).
 
+## Operations pandas computes
+
+Three operations have no engine kernel yet and run on pandas' own under both
+evaluators, each through one function so the two cannot drift: the as-of join
+(`backends/asof.py`, `AsofSpec`, `asof_join_in_pandas`), the rolling time
+window (`backends/rolling_time.py`, `TimeRollingSpec`, `rolling_in_pandas`)
+and a group-by with a quantile or a non-default `ddof`
+(`backends/grouped.py`, `grouped_in_pandas`). Each takes the planned type of
+every output and returns the columns in it, so the result type never depends
+on the data.
+
+`AsofJoin` and `TimeRolling` are logical nodes of their own. The optimizer
+optimizes their inputs and moves nothing through them (a filter above stays
+above). Their physical nodes (`PhysicalAsofJoin`, `PhysicalTimeRolling` in
+`physical/reshape.py`) are childless, as a cached subplan is: each input runs
+through the pipeline engine as a query of its own (`engine_entry.execute_plan`).
+
+The row operations (`slice`, `reverse`, `gather_every`, `top_k`, `bottom_k`)
+and `group_by_dynamic` are not nodes: they are composed in `frame.py` from
+sort, head, tail, a temporary row index and `dt.floor` / `dt.ceil`, so every
+evaluator and every optimizer pass already knows them.
+
 ## Joins
 
 `PhysicalHashJoin` chooses a strategy after materializing both sides:

@@ -20,6 +20,10 @@ from pandas.lazy.backends.convert import (
     concat_parts,
     extract_array,
 )
+from pandas.lazy.backends.rolling_time import (
+    TimeRollingSpec,
+    rolling_in_pandas,
+)
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     ArrayDict,
@@ -327,6 +331,19 @@ class PhysicalConcat(PhysicalPlan):
         return self.schema
 
 
+def _result_frame(plan: PhysicalPlan, context: ExecutionContext) -> DataFrame:
+    """A plan run through the pipeline engine as a query of its own, as a
+    frame over its columns in their own storage."""
+    from pandas import DataFrame
+
+    arrays = engine_entry.execute_plan(plan, context)
+    fields = plan.output_schema.fields
+    return DataFrame(
+        {name: array_to_pandas(arrays[name], field) for name, field in fields.items()},
+        copy=False,
+    )
+
+
 @dataclass
 class PhysicalAsofJoin(PhysicalPlan):
     """As-of join (see ``AsofSpec``), computed by ``pandas.merge_asof`` over
@@ -349,22 +366,9 @@ class PhysicalAsofJoin(PhysicalPlan):
     def output_schema(self) -> Schema:
         return self.schema
 
-    def _input_frame(self, plan: PhysicalPlan, context: ExecutionContext) -> DataFrame:
-        from pandas import DataFrame
-
-        arrays = engine_entry.execute_plan(plan, context)
-        fields = plan.output_schema.fields
-        return DataFrame(
-            {
-                name: array_to_pandas(arrays[name], field)
-                for name, field in fields.items()
-            },
-            copy=False,
-        )
-
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        left = self._input_frame(self.left, context)
-        right = self._input_frame(self.right, context)
+        left = _result_frame(self.left, context)
+        right = _result_frame(self.right, context)
         planned = {
             name: field.to_pandas_dtype() for name, field in self.schema.fields.items()
         }
@@ -375,4 +379,37 @@ class PhysicalAsofJoin(PhysicalPlan):
         return (
             f"PhysicalAsofJoin({self.spec.left_on} ~ {self.spec.right_on}, "
             f"left={type(self.left).__name__}, right={type(self.right).__name__})"
+        )
+
+
+@dataclass
+class PhysicalTimeRolling(PhysicalPlan):
+    """Statistics over a time window ending at each row (see
+    ``TimeRollingSpec``), computed by pandas' rolling kernels. Childless, as
+    ``PhysicalAsofJoin`` is: a window needs the rows around it, in order."""
+
+    input: PhysicalPlan
+    spec: TimeRollingSpec
+    schema: Schema
+
+    def children(self) -> list[PhysicalPlan]:
+        return []
+
+    @property
+    def output_schema(self) -> Schema:
+        return self.schema
+
+    def execute(self, context: ExecutionContext) -> ArrayDict:
+        planned = {
+            name: field.to_pandas_dtype() for name, field in self.schema.fields.items()
+        }
+        rolled = rolling_in_pandas(
+            _result_frame(self.input, context), self.spec, planned
+        )
+        return {name: extract_array(rolled[name]) for name in self.schema.fields}
+
+    def __repr__(self) -> str:
+        return (
+            f"PhysicalTimeRolling({self.spec.index_column}, "
+            f"period={self.spec.period}, input={type(self.input).__name__})"
         )

@@ -22,6 +22,7 @@ import numpy as np
 if TYPE_CHECKING:
     from pandas import DataFrame
     from pandas.lazy.backends.asof import AsofSpec
+    from pandas.lazy.backends.rolling_time import TimeRollingSpec
     from pandas.lazy.optimize.cardinality import ColumnStats
 
 
@@ -49,6 +50,7 @@ from pandas.lazy.ir import (
     FieldRef,
 )
 from pandas.lazy.type_inference import (
+    float_in_storage,
     grouped_aggregates,
     infer_expr_dtype,
 )
@@ -1284,6 +1286,38 @@ class AsofJoin(LogicalPlan):
         return (
             f"AsofJoin({spec.left_on} ~ {spec.right_on}{by}, strategy={spec.strategy})"
         )
+
+
+@dataclass
+class TimeRolling(LogicalPlan):
+    """Statistics over a time window ending at each row (see
+    ``TimeRollingSpec``). One output row per input row, in the input order:
+    the ``by`` columns, the time column, the statistics."""
+
+    input: LogicalPlan
+    spec: TimeRollingSpec
+
+    def __post_init__(self) -> None:
+        self._cached_schema = None
+
+    def _resolve_schema_impl(self) -> Schema:
+        spec = self.spec
+        schema = self.input.resolve_schema()
+        columns = {name: schema[name] for name in (*spec.by, spec.index_column)}
+        for name, column, _ in spec.aggregates:
+            columns[name] = float_in_storage(schema[column])
+        return Schema(columns, index_fields=_fresh_range_index_fields(set(columns)))
+
+    def children(self) -> list[LogicalPlan]:
+        return [self.input]
+
+    def _estimate_row_count_impl(self) -> int | None:
+        return self.input.estimate_row_count()
+
+    def __repr__(self) -> str:
+        spec = self.spec
+        by = f", by={list(spec.by)}" if spec.by else ""
+        return f"TimeRolling({spec.index_column}, period={spec.period}{by})"
 
 
 @dataclass
