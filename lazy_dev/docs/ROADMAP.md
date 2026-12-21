@@ -883,8 +883,11 @@ grouped top-k (`GroupByHead`). Remaining, roughly by value:
 - **Time-series** — `join_asof` landed (Dec 2026): logical `AsofJoin`, one
   `AsofSpec`, `pandas.merge_asof` under both evaluators
   (`backends/asof.py`, `PhysicalAsofJoin`); the optimizer moves nothing
-  through it. Remaining: `group_by_dynamic`, `rolling` (time-windowed
-  aggregation).
+  through it. `group_by_dynamic` landed too: the window label is
+  `dt.floor` / `dt.ceil` of the time column, then an ordinary group-by, so
+  it runs on the engine's own group-by (fixed-length windows only).
+  Remaining: `rolling` (time-windowed aggregation per row), calendar
+  windows (months).
 - **Row ops** — landed (Dec 2026): `top_k`/`bottom_k`, `reverse`, `slice`,
   `gather_every`, composed from sort / head / tail and a temporary row index
   (`LazyDataFrame._by_position`). `gather` (rows by an index list) is not.

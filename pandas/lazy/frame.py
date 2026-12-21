@@ -538,6 +538,84 @@ class LazyDataFrame:
         group_exprs = normalize_exprs(by)
         return LazyGroupBy(self._plan, group_exprs, self._schema)
 
+    def group_by_dynamic(
+        self,
+        index_column: str,
+        *,
+        every: str,
+        by: str | list[str] | None = None,
+        closed: Literal["left", "right"] = "left",
+        label: Literal["left", "right"] = "left",
+    ) -> LazyGroupBy:
+        """
+        Group rows into time windows of a fixed length.
+
+        Parameters
+        ----------
+        index_column : str
+            The datetime column the windows are cut from.
+        every : str
+            Length of a window, as a fixed frequency (``"15min"``, ``"1h"``,
+            ``"7D"``). Windows are aligned to the epoch, as ``dt.floor`` is:
+            hourly windows start on the hour.
+        by : str or list of str, optional
+            Columns to group by as well; they come first in the result.
+        closed : {"left", "right"}, default "left"
+            The end a window includes: ``[start, end)`` or ``(start, end]``.
+        label : {"left", "right"}, default "left"
+            Whether a window is named by its start or its end.
+
+        Returns
+        -------
+        LazyGroupBy
+            Call ``.agg()`` on it. The result has one row per window that
+            holds rows (and per ``by`` group), with the window's label in
+            ``index_column``. Equal to grouping by
+            ``pd.Grouper(key=index_column, freq=every, closed=closed,
+            label=label, origin="epoch")`` without its empty windows.
+
+        Examples
+        --------
+        >>> ldf.group_by_dynamic("time", every="1h").agg(col("v").mean())
+        >>> ldf.group_by_dynamic("time", every="15min", by="ticker").agg(
+        ...     col("price").max()
+        ... )
+        """
+        from pandas import Timedelta
+
+        if closed not in ("left", "right"):
+            raise ValueError(f"closed must be 'left' or 'right', got {closed!r}")
+        if label not in ("left", "right"):
+            raise ValueError(f"label must be 'left' or 'right', got {label!r}")
+        if index_column not in self.columns:
+            raise KeyError(f"group_by_dynamic: no column {index_column!r}")
+        kind = self._schema.fields[index_column].to_pandas_dtype().kind
+        if kind != "M":
+            raise TypeError(
+                f"group_by_dynamic: {index_column!r} must be a datetime column"
+            )
+        keys = _names(by)
+        if index_column in keys:
+            raise ValueError(f"{index_column!r} cannot also be a 'by' column")
+        try:
+            length = Timedelta(every)
+        except ValueError as err:
+            raise ValueError(
+                f"every must be a window of fixed length such as '1h', got {every!r}"
+            ) from err
+        time = col(index_column)
+        if closed == "left":
+            window = time.dt.floor(every)
+            if label == "right":
+                window = window + length
+        else:
+            window = time.dt.ceil(every)
+            if label == "left":
+                window = window - length
+        return self.with_columns(window.alias(index_column)).group_by(
+            *keys, index_column
+        )
+
     def sort(
         self,
         *by: Expr | str,
