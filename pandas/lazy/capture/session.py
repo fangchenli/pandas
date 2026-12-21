@@ -19,6 +19,7 @@ from pandas.lazy.capture.proxies import (
 from pandas.lazy.capture.rows import (
     Rows,
     Unsupported,
+    stored_names,
 )
 from pandas.lazy.expr import col
 from pandas.lazy.frame import concat
@@ -115,8 +116,11 @@ class CapturedPandas:
                 if not isinstance(frame, CaptureFrame):
                     raise Unsupported("something that is not a captured frame")
                 rows, columns = frame._plan()
-                exprs = [expr.alias(name) for name, expr in columns.items()]
-                plans.append(rows.plain.reset_index(drop=True).select(*exprs))
+                names = stored_names(columns)
+                if any(name != label for label, name in names.items()):
+                    raise Unsupported("column labels that are not strings")
+                exprs = [expr.alias(names[label]) for label, expr in columns.items()]
+                plans.append(rows.plain.select(*exprs))
             if any(
                 list(plan.columns) != list(plans[0].columns)
                 or plan.schema.fields != plans[0].schema.fields

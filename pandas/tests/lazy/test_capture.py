@@ -134,6 +134,11 @@ def _having(df, other):
 
 
 # name -> program; each must run on plans alone
+def _integer_labels(df):
+    df.columns = [0, 1, 2, 3, 4]
+    return df[df[0] > 1].groupby(0)[3].max().reset_index()
+
+
 PLANNED = {
     "filter": lambda df, other: df[df["w"] > 3],
     "filter twice": lambda df, other: df[df["w"] > 3][["k", "v"]].head(4),
@@ -211,6 +216,37 @@ PLANNED = {
     "mask made before a column": _mask_made_before_a_column,
     "caller keeps its frame": _caller_keeps_its_frame,
     "group then change": _group_then_change,
+    # lazy's types: a column that could get missing values is float
+    "merge outer": lambda df, other: df[["k", "v"]].merge(other, how="outer"),
+    "merge right": lambda df, other: df[["k", "v"]].merge(other, on="k", how="right"),
+    "group list": lambda df, other: df.groupby("k")["w"].agg(["min", "max"]),
+    "group first and last": lambda df, other: df.groupby("k").agg(
+        a=("v", "first"), b=("g", "last")
+    ),
+    "group any": lambda df, other: df.assign(a=df["k"] > 2).groupby("k")["a"].any(),
+    "group by level": lambda df, other: (
+        df.set_index("k").groupby(level="k", observed=False)["v"].mean()
+    ),
+    "group by level name": lambda df, other: df.set_index("k").groupby("k").size(),
+    "group present keys": lambda df, other: (
+        df[["k", "v"]].groupby("k", dropna=False)["v"].sum()
+    ),
+    "size of a column": lambda df, other: df.groupby("k")["w"].size(),
+    "sort by index": lambda df, other: df[df["w"] > 0].sort_index(kind="stable"),
+    "sort by index down": lambda df, other: df.set_index("k").sort_index(
+        ascending=False, kind="stable"
+    ),
+    "sort column by index": lambda df, other: df["w"].sort_index(kind="stable"),
+    "loc assignment": lambda df, other: _loc_assignment(df),
+    "frame arithmetic": lambda df, other: df[["k", "v"]] * 2 - 1,
+    "frame comparison": lambda df, other: df[["k", "v"]] > df[["k", "v"]] / 2,
+    "frame maps": lambda df, other: df[["k", "v"]].abs().fillna(1).isna(),
+    "frame astype": lambda df, other: df.astype({"v": "float32"}),
+    "where": lambda df, other: df["k"].where(df["k"] > 2, 0),
+    "mask": lambda df, other: df["k"].mask(df["k"] > 2, -1),
+    "distinct values": lambda df, other: df["k"].drop_duplicates(),
+    "integer labels": lambda df, other: _integer_labels(df),
+    "labels to columns": lambda df, other: df.reset_index(),
     "labels after merge": _labels_after_merge,
     "numbered after merge": _numbered_after_merge,
     "column labels": _column_labels,
@@ -223,17 +259,13 @@ MIXED = {
         index="k", columns="g", values="w", aggfunc="sum"
     ),
     "apply": lambda df, other: df.assign(a=df["w"].apply(lambda x: x + 1)),
-    "loc assignment": lambda df, other: _loc_assignment(df),
     "other rows": lambda df, other: df.assign(z=other["k"]),
     "array column": lambda df, other: df.assign(z=np.arange(len(df)))[["z", "k"]],
     "iloc": lambda df, other: df.iloc[2:5],
     "ufunc": lambda df, other: np.sqrt(df["w"].abs()),
     "inplace": lambda df, other: _inplace(df),
     "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.max()),
-    "group list": lambda df, other: df.groupby("k")["w"].agg(["min", "max"]),
     "group missing keys": lambda df, other: df.groupby("g", dropna=False)["w"].sum(),
-    "merge outer": lambda df, other: df.merge(other, on="k", how="outer"),
-    "sort by index": lambda df, other: df[df["w"] > 0].sort_index(),
     "transpose": lambda df, other: df[["k", "w"]].T,
     "describe": lambda df, other: df[["w"]].describe(),
 }
@@ -260,6 +292,12 @@ def _assert_same(got, expected):
         tm.assert_series_equal(got, expected)
 
 
+# need eager where a condition or a key may be missing
+ONLY_NUMPY = {
+    *("where", "mask", "loc assignment", "group present keys", "frame astype"),
+}
+
+
 def _run(program, df, other):
     captured = capture(program)
     got = captured(df, other)
@@ -269,13 +307,14 @@ def _run(program, df, other):
 @pytest.mark.parametrize("name", PLANNED)
 def test_planned(frames, name):
     df, other = frames
+    may_fall_back = name in ONLY_NUMPY and not isinstance(df["k"].dtype, np.dtype)
     try:
         expected = PLANNED[name](df.copy(), other.copy())
     except NotImplementedError:
         pytest.skip("eager has no answer")
     got, session = _run(PLANNED[name], df, other)
     _assert_same(got, expected)
-    assert session.fallbacks == [], session.report()
+    assert bool(session.fallbacks) == may_fall_back, session.report()
 
 
 @pytest.mark.parametrize("name", MIXED)
@@ -289,7 +328,9 @@ def test_mixed(frames, name):
         return
     got, session = _run(MIXED[name], df, other)
     _assert_same(got, expected)
-    assert session.fallbacks != []
+    # the engine has no group of missing keys, and needs none without them
+    if name != "group missing keys" or df["g"].isna().any():
+        assert session.fallbacks != []
 
 
 @pytest.mark.parametrize("name", [*PLANNED, *MIXED])
@@ -322,6 +363,31 @@ def test_reductions(frames, func):
     else:
         tm.assert_almost_equal(got, expected)
     assert session.fallbacks == []
+
+
+@pytest.mark.parametrize("sort", [True, False])
+@pytest.mark.parametrize("observed", [True, False])
+def test_group_by_category(sort, observed):
+    df = _frame("missing")
+    df["g"] = df["g"].astype(pd.CategoricalDtype(["z", "unused", "x", "y"]))
+
+    def program(df, _):
+        return df.groupby(["g"], sort=sort, observed=observed)["w"].max()
+
+    got, session = _run(program, df, None)
+    tm.assert_series_equal(got, program(df, None))
+    # the plan has no groups for categories without a row
+    assert bool(session.fallbacks) == (not observed)
+
+
+def test_shifted_names_and_periods_of_other_kinds():
+    df = _frame("plain")
+    session, cap = _captured(df)
+    tm.assert_frame_equal(
+        cap["v"].to_frame(name=None).to_pandas(), df["v"].to_frame(name=None)
+    )
+    tm.assert_frame_equal(cap["v"].shift([1, 2]).to_pandas(), df["v"].shift([1, 2]))
+    assert len(session.fallbacks) == 2
 
 
 def test_a_missing_column_raises_where_it_is_named():

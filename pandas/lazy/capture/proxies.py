@@ -9,6 +9,7 @@ be right about what it accepts.
 
 from __future__ import annotations
 
+from collections.abc import Hashable
 import datetime
 import functools
 import inspect
@@ -20,38 +21,50 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 
 from pandas import (
+    NA,
+    Int64Dtype,
+    ArrowDtype,
     CategoricalDtype,
     DataFrame,
+    DatetimeTZDtype,
     Index,
     Series,
+    StringDtype,
     isna,
 )
+from pandas.api.types import is_number
+from pandas._libs.lib import no_default
+from pandas.core.dtypes.dtypes import BaseMaskedDtype
 
 from pandas.lazy.capture.rows import (
     RANGE,
     RowIndex,
     Rows,
     Unsupported,
+    stored_names,
 )
 from pandas.lazy.expr import (
     col,
     lit,
+    when,
 )
 from pandas.lazy.ir import FieldRef
+from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
     import builtins
     from collections.abc import (
         Callable,
-        Hashable,
         Iterator,
     )
 
     from pandas.lazy.capture.session import Capture
     from pandas.lazy.expr import Expr
+    from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.plan import JoinHow
     from pandas.lazy.types import LazyDtype
 
@@ -131,17 +144,76 @@ def _literal(value: object) -> Expr:
     return lit(value)
 
 
+def _check_sort_kind(kind: object) -> None:
+    """Every sort is stable here, whichever algorithm eager would use."""
+    if kind not in ("quicksort", "mergesort", "heapsort", "stable"):
+        raise Unsupported("an unknown kind of sort")
+
+
+def _number(dtype: LazyDtype, value: object) -> None:
+    if not dtype.is_numeric() or not (_is_scalar(value) and is_number(value)):
+        raise Unsupported("something that is not a number")
+
+
 def _dtype(rows: Rows, expr: Expr) -> LazyDtype:
-    schema = Schema.from_exprs((expr.alias("value"),), rows.plain.schema)
+    schema = Schema.from_exprs((expr.alias("value"),), rows.labelled.schema)
     return schema["value"]
 
 
-def _names(value: object) -> list[str]:
+def _names(value: object) -> list[Hashable]:
     """``by=`` style arguments: a label or a list of labels."""
     items = value if isinstance(value, list) else [value]
-    if not items or not all(isinstance(item, str) for item in items):
-        raise Unsupported("labels that are not strings")
-    return cast("list[str]", items)
+    if not items or not all(_is_label(item) for item in items):
+        raise Unsupported("labels that are not strings or integers")
+    return cast("list[Hashable]", items)
+
+
+def _is_label(value: object) -> bool:
+    return isinstance(value, (str, int, np.integer)) and not isinstance(value, bool)
+
+
+def _fits(dtype: LazyDtype, value: object) -> bool:
+    """Whether a column of this type holds ``value`` as it is."""
+    if not _is_scalar(value):
+        return False
+    if isinstance(value, (bool, np.bool_)):
+        return dtype.is_boolean()
+    if isinstance(value, str):
+        return dtype.is_string()
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        return False
+    kind = getattr(dtype.numpy_dtype, "kind", None)
+    if kind == "f":
+        return isinstance(value, (float, np.floating)) or abs(int(value)) < 2**53
+    return dtype.is_numeric() and (
+        isinstance(value, (int, np.integer)) and abs(int(value)) < 2**31
+    )
+
+
+_PLAIN_KINDS = "biufMmO"
+
+
+def _check_stored(df: DataFrame) -> None:
+    """Refuse column types the engine is not known to read right."""
+    for dtype in df.dtypes:
+        if isinstance(dtype, np.dtype):
+            if dtype.kind not in _PLAIN_KINDS or not dtype.isnative:
+                raise Unsupported(f"a column of type {dtype.str}")
+            if dtype.kind == "f" and dtype.itemsize not in (4, 8):
+                raise Unsupported(f"a column of type {dtype}")
+        elif isinstance(dtype, CategoricalDtype) and not (
+            isinstance(dtype.categories.dtype, StringDtype)
+            or dtype.categories.dtype in (np.int64, np.float64, np.object_, np.bool_)
+        ):
+            raise Unsupported("a categorical of another type of categories")
+        elif not isinstance(
+            dtype,
+            (
+                *(StringDtype, BaseMaskedDtype, ArrowDtype),
+                *(CategoricalDtype, DatetimeTZDtype),
+            ),
+        ):
+            raise Unsupported(f"a column of type {dtype}")
 
 
 class _Proxy:
@@ -238,12 +310,28 @@ class _Indexer:
 
     def __setitem__(self, key: Any, value: Any) -> None:
         owner = self._owner
+        if self._name == "loc" and isinstance(owner, CaptureFrame):
+            try:
+                self._assign_where(owner, key, value)
+                return
+            except Exception:
+                pass  # no plan for it: eager does it, or raises
         owner._session._record(
             "fallback", f"{owner._kind}.{self._name}[] =", "not captured"
         )
         eager = owner.to_pandas()
         getattr(eager, self._name)[unwrap(key)] = unwrap(value)
         owner._become(eager)
+
+    @staticmethod
+    def _assign_where(owner: CaptureFrame, key: Any, value: Any) -> None:
+        """``df.loc[mask, "column"] = value``"""
+        mask, label = key
+        if not isinstance(mask, CaptureSeries) or not owner._has_columns(label):
+            raise Unsupported("a key that is not a mask and a column")
+        rows, columns = owner._plan()
+        series = CaptureSeries(owner._session, label, rows, columns[label])
+        owner[label] = series._choose(mask, value, keep=False)
 
 
 class CaptureFrame(_Proxy):
@@ -259,7 +347,7 @@ class CaptureFrame(_Proxy):
         self,
         session: Capture,
         rows: Rows | None = None,
-        columns: dict[str, Expr] | None = None,
+        columns: dict[Hashable, Expr] | None = None,
         eager: DataFrame | None = None,
     ) -> None:
         self._session = session
@@ -268,42 +356,50 @@ class CaptureFrame(_Proxy):
         # Copy-on-Write: neither side sees what the other writes later
         self._eager = None if eager is None else eager.copy(deep=False)
 
-    def _plan(self) -> tuple[Rows, dict[str, Expr]]:
+    def _plan(self) -> tuple[Rows, dict[Hashable, Expr]]:
         """The frame as expressions over rows; starts a plan if it has none."""
         if self._rows is None:
             df = self._eager
             assert df is not None
-            if not all(isinstance(name, str) for name in df.columns):
-                raise Unsupported("column labels that are not strings")
-            if any(name.startswith("__") for name in df.columns):
-                raise Unsupported("reserved column names")
-            if len(df.columns) == 0 or type(df.columns) is not Index:
-                raise Unsupported("no plain column index")
-            if df.columns.name is not None or df.attrs:
+            labels = df.columns
+            if not all(_is_label(label) for label in labels):
+                raise Unsupported("column labels that are not strings or integers")
+            if len(labels) == 0 or not labels.is_unique:
+                raise Unsupported("no columns, or one label twice")
+            if labels.name is not None or df.attrs:
                 raise Unsupported("columns.name or attrs")
-            ldf = df.lazy()  # type: ignore[no-untyped-call]
-            self._rows = Rows(ldf, ldf, RowIndex("source"), len(df))
-            self._columns = {name: col(name) for name in df.columns}
+            if type(df) is not DataFrame:
+                raise Unsupported("a subclass of DataFrame")
+            _check_stored(df)
+            self._rows, self._columns = Rows.of_frame(df)
         return self._rows, self._columns
 
     def _become(self, eager: DataFrame) -> None:
         self._rows, self._columns, self._eager = None, {}, eager
 
     def _derived(
-        self, op: Callable[[Any], Any], *, keeps_labels: bool = False
+        self,
+        op: Callable[[LazyDataFrame], LazyDataFrame],
+        *,
+        keeps_labels: bool = False,
+        by_label: bool = False,
     ) -> CaptureFrame:
         rows, columns = self._plan()
-        new = rows.derive(columns, op, keeps_labels=keeps_labels)
-        return CaptureFrame(self._session, new, {name: col(name) for name in columns})
+        new, named = rows.derive(
+            columns, op, keeps_labels=keeps_labels, by_label=by_label
+        )
+        return CaptureFrame(self._session, new, named)
 
-    def _stored(self, name: str) -> str:
+    def _stored(self, name: Hashable) -> str:
         """The column of the rows that holds ``name``."""
         rows, columns = self._plan()
         if name not in columns:
             # may be an index level, which eager accepts in ``by=``
             raise Unsupported(f"no column {name!r}")
         ir = columns[name]._ir
-        return ir.name if isinstance(ir, FieldRef) else rows.add(name, columns[name])
+        return (
+            ir.name if isinstance(ir, FieldRef) else rows.add(str(name), columns[name])
+        )
 
     # --- results ---
 
@@ -339,7 +435,7 @@ class CaptureFrame(_Proxy):
             and getattr(labels, "name", None) is None
             and len(names) == len(self._columns)
             and len(set(names)) == len(names)
-            and all(isinstance(n, str) and not n.startswith("__") for n in names)
+            and all(_is_label(n) for n in names)
         ):
             self._columns = dict(zip(names, self._columns.values(), strict=True))
             if eager is not None:
@@ -347,6 +443,19 @@ class CaptureFrame(_Proxy):
             return
         eager = self.to_pandas()
         eager.columns = labels
+        self._become(eager)
+
+    @property
+    def index(self) -> Index:
+        if self._rows is None or self._eager is not None:
+            assert self._eager is not None
+            return self._eager.index
+        return self._rows.labels()
+
+    @index.setter
+    def index(self, labels: Any) -> None:
+        eager = self.to_pandas()
+        eager.index = unwrap(labels)
         self._become(eager)
 
     @property
@@ -396,7 +505,7 @@ class CaptureFrame(_Proxy):
         return super().__getattr__(name)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if not name.startswith("_") and name != "columns":
+        if not name.startswith("_") and name not in ("columns", "index"):
             if name not in self.columns:
                 eager = self.to_pandas()
                 setattr(eager, name, unwrap(value))
@@ -416,7 +525,7 @@ class CaptureFrame(_Proxy):
     def _has_columns(self, key: object) -> bool:
         names = key if isinstance(key, list) else [key]
         return bool(names) and all(
-            isinstance(name, str) and name in self._columns for name in names
+            _is_label(name) and name in self._columns for name in names
         )
 
     def _filter(self, mask: CaptureSeries) -> CaptureFrame:
@@ -424,8 +533,7 @@ class CaptureFrame(_Proxy):
 
     def _filtered(self, mask: Expr) -> CaptureFrame:
         rows, columns = self._plan()
-        names = {name: col(name) for name in columns}
-        return CaptureFrame(self._session, rows.filter(columns, mask), names)
+        return CaptureFrame(self._session, *rows.filter(columns, mask))
 
     @captured
     def __getitem__(self, key: Any) -> Any:
@@ -434,7 +542,7 @@ class CaptureFrame(_Proxy):
                 raise Unsupported("a mask from other rows")
             return self._filter(key)
         rows, columns = self._plan()
-        if isinstance(key, str):
+        if _is_label(key):
             if key not in columns:
                 raise MissingColumn(key)
             return CaptureSeries(self._session, key, rows, columns[key])
@@ -451,7 +559,7 @@ class CaptureFrame(_Proxy):
     def __setitem__(self, key: Any, value: Any) -> None:
         try:
             rows, columns = self._plan()
-            if not isinstance(key, str) or key.startswith("__"):
+            if not _is_label(key):
                 raise Unsupported("a key that is not a column name")
             if isinstance(value, CaptureSeries):
                 if value._rows is not rows or value._expr is None:
@@ -460,7 +568,7 @@ class CaptureFrame(_Proxy):
             else:
                 expr = _literal(value)
             if not isinstance(expr._ir, FieldRef):
-                expr = col(rows.add(key, expr))
+                expr = col(rows.add(str(key), expr))
         except Exception as err:
             why = str(err) if isinstance(err, Unsupported) else type(err).__name__
             self._session._record("fallback", "DataFrame[] =", why)
@@ -504,19 +612,74 @@ class CaptureFrame(_Proxy):
         rows, mine = self._plan()
         new = columns if callable(columns) else lambda name: columns.get(name, name)
         names = [new(name) for name in mine]
-        if len(set(names)) != len(names) or not all(
-            isinstance(name, str) and not name.startswith("__") for name in names
-        ):
+        if len(set(names)) != len(names) or not all(_is_label(name) for name in names):
             raise Unsupported("labels a plan cannot hold")
         renamed = dict(zip(names, mine.values(), strict=True))
         return CaptureFrame(self._session, rows, renamed)
+
+    def _each(self, method: str, *args: object) -> CaptureFrame:
+        """The Series method of that name on every column."""
+        rows, columns = self._plan()
+        out = {}
+        for label, expr in columns.items():
+            series = CaptureSeries(self._session, label, rows, expr)
+            result = getattr(CaptureSeries, method).__wrapped__(series, *args)
+            out[label] = result._plan()[1]
+        return CaptureFrame(self._session, rows, out)
+
+    @captured
+    def isna(self) -> Any:
+        return self._each("isna")
+
+    @captured
+    def notna(self) -> Any:
+        return self._each("notna")
+
+    isnull = isna
+    notnull = notna
+
+    @captured
+    def abs(self) -> Any:
+        return self._each("abs")
+
+    @captured
+    def fillna(self, value: Any) -> Any:
+        rows, columns = self._plan()
+        values = value if isinstance(value, dict) else dict.fromkeys(columns, value)
+        out = dict(columns)
+        for label in columns.keys() & values.keys():
+            series = CaptureSeries(self._session, label, rows, columns[label])
+            kind = getattr(series._dtype().numpy_dtype, "kind", "O")
+            if series._dtype().nullable or kind not in "biu":
+                filled = CaptureSeries.fillna.__wrapped__(series, values[label])  # type: ignore[attr-defined]
+                out[label] = filled._plan()[1]
+        return CaptureFrame(self._session, rows, out)
+
+    @captured
+    def astype(self, dtype: Any) -> Any:
+        rows, columns = self._plan()
+        dtypes = dtype if isinstance(dtype, dict) else dict.fromkeys(columns, dtype)
+        if not dtypes.keys() <= columns.keys():
+            raise Unsupported("a key that is not a column")
+        out = dict(columns)
+        for label, want in dtypes.items():
+            series = CaptureSeries(self._session, label, rows, columns[label])
+            cast_ = CaptureSeries.astype.__wrapped__(series, want)  # type: ignore[attr-defined]
+            out[label] = cast_._plan()[1]
+        return CaptureFrame(self._session, rows, out)
 
     # --- rows ---
 
     @captured
     def sort_values(
-        self, by: Any, *, ascending: Any = True, ignore_index: bool = False
+        self,
+        by: Any,
+        *,
+        ascending: Any = True,
+        kind: str = "stable",
+        ignore_index: bool = False,
     ) -> Any:
+        _check_sort_kind(kind)
         by = [self._stored(name) for name in _names(by)]
         if isinstance(ascending, bool):
             descending = [not ascending] * len(by)
@@ -581,28 +744,23 @@ class CaptureFrame(_Proxy):
     def reset_index(self, *, drop: bool = False) -> Any:
         rows, columns = self._plan()
         if drop:
-            new = Rows.unlabelled(
-                rows.plain.reset_index(drop=True)
-                if rows.index.kind == "source"
-                else rows.plain
+            return CaptureFrame(
+                self._session, Rows.unlabelled(rows.plain), dict(columns)
             )
-            return CaptureFrame(self._session, new, dict(columns))
-        if rows.index.kind == "source":
-            raise Unsupported("a source's own index as a column")
         labelled, index = rows.with_labels()
-        names = [
-            name
-            if name is not None
-            else ("index" if len(index.names) == 1 else f"level_{i}")
-            for i, name in enumerate(index.names)
-        ]
-        labels = {
-            name: col(stored)
-            for name, stored in zip(names, index.columns, strict=True)
-            if isinstance(name, str)
-        }
-        if len(labels) != len(names) or labels.keys() & columns.keys():
-            raise Unsupported("index names a plan cannot hold")
+        labels: dict[Hashable, Expr] = {}
+        for i, (name, stored) in enumerate(
+            zip(index.names, index.columns, strict=True)
+        ):
+            if name is None:
+                name = "index" if len(index.names) == 1 else f"level_{i}"
+                if name in columns:
+                    name = "level_0"
+            labels[name] = col(stored)
+        if len(labels) != len(index.names) or labels.keys() & columns.keys():
+            raise Unsupported("an index name that is taken")
+        if not all(_is_label(label) for label in labels):
+            raise Unsupported("an index name that is not a label")
         return CaptureFrame(
             self._session, Rows.unlabelled(labelled), {**labels, **columns}
         )
@@ -621,13 +779,26 @@ class CaptureFrame(_Proxy):
             columns[name].alias(stored)
             for name, stored in zip(names, index.columns, strict=True)
         ]
-        exprs = [expr.alias(name) for name, expr in left.items()]
-        plain = rows.plain.reset_index(drop=True).select(*exprs)
-        labelled = rows.plain.reset_index(drop=True).select(*labels, *exprs)
+        names_left = stored_names(left)
+        exprs = [expr.alias(names_left[label]) for label, expr in left.items()]
+        out = rows.plain.select(*labels, *exprs)
         return CaptureFrame(
             self._session,
-            Rows(plain, labelled, index),
-            {name: col(name) for name in left},
+            Rows(out, out, index),
+            {label: col(name) for label, name in names_left.items()},
+        )
+
+    @captured
+    def sort_index(self, *, ascending: bool = True, kind: str = "stable") -> Any:
+        _check_sort_kind(kind)
+        rows, _ = self._plan()
+        if not isinstance(ascending, bool):
+            raise Unsupported("ascending per level")
+        if rows.index.kind == "range" and ascending:
+            return self.copy()
+        by = rows.with_labels()[1].columns
+        return self._derived(
+            lambda ldf: ldf.sort(*by, descending=not ascending), by_label=True
         )
 
     # --- several rows to one, or two frames to one ---
@@ -635,17 +806,27 @@ class CaptureFrame(_Proxy):
     @captured
     def groupby(
         self,
-        by: Any,
+        by: Any = None,
         *,
         as_index: bool = True,
         sort: bool = True,
         dropna: bool = True,
         observed: bool = True,
+        level: Any = None,
     ) -> Any:
-        if dropna is not True or observed is not True:
-            raise Unsupported("dropna=False or observed=False")
         rows, columns = self._plan()
-        keys: dict[str, Expr] = {}
+        given = by
+        index = dict(zip(rows.index.names, rows.index.columns, strict=False))
+        keys: dict[Hashable, Expr] = {}
+        if level is not None:
+            if by is not None or rows.index.kind == "range":
+                raise Unsupported("level and by, or a level of a default index")
+            levels = level if isinstance(level, list) else [level]
+            by = [
+                rows.index.names[item] if isinstance(item, int) else item
+                for item in levels
+            ]
+            columns = {}
         for item in by if isinstance(by, list) else [by]:
             if isinstance(item, CaptureSeries):
                 if item._rows is not rows or item._expr is None:
@@ -653,17 +834,32 @@ class CaptureFrame(_Proxy):
                 name, expr = item.name, item._expr
             else:
                 name = item
-                if name not in columns:
+                if not isinstance(name, Hashable) or name is None:
+                    raise Unsupported("a key that is not a label")
+                if name in columns:
+                    expr = columns[name]
+                elif name in index and rows.index.names.count(name) == 1:
+                    expr = col(index[name])
+                else:
                     raise Unsupported("a key that is not a column")
-                expr = columns[name]
-            if not isinstance(name, str) or name in keys:
+            if not _is_label(name) or name in keys:
                 raise Unsupported("a key without a name of its own")
-            if isinstance(_dtype(rows, expr).to_pandas_dtype(), CategoricalDtype):
-                raise Unsupported("a categorical key")
+            if observed is not True and isinstance(
+                _dtype(rows, expr).to_pandas_dtype(), CategoricalDtype
+            ):
+                raise Unsupported("a group for every category")
             keys[name] = expr
         if not keys:
             raise Unsupported("no keys")
-        return CaptureGroupBy(self, by, keys, None, as_index=as_index, sort=sort)
+        return CaptureGroupBy(
+            self,
+            {"by": given, "level": level, "observed": observed},
+            keys,
+            None,
+            as_index=as_index,
+            sort=sort,
+            dropna=dropna,
+        )
 
     @captured
     def merge(
@@ -678,7 +874,9 @@ class CaptureFrame(_Proxy):
     ) -> Any:
         if isinstance(right, DataFrame):
             right = CaptureFrame(self._session, eager=right)
-        if not isinstance(right, CaptureFrame) or how not in ("inner", "left"):
+        if not isinstance(right, CaptureFrame) or how not in (
+            *("inner", "left", "right", "outer"),
+        ):
             raise Unsupported(f"how={how!r}")
         if not all(isinstance(suffix, str) for suffix in suffixes):
             raise Unsupported("suffixes")
@@ -689,28 +887,77 @@ class CaptureFrame(_Proxy):
             if on is not None
             else {"left_on": _names(left_on), "right_on": _names(right_on)}
         )
+        if keys.get("left_on") == keys.get("right_on") and on is None:
+            keys = {"on": keys["left_on"]}
+        elif on is None and any(
+            a == b for a, b in zip(keys["left_on"], keys["right_on"], strict=True)
+        ):
+            raise Unsupported("some keys of one name and some of two")
         frames = []
         for frame in (self, right):
             rows, columns = frame._plan()
-            exprs = [expr.alias(name) for name, expr in columns.items()]
-            frames.append(rows.plain.reset_index(drop=True).select(*exprs))
+            names = stored_names(columns)
+            if any(name != label for label, name in names.items()):
+                raise Unsupported("column labels that are not strings")
+            exprs = [expr.alias(names[label]) for label, expr in columns.items()]
+            frames.append(rows.plain.select(*exprs))
+        if not all(
+            name in frame.columns
+            for frame, side in zip(frames, ("left_on", "right_on"), strict=True)
+            for name in keys.get("on") or keys[side]
+        ):
+            raise Unsupported("a key that is not a column")
         for a, b in zip(
             keys.get("on") or keys["left_on"],
             keys.get("on") or keys["right_on"],
             strict=True,
         ):
             types = [
-                f.schema[n].to_pandas_dtype()
+                f.schema[cast("str", n)].to_pandas_dtype()
                 for f, n in zip(frames, (a, b), strict=True)
             ]
             if types[0] != types[1]:
                 raise Unsupported("keys of two types")
-        out = frames[0].join(frames[1], how=how, suffix=tuple(suffixes), **keys)
+        out = frames[0].join(
+            frames[1], how=how, suffix=tuple(suffixes), **cast("dict[str, Any]", keys)
+        )
         return CaptureFrame(
             self._session,
             Rows.unlabelled(out),
             {name: col(name) for name in out.columns},
         )
+
+
+def _frame_operator(name: str) -> Callable[..., Any]:
+    def method(self: CaptureFrame, other: Any) -> Any:
+        rows, columns = self._plan()
+        if isinstance(other, CaptureFrame):
+            if other._rows is not rows or list(other._columns) != list(columns):
+                raise Unsupported("a frame of other rows or columns")
+            others = list(other._columns.values())
+        else:
+            dtypes = [_dtype(rows, expr) for expr in columns.values()]
+            # int columns take any number: they give floats where eager does
+            if not all(
+                dtype.is_numeric() and _is_scalar(other) and is_number(other)
+                for dtype in dtypes
+            ):
+                raise Unsupported("columns or a value that are not numbers")
+            others = [_literal(other)] * len(columns)
+        out = {}
+        for (label, expr), rhs in zip(columns.items(), others, strict=True):
+            left = CaptureSeries(self._session, label, rows, expr)
+            right = CaptureSeries(self._session, label, rows, rhs)
+            out[label] = _apply(name, left, right)
+        return CaptureFrame(self._session, rows, out)
+
+    method.__name__ = name
+    return captured(method)
+
+
+def _apply(name: str, left: CaptureSeries, right: CaptureSeries) -> Expr:
+    result = getattr(CaptureSeries, name).__wrapped__(left, right)
+    return result._plan()[1]
 
 
 _REDUCTIONS = {
@@ -723,20 +970,28 @@ _REDUCTIONS = {
     "var": "var",
     "median": "median",
     "nunique": "n_unique",
+    "any": "any",
+    "all": "all",
+    "prod": "product",
 }
-_NUMBERS_ONLY = {"sum", "mean", "std", "var", "median"}
+_GROUPED_ONLY = {"first": "first", "last": "last"}
+_AGGREGATES = _REDUCTIONS | _GROUPED_ONLY
+_NUMBERS_ONLY = {"std", "var", "median", "prod"}
+_NUMBERS_OR_BOOLEANS = {"sum", "mean", "any", "all"}
 
 
 def _reduce(rows: Rows, expr: Expr, func: object) -> Expr:
     """``expr`` reduced by the pandas aggregate called ``func``."""
-    if not isinstance(func, str) or func not in _REDUCTIONS:
+    if not isinstance(func, str) or func not in _AGGREGATES:
         raise Unsupported(f"aggregate {func!r}")
     dtype = _dtype(rows, expr)
-    if func in _NUMBERS_ONLY and not dtype.is_numeric():
+    if (func in _NUMBERS_ONLY and not dtype.is_numeric()) or (
+        func in _NUMBERS_OR_BOOLEANS and not (dtype.is_numeric() or dtype.is_boolean())
+    ):
         raise Unsupported(f"{func} of a column that is not a number")
     if isinstance(dtype.to_pandas_dtype(), CategoricalDtype):
         raise Unsupported("an aggregate of a categorical")
-    return getattr(expr, _REDUCTIONS[func])()
+    return getattr(expr, _AGGREGATES[func])()
 
 
 class CaptureSeries(_Proxy):
@@ -888,8 +1143,8 @@ class CaptureSeries(_Proxy):
     @captured
     def isin(self, values: Any) -> Any:
         items = list(values) if isinstance(values, (list, tuple, set)) else None
-        if items is None or not all(_is_scalar(item) for item in items):
-            raise Unsupported("values that are not a list of scalars")
+        if items is None or not all(_fits(self._dtype(), item) for item in items):
+            raise Unsupported("values that are not a list of the column's type")
         return self._with(self._plan()[1].isin(items), self.name)
 
     @captured
@@ -900,23 +1155,82 @@ class CaptureSeries(_Proxy):
 
     @captured
     def fillna(self, value: Any) -> Any:
-        _literal(value)
+        if not _fits(self._dtype(), value):
+            raise Unsupported("a value of another type")
         return self._with(self._plan()[1].fill_null(value), self.name)
 
     @captured
     def clip(self, lower: Any = None, upper: Any = None) -> Any:
         for bound in (lower, upper):
             if bound is not None:
-                _literal(bound)
+                _number(self._dtype(), bound)
         return self._with(self._plan()[1].clip(lower, upper), self.name)
 
     @captured
+    def where(self, cond: Any, other: Any = None) -> Any:
+        return self._choose(cond, other, keep=True)
+
+    @captured
+    def mask(self, cond: Any, other: Any = None) -> Any:
+        return self._choose(cond, other, keep=False)
+
+    def _choose(self, cond: object, other: object, *, keep: bool) -> CaptureSeries:
+        """This column where ``cond`` is ``keep``, else ``other``."""
+        rows, expr = self._plan()
+        dtype = self._dtype()
+        if not isinstance(cond, CaptureSeries) or cond._rows is not rows:
+            raise Unsupported("a condition from other rows")
+        if not cond._dtype().is_boolean() or cond._dtype().nullable:
+            raise Unsupported("a condition that is not true or false")
+        if not (dtype.is_numeric() or dtype.is_string()):
+            raise Unsupported("a column that is not numbers or text")
+        if other is None or not _fits(dtype, other):
+            raise Unsupported("a replacement of another type")
+        test = cond._plan()[1]
+        first, second = (expr, lit(other)) if keep else (lit(other), expr)
+        chosen = when(test).then(first).otherwise(second)
+        return self._with(chosen.cast(dtype.to_pandas_dtype()), self.name)
+
+    @captured
+    def drop_duplicates(self) -> Any:
+        return self._through("drop_duplicates")
+
+    @captured
+    def sort_index(
+        self, *, ascending: bool = True, kind: builtins.str = "stable"
+    ) -> Any:
+        _check_sort_kind(kind)
+        return self._through("sort_index", ascending=ascending)
+
+    @property
+    def index(self) -> Index:
+        if self._eager is not None:
+            return self._eager.index
+        return self._plan()[0].labels()
+
+    @index.setter
+    def index(self, labels: Any) -> None:
+        eager = self.to_pandas()
+        eager.index = unwrap(labels)
+        self._become(eager)
+
+    @captured
     def shift(self, periods: int = 1) -> Any:
+        self._refuse_objects()
+        if type(periods) is not int:
+            raise Unsupported("several periods")
         return self._with(self._plan()[1].shift(periods), self.name)
 
     @captured
     def diff(self, periods: int = 1) -> Any:
+        self._refuse_objects()
+        if type(periods) is not int:
+            raise Unsupported("periods that are not an integer")
         return self._with(self._plan()[1].diff(periods), self.name)
+
+    def _refuse_objects(self) -> None:
+        if self._dtype().to_pandas_dtype() == object:
+            raise Unsupported("a column of objects")
 
     @captured
     def cumsum(self) -> Any:
@@ -960,11 +1274,11 @@ class CaptureSeries(_Proxy):
         rows, expr = self._plan()
         reduced = _reduce(rows, expr, func)
         self._session._record("run", f"Series.{func}", "result needed")
-        return _Now(lambda: rows.aggregate(reduced))
+        return _Now(lambda: rows.aggregate([reduced])[0])
 
-    def to_frame(self, name: Any = None) -> Any:
-        label = self.name if name is None else name
-        if self._rows is None or self._expr is None or not isinstance(label, str):
+    def to_frame(self, name: Any = no_default) -> Any:
+        label = self.name if name is no_default else name
+        if self._rows is None or self._expr is None or not _is_label(label):
             return self._fallback("to_frame", "arguments", (), {"name": label})
         return CaptureFrame(self._session, self._rows, {label: self._expr})
 
@@ -976,7 +1290,7 @@ class CaptureSeries(_Proxy):
             frame = CaptureFrame(self._session, rows, {"value": expr})
             out = frame.reset_index(drop=True)
             return CaptureSeries(self._session, self.name, *_only(out))
-        if not isinstance(label, str):
+        if not _is_label(label):
             raise Unsupported("a Series without a name")
         return CaptureFrame(self._session, rows, {label: expr}).reset_index()
 
@@ -989,7 +1303,10 @@ class CaptureSeries(_Proxy):
         return self._through("tail", n)
 
     @captured
-    def sort_values(self, *, ascending: bool = True) -> Any:
+    def sort_values(
+        self, *, ascending: bool = True, kind: builtins.str = "stable"
+    ) -> Any:
+        _check_sort_kind(kind)
         return self._through("sort_values", "value", ascending=ascending)
 
     @captured
@@ -1036,7 +1353,7 @@ class CaptureSeries(_Proxy):
         if (
             kwargs
             or self._expr is None
-            or not isinstance(self.name, str)
+            or not _is_label(self.name)
             or not all(
                 isinstance(k, CaptureSeries)
                 and k._rows is self._rows
@@ -1045,6 +1362,7 @@ class CaptureSeries(_Proxy):
             )
         ):
             return self._fallback("groupby", "arguments", (by,), kwargs)
+        assert self._rows is not None
         frame = CaptureFrame(self._session, self._rows, {self.name: self._expr})
         return frame.groupby(by)[self.name]
 
@@ -1077,14 +1395,22 @@ _REFLECTED = {
     for name in ("add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "and", "or")
 }
 _LOGICAL = {"__and__", "__or__", "__rand__", "__ror__"}
+_ARITHMETIC = (
+    *("__add__", "__sub__", "__mul__", "__truediv__", "__floordiv__"),
+    *("__mod__", "__pow__"),
+)
+_COMPARISONS = ("__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__")
 for _name in [
-    *("__add__", "__sub__", "__mul__", "__truediv__", "__floordiv__", "__mod__"),
-    *("__pow__", "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"),
+    *_ARITHMETIC,
+    *_COMPARISONS,
     *("__and__", "__or__"),
     *sorted(_REFLECTED),
 ]:
     setattr(CaptureSeries, _name, _binary(_name))
 CaptureSeries.__hash__ = None  # type: ignore[assignment]
+for _name in [*_ARITHMETIC, *_COMPARISONS, *_LOGICAL, *_REFLECTED]:
+    setattr(CaptureFrame, _name, _frame_operator(_name))
+CaptureFrame.__hash__ = None  # type: ignore[assignment]
 
 
 def _reduction(name: str) -> Callable[..., Any]:
@@ -1183,49 +1509,61 @@ class _StrMethods:
         return text.str.slice(start, stop)
 
 
+def _as_list(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, list) else [value]
+
+
 class CaptureGroupBy:
     """Stands in for ``DataFrameGroupBy`` / ``SeriesGroupBy``."""
 
     def __init__(
         self,
         frame: CaptureFrame,
-        by: Any,
-        keys: dict[str, Expr],
-        selection: str | list[str] | None,
+        given: dict[str, Any],
+        keys: dict[Hashable, Expr],
+        selection: Any,
         *,
         as_index: bool,
         sort: bool,
+        dropna: bool = True,
     ) -> None:
         # As in eager, the values are read when the aggregate runs and the keys
         # now: a column assigned in between is seen, unless it is a key.
         self._frame = frame
         self._rows = frame._rows
-        self._by = by
+        self._given = given  # what eager's groupby is called with
+        self._dropna = dropna
         self._keys = keys
         self._selection = selection
         self._as_index = as_index
         self._sort = sort
 
-    def __getitem__(self, key: Any) -> CaptureGroupBy:
-        for name in key if isinstance(key, list) else [key]:
+    def __getitem__(self, key: Any) -> Any:
+        names = key if isinstance(key, list) else [key]
+        if not all(_is_label(name) for name in names) or len(set(names)) < len(names):
+            session = self._frame._session
+            session._record("fallback", "GroupBy[]", "a key that is not labels")
+            return self._eager_grouped()[unwrap(key)]
+        for name in names:
             if name not in self._frame.columns:
                 raise MissingColumn(f"Column not found: {name}")
         return CaptureGroupBy(
             self._frame,
-            self._by,
+            self._given,
             self._keys,
             key,
             as_index=self._as_index,
             sort=self._sort,
+            dropna=self._dropna,
         )
 
-    def _plan(self) -> tuple[Rows, dict[str, Expr]]:
+    def _plan(self) -> tuple[Rows, dict[Hashable, Expr]]:
         rows, columns = self._frame._plan()
         if rows is not self._rows:
             raise Unsupported("the grouped frame was replaced")
         return rows, columns
 
-    def _values(self) -> list[str]:
+    def _values(self) -> list[Hashable]:
         if self._selection is None:
             return [name for name in self._frame._columns if name not in self._keys]
         return _names(self._selection)
@@ -1233,29 +1571,45 @@ class CaptureGroupBy:
     def _fallback(self, name: str, why: str, args: Any, kwargs: Any) -> Any:
         session = self._frame._session
         session._record("fallback", f"GroupBy.{name}", why)
-        eager = self._frame
-        items = self._by if isinstance(self._by, list) else [self._by]
-        if self._selection is not None and all(isinstance(k, str) for k in items):
-            # only what the group-by reads
-            eager = eager[list(dict.fromkeys([*items, *self._values()]))]
-        by = self._by
-        if any(eager._columns.get(k) is not expr for k, expr in self._keys.items()):
-            assert self._rows is not None
-            by = [
-                CaptureSeries(session, name, self._rows, expr)
-                for name, expr in self._keys.items()
-            ]
-        grouped: Any = eager.to_pandas().groupby(
-            unwrap(by), as_index=self._as_index, sort=self._sort
-        )
-        if self._selection is not None:
-            grouped = grouped[self._selection]
-        attr = getattr(grouped, name)
+        attr = getattr(self._eager_grouped(), name)
         if not callable(attr):
             return wrap(session, attr)
         return wrap(session, attr(*unwrap(args), **unwrap(kwargs)))
 
-    def _aggregate(self, outputs: dict[str, tuple[str, object]]) -> CaptureFrame:
+    def _eager_grouped(self) -> Any:
+        session = self._frame._session
+        eager = self._frame
+        given = dict(self._given)
+        by = given["by"]
+        items = by if isinstance(by, list) else [by]
+        columns = eager._columns
+        if self._selection is not None and all(
+            _is_label(k) and k in columns for k in items
+        ):
+            # only what the group-by reads
+            eager = eager[list(dict.fromkeys([*items, *_as_list(self._selection)]))]
+        if self._rows is not None and any(
+            k in columns and columns[k] is not expr for k, expr in self._keys.items()
+        ):
+            given = {
+                "by": [
+                    CaptureSeries(session, name, self._rows, expr)
+                    for name, expr in self._keys.items()
+                ]
+            }
+        grouped: Any = eager.to_pandas().groupby(
+            **unwrap({k: v for k, v in given.items() if v is not None}),
+            as_index=self._as_index,
+            sort=self._sort,
+            dropna=self._dropna,
+        )
+        if self._selection is not None:
+            grouped = grouped[self._selection]
+        return grouped
+
+    def _aggregate(
+        self, outputs: dict[Hashable, tuple[Hashable, object]]
+    ) -> CaptureFrame:
         """``outputs``: result column -> (value column, aggregate)."""
         rows, columns = self._plan()
         if not outputs:
@@ -1265,15 +1619,26 @@ class CaptureGroupBy:
         values = {f"v{i}": columns[c] for i, (c, _) in enumerate(outputs.values())}
         for column, func in outputs.values():
             _reduce(rows, columns[column], func)
-        ldf = rows.plain.select(
+        by_label = any(
+            get_referenced_columns(expr) & set(rows.index.columns)
+            for expr in self._keys.values()
+        )
+        ldf = (rows.labelled if by_label else rows.plain).select(
             *(expr.alias(name) for name, expr in {**stored, **values}.items())
         )
         # eager leaves out rows with a missing key
         for name in stored:
+            # a plan does not say that a time or an object may be missing
+            kind = getattr(ldf.schema[name].numpy_dtype, "kind", "O")
+            may_miss = ldf.schema[name].nullable or (
+                kind in "mMO" and not ldf.schema[name].is_string()
+            )
+            if may_miss and not self._dropna:
+                raise Unsupported("dropna=False with keys that may be missing")
             if ldf.schema[name].nullable:
                 ldf = ldf.filter(col(name).is_not_null())
         reduced = [
-            getattr(col(f"v{i}"), _REDUCTIONS[cast("str", func)])().alias(f"out{i}")
+            getattr(col(f"v{i}"), _AGGREGATES[cast("str", func)])().alias(f"out{i}")
             for i, (_, func) in enumerate(outputs.values())
         ]
         ldf = ldf.group_by(*stored).agg(*reduced)
@@ -1288,9 +1653,24 @@ class CaptureGroupBy:
             raise Unsupported("an aggregate named like a key")
         return CaptureFrame(session, Rows(ldf, ldf, RANGE), {**keys, **named})
 
+    def _size_dtype(self) -> Any:
+        """How a count of rows is stored: as the one column it is asked of."""
+        if self._one_column():
+            dtype = self._frame[self._selection].dtype
+            if isinstance(dtype, ArrowDtype):
+                return ArrowDtype(pa.int64())
+            if isinstance(dtype, StringDtype) and dtype.na_value is NA:
+                return Int64Dtype()
+            if isinstance(dtype, BaseMaskedDtype):
+                return Int64Dtype()
+        return np.dtype("int64")
+
+    def _one_column(self) -> bool:
+        return self._selection is not None and not isinstance(self._selection, list)
+
     def _run(self, name: str, func: object) -> Any:
         out = self._aggregate({c: (c, func) for c in self._values()})
-        if isinstance(self._selection, str) and self._as_index:
+        if self._one_column() and self._as_index:
             return CaptureSeries(
                 self._frame._session,
                 self._selection,
@@ -1304,12 +1684,17 @@ class CaptureGroupBy:
             if args:
                 raise Unsupported("arguments of the aggregate")
             if func is None and self._selection is None:
-                outputs = {out: (c, f) for out, (c, f) in kwargs.items()}
-                return self._aggregate(outputs)
+                return self._aggregate({out: (c, f) for out, (c, f) in kwargs.items()})
             if kwargs:
                 raise Unsupported("named aggregates of a column")
-            if isinstance(func, dict) and not isinstance(self._selection, str):
+            if isinstance(func, dict) and not self._one_column():
                 return self._aggregate({c: (c, f) for c, f in func.items()})
+            if isinstance(func, list) and self._one_column() and self._as_index:
+                if not all(isinstance(f, str) for f in func):
+                    raise Unsupported("aggregates that are not names")
+                if len(set(func)) != len(func):
+                    raise Unsupported("an aggregate named twice")
+                return self._aggregate({f: (self._selection, f) for f in func})
             return self._run("agg", func)
         except Exception as err:
             why = str(err) if isinstance(err, Unsupported) else type(err).__name__
@@ -1329,24 +1714,32 @@ class CaptureGroupBy:
                 {"value": next(iter(self._keys.values()))},
             )
             grouped = CaptureGroupBy(
-                frame, self._by, self._keys, None, as_index=True, sort=self._sort
+                frame,
+                self._given,
+                self._keys,
+                None,
+                as_index=True,
+                sort=self._sort,
+                dropna=self._dropna,
             )
             out = grouped._aggregate({"value": ("value", "count")})
             assert out._rows is not None
-            # a count of rows is NumPy int64 whatever the keys are stored as
             stored = out._rows.add(
-                "size", out._columns["value"].cast(np.dtype("int64"))
+                "size", out._columns["value"].cast(self._size_dtype())
             )
-            return CaptureSeries(self._frame._session, None, out._rows, col(stored))
+            name = self._selection if self._one_column() else None
+            return CaptureSeries(self._frame._session, name, out._rows, col(stored))
         except Exception as err:
             why = str(err) if isinstance(err, Unsupported) else type(err).__name__
             return self._fallback("size", why, (), {})
 
-    def transform(self, func: Any, *args: Any, **kwargs: Any) -> Any:
+    def transform(self, func: Any = None, *args: Any, **kwargs: Any) -> Any:
         try:
             rows, columns = self._plan()
-            if args or kwargs or not isinstance(self._selection, str):
+            if args or kwargs or not self._one_column() or not self._dropna:
                 raise Unsupported("arguments")
+            if func not in ("sum", "mean", "min", "max", "count", "std", "var"):
+                raise Unsupported("a function without a window form")
             expr = _reduce(rows, columns[self._selection], func)
             out = expr.over(list(self._keys.values()))
             series = CaptureSeries(
@@ -1360,7 +1753,7 @@ class CaptureGroupBy:
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
-        if name in _REDUCTIONS:
+        if name in _AGGREGATES:
 
             def reduce(*args: Any, **kwargs: Any) -> Any:
                 try:

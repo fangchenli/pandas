@@ -5,12 +5,8 @@ The plan side of a captured frame: rows, their index, and running a query.
 aligned by construction, so their columns combine into one expression; anything
 else needs eager's index alignment and is not captured.
 
-Eager's index never enters the engine as an index (apart from a source's own).
-It is one of three kinds:
+Eager's index never enters the engine as an index. It is one of two kinds:
 
-``source``
-    The index of the DataFrame the plan reads, which the engine carries along
-    (``collect(preserve_index=True)``).
 ``range``
     A default index. Nothing is stored.
 ``columns``
@@ -18,9 +14,10 @@ It is one of three kinds:
 
 A default index stops being one when rows are dropped or moved: the surviving
 rows keep their old labels. Numbering the rows blocks the pushdown of whatever
-comes above, and often nobody looks at the labels. So ``Rows`` keeps two plans:
-``plain`` without labels, for every query that does not return them, and
-``labelled`` with them.
+comes above, and often nobody looks at the labels. So there ``Rows`` keeps two
+plans: ``plain`` without labels, for every query that does not return them, and
+``labelled`` with them. In all other cases the two are one plan, and pruning
+drops labels that nobody reads.
 """
 
 from __future__ import annotations
@@ -42,6 +39,7 @@ from pandas import (
     DataFrame,
     Index,
     MultiIndex,
+    RangeIndex,
     Series,
     concat,
     isna,
@@ -84,7 +82,7 @@ class Unsupported(Exception):
 class RowIndex:
     """Which index the rows have (see the module docstring)."""
 
-    kind: Literal["source", "range", "columns"]
+    kind: Literal["range", "columns"]
     names: tuple[Hashable, ...] = ()
     # the plan's columns that hold the levels, for ``columns``
     columns: tuple[str, ...] = ()
@@ -116,6 +114,21 @@ class RowIndex:
 RANGE = RowIndex("range")
 
 
+def stored_names(labels: Iterable[Hashable]) -> dict[Hashable, str]:
+    """A name for each label that a plan accepts: the label itself if it can."""
+    labels = list(labels)
+    names: dict[Hashable, str] = {}
+    taken = set(labels)
+    for i, label in enumerate(labels):
+        name = label
+        if not isinstance(name, str) or name.startswith("__"):
+            name = f"column {i}"
+            while name in taken:
+                name += "_"
+        names[label] = name
+    return names
+
+
 @dataclass
 class _Slot:
     """What is known of the result of one plan node, kept on the node.
@@ -126,9 +139,6 @@ class _Slot:
 
     runs: int = 0
     kept: DataFrame | None = None
-    # the rows carry a source's own index, which a kept result needs too:
-    # the next query may return it even if this one does not
-    source_index: bool = False
 
 
 @dataclass
@@ -136,6 +146,8 @@ class Rows:
     plain: LazyDataFrame
     labelled: LazyDataFrame
     index: RowIndex
+    # the index itself, while the rows are those of a source DataFrame
+    given: Index | None = field(default=None, repr=False)
     _count: int | None = field(default=None, repr=False)
     # the rows these were filtered from, and the filter: enough to count them
     _filtered: tuple[LazyDataFrame, Expr] | None = field(default=None, repr=False)
@@ -146,8 +158,32 @@ class Rows:
     def _mark(self) -> None:
         for ldf in (self.plain, self.labelled):
             if not isinstance(ldf._plan, DataFrameSource):
-                slot = _Slot(source_index=self.index.kind == "source")
-                ldf._plan.__dict__.setdefault(_SLOT, slot)
+                ldf._plan.__dict__.setdefault(_SLOT, _Slot())
+
+    @classmethod
+    def of_frame(cls, df: DataFrame) -> tuple[Rows, dict[Hashable, Expr]]:
+        """The rows of a DataFrame, and its columns as expressions."""
+        columns = stored_names(df.columns)
+        data = df.set_axis(list(columns.values()), axis=1)
+        given = df.index
+        index = RANGE
+        # the same labels as a default index, which needs no column
+        if not (
+            type(given) is RangeIndex
+            and given.start == 0
+            and given.step == 1
+            and given.name is None
+        ):
+            index = RowIndex.of(given.names)
+            levels = {
+                name: Series(given.get_level_values(i), index=given)
+                for i, name in enumerate(index.columns)
+            }
+            data = concat([data, DataFrame(levels, index=given)], axis=1)
+        # labels were moved to columns, and the engine carries no index
+        ldf = data.set_axis(RangeIndex(len(data)), axis=0).lazy()  # type: ignore[no-untyped-call]
+        rows = cls(ldf, ldf, index, given, len(df))
+        return rows, {label: col(name) for label, name in columns.items()}
 
     @classmethod
     def unlabelled(cls, ldf: LazyDataFrame) -> Rows:
@@ -180,29 +216,37 @@ class Rows:
 
     def derive(
         self,
-        columns: dict[str, Expr],
+        columns: dict[Hashable, Expr],
         op: Callable[[LazyDataFrame], LazyDataFrame],
         *,
         keeps_labels: bool = False,
-    ) -> Rows:
+        by_label: bool = False,
+    ) -> tuple[Rows, dict[Hashable, Expr]]:
         """New rows: ``op`` applied to these, then projected to ``columns``.
 
         ``keeps_labels``: the result's default index is still ``0 .. n - 1``.
+        ``by_label``: ``op`` reads the labels.
         """
-        exprs = [expr.alias(name) for name, expr in columns.items()]
-        plain = op(self.plain).select(*exprs)
-        if self.index.kind == "source":
-            return Rows(plain, plain, self.index)
+        names = stored_names(columns)
+        exprs = [expr.alias(names[label]) for label, expr in columns.items()]
+        new = {label: col(name) for label, name in names.items()}
         if self.index.kind == "range" and keeps_labels:
-            return Rows(plain, plain, RANGE)
+            return Rows.unlabelled(op(self.plain).select(*exprs)), new
         labelled, index = self.with_labels()
         labels = [col(name) for name in index.columns]
-        return Rows(plain, op(labelled).select(*labels, *exprs), index)
+        with_labels = op(labelled).select(*labels, *exprs)
+        # Numbering the rows of a source hides nothing that could be pushed.
+        one_plan = by_label or self.given is not None
+        if one_plan or (self.index.kind == "columns" and self.plain is self.labelled):
+            return Rows(with_labels, with_labels, index), new
+        return Rows(op(self.plain).select(*exprs), with_labels, index), new
 
-    def filter(self, columns: dict[str, Expr], mask: Expr) -> Rows:
-        out = self.derive(columns, lambda ldf: ldf.filter(mask))
+    def filter(
+        self, columns: dict[Hashable, Expr], mask: Expr
+    ) -> tuple[Rows, dict[Hashable, Expr]]:
+        out, new = self.derive(columns, lambda ldf: ldf.filter(mask))
         out._filtered = (self.plain, mask)
-        return out
+        return out, new
 
     def with_labels(self) -> tuple[LazyDataFrame, RowIndex]:
         """The labelled plan with a default index written out as a column."""
@@ -213,38 +257,57 @@ class Rows:
 
     # --- running ---
 
-    def collect(self, columns: dict[str, Expr]) -> DataFrame:
+    def collect(self, columns: dict[Hashable, Expr]) -> DataFrame:
         """The rows as a DataFrame of ``columns``, with eager's index."""
-        labels = list(self.index.columns)
-        exprs = [expr.alias(name) for name, expr in columns.items()]
+        labels = [] if self.given is not None else list(self.index.columns)
+        names = [f"out{i}" for i in range(len(columns))]
+        exprs = [
+            expr.alias(name) for name, expr in zip(names, columns.values(), strict=True)
+        ]
         query = self.labelled.select(*(col(name) for name in labels), *exprs)
-        out = run(query, preserve_index=self.index.kind == "source")
-        self._keep(columns, out)
-        if labels:
+        out = run(query)
+        self._keep(dict(zip(names, columns.values(), strict=True)), labels, out)
+        if self.given is not None:
+            out = out.set_axis(self.given, axis=0)
+        elif labels:
             out = self.index.build(out)
         self._count = len(out)
-        return out
+        return out.set_axis(Index(list(columns)), axis=1)
 
-    def _keep(self, columns: dict[str, Expr], out: DataFrame) -> None:
+    def labels(self) -> Index:
+        """The index alone."""
+        if self.given is not None:
+            return self.given
+        if self.index.kind == "range":
+            return RangeIndex(self.count())
+        out = run(self.labelled.select(*(col(name) for name in self.index.columns)))
+        return self.index.build(out).index
+
+    def _keep(
+        self, columns: dict[str, Expr], labels: list[str], out: DataFrame
+    ) -> None:
         """Let later queries over the rows start from a returned result."""
         stored = {
             expr._ir.name: name
             for name, expr in columns.items()
             if isinstance(expr._ir, FieldRef)
         }
+        if not stored:
+            return
         data = out[list(stored.values())].set_axis(list(stored), axis=1)
-        labelled = (self.labelled, list(self.index.columns))
-        for ldf, labels in (labelled, (self.plain, [])):
+        with_labels = concat([out[labels], data], axis=1) if labels else data
+        for ldf, rows in ((self.labelled, with_labels), (self.plain, data)):
             slot = _slot(ldf._plan)
-            if slot is None or not stored:
-                continue
-            if slot.kept is None or set(slot.kept.columns) < {*labels, *stored}:
-                slot.kept = concat([out[labels], data], axis=1) if labels else data
+            if slot is not None and (
+                slot.kept is None or set(slot.kept.columns) < set(rows.columns)
+            ):
+                slot.kept = rows
 
-    def aggregate(self, expr: Expr) -> object:
-        """One value computed over the rows."""
-        out = run(self.plain.agg(expr.alias("value")))
-        return out["value"].iloc[0]
+    def aggregate(self, exprs: list[Expr]) -> list[object]:
+        """One value per expression, computed over the rows."""
+        named = [expr.alias(f"out{i}") for i, expr in enumerate(exprs)]
+        out = run(self.plain.agg(*named))
+        return [out[name].iloc[0] for name in out.columns]
 
     def count(self) -> int:
         if self._count is None:
@@ -272,7 +335,7 @@ class Rows:
 # --- running a query, with results reused across queries ---
 
 
-def run(query: LazyDataFrame, *, preserve_index: bool = False) -> DataFrame:
+def run(query: LazyDataFrame) -> DataFrame:
     """Collect ``query``, reusing rows an earlier query already computed.
 
     The first query over some rows runs as one plan, so that nothing is
@@ -282,16 +345,16 @@ def run(query: LazyDataFrame, *, preserve_index: bool = False) -> DataFrame:
     plan = _reuse(query._plan)
     if plan is not query._plan:
         query = type(query)(plan, plan.resolve_schema())
-    return _collect(query, preserve_index)
+    return _collect(query)
 
 
-def _collect(query: LazyDataFrame, preserve_index: bool) -> DataFrame:
+def _collect(query: LazyDataFrame) -> DataFrame:
     with warnings.catch_warnings():
         # Eager warns of neither: which engine runs a step, and NumPy's "mean
         # of empty slice", which it catches itself.
         warnings.simplefilter("ignore", LazyFallbackWarning)
         warnings.simplefilter("ignore", RuntimeWarning)
-        result = query.collect(use_physical_planner=True, preserve_index=preserve_index)
+        result = query.collect(use_physical_planner=True)
     return result  # type: ignore[return-value]
 
 
@@ -363,9 +426,9 @@ def _keep_columns(node: LogicalPlan, read: set[str]) -> DataFrame:
         query = LazyDataFrame(_unslotted(node), node.resolve_schema()).select(*wanted)
         plan = _on_kept_rows(query._plan, lambda below: below.kept is not None)
         query = LazyDataFrame(plan, plan.resolve_schema())
-        new = _collect(query, slot.source_index)
+        new = _collect(query)
         if slot.kept is not None:
-            new = concat([slot.kept, new.set_axis(slot.kept.index)], axis=1)
+            new = concat([slot.kept, new], axis=1)
         slot.kept = new
     assert slot.kept is not None
     return slot.kept
