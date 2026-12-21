@@ -481,7 +481,6 @@ def test_types_of_a_left_join_do_not_depend_on_the_rows():
     tm.assert_frame_equal(got, left.merge(right, on="k", how="left"), check_dtype=False)
 
 
-@pytest.mark.xfail(raises=TypeError, strict=True, reason="engine: constant mask")
 def test_filter_on_a_constant_column():
     df = pd.DataFrame({"k": [1, 2]})
 

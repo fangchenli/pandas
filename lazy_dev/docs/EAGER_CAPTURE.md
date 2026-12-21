@@ -78,8 +78,6 @@ Known limits:
   `agg` with a list, `first`/`last`, `loc` assignment, `where`, `apply`,
   categorical keys, `read_parquet` as a scan.
 - Kept rows use memory that eager would have used for its intermediates.
-- Filtering on a constant column fails in the physical engine (reported; the
-  test is a strict xfail).
 
 Tests: `pandas/tests/lazy/test_capture.py` runs programs on 7 kinds of frame
 (NumPy, missing values, masked, Arrow, own labels, duplicate labels, empty), and
