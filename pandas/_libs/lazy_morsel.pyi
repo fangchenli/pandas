@@ -281,3 +281,9 @@ class MorselProgram:
         refs: np.ndarray,
         stats: np.ndarray,
     ) -> int: ...
+    def results(
+        self,
+        n: int,
+        sel: np.ndarray | None,
+        refs: np.ndarray,
+    ) -> tuple[np.ndarray | None, list[np.ndarray]]: ...

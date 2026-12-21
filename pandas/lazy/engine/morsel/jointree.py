@@ -825,6 +825,7 @@ class TablePipeline(MorselPipeline):
         # (lm.MorselProgram or None, whether it applies ``post``), once the
         # first morsel has asked for it
         self._program: tuple[Any, bool] | None = None
+        self._carrying: list[_Edge] = []
 
     @property
     def deps(self) -> Any:  # type: ignore[override]
@@ -910,6 +911,7 @@ class TablePipeline(MorselPipeline):
                     )
                 else:
                     prog.add_probe_empty(k1, k2, pack, edge.carry)
+            self._carrying = [edge for edge in self.edges if edge.carry]
             return prog, self._compile_post(prog)
         except (TypeError, ValueError):
             # an array the kernels do not take as it is, or too many steps
@@ -988,15 +990,17 @@ class TablePipeline(MorselPipeline):
         if n == 0:
             return 0, None, None, []
         where = int(stats[2 * n_edges])
-        refs = [
-            (edge, st.refs[i, :n].copy()) for i, edge in enumerate(edges) if edge.carry
-        ]
+        # the surviving rows and the build rows leave the scratch buffers
+        # in one more call (a copy each would be a release of the GIL each)
+        scratch = None if where < 2 else (st.a if where == 2 else st.b)
+        kept, built = prog.results(n, scratch, st.refs)
+        refs = list(zip(self._carrying, built, strict=True))
         if where == 0:
             return n, None, None, refs
         if where == 1:
             return n, rows, None, refs
-        buf = st.a if where == 2 else st.b
-        return n, buf, buf, refs
+        # ``kept`` is the morsel's own array: nothing left in scratch
+        return n, kept, None, refs
 
     def _run_steps(
         self, st: _State, lo: int, hi: int

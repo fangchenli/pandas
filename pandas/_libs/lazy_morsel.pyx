@@ -1779,3 +1779,51 @@ cdef class MorselProgram:
             return -needed
         stats[2 * self.n_probes] = where
         return n
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    def results(
+        self,
+        Py_ssize_t n,
+        const Py_ssize_t[::1] sel,
+        Py_ssize_t[:, ::1] refs,
+    ):
+        """The first ``n`` entries of ``sel`` (when given) and of each
+        carrying probe's row of ``refs``, copied out of the worker's
+        buffers: ``(rows or None, [build rows per carrying probe])``. The
+        arrays are made here and filled under one release of the GIL."""
+        cdef int p, k = 0
+        cdef Py_ssize_t stride = refs.shape[1] if refs.shape[0] else 0
+        cdef Py_ssize_t* targets[_MAX_OPS + 1]
+        cdef const Py_ssize_t* sources[_MAX_OPS + 1]
+        cdef cnp.ndarray arr
+        cdef cnp.npy_intp dims[1]
+        cdef PyThreadState* save
+        if n < 0 or (sel is not None and sel.shape[0] < n):
+            raise ValueError("fewer rows than asked for")
+        if self.n_probes and (refs.shape[0] < self.n_probes or stride < n):
+            raise ValueError("fewer rows than asked for")
+        dims[0] = n
+        rows = None
+        if sel is not None:
+            arr = cnp.PyArray_EMPTY(1, dims, cnp.NPY_INTP, 0)
+            rows = arr
+            if n:
+                targets[k] = <Py_ssize_t*>cnp.PyArray_DATA(arr)
+                sources[k] = &sel[0]
+                k += 1
+        out = []
+        for p in range(self.n_probes):
+            if not self.probes[p].carry:
+                continue
+            arr = cnp.PyArray_EMPTY(1, dims, cnp.NPY_INTP, 0)
+            out.append(arr)
+            if n:
+                targets[k] = <Py_ssize_t*>cnp.PyArray_DATA(arr)
+                sources[k] = &refs[p, 0]
+                k += 1
+        save = _release(n * k)
+        for p in range(k):
+            memcpy(targets[p], sources[p], n * sizeof(Py_ssize_t))
+        _restore(save)
+        return rows, out
