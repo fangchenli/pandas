@@ -299,6 +299,13 @@ class LazyDtype:
         flag. Keeping this faithful both blocks the ``col - col -> 0`` rewrite
         and lets the output dtype contract match eager.
         """
+        subtype = getattr(self.pandas_dtype, "subtype", None)
+        if subtype is not None and np.dtype(subtype).kind in "iu":
+            # an interval of integers: its missing rows make it one of floats
+            from pandas import IntervalDtype
+
+            widened = IntervalDtype("float64", self.pandas_dtype.closed)
+            return replace(self, pandas_dtype=widened, nullable=True)
         if self.nullable:
             return self
         if self.arrow_type is not None:

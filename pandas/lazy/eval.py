@@ -317,8 +317,10 @@ class Evaluator:
         """Evaluate fill_null operation."""
         import pandas as pd
 
-        if hasattr(fill_value, "__len__") and not isinstance(fill_value, str):
-            # fill_value is a Series - use combine_first or where
+        if isinstance(fill_value, (pd.Series, pd.Index)) or hasattr(
+            fill_value, "dtype"
+        ):
+            # fill_value is a column: take it where the series is missing
             return series.where(pd.notna(series), fill_value)
         else:
             # fill_value is a scalar

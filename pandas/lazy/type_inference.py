@@ -378,9 +378,27 @@ def _dtype_numpy_bool(node: Call, schema: Schema) -> LazyDtype:
     return _NUMPY_BOOL
 
 
+def _kind(dtype: LazyDtype) -> str:
+    """The operand kind of a column type (see ``backends.domain``)."""
+    from pandas.lazy.backends import domain
+
+    if dtype.is_string():
+        return domain.TEXT
+    if dtype.arrow_type is not None:
+        return domain._arrow_kind(dtype.arrow_type)
+    if dtype.numpy_dtype is None:
+        return domain.OTHER
+    return domain._NUMPY_KINDS.get(np.dtype(dtype.numpy_dtype).kind, domain.OTHER)
+
+
 def _dtype_comparison(node: Call, schema: Schema) -> LazyDtype:
     """Comparisons and logical operators."""
     comparison = node.function in _COMPARISONS
+    if node.function == "invert" and node.args:
+        operand = infer_expr_dtype(node.args[0], schema)
+        if _kind(operand) == "int":
+            # ``~`` of integers flips their bits
+            return operand
     # an ArrowDtype timestamp compared with a NumPy datetime is
     # bool[pyarrow] in eager, as for numerics
     if _arrow_operand(node, schema, temporal=comparison) or (
@@ -425,6 +443,20 @@ def _dtype_arithmetic(node: Call, schema: Schema) -> LazyDtype | None:
     temporal = _temporal_arith_dtype(node.function, [left_dtype, right_dtype])
     if temporal is not None:
         return temporal
+    if node.function in ("add", "multiply"):
+        # text joined to text, or repeated: the column's own string dtype
+        for operand, arg in zip((left_dtype, right_dtype), node.args, strict=False):
+            if operand.is_string() and not isinstance(arg, Literal):
+                return operand
+        if (
+            node.function == "multiply"
+            and any(
+                isinstance(a, Literal) and isinstance(a.value, str) for a in node.args
+            )
+            and _arrow_operand(node, schema)
+        ):
+            # an Arrow integer column times a text literal
+            return LazyDtype("string", None, pa.string(), True, "arrow")
 
     if any(
         d.arrow_type is None and d.numpy_dtype == np.dtype("object")
@@ -559,6 +591,20 @@ def _dtype_fill(node: Call, schema: Schema) -> LazyDtype:
         unified = _unified_value_dtype(columns)
         if unified is not None:
             return unified
+    if (
+        node.function == "fill_null"
+        and len(node.args) == 2
+        and isinstance(node.args[1], Literal)
+        and (first.arrow_type is None or first.is_string())
+        and (first.na_semantics != "na" or first.is_string())
+    ):
+        from pandas.lazy.backends import domain
+
+        value = domain.kind_of(node.args[1].value)
+        if not domain._fill_in_domain(_kind(first), value):
+            # a NumPy or ``str`` column filled with a value of another kind
+            # becomes an object column (masked and Arrow columns refuse)
+            return _OBJECT
     return first
 
 

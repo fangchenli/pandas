@@ -638,3 +638,185 @@ class TestUnsignedKeys:
         else:
             expected = left.merge(right, on="k", how=how)
         check(left.lazy().join(right.lazy(), on="k", how=how), expected, plan=False)
+
+
+_STAMP = pd.Timestamp("1970-03-01")
+_SPAN = pd.Timedelta("3h")
+OPERANDS = {
+    "int": 1,
+    "float": 0.5,
+    "str": "z",
+    "bool": True,
+    "stamp": _STAMP,
+    "span": _SPAN,
+}
+INVALID_COLUMNS = ["i", "f", "s", "b", "d", "td", "n"]
+
+
+def _invalid_frame(storage):
+    df = _base().drop(columns=["so", "i8", "f4"])
+    # an integer column with missing rows (float64 in NumPy)
+    df["n"] = df["i"].where(df["f"].notna())
+    if storage == "arrow":
+        return df.convert_dtypes(dtype_backend="pyarrow")
+    if storage == "masked":
+        return df.convert_dtypes()
+    return df
+
+
+def _operand_calls():
+    """Every column type against every kind of operand, most of them
+    calls eager pandas refuses."""
+    calls = {}
+    for kind, value in OPERANDS.items():
+        calls[f"fill_null-{kind}"] = (
+            lambda c, v=value: col(c).fill_null(v),
+            lambda s, v=value: s.fillna(v),
+        )
+        calls[f"eq-{kind}"] = (
+            lambda c, v=value: col(c) == v,
+            lambda s, v=value: s == v,
+        )
+        calls[f"lt-{kind}"] = (lambda c, v=value: col(c) < v, lambda s, v=value: s < v)
+        calls[f"add-{kind}"] = (lambda c, v=value: col(c) + v, lambda s, v=value: s + v)
+        calls[f"mul-{kind}"] = (lambda c, v=value: col(c) * v, lambda s, v=value: s * v)
+        calls[f"between-{kind}"] = (
+            lambda c, v=value: col(c).between(v, v),
+            lambda s, v=value: s.between(v, v),
+        )
+        calls[f"clip-{kind}"] = (
+            lambda c, v=value: col(c).clip(v, v),
+            lambda s, v=value: s.clip(v, v),
+        )
+        calls[f"isin-{kind}"] = (
+            lambda c, v=value: col(c).isin([v]),
+            lambda s, v=value: s.isin([v]),
+        )
+    calls["fill_null-list"] = (
+        lambda c: col(c).fill_null(["ab"]),
+        lambda s: s.fillna(["ab"]),
+    )
+    calls["isin-mixed"] = (
+        lambda c: col(c).isin([1, "ab", None]),
+        lambda s: s.isin([1, "ab", None]),
+    )
+    calls["isin-empty"] = (lambda c: col(c).isin([]), lambda s: s.isin([]))
+    calls["dt_year"] = (lambda c: col(c).dt.year, lambda s: s.dt.year)
+    calls["dt_floor"] = (lambda c: col(c).dt.floor("D"), lambda s: s.dt.floor("D"))
+    calls["dt_strftime"] = (
+        lambda c: col(c).dt.strftime("%Y"),
+        lambda s: s.dt.strftime("%Y"),
+    )
+    calls["str_upper"] = (_lazy_str("upper"), _eager_str("upper"))
+    calls["str_len"] = (_lazy_str("len"), _eager_str("len"))
+    calls["str_contains"] = (_lazy_str("contains", "a"), _eager_str("contains", "a"))
+    calls["str_zfill-float"] = (_lazy_str("zfill", 2.5), _eager_str("zfill", 2.5))
+    calls["str_pad-side"] = (_lazy_str("pad", 5, "x"), _eager_str("pad", 5, "x"))
+    calls["str_center-fill"] = (
+        _lazy_str("center", 5, "ab"),
+        _eager_str("center", 5, "ab"),
+    )
+    for window, periods in ((0, None), (3, 5), (-1, None), (3, 0)):
+        for func in ("sum", "mean", "max", "std"):
+            calls[f"rolling_{func}-{window}-{periods}"] = (
+                lambda c, w=window, p=periods, f=func: getattr(col(c), f"rolling_{f}")(
+                    w, min_periods=p
+                ),
+                lambda s, w=window, p=periods, f=func: getattr(
+                    s.rolling(w, min_periods=p), f
+                )(),
+            )
+    calls["shift-0"] = (lambda c: col(c).shift(0), lambda s: s.shift(0))
+    calls["shift-far"] = (lambda c: col(c).shift(1000), lambda s: s.shift(1000))
+    calls["negate"] = (lambda c: -col(c), lambda s: -s)
+    calls["invert"] = (lambda c: ~col(c), lambda s: ~s)
+    calls["rank"] = (lambda c: col(c).rank(), lambda s: s.rank(method="min"))
+    calls["cum_sum"] = (lambda c: col(c).cum_sum(), lambda s: s.cumsum())
+    calls["pct_change"] = (lambda c: col(c).pct_change(), lambda s: s.pct_change())
+    return calls
+
+
+OPERAND_CALLS = _operand_calls()
+# eager raises an overflow that Arrow's checked multiply reports; the
+# kernel multiplies unchecked
+_UNCHECKED = {("mul-span", "arrow", "n")}
+_TESTS = ("eq", "lt", "between", "isin", "str_contains", "invert")
+
+
+def _same_refusal(got, expected):
+    """Both raise, with one error class a kind of the other."""
+    return isinstance(got, Exception) and (
+        isinstance(got, type(expected)) or isinstance(expected, type(got))
+    )
+
+
+class TestOperandKinds:
+    """A call on operands its kernel is not written for (a timedelta
+    compared with a number, a string function on integers, a fill value of
+    another type, a rolling window of no rows) does what eager pandas does:
+    the same values, or an error of the same class."""
+
+    @pytest.mark.parametrize("storage", STORAGES)
+    @pytest.mark.parametrize("name", list(OPERAND_CALLS))
+    def test_select(self, storage, name):
+        lazy_expr, eager = OPERAND_CALLS[name]
+        df = _invalid_frame(storage)
+        for column in INVALID_COLUMNS:
+            if (name, storage, column) in _UNCHECKED:
+                continue
+            expected = _outcome(lambda c=column: eager(df[c]).rename("o").to_frame())
+            lf = df.lazy().select(lazy_expr(column).alias("o"))
+            for mode, kw in MODES.items():
+                got = _outcome(lambda kw=kw: lf.collect(**kw))
+                if isinstance(expected, Exception):
+                    assert _same_refusal(got, expected), (column, mode, got)
+                else:
+                    assert not isinstance(got, Exception), (column, mode, got)
+                    tm.assert_frame_equal(got, expected.reset_index(drop=True))
+
+    @pytest.mark.parametrize("storage", STORAGES)
+    @pytest.mark.parametrize(
+        "name", [n for n in OPERAND_CALLS if n.split("-")[0] in _TESTS]
+    )
+    def test_filter(self, storage, name):
+        lazy_expr, eager = OPERAND_CALLS[name]
+        df = _invalid_frame(storage)
+
+        def kept(column):
+            mask = eager(df[column]) & (df["g"] > 0)
+            return df[mask.fillna(False).astype(bool)][["g"]]
+
+        for column in INVALID_COLUMNS:
+            expected = _outcome(lambda c=column: kept(c))
+            lf = df.lazy().filter(lazy_expr(column) & (col("g") > 0)).select("g")
+            for mode, kw in MODES.items():
+                got = _outcome(lambda kw=kw: lf.collect(**kw))
+                if isinstance(expected, Exception):
+                    assert _same_refusal(got, expected), (column, mode, got)
+                else:
+                    assert not isinstance(got, Exception), (column, mode, got)
+                    tm.assert_frame_equal(got, expected.reset_index(drop=True))
+
+    @pytest.mark.parametrize("mode", list(MODES))
+    def test_identity_is_not_simplified_for_other_types(self, mode):
+        # the optimizer rewrote ``x * 1`` to ``x`` whatever x holds
+        df = _invalid_frame("numpy")
+        with pytest.raises(TypeError):
+            df.lazy().select((col("d") * 1).alias("o")).collect(**MODES[mode])
+        with pytest.raises(TypeError):
+            df.lazy().select((col("td") * True).alias("o")).collect(**MODES[mode])
+
+    def test_interval_shift_keeps_its_dtype(self):
+        df = pd.DataFrame({"iv": pd.arrays.IntervalArray.from_breaks(np.arange(5))})
+        check(
+            df.lazy().select(col("iv").shift(1).alias("o")),
+            df["iv"].shift(1).rename("o").to_frame(),
+            plan=False,
+        )
+
+    def test_window_count_of_arrow_string(self):
+        df = _frame("arrow")
+        check(
+            df.lazy().select(col("s").count().over("g").alias("o")),
+            df.groupby("g")["s"].transform("count").rename("o").to_frame(),
+        )

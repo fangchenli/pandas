@@ -38,6 +38,7 @@ from pandas.lazy.backends.convert import (
     selection_to_arrow,
     selection_to_numpy,
 )
+from pandas.lazy.backends.domain import outside_kernel_domain
 from pandas.lazy.backends.memory_pool import (
     ArrowPoolBackend,
     PoolingStrategy,
@@ -260,6 +261,42 @@ def _reduces_in_pandas(func: str, values: Any) -> bool:
     if isinstance(values, (pa.Array, pa.ChunkedArray)):
         return pa.types.is_temporal(values.type)
     return False
+
+
+# What a kernel raises for operands or arguments outside its domain (the
+# Arrow errors derive from these: ArrowInvalid is a ValueError, ArrowTypeError
+# a TypeError, ArrowNotImplementedError a NotImplementedError).
+_KERNEL_REFUSALS = (TypeError, ValueError, NotImplementedError, AttributeError)
+# Calls evaluated by other parts of the engine, with their own fallbacks.
+_NOT_RETRIED = frozenset({"window", "case_when", "row_index", "row_number"})
+
+
+class _EagerError(Exception):
+    """Marks an error eager pandas raised for a call: the final answer."""
+
+
+_EAGER_ERROR_CLASSES: dict[type, type] = {}
+
+
+def _as_eager_error(err: Exception) -> Exception:
+    """``err`` as an instance of a class that is both its own and
+    ``_EagerError``, so callers catch it as what pandas raised and the
+    engine does not ask pandas again."""
+    if isinstance(err, _EagerError):
+        return err
+    cls = type(err)
+    marked = _EAGER_ERROR_CLASSES.get(cls)
+    if marked is None:
+        try:
+            marked = type(cls.__name__, (cls, _EagerError), {})
+        except TypeError:
+            return err
+        _EAGER_ERROR_CLASSES[cls] = marked
+    try:
+        new = marked(*err.args)
+    except Exception:
+        return err
+    return new
 
 
 _MISSING_IS_FALSE = frozenset(
@@ -502,7 +539,10 @@ class ArrayEvaluator:
                 result = self._try_numexpr_fusion(node)
                 if result is not None:
                     return result
-            result = self._evaluate_call(node)
+            try:
+                result = self._evaluate_call(node)
+            except _KERNEL_REFUSALS as err:
+                result = self._refused_call(node, err)
             if (
                 node.function in _MISSING_IS_FALSE
                 and isinstance(result, (pa.Array, pa.ChunkedArray))
@@ -573,6 +613,21 @@ class ArrayEvaluator:
             return None
         return any(d is not None and d.na_semantics == "nan" for d in dtypes)
 
+    def _refused_call(self, node: Any, err: Exception) -> ArrayLike:
+        """
+        A call its kernel refused (operand types it has no loop for, a value
+        it cannot convert), decided by eager pandas instead: pandas either
+        computes it by its own rules or raises its own error for it.
+
+        An error that eager pandas raised already (``_EagerError``), or one
+        from a part of the engine that is not a kernel call over the node's
+        arguments, is not retried.
+        """
+        if isinstance(err, _EagerError) or node.function in _NOT_RETRIED:
+            raise err
+        args = [self.evaluate(arg) for arg in node.args]
+        return self._eager_call(node, args, f"kernel refused: {type(err).__name__}")
+
     def _eager_call(
         self, node: Any, args: list[Any], reason: str, kind: str = "coverage"
     ) -> ArrayLike:
@@ -620,7 +675,11 @@ class ArrayEvaluator:
             node.kwargs,
             is_aggregate=node.is_aggregate,
         )
-        result = Evaluator(df).evaluate(call)
+        try:
+            result = Evaluator(df).evaluate(call)
+        except _KERNEL_REFUSALS as err:
+            # eager's own verdict: final (see ``_refused_call``)
+            raise _as_eager_error(err) from None
         if result is pd.NaT:
             # typed by the plan (a bare NaT has no unit, nor a kind)
             planned = self._node_dtype(node)
@@ -689,6 +748,10 @@ class ArrayEvaluator:
             # a timezone-aware datetime, period or interval column travels
             # as Python objects, which no kernel computes on
             return self._eager_call(node, args, "extension dtype operand")
+        if outside_kernel_domain(func, args, node.kwargs):
+            # operands the kernel is not written for: pandas computes the
+            # call by its own rules, or raises its own error for it
+            return self._eager_call(node, args, "operands outside the kernel")
         if (func.startswith("str_") or func == "between") and node.args:
             first = self._node_dtype(node.args[0])
             if first is not None and first.category == "object":

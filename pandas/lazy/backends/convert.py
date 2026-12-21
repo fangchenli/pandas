@@ -1066,6 +1066,16 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
     ):
         # a float32 column's mean or deviation, computed in float64
         return arr.astype(np.float32)
+    if (
+        isinstance(arr, np.ndarray)
+        and arr.dtype.kind in "iu"
+        and dt is not None
+        and dt.arrow_type is not None
+        and pa.types.is_integer(dt.arrow_type)
+    ):
+        # counts computed in NumPy for a column the plan types as Arrow
+        # (a window count over an Arrow string column)
+        return pd.arrays.ArrowExtensionArray(pa.array(arr, type=dt.arrow_type))
     # Other NumPy numeric/bool/float pass through unchanged: float nulls
     # stay np.nan (matching eager). Masked dtypes were restored at the top.
     return arr

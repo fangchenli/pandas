@@ -25,6 +25,7 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
@@ -1655,6 +1656,23 @@ class ExpressionSimplification(PlanVisitor):
             == dataclasses.replace(after, nullable=False)
         )
 
+    def _is_plain_number(self, node: IRNode) -> bool:
+        """Whether ``node`` is known to be an integer or float column (not
+        a boolean, a datetime, a timedelta or text)."""
+        if self._current_schema is None:
+            return False
+        try:
+            dtype = infer_expr_dtype(node, self._current_schema)
+        except (KeyError, TypeError, ValueError):
+            return False
+        if dtype.arrow_type is not None:
+            return pa.types.is_integer(dtype.arrow_type) or pa.types.is_floating(
+                dtype.arrow_type
+            )
+        return dtype.numpy_dtype is not None and np.dtype(dtype.numpy_dtype).kind in (
+            "iuf"
+        )
+
     def _simplify_call(
         self, function: str, args: tuple[IRNode, ...], kwargs: dict[Any, Any]
     ) -> IRNode | None:
@@ -1680,6 +1698,16 @@ class ExpressionSimplification(PlanVisitor):
 
         if not (left_is_lit or right_is_lit):
             return None
+
+        if function in ("multiply", "divide", "add", "subtract", "power"):
+            # ``x * 1`` is ``x`` for a number only: eager refuses a datetime
+            # times 1, and ``True`` is not the number 1 to a timedelta
+            literal, other = (left, right) if left_is_lit else (right, left)
+            value = literal.value if isinstance(literal, Literal) else None
+            if isinstance(value, (bool, np.bool_)) or not (
+                isinstance(other, Literal) or self._is_plain_number(other)
+            ):
+                return None
 
         # Multiplication simplifications. Note: x * 0 -> 0 is intentionally NOT
         # applied — it is unsafe for floating/nullable columns, where
