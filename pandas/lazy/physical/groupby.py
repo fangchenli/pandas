@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import weakref
 import dataclasses
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 

@@ -62,6 +62,7 @@ from pandas.lazy import (
 from pandas.lazy import (
     expr_props as _expr_props,
 )
+from pandas.lazy.backends.convert import concat_parts
 
 MORSEL_SIZE = _cost.MORSEL_SIZE
 MIN_PARALLEL_ROWS = _cost.MIN_PARALLEL_ROWS
@@ -223,7 +224,6 @@ def _slice_arrays(arrays: ArrayDict, start: int, end: int) -> ArrayDict:
 
 def _concat_column(parts: list[Any]) -> Any:
     """Concatenate one column's morsel results, storage-preserving."""
-    from pandas.lazy.backends.convert import concat_parts
 
     return concat_parts(parts, "morsel_concat")
 

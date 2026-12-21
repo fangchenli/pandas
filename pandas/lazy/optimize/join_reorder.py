@@ -37,10 +37,17 @@ from __future__ import annotations
 
 from typing import Any
 
+from pandas.lazy.expr_props import is_order_transparent
+from pandas.lazy.ir import Alias, FieldRef
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.plan import (
+    Aggregate,
+    Filter,
     Join,
     LogicalPlan,
+    Project,
+    Sort,
+    TopK,
 )
 
 # Fallback relation size when a source cannot be estimated.
@@ -65,18 +72,6 @@ def _order_free_joins(plan: LogicalPlan) -> set[int]:
     are then fully ordered by a sort or top-k on all of its group keys
     (TPC-H q7). Group order otherwise follows first appearance, which a
     different join order would change."""
-    from pandas.lazy.expr_props import is_order_transparent
-    from pandas.lazy.ir import (
-        Alias,
-        FieldRef,
-    )
-    from pandas.lazy.plan import (
-        Aggregate,
-        Filter,
-        Project,
-        Sort,
-        TopK,
-    )
 
     def name(e: Any) -> Any:
         ir = e._ir.arg if isinstance(e._ir, Alias) else e._ir

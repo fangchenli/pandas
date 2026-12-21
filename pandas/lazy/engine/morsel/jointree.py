@@ -28,18 +28,51 @@ import numpy as np
 
 from pandas._libs import lazy_morsel as lm
 from pandas.compat._optional import import_optional_dependency
+from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.arrow.codes import (
+    coded_test_column,
+    column_codes,
+    selection_table,
+)
+from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.numpy.join import give_pos, join_pool
 from pandas.lazy.cost import get_morsel_size
-from pandas.lazy.engine.morsel.project import reduce_sums
+from pandas.lazy.engine import parallel
+from pandas.lazy.engine.morsel.project import (
+    concat_pieces,
+    plan_projection,
+    reduce_sums,
+)
 from pandas.lazy.engine.morsel.scheduler import (
     MorselPipeline,
     fork,
+    on_worker,
     run_pipelines,
     worker_count,
 )
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
     Call,
     FieldRef,
 )
+from pandas.lazy.optimize.utils import collect_columns
+from pandas.lazy.physical.fused import split_conjuncts
+from pandas.lazy.physical.join import (
+    CompositeJoin,
+    SelectedArrays,
+    is_index_col,
+    selected_rows,
+)
+from pandas.lazy.physical.late import raw_items, with_late
+from pandas.lazy.physical.range_mask import (
+    datetime_value,
+    int_bounds,
+    is_number,
+    literal_bound,
+    pair_ranges,
+    range_spec,
+)
+from pandas.lazy.threads import elementwise_pool
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
@@ -92,12 +125,6 @@ class Ineligible(Exception):
 def _bound_test(source: ArrayDict, part: Any) -> Any:
     """A one-sided comparison of a NumPy int64 / datetime64 / float64
     column with a literal, as a range test."""
-    from pandas.lazy.physical.range_mask import (
-        literal_bound,
-        datetime_value,
-        int_bounds,
-        is_number,
-    )
 
     bound = literal_bound(part)
     if bound is None:
@@ -145,19 +172,6 @@ def compile_tests(source: ArrayDict, irs: list[Any], schema: Any) -> list[Any] |
     """The filters ``irs`` (all must hold) as tests a morsel can run on its
     selection, cheapest first; None when some conjunct needs whole columns
     (a non-row-wise expression, a string column without codes)."""
-    from pandas.lazy.backends.array_eval import ArrayEvaluator
-    from pandas.lazy.backends.arrow.codes import (
-        coded_test_column,
-        column_codes,
-        selection_table,
-    )
-    from pandas.lazy.expr_props import is_row_wise
-    from pandas.lazy.optimize.utils import collect_columns
-    from pandas.lazy.physical.fused import split_conjuncts
-    from pandas.lazy.physical.range_mask import (
-        range_spec,
-        pair_ranges,
-    )
 
     parts = pair_ranges([c for ir in irs for c in split_conjuncts(ir)])
     tests: list[Any] = []
@@ -211,8 +225,6 @@ def _run_test(test: Any, sel: Any, lo: int, n: int, out: Any) -> int:
         return lm.code_sel(test[1], test[2], sel, lo, n, out)
     if kind == "empty":
         return 0
-    from pandas.lazy.backends.array_eval import ArrayEvaluator
-    from pandas.lazy.backends.convert import selection_to_numpy
 
     _, ir, columns, schema = test
     if sel is None:
@@ -247,7 +259,6 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
     A long array is filled by slot range on the join pool: clearing it
     costs more than scattering a short build side into it."""
     from pandas._libs.lazy_join import dense_build_range_i8
-    from pandas.lazy.engine.morsel.scheduler import on_worker
 
     span = len(pos)
     n_threads = worker_count()
@@ -263,8 +274,6 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
             ]
         )
     else:
-        from pandas.lazy.backends.numpy.join import join_pool
-
         dups = list(
             join_pool().map(
                 lambda r: dense_build_range_i8(keys, kmin, r[0], r[1], pos), ranges
@@ -310,13 +319,11 @@ _HASH_MAX_REGIONS = 1 << 14
 def _run_tasks(tasks: list[Any]) -> list[Any]:
     """Run zero-argument ``tasks`` side by side: on the scheduler's idle
     workers from inside a run, else on the join pool."""
-    from pandas.lazy.engine.morsel.scheduler import on_worker
 
     if len(tasks) < 2:
         return [task() for task in tasks]
     if on_worker():
         return fork(tasks)
-    from pandas.lazy.backends.numpy.join import join_pool
 
     return list(join_pool().map(lambda task: task(), tasks))
 
@@ -530,7 +537,6 @@ _MORSEL_GROWTH_THREADS = 4
 
 
 def _morsel_rows() -> int:
-    from pandas.lazy.engine import parallel
 
     size = get_morsel_size()
     threads = worker_count()
@@ -707,8 +713,6 @@ class Lookup:
 
     def release(self) -> None:
         if self._scratch is not None:
-            from pandas.lazy.backends.numpy.join import give_pos
-
             give_pos(self._scratch)
             self._scratch = None
             self.pos = None
@@ -1137,8 +1141,6 @@ class TablePipeline(MorselPipeline):
 
     def _post_rows(self, sel: Any, lo: int, n: int, refs: list[Any]) -> np.ndarray:
         """Places, among the ``n`` live rows, of those ``post`` keeps."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.backends.convert import selection_to_numpy
 
         assert self.post is not None
         ir, schema, columns = self.post
@@ -1321,7 +1323,6 @@ class TablePipeline(MorselPipeline):
         return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
     def _concat_computed(self, states: list[Any]) -> list[Any]:
-        from pandas.lazy.engine.morsel.project import concat_pieces
 
         assert self.project is not None
         plan, columns = self.project
@@ -1420,11 +1421,6 @@ def plan_chain(steps: Any, base_arrays: list[Any]) -> tuple[Any, ...] | None:
     None when a step cannot run here. ``links[i]`` joins base ``i + 1`` to
     an earlier base: ``(earlier base, its key columns, the new base's key
     columns)``."""
-    from pandas.lazy.physical.join import is_index_col
-    from pandas.lazy.physical.late import (
-        raw_items,
-        with_late,
-    )
 
     datas = [
         with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
@@ -1607,8 +1603,6 @@ def _fuse(columns: list[Any], parallel: bool = True) -> np.ndarray | None:
     if not parallel or n < _RANK_SORT_PARALLEL_MIN_ROWS or n_threads < 2:
         fill(0, n)
     else:
-        from pandas.lazy.threads import elementwise_pool
-
         step = -(-n // n_threads)
         list(
             elementwise_pool().map(
@@ -1638,7 +1632,6 @@ def _rank_order(
     """Stable argsort by the int64 ``rank`` (then by the int64 columns
     ``rest``, left to right), across threads when long. ``band``: how many
     rank values a bucket may span for one number to hold it and ``rest``."""
-    from pandas.lazy.threads import elementwise_pool
 
     rest = list(rest)
     n = len(rank)
@@ -1812,8 +1805,6 @@ def _restore_order(top: TablePipeline, bases: Any, radices: Any, reduced: bool) 
         for job in jobs:
             take(job)
     else:
-        from pandas.lazy.threads import elementwise_pool
-
         if any(not isinstance(job[2], np.ndarray) for job in jobs):
             taken.append(pa.array(order))
         list(elementwise_pool().map(take, jobs))
@@ -1822,10 +1813,6 @@ def _restore_order(top: TablePipeline, bases: Any, radices: Any, reduced: bool) 
 def _source(arrays: Any) -> tuple[np.ndarray | None, list[Any]]:
     """A base's row selection as ``(rows resolved up front, tests to run
     per morsel)``."""
-    from pandas.lazy.physical.join import (
-        SelectedArrays,
-        selected_rows,
-    )
 
     if not isinstance(arrays, SelectedArrays):
         return None, []
@@ -1854,7 +1841,6 @@ def _post_filter(prefilter: Any, schema: Any, datas: Any, col_map: Any) -> Any:
     NumPy column of one of the bases. None otherwise."""
     if prefilter is None:
         return None
-    from pandas.lazy.optimize.utils import collect_columns
 
     cols: set[str] = set()
     collect_columns(prefilter, cols)
@@ -1964,7 +1950,6 @@ def run_chain(
     composite is empty. A string key named in ``coded`` arrives as the
     int codes ``encode`` gives it, its dictionary in ``dictionaries``.
     """
-    from pandas.lazy.physical.join import CompositeJoin
 
     planned = plan_chain(steps, base_arrays)
     if planned is None:
@@ -1973,8 +1958,6 @@ def run_chain(
     rank_bases: list[int] = []
     radices: list[int] | None = None
     if restore and root == 0 and _RESTORE_SKIPS_FILTERED_FIRST_JOIN:
-        from pandas.lazy.physical.join import SelectedArrays
-
         if isinstance(base_arrays[1], SelectedArrays):
             # the written order starts at the largest table and its first
             # join is to a filtered one: the order-keeping joins shrink
@@ -1995,8 +1978,6 @@ def run_chain(
     extra: list[Any] = []
     dictionaries: dict[Any, Any] = {}
     if projection and (prefilter is None or post is not None):
-        from pandas.lazy.engine.morsel.project import plan_projection
-
         plan = plan_projection(projection, schema, set(col_map))
         if plan is not None:
             # the computed outputs' inputs are read inside the morsels

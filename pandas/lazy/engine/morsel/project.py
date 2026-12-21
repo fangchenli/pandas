@@ -27,6 +27,14 @@ import numpy as np
 
 from pandas._libs import lazy_morsel as lm
 from pandas.compat._optional import import_optional_dependency
+from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.convert import broadcast_scalar
+from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.ir import Alias, Call, FieldRef
+from pandas.lazy.naming import extract_output_name
+from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.physical.fused import PhysicalFusedPipeline, projected_schema
+from pandas.lazy.physical.project_filter import PhysicalProject
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
@@ -45,8 +53,6 @@ def projection_levels(node: Any) -> tuple[Any, ...] | None:
     """The projections ``node`` applies, innermost first, as
     ``((exprs, backend), ...)``; None when ``node`` is not a plain
     projection (or a fused run of projections)."""
-    from pandas.lazy.physical.fused import PhysicalFusedPipeline
-    from pandas.lazy.physical.project_filter import PhysicalProject
 
     if isinstance(node, PhysicalProject):
         return ((node.exprs, node.backend),)
@@ -93,9 +99,6 @@ class ProjectionPlan:
     def evaluate(self, local: ArrayDict, n: int) -> ArrayDict:
         """The computed outputs for ``n`` rows whose input columns are
         ``local``."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.backends.convert import broadcast_scalar
-        from pandas.lazy.physical.fused import projected_schema
 
         for exprs, backend, schema in self.steps:
             evaluator = ArrayEvaluator(
@@ -123,14 +126,6 @@ def plan_projection(
     """Split the outputs of ``levels`` over a source with columns
     ``available`` (and ``schema``) into passed-through and computed; None
     when nothing is computed or an expression is not row-wise."""
-    from pandas.lazy.naming import extract_output_name
-    from pandas.lazy.expr_props import is_row_wise
-    from pandas.lazy.ir import (
-        Alias,
-        FieldRef,
-    )
-    from pandas.lazy.optimize.utils import get_referenced_columns
-    from pandas.lazy.physical.fused import projected_schema
 
     maps = []
     for exprs, _ in levels:
@@ -232,11 +227,6 @@ def partial_sums(aggregate: Any) -> PartialSums | None:
     """``aggregate`` (a ``PhysicalHashAggregate``) as ``PartialSums`` when
     every aggregate is a plain sum of a column and the group keys are
     columns read as they are; None otherwise."""
-    from pandas.lazy.ir import (
-        Alias,
-        Call,
-        FieldRef,
-    )
 
     if aggregate.dependent_keys or aggregate.fd_guards or aggregate.deferred_keys:
         return None

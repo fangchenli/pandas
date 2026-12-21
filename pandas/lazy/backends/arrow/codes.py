@@ -28,7 +28,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas.lazy.threads import on_elementwise_thread
+from pandas.lazy.ir import Call, FieldRef, Literal
+from pandas.lazy.threads import elementwise_pool, on_elementwise_thread
 
 # Columns shorter than this are tested as strings (fast enough as they are).
 _MIN_ROWS = 50_000
@@ -96,7 +97,6 @@ class CodedColumn:
 
 
 def _pool() -> Any:
-    from pandas.lazy.threads import elementwise_pool
 
     return elementwise_pool()
 
@@ -232,11 +232,6 @@ def coded_test_column(node: Any) -> str | None:
     """The column of ``node`` when it is a test a coded column can answer
     from its dictionary: ``f(column, literals...)`` with ``f`` in
     ``_CODED_TESTS``, or such tests of ONE column joined by and/or/not."""
-    from pandas.lazy.ir import (
-        Call,
-        FieldRef,
-        Literal,
-    )
 
     if not (isinstance(node, Call) and node.args):
         return None

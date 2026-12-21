@@ -18,12 +18,17 @@ from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
+)
+from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
+from pandas.lazy.optimize.fd import dependent_group_keys
+from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalMaterialize,
@@ -82,6 +87,7 @@ from pandas.lazy.plan import (
     Sort,
     TopK,
 )
+from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
     from pandas import DataFrame
@@ -645,8 +651,6 @@ class PhysicalPlanner:
         dependent: tuple[str, ...] = ()
         guards: tuple[Any, ...] = ()
         if all(isinstance(g._ir, FieldRef) for g in node.group_by):
-            from pandas.lazy.optimize.fd import dependent_group_keys
-
             found = dependent_group_keys(
                 node.input, [g._ir.name for g in node.group_by]
             )
@@ -999,7 +1003,6 @@ def _mark_chain_prefilters(plan: Any) -> None:
     """Hand a fused pipeline's leading row-wise filter to the join chain
     right below it (``PhysicalJoinChain.prefilter``)."""
     from pandas.lazy.engine.parallel import expr_is_morsel_safe
-    from pandas.lazy.optimize.utils import get_referenced_columns
 
     seen: set[int] = set()
     stack = [plan]
@@ -1036,7 +1039,6 @@ def _mark_chain_outputs(plan: Any) -> None:
     Applies under a ``PhysicalProject``, or a fused pipeline whose
     operations reach a projection (filters before it add their columns);
     any other consumer keeps every column."""
-    from pandas.lazy.optimize.utils import get_referenced_columns
 
     seen: set[int] = set()
     stack = [plan]
@@ -1162,7 +1164,6 @@ def _push_group_filters(plan: Any) -> Any:
     order that only say which orders stay)."""
     if not _GROUP_FILTERS:
         return plan
-    from pandas.lazy.optimize.utils import get_referenced_columns
     from pandas.lazy.physical.children import with_rewritten_children
 
     def rewrite(node: Any) -> Any:
@@ -1209,8 +1210,6 @@ def _mark_deferred_key_gathers(plan: Any) -> None:
     whose project (if any) passes those keys through unchanged, the chain leaves
     them ungathered and the aggregate takes them at each group's first row
     (q10: six customer/nation strings for 37k groups, not 115k rows)."""
-    from pandas.lazy.optimize.utils import get_referenced_columns
-    from pandas.lazy.types import Schema
 
     seen: set[int] = set()
     stack = [plan]
@@ -1275,7 +1274,6 @@ def _mark_coded_key_gathers(plan: Any) -> None:
     ``PhysicalHashAggregate.coded_keys``. Whether a column is actually
     coded is decided at run time (a string gathered for many more rows
     than its base has)."""
-    from pandas.lazy.optimize.utils import get_referenced_columns
 
     def source_of(name: str, exprs: Any) -> str | None:
         """The input column ``name`` passes through from, if no other
@@ -1425,7 +1423,6 @@ def _can_select_for_chain(fused: Any) -> bool:
     """Filters, then at most a projection of plain columns under their own
     names: the output is the input's columns at the rows kept. Every filter
     after the first must be row-wise, since it is evaluated on all rows."""
-    from pandas.lazy.expr_props import is_row_wise
 
     ops = fused.operations
     if not ops or ops[0].op_type != "filter" or fused.defer_selection:
@@ -1515,7 +1512,6 @@ def _can_defer_selection(fused: Any) -> bool:
     row-wise: a deferred filter evaluates those on the unselected rows
     too, which changes order-, window- or whole-input-dependent results
     (shift, ``x - x.mean()``)."""
-    from pandas.lazy.expr_props import is_row_wise
 
     ops = fused.operations
     if any(op.op_type == "limit" for op in ops):

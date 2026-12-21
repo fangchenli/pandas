@@ -15,6 +15,22 @@ from abc import (
 )
 from typing import TYPE_CHECKING, Any
 
+from pandas.lazy.plan import (
+    Aggregate,
+    Concat,
+    DataFrameSource,
+    Distinct,
+    Filter,
+    GroupByHead,
+    Join,
+    Limit,
+    Project,
+    ResetIndex,
+    SetIndex,
+    Sort,
+    TopK,
+)
+
 if TYPE_CHECKING:
     from pandas.lazy.plan import LogicalPlan
 
@@ -26,22 +42,6 @@ _DISPATCH_TABLE: dict[type, str] | None = None
 def _dispatch_table() -> dict[type, str]:
     global _DISPATCH_TABLE
     if _DISPATCH_TABLE is None:
-        from pandas.lazy.plan import (
-            Aggregate,
-            Concat,
-            DataFrameSource,
-            Distinct,
-            Filter,
-            GroupByHead,
-            Join,
-            Limit,
-            Project,
-            ResetIndex,
-            SetIndex,
-            Sort,
-            TopK,
-        )
-
         _DISPATCH_TABLE = {
             DataFrameSource: "visit_source",
             Project: "visit_project",
@@ -170,8 +170,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a Project node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import Project
-
             return Project(new_input, plan.exprs)
         return plan
 
@@ -179,8 +177,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a Filter node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import Filter
-
             return Filter(new_input, plan.predicate)
         return plan
 
@@ -188,8 +184,6 @@ class PlanVisitor(OptimizationPass):
         """Visit an Aggregate node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import Aggregate
-
             return Aggregate(new_input, plan.group_by, plan.agg_exprs)
         return plan
 
@@ -197,8 +191,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a Sort node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import Sort
-
             return Sort(new_input, plan.by, plan.descending)
         return plan
 
@@ -206,8 +198,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a Limit node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import Limit
-
             return Limit(new_input, plan.n, plan.offset)
         return plan
 
@@ -215,8 +205,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a Distinct node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import Distinct
-
             return Distinct(new_input, plan.subset)
         return plan
 
@@ -224,8 +212,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a GroupByHead node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import GroupByHead
-
             return GroupByHead(new_input, plan.group_by, plan.n)
         return plan
 
@@ -234,8 +220,6 @@ class PlanVisitor(OptimizationPass):
         new_left = self.visit(plan.left)
         new_right = self.visit(plan.right)
         if new_left is not plan.left or new_right is not plan.right:
-            from pandas.lazy.plan import Join
-
             return Join(
                 new_left,
                 new_right,
@@ -251,8 +235,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a TopK node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import TopK
-
             return TopK(new_input, plan.k, plan.by, plan.descending)
         return plan
 
@@ -260,8 +242,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a SetIndex node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import SetIndex
-
             return SetIndex(new_input, plan.keys, plan.drop)
         return plan
 
@@ -269,8 +249,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a ResetIndex node. Default: recurse into input."""
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
-            from pandas.lazy.plan import ResetIndex
-
             return ResetIndex(new_input, plan.drop)
         return plan
 
@@ -278,8 +256,6 @@ class PlanVisitor(OptimizationPass):
         """Visit a Concat node. Default: recurse into all inputs."""
         new_inputs = tuple(self.visit(inp) for inp in plan.inputs)
         if any(a is not b for a, b in zip(new_inputs, plan.inputs, strict=True)):
-            from pandas.lazy.plan import Concat
-
             return Concat(new_inputs)
         return plan
 
@@ -328,6 +304,10 @@ class Optimizer:
         run, so no pass inserts NumPy <-> Arrow conversions.
         """
         # Import here to avoid circular imports
+        # Cost-based join reordering (``compute.lazy.join_reorder``, on by
+        # default) only rewrites order-free blocks it is confident about
+        # (see join_reorder.py).
+        from pandas import get_option
         from pandas.lazy.optimize.antijoin import AntiJoinRewrite
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
         from pandas.lazy.optimize.join_reorder import JoinReorder
@@ -344,11 +324,6 @@ class Optimizer:
             SortLimitToTopK,
         )
         from pandas.lazy.optimize.semijoin import SemiJoinReduction
-
-        # Cost-based join reordering (``compute.lazy.join_reorder``, on by
-        # default) only rewrites order-free blocks it is confident about
-        # (see join_reorder.py).
-        from pandas import get_option
 
         join_reorder_enabled = bool(get_option("compute.lazy.join_reorder"))
 

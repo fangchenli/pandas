@@ -51,8 +51,12 @@ from pandas.lazy.physical import (
     PhysicalPlan,
     PhysicalProject,
     PhysicalScan,
+    fused,
 )
+from pandas.lazy.physical.base import empty_schema_arrays
 from pandas.lazy.physical.children import with_inputs
+from pandas.lazy.physical.join import PhysicalJoinChain
+from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -366,7 +370,6 @@ def _plan_rows(node: Any, counted: set[int], top: bool = True) -> int:
     counted for another input (it runs once; the other input waits)."""
     from pandas.lazy.physical.base import PhysicalMaterialize
     from pandas.lazy.physical.project_filter import PhysicalProject
-    from pandas.lazy.physical.reshape import PhysicalCachedSubplan
     from pandas.lazy.physical.scans import PhysicalScan
 
     if isinstance(node, PhysicalCachedSubplan):
@@ -380,8 +383,6 @@ def _plan_rows(node: Any, counted: set[int], top: bool = True) -> int:
     if isinstance(node, (PhysicalMaterialize, PhysicalProject)):
         return max((_plan_rows(c, counted, False) for c in children), default=0)
     if getattr(node, "chain_selection", False):
-        from pandas.lazy.physical import fused
-
         # the join chain above runs this filter; here it stays pending
         if (
             not node.shared_selection
@@ -437,8 +438,6 @@ def _plan_rows_op(op: Any, rows: int) -> int:
     if isinstance(op, (PhysicalMaterialize, PhysicalProject)):
         return 0
     if getattr(op, "chain_selection", False):
-        from pandas.lazy.physical import fused
-
         if not op.shared_selection and rows >= fused._CHAIN_PENDING_MIN_ROWS:
             return 0
     return rows
@@ -449,8 +448,6 @@ def _takes_selection(pipeline: Any) -> bool:
     a consumer that reads a row selection (``SelectedArrays``): a join
     chain, or an aggregate that may group the kept rows in place."""
     from pandas.lazy.physical.base import PhysicalMaterialize
-    from pandas.lazy.physical.join import PhysicalJoinChain
-    from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 
     if not isinstance(pipeline.source_node, PhysicalCachedSubplan):
         return False
@@ -614,7 +611,6 @@ class PipelineExecutor:
             else:
                 # an empty result keeps its columns (a scan filtered to
                 # nothing, or a limit of 0)
-                from pandas.lazy.physical.base import empty_schema_arrays
 
                 arrays = empty_schema_arrays(node.output_schema)
         else:

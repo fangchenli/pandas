@@ -41,12 +41,13 @@ from pandas.lazy.engine.pipeline import (
     Pipeline,
     PipelineGraph,
 )
-from pandas.lazy.naming import extract_output_name
+from pandas.lazy.expr_props import is_order_transparent
 from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
 )
+from pandas.lazy.naming import extract_output_name
 from pandas.lazy.physical import (
     PhysicalConcat,
     PhysicalDistinct,
@@ -166,7 +167,6 @@ def _pipeline_output_schema(pipeline: Pipeline) -> Schema | None:
 
 def _expr_is_order_transparent(ir: Any) -> bool:
     """True if evaluating this expression cannot observe row order."""
-    from pandas.lazy.expr_props import is_order_transparent
 
     return is_order_transparent(ir)
 

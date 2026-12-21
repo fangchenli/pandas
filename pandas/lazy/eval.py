@@ -14,6 +14,17 @@ from typing import (
 
 import numpy as np
 
+from pandas.lazy.backends import domain
+from pandas.lazy.ir import (
+    Alias,
+    Call,
+    Cast,
+    FieldRef,
+    Literal,
+)
+from pandas.lazy.type_inference import TEXT_TRUTH_MESSAGE, operand_kind
+from pandas.lazy.types import LazyDtype
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -22,7 +33,6 @@ if TYPE_CHECKING:
         Series,
     )
     from pandas.lazy.ir import (
-        Call,
         IRNode,
     )
 
@@ -138,13 +148,6 @@ class Evaluator:
         Series or scalar
             The result of the evaluation.
         """
-        from pandas.lazy.ir import (
-            Alias,
-            Call,
-            Cast,
-            FieldRef,
-            Literal,
-        )
 
         if isinstance(node, FieldRef):
             return self._df[node.name]
@@ -220,7 +223,6 @@ class Evaluator:
 
     def _evaluate_window(self, node: Any) -> Any:
         """Evaluate a window function (aggregation with .over())."""
-        from pandas.lazy.ir import Call
 
         inner_node = node.args[0]
         partition_by = node.kwargs.get("partition_by", ())
@@ -276,7 +278,6 @@ class Evaluator:
         self, inner_node: Call, col_series: Any, partition_by: Any
     ) -> Any:
         """A window function within each partition: group, then transform."""
-        from pandas.lazy.ir import FieldRef
 
         func_name = inner_node.function
         partition_cols: list[Any] = []
@@ -375,9 +376,6 @@ def _check_fill_value(series: Any, value: Any) -> None:
     storage and the data. A float column takes an integer, an integer
     column a float without a fraction, and an object column anything.
     """
-    from pandas.lazy.backends import domain
-    from pandas.lazy.type_inference import operand_kind
-    from pandas.lazy.types import LazyDtype
 
     dtype = getattr(series, "dtype", None)
     if dtype is None:
@@ -419,7 +417,6 @@ _ROLLING_FLOAT = frozenset(
 def _storage_dtype(dtype: Any, numpy: str, masked: str, arrow: str) -> str:
     """The name of a result dtype in the storage of ``dtype`` (see
     ``LazyDtype.na_semantics``: ``str`` and categoricals count as NumPy)."""
-    from pandas.lazy.types import LazyDtype
 
     family = LazyDtype.from_pandas_dtype(dtype).na_semantics
     return {"arrow": arrow, "na": masked}.get(family or "nan", numpy)
@@ -436,8 +433,6 @@ def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 def _text_truth(function: str) -> Any:
     def call(ev: Evaluator, node: Call, args: list[Any]) -> Any:
         import pandas as pd
-
-        from pandas.lazy.type_inference import TEXT_TRUTH_MESSAGE
 
         dtype = getattr(args[0], "dtype", None)
         if isinstance(dtype, pd.StringDtype) or (

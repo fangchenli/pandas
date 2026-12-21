@@ -79,6 +79,15 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from pandas.lazy.backends.convert import (
+    array_to_pandas,
+    concat_parts,
+    extract_array,
+    record_conversion,
+    selection_to_arrow,
+    selection_to_numpy,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -103,7 +112,6 @@ def _canonical_hash_input(arr: Any) -> Any:
     instant agree. Distinct values may collide; partitions only need equal
     keys together.
     """
-    from pandas.lazy.backends.convert import selection_to_numpy
 
     if isinstance(arr, (pa.Array, pa.ChunkedArray)):
         t = arr.type
@@ -538,7 +546,6 @@ def _spill_table(arrays: ArrayDict) -> Any:
     written into the file and restored to NumPy (same dtype) on reload, so a
     spilled column keeps its storage. The crossing is recorded as ``spill``.
     """
-    from pandas.lazy.backends.convert import record_conversion
 
     columns = {}
     storage = {}
@@ -558,7 +565,6 @@ def _spill_table(arrays: ArrayDict) -> Any:
 
 def _unspill_table(table: Any) -> ArrayDict:
     """Arrays from a spill table, each restored to its original storage."""
-    from pandas.lazy.backends.convert import record_conversion
 
     meta = table.schema.metadata or {}
     storage = json.loads(meta.get(_STORAGE_KEY, b"{}"))
@@ -932,10 +938,6 @@ class SpillManager:
         """
         import pandas as pd
         from pandas.core.util.hashing import hash_pandas_object
-        from pandas.lazy.backends.convert import (
-            array_to_pandas,
-            selection_to_arrow,
-        )
 
         # Partition ids must agree for every key pair pd.merge treats as
         # equal, whatever each side's dtype or storage (int vs float, int32
@@ -1392,8 +1394,6 @@ class GraceHashJoiner:
         if not results:
             return {}
 
-        from pandas.lazy.backends.convert import concat_parts
-
         # each column keeps its storage across partitions
         return {
             k: concat_parts([r[k] for r in results], "grace_join")
@@ -1411,10 +1411,6 @@ class GraceHashJoiner:
         one. Honours distinct left/right key names and the output suffixes.
         """
         import pandas as pd
-        from pandas.lazy.backends.convert import (
-            array_to_pandas,
-            extract_array,
-        )
 
         # zero-copy frames: every column keeps its storage through the merge
         left_df = pd.DataFrame(

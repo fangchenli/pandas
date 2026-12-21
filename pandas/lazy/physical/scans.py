@@ -13,6 +13,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from pyarrow import csv
 
+from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
     concat_parts,
     csv_convert_options,
@@ -33,6 +34,7 @@ from pandas.lazy.ir import (
 from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
+from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
@@ -349,8 +351,6 @@ class PhysicalParquetScan(PhysicalPlan):
         )
         fallback_columns = None
         if fallback_predicate is not None:
-            from pandas.lazy.optimize.utils import get_referenced_columns
-
             assert self.predicate is not None
             fallback_columns = sorted(get_referenced_columns(self.predicate))
 
@@ -363,8 +363,6 @@ class PhysicalParquetScan(PhysicalPlan):
                 continue
 
             if fallback_predicate is not None:
-                from pandas.lazy.backends.array_eval import ArrayEvaluator
-
                 # evaluate on the columns as eager reads them, so a missing
                 # value compares as eager's NaN/NaT does, not as Arrow null
                 cols0 = _scanned_arrays(

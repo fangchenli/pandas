@@ -27,6 +27,7 @@ from pandas.lazy.backends.convert import (
     selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.core import radix_lexsort
+from pandas.lazy.backends.numpy.join import join_pool
 from pandas.lazy.backends.spill import ExternalSorter
 from pandas.lazy.backends.types import (
     ArrayDict,
@@ -37,6 +38,7 @@ from pandas.lazy.ir import (
     Alias,
     FieldRef,
 )
+from pandas.lazy.optimize.utils import collect_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
@@ -44,6 +46,7 @@ from pandas.lazy.physical.base import (
     get_ordered_columns,
 )
 from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.threads import on_engine_thread, thread_count
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -253,16 +256,11 @@ _TOPK_PREFILTER_CHUNK_ROWS = 262_144
 def _kth_smallest(key: np.ndarray, k: int) -> Any:
     """The ``k``-th smallest value of ``key`` (1-based): the k smallest of
     each row chunk are found side by side, and the answer is among them."""
-    from pandas.lazy.threads import (
-        on_engine_thread,
-        thread_count,
-    )
 
     n = len(key)
     n_chunks = min(thread_count(), n // max(_TOPK_PREFILTER_CHUNK_ROWS, k * 4))
     if n_chunks < 2 or on_engine_thread():
         return np.partition(key, k - 1)[k - 1]
-    from pandas.lazy.backends.numpy.join import join_pool
 
     step = (n + n_chunks - 1) // n_chunks
 
@@ -598,7 +596,6 @@ def _topk_with_late(node: Any, input_arrays: Any, context: Any) -> ArrayDict:
     """Top-k over an input with late columns (physical/late.py): the ones
     the sort keys do not read ride along as a row-number column and are
     selected at the kept rows only."""
-    from pandas.lazy.optimize.utils import collect_columns
     from pandas.lazy.physical.late import (
         LateColumn,
         with_late,

@@ -25,8 +25,8 @@ from pandas.lazy.backends import (
 )
 from pandas.lazy.backends.types import PyArrowArray
 from pandas.lazy.threads import (
-    on_elementwise_thread,
     elementwise_pool,
+    on_elementwise_thread,
     thread_count,
 )
 

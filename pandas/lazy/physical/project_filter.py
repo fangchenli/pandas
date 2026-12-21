@@ -30,6 +30,7 @@ from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
+from pandas.lazy.ir import Alias, FieldRef
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
@@ -54,10 +55,6 @@ def passed_late(exprs: Any, input_arrays: Any) -> dict[int, Any]:
     ``input_arrays`` through unchanged, as ``{id(expr): (output name,
     LateColumn)}``; empty when another expression gives the same output
     name."""
-    from pandas.lazy.ir import (
-        Alias,
-        FieldRef,
-    )
     from pandas.lazy.physical.late import LateColumn
 
     passed = {}

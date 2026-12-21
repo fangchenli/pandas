@@ -337,8 +337,6 @@ def _small_int_isin(arr: np.ndarray, values: Any) -> np.ndarray | None:
     if n >= 1_000_000 and not threading.current_thread().name.startswith(
         "lazy-arrow-elementwise"
     ):
-        from pandas.lazy.threads import elementwise_pool
-
         pool = elementwise_pool()
         step = -(-n // pool._max_workers)
         list(
@@ -589,6 +587,7 @@ def numpy_str_strip(arr: np.ndarray) -> np.ndarray:
 import threading
 
 from pandas.lazy.cost import PARALLEL_SORT_MIN_ROWS
+from pandas.lazy.threads import elementwise_pool
 
 
 def _parallel_argsort(arr: np.ndarray) -> np.ndarray:

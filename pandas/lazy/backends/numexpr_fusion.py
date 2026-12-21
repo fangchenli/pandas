@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from pandas.lazy.ir import Alias, Call, FieldRef, Literal
+
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.ir import IRNode
@@ -149,12 +151,6 @@ def can_fuse_expression(node: IRNode, arrays: ArrayDict | None = None) -> bool:
     bool
         True if the expression can be fused.
     """
-    from pandas.lazy.ir import (
-        Alias,
-        Call,
-        FieldRef,
-        Literal,
-    )
 
     if not is_numexpr_available():
         return False
@@ -230,12 +226,6 @@ def build_numexpr_string(node: IRNode, var_map: dict[str, str]) -> str:
     str
         The NumExpr expression string.
     """
-    from pandas.lazy.ir import (
-        Alias,
-        Call,
-        FieldRef,
-        Literal,
-    )
 
     if isinstance(node, FieldRef):
         if node.name not in var_map:
@@ -336,10 +326,6 @@ def count_fuseable_ops(node: IRNode) -> int:
     int
         Number of fuseable operations.
     """
-    from pandas.lazy.ir import (
-        Alias,
-        Call,
-    )
 
     count = 0
 

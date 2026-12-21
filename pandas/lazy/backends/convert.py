@@ -32,6 +32,7 @@ import pyarrow.compute as pc
 from pyarrow import csv
 
 from pandas.errors import PerformanceWarning
+from pandas.lazy.backends.types import INDEX_COL_NAME, index_col_name, is_index_col
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1159,10 +1160,6 @@ def _restore_index(
     """Set ``df.index`` from the stored index columns (a RangeIndex when
     there is none)."""
     import pandas as pd
-    from pandas.lazy.backends.types import (
-        INDEX_COL_NAME,
-        index_col_name,
-    )
 
     if index_cols:
         # Convert index arrays to pandas-compatible format
@@ -1323,7 +1320,6 @@ def arrays_to_dataframe(
       https://pandas.pydata.org/docs/user_guide/pyarrow.html
     """
     import pandas as pd
-    from pandas.lazy.backends.types import is_index_col
 
     # Separate index columns from data columns
     data_cols = {name: arr for name, arr in arrays.items() if not is_index_col(name)}
@@ -1394,7 +1390,6 @@ def dataframe_to_arrays(df: Any) -> tuple[ArrayDict, list[str | None], bool]:
         (arrays, index_names, index_is_multi)
     """
     import pandas as pd
-    from pandas.lazy.backends.types import index_col_name
 
     arrays: ArrayDict = {}
 

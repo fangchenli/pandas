@@ -704,8 +704,9 @@ class TestPayloadAwareGate:
 
     def _run(self, left, right, **jkw):
         """Return (fast_path_used, phys, eager): whether the Cython indexer
-        ran (it avoids pd.merge), seen by spying on the module attribute."""
-        import pandas.lazy.backends.numpy.join as J
+        ran (it avoids pd.merge), seen by spying on the name the join
+        operator calls."""
+        import pandas.lazy.physical.join as J
 
         calls = []
         orig = J.inner_join_indexers_i8

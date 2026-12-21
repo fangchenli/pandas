@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from pandas.compat._optional import import_optional_dependency
+from pandas.lazy.backends.convert import selection_to_numpy
 
 pa = import_optional_dependency("pyarrow")
 
@@ -54,8 +55,6 @@ class LateColumn:
 
     def take(self, idx: Any) -> LateColumn:
         if not isinstance(idx, np.ndarray):
-            from pandas.lazy.backends.convert import selection_to_numpy
-
             idx = selection_to_numpy(idx)
         return LateColumn(self.source, self.rows.take(idx))
 

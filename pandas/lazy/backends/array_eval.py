@@ -14,7 +14,6 @@ Unlike the DataFrame-based Evaluator, this evaluator:
 from __future__ import annotations
 
 import operator
-
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -30,6 +29,7 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     get_kernel,
 )
+from pandas.lazy.backends.arrow.codes import coded_test_column, column_codes, spread
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     extract_array,
@@ -42,11 +42,16 @@ from pandas.lazy.backends.domain import outside_kernel_domain
 from pandas.lazy.backends.memory_pool import (
     ArrowPoolBackend,
     PoolingStrategy,
+    can_use_pooled_output,
     get_arrow_memory_pool,
 )
 from pandas.lazy.backends.router import (
     decide_expr_backend,
 )
+from pandas.lazy.eval import Evaluator
+from pandas.lazy.ir import Alias, Call, Cast, FieldRef
+from pandas.lazy.threads import elementwise_pool
+from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import (
@@ -74,7 +79,6 @@ def _Timestamp() -> Any:
 
 def _parallel_ufunc(ufunc: Any, args: Any, out: Any) -> Any:
     """``ufunc(*args, out=out)`` over row slices on the elementwise pool."""
-    from pandas.lazy.threads import elementwise_pool
 
     pool = elementwise_pool()
     n = len(out)
@@ -592,8 +596,6 @@ class ArrayEvaluator:
             return None
         key = id(node)
         if key not in self._dtype_cache:
-            from pandas.lazy.type_inference import infer_expr_dtype
-
             try:
                 self._dtype_cache[key] = infer_expr_dtype(node, self._schema)
             except (KeyError, TypeError, ValueError):
@@ -639,11 +641,6 @@ class ArrayEvaluator:
         the result is taken back without conversion.
         """
         import pandas as pd
-        from pandas.lazy.eval import Evaluator
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
-        )
         from pandas.lazy.ir import (
             Literal as IRLiteral,
         )
@@ -706,10 +703,6 @@ class ArrayEvaluator:
         for any other node (see ``backends.arrow.codes``)."""
         if self._no_codes:
             return None
-        from pandas.lazy.backends.arrow.codes import (
-            coded_test_column,
-            column_codes,
-        )
 
         name = coded_test_column(node)
         if name is None:
@@ -732,8 +725,6 @@ class ArrayEvaluator:
             return self._evaluate_window(node)
         coded = self._coded_test(node)
         if coded is not None:
-            from pandas.lazy.backends.arrow.codes import spread
-
             column = self._arrays[coded[2]]
             result = spread(coded[1], coded[0], isinstance(column, pa.ChunkedArray))
             if result is not None:
@@ -848,7 +839,9 @@ class ArrayEvaluator:
             return "no lag/lead kernel"
         return None
 
-    def _call_backend(self, func: str, args: list[Any]) -> tuple[str, list[Any]]:
+    def _call_backend(
+        self, func: str, args: list[Any]
+    ) -> tuple[Literal["arrow", "numpy", "eager"], list[Any]]:
         """The backend the operands' storage selects, with the operands in
         its format: "numpy", "arrow", or "eager" for a mix no kernel takes."""
         backend = self._get_backend_for_func(func, args)
@@ -881,7 +874,7 @@ class ArrayEvaluator:
         )
 
     def _refused_on_backend(
-        self, node: Any, args: list[Any], backend: str
+        self, node: Any, args: list[Any], backend: Literal["arrow", "numpy"]
     ) -> str | None:
         """Why this backend's kernel would give another answer than pandas
         for these operands, or None."""
@@ -914,7 +907,13 @@ class ArrayEvaluator:
             return "masked division by zero"
         return None
 
-    def _run_kernel(self, node: Any, args: list[Any], backend: str, kwargs: Any) -> Any:
+    def _run_kernel(
+        self,
+        node: Any,
+        args: list[Any],
+        backend: Literal["arrow", "numpy"],
+        kwargs: Any,
+    ) -> Any:
         """The backend's kernel for the call, or the special-cased
         operations and pandas when it has none."""
         func = node.function
@@ -1137,7 +1136,6 @@ class ArrayEvaluator:
         back in whatever format pandas produced.
         """
         import pandas as pd
-        from pandas.lazy.eval import Evaluator
 
         record_fallback(getattr(node, "function", type(node).__name__), reason)
         df = pd.DataFrame(
@@ -1323,11 +1321,6 @@ class ArrayEvaluator:
         must never be mutated. ``Alias`` is transparent. Anything else (e.g.
         ``Literal``) is treated as non-ephemeral (conservative = safe).
         """
-        from pandas.lazy.ir import (
-            Alias,
-            Call,
-            Cast,
-        )
 
         while isinstance(node, Alias):
             node = node.arg
@@ -1345,7 +1338,6 @@ class ArrayEvaluator:
         in place without per-step allocation. A shared source column is never
         reused. Returns None if pooled evaluation is not possible.
         """
-        from pandas.lazy.backends.memory_pool import can_use_pooled_output
 
         if not can_use_pooled_output(func):
             return None

@@ -28,6 +28,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.expr import Expr
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -332,8 +333,6 @@ class FilterFusion(PlanVisitor):
         # First, transform the input
         new_input = self.visit(plan.input)
 
-        from pandas.lazy.expr_props import is_row_wise
-
         # Check if input is also a Filter. An order- or whole-input-dependent
         # outer predicate (cum_sum, x > x.mean()) must only see the rows the
         # inner filter kept, so it stays a separate filter.
@@ -444,8 +443,6 @@ class PredicatePushdown(PlanVisitor):
         - A new plan with filter pushed down
         - Filter(input_plan, predicate) if cannot push
         """
-
-        from pandas.lazy.expr_props import is_row_wise
 
         if isinstance(input_plan, Project):
             # Below a projection the filter removes rows before the
@@ -988,8 +985,6 @@ class LimitPushdown(PlanVisitor):
     def _push_limit(self, input_plan: LogicalPlan, n: int, offset: int) -> LogicalPlan:
         """Try to push a limit down through the input plan."""
         if isinstance(input_plan, Project):
-            from pandas.lazy.expr_props import is_row_wise
-
             if not all(is_row_wise(e._ir) for e in input_plan.exprs):
                 # a window, a cumulative or a row index reads other rows:
                 # it has to see them all before any are cut

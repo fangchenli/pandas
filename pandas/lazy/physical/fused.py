@@ -15,10 +15,18 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.arrow.codes import (
+    coded_test_column,
+    column_codes,
+    selection,
+    selection_table,
+)
+from pandas.lazy.backends.arrow.core import string_literals_mask
 from pandas.lazy.backends.convert import (
     broadcast_scalar,
     selection_to_numpy,
 )
+from pandas.lazy.backends.numpy.join import inner_join_indexers_i8, key_member_mask
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_index_col,
@@ -28,7 +36,8 @@ from pandas.lazy.expr import (
     extract_output_name,
 )
 from pandas.lazy.expr_props import is_row_wise
-from pandas.lazy.ir import Call
+from pandas.lazy.ir import Call, FieldRef
+from pandas.lazy.optimize.utils import collect_columns, get_referenced_columns
 from pandas.lazy.physical.base import (
     SELECTION_COL,
     ExecutionContext,
@@ -37,16 +46,18 @@ from pandas.lazy.physical.base import (
 from pandas.lazy.physical.join import (
     _CODE_KEYS_MIN_ROWS,
     SelectedArrays,
-    parallel_index,
-    parallel_take_many,
     decode_group_keys,
     gathered_string_codes,
+    parallel_index,
+    parallel_take_many,
     take_all_columns,
 )
 from pandas.lazy.threads import (
+    elementwise_pool,
     on_elementwise_thread,
     thread_count,
 )
+from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -54,7 +65,6 @@ if TYPE_CHECKING:
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.groupby import PhysicalHashAggregate
     from pandas.lazy.physical.join import PhysicalHashJoin
-    from pandas.lazy.types import Schema
 
 # =============================================================================
 # Fused Pipeline (Operator Fusion)
@@ -86,7 +96,6 @@ def projected_schema(exprs: Any, schema: Schema | None) -> Schema | None:
     """The schema after a projection, or None when it cannot be inferred."""
     if schema is None:
         return None
-    from pandas.lazy.types import Schema
 
     try:
         return Schema.from_exprs(exprs, schema)
@@ -179,7 +188,6 @@ def nonzero_rows(mask: np.ndarray) -> np.ndarray:
         or on_elementwise_thread()
     ):
         return np.flatnonzero(mask)
-    from pandas.lazy.threads import elementwise_pool
 
     pool = elementwise_pool()
     step = -(-n // pool._max_workers)
@@ -201,7 +209,6 @@ def split_conjuncts(ir: Any) -> list[Any]:
 def _coded_mask(arrays: ArrayDict, part: Any, schema: Any) -> np.ndarray | None:
     """Selection mask of a test on a dictionary-coded string column (one
     byte per row); None when ``part`` is not such a test."""
-    from pandas.lazy.backends.arrow.codes import selection
 
     got = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)._coded_test(
         part
@@ -215,11 +222,6 @@ def _conjunct_cost(ir: Any, schema: Any, arrays: ArrayDict | None = None) -> int
     """0: compares numbers/dates to literals, or tests a dictionary-coded
     string column; 1: compares columns to each other; 2: touches a string
     or object column (hashing, byte scans)."""
-    from pandas.lazy.backends.arrow.codes import (
-        coded_test_column,
-        column_codes,
-    )
-    from pandas.lazy.optimize.utils import collect_columns
 
     if arrays is not None:
         name = coded_test_column(ir)
@@ -240,10 +242,6 @@ def _masked_string_test(arrays: ArrayDict, part: Any, mask: np.ndarray) -> Any:
     """``mask & part`` for ``col == "literal"`` or ``col.isin([literals])``
     on an Arrow string column, testing only the rows ``mask`` keeps; None
     when ``part`` is not that shape."""
-    from pandas.lazy.backends.arrow.core import string_literals_mask
-    from pandas.lazy.ir import (
-        FieldRef,
-    )
     from pandas.lazy.ir import (
         Literal as IRLiteral,
     )
@@ -295,11 +293,6 @@ def _gather_columns(columns: ArrayDict, idx: np.ndarray) -> ArrayDict:
 def _coded_rows(arrays: ArrayDict, part: Any, schema: Any, idx: np.ndarray) -> Any:
     """``_coded_mask`` for the rows ``idx`` only (their codes gathered: one
     byte each); None when ``part`` is not a test on a coded column."""
-    from pandas.lazy.backends.arrow.codes import (
-        coded_test_column,
-        column_codes,
-        selection_table,
-    )
 
     name = coded_test_column(part)
     if name is None:
@@ -370,10 +363,6 @@ def _conjunctive_mask(
             # a lower and an upper bound on one column: one pass (None when
             # it is not a plain range, and the evaluator runs it)
             return range_mask(arrays, parts[0])
-        from pandas.lazy.backends.arrow.codes import (
-            coded_test_column,
-            column_codes,
-        )
 
         if not any(
             column_codes(arrays.get(coded_test_column(p) or ""), peek=True) is not None
@@ -382,12 +371,6 @@ def _conjunctive_mask(
             return None  # nothing cheaper to run first
         # tests on coded string columns: one byte a row here, a packed
         # Arrow mask each through the evaluator
-    from pandas.lazy.backends.arrow.codes import (
-        coded_test_column,
-        column_codes,
-        selection_table,
-    )
-    from pandas.lazy.optimize.utils import collect_columns
 
     def coded(part: Any) -> bool:
         name = coded_test_column(part)
@@ -816,10 +799,6 @@ class PhysicalFusedPipeline(PhysicalPlan):
         # (often strings) that the projection immediately dropped.
         elif current_mask is not None:
             if op.exprs:
-                from pandas.lazy.optimize.utils import (
-                    get_referenced_columns,
-                )
-
                 needed: set[str] = set()
                 for expr in op.exprs:
                     needed |= get_referenced_columns(expr)
@@ -1512,7 +1491,6 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
 
     def _needed_columns(self) -> set[str]:
         """Every source column the group keys and aggregates reference."""
-        from pandas.lazy.optimize.utils import get_referenced_columns
 
         needed: set[str] = set()
         for e in self.agg.group_by:
@@ -1524,8 +1502,6 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     def _coded_key_names(self) -> set[str]:
         """Group keys that are plain columns no aggregate reads: grouping
         needs only their equality, so a string one can travel as codes."""
-        from pandas.lazy.ir import FieldRef
-        from pandas.lazy.optimize.utils import get_referenced_columns
 
         keys = {e._ir.name for e in self.agg.group_by if isinstance(e._ir, FieldRef)}
         if len(keys) != len(self.agg.group_by):
@@ -1537,7 +1513,6 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     def _reduce_rows(self, cols_idx: Any, reducer_arrays: Any) -> Any:
         """Positions of the joined rows the semi/anti join keeps, or None
         when its key is not a NumPy integer column of one join side."""
-        from pandas.lazy.backends.numpy.join import key_member_mask
 
         rj = self.reducer_join
         assert rj is not None
@@ -1602,9 +1577,6 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         needed = self._needed_columns()
         if any(c not in left_cols and c not in right_cols for c in needed):
             return None
-
-        from pandas.lazy.backends.arrow.codes import column_codes
-        from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
 
         if len(rk64) <= 4 * len(lk64):
             res = inner_join_indexers_i8(lk64, rk64, max_hit_fraction=None)

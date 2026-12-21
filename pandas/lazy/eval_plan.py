@@ -18,16 +18,15 @@ from typing import (
 import numpy as np
 
 from pandas._libs import lib
-
 from pandas.lazy.backends.convert import scalar_column
 from pandas.lazy.eval import Evaluator
-from pandas.lazy.naming import extract_output_name
 from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
 )
 from pandas.lazy.naming import (
+    extract_output_name,
     fresh_name,
     fresh_names,
 )
@@ -90,6 +89,8 @@ class _PlanInterpreter:
     def _project(self, plan: Project) -> DataFrame:
         from pandas import (
             DataFrame as PdDataFrame,
+        )
+        from pandas import (
             Series,
         )
 

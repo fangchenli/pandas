@@ -19,6 +19,8 @@ from pandas.lazy.backends import (
     dispatch_kernel,
     has_kernel,
 )
+from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.arrow.codes import column_codes
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     dataframe_to_arrays,
@@ -26,6 +28,12 @@ from pandas.lazy.backends.convert import (
     record_fallback,
     selection_to_arrow,
     selection_to_numpy,
+)
+from pandas.lazy.backends.numpy.join import (
+    _BAIL,
+    dense_unique_join,
+    inner_join_indexers_i8,
+    key_member_mask,
 )
 from pandas.lazy.backends.spill import (
     GraceHashJoiner,
@@ -37,6 +45,7 @@ from pandas.lazy.backends.types import (
 )
 from pandas.lazy.cost import PARALLEL_TAKE_MIN_ROWS
 from pandas.lazy.naming import fresh_name
+from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
@@ -49,6 +58,7 @@ from pandas.lazy.physical.late import (
 from pandas.lazy.threads import (
     LazyPool,
     arrow_use_threads,
+    elementwise_pool,
     on_elementwise_thread,
     thread_count,
 )
@@ -83,7 +93,6 @@ def parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
         floor = _PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE
     if n < floor:
         return arr[idx]
-    from pandas.lazy.threads import elementwise_pool
 
     pool = elementwise_pool()
     out = np.empty(n, dtype=arr.dtype)
@@ -106,7 +115,6 @@ def parallel_take_many(jobs: list[Any]) -> list[Any]:
     on the shared elementwise pool (leaf tasks: nothing waits on the pool
     from inside it).
     """
-    from pandas.lazy.threads import elementwise_pool
 
     total = sum(len(idx) for _, idx in jobs)
     if total < 500_000 or len(jobs) == 0:
@@ -182,7 +190,6 @@ def _dense_membership_keep(left: Any, right: Any, semi: bool) -> np.ndarray | No
     # on the join pool, then the kept positions by row slices as well (q4:
     # 6M lineitem keys against 57K orders, 17 ms when min/max, the bitmap
     # gather and flatnonzero each ran on one core).
-    from pandas.lazy.backends.numpy.join import key_member_mask
     from pandas.lazy.physical.fused import nonzero_rows
 
     max_span = max(4 * (n + len(right)), 1 << 16)
@@ -292,7 +299,6 @@ def _reduce_pending(pending: Any, key: str, present: Any) -> None:
         and len(present) * _MEMBER_RATIO <= len(keys)
     ):
         return
-    from pandas.lazy.backends.numpy.join import key_member_mask
 
     member = key_member_mask(keys, present, min(_MEMBER_MAX_SPAN, 8 * len(keys)))
     if member is not None:
@@ -594,8 +600,6 @@ def take_all_columns(
 
     on_pool = on_elementwise_thread()
     if split and not on_pool and isinstance(pa_indices, pa.Array):
-        from pandas.lazy.threads import elementwise_pool
-
         pool = elementwise_pool()
         n_pieces = min(pool._max_workers, n_idx // (_SPLIT_STRING_TAKE_MIN_ROWS // 2))
         step = -(-n_idx // n_pieces)
@@ -630,8 +634,6 @@ def take_all_columns(
             out[name] = col
         return out
     if len(items) >= 2 and (n_idx >= PARALLEL_TAKE_MIN_ROWS or big_source or strings):
-        from pandas.lazy.threads import elementwise_pool
-
         if not on_pool:
             # leaf tasks on the shared pool (no pool per call)
             return dict(elementwise_pool().map(take_one, items))
@@ -672,7 +674,6 @@ def gathered_string_codes(arr: Any, idx: np.ndarray) -> Any:
     and widened after, where widening the whole column first wrote eight
     bytes for every row of the base (q16 at SF-10: 2M part rows, 7 ms on
     one core in each run). None when the column cannot be coded."""
-    from pandas.lazy.backends.arrow.codes import column_codes
 
     coded = column_codes(arr)
     if coded is not None:
@@ -694,7 +695,6 @@ def gathered_string_codes(arr: Any, idx: np.ndarray) -> Any:
 def _cached_string_codes(arr: Any) -> Any:
     """``string_codes`` from the column's kept one-byte codes, when it has
     them (``backends.arrow.codes``); None otherwise."""
-    from pandas.lazy.backends.arrow.codes import column_codes
 
     coded = column_codes(arr)
     if coded is None:
@@ -1219,11 +1219,6 @@ class PhysicalHashJoin(PhysicalPlan):
         if (set(left_comp.col_map) & set(right_arrays)) - shared:
             return None  # driver materializes and joins via _join_arrays
 
-        from pandas.lazy.backends.numpy.join import (
-            dense_unique_join,
-            inner_join_indexers_i8,
-        )
-
         dense = None
         if 4 * len(lk64) < len(rk64) <= 8 * len(lk64):
             # A large right side with unique, dense keys (a primary key such
@@ -1349,8 +1344,6 @@ class PhysicalHashJoin(PhysicalPlan):
             return None
         left_cols, right_cols = renamed
 
-        from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
-
         # No size or hit-rate gate: the kernel's indexers plus the parallel
         # per-column gathers beat pd.merge at every shape measured (2-3x on
         # wide payloads, fan-out or not). An earlier gate sent wide joins
@@ -1361,7 +1354,6 @@ class PhysicalHashJoin(PhysicalPlan):
         if 4 * len(lk64) < len(rk64) <= 8 * len(lk64):
             # see _compose_step: a unique, dense large right side builds
             # cheaply and keeps the natural (order-preserving) direction
-            from pandas.lazy.backends.numpy.join import _BAIL, dense_unique_join
 
             dense = dense_unique_join(lk64, rk64, cap)
             if dense is _BAIL:
@@ -1428,11 +1420,6 @@ class PhysicalHashJoin(PhysicalPlan):
                 continue
             if not isinstance(a, np.ndarray) or a.dtype.kind not in "iufMm":
                 return None
-
-        from pandas.lazy.backends.numpy.join import (
-            dense_unique_join,
-            inner_join_indexers_i8,
-        )
 
         n_left = len(lk64)
         swapped = dense_unique_join(rk64, lk64, None) if len(rk64) > len(lk64) else None
@@ -2190,8 +2177,6 @@ class PhysicalJoinChain(PhysicalPlan):
         return out
 
     def _apply_prefilter(self, comp: CompositeJoin) -> None:
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.optimize.utils import get_referenced_columns
 
         names = get_referenced_columns(self.prefilter)
         if not names or not names <= set(comp.col_map):

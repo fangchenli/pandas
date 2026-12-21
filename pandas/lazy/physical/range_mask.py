@@ -30,7 +30,7 @@ from pandas.lazy.ir import (
     FieldRef,
     Literal,
 )
-from pandas.lazy.threads import on_elementwise_thread
+from pandas.lazy.threads import elementwise_pool, on_elementwise_thread
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
@@ -262,8 +262,6 @@ def range_mask(arrays: ArrayDict, node: Any) -> np.ndarray | None:
 
     out = np.empty(n, dtype=np.uint8)
     if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
-        from pandas.lazy.threads import elementwise_pool
-
         pool = elementwise_pool()
         step = -(-n // pool._max_workers)
         list(pool.map(lambda s: kernel(out, s, min(s + step, n)), range(0, n, step)))
@@ -335,8 +333,6 @@ def range_rows(
         return out[: fn(vals, start, end, *params, out)]
 
     if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
-        from pandas.lazy.threads import elementwise_pool
-
         pool = elementwise_pool()
         step = -(-n // pool._max_workers)
         parts = list(pool.map(kernel, range(0, n, step)))
@@ -400,8 +396,6 @@ def compare_keep_rows(
         return out[: compare_keep_rows_i8(av, bv, idx, start, end, op, nat, out)]
 
     if n >= _COMPARE_KEEP_PARALLEL_MIN_ROWS and not on_elementwise_thread():
-        from pandas.lazy.threads import elementwise_pool
-
         pool = elementwise_pool()
         step = -(-n // pool._max_workers)
         return np.concatenate(list(pool.map(kernel, range(0, n, step))))
@@ -431,8 +425,6 @@ def compare_rows(arrays: ArrayDict, node: Any) -> np.ndarray | None:
     )
 
     if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
-        from pandas.lazy.threads import elementwise_pool
-
         pool = elementwise_pool()
         step = -(-n // pool._max_workers)
         run = pool.map

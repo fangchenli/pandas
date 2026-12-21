@@ -12,9 +12,9 @@ from dataclasses import (
     field,
 )
 from typing import (
-    ClassVar,
     TYPE_CHECKING,
     Any,
+    ClassVar,
     Literal,
 )
 
