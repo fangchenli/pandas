@@ -328,3 +328,25 @@ rows, from the one row group holding them, in one read. q24 from Parquet
 twice: every matching row is read in the end, the filtered read already
 skips row groups by their statistics, and the first pass only adds work.
 So it is taken only under a top-k; no other query moved.
+
+The q33 round: a group-by on WatchID and ClientIP, where every row is its
+own group (2M groups), then the top 10 by count. Three costs went:
+
+- The bincounts behind count, sum and mean were split by rows across the
+  threads, each chunk into a group-sized array, then added up: with as
+  many groups as rows, the adding cost more than the counting. When a
+  chunk would hold no more than two rows a group, the bincounts now run
+  side by side, one per column, each over all rows (`_groups_dense`; the
+  first-row scatter follows the same rule).
+- When the key codes come out as 0, 1, 2, ... (every row its own group,
+  in row order), the counts and sums are the rows' own values, with no
+  bincount at all (`_one_row_totals`).
+- The hash partition before the parallel factorize ran on one thread; it
+  now counts and scatters row chunks side by side (`_partition_by_key`,
+  Cython `partition_counts` / `partition_scatter`), keeping the row order
+  within a bucket. 13 to 9 ms for 2M keys.
+
+In memory, old and new timed alternately (best of 16): q33 190 to 84 ms
+(Polars about 55), and the other many-group queries gained 10 to 25%
+(q9 87 to 73, q17 72 to 58, q19 129 to 101, q34 119 to 95, q36 98 to 74);
+43-query total 2,403 to 2,170 ms. TPC-H timing unchanged.

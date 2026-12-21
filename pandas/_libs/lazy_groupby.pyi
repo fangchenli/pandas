@@ -45,6 +45,21 @@ def partition_by_key(
     keys: np.ndarray,
     n_buckets: int,
 ) -> tuple[np.ndarray, np.ndarray]: ...
+def partition_counts(
+    keys: np.ndarray,
+    lo: int,
+    hi: int,
+    shift: int,
+    counts: np.ndarray,
+) -> None: ...
+def partition_scatter(
+    keys: np.ndarray,
+    lo: int,
+    hi: int,
+    shift: int,
+    cur: np.ndarray,
+    perm: np.ndarray,
+) -> None: ...
 def first_appearance_codes(
     raw: np.ndarray,
     space: int,

@@ -320,6 +320,48 @@ def _combined_key_hash(
     return acc, acc2
 
 
+def _partition_by_key(
+    keys: np.ndarray, n_buckets: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """``partition_by_key`` (rows grouped by a hash bucket of their key, in
+    row order within a bucket), counted and scattered by row chunks side by
+    side for large inputs: each chunk's rows go to slots after the earlier
+    chunks' rows of the same bucket."""
+    from pandas._libs.lazy_groupby import (
+        partition_by_key,
+        partition_counts,
+        partition_scatter,
+    )
+
+    n = len(keys)
+    nt = thread_count()
+    if n < _PARALLEL_GROUPBY_MIN_ROWS or nt <= 1 or n_buckets <= 1:
+        return partition_by_key(keys, n_buckets)
+    shift = 64 - (n_buckets.bit_length() - 1)
+    step = (n + nt - 1) // nt
+    spans = [(lo, min(n, lo + step)) for lo in range(0, n, step)]
+    counts = np.zeros((len(spans), n_buckets), dtype=np.int64)
+    list(
+        groupby_pool().map(
+            lambda c: partition_counts(keys, *spans[c], shift, counts[c]),
+            range(len(spans)),
+        )
+    )
+    off = np.zeros(n_buckets + 1, dtype=np.int64)
+    np.cumsum(counts.sum(axis=0), out=off[1:])
+    # chunk c's first slot in bucket b: the bucket's start plus the rows
+    # of b in the chunks before c
+    starts = off[:-1] + np.cumsum(counts, axis=0) - counts
+    perm = np.empty(n, dtype=np.int64)
+    list(
+        groupby_pool().map(
+            lambda c: partition_scatter(keys, *spans[c], shift, starts[c], perm),
+            range(len(spans)),
+        )
+    )
+    return perm, off
+
+
 def _factorize_from_classified(
     int_like: list[tuple[str, np.ndarray]],
     strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]],
@@ -334,12 +376,11 @@ def _factorize_from_classified(
     from pandas._libs.lazy_groupby import (
         add_code_base,
         bucket_factorize,
-        partition_by_key,
     )
 
     acc, acc2 = _combined_key_hash(int_like, strings, n, parallel=True)
     nb = _PARALLEL_GROUPBY_BUCKETS
-    perm, off = partition_by_key(np.ascontiguousarray(acc), nb)
+    perm, off = _partition_by_key(np.ascontiguousarray(acc), nb)
     codes = np.empty(n, dtype=np.int64)
 
     def fac(b: Any) -> tuple[int, np.ndarray]:
@@ -1253,6 +1294,125 @@ def _combine_key_codes(
     return gid, len(uniques)
 
 
+def _bincount_totals(
+    values: dict[str, np.ndarray],
+    g_all: np.ndarray,
+    trash: int,
+    n_groups: int,
+    summed: set[str],
+    exact: set[str],
+) -> tuple[dict[str, np.ndarray], ...] | None:
+    """The per-group counts and sums of ``_coded_grouped_arrays``: one
+    bincount a column (and one of the group sizes shared by NaN-free
+    columns), all run in one pool map. None when an integer sum could not
+    come out exact in float64."""
+    n = len(g_all)
+    jobs: list[tuple[np.ndarray, np.ndarray | None]] = []
+    count_job: dict[str, int] = {}
+    sum_job: dict[str, int] = {}
+    sizes_job = None  # group sizes over non-null keys, shared by NaN-free columns
+    for col, v in values.items():
+        nan = None
+        if v.dtype.kind == "f":
+            nan = np.isnan(v)
+            if not nan.any():
+                nan = None
+        elif v.dtype.kind in "iu" and col in exact:
+            # Python ints: np.abs(int64.min) overflows
+            vmax = max(abs(int(v.min())), abs(int(v.max()))) if len(v) else 0
+            if vmax and vmax * n >= 2**53:  # float accumulation not exact
+                return None
+        if nan is None:
+            g = g_all
+            w = v
+            if sizes_job is None:
+                sizes_job = len(jobs)
+                jobs.append((g, None))
+            count_job[col] = sizes_job
+        else:
+            g, w = np.where(nan, trash, g_all), v
+            count_job[col] = len(jobs)
+            jobs.append((g, None))
+        if col in summed:
+            sum_job[col] = len(jobs)
+            jobs.append((g, w.astype(np.float64, copy=False)))
+    results = [r[:n_groups] for r in _bincount_many(jobs, n_groups + 1)]
+    as_counts = {j: results[j].astype(np.int64) for j in set(count_job.values())}
+
+    sums: dict[str, np.ndarray] = {}
+    wide_sums: dict[str, np.ndarray] = {}
+    float_sums: dict[str, np.ndarray] = {}
+    counts: dict[str, np.ndarray] = {}
+    for col, v in values.items():
+        counts[col] = as_counts[count_job[col]]
+        if col not in summed:
+            continue
+        total = results[sum_job[col]]
+        if v.dtype.kind in "iub" and col not in exact:
+            # only averaged: the float total is what the mean divides, and
+            # it may be past what an int64 holds
+            float_sums[col] = total
+            continue
+        if v.dtype.kind == "b":
+            total = np.rint(total).astype(np.int64)
+        elif v.dtype.kind in "iu":
+            total = _sum_in_eager_dtype(np.rint(total).astype(np.int64), v.dtype)
+        else:
+            # the mean divides the float64 total: one rounding to float32
+            wide_sums[col] = total
+            total = total.astype(v.dtype, copy=False)
+        sums[col] = total
+
+    return counts, sums, wide_sums, float_sums
+
+
+def _one_row_totals(
+    values: dict[str, np.ndarray], summed: set[str], exact: set[str]
+) -> tuple[dict[str, np.ndarray], ...]:
+    """The counts and sums of ``_coded_grouped_arrays`` when every row is its
+    own group in row order: each group's count is 1 (0 for a NaN) and its
+    sum the row's value (0 for a NaN), with no bincount."""
+    sums: dict[str, np.ndarray] = {}
+    wide_sums: dict[str, np.ndarray] = {}
+    float_sums: dict[str, np.ndarray] = {}
+    counts: dict[str, np.ndarray] = {}
+    ones = None
+    for col, v in values.items():
+        nan = np.isnan(v) if v.dtype.kind == "f" else None
+        if nan is not None and nan.any():
+            counts[col] = (~nan).astype(np.int64)
+        else:
+            nan = None
+            if ones is None:
+                ones = np.ones(len(v), dtype=np.int64)
+            counts[col] = ones
+        if col not in summed:
+            continue
+        if v.dtype.kind in "iub" and col not in exact:
+            float_sums[col] = v.astype(np.float64)
+            continue
+        if v.dtype.kind == "b":
+            total = v.astype(np.int64)
+        elif v.dtype.kind in "iu":
+            # a one-row sum always fits the column's own dtype
+            total = v.copy()
+        else:
+            wide = v.astype(np.float64)
+            if nan is not None:
+                wide[nan] = 0.0
+            wide_sums[col] = wide
+            total = wide.astype(v.dtype, copy=False)
+        sums[col] = total
+    return counts, sums, wide_sums, float_sums
+
+
+def _groups_dense(n_groups: int, n: int, nt: int) -> bool:
+    """Whether a group-sized result per row chunk would cost about as much
+    as the chunk's rows (at least a group for every two rows of a chunk),
+    so splitting a bincount or scatter by rows does not pay."""
+    return n_groups * 2 * nt >= n
+
+
 def _bincount(g: np.ndarray, n_groups: int, weights: Any = None) -> np.ndarray:
     """np.bincount over row chunks in the groupby pool for large inputs
     (bincount releases the GIL; ~2x at 6M rows)."""
@@ -1260,6 +1420,8 @@ def _bincount(g: np.ndarray, n_groups: int, weights: Any = None) -> np.ndarray:
     if n < _PARALLEL_GROUPBY_MIN_ROWS:
         return np.bincount(g, weights=weights, minlength=n_groups)
     nt = thread_count()
+    if _groups_dense(n_groups, n, nt):
+        return np.bincount(g, weights=weights, minlength=n_groups)
     step = (n + nt - 1) // nt
 
     def part(i: int) -> np.ndarray:
@@ -1318,11 +1480,11 @@ def _first_positions(idx: np.ndarray, nbins: int) -> np.ndarray:
     write of a repeated index wins. Large inputs scatter per row chunk in the
     groupby pool, each chunk into its own array, then keep the earliest."""
     n = len(idx)
-    if n < _PARALLEL_GROUPBY_MIN_ROWS or nbins > n:
+    nt = thread_count()
+    if n < _PARALLEL_GROUPBY_MIN_ROWS or _groups_dense(nbins, n, nt):
         first = np.empty(nbins, dtype=np.int64)
         first[idx[::-1]] = np.arange(n - 1, -1, -1, dtype=np.int64)
         return first
-    nt = thread_count()
     step = (n + nt - 1) // nt
 
     def part(i: int) -> np.ndarray:
@@ -1361,6 +1523,16 @@ def _bincount_many(
     if max(len(g) for g, _ in jobs) < _PARALLEL_GROUPBY_MIN_ROWS:
         return [np.bincount(g, weights=w, minlength=n_groups) for g, w in jobs]
     nt = thread_count()
+    if _groups_dense(n_groups, max(len(g) for g, _ in jobs), nt):
+        # as many groups as a chunk has rows: per-chunk counts would each be
+        # group-sized, and adding them up costs more than the counting; the
+        # jobs run side by side instead, each over all its rows
+        return list(
+            groupby_pool().map(
+                lambda job: np.bincount(job[0], weights=job[1], minlength=n_groups),
+                jobs,
+            )
+        )
 
     def part(task: tuple[int, int]) -> np.ndarray:
         j, i = task
@@ -2025,8 +2197,14 @@ def _coded_grouped_arrays(
     valid = gid >= 0
     all_valid = bool(valid.all())
 
+    # every row its own group, in row order (a unique key such as an id):
+    # each group's aggregate is its one row's value, no counting needed
+    one_row_groups = False
     if known_reps is not None:
         reps = known_reps
+    elif all_valid and n_groups == n and _is_sorted(gid):
+        one_row_groups = True
+        reps = np.arange(n, dtype=np.int64)
     elif all_valid and (n_groups == 1 or _is_sorted(gid)):
         # codes in row order (run codes of a sorted key): each group's first
         # row is where its run starts
@@ -2040,70 +2218,22 @@ def _coded_grouped_arrays(
         r_valid = rows if all_valid else rows[valid]
         reps[g_valid[::-1]] = r_valid[::-1]  # first row of each group
 
-    # plan every bincount first, then run them all in one pool map
-    jobs: list[tuple[np.ndarray, np.ndarray | None]] = []
-    count_job: dict[str, int] = {}
-    sum_job: dict[str, int] = {}
     # Dropped rows (null key / deselected) go to an extra trash bucket
     # (index n_groups) rather than being compressed out of every column.
     trash = n_groups
     g_all = gid if all_valid else np.where(valid, gid, trash)
-    sizes_job = None  # group sizes over non-null keys, shared by NaN-free columns
     # a column that is only counted needs no sum, and a mean is a float
     # anyway: only an integer ``sum`` has to come out exact
     summed = {c for _, c, f in agg_specs if f in ("sum", "mean")}
     exact = {c for _, c, f in agg_specs if f == "sum"}
-    for col, v in values.items():
-        nan = None
-        if v.dtype.kind == "f":
-            nan = np.isnan(v)
-            if not nan.any():
-                nan = None
-        elif v.dtype.kind in "iu" and col in exact:
-            # Python ints: np.abs(int64.min) overflows
-            vmax = max(abs(int(v.min())), abs(int(v.max()))) if len(v) else 0
-            if vmax and vmax * n >= 2**53:  # float accumulation not exact
-                return None
-        if nan is None:
-            g = g_all
-            w = v
-            if sizes_job is None:
-                sizes_job = len(jobs)
-                jobs.append((g, None))
-            count_job[col] = sizes_job
-        else:
-            g, w = np.where(nan, trash, g_all), v
-            count_job[col] = len(jobs)
-            jobs.append((g, None))
-        if col in summed:
-            sum_job[col] = len(jobs)
-            jobs.append((g, w.astype(np.float64, copy=False)))
-    results = [r[:n_groups] for r in _bincount_many(jobs, n_groups + 1)]
-    as_counts = {j: results[j].astype(np.int64) for j in set(count_job.values())}
-
-    sums: dict[str, np.ndarray] = {}
-    wide_sums: dict[str, np.ndarray] = {}
-    float_sums: dict[str, np.ndarray] = {}
-    counts: dict[str, np.ndarray] = {}
-    for col, v in values.items():
-        counts[col] = as_counts[count_job[col]]
-        if col not in summed:
-            continue
-        total = results[sum_job[col]]
-        if v.dtype.kind in "iub" and col not in exact:
-            # only averaged: the float total is what the mean divides, and
-            # it may be past what an int64 holds
-            float_sums[col] = total
-            continue
-        if v.dtype.kind == "b":
-            total = np.rint(total).astype(np.int64)
-        elif v.dtype.kind in "iu":
-            total = _sum_in_eager_dtype(np.rint(total).astype(np.int64), v.dtype)
-        else:
-            # the mean divides the float64 total: one rounding to float32
-            wide_sums[col] = total
-            total = total.astype(v.dtype, copy=False)
-        sums[col] = total
+    if one_row_groups:
+        totals = _one_row_totals(values, summed, exact)
+    else:
+        found = _bincount_totals(values, g_all, trash, n_groups, summed, exact)
+        if found is None:
+            return None
+        totals = found
+    counts, sums, wide_sums, float_sums = totals
 
     nuniques: dict[str, np.ndarray] = {}
     for col, v in distinct.items():

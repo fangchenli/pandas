@@ -437,3 +437,141 @@ class TestCodeBase:
         tm.assert_numpy_array_equal(
             codes, np.array([17, 27, 37, 40, 50], dtype=np.int64)
         )
+
+
+def _one_row_frame(n=2000, seed=0):
+    rng = np.random.default_rng(seed)
+    gaps = rng.normal(size=n)
+    gaps[::7] = np.nan
+    return pd.DataFrame(
+        {
+            "watch": rng.permutation(np.arange(2**61, 2**61 + n)),
+            "ip": rng.integers(-(2**31), 2**31, n).astype(np.int32),
+            "refresh": rng.integers(0, 2, n).astype(np.int8),
+            "width": rng.integers(-2000, 2000, n).astype(np.int16),
+            "big": rng.integers(2**62, 2**63, n, dtype=np.uint64),
+            "gaps": gaps,
+            "narrow": gaps.astype(np.float32),
+            "flag": rng.integers(0, 2, n).astype(bool),
+        }
+    )
+
+
+class TestOneRowGroups:
+    """A unique key gives every row its own group: counts and sums are the
+    rows' own values, with no bincount."""
+
+    VALUES = ["refresh", "width", "big", "gaps", "narrow", "flag"]
+
+    @pytest.fixture
+    def taken(self, monkeypatch):
+        calls = []
+        original = physical_groupby._one_row_totals
+
+        def spy(*args):
+            calls.append(1)
+            return original(*args)
+
+        monkeypatch.setattr(physical_groupby, "_one_row_totals", spy)
+        return calls
+
+    @pytest.mark.parametrize("value", VALUES)
+    @pytest.mark.parametrize("keys", [["watch"], ["watch", "ip"]])
+    def test_matches_eager(self, value, keys, threads, taken):
+        frame = _one_row_frame()
+        aggs = [
+            col(value).count().alias("n"),
+            col(value).sum().alias("total"),
+            col(value).max().alias("top"),
+        ]
+        named = {
+            "n": (value, "count"),
+            "total": (value, "sum"),
+            "top": (value, "max"),
+        }
+        if value != "big":
+            aggs.append(col(value).mean().alias("avg"))
+            named["avg"] = (value, "mean")
+        result = (
+            frame.lazy().group_by(*keys).agg(*aggs).collect(use_physical_planner=True)
+        )
+        expected = frame.groupby(keys, as_index=False, sort=False).agg(**named)
+        tm.assert_frame_equal(result, expected)
+
+    def test_taken_for_a_unique_key(self, threads, taken):
+        frame = _one_row_frame()
+        frame.lazy().group_by("watch", "ip").agg(col("width").sum().alias("t")).collect(
+            use_physical_planner=True
+        )
+        if threads > 1:
+            assert taken
+
+    def test_not_taken_for_repeated_keys(self, threads, taken):
+        frame = _one_row_frame()
+        frame["watch"] = frame["watch"] % 5
+        frame.lazy().group_by("watch").agg(col("width").sum().alias("t")).collect(
+            use_physical_planner=True
+        )
+        assert not taken
+
+    def test_totals_directly(self):
+        values = {
+            "i": np.array([3, -2, 7], dtype=np.int8),
+            "f": np.array([1.5, np.nan, 2.0]),
+            "b": np.array([True, False, True]),
+        }
+        counts, sums, wide, floats = physical_groupby._one_row_totals(
+            values, {"i", "f", "b"}, {"i", "f", "b"}
+        )
+        tm.assert_numpy_array_equal(counts["f"], np.array([1, 0, 1]))
+        tm.assert_numpy_array_equal(counts["i"], np.array([1, 1, 1]))
+        tm.assert_numpy_array_equal(sums["i"], values["i"])
+        assert sums["i"] is not values["i"]
+        tm.assert_numpy_array_equal(sums["f"], np.array([1.5, 0.0, 2.0]))
+        tm.assert_numpy_array_equal(sums["b"], np.array([1, 0, 1]))
+        assert not floats
+
+
+class TestDenseGroups:
+    """As many groups as rows per chunk: the bincounts run side by side,
+    one per column, instead of splitting each by rows."""
+
+    def test_dense_rule(self):
+        assert physical_groupby._groups_dense(1000, 4000, 4)
+        assert not physical_groupby._groups_dense(10, 4000, 4)
+
+    @pytest.mark.parametrize("n_groups", [1, 7, 500, 1999])
+    def test_bincount_many_matches_numpy(self, n_groups, threads):
+        rng = np.random.default_rng(n_groups)
+        g = rng.integers(0, n_groups, 2000)
+        w = rng.normal(size=2000)
+        got = physical_groupby._bincount_many([(g, None), (g, w)], n_groups)
+        tm.assert_numpy_array_equal(got[0], np.bincount(g, minlength=n_groups))
+        tm.assert_almost_equal(got[1], np.bincount(g, w, minlength=n_groups))
+        tm.assert_almost_equal(
+            physical_groupby._bincount(g, n_groups, w),
+            np.bincount(g, w, minlength=n_groups),
+        )
+
+    @pytest.mark.parametrize("nbins", [3, 1500])
+    def test_first_positions(self, nbins, threads):
+        rng = np.random.default_rng(nbins)
+        idx = rng.integers(0, nbins, 2000)
+        got = physical_groupby._first_positions(idx, nbins)
+        present = np.unique(idx)
+        expected = np.array([np.flatnonzero(idx == b)[0] for b in present])
+        tm.assert_numpy_array_equal(got[present], expected)
+
+
+class TestParallelPartition:
+    @pytest.mark.parametrize("n", [5, 2000, 20_011])
+    @pytest.mark.parametrize("n_buckets", [1, 2, 16, 64])
+    def test_matches_the_serial_partition(self, n, n_buckets, threads):
+        from pandas._libs.lazy_groupby import partition_by_key
+
+        keys = np.random.default_rng(n).integers(0, 2**63, n, dtype=np.uint64)
+        keys[::3] = keys[0]  # repeated keys keep their row order
+        perm, off = physical_groupby._partition_by_key(keys, n_buckets)
+        expected_perm, expected_off = partition_by_key(keys, n_buckets)
+        tm.assert_numpy_array_equal(perm, expected_perm)
+        tm.assert_numpy_array_equal(off, expected_off)

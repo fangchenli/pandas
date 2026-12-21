@@ -370,6 +370,47 @@ def partition_by_key(const uint64_t[::1] keys, int n_buckets):
     return perm_arr, off_arr
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def partition_counts(
+    const uint64_t[::1] keys,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int shift,
+    int64_t[::1] counts,
+):
+    """Add to ``counts[b]`` the rows of ``keys[lo:hi]`` that fall in bucket
+    ``b`` (``(key * GOLDEN) >> shift``, as ``partition_by_key``). Without
+    the GIL, so row chunks are counted side by side."""
+    cdef Py_ssize_t i
+    with nogil:
+        for i in range(lo, hi):
+            counts[<Py_ssize_t>((keys[i] * GOLDEN) >> shift)] += 1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def partition_scatter(
+    const uint64_t[::1] keys,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int shift,
+    int64_t[::1] cur,
+    int64_t[::1] perm,
+):
+    """Write the rows ``lo..hi-1`` to ``perm`` at their bucket's next slot
+    (``cur[b]``, advanced). Chunks given disjoint slots by their counts are
+    scattered side by side, without the GIL; rows keep their order within
+    a bucket."""
+    cdef:
+        Py_ssize_t i, b
+    with nogil:
+        for i in range(lo, hi):
+            b = <Py_ssize_t>((keys[i] * GOLDEN) >> shift)
+            perm[cur[b]] = i
+            cur[b] += 1
+
+
 ctypedef fused dense_code_t:
     int64_t
     uint32_t
