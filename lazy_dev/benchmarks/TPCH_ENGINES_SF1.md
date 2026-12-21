@@ -486,8 +486,9 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
   `range_code_rows_i8/f8`, `compare_count_i8`, `compare_rows_i8`) now
   have an xsimd implementation in `pandas/_libs/simd/`
   (`lazy_select_simd.hpp`): compare eight rows to a bit mask, then
-  `xsimd::compress` packs the kept row numbers. xsimd has `compress`
-  only for AVX-512F, so `lazy_select_avx512.cpp` alone is compiled with
+  `xsimd::compress` packs the kept row numbers. `compress` is a native
+  instruction only on AVX-512F (xsimd falls back to a generic swizzle
+  elsewhere, untried here), so `lazy_select_avx512.cpp` alone is compiled with
   `-mavx512f` and `lazy_select.cpp` (baseline flags) asks
   `xsimd::available_architectures()` once at run time; elsewhere
   (older x86, ARM) the Cython loops run as before.

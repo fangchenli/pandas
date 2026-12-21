@@ -419,9 +419,13 @@ NEON on arm64). The lazy engine adds two things in `pandas/_libs/simd/`:
 - `lazy_select.cpp` + `lazy_select_avx512.cpp`: range tests and
   column-to-column comparisons that write kept row numbers (compare to a
   bit mask, `xsimd::compress` the row numbers; a gather variant for rows
-  listed by a selection vector). xsimd has `compress` only for AVX-512F,
-  so that one file is compiled with `-mavx512f` and the baseline file
-  asks `xsimd::available_architectures()` once. Elsewhere the Cython
+  listed by a selection vector). xsimd supports AVX-512 in full; what
+  is specific to it here is `compress`, which is one native instruction on
+  AVX-512F (also VBMI2 and RVV) and a generic swizzle through a mask table
+  on every other architecture. Only the AVX-512 form is built: that one
+  file is compiled with `-mavx512f` and the baseline file asks
+  `xsimd::available_architectures()` once. An AVX2 or NEON build of the
+  same templates through the generic `compress` is untried. Elsewhere the Cython
   loops run. The templates sit in an anonymous namespace so the linker
   cannot pick an AVX-512 instance of an inline function for baseline
   code.
