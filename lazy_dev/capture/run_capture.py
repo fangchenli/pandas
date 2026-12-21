@@ -14,11 +14,7 @@ import numpy as np
 
 import pandas as pd
 
-sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from capture import (
-    Capture,
-    materialize,
-)
+from pandas.lazy.capture import capture
 
 
 def make_data(n: int, seed: int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -90,6 +86,16 @@ def filter_after_groupby(orders, customers):
     return rich.merge(customers, on="cust", how="left")
 
 
+def several_results(orders, customers):
+    # What a notebook does: one prepared frame, several looks at it.
+    df = orders.merge(customers[customers["balance"] > 0], on="cust")
+    df["net"] = df["price"] * (1 - df["disc"])
+    total = df["net"].sum()
+    if df.groupby("status")["net"].mean().max() > total / len(df):
+        df = df[df["qty"] > 5]
+    return df.groupby("segment")["net"].sum() / total
+
+
 PROGRAMS = [
     revenue_by_status,
     top_segments,
@@ -97,20 +103,25 @@ PROGRAMS = [
     with_scalar_branch,
     uses_unsupported,
     filter_after_groupby,
+    several_results,
 ]
+
+
+def best_of_three(program, *frames):
+    times = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        result = program(*frames)
+        times.append(time.perf_counter() - t0)
+    return result, min(times)
 
 
 def run(n: int) -> None:
     orders, customers = make_data(n)
     for program in PROGRAMS:
-        t0 = time.perf_counter()
-        expected = program(orders, customers)
-        t_eager = time.perf_counter() - t0
-
-        cap = Capture()
-        t0 = time.perf_counter()
-        got = materialize(program(cap.frame(orders), cap.frame(customers)))
-        t_cap = time.perf_counter() - t0
+        run_captured = capture(program)
+        expected, t_eager = best_of_three(program, orders, customers)
+        got, t_cap = best_of_three(run_captured, orders, customers)
         try:
             if isinstance(expected, pd.Series):
                 pd.testing.assert_series_equal(got, expected)
@@ -123,7 +134,7 @@ def run(n: int) -> None:
             f"{program.__name__:22s} eager {t_eager * 1e3:8.1f} ms  "
             f"captured {t_cap * 1e3:8.1f} ms  {verdict}"
         )
-        print("    " + cap.report().replace("\n", "\n    "))
+        print("    " + run_captured.last_capture.report().replace("\n", "\n    "))
 
 
 if __name__ == "__main__":

@@ -10,16 +10,84 @@ order contract, schema resolved at every step, a physical engine that beats
 eager 1.5-4.7x on the captured programs below). What decides whether it is *effective* is
 not the plan: it is (1) which answer capture promises when lazy and eager
 disagree, (2) eager's index, and (3) how often user code forces a result.
-A working prototype is in `lazy_dev/capture/` (about 460 lines of proxies,
-no engine changes).
+The first prototype was about 460 lines of proxies, with no engine changes.
 
 This revisits "Direction 1" of [ADOPTION.md](ADOPTION.md) with the engine as
 it is now and a running prototype; the design there still holds, the findings
 below sharpen it.
 
+> **Status, 2026-12-21: first version built** in `pandas/lazy/capture/`, with
+> contract 2 of section 3.1. Section 0 says what it does. Sections 1 to 6 are
+> the study that led to it; their numbers are the throwaway prototype's.
+
+## 0. The first version
+
+```python
+from pandas.lazy.capture import capture, Capture
+
+@capture                      # DataFrame arguments in, ordinary results out
+def report(orders, customers): ...
+
+cap = Capture()               # or by hand
+df = cap.frame(orders)        # looks like a DataFrame
+pd = cap.pandas               # pandas module functions that take captured frames
+print(cap.report())           # every plan run, every eager fallback and why
+```
+
+Layout: `rows.py` (plans, the index, reuse), `proxies.py` (DataFrame, Series,
+group-by), `session.py` (entry points). It uses the lazy API and plan nodes;
+nothing in the engine imports it.
+
+How it works:
+
+- **Fails closed.** A method plans only the arguments it declares. Any other
+  argument, type or refusal by the planner runs real pandas and is reported.
+- **Rows and columns are separate.** Frames and columns made from the same
+  `Rows` are aligned, so they combine. Assigning a column never overwrites the
+  stored one, so a mask or column taken earlier keeps its values.
+- **The index is never the engine's** (except a source's own). Labels are
+  columns, and queries that do not return them run on a plan without them, so
+  numbering rows after a merge does not block filter pushdown.
+- **Reuse.** The first result over some rows runs as one plan. The second one
+  computes those rows once, only the columns it reads, and keeps them while a
+  proxy can still use them. This needed no engine change.
+
+Best of three, 5M orders and 250k customers, 4 cores:
+
+| Program (`lazy_dev/capture/run_capture.py`) | Eager | Captured |
+|---|---:|---:|
+| `revenue_by_status` | 287 ms | 135 ms |
+| `top_segments` | 781 ms | 136 ms |
+| `projection_heavy` (ties in another order) | 211 ms | 27 ms |
+| `with_scalar_branch` | 163 ms | 107 ms |
+| `uses_unsupported` (pivot in eager) | 387 ms | 332 ms |
+| `filter_after_groupby` | 175 ms | 94 ms |
+| `several_results` | 858 ms | 486 ms |
+
+Small frames are slower: at 100k rows 2 of the 7 are no slower captured, and at
+1,000 rows a program costs a few milliseconds more (up to 20 ms). There is **no
+size cutoff**: running small frames in eager would make a result's type depend
+on the number of rows, which contract 2 rules out.
+
+Known limits:
+
+- Functions called through the real `pandas` module (`pd.concat`, `pd.merge`)
+  raise on a captured frame; use `cap.pandas`. `isinstance(df, pd.DataFrame)`
+  is False.
+- Not planned yet, so they fall back: outer joins, joins on the index,
+  `agg` with a list, `first`/`last`, `loc` assignment, `where`, `apply`,
+  categorical keys, `read_parquet` as a scan.
+- Kept rows use memory that eager would have used for its intermediates.
+- Filtering on a constant column fails in the physical engine (reported; the
+  test is a strict xfail).
+
+Tests: `pandas/tests/lazy/test_capture.py` runs programs on 7 kinds of frame
+(NumPy, missing values, masked, Arrow, own labels, duplicate labels, empty), and
+random programs (`CAPTURE_SEEDS=600` for a long run).
+
 ## 1. Prototype result
 
-`lazy_dev/capture/capture.py`: `CFrame` / `CSeries` / `CGroupBy` proxies.
+The prototype had `CFrame` / `CSeries` / `CGroupBy` proxies.
 A supported call appends to a `LazyDataFrame`; anything else materializes
 (physical engine, index preserved), runs real pandas, and wraps the result.
 Every break is recorded. `run_capture.py` runs six unchanged eager functions

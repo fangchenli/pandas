@@ -1,0 +1,564 @@
+"""Code written for eager pandas gives eager's answer when it is captured.
+
+Every program runs twice, on DataFrames and on captured frames. ``PLANNED``
+programs must also run without a single eager fallback, so a change that
+quietly stops planning a call fails here.
+"""
+
+import os
+import warnings
+
+import numpy as np
+import pytest
+
+from pandas.errors import Pandas4Warning
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy.capture import (
+    Capture,
+    capture,
+)
+from pandas.lazy.plan import Join
+
+
+def _frame(kind):
+    n = 0 if kind == "empty" else 60
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame(
+        {
+            "k": rng.integers(0, 6, n),
+            "g": rng.choice(["x", "y", "z"], n).astype(object),
+            "v": rng.normal(size=n).round(3),
+            "w": rng.integers(-50, 50, n),
+            "t": pd.Timestamp("2024-01-01") + pd.to_timedelta(np.arange(n), unit="D"),
+        }
+    ).astype({"g": "str"})
+    if kind == "missing":
+        df.loc[::7, "v"] = np.nan
+        df.loc[::9, "g"] = np.nan
+        df.loc[::11, "t"] = pd.NaT
+    if kind in ("masked", "arrow"):
+        df.loc[::7, "v"] = np.nan
+        backend = "numpy_nullable" if kind == "masked" else "pyarrow"
+        df = df.convert_dtypes(dtype_backend=backend)
+    if kind == "labels":
+        df.index = pd.Index(rng.permutation(n) + 100, name="id")
+    if kind == "duplicate labels":
+        df.index = np.arange(n) % 7
+    return df
+
+
+KINDS = [
+    "plain",
+    "missing",
+    "masked",
+    "arrow",
+    "labels",
+    "duplicate labels",
+    "empty",
+]
+
+
+@pytest.fixture(params=KINDS)
+def frames(request):
+    other = pd.DataFrame({"k": [0, 1, 2, 3, 3], "name": list("abcde")})
+    df = _frame(request.param)
+    if request.param in ("masked", "arrow"):
+        backend = "numpy_nullable" if request.param == "masked" else "pyarrow"
+        other = other.convert_dtypes(dtype_backend=backend)
+    return df, other
+
+
+def _overwritten(df, other):
+    v = df["v"]
+    df["v"] = df["w"] * 2
+    df["old"] = v
+    df["v"] = df["v"] + df["old"]
+    return df
+
+
+def _mask_made_before_a_column(df, other):
+    mask = df["w"] > 0
+    df["w"] = df["w"] * 10
+    df["new"] = 1
+    return df[mask]
+
+
+def _caller_keeps_its_frame(df, other):
+    part = df[df["w"] > 0]
+    part["w"] = 0
+    part["w2"] = part["w"] + 1
+    return df[["k", "w"]]
+
+
+def _group_then_change(df, other):
+    grouped = df.groupby("k")
+    df["w"] = 0
+    return grouped["w"].sum()
+
+
+def _labels_after_merge(df, other):
+    out = df.merge(other, on="k")
+    out = out[out["w"] > 0]
+    return out.sort_values(["w", "t"])
+
+
+def _numbered_after_merge(df, other):
+    out = df.merge(other, on="k")
+    return out[out["w"] > 0].reset_index()
+
+
+def _column_labels(df, other):
+    df = df[["k", "w"]]
+    df.columns = ["a", "b"]
+    return df[df["b"] > 0]
+
+
+def _branch(df, other):
+    df = df[df["w"] > df["w"].sum() / 1000]
+    if len(df) > 10:
+        df = df[df["k"] < 3]
+    total = df["w"].sum()
+    return df.assign(share=lambda d: d["w"] / (total + 0.5))
+
+
+def _filter_indexed(df, other):
+    df = df.set_index("t")
+    return df[df["w"] > 0]
+
+
+def _having(df, other):
+    out = df.groupby("k", as_index=False).agg({"w": "sum"})
+    return out[out["w"] > 0]
+
+
+# name -> program; each must run on plans alone
+PLANNED = {
+    "filter": lambda df, other: df[df["w"] > 3],
+    "filter twice": lambda df, other: df[df["w"] > 3][["k", "v"]].head(4),
+    "filter and": lambda df, other: df[(df["w"] > 3) & ~(df["k"] == 2)],
+    "filter or": lambda df, other: df[(df["v"] > 1) | df["v"].isna()],
+    "filter window": lambda df, other: df[df["w"] > df["w"].shift(1)],
+    "loc mask": lambda df, other: df.loc[df["w"] > 3, ["w", "g"]],
+    "loc mask column": lambda df, other: df.loc[df["w"] > 3, "w"],
+    "column": lambda df, other: df["v"],
+    "attribute": lambda df, other: df.v * df.w,
+    "arithmetic": lambda df, other: (1 - df["v"]) * df["w"] / 4 - df["k"] ** 2,
+    "integer division": lambda df, other: df["w"] // 7 + df["w"] % 7,
+    "same name": lambda df, other: df["w"] + df["w"],
+    "isin": lambda df, other: df[df["g"].isin(["x", "z"])],
+    "between": lambda df, other: df[df["w"].between(-10, 10)],
+    "fillna": lambda df, other: df.assign(v=df["v"].fillna(0.5)),
+    "clip": lambda df, other: df["w"].clip(-5, 5),
+    "cumsum": lambda df, other: df["w"].cumsum(),
+    "diff": lambda df, other: df["w"].diff(),
+    "text": lambda df, other: df.assign(n=df["g"].str.len(), u=df["g"].str.upper()),
+    "text filter": lambda df, other: df[df["g"].str.contains("x|y").fillna(False)],
+    "date parts": lambda df, other: df.assign(m=df["t"].dt.month, y=df["t"].dt.year),
+    "date filter": lambda df, other: df[df["t"] >= pd.Timestamp("2024-02-01")],
+    "assign": lambda df, other: df.assign(a=1, b=lambda d: d["a"] + d["w"]),
+    "drop": lambda df, other: df.drop(columns=["v", "g"]),
+    "rename": lambda df, other: df.rename(columns={"w": "v", "v": "w"}),
+    "sort": lambda df, other: df.sort_values(["w", "t"], ascending=[False, True]),
+    "sort missing": lambda df, other: df.sort_values(["v", "t"]),
+    "sort down": lambda df, other: df.sort_values(["v", "t"], ascending=False),
+    "sort new labels": lambda df, other: df.sort_values(["w", "t"], ignore_index=True),
+    "head": lambda df, other: df.head(7),
+    "head none": lambda df, other: df.head(0),
+    "tail": lambda df, other: df[df["w"] > 0].tail(7),
+    "nlargest": lambda df, other: df.nlargest(5, "v"),
+    "nsmallest": lambda df, other: df["v"].nsmallest(5),
+    "distinct": lambda df, other: df.drop_duplicates(subset=["k", "g"]),
+    "distinct column": lambda df, other: df[["k"]].drop_duplicates(),
+    "dropna": lambda df, other: df.dropna(subset=["v"]),
+    "dropna all": lambda df, other: df.dropna(),
+    "reset index": lambda df, other: df[df["w"] > 0].reset_index(drop=True),
+    "set index": lambda df, other: df.set_index("k")["w"],
+    "set index filter": _filter_indexed,
+    "group sum": lambda df, other: df.groupby("g")["w"].sum(),
+    "group mean": lambda df, other: df.groupby("k")["v"].mean(),
+    "group frame": lambda df, other: df.groupby("k")[["v", "w"]].max(),
+    "group two": lambda df, other: df.groupby(["g", "k"]).agg({"v": "min", "w": "sum"}),
+    "group named": lambda df, other: df.groupby("k").agg(
+        total=("w", "sum"), n=("v", "count"), kinds=("g", "nunique")
+    ),
+    "group columns": lambda df, other: df.groupby(["k", "g"], as_index=False)[
+        ["w"]
+    ].sum(),
+    "group reset": lambda df, other: df.groupby(["k", "g"])["w"].sum().reset_index(),
+    "group unsorted": lambda df, other: df.groupby("g", sort=False)["w"].sum(),
+    "group size": lambda df, other: df.groupby("g").size(),
+    "group computed key": lambda df, other: df.groupby(df["t"].dt.month)["w"].sum(),
+    "group series": lambda df, other: df["w"].groupby(df["k"]).std(),
+    "group then filter": _having,
+    "group transform": lambda df, other: (
+        df["w"] - df.groupby("k")["w"].transform("sum")
+    ),
+    "value counts": lambda df, other: df["k"].value_counts(),
+    "merge": lambda df, other: df.merge(other, on="k"),
+    "merge left": lambda df, other: df.merge(other, on="k", how="left"),
+    "merge names": lambda df, other: df.merge(
+        other.rename(columns={"k": "key"}), left_on="k", right_on="key"
+    ),
+    "merge suffixes": lambda df, other: df.merge(
+        other.assign(w=1), on="k", suffixes=("", "_right")
+    ),
+    "merge then group": lambda df, other: (
+        df.merge(other, on="k").groupby("name")["w"].sum()
+    ),
+    "overwritten column": _overwritten,
+    "mask made before a column": _mask_made_before_a_column,
+    "caller keeps its frame": _caller_keeps_its_frame,
+    "group then change": _group_then_change,
+    "labels after merge": _labels_after_merge,
+    "numbered after merge": _numbered_after_merge,
+    "column labels": _column_labels,
+    "branch": _branch,
+}
+
+# programs with a step that has no plan
+MIXED = {
+    "pivot": lambda df, other: df[df["w"] > 0].pivot_table(
+        index="k", columns="g", values="w", aggfunc="sum"
+    ),
+    "apply": lambda df, other: df.assign(a=df["w"].apply(lambda x: x + 1)),
+    "loc assignment": lambda df, other: _loc_assignment(df),
+    "other rows": lambda df, other: df.assign(z=other["k"]),
+    "array column": lambda df, other: df.assign(z=np.arange(len(df)))[["z", "k"]],
+    "iloc": lambda df, other: df.iloc[2:5],
+    "ufunc": lambda df, other: np.sqrt(df["w"].abs()),
+    "inplace": lambda df, other: _inplace(df),
+    "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.max()),
+    "group list": lambda df, other: df.groupby("k")["w"].agg(["min", "max"]),
+    "group missing keys": lambda df, other: df.groupby("g", dropna=False)["w"].sum(),
+    "merge outer": lambda df, other: df.merge(other, on="k", how="outer"),
+    "sort by index": lambda df, other: df[df["w"] > 0].sort_index(),
+    "transpose": lambda df, other: df[["k", "w"]].T,
+    "describe": lambda df, other: df[["w"]].describe(),
+}
+
+
+def _loc_assignment(df):
+    df.loc[df["w"] > 0, "w"] = 0
+    return df[df["w"] == 0]
+
+
+def _inplace(df):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Pandas4Warning)
+        df.sort_values(["w", "t"], inplace=True)
+        df.reset_index(drop=True, inplace=True)
+    return df[df["w"] > 0]
+
+
+def _assert_same(got, expected):
+    assert type(got) is type(expected)
+    if isinstance(expected, pd.DataFrame):
+        tm.assert_frame_equal(got, expected)
+    else:
+        tm.assert_series_equal(got, expected)
+
+
+def _run(program, df, other):
+    captured = capture(program)
+    got = captured(df, other)
+    return got, captured.last_capture
+
+
+@pytest.mark.parametrize("name", PLANNED)
+def test_planned(frames, name):
+    df, other = frames
+    try:
+        expected = PLANNED[name](df.copy(), other.copy())
+    except NotImplementedError:
+        pytest.skip("eager has no answer")
+    got, session = _run(PLANNED[name], df, other)
+    _assert_same(got, expected)
+    assert session.fallbacks == [], session.report()
+
+
+@pytest.mark.parametrize("name", MIXED)
+def test_mixed(frames, name):
+    df, other = frames
+    try:
+        expected = MIXED[name](df.copy(), other.copy())
+    except Exception as err:
+        with pytest.raises(type(err)):
+            _run(MIXED[name], df, other)
+        return
+    got, session = _run(MIXED[name], df, other)
+    _assert_same(got, expected)
+    assert session.fallbacks != []
+
+
+@pytest.mark.parametrize("name", [*PLANNED, *MIXED])
+def test_inputs_are_not_changed(name):
+    df, other = _frame("missing"), pd.DataFrame({"k": [0, 1], "name": ["a", "b"]})
+    before = df.copy(), other.copy()
+    _run({**PLANNED, **MIXED}[name], df, other)
+    tm.assert_frame_equal(df, before[0])
+    tm.assert_frame_equal(other, before[1])
+
+
+# --- results, errors and reuse ---
+
+
+def _captured(df):
+    session = Capture()
+    return session, session.frame(df)
+
+
+@pytest.mark.parametrize(
+    "func", ["sum", "mean", "min", "max", "count", "std", "var", "median", "nunique"]
+)
+def test_reductions(frames, func):
+    df, _ = frames
+    session, cap = _captured(df)
+    expected = getattr(df["v"] * 2, func)()
+    got = getattr(cap["v"] * 2, func)()
+    if pd.isna(expected):
+        assert pd.isna(got)
+    else:
+        tm.assert_almost_equal(got, expected)
+    assert session.fallbacks == []
+
+
+def test_a_missing_column_raises_where_it_is_named():
+    session, cap = _captured(_frame("plain"))
+    out = cap[cap["w"] > 0]
+    with pytest.raises(KeyError, match="nope"):
+        out["nope"]
+    with pytest.raises(KeyError, match="nope"):
+        out[["w", "nope"]]
+    with pytest.raises(AttributeError, match="nope"):
+        out.nope
+    assert not session.events
+
+
+def test_shape_columns_and_dtypes(frames):
+    df, _ = frames
+    session, cap = _captured(df)
+    out = cap[cap["w"] > 0].assign(z=lambda d: d["w"] + 1)
+    expected = df[df["w"] > 0].assign(z=lambda d: d["w"] + 1)
+    tm.assert_index_equal(out.columns, expected.columns)
+    tm.assert_series_equal(out.dtypes, expected.dtypes)
+    assert not session.events
+    assert out.shape == expected.shape
+    assert len(out["z"]) == len(expected)
+    assert out.empty == expected.empty
+
+
+@pytest.mark.parametrize("op", ["merge", "distinct", "tail"])
+def test_len_after_other_steps(frames, op):
+    def program(df, other):
+        if op == "merge":
+            return len(df.merge(other, on="k"))
+        if op == "distinct":
+            return len(df.drop_duplicates(subset=["g"]))
+        return len(df[df["w"] > 0].tail(3))
+
+    assert capture(program)(*frames) == program(*frames)
+
+
+def test_repr(frames):
+    df, _ = frames
+    _, cap = _captured(df)
+    assert repr(cap[cap["w"] > 0]) == repr(df[df["w"] > 0])
+
+
+def _joins(plan):
+    return isinstance(plan, Join) + sum(_joins(child) for child in plan.children())
+
+
+def test_rows_are_computed_once_for_later_results(monkeypatch):
+    from pandas.lazy.frame import LazyDataFrame
+
+    ran = []
+    collect = LazyDataFrame.collect
+
+    def spy(self, **kwargs):
+        ran.append(_joins(self._plan))
+        return collect(self, **kwargs)
+
+    monkeypatch.setattr(LazyDataFrame, "collect", spy)
+    other = pd.DataFrame({"k": [0, 1, 2], "name": list("abc")})
+    df = _frame("missing")
+    _, cap = _captured(df)
+    joined = cap.merge(other, on="k")
+    expected = df.merge(other, on="k")
+
+    assert joined["w"].sum() == expected["w"].sum()
+    assert ran == [1]
+    # the second result keeps the joined column it reads
+    assert joined["w"].max() == expected["w"].max()
+    assert joined["w"].min() == expected["w"].min()
+    assert sum(ran) == 2
+    # a column not kept so far is added
+    assert joined["name"].max() == expected["name"].max()
+    tm.assert_frame_equal(joined[["name", "w"]].to_pandas(), expected[["name", "w"]])
+    assert sum(ran) == 3
+
+
+def test_kept_rows_have_their_labels():
+    # first two results without the index, then one with it
+    df = _frame("labels")
+    _, cap = _captured(df)
+    part, expected = cap[cap["w"] > 0], df[df["w"] > 0]
+    assert part["w"].sum() == part["w"].sum()
+    tm.assert_frame_equal(part.to_pandas(), expected)
+
+    df = _frame("plain")
+    other = pd.DataFrame({"k": [0, 1, 2], "name": list("abc")})
+    _, cap = _captured(df)
+    part, expected = cap.merge(other, on="k"), df.merge(other, on="k")
+    part, expected = part[part["w"] > 0], expected[expected["w"] > 0]
+    assert part["w"].sum() == part["w"].sum()
+    tm.assert_frame_equal(part.to_pandas(), expected)
+    by = ["w", "t"]
+    tm.assert_frame_equal(part.sort_values(by).to_pandas(), expected.sort_values(by))
+
+
+def test_the_source_may_change_after_capture():
+    df = _frame("plain")
+    expected = df[df["w"] > 0]
+    _, cap = _captured(df)
+    out = cap[cap["w"] > 0]
+    df["w"] = 0
+    df.loc[0, "k"] = 99
+    tm.assert_frame_equal(out.to_pandas(), expected)
+
+
+def test_a_returned_result_is_the_callers():
+    df = _frame("plain")
+    _, cap = _captured(df)
+    out = cap[cap["w"] > 0]
+    result = out.to_pandas()
+    result["w"] = 0
+    result.loc[result.index[0], "k"] = 99
+    tm.assert_frame_equal(out.to_pandas(), df[df["w"] > 0])
+    assert out["w"].sum() == df.loc[df["w"] > 0, "w"].sum()
+
+
+def test_group_keys_and_row_labels_do_not_share_a_name():
+    df = pd.DataFrame({"k": [30, 10, 20, 10], "w": [1, 2, -9, 4]})
+
+    def program(df):
+        out = df.groupby("k", as_index=False)["w"].sum()
+        return out[out["w"] > 0]
+
+    tm.assert_frame_equal(capture(program)(df), program(df))
+
+
+def test_pandas_namespace(tmp_path):
+    left = pd.DataFrame({"k": [1, 2, 3], "v": [1.0, 2.0, 3.0]})
+    path = tmp_path / "left.csv"
+    left.to_csv(path, index=False)
+
+    def program(pd):
+        df = pd.read_csv(path)
+        both = pd.concat([df, df], ignore_index=True)
+        right = pd.DataFrame({"k": [1, 3], "name": ["a", "b"]})
+        return pd.merge(both, right, on="k").groupby("name")["v"].sum()
+
+    session = Capture()
+    tm.assert_series_equal(program(session.pandas).to_pandas(), program(pd))
+    assert session.fallbacks == []
+
+
+def test_tied_rows_keep_their_order():
+    # eager's default sort is not stable; captured code sorts stably
+    df = pd.DataFrame({"a": np.arange(5000) % 3, "b": np.arange(5000)})
+    got = capture(lambda df: df.sort_values("a"))(df)
+    tm.assert_frame_equal(got, df.sort_values("a", kind="stable"))
+
+
+def test_types_of_a_left_join_do_not_depend_on_the_rows():
+    left = pd.DataFrame({"k": [1, 2]})
+    right = pd.DataFrame({"k": [1, 2], "n": [5, 6]})
+    got = capture(lambda a, b: a.merge(b, on="k", how="left"))(left, right)
+    assert got["n"].dtype == "float64"
+    tm.assert_frame_equal(got, left.merge(right, on="k", how="left"), check_dtype=False)
+
+
+@pytest.mark.xfail(raises=TypeError, strict=True, reason="engine: constant mask")
+def test_filter_on_a_constant_column():
+    df = pd.DataFrame({"k": [1, 2]})
+
+    def program(df):
+        df["one"] = 1
+        return df[df["one"] > 5]
+
+    tm.assert_frame_equal(capture(program)(df), program(df.copy()))
+
+
+# --- random programs ---
+
+
+def _random_program(seed):
+    """A program of random steps with results taken along the way."""
+
+    def program(df, other):
+        rng = np.random.default_rng(seed)
+        results = []
+        frames = [df]
+        for _ in range(rng.integers(3, 9)):
+            df = frames[rng.integers(len(frames))]
+            numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
+            c = numbers[rng.integers(len(numbers))]
+            bound = int(rng.integers(-30, 30))
+            step = rng.integers(13)
+            if step <= 2:
+                df = df[df[c] > bound]
+            elif step == 3:
+                mask = df[c] <= bound
+                df = df.assign(x=df[c] * 2 + bound)
+                df = df[mask]
+            elif step == 4:
+                df = df.copy()
+                df[c] = df[c] - df["k"]
+            elif step == 5:
+                by = [c, *(name for name in ("k", "t", "n") if name in df.columns)]
+                df = df.sort_values(list(dict.fromkeys(by)), ascending=bound > 0)
+            elif step == 6:
+                df = df.head(abs(bound))
+            elif step == 7:
+                df = df.drop_duplicates(subset=["k", c][: 1 + (c != "k")])
+            elif step == 8 and "name" not in df.columns:
+                df = df.merge(other, on="k", how=["inner", "left"][bound % 2])
+            elif step == 9:
+                df = df.groupby("k", as_index=False).agg({c: "max", "k": "first"})
+                df = df if c == "w" else df.assign(w=df["k"] * 5)
+            elif step == 10:
+                df = df.reset_index(drop=True)
+            elif step == 11:
+                results.append(df[c].sum())
+                results.append(len(df))
+            else:
+                results.append(df.groupby("k")[c].agg("sum" if c != "k" else "count"))
+            frames.append(df)
+        return [*results, *frames[1:]]
+
+    return program
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("seed", range(int(os.environ.get("CAPTURE_SEEDS", "25"))))
+def test_random_programs(kind, seed):
+    # results are compared after the whole program, so later steps may not
+    # change what an earlier one gives
+    df = _frame(kind)
+    other = pd.DataFrame({"k": [0, 1, 2, 3, 3], "name": list("abcde")})
+    if kind in ("masked", "arrow"):
+        backend = "numpy_nullable" if kind == "masked" else "pyarrow"
+        other = other.convert_dtypes(dtype_backend=backend)
+    program = _random_program(seed)
+    expected = program(df, other)
+    got = capture(program)(df, other)
+    for a, b in zip(got, expected, strict=True):
+        if isinstance(b, pd.DataFrame):
+            tm.assert_frame_equal(a, b, check_dtype=False)
+        elif isinstance(b, pd.Series):
+            tm.assert_series_equal(a, b, check_dtype=False)
+        else:
+            tm.assert_almost_equal(a, b)
