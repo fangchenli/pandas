@@ -1466,16 +1466,25 @@ class AggregatePushdown(PlanVisitor):
             Expr(substitute_columns(e._ir, col_mapping)) for e in agg_exprs
         )
 
+        # A renamed key is named after its source below the Project, so
+        # it can clash with an aggregate's output name or with another key
+        # read from the same source column: leave such an aggregate above.
+        key_names = [extract_output_name(e) for e in new_group_by]
+        pushed_names = key_names + [extract_output_name(e) for e in new_agg_exprs]
+        if len(set(pushed_names)) != len(pushed_names):
+            return None
+
         pushed_agg = Aggregate(project.input, new_group_by, new_agg_exprs)
 
         # Build output Project for renaming
         output_exprs: list[Expr] = []
+        needs_rename = False
 
-        for orig_expr in group_by:
+        for orig_expr, pushed_name in zip(group_by, key_names, strict=True):
             orig_name = extract_output_name(orig_expr)
-            source_name = col_mapping.get(orig_name, orig_name)
-            if orig_name != source_name:
-                output_exprs.append(Expr(Alias(FieldRef(source_name), orig_name)))
+            if orig_name != pushed_name:
+                needs_rename = True
+                output_exprs.append(Expr(Alias(FieldRef(pushed_name), orig_name)))
             else:
                 output_exprs.append(Expr(FieldRef(orig_name)))
 
@@ -1483,16 +1492,9 @@ class AggregatePushdown(PlanVisitor):
             orig_name = extract_output_name(orig_expr)
             output_exprs.append(Expr(FieldRef(orig_name)))
 
-        needs_rename = any(
-            col_mapping.get(extract_output_name(e), extract_output_name(e))
-            != extract_output_name(e)
-            for e in group_by
-        )
-
         if needs_rename:
             return Project(pushed_agg, tuple(output_exprs))
-        else:
-            return pushed_agg
+        return pushed_agg
 
 
 # =============================================================================

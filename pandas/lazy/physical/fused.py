@@ -25,7 +25,7 @@ from pandas.lazy.backends.arrow.codes import (
 from pandas.lazy.backends.arrow.core import string_literals_mask
 from pandas.lazy.backends.convert import (
     broadcast_scalar,
-    selection_to_numpy,
+    selection_mask,
 )
 from pandas.lazy.backends.numpy.join import inner_join_indexers_i8, key_member_mask
 from pandas.lazy.backends.types import (
@@ -207,6 +207,11 @@ def _is_dense(mask: np.ndarray) -> bool:
         mask.dtype == bool
         and np.count_nonzero(mask) >= DEFER_SELECTION_MIN_FRACTION * len(mask)
     )
+
+
+def _row_count(arrays: ArrayDict) -> int:
+    """Rows in a batch of columns (0 for a batch with no columns)."""
+    return len(next(iter(arrays.values()))) if arrays else 0
 
 
 def nonzero_rows(mask: np.ndarray) -> np.ndarray:
@@ -467,7 +472,7 @@ def _conjunctive_mask(
                 m = _coded_mask(arrays, part, schema)
             if m is None:
                 value = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
-                m = selection_to_numpy(value.evaluate(part))
+                m = selection_mask(value.evaluate(part), n)
             mask = m if mask is None else (mask & m)
             continue
         if not len(idx):
@@ -482,7 +487,7 @@ def _conjunctive_mask(
             collect_columns(part, cols)
             sub = _gather_columns({c: arrays[c] for c in cols if c in arrays}, idx)
             value = ArrayEvaluator(sub, preferred_backend="auto", schema=schema)
-            keep = selection_to_numpy(value.evaluate(part))
+            keep = selection_mask(value.evaluate(part), len(idx))
         idx = idx[keep]
     if idx is None:
         return mask
@@ -626,7 +631,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     evaluator = ArrayEvaluator(
                         input_arrays, preferred_backend="auto", schema=schema
                     )
-                    new_mask = selection_to_numpy(evaluator.evaluate(ir))
+                    new_mask = selection_mask(
+                        evaluator.evaluate(ir), _row_count(input_arrays)
+                    )
                     if mask is not None:
                         new_mask = mask & new_mask
                 mask = new_mask
@@ -797,7 +804,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
         if new_mask is None:
             evaluator = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
             # The mask is selection data (nulls -> False)
-            new_mask = selection_to_numpy(evaluator.evaluate(op.filter_ir))
+            new_mask = selection_mask(
+                evaluator.evaluate(op.filter_ir), _row_count(arrays)
+            )
         return new_mask
 
     def _project(

@@ -69,3 +69,18 @@ ARROW_MULTIKEY_SORT_MIN_ROWS = 1_000_000
 # isn't worth it (measured June 2026: 10M keys encode 84 ms, group 13 ms
 # vs 67 ms raw).
 MIN_ENCODE_ROWS = 1_000_000
+
+# ---------------------------------------------------------------------------
+# Planning for several workers (distributed/planner.py)
+# ---------------------------------------------------------------------------
+# Not measured yet: nothing executes these plans. Both compare with estimated
+# rows, so a wrong estimate costs time, never a wrong result.
+#
+# A join input of at most this many rows is sent whole to every worker
+# instead of repartitioning both inputs (about what fits Spark's 10 MB
+# default for a narrow table).
+BROADCAST_MAX_ROWS = 1_000_000
+
+# Partial results of at most this many rows are merged on one worker instead
+# of being hashed across all of them.
+MERGE_ON_ONE_MAX_ROWS = 100_000
