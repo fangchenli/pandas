@@ -32,6 +32,7 @@ cnp.import_array()
 
 cdef extern from "pandas/lazy_select.h":
     int pandas_lazy_select_simd() noexcept nogil
+    int pandas_lazy_select_limit(int most) noexcept nogil
     size_t pandas_lazy_range_rows_i64(
         const cnp.int64_t* vals, size_t start, size_t end,
         cnp.int64_t lo, cnp.int64_t hi, cnp.intp_t* out,
@@ -64,6 +65,22 @@ cdef bint _simd = pandas_lazy_select_simd() != 0
 def simd_available():
     """Does this build have vector selection kernels for this CPU?"""
     return pandas_lazy_select_simd() != 0
+
+
+def simd_level(most=None):
+    """The vector implementation of the selection kernels on this CPU: 2 for
+    AVX-512F, 1 for AVX2, 0 for none. With an argument, use at most that
+    level from now on (for tests and A/B runs) and return the level that
+    was in use; a level the CPU lacks is never used."""
+    global _simd
+    cdef int before = pandas_lazy_select_simd()
+    if most is not None:
+        from pandas._libs import lazy_morsel
+
+        pandas_lazy_select_limit(most)
+        _simd = pandas_lazy_select_simd() != 0
+        lazy_morsel._limit_simd(most)
+    return before
 
 
 def use_simd(enable=None):

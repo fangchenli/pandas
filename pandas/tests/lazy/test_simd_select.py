@@ -23,13 +23,30 @@ OPS = [
 SIZES = [0, 1, 7, 8, 9, 63, 4095, 4096, 4097, 9001]
 
 
-@pytest.fixture(params=[True, False], ids=["simd", "portable"])
+@pytest.fixture(params=[2, 1, 0], ids=["avx512", "avx2", "portable"])
 def simd(request):
-    if request.param and not kernels.simd_available():
-        pytest.skip("no vector selection kernels for this CPU")
-    before = kernels.use_simd(request.param)
-    yield request.param
-    kernels.use_simd(before)
+    """Every implementation of the kernels this CPU has: AVX-512F, AVX2
+    (also run on an AVX-512 machine, by limiting the level) and the loops."""
+    level = request.param
+    if level > kernels.simd_level():
+        pytest.skip("this CPU has no such vector implementation")
+    before = kernels.simd_level(level)
+    yield level
+    kernels.simd_level(before)
+
+
+def test_simd_level_switch():
+    found = kernels.simd_level()
+    try:
+        assert kernels.simd_level(0) == found
+        assert kernels.simd_level() == 0
+        assert kernels.use_simd() is False
+        # a level the CPU lacks is never used
+        kernels.simd_level(9)
+        assert kernels.simd_level() == found
+        assert kernels.use_simd() == (found != 0)
+    finally:
+        kernels.simd_level(found)
 
 
 def _bounds(rng, n):

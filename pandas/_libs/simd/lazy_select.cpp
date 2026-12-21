@@ -25,34 +25,68 @@ void pandas_lazy_sort_key_pos(int64_t *pairs, size_t n) {
   });
 }
 
-#ifdef PANDAS_LAZY_SELECT_AVX512
+#ifdef PANDAS_LAZY_SELECT_X86
 #include "lazy_select_impl.h"
 #include "xsimd/xsimd.hpp" // IWYU pragma: keep
 
-int pandas_lazy_select_simd(void) {
-  static const int available = xsimd::available_architectures().avx512f;
-  return available;
+namespace {
+
+// 2: AVX-512F, 1: AVX2, 0: neither
+int detect() {
+  const auto cpu = xsimd::available_architectures();
+  return cpu.avx512f ? 2 : cpu.avx2 ? 1 : 0;
+}
+
+int level = detect();
+
+// The portable loop, for the one kernel AVX2 does not speed up: its gather
+// is no faster than loading the listed rows one by one.
+template <class T, class Keep>
+size_t listed_rows(const T *vals, const intptr_t *sel, size_t n, intptr_t *out,
+                   Keep keep) {
+  size_t k = 0;
+  for (size_t i = 0; i < n; i++) {
+    const intptr_t row = sel[i];
+    const bool kept = keep(vals[row]);
+    out[k] = row;
+    k += kept;
+  }
+  return k;
+}
+
+} // namespace
+
+#define LAZY_SELECT_PICK(fn, ...)                                              \
+  (level == 2 ? pandas_lazy_avx512_##fn(__VA_ARGS__)                           \
+              : pandas_lazy_avx2_##fn(__VA_ARGS__))
+
+int pandas_lazy_select_simd(void) { return level; }
+
+int pandas_lazy_select_limit(int most) {
+  const int found = detect();
+  level = most < found ? (most < 0 ? 0 : most) : found;
+  return level;
 }
 
 size_t pandas_lazy_range_rows_i64(const int64_t *vals, size_t start, size_t end,
                                   int64_t lo, int64_t hi, intptr_t *out) {
-  return pandas_lazy_avx512_range_rows_i64(vals, start, end, lo, hi, nullptr,
-                                           nullptr, out);
+  return LAZY_SELECT_PICK(range_rows_i64, vals, start, end, lo, hi, nullptr,
+                          nullptr, out);
 }
 
 size_t pandas_lazy_range_rows_f64(const double *vals, size_t start, size_t end,
                                   double lo, double hi, int lo_strict,
                                   int hi_strict, intptr_t *out) {
-  return pandas_lazy_avx512_range_rows_f64(vals, start, end, lo, hi, lo_strict,
-                                           hi_strict, nullptr, nullptr, out);
+  return LAZY_SELECT_PICK(range_rows_f64, vals, start, end, lo, hi, lo_strict,
+                          hi_strict, nullptr, nullptr, out);
 }
 
 size_t pandas_lazy_range_code_rows_i64(const int64_t *vals, size_t start,
                                        size_t end, int64_t lo, int64_t hi,
                                        const uint8_t *codes,
                                        const uint8_t *table, intptr_t *out) {
-  return pandas_lazy_avx512_range_rows_i64(vals, start, end, lo, hi, codes,
-                                           table, out);
+  return LAZY_SELECT_PICK(range_rows_i64, vals, start, end, lo, hi, codes,
+                          table, out);
 }
 
 size_t pandas_lazy_range_code_rows_f64(const double *vals, size_t start,
@@ -60,29 +94,39 @@ size_t pandas_lazy_range_code_rows_f64(const double *vals, size_t start,
                                        int lo_strict, int hi_strict,
                                        const uint8_t *codes,
                                        const uint8_t *table, intptr_t *out) {
-  return pandas_lazy_avx512_range_rows_f64(vals, start, end, lo, hi, lo_strict,
-                                           hi_strict, codes, table, out);
+  return LAZY_SELECT_PICK(range_rows_f64, vals, start, end, lo, hi, lo_strict,
+                          hi_strict, codes, table, out);
 }
 
 size_t pandas_lazy_listed_rows_i64(const int64_t *vals, const intptr_t *sel,
                                    size_t n, int64_t lo, int64_t hi,
                                    intptr_t *out) {
-  return pandas_lazy_avx512_listed_rows_i64(vals, sel, n, lo, hi, out);
+  if (level == 2) {
+    return pandas_lazy_avx512_listed_rows_i64(vals, sel, n, lo, hi, out);
+  }
+  return listed_rows(vals, sel, n, out,
+                     [=](int64_t v) { return v >= lo && v <= hi; });
 }
 
 size_t pandas_lazy_listed_rows_f64(const double *vals, const intptr_t *sel,
                                    size_t n, double lo, double hi,
                                    int lo_strict, int hi_strict,
                                    intptr_t *out) {
-  return pandas_lazy_avx512_listed_rows_f64(vals, sel, n, lo, hi, lo_strict,
-                                            hi_strict, out);
+  if (level == 2) {
+    return pandas_lazy_avx512_listed_rows_f64(vals, sel, n, lo, hi, lo_strict,
+                                              hi_strict, out);
+  }
+  // comparisons with NaN are false, so NaN is never kept
+  return listed_rows(vals, sel, n, out, [=](double v) {
+    return (lo_strict ? v > lo : v >= lo) && (hi_strict ? v < hi : v <= hi);
+  });
 }
 
 size_t pandas_lazy_compare_rows_i64(const int64_t *a, const int64_t *b,
                                     size_t start, size_t end, int op, int nat,
                                     intptr_t *out, size_t room) {
-  return pandas_lazy_avx512_compare_rows_i64(a, b, start, end, op, nat, out,
-                                             room);
+  return LAZY_SELECT_PICK(compare_rows_i64, a, b, start, end, op, nat, out,
+                          room);
 }
 
 #else
@@ -91,6 +135,8 @@ size_t pandas_lazy_compare_rows_i64(const int64_t *a, const int64_t *b,
 // here.
 
 int pandas_lazy_select_simd(void) { return 0; }
+
+int pandas_lazy_select_limit(int) { return 0; }
 
 size_t pandas_lazy_range_rows_i64(const int64_t *, size_t, size_t, int64_t,
                                   int64_t, intptr_t *) {
@@ -102,8 +148,8 @@ size_t pandas_lazy_range_rows_f64(const double *, size_t, size_t, double,
   return 0;
 }
 
-size_t pandas_lazy_range_code_rows_i64(const int64_t *, size_t, size_t,
-                                       int64_t, int64_t, const uint8_t *,
+size_t pandas_lazy_range_code_rows_i64(const int64_t *, size_t, size_t, int64_t,
+                                       int64_t, const uint8_t *,
                                        const uint8_t *, intptr_t *) {
   return 0;
 }

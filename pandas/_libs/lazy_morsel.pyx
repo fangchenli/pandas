@@ -53,6 +53,7 @@ cdef extern from *:
 
 cdef extern from "pandas/lazy_select.h":
     int pandas_lazy_select_simd() noexcept nogil
+    int pandas_lazy_select_limit(int most) noexcept nogil
     void pandas_lazy_sort_key_pos(int64_t* pairs, size_t n) noexcept nogil
     size_t pandas_lazy_range_rows_i64(
         const int64_t* vals, size_t start, size_t end,
@@ -82,6 +83,13 @@ DEF _SIMD_MIN = 32
 def _set_simd(enable):
     global _simd
     _simd = bool(enable) and pandas_lazy_select_simd() != 0
+
+
+def _limit_simd(most):
+    # this module links its own copy of the kernels' run-time choice
+    global _simd
+    pandas_lazy_select_limit(most)
+    _simd = pandas_lazy_select_simd() != 0
 
 
 # How far ahead the probes fetch: a live row's key sits in a column far

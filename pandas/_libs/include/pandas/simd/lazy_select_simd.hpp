@@ -43,6 +43,43 @@ template <class Arch> rows_batch<Arch> first_rows(std::size_t start) {
   return rows_batch<Arch>::load_unaligned(init.data());
 }
 
+/// The rows of `rows` whose bit is set in `bits`, packed to the front and
+/// stored at `dst` (a full vector is written, whatever the count).
+template <class Arch>
+inline void store_kept(rows_batch<Arch> rows, std::uint64_t bits,
+                       std::int64_t *dst) {
+  // one instruction on AVX-512F
+  xsimd::compress(rows, xsimd::batch_bool<std::int64_t, Arch>::from_mask(bits))
+      .store_unaligned(dst);
+}
+
+#if XSIMD_WITH_AVX2
+// AVX2 has no compress. xsimd's generic one (a swizzle through a mask
+// computed per call) is slower than a plain loop here, and so is its
+// run-time swizzle of 64-bit lanes; a table of the sixteen permutations,
+// as pairs of 32-bit lanes, and one permute is as fast as AVX-512 on a
+// range scan.
+alignas(32) constexpr std::uint32_t kept_lanes[16][8] = {
+    {0, 1, 0, 1, 0, 1, 0, 1}, {0, 1, 0, 1, 0, 1, 0, 1},
+    {2, 3, 0, 1, 0, 1, 0, 1}, {0, 1, 2, 3, 0, 1, 0, 1},
+    {4, 5, 0, 1, 0, 1, 0, 1}, {0, 1, 4, 5, 0, 1, 0, 1},
+    {2, 3, 4, 5, 0, 1, 0, 1}, {0, 1, 2, 3, 4, 5, 0, 1},
+    {6, 7, 0, 1, 0, 1, 0, 1}, {0, 1, 6, 7, 0, 1, 0, 1},
+    {2, 3, 6, 7, 0, 1, 0, 1}, {0, 1, 2, 3, 6, 7, 0, 1},
+    {4, 5, 6, 7, 0, 1, 0, 1}, {0, 1, 4, 5, 6, 7, 0, 1},
+    {2, 3, 4, 5, 6, 7, 0, 1}, {0, 1, 2, 3, 4, 5, 6, 7},
+};
+
+template <>
+inline void store_kept<xsimd::avx2>(rows_batch<xsimd::avx2> rows,
+                                    std::uint64_t bits, std::int64_t *dst) {
+  const __m256i lanes =
+      _mm256_load_si256(reinterpret_cast<const __m256i *>(kept_lanes[bits]));
+  _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst),
+                      _mm256_permutevar8x32_epi32(rows, lanes));
+}
+#endif
+
 /// One bit per row of a vector: does `table` keep its code?
 template <std::size_t N>
 inline std::uint64_t code_bits(const std::uint8_t *codes,
@@ -78,7 +115,7 @@ std::size_t select_rows(const T *vals, std::size_t start, std::size_t end,
     if (codes != nullptr) {
       bits &= code_bits<step>(codes + i, table);
     }
-    xsimd::compress(rows, row_bool::from_mask(bits)).store_unaligned(dst + k);
+    store_kept<Arch>(rows, bits, dst + k);
     k += static_cast<std::size_t>(popcount(bits));
     rows += advance;
   }
@@ -111,7 +148,7 @@ std::size_t select_listed_rows(const T *vals, const std::intptr_t *sel,
   for (; i + step <= n; i += step) {
     const auto rows = rows_batch<Arch>::load_unaligned(src + i);
     const std::uint64_t bits = keep(value_batch::gather(vals, rows)).mask();
-    xsimd::compress(rows, row_bool::from_mask(bits)).store_unaligned(dst + k);
+    store_kept<Arch>(rows, bits, dst + k);
     k += static_cast<std::size_t>(popcount(bits));
   }
   for (; i < n; i++) {
@@ -135,12 +172,11 @@ std::size_t select_either(const T *vals, const std::intptr_t *sel,
 }
 
 template <class Arch>
-std::size_t range_rows_f64(const double *vals, std::size_t start,
-                           std::size_t end, double lo, double hi,
-                           bool lo_strict, bool hi_strict,
-                           const std::uint8_t *codes,
-                           const std::uint8_t *table, std::intptr_t *out,
-                           const std::intptr_t *sel = nullptr) {
+std::size_t
+range_rows_f64(const double *vals, std::size_t start, std::size_t end,
+               double lo, double hi, bool lo_strict, bool hi_strict,
+               const std::uint8_t *codes, const std::uint8_t *table,
+               std::intptr_t *out, const std::intptr_t *sel = nullptr) {
   // comparisons with NaN are false, so NaN is never kept
   if (lo_strict && hi_strict) {
     return select_either<Arch, double>(
@@ -165,8 +201,8 @@ std::size_t range_rows_f64(const double *vals, std::size_t start,
 template <class Arch>
 std::size_t range_rows_i64(const std::int64_t *vals, std::size_t start,
                            std::size_t end, std::int64_t lo, std::int64_t hi,
-                           const std::uint8_t *codes,
-                           const std::uint8_t *table, std::intptr_t *out,
+                           const std::uint8_t *codes, const std::uint8_t *table,
+                           std::intptr_t *out,
                            const std::intptr_t *sel = nullptr) {
   return select_either<Arch, std::int64_t>(
       vals, sel, start, end, codes, table, out,
@@ -223,8 +259,7 @@ std::size_t compare_rows_i64(const std::int64_t *a, const std::int64_t *b,
       }
       bits &= all;
       if (out != nullptr) {
-        xsimd::compress(rows, row_bool::from_mask(bits))
-            .store_unaligned(local.data() + k);
+        store_kept<Arch>(rows, bits, local.data() + k);
         rows += advance;
       }
       k += static_cast<std::size_t>(popcount(bits));

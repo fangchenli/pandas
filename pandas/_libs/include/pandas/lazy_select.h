@@ -17,11 +17,16 @@ extern "C" {
 #endif
 
 /// Selection kernels of the lazy engine with a vector implementation picked
-/// at run time. `pandas_lazy_select_simd` says whether this CPU has one
-/// (today: AVX-512F, where a compare leaves a bit mask and one instruction
-/// packs the kept row numbers); without it the other functions must not be
-/// called and the callers keep their portable loops.
+/// at run time. `pandas_lazy_select_simd` says which one this CPU gets:
+/// 2 for AVX-512F (a compare leaves a bit mask and one instruction packs the
+/// kept row numbers), 1 for AVX2 (the same with a table of permutations),
+/// 0 for none; with 0 the other functions must not be called and the
+/// callers keep their portable loops.
 int pandas_lazy_select_simd(void);
+
+/// Use at most this level from now on (for tests and A/B runs; a level the
+/// CPU does not have is never used). Returns the level in use.
+int pandas_lazy_select_limit(int most);
 
 /// Rows `i` in `start:end` with `lo <= vals[i] <= hi`, written in order to
 /// the start of `out` (room for `end - start`). Returns their count.

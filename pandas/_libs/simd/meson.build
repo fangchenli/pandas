@@ -41,28 +41,33 @@ moments_simd_dep = declare_dependency(
 
 # Selection kernels of the lazy engine. The baseline above is what every
 # x86-64 CPU has; these kernels want AVX-512F (compare to a bit mask, then
-# one instruction packs the kept rows), so that one file is compiled with
-# it enabled and lazy_select.cpp asks the CPU at run time before using it.
+# one instruction packs the kept rows) or AVX2 (the same, packing through a
+# table of permutations), so one file per architecture is compiled with it
+# enabled and lazy_select.cpp asks the CPU at run time which to use.
 cpp = meson.get_compiler('cpp')
 lazy_select_args = []
 lazy_select_links = []
 lazy_select_deps = []
 if host_cpu == 'x86_64'
     if cpp.get_argument_syntax() == 'msvc'
-        lazy_select_avx512_args = ['/arch:AVX512']
+        lazy_select_arch_args = {'avx512': ['/arch:AVX512'], 'avx2': ['/arch:AVX2']}
     else
-        lazy_select_avx512_args = ['-mavx512f']
+        lazy_select_arch_args = {'avx512': ['-mavx512f'], 'avx2': ['-mavx2']}
     endif
-    if cpp.has_multi_arguments(lazy_select_avx512_args)
-        lazy_select_args += ['-DPANDAS_LAZY_SELECT_AVX512']
+    if cpp.has_multi_arguments(
+        lazy_select_arch_args['avx512'] + lazy_select_arch_args['avx2'],
+    )
+        lazy_select_args += ['-DPANDAS_LAZY_SELECT_X86']
         lazy_select_deps += [xsimd_dep]
-        lazy_select_links += static_library(
-            'lazy_select_avx512',
-            'lazy_select_avx512.cpp',
-            include_directories: [inc_pd],
-            dependencies: [xsimd_dep],
-            cpp_args: strict_c_args + lazy_select_avx512_args,
-        )
+        foreach name, arch_args : lazy_select_arch_args
+            lazy_select_links += static_library(
+                'lazy_select_' + name,
+                'lazy_select_' + name + '.cpp',
+                include_directories: [inc_pd],
+                dependencies: [xsimd_dep],
+                cpp_args: strict_c_args + arch_args,
+            )
+        endforeach
     endif
 endif
 

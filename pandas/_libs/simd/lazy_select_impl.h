@@ -18,26 +18,28 @@ The full license is in the LICENSE file, distributed with this software.
 extern "C" {
 #endif
 
-size_t pandas_lazy_avx512_range_rows_i64(const int64_t *vals, size_t start,
-                                         size_t end, int64_t lo, int64_t hi,
-                                         const uint8_t *codes,
-                                         const uint8_t *table, intptr_t *out);
-size_t pandas_lazy_avx512_range_rows_f64(const double *vals, size_t start,
-                                         size_t end, double lo, double hi,
-                                         int lo_strict, int hi_strict,
-                                         const uint8_t *codes,
-                                         const uint8_t *table, intptr_t *out);
-size_t pandas_lazy_avx512_listed_rows_i64(const int64_t *vals,
-                                          const intptr_t *sel, size_t n,
-                                          int64_t lo, int64_t hi,
-                                          intptr_t *out);
-size_t pandas_lazy_avx512_listed_rows_f64(const double *vals,
-                                          const intptr_t *sel, size_t n,
-                                          double lo, double hi, int lo_strict,
-                                          int hi_strict, intptr_t *out);
-size_t pandas_lazy_avx512_compare_rows_i64(const int64_t *a, const int64_t *b,
-                                           size_t start, size_t end, int op,
-                                           int nat, intptr_t *out, size_t room);
+#define LAZY_SELECT_DECLARE(NAME)                                              \
+  size_t NAME(range_rows_i64)(const int64_t *vals, size_t start, size_t end,   \
+                              int64_t lo, int64_t hi, const uint8_t *codes,    \
+                              const uint8_t *table, intptr_t *out);            \
+  size_t NAME(range_rows_f64)(const double *vals, size_t start, size_t end,    \
+                              double lo, double hi, int lo_strict,             \
+                              int hi_strict, const uint8_t *codes,             \
+                              const uint8_t *table, intptr_t *out);            \
+  size_t NAME(listed_rows_i64)(const int64_t *vals, const intptr_t *sel,       \
+                               size_t n, int64_t lo, int64_t hi,               \
+                               intptr_t *out);                                 \
+  size_t NAME(listed_rows_f64)(const double *vals, const intptr_t *sel,        \
+                               size_t n, double lo, double hi, int lo_strict,  \
+                               int hi_strict, intptr_t *out);                  \
+  size_t NAME(compare_rows_i64)(const int64_t *a, const int64_t *b,            \
+                                size_t start, size_t end, int op, int nat,     \
+                                intptr_t *out, size_t room);
+
+#define LAZY_SELECT_AVX512(fn) pandas_lazy_avx512_##fn
+#define LAZY_SELECT_AVX2(fn) pandas_lazy_avx2_##fn
+LAZY_SELECT_DECLARE(LAZY_SELECT_AVX512)
+LAZY_SELECT_DECLARE(LAZY_SELECT_AVX2)
 
 #ifdef __cplusplus
 }

@@ -420,12 +420,23 @@ NEON on arm64). The lazy engine adds two things in `pandas/_libs/simd/`:
   column-to-column comparisons that write kept row numbers (compare to a
   bit mask, `xsimd::compress` the row numbers; a gather variant for rows
   listed by a selection vector). xsimd supports AVX-512 in full; what
-  is specific to it here is `compress`, which is one native instruction on
-  AVX-512F (also VBMI2 and RVV) and a generic swizzle through a mask table
-  on every other architecture. Only the AVX-512 form is built: that one
-  file is compiled with `-mavx512f` and the baseline file asks
-  `xsimd::available_architectures()` once. An AVX2 or NEON build of the
-  same templates through the generic `compress` is untried. Elsewhere the Cython
+  differs by architecture here is packing the kept rows. On AVX-512F
+  `xsimd::compress` is one instruction. On AVX2 xsimd's generic `compress`
+  (a swizzle through a mask computed per call) is slower than a plain
+  loop, so `store_kept` looks the mask up in a table of the sixteen
+  permutations and does one `permutevar8x32`. One source file per
+  architecture (`lazy_select_avx512.cpp`, `lazy_select_avx2.cpp`, both
+  including `lazy_select_arch.h`) is compiled with that architecture
+  enabled, and the baseline file asks `xsimd::available_architectures()`
+  once: AVX-512F, else AVX2, else the Cython loops. The kernel over rows
+  listed by a selection vector stays a loop on AVX2, whose gather is no
+  faster. `lazy_fused_agg.simd_level(most)` limits the level for tests
+  and A/B runs. 6M rows, one thread, loops / AVX2 / AVX-512 in ms: range
+  of ints 4.5 / 3.0 / 2.4, with a code table 10.1 / 4.8 / 3.6, range of
+  floats 20.1 / 2.8 / 2.1, compare count 6.4 / 4.4 / 3.8, compare rows
+  10.9 / 6.9 / 6.3; the 22 queries at SF-1 430 / 404 / 398 ms. NEON is
+  not built: two 64-bit lanes per vector leave little to gain, and it
+  needs an ARM machine to measure. Elsewhere the Cython
   loops run. The templates sit in an anonymous namespace so the linker
   cannot pick an AVX-512 instance of an inline function for baseline
   code.
