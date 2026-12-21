@@ -68,6 +68,7 @@ from pandas.lazy.physical.join import (
 )
 from pandas.lazy.physical.late import LateColumn, late_source, with_late
 from pandas.lazy.threads import (
+    arrow_use_threads,
     on_engine_thread,
     shared_pool,
     thread_count,
@@ -1852,6 +1853,80 @@ def _sorted_key_having(
     return keys, counts
 
 
+# What acero computes per group for an Arrow value column of a group-by
+# whose other columns are NumPy (text among numbers)
+_ARROW_BY_CODES = {
+    "min": "min",
+    "max": "max",
+    "n_unique": "count_distinct",
+    "nunique": "count_distinct",
+    "count_distinct": "count_distinct",
+    "mean": "mean",
+}
+
+
+def _aggregates_in_arrow(v: object, func: str) -> bool:
+    """Whether aggregate ``func`` of value column ``v`` is acero's to compute
+    on the coded group ids: the min, max or distinct count of Arrow text, or
+    the mean of an Arrow integer column (a text length)."""
+    if func not in _ARROW_BY_CODES or not isinstance(v, (pa.Array, pa.ChunkedArray)):
+        return False
+    t = v.type
+    if pa.types.is_string(t) or pa.types.is_large_string(t):
+        return func != "mean"
+    return func == "mean" and pa.types.is_integer(t)
+
+
+def _arrow_by_codes(
+    codes: np.ndarray,
+    n_groups: int,
+    columns: dict[str, pa.Array | pa.ChunkedArray],
+    agg_specs: list[AggSpec],
+    dropped: bool,
+) -> ArrayDict | None:
+    """The aggregates ``agg_specs`` of Arrow ``columns`` per group code, in
+    code order. ``codes`` are ``0..n_groups-1``, with ``n_groups`` itself for
+    a row that is dropped (``dropped``: there are such rows). None when acero
+    has no kernel for a column."""
+    if not agg_specs:
+        return {}
+    key = fresh_name("__lazy_grp_code__", set(columns))
+    table = pa.table({key: pa.array(codes), **columns})
+    wanted = list(dict.fromkeys((c, _ARROW_BY_CODES[f]) for _, c, f in agg_specs))
+    try:
+        grouped = table.group_by(key, use_threads=arrow_use_threads()).aggregate(
+            [
+                (c, f, pc.CountOptions(mode="only_valid"))
+                if f == "count_distinct"
+                else (c, f)
+                for c, f in wanted
+            ]
+        )
+    except pa.ArrowNotImplementedError:
+        return None
+    found = selection_to_numpy(grouped.column(key))
+    if dropped:
+        keep = found < n_groups
+        if not keep.all():
+            grouped = grouped.filter(pa.array(keep))
+            found = found[keep]
+    if len(found) != n_groups:
+        return None
+    # acero returns the groups in any order: put them in code order
+    order = pa.array(np.argsort(found, kind="stable"))
+    out: ArrayDict = {}
+    for out_name, in_col, func in agg_specs:
+        name = f"{in_col}_{_ARROW_BY_CODES[func]}"
+        arr = grouped.column(name).take(order)
+        if isinstance(arr, pa.ChunkedArray):
+            arr = arr.combine_chunks()
+        if func in _CODED_DISTINCT_AGGS:
+            out[out_name] = selection_to_numpy(arr).astype(np.int64, copy=False)
+        else:
+            out[out_name] = arr
+    return out
+
+
 def _coded_grouped_arrays(
     input_arrays: ArrayDict,
     group_cols: list[str],
@@ -1876,8 +1951,12 @@ def _coded_grouped_arrays(
     values = {}  # columns summed / counted / averaged
     distinct = {}  # columns counted distinct
     extremes = {}  # columns whose min / max is taken
+    in_arrow: dict[str, pa.Array | pa.ChunkedArray] = {}  # see _arrow_by_codes
     for _, in_col, func in agg_specs:
         v = input_arrays.get(in_col)
+        if _aggregates_in_arrow(v, func):
+            in_arrow[in_col] = v
+            continue
         if not isinstance(v, np.ndarray):
             return None
         if func in _CODED_MINMAX_AGGS:
@@ -1892,7 +1971,7 @@ def _coded_grouped_arrays(
             if v.dtype.kind not in "iubf":
                 return None
             values[in_col] = v
-    n = len(next(iter({**values, **distinct, **extremes}.values())))
+    n = len(next(iter({**values, **distinct, **extremes, **in_arrow}.values())))
     if n == 0:
         return None
 
@@ -2014,15 +2093,30 @@ def _coded_grouped_arrays(
 
     minmax: dict[tuple[str, str], np.ndarray] = {}
     for _, in_col, func in agg_specs:
+        if in_col in in_arrow:
+            continue
         if func in _CODED_MINMAX_AGGS and (in_col, func) not in minmax:
             extreme = _grouped_min_max(gid, extremes[in_col], n_groups, func)
             if extreme is None:
                 return None
             minmax[(in_col, func)] = extreme
 
+    from_arrow = _arrow_by_codes(
+        g_all,
+        n_groups,
+        in_arrow,
+        [spec for spec in agg_specs if spec[1] in in_arrow],
+        dropped=not all_valid,
+    )
+    if from_arrow is None:
+        return None
+
     out: ArrayDict = {}
     used: set[int] = set()
     for out_name, in_col, func in agg_specs:
+        if in_col in in_arrow:
+            out[out_name] = from_arrow[out_name]
+            continue
         if func in _CODED_MINMAX_AGGS:
             arr = minmax[(in_col, func)]
         elif func in _CODED_DISTINCT_AGGS:
@@ -2575,7 +2669,7 @@ class PhysicalHashAggregate(PhysicalPlan):
                 if isinstance(value, (pa.Scalar,)):
                     value = value.as_py()
                 if arr_backend == "arrow":
-                    result[output_name] = pa.array([value])
+                    result[output_name] = self._one_arrow_row(output_name, value)
                 else:
                     result[output_name] = np.array([value])
             except NotImplementedError:
@@ -2588,6 +2682,18 @@ class PhysicalHashAggregate(PhysicalPlan):
                 result[output_name] = extract_array(pd.Series([value]))
 
         return result
+
+    def _one_arrow_row(self, output_name: str, value: object) -> pa.Array:
+        """A whole-column aggregate of an Arrow column as one row, in the
+        planned Arrow type where the plan has one (a missing result alone
+        would be Arrow's untyped null)."""
+        planned = self.schema.fields.get(output_name)
+        if planned is not None and planned.arrow_type is not None:
+            try:
+                return pa.array([value], type=planned.arrow_type)
+            except (TypeError, ValueError, OverflowError, pa.ArrowInvalid):
+                pass
+        return pa.array([value])
 
     def _execute_grouped_aggregation(
         self,

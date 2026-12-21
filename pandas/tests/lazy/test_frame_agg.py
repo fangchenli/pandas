@@ -99,3 +99,44 @@ def test_select_of_an_aggregate_still_repeats(frame, mode):
 def test_needs_an_aggregate(frame):
     with pytest.raises(ValueError, match="at least one"):
         frame.lazy().agg()
+
+
+@pytest.mark.parametrize("rows", ["some", "all_missing", "none"])
+def test_nullable_columns_keep_their_storage(rows, mode):
+    # a reduction hands back a scalar; the one-row result is in the planned
+    # masked or Arrow storage in every evaluator, and a sum of nothing is 0
+    frame = pd.DataFrame(
+        {
+            "m": pd.array([1, None, 3], dtype="Int64"),
+            "a": pd.array([1, None, 3], dtype="int64[pyarrow]"),
+            "f": pd.array([1.5, None, 2.5], dtype="Float64"),
+        }
+    )
+    if rows == "all_missing":
+        frame = frame.iloc[[1, 1]]
+    elif rows == "none":
+        frame = frame.iloc[:0]
+    result = (
+        frame.lazy()
+        .agg(
+            col("m").sum().alias("m_sum"),
+            col("a").sum().alias("a_sum"),
+            col("f").sum().alias("f_sum"),
+            col("m").max().alias("m_max"),
+            col("a").mean().alias("a_mean"),
+            col("m").count().alias("m_count"),
+        )
+        .collect(**mode)
+    )
+    some = rows == "some"
+    expected = pd.DataFrame(
+        {
+            "m_sum": pd.array([4 if some else 0], dtype="Int64"),
+            "a_sum": pd.array([4 if some else 0], dtype="int64[pyarrow]"),
+            "f_sum": pd.array([4.0 if some else 0.0], dtype="Float64"),
+            "m_max": pd.array([3 if some else None], dtype="Int64"),
+            "a_mean": pd.array([2.0 if some else None], dtype="double[pyarrow]"),
+            "m_count": pd.array([2 if some else 0], dtype="Int64"),
+        }
+    )
+    tm.assert_frame_equal(result, expected)

@@ -347,6 +347,7 @@ class Optimizer:
             SortLimitToTopK,
         )
         from pandas.lazy.optimize.semijoin import SemiJoinReduction
+        from pandas.lazy.optimize.shifted_sums import ShiftedSumRewrite
 
         join_reorder_enabled = bool(get_option("compute.lazy.join_reorder"))
 
@@ -358,6 +359,8 @@ class Optimizer:
             FilterFusion(),
             PredicatePushdown(),
             AggregatePushdown(),
+            # sum(x + c) for several constants c: one sum and one count
+            ShiftedSumRewrite(),
         ]
         if join_reorder_enabled:
             # After pushdown (relation sizes reflect filters) and before pruning

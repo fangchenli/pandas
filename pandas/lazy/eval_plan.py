@@ -259,11 +259,15 @@ def _evaluate_aggregate(
     if not group_names:
         # Global aggregation (no group-by)
         evaluator = Evaluator(df)
-        result = {}
+        fields = plan.resolve_schema().fields
+        result: dict[str, Any] = {}
         for expr in plan.agg_exprs:
             name = extract_output_name(expr)
             value = evaluator.evaluate(expr._ir)
-            result[name] = [value]  # Wrap scalar in list for DataFrame
+            # one row, in the planned masked or Arrow storage (a reduction
+            # hands back a scalar, which alone would make a NumPy column)
+            column = scalar_column(value, 1, fields.get(name))
+            result[name] = [value] if column is None else column
         import pandas as pd
 
         return pd.DataFrame(result)

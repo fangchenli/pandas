@@ -764,7 +764,7 @@ def _skipna(arr: PyArrowArray) -> PyArrowArray:
 @register_kernel("sum", "arrow")
 def arrow_sum(arr: PyArrowArray) -> float:
     """Sum of array elements."""
-    result = pc.sum(_skipna(arr))
+    result = pc.sum(_skipna(arr), min_count=0)
     return result.as_py()
 
 

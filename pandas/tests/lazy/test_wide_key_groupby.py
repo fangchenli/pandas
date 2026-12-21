@@ -322,3 +322,56 @@ class TestSourceColumns:
             (col("width") + 1).alias("width")
         ).collect(**mode)
         tm.assert_frame_equal(frame, before)
+
+
+class TestTextAggregatesAmongNumbers:
+    """The min, max or distinct count of a text column, or the mean of a
+    text length, in a group-by whose other columns are NumPy."""
+
+    @pytest.mark.parametrize("keys", [["region"], ["user", "region"], ["phrase"]])
+    @pytest.mark.parametrize("text", ["str", "string[pyarrow]"])
+    @pytest.mark.parametrize("missing", [False, True])
+    def test_matches_the_default_evaluator(self, keys, text, missing, mode, threads):
+        frame = _hits(text=text)
+        if missing:
+            frame.loc[::6, "url"] = None
+            frame.loc[frame["region"] == 3, "url"] = None
+        query = (
+            frame.lazy()
+            .filter(col("width") > 100)
+            .group_by(*keys)
+            .agg(
+                col("url").min().alias("first"),
+                col("url").max().alias("last"),
+                col("url").n_unique().alias("urls"),
+                col("url").str.len().mean().alias("length"),
+                col("width").count().alias("n"),
+                col("width").sum().alias("total"),
+            )
+        )
+        result = _sorted(query.collect(**mode), keys)
+        expected = _sorted(query.collect(optimize=False), keys)
+        tm.assert_frame_equal(result, expected)
+
+    def test_stays_in_the_engine(self, threads):
+        frame = _hits()
+        query = (
+            frame.lazy()
+            .group_by("region")
+            .agg(
+                col("url").min().alias("first"),
+                col("url").n_unique().alias("urls"),
+                col("url").str.len().mean().alias("length"),
+                col("width").count().alias("n"),
+            )
+        )
+        result, reasons = _group_by_fallbacks(query, {"use_physical_planner": True})
+        assert reasons == []
+        expected = frame.groupby("region", as_index=False, sort=False).agg(
+            first=("url", "min"), urls=("url", "nunique"), n=("width", "count")
+        )
+        tm.assert_frame_equal(
+            _sorted(result[["region", "first", "urls", "n"]], "region"),
+            _sorted(expected, "region"),
+            check_dtype=False,
+        )
