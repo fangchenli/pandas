@@ -399,6 +399,13 @@ def ismember(
 
     # htable.ismember supports: int8/16/32/64, uint8/16/32/64,
     # float32/64, complex64/128, object
+    if left_arr.dtype != right_arr.dtype and all(
+        arr.dtype.kind in "iufb" for arr in (left_arr, right_arr)
+    ):
+        # as a merge compares them: an int64 key that an outer join gave
+        # missing values is float64
+        common = np.result_type(left_arr, right_arr)
+        left_arr, right_arr = left_arr.astype(common), right_arr.astype(common)
     try:
         return htable.ismember(left_arr, right_arr)
     except TypeError:

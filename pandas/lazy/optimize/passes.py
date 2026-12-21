@@ -488,6 +488,7 @@ class PredicatePushdown(PlanVisitor):
                 columns=input_plan.columns,
                 predicate=_and_predicates(input_plan.predicate, predicate),
                 dtype_backend=input_plan.dtype_backend,
+                pieces=input_plan.pieces,
                 # the file's schema is read once for the source, not again
                 # for each node rewritten from it
                 _parquet_schema=input_plan._parquet_schema,
@@ -791,6 +792,7 @@ class ProjectionPruning(PlanVisitor):
                     predicate=plan.predicate,
                     limit=plan.limit,
                     dtype_backend=plan.dtype_backend,
+                    pieces=plan.pieces,
                     _parquet_schema=plan._parquet_schema,
                 )
             return plan
@@ -920,10 +922,29 @@ class ProjectionPruning(PlanVisitor):
             if any(
                 new is not old for new, old in zip(new_inputs, plan.inputs, strict=True)
             ):
-                return Concat(new_inputs)
+                return Concat(self._same_columns(plan, new_inputs))
             return plan
 
         return plan
+
+    @staticmethod
+    def _same_columns(
+        plan: Concat, inputs: tuple[LogicalPlan, ...]
+    ) -> tuple[LogicalPlan, ...]:
+        """The pruned ``inputs`` of ``plan`` with the columns they all have:
+        one that has to keep a column for itself (a sort's key) may hand on
+        more than the others."""
+        names = [set(source.resolve_schema().names) for source in inputs]
+        common = set.intersection(*names)
+        kept = tuple(
+            Expr(FieldRef(name))
+            for name in plan.resolve_schema().names
+            if name in common
+        )
+        return tuple(
+            source if own == common else Project(source, kept)
+            for source, own in zip(inputs, names, strict=True)
+        )
 
     def _compute_join_required(
         self, join: Join, needed_downstream: set[str]

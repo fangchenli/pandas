@@ -32,6 +32,7 @@ from pandas.lazy.backends import (
 from pandas.lazy.backends.arrow.codes import coded_test_column, column_codes, spread
 from pandas.lazy.backends.convert import (
     array_to_pandas,
+    broadcast_scalar,
     extract_array,
     is_arrow_backed,
     record_fallback,
@@ -94,15 +95,17 @@ def _parallel_ufunc(
     n = len(out)
     n_parts = pool._max_workers
     if n_parts <= 1:
-        return ufunc(*args, out=out)
+        with np.errstate(all="ignore"):
+            return ufunc(*args, out=out)
     step = -(-n // n_parts)
 
     def run(lo: Any) -> None:
         hi = min(lo + step, n)
-        ufunc(
-            *(a[lo:hi] if isinstance(a, np.ndarray) else a for a in args),
-            out=out[lo:hi],
-        )
+        with np.errstate(all="ignore"):  # a pool thread has its own state
+            ufunc(
+                *(a[lo:hi] if isinstance(a, np.ndarray) else a for a in args),
+                out=out[lo:hi],
+            )
 
     list(pool.map(run, range(0, n, step)))
     return out
@@ -573,9 +576,13 @@ class ArrayEvaluator:
 
         elif isinstance(node, Cast):
             result = self.evaluate(node.arg)
-            return self._cast_array(
-                result, node.target_dtype, self._node_dtype(node.arg)
-            )
+            source = self._node_dtype(node.arg)
+            if not isinstance(result, (np.ndarray, pa.Array, pa.ChunkedArray)):
+                # a literal or a whole-column aggregate: a column of it, whose
+                # type is then the wanted one
+                length = len(next(iter(self._arrays.values()), ()))
+                result = broadcast_scalar(result, length, source)
+            return self._cast_array(result, node.target_dtype, source)
 
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")
@@ -1495,7 +1502,9 @@ class ArrayEvaluator:
         try:
             if size >= _PARALLEL_UFUNC_MIN_ROWS:
                 return _parallel_ufunc(ufunc, numpy_args, out)
-            return ufunc(*numpy_args, out=out)
+            # division by zero and overflow give no warning, as in pandas
+            with np.errstate(all="ignore"):
+                return ufunc(*numpy_args, out=out)
         except (TypeError, ValueError):
             # Some edge cases may fail
             return None

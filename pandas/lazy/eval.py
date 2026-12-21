@@ -179,6 +179,11 @@ class Evaluator:
 
         elif isinstance(node, Cast):
             result = self.evaluate(node.arg)
+            if np.ndim(result) == 0:
+                # a literal or a whole-column aggregate
+                from pandas import Series
+
+                result = Series(result, index=self._df.index)
             return result.astype(node.target_dtype)
 
         else:
@@ -288,7 +293,11 @@ class Evaluator:
             shifted: Any = col_series.shift(n if func_name == "lag" else -n)
             return self._shifted(shifted, inner_node, original_dtype)
         if func_name in _WINDOW_CUMULATIVE:
-            return getattr(col_series, _WINDOW_CUMULATIVE[func_name])()
+            # the same rule as the function without ``over()``
+            method = _WINDOW_CUMULATIVE[func_name]
+            if method in ("cummin", "cummax"):
+                return _arrow_bool_extreme(col_series, method)
+            return getattr(_arrow_bool_as_int(col_series), method)()
         if func_name == "cum_mean":
             return _cumulative_mean(col_series)
         raise NotImplementedError(f"Window function not supported: {func_name}")

@@ -1,4 +1,4 @@
-"""Cutting a query into stages for several workers (planning only)."""
+"""Cutting a query into stages for several workers."""
 
 import ast
 import json

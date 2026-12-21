@@ -70,6 +70,7 @@ class Step:
 
     ``role`` is "whole" for the node itself, "partial" for its first half on
     each partition and "merge" for the half that combines those.
+    ``ordered`` is True when something downstream sees the order of its rows.
     ``fallback`` says why a node that could not be split runs on one worker.
     """
 
@@ -78,6 +79,7 @@ class Step:
     placement: Placement
     role: Role = "whole"
     rows: int | None = None
+    ordered: bool = True
     fallback: str | None = None
 
     def describe(self) -> str:
@@ -109,6 +111,8 @@ class Exchange:
     keys: tuple[str, ...] = ()
     with_positions: bool = False
     why: str = ""
+    # for "range", whether each key's largest values go to the first worker
+    descending: tuple[bool, ...] = ()
 
     @property
     def placement(self) -> Placement:
@@ -125,7 +129,9 @@ class Exchange:
     def describe(self) -> str:
         text: str = self.kind
         if self.keys:
-            text += f" by [{', '.join(self.keys)}]"
+            down = self.descending or (False,) * len(self.keys)
+            keys = (k + " desc" * d for k, d in zip(self.keys, down, strict=True))
+            text += f" by [{', '.join(keys)}]"
         if self.why:
             text += f" ({self.why})"
         if self.input.rows is not None and self.kind != "summary":
@@ -281,6 +287,7 @@ class DistributedPlan:
             return {
                 "kind": exchange.kind,
                 "keys": list(exchange.keys),
+                "descending": list(exchange.descending),
                 "with_positions": exchange.with_positions,
                 "why": exchange.why,
                 "estimated_rows": exchange.input.rows,

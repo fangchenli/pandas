@@ -19,6 +19,8 @@ from typing import Any
 
 import numpy as np
 
+from pandas._libs.missing import NA
+from pandas._libs.tslibs import NaT
 from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
@@ -68,7 +70,9 @@ def numpy_multiply(left: np.ndarray, right: np.ndarray | float | int) -> np.ndar
 @register_kernel("divide", "numpy")
 def numpy_divide(left: np.ndarray, right: np.ndarray | float | int) -> np.ndarray:
     """Divide two arrays or array and scalar."""
-    return np.divide(left, right)
+    # by zero without a warning, as eager pandas
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.divide(left, right)
 
 
 @register_kernel("floor_divide", "numpy")
@@ -273,9 +277,36 @@ def numpy_is_not_null(arr: np.ndarray) -> np.ndarray:
     return ~numpy_is_null(arr)
 
 
+def _time_scalar(value: object, kind: str) -> np.datetime64 | np.timedelta64 | None:
+    """A datetime (``kind`` "M") or timedelta ("m") fill value as NumPy's
+    scalar in its own unit; None for NaT or any other value."""
+    to_numpy = getattr(
+        value, "to_datetime64" if kind == "M" else "to_timedelta64", None
+    )
+    scalar = to_numpy() if callable(to_numpy) else value
+    if (
+        isinstance(scalar, (np.datetime64, np.timedelta64))
+        and scalar.dtype.kind == kind
+        and not np.isnat(scalar)
+    ):
+        return scalar
+    return None
+
+
 @register_kernel("fill_null", "numpy")
 def numpy_fill_null(arr: np.ndarray, fill_value: Any) -> np.ndarray:
-    """Fill null values with a scalar or array."""
+    """Fill null values with a scalar or array.
+
+    A datetime or timedelta column whose unit cannot hold the fill value
+    exactly takes the finer unit of the two, as eager does: filling
+    ``datetime64[s]`` with half a second must not drop the half second.
+    """
+    if arr.dtype.kind in "mM" and not isinstance(fill_value, np.ndarray):
+        value = _time_scalar(fill_value, arr.dtype.kind)
+        if value is not None:
+            if value.astype(arr.dtype) != value:
+                arr = arr.astype(np.result_type(arr.dtype, value.dtype))
+            fill_value = value.astype(arr.dtype)
     result = arr.copy()
     mask = numpy_is_null(arr)
     if isinstance(fill_value, np.ndarray):
@@ -303,7 +334,46 @@ def numpy_isin(arr: np.ndarray, *, values: list[Any]) -> np.ndarray:
         Boolean array indicating membership.
     """
     table = _small_int_isin(arr, values)
-    return table if table is not None else np.isin(arr, values)
+    if table is not None:
+        return table
+    exact = _integer_members(arr, values)
+    if exact is not None:
+        return np.isin(arr, exact)
+    return np.isin(arr, values)
+
+
+def _integer_members(arr: np.ndarray, values: object) -> np.ndarray | None:
+    """The numbers among ``values`` that an integer column can hold, as
+    that column's dtype, or None when ``arr`` is not an integer column or a
+    value is not a number.
+
+    ``np.isin`` of int64 against a float compares both as float64, so
+    ``2**53 + 1`` matched ``float(2**53)``. A float equals an integer
+    only when it is integral, so it is turned into that integer exactly;
+    a value the dtype cannot hold, text and a missing value match no row.
+    """
+    if not (
+        isinstance(arr, np.ndarray)
+        and arr.dtype.kind in "iu"
+        and isinstance(values, (list, tuple))
+    ):
+        return None
+    info = np.iinfo(arr.dtype)
+    kept: list[int] = []
+    for v in values:
+        if isinstance(v, (bool, np.bool_, int, np.integer)):
+            iv = int(v)
+        elif isinstance(v, (float, np.floating)):
+            if not np.isfinite(v) or not float(v).is_integer():
+                continue
+            iv = int(v)
+        elif v is None or v is NA or v is NaT or isinstance(v, (str, bytes)):
+            continue
+        else:
+            return None
+        if info.min <= iv <= info.max:
+            kept.append(iv)
+    return np.array(kept, dtype=arr.dtype)
 
 
 _ISIN_TABLE_MIN_ROWS = 4096
@@ -375,23 +445,39 @@ def numpy_sum(arr: np.ndarray) -> Any:
     return np.nansum(arr)
 
 
+def _has_more_than(arr: np.ndarray, n: int) -> bool:
+    """Whether more than ``n`` values are not NaN. The mean, or a spread
+    with ``ddof=n``, of fewer is NaN, which NumPy gives with a warning."""
+    n_missing = np.isnan(arr).sum() if arr.dtype.kind == "f" else 0
+    return len(arr) - n_missing > n
+
+
 @register_kernel("mean", "numpy")
 def numpy_mean(arr: np.ndarray) -> Any:
     """Mean of array elements (ignoring NaN)."""
     if arr.dtype == np.float32:
         # as the sum: float64 accumulation, one rounding
+        if not _has_more_than(arr, 0):
+            return np.float32(np.nan)
         return np.float32(np.nanmean(arr, dtype=np.float64))
     if use_bottleneck() and arr.dtype.kind == "f":
+        if len(arr) == 0:
+            return np.nan
         return bn.nanmean(arr) if _has_nan(arr) else arr.mean()
-    return np.nanmean(arr)
+    return np.nanmean(arr) if _has_more_than(arr, 0) else np.nan
 
 
 def _missing_extreme(arr: np.ndarray) -> Any:
     """The minimum / maximum of no values, as eager pandas gives it: NaT
     for datetimes and timedeltas, else NaN (NumPy raises)."""
     if arr.dtype.kind in "mM":
-        return arr.dtype.type("NaT")
+        return np.array("NaT", dtype=arr.dtype)[()]
     return np.nan
+
+
+def _no_value(arr: np.ndarray) -> object:
+    """The first / last of no values: missing as the column writes it."""
+    return _missing_extreme(arr) if arr.dtype.kind in "iufmM" else None
 
 
 @register_kernel("min", "numpy")
@@ -405,7 +491,7 @@ def numpy_min(arr: np.ndarray) -> Any:
         least = arr.view(np.int64).min()
         if least != np.iinfo(np.int64).min:
             return np.array(least).view(arr.dtype)[()]
-    if arr.dtype.kind == "f":
+    if arr.dtype.kind in "fmM":
         # ``np.nanmin`` without its warning for a column of only NaN, whose
         # minimum is NaN in eager pandas too
         return np.fmin.reduce(arr)
@@ -422,7 +508,7 @@ def numpy_max(arr: np.ndarray) -> Any:
         most = arr.view(np.int64).max()
         if most != np.iinfo(np.int64).min:
             return np.array(most).view(arr.dtype)[()]
-    if arr.dtype.kind == "f":
+    if arr.dtype.kind in "fmM":
         return np.fmax.reduce(arr)
     return np.nanmax(arr)
 
@@ -446,7 +532,11 @@ def numpy_count(arr: np.ndarray) -> int:
 def numpy_std(arr: np.ndarray, *, ddof: int = 1) -> Any:
     """Standard deviation (ignoring NaN)."""
     if use_bottleneck() and arr.dtype.kind == "f":
+        if len(arr) <= ddof:
+            return arr.dtype.type(np.nan)
         return bn.nanstd(arr, ddof=ddof) if _has_nan(arr) else arr.std(ddof=ddof)
+    if not _has_more_than(arr, ddof):
+        return arr.dtype.type(np.nan) if arr.dtype.kind == "f" else np.nan
     return np.nanstd(arr, ddof=ddof)
 
 
@@ -454,7 +544,11 @@ def numpy_std(arr: np.ndarray, *, ddof: int = 1) -> Any:
 def numpy_var(arr: np.ndarray, *, ddof: int = 1) -> Any:
     """Variance (ignoring NaN)."""
     if use_bottleneck() and arr.dtype.kind == "f":
+        if len(arr) <= ddof:
+            return arr.dtype.type(np.nan)
         return bn.nanvar(arr, ddof=ddof) if _has_nan(arr) else arr.var(ddof=ddof)
+    if not _has_more_than(arr, ddof):
+        return arr.dtype.type(np.nan) if arr.dtype.kind == "f" else np.nan
     return np.nanvar(arr, ddof=ddof)
 
 
@@ -533,7 +627,7 @@ def numpy_product(arr: np.ndarray) -> Any:
 def numpy_first(arr: np.ndarray) -> Any:
     """Get first non-null value."""
     if len(arr) == 0:
-        return None
+        return _no_value(arr)
     # Find first non-NaN for numeric, or first non-None for object
     if arr.dtype == object:
         for val in arr:
@@ -543,14 +637,14 @@ def numpy_first(arr: np.ndarray) -> Any:
         for val in arr:
             if not np.isnan(val):
                 return val
-    return None
+    return _no_value(arr)
 
 
 @register_kernel("last", "numpy")
 def numpy_last(arr: np.ndarray) -> Any:
     """Get last non-null value."""
     if len(arr) == 0:
-        return None
+        return _no_value(arr)
     # Find last non-NaN for numeric, or last non-None for object
     if arr.dtype == object:
         for i in range(len(arr) - 1, -1, -1):
@@ -560,7 +654,7 @@ def numpy_last(arr: np.ndarray) -> Any:
         for i in range(len(arr) - 1, -1, -1):
             if not np.isnan(arr[i]):
                 return arr[i]
-    return None
+    return _no_value(arr)
 
 
 # =============================================================================

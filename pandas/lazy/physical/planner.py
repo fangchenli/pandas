@@ -630,6 +630,7 @@ class PhysicalPlanner:
             predicate=node.predicate,
             limit=node.limit,
             dtype_backend=node.dtype_backend,
+            pieces=node.pieces,
         )
 
     def _plan_csv_scan(self, node: CSVSource) -> PhysicalPlan:
@@ -875,8 +876,8 @@ class PhysicalPlanner:
         if not isinstance(plan, (PhysicalFilter, PhysicalProject, PhysicalLimit)):
             return plan
 
-        # Don't fuse tail operations (offset=-1)
-        if isinstance(plan, PhysicalLimit) and plan.offset == -1:
+        # Don't fuse tail operations (offset=-1) or a skip
+        if isinstance(plan, PhysicalLimit) and plan.offset != 0:
             return plan
 
         # Collect the chain of fuseable operations
@@ -885,6 +886,13 @@ class PhysicalPlanner:
         base_input = None
 
         while True:
+            if _has_limit(current) and not _keep_every_row(operations):
+                # the limit counts the rows that reach it, so it has to see
+                # all batches itself: a filter above it would hide rows from
+                # the count, and a row index needs the limit's whole result
+                base_input = current
+                break
+
             if isinstance(current, PhysicalFilter):
                 operations.append(
                     FusedOperation(op_type="filter", predicate=current.predicate)
@@ -897,8 +905,8 @@ class PhysicalPlanner:
                 )
                 current = current.input
 
-            elif isinstance(current, PhysicalLimit) and current.offset != -1:
-                # Only fuse head() operations, not tail()
+            elif isinstance(current, PhysicalLimit) and current.offset == 0:
+                # Only fuse head() operations, not tail() or a skip
                 operations.append(FusedOperation(op_type="limit", limit_n=current.n))
                 current = current.input
 
@@ -972,6 +980,17 @@ class PhysicalPlanner:
         """
         # TODO: Implement backend selection based on expression analysis
         return self.preferred_backend
+
+
+def _has_limit(plan: PhysicalPlan) -> bool:
+    if isinstance(plan, PhysicalFusedPipeline):
+        return any(op.op_type == "limit" for op in plan.operations)
+    return isinstance(plan, PhysicalLimit)
+
+
+def _keep_every_row(operations: list[FusedOperation]) -> bool:
+    """Whether each operation gives a row for a row, on any batch of them."""
+    return all(op.op_type == "project" and op.is_row_wise for op in operations)
 
 
 # =============================================================================

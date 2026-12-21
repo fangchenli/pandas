@@ -530,9 +530,11 @@ def broadcast_scalar(
         and dtype.arrow_type is None
         and dtype.na_semantics == "nan"
         and dtype.numpy_dtype is not None
-        and np.dtype(dtype.numpy_dtype).kind in "biuf"
+        and np.dtype(dtype.numpy_dtype).kind in "biufmM"
     ):
         try:
+            # (a Timestamp's own value: NumPy would read it in microseconds)
+            value = getattr(value, "asm8", value)
             return np.full(length, value, dtype=np.dtype(dtype.numpy_dtype))
         except (TypeError, ValueError, OverflowError):
             pass

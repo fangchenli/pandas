@@ -1,0 +1,125 @@
+"""
+Some row groups of a Parquet source, named one by one.
+
+A scan usually names its data by a path, and every scan of that path reads
+all of it. ``ParquetPieces`` names the files and row groups instead, so that
+a scan can read a part of a source and several scans can read it between
+them. It carries what the whole source decides for each part (the Arrow
+schema, which the first file sets) and what a reader needs to open the files.
+"""
+
+from __future__ import annotations
+
+import glob
+from dataclasses import (
+    dataclass,
+    replace,
+)
+from typing import TYPE_CHECKING
+
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    import pyarrow as pa
+    import pyarrow.fs as pafs
+
+
+@dataclass(frozen=True)
+class FilePiece:
+    """Row groups of one file, and the rows in each of them."""
+
+    file: str
+    row_groups: tuple[int, ...]
+    rows: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class ParquetPieces:
+    """Row groups to read, in reading order.
+
+    Parameters
+    ----------
+    files : tuple of FilePiece
+        A file appears once, with its row groups in ascending order.
+    schema : pyarrow.Schema
+        The schema every file is read as: the whole source's.
+    filesystem : pyarrow.fs.FileSystem
+        Where the files are.
+    """
+
+    files: tuple[FilePiece, ...]
+    schema: pa.Schema
+    filesystem: pafs.FileSystem
+
+    @property
+    def num_rows(self) -> int:
+        return sum(sum(piece.rows) for piece in self.files)
+
+    def dataset(self) -> ds.Dataset:
+        """The row groups as a dataset."""
+        parquet = ds.ParquetFileFormat()
+        fragments = [
+            # not make_fragment(row_groups=...): pyarrow puts those in a set,
+            # which can change their order
+            parquet.make_fragment(piece.file, self.filesystem).subset(
+                row_group_ids=list(piece.row_groups)
+            )
+            for piece in self.files
+        ]
+        return ds.FileSystemDataset(
+            fragments, self.schema, parquet, filesystem=self.filesystem
+        )
+
+    def metadata(self) -> Iterator[tuple[pq.FileMetaData, tuple[int, ...]]]:
+        """Each file's footer, and which of its row groups are read."""
+        for piece in self.files:
+            with pq.ParquetFile(piece.file, filesystem=self.filesystem) as file:
+                yield file.metadata, piece.row_groups
+
+    def split(self, n: int) -> list[ParquetPieces]:
+        """``n`` parts of about equally many rows, each a run of consecutive
+        row groups. A part is empty when there are too few row groups."""
+        total = max(self.num_rows, 1)
+        parts: list[list[FilePiece]] = [[] for _ in range(n)]
+        before = 0
+        for piece in self.files:
+            groups: dict[int, list[tuple[int, int]]] = {}
+            for group, rows in zip(piece.row_groups, piece.rows, strict=True):
+                # the part that the row group's middle row falls in
+                part = min((2 * before + rows) * n // (2 * total), n - 1)
+                groups.setdefault(part, []).append((group, rows))
+                before += rows
+            for part, members in groups.items():
+                ids, counts = zip(*members, strict=True)
+                parts[part].append(FilePiece(piece.file, ids, counts))
+        return [replace(self, files=tuple(part)) for part in parts]
+
+
+def resolve_paths(path: str) -> str | list[str]:
+    """``path``, or the files a glob pattern matches in name order."""
+    if "*" in path and "://" not in path:
+        files = sorted(glob.glob(path))
+        if not files:
+            raise FileNotFoundError(f"No files found matching pattern: {path}")
+        return files
+    return path
+
+
+def find_pieces(path: str) -> ParquetPieces:
+    """Every row group of the Parquet file, directory, glob or URL ``path``,
+    in the order a scan of ``path`` reads them."""
+    dataset = ds.dataset(resolve_paths(path), format="parquet")
+    files = []
+    for fragment in dataset.get_fragments():
+        groups = fragment.row_groups
+        files.append(
+            FilePiece(
+                fragment.path,
+                tuple(group.id for group in groups),
+                tuple(group.num_rows for group in groups),
+            )
+        )
+    return ParquetPieces(tuple(files), dataset.schema, dataset.filesystem)

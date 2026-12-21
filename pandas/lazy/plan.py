@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import weakref
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,10 +23,13 @@ from typing import (
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from pandas import DataFrame
     from pandas.lazy.backends.asof import AsofSpec
     from pandas.lazy.backends.rolling_time import TimeRollingSpec
     from pandas.lazy.optimize.cardinality import ColumnStats
+    from pandas.lazy.parquet_pieces import ParquetPieces
 
 
 import glob
@@ -251,6 +257,25 @@ def _frame_column_stats(df: DataFrame, name: str) -> ColumnStats:
     return stats
 
 
+def _in_native_byte_order(df: DataFrame) -> DataFrame:
+    """``df`` with its NumPy columns of the other byte order (``>i8`` on a
+    little-endian machine) in the machine's own, the same values.
+
+    pandas' take and group-by kernels refuse a big-endian buffer
+    (``ValueError: Big-endian buffer not supported``), so a filter of such a
+    frame failed in the default evaluator. Every evaluator now reads the
+    column in native order. Returns ``df`` itself when nothing changes.
+    """
+    swapped = {
+        name: dtype.newbyteorder("=")
+        for name, dtype in df.dtypes.items()
+        if isinstance(dtype, np.dtype) and not dtype.isnative
+    }
+    if not swapped:
+        return df
+    return df.astype(swapped)
+
+
 @dataclass
 class DataFrameSource(LogicalPlan):
     """Source node wrapping an eager DataFrame.
@@ -292,6 +317,7 @@ class DataFrameSource(LogicalPlan):
                 f"prefix and the name '__lazy_selection__' for internal use; "
                 f"rename these columns before going lazy: {reserved}."
             )
+        self.df = _in_native_byte_order(self.df)
         self._cached_schema = None
         self._stats_cache: dict[str, ColumnStats] = {}
 
@@ -410,6 +436,10 @@ class ParquetSource(LogicalPlan):
     # Storage of the scanned columns, as read_parquet's ``dtype_backend``:
     # None gives eager's default dtypes (NumPy numerics, Arrow-backed str).
     dtype_backend: str | None = None
+    # The row groups to read; None reads all of ``path``. The schema is the
+    # whole source's either way, because a column's type depends on whether
+    # any file has a null in it (``part``).
+    pieces: ParquetPieces | None = None
 
     # Cached schema from Parquet metadata
     _parquet_schema: Schema | None = None
@@ -432,6 +462,11 @@ class ParquetSource(LogicalPlan):
         if self.columns is not None:
             return Schema({c: schema[c] for c in self.columns if c in schema})
         return schema
+
+    def part(self, pieces: ParquetPieces) -> ParquetSource:
+        """This source restricted to some of its row groups."""
+        self.resolve_schema()
+        return replace(self, pieces=pieces)
 
     def _read_parquet_schema(self) -> Schema:
         """Read schema from Parquet file metadata without reading data."""
@@ -468,7 +503,7 @@ class ParquetSource(LogicalPlan):
             import pyarrow.parquet as pq
 
             path = self.path
-            if "*" in path:
+            if self.pieces is None and "*" in path:
                 import glob
 
                 files = glob.glob(path)
@@ -481,7 +516,9 @@ class ParquetSource(LogicalPlan):
                     total += pf.metadata.num_rows
                 return total
 
-            if os.path.isdir(path):
+            if self.pieces is not None:
+                row_count = self.pieces.num_rows
+            elif os.path.isdir(path):
                 # Directory: ParquetFile rejects it; count via the Dataset API.
                 import pyarrow.dataset as ds
 
@@ -520,24 +557,25 @@ class ParquetSource(LogicalPlan):
     def _read_column_statistics(self) -> dict[str, ColumnStats]:
         from pandas.lazy.optimize.cardinality import ColumnStats
 
-        path = self.path
-        if "*" in path:
-            files = glob.glob(path)
+        footers: Iterable[tuple[pq.FileMetaData, Iterable[int]]]
+        if self.pieces is not None:
+            footers = self.pieces.metadata()
         else:
-            files = [path]
-        if not files:
-            return {}
+            files = glob.glob(self.path) if "*" in self.path else [self.path]
+            footers = (
+                (md, range(md.num_row_groups))
+                for md in (pq.ParquetFile(file).metadata for file in files)
+            )
 
         # Per column: running min/max (numeric only), summed null_count, and
         # flags for whether every chunk supplied each statistic.
         acc: dict[str, dict[str, Any]] = {}
         total_rows = 0
         try:
-            for fp in files:
-                md = pq.ParquetFile(fp).metadata
-                total_rows += md.num_rows
-                for rg_i in range(md.num_row_groups):
+            for md, row_groups in footers:
+                for rg_i in row_groups:
                     rg = md.row_group(rg_i)
+                    total_rows += rg.num_rows
                     for j in range(md.num_columns):
                         cc = rg.column(j)
                         st = cc.statistics
@@ -572,6 +610,9 @@ class ParquetSource(LogicalPlan):
 
     def __repr__(self) -> str:
         parts = [f"path={self.path!r}"]
+        if self.pieces is not None:
+            n = sum(len(piece.row_groups) for piece in self.pieces.files)
+            parts.append(f"row_groups={n}")
         if self.columns is not None:
             parts.append(f"columns={list(self.columns)}")
         if self.predicate is not None:
@@ -1111,6 +1152,18 @@ class TopK(LogicalPlan):
 JoinHow: TypeAlias = Literal["inner", "left", "right", "outer", "cross", "semi", "anti"]
 
 
+def join_merged_keys(join: Join) -> tuple[str, ...]:
+    """The join keys that come out as one column: every ``on`` key, and
+    each ``left_on``/``right_on`` pair with one name on both sides."""
+    if join.on is not None:
+        return tuple(join.on)
+    if join.left_on is None or join.right_on is None:
+        return ()
+    return tuple(
+        ln for ln, rn in zip(join.left_on, join.right_on, strict=True) if ln == rn
+    )
+
+
 @dataclass
 class Join(LogicalPlan):
     """Join two DataFrames."""
@@ -1144,10 +1197,11 @@ class Join(LogicalPlan):
         right_set = set(right_names)
         columns: dict[str, LazyDtype] = {}
 
-        # Only an ``on`` join collapses a key to a single output column. With
-        # ``left_on``/``right_on`` both key columns are kept and are suffixed
-        # like any other overlap (matching pandas.merge).
-        merged_keys = set(self.on) if self.on is not None else set()
+        # An ``on`` key collapses to a single output column, and so does a
+        # ``left_on``/``right_on`` pair with the same name on both sides
+        # (pandas.merge). Other ``left_on``/``right_on`` keys are both kept
+        # and suffixed like any other overlap.
+        merged_keys = set(join_merged_keys(self))
 
         # pandas suffixes every column present on both sides except the
         # collapsed ``on`` keys. Deriving the overlap from the real column

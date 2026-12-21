@@ -743,3 +743,42 @@ def test_every_engine_pool_carries_context():
     assert offenders == []
     for a, b in itertools.pairwise([LazyPool, ThreadPoolExecutor]):
         assert issubclass(a, b)
+
+
+# ---------------------------------------------------------------------------
+# A group-by over a join sees the join's row order
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("n_right", [60, 5_000])
+@pytest.mark.parametrize("optimize", [True, False])
+@pytest.mark.parametrize("sort", [None, "k", "m"])
+def test_group_by_over_join_with_small_left(n_right, optimize, sort):
+    # a string group key and a left side under a quarter of the right: the
+    # fused join-aggregate builds on the left and probes with the right
+    rng = np.random.default_rng(4)
+    left = pd.DataFrame({"k": [5, 1, 0, 6, 2, 3, 1], "v": np.arange(7.0)})
+    right = pd.DataFrame(
+        {
+            "k": rng.integers(0, 12, n_right),
+            "g": pd.array(rng.choice(["a", "b", "c"], n_right), dtype="str"),
+            "x": np.arange(n_right),
+        }
+    )
+    query = (
+        left.lazy()
+        .join(right.lazy(), on="k")
+        .group_by("g", "k")
+        .agg(col("x").first().alias("f"), col("v").max().alias("m"))
+    )
+    expected = (
+        left.merge(right, on="k")
+        .groupby(["g", "k"], sort=False)
+        .agg(f=("x", "first"), m=("v", "max"))
+        .reset_index()
+    )
+    if sort is not None:
+        query = query.sort(sort)
+        expected = expected.sort_values(sort, kind="stable", ignore_index=True)
+    result = query.collect(use_physical_planner=True, optimize=optimize)
+    tm.assert_frame_equal(result, expected)
