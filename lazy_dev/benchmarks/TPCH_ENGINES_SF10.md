@@ -435,3 +435,75 @@ Behind DuckDB at 16 threads now: q2 90 / 18, q3 104 / 67, q5 88 / 66,
 q4 79 / 62, q15 60 / 34, q21 162 / 139, q22 53 / 40, q11 23 / 11. What q21
 still maps per run is mostly the 38M kept rows of the late-lineitem
 filter (300 MB of row positions).
+
+## One kernel call per morsel (`5fc1fdb002`)
+
+A morsel of a join-tree pipeline made a kernel call per filter and per
+probe, with the interpreter in between (pick buffers, carry the earlier
+probes' build rows, count). `lm.MorselProgram` runs all of it, and TPC-H
+q5's comparison of two joined columns, under one release of the GIL;
+`MorselProgram.results` copies the survivors out in one more. Switch:
+`jointree._COMPILED_MORSELS`. All 44 join pipelines of the 22 queries run
+this way.
+
+Machine: 16 vCPU (cpu5m), hugepage advice off. Lazy pandas alone, a call
+per step against one call, interleaved, best of 7, ms, default morsel
+size (1,048,576 rows at 16 threads, 524,288 at 8):
+
+| | 16 threads steps | one call | 8 threads steps | one call |
+|---|---:|---:|---:|---:|
+| q3 | 110.8 | 121.2 | 143.2 | 147.8 |
+| q4 | 95.3 | 86.1 | 100.8 | 102.7 |
+| q5 | 97.9 | 93.1 | 93.3 | 95.9 |
+| q7 | 74.3 | 76.0 | 69.9 | 69.0 |
+| q8 | 45.4 | 49.6 | 43.4 | 39.3 |
+| q9 | 160.2 | 152.3 | 139.6 | 136.0 |
+| q10 | 104.1 | 95.1 | 100.5 | 98.6 |
+| q12 | 77.1 | 80.2 | 88.6 | 71.6 |
+| q18 | 119.7 | 110.0 | 159.5 | 155.4 |
+| q21 | 138.6 | 149.0 | 135.1 | 139.7 |
+| 13 join queries | 1125.7 | 1119.6 | 1199.4 | 1182.0 |
+
+At the default morsel sizes the change is inside this host's noise (a
+query moves 5-10% between runs). The large morsels chosen in the
+thread-scaling round had already made the per-morsel interpreter work
+rare: a 60M-row table is 57 morsels at 16 threads.
+
+Where it shows is the morsel size. Best of 5, ms, by morsel rows (65,536 /
+131,072 / 262,144 / 524,288 / 1,048,576), 16 threads:
+
+| | steps | one call |
+|---|---|---|
+| q3 | 151 / 113 / 95 / 91 / 88 | 114 / 92 / 86 / 87 / 92 |
+| q5 | 257 / 106 / 123 / 135 / 126 | 137 / 108 / 110 / 77 / 79 |
+| q7 | 185 / 66 / 72 / 67 / 79 | 115 / 73 / 74 / 64 / 69 |
+| q8 | 114 / 48 / 48 / 64 / 58 | 92 / 42 / 43 / 44 / 46 |
+| q9 | 489 / 149 / 181 / 172 / 169 | 286 / 144 / 177 / 153 / 144 |
+| q10 | 220 / 134 / 129 / 139 / 139 | 203 / 126 / 148 / 125 / 112 |
+| q21 | 152 / 137 / 142 / 134 / 140 | 144 / 121 / 123 / 121 / 125 |
+
+Small morsels cost far less than they did (q9 at 65K rows 489 -> 286 ms,
+q5 257 -> 137), and q5 and q21 are faster at most sizes, but 65K-row
+morsels still lose to 131K and up: what is left per morsel is the
+scheduler's hand-off, the projection batches and the sink, not the
+probes. The default sizes stay as they are.
+
+At SF-1 on 4 threads (131K-row morsels, 46 per pass over lineitem) the
+same A/B gives q5 36.2 -> 29.6 ms, q18 28.8 -> 26.2, q7 23.0 -> 21.3 and
+the rest within noise.
+
+### Four engines at `5fc1fdb002` (best of 3, 22/22 valid)
+
+| engine | 8 threads total | geomean | 16 threads total | geomean |
+|---|---:|---:|---:|---:|
+| lazy pandas | 1776.2 | 68.2 | 1691.0 | 66.7 |
+| Polars | 3645.4 | 100.8 | 3373.7 | 91.5 |
+| DuckDB | 2068.2 | 74.2 | 1617.4 | 59.3 |
+| GooseDB | 4675.7 | 145.6 | 3613.8 | 117.1 |
+
+(A different host from the sections above, so compare engines within the
+table, not totals across sections.) q2 is the query that moved since the
+last table: 90 ms against DuckDB's 18 before, now 22.9 / 18.5 at 16
+threads and 18.0 / 21.3 at 8, from the key filter that goes under its
+join chain (`0667952c16`). Behind DuckDB at 16 threads: q3 126 / 59, q4
+101 / 58, q5 99 / 66, q15 68 / 30, q22 60 / 36, q11 23 / 12, q20 64 / 50.
