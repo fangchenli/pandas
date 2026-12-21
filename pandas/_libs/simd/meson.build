@@ -43,7 +43,8 @@ moments_simd_dep = declare_dependency(
 # x86-64 CPU has; these kernels want AVX-512F (compare to a bit mask, then
 # one instruction packs the kept rows) or AVX2 (the same, packing through a
 # table of permutations), so one file per architecture is compiled with it
-# enabled and lazy_select.cpp asks the CPU at run time which to use.
+# enabled and lazy_select.cpp asks the CPU at run time which to use. On
+# AArch64 the NEON build of the same kernels is the baseline.
 cpp = meson.get_compiler('cpp')
 lazy_select_args = []
 lazy_select_links = []
@@ -69,6 +70,15 @@ if host_cpu == 'x86_64'
             )
         endforeach
     endif
+elif host_cpu == 'aarch64'
+    lazy_select_args += ['-DPANDAS_LAZY_SELECT_NEON']
+    lazy_select_links += static_library(
+        'lazy_select_neon',
+        'lazy_select_neon.cpp',
+        include_directories: [inc_pd],
+        dependencies: [xsimd_dep],
+        cpp_args: strict_c_args,
+    )
 endif
 
 lazy_select_lib = static_library(

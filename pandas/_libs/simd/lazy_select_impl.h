@@ -40,6 +40,8 @@ extern "C" {
 #define LAZY_SELECT_AVX2(fn) pandas_lazy_avx2_##fn
 LAZY_SELECT_DECLARE(LAZY_SELECT_AVX512)
 LAZY_SELECT_DECLARE(LAZY_SELECT_AVX2)
+#define LAZY_SELECT_NEON(fn) pandas_lazy_neon_##fn
+LAZY_SELECT_DECLARE(LAZY_SELECT_NEON)
 
 #ifdef __cplusplus
 }

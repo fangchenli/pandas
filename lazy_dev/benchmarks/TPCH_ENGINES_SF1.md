@@ -498,7 +498,10 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
   3.6, double range 20.1 / 2.8 / 2.1, compare count 6.4 / 4.4 / 3.8,
   compare rows 10.9 / 6.9 / 6.3; 22 queries 430 / 404 / 398 ms.
   `lazy_fused_agg.simd_level(most)` limits the level for A/B and tests.
-  On ARM the Cython loops run as before (NEON not built or measured).
+  A NEON build followed (`lazy_select_neon.cpp`, eight rows a step with
+  a 256-entry table of kept offsets): on an Apple M-series core range
+  scans go 3.8 -> 2.1 ms for 6M rows; comparisons of two columns keep
+  their loops there. Queries on ARM are not measured.
   `lazy_fused_agg.use_simd(False)` switches to them for A/B and tests.
   One thread, 6M rows, warm: range 5.5 -> 2.7 ms, range + code 11.2 ->
   4.6, double range 15.3 -> 2.5, compare count 11.6 -> 4.2, compare rows

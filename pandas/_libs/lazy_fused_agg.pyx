@@ -33,6 +33,7 @@ cnp.import_array()
 cdef extern from "pandas/lazy_select.h":
     int pandas_lazy_select_simd() noexcept nogil
     int pandas_lazy_select_limit(int most) noexcept nogil
+    int pandas_lazy_select_compares() noexcept nogil
     size_t pandas_lazy_range_rows_i64(
         const cnp.int64_t* vals, size_t start, size_t end,
         cnp.int64_t lo, cnp.int64_t hi, cnp.intp_t* out,
@@ -60,6 +61,9 @@ cdef extern from "pandas/lazy_select.h":
 # implementation (pandas/_libs/simd/lazy_select.cpp, chosen for this CPU at
 # run time) or run their portable loops.
 cdef bint _simd = pandas_lazy_select_simd() != 0
+# The same for the kernels that compare two columns, which not every
+# vector implementation speeds up.
+cdef bint _simd_compare = pandas_lazy_select_compares() != 0
 
 
 def simd_available():
@@ -69,16 +73,17 @@ def simd_available():
 
 def simd_level(most=None):
     """The vector implementation of the selection kernels on this CPU: 2 for
-    AVX-512F, 1 for AVX2, 0 for none. With an argument, use at most that
+    AVX-512F, 1 for AVX2 or NEON, 0 for none. With an argument, use at most that
     level from now on (for tests and A/B runs) and return the level that
     was in use; a level the CPU lacks is never used."""
-    global _simd
+    global _simd, _simd_compare
     cdef int before = pandas_lazy_select_simd()
     if most is not None:
         from pandas._libs import lazy_morsel
 
         pandas_lazy_select_limit(most)
         _simd = pandas_lazy_select_simd() != 0
+        _simd_compare = pandas_lazy_select_compares() != 0
         lazy_morsel._limit_simd(most)
     return before
 
@@ -86,12 +91,13 @@ def simd_level(most=None):
 def use_simd(enable=None):
     """Are the vector selection kernels in use? With an argument, switch
     them (on only where available) and return the previous setting."""
-    global _simd
+    global _simd, _simd_compare
     cdef bint before = _simd
     if enable is not None:
         from pandas._libs import lazy_morsel
 
         _simd = bool(enable) and pandas_lazy_select_simd() != 0
+        _simd_compare = _simd and pandas_lazy_select_compares() != 0
         lazy_morsel._set_simd(_simd)
     return before
 
@@ -793,7 +799,7 @@ def compare_count_i8(
     cdef Py_ssize_t c, i, m, k = 0
     if b.shape[0] != a.shape[0] or start < 0 or end > a.shape[0]:
         raise ValueError("columns and bounds must agree")
-    if _simd and start < end:
+    if _simd_compare and start < end:
         with nogil:
             k = pandas_lazy_compare_rows_i64(
             &a[0], &b[0], start, end, op, nat, NULL, 0
@@ -879,7 +885,7 @@ def compare_rows_i8(
     cdef size_t found
     if b.shape[0] != a.shape[0] or start < 0 or end > a.shape[0]:
         raise ValueError("columns and bounds must agree")
-    if _simd and start < end and 0 <= at < out.shape[0]:
+    if _simd_compare and start < end and 0 <= at < out.shape[0]:
         with nogil:
             found = pandas_lazy_compare_rows_i64(
                 &a[0], &b[0], start, end, op, nat, &out[at], out.shape[0] - at

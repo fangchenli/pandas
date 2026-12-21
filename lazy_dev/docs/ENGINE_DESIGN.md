@@ -416,7 +416,7 @@ does per row was the remaining lever. pandas already vendors xsimd for
 its moments kernels, compiled for one fixed baseline (SSE2 on x86-64,
 NEON on arm64). The lazy engine adds two things in `pandas/_libs/simd/`:
 
-- `lazy_select.cpp` + `lazy_select_avx512.cpp`: range tests and
+- `lazy_select.cpp` + one file per architecture: range tests and
   column-to-column comparisons that write kept row numbers (compare to a
   bit mask, `xsimd::compress` the row numbers; a gather variant for rows
   listed by a selection vector). xsimd supports AVX-512 in full; what
@@ -434,10 +434,23 @@ NEON on arm64). The lazy engine adds two things in `pandas/_libs/simd/`:
   and A/B runs. 6M rows, one thread, loops / AVX2 / AVX-512 in ms: range
   of ints 4.5 / 3.0 / 2.4, with a code table 10.1 / 4.8 / 3.6, range of
   floats 20.1 / 2.8 / 2.1, compare count 6.4 / 4.4 / 3.8, compare rows
-  10.9 / 6.9 / 6.3; the 22 queries at SF-1 430 / 404 / 398 ms. NEON is
-  not built: two 64-bit lanes per vector leave little to gain, and it
-  needs an ARM machine to measure. Elsewhere the Cython
-  loops run. The templates sit in an anonymous namespace so the linker
+  10.9 / 6.9 / 6.3; the 22 queries at SF-1 430 / 404 / 398 ms.
+  On AArch64 `lazy_select_neon.cpp` builds the same templates for NEON,
+  which every such CPU has (no flag, no check at run time; level 1). A
+  NEON vector holds two rows, and on an Apple M-series core the plain
+  loop is already as fast as a step of two, while xsimd's generic
+  `compress` is three to twelve times slower than the loop. So the NEON
+  step is eight rows (`step_of`): four tests narrowed to one byte of
+  bits (`step_bits`), then the kept rows' offsets from a 256-entry table,
+  widened and added to the step's first row (`store_step`). Measured in
+  a Linux VM on an Apple M-series Mac, gcc 11, 6M rows, loop / NEON in
+  ms: range of ints 3.8 / 2.1, with a code table 3.6 / 3.1, range of
+  floats 3.8 / 2.1. Comparing two columns gains nothing there (count
+  2.3 / 2.3, rows 2.6 / 3.8), so `pandas_lazy_select_compares()` is 0 on
+  NEON and those callers keep their loops, as does the kernel over
+  listed rows. The NEON kernels were checked on that machine against
+  plain loops (137 thousand random cases); the query-level effect on ARM
+  is not measured. Elsewhere the Cython loops run. The templates sit in an anonymous namespace so the linker
   cannot pick an AVX-512 instance of an inline function for baseline
   code.
 - `lazy_strfind.cpp`: the literal search behind `str.contains`, over a

@@ -19,9 +19,10 @@ extern "C" {
 /// Selection kernels of the lazy engine with a vector implementation picked
 /// at run time. `pandas_lazy_select_simd` says which one this CPU gets:
 /// 2 for AVX-512F (a compare leaves a bit mask and one instruction packs the
-/// kept row numbers), 1 for AVX2 (the same with a table of permutations),
-/// 0 for none; with 0 the other functions must not be called and the
-/// callers keep their portable loops.
+/// kept row numbers), 1 for AVX2 (the same with a table of permutations) or
+/// NEON (eight rows a step, their offsets from a table), 0 for none; with 0 the
+/// other functions must not be called and the callers keep their portable
+/// loops.
 int pandas_lazy_select_simd(void);
 
 /// Use at most this level from now on (for tests and A/B runs; a level the
@@ -68,6 +69,10 @@ size_t pandas_lazy_listed_rows_f64(const double *vals, const intptr_t *sel,
 size_t pandas_lazy_compare_rows_i64(const int64_t *a, const int64_t *b,
                                     size_t start, size_t end, int op, int nat,
                                     intptr_t *out, size_t room);
+
+/// Is the kernel above faster than a loop at the level in use? (Not on
+/// NEON, where it must not be called.)
+int pandas_lazy_select_compares(void);
 
 /// Sort `n` (key, position) pairs, laid out one after the other in
 /// `pairs`, by key and then by position.

@@ -25,22 +25,45 @@ void pandas_lazy_sort_key_pos(int64_t *pairs, size_t n) {
   });
 }
 
-#ifdef PANDAS_LAZY_SELECT_X86
+#if defined(PANDAS_LAZY_SELECT_X86) || defined(PANDAS_LAZY_SELECT_NEON)
 #include "lazy_select_impl.h"
+
+// Levels: 2 is AVX-512F, 1 is AVX2 or NEON, 0 is neither. LAZY_SELECT_PICK
+// calls a kernel of the current level (never 0: callers ask first), and
+// LAZY_SELECT_LISTED one that tests listed rows, where a level has it.
+#ifdef PANDAS_LAZY_SELECT_X86
 #include "xsimd/xsimd.hpp" // IWYU pragma: keep
 
-namespace {
+#define LAZY_SELECT_PICK(fn, ...)                                              \
+  (level == 2 ? pandas_lazy_avx512_##fn(__VA_ARGS__)                           \
+              : pandas_lazy_avx2_##fn(__VA_ARGS__))
+#define LAZY_SELECT_LISTED(fn, ...)                                            \
+  if (level == 2) {                                                            \
+    return pandas_lazy_avx512_##fn(__VA_ARGS__);                               \
+  }
 
-// 2: AVX-512F, 1: AVX2, 0: neither
+namespace {
 int detect() {
   const auto cpu = xsimd::available_architectures();
   return cpu.avx512f ? 2 : cpu.avx2 ? 1 : 0;
 }
+} // namespace
+#else
+// every AArch64 CPU has NEON
+#define LAZY_SELECT_PICK(fn, ...) pandas_lazy_neon_##fn(__VA_ARGS__)
+#define LAZY_SELECT_LISTED(fn, ...)
+
+namespace {
+int detect() { return 1; }
+} // namespace
+#endif
+
+namespace {
 
 int level = detect();
 
-// The portable loop, for the one kernel AVX2 does not speed up: its gather
-// is no faster than loading the listed rows one by one.
+// The portable loop, for the one kernel AVX2 and NEON do not speed up: a
+// gather there is no faster than loading the listed rows one by one.
 template <class T, class Keep>
 size_t listed_rows(const T *vals, const intptr_t *sel, size_t n, intptr_t *out,
                    Keep keep) {
@@ -56,11 +79,16 @@ size_t listed_rows(const T *vals, const intptr_t *sel, size_t n, intptr_t *out,
 
 } // namespace
 
-#define LAZY_SELECT_PICK(fn, ...)                                              \
-  (level == 2 ? pandas_lazy_avx512_##fn(__VA_ARGS__)                           \
-              : pandas_lazy_avx2_##fn(__VA_ARGS__))
-
 int pandas_lazy_select_simd(void) { return level; }
+
+int pandas_lazy_select_compares(void) {
+#ifdef PANDAS_LAZY_SELECT_X86
+  return level != 0;
+#else
+  // a loop over single rows is faster on the cores that have NEON
+  return 0;
+#endif
+}
 
 int pandas_lazy_select_limit(int most) {
   const int found = detect();
@@ -101,9 +129,7 @@ size_t pandas_lazy_range_code_rows_f64(const double *vals, size_t start,
 size_t pandas_lazy_listed_rows_i64(const int64_t *vals, const intptr_t *sel,
                                    size_t n, int64_t lo, int64_t hi,
                                    intptr_t *out) {
-  if (level == 2) {
-    return pandas_lazy_avx512_listed_rows_i64(vals, sel, n, lo, hi, out);
-  }
+  LAZY_SELECT_LISTED(listed_rows_i64, vals, sel, n, lo, hi, out)
   return listed_rows(vals, sel, n, out,
                      [=](int64_t v) { return v >= lo && v <= hi; });
 }
@@ -112,10 +138,8 @@ size_t pandas_lazy_listed_rows_f64(const double *vals, const intptr_t *sel,
                                    size_t n, double lo, double hi,
                                    int lo_strict, int hi_strict,
                                    intptr_t *out) {
-  if (level == 2) {
-    return pandas_lazy_avx512_listed_rows_f64(vals, sel, n, lo, hi, lo_strict,
-                                              hi_strict, out);
-  }
+  LAZY_SELECT_LISTED(listed_rows_f64, vals, sel, n, lo, hi, lo_strict,
+                     hi_strict, out)
   // comparisons with NaN are false, so NaN is never kept
   return listed_rows(vals, sel, n, out, [=](double v) {
     return (lo_strict ? v > lo : v >= lo) && (hi_strict ? v < hi : v <= hi);
@@ -135,6 +159,8 @@ size_t pandas_lazy_compare_rows_i64(const int64_t *a, const int64_t *b,
 // here.
 
 int pandas_lazy_select_simd(void) { return 0; }
+
+int pandas_lazy_select_compares(void) { return 0; }
 
 int pandas_lazy_select_limit(int) { return 0; }
 

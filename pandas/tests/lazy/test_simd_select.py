@@ -20,13 +20,14 @@ OPS = [
     operator.ne,
 ]
 # around one vector (8 rows), one chunk (4096 rows), and neither
-SIZES = [0, 1, 7, 8, 9, 63, 4095, 4096, 4097, 9001]
+SIZES = [0, 1, 7, 8, 9, 15, 16, 17, 63, 4095, 4096, 4097, 9001]
 
 
-@pytest.fixture(params=[2, 1, 0], ids=["avx512", "avx2", "portable"])
+@pytest.fixture(params=[2, 1, 0], ids=["avx512", "avx2-or-neon", "portable"])
 def simd(request):
     """Every implementation of the kernels this CPU has: AVX-512F, AVX2
-    (also run on an AVX-512 machine, by limiting the level) and the loops."""
+    (also run on an AVX-512 machine, by limiting the level) or NEON, and
+    the loops."""
     level = request.param
     if level > kernels.simd_level():
         pytest.skip("this CPU has no such vector implementation")
