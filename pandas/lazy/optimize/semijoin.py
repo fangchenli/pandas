@@ -13,6 +13,14 @@ same matching rows in the same order. The other side's subplan becomes
 shared by the join and the semi-join (executed once through the planner's
 shared-subplan cache).
 
+When the grouped input is itself a chain of inner joins, the filter goes
+further down, onto the table the key column comes from, so the chain joins
+only rows of surviving groups: TPC-H q2 takes the cheapest European supplier
+of each part (partsupp joined to supplier, nation and region, 160k rows in
+118k groups) and joins that to the ~500 brass parts of one size. If the
+same chain is also joined to the reducing side directly, that use reads the
+filtered chain too, so the chain still runs once.
+
 Only plain integer keys qualify: pd.merge matches missing keys to each other
 and a semi-join need not, and integers have none.
 """
@@ -48,6 +56,8 @@ _MIN_ROWS = 100_000
 # ... and only by a side that keeps at most this share of its table's keys:
 # q21's "status F" orders (half of them) cost more to test than they save.
 _MAX_KEPT = 0.15
+# Filter the key's table under a grouped join chain (off: only above it).
+_THROUGH_JOINS = True
 
 
 def _key_sources(
@@ -132,7 +142,11 @@ def _field(e: Expr) -> tuple[str, str] | None:
     return (out or ir.name, ir.name)
 
 
-def _reduce(plan: LogicalPlan, keys: dict[str, Project]) -> LogicalPlan | None:
+def _reduce(
+    plan: LogicalPlan,
+    keys: dict[str, Project],
+    pushed: list[tuple[LogicalPlan, LogicalPlan, str, Project]],
+) -> LogicalPlan | None:
     """Push ``key in other-side`` filters down to a grouped input.
 
     ``keys`` maps a column of ``plan`` to the (single-column) plan holding the
@@ -140,7 +154,7 @@ def _reduce(plan: LogicalPlan, keys: dict[str, Project]) -> LogicalPlan | None:
     or distinct is reached through projections and filters.
     """
     if isinstance(plan, Filter):
-        inner = _reduce(plan.input, keys)
+        inner = _reduce(plan.input, keys, pushed)
         return None if inner is None else Filter(inner, plan.predicate)
     if isinstance(plan, Project):
         down: dict[str, Project] = {}
@@ -150,7 +164,7 @@ def _reduce(plan: LogicalPlan, keys: dict[str, Project]) -> LogicalPlan | None:
                 down[f[1]] = keys[f[0]]
         if not down:
             return None
-        inner = _reduce(plan.input, down)
+        inner = _reduce(plan.input, down, pushed)
         return None if inner is None else Project(inner, plan.exprs)
     if isinstance(plan, Aggregate):
         down = {}
@@ -168,6 +182,17 @@ def _reduce(plan: LogicalPlan, keys: dict[str, Project]) -> LogicalPlan | None:
         return None
     if not down:
         return None
+    if _THROUGH_JOINS and not _is_table(target):
+        # a join chain: filter the table the key comes from, under the joins
+        for name, other in down.items():
+            path: list[tuple[LogicalPlan, LogicalPlan, str]] = []
+            reduced = _push_through_joins(target, name, other, path)
+            if reduced is None:
+                continue
+            pushed.extend((old, new, c, other) for old, new, c in path)
+            if isinstance(plan, Aggregate):
+                return Aggregate(reduced, plan.group_by, plan.agg_exprs)
+            return Distinct(reduced, plan.subset)
     rows = target.estimate_row_count() or 0
     if rows < _MIN_ROWS:
         return None
@@ -183,30 +208,47 @@ def _reduce(plan: LogicalPlan, keys: dict[str, Project]) -> LogicalPlan | None:
     if best is None:
         return None
     name, other, _ = best
-    src = other.resolve_schema().names[0]
-    # Filters go above the semi-join: it is the cheaper test (a bitmap
-    # lookup) and usually the more selective, so the filters then see few
-    # rows (q4's date comparison, q20's date range).
-    # Filters (and plain column selections) go above the semi-join: it is
-    # the cheaper test (a bitmap lookup) and usually the more selective, so
-    # the filters then see few rows (q4's date comparison, q20's range).
-    layers: list[Filter | Project] = []
-    base = target
-    while isinstance(base, Filter) or (
-        isinstance(base, Project)
-        and all(isinstance(e._ir, FieldRef) and e._ir.name != "*" for e in base.exprs)
-    ):
-        layers.append(base)
-        base = base.input
-    # the semi-join hands on every input column: keep only the ones read
-    # above it, or it gathers all of them
-    names = base.resolve_schema().names
     needed: set[str] = {name}
     if isinstance(plan, Aggregate):
         for e in (*plan.group_by, *plan.agg_exprs):
             needed |= get_referenced_columns(e)
     else:
         needed |= set(target.resolve_schema().names)
+    reduced = _semi_below_filters(target, name, other, needed)
+    if reduced is None:
+        return None
+    if isinstance(plan, Aggregate):
+        return Aggregate(reduced, plan.group_by, plan.agg_exprs)
+    return Distinct(reduced, plan.subset)
+
+
+def _is_selection(plan: LogicalPlan) -> bool:
+    """A projection of plain columns (no computed or renamed-star entry)."""
+    return isinstance(plan, Project) and all(
+        isinstance(e._ir, FieldRef) and e._ir.name != "*" for e in plan.exprs
+    )
+
+
+def _semi_below_filters(
+    target: LogicalPlan, name: str, other: Project, needed: set[str]
+) -> LogicalPlan | None:
+    """``target`` with its rows semi-joined to ``other`` on ``name``, the
+    semi-join placed under ``target``'s filters and column selections.
+
+    The semi-join is the cheaper test (a bitmap lookup) and usually the
+    more selective, so the filters then see few rows (q4's date comparison,
+    q20's date range). ``needed`` names the columns read above ``target``.
+    """
+    src = other.resolve_schema().names[0]
+    layers: list[Filter | Project] = []
+    base = target
+    while isinstance(base, Filter) or _is_selection(base):
+        layers.append(base)  # type: ignore[arg-type]
+        base = base.input  # type: ignore[attr-defined]
+    # the semi-join hands on every input column: keep only the ones read
+    # above it, or it gathers all of them
+    names = base.resolve_schema().names
+    needed = set(needed)
     for layer in layers:
         if isinstance(layer, Filter):
             needed |= get_referenced_columns(layer.predicate)
@@ -225,9 +267,154 @@ def _reduce(plan: LogicalPlan, keys: dict[str, Project]) -> LogicalPlan | None:
             reduced = Filter(reduced, layer.predicate)
         else:
             reduced = Project(reduced, layer.exprs)
-    if isinstance(plan, Aggregate):
-        return Aggregate(reduced, plan.group_by, plan.agg_exprs)
-    return Distinct(reduced, plan.subset)
+    return reduced
+
+
+def _is_table(plan: LogicalPlan) -> bool:
+    """Filters and column selections over one source."""
+    while isinstance(plan, Filter) or _is_selection(plan):
+        plan = plan.input  # type: ignore[attr-defined]
+    return isinstance(plan, DataFrameSource)
+
+
+def _push_through_joins(
+    plan: LogicalPlan,
+    name: str,
+    other: Project,
+    replaced: list[tuple[LogicalPlan, LogicalPlan, str]],
+) -> LogicalPlan | None:
+    """Semi-join the table that column ``name`` of an inner-join chain comes
+    from to ``other``, or None when that table is small or not reached.
+
+    A filter on one side's column commutes with an inner join, and filtered
+    rows keep their relative order, so the chain yields exactly its rows
+    whose ``name`` is in ``other``, in the same order. ``replaced`` collects
+    (node, rewritten node, the key's name in it) for every node on the way
+    down.
+    """
+    new: LogicalPlan | None
+    if _is_table(plan):
+        rows = plan.estimate_row_count() or 0
+        other_rows = other.estimate_row_count()
+        if (
+            rows < _MIN_ROWS
+            or other_rows is None
+            or other_rows * _RATIO > rows
+            or not is_plain_int_key(plan, name)
+        ):
+            return None
+        new = _semi_below_filters(plan, name, other, set(plan.resolve_schema().names))
+    elif isinstance(plan, Filter):
+        inner = _push_through_joins(plan.input, name, other, replaced)
+        new = None if inner is None else Filter(inner, plan.predicate)
+    elif _is_selection(plan):
+        assert isinstance(plan, Project)
+        below = None
+        for e in plan.exprs:
+            f = _field(e)
+            if f is not None and f[0] == name:
+                below = f[1]
+        if below is None:
+            return None
+        inner = _push_through_joins(plan.input, below, other, replaced)
+        new = None if inner is None else Project(inner, plan.exprs)
+    elif isinstance(plan, Join) and plan.how == "inner":
+        lnames = set(plan.left.resolve_schema().names)
+        rnames = set(plan.right.resolve_schema().names)
+        if name in lnames and (name not in rnames or name in (plan.on or ())):
+            inner = _push_through_joins(plan.left, name, other, replaced)
+            left: LogicalPlan | None = inner
+            right: LogicalPlan | None = plan.right
+        elif name in rnames and name not in lnames:
+            inner = _push_through_joins(plan.right, name, other, replaced)
+            left, right = plan.left, inner
+        else:
+            return None
+        if inner is None:
+            return None
+        assert left is not None
+        assert right is not None
+        new = Join(
+            left,
+            right,
+            on=plan.on,
+            left_on=plan.left_on,
+            right_on=plan.right_on,
+            how=plan.how,
+            suffix=plan.suffix,
+        )
+    else:
+        return None
+    if new is not None:
+        replaced.append((plan, new, name))
+    return new
+
+
+def _reads_only_keys_of(plan: LogicalPlan, name: str, other: Project) -> bool:
+    """Are the values of ``plan``'s column ``name`` all among ``other``'s
+    (a one-column selection of a relation)?"""
+    column = _field(other.exprs[0])
+    found: list[tuple[LogicalPlan, str]] = []
+    _key_sources(plan, name, found)
+    return column is not None and any(
+        r is other.input and c == column[1] for r, c in found
+    )
+
+
+def _use_reduced(
+    plan: LogicalPlan,
+    replaced: dict[int, tuple[LogicalPlan, LogicalPlan, str]],
+    other: Project,
+) -> LogicalPlan:
+    """``plan`` with a chain that was reduced elsewhere replaced by its
+    reduced form wherever an inner join matches it to keys of ``other`` only.
+
+    ``replaced`` maps a node's id to (node, reduced node, key column). The
+    reduced chain lacks only rows whose key is not in ``other``; a join that
+    pairs that key with a column holding nothing but keys of ``rel`` never
+    matched those rows.
+    """
+    if isinstance(plan, Filter):
+        inner = _use_reduced(plan.input, replaced, other)
+        return plan if inner is plan.input else Filter(inner, plan.predicate)
+    if isinstance(plan, Project):
+        inner = _use_reduced(plan.input, replaced, other)
+        return plan if inner is plan.input else Project(inner, plan.exprs)
+    if not (isinstance(plan, Join) and plan.how == "inner"):
+        return plan
+    if plan.on is not None:
+        pairs = [(c, c) for c in plan.on]
+    elif plan.left_on and plan.right_on:
+        pairs = list(zip(plan.left_on, plan.right_on, strict=True))
+    else:
+        return plan
+    left, right = plan.left, plan.right
+    hit = replaced.get(id(right))
+    if hit is not None and any(
+        rk == hit[2] and _reads_only_keys_of(left, lk, other) for lk, rk in pairs
+    ):
+        right = hit[1]
+    else:
+        hit = replaced.get(id(left))
+        if hit is not None and any(
+            lk == hit[2] and _reads_only_keys_of(right, rk, other) for lk, rk in pairs
+        ):
+            left = hit[1]
+    if left is plan.left:
+        left = _use_reduced(left, replaced, other)
+    if right is plan.right:
+        right = _use_reduced(right, replaced, other)
+    if left is plan.left and right is plan.right:
+        return plan
+    return Join(
+        left,
+        right,
+        on=plan.on,
+        left_on=plan.left_on,
+        right_on=plan.right_on,
+        how=plan.how,
+        suffix=plan.suffix,
+    )
 
 
 def _reduce_base(
@@ -306,7 +493,8 @@ class SemiJoinReduction(PlanVisitor):
                         keys[b] = Project(rel, (Expr(FieldRef(c)),))
             if not keys:
                 continue
-            reduced = _reduce(dst, keys)
+            pushed: list[tuple[LogicalPlan, LogicalPlan, str, Project]] = []
+            reduced = _reduce(dst, keys, pushed)
             if reduced is None and not flip and len(pairs) > 1:
                 # a single int key is probed about as fast as the semi-join
                 # would test it (q5's and q10's lineitem lost 40%); a
@@ -318,6 +506,14 @@ class SemiJoinReduction(PlanVisitor):
                 right = reduced
             else:
                 left = reduced
+            if pushed:
+                # the other side may join the same chain to the same keys
+                by = pushed[0][3]
+                nodes = {id(old): (old, new, c) for old, new, c, _ in pushed}
+                if not flip:
+                    left = _use_reduced(left, nodes, by)
+                else:
+                    right = _use_reduced(right, nodes, by)
             break
         if left is plan.left and right is plan.right:
             return plan

@@ -36,7 +36,7 @@ from pandas.lazy.physical.base import (
 )
 from pandas.lazy.threads import (
     LazyPool,
-    thread_count,
+    shared_pool,
 )
 
 if TYPE_CHECKING:
@@ -243,11 +243,17 @@ class PhysicalProject(PhysicalPlan):
         # Determine worker count
 
         n_workers = context.n_workers
-        if n_workers is None:
-            # Use CPU count but cap at number of expressions
-            n_workers = min(thread_count(), len(self.exprs))
-
         result: ArrayDict = {}
+        if n_workers is None:
+            # the engine's pool for expressions (leaf tasks: an expression
+            # waits on no other expression); a pool per call cost 0.45 ms
+            # of thread starts
+            shared = shared_pool("lazy-project")
+            futures = [shared.submit(evaluate_expr, expr) for expr in self.exprs]
+            for future in futures:
+                name, value = future.result()
+                result[name] = value
+            return result
         with LazyPool(max_workers=n_workers) as executor:
             futures = [executor.submit(evaluate_expr, expr) for expr in self.exprs]
             for future in futures:

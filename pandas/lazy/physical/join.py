@@ -1273,6 +1273,45 @@ class PhysicalHashJoin(PhysicalPlan):
         right_idx = _selected(right_rows, right_idx)
         return left_comp.extend(chain_rows, right_arrays, right_idx, shared)
 
+    def _suffixed_columns(
+        self,
+        left_cols: ArrayDict,
+        right_cols: ArrayDict,
+        shared: set[str],
+    ) -> tuple[ArrayDict, ArrayDict] | None:
+        """Both sides with ``pd.merge``'s suffixes on names they have in common.
+
+        A name in both frames that is not a same-named join key gets the
+        left suffix on the left and the right suffix on the right, as
+        ``pd.merge`` names them (TPC-H q2 joins ``p_partkey`` to
+        ``ps_partkey`` while the left side carries its own ``ps_partkey``).
+        Returns None, which leaves the join to ``pd.merge`` and its own
+        rules and errors, when a suffix is empty or a suffixed name meets
+        another column.
+        """
+        overlap = (set(left_cols) & set(right_cols)) - shared
+        if not overlap:
+            return left_cols, right_cols
+        lsuffix, rsuffix = self.suffix
+        if not (isinstance(lsuffix, str) and isinstance(rsuffix, str)):
+            return None
+        if not lsuffix or not rsuffix or lsuffix == rsuffix:
+            return None
+        if not all(isinstance(name, str) for name in overlap):
+            return None
+        taken = (set(left_cols) | set(right_cols)) - overlap
+        added = {name + sfx for name in overlap for sfx in (lsuffix, rsuffix)}
+        if added & taken or len(added) != 2 * len(overlap):
+            return None
+        raw = dict.__getitem__  # late columns stay late
+        left = {
+            (n + lsuffix if n in overlap else n): raw(left_cols, n) for n in left_cols
+        }
+        right = {
+            (n + rsuffix if n in overlap else n): raw(right_cols, n) for n in right_cols
+        }
+        return with_late(left), with_late(right)
+
     def _try_cython_join(
         self,
         left_arrays: ArrayDict,
@@ -1307,8 +1346,10 @@ class PhysicalHashJoin(PhysicalPlan):
             return None
         lk64, rk64, key_pairs = resolved
         shared = {rn for ln, rn in key_pairs if ln == rn}
-        if (set(left_cols) & set(right_cols)) - shared:
+        renamed = self._suffixed_columns(left_cols, right_cols, shared)
+        if renamed is None:
             return None
+        left_cols, right_cols = renamed
 
         from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
 
@@ -1379,8 +1420,10 @@ class PhysicalHashJoin(PhysicalPlan):
         if len(key_pairs) != 1:
             return None
         shared = {rn for ln, rn in key_pairs if ln == rn}
-        if (set(left_cols) & set(right_cols)) - shared:
+        renamed = self._suffixed_columns(left_cols, right_cols, shared)
+        if renamed is None:
             return None
+        left_cols, right_cols = renamed
         right_gather = {n: a for n, a in right_cols.items() if n not in shared}
         for a in right_gather.values():
             if _is_arrow(a):
@@ -1852,13 +1895,18 @@ class PhysicalHashJoin(PhysicalPlan):
         def execute_right() -> Any:
             return self.right.execute(right_context)
 
-        # Use ThreadPoolExecutor with 2 workers for left and right
-        with LazyPool(max_workers=2) as executor:
-            left_future = executor.submit(execute_left)
-            right_future = executor.submit(execute_right)
+        if self.left.result_is_ready and self.right.result_is_ready:
+            # the pipeline engine ran both sides already: starting two
+            # threads to hand over their arrays cost 0.26 ms per join
+            left_arrays = execute_left()
+            right_arrays = execute_right()
+        else:
+            with LazyPool(max_workers=2) as executor:
+                left_future = executor.submit(execute_left)
+                right_future = executor.submit(execute_right)
 
-            left_arrays = left_future.result()
-            right_arrays = right_future.result()
+                left_arrays = left_future.result()
+                right_arrays = right_future.result()
 
         # Preserve left side's index metadata in main context for index preservation
         # This allows joins to preserve the left table's index when preserve_index=True
@@ -1961,13 +2009,20 @@ class PhysicalJoinChain(PhysicalPlan):
         # mirrors _execute_sides_parallel, left-most context wins for index
         # metadata like nested joins did).
         contexts = [context.clone_for_subplan() for _ in self.bases]
-        with LazyPool(max_workers=min(4, len(self.bases))) as ex:
-            base_arrays = list(
-                ex.map(
-                    lambda bc: bc[0].execute(bc[1]),
-                    zip(self.bases, contexts, strict=True),
+        if all(base.result_is_ready for base in self.bases):
+            # already run by the pipeline engine (0.45 ms of thread starts)
+            base_arrays = [
+                base.execute(ctx)
+                for base, ctx in zip(self.bases, contexts, strict=True)
+            ]
+        else:
+            with LazyPool(max_workers=min(4, len(self.bases))) as ex:
+                base_arrays = list(
+                    ex.map(
+                        lambda bc: bc[0].execute(bc[1]),
+                        zip(self.bases, contexts, strict=True),
+                    )
                 )
-            )
         context.index_names = contexts[0].index_names
         context.index_is_multi = contexts[0].index_is_multi
 

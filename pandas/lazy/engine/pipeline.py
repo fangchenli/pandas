@@ -37,7 +37,7 @@ from dataclasses import (
     dataclass,
     field,
 )
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from pandas.lazy.physical import (
     ExecutionContext,
@@ -113,6 +113,8 @@ class PrecomputedInput(PhysicalPlan):
     (join: left wins; concat: first input wins), so replaying here lets
     that existing merge logic run unchanged.
     """
+
+    result_is_ready: ClassVar[bool] = True
 
     arrays: ArrayDict
     schema: Schema | None = None

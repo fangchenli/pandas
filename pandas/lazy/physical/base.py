@@ -12,6 +12,7 @@ from dataclasses import (
     field,
 )
 from typing import (
+    ClassVar,
     TYPE_CHECKING,
     Any,
     Literal,
@@ -102,6 +103,10 @@ class PhysicalPlan(ABC):
     and set `supports_streaming` to True. The default implementation
     calls `execute()` and yields a single batch.
     """
+
+    # True for a node that only hands on arrays it already holds: executing
+    # it is not worth a thread
+    result_is_ready: ClassVar[bool] = False
 
     @abstractmethod
     def execute(self, context: ExecutionContext) -> ArrayDict:

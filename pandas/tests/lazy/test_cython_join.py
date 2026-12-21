@@ -927,6 +927,83 @@ class TestLeftJoinKernel:
         assert True not in calls
 
 
+class TestSharedPayloadNames:
+    """A payload name both sides have gets ``pd.merge``'s suffixes on the
+    kernel path too (TPC-H q2 joins ``p_partkey`` to ``ps_partkey`` with a
+    ``ps_partkey`` already on the left)."""
+
+    @pytest.fixture
+    def frames(self, rng):
+        left = pd.DataFrame(
+            {
+                "a": rng.integers(0, 40, 300),
+                "b": rng.integers(0, 40, 300),
+                "v": rng.random(300),
+            }
+        )
+        right = pd.DataFrame(
+            {
+                "b": rng.integers(0, 40, 200),
+                "v": rng.random(200),
+                "z": rng.integers(0, 5, 200),
+            }
+        )
+        return left, right
+
+    @pytest.mark.parametrize("how", ["inner", "left"])
+    @pytest.mark.parametrize(
+        "keys",
+        [
+            {"left_on": "a", "right_on": "b"},  # the right key's name is on the left
+            {"on": "b"},
+        ],
+    )
+    @pytest.mark.parametrize("suffix", [("_x", "_y"), ("_l", "_r")])
+    def test_matches_merge_on_the_kernel(self, frames, how, keys, suffix, monkeypatch):
+        left, right = frames
+        expected = left.merge(right, how=how, suffixes=suffix, **keys)
+
+        def no_merge(*args, **kwargs):
+            raise AssertionError("pd.merge was called")
+
+        query = left.lazy().join(right.lazy(), how=how, suffix=suffix, **keys)
+        with monkeypatch.context() as m:
+            m.setattr(pd, "merge", no_merge)
+            result = query.collect(use_physical_planner=True)
+            unoptimized = query.collect(use_physical_planner=True, optimize=False)
+        tm.assert_frame_equal(result, expected)
+        tm.assert_frame_equal(unoptimized, expected)
+        tm.assert_frame_equal(query.collect(), expected)
+
+    @staticmethod
+    def _as_merge(left, right, **kw):
+        """The lazy join does what ``merge`` does, an error included (the
+        lazy one may raise when the join is built)."""
+
+        def lazy():
+            suffix = kw.get("suffixes", ("_x", "_y"))
+            rest = {k: v for k, v in kw.items() if k != "suffixes"}
+            query = left.lazy().join(right.lazy(), suffix=suffix, **rest)
+            return query.collect(use_physical_planner=True)
+
+        try:
+            expected = left.merge(right, **kw)
+        except Exception as err:
+            with pytest.raises(type(err)):
+                lazy()
+        else:
+            tm.assert_frame_equal(lazy(), expected)
+
+    @pytest.mark.parametrize("suffix", [("", "_y"), ("_x", "")])
+    def test_other_suffixes_are_left_to_merge(self, frames, suffix):
+        left, right = frames
+        self._as_merge(left, right, left_on="a", right_on="z", suffixes=suffix)
+
+    def test_suffixed_name_that_meets_a_column_is_left_to_merge(self, frames):
+        left, right = frames
+        self._as_merge(left.assign(v_y=1.0), right, left_on="a", right_on="z")
+
+
 class TestDenseAndUniqueProbeKernels:
     """Fused direct-address build/probe and the single-pass unique probe
     must give exactly the general kernel's (left-row-major) output."""

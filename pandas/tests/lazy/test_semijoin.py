@@ -175,6 +175,114 @@ class TestSemiJoinReduction:
         assert _semi_joins(query) == []
 
 
+class TestReductionThroughJoinChain:
+    """A grouped chain of inner joins is filtered at the table its key
+    comes from (TPC-H q2: the cheapest supplier per part, for a few parts)."""
+
+    @pytest.fixture
+    def frames(self, tables):
+        dim, fact = tables
+        rng = np.random.default_rng(5)
+        other = pd.DataFrame(
+            {"o_key": np.arange(50), "o_region": rng.integers(0, 4, 50)}
+        )
+        region = pd.DataFrame({"r_key": np.arange(4), "r_name": list("abcd")})
+        return dim, fact, other, region
+
+    @staticmethod
+    def _query(frames, shared=True):
+        dim, fact, other, region = frames
+        small = dim.lazy().filter(col("d_sel") < 3)
+        chain = (
+            fact.lazy()
+            .join(other.lazy(), left_on="f_other", right_on="o_key")
+            .join(
+                region.lazy().filter(col("r_name") == "b"),
+                left_on="o_region",
+                right_on="r_key",
+            )
+        )
+        lowest = chain.group_by("f_key").agg(col("f_val").min().alias("low"))
+        left = small.join(chain, left_on="d_key", right_on="f_key") if shared else small
+        return left.join(lowest, left_on="d_key", right_on="f_key")
+
+    @staticmethod
+    def _expected(frames, shared=True):
+        dim, fact, other, region = frames
+        chain = fact.merge(other, left_on="f_other", right_on="o_key").merge(
+            region[region["r_name"] == "b"], left_on="o_region", right_on="r_key"
+        )
+        lowest = chain.groupby("f_key", as_index=False).agg(low=("f_val", "min"))
+        left = dim[dim["d_sel"] < 3]
+        if shared:
+            left = left.merge(chain, left_on="d_key", right_on="f_key")
+        return left.merge(lowest, left_on="d_key", right_on="f_key")
+
+    @pytest.mark.parametrize("shared", [True, False])
+    def test_table_under_the_chain_is_filtered(self, frames, shared, monkeypatch):
+        query = self._query(frames, shared)
+        semis = _semi_joins(query)
+        assert len(semis) == 1
+        # on the fact table itself, under both of the chain's joins
+        assert set(semis[0].left.resolve_schema().names) <= set(frames[1].columns)
+        by = ["d_key", "f_val"] if shared else ["d_key"]
+        _check(
+            monkeypatch, SemiJoinReduction, query, self._expected(frames, shared), by
+        )
+
+    def test_chain_joined_to_the_same_keys_still_runs_once(self, frames):
+        # the join of the small side with the chain reads the filtered chain
+        # too: one chain, two parents
+        plan = Optimizer().optimize(self._query(frames)._plan)
+        chains = [
+            n
+            for n in _nodes(plan)
+            if isinstance(n, Join)
+            and n.how == "inner"
+            and "o_region" in (n.left_on or ())
+        ]
+        assert len(chains) == 1
+
+    def test_off_switch_filters_above_the_chain_or_not_at_all(
+        self, frames, monkeypatch
+    ):
+        from pandas.lazy.optimize import semijoin
+
+        monkeypatch.setattr(semijoin, "_THROUGH_JOINS", False)
+        query = self._query(frames)
+        for semi in _semi_joins(query):
+            assert "o_region" in semi.left.resolve_schema().names
+        result = query.collect(use_physical_planner=True)
+        by = ["d_key", "f_val"]
+        tm.assert_frame_equal(
+            result.sort_values(by).reset_index(drop=True),
+            self._expected(frames).sort_values(by).reset_index(drop=True),
+        )
+
+    def test_key_from_a_small_table_is_left_alone(self, frames):
+        # grouped by the small side of the chain: nothing large to filter
+        dim, fact, other, _ = frames
+        small = dim.lazy().filter(col("d_sel") < 3)
+        chain = other.lazy().join(
+            fact.lazy().select("f_other", "f_val"), left_on="o_key", right_on="f_other"
+        )
+        counts = chain.group_by("o_key").agg(col("f_val").count().alias("n"))
+        query = small.join(counts, left_on="d_key", right_on="o_key")
+        assert _semi_joins(query) == []
+        expected = dim[dim["d_sel"] < 3].merge(
+            other.merge(fact[["f_other", "f_val"]], left_on="o_key", right_on="f_other")
+            .groupby("o_key", as_index=False)
+            .agg(n=("f_val", "count")),
+            left_on="d_key",
+            right_on="o_key",
+        )
+        result = query.collect(use_physical_planner=True)
+        tm.assert_frame_equal(
+            result.sort_values("d_key").reset_index(drop=True),
+            expected.sort_values("d_key").reset_index(drop=True),
+        )
+
+
 class TestDenseMembership:
     @pytest.mark.parametrize("semi", [True, False])
     def test_matches_isin(self, semi):
