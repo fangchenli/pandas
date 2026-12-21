@@ -36,6 +36,10 @@ from pandas.lazy.engine.morsel.scheduler import (
     run_pipelines,
     worker_count,
 )
+from pandas.lazy.ir import (
+    Call,
+    FieldRef,
+)
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
@@ -56,6 +60,20 @@ _DENSE_MIN_SLOTS = 1 << 24
 _EVAL_MIN_ROWS = 32_768
 # A worker evaluates its own leftover batch when it holds this many rows.
 _FLUSH_MIN_ROWS = 8_192
+
+# A morsel's tests and probes run as one kernel call (``lm.MorselProgram``)
+# when they all have a kernel; off: a call per step, with the interpreter
+# in between.
+_COMPILED_MORSELS = True
+
+_COMPARISONS = {
+    "equal": 0,
+    "not_equal": 1,
+    "less": 2,
+    "less_equal": 3,
+    "greater": 4,
+    "greater_equal": 5,
+}
 
 _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
@@ -731,12 +749,17 @@ class _Edge:
 class _State:
     """A worker's scratch buffers and its share of the sink."""
 
-    def __init__(self, cap: int) -> None:
+    def __init__(self, cap: int, n_edges: int = 0) -> None:
         self.pieces: list[Any] = []
         self.computed: list[Any] = []
         self.pending: list[Any] = []
         self.pending_rows = 0
         self.cap = 0
+        self.n_edges = n_edges
+        # for a compiled morsel: the order its probes run in, and what the
+        # call reports back (see ``lm.MorselProgram.run``)
+        self.order = np.arange(n_edges, dtype=np.int32)
+        self.stats = np.empty(2 * n_edges + 1, dtype=np.int64)
         self.grow(cap)
 
     def grow(self, cap: int) -> None:
@@ -746,6 +769,8 @@ class _State:
         self.pos = np.empty(cap, dtype=np.intp)
         self.right = np.empty(cap, dtype=np.intp)
         self.keys = np.empty(cap, dtype=np.int64)
+        # a compiled morsel's build rows, a row per probe
+        self.refs = np.empty((self.n_edges, cap), dtype=np.intp)
 
     def other(self, buf: Any) -> np.ndarray:
         return self.b if buf is self.a else self.a
@@ -797,6 +822,9 @@ class TablePipeline(MorselPipeline):
         self.rank: tuple[Any, ...] | None = None
         # the children were run ahead of this pipeline (run_chain)
         self.children_done = False
+        # (lm.MorselProgram or None, whether it applies ``post``), once the
+        # first morsel has asked for it
+        self._program: tuple[Any, bool] | None = None
 
     @property
     def deps(self) -> Any:  # type: ignore[override]
@@ -823,9 +851,160 @@ class TablePipeline(MorselPipeline):
         return int(kept * (n / (_PILOT_RUNS * _PILOT_RUN_ROWS)))
 
     def new_state(self) -> _State:
-        return _State(self.morsel_size)
+        return _State(self.morsel_size, len(self.edges))
 
-    def run_morsel(self, st: _State, seq: int, lo: int, hi: int) -> None:
+    def _compile(self) -> tuple[Any, bool]:
+        """This pipeline's tests and probes as one kernel call per morsel:
+        ``(program, whether it also applies post)``; the program is None
+        when a step only runs in Python (a test that evaluates an
+        expression). The children's lookups are built by now."""
+        if not _COMPILED_MORSELS:
+            return None, False
+        prog = lm.MorselProgram()
+        try:
+            for test in self.tests:
+                kind = test[0]
+                if kind == "i8":
+                    prog.add_range_i8(test[1], test[2], test[3])
+                elif kind == "f8":
+                    prog.add_range_f8(test[1], test[2], test[3], test[4], test[5])
+                elif kind == "code":
+                    prog.add_code(test[1], test[2])
+                elif kind == "empty":
+                    prog.add_empty()
+                else:
+                    return None, False
+            for edge in self.edges:
+                lookup = edge.child.lookup
+                assert lookup is not None
+                pack = edge.child.pack
+                k1 = edge.keys[0]
+                k2 = edge.keys[1] if pack is not None else None
+                kind = lookup.kind
+                if kind == "member":
+                    if edge.carry:
+                        return None, False
+                    prog.add_probe_member(
+                        k1, k2, pack, False, lookup.table, lookup.kmin
+                    )
+                elif kind == "dense":
+                    prog.add_probe_dense(
+                        k1, k2, pack, edge.carry, lookup.pos, lookup.kmin
+                    )
+                elif kind == "sparse":
+                    prog.add_probe_sparse(
+                        k1, k2, pack, edge.carry, lookup.pos, lookup.kmin, lookup.keys
+                    )
+                elif kind == "unique":
+                    prog.add_probe_unique(k1, k2, pack, edge.carry, lookup.slots)
+                elif kind == "multi":
+                    prog.add_probe_multi(
+                        k1,
+                        k2,
+                        pack,
+                        edge.carry,
+                        lookup.slots,
+                        lookup.counts,
+                        lookup.offsets,
+                        lookup.group_rows,
+                    )
+                else:
+                    prog.add_probe_empty(k1, k2, pack, edge.carry)
+            return prog, self._compile_post(prog)
+        except (TypeError, ValueError):
+            # an array the kernels do not take as it is, or too many steps
+            return None, False
+
+    def _compile_post(self, prog: Any) -> bool:
+        """Add ``post`` to ``prog`` when it compares two int64 columns."""
+        if self.post is None:
+            return False
+        ir, _, columns = self.post
+        if not isinstance(ir, Call):
+            return False
+        compare = _COMPARISONS.get(ir.function)
+        if compare is None or len(ir.args) != 2 or ir.kwargs:
+            return False
+        by_name = {name: (arr, base) for name, arr, base in columns}
+        sides: list[tuple[Any, int, Any]] = []
+        for arg in ir.args:
+            if not isinstance(arg, FieldRef):
+                return False
+            arr, base = by_name[arg.name]
+            if arr.dtype != np.int64 or not arr.flags.c_contiguous:
+                return False
+            if base == self.base:
+                sides.append((arr, -1, None))
+                continue
+            for i, edge in enumerate(self.edges):
+                if base in edge.child.indices:
+                    if not edge.carry:
+                        return False
+                    sides.append((arr, i, edge.child.indices[base]))
+                    break
+            else:
+                return False
+        (left, left_probe, left_below), (right, right_probe, right_below) = sides
+        prog.set_post(
+            compare, left, left_probe, left_below, right, right_probe, right_below
+        )
+        return True
+
+    def _run_compiled(
+        self, prog: Any, st: _State, lo: int, hi: int
+    ) -> tuple[int, Any, Any, list[Any]]:
+        """The morsel through ``prog``: ``(rows left, sel, buf, refs)`` as
+        the steps of ``_run_steps`` leave them."""
+        edges = self.edges
+        n_edges = len(edges)
+        if n_edges > 1:
+            st.order[:] = sorted(range(n_edges), key=lambda i: edges[i].rate())
+        if hi - lo > st.cap:
+            st.grow(hi - lo)
+        rows = None if self.rows is None else self.rows[lo:hi]
+        while True:
+            n = prog.run(
+                rows,
+                lo,
+                hi,
+                st.order,
+                st.a,
+                st.b,
+                st.pos,
+                st.right,
+                st.keys,
+                st.refs,
+                st.stats,
+            )
+            if n >= 0:
+                break
+            st.grow(-n)  # a fan-out probe's output: run the morsel again
+        stats = st.stats
+        for i, edge in enumerate(edges):
+            seen = int(stats[2 * i])
+            if seen >= 0:
+                edge.seen += seen
+                edge.kept += int(stats[2 * i + 1])
+        if n == 0:
+            return 0, None, None, []
+        where = int(stats[2 * n_edges])
+        refs = [
+            (edge, st.refs[i, :n].copy()) for i, edge in enumerate(edges) if edge.carry
+        ]
+        if where == 0:
+            return n, None, None, refs
+        if where == 1:
+            return n, rows, None, refs
+        buf = st.a if where == 2 else st.b
+        return n, buf, buf, refs
+
+    def _run_steps(
+        self, st: _State, lo: int, hi: int
+    ) -> tuple[int, Any, Any, list[Any]]:
+        """The morsel's tests and probes, a kernel call each: ``(rows
+        left, sel, buf, refs)``. ``sel`` holds the surviving rows (None:
+        every row of the range), ``buf`` is the scratch buffer it lives in
+        (None: not scratch), ``refs`` the build rows per carrying edge."""
         n = hi - lo
         sel = None if self.rows is None else self.rows[lo:hi]
         buf = None  # the scratch buffer ``sel`` lives in, if any
@@ -880,7 +1059,19 @@ class TablePipeline(MorselPipeline):
                 n = m
                 if n == 0:
                     break
-        if n and self.post is not None:
+        return n, sel, buf, refs
+
+    def run_morsel(self, st: _State, seq: int, lo: int, hi: int) -> None:
+        program = self._program
+        if program is None:
+            # the workers may each compile it once: the programs are equal
+            program = self._program = self._compile()
+        prog, post_done = program
+        if prog is not None:
+            n, sel, buf, refs = self._run_compiled(prog, st, lo, hi)
+        else:
+            n, sel, buf, refs = self._run_steps(st, lo, hi)
+        if n and self.post is not None and not post_done:
             keep = self._post_rows(sel, lo, n, refs)
             if len(keep) < n:
                 n = len(keep)

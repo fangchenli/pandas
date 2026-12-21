@@ -120,6 +120,40 @@ cdef inline uint64_t _hash(int64_t key) noexcept nogil:
     return h
 
 
+# The selection and probe kernels come in two layers: a ``nogil`` core on
+# raw pointers, and a ``def`` wrapper that gives up the GIL around one core.
+# ``MorselProgram.run`` strings the cores of a whole morsel together under
+# one release.
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef Py_ssize_t _range_i8(
+    const int64_t* vals,
+    const Py_ssize_t* sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    int64_t a,
+    int64_t b,
+    Py_ssize_t* out,
+) noexcept nogil:
+    cdef Py_ssize_t i, row, k = 0
+    if _simd and n >= _SIMD_MIN:
+        if sel != NULL:
+            return pandas_lazy_listed_rows_i64(vals, sel, n, a, b, out)
+        return pandas_lazy_range_rows_i64(vals, lo, lo + n, a, b, out)
+    if sel != NULL:
+        for i in range(n):
+            row = sel[i]
+            out[k] = row
+            k += (vals[row] >= a) & (vals[row] <= b)
+    else:
+        for row in range(lo, lo + n):
+            out[k] = row
+            k += (vals[row] >= a) & (vals[row] <= b)
+    return k
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def range_sel_i8(
@@ -132,24 +166,44 @@ def range_sel_i8(
     Py_ssize_t[::1] out,
 ):
     """Live rows with ``a <= vals[row] <= b``; returns their count."""
-    cdef Py_ssize_t i, row, k = 0
-    cdef bint has_sel = sel is not None
+    cdef Py_ssize_t k
+    cdef const Py_ssize_t* sel_p = &sel[0] if sel is not None else NULL
     cdef PyThreadState* save = _release(n)
-    if _simd and n >= _SIMD_MIN:
-        if has_sel:
-            k = pandas_lazy_listed_rows_i64(&vals[0], &sel[0], n, a, b, &out[0])
-        else:
-            k = pandas_lazy_range_rows_i64(&vals[0], lo, lo + n, a, b, &out[0])
-    elif has_sel:
-        for i in range(n):
-            row = sel[i]
-            out[k] = row
-            k += (vals[row] >= a) & (vals[row] <= b)
-    else:
-        for row in range(lo, lo + n):
-            out[k] = row
-            k += (vals[row] >= a) & (vals[row] <= b)
+    k = _range_i8(&vals[0], sel_p, lo, n, a, b, &out[0])
     _restore(save)
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef Py_ssize_t _range_f8(
+    const double* vals,
+    const Py_ssize_t* sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    double a,
+    double b,
+    bint a_strict,
+    bint b_strict,
+    Py_ssize_t* out,
+) noexcept nogil:
+    cdef Py_ssize_t i, row, k = 0
+    cdef double v
+    if _simd and n >= _SIMD_MIN:
+        if sel != NULL:
+            return pandas_lazy_listed_rows_f64(
+                vals, sel, n, a, b, a_strict, b_strict, out
+            )
+        return pandas_lazy_range_rows_f64(
+            vals, lo, lo + n, a, b, a_strict, b_strict, out
+        )
+    for i in range(n):
+        row = sel[i] if sel != NULL else lo + i
+        v = vals[row]
+        out[k] = row
+        k += ((v > a) | ((not a_strict) & (v == a))) & (
+            (v < b) | ((not b_strict) & (v == b))
+        )
     return k
 
 
@@ -168,29 +222,29 @@ def range_sel_f8(
 ):
     """Live rows with ``vals[row]`` between ``a`` and ``b`` (each bound
     strict or not; NaN never passes); returns their count."""
-    cdef Py_ssize_t i, row, k = 0
-    cdef bint has_sel = sel is not None
-    cdef double v
+    cdef Py_ssize_t k
+    cdef const Py_ssize_t* sel_p = &sel[0] if sel is not None else NULL
     cdef PyThreadState* save = _release(n)
-    if _simd and n >= _SIMD_MIN:
-        if has_sel:
-            k = pandas_lazy_listed_rows_f64(
-                &vals[0], &sel[0], n, a, b, a_strict, b_strict, &out[0]
-            )
-        else:
-            k = pandas_lazy_range_rows_f64(
-                &vals[0], lo, lo + n, a, b, a_strict, b_strict, &out[0]
-            )
-        _restore(save)
-        return k
-    for i in range(n):
-        row = sel[i] if has_sel else lo + i
-        v = vals[row]
-        out[k] = row
-        k += ((v > a) | ((not a_strict) & (v == a))) & (
-            (v < b) | ((not b_strict) & (v == b))
-        )
+    k = _range_f8(&vals[0], sel_p, lo, n, a, b, a_strict, b_strict, &out[0])
     _restore(save)
+    return k
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef Py_ssize_t _code_sel(
+    const uint8_t* codes,
+    const uint8_t* table,
+    const Py_ssize_t* sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    Py_ssize_t* out,
+) noexcept nogil:
+    cdef Py_ssize_t i, row, k = 0
+    for i in range(n):
+        row = sel[i] if sel != NULL else lo + i
+        out[k] = row
+        k += table[codes[row]] != 0
     return k
 
 
@@ -205,13 +259,10 @@ def code_sel(
     Py_ssize_t[::1] out,
 ):
     """Live rows whose one-byte code ``table`` (256 entries) keeps."""
-    cdef Py_ssize_t i, row, k = 0
-    cdef bint has_sel = sel is not None
+    cdef Py_ssize_t k
+    cdef const Py_ssize_t* sel_p = &sel[0] if sel is not None else NULL
     cdef PyThreadState* save = _release(n)
-    for i in range(n):
-        row = sel[i] if has_sel else lo + i
-        out[k] = row
-        k += table[codes[row]] != 0
+    k = _code_sel(&codes[0], &table[0], sel_p, lo, n, &out[0])
     _restore(save)
     return k
 
@@ -240,6 +291,35 @@ def mask_sel(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+cdef void _pack2(
+    const int64_t* k1,
+    const int64_t* k2,
+    const Py_ssize_t* sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    int64_t lo1,
+    int64_t span1,
+    int64_t lo2,
+    int64_t span2,
+    int64_t* out,
+) noexcept nogil:
+    cdef Py_ssize_t i, row
+    cdef uint64_t a, b
+    for i in range(n):
+        if sel != NULL and i + _AHEAD < n:
+            LAZY_PREFETCH(&k1[sel[i + _AHEAD]])
+            LAZY_PREFETCH(&k2[sel[i + _AHEAD]])
+        row = sel[i] if sel != NULL else lo + i
+        a = <uint64_t>(k1[row] - lo1)
+        b = <uint64_t>(k2[row] - lo2)
+        if a < <uint64_t>span1 and b < <uint64_t>span2:
+            out[i] = <int64_t>(a * <uint64_t>span2 + b)
+        else:
+            out[i] = -1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def pack2(
     const int64_t[::1] k1,
     const int64_t[::1] k2,
@@ -255,21 +335,9 @@ def pack2(
     """One key per live row out of two columns: ``(k1 - lo1) * span2 +
     (k2 - lo2)``, or -1 when either part lies outside its span (such a row
     matches nothing: the other side's keys all lie inside)."""
-    cdef Py_ssize_t i, row
-    cdef bint has_sel = sel is not None
-    cdef uint64_t a, b
+    cdef const Py_ssize_t* sel_p = &sel[0] if sel is not None else NULL
     cdef PyThreadState* save = _release(n)
-    for i in range(n):
-        if has_sel and i + _AHEAD < n:
-            LAZY_PREFETCH(&k1[sel[i + _AHEAD]])
-            LAZY_PREFETCH(&k2[sel[i + _AHEAD]])
-        row = sel[i] if has_sel else lo + i
-        a = <uint64_t>(k1[row] - lo1)
-        b = <uint64_t>(k2[row] - lo2)
-        if a < <uint64_t>span1 and b < <uint64_t>span2:
-            out[i] = <int64_t>(a * <uint64_t>span2 + b)
-        else:
-            out[i] = -1
+    _pack2(&k1[0], &k2[0], sel_p, lo, n, lo1, span1, lo2, span2, &out[0])
     _restore(save)
 
 
@@ -468,27 +536,21 @@ def member_pieces_range(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def probe_member(
-    const int64_t[::1] keys,
-    const Py_ssize_t[::1] sel,
+cdef Py_ssize_t _probe_member(
+    const int64_t* keys,
+    const Py_ssize_t* sel,
     Py_ssize_t lo,
     Py_ssize_t n,
-    const uint8_t[::1] table,
+    const uint8_t* table,
+    uint64_t span,
     int64_t kmin,
-    Py_ssize_t[::1] out_sel,
-    Py_ssize_t[::1] out_pos,
-):
-    """``probe_dense`` for a build side nothing is read from: the live
-    rows whose key ``table`` (see ``member_build_range``) holds, as the
-    row (``out_sel``) and its place among the live rows (``out_pos``).
-    Returns their number."""
+    Py_ssize_t* out_sel,
+    Py_ssize_t* out_pos,
+) noexcept nogil:
     cdef Py_ssize_t i, row, m = 0
-    cdef bint has_sel = sel is not None
-    cdef uint64_t span = <uint64_t>table.shape[0]
     cdef uint64_t k
     cdef uint8_t hit
-    cdef PyThreadState* save = _release(n)
-    if has_sel:
+    if sel != NULL:
         for i in range(n):
             if i + _AHEAD < n:
                 LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
@@ -506,35 +568,55 @@ def probe_member(
             out_sel[m] = row
             out_pos[m] = i
             m += hit
+    return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def probe_member(
+    const int64_t[::1] keys,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const uint8_t[::1] table,
+    int64_t kmin,
+    Py_ssize_t[::1] out_sel,
+    Py_ssize_t[::1] out_pos,
+):
+    """``probe_dense`` for a build side nothing is read from: the live
+    rows whose key ``table`` (see ``member_build_range``) holds, as the
+    row (``out_sel``) and its place among the live rows (``out_pos``).
+    Returns their number."""
+    cdef Py_ssize_t m
+    cdef const Py_ssize_t* sel_p = &sel[0] if sel is not None else NULL
+    cdef PyThreadState* save = _release(n)
+    m = _probe_member(
+        &keys[0], sel_p, lo, n, &table[0], <uint64_t>table.shape[0], kmin,
+        &out_sel[0], &out_pos[0],
+    )
     _restore(save)
     return m
 
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def probe_dense(
-    const int64_t[::1] keys,
-    const Py_ssize_t[::1] sel,
+cdef Py_ssize_t _probe_dense(
+    const int64_t* keys,
+    const Py_ssize_t* sel,
     Py_ssize_t lo,
     Py_ssize_t n,
-    const int32_t[::1] pos,
+    const int32_t* pos,
+    uint64_t span,
     int64_t kmin,
-    Py_ssize_t[::1] out_sel,
-    Py_ssize_t[::1] out_pos,
-    Py_ssize_t[::1] out_right,
-):
-    """Probe the live rows' keys against a position array (``pos[key -
-    kmin]`` = build row, -1 = absent). For each match, in order: the row
-    (``out_sel``), its place among the live rows (``out_pos``) and the
-    build row (``out_right``). Returns the number of matches."""
+    Py_ssize_t* out_sel,
+    Py_ssize_t* out_pos,
+    Py_ssize_t* out_right,
+) noexcept nogil:
     cdef Py_ssize_t i, row, m = 0
-    cdef bint has_sel = sel is not None
-    cdef uint64_t span = <uint64_t>pos.shape[0]
     cdef uint64_t k
     cdef int32_t r
     cdef bint far = span > 262144  # a megabyte of slots: past the cache
-    cdef PyThreadState* save = _release(n)
-    if has_sel:
+    if sel != NULL:
         for i in range(n):
             if i + _AHEAD < n:
                 LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
@@ -562,7 +644,74 @@ def probe_dense(
             out_pos[m] = i
             out_right[m] = r
             m += r >= 0
+    return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def probe_dense(
+    const int64_t[::1] keys,
+    const Py_ssize_t[::1] sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const int32_t[::1] pos,
+    int64_t kmin,
+    Py_ssize_t[::1] out_sel,
+    Py_ssize_t[::1] out_pos,
+    Py_ssize_t[::1] out_right,
+):
+    """Probe the live rows' keys against a position array (``pos[key -
+    kmin]`` = build row, -1 = absent). For each match, in order: the row
+    (``out_sel``), its place among the live rows (``out_pos``) and the
+    build row (``out_right``). Returns the number of matches."""
+    cdef Py_ssize_t m
+    cdef const Py_ssize_t* sel_p = &sel[0] if sel is not None else NULL
+    cdef PyThreadState* save = _release(n)
+    m = _probe_dense(
+        &keys[0], sel_p, lo, n, &pos[0], <uint64_t>pos.shape[0], kmin,
+        &out_sel[0], &out_pos[0], &out_right[0],
+    )
     _restore(save)
+    return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef Py_ssize_t _probe_unique(
+    const int64_t* keys,
+    const Py_ssize_t* sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const int64_t* slots,
+    uint64_t mask,
+    Py_ssize_t* out_sel,
+    Py_ssize_t* out_pos,
+    Py_ssize_t* out_right,
+) noexcept nogil:
+    cdef Py_ssize_t i, j, row, m = 0
+    cdef int64_t key, gid
+    for i in range(n):
+        if i + _AHEAD < n:
+            if sel != NULL:
+                LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
+                key = keys[sel[i + _AHEAD_SLOT]]
+            else:
+                key = keys[lo + i + _AHEAD_SLOT]
+            LAZY_PREFETCH(&slots[2 * <Py_ssize_t>(_hash(key) & mask)])
+        row = sel[i] if sel != NULL else lo + i
+        key = keys[row]
+        j = <Py_ssize_t>(_hash(key) & mask)
+        while True:
+            gid = slots[2 * j + 1]
+            if gid == -1:
+                break
+            if slots[2 * j] == key:
+                out_sel[m] = row
+                out_pos[m] = i
+                out_right[m] = gid
+                m += 1
+                break
+            j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
     return m
 
 
@@ -580,20 +729,39 @@ def probe_unique(
 ):
     """``probe_dense`` against a hash table built on unique keys (a key's
     group id is its build row)."""
-    cdef uint64_t mask = <uint64_t>(slots.shape[0] // 2 - 1)
-    cdef Py_ssize_t i, j, row, m = 0
-    cdef bint has_sel = sel is not None
-    cdef int64_t key, gid
+    cdef Py_ssize_t m
+    cdef const Py_ssize_t* sel_p = &sel[0] if sel is not None else NULL
     cdef PyThreadState* save = _release(n)
+    m = _probe_unique(
+        &keys[0], sel_p, lo, n, &slots[0],
+        <uint64_t>(slots.shape[0] // 2 - 1),
+        &out_sel[0], &out_pos[0], &out_right[0],
+    )
+    _restore(save)
+    return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef Py_ssize_t _probe_multi(
+    const int64_t* keys,
+    const Py_ssize_t* sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const int64_t* slots,
+    uint64_t mask,
+    const int64_t* counts,
+    const int64_t* offsets,
+    const int64_t* group_rows,
+    Py_ssize_t cap,
+    Py_ssize_t* out_sel,
+    Py_ssize_t* out_pos,
+    Py_ssize_t* out_right,
+) noexcept nogil:
+    cdef Py_ssize_t i, j, row, m = 0
+    cdef int64_t key, gid, total = 0, off, cnt, c
     for i in range(n):
-        if i + _AHEAD < n:
-            if has_sel:
-                LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
-                key = keys[sel[i + _AHEAD_SLOT]]
-            else:
-                key = keys[lo + i + _AHEAD_SLOT]
-            LAZY_PREFETCH(&slots[2 * <Py_ssize_t>(_hash(key) & mask)])
-        row = sel[i] if has_sel else lo + i
+        row = sel[i] if sel != NULL else lo + i
         key = keys[row]
         j = <Py_ssize_t>(_hash(key) & mask)
         while True:
@@ -601,13 +769,29 @@ def probe_unique(
             if gid == -1:
                 break
             if slots[2 * j] == key:
-                out_sel[m] = row
-                out_pos[m] = i
-                out_right[m] = gid
-                m += 1
+                total += counts[gid]
                 break
             j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
-    _restore(save)
+    if total > cap:
+        return -total
+    for i in range(n):
+        row = sel[i] if sel != NULL else lo + i
+        key = keys[row]
+        j = <Py_ssize_t>(_hash(key) & mask)
+        while True:
+            gid = slots[2 * j + 1]
+            if gid == -1:
+                break
+            if slots[2 * j] == key:
+                off = offsets[gid]
+                cnt = counts[gid]
+                for c in range(cnt):
+                    out_sel[m] = row
+                    out_pos[m] = i
+                    out_right[m] = group_rows[off + c]
+                    m += 1
+                break
+            j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
     return m
 
 
@@ -631,46 +815,16 @@ def probe_multi(
     the number of outputs, or minus that number when the output buffers
     are too short (nothing is written then). The outputs must not overlap
     ``sel``."""
-    cdef uint64_t mask = <uint64_t>(slots.shape[0] // 2 - 1)
-    cdef Py_ssize_t i, j, row, m = 0
-    cdef Py_ssize_t cap = out_sel.shape[0]
-    cdef bint has_sel = sel is not None
-    cdef int64_t key, gid, total = 0, off, cnt, c
+    cdef Py_ssize_t m
+    cdef const Py_ssize_t* sel_p = &sel[0] if sel is not None else NULL
     cdef PyThreadState* save = _release(n)
-    for i in range(n):
-        row = sel[i] if has_sel else lo + i
-        key = keys[row]
-        j = <Py_ssize_t>(_hash(key) & mask)
-        while True:
-            gid = slots[2 * j + 1]
-            if gid == -1:
-                break
-            if slots[2 * j] == key:
-                total += counts[gid]
-                break
-            j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
-    if total <= cap:
-        for i in range(n):
-            row = sel[i] if has_sel else lo + i
-            key = keys[row]
-            j = <Py_ssize_t>(_hash(key) & mask)
-            while True:
-                gid = slots[2 * j + 1]
-                if gid == -1:
-                    break
-                if slots[2 * j] == key:
-                    off = offsets[gid]
-                    cnt = counts[gid]
-                    for c in range(cnt):
-                        out_sel[m] = row
-                        out_pos[m] = i
-                        out_right[m] = group_rows[off + c]
-                        m += 1
-                    break
-                j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
+    m = _probe_multi(
+        &keys[0], sel_p, lo, n, &slots[0],
+        <uint64_t>(slots.shape[0] // 2 - 1),
+        &counts[0], &offsets[0], &group_rows[0], out_sel.shape[0],
+        &out_sel[0], &out_pos[0], &out_right[0],
+    )
     _restore(save)
-    if total > cap:
-        return -total
     return m
 
 
@@ -713,6 +867,47 @@ def sparse_build(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+cdef Py_ssize_t _probe_sparse(
+    const int64_t* keys,
+    const Py_ssize_t* sel,
+    Py_ssize_t lo,
+    Py_ssize_t n,
+    const int32_t* pos,
+    uint64_t span,
+    int64_t kmin,
+    const int64_t* build_keys,
+    uint64_t n_build,
+    Py_ssize_t* out_sel,
+    Py_ssize_t* out_pos,
+    Py_ssize_t* out_right,
+) noexcept nogil:
+    cdef Py_ssize_t i, row, m = 0
+    cdef uint64_t k, r
+    cdef int64_t key
+    for i in range(n):
+        if i + _AHEAD < n:
+            if sel != NULL:
+                LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
+                k = <uint64_t>(keys[sel[i + _AHEAD_SLOT]] - kmin)
+            else:
+                k = <uint64_t>(keys[lo + i + _AHEAD_SLOT] - kmin)
+            if k < span:
+                LAZY_PREFETCH(&pos[k])
+        row = sel[i] if sel != NULL else lo + i
+        key = keys[row]
+        k = <uint64_t>(key - kmin)
+        if k < span:
+            r = <uint64_t>pos[k]
+            if r < n_build and build_keys[r] == key:
+                out_sel[m] = row
+                out_pos[m] = i
+                out_right[m] = <Py_ssize_t>r
+                m += 1
+    return m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def probe_sparse(
     const int64_t[::1] keys,
     const Py_ssize_t[::1] sel,
@@ -727,32 +922,14 @@ def probe_sparse(
 ):
     """``probe_dense`` against a position array built by ``sparse_build``:
     a slot counts only if it names a build row holding the probed key."""
-    cdef Py_ssize_t i, row, m = 0
-    cdef bint has_sel = sel is not None
-    cdef uint64_t span = <uint64_t>pos.shape[0]
-    cdef uint64_t n_build = <uint64_t>build_keys.shape[0]
-    cdef uint64_t k, r
-    cdef int64_t key
+    cdef Py_ssize_t m
+    cdef const Py_ssize_t* sel_p = &sel[0] if sel is not None else NULL
     cdef PyThreadState* save = _release(n)
-    for i in range(n):
-        if i + _AHEAD < n:
-            if has_sel:
-                LAZY_PREFETCH(&keys[sel[i + _AHEAD]])
-                k = <uint64_t>(keys[sel[i + _AHEAD_SLOT]] - kmin)
-            else:
-                k = <uint64_t>(keys[lo + i + _AHEAD_SLOT] - kmin)
-            if k < span:
-                LAZY_PREFETCH(&pos[k])
-        row = sel[i] if has_sel else lo + i
-        key = keys[row]
-        k = <uint64_t>(key - kmin)
-        if k < span:
-            r = <uint64_t>pos[k]
-            if r < n_build and build_keys[r] == key:
-                out_sel[m] = row
-                out_pos[m] = i
-                out_right[m] = <Py_ssize_t>r
-                m += 1
+    m = _probe_sparse(
+        &keys[0], sel_p, lo, n, &pos[0], <uint64_t>pos.shape[0], kmin,
+        &build_keys[0], <uint64_t>build_keys.shape[0],
+        &out_sel[0], &out_pos[0], &out_right[0],
+    )
     _restore(save)
     return m
 
@@ -1104,3 +1281,501 @@ def minmax_i8(const int64_t[::1] a):
             hi = v
     _restore(save)
     return lo, hi
+
+
+# ---------------------------------------------------------------------------
+# A morsel in one call (engine/morsel/jointree.py: TablePipeline.run_morsel)
+# ---------------------------------------------------------------------------
+
+DEF _T_EMPTY = 0
+DEF _T_RANGE_I8 = 1
+DEF _T_RANGE_F8 = 2
+DEF _T_CODE = 3
+
+DEF _P_EMPTY = 0
+DEF _P_MEMBER = 1
+DEF _P_DENSE = 2
+DEF _P_SPARSE = 3
+DEF _P_UNIQUE = 4
+DEF _P_MULTI = 5
+
+DEF _C_EQ = 0
+DEF _C_NE = 1
+DEF _C_LT = 2
+DEF _C_LE = 3
+DEF _C_GT = 4
+DEF _C_GE = 5
+
+DEF _MAX_OPS = 64
+
+
+cdef struct _Test:
+    int kind
+    const void* vals
+    const uint8_t* table
+    int64_t lo
+    int64_t hi
+    double a
+    double b
+    bint a_strict
+    bint b_strict
+
+
+cdef struct _Probe:
+    int kind
+    bint unique
+    bint carry
+    bint packed
+    const int64_t* k1
+    const int64_t* k2
+    int64_t lo1
+    int64_t span1
+    int64_t lo2
+    int64_t span2
+    int64_t kmin
+    uint64_t span
+    const void* table
+    const int64_t* build_keys
+    uint64_t n_build
+    const int64_t* counts
+    const int64_t* offsets
+    const int64_t* group_rows
+
+
+cdef struct _Operand:
+    const int64_t* vals
+    # the probe whose build rows reach the column, or -1 for a column of
+    # the morsel's own table
+    int probe
+    # build row -> row of the column's table, or NULL when they are the same
+    const Py_ssize_t* below
+
+
+cdef inline int64_t _operand(
+    const _Operand* op, Py_ssize_t row, Py_ssize_t i, const Py_ssize_t* refs,
+    Py_ssize_t stride,
+) noexcept nogil:
+    cdef Py_ssize_t r
+    if op.probe < 0:
+        return op.vals[row]
+    r = refs[op.probe * stride + i]
+    if op.below != NULL:
+        r = op.below[r]
+    return op.vals[r]
+
+
+cdef class MorselProgram:
+    """The filters and probes of a join-tree pipeline, run on a morsel in
+    one call that gives up the GIL once.
+
+    Between the kernel calls of a morsel the interpreter does a little
+    work (pick the buffers, gather the earlier probes' build rows, count),
+    and with many workers that work queues for the GIL: every kernel call
+    is a release and a re-acquire. Here a morsel is one release.
+
+    Built once per pipeline with the ``add_*`` methods (the arrays they
+    are given are kept alive), then ``run`` by every worker with its own
+    buffers. Nothing in the program changes after it is built.
+    """
+
+    cdef _Test tests[_MAX_OPS]
+    cdef _Probe probes[_MAX_OPS]
+    cdef int n_tests
+    cdef int n_probes
+    cdef int post
+    cdef _Operand post_left
+    cdef _Operand post_right
+    cdef list keep
+
+    def __cinit__(self):
+        self.n_tests = 0
+        self.n_probes = 0
+        self.post = -1
+        self.keep = []
+
+    @property
+    def probe_count(self):
+        return self.n_probes
+
+    cdef _Test* _new_test(self, int kind) except NULL:
+        if self.n_tests >= _MAX_OPS:
+            raise ValueError("too many tests")
+        cdef _Test* t = &self.tests[self.n_tests]
+        self.n_tests += 1
+        memset(t, 0, sizeof(_Test))
+        t.kind = kind
+        return t
+
+    def add_empty(self):
+        self._new_test(_T_EMPTY)
+
+    def add_range_i8(self, const int64_t[::1] vals, int64_t lo, int64_t hi):
+        cdef _Test* t = self._new_test(_T_RANGE_I8)
+        self.keep.append(vals)
+        t.vals = &vals[0] if vals.shape[0] else NULL
+        t.lo = lo
+        t.hi = hi
+
+    def add_range_f8(
+        self, const double[::1] vals, double a, double b, bint a_strict,
+        bint b_strict,
+    ):
+        cdef _Test* t = self._new_test(_T_RANGE_F8)
+        self.keep.append(vals)
+        t.vals = &vals[0] if vals.shape[0] else NULL
+        t.a = a
+        t.b = b
+        t.a_strict = a_strict
+        t.b_strict = b_strict
+
+    def add_code(self, const uint8_t[::1] codes, const uint8_t[::1] table):
+        if table.shape[0] < 256:
+            raise ValueError("a code table has 256 entries")
+        cdef _Test* t = self._new_test(_T_CODE)
+        self.keep.append(codes)
+        self.keep.append(table)
+        t.vals = &codes[0] if codes.shape[0] else NULL
+        t.table = &table[0]
+
+    cdef _Probe* _new_probe(
+        self, int kind, const int64_t[::1] k1, const int64_t[::1] k2,
+        object pack, bint unique, bint carry,
+    ) except NULL:
+        if self.n_probes >= _MAX_OPS:
+            raise ValueError("too many probes")
+        cdef _Probe* p = &self.probes[self.n_probes]
+        memset(p, 0, sizeof(_Probe))
+        p.kind = kind
+        p.unique = unique
+        p.carry = carry
+        self.keep.append(k1)
+        p.k1 = &k1[0] if k1.shape[0] else NULL
+        if pack is not None:
+            if k2 is None:
+                raise ValueError("a packed key has two columns")
+            self.keep.append(k2)
+            p.packed = True
+            p.k2 = &k2[0] if k2.shape[0] else NULL
+            p.lo1, p.span1, p.lo2, p.span2 = pack
+        self.n_probes += 1
+        return p
+
+    def add_probe_empty(
+        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry
+    ):
+        self._new_probe(_P_EMPTY, k1, k2, pack, True, carry)
+
+    def add_probe_member(
+        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        const uint8_t[::1] table, int64_t kmin,
+    ):
+        cdef _Probe* p = self._new_probe(_P_MEMBER, k1, k2, pack, True, False)
+        self.keep.append(table)
+        p.table = &table[0] if table.shape[0] else NULL
+        p.span = <uint64_t>table.shape[0]
+        p.kmin = kmin
+
+    def add_probe_dense(
+        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        const int32_t[::1] pos, int64_t kmin,
+    ):
+        cdef _Probe* p = self._new_probe(_P_DENSE, k1, k2, pack, True, carry)
+        self.keep.append(pos)
+        p.table = &pos[0] if pos.shape[0] else NULL
+        p.span = <uint64_t>pos.shape[0]
+        p.kmin = kmin
+
+    def add_probe_sparse(
+        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        const int32_t[::1] pos, int64_t kmin, const int64_t[::1] build_keys,
+    ):
+        cdef _Probe* p = self._new_probe(_P_SPARSE, k1, k2, pack, True, carry)
+        self.keep.append(pos)
+        self.keep.append(build_keys)
+        p.table = &pos[0] if pos.shape[0] else NULL
+        p.span = <uint64_t>pos.shape[0]
+        p.kmin = kmin
+        p.build_keys = &build_keys[0] if build_keys.shape[0] else NULL
+        p.n_build = <uint64_t>build_keys.shape[0]
+
+    def add_probe_unique(
+        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        const int64_t[::1] slots,
+    ):
+        cdef _Probe* p = self._new_probe(_P_UNIQUE, k1, k2, pack, True, carry)
+        self.keep.append(slots)
+        p.table = &slots[0]
+        p.span = <uint64_t>(slots.shape[0] // 2 - 1)
+
+    def add_probe_multi(
+        self, const int64_t[::1] k1, const int64_t[::1] k2, pack, bint carry,
+        const int64_t[::1] slots, const int64_t[::1] counts,
+        const int64_t[::1] offsets, const int64_t[::1] group_rows,
+    ):
+        cdef _Probe* p = self._new_probe(_P_MULTI, k1, k2, pack, False, carry)
+        self.keep.extend([slots, counts, offsets, group_rows])
+        p.table = &slots[0]
+        p.span = <uint64_t>(slots.shape[0] // 2 - 1)
+        p.counts = &counts[0] if counts.shape[0] else NULL
+        p.offsets = &offsets[0] if offsets.shape[0] else NULL
+        p.group_rows = &group_rows[0] if group_rows.shape[0] else NULL
+
+    cdef int _set_operand(
+        self, _Operand* op, const int64_t[::1] vals, int probe,
+        const Py_ssize_t[::1] below,
+    ) except -1:
+        if probe >= self.n_probes:
+            raise ValueError("no such probe")
+        if probe >= 0 and not self.probes[probe].carry:
+            raise ValueError("the probe keeps no build rows")
+        self.keep.append(vals)
+        op.vals = &vals[0] if vals.shape[0] else NULL
+        op.probe = probe
+        op.below = NULL
+        if below is not None:
+            self.keep.append(below)
+            op.below = &below[0] if below.shape[0] else NULL
+        return 0
+
+    def set_post(
+        self, int compare,
+        const int64_t[::1] left, int left_probe, const Py_ssize_t[::1] left_below,
+        const int64_t[::1] right, int right_probe,
+        const Py_ssize_t[::1] right_below,
+    ):
+        """Keep the joined rows where ``left <compare> right`` (0 ``==``, 1
+        ``!=``, 2 ``<``, 3 ``<=``, 4 ``>``, 5 ``>=``). Each side is an int64
+        column of the morsel's own table (probe -1) or of a table reached
+        through the build rows of probe ``*_probe``, mapped through
+        ``*_below`` when given."""
+        if compare < 0 or compare > 5:
+            raise ValueError("unknown comparison")
+        self._set_operand(&self.post_left, left, left_probe, left_below)
+        self._set_operand(&self.post_right, right, right_probe, right_below)
+        self.post = compare
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    def run(
+        self,
+        const Py_ssize_t[::1] rows,
+        Py_ssize_t lo,
+        Py_ssize_t hi,
+        const int32_t[::1] order,
+        Py_ssize_t[::1] buf_a,
+        Py_ssize_t[::1] buf_b,
+        Py_ssize_t[::1] buf_pos,
+        Py_ssize_t[::1] buf_right,
+        int64_t[::1] buf_keys,
+        Py_ssize_t[:, ::1] refs,
+        int64_t[::1] stats,
+    ):
+        """Run the morsel ``lo:hi`` (``rows``: its rows when the table
+        came with a selection, else None).
+
+        ``order`` lists the probes in the order to run them. The five
+        buffers and each row of ``refs`` (one per probe) hold at least
+        ``hi - lo`` entries; a fan-out probe that needs more makes the call
+        return minus the length it needs, having changed nothing the
+        caller keeps.
+
+        Returns the number of rows left. ``stats[2 * p]`` and ``stats[2 *
+        p + 1]`` are the rows probe ``p`` saw and kept (-1: it did not
+        run); ``stats[2 * n_probes]`` says where the surviving rows are: 0
+        every row of the range, 1 ``rows``, 2 ``buf_a``, 3 ``buf_b``. The
+        build rows of a carrying probe ``p`` are ``refs[p, :n]``.
+        """
+        cdef Py_ssize_t n = hi - lo
+        cdef Py_ssize_t cap = buf_a.shape[0]
+        cdef Py_ssize_t stride = refs.shape[1] if refs.shape[0] else 0
+        cdef Py_ssize_t i, m, row, needed = 0
+        cdef int t, e, p, q, where
+        cdef int n_order = <int>order.shape[0]
+        cdef const Py_ssize_t* sel = NULL
+        cdef Py_ssize_t* a = &buf_a[0] if cap else NULL
+        cdef Py_ssize_t* b = &buf_b[0] if buf_b.shape[0] else NULL
+        cdef Py_ssize_t* pos = &buf_pos[0] if buf_pos.shape[0] else NULL
+        cdef Py_ssize_t* right = &buf_right[0] if buf_right.shape[0] else NULL
+        cdef int64_t* keys = &buf_keys[0] if buf_keys.shape[0] else NULL
+        cdef Py_ssize_t* ref0 = &refs[0, 0] if stride else NULL
+        cdef Py_ssize_t* out
+        cdef Py_ssize_t* out_right
+        cdef Py_ssize_t* ref
+        cdef const int64_t* pk
+        cdef const Py_ssize_t* psel
+        cdef Py_ssize_t plo
+        cdef _Test* test
+        cdef _Probe* probe
+        cdef bint ran[_MAX_OPS]
+        cdef int64_t lv, rv
+        cdef bint keep_row
+        cdef PyThreadState* save
+
+        if (
+            n < 0
+            or n > cap
+            or buf_b.shape[0] < cap
+            or buf_pos.shape[0] < cap
+            or buf_right.shape[0] < cap
+            or buf_keys.shape[0] < cap
+            or (self.n_probes and (refs.shape[0] < self.n_probes or stride < cap))
+            or stats.shape[0] < 2 * self.n_probes + 1
+        ):
+            raise ValueError("the morsel's buffers are too short")
+        if rows is not None:
+            if rows.shape[0] != n:
+                raise ValueError("rows must hold the morsel's rows")
+            sel = &rows[0] if n else NULL
+        for p in range(self.n_probes):
+            ran[p] = False
+            stats[2 * p] = -1
+            stats[2 * p + 1] = -1
+        for e in range(n_order):
+            p = order[e]
+            if p < 0 or p >= self.n_probes or ran[p]:
+                raise ValueError("order must list every probe once")
+            ran[p] = True
+        if n_order != self.n_probes:
+            raise ValueError("order must list every probe once")
+        for p in range(self.n_probes):
+            ran[p] = False
+        where = 1 if rows is not None else 0
+
+        save = _release(n)
+        for t in range(self.n_tests):
+            if n == 0:
+                break
+            test = &self.tests[t]
+            out = b if where == 2 else a
+            if test.kind == _T_RANGE_I8:
+                n = _range_i8(
+                    <const int64_t*>test.vals, sel, lo, n, test.lo, test.hi, out
+                )
+            elif test.kind == _T_RANGE_F8:
+                n = _range_f8(
+                    <const double*>test.vals, sel, lo, n, test.a, test.b,
+                    test.a_strict, test.b_strict, out,
+                )
+            elif test.kind == _T_CODE:
+                n = _code_sel(
+                    <const uint8_t*>test.vals, test.table, sel, lo, n, out
+                )
+            else:
+                n = 0
+            sel = out
+            where = 3 if out == b else 2
+
+        for e in range(n_order):
+            if n == 0:
+                break
+            p = order[e]
+            probe = &self.probes[p]
+            out = b if where == 2 else a
+            out_right = ref0 + p * stride if probe.carry else right
+            if probe.packed:
+                _pack2(
+                    probe.k1, probe.k2, sel, lo, n, probe.lo1, probe.span1,
+                    probe.lo2, probe.span2, keys,
+                )
+                pk = keys
+                psel = NULL
+                plo = 0
+            else:
+                pk = probe.k1
+                psel = sel
+                plo = lo
+            if probe.kind == _P_MEMBER:
+                m = _probe_member(
+                    pk, psel, plo, n, <const uint8_t*>probe.table, probe.span,
+                    probe.kmin, out, pos,
+                )
+            elif probe.kind == _P_DENSE:
+                m = _probe_dense(
+                    pk, psel, plo, n, <const int32_t*>probe.table, probe.span,
+                    probe.kmin, out, pos, out_right,
+                )
+            elif probe.kind == _P_SPARSE:
+                m = _probe_sparse(
+                    pk, psel, plo, n, <const int32_t*>probe.table, probe.span,
+                    probe.kmin, probe.build_keys, probe.n_build, out, pos,
+                    out_right,
+                )
+            elif probe.kind == _P_UNIQUE:
+                m = _probe_unique(
+                    pk, psel, plo, n, <const int64_t*>probe.table, probe.span,
+                    out, pos, out_right,
+                )
+            elif probe.kind == _P_MULTI:
+                m = _probe_multi(
+                    pk, psel, plo, n, <const int64_t*>probe.table, probe.span,
+                    probe.counts, probe.offsets, probe.group_rows, cap, out,
+                    pos, out_right,
+                )
+                if m < 0:
+                    needed = -m
+                    break
+            else:
+                m = 0
+            ran[p] = True
+            stats[2 * p] = n
+            stats[2 * p + 1] = m
+            if not (probe.unique and m == n):
+                if probe.packed:
+                    # the probe saw the morsel's keys in order: back to rows
+                    if sel == NULL:
+                        for i in range(m):
+                            out[i] = lo + pos[i]
+                    else:
+                        for i in range(m):
+                            out[i] = sel[pos[i]]
+                sel = out
+                where = 3 if out == b else 2
+                # the earlier probes' build rows follow the surviving rows
+                for q in range(self.n_probes):
+                    if q == p or not ran[q] or not self.probes[q].carry:
+                        continue
+                    ref = ref0 + q * stride
+                    if probe.unique:
+                        # ``pos`` ascends and never runs ahead of its place
+                        for i in range(m):
+                            ref[i] = ref[pos[i]]
+                    else:
+                        for i in range(m):
+                            right[i] = ref[pos[i]]
+                        memcpy(ref, right, m * sizeof(Py_ssize_t))
+            n = m
+
+        if needed == 0 and n > 0 and self.post >= 0:
+            out = b if where == 2 else a
+            m = 0
+            for i in range(n):
+                row = sel[i] if sel != NULL else lo + i
+                lv = _operand(&self.post_left, row, i, ref0, stride)
+                rv = _operand(&self.post_right, row, i, ref0, stride)
+                if self.post == _C_EQ:
+                    keep_row = lv == rv
+                elif self.post == _C_NE:
+                    keep_row = lv != rv
+                elif self.post == _C_LT:
+                    keep_row = lv < rv
+                elif self.post == _C_LE:
+                    keep_row = lv <= rv
+                elif self.post == _C_GT:
+                    keep_row = lv > rv
+                else:
+                    keep_row = lv >= rv
+                if keep_row:
+                    out[m] = row
+                    for q in range(self.n_probes):
+                        if ran[q] and self.probes[q].carry:
+                            ref0[q * stride + m] = ref0[q * stride + i]
+                    m += 1
+            if m < n:
+                sel = out
+                where = 3 if out == b else 2
+                n = m
+        _restore(save)
+        if needed:
+            return -needed
+        stats[2 * self.n_probes] = where
+        return n

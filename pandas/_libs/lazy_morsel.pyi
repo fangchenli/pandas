@@ -188,3 +188,96 @@ def strictly_ascending_through(
     a: np.ndarray,
     order: np.ndarray,
 ) -> bool: ...
+
+class MorselProgram:
+    @property
+    def probe_count(self) -> int: ...
+    def add_empty(self) -> None: ...
+    def add_range_i8(self, vals: np.ndarray, lo: int, hi: int) -> None: ...
+    def add_range_f8(
+        self,
+        vals: np.ndarray,
+        a: float,
+        b: float,
+        a_strict: bool,
+        b_strict: bool,
+    ) -> None: ...
+    def add_code(self, codes: np.ndarray, table: np.ndarray) -> None: ...
+    def add_probe_empty(
+        self,
+        k1: np.ndarray,
+        k2: np.ndarray | None,
+        pack: tuple[int, int, int, int] | None,
+        carry: bool,
+    ) -> None: ...
+    def add_probe_member(
+        self,
+        k1: np.ndarray,
+        k2: np.ndarray | None,
+        pack: tuple[int, int, int, int] | None,
+        carry: bool,
+        table: np.ndarray,
+        kmin: int,
+    ) -> None: ...
+    def add_probe_dense(
+        self,
+        k1: np.ndarray,
+        k2: np.ndarray | None,
+        pack: tuple[int, int, int, int] | None,
+        carry: bool,
+        pos: np.ndarray,
+        kmin: int,
+    ) -> None: ...
+    def add_probe_sparse(
+        self,
+        k1: np.ndarray,
+        k2: np.ndarray | None,
+        pack: tuple[int, int, int, int] | None,
+        carry: bool,
+        pos: np.ndarray,
+        kmin: int,
+        build_keys: np.ndarray,
+    ) -> None: ...
+    def add_probe_unique(
+        self,
+        k1: np.ndarray,
+        k2: np.ndarray | None,
+        pack: tuple[int, int, int, int] | None,
+        carry: bool,
+        slots: np.ndarray,
+    ) -> None: ...
+    def add_probe_multi(
+        self,
+        k1: np.ndarray,
+        k2: np.ndarray | None,
+        pack: tuple[int, int, int, int] | None,
+        carry: bool,
+        slots: np.ndarray,
+        counts: np.ndarray,
+        offsets: np.ndarray,
+        group_rows: np.ndarray,
+    ) -> None: ...
+    def set_post(
+        self,
+        compare: int,
+        left: np.ndarray,
+        left_probe: int,
+        left_below: np.ndarray | None,
+        right: np.ndarray,
+        right_probe: int,
+        right_below: np.ndarray | None,
+    ) -> None: ...
+    def run(
+        self,
+        rows: np.ndarray | None,
+        lo: int,
+        hi: int,
+        order: np.ndarray,
+        buf_a: np.ndarray,
+        buf_b: np.ndarray,
+        buf_pos: np.ndarray,
+        buf_right: np.ndarray,
+        buf_keys: np.ndarray,
+        refs: np.ndarray,
+        stats: np.ndarray,
+    ) -> int: ...

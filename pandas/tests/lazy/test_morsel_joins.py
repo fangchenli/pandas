@@ -333,6 +333,105 @@ class TestKernels:
 # ---------------------------------------------------------------------------
 
 
+class TestMorselProgram:
+    """``lm.MorselProgram`` itself (the join-chain tests compare each of
+    its morsels with the step-by-step run)."""
+
+    @staticmethod
+    def _buffers(cap, n_probes):
+        return (
+            np.empty(cap, dtype=np.intp),
+            np.empty(cap, dtype=np.intp),
+            np.empty(cap, dtype=np.intp),
+            np.empty(cap, dtype=np.intp),
+            np.empty(cap, dtype=np.int64),
+            np.empty((n_probes, cap), dtype=np.intp),
+            np.empty(2 * n_probes + 1, dtype=np.int64),
+        )
+
+    def test_tests_only(self, rng):
+        vals = rng.integers(0, 100, 500)
+        other = rng.standard_normal(500)
+        prog = lm.MorselProgram()
+        prog.add_range_i8(vals, 20, 60)
+        prog.add_range_f8(other, 0.0, np.inf, True, False)
+        bufs = self._buffers(200, 0)
+        order = np.empty(0, dtype=np.int32)
+        n = prog.run(None, 100, 300, order, *bufs)
+        want = np.flatnonzero((vals >= 20) & (vals <= 60) & (other > 0))
+        want = want[(want >= 100) & (want < 300)]
+        where = int(bufs[-1][0])
+        assert where in (2, 3)
+        tm.assert_numpy_array_equal(bufs[where - 2][:n], want)
+
+    def test_nothing_to_do_reports_the_whole_range(self):
+        prog = lm.MorselProgram()
+        bufs = self._buffers(16, 0)
+        n = prog.run(None, 3, 10, np.empty(0, dtype=np.int32), *bufs)
+        assert (n, int(bufs[-1][0])) == (7, 0)
+        rows = np.array([1, 4, 9], dtype=np.intp)
+        n = prog.run(rows, 0, 3, np.empty(0, dtype=np.int32), *bufs)
+        assert (n, int(bufs[-1][0])) == (3, 1)
+
+    def test_fan_out_asks_for_longer_buffers(self):
+        build = np.array([5, 5, 5, 7], dtype=np.int64)
+        lookup = jointree.Lookup(build)
+        assert lookup.kind == "multi"
+        keys = np.array([5, 7, 5, 1], dtype=np.int64)
+        prog = lm.MorselProgram()
+        prog.add_probe_multi(
+            keys,
+            None,
+            None,
+            True,
+            lookup.slots,
+            lookup.counts,
+            lookup.offsets,
+            lookup.group_rows,
+        )
+        order = np.zeros(1, dtype=np.int32)
+        bufs = self._buffers(4, 1)
+        assert prog.run(None, 0, 4, order, *bufs) == -7
+        bufs = self._buffers(7, 1)
+        assert prog.run(None, 0, 4, order, *bufs) == 7
+        where = int(bufs[-1][2])
+        tm.assert_numpy_array_equal(
+            bufs[where - 2][:7], np.array([0, 0, 0, 1, 2, 2, 2], dtype=np.intp)
+        )
+        tm.assert_numpy_array_equal(
+            bufs[5][0, :7], np.array([0, 1, 2, 3, 0, 1, 2], dtype=np.intp)
+        )
+        assert bufs[-1][:2].tolist() == [4, 7]
+
+    def test_refuses_short_buffers_and_bad_orders(self):
+        keys = np.arange(8, dtype=np.int64)
+        prog = lm.MorselProgram()
+        prog.add_probe_empty(keys, None, None, False)
+        one = np.zeros(1, dtype=np.int32)
+        with pytest.raises(ValueError, match="too short"):
+            prog.run(None, 0, 8, one, *self._buffers(4, 1))
+        with pytest.raises(ValueError, match="too short"):
+            prog.run(None, 0, 8, one, *self._buffers(8, 0))
+        with pytest.raises(ValueError, match="every probe once"):
+            prog.run(None, 0, 8, np.empty(0, dtype=np.int32), *self._buffers(8, 1))
+        with pytest.raises(ValueError, match="every probe once"):
+            prog.run(None, 0, 8, np.ones(1, dtype=np.int32), *self._buffers(8, 1))
+        with pytest.raises(ValueError, match="morsel's rows"):
+            prog.run(np.arange(3, dtype=np.intp), 0, 8, one, *self._buffers(8, 1))
+        assert prog.run(None, 0, 8, one, *self._buffers(8, 1)) == 0
+
+    def test_post_needs_a_probe_that_keeps_its_build_rows(self):
+        keys = np.arange(8, dtype=np.int64)
+        prog = lm.MorselProgram()
+        prog.add_probe_empty(keys, None, None, False)
+        with pytest.raises(ValueError, match="keeps no build rows"):
+            prog.set_post(0, keys, -1, None, keys, 0, None)
+        with pytest.raises(ValueError, match="no such probe"):
+            prog.set_post(0, keys, -1, None, keys, 3, None)
+        with pytest.raises(ValueError, match="unknown comparison"):
+            prog.set_post(9, keys, -1, None, keys, -1, None)
+
+
 class TestCollectKernels:
     def test_fill_parts(self):
         out = np.full(12, -1, dtype=np.int64)
@@ -467,7 +566,41 @@ def forced(monkeypatch):
         return orig(root, *args)
 
     monkeypatch.setattr(jointree, "run_pipelines", spy)
+    _check_one_call_against_steps(monkeypatch)
     return runs
+
+
+def _live_rows(n, sel, lo):
+    return np.arange(lo, lo + n) if sel is None else np.asarray(sel[:n])
+
+
+def _check_one_call_against_steps(monkeypatch):
+    """Every morsel that runs as one kernel call (``lm.MorselProgram``) is
+    run again a kernel call per step: same rows, same build rows."""
+    compiled = jointree.TablePipeline._run_compiled
+
+    def both(self, prog, st, lo, hi):
+        n, sel, buf, refs = compiled(self, prog, st, lo, hi)
+        other = jointree._State(max(st.cap, hi - lo), len(self.edges))
+        m, sel2, _, refs2 = self._run_steps(other, lo, hi)
+        if m and self._program[1]:
+            # the program applied the filter over the joined columns
+            keep = self._post_rows(sel2, lo, m, refs2)
+            sel2 = _live_rows(m, sel2, lo)[keep]
+            refs2 = [(e, r[keep]) for e, r in refs2]
+            m = len(keep)
+        assert n == m
+        if n:
+            tm.assert_numpy_array_equal(
+                _live_rows(n, sel, lo), _live_rows(m, sel2, lo), check_dtype=False
+            )
+            assert [id(e) for e, _ in refs] == [id(e) for e in self.edges if e.carry]
+            want = {id(e): r for e, r in refs2}
+            for edge, rows in refs:
+                tm.assert_numpy_array_equal(rows, want[id(edge)][:n])
+        return n, sel, buf, refs
+
+    monkeypatch.setattr(jointree.TablePipeline, "_run_compiled", both)
 
 
 def _sorted(df):
@@ -634,6 +767,66 @@ class TestJoinChains:
             check_dtype=False,
         )
         assert any(root.post is not None for root in forced)
+
+    @pytest.mark.parametrize("op", ["==", "!=", "<", "<=", ">", ">="])
+    def test_comparison_of_joined_columns_runs_in_the_kernel(self, rng, forced, op):
+        # TPC-H q5: customer and supplier of the same nation
+        import operator
+
+        fn = {
+            "==": operator.eq,
+            "!=": operator.ne,
+            "<": operator.lt,
+            "<=": operator.le,
+            ">": operator.gt,
+            ">=": operator.ge,
+        }[op]
+        fact, da, db, _, _ = self._star(rng)
+        lazy = (
+            fact.lazy()
+            .join(da.lazy(), on="a")
+            .join(db.lazy(), on="b")
+            .filter(fn(col("g"), col("y")))
+            .group_by("g")
+            .agg(col("v").sum().alias("total"))
+            .sort("g")
+        )
+        joined = fact.merge(da, on="a").merge(db, on="b")
+        joined = joined[fn(joined["g"], joined["y"])]
+        eager = joined.groupby("g", as_index=False).agg(total=("v", "sum"))
+        tm.assert_frame_equal(
+            lazy.collect(use_physical_planner=True).reset_index(drop=True),
+            eager,
+            check_dtype=False,
+        )
+        roots = [root for root in forced if root.post is not None]
+        assert roots
+        assert all(root._program is not None and root._program[1] for root in roots)
+
+    def test_steps_that_need_python_keep_their_calls(self, rng, forced):
+        # a filter that evaluates an expression has no kernel: the morsels
+        # of that table run a call per step
+        fact, da, db, _, _ = self._star(rng)
+        lazy = (
+            fact.lazy()
+            .filter(col("a") * 2 + col("b") > 100)
+            .join(da.lazy(), on="a")
+            .join(db.lazy(), on="b")
+        )
+        frame = fact[fact["a"] * 2 + fact["b"] > 100]
+        _same_rows(lazy, frame.merge(da, on="a").merge(db, on="b"))
+        programs = [root._program for root in forced if root._program is not None]
+        assert programs
+
+    @pytest.mark.parametrize("one_call", [True, False])
+    def test_switch(self, rng, forced, one_call, monkeypatch):
+        monkeypatch.setattr(jointree, "_COMPILED_MORSELS", one_call)
+        fact, da, db, _, _ = self._star(rng, n=600)
+        lazy = fact.lazy().join(da.lazy(), on="a").join(db.lazy(), on="b")
+        _same_rows(lazy, fact.merge(da, on="a").merge(db, on="b"))
+        assert forced
+        for root in forced:
+            assert (root._program[0] is not None) == one_call
 
     def test_option_turns_the_pipelines_off(self, rng, forced):
         fact, da, db, _, _ = self._star(rng, n=300)
