@@ -386,3 +386,54 @@ class TestTextAggregatesAmongNumbers:
             _sorted(expected, "region"),
             check_dtype=False,
         )
+
+
+class TestOnePiece:
+    def test_single_chunk_is_not_copied(self):
+        from pandas.lazy.backends.convert import in_one_piece
+
+        arr = pa.array(["a", "bb", "ccc"], type=pa.large_string())
+        got = in_one_piece(pa.chunked_array([arr]))
+        assert got.buffers()[2].address == arr.buffers()[2].address
+        assert got.to_pylist() == ["a", "bb", "ccc"]
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            [["a", "bb"], ["ccc"]],
+            [[], ["a"], []],
+            [],
+        ],
+    )
+    def test_several_chunks_are_combined(self, chunks):
+        from pandas.lazy.backends.convert import in_one_piece
+
+        chunked = pa.chunked_array(
+            [pa.array(c, type=pa.string()) for c in chunks], type=pa.string()
+        )
+        got = in_one_piece(chunked)
+        assert isinstance(got, pa.Array)
+        assert got.to_pylist() == [x for c in chunks for x in c]
+
+    def test_sliced_chunk_keeps_its_rows(self):
+        from pandas.lazy.backends.convert import in_one_piece
+
+        arr = pa.array(["a", "bb", "ccc", "dddd"], type=pa.string()).slice(1, 2)
+        got = in_one_piece(pa.chunked_array([arr]))
+        assert got.to_pylist() == ["bb", "ccc"]
+
+
+class TestCodeBase:
+    def test_adds_to_the_listed_rows_only(self):
+        from pandas._libs.lazy_groupby import add_code_base
+
+        perm = np.array([4, 0, 2, 1, 3], dtype=np.int64)
+        codes = np.array([10, 20, 30, 40, 50], dtype=np.int64)
+        add_code_base(perm, 1, 4, codes, 7)
+        tm.assert_numpy_array_equal(
+            codes, np.array([17, 27, 37, 40, 50], dtype=np.int64)
+        )
+        add_code_base(perm, 2, 2, codes, 99)
+        tm.assert_numpy_array_equal(
+            codes, np.array([17, 27, 37, 40, 50], dtype=np.int64)
+        )

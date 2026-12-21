@@ -252,3 +252,85 @@ class TestQueries:
             .reset_index(drop=True)
         )
         tm.assert_frame_equal(got.reset_index(drop=True), want, check_dtype=False)
+
+
+def _pages(rng, n=4000, storage="str"):
+    urls = np.array([f"https://example.org/section/{i:05d}/page" for i in range(900)])
+    weights = np.arange(1, 901, dtype=np.float64)
+    picked = rng.choice(900, size=n, p=weights / weights.sum())
+    return pd.DataFrame(
+        {
+            "url": pd.array(urls[picked], dtype=storage),
+            "one": np.ones(n, dtype=np.int64),
+            "x": rng.integers(0, 50, n),
+        }
+    )
+
+
+class TestGroupKeysUnderTopK:
+    """A text group key is gathered for the groups a top-k keeps, not for
+    every group (ClickBench q34: 693K URLs grouped, ten returned)."""
+
+    @pytest.mark.parametrize("storage", ["str", "string[pyarrow]"])
+    @pytest.mark.parametrize("keys", [["url"], ["one", "url"]])
+    @pytest.mark.parametrize("selective", [False, True])
+    def test_kept_groups_only(self, rng, counted, storage, keys, selective):
+        frame = _pages(rng, storage=storage)
+        lazy = frame.lazy()
+        eager = frame
+        if selective:
+            lazy = lazy.filter(col("x") < 40)
+            eager = frame[frame["x"] < 40]
+        query = (
+            lazy.group_by(*keys)
+            .agg(col("x").count().alias("c"), col("x").sum().alias("s"))
+            .sort("c", "s", *keys, descending=[True, True] + [False] * len(keys))
+            .head(7)
+        )
+        expected = (
+            eager.groupby(keys, sort=False)
+            .agg(c=("x", "count"), s=("x", "sum"))
+            .reset_index()
+            .sort_values(
+                ["c", "s", *keys], ascending=[False, False] + [True] * len(keys)
+            )
+            .head(7)
+            .reset_index(drop=True)
+        )
+        tm.assert_frame_equal(query.collect(), expected)
+        counted["gathered"] = counted["rows"] = 0
+        result = query.collect(use_physical_planner=True)
+        tm.assert_frame_equal(result, expected)
+        groups = eager.groupby(keys).ngroups
+        assert groups > 500
+        # the key is read once in full to order ties, or not at all; it is
+        # never gathered for every group AND again for the kept ones (the
+        # filter's own late column is read once more, to be grouped)
+        assert counted["rows"] <= groups + 7 + (len(eager) if selective else 0)
+
+    def test_top_k_on_the_count_alone_gathers_k_keys(self, rng, counted):
+        frame = _pages(rng)
+        query = (
+            frame.lazy()
+            .group_by("url")
+            .agg(col("x").count().alias("c"))
+            .top_k(5, by="c")
+        )
+        result = query.collect(use_physical_planner=True)
+        assert counted["rows"] == 5
+        counts = frame.groupby("url")["x"].count()
+        assert sorted(result["c"], reverse=True) == sorted(counts, reverse=True)[:5]
+        assert all(
+            counts[u] == c for u, c in zip(result["url"], result["c"], strict=True)
+        )
+
+    def test_every_group_returned(self, rng, counted):
+        frame = _pages(rng)
+        result = (
+            frame.lazy()
+            .group_by("url")
+            .agg(col("x").count().alias("c"))
+            .collect(use_physical_planner=True)
+        )
+        expected = frame.groupby("url", sort=False).agg(c=("x", "count")).reset_index()
+        tm.assert_frame_equal(result, expected)

@@ -26,7 +26,10 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
-from pandas.lazy.backends.convert import mask_nan_to_null
+from pandas.lazy.backends.convert import (
+    in_one_piece,
+    mask_nan_to_null,
+)
 from pandas.lazy.threads import (
     elementwise_pool,
     on_elementwise_thread,
@@ -1100,7 +1103,7 @@ def arrow_rank(
         # eager ranks a categorical by its category order
         raise KernelUnavailable("dictionary rank")
     if isinstance(arr, pa.ChunkedArray):
-        arr = arr.combine_chunks()
+        arr = in_one_piece(arr)
     order = "ascending" if ascending else "descending"
     if pa_version_under25p0:
         ranks = pc.rank(

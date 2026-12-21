@@ -20,6 +20,7 @@ from pandas.lazy.backends import (
 )
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
+    in_one_piece,
     array_to_pandas,
     concat_parts,
     get_array_backend,
@@ -303,7 +304,7 @@ def _coarse_first_key(first: ArrayLike, descending: bool) -> np.ndarray | None:
     from pandas._libs import lazy_groupby as lg
 
     if isinstance(first, pa.ChunkedArray):
-        first = first.combine_chunks()
+        first = in_one_piece(first)
     bufs = first.buffers()
     if first.offset != 0 or len(bufs) < 3 or bufs[1] is None:
         return None

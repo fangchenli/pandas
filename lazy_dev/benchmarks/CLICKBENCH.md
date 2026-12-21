@@ -283,3 +283,26 @@ Queries the round did not touch moved by up to a third either way
 between the two in-memory runs; timed again on their own, interleaved,
 none of them is slower. TPC-H is unchanged (22/22 valid, 450 to 525 ms
 either way).
+
+The long-text group-by round (each query timed alone, old and new trees
+interleaved, best of 8, in memory): q34 203 to 111 ms, q35 229 to 122,
+q40 209 to 141, q33 222 to 172, q19 145 to 121. Full runs on the two trees
+were taken on a machine whose speed moved by a fifth between them (Polars
+1,063 then 1,290 ms in memory), so their totals say little; per query they
+agree with the interleaved timings above, and the queries that looked
+slower there were not when timed interleaved.
+
+- A group-by on a text key gathered the key for every group (693,000
+  URLs in q34) before the top-k kept ten. The coded group-by now hands its
+  text keys on as late columns (`physical/late.py`), so a top-k above
+  gathers only the rows it keeps.
+- `combine_chunks` copies even a column in one chunk (38 ms for two
+  million URLs). `in_one_piece` hands over an unsliced single chunk as it
+  is; the text-key hashing, top-k and a few kernels use it.
+- The parallel factorize added each hash bucket's code base in Python
+  with a fancy-indexed `+=` on one thread (`add_code_base` now does it per
+  bucket in the thread pool, without the GIL).
+
+q29 is left. Its regular expression replace is bound by Arrow's replacer:
+see `lazy_dev/docs/upstream/A23-arrow-regex-replace-cost.md` for the
+measurements against Polars.

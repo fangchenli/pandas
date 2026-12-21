@@ -15,6 +15,7 @@ from pandas.lazy.backends import (
     dispatch_kernel,
 )
 from pandas.lazy.backends.convert import (
+    in_one_piece,
     array_to_pandas,
     extract_array,
     get_array_backend,
@@ -142,7 +143,7 @@ def _partition_key_arrays(
         if chunked.null_count:
             return None
         if isinstance(chunked, pa.ChunkedArray):
-            chunked = chunked.combine_chunks()
+            chunked = in_one_piece(chunked)
         t = chunked.type
         if not (pa.types.is_integer(t) or pa.types.is_temporal(t)):
             return None
@@ -266,7 +267,7 @@ def _classify_group_keys(table: pa.Table) -> tuple[list[Any], ...] | None:
     for c in table.column_names:
         ch = table.column(c)
         if isinstance(ch, pa.ChunkedArray):
-            ch = ch.combine_chunks()
+            ch = in_one_piece(ch)
         if ch.null_count:
             return None
         t = ch.type
@@ -331,6 +332,7 @@ def _factorize_from_classified(
     (128-bit key hash; see lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md).
     """
     from pandas._libs.lazy_groupby import (
+        add_code_base,
         bucket_factorize,
         partition_by_key,
     )
@@ -347,14 +349,20 @@ def _factorize_from_classified(
     # offset each bucket's local codes by its global base; concat reps in order
     base = 0
     reps_list = []
+    shifts = []
     for b in range(nb):
         ng, rep = parts[b]
         if ng:
             if base:
-                sl = perm[off[b] : off[b + 1]]
-                codes[sl] += base
+                shifts.append((int(off[b]), int(off[b + 1]), base))
             reps_list.append(rep)
             base += ng
+    if shifts:
+        list(
+            groupby_pool().map(
+                lambda s: add_code_base(perm, s[0], s[1], codes, s[2]), shifts
+            )
+        )
     reps = np.concatenate(reps_list) if reps_list else np.empty(0, dtype=np.int64)
     return codes, reps
 
@@ -1063,7 +1071,7 @@ def _hashed_string_key_codes(
     ):
         return None
     if isinstance(arr, pa.ChunkedArray):
-        arr = arr.combine_chunks()
+        arr = in_one_piece(arr)
     buffers = _hash_str_buffers(arr)
     if buffers is None:
         return None
@@ -1109,7 +1117,7 @@ def _hashed_key_tuple_codes(
         if key.null_count:
             return None
         if isinstance(key, pa.ChunkedArray):
-            key = key.combine_chunks()
+            key = in_one_piece(key)
         buffers = _hash_str_buffers(key)
         if buffers is None:
             return None
@@ -1923,12 +1931,22 @@ def _arrow_by_codes(
         name = f"{in_col}_{_ARROW_BY_CODES[func]}"
         arr = grouped.column(name).take(order)
         if isinstance(arr, pa.ChunkedArray):
-            arr = arr.combine_chunks()
+            arr = in_one_piece(arr)
         if func in _CODED_DISTINCT_AGGS:
             out[out_name] = selection_to_numpy(arr).astype(np.int64, copy=False)
         else:
             out[out_name] = arr
     return out
+
+
+def _keys_beside_values(keys: ArrayDict, values: ArrayDict) -> ArrayDict:
+    """``{**keys, **values}`` that leaves late key columns (physical/late.py)
+    ungathered: a top-k above keeps a few of the groups, and gathering a long
+    text key for every group first was most of its cost."""
+    out: dict[str, Any] = {}
+    late_columns.raw_update(out, keys)
+    late_columns.raw_update(out, values)
+    return with_late(out)
 
 
 def _coded_grouped_arrays(
@@ -2750,7 +2768,9 @@ class PhysicalHashAggregate(PhysicalPlan):
                 values, reps = coded
 
                 keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
-                return self._place_group_keys({**keys, **values}, group_cols, context)
+                return self._place_group_keys(
+                    _keys_beside_values(keys, values), group_cols, context
+                )
             input_arrays = _apply_selection(input_arrays, selection)
 
         if backend == "arrow":
@@ -2803,7 +2823,9 @@ class PhysicalHashAggregate(PhysicalPlan):
             values, reps = coded
 
             keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
-            return self._place_group_keys({**keys, **values}, group_cols, context)
+            return self._place_group_keys(
+                _keys_beside_values(keys, values), group_cols, context
+            )
 
         # NumPy or mixed storage: pandas' Cython groupby over a zero-copy
         # frame of the relevant columns (each stays in its own format).

@@ -538,6 +538,17 @@ def broadcast_scalar(
     return np.full(length, value)
 
 
+def in_one_piece(chunked: pa.ChunkedArray) -> pa.Array:
+    """``chunked`` as one array. ``combine_chunks`` copies even a single
+    chunk (38 ms for two million URLs), so one unsliced chunk is handed
+    over as it is."""
+    if chunked.num_chunks == 1:
+        only = chunked.chunk(0)
+        if only.offset == 0:
+            return only
+    return chunked.combine_chunks()
+
+
 def selection_to_numpy(sel: ArrayLike) -> np.ndarray:
     """
     A selection vector (boolean mask or take indices) as a NumPy array.
@@ -924,7 +935,7 @@ def _legacy_pandas_array(
             return arr.to_pandas()
         chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
         if pa.types.is_dictionary(chunked.type):
-            combined = chunked.combine_chunks()
+            combined = in_one_piece(chunked)
             return pd.Categorical.from_codes(
                 np.asarray(combined.indices.fill_null(-1)),
                 categories=combined.dictionary.to_pylist(),
@@ -1156,7 +1167,7 @@ def _contract_arrow(
         # "numeric" category with a dictionary arrow type
         return pd.arrays.ArrowExtensionArray(chunked)
     if pa.types.is_dictionary(atype):
-        combined = chunked.combine_chunks()
+        combined = in_one_piece(chunked)
         return pd.Categorical.from_codes(
             np.asarray(combined.indices.fill_null(-1)),
             categories=combined.dictionary.to_pylist(),

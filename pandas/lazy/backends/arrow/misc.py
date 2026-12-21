@@ -26,6 +26,7 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
+from pandas.lazy.backends.convert import in_one_piece
 from pandas.lazy.backends.types import PyArrowArray
 
 # =============================================================================
@@ -57,7 +58,7 @@ def arrow_shift(
     # Arrow-native: slice and pad with nulls (or fill_value). Ints keep their
     # type (nulls, not a float NaN cast) and the column never leaves Arrow.
     if isinstance(arr, pa.ChunkedArray):
-        arr = arr.combine_chunks()
+        arr = in_one_piece(arr)
     n = len(arr)
     k = min(abs(periods), n)
     if fill_value is None:

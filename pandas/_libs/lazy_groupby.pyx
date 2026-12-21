@@ -215,6 +215,23 @@ def hash_int_col(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def add_code_base(
+    const int64_t[::1] perm,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t[::1] codes,
+    int64_t base,
+):
+    """``codes[perm[lo:hi]] += base``: one bucket's local codes of
+    ``bucket_factorize`` made global, without the GIL."""
+    cdef Py_ssize_t i
+    with nogil:
+        for i in range(lo, hi):
+            codes[perm[i]] += base
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def bucket_factorize(
     const int64_t[::1] perm,
     Py_ssize_t lo,

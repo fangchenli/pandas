@@ -26,6 +26,13 @@ def hash_int_col(
     lo: int,
     hi: int,
 ) -> None: ...
+def add_code_base(
+    perm: np.ndarray,
+    lo: int,
+    hi: int,
+    codes: np.ndarray,
+    base: int,
+) -> None: ...
 def bucket_factorize(
     perm: np.ndarray,
     lo: int,
