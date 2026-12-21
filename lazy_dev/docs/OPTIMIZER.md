@@ -19,6 +19,8 @@ Defined in `optimize/base.py`; implementations in `optimize/passes.py`.
 | 1 | `ConstantFolding` | Evaluate constant subexpressions at plan time (`2 + 3` → `5`) |
 | 2 | `ExpressionSimplification` | Algebraic identities: `x*1→x`, `x+0→x`, De Morgan's laws, self-cancellation (`x-x→0`, `x==x→True`), idempotence (`x&x→x`) |
 | 3 | `FilterFusion` | `Filter(p1, Filter(p2, X))` → `Filter(p1 AND p2, X)` |
+| 3b | `ProjectAboveJoin` (`optimize/project_lift.py`) | `Join(Project(Join(a, b), cols), c)` → `Project(Join(Join(a, b), c), <its columns>)` for a plain selection (no rename, no computed column) whose dropped names are not on the other side. The chain of joins then reaches join reordering and the physical join chain; eager-style code selects after each merge (TPC-H q3 written so: 54 → 24 ms at SF-1) |
+| 3c | `UnseenSortRemoval` (`optimize/unseen_sort.py`) | Drop a `Sort` under a join's right side when no row order can show it: inner or left join with at most one right row per key (grouped by the keys, or distinct on them), or any semi / anti join |
 | 4 | `PredicatePushdown` | Move filters toward sources (through Project/Join/Concat/file sources) |
 | 5 | `AggregatePushdown` | Push aggregates through pass-through projects |
 | 5b | `ShiftedSumRewrite` (`optimize/shifted_sums.py`) | Two or more `sum(x + c)` of one `int64` expression `x` with integer constants `c` → one `sum(x)`, one `count(x)` and `sum(x) + c * count(x)` in the projection above. Not for narrower integers (they add in their own width) or floats (not exact) |
