@@ -988,98 +988,119 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
             pass
     target = _masked_target(dt)
     if target is not None:
-        if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-            chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
-            if pa.types.is_string(chunked.type) or pa.types.is_large_string(
-                chunked.type
-            ):
-                record_conversion("output", "arrow->numpy", len(chunked))
-                values = chunked.to_pandas()
-            else:
-                # Build the masked array straight from Arrow. to_numpy()
-                # would widen an int64/uint64+null column to float64 and
-                # lose integer precision above 2**53; going through
-                # ArrowExtensionArray keeps the values exact.
-                try:
-                    return pd.arrays.ArrowExtensionArray(chunked).astype(target)
-                except OverflowError:
-                    # an integer divided by a masked zero is inf: eager's
-                    # result is Float64 where the plan said an integer
-                    if not pa.types.is_floating(chunked.type):
-                        raise
-                    return pd.arrays.ArrowExtensionArray(chunked).astype("Float64")
-                except (TypeError, ValueError):
-                    record_conversion("output", "arrow->numpy", len(chunked))
-                    values = chunked.to_numpy(zero_copy_only=False)
-        else:
-            values = arr
-        try:
-            return pd.array(values, dtype=target)
-        except (TypeError, ValueError):
-            wide = _wide_masked_integers(values, target)
-            if wide is not None:
-                return wide
-            # otherwise fall through to the standard branches
+        masked = _contract_masked(arr, target)
+        if masked is not None:
+            return masked
+    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        return _contract_arrow(arr, dt)
+    return _contract_numpy(arr, dt)
+
+
+def _contract_masked(arr: Any, target: Any) -> Any:
+    """``arr`` as the masked dtype ``target``; None when the values do not
+    fit it (the caller then applies the rules of the array's own type)."""
+    import pandas as pd
 
     if isinstance(arr, (pa.Array, pa.ChunkedArray)):
         chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
-        atype = chunked.type
-        if (
-            pa.types.is_dictionary(atype)
-            and dt is not None
-            and dt.category == "object"
-            and dt.arrow_type is not None
-            and pa.types.is_dictionary(dt.arrow_type)
-        ):
-            # an ArrowDtype(dictionary) column (e.g. dtype_backend=
-            # "pyarrow"); a pandas Categorical maps to a "string" or
-            # "numeric" category with a dictionary arrow type
-            return pd.arrays.ArrowExtensionArray(chunked)
-        if pa.types.is_dictionary(atype):
-            combined = chunked.combine_chunks()
-            return pd.Categorical.from_codes(
-                np.asarray(combined.indices.fill_null(-1)),
-                categories=combined.dictionary.to_pylist(),
-                ordered=combined.type.ordered,
-            )
-        if pa.types.is_string(atype) or pa.types.is_large_string(atype):
-            return _arrow_string_contract(chunked, dt)
-        # Genuine Arrow/extension input column: preserve zero-copy.
-        if dt is not None and dt.arrow_type is not None:
-            if pa.types.is_float64(atype) and pa.types.is_float32(dt.arrow_type):
-                # a float32 column's mean, computed in float64
-                chunked = chunked.cast(dt.arrow_type)
-            return pd.arrays.ArrowExtensionArray(chunked)
-        if (
-            dt is not None
-            and dt.category == "object"
-            and dt.numpy_dtype == np.dtype("object")
-            and (pa.types.is_integer(atype) or pa.types.is_floating(atype))
-        ):
-            # An object column eager builds from masked/Arrow parts (e.g.
-            # concat of Int64 with int64[pyarrow]) holds the values with
-            # pd.NA; to_numpy would make it float64.
+        if pa.types.is_string(chunked.type) or pa.types.is_large_string(chunked.type):
             record_conversion("output", "arrow->numpy", len(chunked))
-            return pd.arrays.ArrowExtensionArray(chunked).astype(object)
-        # Otherwise the Arrow backing is an internal kernel artifact
-        # (acero groupby/join); return the NumPy dtype eager would.
-        # Int columns with nulls widen to float64 (eager semantics);
-        # to_numpy(zero_copy_only=False) does exactly that.
-        record_conversion("output", "arrow->numpy", len(chunked))
-        np_arr = chunked.to_numpy(zero_copy_only=False)
-        if (
-            dt is not None
-            and dt.numpy_dtype is not None
-            and chunked.null_count == 0
-            and np_arr.dtype != dt.numpy_dtype
-        ):
-            if _integers_overflow(np_arr, np.dtype(dt.numpy_dtype)):
-                return np_arr  # a grouped sum too large for the column's width
+            values = chunked.to_pandas()
+        else:
+            # Build the masked array straight from Arrow. to_numpy()
+            # would widen an int64/uint64+null column to float64 and
+            # lose integer precision above 2**53; going through
+            # ArrowExtensionArray keeps the values exact.
             try:
-                np_arr = np_arr.astype(dt.numpy_dtype, copy=False)
+                return pd.arrays.ArrowExtensionArray(chunked).astype(target)
+            except OverflowError:
+                # an integer divided by a masked zero is inf: eager's
+                # result is Float64 where the plan said an integer
+                if not pa.types.is_floating(chunked.type):
+                    raise
+                return pd.arrays.ArrowExtensionArray(chunked).astype("Float64")
             except (TypeError, ValueError):
-                pass
-        return np_arr
+                record_conversion("output", "arrow->numpy", len(chunked))
+                values = chunked.to_numpy(zero_copy_only=False)
+    else:
+        values = arr
+    try:
+        return pd.array(values, dtype=target)
+    except (TypeError, ValueError):
+        wide = _wide_masked_integers(values, target)
+        if wide is not None:
+            return wide
+        # otherwise fall through to the standard branches
+    return None
+
+
+def _contract_arrow(arr: Any, dt: Any) -> Any:
+    """The contract for an Arrow result whose plan is not a masked dtype."""
+    import pandas as pd
+
+    chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
+    atype = chunked.type
+    if (
+        pa.types.is_dictionary(atype)
+        and dt is not None
+        and dt.category == "object"
+        and dt.arrow_type is not None
+        and pa.types.is_dictionary(dt.arrow_type)
+    ):
+        # an ArrowDtype(dictionary) column (e.g. dtype_backend=
+        # "pyarrow"); a pandas Categorical maps to a "string" or
+        # "numeric" category with a dictionary arrow type
+        return pd.arrays.ArrowExtensionArray(chunked)
+    if pa.types.is_dictionary(atype):
+        combined = chunked.combine_chunks()
+        return pd.Categorical.from_codes(
+            np.asarray(combined.indices.fill_null(-1)),
+            categories=combined.dictionary.to_pylist(),
+            ordered=combined.type.ordered,
+        )
+    if pa.types.is_string(atype) or pa.types.is_large_string(atype):
+        return _arrow_string_contract(chunked, dt)
+    # Genuine Arrow/extension input column: preserve zero-copy.
+    if dt is not None and dt.arrow_type is not None:
+        if pa.types.is_float64(atype) and pa.types.is_float32(dt.arrow_type):
+            # a float32 column's mean, computed in float64
+            chunked = chunked.cast(dt.arrow_type)
+        return pd.arrays.ArrowExtensionArray(chunked)
+    if (
+        dt is not None
+        and dt.category == "object"
+        and dt.numpy_dtype == np.dtype("object")
+        and (pa.types.is_integer(atype) or pa.types.is_floating(atype))
+    ):
+        # An object column eager builds from masked/Arrow parts (e.g.
+        # concat of Int64 with int64[pyarrow]) holds the values with
+        # pd.NA; to_numpy would make it float64.
+        record_conversion("output", "arrow->numpy", len(chunked))
+        return pd.arrays.ArrowExtensionArray(chunked).astype(object)
+    # Otherwise the Arrow backing is an internal kernel artifact
+    # (acero groupby/join); return the NumPy dtype eager would.
+    # Int columns with nulls widen to float64 (eager semantics);
+    # to_numpy(zero_copy_only=False) does exactly that.
+    record_conversion("output", "arrow->numpy", len(chunked))
+    np_arr = chunked.to_numpy(zero_copy_only=False)
+    if (
+        dt is not None
+        and dt.numpy_dtype is not None
+        and chunked.null_count == 0
+        and np_arr.dtype != dt.numpy_dtype
+    ):
+        if _integers_overflow(np_arr, np.dtype(dt.numpy_dtype)):
+            return np_arr  # a grouped sum too large for the column's width
+        try:
+            np_arr = np_arr.astype(dt.numpy_dtype, copy=False)
+        except (TypeError, ValueError):
+            pass
+    return np_arr
+
+
+def _contract_numpy(arr: Any, dt: Any) -> Any:
+    """The contract for a NumPy (or object) result."""
+    import pandas as pd
 
     # NumPy / object arrays.
     if dt is not None and dt.is_string():

@@ -741,132 +741,36 @@ class ArrayEvaluator:
         args = [self.evaluate(arg) for arg in node.args]
         if func in ("add", "subtract"):
             _reject_number_with_temporal(node, args)
-        if any(
-            d is not None and d.pandas_dtype is not None
-            for d in map(self._node_dtype, node.args)
-        ):
-            # a timezone-aware datetime, period or interval column travels
-            # as Python objects, which no kernel computes on
-            return self._eager_call(node, args, "extension dtype operand")
-        if outside_kernel_domain(func, args, node.kwargs):
-            # operands the kernel is not written for: pandas computes the
-            # call by its own rules, or raises its own error for it
-            return self._eager_call(node, args, "operands outside the kernel")
-        if (func.startswith("str_") or func == "between") and node.args:
-            first = self._node_dtype(node.args[0])
-            if first is not None and first.category == "object":
-                # text in an object column: pandas' own missing-value rules
-                return self._eager_call(node, args, "text in an object column")
-        if node.is_aggregate and args and _reduces_in_pandas(func, args[0]):
-            # a reduction whose result type follows pandas' rules more
-            # than the values': a truth test, a median, a product, or any
-            # statistic of datetimes and timedeltas
-            return self._eager_call(node, args, "reduction with pandas' result type")
-        if args and _computes_in_pandas(func, args[0]):
-            # the kernels of these functions compute on 64-bit numbers;
-            # other value types follow pandas' own rules (a difference of
-            # datetimes is a timedelta, an int8 keeps its width, ...)
-            return self._eager_call(node, args, "value type without a kernel")
-        if func == "clip" and _clips_integers_to_fractions(args[0], node.kwargs):
-            # eager's own rule (a float column for NumPy, an error for a
-            # masked or Arrow integer column)
-            return self._eager_call(node, args, "integers clipped to fractions")
-        if func in ("str_split", "str_rsplit"):
-            planned = self._node_dtype(node)
-            if planned is not None and planned.arrow_type is None:
-                # Python lists per row (and the column's own missing value):
-                # only an Arrow string column gives an Arrow list column
-                return self._eager_call(node, args, "lists of a non-Arrow string")
+        reason = self._computed_by_pandas(node, args)
+        if reason is not None:
+            return self._eager_call(node, args, reason)
         if func in _ZERO_DIVISION_OPS and len(args) == 2:
             divided = _integers_divided_by_zero(func, args[0], args[1])
             if divided is not None:
                 return divided
-        if func in ("lag", "lead"):
-            # The lag/lead kernels shift, but eager's lag/lead also make the
-            # result masked (Int64/Float64) or fill it with ``default`` (a
-            # float when the input was int). The type model cannot express
-            # masked Float64, so eager pandas evaluates them.
-            return self._eager_call(node, args, "no lag/lead kernel")
 
         # Storage decides the backend; mixed NumPy/Arrow inputs go to eager.
-        backend = self._get_backend_for_func(func, args)
-        if (
-            backend == "eager"
-            and func in _MASK_COMBINATORS
-            and _all_boolean(args)
-            and not any(
-                a.null_count for a in args if isinstance(a, (pa.Array, pa.ChunkedArray))
-            )
-        ):
-            # Null-free boolean masks are selection vectors: combining a NumPy
-            # mask with an Arrow one (``(f > 3) & (s == "a")``) reformats the
-            # Arrow mask. A mask with nulls needs Kleene logic (``NA & True``
-            # is NA), so it goes to eager pandas.
-            args = [
-                selection_to_numpy(a)
-                if isinstance(a, (pa.Array, pa.ChunkedArray))
-                else a
-                for a in args
-            ]
-            backend = "numpy"
+        backend, args = self._call_backend(func, args)
         if backend == "eager":
             return self._eager_call(
                 node, args, "mixed NumPy/Arrow inputs", kind="coercion"
             )
+        reason = self._refused_on_backend(node, args, backend)
+        if reason is not None:
+            return self._eager_call(node, args, reason)
 
         kwargs = node.kwargs
-        if func in _TWO_VALUED_FUNCS or func == "isin":
-            if (
-                backend == "numpy"
-                and func in ("equal", "not_equal")
-                and len(args) == 2
-                and all(isinstance(a, np.ndarray) for a in args)
-                and any(a.dtype == object for a in args)
-            ):
-                # two object columns: NumPy calls None equal to None, eager
-                # calls a missing value equal to nothing
-                return self._eager_call(node, args, "object column comparison")
-            if backend == "numpy" and any(
-                d is not None and d.is_string() and d.na_semantics == "na"
-                for d in map(self._node_dtype, node.args)
-            ):
-                # string[python] holds pd.NA in an object array, which the
-                # NumPy kernels cannot compare; eager's results are Kleene
-                return self._eager_call(node, args, "string[python] comparison")
-            if backend == "arrow" and func != "isin":
-                two_valued = self._two_valued(node)
-                if two_valued is not None:
-                    kwargs = {**kwargs, "two_valued": two_valued}
+        if func in _TWO_VALUED_FUNCS and backend == "arrow":
+            two_valued = self._two_valued(node)
+            if two_valued is not None:
+                kwargs = {**kwargs, "two_valued": two_valued}
 
-        if (
-            func in _ZERO_DIVISION_OPS
-            and backend == "arrow"
-            and len(args) == 2
-            and any(
-                d is not None and d.na_semantics == "na"
-                for d in map(self._node_dtype, node.args)
-            )
-            and _has_zero(args[1])
-        ):
-            # A masked integer divided by zero is 0 in eager pandas (and a
-            # scalar divided by a masked zero is inf); Arrow raises.
-            return self._eager_call(node, args, "masked division by zero")
-
-        if (
-            func == "power"
-            and backend == "arrow"
-            and len(args) == 2
-            and any(
-                d is not None and d.na_semantics == "na"
-                for d in map(self._node_dtype, node.args)
-            )
-        ):
+        if func == "power" and backend == "arrow" and self._masked_binary(node, args):
             return _masked_power(*args)
 
         # Some functions have special kwargs structure and need custom handling
         # rather than direct kernel dispatch
-        special_functions = {"case_when"}
-        if func in special_functions:
+        if func == "case_when":
             return self._fallback_evaluate_call(node, args, backend)
 
         # For Arrow backend, try cached function call for ~10% speedup
@@ -894,36 +798,153 @@ class ArrayEvaluator:
             # no dictionary: eager runs an object column's string methods
             # element-wise, and a categorical's on its categories
             return self._eager_call(node, args, "object or categorical strings")
+        return self._run_kernel(node, args, backend, kwargs)
 
+    def _computed_by_pandas(self, node: Any, args: list[Any]) -> str | None:
+        """Why pandas computes this call whatever the storage of its
+        operands (the reason, for the fallback ledger), or None when a
+        kernel may."""
+        func = node.function
+        if any(
+            d is not None and d.pandas_dtype is not None
+            for d in map(self._node_dtype, node.args)
+        ):
+            # a timezone-aware datetime, period or interval column travels
+            # as Python objects, which no kernel computes on
+            return "extension dtype operand"
+        if outside_kernel_domain(func, args, node.kwargs):
+            # operands the kernel is not written for: pandas computes the
+            # call by its own rules, or raises its own error for it
+            return "operands outside the kernel"
+        if (func.startswith("str_") or func == "between") and node.args:
+            first = self._node_dtype(node.args[0])
+            if first is not None and first.category == "object":
+                # text in an object column: pandas' own missing-value rules
+                return "text in an object column"
+        if node.is_aggregate and args and _reduces_in_pandas(func, args[0]):
+            # a reduction whose result type follows pandas' rules more
+            # than the values': a truth test, a median, a product, or any
+            # statistic of datetimes and timedeltas
+            return "reduction with pandas' result type"
+        if args and _computes_in_pandas(func, args[0]):
+            # the kernels of these functions compute on 64-bit numbers;
+            # other value types follow pandas' own rules (a difference of
+            # datetimes is a timedelta, an int8 keeps its width, ...)
+            return "value type without a kernel"
+        if func == "clip" and _clips_integers_to_fractions(args[0], node.kwargs):
+            # a float column in the integers' storage (eval._call_clip)
+            return "integers clipped to fractions"
+        if func in ("str_split", "str_rsplit"):
+            planned = self._node_dtype(node)
+            if planned is not None and planned.arrow_type is None:
+                # Python lists per row (and the column's own missing value):
+                # only an Arrow string column gives an Arrow list column
+                return "lists of a non-Arrow string"
+        if func in ("lag", "lead"):
+            # The lag/lead kernels shift, but lag/lead also make the result
+            # masked (Int64/Float64) or fill it with ``default`` (a float
+            # when the input was int). The type model cannot express masked
+            # Float64, so pandas evaluates them.
+            return "no lag/lead kernel"
+        return None
+
+    def _call_backend(self, func: str, args: list[Any]) -> tuple[str, list[Any]]:
+        """The backend the operands' storage selects, with the operands in
+        its format: "numpy", "arrow", or "eager" for a mix no kernel takes."""
+        backend = self._get_backend_for_func(func, args)
+        if (
+            backend == "eager"
+            and func in _MASK_COMBINATORS
+            and _all_boolean(args)
+            and not any(
+                a.null_count for a in args if isinstance(a, (pa.Array, pa.ChunkedArray))
+            )
+        ):
+            # Null-free boolean masks are selection vectors: combining a NumPy
+            # mask with an Arrow one (``(f > 3) & (s == "a")``) reformats the
+            # Arrow mask. A mask with nulls needs Kleene logic (``NA & True``
+            # is NA), so it goes to eager pandas.
+            args = [
+                selection_to_numpy(a)
+                if isinstance(a, (pa.Array, pa.ChunkedArray))
+                else a
+                for a in args
+            ]
+            return "numpy", args
+        return backend, args
+
+    def _masked_binary(self, node: Any, args: list[Any]) -> bool:
+        """A two-operand call with a masked (``pd.NA``) operand."""
+        return len(args) == 2 and any(
+            d is not None and d.na_semantics == "na"
+            for d in map(self._node_dtype, node.args)
+        )
+
+    def _refused_on_backend(
+        self, node: Any, args: list[Any], backend: str
+    ) -> str | None:
+        """Why this backend's kernel would give another answer than pandas
+        for these operands, or None."""
+        func = node.function
+        if backend == "numpy" and (func in _TWO_VALUED_FUNCS or func == "isin"):
+            if (
+                func in ("equal", "not_equal")
+                and len(args) == 2
+                and all(isinstance(a, np.ndarray) for a in args)
+                and any(a.dtype == object for a in args)
+            ):
+                # two object columns: NumPy calls None equal to None, eager
+                # calls a missing value equal to nothing
+                return "object column comparison"
+            if any(
+                d is not None and d.is_string() and d.na_semantics == "na"
+                for d in map(self._node_dtype, node.args)
+            ):
+                # string[python] holds pd.NA in an object array, which the
+                # NumPy kernels cannot compare; eager's results are Kleene
+                return "string[python] comparison"
+        if (
+            func in _ZERO_DIVISION_OPS
+            and backend == "arrow"
+            and self._masked_binary(node, args)
+            and _has_zero(args[1])
+        ):
+            # A masked integer divided by zero is 0 in eager pandas (and a
+            # scalar divided by a masked zero is inf); Arrow raises.
+            return "masked division by zero"
+        return None
+
+    def _run_kernel(self, node: Any, args: list[Any], backend: str, kwargs: Any) -> Any:
+        """The backend's kernel for the call, or the special-cased
+        operations and pandas when it has none."""
+        func = node.function
         # Get kernel directly (single lookup instead of has_kernel + dispatch_kernel)
         kernel = get_kernel(func, backend)
-        if kernel is not None:
-            # Arrays already share the kernel's format (storage decides).
-            # Scalars: coerce pandas temporal scalars to NumPy, since
-            # np.greater_equal(datetime64_array, pd.Timestamp) falls to a
-            # ~1000x-slower element-wise object comparison, where the same
-            # against a np.datetime64 is vectorized.
-            converted_args = [
-                arg
-                if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray))
-                else _coerce_temporal_scalar(arg)
-                for arg in args
-            ]
-            arrow_arith = backend == "arrow" and func in _ARITHMETIC
-            if arrow_arith:
-                converted_args = _arrow_bool_scalars(converted_args)
-            try:
-                result = kernel(*converted_args, **kwargs)
-            except KernelUnavailable as err:
-                return self._eager_call(node, args, f"{backend} kernel: {err}")
-            except pa.ArrowNotImplementedError as err:
-                # no Arrow kernel for these input types (e.g. bool - int16,
-                # which eager computes on its masked arrays)
-                return self._eager_call(node, args, f"{backend} kernel: {err}")
-            return _arrow_nan_to_null(result) if arrow_arith else result
-
-        # No kernel for this storage: the special-cased operations, else eager.
-        return self._fallback_evaluate_call(node, args, backend)
+        if kernel is None:
+            return self._fallback_evaluate_call(node, args, backend)
+        # Arrays already share the kernel's format (storage decides).
+        # Scalars: coerce pandas temporal scalars to NumPy, since
+        # np.greater_equal(datetime64_array, pd.Timestamp) falls to a
+        # ~1000x-slower element-wise object comparison, where the same
+        # against a np.datetime64 is vectorized.
+        converted_args = [
+            arg
+            if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray))
+            else _coerce_temporal_scalar(arg)
+            for arg in args
+        ]
+        arrow_arith = backend == "arrow" and func in _ARITHMETIC
+        if arrow_arith:
+            converted_args = _arrow_bool_scalars(converted_args)
+        try:
+            result = kernel(*converted_args, **kwargs)
+        except KernelUnavailable as err:
+            return self._eager_call(node, args, f"{backend} kernel: {err}")
+        except pa.ArrowNotImplementedError as err:
+            # no Arrow kernel for these input types (e.g. bool - int16,
+            # which eager computes on its masked arrays)
+            return self._eager_call(node, args, f"{backend} kernel: {err}")
+        return _arrow_nan_to_null(result) if arrow_arith else result
 
     def _fallback_evaluate_call(
         self, node: Any, args: list[Any], backend: Literal["arrow", "numpy"]
