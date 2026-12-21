@@ -74,9 +74,9 @@ def _Timestamp() -> Any:
 
 def _parallel_ufunc(ufunc: Any, args: Any, out: Any) -> Any:
     """``ufunc(*args, out=out)`` over row slices on the elementwise pool."""
-    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+    from pandas.lazy.threads import elementwise_pool
 
-    pool = _get_elementwise_pool()
+    pool = elementwise_pool()
     n = len(out)
     n_parts = pool._max_workers
     if n_parts <= 1:

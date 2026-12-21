@@ -95,7 +95,7 @@ class ProjectionPlan:
         ``local``."""
         from pandas.lazy.backends.array_eval import ArrayEvaluator
         from pandas.lazy.backends.convert import broadcast_scalar
-        from pandas.lazy.physical.fused import _projected_schema
+        from pandas.lazy.physical.fused import projected_schema
 
         for exprs, backend, schema in self.steps:
             evaluator = ArrayEvaluator(
@@ -109,7 +109,7 @@ class ProjectionPlan:
                 value = evaluator.evaluate(expr._ir)
                 if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
                     if out_schema is None:
-                        out_schema = _projected_schema([e for _, e in exprs], schema)
+                        out_schema = projected_schema([e for _, e in exprs], schema)
                     field = out_schema.fields.get(name) if out_schema else None
                     value = broadcast_scalar(value, n, field)
                 out[name] = value
@@ -130,7 +130,7 @@ def plan_projection(
         FieldRef,
     )
     from pandas.lazy.optimize.utils import get_referenced_columns
-    from pandas.lazy.physical.fused import _projected_schema
+    from pandas.lazy.physical.fused import projected_schema
 
     maps = []
     for exprs, _ in levels:
@@ -165,7 +165,7 @@ def plan_projection(
 
     schemas = [schema]
     for exprs, _ in levels[:-1]:
-        nxt = None if schemas[-1] is None else _projected_schema(exprs, schemas[-1])
+        nxt = None if schemas[-1] is None else projected_schema(exprs, schemas[-1])
         schemas.append(nxt)
 
     steps: list[Any] = []

@@ -139,3 +139,9 @@ def shared_pool(
             pool = LazyPool(max_workers=workers, thread_name_prefix=prefix)
             _pools[prefix] = pool
         return pool
+
+
+def elementwise_pool() -> Any:
+    """The pool row slices of elementwise kernels run on. Work already on
+    one of its threads (``on_elementwise_thread``) must not wait on it."""
+    return shared_pool(_ELEMENTWISE_PREFIX)

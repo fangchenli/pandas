@@ -37,8 +37,8 @@ from pandas.lazy.physical.base import (
 from pandas.lazy.physical.join import (
     _CODE_KEYS_MIN_ROWS,
     SelectedArrays,
-    _parallel_index,
-    _parallel_take_many,
+    parallel_index,
+    parallel_take_many,
     decode_group_keys,
     gathered_string_codes,
     take_all_columns,
@@ -82,7 +82,7 @@ def _has_no_missing(arr: Any) -> bool:
     return False
 
 
-def _projected_schema(exprs: Any, schema: Schema | None) -> Schema | None:
+def projected_schema(exprs: Any, schema: Schema | None) -> Schema | None:
     """The schema after a projection, or None when it cannot be inferred."""
     if schema is None:
         return None
@@ -168,7 +168,7 @@ def _is_dense(mask: np.ndarray) -> bool:
     )
 
 
-def _flatnonzero(mask: np.ndarray) -> np.ndarray:
+def nonzero_rows(mask: np.ndarray) -> np.ndarray:
     """``np.flatnonzero`` of a boolean mask, by row slices on the
     elementwise pool for large masks (3.5 ms serial at 6M rows)."""
 
@@ -179,9 +179,9 @@ def _flatnonzero(mask: np.ndarray) -> np.ndarray:
         or on_elementwise_thread()
     ):
         return np.flatnonzero(mask)
-    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+    from pandas.lazy.threads import elementwise_pool
 
-    pool = _get_elementwise_pool()
+    pool = elementwise_pool()
     step = -(-n // pool._max_workers)
 
     def run(lo: Any) -> Any:
@@ -192,9 +192,9 @@ def _flatnonzero(mask: np.ndarray) -> np.ndarray:
     return np.concatenate(list(pool.map(run, range(0, n, step))))
 
 
-def _conjuncts(ir: Any) -> list[Any]:
+def split_conjuncts(ir: Any) -> list[Any]:
     if isinstance(ir, Call) and ir.function == "and_" and not ir.kwargs:
-        return [c for a in ir.args for c in _conjuncts(a)]
+        return [c for a in ir.args for c in split_conjuncts(a)]
     return [ir]
 
 
@@ -219,7 +219,7 @@ def _conjunct_cost(ir: Any, schema: Any, arrays: ArrayDict | None = None) -> int
         coded_test_column,
         column_codes,
     )
-    from pandas.lazy.optimize.utils import _collect_columns
+    from pandas.lazy.optimize.utils import collect_columns
 
     if arrays is not None:
         name = coded_test_column(ir)
@@ -227,7 +227,7 @@ def _conjunct_cost(ir: Any, schema: Any, arrays: ArrayDict | None = None) -> int
             return 0
 
     cols: set[str] = set()
-    _collect_columns(ir, cols)
+    collect_columns(ir, cols)
     fields = schema.fields if schema is not None else {}
     for c in cols:
         dt = fields.get(c)
@@ -277,13 +277,13 @@ def _gather_columns(columns: ArrayDict, idx: np.ndarray) -> ArrayDict:
     """``columns`` at rows ``idx``; a NumPy column is gathered by row
     pieces on the pool (a test reads one or two columns, so splitting by
     column alone leaves cores idle)."""
-    from pandas.lazy.physical.join import _parallel_index
+    from pandas.lazy.physical.join import parallel_index
 
     out: ArrayDict = {}
     rest: ArrayDict = {}
     for name, arr in columns.items():
         if isinstance(arr, np.ndarray) and arr.ndim == 1:
-            out[name] = _parallel_index(arr, idx)
+            out[name] = parallel_index(arr, idx)
         else:
             rest[name] = arr
     if rest:
@@ -343,7 +343,7 @@ def _conjunctive_mask(
     (an integer array) instead of a boolean mask, when the tests ended up
     running on gathered rows.
     """
-    from pandas.lazy.engine.parallel import _expr_is_morsel_safe
+    from pandas.lazy.engine.parallel import expr_is_morsel_safe
     from pandas.lazy.physical.range_mask import (
         as_range,
         compare_keep_rows,
@@ -353,13 +353,13 @@ def _conjunctive_mask(
         range_rows,
     )
 
-    parts = _conjuncts(ir)
+    parts = split_conjuncts(ir)
     if not arrays:
         return None
     n = len(next(iter(arrays.values())))
     if initial is None and (len(parts) < 2 or n < _CONJUNCT_MIN_ROWS):
         return None
-    if not all(_expr_is_morsel_safe(p) for p in parts):
+    if not all(expr_is_morsel_safe(p) for p in parts):
         return None
     # ranges on one column run in one pass: an OR of overlapping ranges is
     # the range it covers, and a lower and an upper bound become one test
@@ -387,7 +387,7 @@ def _conjunctive_mask(
         column_codes,
         selection_table,
     )
-    from pandas.lazy.optimize.utils import _collect_columns
+    from pandas.lazy.optimize.utils import collect_columns
 
     def coded(part: Any) -> bool:
         name = coded_test_column(part)
@@ -442,12 +442,12 @@ def _conjunctive_mask(
                 mask = narrowed
                 continue
             if np.count_nonzero(mask) < _CONJUNCT_GATHER_BELOW * n:
-                idx = _flatnonzero(mask)
+                idx = nonzero_rows(mask)
         elif idx is None and mask is not None and costs[i] == 1:
             # A comparison of two columns reads both in full; once the
             # cheap tests keep few rows, gathering those is less to read.
             if np.count_nonzero(mask) < _CONJUNCT_GATHER_COLUMNS_BELOW * n:
-                idx = _flatnonzero(mask)
+                idx = nonzero_rows(mask)
         if idx is None:
             m = range_mask(arrays, part)
             if m is None:
@@ -466,7 +466,7 @@ def _conjunctive_mask(
         keep = _coded_rows(arrays, part, schema, idx)
         if keep is None:
             cols: set[str] = set()
-            _collect_columns(part, cols)
+            collect_columns(part, cols)
             sub = _gather_columns({c: arrays[c] for c in cols if c in arrays}, idx)
             value = ArrayEvaluator(sub, preferred_backend="auto", schema=schema)
             keep = selection_to_numpy(value.evaluate(part))
@@ -617,7 +617,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
                         new_mask = mask & new_mask
                 mask = new_mask
             mask = np.asarray(mask)
-            return _flatnonzero(mask) if mask.dtype == bool else mask
+            return nonzero_rows(mask) if mask.dtype == bool else mask
 
         columns = {c: input_arrays[c] for c in names}
         if n >= _CHAIN_PENDING_MIN_ROWS and not self.shared_selection:
@@ -845,7 +845,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
             arr_len = len(next(iter(current_arrays.values())))
         else:
             arr_len = 0
-        out_schema = _projected_schema(op.projection, schema)
+        out_schema = projected_schema(op.projection, schema)
         for expr in op.projection:
             name = extract_output_name(expr)
             value = evaluator.evaluate(expr._ir)
@@ -884,7 +884,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
 
         mask = np.asarray(mask)
         # a boolean mask, or the kept rows themselves (a lone range filter)
-        indices = _flatnonzero(mask) if mask.dtype == bool else mask
+        indices = nonzero_rows(mask) if mask.dtype == bool else mask
         return take_all_columns(arrays, indices)
 
     def _slice_arrays(self, arrays: ArrayDict, start: int, end: int) -> ArrayDict:
@@ -931,11 +931,11 @@ def _any_nan(a: Any) -> bool:
     n = len(a)
     if n < 1_000_000:
         return bool(np.isnan(a).any())
-    from pandas.lazy.physical.groupby import _groupby_pool
+    from pandas.lazy.physical.groupby import groupby_pool
 
     step = -(-n // 8)
     return any(
-        _groupby_pool().map(
+        groupby_pool().map(
             lambda lo: bool(np.isnan(a[lo : lo + step]).any()), range(0, n, step)
         )
     )
@@ -1003,11 +1003,11 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         for name in spec.group_cols:
             arr = arrays.get(name)
             if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                from pandas.lazy.physical.groupby import _single_byte_string_codes
+                from pandas.lazy.physical.groupby import single_byte_string_codes
 
                 codes = None
                 if pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type):
-                    codes = _single_byte_string_codes(arr)
+                    codes = single_byte_string_codes(arr)
                 if codes is not None:
                     key_codes.append(codes)
                     key_decode.append(("byte",))
@@ -1031,7 +1031,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             total_card *= c
             if total_card > 4_000_000:
                 return None
-        from pandas.lazy.physical.groupby import _groupby_pool
+        from pandas.lazy.physical.groupby import groupby_pool
 
         if all(d[0] == "byte" for d in key_decode):
             from pandas.lazy.physical.groupby import present_bytes
@@ -1064,7 +1064,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 out *= cards[j]
                 out += key_codes[j][lo:hi]
 
-        list(_groupby_pool().map(combine, range(0, n, step)))
+        list(groupby_pool().map(combine, range(0, n, step)))
         return codes, cards, key_decode, total_card, None
 
     def _execute_grouped_fused(
@@ -1094,7 +1094,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             key_bytes, key_luts = key_bytes
             key_cards = np.asarray(cards, dtype=np.int64)
 
-        from pandas.lazy.physical.groupby import _groupby_pool
+        from pandas.lazy.physical.groupby import groupby_pool
 
         def run(s: Any) -> Any:
             return fused_filter_group_aggs(
@@ -1123,7 +1123,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             bounds = [
                 (i * n // n_workers, (i + 1) * n // n_workers) for i in range(n_workers)
             ]
-            parts = list(_groupby_pool().map(run, bounds))
+            parts = list(groupby_pool().map(run, bounds))
             out = parts[0][0]
             counts = parts[0][1]
             first = parts[0][2]
@@ -1431,9 +1431,9 @@ def _ungrouped_fused_aggs(
         bounds = [
             (i * n // n_workers, (i + 1) * n // n_workers) for i in range(n_workers)
         ]
-        from pandas.lazy.physical.groupby import _groupby_pool
+        from pandas.lazy.physical.groupby import groupby_pool
 
-        parts = list(_groupby_pool().map(lambda s: run(s[0], s[1]), bounds))
+        parts = list(groupby_pool().map(lambda s: run(s[0], s[1]), bounds))
         kept = sum(int(p[1]) for p in parts)
         out = np.zeros(len(agg_kinds))
         for k, kind in enumerate(agg_kinds):
@@ -1559,7 +1559,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             and present.dtype != np.dtype("uint64")
         ):
             return None
-        at_rows = _parallel_index(key, rows)
+        at_rows = parallel_index(key, rows)
         member = key_member_mask(at_rows, present, 1 << 27)
         if member is None:
             member = np.isin(at_rows, present)
@@ -1590,10 +1590,10 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         # the base columns, so nothing is gathered by the filter and a
         # string key's codes come from the base column (q16: brand and
         # type of the 30K parts kept out of 200K).
-        from pandas.lazy.physical.join import _selected_rows
+        from pandas.lazy.physical.join import selected_rows
 
-        left_rows = _selected_rows(left_arrays)
-        right_rows = _selected_rows(right_arrays)
+        left_rows = selected_rows(left_arrays)
+        right_rows = selected_rows(right_arrays)
         if left_rows is not None:
             lk64 = lk64[left_rows]
         if right_rows is not None:
@@ -1632,7 +1632,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             )
             if keep is None:
                 return None
-            left_idx, right_idx = _parallel_take_many(
+            left_idx, right_idx = parallel_take_many(
                 [(left_idx, keep), (right_idx, keep)]
             )
 
@@ -1672,7 +1672,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
                 finish.append((c, None))
             else:
                 plain[side][c] = arr
-        for (c, widen), taken in zip(finish, _parallel_take_many(jobs), strict=True):
+        for (c, widen), taken in zip(finish, parallel_take_many(jobs), strict=True):
             out[c] = taken if widen is None else widen(taken)
         # (grouped on next: gathered now)
         out.update(take_all_columns(plain[0], left_idx, late=False))

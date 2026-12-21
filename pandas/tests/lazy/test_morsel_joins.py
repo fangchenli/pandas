@@ -1751,7 +1751,7 @@ class TestParallelHashBuild:
             keys = rng.integers(-3, 3, n)
         keys = np.ascontiguousarray(keys, dtype=np.int64)
         with pd.option_context("compute.lazy.threads", threads):
-            built = jointree._hash_build(keys)
+            built = jointree.hash_build(keys)
         slots, _, counts, offsets, group_rows = lazy_join.build_join_table_i8(keys)
         serial = (slots, counts, offsets, group_rows)
         assert (built[1] is None) == (len(counts) == n)

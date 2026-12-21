@@ -71,7 +71,7 @@ _PARALLEL_INDEX_BIG_SOURCE = 16 << 20  # bytes
 _PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE = 20_000
 
 
-def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
+def parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
     """``arr[idx]`` for NumPy arrays, split across threads for large ``idx``
     (NumPy's take releases the GIL)."""
     n = len(idx)
@@ -83,9 +83,9 @@ def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
         floor = _PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE
     if n < floor:
         return arr[idx]
-    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+    from pandas.lazy.threads import elementwise_pool
 
-    pool = _get_elementwise_pool()
+    pool = elementwise_pool()
     out = np.empty(n, dtype=arr.dtype)
     step = -(-n // pool._max_workers)
 
@@ -96,7 +96,7 @@ def _parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
     return out
 
 
-def _parallel_take_many(jobs: list[Any]) -> list[Any]:
+def parallel_take_many(jobs: list[Any]) -> list[Any]:
     """``[arr[idx] for arr, idx in jobs]`` as ONE batch of pool tasks.
 
     Chain steps re-index every base and the final gather takes every
@@ -106,7 +106,7 @@ def _parallel_take_many(jobs: list[Any]) -> list[Any]:
     on the shared elementwise pool (leaf tasks: nothing waits on the pool
     from inside it).
     """
-    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+    from pandas.lazy.threads import elementwise_pool
 
     total = sum(len(idx) for _, idx in jobs)
     if total < 500_000 or len(jobs) == 0:
@@ -120,11 +120,11 @@ def _parallel_take_many(jobs: list[Any]) -> list[Any]:
             for arr, idx in jobs
         )
         if n_big >= 2:
-            pool = _get_elementwise_pool()
+            pool = elementwise_pool()
             return list(pool.map(lambda job: _take_one(*job), jobs))
         return [_take_one(arr, idx) for arr, idx in jobs]
 
-    pool = _get_elementwise_pool()
+    pool = elementwise_pool()
     piece = 262_144
     outs: list[Any] = []
     tasks: list[tuple[Any, ...]] = []
@@ -150,7 +150,7 @@ def _parallel_take_many(jobs: list[Any]) -> list[Any]:
 
 def _selected(rows: np.ndarray | None, idx: np.ndarray) -> np.ndarray:
     """Positions ``idx`` into a selection's kept rows as source positions."""
-    return idx if rows is None else _parallel_index(rows, idx)
+    return idx if rows is None else parallel_index(rows, idx)
 
 
 def _take_one(arr: Any, idx: Any) -> Any:
@@ -183,7 +183,7 @@ def _dense_membership_keep(left: Any, right: Any, semi: bool) -> np.ndarray | No
     # 6M lineitem keys against 57K orders, 17 ms when min/max, the bitmap
     # gather and flatnonzero each ran on one core).
     from pandas.lazy.backends.numpy.join import key_member_mask
-    from pandas.lazy.physical.fused import _flatnonzero
+    from pandas.lazy.physical.fused import nonzero_rows
 
     max_span = max(4 * (n + len(right)), 1 << 16)
     member = key_member_mask(left, right, max_span)
@@ -200,7 +200,7 @@ def _dense_membership_keep(left: Any, right: Any, semi: bool) -> np.ndarray | No
                 return None
     if not semi:
         np.logical_not(member, out=member)
-    return _flatnonzero(member)
+    return nonzero_rows(member)
 
 
 class SelectedArrays(dict[Any, Any]):
@@ -259,7 +259,7 @@ class SelectedArrays(dict[Any, Any]):
         return take_all_columns(dict(self), self.rows)
 
 
-def _selected_rows(arrays: ArrayDict) -> np.ndarray | None:
+def selected_rows(arrays: ArrayDict) -> np.ndarray | None:
     """The rows a ``SelectedArrays`` keeps; None for plain columns or a
     selection that keeps every row."""
     if not isinstance(arrays, SelectedArrays):
@@ -312,7 +312,7 @@ def materialized(arrays: ArrayDict) -> ArrayDict:
     return arrays
 
 
-class _CompositeJoin:
+class CompositeJoin:
     """Late-materialized join-chain result: bases + row indices, no payloads.
 
     Represents the output of a chain of inner joins as the original base
@@ -330,12 +330,12 @@ class _CompositeJoin:
         # kept of it, so a key gathered earlier in the chain is re-used by
         # a small in-cache take instead of a second gather out of the base.
         self._gathered: dict[str, np.ndarray] = {}
-        self._parent: tuple[_CompositeJoin, np.ndarray] | None = None
+        self._parent: tuple[CompositeJoin, np.ndarray] | None = None
 
     @classmethod
-    def from_arrays(cls, arrays: ArrayDict) -> _CompositeJoin:
+    def from_arrays(cls, arrays: ArrayDict) -> CompositeJoin:
         data = with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
-        return cls([data], [_selected_rows(arrays)], dict.fromkeys(data, 0))
+        return cls([data], [selected_rows(arrays)], dict.fromkeys(data, 0))
 
     def column(self, name: str) -> Any:
         """The (gathered) values of one column — used for join keys only."""
@@ -348,7 +348,7 @@ class _CompositeJoin:
             return arr if idx is None else None
         got = self._cached(name)
         if got is None:
-            got = self._gathered[name] = _parallel_index(arr, idx)
+            got = self._gathered[name] = parallel_index(arr, idx)
         return got
 
     def _cached(self, name: str) -> Any:
@@ -360,7 +360,7 @@ class _CompositeJoin:
             if parent.col_map.get(name) == self.col_map.get(name):
                 up = parent._cached(name)
                 if up is not None:
-                    got = up if rows is None else _parallel_index(up, rows)
+                    got = up if rows is None else parallel_index(up, rows)
                     self._gathered[name] = got
         return got
 
@@ -375,7 +375,7 @@ class _CompositeJoin:
             new_indices = list(self.indices)
         else:
             remap = [i for i, idx in enumerate(self.indices) if idx is not None]
-            taken = _parallel_take_many([(self.indices[i], chain_rows) for i in remap])
+            taken = parallel_take_many([(self.indices[i], chain_rows) for i in remap])
             new_indices = [chain_rows] * len(self.indices)
             for i, arr in zip(remap, taken, strict=True):
                 new_indices[i] = arr
@@ -386,7 +386,7 @@ class _CompositeJoin:
         for n in right_arrays:
             if n not in drop_right_keys:
                 col_map[n] = b_right
-        out = _CompositeJoin(bases, new_indices, col_map)
+        out = CompositeJoin(bases, new_indices, col_map)
         out._parent = (self, chain_rows)
         return out
 
@@ -439,7 +439,7 @@ class _CompositeJoin:
                 else:
                     jobs.append((a, idx))
                 names.append(n)
-        out.update(zip(names, _parallel_take_many(jobs), strict=True))
+        out.update(zip(names, parallel_take_many(jobs), strict=True))
         return with_late({n: out[n] for n in col_map})
 
     def n_rows(self) -> int:
@@ -450,14 +450,12 @@ class _CompositeJoin:
 
     def select_rows(self, keep: np.ndarray) -> None:
         """Keep only the chain rows ``keep`` (ascending positions)."""
-        self._gathered = {
-            n: _parallel_index(a, keep) for n, a in self._gathered.items()
-        }
+        self._gathered = {n: parallel_index(a, keep) for n, a in self._gathered.items()}
         self._parent = None
         self.indices = [
             keep.astype(np.intp, copy=False)
             if idx is None
-            else _parallel_index(idx, keep)
+            else parallel_index(idx, keep)
             for idx in self.indices
         ]
 
@@ -596,9 +594,9 @@ def take_all_columns(
 
     on_pool = on_elementwise_thread()
     if split and not on_pool and isinstance(pa_indices, pa.Array):
-        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+        from pandas.lazy.threads import elementwise_pool
 
-        pool = _get_elementwise_pool()
+        pool = elementwise_pool()
         n_pieces = min(pool._max_workers, n_idx // (_SPLIT_STRING_TAKE_MIN_ROWS // 2))
         step = -(-n_idx // n_pieces)
         tasks: list[tuple[Any, ...]] = []
@@ -632,11 +630,11 @@ def take_all_columns(
             out[name] = col
         return out
     if len(items) >= 2 and (n_idx >= PARALLEL_TAKE_MIN_ROWS or big_source or strings):
-        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+        from pandas.lazy.threads import elementwise_pool
 
         if not on_pool:
             # leaf tasks on the shared pool (no pool per call)
-            return dict(_get_elementwise_pool().map(take_one, items))
+            return dict(elementwise_pool().map(take_one, items))
         n_workers = min(thread_count(), len(items))
         with LazyPool(n_workers) as ex:
             return dict(ex.map(take_one, items))
@@ -669,7 +667,7 @@ def string_codes(arr: Any) -> Any:
 def gathered_string_codes(arr: Any, idx: np.ndarray) -> Any:
     """``string_codes(arr)`` at the rows ``idx``, as ``(gather job, finish,
     dictionary)``: the job is an ``(array, idx)`` pair for
-    ``_parallel_take_many`` and ``finish`` turns what it gathered into the
+    ``parallel_take_many`` and ``finish`` turns what it gathered into the
     int64 codes. A column with kept one-byte codes is gathered as bytes
     and widened after, where widening the whole column first wrote eight
     bytes for every row of the base (q16 at SF-10: 2M part rows, 7 ms on
@@ -999,7 +997,7 @@ class PhysicalHashJoin(PhysicalPlan):
             )
             if keep is not None:
                 return {
-                    n: _parallel_index(a, keep)
+                    n: parallel_index(a, keep)
                     if isinstance(a, np.ndarray)
                     else take_all_columns({n: a}, keep)[n]
                     for n, a in left_data.items()
@@ -1181,14 +1179,14 @@ class PhysicalHashJoin(PhysicalPlan):
 
     def _compose_step(
         self,
-        left_comp: _CompositeJoin,
+        left_comp: CompositeJoin,
         right_arrays: ArrayDict,
         preserve_order: bool = True,
         right_rows: np.ndarray | None = None,
-    ) -> _CompositeJoin | None:
+    ) -> CompositeJoin | None:
         """Late-materialization chain step: join without gathering payloads.
 
-        Given the running chain as a ``_CompositeJoin`` and this step's
+        Given the running chain as a ``CompositeJoin`` and this step's
         materialized right side, return the extended composite — or ``None``
         when this step is ineligible at runtime (the chain driver then
         materializes and joins through ``_join_arrays``, degrading
@@ -1211,7 +1209,7 @@ class PhysicalHashJoin(PhysicalPlan):
                 arr = right_arrays.get(name)
                 if not isinstance(arr, np.ndarray):
                     return None  # the driver materializes this side
-                return _parallel_index(arr, right_rows)
+                return parallel_index(arr, right_rows)
 
         resolved = self._join_key_arrays_i64(left_comp.column, right_get)
         if resolved is None:
@@ -1222,7 +1220,7 @@ class PhysicalHashJoin(PhysicalPlan):
             return None  # driver materializes and joins via _join_arrays
 
         from pandas.lazy.backends.numpy.join import (
-            _dense_unique_join,
+            dense_unique_join,
             inner_join_indexers_i8,
         )
 
@@ -1232,14 +1230,14 @@ class PhysicalHashJoin(PhysicalPlan):
             # as o_orderkey) still builds cheaply as a position array, and the
             # natural direction needs no order-restoring sort. Only up to 8x:
             # past that the hash build on the small left wins (q3, q5).
-            dense = _dense_unique_join(lk64, rk64, None)
+            dense = dense_unique_join(lk64, rk64, None)
         if dense is None and not preserve_order and len(lk64) <= 8 * len(rk64):
             # order-free: a unique, dense chain key (q5's customer keys)
             # builds a position array and the right side probes it, skipping
             # the hash build over the duplicated right keys. Also when the
             # chain is the larger side (q10: 150K customers against 57K
             # filtered orders, 6 ms hashed and 0.2 ms this way).
-            swapped = _dense_unique_join(rk64, lk64, None)
+            swapped = dense_unique_join(rk64, lk64, None)
             if swapped is not None:
                 right_idx, chain_rows = swapped
                 right_idx = _selected(right_rows, right_idx)
@@ -1363,9 +1361,9 @@ class PhysicalHashJoin(PhysicalPlan):
         if 4 * len(lk64) < len(rk64) <= 8 * len(lk64):
             # see _compose_step: a unique, dense large right side builds
             # cheaply and keeps the natural (order-preserving) direction
-            from pandas.lazy.backends.numpy.join import _BAIL, _dense_unique_join
+            from pandas.lazy.backends.numpy.join import _BAIL, dense_unique_join
 
-            dense = _dense_unique_join(lk64, rk64, cap)
+            dense = dense_unique_join(lk64, rk64, cap)
             if dense is _BAIL:
                 return None
         else:
@@ -1432,14 +1430,12 @@ class PhysicalHashJoin(PhysicalPlan):
                 return None
 
         from pandas.lazy.backends.numpy.join import (
-            _dense_unique_join,
+            dense_unique_join,
             inner_join_indexers_i8,
         )
 
         n_left = len(lk64)
-        swapped = (
-            _dense_unique_join(rk64, lk64, None) if len(rk64) > len(lk64) else None
-        )
+        swapped = dense_unique_join(rk64, lk64, None) if len(rk64) > len(lk64) else None
         if swapped is not None:
             # unique, dense left keys (customer.c_custkey): build on the left,
             # probe the large right, then order left-major with a counting
@@ -1448,7 +1444,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
             ri, li = swapped
             order, counts = groupsort_indexer(li.astype(np.intp, copy=False), n_left)
-            ri = _parallel_index(ri, order)
+            ri = parallel_index(ri, order)
             matches = counts[1:]
         else:
             li, ri = inner_join_indexers_i8(lk64, rk64)
@@ -1480,7 +1476,7 @@ class PhysicalHashJoin(PhysicalPlan):
                 return name, a.take(pa.array(right_idx, mask=missing))
             if a.dtype.kind in "iu":
                 a = a.astype(np.float64)
-            vals = _parallel_index(a, safe_idx)
+            vals = parallel_index(a, safe_idx)
             vals[missing] = np.nan if a.dtype.kind == "f" else np.array("NaT", a.dtype)
             return name, vals
 
@@ -2033,7 +2029,7 @@ class PhysicalJoinChain(PhysicalPlan):
         )
         acc: ArrayDict | None = None
         first = base_arrays[0]
-        comp: _CompositeJoin | None = None
+        comp: CompositeJoin | None = None
         restore = self.restore_order and not self.order_free
         if (
             compose_ok
@@ -2074,11 +2070,11 @@ class PhysicalJoinChain(PhysicalPlan):
                 <= len(first.get(pair[0], ()))
             ):
                 present = right.get(pair[1])
-                rows = _selected_rows(right)  # runs a small side's own filter
+                rows = selected_rows(right)  # runs a small side's own filter
                 if rows is not None and isinstance(present, np.ndarray):
-                    present = _parallel_index(present, rows)
+                    present = parallel_index(present, rows)
                 _reduce_pending(first, pair[0], present)
-        comp = _CompositeJoin.from_arrays(base_arrays[0]) if compose_ok else None
+        comp = CompositeJoin.from_arrays(base_arrays[0]) if compose_ok else None
         if not compose_ok:
             acc = materialized(base_arrays[0])
 
@@ -2097,7 +2093,7 @@ class PhysicalJoinChain(PhysicalPlan):
                     comp,
                     right_data,
                     preserve_order=not self.order_free,
-                    right_rows=_selected_rows(right),
+                    right_rows=selected_rows(right),
                 )
                 if extended is not None:
                     comp = extended
@@ -2152,7 +2148,7 @@ class PhysicalJoinChain(PhysicalPlan):
     def _finish(
         self,
         context: ExecutionContext,
-        comp: _CompositeJoin,
+        comp: CompositeJoin,
         prefiltered: bool = False,
         names: frozenset[str] | None = None,
     ) -> ArrayDict:
@@ -2177,7 +2173,7 @@ class PhysicalJoinChain(PhysicalPlan):
             if res is None:
                 continue
             codes, context.key_dictionaries[d] = res
-            coded[d] = _parallel_index(codes, idx)
+            coded[d] = parallel_index(codes, idx)
             del comp.col_map[d]
         explicit = names is not None
         if names is None:
@@ -2193,7 +2189,7 @@ class PhysicalJoinChain(PhysicalPlan):
         out.update(coded)
         return out
 
-    def _apply_prefilter(self, comp: _CompositeJoin) -> None:
+    def _apply_prefilter(self, comp: CompositeJoin) -> None:
         from pandas.lazy.backends.array_eval import ArrayEvaluator
         from pandas.lazy.optimize.utils import get_referenced_columns
 

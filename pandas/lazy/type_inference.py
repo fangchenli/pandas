@@ -392,14 +392,14 @@ def _dtype_numpy_bool(node: Call, schema: Schema) -> LazyDtype:
     return _NUMPY_BOOL
 
 
-def _kind(dtype: LazyDtype) -> str:
+def operand_kind(dtype: LazyDtype) -> str:
     """The operand kind of a column type (see ``backends.domain``)."""
     from pandas.lazy.backends import domain
 
     if dtype.is_string():
         return domain.TEXT
     if dtype.arrow_type is not None:
-        return domain._arrow_kind(dtype.arrow_type)
+        return domain.arrow_kind(dtype.arrow_type)
     if dtype.numpy_dtype is None:
         return domain.OTHER
     return domain._NUMPY_KINDS.get(np.dtype(dtype.numpy_dtype).kind, domain.OTHER)
@@ -410,7 +410,7 @@ def _dtype_comparison(node: Call, schema: Schema) -> LazyDtype:
     comparison = node.function in _COMPARISONS
     if node.function == "invert" and node.args:
         operand = infer_expr_dtype(node.args[0], schema)
-        if _kind(operand) == "int":
+        if operand_kind(operand) == "int":
             # ``~`` of integers flips their bits
             return operand
     # an ArrowDtype timestamp compared with a NumPy datetime is

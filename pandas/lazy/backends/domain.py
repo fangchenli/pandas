@@ -63,7 +63,7 @@ _NUMPY_KINDS = {
 }
 
 
-def _arrow_kind(arrow_type: Any) -> str:
+def arrow_kind(arrow_type: Any) -> str:
     types = pa.types
     if types.is_dictionary(arrow_type):
         arrow_type = arrow_type.value_type
@@ -90,9 +90,9 @@ def kind_of(value: Any) -> str:
     if isinstance(value, np.ndarray):
         return _NUMPY_KINDS.get(value.dtype.kind, OTHER)
     if isinstance(value, (pa.Array, pa.ChunkedArray)):
-        return _arrow_kind(value.type)
+        return arrow_kind(value.type)
     if isinstance(value, pa.Scalar):
-        return _arrow_kind(value.type) if value.is_valid else NULL
+        return arrow_kind(value.type) if value.is_valid else NULL
     if value is None:
         return NULL
     if isinstance(value, (bool, np.bool_)):
@@ -136,7 +136,7 @@ def _arithmetic_in_domain(func: str, left: str, right: str) -> bool:
     return False
 
 
-def _fill_in_domain(column: str, value: str) -> bool:
+def fill_in_domain(column: str, value: str) -> bool:
     """A fill value the column's type holds without changing type."""
     if value == NULL:
         return True
@@ -195,7 +195,7 @@ def outside_kernel_domain(func: str, args: list[Any], kwargs: Any) -> bool:
             for kind in map(kind_of, values)
         ) or (first == BOOL and any(kind_of(v) != BOOL for v in values))
     if func == "fill_null":
-        return len(args) == 2 and not _fill_in_domain(first, kind_of(args[1]))
+        return len(args) == 2 and not fill_in_domain(first, kind_of(args[1]))
     if func in ("clip", "between"):
         names = ("lower", "upper") if func == "clip" else ("left", "right")
         bounds = [kind_of(kwargs.get(name)) for name in names]

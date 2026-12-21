@@ -52,7 +52,7 @@ _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
 
 
-def _bound(node: Any) -> tuple[str, bool, bool, Any] | None:
+def literal_bound(node: Any) -> tuple[str, bool, bool, Any] | None:
     """``(column, is_lower, strict, value)`` of ``FieldRef <cmp> Literal``."""
     if not (isinstance(node, Call) and not node.kwargs and len(node.args) == 2):
         return None
@@ -76,7 +76,7 @@ def as_range(node: Any) -> tuple[str, Any, Any] | None:
         and len(node.args) == 2
     ):
         return None
-    a, b = _bound(node.args[0]), _bound(node.args[1])
+    a, b = literal_bound(node.args[0]), literal_bound(node.args[1])
     if a is None or b is None or a[0] != b[0] or a[1] == b[1]:
         return None
     lo, hi = (node.args[0], node.args[1]) if a[1] else (node.args[1], node.args[0])
@@ -84,8 +84,8 @@ def as_range(node: Any) -> tuple[str, Any, Any] | None:
 
 
 def _range_bound(node: Any) -> tuple[str, bool, bool, Any]:
-    """``_bound`` of a node known to be one side of a range."""
-    bound = _bound(node)
+    """``literal_bound`` of a node known to be one side of a range."""
+    bound = literal_bound(node)
     assert bound is not None
     return bound
 
@@ -96,7 +96,7 @@ def pair_ranges(parts: list[Any]) -> list[Any]:
     pair is evaluated as a range."""
     by_col: dict[str, list[int]] = {}
     for i, part in enumerate(parts):
-        b = _bound(part)
+        b = literal_bound(part)
         if b is not None:
             by_col.setdefault(b[0], []).append(i)
     out = list(parts)
@@ -112,7 +112,7 @@ def pair_ranges(parts: list[Any]) -> list[Any]:
     return [p for k, p in enumerate(out) if k not in drop]
 
 
-def _is_number(value: Any) -> bool:
+def is_number(value: Any) -> bool:
     return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
         value, (bool, np.bool_)
     )
@@ -141,7 +141,7 @@ def merge_range_union(node: Any) -> Any:
             return node
         column = rng[0]
         lo, hi = _range_bound(rng[1]), _range_bound(rng[2])
-        if not (_is_number(lo[3]) and _is_number(hi[3])):
+        if not (is_number(lo[3]) and is_number(hi[3])):
             return node
         if lo[3] != lo[3] or hi[3] != hi[3]:  # NaN bound
             return node
@@ -162,7 +162,7 @@ def merge_range_union(node: Any) -> Any:
     return Call("and_", (first[4], hi_node))
 
 
-def _int_bounds(lo: Any, hi: Any) -> tuple[int, int] | None:
+def int_bounds(lo: Any, hi: Any) -> tuple[int, int] | None:
     """Closed int64 bounds of an integer range, or None if not integral."""
     (lo_val, lo_strict), (hi_val, hi_strict) = lo, hi
     if not (
@@ -177,7 +177,7 @@ def _int_bounds(lo: Any, hi: Any) -> tuple[int, int] | None:
     return max(lo_i, _I64_MIN), min(hi_i, _I64_MAX)
 
 
-def _datetime_value(value: Any, unit: str) -> int | None:
+def datetime_value(value: Any, unit: str) -> int | None:
     """A tz-naive datetime literal as an integer in ``unit``, when it
     converts exactly."""
     from pandas import Timestamp
@@ -194,7 +194,7 @@ def _datetime_value(value: Any, unit: str) -> int | None:
     return int(lit.astype(np.int64))
 
 
-def _range_spec(arrays: ArrayDict, node: Any) -> Any:
+def range_spec(arrays: ArrayDict, node: Any) -> Any:
     """A range predicate (see ``as_range``) over a NumPy int64 /
     datetime64 / float64 column as ``("i8", vals, lo, hi)``,
     ``("f8", vals, lo, hi, lo_strict, hi_strict)`` or ``("empty", vals)``;
@@ -209,18 +209,18 @@ def _range_spec(arrays: ArrayDict, node: Any) -> Any:
     if arr.dtype == np.int64 or arr.dtype.kind == "M":
         if arr.dtype.kind == "M":
             unit = np.datetime_data(arr.dtype)[0]
-            lo_i = _datetime_value(lo[3], unit)
-            hi_i = _datetime_value(hi[3], unit)
+            lo_i = datetime_value(lo[3], unit)
+            hi_i = datetime_value(hi[3], unit)
             if lo_i is None or hi_i is None:
                 return None
-            bounds = _int_bounds((lo_i, lo[2]), (hi_i, hi[2]))
+            bounds = int_bounds((lo_i, lo[2]), (hi_i, hi[2]))
             if bounds is None:
                 return None
             # NaT is the smallest int64 and must stay False
             bounds = (max(bounds[0], _I64_MIN + 1), bounds[1])
             vals = arr.view(np.int64)
         else:
-            bounds = _int_bounds((lo[3], lo[2]), (hi[3], hi[2]))
+            bounds = int_bounds((lo[3], lo[2]), (hi[3], hi[2]))
             if bounds is None:
                 return None
             vals = arr
@@ -228,7 +228,7 @@ def _range_spec(arrays: ArrayDict, node: Any) -> Any:
             return ("empty", vals)
         return ("i8", vals, bounds[0], bounds[1])
     if arr.dtype == np.float64:
-        if not (_is_number(lo[3]) and _is_number(hi[3])):
+        if not (is_number(lo[3]) and is_number(hi[3])):
             return None
         lo_f, hi_f = float(lo[3]), float(hi[3])
         if lo_f != lo[3] or hi_f != hi[3]:  # inexact int -> float, or NaN
@@ -241,7 +241,7 @@ def range_mask(arrays: ArrayDict, node: Any) -> np.ndarray | None:
     """Boolean mask of a range predicate (see ``as_range``) over a NumPy
     int64 / datetime64 / float64 column, in one pass; None when ``node`` is
     not such a range."""
-    spec = _range_spec(arrays, node)
+    spec = range_spec(arrays, node)
     if spec is None:
         return None
     vals = spec[1]
@@ -262,9 +262,9 @@ def range_mask(arrays: ArrayDict, node: Any) -> np.ndarray | None:
 
     out = np.empty(n, dtype=np.uint8)
     if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
-        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+        from pandas.lazy.threads import elementwise_pool
 
-        pool = _get_elementwise_pool()
+        pool = elementwise_pool()
         step = -(-n // pool._max_workers)
         list(pool.map(lambda s: kernel(out, s, min(s + step, n)), range(0, n, step)))
     else:
@@ -292,7 +292,7 @@ def range_rows(
     mask and scanned it again for the kept rows; here each row slice
     writes its positions directly (q14, q15: 6M rows, about 1% kept).
     """
-    spec = _range_spec(arrays, node)
+    spec = range_spec(arrays, node)
     if spec is None:
         return None
     vals = spec[1]
@@ -335,9 +335,9 @@ def range_rows(
         return out[: fn(vals, start, end, *params, out)]
 
     if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
-        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+        from pandas.lazy.threads import elementwise_pool
 
-        pool = _get_elementwise_pool()
+        pool = elementwise_pool()
         step = -(-n // pool._max_workers)
         parts = list(pool.map(kernel, range(0, n, step)))
         return np.concatenate(parts)
@@ -400,9 +400,9 @@ def compare_keep_rows(
         return out[: compare_keep_rows_i8(av, bv, idx, start, end, op, nat, out)]
 
     if n >= _COMPARE_KEEP_PARALLEL_MIN_ROWS and not on_elementwise_thread():
-        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+        from pandas.lazy.threads import elementwise_pool
 
-        pool = _get_elementwise_pool()
+        pool = elementwise_pool()
         step = -(-n // pool._max_workers)
         return np.concatenate(list(pool.map(kernel, range(0, n, step))))
     step = max(n, 1)
@@ -431,9 +431,9 @@ def compare_rows(arrays: ArrayDict, node: Any) -> np.ndarray | None:
     )
 
     if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
-        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+        from pandas.lazy.threads import elementwise_pool
 
-        pool = _get_elementwise_pool()
+        pool = elementwise_pool()
         step = -(-n // pool._max_workers)
         run = pool.map
     else:

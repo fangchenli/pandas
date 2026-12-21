@@ -644,7 +644,7 @@ _DENSE_JOIN_MAX_SLOTS = 1 << 28
 _BAIL = object()
 
 
-def _join_pool() -> Any:
+def join_pool() -> Any:
     """One persistent pool for the join kernels' chunk tasks (all leaf
     tasks: nothing waits on this pool from inside it). A pool per call
     cost ~1 ms of thread start-up for each build and probe."""
@@ -668,7 +668,7 @@ _POS_SCRATCH_MIN_SLOTS = 1 << 18
 _POS_SCRATCH_KEEP = 4
 
 
-def _take_pos(span: Any) -> Any:
+def take_pos(span: Any) -> Any:
     if span >= _POS_SCRATCH_MIN_SLOTS:
         with _POS_SCRATCH_LOCK:
             fits = [i for i, buf in enumerate(_POS_SCRATCH) if len(buf) >= span]
@@ -680,7 +680,7 @@ def _take_pos(span: Any) -> Any:
     return np.empty(span, dtype=np.int32)
 
 
-def _give_pos(buf: Any) -> None:
+def give_pos(buf: Any) -> None:
     if len(buf) > _POS_SCRATCH_MAX_SLOTS or len(buf) < _POS_SCRATCH_MIN_SLOTS:
         return
     with _POS_SCRATCH_LOCK:
@@ -714,14 +714,14 @@ def _dense_build(keys: Any, kmin: Any, pos: Any) -> bool:
         for i in range(n_threads)
         if bounds[i] < bounds[i + 1]
     ]
-    ex = _join_pool()
+    ex = join_pool()
     dups = list(
         ex.map(lambda r: dense_build_range_i8(keys, kmin, r[0], r[1], pos), ranges)
     )
     return not any(dups)
 
 
-def _dense_unique_join(left_keys: Any, right_keys: Any, max_hit_fraction: Any) -> Any:
+def dense_unique_join(left_keys: Any, right_keys: Any, max_hit_fraction: Any) -> Any:
     """Inner join through a key -> row position array, or ``None``.
 
     Applies when the build (right) keys are unique and span a small range.
@@ -741,7 +741,7 @@ def _dense_unique_join(left_keys: Any, right_keys: Any, max_hit_fraction: Any) -
     )
     if span > limit or n_right >= 2**31 - 1:
         return None
-    scratch = _take_pos(span)
+    scratch = take_pos(span)
     try:
         pos = scratch[:span]
         if not _dense_build(
@@ -750,12 +750,12 @@ def _dense_unique_join(left_keys: Any, right_keys: Any, max_hit_fraction: Any) -
             return None  # duplicate build keys: CSR hash table handles fan-out
         return _dense_probe(left_keys, pos, kmin, max_hit_fraction)
     finally:
-        _give_pos(scratch)
+        give_pos(scratch)
 
 
 def _dense_probe(left_keys: Any, pos: Any, kmin: Any, max_hit_fraction: Any) -> Any:
     """Probe ``left_keys`` against a built position array (see
-    ``_dense_unique_join``)."""
+    ``dense_unique_join``)."""
     from pandas._libs.lazy_join import (
         dense_probe_chunk,
         dense_probe_count,
@@ -787,7 +787,7 @@ def _dense_probe(left_keys: Any, pos: Any, kmin: Any, max_hit_fraction: Any) -> 
         for i in range(n_threads)
         if bounds[i] < bounds[i + 1]
     ]
-    ex = _join_pool()
+    ex = join_pool()
     parts = list(ex.map(lambda s: probe(*s), spans))
     return _parallel_concat_pairs(parts, ex)
 
@@ -853,7 +853,7 @@ def key_member_mask(
     n_threads = thread_count()
     step = max(-(-n // n_threads), 1)
     list(
-        _join_pool().map(
+        join_pool().map(
             lambda lo: dense_member_chunk(
                 keys, lo, min(lo + step, n), kmin, table, out
             ),
@@ -877,7 +877,7 @@ def _strictly_increasing(keys: np.ndarray) -> bool:
     if n_chunks < 2:
         return bool(strictly_increasing(keys, 0, n))
     step = (n + n_chunks - 1) // n_chunks
-    checks = _join_pool().map(
+    checks = join_pool().map(
         lambda lo: strictly_increasing(keys, lo, min(n, lo + step + 1)),
         range(0, n - 1, step),
     )
@@ -910,7 +910,7 @@ def _sorted_unique_join(
 
     if n_right >= _SORTED_PROBE_MIN_ROWS and thread_count() > 1:
         step = max(-(-n_right // thread_count()), 1)
-        pos = np.concatenate(list(_join_pool().map(search, range(0, n_right, step))))
+        pos = np.concatenate(list(join_pool().map(search, range(0, n_right, step))))
     else:
         pos = search(0)
     np.minimum(pos, n_left - 1, out=pos)
@@ -979,7 +979,7 @@ def inner_join_indexers_i8(
         empty = np.empty(0, dtype=np.int64)
         return empty, empty
 
-    dense = _dense_unique_join(left_keys, right_keys, max_hit_fraction)
+    dense = dense_unique_join(left_keys, right_keys, max_hit_fraction)
     if dense is not None:
         if info is not None and dense is not _BAIL:
             info["right_unique"] = True
@@ -1087,7 +1087,7 @@ def _probe_unique_table(
     spans = _probe_spans(len(left_keys))
     if len(spans) == 1 and spans[0] == (0, len(left_keys)):
         return probe_unique(0, len(left_keys))
-    ex = _join_pool()
+    ex = join_pool()
     parts = list(ex.map(lambda sp: probe_unique(*sp), spans))
     return _parallel_concat_pairs(parts, ex)
 
@@ -1109,7 +1109,7 @@ def _probe_table(left_keys: np.ndarray, table: Any) -> tuple[np.ndarray, np.ndar
         )
 
     serial = len(spans) == 1
-    chunk_counts = [count(spans[0])] if serial else list(_join_pool().map(count, spans))
+    chunk_counts = [count(spans[0])] if serial else list(join_pool().map(count, spans))
     starts = np.concatenate(([0], np.cumsum(chunk_counts)))
     out_left = np.empty(int(starts[-1]), dtype=np.int64)
     out_right = np.empty(int(starts[-1]), dtype=np.int64)
@@ -1134,7 +1134,7 @@ def _probe_table(left_keys: np.ndarray, table: Any) -> tuple[np.ndarray, np.ndar
     if serial:
         fill(jobs[0])
     else:
-        list(_join_pool().map(fill, jobs))
+        list(join_pool().map(fill, jobs))
     return out_left, out_right
 
 
@@ -1150,10 +1150,10 @@ def _shared_build_join(
     morsel joins build across threads. Same output: left rows in order,
     a left row's matches in right order."""
     from pandas._libs import lazy_morsel as lm
-    from pandas.lazy.engine.morsel.jointree import _hash_build
+    from pandas.lazy.engine.morsel.jointree import hash_build
 
     n_left = len(left_keys)
-    slots, counts, offsets, group_rows = _hash_build(right_keys)
+    slots, counts, offsets, group_rows = hash_build(right_keys)
     unique = counts is None
     none = np.empty(0, dtype=np.intp)
 
@@ -1238,7 +1238,7 @@ def _shared_build_join(
         for i in range(n_threads)
         if bounds[i] < bounds[i + 1]
     ]
-    ex = _join_pool()
+    ex = join_pool()
     parts = list(ex.map(lambda sp: matches(*sp), spans))
     return _parallel_concat_pairs(parts, ex)
 

@@ -26,7 +26,7 @@ from pandas.lazy.backends import (
 from pandas.lazy.backends.types import PyArrowArray
 from pandas.lazy.threads import (
     on_elementwise_thread,
-    shared_pool,
+    elementwise_pool,
     thread_count,
 )
 
@@ -145,7 +145,7 @@ def _run_rows(kernel: Any, n: int) -> None:
     pool when large (not from inside the pool: waiting on it there can
     deadlock)."""
     if n > 0 and n >= 2 * _CHAIN_MIN_ROWS and not on_elementwise_thread():
-        pool = _get_elementwise_pool()
+        pool = elementwise_pool()
         step = max(_CHAIN_MIN_ROWS, -(-n // pool._max_workers))
         list(pool.map(lambda lo: kernel(lo, min(lo + step, n)), range(0, n, step)))
     else:
@@ -342,10 +342,6 @@ def arrow_coalesce(*arrays: PyArrowArray) -> PyArrowArray:
 _PARALLEL_ELEMENTWISE_MIN_ROWS = 1_000_000
 
 
-def _get_elementwise_pool() -> Any:
-    return shared_pool("lazy-arrow-elementwise")
-
-
 def parallel_elementwise(func: Any, *operands: Any) -> Any:
     """``func(*operands)`` for an elementwise Arrow kernel, split by rows
     across threads when the array operands are large. Scalars and
@@ -374,7 +370,7 @@ def parallel_elementwise(func: Any, *operands: Any) -> Any:
             )
         )
 
-    results = list(_get_elementwise_pool().map(run, range(0, n, step)))
+    results = list(elementwise_pool().map(run, range(0, n, step)))
     if not all(isinstance(r, (pa.Array, pa.ChunkedArray)) for r in results):
         return func(*operands)  # not elementwise after all
     chunks: list[Any] = []

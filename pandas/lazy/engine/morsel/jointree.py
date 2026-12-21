@@ -11,7 +11,7 @@ keyed on the column its parent probes with: a pipeline per table, each
 depending on its children's.
 
 No column is copied on the way. The result is what the whole-column chain
-produces, as one row-index array per base (``_CompositeJoin``), in an
+produces, as one row-index array per base (``CompositeJoin``), in an
 unspecified row order: callers use it only where the order is not
 observable.
 """
@@ -93,13 +93,13 @@ def _bound_test(source: ArrayDict, part: Any) -> Any:
     """A one-sided comparison of a NumPy int64 / datetime64 / float64
     column with a literal, as a range test."""
     from pandas.lazy.physical.range_mask import (
-        _bound,
-        _datetime_value,
-        _int_bounds,
-        _is_number,
+        literal_bound,
+        datetime_value,
+        int_bounds,
+        is_number,
     )
 
-    bound = _bound(part)
+    bound = literal_bound(part)
     if bound is None:
         return None
     name, is_lower, strict, value = bound
@@ -108,7 +108,7 @@ def _bound_test(source: ArrayDict, part: Any) -> Any:
         return None
     if arr.dtype == np.int64 or arr.dtype.kind == "M":
         if arr.dtype.kind == "M":
-            value = _datetime_value(value, np.datetime_data(arr.dtype)[0])
+            value = datetime_value(value, np.datetime_data(arr.dtype)[0])
             if value is None:
                 return None
             vals = arr.view(np.int64)
@@ -117,9 +117,9 @@ def _bound_test(source: ArrayDict, part: Any) -> Any:
             vals = arr
             floor = _I64_MIN
         if is_lower:
-            bounds = _int_bounds((value, strict), (_I64_MAX, False))
+            bounds = int_bounds((value, strict), (_I64_MAX, False))
         else:
-            bounds = _int_bounds((floor, False), (value, strict))
+            bounds = int_bounds((floor, False), (value, strict))
         if bounds is None:
             return None
         lo, hi = max(bounds[0], floor), bounds[1]
@@ -127,7 +127,7 @@ def _bound_test(source: ArrayDict, part: Any) -> Any:
             return ("empty",)
         return ("i8", vals, lo, hi)
     if arr.dtype == np.float64:
-        if not _is_number(value):
+        if not is_number(value):
             return None
         as_float = float(value)
         if as_float != value:  # inexact int -> float, or NaN
@@ -152,17 +152,17 @@ def compile_tests(source: ArrayDict, irs: list[Any], schema: Any) -> list[Any] |
         selection_table,
     )
     from pandas.lazy.expr_props import is_row_wise
-    from pandas.lazy.optimize.utils import _collect_columns
-    from pandas.lazy.physical.fused import _conjuncts
+    from pandas.lazy.optimize.utils import collect_columns
+    from pandas.lazy.physical.fused import split_conjuncts
     from pandas.lazy.physical.range_mask import (
-        _range_spec,
+        range_spec,
         pair_ranges,
     )
 
-    parts = pair_ranges([c for ir in irs for c in _conjuncts(ir)])
+    parts = pair_ranges([c for ir in irs for c in split_conjuncts(ir)])
     tests: list[Any] = []
     for part in parts:
-        spec = _range_spec(source, part)
+        spec = range_spec(source, part)
         if spec is not None:
             tests.append(("empty",) if spec[0] == "empty" else spec)
             continue
@@ -185,7 +185,7 @@ def compile_tests(source: ArrayDict, irs: list[Any], schema: Any) -> list[Any] |
         if not is_row_wise(part):
             return None
         names: set[str] = set()
-        _collect_columns(part, names)
+        collect_columns(part, names)
         columns = {}
         for name in names:
             arr = source.get(name)
@@ -263,10 +263,10 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
             ]
         )
     else:
-        from pandas.lazy.backends.numpy.join import _join_pool
+        from pandas.lazy.backends.numpy.join import join_pool
 
         dups = list(
-            _join_pool().map(
+            join_pool().map(
                 lambda r: dense_build_range_i8(keys, kmin, r[0], r[1], pos), ranges
             )
         )
@@ -316,12 +316,12 @@ def _run_tasks(tasks: list[Any]) -> list[Any]:
         return [task() for task in tasks]
     if on_worker():
         return fork(tasks)
-    from pandas.lazy.backends.numpy.join import _join_pool
+    from pandas.lazy.backends.numpy.join import join_pool
 
-    return list(_join_pool().map(lambda task: task(), tasks))
+    return list(join_pool().map(lambda task: task(), tasks))
 
 
-def _hash_build(keys: np.ndarray) -> Any:
+def hash_build(keys: np.ndarray) -> Any:
     """``build_join_table_i8(keys)`` across threads: ``(slots, counts,
     offsets, group_rows)``, the last three None for keys that do not
     repeat (a slot then holds its key's row)."""
@@ -574,7 +574,7 @@ class Lookup:
                 return
             # a repeated key fans out: the general lookups count matches
         if span <= limit and n < 2**31 - 1:
-            scratch = nj._take_pos(span)
+            scratch = nj.take_pos(span)
             pos = scratch[:span]
             if span >= _SPARSE_MIN_SPAN and span >= _SPARSE_MIN_SPAN_PER_ROW * n:
                 # few keys for the span: skip clearing the array
@@ -591,8 +591,8 @@ class Lookup:
                 self.pos = pos
                 self.kmin = kmin
                 return
-            nj._give_pos(scratch)
-        slots, counts, offsets, group_rows = _hash_build(keys)
+            nj.give_pos(scratch)
+        slots, counts, offsets, group_rows = hash_build(keys)
         self.slots = slots
         if counts is None:
             self.kind = "unique"
@@ -707,9 +707,9 @@ class Lookup:
 
     def release(self) -> None:
         if self._scratch is not None:
-            from pandas.lazy.backends.numpy.join import _give_pos
+            from pandas.lazy.backends.numpy.join import give_pos
 
-            _give_pos(self._scratch)
+            give_pos(self._scratch)
             self._scratch = None
             self.pos = None
 
@@ -1607,11 +1607,11 @@ def _fuse(columns: list[Any], parallel: bool = True) -> np.ndarray | None:
     if not parallel or n < _RANK_SORT_PARALLEL_MIN_ROWS or n_threads < 2:
         fill(0, n)
     else:
-        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+        from pandas.lazy.threads import elementwise_pool
 
         step = -(-n // n_threads)
         list(
-            _get_elementwise_pool().map(
+            elementwise_pool().map(
                 lambda a: fill(a, min(n, a + step)), range(0, n, step)
             )
         )
@@ -1638,7 +1638,7 @@ def _rank_order(
     """Stable argsort by the int64 ``rank`` (then by the int64 columns
     ``rest``, left to right), across threads when long. ``band``: how many
     rank values a bucket may span for one number to hold it and ``rest``."""
-    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+    from pandas.lazy.threads import elementwise_pool
 
     rest = list(rest)
     n = len(rank)
@@ -1656,7 +1656,7 @@ def _rank_order(
         if (span >> narrow) < _RANK_MAX_NARROW_BUCKETS:
             shift = narrow
     n_buckets = (span >> shift) + 1
-    pool = _get_elementwise_pool()
+    pool = elementwise_pool()
     step = -(-n // n_threads)
     starts = list(range(0, n, step))
     counts = np.zeros((len(starts), n_buckets), dtype=np.int64)
@@ -1812,11 +1812,11 @@ def _restore_order(top: TablePipeline, bases: Any, radices: Any, reduced: bool) 
         for job in jobs:
             take(job)
     else:
-        from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+        from pandas.lazy.threads import elementwise_pool
 
         if any(not isinstance(job[2], np.ndarray) for job in jobs):
             taken.append(pa.array(order))
-        list(_get_elementwise_pool().map(take, jobs))
+        list(elementwise_pool().map(take, jobs))
 
 
 def _source(arrays: Any) -> tuple[np.ndarray | None, list[Any]]:
@@ -1824,7 +1824,7 @@ def _source(arrays: Any) -> tuple[np.ndarray | None, list[Any]]:
     per morsel)``."""
     from pandas.lazy.physical.join import (
         SelectedArrays,
-        _selected_rows,
+        selected_rows,
     )
 
     if not isinstance(arrays, SelectedArrays):
@@ -1833,7 +1833,7 @@ def _source(arrays: Any) -> tuple[np.ndarray | None, list[Any]]:
         tests = compile_tests(arrays.source, arrays.filters, arrays.filter_schema)
         if tests is not None:
             return None, tests
-    return _selected_rows(arrays), []
+    return selected_rows(arrays), []
 
 
 def _mark_carried(pipeline: TablePipeline, wanted: set[int] | None) -> bool:
@@ -1854,10 +1854,10 @@ def _post_filter(prefilter: Any, schema: Any, datas: Any, col_map: Any) -> Any:
     NumPy column of one of the bases. None otherwise."""
     if prefilter is None:
         return None
-    from pandas.lazy.optimize.utils import _collect_columns
+    from pandas.lazy.optimize.utils import collect_columns
 
     cols: set[str] = set()
-    _collect_columns(prefilter, cols)
+    collect_columns(prefilter, cols)
     if not cols or not cols <= set(col_map):
         return None
     columns = [(c, datas[col_map[c]][c], col_map[c]) for c in cols]
@@ -1942,7 +1942,7 @@ def run_chain(
 ) -> tuple[Any, bool, Any] | None:
     """The chain's result as ``(composite, prefiltered, projected)``; None
     when the chain has to run whole-column. The composite is a
-    ``_CompositeJoin`` in no particular row order; ``prefiltered`` says
+    ``CompositeJoin`` in no particular row order; ``prefiltered`` says
     whether ``prefilter`` (a row-wise predicate over the joined columns)
     was applied. With ``restore`` the rows are in the order the joins as
     written give them (eager's).
@@ -1964,7 +1964,7 @@ def run_chain(
     composite is empty. A string key named in ``coded`` arrives as the
     int codes ``encode`` gives it, its dictionary in ``dictionaries``.
     """
-    from pandas.lazy.physical.join import _CompositeJoin
+    from pandas.lazy.physical.join import CompositeJoin
 
     planned = plan_chain(steps, base_arrays)
     if planned is None:
@@ -2060,7 +2060,7 @@ def run_chain(
     if restore and reduce is None and names_wanted is not None:
         keep = sorted(names_wanted)
     place = {b: i for i, b in enumerate(keep)}
-    comp = _CompositeJoin(
+    comp = CompositeJoin(
         [datas[b] for b in keep],
         [top.indices[b] for b in keep],
         {n: place[b] for n, b in col_map.items() if b in place},

@@ -262,14 +262,14 @@ def _kth_smallest(key: np.ndarray, k: int) -> Any:
     n_chunks = min(thread_count(), n // max(_TOPK_PREFILTER_CHUNK_ROWS, k * 4))
     if n_chunks < 2 or on_engine_thread():
         return np.partition(key, k - 1)[k - 1]
-    from pandas.lazy.backends.numpy.join import _join_pool
+    from pandas.lazy.backends.numpy.join import join_pool
 
     step = (n + n_chunks - 1) // n_chunks
 
     def smallest(lo: Any) -> Any:
         return np.partition(key[lo : lo + step], k - 1)[:k]
 
-    parts = np.concatenate(list(_join_pool().map(smallest, range(0, n, step))))
+    parts = np.concatenate(list(join_pool().map(smallest, range(0, n, step))))
     return np.partition(parts, k - 1)[k - 1]
 
 
@@ -598,7 +598,7 @@ def _topk_with_late(node: Any, input_arrays: Any, context: Any) -> ArrayDict:
     """Top-k over an input with late columns (physical/late.py): the ones
     the sort keys do not read ride along as a row-number column and are
     selected at the kept rows only."""
-    from pandas.lazy.optimize.utils import _collect_columns
+    from pandas.lazy.optimize.utils import collect_columns
     from pandas.lazy.physical.late import (
         LateColumn,
         with_late,
@@ -606,7 +606,7 @@ def _topk_with_late(node: Any, input_arrays: Any, context: Any) -> ArrayDict:
 
     used: set[str] = set()
     for expr in node.by:
-        _collect_columns(expr._ir, used)
+        collect_columns(expr._ir, used)
     late = {
         name: column
         for name, column in input_arrays.raw_items()

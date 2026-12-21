@@ -279,7 +279,7 @@ def test_parallel_flatnonzero_matches_numpy(monkeypatch):
 
     monkeypatch.setattr(fused, "_PARALLEL_NONZERO_MIN_ROWS", 1000)
     mask = np.random.default_rng(6).random(10_007) < 0.3
-    tm.assert_numpy_array_equal(fused._flatnonzero(mask), np.flatnonzero(mask))
+    tm.assert_numpy_array_equal(fused.nonzero_rows(mask), np.flatnonzero(mask))
 
 
 class TestRangeRows:

@@ -73,24 +73,24 @@ MAX_WORKERS = _cost.MAX_WORKERS
 ORDER_SENSITIVE_FUNCTIONS = _expr_props.ORDER_SENSITIVE_FUNCTIONS
 
 
-def _expr_is_morsel_safe(ir: Any) -> bool:
+def expr_is_morsel_safe(ir: Any) -> bool:
     """True if an expression IR is row-wise (safe to apply per morsel)."""
     return _expr_props.is_row_wise(ir)
 
 
 def _op_is_morsel_safe(op: Any) -> bool:
     if isinstance(op, PhysicalFilter):
-        return _expr_is_morsel_safe(op.predicate._ir)
+        return expr_is_morsel_safe(op.predicate._ir)
     if isinstance(op, PhysicalProject):
-        return all(_expr_is_morsel_safe(e._ir) for e in op.exprs)
+        return all(expr_is_morsel_safe(e._ir) for e in op.exprs)
     if isinstance(op, PhysicalFusedPipeline):
         for fop in op.operations:
             if fop.op_type == "limit":
                 return False
-            if fop.op_type == "filter" and not _expr_is_morsel_safe(fop.filter_ir):
+            if fop.op_type == "filter" and not expr_is_morsel_safe(fop.filter_ir):
                 return False
             if fop.op_type == "project" and not all(
-                _expr_is_morsel_safe(e._ir) for e in fop.projection
+                expr_is_morsel_safe(e._ir) for e in fop.projection
             ):
                 return False
         return True

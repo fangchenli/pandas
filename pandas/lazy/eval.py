@@ -376,15 +376,15 @@ def _check_fill_value(series: Any, value: Any) -> None:
     column a float without a fraction, and an object column anything.
     """
     from pandas.lazy.backends import domain
-    from pandas.lazy.type_inference import _kind
+    from pandas.lazy.type_inference import operand_kind
     from pandas.lazy.types import LazyDtype
 
     dtype = getattr(series, "dtype", None)
     if dtype is None:
         return
-    column = _kind(LazyDtype.from_pandas_dtype(dtype))
+    column = operand_kind(LazyDtype.from_pandas_dtype(dtype))
     kind = domain.kind_of(value)
-    if column == domain.OTHER or domain._fill_in_domain(column, kind):
+    if column == domain.OTHER or domain.fill_in_domain(column, kind):
         return
     if column == domain.INT and kind == domain.FLOAT and float(value).is_integer():
         return

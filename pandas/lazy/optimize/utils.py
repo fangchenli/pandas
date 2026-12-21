@@ -71,38 +71,38 @@ def get_referenced_columns(expr: Expr) -> set[str]:
         raise TypeError(
             f"get_referenced_columns expects Expr, got {type(expr).__name__}. "
             "If you have an IRNode, wrap it with Expr() first or use "
-            "_collect_columns() directly."
+            "collect_columns() directly."
         )
 
     columns: set[str] = set()
-    _collect_columns(expr._ir, columns)
+    collect_columns(expr._ir, columns)
     return columns
 
 
-def _collect_columns(node: IRNode, columns: set[str]) -> None:
+def collect_columns(node: IRNode, columns: set[str]) -> None:
     """Recursively collect column references from an IR node."""
     if isinstance(node, FieldRef):
         columns.add(node.name)
     elif isinstance(node, Alias):
-        _collect_columns(node.arg, columns)
+        collect_columns(node.arg, columns)
     elif isinstance(node, Call):
         for arg in node.args:
-            _collect_columns(arg, columns)
+            collect_columns(arg, columns)
         # Handle kwargs that might contain IR nodes (e.g., case_when)
         for value in node.kwargs.values():
             if isinstance(value, IRNode):
-                _collect_columns(value, columns)
+                collect_columns(value, columns)
             elif isinstance(value, tuple):
                 for item in value:
                     if isinstance(item, tuple):
                         # case_when cases: ((condition, value), ...)
                         for sub_item in item:
                             if isinstance(sub_item, IRNode):
-                                _collect_columns(sub_item, columns)
+                                collect_columns(sub_item, columns)
                     elif isinstance(item, IRNode):
-                        _collect_columns(item, columns)
+                        collect_columns(item, columns)
     elif isinstance(node, Cast):
-        _collect_columns(node.arg, columns)
+        collect_columns(node.arg, columns)
     elif isinstance(node, Literal):
         pass  # Literals don't reference columns
 

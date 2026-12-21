@@ -95,7 +95,7 @@ _PARALLEL_GROUPBY_MIN_ROWS = 300_000
 _PARALLEL_GROUPBY_MIN_RATIO = 0.15
 
 
-def _groupby_pool() -> Any:
+def groupby_pool() -> Any:
     """Shared thread pool for per-bucket Arrow group_by (created once)."""
     return shared_pool("lazy-groupby", _PARALLEL_GROUPBY_BUCKETS)
 
@@ -278,7 +278,7 @@ def _combined_key_hash(int_like: Any, strings: Any, n: Any, parallel: Any) -> An
         nt = min(_PARALLEL_GROUPBY_BUCKETS, thread_count())
         step = (n + nt - 1) // nt
         spans = [(i * step, min(n, (i + 1) * step)) for i in range(nt) if i * step < n]
-        list(_groupby_pool().map(lambda s: hash_range(s[0], s[1]), spans))
+        list(groupby_pool().map(lambda s: hash_range(s[0], s[1]), spans))
     else:
         hash_range(0, n)
     return acc, acc2
@@ -304,7 +304,7 @@ def _factorize_from_classified(int_like: Any, strings: Any, n: Any) -> Any:
     def fac(b: Any) -> Any:
         return bucket_factorize(perm, int(off[b]), int(off[b + 1]), acc, acc2, codes)
 
-    parts = list(_groupby_pool().map(fac, range(nb)))
+    parts = list(groupby_pool().map(fac, range(nb)))
     # offset each bucket's local codes by its global base; concat reps in order
     base = 0
     reps_list = []
@@ -468,7 +468,7 @@ def _min_max(keys: Any) -> tuple[int, int]:
         chunk = keys[a : a + step]
         return chunk.min(), chunk.max()
 
-    parts = list(_groupby_pool().map(part, range(0, n, step)))
+    parts = list(groupby_pool().map(part, range(0, n, step)))
     return int(min(p[0] for p in parts)), int(max(p[1] for p in parts))
 
 
@@ -481,7 +481,7 @@ def _dense_count_order_chunks(keys: Any, kmin: Any, span: Any, sel8: Any) -> Any
 
     n = len(keys)
     nt = thread_count()
-    pool = _groupby_pool()
+    pool = groupby_pool()
     step = -(-n // nt)
     starts = list(range(0, n, step))
 
@@ -695,7 +695,7 @@ def _grouped_nunique(gid: Any, valid: Any, vcodes: Any, k: Any, n_groups: Any) -
         mask = None if keep.all() else keep.view(np.uint8)
         out = np.zeros(n_groups, dtype=np.int64)
         list(
-            _groupby_pool().map(
+            groupby_pool().map(
                 lambda part: pairs_nunique_part(gid, vcodes, mask, k, part, nt, out),
                 range(nt),
             )
@@ -738,7 +738,7 @@ def _grouped_nunique(gid: Any, valid: Any, vcodes: Any, k: Any, n_groups: Any) -
             starts = np.flatnonzero(np.concatenate(([True], gd[1:] != gd[:-1])))
             out[gd[starts]] = np.diff(np.append(starts, len(gd)))
 
-        list(_groupby_pool().map(count_piece, range(len(cuts) - 1)))
+        list(groupby_pool().map(count_piece, range(len(cuts) - 1)))
         return out
     elif _is_sorted(g):
         # nearly sorted pairs: the stable sort merges their runs
@@ -885,7 +885,7 @@ _BYTE_CODES_CACHE: dict[Any, Any] = {}
 _BYTE_CODES_CACHE_SIZE = 32
 
 
-def _single_byte_string_codes(arr: Any) -> Any:
+def single_byte_string_codes(arr: Any) -> Any:
     """Codes for a null-free Arrow string key whose values are all one byte
     (TPC-H flags): the data buffer is the code array, so no hashing is
     needed. Returns raw uint8 codes, or None."""
@@ -919,7 +919,7 @@ _PRESENT_BYTES: dict[Any, Any] = {}
 
 def present_bytes(codes: np.ndarray) -> np.ndarray:
     """The distinct bytes of a uint8 code array, ascending. Remembered
-    for the arrays ``_single_byte_string_codes`` caches (one pass over a
+    for the arrays ``single_byte_string_codes`` caches (one pass over a
     6M-row key is 1.5 ms)."""
     from pandas._libs.lazy_fused_agg import byte_histogram
 
@@ -966,7 +966,7 @@ def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
     n = len(keys)
     nt = thread_count()
     codes = np.empty(n, dtype=np.int64)
-    pool = _groupby_pool()
+    pool = groupby_pool()
     firsts = list(pool.map(lambda p: factorize_part_i8(keys, p, nt, codes), range(nt)))
     is_first = np.zeros(n, dtype=np.uint8)
     for rows in firsts:
@@ -1024,7 +1024,7 @@ def _first_appearance_key_codes(arr: Any, ordered: bool = True) -> Any:
     if pa.types.is_dictionary(t) or pa.types.is_floating(t) or pa.types.is_null(t):
         return None
     if pa.types.is_string(t) or pa.types.is_large_string(t):
-        raw = _single_byte_string_codes(arr)
+        raw = single_byte_string_codes(arr)
         if raw is not None:
             return _first_appearance_remap(raw, 256) if ordered else (raw, 256)
     encoded = pc.dictionary_encode(arr)  # nulls -> null indices
@@ -1112,7 +1112,7 @@ def _bincount(g: Any, n_groups: Any, weights: Any = None) -> Any:
         w = None if weights is None else weights[lo:hi]
         return np.bincount(g[lo:hi], weights=w, minlength=n_groups)
 
-    return sum(_groupby_pool().map(part, range(nt)))
+    return sum(groupby_pool().map(part, range(nt)))
 
 
 def _apply_selection(arrays: Any, selection: Any) -> Any:
@@ -1167,7 +1167,7 @@ def _first_positions(idx: Any, nbins: Any) -> Any:
         out[idx[lo:hi][::-1]] = np.arange(hi - 1, lo - 1, -1, dtype=np.int64)
         return out
 
-    parts = list(_groupby_pool().map(part, range(nt)))
+    parts = list(groupby_pool().map(part, range(nt)))
     first = parts[0]
     for other in parts[1:]:
         np.minimum(first, other, out=first)
@@ -1206,7 +1206,7 @@ def _bincount_many(jobs: Any, n_groups: Any) -> Any:
         )
 
     tasks = [(j, i) for j in range(len(jobs)) for i in range(nt)]
-    parts = list(_groupby_pool().map(part, tasks))
+    parts = list(groupby_pool().map(part, tasks))
     return [sum(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
 
 
@@ -1225,7 +1225,7 @@ def _strictly_increasing(arr: np.ndarray) -> bool:
     if n_chunks < 2 or on_engine_thread():
         return bool(lg.strictly_increasing(arr, 0, n))
     step = (n + n_chunks - 1) // n_chunks
-    checks = _groupby_pool().map(
+    checks = groupby_pool().map(
         lambda lo: lg.strictly_increasing(arr, lo, min(n, lo + step + 1)),
         range(0, n - 1, step),
     )
@@ -1382,7 +1382,7 @@ def _merge_run_reductions(
             out_arr[lo:hi] = parts[j][name]
 
     if total >= _PARALLEL_GROUPBY_MIN_ROWS and len(parts) > 1:
-        list(_groupby_pool().map(place, range(len(parts))))
+        list(groupby_pool().map(place, range(len(parts))))
     else:
         for j in range(len(parts)):
             place(j)
@@ -1516,7 +1516,7 @@ def _sorted_key_aggs(
             return None
         return run_starts(lo, hi)
 
-    pool = _groupby_pool()
+    pool = groupby_pool()
     pieces = range(len(cuts) - 1)
     all_starts = list(pool.map(piece_starts, pieces))
     if any(st is None for st in all_starts):
@@ -1653,7 +1653,7 @@ def _sorted_key_having(
             return None
         return keys_out[:m], None if counts_out is None else counts_out[:m]
 
-    pool = _groupby_pool()
+    pool = groupby_pool()
     parts = list(pool.map(piece, range(len(cuts) - 1)))
     if any(p is None for p in parts):
         return None
@@ -2264,9 +2264,9 @@ class PhysicalHashAggregate(PhysicalPlan):
         if fast is None:
             return None
         values, reps = fast
-        from pandas.lazy.physical.join import _parallel_index
+        from pandas.lazy.physical.join import parallel_index
 
-        keys = {group_cols[0]: _parallel_index(selected[group_cols[0]], reps)}
+        keys = {group_cols[0]: parallel_index(selected[group_cols[0]], reps)}
         return self._place_group_keys({**keys, **values}, group_cols, context)
 
     def _execute_dependent_keys(
@@ -2481,10 +2481,10 @@ class PhysicalHashAggregate(PhysicalPlan):
             fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
             if fast is not None:
                 values, reps = fast
-                from pandas.lazy.physical.join import _parallel_index
+                from pandas.lazy.physical.join import parallel_index
 
                 keys = {
-                    group_cols[0]: _parallel_index(input_arrays[group_cols[0]], reps)
+                    group_cols[0]: parallel_index(input_arrays[group_cols[0]], reps)
                 }
                 return self._place_group_keys({**keys, **values}, group_cols, context)
 
@@ -2716,7 +2716,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
             parts = [
                 p
-                for p in _groupby_pool().map(_bucket, range(t_buckets))
+                for p in groupby_pool().map(_bucket, range(t_buckets))
                 if p is not None and p.num_rows
             ]
             if not parts:

@@ -87,7 +87,7 @@ class TestDenseUniqueJoin:
         # probe keys below, inside and above the build range, plus extremes
         lk = rng.integers(-2000, 3000, 4000).astype(np.int64)
         lk[:2] = [np.iinfo(np.int64).min, np.iinfo(np.int64).max]
-        assert join_mod._dense_unique_join(lk, rk, None) is not None
+        assert join_mod.dense_unique_join(lk, rk, None) is not None
         li, ri = join_mod.inner_join_indexers_i8(lk, rk)
         left = pd.DataFrame({"k": lk, "li": np.arange(len(lk))})
         right = pd.DataFrame({"k": rk, "ri": np.arange(len(rk))})
@@ -96,13 +96,13 @@ class TestDenseUniqueJoin:
         assert (ref["ri"].to_numpy() == ri).all()
 
     def test_duplicate_or_sparse_build_keys_fall_back(self):
-        from pandas.lazy.backends.numpy.join import _dense_unique_join
+        from pandas.lazy.backends.numpy.join import dense_unique_join
 
         lk = np.arange(10, dtype=np.int64)
         dup = np.array([1, 2, 2, 3], dtype=np.int64)
         sparse = np.array([0, 2**40], dtype=np.int64)
-        assert _dense_unique_join(lk, dup, None) is None
-        assert _dense_unique_join(lk, sparse, None) is None
+        assert dense_unique_join(lk, dup, None) is None
+        assert dense_unique_join(lk, sparse, None) is None
 
     def test_selectivity_bail(self, rng):
         from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
@@ -537,7 +537,7 @@ class TestJoinChainComposition:
         for hi in (50_000, 500, 20_000, 60_000):
             right = rng.permutation(np.arange(hi, dtype=np.int64))[: hi // 2]
             left = rng.integers(0, hi + 50, 3_000).astype(np.int64)
-            got = nj._dense_unique_join(left, right, None)
+            got = nj.dense_unique_join(left, right, None)
             lookup = pd.Series(np.arange(len(right)), index=right)
             hit = np.flatnonzero(np.isin(left, right))
             tm.assert_numpy_array_equal(got[0], hit.astype(np.int64))
@@ -1028,7 +1028,7 @@ class TestDenseAndUniqueProbeKernels:
         rng = np.random.default_rng(5)
         right = rng.permutation(np.arange(100, 5_100, dtype=np.int64))[:3_000]
         left = rng.integers(0, 5_300, n_left).astype(np.int64)
-        got = nj._dense_unique_join(left, right, None)
+        got = nj.dense_unique_join(left, right, None)
         exp = self._reference(left, right)
         tm.assert_numpy_array_equal(got[0], exp[0])
         tm.assert_numpy_array_equal(got[1], exp[1])
@@ -1186,14 +1186,14 @@ class TestStringGroupKeysAsCodes:
         monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
         monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0 if pending else 10**9)
         selections = []
-        orig = join._selected_rows
+        orig = join.selected_rows
 
         def spy(arrays):
             rows = orig(arrays)
             selections.append(rows is not None)
             return rows
 
-        monkeypatch.setattr(join, "_selected_rows", spy)
+        monkeypatch.setattr(join, "selected_rows", spy)
         fact, dim, _, bad = self._frames(rng, "large_string[pyarrow]")
         left, right = fact.lazy(), dim.lazy()
         if filtered in ("left", "both"):

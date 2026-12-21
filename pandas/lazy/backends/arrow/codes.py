@@ -96,9 +96,9 @@ class CodedColumn:
 
 
 def _pool() -> Any:
-    from pandas.lazy.backends.arrow.core import _get_elementwise_pool
+    from pandas.lazy.threads import elementwise_pool
 
-    return _get_elementwise_pool()
+    return elementwise_pool()
 
 
 def _enabled() -> bool:
