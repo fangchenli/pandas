@@ -36,6 +36,40 @@ Two execution paths exist:
    `base`, `scans`, `project_filter`, `groupby`, `join`, `reshape`, `fused`,
    `sort_limit`, and `planner` (the `PhysicalPlanner` + `execute_physical_plan`).
 
+## Layers and imports
+
+Imports go downwards only (`pandas/tests/lazy/test_layering.py` fails on an
+upward one, also inside a function body):
+
+| Layer | Package | Knows about |
+|---|---|---|
+| Frame and planner | `frame.py`, `eval_plan.py`, `physical/planner.py` | everything below |
+| Pipeline engine | `engine/` | operators, kernels |
+| Physical operators | `physical/` (except the planner) | kernels |
+| Kernels | `backends/` | types and expressions |
+| Core | `ir.py`, `expr.py`, `types.py`, `plan.py`, `optimize/`, `cost.py`, `threads.py` | itself |
+
+Three operations go upwards at run time, through `engine_entry.py`, which the
+engine fills in when it is imported: a cached subplan runs its inner plan
+through the pipelines (`execute_plan`), a join chain runs as morsel pipelines
+(`run_chain`), and a large join build side is hashed on the engine's threads
+(`hash_build`).
+
+What operators and the engine both need lives in `physical/base.py`:
+`PrecomputedInput` (a node whose result is known), `Projected` /
+`take_finished` (a projection finished by the operator below), and
+`PhysicalPlan.projection_levels()`.
+
+`physical/__init__.py` loads the planner on first use, so importing an
+operator does not import the engine. A size gate or an entry point that tests
+patch is read through its module (`parallel.MIN_PARALLEL_ROWS`), never
+imported by name, which would freeze a copy.
+
+Four small import cycles remain, each inside one package: the optimizer
+passes and their base class, `expr` / `ir` / `types` / `type_inference`,
+`fused` / `groupby` / `join` / `late`, and `engine.pipeline` / `parallel` /
+`decisions`.
+
 ## Expression IR (`ir.py`)
 
 User expressions built via the `Expr` API (`expr.py`) lower to a small IR:
