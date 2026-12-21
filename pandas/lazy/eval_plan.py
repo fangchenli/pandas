@@ -66,7 +66,12 @@ if TYPE_CHECKING:
     from pandas import DataFrame
 
 
-def evaluate_plan(plan: LogicalPlan, *, preserve_index: bool = False) -> DataFrame:
+def evaluate_plan(
+    plan: LogicalPlan,
+    *,
+    preserve_index: bool = False,
+    keys_as_columns: frozenset[int] = frozenset(),
+) -> DataFrame:
     """
     The plan's result, computed with pandas operations.
 
@@ -74,7 +79,7 @@ def evaluate_plan(plan: LogicalPlan, *, preserve_index: bool = False) -> DataFra
     keeps the source's index labels and the default is a RangeIndex (as the
     physical planner returns).
     """
-    interpreter = _PlanInterpreter(preserve_index)
+    interpreter = _PlanInterpreter(preserve_index, keys_as_columns)
     result = interpreter.evaluate(plan)
     if not interpreter.user_set_index and not preserve_index:
         result = result.reset_index(drop=True)
@@ -84,8 +89,13 @@ def evaluate_plan(plan: LogicalPlan, *, preserve_index: bool = False) -> DataFra
 class _PlanInterpreter:
     """One evaluation of a logical plan."""
 
-    def __init__(self, preserve_index: bool) -> None:
+    def __init__(
+        self, preserve_index: bool, keys_as_columns: frozenset[int] = frozenset()
+    ) -> None:
         self.preserve_index = preserve_index
+        # ids of the Aggregate nodes whose keys stay columns when the index
+        # is preserved (pandas/lazy/index_keys.py)
+        self.keys_as_columns = keys_as_columns
         # whether the plan's last index operation was an explicit set_index
         # (mirrors ExecutionContext.user_set_index in the physical planner)
         self.user_set_index = False
@@ -140,7 +150,9 @@ class _PlanInterpreter:
 
     def _aggregate(self, plan: Aggregate) -> DataFrame:
         return _evaluate_aggregate(
-            self.evaluate(plan.input), plan, preserve_index=self.preserve_index
+            self.evaluate(plan.input),
+            plan,
+            preserve_index=self.preserve_index and id(plan) not in self.keys_as_columns,
         )
 
     def _sort(self, plan: Sort) -> DataFrame:

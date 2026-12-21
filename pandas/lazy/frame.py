@@ -60,6 +60,7 @@ from pandas.lazy.expr import (
     lit,
     normalize_exprs,
 )
+from pandas.lazy.index_keys import group_keys_placed
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -1706,7 +1707,10 @@ class LazyDataFrame:
         """
 
         plan = self._get_optimized_plan() if optimize else self._plan
-        return evaluate_plan(plan, preserve_index=preserve_index)
+        keep: frozenset[int] = frozenset()
+        if preserve_index:
+            plan, keep = group_keys_placed(plan)
+        return evaluate_plan(plan, preserve_index=preserve_index, keys_as_columns=keep)
 
     def _collect_physical(
         self,
@@ -1749,8 +1753,11 @@ class LazyDataFrame:
         # Apply optimization if requested
         plan = self._get_optimized_plan() if optimize else self._plan
 
+        keep: frozenset[int] = frozenset()
+        if preserve_index:
+            plan, keep = group_keys_placed(plan)
         # Convert logical plan to physical plan
-        planner = PhysicalPlanner(preferred_backend=engine)
+        planner = PhysicalPlanner(preferred_backend=engine, keys_as_columns=keep)
         physical_plan = planner.plan(plan)
 
         # Execute physical plan
@@ -1805,8 +1812,11 @@ class LazyDataFrame:
         # Apply optimization if requested
         plan = self._get_optimized_plan() if optimize else self._plan
 
+        keep: frozenset[int] = frozenset()
+        if preserve_index:
+            plan, keep = group_keys_placed(plan)
         # Convert logical plan to physical plan
-        planner = PhysicalPlanner(preferred_backend=engine)
+        planner = PhysicalPlanner(preferred_backend=engine, keys_as_columns=keep)
         physical_plan = planner.plan(plan)
 
         # Create execution context with streaming configuration

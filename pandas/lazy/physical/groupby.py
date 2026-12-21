@@ -2525,6 +2525,9 @@ class PhysicalHashAggregate(PhysicalPlan):
     # other keys and these are gathered at each group's first row, once the
     # ``fd_guards`` (source frame, column) pairs check out as unique.
     dependent_keys: tuple[str, ...] = ()
+    # Keep the group keys as columns even when the index is preserved:
+    # something above reads them (pandas/lazy/index_keys.py)
+    keys_as_columns: bool = False
     fd_guards: tuple[Any, ...] = ()
     # The join chain below leaves the dependent keys ungathered (see
     # PhysicalJoinChain.deferred); they arrive via the context.
@@ -3043,12 +3046,17 @@ class PhysicalHashAggregate(PhysicalPlan):
             input_arrays, group_cols, agg_specs, context
         )
 
-    @staticmethod
+    def _keys_to_index(self, context: ExecutionContext) -> bool:
+        """Whether the group keys become the index: when the index is
+        preserved, unless something above reads them as columns
+        (``keys_as_columns``, see pandas/lazy/index_keys.py)."""
+        return context.preserve_index and not self.keys_as_columns
+
     def _place_group_keys(
-        result: ArrayDict, group_cols: list[str], context: ExecutionContext
+        self, result: ArrayDict, group_cols: list[str], context: ExecutionContext
     ) -> ArrayDict:
         """Move group-key columns to index slots when preserve_index is on."""
-        if not context.preserve_index:
+        if not self._keys_to_index(context):
             return result
         is_multi = len(group_cols) > 1
         out: ArrayDict = {}
@@ -3339,7 +3347,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         # Combine chunks for consistency (Table.column returns ChunkedArray)
         result: ArrayDict = {}
 
-        if context.preserve_index:
+        if self._keys_to_index(context):
             # Store group keys as index columns for index reconstruction
             is_multi = len(group_cols) > 1
             for i, col in enumerate(group_cols):
@@ -3775,7 +3783,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         # Convert result table to ArrayDict
         result: ArrayDict = {}
 
-        if context.preserve_index:
+        if self._keys_to_index(context):
             is_multi = len(group_cols) > 1
             for i, col in enumerate(group_cols):
                 idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
@@ -3816,7 +3824,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         missing = np.array([], dtype=object)
         result: ArrayDict = {}
 
-        if context.preserve_index:
+        if self._keys_to_index(context):
             is_multi = len(group_cols) > 1
             for i, col in enumerate(group_cols):
                 idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
