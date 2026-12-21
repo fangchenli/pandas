@@ -152,7 +152,13 @@ def patch(cls, name, label):
             elif isinstance(result, (DataFrameGroupBy, SeriesGroupBy)):
                 object.__setattr__(result, "_shadow", shadow)
             else:
-                note(label, *compare(shadow, result))
+                outcome = compare(shadow, result)
+                if outcome[0] == "wrong" and name in ("sort_values", "sort_index"):
+                    # captured sorts are stable, eager's default is not
+                    stable = original(self, *args, **{**kwargs, "kind": "stable"})
+                    if compare(shadow, stable)[0] != "wrong":
+                        outcome = "tie order", ""
+                note(label, *outcome)
             return result
         finally:
             depth -= 1

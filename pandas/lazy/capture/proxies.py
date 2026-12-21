@@ -38,12 +38,15 @@ from pandas import (
 from pandas.api.types import is_number
 from pandas._libs.lib import no_default
 from pandas.core.dtypes.dtypes import BaseMaskedDtype
+from pandas.core.groupby.groupby import BaseGroupBy
+from pandas.core.window.rolling import BaseWindow
 
 from pandas.lazy.capture.rows import (
     RANGE,
     RowIndex,
     Rows,
     Unsupported,
+    share_statistics,
     stored_names,
 )
 from pandas.lazy.expr import (
@@ -59,6 +62,7 @@ if TYPE_CHECKING:
     import builtins
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
     )
 
@@ -131,7 +135,38 @@ def wrap(session: Capture, value: Any) -> Any:
         return CaptureFrame(session, eager=value)
     if type(value) is Series:
         return CaptureSeries(session, value.name, eager=value)
+    if isinstance(value, (BaseGroupBy, BaseWindow)):
+        return _EagerGroups(session, value)
     return value
+
+
+class _EagerGroups:
+    """A group-by or window that eager pandas computes.
+
+    Its results are captured again, so that they combine with captured frames.
+    """
+
+    def __init__(self, session: Capture, eager: Any) -> None:
+        self._session = session
+        self._eager = eager
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._eager, name)
+        if name.startswith("_") or not callable(value):
+            return wrap(self._session, value)
+        return lambda *args, **kwargs: wrap(
+            self._session, value(*unwrap(args), **unwrap(kwargs))
+        )
+
+    def __getitem__(self, key: Any) -> Any:
+        return wrap(self._session, self._eager[unwrap(key)])
+
+    def __iter__(self) -> Iterator[Any]:
+        for key, group in self._eager:
+            yield key, wrap(self._session, group)
+
+    def __len__(self) -> int:
+        return len(self._eager)
 
 
 def _is_scalar(value: object) -> bool:
@@ -155,8 +190,17 @@ def _number(dtype: LazyDtype, value: object) -> None:
         raise Unsupported("something that is not a number")
 
 
+def _plan_with(rows: Rows, exprs: Iterable[Expr]) -> LazyDataFrame:
+    """The plan of ``rows`` that has what ``exprs`` read: labels only if asked."""
+    labels = set(rows.index.columns)
+    if labels and any(get_referenced_columns(expr) & labels for expr in exprs):
+        return rows.labelled
+    return rows.plain
+
+
 def _dtype(rows: Rows, expr: Expr) -> LazyDtype:
-    schema = Schema.from_exprs((expr.alias("value"),), rows.labelled.schema)
+    plan = _plan_with(rows, [expr])
+    schema = Schema.from_exprs((expr.alias("value"),), plan.schema)
     return schema["value"]
 
 
@@ -355,6 +399,8 @@ class CaptureFrame(_Proxy):
         self._columns = columns or {}
         # Copy-on-Write: neither side sees what the other writes later
         self._eager = None if eager is None else eager.copy(deep=False)
+        if eager is not None and self._eager is not None:
+            share_statistics(eager, self._eager)
 
     def _plan(self) -> tuple[Rows, dict[Hashable, Expr]]:
         """The frame as expressions over rows; starts a plan if it has none."""
@@ -1543,7 +1589,7 @@ class CaptureGroupBy:
         if not all(_is_label(name) for name in names) or len(set(names)) < len(names):
             session = self._frame._session
             session._record("fallback", "GroupBy[]", "a key that is not labels")
-            return self._eager_grouped()[unwrap(key)]
+            return wrap(session, self._eager_grouped()[unwrap(key)])
         for name in names:
             if name not in self._frame.columns:
                 raise MissingColumn(f"Column not found: {name}")
@@ -1619,11 +1665,7 @@ class CaptureGroupBy:
         values = {f"v{i}": columns[c] for i, (c, _) in enumerate(outputs.values())}
         for column, func in outputs.values():
             _reduce(rows, columns[column], func)
-        by_label = any(
-            get_referenced_columns(expr) & set(rows.index.columns)
-            for expr in self._keys.values()
-        )
-        ldf = (rows.labelled if by_label else rows.plain).select(
+        ldf = _plan_with(rows, self._keys.values()).select(
             *(expr.alias(name) for name, expr in {**stored, **values}.items())
         )
         # eager leaves out rows with a missing key
@@ -1774,4 +1816,6 @@ class CaptureGroupBy:
         )
 
     def __iter__(self) -> Iterator[Any]:
-        return iter(self._fallback("__iter__", "not captured", (), {}))
+        session = self._frame._session
+        session._record("fallback", "GroupBy.__iter__", "not captured")
+        return iter(_EagerGroups(session, self._eager_grouped()))

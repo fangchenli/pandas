@@ -380,6 +380,22 @@ def test_group_by_category(sort, observed):
     assert bool(session.fallbacks) == (not observed)
 
 
+def test_results_of_an_eager_group_by_combine_with_captured_frames(frames):
+    df, _ = frames
+
+    def program(df, other):
+        first = df.groupby("k", group_keys=False)["v"].max().reset_index()
+        out = first.merge(df[["k", "w"]], on="k")
+        rolled = df["k"].rolling(2).sum()
+        parts = [part[part["w"] > 0] for _, part in df.groupby("k")]
+        return [out, df.assign(r=rolled), *parts]
+
+    got, session = _run(program, df, None)
+    for a, b in zip(got, program(df, None), strict=True):
+        tm.assert_frame_equal(a, b)
+    assert session.fallbacks != []
+
+
 def test_shifted_names_and_periods_of_other_kinds():
     df = _frame("plain")
     session, cap = _captured(df)

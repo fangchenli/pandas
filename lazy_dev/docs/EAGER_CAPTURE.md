@@ -45,9 +45,14 @@ How it works:
 - **Rows and columns are separate.** Frames and columns made from the same
   `Rows` are aligned, so they combine. Assigning a column never overwrites the
   stored one, so a mask or column taken earlier keeps its values.
-- **The index is never the engine's** (except a source's own). Labels are
-  columns, and queries that do not return them run on a plan without them, so
-  numbering rows after a merge does not block filter pushdown.
+- **The index is never the engine's.** Labels are ordinary columns, a source's
+  too, so an index of any type keeps it, and index levels serve as group keys.
+  Queries that do not return labels run on a plan without them, so numbering
+  rows after a merge does not block filter pushdown. The plan with labels is
+  made only when asked for.
+- **Views share statistics.** Capture hands the engine Copy-on-Write views, and
+  the engine samples columns once per DataFrame object, so views are registered
+  with the samples of the user's frame.
 - **Reuse.** The first result over some rows runs as one plan. The second one
   computes those rows once, only the columns it reads, and keeps them while a
   proxy can still use them. This needed no engine change.
@@ -56,13 +61,13 @@ Best of three, 5M orders and 250k customers, 4 cores:
 
 | Program (`lazy_dev/capture/run_capture.py`) | Eager | Captured |
 |---|---:|---:|
-| `revenue_by_status` | 287 ms | 135 ms |
-| `top_segments` | 781 ms | 136 ms |
-| `projection_heavy` (ties in another order) | 211 ms | 27 ms |
-| `with_scalar_branch` | 163 ms | 107 ms |
-| `uses_unsupported` (pivot in eager) | 387 ms | 332 ms |
-| `filter_after_groupby` | 175 ms | 94 ms |
-| `several_results` | 858 ms | 486 ms |
+| `revenue_by_status` | 245 ms | 136 ms |
+| `top_segments` | 766 ms | 116 ms |
+| `projection_heavy` (ties in another order) | 164 ms | 39 ms |
+| `with_scalar_branch` | 198 ms | 63 ms |
+| `uses_unsupported` (pivot in eager) | 328 ms | 316 ms |
+| `filter_after_groupby` | 166 ms | 78 ms |
+| `several_results` | 773 ms | 493 ms |
 
 Small frames are slower: at 100k rows 2 of the 7 are no slower captured, and at
 1,000 rows a program costs a few milliseconds more (up to 20 ms). There is **no
@@ -74,14 +79,43 @@ Known limits:
 - Functions called through the real `pandas` module (`pd.concat`, `pd.merge`)
   raise on a captured frame; use `cap.pandas`. `isinstance(df, pd.DataFrame)`
   is False.
-- Not planned yet, so they fall back: outer joins, joins on the index,
-  `agg` with a list, `first`/`last`, `loc` assignment, `where`, `apply`,
-  categorical keys, `read_parquet` as a scan.
+- Not planned yet, so they fall back: `apply`, `rank`, `value_counts` and
+  `transform` of most kinds on a group-by, `dropna=False` when keys may be
+  missing, joins on the index, `quantile`, arrays and functions as group keys,
+  list aggregates of several columns, a group for every category
+  (`observed=False`), tuples or dates as column labels, `reindex`, `replace`.
+- An eager DataFrame's own methods do not accept a captured frame
+  (`eager.merge(captured)` raises). Results of a fallback are captured again.
 - Kept rows use memory that eager would have used for its intermediates.
 
 Tests: `pandas/tests/lazy/test_capture.py` runs programs on 7 kinds of frame
 (NumPy, missing values, masked, Arrow, own labels, duplicate labels, empty), and
 random programs (`CAPTURE_SEEDS=600` for a long run).
+
+### pandas' own tests through capture
+
+`lazy_dev/capture/shadow.py` is a pytest plugin. Each DataFrame, Series and
+group-by call that a test makes runs as always, then once more through capture,
+and the answers are compared (usage in its docstring). Over the group-by, merge,
+indexing and method tests, 116,000 calls:
+
+| | First run | Now |
+|---|---:|---:|
+| Planned, same answer | 30,539 | 41,698 |
+| Planned, lazy's type | 1,083 | 126 |
+| Planned, another answer | 625 | 80 |
+| Planned, raises | 268 | 12 |
+| Handed to eager pandas | 86,915 | 74,160 |
+
+The 80: 64 run under a non-default missing-value option that capture does not
+read; 9 of the 10 sorts are ties in another order (now counted as `tie order`); one sort, one `diff`, and a
+grouped sum and mean are engine differences on extreme values; two are lazy's
+type for a shifted bool column; one is a DataFrame subclass. The 12 come from
+the plugin (a column added after the group-by was made).
+
+The counts say what pandas tests, not what users write: half or more of the
+fallbacks are group-by calls, many over arrays, functions or `observed=False`. About 230 tests fail
+under the plugin itself; without it all pass.
 
 ## 1. Prototype result
 

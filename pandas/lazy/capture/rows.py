@@ -16,8 +16,9 @@ A default index stops being one when rows are dropped or moved: the surviving
 rows keep their old labels. Numbering the rows blocks the pushdown of whatever
 comes above, and often nobody looks at the labels. So there ``Rows`` keeps two
 plans: ``plain`` without labels, for every query that does not return them, and
-``labelled`` with them. In all other cases the two are one plan, and pruning
-drops labels that nobody reads.
+``labelled`` with them, made when first asked for. The rows of a source are
+numbered by a column of the source, which blocks nothing. In all other cases
+the two are one plan, and pruning drops labels that nobody reads.
 """
 
 from __future__ import annotations
@@ -25,7 +26,6 @@ from __future__ import annotations
 import copy
 from dataclasses import (
     dataclass,
-    field,
     fields,
 )
 import itertools
@@ -34,6 +34,9 @@ from typing import (
     Literal,
 )
 import warnings
+import weakref
+
+import numpy as np
 
 from pandas import (
     DataFrame,
@@ -54,6 +57,7 @@ from pandas.lazy.optimize import (
 )
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.plan import (
+    _FRAME_STATS,
     DataFrameSource,
     LogicalPlan,
     Project,
@@ -129,6 +133,23 @@ def stored_names(labels: Iterable[Hashable]) -> dict[Hashable, str]:
     return names
 
 
+def share_statistics(original: DataFrame, view: DataFrame) -> None:
+    """Let the planner's column samples of ``original`` serve ``view`` too.
+
+    The engine keeps them per DataFrame object, and capture hands it a new
+    object each time (Copy-on-Write views of the user's frames).
+    """
+    if original is view:
+        return
+    entry = _FRAME_STATS.get(id(original))
+    if entry is None or entry[0]() is not original:
+        entry = (weakref.ref(original), {})
+        _FRAME_STATS[id(original)] = entry
+        weakref.finalize(original, _FRAME_STATS.pop, id(original), None)
+    _FRAME_STATS[id(view)] = (weakref.ref(view), entry[1])
+    weakref.finalize(view, _FRAME_STATS.pop, id(view), None)
+
+
 @dataclass
 class _Slot:
     """What is known of the result of one plan node, kept on the node.
@@ -141,24 +162,50 @@ class _Slot:
     kept: DataFrame | None = None
 
 
-@dataclass
 class Rows:
-    plain: LazyDataFrame
-    labelled: LazyDataFrame
-    index: RowIndex
-    # the index itself, while the rows are those of a source DataFrame
-    given: Index | None = field(default=None, repr=False)
-    _count: int | None = field(default=None, repr=False)
-    # the rows these were filtered from, and the filter: enough to count them
-    _filtered: tuple[LazyDataFrame, Expr] | None = field(default=None, repr=False)
+    """One set of rows (see the module docstring)."""
 
-    def __post_init__(self) -> None:
-        self._mark()
+    def __init__(
+        self,
+        plain: LazyDataFrame,
+        labelled: LazyDataFrame | Callable[[], LazyDataFrame],
+        index: RowIndex,
+        *,
+        given: Index | None = None,
+        source: DataFrame | None = None,
+    ) -> None:
+        self.plain = plain
+        self._labelled = labelled
+        self.index = index
+        # the index itself, while the rows are those of a source DataFrame
+        self.given = given
+        self._source = source
+        self._count = None if given is None else len(given)
+        # columns added to the plans, in order
+        self._added: list[Expr] = []
+        # the rows these were filtered from, and the filter: enough to count them
+        self._filtered: tuple[LazyDataFrame, Expr] | None = None
+        self._numbered: LazyDataFrame | None = None
+        if given is None:  # a source's columns are there already
+            _mark(plain)
+            if not callable(labelled):
+                _mark(labelled)
 
-    def _mark(self) -> None:
-        for ldf in (self.plain, self.labelled):
-            if not isinstance(ldf._plan, DataFrameSource):
-                ldf._plan.__dict__.setdefault(_SLOT, _Slot())
+    @property
+    def labelled(self) -> LazyDataFrame:
+        if callable(self._labelled):
+            self._labelled = self._with_added(self._labelled())
+        return self._labelled
+
+    @property
+    def _one_plan(self) -> bool:
+        return self._labelled is self.plain
+
+    def _with_added(self, ldf: LazyDataFrame) -> LazyDataFrame:
+        for expr in self._added:
+            ldf = ldf.with_columns(expr)
+        _mark(ldf)
+        return ldf
 
     @classmethod
     def of_frame(cls, df: DataFrame) -> tuple[Rows, dict[Hashable, Expr]]:
@@ -180,9 +227,11 @@ class Rows:
                 for i, name in enumerate(index.columns)
             }
             data = concat([data, DataFrame(levels, index=given)], axis=1)
-        # labels were moved to columns, and the engine carries no index
-        ldf = data.set_axis(RangeIndex(len(data)), axis=0).lazy()  # type: ignore[no-untyped-call]
-        rows = cls(ldf, ldf, index, given, len(df))
+            # labels were moved to columns, and the engine carries no index
+            data = data.set_axis(RangeIndex(len(data)), axis=0)
+        share_statistics(df, data)
+        ldf = data.lazy()  # type: ignore[no-untyped-call]
+        rows = cls(ldf, ldf, index, given=given, source=data)
         return rows, {label: col(name) for label, name in columns.items()}
 
     @classmethod
@@ -198,18 +247,23 @@ class Rows:
         Columns are only ever added, so an expression built earlier over these
         rows still reads the values it was built from.
         """
-        taken = set(self.labelled.columns)
+        taken = {*self.plain.columns, *self.index.columns}
         stored = name
         n = 0
         while stored in taken or stored.startswith("__"):
             n += 1
             stored = f"{name.strip('_')}__v{n}"
-        shared = self.plain is self.labelled
-        self.plain = self.plain.with_columns(expr.alias(stored))
-        self.labelled = (
-            self.plain if shared else self.labelled.with_columns(expr.alias(stored))
-        )
-        self._mark()
+        shared = self._one_plan
+        added = expr.alias(stored)
+        self.plain = self.plain.with_columns(added)
+        _mark(self.plain)
+        if shared:
+            self._labelled = self.plain
+        elif not callable(self._labelled):
+            self._labelled = self._labelled.with_columns(added)
+            _mark(self._labelled)
+        self._added.append(added)
+        self._numbered = None
         return stored
 
     # --- row operations ---
@@ -232,13 +286,15 @@ class Rows:
         new = {label: col(name) for label, name in names.items()}
         if self.index.kind == "range" and keeps_labels:
             return Rows.unlabelled(op(self.plain).select(*exprs)), new
-        labelled, index = self.with_labels()
+        index = self._labels_index()
         labels = [col(name) for name in index.columns]
-        with_labels = op(labelled).select(*labels, *exprs)
-        # Numbering the rows of a source hides nothing that could be pushed.
-        one_plan = by_label or self.given is not None
-        if one_plan or (self.index.kind == "columns" and self.plain is self.labelled):
-            return Rows(with_labels, with_labels, index), new
+
+        def with_labels() -> LazyDataFrame:
+            return op(self.with_labels()[0]).select(*labels, *exprs)
+
+        if by_label or (self.index.kind == "columns" and self._one_plan):
+            one = with_labels()
+            return Rows(one, one, index), new
         return Rows(op(self.plain).select(*exprs), with_labels, index), new
 
     def filter(
@@ -248,12 +304,28 @@ class Rows:
         out._filtered = (self.plain, mask)
         return out, new
 
+    def _labels_index(self) -> RowIndex:
+        if self.index.kind != "range":
+            return self.index
+        return RowIndex.of([None], self.plain.columns)
+
     def with_labels(self) -> tuple[LazyDataFrame, RowIndex]:
         """The labelled plan with a default index written out as a column."""
+        index = self._labels_index()
         if self.index.kind != "range":
-            return self.labelled, self.index
-        index = RowIndex.of([None], self.labelled.columns)
-        return self.labelled.with_row_index(index.columns[0]), index
+            return self.labelled, index
+        if self._numbered is None:
+            name = index.columns[0]
+            if self._source is None:
+                self._numbered = self.labelled.with_row_index(name)
+            else:
+                # Numbering the rows in the plan would keep filters above it.
+                numbers = Series(np.arange(len(self._source)), copy=False)
+                data = self._source.copy(deep=False)
+                data.insert(len(data.columns), name, numbers)
+                share_statistics(self._source, data)
+                self._numbered = self._with_added(data.lazy())  # type: ignore[no-untyped-call]
+        return self._numbered, index
 
     # --- running ---
 
@@ -311,8 +383,8 @@ class Rows:
 
     def count(self) -> int:
         if self._count is None:
-            for ldf in (self.plain, self.labelled):
-                slot = _slot(ldf._plan)
+            for ldf in (self.plain, self._labelled):
+                slot = None if callable(ldf) else _slot(ldf._plan)
                 if slot is not None and slot.kept is not None:
                     self._count = len(slot.kept)
                     return self._count
@@ -356,6 +428,12 @@ def _collect(query: LazyDataFrame) -> DataFrame:
         warnings.simplefilter("ignore", RuntimeWarning)
         result = query.collect(use_physical_planner=True)
     return result  # type: ignore[return-value]
+
+
+def _mark(ldf: LazyDataFrame) -> None:
+    """Let a plan's result be kept for later queries over the same rows."""
+    if not isinstance(ldf._plan, DataFrameSource):
+        ldf._plan.__dict__.setdefault(_SLOT, _Slot())
 
 
 def _slot(plan: LogicalPlan) -> _Slot | None:
