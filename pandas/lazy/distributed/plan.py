@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    from pandas.lazy.distributed.planner import Planner
     from pandas.lazy.plan import LogicalPlan
 
     # what ``json.dumps`` takes
@@ -163,12 +164,21 @@ class DistributedPlan:
     root: Step
     # moves the last step's rows to the caller; None when one worker has them
     result: Exchange | None
+    # the stages started by an earlier plan of the same query, which stay as
+    # they are: the last step of each to its number
+    started: dict[Step, int] = field(default_factory=dict)
+    # other steps that end a stage although their rows do not move
+    apart: frozenset[Step] = frozenset()
+    # makes this plan again when the sizes of finished stages are known
+    planner: Planner | None = None
     stages: list[Stage] = field(init=False)
     exchanges: list[Exchange] = field(init=False)
+    _next: int = field(init=False)
     steps: list[Step] = field(init=False)
 
     def __post_init__(self) -> None:
         self.stages = []
+        self._next = max(self.started.values(), default=0) + 1
         self.exchanges = []
         self.steps = []
         uses: Counter[int] = Counter()
@@ -176,10 +186,18 @@ class DistributedPlan:
         self._shared = {
             id(step) for step in self.steps if uses[id(step)] > 1 and step.inputs
         }
+        self._shared |= {id(step) for step in (*self.started, *self.apart)}
         self._stage_of: dict[int, Stage] = {}
         self._cut(self.root)
         if self.result is not None:
             self.exchanges.append(self.result)
+
+    def __getstate__(self) -> dict[str, object]:
+        # for a worker, which looks steps up by their identity there
+        state = self.__dict__ | {"planner": None}
+        for name in ("_shared", "_stage_of"):
+            del state[name]
+        return state
 
     def _collect(self, step: Step, uses: Counter[int], done: set[int]) -> None:
         if id(step) in done:
@@ -212,7 +230,11 @@ class DistributedPlan:
 
         walk(root)
         self.stages.append(stage)
-        stage.number = len(self.stages)
+        number = self.started.get(root)
+        if number is None:
+            number = self._next
+            self._next += 1
+        stage.number = number
         return stage
 
     def _stage_input(self, item: Step | Exchange) -> Step | None:

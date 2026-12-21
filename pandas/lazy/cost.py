@@ -73,13 +73,19 @@ MIN_ENCODE_ROWS = 1_000_000
 # ---------------------------------------------------------------------------
 # Planning for several workers (distributed/planner.py)
 # ---------------------------------------------------------------------------
-# Not measured yet: nothing executes these plans. Both compare with estimated
-# rows, so a wrong estimate costs time, never a wrong result.
+# Rows are estimated until the stage that returns them has run. A wrong
+# estimate costs time, never a wrong result.
 #
 # A join input of at most this many rows is sent whole to every worker
 # instead of repartitioning both inputs (about what fits Spark's 10 MB
 # default for a narrow table).
 BROADCAST_MAX_ROWS = 1_000_000
+
+# A larger input is still sent whole when that moves fewer rows: when its copies
+# for all partitions are fewer rows than the other input has. Every worker has
+# to hold it, so at most this many times ``BROADCAST_MAX_ROWS``. On TPC-H q5 at
+# SF-10, 2.3M orders go to 8 partitions instead of moving 60M lineitem rows.
+BROADCAST_MAX_FACTOR = 10
 
 # Partial results of at most this many rows are merged on one worker instead
 # of being hashed across all of them.

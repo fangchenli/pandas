@@ -17,8 +17,7 @@ from concurrent.futures import (
     ProcessPoolExecutor,
     wait,
 )
-from dataclasses import dataclass
-from functools import partial
+import io
 import mmap
 import multiprocessing
 import os
@@ -26,15 +25,16 @@ from pathlib import Path
 import pickle
 import tempfile
 import threading
-import time
 from typing import (
     TYPE_CHECKING,
     cast,
 )
 
+from pandas import DataFrame
+from pandas.lazy.distributed.run import Run
 from pandas.lazy.distributed.tasks import (
+    StageRun,
     Tasks,
-    asks,
 )
 from pandas.lazy.threads import (
     LazyPool,
@@ -49,29 +49,14 @@ if TYPE_CHECKING:
     from multiprocessing.context import BaseContext
     from typing import Self
 
-    from pandas import DataFrame
-    from pandas.lazy.distributed.plan import (
-        DistributedPlan,
-        Exchange,
-        Stage,
-    )
+    from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.summary import Received
     from pandas.lazy.distributed.tasks import (
-        Report,
+        Store,
         Stored,
     )
 
 _ALIGNMENT = 64
-
-
-@dataclass(frozen=True)
-class StageRun:
-    """How long a stage took on one partition, and the rows it returned."""
-
-    stage: int
-    partition: int
-    seconds: float
-    rows: int
 
 
 class LocalWorkers:
@@ -107,6 +92,7 @@ class LocalWorkers:
         # of the last query
         self.stage_runs: list[StageRun] = []
         self.bytes_written = 0
+        self.last_plan: DistributedPlan | None = None
         self._pool = ProcessPoolExecutor(
             n_workers,
             mp_context=_process_context(),
@@ -123,53 +109,64 @@ class LocalWorkers:
     def close(self) -> None:
         self._pool.shutdown(cancel_futures=True)
 
-    def run(self, plan: DistributedPlan, n_partitions: int | None = None) -> DataFrame:
-        """The result of ``plan``, with ``n_partitions`` partitions, by
-        default one for each worker."""
+    def run(
+        self,
+        plan: DistributedPlan,
+        n_partitions: int | None = None,
+        adapt: bool = True,
+    ) -> DataFrame:
+        """The result of ``plan``.
+
+        Parameters
+        ----------
+        plan : DistributedPlan
+        n_partitions : int, optional
+            By default one for each worker. More of them need less memory at a
+            time.
+        adapt : bool, default True
+            Plan again after each stage, with the number of its rows.
+        """
         n = self.n_workers if n_partitions is None else n_partitions
-        if n < 1:
-            raise ValueError("n_partitions must be at least 1")
-        self.stage_runs = []
-        with tempfile.TemporaryDirectory(
-            prefix="pandas-lazy-", dir=self.directory
-        ) as name:
-            directory = Path(name)
-            _write(directory / _PLAN, (plan, n))
-            tasks = Tasks(plan, n, _Files(directory))
-            self._run_stages(tasks, directory)
-            result = tasks.result()
+        with (
+            tempfile.TemporaryDirectory(prefix="pandas-lazy-", dir=self.directory) as d,
+            # these threads mostly wait for the workers
+            LazyPool(thread_name_prefix="distributed") as threads,
+        ):
+            directory = Path(d)
+            run = Run(plan, n, _OnWorkers(directory, self._pool, threads))
+            result = run.result(adapt)
+            self.stage_runs = run.stage_runs
+            self.last_plan = run.plan
             self.bytes_written = sum(f.stat().st_size for f in directory.iterdir())
         # the files stay mapped where the result still refers to them
         return result
 
-    def _run_stages(self, tasks: Tasks, directory: Path) -> None:
-        """Run every stage once the ones that it reads are done."""
-        stages = tasks.plan.stages
-        done: dict[int, Future[None]] = {}
 
-        def run(stage: Stage) -> None:
-            for read in stage.reads:
-                done[read.number].result()
-            self._run_stage(tasks, directory, stage)
+class _OnWorkers:
+    """The tasks of one query on the processes of ``workers``."""
 
-        # a thread for each, which mostly waits for the workers
-        with LazyPool(len(stages), thread_name_prefix="distributed") as pool:
-            for stage in stages:
-                done[stage.number] = pool.submit(run, stage)
-            _results(done.values())
+    def __init__(
+        self, directory: Path, workers: ProcessPoolExecutor, threads: LazyPool
+    ) -> None:
+        self.store: Store = _Files(directory)
+        self._directory = directory
+        self._workers = workers
+        self._threads = threads
+        # frames in the query, by identity, which are written once
+        self._frames: dict[int, str] = {}
 
-    def _run_stage(self, tasks: Tasks, directory: Path, stage: Stage) -> None:
-        partitions = range(tasks.partitions(stage))
+    def planned(self, tasks: Tasks) -> None:
+        path = self._directory / f"plan-{tasks.version}"
+        _write(path, (tasks.plan, tasks.n), self._frames)
 
-        def on_all[T](task: Callable[[int], T]) -> list[T]:
-            return _results([self._pool.submit(task, i) for i in partitions])
+    def on_all(
+        self, tasks: Tasks, task: str, args: tuple[object, ...], partitions: range
+    ) -> list[object]:
+        work = (self._directory, tasks.version, task, args)
+        return _results([self._workers.submit(_run_task, *work, i) for i in partitions])
 
-        self.stage_runs += on_all(partial(_run_stage, directory, stage.number))
-        for exchange in filter(asks, tasks.exchanges_of(stage)):
-            number = tasks.number(exchange)
-            ends = tasks.decide(exchange, on_all(partial(_report, directory, number)))
-            if ends is not None:
-                on_all(partial(_cut, directory, number, ends))
+    def beside(self, work: Callable[[], int]) -> Future[int]:
+        return self._threads.submit(work)
 
 
 def _process_context() -> BaseContext:
@@ -199,8 +196,6 @@ def _results[T](futures: Iterable[Future[T]]) -> list[T]:
 
 # -- in a worker -------------------------------------------------------------
 
-_PLAN = "plan"
-
 # the query this worker last ran a task of
 _current: tuple[Path, Tasks] | None = None
 
@@ -224,33 +219,20 @@ def _end_with_the_caller() -> None:
     os._exit(1)
 
 
-def _tasks(directory: Path) -> Tasks:
+def _run_task(
+    directory: Path, version: int, task: str, args: tuple[object, ...], partition: int
+) -> object:
+    """Run a method of the ``Tasks`` of a plan."""
     global _current
-    if _current is None or _current[0] != directory:
-        planned = cast("tuple[DistributedPlan, int]", _read(directory / _PLAN))
-        _current = (directory, Tasks(*planned, _Files(directory)))
-    return _current[1]
-
-
-def _run_stage(directory: Path, number: int, partition: int) -> StageRun:
-    start = time.perf_counter()
-    tasks = _tasks(directory)
-    rows = tasks.run_stage(tasks.plan.stages[number - 1], partition)
-    return StageRun(number, partition, time.perf_counter() - start, rows)
-
-
-def _exchange(tasks: Tasks, number: int) -> Exchange:
-    return tasks.plan.exchanges[number]
-
-
-def _report(directory: Path, number: int, partition: int) -> Report:
-    tasks = _tasks(directory)
-    return tasks.report(_exchange(tasks, number), partition)
-
-
-def _cut(directory: Path, number: int, ends: DataFrame, partition: int) -> None:
-    tasks = _tasks(directory)
-    tasks.cut(_exchange(tasks, number), partition, ends)
+    tasks = None
+    if _current is not None and _current[0] == directory:
+        tasks = _current[1]
+    if tasks is None or tasks.version != version:
+        planned = _read(directory / f"plan-{version}")
+        plan, n = cast("tuple[DistributedPlan, int]", planned)
+        tasks = Tasks(plan, n, _Files(directory), version, tasks)
+        _current = (directory, tasks)
+    return getattr(tasks, task)(*args, partition)
 
 
 # -- files -------------------------------------------------------------------
@@ -269,11 +251,52 @@ class _Files:
         return cast("Stored | Received", _read(self.directory / name))
 
 
-def _write(path: Path, value: object) -> None:
+class _Pickler(pickle.Pickler):
+    """Leaves out frames, each of which is written to a file of its own the
+    first time. ``frames`` has the names of those by their identity."""
+
+    def __init__(
+        self,
+        file: io.BytesIO,
+        directory: Path,
+        frames: dict[int, str],
+        buffer_callback: Callable[[pickle.PickleBuffer], object],
+    ) -> None:
+        super().__init__(file, protocol=5, buffer_callback=buffer_callback)
+        self._directory = directory
+        self._frames = frames
+
+    def persistent_id(self, obj: object) -> str | None:
+        if not isinstance(obj, DataFrame):
+            return None
+        if id(obj) not in self._frames:
+            name = self._frames[id(obj)] = f"frame-{len(self._frames)}"
+            _write(self._directory / name, obj)
+        return self._frames[id(obj)]
+
+
+class _Unpickler(pickle.Unpickler):
+    def __init__(
+        self, data: memoryview, directory: Path, buffers: list[memoryview]
+    ) -> None:
+        super().__init__(io.BytesIO(data), buffers=buffers)
+        self._directory = directory
+
+    def persistent_load(self, pid: str) -> object:
+        return _read(self._directory / pid)
+
+
+def _write(path: Path, value: object, frames: dict[int, str] | None = None) -> None:
     """Pickle ``value`` with the arrays in it beside the pickle, so that a
-    reader can use them where they are in the file."""
+    reader can use them where they are in the file. With ``frames``, those in
+    ``value`` go to files of their own."""
     buffers: list[pickle.PickleBuffer] = []
-    pickled = pickle.dumps(value, protocol=5, buffer_callback=buffers.append)
+    if frames is None:
+        pickled = pickle.dumps(value, protocol=5, buffer_callback=buffers.append)
+    else:
+        whole = io.BytesIO()
+        _Pickler(whole, path.parent, frames, buffers.append).dump(value)
+        pickled = whole.getvalue()
     parts = [memoryview(pickled), *(buffer.raw() for buffer in buffers)]
     sizes = pickle.dumps([part.nbytes for part in parts])
     with open(path, "wb") as file:
@@ -294,4 +317,4 @@ def _read(path: Path) -> object:
         at += -at % _ALIGNMENT
         parts.append(mapped[at : at + size])
         at += size
-    return pickle.loads(parts[0], buffers=parts[1:])
+    return _Unpickler(parts[0], path.parent, parts[1:]).load()

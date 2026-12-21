@@ -10,22 +10,27 @@ workers than the plan says.
 
 from __future__ import annotations
 
-from functools import partial
-from typing import TYPE_CHECKING
-
-from pandas.lazy.distributed.tasks import (
-    Tasks,
-    asks,
+from concurrent.futures import Future
+from typing import (
+    TYPE_CHECKING,
 )
 
+from pandas.lazy.distributed.run import Run
+
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas import DataFrame
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.distributed.summary import Received
-    from pandas.lazy.distributed.tasks import Stored
+    from pandas.lazy.distributed.tasks import (
+        Store,
+        Stored,
+        Tasks,
+    )
 
 
-def simulate(plan: DistributedPlan, n_partitions: int) -> DataFrame:
+def simulate(plan: DistributedPlan, n_partitions: int, adapt: bool = True) -> DataFrame:
     """The result of ``plan`` run on ``n_partitions`` workers.
 
     Parameters
@@ -33,25 +38,34 @@ def simulate(plan: DistributedPlan, n_partitions: int) -> DataFrame:
     plan : DistributedPlan
     n_partitions : int
         How many partitions every split stage has.
+    adapt : bool, default True
+        Plan again after each stage, with the number of its rows.
 
     Returns
     -------
     DataFrame
     """
-    if n_partitions < 1:
-        raise ValueError("n_partitions must be at least 1")
-    tasks = Tasks(plan, n_partitions, _Memory())
-    for stage in plan.stages:
-        partitions = range(tasks.partitions(stage))
-        for partition in partitions:
-            tasks.run_stage(stage, partition)
-        for exchange in filter(asks, tasks.exchanges_of(stage)):
-            reports = list(map(partial(tasks.report, exchange), partitions))
-            ends = tasks.decide(exchange, reports)
-            if ends is not None:
-                for partition in partitions:
-                    tasks.cut(exchange, partition, ends)
-    return tasks.result()
+    return Run(plan, n_partitions, _InTurn()).result(adapt)
+
+
+class _InTurn:
+    """Every task in this process, when it is asked for."""
+
+    def __init__(self) -> None:
+        self.store: Store = _Memory()
+
+    def planned(self, tasks: Tasks) -> None:
+        pass
+
+    def on_all(
+        self, tasks: Tasks, task: str, args: tuple[object, ...], partitions: range
+    ) -> list[object]:
+        return [getattr(tasks, task)(*args, i) for i in partitions]
+
+    def beside(self, work: Callable[[], int]) -> Future[int]:
+        done: Future[int] = Future()
+        done.set_result(work())
+        return done
 
 
 class _Memory:
