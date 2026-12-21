@@ -2,6 +2,8 @@
 Tests for pandas.lazy aggregation operations.
 """
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -776,3 +778,53 @@ class TestGroupBySumAllNaN:
         tm.assert_numpy_array_equal(
             got.to_numpy(), df.groupby("g")["v"].sum().to_numpy()
         )
+
+
+@pytest.mark.parametrize("physical", [True, False])
+@pytest.mark.parametrize("dtype", ["float64", "int64", "Int64", "double[pyarrow]"])
+@pytest.mark.parametrize("function", ["std", "var"])
+@pytest.mark.parametrize("ddof", [0, 1, 2, 5])
+def test_ddof_of_a_whole_column(physical, dtype, function, ddof):
+    df = pd.DataFrame({"v": pd.array([1, 2, 4, 9], dtype=dtype)})
+    result = df.lazy().agg(getattr(col("v"), function)(ddof=ddof).alias("o"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        value = result.collect(use_physical_planner=physical)["o"][0]
+    expected = getattr(df["v"], function)(ddof=ddof)
+    if pd.isna(expected):
+        assert pd.isna(value)
+    else:
+        assert value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["float64", "float32", "datetime64[ns]", "timedelta64[us]"]
+)
+def test_whole_column_without_a_value(dtype):
+    # a missing value of the column's type, without a warning
+    missing = pd.DataFrame({"v": pd.Series([None, None], dtype=dtype)})
+    functions = ["min", "max", "first", "last"]
+    for df in (missing, missing[:0]):
+        query = df.lazy().agg(*[getattr(col("v"), f)().alias(f) for f in functions])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = query.collect(use_physical_planner=True)
+        assert result.isna().all(axis=None)
+        kinds = {result[f].dtype.kind for f in functions}
+        assert kinds == {np.dtype(dtype).kind}
+
+
+@pytest.mark.parametrize("dtype", ["Float64", "double[pyarrow]"])
+def test_grouped_ddof_keeps_the_type_when_every_group_is_missing(dtype):
+    df = pd.DataFrame({"k": [1, 2], "v": pd.array([None, None], dtype=dtype)})
+    query = df.lazy().group_by("k").agg(col("v").var(ddof=0).alias("o"))
+    assert query.collect(use_physical_planner=True)["o"].dtype == dtype
+
+
+def test_division_by_zero_gives_no_warning():
+    df = pd.DataFrame({"a": [0.0, 1.0], "b": [0.0, 0.0]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = df.lazy().select((col("a") / col("b")).alias("o"))
+        result = result.collect(use_physical_planner=True)
+    tm.assert_series_equal(result["o"], (df["a"] / df["b"]).rename("o"))

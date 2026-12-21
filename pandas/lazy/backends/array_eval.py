@@ -94,15 +94,17 @@ def _parallel_ufunc(
     n = len(out)
     n_parts = pool._max_workers
     if n_parts <= 1:
-        return ufunc(*args, out=out)
+        with np.errstate(all="ignore"):
+            return ufunc(*args, out=out)
     step = -(-n // n_parts)
 
     def run(lo: Any) -> None:
         hi = min(lo + step, n)
-        ufunc(
-            *(a[lo:hi] if isinstance(a, np.ndarray) else a for a in args),
-            out=out[lo:hi],
-        )
+        with np.errstate(all="ignore"):  # a pool thread has its own state
+            ufunc(
+                *(a[lo:hi] if isinstance(a, np.ndarray) else a for a in args),
+                out=out[lo:hi],
+            )
 
     list(pool.map(run, range(0, n, step)))
     return out
@@ -1495,7 +1497,9 @@ class ArrayEvaluator:
         try:
             if size >= _PARALLEL_UFUNC_MIN_ROWS:
                 return _parallel_ufunc(ufunc, numpy_args, out)
-            return ufunc(*numpy_args, out=out)
+            # division by zero and overflow give no warning, as in pandas
+            with np.errstate(all="ignore"):
+                return ufunc(*numpy_args, out=out)
         except (TypeError, ValueError):
             # Some edge cases may fail
             return None

@@ -182,14 +182,6 @@ def _contains_window(ir: IRNode) -> bool:
     return any(_contains_window(child) for child in child_nodes(ir) or ())
 
 
-def aggregates_merge(exprs: Iterable[Expr]) -> bool:
-    """True if every aggregate in ``exprs`` can be merged from partitions."""
-    needs = expression_needs(exprs)
-    return bool(needs.aggregates) and not (
-        needs.carries or needs.windows or needs.everything
-    )
-
-
 # ---------------------------------------------------------------------------
 # Row order
 # ---------------------------------------------------------------------------

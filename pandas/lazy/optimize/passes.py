@@ -488,6 +488,7 @@ class PredicatePushdown(PlanVisitor):
                 columns=input_plan.columns,
                 predicate=_and_predicates(input_plan.predicate, predicate),
                 dtype_backend=input_plan.dtype_backend,
+                pieces=input_plan.pieces,
                 # the file's schema is read once for the source, not again
                 # for each node rewritten from it
                 _parquet_schema=input_plan._parquet_schema,
@@ -791,6 +792,7 @@ class ProjectionPruning(PlanVisitor):
                     predicate=plan.predicate,
                     limit=plan.limit,
                     dtype_backend=plan.dtype_backend,
+                    pieces=plan.pieces,
                     _parquet_schema=plan._parquet_schema,
                 )
             return plan

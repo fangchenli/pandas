@@ -630,6 +630,7 @@ class PhysicalPlanner:
             predicate=node.predicate,
             limit=node.limit,
             dtype_backend=node.dtype_backend,
+            pieces=node.pieces,
         )
 
     def _plan_csv_scan(self, node: CSVSource) -> PhysicalPlan:

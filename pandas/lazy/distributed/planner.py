@@ -24,11 +24,11 @@ from pandas.lazy.distributed.plan import (
     Step,
 )
 from pandas.lazy.distributed.properties import (
-    aggregates_merge,
     expression_needs,
     order_observed,
     plain_columns,
 )
+from pandas.lazy.distributed.split import split_node
 from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.plan import (
     Aggregate,
@@ -124,12 +124,13 @@ class _Planner:
         *,
         ordered: bool | None = None,
         why: str = "",
+        descending: tuple[bool, ...] = (),
     ) -> Exchange:
         """Move ``step``'s output. ``ordered`` says whether its row order is
         seen downstream; None looks its node up."""
         if ordered is None:
             ordered = self._observed[id(step.node)]
-        return Exchange(step, kind, tuple(keys), ordered, why)
+        return Exchange(step, kind, tuple(keys), ordered, why, descending)
 
     def _on_one(self, node: LogicalPlan, reason: str) -> Step:
         """``node`` on one worker, with every row of its inputs."""
@@ -222,9 +223,9 @@ class _Planner:
         return self._whole(node, (source,), source.placement)
 
     def _concat(self, node: Concat) -> Step:
+        # a partition has a run of rows of each input, one after the other
         inputs = tuple(self.step(child) for child in node.inputs)
-        in_order = all(step.placement.in_order for step in inputs)
-        return self._whole(node, inputs, Placement(True, in_order=in_order))
+        return self._whole(node, inputs, Placement(True, in_order=False))
 
     def _aggregate(self, node: Aggregate) -> Step:
         keys = [column for column, _ in plain_columns(node.group_by)]
@@ -235,7 +236,7 @@ class _Planner:
         if keys and _placed_within(source.placement, keys):
             # every group is on one worker already
             return self._whole(node, (source,), _renamed(source.placement, renames))
-        if aggregates_merge(node.agg_exprs):
+        if split_node(node) is not None:
             return self._merged(node, (name for _, name in renames))
         if not keys:
             return self._on_one(node, "an aggregate over all rows that does not merge")
@@ -279,7 +280,7 @@ class _Planner:
             keys = [column for column, _ in named]
         else:
             keys = [repr(expr) for expr in node.by]
-        moved = self.move(source, "range", keys)
+        moved = self.move(source, "range", keys, descending=tuple(node.descending))
         return self._whole(node, (moved,), moved.placement)
 
     def _join(self, node: Join) -> Step:

@@ -41,6 +41,7 @@ from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
 from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.parquet_pieces import resolve_paths
 from pandas.lazy.physical import parquet_late
 from pandas.lazy.physical.base import (
     ExecutionContext,
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.expr import Expr
     from pandas.lazy.ir import IRNode
+    from pandas.lazy.parquet_pieces import ParquetPieces
     from pandas.lazy.types import (
         LazyDtype,
         Schema,
@@ -189,11 +191,19 @@ def _whole_read_budget() -> int | None:
     return int(total * _WHOLE_READ_MEMORY_SHARE) if total > 0 else None
 
 
-def _decoded_size(metadata: pq.FileMetaData, columns: tuple[str, ...] | None) -> int:
+def _decoded_size(
+    metadata: pq.FileMetaData,
+    columns: tuple[str, ...] | None,
+    row_groups: list[int] | None = None,
+) -> int:
     """About the bytes the ``columns`` of one Parquet file decode to: the
-    first row group's uncompressed size for them, scaled to the file's rows."""
+    first row group's uncompressed size for them, scaled to the rows of the
+    file, or of those ``row_groups`` of it."""
     if metadata.num_row_groups == 0 or metadata.num_rows == 0:
         return 0
+    n_rows = metadata.num_rows
+    if row_groups is not None:
+        n_rows = sum(metadata.row_group(g).num_rows for g in row_groups)
     group = metadata.row_group(0)
     if columns is None:
         size = group.total_byte_size
@@ -204,7 +214,7 @@ def _decoded_size(metadata: pq.FileMetaData, columns: tuple[str, ...] | None) ->
             chunk = group.column(i)
             if chunk.path_in_schema.split(".")[0] in wanted:
                 size += chunk.total_uncompressed_size
-    return int(size * metadata.num_rows / max(group.num_rows, 1))
+    return int(size * n_rows / max(group.num_rows, 1))
 
 
 @dataclass
@@ -298,23 +308,42 @@ class PhysicalParquetScan(PhysicalPlan):
     # Set by the planner when a top-k above keeps few of the scanned rows:
     # the columns the predicate does not read may then be read late
     top_k_above: bool = False
+    # The row groups to read; None reads all of ``path``
+    pieces: ParquetPieces | None = None
 
     @property
     def supports_streaming(self) -> bool:
         return True
 
-    def _resolve_paths(self) -> str | list[str]:
-        """Resolve path, expanding glob patterns if needed."""
-        path = self.path
-        if "*" in path and "://" not in path:
-            files = sorted(glob_module.glob(path))
-            if not files:
-                raise FileNotFoundError(f"No files found matching pattern: {path}")
-            return files
-        return path
+    def dataset(self) -> ds.Dataset:
+        """What is scanned, as an Arrow dataset."""
+        if self.pieces is not None:
+            return self.pieces.dataset()
+        return ds.dataset(resolve_paths(self.path), format="parquet")
+
+    def _limit_readers(self) -> Iterator[tuple[pq.ParquetFile, list[int] | None]]:
+        """The files opened one after the other, each with the row groups to
+        read (None: all)."""
+        if self.pieces is not None:
+            for piece in self.pieces.files:
+                file = pq.ParquetFile(piece.file, filesystem=self.pieces.filesystem)
+                yield file, list(piece.row_groups)
+            return
+        paths = resolve_paths(self.path)
+        for path in [paths] if isinstance(paths, str) else paths:
+            yield pq.ParquetFile(path), None
+
+    def _fragment_size(
+        self, fragment: ds.ParquetFileFragment, columns: tuple[str, ...] | None
+    ) -> int:
+        """About the bytes that ``columns`` of one file's rows decode to."""
+        read = None
+        if self.pieces is not None:
+            read = [info.id for info in fragment.row_groups]
+        return _decoded_size(fragment.metadata, columns, read)
 
     def _execute_small_limit_batches(
-        self, paths: str | list[str], context: ExecutionContext
+        self, context: ExecutionContext
     ) -> Iterator[ArrayDict]:
         """Direct ParquetFile streaming for small unfiltered limits.
 
@@ -322,18 +351,18 @@ class PhysicalParquetScan(PhysicalPlan):
         limit is satisfied - no Dataset scanner, no fragment readahead.
         """
 
-        file_list = [paths] if isinstance(paths, str) else list(paths)
         columns = list(self.columns) if self.columns else None
         remaining = self.limit
         assert remaining is not None
         row_offset = 0
 
-        for path in file_list:
-            if remaining <= 0:
-                return
-            pf = pq.ParquetFile(path)
+        if remaining <= 0:
+            return
+        for pf, row_groups in self._limit_readers():
             for batch in pf.iter_batches(
-                batch_size=max(remaining, 1024), columns=columns
+                batch_size=max(remaining, 1024),
+                row_groups=row_groups,
+                columns=columns,
             ):
                 if batch.num_rows > remaining:
                     batch = batch.slice(0, remaining)
@@ -370,11 +399,8 @@ class PhysicalParquetScan(PhysicalPlan):
             yield self._read_whole(context)
             return
 
-        # Resolve file paths
-        paths = self._resolve_paths()
-
-        # Create dataset (handles single file, list of files, or directory)
-        dataset = ds.dataset(paths, format="parquet")
+        # Handles a single file, a list of files or a directory
+        dataset = self.dataset()
 
         # Small unfiltered limits bypass the Dataset scanner entirely:
         # the scanner pays ~50 ms of fixed startup on a multi-file
@@ -387,7 +413,7 @@ class PhysicalParquetScan(PhysicalPlan):
             and self.limit is not None
             and self.limit <= context.batch_size
         ):
-            yield from self._execute_small_limit_batches(paths, context)
+            yield from self._execute_small_limit_batches(context)
             return
 
         scanner, fallback_predicate = self._dataset_scanner(dataset, context.batch_size)
@@ -515,16 +541,16 @@ class PhysicalParquetScan(PhysicalPlan):
         budget = _whole_read_budget()
         if budget is None:
             return True
-        dataset = ds.dataset(self._resolve_paths(), format="parquet")
+        dataset = self.dataset()
         size = 0
         for fragment in dataset.get_fragments():
-            size += _decoded_size(fragment.metadata, self.columns)
+            size += self._fragment_size(fragment, self.columns)
             if size > budget:
                 return False
         return True
 
     def _read_whole(self, context: ExecutionContext) -> ArrayDict:
-        dataset = ds.dataset(self._resolve_paths(), format="parquet")
+        dataset = self.dataset()
         context.index_is_multi = False
         context.index_names = [None]
         first = self._read_filtered_first(dataset)
@@ -568,8 +594,8 @@ class PhysicalParquetScan(PhysicalPlan):
         if not rest or any(n not in dataset.schema.names for n in tested):
             return None
         fragments = list(dataset.get_fragments())
-        width = sum(_decoded_size(f.metadata, tuple(rest)) for f in fragments)
-        tested_width = sum(_decoded_size(f.metadata, tuple(tested)) for f in fragments)
+        width = sum(self._fragment_size(f, tuple(rest)) for f in fragments)
+        tested_width = sum(self._fragment_size(f, tuple(tested)) for f in fragments)
         if width < parquet_late.LATE_MIN_WIDTH * max(tested_width, 1):
             return None
         table = dataset.to_table(columns=tested, use_threads=arrow_use_threads())

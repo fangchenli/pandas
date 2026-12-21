@@ -1,7 +1,9 @@
 # Lazy pandas on several workers
 
-Status, December 2026: **planning only**. `ldf.explain(distributed=True)` shows
-how a query would be cut into stages; nothing runs distributed.
+Status, December 2026: **planning, and a simulator in one process**.
+`ldf.explain(distributed=True)` shows how a query would be cut into stages.
+`distributed.simulate.simulate` runs those stages one partition after another
+to check the results. Nothing runs on several processes or machines.
 
 ## Shape
 
@@ -18,6 +20,8 @@ own rows between those points.
 | `properties.py` | What an expression needs: nothing, neighbouring rows, all rows of a key, a whole-column aggregate, or every row. Where row order is seen downstream. Unknown functions need every row. |
 | `planner.py` | The strategy of each logical node, from where its input's rows are. |
 | `plan.py` | Steps, exchanges, the cut into stages, the text and JSON output. |
+| `split.py` | A node as two ordinary logical plans: a first half per partition and a second half that merges. |
+| `simulate.py` | Runs a plan in one process. Not used by `explain`. |
 
 Exchanges are `hash`, `range`, `broadcast`, `gather`, and `summary` (rows stay;
 a few values per partition go to the coordinator and back, for running totals,
@@ -32,6 +36,46 @@ Rules an executor has to keep:
 - An exchange marked "with row positions" has to restore eager's row order.
   (partition number, position in the partition) is enough.
 - An input whose unmatched rows are in the result is never broadcast.
+
+## Parts of a file
+
+`ParquetSource.pieces` (`pandas/lazy/parquet_pieces.py`) names the files and
+row groups a scan reads. It is the only change the engine needed: a stage is a
+normal plan whose scans are restricted to a partition's row groups. The pieces
+carry the whole source's schema, because the type of an integer column depends
+on whether any file has a null in it.
+
+## Aggregates in two halves
+
+- `sum`, `count`, `min`, `max`, `first`, `last`, `any`, `all`, `product` merge
+  by themselves (a count by `sum`); `mean` from a float64 sum and a count;
+  `std` and `var` from each partition's count, mean and `var(ddof=0)`, moved to
+  the overall mean, which does not lose digits when the mean is large.
+- Not split, so whole groups move: `median`, `quantile`, `n_unique`, sums of
+  text, `sum`/`mean`/`std` of dates and durations, and **grouped `sum` and
+  `product` of integers under 64 bits**. Eager returns those in the column's
+  width when every group fits and in 64 bits when not, which the partitions
+  cannot know. Always returning 64 bits would allow the split.
+- Float sums are added in another order than on one machine, so their last
+  digits can differ.
+
+## What the simulator covers
+
+Every result is either equal to the single-node engine's or refused with
+`NotImplementedError`. Refused so far:
+
+- a hash exchange whose row order is seen downstream ("with row positions");
+- the `summary` exchange (running totals, shifts, aggregates inside `select`);
+- CSV sources, `set_index` / `reset_index`, a range of a computed key, and an
+  in-memory frame concatenated with a file.
+
+TPC-H at SF-0.1 in 24 row groups, on 1, 3 and 8 partitions, floats compared to
+1e-9:
+
+| Sizes | Equal | Refused (row positions) |
+|---|---|---|
+| The planner's thresholds | 18 | q3, q5, q10, q18 |
+| Nothing small enough to broadcast or to merge on one worker | 12 | q2, q3, q5, q10, q11, q14, q15, q17, q18, q20 |
 
 ## The 22 TPC-H queries
 

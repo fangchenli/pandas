@@ -53,7 +53,7 @@ lazy frame supports: **manipulation verbs** `rename`, `drop`, `drop_nulls`,
 | [OPTIMIZER.md](OPTIMIZER.md) | Query optimizer: passes, ordering rationale, safety rules |
 | [KERNELS.md](KERNELS.md) | Kernel reference: which operations run on which backend (Arrow/NumPy/Bottleneck) and how they perform |
 | [ROADMAP.md](ROADMAP.md) | Known gaps, open questions, and future work |
-| [DISTRIBUTED.md](DISTRIBUTED.md) | Cutting a query into stages for several workers (planning only) |
+| [DISTRIBUTED.md](DISTRIBUTED.md) | Cutting a query into stages for several workers and running them in one process |
 | [COMPETITIVE_RESEARCH.md](COMPETITIVE_RESEARCH.md) | Researched answer to "can this compete with Polars/DuckDB?" — prior-art post-mortems, ranked directions |
 | [ADOPTION.md](ADOPTION.md) | How the competitive directions map onto the prototype: pluggable engine backends, then transparent capture — phased plan |
 | [../benchmarks/README.md](../benchmarks/README.md) | Benchmark suite: how to run, methodology, key findings |

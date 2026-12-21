@@ -2888,9 +2888,11 @@ class PhysicalHashAggregate(PhysicalPlan):
         """Execute aggregation without grouping (global aggregates)."""
 
         result: ArrayDict = {}
+        arguments = self._agg_arguments()
 
         for output_name, col_name, agg_func in agg_specs:
             arr = input_arrays[col_name]
+            given = arguments.get(output_name, {})
             # Backend must follow the column's actual array, not a single
             # frame-wide choice: a mixed frame (NumPy numerics + Arrow strings)
             # would otherwise route a NumPy column to an Arrow kernel (whose
@@ -2899,7 +2901,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
             kernel_name = agg_func  # e.g., "sum", "mean", "min", "max"
             try:
-                value = dispatch_kernel(kernel_name, arr_backend, arr)
+                value = dispatch_kernel(kernel_name, arr_backend, arr, **given)
                 # Scalar results - wrap in single-element array
                 if isinstance(value, (pa.Scalar,)):
                     value = value.as_py()
@@ -2913,7 +2915,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
                 record_fallback(agg_func, f"no {arr_backend} kernel")
                 ser = pd.Series(array_to_pandas(arr), copy=False)
-                value = ser.agg(_PANDAS_AGG_NAMES.get(agg_func, agg_func))
+                value = ser.agg(_PANDAS_AGG_NAMES.get(agg_func, agg_func), **given)
                 result[output_name] = extract_array(pd.Series([value]))
 
         return result
@@ -3163,7 +3165,15 @@ class PhysicalHashAggregate(PhysicalPlan):
             level = index.get_level_values(i) if len(group_cols) > 1 else index
             result[col] = extract_array(level)
         for output_name, _, _ in agg_specs:
-            result[output_name] = extract_array(grouped[output_name])
+            values = extract_array(grouped[output_name])
+            wanted = self.schema[output_name].arrow_type
+            if (
+                wanted is not None
+                and isinstance(values, (pa.Array, pa.ChunkedArray))
+                and pa.types.is_null(values.type)
+            ):
+                values = values.cast(wanted)  # every group is missing
+            result[output_name] = values
         return self._place_group_keys(result, group_cols, context)
 
     def _can_use_arrow_groupby(self, agg_specs: list[AggSpec]) -> bool:

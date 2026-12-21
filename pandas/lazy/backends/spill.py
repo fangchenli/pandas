@@ -103,7 +103,7 @@ from typing import TYPE_CHECKING, Self
 _NS_PER = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
 
 
-def _canonical_hash_input(arr: ArrayLike) -> np.ndarray | None:
+def canonical_hash_input(arr: ArrayLike) -> np.ndarray | None:
     """A NumPy hash input on which merge-equal keys are equal, or None to hash
     the key as is (strings, objects).
 
@@ -944,7 +944,7 @@ class SpillManager:
         # equal, whatever each side's dtype or storage (int vs float, int32
         # vs int64, NumPy vs Arrow, ns vs us), so the hash runs over a
         # canonical hash input of the key (selection data), not its bits.
-        canon: Any = _canonical_hash_input(arrays[partition_key])
+        canon: Any = canonical_hash_input(arrays[partition_key])
         if canon is None:
             canon = pd.Series(array_to_pandas(arrays[partition_key]), copy=False)
         hashes = hash_pandas_object(

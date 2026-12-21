@@ -1,0 +1,377 @@
+"""Distributed plans run in one process give the single-node result."""
+
+import itertools
+import warnings
+
+import numpy as np
+import pytest
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy import (
+    col,
+    concat,
+    cost,
+    scan,
+    when,
+)
+
+pytest.importorskip("pyarrow")
+
+from pandas.lazy.distributed import plan_distributed
+from pandas.lazy.distributed.simulate import (
+    _by_hash,
+    _by_range,
+    _together,
+    simulate,
+)
+from pandas.lazy.distributed.split import split_node
+from pandas.lazy.frame import LazyDataFrame
+from pandas.lazy.plan import DataFrameSource
+
+# ---------------------------------------------------------------------------
+# Aggregates in two halves
+# ---------------------------------------------------------------------------
+
+N = 60
+NUMBERS = [
+    "float64",
+    "float32",
+    "Float64",
+    "Float32",
+    "Int64",
+    "double[pyarrow]",
+    "float[pyarrow]",
+    "int64[pyarrow]",
+    "int64",
+    "int32",
+    "bool",
+    "boolean",
+]
+OTHERS = ["str", "category", "datetime64[ns]", "timedelta64[us]"]
+SPREADS = [f"{function}{ddof}" for function in ("std", "var") for ddof in (0, 1, 2)]
+SELECTING = ["count", "min", "max", "first", "last"]
+# where the partitions end: even, with empty and one-row ones, and one
+CUTS = [[0, 20, 40, N], [0, 0, 7, 8, 8, N], [0, N]]
+
+
+def values(dtype):
+    """Numbers around 1000 as ``dtype``; group 4 has only missing ones where
+    the type has them."""
+    rng = np.random.default_rng(1)
+    raw = pd.Series(rng.normal(1000, 3, N))
+    keys = rng.integers(0, 5, N)
+    raw[[3, 5, 8, 9]] = np.nan
+    raw[keys == 4] = np.nan
+    keys[7] = 9  # a group of one row
+    if dtype in ("int64", "int32"):
+        raw = raw.fillna(1000).round().astype(dtype)
+    elif dtype == "bool":
+        raw = raw > 1000
+    elif dtype == "boolean":
+        raw = (raw > 1000).astype("boolean").mask(raw.isna())
+    elif dtype in ("str", "category"):
+        raw = raw.round().astype("str").astype(dtype)
+    elif dtype.startswith("datetime"):
+        raw = pd.to_datetime(raw.round(), unit="s").astype(dtype)
+    elif dtype.startswith("timedelta"):
+        raw = pd.to_timedelta(raw.round(), unit="s").astype(dtype)
+    else:
+        raw = (raw.round() if "nt" in dtype else raw).astype(dtype)
+    return pd.DataFrame({"k": keys, "v": raw})
+
+
+def aggregate(function):
+    if function[-1].isdigit():
+        return getattr(col("v"), function[:-1])(ddof=int(function[-1]))
+    return getattr(col("v"), function)()
+
+
+def aggregate_node(df, functions, keyed):
+    exprs = [aggregate(f).alias(f"o{i}") for i, f in enumerate(functions)]
+    frame = df.lazy()
+    return (frame.group_by("k").agg(*exprs) if keyed else frame.agg(*exprs))._plan
+
+
+def run(plan):
+    frame = LazyDataFrame(plan, plan.resolve_schema())
+    return frame.collect(use_physical_planner=True, optimize=False)
+
+
+def in_halves(node, df, cuts):
+    halves = split_node(node)
+    states = [
+        run(halves.partial(DataFrameSource(df[a:b].reset_index(drop=True))))
+        for a, b in itertools.pairwise(cuts)
+    ]
+    return run(halves.merge(DataFrameSource(_together(states))))
+
+
+@pytest.mark.parametrize("cuts", CUTS)
+@pytest.mark.parametrize("keyed", [True, False])
+@pytest.mark.parametrize(
+    "dtype, functions",
+    [(d, ["sum", "mean"]) for d in NUMBERS if d != "int32"]
+    + [("int32", ["mean"])]
+    + [(d, SPREADS) for d in NUMBERS if "bool" not in d]
+    + [(d, ["any", "all"]) for d in NUMBERS]
+    + [(d, SELECTING) for d in NUMBERS + OTHERS],
+)
+@pytest.mark.filterwarnings("ignore:Degrees of freedom:RuntimeWarning")
+def test_halves_give_the_whole_aggregate(dtype, functions, keyed, cuts):
+    df = values(dtype)
+    if dtype == "category" and functions == SELECTING:
+        functions = ["count", "first", "last"]
+    node = aggregate_node(df, functions, keyed)
+    rtol = 1e-5 if dtype in ("float32", "Float32", "float[pyarrow]") else 1e-9
+    tm.assert_frame_equal(in_halves(node, df, cuts), run(node), rtol=rtol)
+
+
+@pytest.mark.parametrize("keyed", [True, False])
+@pytest.mark.parametrize("function", ["sum", "mean", "std1", "product", "max"])
+def test_a_nan_of_one_partition_is_kept(function, keyed):
+    # inf - inf in the first partition, numbers after it
+    df = pd.DataFrame({"k": 1, "v": [np.inf, -np.inf, 0.0, 1.0, 2.0]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        node = aggregate_node(df, [function], keyed)
+        tm.assert_frame_equal(in_halves(node, df, [0, 3, 5]), run(node))
+
+
+def test_mean_of_large_integers_does_not_wrap_around():
+    df = pd.DataFrame({"k": 1, "v": np.full(8, 2**62)})
+    node = aggregate_node(df, ["mean"], True)
+    assert in_halves(node, df, [0, 4, 8])["o0"].tolist() == [2.0**62]
+
+
+@pytest.mark.parametrize(
+    "dtype, function",
+    [
+        # a group's sum is int32 or, where it does not fit, int64
+        ("int32", "sum"),
+        ("int32", "product"),
+        ("float64", "median"),
+        ("float64", "n_unique"),
+        ("str", "sum"),
+        ("datetime64[ns]", "mean"),
+        ("timedelta64[us]", "sum"),
+    ],
+)
+def test_aggregates_that_are_not_split(dtype, function):
+    assert split_node(aggregate_node(values(dtype), [function], True)) is None
+
+
+# ---------------------------------------------------------------------------
+# Whole queries
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def tables(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tables")
+    rng = np.random.default_rng(3)
+    n = 500
+    fact = pd.DataFrame(
+        {
+            "id": np.arange(n),
+            "k": rng.integers(0, 40, n),
+            "g": rng.choice(["a", "b", "c", None], n),
+            "x": rng.normal(size=n).round(3),
+            "i32": rng.integers(0, 100, n).astype("int32"),
+        }
+    )
+    fact.loc[::7, "x"] = np.nan
+    dim = pd.DataFrame({"k": np.arange(5, 45), "name": np.arange(40) % 6})
+    fact.to_parquet(path / "fact.parquet", row_group_size=37)
+    dim.to_parquet(path / "dim.parquet", row_group_size=9)
+    fact.head(20).to_csv(path / "fact.csv", index=False)
+    return path
+
+
+@pytest.fixture
+def fact(tables):
+    return scan(str(tables / "fact.parquet"))
+
+
+@pytest.fixture
+def dim(tables):
+    return scan(str(tables / "dim.parquet"))
+
+
+@pytest.fixture(params=["small", "large"])
+def sizes(request, monkeypatch):
+    """With "large" nothing is small enough to broadcast or to merge on one
+    worker, so that rows are hashed and sorted in ranges."""
+    if request.param == "large":
+        monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", 0)
+        monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", 0)
+    return request.param
+
+
+def staged(query):
+    return plan_distributed(query._get_optimized_plan())
+
+
+QUERIES = {
+    "scan": lambda f, d: f,
+    "filter": lambda f, d: f.filter(col("x") > 0).select("id", "g"),
+    "filter_nothing": lambda f, d: f.filter(col("id") < 0),
+    "keyless": lambda f, d: f.agg(
+        col("x").sum().alias("s"),
+        col("x").std().alias("sd"),
+        col("i32").sum().alias("n"),
+        col("id").min().alias("lo"),
+        (col("x").sum() / col("id").count()).alias("ratio"),
+    ),
+    "keyless_nothing": lambda f, d: f.filter(col("id") < 0).agg(
+        col("x").sum().alias("s"),
+        col("id").min().alias("lo"),
+        col("id").count().alias("n"),
+    ),
+    # the first partitions have no row that matches
+    "keyless_late": lambda f, d: f.filter(col("id") > 480).agg(
+        col("id").min().alias("lo"), col("id").max().alias("hi")
+    ),
+    "group_sort": lambda f, d: (
+        f.group_by("g")
+        .agg(col("x").mean().alias("m"), col("x").var().alias("v"))
+        .sort("g")
+    ),
+    "group_sort_desc": lambda f, d: (
+        f.group_by("k").agg(col("x").max().alias("m")).sort("k", descending=True)
+    ),
+    "group_two_keys": lambda f, d: (
+        f.group_by("g", "k").agg(col("x").count().alias("n")).sort("k", "g")
+    ),
+    "group_not_split": lambda f, d: (
+        f.group_by("k")
+        .agg(col("x").median().alias("m"), col("i32").sum().alias("n"))
+        .sort("k")
+    ),
+    "case": lambda f, d: f.agg(
+        when(col("g") == "a").then(col("x")).otherwise(0).sum().alias("s")
+    ),
+    "join_group": lambda f, d: (
+        f.join(d, on="k").group_by("name").agg(col("x").sum().alias("s")).sort("name")
+    ),
+    "left_join": lambda f, d: f.join(d, on="k", how="left").sort("id"),
+    "outer_join": lambda f, d: (
+        f.join(d, on="k", how="outer")
+        .group_by("k")
+        .agg(col("id").count().alias("n"), col("name").max().alias("m"))
+        .sort("k")
+    ),
+    "anti_join": lambda f, d: f.join(d, on="k", how="anti").agg(
+        col("id").count().alias("n")
+    ),
+    "shared": lambda f, d: _shared(f),
+}
+
+
+def _shared(f):
+    totals = f.group_by("k").agg(col("x").sum().alias("s"))
+    best = totals.agg(col("s").max().alias("best"))
+    return totals.join(best, left_on="s", right_on="best").select("k", "s")
+
+
+# queries whose rows have to carry their positions once they are hashed
+CARRY_POSITIONS = {"left_join", "shared"}
+
+
+@pytest.mark.parametrize("n", [1, 3, 11, 30])
+@pytest.mark.parametrize("name", list(QUERIES))
+def test_simulated_query_is_the_query(fact, dim, sizes, name, n):
+    query = QUERIES[name](fact, dim)
+    plan = staged(query)
+    if sizes == "large" and name in CARRY_POSITIONS:
+        with pytest.raises(NotImplementedError, match="positions"):
+            simulate(plan, n)
+        return
+    whole = query.collect(use_physical_planner=True)
+    tm.assert_frame_equal(simulate(plan, n), whole, rtol=1e-9)
+
+
+@pytest.mark.parametrize("n", [1, 3, 30])
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda f: f.head(50),
+        lambda f: f.slice(30, 50),
+        lambda f: f.tail(50),
+        lambda f: f.distinct("k"),
+        lambda f: f.select("g").distinct(),
+        lambda f: f.top_k(20, by="i32"),
+        lambda f: f.group_by("k").head(2),
+        lambda f: f.group_by("k").agg(col("x").first().alias("o")),
+    ],
+    ids="head slice tail distinct_k distinct top_k group_head first".split(),
+)
+def test_row_order_of_consecutive_partitions(fact, query, n):
+    # ties, first rows and group order all come from the order of the file
+    whole = query(fact).collect(use_physical_planner=True)
+    tm.assert_frame_equal(simulate(staged(query(fact)), n), whole)
+
+
+def test_concat_is_not_in_row_order(fact):
+    # a partition has a run of rows of each input
+    both = concat([fact, fact])
+    with pytest.raises(NotImplementedError, match="positions"):
+        simulate(staged(both), 3)
+    counted = both.group_by("g").agg(col("id").count().alias("n")).sort("g")
+    whole = counted.collect(use_physical_planner=True)
+    tm.assert_frame_equal(simulate(staged(counted), 3), whole)
+
+
+def test_what_it_cannot_run_raises(tables, fact):
+    small = pd.DataFrame({"id": [1], "k": [2]})
+    cases = {
+        "summary": fact.select(col("x").cum_sum().alias("c")),
+        "CSV": scan(str(tables / "fact.csv")),
+        "index": fact.set_index("k"),
+        "beside": concat([fact.select("id", "k"), small.lazy()]).agg(
+            col("id").sum().alias("s")
+        ),
+    }
+    for reason, query in cases.items():
+        with pytest.raises(NotImplementedError, match=reason):
+            simulate(staged(query), 2)
+    with pytest.raises(ValueError, match="at least 1"):
+        simulate(staged(fact), 0)
+
+
+def test_equal_keys_of_any_type_go_to_one_worker():
+    frames = [
+        pd.DataFrame({"a": pd.array([0, 1, 2, None], dtype=dtype), "t": text})
+        for dtype in ("Int64", "float64", "Float32", "int64[pyarrow]")
+        for text in (
+            pd.array(["u", "v", None, "w"], dtype="str"),
+            pd.Series(["u", "v", None, "w"], dtype="object"),
+            pd.Categorical(["u", "v", None, "w"]),
+        )
+    ]
+    where = set()
+    for frame in frames:
+        parts = _by_hash(frame, ("a", "t"), 5)
+        where.add(tuple(tuple(part.index) for part in parts))
+        assert sorted(i for part in parts for i in part.index) == [0, 1, 2, 3]
+    assert len(where) == 1
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_ranges_follow_the_sort(descending):
+    frame = pd.DataFrame({"a": [3.0, np.nan, 1.0, 2.0, 3.0, 5.0, 1.0]})
+    parts = _by_range(frame, "a", descending, 3)
+    together = pd.concat([p.sort_values("a", ascending=not descending) for p in parts])
+    expected = frame.sort_values("a", ascending=not descending)
+    assert together["a"].tolist()[:-1] == expected["a"].tolist()[:-1]
+    assert np.isnan(together["a"].iloc[-1])
+    # equal keys share a worker
+    assert all(sum((p["a"] == v).any() for p in parts) == 1 for v in (1, 2, 3, 5))
+
+
+def test_partitions_of_different_types_are_refused():
+    frames = [pd.DataFrame({"a": [1]}), pd.DataFrame({"a": [1.5]})]
+    with pytest.raises(TypeError, match="'a': int64 and float64"):
+        _together(frames)
+    # one without rows has no say
+    assert _together([frames[0], frames[1][:0]])["a"].dtype == "int64"

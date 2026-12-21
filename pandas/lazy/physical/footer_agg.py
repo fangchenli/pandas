@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.dataset as ds
 
 from pandas.lazy import engine_entry
 from pandas.lazy.ir import (
@@ -113,7 +112,7 @@ class PhysicalFooterAggregate(PhysicalPlan):
         return engine_entry.execute_plan(self.aggregate, context)
 
     def _from_footers(self, context: ExecutionContext) -> ArrayDict | None:
-        dataset = ds.dataset(self.scan._resolve_paths(), format="parquet")
+        dataset = self.scan.dataset()
         file_schema = dataset.schema
         columns = list(dict.fromkeys(column for _, column, _ in self.specs))
         for _, column, func in self.specs:
@@ -138,9 +137,10 @@ class PhysicalFooterAggregate(PhysicalPlan):
             metadata = fragment.metadata
             if metadata.num_columns != len(file_schema):
                 return None  # nested columns: leaves do not line up
+            groups = [group.id for group in fragment.row_groups]
             for column in columns:
                 index = file_schema.get_field_index(column)
-                for g in range(metadata.num_row_groups):
+                for g in groups:
                     chunk = metadata.row_group(g).column(index)
                     stats = chunk.statistics
                     if stats is None or not stats.has_null_count:
