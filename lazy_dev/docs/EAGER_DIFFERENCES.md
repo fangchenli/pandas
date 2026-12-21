@@ -63,3 +63,8 @@ decision.
 - `fill_null` of an Arrow timestamp or duration column with a value of a
   finer unit (`timestamp[s]` filled with half a second) truncates the value,
   as eager does; a NumPy column widens its unit to hold it (record P24).
+- Rolling windows read `inf` and `-inf` as missing values, as eager does
+  on every storage: `rolling_max(2)` of `[inf, 1.0]` is missing at the
+  second row, not `inf`. Sums, means and deviations use pandas' own
+  rolling kernels on NumPy columns, so a window after an `inf` or a very
+  large value is not spoiled by a running total.

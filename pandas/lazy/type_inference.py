@@ -1169,6 +1169,7 @@ _CALL_DTYPE_RULES = {
     "window": _dtype_window,
     **_by_function(_dtype_rank, *_RANK_FUNCS),
     "row_number": _dtype_row_number,
+    "row_index": _dtype_row_number,
     **_by_function(
         _dtype_rolling,
         "rolling_sum",

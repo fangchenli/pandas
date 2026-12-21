@@ -9,6 +9,7 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
+from pandas.lazy import col
 
 
 class TestRollingSum:
@@ -66,7 +67,8 @@ class TestRollingSum:
 
         arr = np.array([1.0, 2.0, 3.0])
         result = numpy_rolling_sum(arr, window=0)
-        assert np.all(np.isnan(result))
+        # eager's: a window without values, and none required
+        tm.assert_numpy_array_equal(result, np.zeros(3))
 
 
 class TestRollingMean:
@@ -183,24 +185,6 @@ class TestRollingVar:
         assert np.isnan(result[1])
         expected_var = np.var([1, 2, 3], ddof=1)
         tm.assert_almost_equal(result[2], expected_var)
-
-
-class TestRollingCount:
-    """Tests for rolling count via helper function."""
-
-    def test_basic_rolling_count(self):
-        """Test rolling valid counts via helper."""
-        from pandas.lazy.backends.numpy.misc import _get_rolling_valid_counts
-
-        arr = np.array([1.0, 2.0, np.nan, 4.0, 5.0])
-        counts = _get_rolling_valid_counts(arr, window=3)
-
-        # Counts represent valid values in each window
-        assert counts[0] == 1  # [1]
-        assert counts[1] == 2  # [1, 2]
-        assert counts[2] == 2  # [1, 2, nan] -> 2 valid
-        assert counts[3] == 2  # [2, nan, 4] -> 2 valid
-        assert counts[4] == 2  # [nan, 4, 5] -> 2 valid
 
 
 class TestShiftLagLead:
@@ -388,48 +372,34 @@ class TestBfill:
         tm.assert_numpy_array_equal(result, arr)
 
 
-class TestHelperFunctions:
-    """Tests for internal helper functions."""
+class TestRollingCount:
+    """Tests for rolling count via helper function."""
 
-    def test_rolling_sum_cumsum_direct(self):
-        """Test cumsum-based rolling sum directly."""
-        from pandas.lazy.backends.numpy.misc import _rolling_sum_cumsum
-
-        arr = np.array([1.0, 2.0, 3.0, 4.0])
-        result = _rolling_sum_cumsum(arr, window=2, min_periods=1)
-
-        assert result[0] == 1.0
-        assert result[1] == 3.0
-        assert result[2] == 5.0
-        assert result[3] == 7.0
-
-    def test_rolling_mean_cumsum_direct(self):
-        """Test cumsum-based rolling mean directly."""
-        from pandas.lazy.backends.numpy.misc import _rolling_mean_cumsum
-
-        arr = np.array([2.0, 4.0, 6.0, 8.0])
-        result = _rolling_mean_cumsum(arr, window=2, min_periods=1)
-
-        assert result[0] == 2.0
-        assert result[1] == 3.0
-        assert result[2] == 5.0
-        assert result[3] == 7.0
-
-    def test_get_rolling_valid_counts(self):
-        """Test rolling valid count calculation."""
+    def test_basic_rolling_count(self):
+        """Test rolling valid counts via helper."""
         from pandas.lazy.backends.numpy.misc import _get_rolling_valid_counts
 
-        arr = np.array([1.0, np.nan, 3.0, np.nan, 5.0])
+        arr = np.array([1.0, 2.0, np.nan, 4.0, 5.0])
         counts = _get_rolling_valid_counts(arr, window=3)
 
-        # First position: 1 valid (just [1])
-        assert counts[0] == 1
-        # Second position: 1 valid ([1, nan])
-        assert counts[1] == 1
-        # Third position: 2 valid ([1, nan, 3])
-        assert counts[2] == 2
-        # Fourth position: 1 valid ([nan, 3, nan])
-        assert counts[3] == 1
+        # Counts represent valid values in each window
+        assert counts[0] == 1  # [1]
+        assert counts[1] == 2  # [1, 2]
+        assert counts[2] == 2  # [1, 2, nan] -> 2 valid
+        assert counts[3] == 2  # [2, nan, 4] -> 2 valid
+        assert counts[4] == 2  # [nan, 4, 5] -> 2 valid
+
+
+class TestRollingAfterExtremeValues:
+    """Windows after an inf or a very large value do not remember it."""
+
+    @pytest.mark.parametrize("function", ["sum", "mean", "std", "var"])
+    @pytest.mark.parametrize("extreme", [np.inf, -np.inf, 1e17])
+    def test_rolling(self, function, extreme):
+        df = pd.DataFrame({"a": [1.0, 2.0, extreme, 3.0, 5.0, np.nan, 7.0, 8.0]})
+        rolled = getattr(col("a"), f"rolling_{function}")(2)
+        result = df.lazy().select(rolled.alias("a")).collect(use_physical_planner=True)
+        tm.assert_frame_equal(result, getattr(df.rolling(2), function)())
 
 
 class TestEdgeCases:

@@ -237,3 +237,33 @@ def test_other_byte_order(swapped, mode):
 def test_other_byte_order_does_not_change_the_frame(swapped):
     swapped.lazy().filter(col("a") > 1).collect()
     assert swapped["a"].dtype == np.dtype(">i8")
+
+
+# -- reported by the distributed work (2026-12-21) ----------------------------
+
+
+@pytest.mark.parametrize("dtype", ["boolean", "bool[pyarrow]", "bool"])
+@pytest.mark.parametrize("function", ["cum_sum", "cum_min", "cum_max", "cum_prod"])
+def test_cumulative_over_the_whole_frame(dtype, function, mode):
+    values = [True, None, False] if dtype != "bool" else [True, False, True]
+    df = pd.DataFrame({"b": pd.array(values, dtype=dtype)})
+    plain = df.lazy().select(getattr(col("b"), function)().alias("o"))
+    over = df.lazy().select(getattr(col("b"), function)().over().alias("o"))
+    tm.assert_frame_equal(over.collect(**mode), plain.collect(optimize=False))
+
+
+@pytest.mark.parametrize("storage", ["float64", "Float64", "double[pyarrow]"])
+@pytest.mark.parametrize(
+    "function", ["sum", "mean", "var", "std", "min", "max", "median"]
+)
+def test_rolling_reads_infinity_as_missing(storage, function, mode):
+    values = pd.Series([np.inf, 1.0, -np.inf, 3.0, 4.0, np.nan, 5.0, 1e300, 2.0])
+    df = pd.DataFrame({"f": values.astype(storage)})
+    rolled = getattr(col("f"), f"rolling_{function}")(3, min_periods=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = df.lazy().select(rolled.alias("o")).collect(**mode)["o"]
+    expected = getattr(values.rolling(3, min_periods=1), function)()
+    tm.assert_numpy_array_equal(
+        result.astype("float64").to_numpy(), expected.to_numpy()
+    )

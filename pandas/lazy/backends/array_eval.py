@@ -32,6 +32,7 @@ from pandas.lazy.backends import (
 from pandas.lazy.backends.arrow.codes import coded_test_column, column_codes, spread
 from pandas.lazy.backends.convert import (
     array_to_pandas,
+    broadcast_scalar,
     extract_array,
     is_arrow_backed,
     record_fallback,
@@ -575,9 +576,13 @@ class ArrayEvaluator:
 
         elif isinstance(node, Cast):
             result = self.evaluate(node.arg)
-            return self._cast_array(
-                result, node.target_dtype, self._node_dtype(node.arg)
-            )
+            source = self._node_dtype(node.arg)
+            if not isinstance(result, (np.ndarray, pa.Array, pa.ChunkedArray)):
+                # a literal or a whole-column aggregate: a column of it, whose
+                # type is then the wanted one
+                length = len(next(iter(self._arrays.values()), ()))
+                result = broadcast_scalar(result, length, source)
+            return self._cast_array(result, node.target_dtype, source)
 
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")
