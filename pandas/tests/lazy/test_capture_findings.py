@@ -267,3 +267,170 @@ def test_rolling_reads_infinity_as_missing(storage, function, mode):
     tm.assert_numpy_array_equal(
         result.astype("float64").to_numpy(), expected.to_numpy()
     )
+
+
+# -- numexpr computes as NumPy does -------------------------------------------
+
+
+def _numexpr_trees():
+    import random
+
+    from pandas.lazy.ir import (
+        Call,
+        FieldRef,
+        Literal,
+    )
+
+    ops = [
+        *("add", "subtract", "multiply", "divide", "equal", "not_equal"),
+        *("less", "less_equal", "greater", "greater_equal", "and_", "or_"),
+    ]
+    names = ["i", "j", "f", "g", "b", "c", "f32", "u", "i32"]
+    literals = [0, 1, -1, 2, 0.1, 0.5, -2.5, True, False, 2**40]
+    rng = random.Random(0)
+
+    def tree(depth):
+        if depth == 0 or rng.random() < 0.3:
+            if rng.random() < 0.75:
+                return FieldRef(rng.choice(names))
+            return Literal(rng.choice(literals))
+        if rng.random() < 0.1:
+            return Call(rng.choice(["negate", "abs", "invert"]), (tree(depth - 1),), {})
+        return Call(rng.choice(ops), (tree(depth - 1), tree(depth - 1)), {})
+
+    return [tree(3) for _ in range(20_000)]
+
+
+def _numpy_value(node, arrays):
+    import operator
+
+    from pandas.lazy.ir import (
+        FieldRef,
+        Literal,
+    )
+
+    if isinstance(node, FieldRef):
+        return arrays[node.name]
+    if isinstance(node, Literal):
+        return node.value
+    args = [_numpy_value(a, arrays) for a in node.args]
+    unary = {"negate": operator.neg, "abs": abs, "invert": operator.invert}
+    if node.function in unary:
+        return unary[node.function](args[0])
+    binary = {
+        "add": operator.add,
+        "subtract": operator.sub,
+        "multiply": operator.mul,
+        "divide": operator.truediv,
+        "equal": operator.eq,
+        "not_equal": operator.ne,
+        "less": operator.lt,
+        "less_equal": operator.le,
+        "greater": operator.gt,
+        "greater_equal": operator.ge,
+        "and_": operator.and_,
+        "or_": operator.or_,
+    }
+    return binary[node.function](*args)
+
+
+def test_numexpr_fusion_matches_numpy(monkeypatch):
+    pytest.importorskip("numexpr")
+    from pandas.lazy.backends import numexpr_fusion as nf
+
+    monkeypatch.setattr(nf, "get_numexpr_min_elements", lambda: 0)
+    rng = np.random.default_rng(0)
+    n = 64
+    arrays = {
+        "i": rng.integers(-50, 50, n),
+        "j": rng.integers(-3, 3, n),
+        "f": rng.normal(size=n) * 10,
+        "g": np.where(rng.random(n) < 0.1, np.nan, rng.random(n)),
+        "b": rng.random(n) < 0.5,
+        "c": rng.random(n) < 0.3,
+        "f32": rng.random(n).astype("float32"),
+        "u": rng.integers(0, 9, n).astype("uint64"),
+        "i32": rng.integers(-5, 5, n).astype("int32"),
+    }
+    fused = 0
+    with np.errstate(all="ignore"):
+        for node in _numexpr_trees():
+            if not nf.can_fuse_expression(node, arrays):
+                continue
+            fused += 1
+            want = np.asarray(_numpy_value(node, arrays))
+            got = nf.fuse_expression(node, arrays)
+            assert want.dtype == got.dtype, node
+            tm.assert_numpy_array_equal(got, want)
+    assert fused > 50
+
+
+def test_float32_compared_in_float32(mode, monkeypatch):
+    from pandas.lazy.backends import numexpr_fusion as nf
+
+    monkeypatch.setattr(nf, "get_numexpr_min_elements", lambda: 0)
+    df = pd.DataFrame(
+        {"f32": np.full(6, 0.1, dtype="float32"), "v": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}
+    )
+    mask = df["f32"] <= 0.1
+    q = df.lazy().filter((col("f32") <= 0.1) & (col("v") > 0))
+    assert len(q.collect(**mode)) == int(mask.sum()) == 6
+
+
+# -- a whole-column aggregate keeps a float32 column's type --------------------
+
+
+@pytest.mark.parametrize("func", ["min", "max", "median", "first"])
+def test_float32_whole_column(func, mode):
+    df = pd.DataFrame({"f": np.array([1.5, 2.25, 3.0], dtype="float32")})
+    q = df.lazy().select(getattr(col("f"), func)().alias("o"))
+    result = q.collect(**mode)
+    assert result["o"].dtype == q.schema["o"].to_pandas_dtype()
+    q = df.lazy().agg(getattr(col("f"), func)().alias("o"))
+    assert q.collect(**mode)["o"].dtype == q.schema["o"].to_pandas_dtype()
+
+
+def test_planned_numpy_scalar():
+    from pandas.lazy.backends.convert import planned_numpy_scalar
+    from pandas.lazy.types import LazyDtype
+
+    f4 = LazyDtype.from_pandas_dtype(np.dtype("float32"))
+    i1 = LazyDtype.from_pandas_dtype(np.dtype("int8"))
+    assert type(planned_numpy_scalar(1.5, f4)) is np.float32
+    assert planned_numpy_scalar(0.1, f4) == np.float32(0.1)
+    assert type(planned_numpy_scalar(2.5, i1)) is float
+    assert type(planned_numpy_scalar(3, i1)) is np.int8
+    assert planned_numpy_scalar(300, i1) == 300
+    assert planned_numpy_scalar("x", f4) == "x"
+    assert planned_numpy_scalar(1.5, None) == 1.5
+
+
+# -- Parquet text stored as Arrow string_view ---------------------------------
+
+
+def test_string_view_parquet(tmp_path, mode):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import pandas.lazy as lz
+
+    path = tmp_path / "views.parquet"
+    table = pa.table(
+        {
+            "s": pa.array(["a", "b", None, "a"], type=pa.string_view()),
+            "v": [1, 2, 3, 4],
+        }
+    )
+    pq.write_table(table, path)
+    eager = pd.read_parquet(path)
+    for build, expected in (
+        (lambda f: f.filter(col("v") > 1), eager[eager["v"] > 1]),
+        (lambda f: f.filter(col("s") == "a"), eager[eager["s"] == "a"]),
+        (lambda f: f.filter(col("s").str.contains("a")), eager[eager["s"] == "a"]),
+        (lambda f: f.filter(col("v") > 1).head(1), eager[eager["v"] > 1].head(1)),
+        (
+            lambda f: f.filter(col("v") > 0).sort("v", descending=True).head(2),
+            eager.sort_values("v", ascending=False).head(2),
+        ),
+    ):
+        _same(build(lz.scan(str(path))).collect(**mode), expected)

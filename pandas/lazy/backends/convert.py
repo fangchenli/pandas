@@ -486,6 +486,37 @@ def scalar_column(
     return one.take(np.zeros(length, dtype=np.intp))
 
 
+def planned_numpy_scalar(value: object, dtype: LazyDtype | None) -> object:
+    """A Python number as a NumPy scalar of the planned NumPy number dtype,
+    or ``value`` unchanged.
+
+    A reduction may hand back a Python float whatever the column's width
+    (``Series.min`` of float32 does with Bottleneck installed), which alone
+    would broadcast as a float64 column where the plan says float32. An
+    integer that the planned type cannot hold, or a float for an integer
+    plan, is left as it is.
+    """
+    if (
+        dtype is None
+        or dtype.arrow_type is not None
+        or dtype.numpy_dtype is None
+        or isinstance(value, (bool, np.generic))
+        or not isinstance(value, (int, float))
+    ):
+        return value
+    target = np.dtype(dtype.numpy_dtype)
+    if target.kind not in "iuf":
+        return value
+    if target.kind == "f":
+        # rounded to the planned width, as the physical engine's kernels do
+        return target.type(value)
+    if isinstance(value, float) or not (
+        np.iinfo(target).min <= value <= np.iinfo(target).max
+    ):
+        return value
+    return target.type(value)
+
+
 def broadcast_scalar(
     value: Any, length: int, dtype: LazyDtype | None = None
 ) -> ArrayLike:

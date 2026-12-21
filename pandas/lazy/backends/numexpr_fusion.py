@@ -51,20 +51,20 @@ def get_numexpr_min_elements() -> int:
 # NumPy dtypes supported by NumExpr
 NUMEXPR_SUPPORTED_DTYPES = frozenset(
     {
-        # int8/int16/uint8/uint16 are intentionally excluded: numexpr upcasts
-        # them to int32 internally, so it silently avoids the wraparound the
-        # NumPy (unfused) path produces, giving a different value AND dtype.
-        "int32",
+        # Only the types whose results numexpr computes as NumPy does.
+        # numexpr has its own promotion rules: a float literal is a double
+        # (a float32 column compared with 0.1 was compared in float64, where
+        # NumPy compares in float32), uint32 / uint64 arithmetic comes out
+        # int64, int32 + float32 is float64, and int8 / int16 / uint8 /
+        # uint16 are upcast to int32 (no wraparound). Measured against NumPy
+        # over every pair of these types and literals.
         "int64",
-        "uint32",
-        "uint64",
-        "float32",
         "float64",
         "bool",
-        "complex64",
-        "complex128",
     }
 )
+
+_INT64 = np.iinfo(np.int64)
 
 # IR function names that can be fused with NumExpr
 FUSEABLE_OPS = frozenset(
@@ -134,6 +134,41 @@ def is_numexpr_available() -> bool:
     return _NUMEXPR_AVAILABLE
 
 
+def _unaliased(node: IRNode) -> IRNode:
+    while isinstance(node, Alias):
+        node = node.arg
+    return node
+
+
+def _result_kind(node: Call, kinds: list[str]) -> str | None:
+    """The kind of ``node``'s result from its arguments' kinds, None where
+    numexpr and NumPy part ways."""
+    func = node.function
+    if func in ("add", "subtract", "multiply", "negate"):
+        # numexpr does arithmetic on booleans its own way
+        if "b" in kinds:
+            return None
+        return "f" if "f" in kinds else "i"
+    if func == "divide":
+        # a constant divisor becomes a multiplication by its reciprocal
+        # (the last bit differs from NumPy's division)
+        if "b" in kinds or any(isinstance(_unaliased(a), Literal) for a in node.args):
+            return None
+        return "f"
+    if func == "abs":
+        return "f" if kinds == ["f"] else None  # abs of an int64 is a double
+    if func in ("equal", "not_equal"):
+        same = kinds[0] == kinds[1] or ("b" not in kinds)
+        return "b" if same else None
+    if func in ("less", "less_equal", "greater", "greater_equal"):
+        return "b" if "b" not in kinds else None
+    if func in ("and_", "or_", "invert"):
+        if func != "invert" and isinstance(_unaliased(node.args[0]), Literal):
+            return None  # numexpr's parser cannot start ``&`` with a constant
+        return "b" if all(k == "b" for k in kinds) else None  # not bitwise
+    return None
+
+
 def can_fuse_expression(node: IRNode, arrays: ArrayDict | None = None) -> bool:
     """
     Check if an IR expression tree can be fused with NumExpr.
@@ -158,7 +193,9 @@ def can_fuse_expression(node: IRNode, arrays: ArrayDict | None = None) -> bool:
     # Count operations and check if all are fuseable
     op_count = 0
 
-    def check_node(n: IRNode) -> bool:
+    def check_node(n: IRNode) -> str | None:
+        """The kind ("b" boolean, "i" integer, "f" float) of ``n``'s result
+        when numexpr computes it as NumPy does, None otherwise."""
         nonlocal op_count
 
         if isinstance(n, FieldRef):
@@ -167,29 +204,43 @@ def can_fuse_expression(node: IRNode, arrays: ArrayDict | None = None) -> bool:
                 arr = arrays[n.name]
                 if isinstance(arr, np.ndarray):
                     if arr.dtype.name not in NUMEXPR_SUPPORTED_DTYPES:
-                        return False
-                else:
-                    # Not a NumPy array (Arrow) - can't fuse
-                    return False
-            return True
+                        return None
+                    return arr.dtype.kind
+                # Not a NumPy array (Arrow) - can't fuse
+                return None
+            return None  # its type is unknown
 
         elif isinstance(n, Literal):
-            # Scalars are fine
-            return True
+            value = n.value
+            if isinstance(value, (bool, np.bool_)):
+                return "b"
+            if isinstance(value, int) and _INT64.min <= value <= _INT64.max:
+                return "i"
+            if isinstance(value, float):
+                return "f"
+            return None
 
         elif isinstance(n, Alias):
             return check_node(n.arg)
 
         elif isinstance(n, Call):
             if n.function not in FUSEABLE_OPS:
-                return False
+                return None
+            if all(isinstance(_unaliased(a), Literal) for a in n.args):
+                # numexpr types a constant expression its own way (an int
+                # literal is int32); constant folding is the place for it
+                return None
             op_count += 1
-            return all(check_node(arg) for arg in n.args)
+            kinds = [check_node(arg) for arg in n.args]
+            known = [k for k in kinds if k is not None]
+            if len(known) != len(kinds):
+                return None
+            return _result_kind(n, known)
 
         else:
-            return False
+            return None
 
-    if not check_node(node):
+    if check_node(node) is None:
         return False
 
     # Need at least 2 operations to benefit from fusion
