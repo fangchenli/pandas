@@ -281,7 +281,11 @@ def _():
             (col("f") * col("f")).count().alias("n")
         ),
         lambda f, d, d2: pd.DataFrame(
-            {"n": [(f["f"] * f["f"])[f["x"] >= 0].count()]}
+            {
+                "n": _stored_like(
+                    f["f"], [(f["f"] * f["f"])[f["x"] >= 0].count()], "int64"
+                )
+            }
         ).loc[np.zeros(int((f["x"] >= 0).sum()), dtype=np.intp)],
     )
 
@@ -1066,14 +1070,33 @@ def _():
     )
 
 
+def _stored_like(column: pd.Series, values, kind: str | None = None) -> pd.Series:
+    """A whole-column aggregate's values in the column's storage: eager
+    reduces to a scalar and makes a NumPy column of it, lazy keeps an Arrow
+    or masked column (lazy_dev/docs/EAGER_DIFFERENCES.md)."""
+    result = pd.Series(values)
+    dtype = column.dtype
+    if isinstance(dtype, pd.ArrowDtype):
+        if kind is None:
+            return result.astype(dtype)
+        return result.astype(f"{kind}[pyarrow]")
+    if isinstance(dtype, pd.StringDtype) or not isinstance(
+        dtype, pd.api.extensions.ExtensionDtype
+    ):
+        return result
+    if kind is None:
+        return result.astype(dtype)
+    return result.astype({"int64": "Int64", "uint64": "UInt64"}.get(kind, kind))
+
+
 def _global_aggregates(t: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(
         {
-            "sx": [t["x"].sum()],
-            "mf": [t["f"].mean()],
-            "lo": [t["f"].min()],
+            "sx": _stored_like(t["x"], [t["x"].sum()], "int64"),
+            "mf": _stored_like(t["f"], [t["f"].mean()]),
+            "lo": _stored_like(t["f"], [t["f"].min()]),
             "nu": [t["gs"].nunique()],
-            "dm": [t["d"].max()],
+            "dm": _stored_like(t["d"], [t["d"].max()]),
         }
     )
 
@@ -1273,7 +1296,9 @@ def test_integer_sums_have_eager_values_and_dtype(dtype, flavor, n, large, physi
             .collect(use_physical_planner=physical)
         )
         tm.assert_frame_equal(result, expected)
-    expected = pd.DataFrame({"t": [df["v"].sum()]})
+    # a whole-column sum is 64 bits wide in the column's storage
+    wide = "uint64" if dtype.startswith("uint") else "int64"
+    expected = _stored_like(df["v"], [df["v"].sum()], wide).rename("t").to_frame()
     result = (
         df.lazy()
         .select(col("v").sum().alias("t"))

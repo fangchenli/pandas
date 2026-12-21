@@ -49,6 +49,7 @@ lazy frame supports: **manipulation verbs** `rename`, `drop`, `drop_nulls`,
 | [PLANNING.md](PLANNING.md) | Logical plan construction and the physical planner: node mapping, materialization boundaries, operator fusion, plan-time vs run-time decisions |
 | [ENGINE_DESIGN.md](ENGINE_DESIGN.md) | **The engine** (all milestones landed/gated, June 2026): morsel-driven pipeline architecture — principles, decision layer, parallel sinks, measured gates and the disproven-hypothesis trail |
 | [STORAGE_DECIDES.md](STORAGE_DECIDES.md) | **Execution rule**: each column runs on the kernels of its storage, no NumPy↔Arrow casting; conversion ledger, eager fallbacks, per-operator behaviour |
+| [EAGER_DIFFERENCES.md](EAGER_DIFFERENCES.md) | **Type rules**: every place lazy deliberately gives another type or error than eager pandas, and the eager quirks it still copies |
 | [OPTIMIZER.md](OPTIMIZER.md) | Query optimizer: passes, ordering rationale, safety rules |
 | [KERNELS.md](KERNELS.md) | Kernel reference: which operations run on which backend (Arrow/NumPy/Bottleneck) and how they perform |
 | [ROADMAP.md](ROADMAP.md) | Known gaps, open questions, and future work |

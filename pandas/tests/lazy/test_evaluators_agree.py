@@ -75,6 +75,39 @@ def _outcome(func):
             return err
 
 
+def _as_lazy_types(name, source, expected):
+    """The eager reference in the types lazy gives where it does not copy
+    eager (lazy_dev/docs/EAGER_DIFFERENCES.md): a shifted or differenced
+    NumPy bool column is a masked ``boolean`` (eager: object), and the
+    difference of a NumPy int8 / int16 column is float64 (eager: float32)."""
+    if isinstance(expected, Exception):
+        return expected
+    column = expected.columns[0]
+    result = expected[column].dtype
+    moved = name.startswith(("shift", "diff", "lag", "lead"))
+    if moved and source == np.dtype(bool) and result == object:
+        return expected.astype({column: "boolean"})
+    if (
+        name == "diff"
+        and source in (np.dtype("int8"), np.dtype("int16"))
+        and result == np.dtype("float32")
+    ):
+        return expected.astype({column: "float64"})
+    return expected
+
+
+def _bool_arrow_reference(name, series, eager):
+    """The reference for a cumulative function of a ``bool[pyarrow]``
+    column, which eager refuses: the masked ``boolean`` column's result in
+    Arrow storage (a sum or product counts 0 / 1, an extreme stays bool).
+    None for any other call."""
+    if not name.startswith("cum_") or str(series.dtype) != "bool[pyarrow]":
+        return None
+    result = eager(series.astype("boolean"))
+    target = "bool[pyarrow]" if name in ("cum_min", "cum_max") else "int64[pyarrow]"
+    return result.astype(target).rename("o").to_frame()
+
+
 def _assert_same(got, expected, label):
     if isinstance(expected, Exception):
         assert isinstance(got, Exception), f"{label}: returned, reference raises"
@@ -100,6 +133,16 @@ def check(lazy_frame, expected=None, plan=True):
             for name, dtype in lazy_frame.schema.fields.items()
         }
         assert planned == {name: str(dt) for name, dt in expected.dtypes.items()}
+
+
+def _storage(dtype):
+    if isinstance(dtype, pd.ArrowDtype):
+        return "arrow"
+    if isinstance(dtype, pd.StringDtype):
+        return f"string-{dtype.storage}-{dtype.na_value}"
+    if isinstance(dtype, pd.api.extensions.ExtensionDtype):
+        return "masked"
+    return "numpy"
 
 
 AGGREGATES = [
@@ -133,10 +176,32 @@ class TestAggregates:
                 .reset_index()
             )
         )
+        if (
+            func in ("any", "all")
+            and not isinstance(expected, Exception)
+            and isinstance(df[column].dtype, pd.ArrowDtype)
+        ):
+            # eager's any / all of an Arrow duration is a NumPy bool
+            expected = expected.astype({"o": "bool[pyarrow]"})
         check(
             df.lazy().group_by("g").agg(getattr(col(column), func)().alias("o")),
             expected,
         )
+
+    @pytest.mark.parametrize("storage", STORAGES)
+    @pytest.mark.parametrize("func", AGGREGATES)
+    @pytest.mark.parametrize("column", COLUMNS)
+    def test_whole_column_has_the_grouped_storage(self, storage, func, column):
+        # eager reduces to a scalar, so its column is a NumPy one whatever
+        # the storage; here a whole-column aggregate is stored as a grouped
+        # one (the width may differ: a whole int8 sum is 64 bits wide)
+        df = _frame(storage)
+        expr = getattr(col(column), func)().alias("o")
+        whole = _outcome(lambda: df.lazy().select(expr).collect())
+        grouped = _outcome(lambda: df.lazy().group_by("g").agg(expr).collect())
+        if isinstance(whole, Exception) or isinstance(grouped, Exception):
+            return
+        assert _storage(whole["o"].dtype) == _storage(grouped["o"].dtype)
 
     @pytest.mark.parametrize("storage", STORAGES)
     @pytest.mark.parametrize("func", ["std", "var"])
@@ -173,11 +238,24 @@ class TestAggregates:
     @pytest.mark.parametrize("column", ["i", "f", "i8", "f4", "d", "td"])
     def test_quantile(self, storage, column):
         df = _frame(storage)
-        value = df[column].quantile(0.3)
+        # the list form keeps the column's storage, as the lazy result does
+        value = df[column].quantile([0.3])
+        expected = value.take([0] * len(df)).reset_index(drop=True)
         check(
             df.lazy().select(col(column).quantile(0.3).alias("o")),
-            pd.DataFrame({"o": [value] * len(df)}),
+            expected.rename("o").to_frame(),
         )
+
+    @pytest.mark.parametrize("mode", list(MODES))
+    @pytest.mark.parametrize("func", ["std", "var", "median"])
+    def test_arrow_bool_statistics_are_the_masked_ones(self, func, mode):
+        # eager raises for bool[pyarrow] and computes for boolean
+        values = pd.Series([True, False, None, True, True], dtype="boolean")
+        df = pd.DataFrame({"b": values.astype("bool[pyarrow]")})
+        out = df.lazy().select(getattr(col("b"), func)().alias("o"))
+        result = out.collect(**MODES[mode])["o"]
+        assert result.dtype == "double[pyarrow]"
+        assert result.tolist() == [getattr(values, func)()] * 5
 
     @pytest.mark.parametrize("mode", list(MODES))
     def test_n_unique_does_not_count_missing(self, mode):
@@ -318,16 +396,6 @@ ELEMENTWISE = {
     ),
 }
 
-# eager pandas itself has no such operation on the column, or raises a
-# different error class than the kernels do
-_NO_EAGER_OPERATION = {
-    ("cum_sum", "arrow", "b"),
-    ("cum_min", "arrow", "b"),
-    ("cum_max", "arrow", "b"),
-    ("cum_prod", "arrow", "b"),
-    ("cum_mean", "arrow", "b"),
-}
-
 
 def _elementwise_cases():
     for name, (_, _, columns) in ELEMENTWISE.items():
@@ -347,12 +415,11 @@ class TestElementwise:
         df = _frame(storage)
         expected = None
         if eager is not None:
-            expected = _outcome(lambda: eager(df[column]).rename("o").to_frame())
-        check(
-            df.lazy().select(lazy_expr(column).alias("o")),
-            expected,
-            plan=(name, storage, column) not in _NO_EAGER_OPERATION,
-        )
+            expected = _bool_arrow_reference(name, df[column], eager)
+            if expected is None:
+                expected = _outcome(lambda: eager(df[column]).rename("o").to_frame())
+            expected = _as_lazy_types(name, df[column].dtype, expected)
+        check(df.lazy().select(lazy_expr(column).alias("o")), expected)
 
     @pytest.mark.parametrize("storage", STORAGES)
     def test_cum_mean_skips_missing_rows(self, storage):
@@ -743,6 +810,41 @@ _UNCHECKED = {("mul-span", "arrow", "n")}
 _TESTS = ("eq", "lt", "between", "isin", "str_contains", "invert")
 
 
+def _column_kind(dtype):
+    """The OPERANDS kind a column's values are."""
+    types = pd.api.types
+    if types.is_bool_dtype(dtype):
+        return "bool"
+    if types.is_integer_dtype(dtype):
+        return "int"
+    if types.is_float_dtype(dtype):
+        return "float"
+    if types.is_datetime64_any_dtype(dtype):
+        return "stamp"
+    if types.is_timedelta64_dtype(dtype) or getattr(dtype, "kind", "") == "m":
+        return "span"
+    return "str"
+
+
+def _fill_reference(name, series, eager):
+    """What ``fill_null`` with a scalar gives: the filled column when the
+    value is of the column's kind (a float column also takes an integer, an
+    integer column a float without a fraction), ``TypeError`` otherwise.
+    Eager decides by storage and by whether a row is missing
+    (lazy_dev/docs/EAGER_DIFFERENCES.md)."""
+    kind = name.split("-")[1]
+    column = _column_kind(series.dtype)
+    value = OPERANDS[kind]
+    fits = (
+        column == kind
+        or (column == "float" and kind == "int")
+        or (column == "int" and kind == "float" and float(value).is_integer())
+    )
+    if not fits:
+        return TypeError(f"{column} column, {kind} value")
+    return _outcome(lambda: eager(series).rename("o").to_frame())
+
+
 def _same_refusal(got, expected):
     """Both raise, with one error class a kind of the other."""
     return isinstance(got, Exception) and (
@@ -752,9 +854,10 @@ def _same_refusal(got, expected):
 
 class TestOperandKinds:
     """A call on operands its kernel is not written for (a timedelta
-    compared with a number, a string function on integers, a fill value of
-    another type, a rolling window of no rows) does what eager pandas does:
-    the same values, or an error of the same class."""
+    compared with a number, a string function on integers, a rolling
+    window of no rows) does what eager pandas does: the same values, or an
+    error of the same class. A fill value of another kind is refused on
+    every storage (``_fill_reference``)."""
 
     @pytest.mark.parametrize("storage", STORAGES)
     @pytest.mark.parametrize("name", list(OPERAND_CALLS))
@@ -764,7 +867,15 @@ class TestOperandKinds:
         for column in INVALID_COLUMNS:
             if (name, storage, column) in _UNCHECKED:
                 continue
-            expected = _outcome(lambda c=column: eager(df[c]).rename("o").to_frame())
+            if name.startswith("fill_null-") and name != "fill_null-list":
+                expected = _fill_reference(name, df[column], eager)
+            elif _bool_arrow_reference(name, df[column], eager) is not None:
+                expected = _bool_arrow_reference(name, df[column], eager)
+            else:
+                expected = _outcome(
+                    lambda c=column: eager(df[c]).rename("o").to_frame()
+                )
+            expected = _as_lazy_types(name, df[column].dtype, expected)
             lf = df.lazy().select(lazy_expr(column).alias("o"))
             for mode, kw in MODES.items():
                 got = _outcome(lambda kw=kw: lf.collect(**kw))

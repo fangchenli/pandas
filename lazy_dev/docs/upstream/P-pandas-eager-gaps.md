@@ -167,13 +167,16 @@ against the current pandas implementation before it is a candidate.
 
 ## Engine status for each item
 
+The rules the engine follows where it does not mirror eager are in
+[../EAGER_DIFFERENCES.md](../EAGER_DIFFERENCES.md).
+
 | Id | What the lazy engine does today |
 |---|---|
-| P2 | Mirrors eager: raises on `bool[pyarrow]` (both evaluators). Should compute once pandas does, or sooner by maintainer's call |
-| P3 | Grouped: computes (pandas groupby). Whole column: raises, as eager |
-| P4 | Mirrors eager's NumPy `bool` for durations |
-| P5 | Mirrors eager (float32 for int8 / int16) |
-| P6 | Mirrors eager (object column for NumPy and `str`, error for masked and Arrow) |
+| P2 | Does **not** mirror: computes as the masked `boolean` column does (`int64[pyarrow]` sums and products, `bool[pyarrow]` extremes) |
+| P3 | Does **not** mirror: the whole-column form computes too (`double[pyarrow]`) |
+| P4 | Does **not** mirror: `bool[pyarrow]` for durations, grouped and whole column |
+| P5 | Does **not** mirror: float64 for every integer width; a NumPy bool column gives masked `boolean` |
+| P6 | Does **not** mirror: `TypeError` on every storage, whatever the data |
 | P7 | Does **not** mirror: an object key stays object |
 | P8 | Mirrors eager |
 | P9 | Mirrors eager |

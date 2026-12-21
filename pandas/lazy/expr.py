@@ -331,6 +331,16 @@ class Expr:
         Expr
             Expression with nulls filled.
 
+        Raises
+        ------
+        TypeError
+            At collection, when a scalar ``value`` is of another kind than
+            the column (text into numbers, a number into text). The column
+            keeps its type on every storage; eager ``fillna`` turns a NumPy
+            column into an object one instead. A float column takes an
+            integer, an integer column a float without a fraction, and an
+            object column anything.
+
         Examples
         --------
         >>> col("a").fill_null(0)

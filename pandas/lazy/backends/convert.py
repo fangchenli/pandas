@@ -444,16 +444,55 @@ def _wrap_declared(arr: ArrayLike, dtype: LazyDtype) -> Any:
     return None
 
 
+def scalar_column(value: Any, length: int, dtype: LazyDtype | None) -> Any:
+    """A scalar repeated over ``length`` rows as a column of the planned
+    masked or Arrow dtype; None when the plan has a NumPy dtype, ``str`` or
+    none, or the value does not fit it.
+
+    A whole-column aggregate keeps its column's storage: a reduction hands
+    back a Python or NumPy scalar, which alone would make a NumPy column.
+    """
+    if dtype is None:
+        return None
+    import pandas as pd
+
+    plain = dtype.arrow_type is None and dtype.na_semantics != "na"
+    if dtype.pandas_dtype is not None or plain:
+        return None
+    if dtype.is_string() and str(dtype.to_pandas_dtype()) == "str":
+        return None
+
+    if isinstance(value, pa.Scalar):
+        value = value.as_py()
+    try:
+        one = pd.array([value], dtype=dtype.to_pandas_dtype())
+    except (TypeError, ValueError, OverflowError, pa.ArrowInvalid):
+        return None
+    return one.take(np.zeros(length, dtype=np.intp))
+
+
 def broadcast_scalar(value: Any, length: int, dtype: LazyDtype | None = None) -> Any:
     """A scalar result (a whole-column aggregate) repeated over ``length``
     rows.
 
-    Eager broadcasts the NumPy scalar, keeping its dtype (an ``int8`` min,
-    a ``float32`` sum); a kernel may hand back a Python scalar, so the
-    declared NumPy dtype is used when there is one.
+    The column has the planned dtype: Arrow for an Arrow plan (the output
+    contract makes a masked column of it for a masked one), the declared
+    NumPy dtype otherwise (an ``int8`` min, a ``float32`` sum; a kernel may
+    hand back a Python scalar).
     """
     if isinstance(value, pa.Scalar):
         value = value.as_py()
+    if (
+        dtype is not None
+        and dtype.arrow_type is not None
+        and not (dtype.is_string() and str(dtype.to_pandas_dtype()) == "str")
+    ):
+        # a whole-column aggregate keeps its column's storage (the output
+        # contract turns the Arrow array into the planned dtype)
+        try:
+            return pa.repeat(pa.scalar(value, type=dtype.arrow_type), length)
+        except (TypeError, ValueError, OverflowError, pa.ArrowInvalid):
+            pass
     if dtype is not None and dtype.arrow_type is not None:
         # an Arrow kernel's datetime/duration scalar is a Python object;
         # eager broadcasts a Timestamp/Timedelta into a datetime64 column
@@ -1068,13 +1107,16 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
         return arr.astype(np.float32)
     if (
         isinstance(arr, np.ndarray)
-        and arr.dtype.kind in "iu"
         and dt is not None
         and dt.arrow_type is not None
-        and pa.types.is_integer(dt.arrow_type)
+        and (
+            (arr.dtype.kind in "iu" and pa.types.is_integer(dt.arrow_type))
+            or (arr.dtype.kind == "b" and pa.types.is_boolean(dt.arrow_type))
+        )
     ):
-        # counts computed in NumPy for a column the plan types as Arrow
-        # (a window count over an Arrow string column)
+        # counts or truth values computed in NumPy for a column the plan
+        # types as Arrow (a window count over an Arrow string column, any /
+        # all of an Arrow duration)
         return pd.arrays.ArrowExtensionArray(pa.array(arr, type=dt.arrow_type))
     # Other NumPy numeric/bool/float pass through unchanged: float nulls
     # stay np.nan (matching eager). Masked dtypes were restored at the top.

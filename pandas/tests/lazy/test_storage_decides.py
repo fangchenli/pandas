@@ -11,6 +11,8 @@ The conftest gate already fails any lazy test that converts data; these tests
 pin the user-visible contracts and the ledger itself.
 """
 
+import warnings
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -738,15 +740,18 @@ class TestShiftAndArithmeticDtypes:
         tm.assert_frame_equal(physical, eager)
         assert bool(ledger.fallbacks) == fallback
 
-    def test_object_arithmetic_stays_object(self):
+    def test_lagged_bool_arithmetic_is_typed(self):
+        # a lagged NumPy bool column is a masked boolean (eager: an object
+        # column of bools and NaN), so arithmetic on it has a type
         df = pd.DataFrame({"x": [True, False, True]})
         q = df.lazy().select((col("x").lag(1) * 2).alias("r"))
-        assert q.schema["r"].numpy_dtype == np.dtype(object)
-        with tm.assert_produces_warning(
-            LazyFallbackWarning, match="by eager pandas", check_stacklevel=False
-        ):
+        expected = pd.DataFrame({"r": pd.array([None, 2, 0], dtype="Int64")})
+        assert str(q.schema["r"].to_pandas_dtype()) == "Int64"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", LazyFallbackWarning)
             physical, eager, _ = _collect_both(q)
-        tm.assert_frame_equal(physical, eager)
+        tm.assert_frame_equal(physical, expected)
+        tm.assert_frame_equal(eager, expected)
 
 
 class TestStrictMode:

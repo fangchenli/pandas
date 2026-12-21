@@ -1234,6 +1234,9 @@ class LazyDataFrame:
         from pandas import (
             Series,
         )
+        from pandas._libs import lib
+
+        from pandas.lazy.backends.convert import scalar_column
         from pandas.lazy.eval import Evaluator
 
         # Apply optimization if requested
@@ -1255,6 +1258,7 @@ class LazyDataFrame:
             elif isinstance(plan, Project):
                 input_df = evaluate(plan.input)
                 evaluator = Evaluator(input_df)
+                fields = plan.resolve_schema().fields
                 result = {}
                 for expr in plan.exprs:
                     name = extract_output_name(expr)
@@ -1266,6 +1270,10 @@ class LazyDataFrame:
                         # input index so DataFrame construction does not
                         # misalign rows (e.g. row_index on non-RangeIndex).
                         value = value.set_axis(input_df.index)
+                    elif lib.is_scalar(value):
+                        # a whole-column aggregate keeps its column's storage
+                        column = scalar_column(value, len(input_df), fields.get(name))
+                        value = value if column is None else column
                     result[name] = value
                 # Pass the input index explicitly so all-scalar projections
                 # broadcast to the input length instead of raising.
@@ -2180,6 +2188,14 @@ def _evaluate_aggregate(
 
     # Perform the aggregation with named output columns
     aggregated = grouped.agg(**named_agg)
+    for name, field in plan.resolve_schema().fields.items():
+        # any / all of an Arrow duration: pandas hands back a NumPy bool
+        if (
+            name in named_agg
+            and field.arrow_type is not None
+            and aggregated[name].dtype == bool
+        ):
+            aggregated[name] = aggregated[name].astype(field.to_pandas_dtype())
 
     if preserve_index:
         # Group keys become the index (pandas-style, matches physical planner)

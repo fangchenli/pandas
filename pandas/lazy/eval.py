@@ -58,6 +58,8 @@ def _convert_series_to_nullable(series: Series, original_dtype: Any = None) -> A
 
     # Determine the appropriate nullable dtype
     if original_dtype is not None:
+        if original_dtype == np.dtype(bool):
+            return pd.array(series, dtype=pd.BooleanDtype())
         # Use the original dtype to pick the right nullable variant
         if original_dtype.kind == "i":  # signed integer
             # Map to appropriate nullable int dtype
@@ -310,6 +312,9 @@ class Evaluator:
             # the group's values so far that are not missing
             keys = [self._df[c] if isinstance(c, str) else c for c in partition_cols]
             seen = col_series.notna().groupby(keys, sort=False).cumsum()
+            values = _arrow_bool_as_int(col_series)
+            if values is not col_series:
+                return values.groupby(keys, sort=False).cumsum() / seen
             return column_groups().cumsum() / seen
         raise NotImplementedError(f"Window function not supported: {func_name}")
 
@@ -322,9 +327,8 @@ class Evaluator:
         ):
             # fill_value is a column: take it where the series is missing
             return series.where(pd.notna(series), fill_value)
-        else:
-            # fill_value is a scalar
-            return series.fillna(fill_value)
+        _check_fill_value(series, fill_value)
+        return series.fillna(fill_value)
 
     def _evaluate_coalesce(self, args: list[Any]) -> Any:
         """Evaluate coalesce operation - return first non-null value."""
@@ -352,6 +356,34 @@ class Evaluator:
                 result = result.fillna(arg)
 
         return result
+
+
+def _check_fill_value(series: Any, value: Any) -> None:
+    """Refuse a scalar fill value of another kind than the column.
+
+    Eager decides this by storage and by the data: a NumPy or ``str``
+    column with a missing value becomes an object column, one without is
+    returned as it is, and a masked or Arrow column raises. Here the
+    column keeps its type or the call raises ``TypeError``, whatever the
+    storage and the data. A float column takes an integer, an integer
+    column a float without a fraction, and an object column anything.
+    """
+    from pandas.lazy.backends import domain
+    from pandas.lazy.type_inference import _kind
+    from pandas.lazy.types import LazyDtype
+
+    dtype = getattr(series, "dtype", None)
+    if dtype is None:
+        return
+    column = _kind(LazyDtype.from_pandas_dtype(dtype))
+    kind = domain.kind_of(value)
+    if column == domain.OTHER or domain._fill_in_domain(column, kind):
+        return
+    if column == domain.INT and kind == domain.FLOAT and float(value).is_integer():
+        return
+    raise TypeError(
+        f"fill_null: a {column} column cannot be filled with the {kind} value {value!r}"
+    )
 
 
 def _call_is_null(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -456,14 +488,37 @@ def _call_str_rsplit(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return args[0].str.rsplit(pattern, n=n)
 
 
+def _arrow_bool_as_int(values: Any) -> Any:
+    """A ``bool[pyarrow]`` column as ``int64[pyarrow]``; anything else as
+    it is.
+
+    Eager has no cumulative function, deviation or median for
+    ``bool[pyarrow]`` (it raises), while a NumPy or masked boolean column
+    counts as 0 / 1 there. Here the Arrow one does too.
+    """
+    import pyarrow as pa
+
+    arrow = getattr(getattr(values, "dtype", None), "pyarrow_dtype", None)
+    if arrow is not None and pa.types.is_boolean(arrow):
+        return values.astype("int64[pyarrow]")
+    return values
+
+
+def _arrow_bool_extreme(values: Any, func: str) -> Any:
+    """cum_min / cum_max: a ``bool[pyarrow]`` column stays one."""
+    as_int = _arrow_bool_as_int(values)
+    result = getattr(as_int, func)()
+    return result if as_int is values else result.astype(values.dtype)
+
+
 def _call_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
-    return args[0].std(ddof=ddof)
+    return _arrow_bool_as_int(args[0]).std(ddof=ddof)
 
 
 def _call_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
-    return args[0].var(ddof=ddof)
+    return _arrow_bool_as_int(args[0]).var(ddof=ddof)
 
 
 def _call_ffill(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -528,6 +583,15 @@ def _call_shift(ev: Evaluator, node: Call, args: list[Any]) -> Any:
         result = args[0].shift(periods, fill_value=fill_value)
     else:
         result = args[0].shift(periods)
+    return _typed_missing(result, args[0])
+
+
+def _typed_missing(result: Any, source: Any) -> Any:
+    """A shifted or differenced NumPy bool column as a masked ``boolean``
+    column: the rows without a neighbour are missing, and eager's answer,
+    an object column of bools and NaN, has no type to plan with."""
+    if getattr(source, "dtype", None) == np.dtype(bool) and result.dtype == object:
+        return result.astype("boolean")
     return result
 
 
@@ -537,8 +601,12 @@ def _call_clip(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 
 
 def _call_diff(ev: Evaluator, node: Call, args: list[Any]) -> Any:
-    # Parity with the physical evaluator (was eager-unimplemented).
-    return args[0].diff(node.kwargs.get("periods", 1))
+    result = args[0].diff(node.kwargs.get("periods", 1))
+    source = getattr(args[0], "dtype", None)
+    if source in (np.dtype("int8"), np.dtype("int16")):
+        # float64, as for every other integer width (eager: float32)
+        return result.astype(np.float64)
+    return _typed_missing(result, args[0])
 
 
 def _call_pct_change(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -569,7 +637,7 @@ def _call_quantile(ev: Evaluator, node: Call, args: list[Any]) -> Any:
 
 
 def _call_cum_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
-    return _cumulative_mean(args[0])
+    return _cumulative_mean(_arrow_bool_as_int(args[0]))
 
 
 def _call_rolling_sum(ev: Evaluator, node: Call, args: list[Any]) -> Any:
@@ -767,7 +835,7 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "var": _call_var,
     "first": lambda ev, node, args: _first_valid(args[0]),
     "last": lambda ev, node, args: _first_valid(args[0], last=True),
-    "median": lambda ev, node, args: args[0].median(),
+    "median": lambda ev, node, args: _arrow_bool_as_int(args[0]).median(),
     "any": lambda ev, node, args: args[0].any(),
     "all": lambda ev, node, args: args[0].all(),
     "product": lambda ev, node, args: args[0].prod(),
@@ -815,11 +883,11 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "clip": _call_clip,
     "diff": _call_diff,
     "pct_change": _call_pct_change,
-    "cum_sum": lambda ev, node, args: args[0].cumsum(),
-    "cum_min": lambda ev, node, args: args[0].cummin(),
-    "cum_max": lambda ev, node, args: args[0].cummax(),
+    "cum_sum": lambda ev, node, args: _arrow_bool_as_int(args[0]).cumsum(),
+    "cum_min": lambda ev, node, args: _arrow_bool_extreme(args[0], "cummin"),
+    "cum_max": lambda ev, node, args: _arrow_bool_extreme(args[0], "cummax"),
     "cum_mean": _call_cum_mean,
-    "cum_prod": lambda ev, node, args: args[0].cumprod(),
+    "cum_prod": lambda ev, node, args: _arrow_bool_as_int(args[0]).cumprod(),
     # Rolling window operations - convert to nullable dtype if NaN introduced
     # Operations that preserve dtype: sum, min, max
     # Operations that produce floats: mean, std, var, median
