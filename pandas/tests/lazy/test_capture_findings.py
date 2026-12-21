@@ -434,3 +434,28 @@ def test_string_view_parquet(tmp_path, mode):
         ),
     ):
         _same(build(lz.scan(str(path))).collect(**mode), expected)
+
+
+# -- concat whose first input is an empty join ---------------------------------
+
+
+@pytest.mark.parametrize("empty_first", [True, False])
+def test_literal_over_concat_with_an_empty_join(empty_first, mode):
+    from pandas.lazy import (
+        concat,
+        lit,
+    )
+
+    left = pd.DataFrame({"k": [1, 2, 3]})
+    right = pd.DataFrame({"q": [1, 2, 2, 5], "e": [1, 2, 3, 4]})
+
+    def joined(some, i):
+        rows = some.lazy().join(right[: len(some)].lazy(), left_on="k", right_on="q")
+        return rows.select("k", "e", lit(i).alias("i"))
+
+    parts = [joined(left[:0], 0), joined(left, 1)]
+    if not empty_first:
+        parts.reverse()
+    query = concat(parts).select("k", "i", lit(7).alias("p"))
+    expected = pd.DataFrame({"k": [1, 2, 2], "i": [1, 1, 1], "p": [7, 7, 7]})
+    _same(query.collect(**mode), expected)
