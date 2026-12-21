@@ -19,7 +19,10 @@ import numpy as np
 
 from pandas._libs import lib
 from pandas.lazy.backends.asof import asof_join_in_pandas
-from pandas.lazy.backends.convert import scalar_column
+from pandas.lazy.backends.convert import (
+    needs_room_for_missing,
+    scalar_column,
+)
 from pandas.lazy.backends.grouped import (
     NamedAggregates,
     Quantiles,
@@ -596,6 +599,14 @@ def _evaluate_join(
         result = left_df.merge(right_df, how="cross", suffixes=plan.suffix)
     else:
         raise ValueError("Invalid join parameters")
+
+    if plan.how in ("left", "right", "outer"):
+        fields = plan.resolve_schema().fields
+        for name in result.columns:
+            if name in fields and needs_room_for_missing(
+                result[name].dtype, fields[name]
+            ):
+                result[name] = result[name].astype(fields[name].to_pandas_dtype())
 
     if preserve_index:
         from pandas import (

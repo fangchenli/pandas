@@ -17,6 +17,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
+from pandas.tests.lazy.test_evaluators_agree import room_for_missing
 
 N = 40
 
@@ -228,6 +229,8 @@ class TestStorageMatrix:
         df = _frame(kind)
         right = df[["k", "i"]].drop_duplicates("k").rename(columns={"i": "ri"})
         eager = df.merge(right, on="k", how=how)
+        if how == "left":
+            eager = room_for_missing(eager, ["ri"])
         q = df.lazy().join(right.lazy(), on="k", how=how)
         got = q.collect(use_physical_planner=True)
         # join output order is not part of the contract: compare as sets

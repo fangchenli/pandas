@@ -15,6 +15,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
+from pandas.tests.lazy.test_evaluators_agree import room_for_missing
 
 
 @pytest.fixture
@@ -893,6 +894,7 @@ class TestLeftJoinKernel:
         finally:
             join_mod.PhysicalHashJoin._try_cython_left_join = orig
         expected = left.merge(right, how="left", **kw)
+        expected = room_for_missing(expected, expected.columns[len(left.columns) :])
         tm.assert_frame_equal(result, expected)
         return calls
 
@@ -915,7 +917,7 @@ class TestLeftJoinKernel:
         calls = self._check(left, right, left_on="k", right_on="rk")
         assert calls == [True]
 
-    def test_every_row_matched_keeps_int(self, rng):
+    def test_every_row_matched(self, rng):
         left = pd.DataFrame({"k": np.arange(100)})
         right = pd.DataFrame({"k": np.repeat(np.arange(100), 3), "v": np.arange(300)})
         calls = self._check(left, right, on="k")
@@ -963,6 +965,8 @@ class TestSharedPayloadNames:
     def test_matches_merge_on_the_kernel(self, frames, how, keys, suffix, monkeypatch):
         left, right = frames
         expected = left.merge(right, how=how, suffixes=suffix, **keys)
+        if how == "left":
+            expected = room_for_missing(expected, expected.columns[len(left.columns) :])
 
         def no_merge(*args, **kwargs):
             raise AssertionError("pd.merge was called")

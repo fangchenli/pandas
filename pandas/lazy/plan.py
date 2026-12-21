@@ -1144,9 +1144,9 @@ class Join(LogicalPlan):
         for name in left_names:
             dtype = left_schema[name]
             if name in merged_keys:
-                # Collapsed key: only a full outer join can leave it unmatched.
-                if self.how == "outer":
-                    dtype = dtype.after_introducing_nulls()
+                # a collapsed key holds the key of whichever side has the
+                # row: no join leaves it missing
+                pass
             elif left_becomes_nullable:
                 dtype = dtype.after_introducing_nulls()
             _add(name + self.suffix[0] if name in overlap else name, dtype)

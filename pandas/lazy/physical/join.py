@@ -29,6 +29,7 @@ from pandas.lazy.backends.convert import (
     record_fallback,
     selection_to_arrow,
     selection_to_numpy,
+    with_room_for_missing,
 )
 from pandas.lazy.backends.numpy.join import (
     _BAIL,
@@ -801,7 +802,15 @@ class PhysicalHashJoin(PhysicalPlan):
         # engine does not stream join inputs), so we do it once up front and
         # then choose the join strategy from the actual materialized sizes.
         left_arrays, right_arrays = self._execute_sides_parallel(context)
-        return self._join_arrays(context, left_arrays, right_arrays)
+        result = self._join_arrays(context, left_arrays, right_arrays)
+        if self.how in ("left", "right", "outer"):
+            fields = self.schema.fields
+            for name, arr in list(dict.items(result)):
+                if isinstance(arr, np.ndarray):
+                    widened = with_room_for_missing(arr, fields.get(name))
+                    if widened is not arr:
+                        dict.__setitem__(result, name, widened)
+        return result
 
     def _join_arrays(
         self,

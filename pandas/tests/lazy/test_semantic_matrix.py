@@ -33,6 +33,7 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
 from pandas.tests.lazy.test_differential import CONFIGS as _DIFF_CONFIGS
+from pandas.tests.lazy.test_evaluators_agree import room_for_missing
 
 pa = pytest.importorskip("pyarrow")
 
@@ -852,6 +853,7 @@ def _():
         lambda f, d, d2: (
             f[["rid", "gi"]]
             .merge(d[["k", "name"]], left_on="gi", right_on="k", how="left")
+            .pipe(room_for_missing, ["k"])
             .head(17)
         ),
     )

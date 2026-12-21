@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     import pandas as pd
+    from pandas._typing import DtypeObj
     from pandas.api.extensions import ExtensionArray, ExtensionDtype
     from pandas.lazy.backends.types import (
         ArrayDict,
@@ -638,6 +639,38 @@ def get_array_backend(arr: ArrayLike) -> Literal["arrow", "numpy"]:
 # =============================================================================
 # Array Extraction
 # =============================================================================
+
+
+def needs_room_for_missing(actual: DtypeObj, dtype: LazyDtype) -> bool:
+    """Whether a column on the side of a join that can come up empty is
+    not in its planned type yet (``LazyDtype.after_introducing_nulls``).
+
+    The join kernels and ``pandas.merge`` leave a NumPy integer or bool
+    column as it is when every row found a match and widen it when one did
+    not. The plan cannot know which, so the column is always the widened
+    one: float64 for integers, masked ``boolean`` for bools.
+    """
+    if not isinstance(actual, np.dtype):
+        return False
+    planned = dtype.to_pandas_dtype()
+    if actual.kind in "iu":
+        return planned == np.float64
+    return actual.kind in "bO" and str(planned) == "boolean"
+
+
+def with_room_for_missing(arr: ArrayLike, dtype: LazyDtype | None) -> ArrayLike:
+    """``arr`` in its planned type when ``needs_room_for_missing``."""
+    if (
+        dtype is None
+        or not isinstance(arr, np.ndarray)
+        or not needs_room_for_missing(arr.dtype, dtype)
+    ):
+        return arr
+    if arr.dtype.kind in "iu":
+        return arr.astype(np.float64)
+    from pandas import Series
+
+    return extract_array(Series(arr, copy=False).astype("boolean"))
 
 
 def extract_array(obj: Any) -> ArrayLike:

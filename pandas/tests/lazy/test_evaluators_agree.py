@@ -151,6 +151,26 @@ def _assert_same(got, expected, label):
     tm.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True))
 
 
+def room_for_missing(frame, columns):
+    """An eager join's result with ``columns`` (those of the side that can
+    come up empty) typed as lazy types them: a NumPy integer column is
+    float64 and a NumPy bool one masked ``boolean`` whether or not a row
+    went unmatched. Eager decides from the data
+    (lazy_dev/docs/EAGER_DIFFERENCES.md)."""
+    casts = {}
+    for name in columns:
+        dtype = frame[name].dtype
+        if not isinstance(dtype, np.dtype):
+            continue
+        if dtype.kind in "iu":
+            casts[name] = "float64"
+        elif dtype.kind == "b" or (
+            dtype.kind == "O" and frame[name].dropna().map(type).eq(bool).all()
+        ):
+            casts[name] = "boolean"
+    return frame.astype(casts)
+
+
 def check(lazy_frame, expected=None, plan=True):
     """Every mode gives ``expected`` (the default evaluator's result when
     None), and the plan names the result's dtypes."""

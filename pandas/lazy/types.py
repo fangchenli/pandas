@@ -299,10 +299,11 @@ class LazyDtype:
 
         Used for the null-adding side of an outer join and for positional
         shifts/diffs. NumPy int/unsigned arrays cannot hold NaN, so pandas
-        widens them to ``float64`` (and bool to object); masked, float, and
-        Arrow dtypes already carry nulls in place and only gain the nullable
-        flag. Keeping this faithful both blocks the ``col - col -> 0`` rewrite
-        and lets the output dtype contract match eager.
+        widens them to ``float64``; a NumPy bool becomes a masked ``boolean``
+        (eager: object); masked, float, and Arrow dtypes already carry nulls
+        in place and only gain the nullable flag. Keeping this faithful both
+        blocks the ``col - col -> 0`` rewrite and lets the output dtype
+        contract match eager.
         """
         subtype = getattr(self.pandas_dtype, "subtype", None)
         if subtype is not None and np.dtype(subtype).kind in "iu":
@@ -320,7 +321,9 @@ class LazyDtype:
             if kind in ("i", "u"):
                 return LazyDtype("numeric", np.dtype("float64"), None, True)
             if kind == "b":
-                return LazyDtype("object", np.dtype("object"), None, True)
+                # eager makes it an object column of True / False / NaN;
+                # a masked boolean holds the same without boxing a value
+                return LazyDtype("boolean", np.dtype("bool"), None, True, "na")
         return self.as_nullable()
 
     @property

@@ -144,7 +144,7 @@ def test_types_do_not_depend_on_matches():
     assert eager["w"].dtype == "int64"
     expected = _check(left.lazy().join_asof(right, on="t"), eager)
     assert expected["w"].dtype == "float64"
-    assert expected["flag"].dtype == object
+    assert expected["flag"].dtype == "boolean"
 
 
 def test_inside_a_larger_query(storage):
