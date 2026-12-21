@@ -148,8 +148,12 @@ class PhysicalPlanner:
     def __init__(
         self,
         preferred_backend: Literal["auto", "arrow", "numpy"] = "auto",
+        keys_as_columns: frozenset[int] = frozenset(),
     ) -> None:
         self.preferred_backend = preferred_backend
+        # ids of the logical Aggregate nodes whose keys stay columns when the
+        # index is preserved (pandas/lazy/index_keys.py)
+        self.keys_as_columns = keys_as_columns
 
     def _materialize_for_breaker(
         self,
@@ -695,6 +699,7 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
             dependent_keys=dependent,
             fd_guards=guards,
+            keys_as_columns=id(node) in self.keys_as_columns,
         )
         source = node.input
         if (

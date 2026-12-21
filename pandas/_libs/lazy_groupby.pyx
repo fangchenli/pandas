@@ -735,6 +735,44 @@ def factorize_part_i8(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def merge_ranks(
+    const int64_t[::1] rows,
+    const int64_t[::1] bounds,
+    int64_t[::1] ranks,
+):
+    """Rank every entry of several increasing runs of distinct rows among
+    all of them: run ``p`` is ``rows[bounds[p]:bounds[p + 1]]``, and
+    ``ranks[j]`` becomes the number of entries of all runs smaller than
+    ``rows[j]``. One merge pass over the runs (a few, one per thread)."""
+    cdef:
+        Py_ssize_t n_runs = bounds.shape[0] - 1, p, best, total, r
+        int64_t value, best_value
+        int64_t* at
+    if n_runs < 1 or ranks.shape[0] < rows.shape[0]:
+        raise ValueError("bounds do not fit the rows")
+    total = bounds[n_runs]
+    at = <int64_t*>malloc(n_runs * sizeof(int64_t))
+    if at == NULL:
+        raise MemoryError
+    with nogil:
+        for p in range(n_runs):
+            at[p] = bounds[p]
+        for r in range(total):
+            best = -1
+            best_value = 0
+            for p in range(n_runs):
+                if at[p] < bounds[p + 1]:
+                    value = rows[at[p]]
+                    if best < 0 or value < best_value:
+                        best = p
+                        best_value = value
+            ranks[at[best]] = r
+            at[best] += 1
+    free(at)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def remap_part_i8(
     const int64_t[::1] keys,
     Py_ssize_t part,
@@ -826,6 +864,76 @@ def pairs_nunique_part(
         raise MemoryError
     if bad:
         raise IndexError("group or value code out of range")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def pairs_nunique_raw_part(
+    const int64_t[::1] gid,
+    const int64_t[::1] vals,
+    const uint8_t[::1] keep,
+    Py_ssize_t part,
+    Py_ssize_t n_parts,
+    int64_t[::1] out,
+):
+    """Distinct raw 64-bit ``vals`` per group, for the (group, value) pairs
+    of one part: a pair belongs to part ``hash(pair) * n_parts >> 32``, so
+    every pair is counted by exactly one of the ``n_parts`` calls, and the
+    parts stay even however the rows spread over the groups. Each call adds
+    to its own ``out`` (zeros on entry); the caller sums them. ``keep`` (or
+    None) masks rows out. No value codes are needed: the part's pairs go
+    into an open-addressing set of both words, a slot free while its group
+    word is -1."""
+    cdef Py_ssize_t i, n = gid.shape[0], owned = 0
+    cdef bint masked = keep is not None
+    cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
+    cdef uint64_t h, slot, cap = 16, mask
+    cdef int shift = 60
+    cdef int64_t g, v
+    cdef int64_t* table = NULL
+    cdef bint oom = False, bad = False
+    cdef Py_ssize_t n_groups = out.shape[0]
+    if vals.shape[0] != n or (masked and keep.shape[0] != n):
+        raise ValueError("columns must agree in length")
+    if n_parts < 1 or part < 0 or part >= n_parts:
+        raise ValueError("part outside the parts")
+    with nogil:
+        for i in range(n):
+            h = ((<uint64_t>gid[i] * GOLDEN) ^ (<uint64_t>vals[i] * GOLDEN2)) * GOLDEN
+            owned += <Py_ssize_t>(((h >> 32) * parts >> 32) == want)
+        while cap < 2 * <uint64_t>owned:
+            cap <<= 1
+            shift -= 1
+        mask = cap - 1
+        table = <int64_t*>malloc(2 * cap * sizeof(int64_t))
+        if table == NULL:
+            oom = True
+        else:
+            memset(table, 0xFF, 2 * cap * sizeof(int64_t))  # groups -1: free
+            for i in range(n):
+                g = gid[i]
+                v = vals[i]
+                h = ((<uint64_t>g * GOLDEN) ^ (<uint64_t>v * GOLDEN2)) * GOLDEN
+                if ((h >> 32) * parts >> 32) != want or (masked and not keep[i]):
+                    continue
+                if <uint64_t>g >= <uint64_t>n_groups:
+                    bad = True
+                    break
+                # low bits pick the slot (the high ones picked the part)
+                slot = (h * GOLDEN2) >> shift
+                while table[2 * slot] != -1 and (
+                    table[2 * slot] != g or table[2 * slot + 1] != v
+                ):
+                    slot = (slot + 1) & mask
+                if table[2 * slot] == -1:
+                    table[2 * slot] = g
+                    table[2 * slot + 1] = v
+                    out[g] += 1
+            free(table)
+    if oom:
+        raise MemoryError
+    if bad:
+        raise IndexError("group out of range")
 
 
 @cython.boundscheck(False)

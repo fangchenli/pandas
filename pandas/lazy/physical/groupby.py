@@ -878,6 +878,46 @@ def _arrow_value_codes(arr: PyArrowArray) -> tuple[np.ndarray, int] | None:
     return codes, len(encoded.chunk(encoded.num_chunks - 1).dictionary)
 
 
+def _grouped_nunique_wide(
+    gid: np.ndarray, valid: np.ndarray, v: np.ndarray, n_groups: int
+) -> np.ndarray | None:
+    """``_grouped_nunique`` for a wide-ranged 64-bit int column (user ids)
+    over scattered groups: the (group, value) pairs are counted in per-thread
+    sets of the raw values, without coding the values first (a factorize of
+    two million ids took as long as the counting). The threads split the
+    pairs by hash, so a group holding most rows does not load one thread.
+    None when not taken."""
+    nt = thread_count()
+    if (
+        v.dtype.kind not in "iu"
+        or v.dtype.itemsize != 8
+        or len(v) < _PARALLEL_NUNIQUE_MIN_ROWS
+        or nt <= 1
+        or on_engine_thread()
+        or n_groups * nt > len(v)
+        or gid.dtype != np.int64
+        or not gid.flags.c_contiguous
+        or _is_sorted(gid)
+    ):
+        return None
+    vmin, vmax = int(v.min()), int(v.max())
+    if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
+        return None  # value codes are an offset: _dense_value_codes
+    from pandas._libs.lazy_groupby import pairs_nunique_raw_part
+
+    vals = np.ascontiguousarray(v).view(np.int64)
+    mask = None if valid.all() else valid.view(np.uint8)
+    # one count array a part: the parts split the pairs, not the groups
+    outs = np.zeros((nt, n_groups), dtype=np.int64)
+    list(
+        groupby_pool().map(
+            lambda part: pairs_nunique_raw_part(gid, vals, mask, part, nt, outs[part]),
+            range(nt),
+        )
+    )
+    return outs.sum(axis=0)
+
+
 def _dense_value_codes(v: np.ndarray) -> tuple[np.ndarray, int]:
     """(int64 codes, -1 for missing; code space) for a NumPy column: offset
     codes for a small-range int column, else ``pd.factorize``."""
@@ -1071,6 +1111,7 @@ def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
     of first appearances before its own."""
     from pandas._libs.lazy_groupby import (
         factorize_part_i8,
+        merge_ranks,
         remap_part_i8,
     )
 
@@ -1079,17 +1120,22 @@ def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
     codes = np.empty(n, dtype=np.int64)
     pool = groupby_pool()
     firsts = list(pool.map(lambda p: factorize_part_i8(keys, p, nt, codes), range(nt)))
-    is_first = np.zeros(n, dtype=np.uint8)
-    for rows in firsts:
-        is_first[rows] = 1
-    rank = np.cumsum(is_first, dtype=np.int64)
-    rank -= 1
+    # a part's ranks over all parts: merge the parts' first rows (each in
+    # increasing order) instead of a cumulative sum over every row
+    bounds = np.zeros(nt + 1, dtype=np.int64)
+    np.cumsum([len(f) for f in firsts], out=bounds[1:])
+    merged = np.concatenate(firsts).astype(np.int64, copy=False)
+    ranks = np.empty(len(merged), dtype=np.int64)
+    merge_ranks(merged, bounds, ranks)
     list(
         pool.map(
-            lambda p: remap_part_i8(keys, p, nt, codes, rank[firsts[p]]), range(nt)
+            lambda p: remap_part_i8(
+                keys, p, nt, codes, ranks[bounds[p] : bounds[p + 1]]
+            ),
+            range(nt),
         )
     )
-    return codes, int(rank[-1]) + 1 if n else 0
+    return codes, len(merged)
 
 
 # Arrow's dictionary encode is one thread; long text keys (URLs, titles) are
@@ -1459,19 +1505,47 @@ def _reorder_selected(
         return None
     n = len(gid)
     shifted = gid + 1  # 0 = dropped
+    # how many groups the selected rows hold: a prefix holding as many
+    # holds the first row of each (one pass, instead of renumbering all
+    # rows for each prefix tried and checking what is left)
+    seen = np.zeros(n_groups + 1, dtype=bool)
+    seen[shifted] = True
+    present = int(np.count_nonzero(seen[1:]))
     for m in (4096, 1 << 18):
         prefix = gid[: min(m, n)]
         pos = np.flatnonzero(prefix >= 0)
         values, first = np.unique(prefix[pos], return_index=True)
+        k = len(values)
+        if k < present:
+            if m >= n:
+                break
+            continue
         first_rows = pos[first]
         order = np.argsort(first_rows, kind="stable")
-        k = len(values)
         remap = np.full(n_groups + 1, -1, dtype=np.int64)
         remap[values[order] + 1] = np.arange(k, dtype=np.int64)
-        out = remap[shifted]
-        if m >= n or not ((out < 0) & (shifted > 0)).any():
-            return out, k, first_rows[order]
+        return remap[shifted], k, first_rows[order]
     return None
+
+
+def _reorder_selected_in_order(
+    gid: np.ndarray, masked: np.ndarray, n_groups: int
+) -> tuple[np.ndarray, int, np.ndarray]:
+    """``_reorder_selected`` for codes ``gid`` that ascend with the rows
+    (run codes of a sorted key), ``masked`` being them with the dropped rows
+    set to -1: the selected rows' codes still ascend, so their order of
+    first appearance is the codes' order, and the groups left are renumbered
+    by rank. A group's row for its key values is where its run starts in
+    ``gid`` (any row of a group holds its keys)."""
+    shifted = masked + 1  # 0 = dropped
+    seen = np.zeros(n_groups + 1, dtype=bool)
+    seen[shifted] = True
+    seen[0] = False
+    rank = np.cumsum(seen, dtype=np.int64) - 1
+    rank[~seen] = -1
+    left = np.flatnonzero(seen[1:])
+    first_rows = np.searchsorted(gid, left, side="left").astype(np.int64, copy=False)
+    return rank[shifted], len(left), first_rows
 
 
 def _first_positions(idx: np.ndarray, nbins: int) -> np.ndarray:
@@ -2185,7 +2259,11 @@ def _coded_grouped_arrays(
     known_reps = None
     if selection is not None:
         masked = np.where(selection, gid, -1)
-        reordered = _reorder_selected(masked, n_groups)
+        reordered = (
+            _reorder_selected_in_order(gid, masked, n_groups)
+            if _is_sorted(gid)
+            else _reorder_selected(masked, n_groups)
+        )
         if reordered is None:
             # many groups: renumber over the selected rows with the general
             # first-appearance remap (reps follow below)
@@ -2237,8 +2315,10 @@ def _coded_grouped_arrays(
 
     nuniques: dict[str, np.ndarray] = {}
     for col, v in distinct.items():
-        vcodes, n_values = _dense_value_codes(v)
-        counted = _grouped_nunique(gid, valid, vcodes, n_values, n_groups)
+        counted = _grouped_nunique_wide(gid, valid, v, n_groups)
+        if counted is None:
+            vcodes, n_values = _dense_value_codes(v)
+            counted = _grouped_nunique(gid, valid, vcodes, n_values, n_groups)
         if counted is None:
             return None
         nuniques[col] = counted
@@ -2445,6 +2525,9 @@ class PhysicalHashAggregate(PhysicalPlan):
     # other keys and these are gathered at each group's first row, once the
     # ``fd_guards`` (source frame, column) pairs check out as unique.
     dependent_keys: tuple[str, ...] = ()
+    # Keep the group keys as columns even when the index is preserved:
+    # something above reads them (pandas/lazy/index_keys.py)
+    keys_as_columns: bool = False
     fd_guards: tuple[Any, ...] = ()
     # The join chain below leaves the dependent keys ungathered (see
     # PhysicalJoinChain.deferred); they arrive via the context.
@@ -2963,12 +3046,17 @@ class PhysicalHashAggregate(PhysicalPlan):
             input_arrays, group_cols, agg_specs, context
         )
 
-    @staticmethod
+    def _keys_to_index(self, context: ExecutionContext) -> bool:
+        """Whether the group keys become the index: when the index is
+        preserved, unless something above reads them as columns
+        (``keys_as_columns``, see pandas/lazy/index_keys.py)."""
+        return context.preserve_index and not self.keys_as_columns
+
     def _place_group_keys(
-        result: ArrayDict, group_cols: list[str], context: ExecutionContext
+        self, result: ArrayDict, group_cols: list[str], context: ExecutionContext
     ) -> ArrayDict:
         """Move group-key columns to index slots when preserve_index is on."""
-        if not context.preserve_index:
+        if not self._keys_to_index(context):
             return result
         is_multi = len(group_cols) > 1
         out: ArrayDict = {}
@@ -3259,7 +3347,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         # Combine chunks for consistency (Table.column returns ChunkedArray)
         result: ArrayDict = {}
 
-        if context.preserve_index:
+        if self._keys_to_index(context):
             # Store group keys as index columns for index reconstruction
             is_multi = len(group_cols) > 1
             for i, col in enumerate(group_cols):
@@ -3695,7 +3783,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         # Convert result table to ArrayDict
         result: ArrayDict = {}
 
-        if context.preserve_index:
+        if self._keys_to_index(context):
             is_multi = len(group_cols) > 1
             for i, col in enumerate(group_cols):
                 idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
@@ -3736,7 +3824,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         missing = np.array([], dtype=object)
         result: ArrayDict = {}
 
-        if context.preserve_index:
+        if self._keys_to_index(context):
             is_multi = len(group_cols) > 1
             for i, col in enumerate(group_cols):
                 idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
