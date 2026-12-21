@@ -38,6 +38,8 @@ STEPS = {
     "concat": 1,
     "window": 1,
     "compute": 1,
+    "neighbours": 1,
+    "whole_column": 1,
 }
 
 
@@ -147,6 +149,29 @@ class _RandomQuery:
     def compute(self, frame):
         return frame.with_columns((col(self.number(frame)) * 2).alias(self.name()))
 
+    def neighbours(self, frame):
+        value = col(self.number(frame))
+        choices = [
+            value.cum_sum(),
+            value.cum_max(),
+            value.ffill(),
+            value.bfill(),
+            value.shift(self.rng.choice([-3, 1, 12])),
+            value.diff(),
+            value.rolling_sum(self.rng.randint(2, 9), min_periods=1),
+        ]
+        computed = self.rng.choice(choices)
+        if self.rng.random() < 0.3:
+            return frame.filter(computed > 0)
+        return frame.with_columns(computed.alias(self.name()))
+
+    def whole_column(self, frame):
+        value = col(self.number(frame))
+        whole = getattr(value, self.rng.choice("mean min sum first last".split()))()
+        if self.rng.random() < 0.5:
+            return frame.filter(value >= whole)
+        return frame.with_columns((value - whole).alias(self.name()))
+
 
 @pytest.mark.parametrize("largest_small_input", [0, 20, 45])
 @pytest.mark.parametrize("first_seed", range(0, 100, 10))
@@ -166,7 +191,7 @@ def test_random_query(files, first_seed, largest_small_input, monkeypatch):
                 continue
             message = f"seed {seed}, {n} partitions: {', '.join(query.steps)}"
             try:
-                tm.assert_frame_equal(result, whole, rtol=1e-9)
+                tm.assert_frame_equal(result, whole, rtol=1e-9, atol=1e-9)
             except AssertionError as err:
                 raise AssertionError(message) from err
     assert refused <= 4

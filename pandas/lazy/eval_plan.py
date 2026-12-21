@@ -21,6 +21,7 @@ from pandas._libs import lib
 from pandas.lazy.backends.asof import asof_join_in_pandas
 from pandas.lazy.backends.convert import (
     needs_room_for_missing,
+    planned_numpy_scalar,
     scalar_column,
 )
 from pandas.lazy.backends.grouped import (
@@ -131,8 +132,11 @@ class _PlanInterpreter:
                 value = value.set_axis(input_df.index)
             elif lib.is_scalar(value):
                 # a whole-column aggregate keeps its column's storage
-                column = scalar_column(value, len(input_df), fields.get(name))
+                planned = fields.get(name)
+                column = scalar_column(value, len(input_df), planned)
                 value = value if column is None else column
+                if column is None:
+                    value = planned_numpy_scalar(value, planned)
             result[name] = value
         # Pass the input index explicitly so all-scalar projections
         # broadcast to the input length instead of raising.
@@ -278,8 +282,12 @@ def _evaluate_aggregate(
             value = evaluator.evaluate(expr._ir)
             # one row, in the planned masked or Arrow storage (a reduction
             # hands back a scalar, which alone would make a NumPy column)
-            column = scalar_column(value, 1, fields.get(name))
-            result[name] = [value] if column is None else column
+            field = fields.get(name)
+            column = scalar_column(value, 1, field)
+            if column is None:
+                result[name] = [planned_numpy_scalar(value, field)]
+            else:
+                result[name] = column
         import pandas as pd
 
         return pd.DataFrame(result)

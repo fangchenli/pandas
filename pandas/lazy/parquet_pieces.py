@@ -17,13 +17,13 @@ from dataclasses import (
 )
 from typing import TYPE_CHECKING
 
+import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    import pyarrow as pa
     import pyarrow.fs as pafs
 
 
@@ -70,7 +70,10 @@ class ParquetPieces:
             for piece in self.files
         ]
         return ds.FileSystemDataset(
-            fragments, self.schema, parquet, filesystem=self.filesystem
+            fragments,
+            without_view_types(self.schema),
+            parquet,
+            filesystem=self.filesystem,
         )
 
     def metadata(self) -> Iterator[tuple[pq.FileMetaData, tuple[int, ...]]]:
@@ -106,6 +109,34 @@ def resolve_paths(path: str) -> str | list[str]:
             raise FileNotFoundError(f"No files found matching pattern: {path}")
         return files
     return path
+
+
+def has_view_types(schema: pa.Schema) -> bool:
+    """Whether ``schema`` has a string or binary *view* column (as
+    tpchgen-cli 4 writes text)."""
+    return any(
+        pa.types.is_string_view(field.type) or pa.types.is_binary_view(field.type)
+        for field in schema
+    )
+
+
+def without_view_types(schema: pa.Schema) -> pa.Schema:
+    """``schema`` with its view columns as large strings / binaries.
+
+    Arrow has no take or filter kernel for ``string_view``; a dataset given
+    this schema hands the columns back cast, which is also the type the
+    eager reader ends at (``str``).
+    """
+    if not has_view_types(schema):
+        return schema
+    fields = []
+    for field in schema:
+        if pa.types.is_string_view(field.type):
+            field = field.with_type(pa.large_string())
+        elif pa.types.is_binary_view(field.type):
+            field = field.with_type(pa.large_binary())
+        fields.append(field)
+    return pa.schema(fields, metadata=schema.metadata)
 
 
 def find_pieces(path: str) -> ParquetPieces:

@@ -30,6 +30,8 @@ from pandas.lazy.distributed.properties import (
     plain_columns,
 )
 from pandas.lazy.distributed.split import split_node
+from pandas.lazy.distributed.summary import summary_of
+from pandas.lazy.expr import col
 from pandas.lazy.expr_props import (
     is_order_transparent,
     is_row_wise,
@@ -195,18 +197,24 @@ class _Planner:
             if not _placed_within(placement, shared):
                 source = self.move(source, "hash", sorted(shared))
                 placement = source.placement
-        elif needs.carries and not placement.in_order:
-            # neighbouring rows are on different workers: bring runs of
-            # consecutive rows together first. The workers that receive them
-            # then exchange the summary.
-            names = ", ".join(dict.fromkeys(needs.carries + needs.aggregates))
-            why = f"then a summary for {names}"
-            source = self.move(source, "range", (ROW_POSITION,), ordered=True, why=why)
-            placement = source.placement
         elif needs.carries or needs.aggregates:
             names = ", ".join(dict.fromkeys(needs.carries + needs.aggregates))
+            if not isinstance(node, ResetIndex) and summary_of(node) is None:
+                return self._on_one(node, f"no summary for {names}")
+            in_order = needs.carries or not needs.aggregates_order_free
+            if in_order and not placement.in_order:
+                source = self._consecutive(source, f"for {names}")
+                placement = source.placement
             source = self.move(source, "summary", why=names)
         return self._whole(node, (source,), rename(placement))
+
+    def _consecutive(self, source: Step, why: str) -> Step:
+        """``source``'s rows in runs of consecutive rows, for a function that
+        reads the rows next to its own."""
+        moved = self.move(source, "range", (ROW_POSITION,), ordered=True, why=why)
+        names = source.node.resolve_schema().names
+        same = Project(source.node, tuple(map(col, names)))
+        return self._whole(same, (moved,), moved.placement, ordered=True)
 
     # -- strategies --------------------------------------------------------
 

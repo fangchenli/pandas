@@ -42,7 +42,11 @@ from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
 from pandas.lazy.optimize.utils import get_referenced_columns
-from pandas.lazy.parquet_pieces import resolve_paths
+from pandas.lazy.parquet_pieces import (
+    has_view_types,
+    resolve_paths,
+    without_view_types,
+)
 from pandas.lazy.physical import parquet_late
 from pandas.lazy.physical.base import (
     ExecutionContext,
@@ -320,7 +324,15 @@ class PhysicalParquetScan(PhysicalPlan):
         """What is scanned, as an Arrow dataset."""
         if self.pieces is not None:
             return self.pieces.dataset()
-        return ds.dataset(resolve_paths(self.path), format="parquet")
+        dataset = ds.dataset(resolve_paths(self.path), format="parquet")
+        if has_view_types(dataset.schema):
+            # read view columns as plain large strings (see without_view_types)
+            dataset = ds.dataset(
+                resolve_paths(self.path),
+                format="parquet",
+                schema=without_view_types(dataset.schema),
+            )
+        return dataset
 
     def _limit_readers(self) -> Iterator[tuple[pq.ParquetFile, list[int] | None]]:
         """The files opened one after the other, each with the row groups to
@@ -655,8 +667,27 @@ class PhysicalParquetScan(PhysicalPlan):
         substituted into it) is not pushed: Arrow would fold it to a
         scalar, which a scanner does not take as a filter.
         """
+        if self._reads_view_types():
+            return None
         expr = self._ir_to_arrow_expr(predicate._ir)
         return expr if isinstance(expr, pc.Expression) else None
+
+    def _reads_view_types(self) -> bool:
+        """Whether the file stores a string or binary *view* column (as
+        tpchgen-cli 4 writes text). Arrow's dataset filter tests the stored
+        type, for which it has no kernel (``array_filter`` of
+        ``string_view``) whichever column the predicate reads, so such a
+        scan filters after reading."""
+        cached = getattr(self, "_view_types", None)
+        if cached is None:
+            if self.pieces is not None:
+                cached = has_view_types(self.pieces.schema)
+            else:
+                cached = has_view_types(
+                    ds.dataset(resolve_paths(self.path), format="parquet").schema
+                )
+            object.__setattr__(self, "_view_types", cached)
+        return cached
 
     def _nan_semantics(self, name: str) -> bool:
         """Whether eager reads column ``name`` with NaN-like missing values.

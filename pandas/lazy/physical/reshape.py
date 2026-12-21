@@ -310,6 +310,16 @@ class PhysicalConcat(PhysicalPlan):
                 if name not in all_arrays:
                     all_arrays[name] = []
                 all_arrays[name].append(arr)
+        # An index column that only some inputs carry (an empty join hands
+        # on its index, another input none) would come out shorter than
+        # the data: the concatenation has no index then.
+        partial = [
+            name
+            for name, parts in all_arrays.items()
+            if is_index_col(name) and len(parts) != len(input_results)
+        ]
+        for name in partial:
+            del all_arrays[name]
 
         # Concatenate arrays
         result: ArrayDict = {}
