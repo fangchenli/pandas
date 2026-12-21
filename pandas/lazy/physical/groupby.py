@@ -43,11 +43,21 @@ from pandas.lazy.naming import (
     fresh_name,
     fresh_names,
 )
+from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.base import (
     SELECTION_COL,
     ExecutionContext,
     PhysicalPlan,
+    PrecomputedInput,
+    empty_schema_arrays,
 )
+from pandas.lazy.physical.join import (
+    SelectedArrays,
+    decode_group_keys,
+    parallel_index,
+    take_all_columns,
+)
+from pandas.lazy.physical.late import LateColumn, late_source, with_late
 from pandas.lazy.threads import (
     on_engine_thread,
     shared_pool,
@@ -1117,7 +1127,6 @@ def _bincount(g: Any, n_groups: Any, weights: Any = None) -> Any:
 
 def _apply_selection(arrays: Any, selection: Any) -> Any:
     """Gather the rows a deferred filter selected."""
-    from pandas.lazy.physical.join import take_all_columns
 
     return take_all_columns(arrays, np.flatnonzero(selection))
 
@@ -2039,8 +2048,6 @@ class PhysicalHashAggregate(PhysicalPlan):
                 if src in context.key_dictionaries
             }
             if dictionaries:
-                from pandas.lazy.physical.join import decode_group_keys
-
                 result = decode_group_keys(result, dictionaries)
         return result
 
@@ -2050,7 +2057,6 @@ class PhysicalHashAggregate(PhysicalPlan):
         the keys are read."""
         if not isinstance(result, _GroupsFiltered):
             # the filter that sat above, run as it would have been
-            from pandas.lazy.physical.base import PrecomputedInput
             from pandas.lazy.physical.fused import (
                 FusedOperation,
                 PhysicalFusedPipeline,
@@ -2167,7 +2173,6 @@ class PhysicalHashAggregate(PhysicalPlan):
             return self._execute_streaming_aggregation(group_cols, agg_specs, context)
 
         input_arrays = self.input.execute(context)
-        from pandas.lazy.physical.join import SelectedArrays
 
         if isinstance(input_arrays, SelectedArrays):
             # a shared filter's columns in place plus its kept rows
@@ -2221,7 +2226,6 @@ class PhysicalHashAggregate(PhysicalPlan):
                 return reduced
         if deferred:
             # regular path: gather the deferred keys for every row after all
-            from pandas.lazy.physical.join import take_all_columns
 
             for d, (arr, idx) in deferred.items():
                 input_arrays[d] = (
@@ -2264,7 +2268,6 @@ class PhysicalHashAggregate(PhysicalPlan):
         if fast is None:
             return None
         values, reps = fast
-        from pandas.lazy.physical.join import parallel_index
 
         keys = {group_cols[0]: parallel_index(selected[group_cols[0]], reps)}
         return self._place_group_keys({**keys, **values}, group_cols, context)
@@ -2294,7 +2297,6 @@ class PhysicalHashAggregate(PhysicalPlan):
         if coded is None:
             return None
         values, reps = coded
-        from pandas.lazy.physical.join import take_all_columns
 
         keys = take_all_columns(
             {k: input_arrays[k] for k in group_cols if k not in deferred}, reps
@@ -2304,17 +2306,11 @@ class PhysicalHashAggregate(PhysicalPlan):
         for d, (arr, idx) in deferred.items():
             entry = by_base.setdefault(id(idx), (idx, {}))
             entry[1][d] = arr
-        from pandas.lazy.physical.late import (
-            _LATE_MIN_ROWS,
-            LateColumn,
-            late_source,
-            with_late,
-        )
 
         put_off = set()
         for idx, cols in by_base.values():
             rows = reps if idx is None else idx[reps]
-            if len(rows) >= _LATE_MIN_ROWS:
+            if len(rows) >= late_columns._LATE_MIN_ROWS:
                 # a string key with no missing value needs no check below:
                 # its gather waits for a reader (q10 keeps 20 of 38K groups)
                 for d in [d for d, a in cols.items() if late_source(a)]:
@@ -2443,7 +2439,6 @@ class PhysicalHashAggregate(PhysicalPlan):
                 )
             if coded is not None:
                 values, reps = coded
-                from pandas.lazy.physical.join import take_all_columns
 
                 keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
                 return self._place_group_keys({**keys, **values}, group_cols, context)
@@ -2481,7 +2476,6 @@ class PhysicalHashAggregate(PhysicalPlan):
             fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
             if fast is not None:
                 values, reps = fast
-                from pandas.lazy.physical.join import parallel_index
 
                 keys = {
                     group_cols[0]: parallel_index(input_arrays[group_cols[0]], reps)
@@ -2498,7 +2492,6 @@ class PhysicalHashAggregate(PhysicalPlan):
         coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
         if coded is not None:
             values, reps = coded
-            from pandas.lazy.physical.join import take_all_columns
 
             keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
             return self._place_group_keys({**keys, **values}, group_cols, context)
@@ -2909,8 +2902,6 @@ class PhysicalHashAggregate(PhysicalPlan):
             for out_name, _, _ in other:
                 values[out_name] = grouped.column(out_name)
 
-        from pandas.lazy.physical.join import take_all_columns
-
         keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
         result: ArrayDict = dict(keys)
         for out_name, _, _ in agg_specs:  # eager's column order
@@ -3255,8 +3246,6 @@ class PhysicalHashAggregate(PhysicalPlan):
         context: ExecutionContext,
     ) -> ArrayDict:
         """Create empty result for aggregation with no input rows."""
-
-        from pandas.lazy.physical.base import empty_schema_arrays
 
         # zero-row arrays in the output schema's storage
         empty = empty_schema_arrays(self.schema)

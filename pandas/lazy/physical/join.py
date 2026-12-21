@@ -47,11 +47,16 @@ from pandas.lazy.backends.types import (
 from pandas.lazy.cost import PARALLEL_TAKE_MIN_ROWS
 from pandas.lazy.naming import fresh_name
 from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
+    Projected,
 )
 from pandas.lazy.physical.late import (
+    LateColumn,
+    LateColumns,
+    late_source,
     raw_items,
     raw_update,
     with_late,
@@ -406,7 +411,6 @@ class CompositeJoin:
             if names is None
             else {n: b for n, b in self.col_map.items() if n in names}
         )
-        from pandas.lazy.physical.late import _LATE_MIN_ROWS, LateColumn, late_source
 
         out: ArrayDict = {}
         jobs = []
@@ -425,7 +429,7 @@ class CompositeJoin:
                     continue
                 if (
                     late
-                    and len(idx) >= _LATE_MIN_ROWS
+                    and len(idx) >= late_columns._LATE_MIN_ROWS
                     and isinstance(idx, np.ndarray)
                     and late_source(a)
                 ):
@@ -519,20 +523,10 @@ def take_all_columns(
     when somebody reads them.
     """
 
-    from pandas.lazy.physical.late import (
-        LateColumn,
-        LateColumns,
-    )
-
     moved = {}
     if late:
-        from pandas.lazy.physical.late import (
-            _LATE_MIN_ROWS,
-            late_source,
-        )
-
         rows = None
-        make = len(indices) >= _LATE_MIN_ROWS
+        make = len(indices) >= late_columns._LATE_MIN_ROWS
         for name, arr in dict.items(input_arrays):
             if isinstance(arr, LateColumn):
                 # still not needed: only its row numbers are selected
@@ -2104,7 +2098,6 @@ class PhysicalJoinChain(PhysicalPlan):
         """The finished output of the projection above (``self.projection``):
         its computed columns came out of the morsels; the columns it passes
         through are gathered here."""
-        from pandas.lazy.physical.base import Projected
 
         if len(projected) == 3:
             # reduced for the sums-only aggregate above: its keys and

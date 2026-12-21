@@ -20,9 +20,11 @@ import pyarrow.compute as pc
 
 from pandas.lazy import engine_entry
 from pandas.lazy.backends import (
+    KernelUnavailable,
     dispatch_kernel,
     register_kernel,
 )
+from pandas.lazy.backends.convert import selection_to_arrow
 from pandas.lazy.threads import (
     LazyPool,
     shared_pool,
@@ -246,7 +248,6 @@ def _take_key_column_coalesced(
 
     This is vectorized - no Python loops.
     """
-    from pandas.lazy.backends import KernelUnavailable
 
     left_is_arrow = isinstance(left_arr, (pa.Array, pa.ChunkedArray))
     right_is_arrow = isinstance(right_arr, (pa.Array, pa.ChunkedArray))
@@ -320,7 +321,6 @@ def _take_with_missing(arr: Any, indices: np.ndarray) -> Any:
     if isinstance(arr, (pa.Array, pa.ChunkedArray)):
         # -1 indices become nulls via the mask; Arrow take maps null
         # indices to null output values
-        from pandas.lazy.backends.convert import selection_to_arrow
 
         pa_indices = selection_to_arrow(pa.array(indices, mask=indices < 0))
         return pc.take(arr, pa_indices)

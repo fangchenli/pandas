@@ -1194,7 +1194,9 @@ class TestStringGroupKeysAsCodes:
             selections.append(rows is not None)
             return rows
 
+        # the join operator and the fused join-aggregate each call it
         monkeypatch.setattr(join, "selected_rows", spy)
+        monkeypatch.setattr(fused, "selected_rows", spy)
         fact, dim, _, bad = self._frames(rng, "large_string[pyarrow]")
         left, right = fact.lazy(), dim.lazy()
         if filtered in ("left", "both"):

@@ -12,6 +12,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends import register_kernel
+from pandas.lazy.backends.convert import mask_nan_to_null
+from pandas.lazy.backends.keycache import maybe_dictionary_encode
 from pandas.lazy.threads import arrow_use_threads
 
 # =============================================================================
@@ -75,7 +77,6 @@ def _apply_pandas_nan_semantics(
     2. Replaces NaN with null in floating-point key columns, then drops
        rows where any group key is null (pandas dropna=True).
     """
-    from pandas.lazy.backends.convert import mask_nan_to_null
 
     for col in set(value_cols):
         if col in group_keys:
@@ -162,7 +163,6 @@ def arrow_group_by(
     # keys ~5x faster than raw strings; the encode is amortized across
     # repeated queries on the same immutable source array). Encoded keys
     # are decoded back after aggregation so output dtypes are unchanged.
-    from pandas.lazy.backends.keycache import maybe_dictionary_encode
 
     encoded_keys: list[str] = []
     for key_name in group_keys:

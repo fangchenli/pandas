@@ -9,7 +9,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas.lazy.backends import register_kernel
+from pandas.lazy.backends import KernelUnavailable, register_kernel
 from pandas.lazy.backends.types import PyArrowArray
 
 # Additional String Functions
@@ -340,7 +340,6 @@ def arrow_str_find(
 
     # Character-based, windowed, or regex find has no Arrow kernel here;
     # eager pandas evaluates it (no detour of the column through NumPy).
-    from pandas.lazy.backends import KernelUnavailable
 
     raise KernelUnavailable("str_find needs character offsets")
 

@@ -34,7 +34,9 @@ from pandas.lazy.ir import Alias, FieldRef
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
+    take_finished,
 )
+from pandas.lazy.physical.late import LateColumn, LateColumns, raw_items
 from pandas.lazy.threads import (
     LazyPool,
     shared_pool,
@@ -55,7 +57,6 @@ def passed_late(exprs: Any, input_arrays: Any) -> dict[int, Any]:
     ``input_arrays`` through unchanged, as ``{id(expr): (output name,
     LateColumn)}``; empty when another expression gives the same output
     name."""
-    from pandas.lazy.physical.late import LateColumn
 
     passed = {}
     names = [extract_output_name(e) for e in exprs]
@@ -116,10 +117,6 @@ class PhysicalProject(PhysicalPlan):
         self, input_arrays: ArrayDict, context: ExecutionContext
     ) -> ArrayDict:
         """Evaluate projection expressions on a single batch."""
-        from pandas.lazy.physical.late import (
-            LateColumns,
-            raw_items,
-        )
 
         if isinstance(input_arrays, LateColumns):
             passed = passed_late(self.exprs, input_arrays)
@@ -169,7 +166,6 @@ class PhysicalProject(PhysicalPlan):
         Delegates to _project_batch for the actual projection logic.
         """
         input_arrays = self.input.execute(context)
-        from pandas.lazy.physical.base import take_finished
 
         finished = take_finished(self, input_arrays)
         if finished is not None:

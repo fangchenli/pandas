@@ -42,6 +42,13 @@ from pandas.lazy.physical.base import (
     SELECTION_COL,
     ExecutionContext,
     PhysicalPlan,
+    PrecomputedInput,
+    take_finished,
+)
+from pandas.lazy.physical.groupby import (
+    groupby_pool,
+    present_bytes,
+    single_byte_string_codes,
 )
 from pandas.lazy.physical.join import (
     _CODE_KEYS_MIN_ROWS,
@@ -50,7 +57,17 @@ from pandas.lazy.physical.join import (
     gathered_string_codes,
     parallel_index,
     parallel_take_many,
+    selected_rows,
     take_all_columns,
+)
+from pandas.lazy.physical.range_mask import (
+    as_range,
+    compare_keep_rows,
+    compare_rows,
+    merge_range_union,
+    pair_ranges,
+    range_mask,
+    range_rows,
 )
 from pandas.lazy.threads import (
     elementwise_pool,
@@ -275,7 +292,6 @@ def _gather_columns(columns: ArrayDict, idx: np.ndarray) -> ArrayDict:
     """``columns`` at rows ``idx``; a NumPy column is gathered by row
     pieces on the pool (a test reads one or two columns, so splitting by
     column alone leaves cores idle)."""
-    from pandas.lazy.physical.join import parallel_index
 
     out: ArrayDict = {}
     rest: ArrayDict = {}
@@ -336,14 +352,6 @@ def _conjunctive_mask(
     (an integer array) instead of a boolean mask, when the tests ended up
     running on gathered rows.
     """
-    from pandas.lazy.physical.range_mask import (
-        as_range,
-        compare_keep_rows,
-        merge_range_union,
-        pair_ranges,
-        range_mask,
-        range_rows,
-    )
 
     parts = split_conjuncts(ir)
     if not arrays:
@@ -546,7 +554,6 @@ class PhysicalFusedPipeline(PhysicalPlan):
     def execute(self, context: ExecutionContext) -> ArrayDict:
         """Execute fused pipeline on full input."""
         input_arrays = self.input.execute(context)
-        from pandas.lazy.physical.base import take_finished
 
         finished = take_finished(self, input_arrays)
         if finished is not None:
@@ -582,11 +589,6 @@ class PhysicalFusedPipeline(PhysicalPlan):
             # (row-wise or not, it reads the whole input) is ANDed onto it
             mask = member
             if member is None and len(filters) == 1:
-                from pandas.lazy.physical.range_mask import (
-                    compare_rows,
-                    range_rows,
-                )
-
                 rows = range_rows(input_arrays, filters[0].filter_ir)
                 if rows is None:
                     rows = compare_rows(input_arrays, filters[0].filter_ir)
@@ -751,10 +753,6 @@ class PhysicalFusedPipeline(PhysicalPlan):
             # a lone range predicate. A pipeline that may hand its
             # mask downstream does so for a dense filter, which
             # stays a mask.
-            from pandas.lazy.physical.range_mask import (
-                compare_rows,
-                range_rows,
-            )
 
             new_mask = range_rows(
                 arrays,
@@ -916,7 +914,6 @@ def _any_nan(a: Any) -> bool:
     n = len(a)
     if n < 1_000_000:
         return bool(np.isnan(a).any())
-    from pandas.lazy.physical.groupby import groupby_pool
 
     step = -(-n // 8)
     return any(
@@ -988,8 +985,6 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         for name in spec.group_cols:
             arr = arrays.get(name)
             if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                from pandas.lazy.physical.groupby import single_byte_string_codes
-
                 codes = None
                 if pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type):
                     codes = single_byte_string_codes(arr)
@@ -1016,11 +1011,8 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             total_card *= c
             if total_card > 4_000_000:
                 return None
-        from pandas.lazy.physical.groupby import groupby_pool
 
         if all(d[0] == "byte" for d in key_decode):
-            from pandas.lazy.physical.groupby import present_bytes
-
             # dense codes for the bytes in use: 256 slots a key made
             # 65,536 groups of q1's two flags (6 in use), each worker's
             # to clear and merge
@@ -1078,8 +1070,6 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         if key_bytes is not None:
             key_bytes, key_luts = key_bytes
             key_cards = np.asarray(cards, dtype=np.int64)
-
-        from pandas.lazy.physical.groupby import groupby_pool
 
         def run(s: Any) -> Any:
             return fused_filter_group_aggs(
@@ -1416,7 +1406,6 @@ def _ungrouped_fused_aggs(
         bounds = [
             (i * n // n_workers, (i + 1) * n // n_workers) for i in range(n_workers)
         ]
-        from pandas.lazy.physical.groupby import groupby_pool
 
         parts = list(groupby_pool().map(lambda s: run(s[0], s[1]), bounds))
         kept = sum(int(p[1]) for p in parts)
@@ -1571,7 +1560,6 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         # the base columns, so nothing is gathered by the filter and a
         # string key's codes come from the base column (q16: brand and
         # type of the 30K parts kept out of 200K).
-        from pandas.lazy.physical.join import selected_rows
 
         left_rows = selected_rows(left_arrays)
         right_rows = selected_rows(right_arrays)
@@ -1680,7 +1668,6 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         # parallel kernel, index/result formatting) is reused unchanged — the
         # result is identical to grouping a materialized join, the only
         # difference is that the discarded payload columns were never gathered.
-        from pandas.lazy.physical.base import PrecomputedInput
         from pandas.lazy.types import Schema as _Schema
 
         # the narrow input's schema: the join's fields, minus the keys that

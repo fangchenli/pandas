@@ -40,6 +40,13 @@ from dataclasses import (
 from typing import TYPE_CHECKING, Any
 
 from pandas.lazy import engine_entry
+
+# gates and entry points of ``parallel`` are read through the module, so
+# that a test patching them there is seen here
+from pandas.lazy.engine import parallel
+from pandas.lazy.engine.parallel import (
+    concat_morsel_results,
+)
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalCSVScan,
@@ -57,6 +64,7 @@ from pandas.lazy.physical import (
 from pandas.lazy.physical.base import (
     PrecomputedInput,
     empty_schema_arrays,
+    take_finished,
 )
 from pandas.lazy.physical.children import with_inputs
 from pandas.lazy.physical.join import PhysicalJoinChain
@@ -126,12 +134,10 @@ class PrecomputedBatches:
     supports_streaming = True
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        from pandas.lazy.engine.parallel import concat_morsel_results
 
         return concat_morsel_results(self.batches) if self.batches else {}
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[Any]:
-        from pandas.lazy.engine.parallel import concat_morsel_results
 
         group: list[Any] = []
         rows = 0
@@ -569,7 +575,6 @@ class PipelineExecutor:
             for op in pipeline.operators:
                 node = with_inputs(op, [node])
             batches = list(node.execute_batches(ctx))
-            from pandas.lazy.engine.parallel import concat_morsel_results
 
             if batches:
                 arrays = concat_morsel_results(batches)
@@ -593,14 +598,8 @@ class PipelineExecutor:
             # operator chain morsel-parallel (engine/parallel.py); the
             # sequential single-morsel path remains the universal
             # default.
-            from pandas.lazy.engine.parallel import (
-                MIN_PARALLEL_ROWS,
-                pipeline_is_morsel_parallel,
-                run_morsel_parallel,
-            )
 
             operators = pipeline.operators
-            from pandas.lazy.physical.base import take_finished
 
             if operators:
                 # the source may hand over its consumer's finished output
@@ -612,8 +611,8 @@ class PipelineExecutor:
             n_rows = len(next(iter(dict.values(arrays)))) if arrays else 0
             if (
                 operators is pipeline.operators
-                and n_rows >= MIN_PARALLEL_ROWS
-                and pipeline_is_morsel_parallel(pipeline)
+                and n_rows >= parallel.MIN_PARALLEL_ROWS
+                and parallel.pipeline_is_morsel_parallel(pipeline)
             ):
                 # G4: a pipeline feeding an eligible aggregate hands its
                 # morsels over unconcatenated; the aggregate's streaming
@@ -629,13 +628,13 @@ class PipelineExecutor:
                     isinstance(sink_node, PhysicalHashAggregate)
                     and sink_node.can_preaggregate()
                 ):
-                    batches = run_morsel_parallel(
+                    batches = parallel.run_morsel_parallel(
                         pipeline, arrays, ctx, n_rows, return_batches=True
                     )
                     morsel = Morsel({}, batches=batches)
                     pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
                     return
-                arrays = run_morsel_parallel(pipeline, arrays, ctx, n_rows)
+                arrays = parallel.run_morsel_parallel(pipeline, arrays, ctx, n_rows)
             else:
                 for op in operators:
                     child = op.children()[0]

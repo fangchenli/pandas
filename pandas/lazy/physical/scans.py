@@ -38,6 +38,7 @@ from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
+    empty_schema_arrays,
     get_ordered_columns,
 )
 
@@ -150,7 +151,6 @@ def _concat_scanned(batches: list[ArrayDict]) -> ArrayDict:
 
 def _empty_scanned(schema: Schema) -> ArrayDict:
     """Zero-row arrays in each column's schema storage."""
-    from pandas.lazy.physical.base import empty_schema_arrays
 
     arrays = empty_schema_arrays(schema)
     arrays[INDEX_COL_NAME] = np.array([], dtype=np.int64)

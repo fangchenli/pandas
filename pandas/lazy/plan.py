@@ -27,6 +27,12 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from pyarrow import csv
 
+from pandas.lazy.backends.convert import (
+    csv_convert_options,
+    eager_csv_nulls,
+    eager_source_frame,
+)
+from pandas.lazy.backends.types import INDEX_COL_PREFIX
 from pandas.lazy.expr import (
     Expr,
     extract_output_name,
@@ -245,7 +251,6 @@ class DataFrameSource(LogicalPlan):
         # would be overwritten by the real index during scanning and stripped
         # from the output as engine metadata, silently losing data. Reject it
         # clearly at construction instead.
-        from pandas.lazy.backends.types import INDEX_COL_PREFIX
 
         # "__lazy_selection__" is the key under which operators hand a
         # deferred filter along with the columns (physical.base.SELECTION_COL)
@@ -296,7 +301,6 @@ def _eager_scan_schema(
     anywhere (``null_columns``, from the file's statistics) is float64/object
     in every batch.
     """
-    from pandas.lazy.backends.convert import eager_source_frame
 
     frame = eager_source_frame(arrow_schema.empty_table(), dtype_backend)
     fields = {}
@@ -609,11 +613,6 @@ class CSVSource(LogicalPlan):
             autogenerate_column_names=not self.header,
         )
         parse_options = csv.ParseOptions(delimiter=self.sep)
-
-        from pandas.lazy.backends.convert import (
-            csv_convert_options,
-            eager_csv_nulls,
-        )
 
         # Read a small sample to infer schema (just read first batch)
         # Using block_size to limit how much data we read

@@ -14,6 +14,8 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends.convert import arrays_to_dataframe
+from pandas.lazy.engine import execute_as_pipelines
+from pandas.lazy.engine.morsel.project import partial_sums, projection_levels
 from pandas.lazy.expr import (
     Expr,
     extract_output_name,
@@ -42,7 +44,12 @@ from pandas.lazy.physical.fused import (
     PhysicalFusedJoinAgg,
     PhysicalFusedPipeline,
 )
-from pandas.lazy.physical.groupby import PhysicalHashAggregate
+from pandas.lazy.physical.fused_translate import translate
+from pandas.lazy.physical.groupby import (
+    _CODED_DISTINCT_AGGS,
+    _HAVING_OPS,
+    PhysicalHashAggregate,
+)
 from pandas.lazy.physical.join import (
     PhysicalHashJoin,
     PhysicalJoinChain,
@@ -442,7 +449,6 @@ class PhysicalPlanner:
 
     @staticmethod
     def _translate_fused_agg(fused: Any, agg: Any) -> Any:
-        from pandas.lazy.physical.fused_translate import translate
 
         return translate(fused, agg)
 
@@ -969,7 +975,6 @@ def execute_physical_plan(
     # the plan compiles to an explicit pipeline graph; every node still
     # runs its own execute(), so behavior is identical to the previous
     # direct recursion.
-    from pandas.lazy.engine import execute_as_pipelines
 
     arrays = execute_as_pipelines(plan, context)
 
@@ -1123,10 +1128,6 @@ def _group_filter(node: Any) -> Any:
         or agg.coded_keys
     ):
         return node
-    from pandas.lazy.physical.groupby import (
-        _CODED_DISTINCT_AGGS,
-        _HAVING_OPS,
-    )
 
     out_name = extract_output_name(agg.agg_exprs[0])
     agg_ir = agg.agg_exprs[0]._ir
@@ -1163,7 +1164,6 @@ def _push_group_filters(plan: Any) -> Any:
     order that only say which orders stay)."""
     if not _GROUP_FILTERS:
         return plan
-    from pandas.lazy.physical.children import with_rewritten_children
 
     def rewrite(node: Any) -> Any:
         node = _group_filter(with_rewritten_children(node, rewrite))
@@ -1357,7 +1357,6 @@ def _mark_chain_projections(plan: Any) -> None:
     (``PhysicalJoinChain.projection``), so a chain run as morsel pipelines
     can compute them inside its morsels. Runs after every other pass that
     rewrites a chain or its consumer."""
-    from pandas.lazy.engine.morsel.project import projection_levels
 
     seen: set[int] = set()
     stack = [plan]
@@ -1380,7 +1379,6 @@ def _mark_chain_partials(plan: Any) -> None:
     is read only by a grouped aggregate made of sums to reduce its morsels
     for that aggregate (``PhysicalJoinChain.partial``). Runs after
     ``_mark_chain_projections``."""
-    from pandas.lazy.engine.morsel.project import partial_sums
 
     parents: dict[int, int] = {}
     nodes = []

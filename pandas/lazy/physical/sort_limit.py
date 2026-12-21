@@ -46,6 +46,7 @@ from pandas.lazy.physical.base import (
     get_ordered_columns,
 )
 from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.physical.late import LateColumn, LateColumns, with_late
 from pandas.lazy.threads import on_engine_thread, thread_count
 
 if TYPE_CHECKING:
@@ -596,10 +597,6 @@ def _topk_with_late(node: Any, input_arrays: Any, context: Any) -> ArrayDict:
     """Top-k over an input with late columns (physical/late.py): the ones
     the sort keys do not read ride along as a row-number column and are
     selected at the kept rows only."""
-    from pandas.lazy.physical.late import (
-        LateColumn,
-        with_late,
-    )
 
     used: set[str] = set()
     for expr in node.by:
@@ -811,7 +808,6 @@ class PhysicalTopK(PhysicalPlan):
 
     def _execute_materialized_topk(self, context: ExecutionContext) -> ArrayDict:
         input_arrays = self.input.execute(context)
-        from pandas.lazy.physical.late import LateColumns
 
         if isinstance(input_arrays, LateColumns):
             return _topk_with_late(self, input_arrays, context)

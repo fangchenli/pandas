@@ -23,6 +23,7 @@ from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
 )
+from pandas.lazy.physical.join import SelectedArrays
 from pandas.lazy.threads import (
     LazyPool,
     thread_count,
@@ -62,7 +63,6 @@ class PhysicalCachedSubplan(PhysicalPlan):
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         result = self.execute_selection(context)
-        from pandas.lazy.physical.join import SelectedArrays
 
         if isinstance(result, SelectedArrays):
             # a consumer that does not take row selections: the filtered

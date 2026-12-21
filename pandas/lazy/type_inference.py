@@ -23,6 +23,7 @@ from typing import (
 import numpy as np
 import pyarrow as pa
 
+from pandas.lazy.backends import domain
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -392,7 +393,6 @@ def _dtype_numpy_bool(node: Call, schema: Schema) -> LazyDtype:
 
 def operand_kind(dtype: LazyDtype) -> str:
     """The operand kind of a column type (see ``backends.domain``)."""
-    from pandas.lazy.backends import domain
 
     if dtype.is_string():
         return domain.TEXT

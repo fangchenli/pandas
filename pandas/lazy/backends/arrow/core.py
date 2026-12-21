@@ -23,6 +23,7 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
+from pandas.lazy.backends.convert import mask_nan_to_null
 from pandas.lazy.backends.types import PyArrowArray
 from pandas.lazy.threads import (
     elementwise_pool,
@@ -734,7 +735,6 @@ def arrow_invert(arr: PyArrowArray) -> PyArrowArray:
 
 
 def _skipna(arr: PyArrowArray) -> PyArrowArray:
-    from pandas.lazy.backends.convert import mask_nan_to_null
 
     return mask_nan_to_null(arr)
 

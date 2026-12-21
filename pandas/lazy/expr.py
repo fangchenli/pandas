@@ -14,6 +14,7 @@ from typing import (
 from pandas.lazy.ir import (
     Alias,
     Call,
+    Cast,
     FieldRef,
     IRNode,
     Literal,
@@ -370,7 +371,6 @@ class Expr:
         >>> col("a").cast(int)
         >>> col("a").cast("string")
         """
-        from pandas.lazy.ir import Cast
 
         return Expr(Cast(self._node, dtype))
 

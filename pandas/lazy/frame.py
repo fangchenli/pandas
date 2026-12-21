@@ -30,6 +30,13 @@ from itertools import count
 
 import pyarrow.parquet as pq
 
+from pandas.lazy.backends.convert import (
+    StrictModeError,
+    arrays_to_dataframe,
+    conversion_ledger,
+)
+from pandas.lazy.engine import render_pipelines
+from pandas.lazy.eval_plan import evaluate_plan
 from pandas.lazy.expr import (
     Expr,
     col,
@@ -42,6 +49,13 @@ from pandas.lazy.ir import (
     Call,
     Cast,
     FieldRef,
+)
+from pandas.lazy.optimize import Optimizer
+from pandas.lazy.physical import (
+    ExecutionContext,
+    PhysicalMaterialize,
+    PhysicalPlanner,
+    execute_physical_plan,
 )
 from pandas.lazy.plan import (
     Aggregate,
@@ -60,6 +74,7 @@ from pandas.lazy.plan import (
     SetIndex,
     Sort,
 )
+from pandas.lazy.type_inference import infer_expr_dtype
 
 
 def _is_bare_group_key(g: Expr) -> bool:
@@ -76,10 +91,6 @@ def _strict_scope(strict: bool) -> Iterator[None]:
     if not strict:
         yield
         return
-    from pandas.lazy.backends.convert import (
-        StrictModeError,
-        conversion_ledger,
-    )
 
     with conversion_ledger(raise_on_fallback=True) as ledger:
         yield
@@ -146,8 +157,6 @@ class LazyDataFrame:
             The optimized logical plan.
         """
         if self._optimized_plan is None:
-            from pandas.lazy.optimize import Optimizer
-
             # Source dtypes can change after the plan was built (a mutated
             # DataFrame column gains a NaN). Drop stale schema caches so the
             # optimizer's nullability-dependent rewrites see current dtypes.
@@ -266,7 +275,6 @@ class LazyDataFrame:
         # a bare integer column) is reordered by eager pandas via label-based
         # .loc but truthiness-masked by the physical engine, so the two paths
         # silently disagree. Reject an unambiguously non-boolean predicate.
-        from pandas.lazy.type_inference import infer_expr_dtype
 
         try:
             pred_dtype = infer_expr_dtype(predicate._ir, self._schema)
@@ -1221,7 +1229,6 @@ class LazyDataFrame:
         preserve_index : bool, default False
             If True, preserve the original DataFrame index.
         """
-        from pandas.lazy.eval_plan import evaluate_plan
 
         plan = self._get_optimized_plan() if optimize else self._plan
         return evaluate_plan(plan, preserve_index=preserve_index)
@@ -1263,10 +1270,6 @@ class LazyDataFrame:
         DataFrame
             The execution result.
         """
-        from pandas.lazy.physical import (
-            PhysicalPlanner,
-            execute_physical_plan,
-        )
 
         # Apply optimization if requested
         plan = self._get_optimized_plan() if optimize else self._plan
@@ -1323,11 +1326,6 @@ class LazyDataFrame:
         DataFrame
             DataFrames, one per batch from the execution.
         """
-        from pandas.lazy.backends.convert import arrays_to_dataframe
-        from pandas.lazy.physical import (
-            ExecutionContext,
-            PhysicalPlanner,
-        )
 
         # Apply optimization if requested
         plan = self._get_optimized_plan() if optimize else self._plan
@@ -1539,10 +1537,6 @@ class LazyDataFrame:
         Shows the physical plan with explicit materialization boundaries,
         backend choices, and algorithm selection.
         """
-        from pandas.lazy.physical import (
-            PhysicalMaterialize,
-            PhysicalPlanner,
-        )
 
         # Get optimized logical plan and convert to physical
         plan = self._get_optimized_plan()
@@ -1583,7 +1577,6 @@ class LazyDataFrame:
         format_node(physical_plan)
 
         # Pipeline graph: how this plan actually executes (ENGINE_DESIGN.md)
-        from pandas.lazy.engine import render_pipelines
 
         lines.append("")
         lines.append(render_pipelines(physical_plan))
