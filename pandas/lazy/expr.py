@@ -856,7 +856,7 @@ class Expr:
         """
         # Normalize partition_by to a tuple of IR nodes
         if partition_by is None:
-            partition_nodes: tuple[Any, ...] = ()
+            partition_nodes: tuple[IRNode, ...] = ()
         elif isinstance(partition_by, str):
             partition_nodes = (FieldRef(partition_by),)
         elif isinstance(partition_by, Expr):

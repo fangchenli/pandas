@@ -42,7 +42,7 @@ from pandas.lazy.physical.fused import projected_schema
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict, ArrayLike
-    from pandas.lazy.physical.base import PhysicalPlan
+    from pandas.lazy.physical.base import PhysicalPlan, ProjectionLevels
     from pandas.lazy.physical.groupby import PhysicalHashAggregate
     from pandas.lazy.types import Schema
 
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 pa = import_optional_dependency("pyarrow")
 
 
-def projection_levels(node: PhysicalPlan) -> tuple[Any, ...] | None:
+def projection_levels(node: PhysicalPlan) -> ProjectionLevels | None:
     """``node.projection_levels()`` (see ``PhysicalPlan``)."""
     return node.projection_levels()
 
@@ -94,7 +94,7 @@ class ProjectionPlan:
 
 
 def plan_projection(
-    levels: tuple[tuple[Any, str], ...], schema: Schema | None, available: set[str]
+    levels: ProjectionLevels, schema: Schema | None, available: set[str]
 ) -> ProjectionPlan | None:
     """Split the outputs of ``levels`` over a source with columns
     ``available`` (and ``schema``) into passed-through and computed; None
@@ -139,13 +139,13 @@ def plan_projection(
     steps: list[Any] = []
     need = computed
     for k in range(last, -1, -1):
-        exprs = [(n, maps[k][n]) for n in need]
+        named = [(n, maps[k][n]) for n in need]
         refs: set[str] = set()
-        for _, e in exprs:
+        for _, e in named:
             if not is_row_wise(e._ir):
                 return None
             refs |= get_referenced_columns(e)
-        steps.append((exprs, levels[k][1], schemas[k]))
+        steps.append((named, levels[k][1], schemas[k]))
         need = sorted(refs)
         if k and not refs <= set(maps[k - 1]):
             return None
@@ -155,7 +155,7 @@ def plan_projection(
     return ProjectionPlan(final_names, passthrough, need, steps, computed)
 
 
-def concat_pieces(pieces: list[Any]) -> ArrayLike:
+def concat_pieces(pieces: list[ArrayLike]) -> ArrayLike:
     """One column out of its per-morsel pieces, in order."""
     if all(isinstance(p, np.ndarray) for p in pieces):
         return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
@@ -235,8 +235,11 @@ _PARTIAL_SLOTS_PER_ROW = 4
 
 
 def reduce_sums(
-    keys: list[Any], values: list[Any], n: int, order: np.ndarray | None = None
-) -> tuple[Any, ...] | None:
+    keys: list[np.ndarray],
+    values: list[np.ndarray],
+    n: int,
+    order: np.ndarray | None = None,
+) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray | None] | None:
     """One row per group of ``n`` rows: ``(keys, sums, first)``, groups in
     key order; ``first`` is each group's smallest value of ``order`` (the
     rows' int64 ranks in the result's row order), None without it. The

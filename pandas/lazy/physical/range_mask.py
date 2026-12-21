@@ -73,7 +73,7 @@ def literal_bound(node: IRNode) -> tuple[str, bool, bool, Any] | None:
     return None
 
 
-def as_range(node: IRNode) -> tuple[str, Any, Any] | None:
+def as_range(node: IRNode) -> tuple[str, IRNode, IRNode] | None:
     """``(column, lower_node, upper_node)`` when ``node`` is the AND of one
     lower and one upper bound on the same column."""
     if not (
@@ -90,14 +90,14 @@ def as_range(node: IRNode) -> tuple[str, Any, Any] | None:
     return a[0], lo, hi
 
 
-def _range_bound(node: Call) -> tuple[str, bool, bool, Any]:
+def _range_bound(node: IRNode) -> tuple[str, bool, bool, Any]:
     """``literal_bound`` of a node known to be one side of a range."""
     bound = literal_bound(node)
     assert bound is not None
     return bound
 
 
-def pair_ranges(parts: list[Any]) -> list[Any]:
+def pair_ranges(parts: list[IRNode]) -> list[IRNode]:
     """Conjuncts with a column's lone lower bound and lone upper bound
     joined into one ``and_`` node (at the position of the first), so the
     pair is evaluated as a range."""
@@ -125,13 +125,13 @@ def is_number(value: Any) -> bool:
     )
 
 
-def _or_leaves(node: IRNode) -> list[Any]:
+def _or_leaves(node: IRNode) -> list[IRNode]:
     if isinstance(node, Call) and node.function == "or_" and not node.kwargs:
         return [leaf for a in node.args for leaf in _or_leaves(a)]
     return [node]
 
 
-def merge_range_union(node: Call) -> Call:
+def merge_range_union(node: IRNode) -> IRNode:
     """An OR of ranges on one column with numeric literal bounds, replaced
     by the single range they cover when they overlap or touch into one
     interval; otherwise ``node`` unchanged. A row is in the union exactly
@@ -244,7 +244,7 @@ def range_spec(arrays: ArrayDict, node: IRNode) -> tuple[Any, ...] | None:
     return None
 
 
-def range_mask(arrays: ArrayDict, node: Call) -> np.ndarray | None:
+def range_mask(arrays: ArrayDict, node: IRNode) -> np.ndarray | None:
     """Boolean mask of a range predicate (see ``as_range``) over a NumPy
     int64 / datetime64 / float64 column, in one pass; None when ``node`` is
     not such a range."""
@@ -383,7 +383,7 @@ _COMPARE_KEEP_PARALLEL_MIN_ROWS = 100_000
 
 
 def compare_keep_rows(
-    arrays: ArrayDict, node: Call, idx: np.ndarray
+    arrays: ArrayDict, node: IRNode, idx: np.ndarray
 ) -> np.ndarray | None:
     """The rows of ``idx`` (positions in the columns) where one column
     compares true to another, in order: the two values of each row are

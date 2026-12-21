@@ -73,8 +73,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pandas import DataFrame
+    from pandas.api.extensions import ExtensionArray
     from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.ir import IRNode
+    from pandas.lazy.physical.base import ProjectionLevels
     from pandas.lazy.types import Schema
 
 
@@ -115,7 +117,7 @@ def parallel_index(arr: np.ndarray, idx: np.ndarray) -> np.ndarray:
     return out
 
 
-def parallel_take_many(jobs: list[Any]) -> list[Any]:
+def parallel_take_many(jobs: list[tuple[ArrayLike, ArrayLike]]) -> list[ArrayLike]:
     """``[arr[idx] for arr, idx in jobs]`` as ONE batch of pool tasks.
 
     Chain steps re-index every base and the final gather takes every
@@ -616,7 +618,7 @@ def take_all_columns(
         pool = elementwise_pool()
         n_pieces = min(pool._max_workers, n_idx // (_SPLIT_STRING_TAKE_MIN_ROWS // 2))
         step = -(-n_idx // n_pieces)
-        tasks: list[tuple[Any, ...]] = []
+        tasks: list[tuple[str, ArrayLike, int | None]] = []
         chunked = set()
         for name, arr in items:
             if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
@@ -635,7 +637,7 @@ def take_all_columns(
                 "take", "arrow", arr, pa_indices.slice(lo, step)
             )
 
-        pieces: dict[Any, Any] = {}
+        pieces: dict[str, list[ArrayLike]] = {}
         for name, part in pool.map(run, tasks):
             pieces.setdefault(name, []).append(part)
         out = {}
@@ -720,7 +722,7 @@ def _cached_string_codes(arr: ArrayLike) -> tuple[np.ndarray, pa.Array] | None:
     return codes, coded.dictionary
 
 
-def decode_group_keys(result: ArrayDict, dictionaries: dict[Any, Any]) -> ArrayDict:
+def decode_group_keys(result: ArrayDict, dictionaries: ArrayDict) -> ArrayDict:
     """Replace coded group keys by their strings. A group whose code is -1
     had a null key, which a group-by drops."""
     keep = None
@@ -1131,7 +1133,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
     def _join_key_arrays_i64(
         self, left_get: Callable[..., Any], right_get: Callable[..., Any]
-    ) -> tuple[np.ndarray, np.ndarray, list[Any]] | None:
+    ) -> tuple[np.ndarray, np.ndarray, list[tuple[str, str]]] | None:
         """Resolve this join's key pair(s) to one int64 array per side.
 
         One int key pair passes through; TWO int key pairs pack into a
@@ -1254,7 +1256,7 @@ class PhysicalHashJoin(PhysicalPlan):
                 right_idx, chain_rows = swapped
                 right_idx = _selected(right_rows, right_idx)
                 return left_comp.extend(chain_rows, right_arrays, right_idx, shared)
-        info: dict[Any, Any] = {}
+        info: dict[str, bool] = {}
         if dense is not None:
             chain_rows, right_idx = dense
             info["right_unique"] = True
@@ -1510,7 +1512,7 @@ class PhysicalHashJoin(PhysicalPlan):
             return self._reorder_columns(fast)
 
         def to_frame(arrays: ArrayDict) -> DataFrame:
-            cols: dict[str, Any] = {}
+            cols: dict[str, np.ndarray | ExtensionArray] = {}
             for name, arr in arrays.items():
                 if is_index_col(name):
                     continue
@@ -1986,7 +1988,7 @@ class PhysicalJoinChain(PhysicalPlan):
     # engine/morsel/project.py): a chain run as morsel pipelines evaluates
     # their computed outputs inside its morsels and returns the consumer's
     # finished output (``Projected``).
-    projection: tuple[Any, ...] = ()
+    projection: ProjectionLevels = ()
     # ``project.PartialSums`` when the only reader of that projection is a
     # grouped aggregate made of sums (set by the planner): the morsels
     # then hand over one row per group, not every joined row.

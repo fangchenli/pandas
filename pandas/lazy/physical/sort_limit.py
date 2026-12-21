@@ -57,7 +57,9 @@ if TYPE_CHECKING:
     from pandas.lazy.types import Schema
 
 
-def _keys_for_radix_lexsort(sort_key_arrays: list[ArrayLike]) -> list[Any] | None:
+def _keys_for_radix_lexsort(
+    sort_key_arrays: list[ArrayLike],
+) -> list[np.ndarray] | None:
     """Code each sort key into a radix-sortable NumPy array, or None.
 
     Only NumPy-stored keys are coded (Arrow keys are ordered by Arrow, see
@@ -71,7 +73,7 @@ def _keys_for_radix_lexsort(sort_key_arrays: list[ArrayLike]) -> list[Any] | Non
 
     import pandas as pd
 
-    keys: list[Any] = []
+    keys: list[np.ndarray] = []
     for np_arr in sort_key_arrays:
         if not isinstance(np_arr, np.ndarray):
             return None
@@ -200,7 +202,7 @@ def _sort_key_codes(arr: ArrayLike, desc: bool) -> np.ndarray:
 
 
 def multikey_sort_indices(
-    sort_key_arrays: list[Any], descending: tuple[bool, ...]
+    sort_key_arrays: list[ArrayLike], descending: tuple[bool, ...]
 ) -> np.ndarray | pa.Array:
     """Stable sort permutation over several keys, each read in its storage.
 
@@ -274,7 +276,7 @@ def _kth_smallest(key: np.ndarray, k: int) -> Any:
 
 
 def topk_multikey_indices(
-    sort_key_arrays: list[Any], descending: tuple[bool, ...], k: int
+    sort_key_arrays: list[ArrayLike], descending: tuple[bool, ...], k: int
 ) -> ArrayLike:
     """The first ``k`` entries of ``multikey_sort_indices``.
 
@@ -312,7 +314,7 @@ def topk_multikey_indices(
     return multikey_sort_indices(sort_key_arrays, descending)[:k]
 
 
-def _composite_key(codes: list[Any]) -> np.ndarray | None:
+def _composite_key(codes: list[np.ndarray]) -> np.ndarray | None:
     """Integer order codes of several keys packed into one int64 key, most
     significant first, so one stable sort replaces a pass per key (q16: a
     count and three group keys over 18K rows). None when a key is not an

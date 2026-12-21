@@ -77,10 +77,14 @@ is written for), `LogicalPlan`, `PhysicalPlan`, `Schema`, `LazyDtype`, and
 the aliases of `backends/types.py`: `ArrayLike` (a NumPy or Arrow column),
 `PyArrowArray`, `ArrayDict` (name to column; `LateColumns` and
 `SelectedArrays` are dicts too) and `AggSpec` (output name, input column,
-function). `plan.JoinHow` is the join kinds. A bare `Any` is left for a
+function). `plan.JoinHow` is the join kinds; `physical.base.ProjectionLevels`
+is the projections stacked above a node, each as (expressions, backend). A bare `Any` is left for a
 value of any scalar type (a literal, a fill value, the other operand of an
 operator) and for a result that is a scalar or a column depending on the
-call. `pandas/tests/lazy/test_typing.py` holds a ceiling on them; `mypy
+call. Inside a container, `Any` is left for the evaluated arguments of a
+call (`args: list[Any]`: columns and scalars together), keyword dicts and
+`Callable[..., Any]`. `pandas/tests/lazy/test_typing.py` holds a ceiling on
+both kinds; `mypy
 pandas/lazy` is clean. Imports needed only for annotations go under
 `TYPE_CHECKING`, where the layering rule does not apply.
 

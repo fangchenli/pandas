@@ -479,7 +479,7 @@ class ParquetSource(LogicalPlan):
             object.__setattr__(self, "_col_stats_cache", cache)
         return cache.get(name)
 
-    def _read_column_statistics(self) -> dict[Any, Any]:
+    def _read_column_statistics(self) -> dict[str, ColumnStats]:
         from pandas.lazy.optimize.cardinality import ColumnStats
 
         path = self.path
@@ -492,7 +492,7 @@ class ParquetSource(LogicalPlan):
 
         # Per column: running min/max (numeric only), summed null_count, and
         # flags for whether every chunk supplied each statistic.
-        acc: dict[str, dict[Any, Any]] = {}
+        acc: dict[str, dict[str, Any]] = {}
         total_rows = 0
         try:
             for fp in files:

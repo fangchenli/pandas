@@ -109,8 +109,8 @@ def _key_for_indexer(arr: ArrayLike) -> np.ndarray | ExtensionArray:
 
 
 def _get_join_indexers(
-    left_keys: list[Any],
-    right_keys: list[Any],
+    left_keys: list[np.ndarray | ExtensionArray],
+    right_keys: list[np.ndarray | ExtensionArray],
     join_type: str,
     *,
     n_left: int,

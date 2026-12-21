@@ -16,6 +16,7 @@ from typing import (
     Any,
     ClassVar,
     Literal,
+    TypeAlias,
 )
 
 import numpy as np
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.expr import Expr
     from pandas.lazy.types import Schema
 
 
@@ -46,7 +48,7 @@ def empty_schema_arrays(schema: Schema) -> ArrayDict:
     return arrays
 
 
-def get_ordered_columns(batches: list[Any]) -> list[str]:
+def get_ordered_columns(batches: list[ArrayDict]) -> list[str]:
     """
     Get column names in deterministic order from a list of batches.
 
@@ -82,6 +84,11 @@ def get_ordered_columns(batches: list[Any]) -> list[str]:
 # =============================================================================
 
 
+# The projections stacked above a node, innermost first: each level is its
+# expressions and the backend that evaluates them.
+ProjectionLevels: TypeAlias = "tuple[tuple[tuple[Expr, ...], str], ...]"
+
+
 @dataclass
 class PhysicalPlan(ABC):
     """
@@ -108,7 +115,7 @@ class PhysicalPlan(ABC):
     # it is not worth a thread
     result_is_ready: ClassVar[bool] = False
 
-    def projection_levels(self) -> tuple[Any, ...] | None:
+    def projection_levels(self) -> ProjectionLevels | None:
         """The projections this node applies, innermost first, as
         ``((exprs, backend), ...)``; None when it is not a plain projection
         (or a fused run of projections)."""
@@ -510,12 +517,10 @@ class Projected(dict[Any, Any]):
     ``PhysicalPlan.projection_levels``), handed over by the operator below
     it."""
 
-    levels: tuple[Any, ...] = ()
+    levels: ProjectionLevels = ()
 
 
-def same_levels(
-    a: tuple[tuple[Any, str]] | None, b: tuple[tuple[Any, str]] | None
-) -> bool:
+def same_levels(a: ProjectionLevels | None, b: ProjectionLevels | None) -> bool:
     return (
         a is not None
         and b is not None

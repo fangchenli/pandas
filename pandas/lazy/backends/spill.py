@@ -396,7 +396,7 @@ class MemoryTracker:
         return self._peak_tracked_bytes / (1024 * 1024)
 
     @property
-    def stats(self) -> dict[str, Any]:
+    def stats(self) -> dict[str, float]:
         """Get tracking statistics."""
         return {
             "tracked_mb": self.tracked_mb,
@@ -1030,7 +1030,7 @@ class SpillManager:
         self._spilled.clear()
 
     @property
-    def stats(self) -> dict[str, Any]:
+    def stats(self) -> dict[str, float]:
         """Get spill manager statistics."""
         return {
             **self._tracker.stats,
@@ -1330,7 +1330,7 @@ class GraceHashJoiner:
 
         return False
 
-    def get_stats(self) -> dict[Any, Any]:
+    def get_stats(self) -> dict[str, float]:
         """Get statistics about the join for debugging/monitoring."""
         all_sizes = self._left_partition_sizes + self._right_partition_sizes
         non_empty = [s for s in all_sizes if s > 0]

@@ -78,12 +78,14 @@ from pandas.lazy.threads import (
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.ir import IRNode
+    from pandas.lazy.physical.base import ProjectionLevels
     from pandas.lazy.physical.groupby import PhysicalHashAggregate
     from pandas.lazy.physical.join import PhysicalHashJoin
+    from pandas.lazy.types import LazyDtype
 
 
 # =============================================================================
@@ -230,14 +232,14 @@ def nonzero_rows(mask: np.ndarray) -> np.ndarray:
     return np.concatenate(list(pool.map(run, range(0, n, step))))
 
 
-def split_conjuncts(ir: IRNode) -> list[Any]:
+def split_conjuncts(ir: IRNode) -> list[IRNode]:
     if isinstance(ir, Call) and ir.function == "and_" and not ir.kwargs:
         return [c for a in ir.args for c in split_conjuncts(a)]
     return [ir]
 
 
 def _coded_mask(
-    arrays: ArrayDict, part: Call, schema: Schema | None
+    arrays: ArrayDict, part: IRNode, schema: Schema | None
 ) -> np.ndarray | None:
     """Selection mask of a test on a dictionary-coded string column (one
     byte per row); None when ``part`` is not such a test."""
@@ -251,7 +253,7 @@ def _coded_mask(
 
 
 def _conjunct_cost(
-    ir: Call, schema: Schema | None, arrays: ArrayDict | None = None
+    ir: IRNode, schema: Schema | None, arrays: ArrayDict | None = None
 ) -> int:
     """0: compares numbers/dates to literals, or tests a dictionary-coded
     string column; 1: compares columns to each other; 2: touches a string
@@ -326,7 +328,7 @@ def _gather_columns(columns: ArrayDict, idx: np.ndarray) -> ArrayDict:
 
 
 def _coded_rows(
-    arrays: ArrayDict, part: Call, schema: Schema | None, idx: np.ndarray
+    arrays: ArrayDict, part: IRNode, schema: Schema | None, idx: np.ndarray
 ) -> np.ndarray | None:
     """``_coded_mask`` for the rows ``idx`` only (their codes gathered: one
     byte each); None when ``part`` is not a test on a coded column."""
@@ -400,7 +402,7 @@ def _conjunctive_mask(
         # tests on coded string columns: one byte a row here, a packed
         # Arrow mask each through the evaluator
 
-    def coded(part: Call) -> bool:
+    def coded(part: IRNode) -> bool:
         name = coded_test_column(part)
         return name is not None and (
             column_codes(arrays.get(name), peek=True) is not None
@@ -560,12 +562,12 @@ class PhysicalFusedPipeline(PhysicalPlan):
     # instead of staying pending for one join chain to narrow.
     shared_selection: bool = False
 
-    def projection_levels(self) -> tuple[Any, ...] | None:
+    def projection_levels(self) -> ProjectionLevels | None:
         if self.defer_selection or self.chain_selection or not self.operations:
             return None
         if any(op.op_type != "project" or not op.exprs for op in self.operations):
             return None
-        return tuple((op.exprs, "auto") for op in self.operations)
+        return tuple((op.exprs or (), "auto") for op in self.operations)
 
     @property
     def supports_streaming(self) -> bool:
@@ -1152,7 +1154,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             # among a group's kept rows, which the exact path handles
             if kind in _SUM_KINDS and np.isnan(out[k][idx]).any():
                 return self.fallback.execute(context)
-        built: dict[Any, Any] = {}
+        built: ArrayDict = {}
         rem = idx.copy()
         for j in range(len(spec.group_cols) - 1, -1, -1):
             cj = rem % cards[j]
@@ -1312,10 +1314,10 @@ def _kernel_inputs(arrays: ArrayDict, spec: FusedAggSpec) -> _FusedInputs | None
         f64_lo.append(lo)
         f64_hi.append(hi)
     agg_kinds: list[int] = []
-    agg_a: list[Any] = []
-    agg_b: list[Any] = []
+    agg_a: list[np.ndarray | None] = []
+    agg_b: list[np.ndarray | None] = []
     agg_c: list[Any] = []
-    _f64_memo: dict[Any, Any] = {}
+    _f64_memo: dict[Any, np.ndarray | None] = {}
 
     # An ungrouped sum needs no NaN pre-pass over its columns: a NaN
     # among the kept rows makes the kernel's sum NaN, which is checked
@@ -1363,7 +1365,7 @@ def _kernel_inputs(arrays: ArrayDict, spec: FusedAggSpec) -> _FusedInputs | None
             )
             if ca is not None and not late and not _has_no_missing(counted):
                 return None
-            cols: list[Any] = [None, None, None]
+            cols: list[np.ndarray | None] = [None, None, None]
         else:
             cols = []
             for cn in (ca, cb, cc):
@@ -1529,7 +1531,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         return keys
 
     def _reduce_rows(
-        self, cols_idx: list[tuple[Any, np.ndarray]], reducer_arrays: ArrayDict
+        self, cols_idx: list[tuple[ArrayDict, np.ndarray]], reducer_arrays: ArrayDict
     ) -> np.ndarray | None:
         """Positions of the joined rows the semi/anti join keeps, or None
         when its key is not a NumPy integer column of one join side."""
@@ -1632,14 +1634,14 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         # gathered, instead of gathering and then hashing a string per
         # joined row (q16: brand and type of 30K parts for 118K rows).
         out: ArrayDict = {}
-        dictionaries: dict[Any, Any] = {}
+        dictionaries: ArrayDict = {}
         codable = self._coded_key_names() if code_strings else set()
         plain: tuple[dict[Any, Any], dict[Any, Any]] = ({}, {})
         # every NumPy gather (codes and plain columns) goes out as one
         # batch of row pieces: one at a time, each ran on one core (q16 at
         # SF-10: 1.2M joined rows, 20 ms)
-        jobs: list[tuple[Any, Any]] = []
-        finish: list[tuple[str, Any]] = []
+        jobs: list[tuple[np.ndarray, np.ndarray]] = []
+        finish: list[tuple[str, Callable[..., Any] | None]] = []
         for c in needed:
             side = 0 if c in left_cols else 1
             arr = (left_cols, right_cols)[side][c]
@@ -1663,8 +1665,8 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
                 finish.append((c, None))
             else:
                 plain[side][c] = arr
-        for (c, widen), taken in zip(finish, parallel_take_many(jobs), strict=True):
-            out[c] = taken if widen is None else widen(taken)
+        for (c, widened), taken in zip(finish, parallel_take_many(jobs), strict=True):
+            out[c] = taken if widened is None else widened(taken)
         # (grouped on next: gathered now)
         out.update(take_all_columns(plain[0], left_idx, late=False))
         out.update(take_all_columns(plain[1], right_idx, late=False))
@@ -1697,7 +1699,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
 
         # the narrow input's schema: the join's fields, minus the keys that
         # now hold codes
-        fields: dict[str, Any] = {}
+        fields: dict[str, LazyDtype] = {}
         for side in (self.join.left, self.join.right):
             for n, t in side.output_schema.fields.items():
                 if n in narrow and n not in dictionaries:

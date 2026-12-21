@@ -30,7 +30,7 @@ OPS = ("ge", "gt", "le", "lt", "eq")
 _NS_PER_UNIT = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
 
 
-def unbounded(dtype: np.dtype) -> tuple[Any, Any] | None:
+def unbounded(dtype: np.dtype) -> tuple[float, float] | None:
     """The range that keeps every row a comparison can keep: all values
     of an integer column, all but NaT of a datetime column, all but NaN
     of a float column. None for a dtype the kernels do not read."""
@@ -93,7 +93,7 @@ def _datetime_value(literal: Any) -> tuple[int, int] | None:
     return int(literal.view("i8")), _NS_PER_UNIT[unit]
 
 
-def closed_range(dtype: np.dtype, op: str, literal: Any) -> tuple[Any, Any] | None:
+def closed_range(dtype: np.dtype, op: str, literal: Any) -> tuple[float, float] | None:
     """``(lo, hi)`` such that ``lo <= x <= hi`` holds for exactly the stored
     values ``x`` of a ``dtype`` column with ``x <op> literal`` (``op`` one
     of ``OPS``), as eager pandas evaluates it; or None if there is no such
@@ -185,6 +185,6 @@ def closed_range(dtype: np.dtype, op: str, literal: Any) -> tuple[Any, Any] | No
     return (-np.inf, float(np.nextafter(value, -np.inf)))
 
 
-def intersect(a: tuple[Any, Any], b: tuple[Any, Any]) -> tuple[Any, Any]:
+def intersect(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
     """The range both ``a`` and ``b`` allow."""
     return (max(a[0], b[0]), min(a[1], b[1]))

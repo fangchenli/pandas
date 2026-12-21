@@ -141,7 +141,7 @@ class PrecomputedBatches:
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[Any]:
 
-        group: list[Any] = []
+        group: list[ArrayDict] = []
         rows = 0
         for b in self.batches:
             group.append(b)
@@ -382,7 +382,7 @@ def _scan_rows(node: PhysicalPlan) -> int:
 
 
 def _subtree_rows(
-    feeder: Pipeline, producers: dict[Any, Any], counted: set[int]
+    feeder: Pipeline, producers: dict[int, list[Pipeline]], counted: set[int]
 ) -> int:
     """``_plan_rows`` over the pipelines that feed ``feeder``."""
     best = 0

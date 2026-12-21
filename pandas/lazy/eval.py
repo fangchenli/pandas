@@ -296,7 +296,7 @@ class Evaluator:
         """A window function within each partition: group, then transform."""
 
         func_name = inner_node.function
-        partition_cols: list[Any] = []
+        partition_cols: list[str] = []
         for p in partition_by:
             if isinstance(p, FieldRef):
                 partition_cols.append(p.name)

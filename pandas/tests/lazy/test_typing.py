@@ -14,13 +14,23 @@ import pandas.lazy
 
 ROOT = Path(pandas.lazy.__file__).parent
 CEILING = 206
+NESTED_CEILING = 136
 
 
 def _bare_any(annotation):
     return isinstance(annotation, ast.Name) and annotation.id == "Any"
 
 
-def _untyped_signature_slots():
+def _holds_any(annotation):
+    """``Any`` inside a container: ``list[Any]``, ``dict[str, Any]``."""
+    return (
+        annotation is not None
+        and not _bare_any(annotation)
+        and any(_bare_any(node) for node in ast.walk(annotation))
+    )
+
+
+def _untyped_signature_slots(untyped=_bare_any):
     found = []
     for path in sorted(ROOT.rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text())):
@@ -30,9 +40,9 @@ def _untyped_signature_slots():
             found.extend(
                 f"{path.relative_to(ROOT)}:{node.name}({arg.arg})"
                 for arg in args.posonlyargs + args.args + args.kwonlyargs
-                if _bare_any(arg.annotation)
+                if untyped(arg.annotation)
             )
-            if _bare_any(node.returns):
+            if untyped(node.returns):
                 found.append(f"{path.relative_to(ROOT)}:{node.name} -> Any")
     return found
 
@@ -42,4 +52,15 @@ def test_bare_any_in_signatures_stays_under_the_ceiling():
     assert len(found) <= CEILING, (
         f"{len(found)} parameters or returns are annotated with a bare Any "
         f"(ceiling {CEILING}); give the new ones a real type"
+    )
+
+
+def test_any_inside_containers_stays_under_the_ceiling():
+    # what is left: the evaluated arguments of a call (columns and scalars
+    # together), keyword dicts, ``Callable[..., Any]`` and tuples whose
+    # layout depends on a tag in their first item
+    found = _untyped_signature_slots(_holds_any)
+    assert len(found) <= NESTED_CEILING, (
+        f"{len(found)} parameters or returns hold an Any inside a container "
+        f"(ceiling {NESTED_CEILING}); name the element type of the new ones"
     )

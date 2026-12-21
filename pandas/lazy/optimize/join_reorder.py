@@ -157,7 +157,7 @@ class JoinReorder(PlanVisitor):
 
     def _collect_block(
         self, node: LogicalPlan
-    ) -> tuple[list[LogicalPlan], list[Any]] | None:
+    ) -> tuple[list[LogicalPlan], list[tuple[int, int, str, str]]] | None:
         """Flatten a connected inner-join block.
 
         Returns ``(relations, edges)`` where ``relations`` is a list of leaf
@@ -204,7 +204,7 @@ class JoinReorder(PlanVisitor):
 
     _COLS_CACHE: dict[Any, Any] = {}
 
-    def _cols(self, rel: LogicalPlan) -> frozenset[Any]:
+    def _cols(self, rel: LogicalPlan) -> frozenset[str]:
         key = id(rel)
         cached = self._COLS_CACHE.get(key)
         if cached is None:
@@ -230,7 +230,7 @@ class JoinReorder(PlanVisitor):
         return max(1, int(left_rows * right_rows / max(1, key_divisor)))
 
     def _edges_between(
-        self, joined: set[Any], j: int, edges: list[tuple[int, int, str, str]]
+        self, joined: set[int], j: int, edges: list[tuple[int, int, str, str]]
     ) -> list[tuple[str, str]]:
         """Key pairs (left_col_on_joined_side, right_col_on_j) linking j to the
         already-joined set."""
@@ -254,7 +254,7 @@ class JoinReorder(PlanVisitor):
         for _, _, lk, rk in edges:
             key_cols.add(lk)
             key_cols.add(rk)
-        seen: dict[Any, Any] = {}
+        seen: dict[str, int] = {}
         for r in relations:
             for c in self._cols(r):
                 if c in key_cols:
@@ -393,7 +393,7 @@ class JoinReorder(PlanVisitor):
         return total
 
     def _key_ndv(
-        self, relations: list[LogicalPlan], joined: set[Any], col: str, cur_rows: int
+        self, relations: list[LogicalPlan], joined: set[int], col: str, cur_rows: int
     ) -> int:
         for i in joined:
             if col in self._cols(relations[i]):

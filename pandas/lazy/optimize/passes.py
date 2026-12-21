@@ -394,7 +394,7 @@ class PredicatePushdown(PlanVisitor):
         return self._push_filter(new_input, plan.predicate)
 
     @staticmethod
-    def _flatten_ir(ir: IRNode, function: str) -> list[Any]:
+    def _flatten_ir(ir: IRNode, function: str) -> list[IRNode]:
         """Flatten a binary and_/or_ tree into its operand list."""
         if isinstance(ir, Call) and ir.function == function:
             out = []
@@ -616,7 +616,7 @@ class PredicatePushdown(PlanVisitor):
         remainder = []
         changed = False
 
-        def _mapped(ir: Call, side_columns: dict[str, str]) -> Expr:
+        def _mapped(ir: IRNode, side_columns: dict[str, str]) -> Expr:
             mapping = {out: inp for out, inp in side_columns.items() if out != inp}
             return Expr(substitute_columns(ir, mapping) if mapping else ir)
 

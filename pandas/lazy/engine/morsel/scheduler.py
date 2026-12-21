@@ -98,7 +98,7 @@ class _Group:
 _current = threading.local()
 
 
-def fork(tasks: list[Any]) -> list[Any]:
+def fork(tasks: list[Callable[..., Any]]) -> list[int | None]:
     """Run the zero-argument callables ``tasks`` and return their results
     in order. Inside a scheduler run the idle workers take them (the
     caller works too); elsewhere they run one after the other."""
@@ -140,7 +140,7 @@ class _Run:
         self.tasks: list[Any] = []
         self.inline = False
 
-    def fork(self, tasks: list[Any]) -> list[Any]:
+    def fork(self, tasks: list[Callable[..., Any]]) -> list[int | None]:
         if self.inline:
             return [task() for task in tasks]
         group = _Group(len(tasks))

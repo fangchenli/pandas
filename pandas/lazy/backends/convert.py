@@ -252,7 +252,7 @@ def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
     return common.pyarrow_dtype if isinstance(common, pd.ArrowDtype) else None
 
 
-def concat_parts(parts: list[Any], op: str = "concat") -> ArrayLike:
+def concat_parts(parts: list[ArrayLike], op: str = "concat") -> ArrayLike:
     """Concatenate one column's parts, keeping their storage.
 
     All-Arrow parts become one ChunkedArray (no copy when the types agree;

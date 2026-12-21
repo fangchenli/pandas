@@ -385,7 +385,7 @@ def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArr
     results = list(elementwise_pool().map(run, range(0, n, step)))
     if not all(isinstance(r, (pa.Array, pa.ChunkedArray)) for r in results):
         return func(*operands)  # not elementwise after all
-    chunks: list[Any] = []
+    chunks: list[pa.Array] = []
     for r in results:
         chunks.extend(r.chunks if isinstance(r, pa.ChunkedArray) else [r])
     return pa.chunked_array(chunks, type=results[0].type)

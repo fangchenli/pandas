@@ -6,7 +6,6 @@ import threading
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 import numpy as np
@@ -32,6 +31,7 @@ from pandas.lazy.threads import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.types import Schema
 
 
@@ -291,7 +291,7 @@ class PhysicalConcat(PhysicalPlan):
         else:
             input_results = [plan.execute(context) for plan in self.inputs]
 
-        all_arrays: dict[str, list[Any]] = {}
+        all_arrays: dict[str, list[ArrayLike]] = {}
         for batch in input_results:
             for name, arr in batch.items():
                 if name not in all_arrays:

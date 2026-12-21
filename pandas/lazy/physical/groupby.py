@@ -253,8 +253,8 @@ def _classify_group_keys(table: pa.Table) -> tuple[list[Any], ...] | None:
 
     int_like: list of (name, int64 array); string: list of (name, (offsets, data)).
     """
-    int_like: list[Any] = []
-    strings: list[Any] = []
+    int_like: list[tuple[str, np.ndarray]] = []
+    strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]] = []
     for c in table.column_names:
         ch = table.column(c)
         if isinstance(ch, pa.ChunkedArray):
@@ -277,7 +277,7 @@ def _classify_group_keys(table: pa.Table) -> tuple[list[Any], ...] | None:
 
 def _combined_key_hash(
     int_like: list[tuple[str, np.ndarray]],
-    strings: list[tuple[str, Any]],
+    strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]],
     n: int,
     parallel: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -312,7 +312,9 @@ def _combined_key_hash(
 
 
 def _factorize_from_classified(
-    int_like: list[tuple[str, np.ndarray]], strings: list[tuple[str, Any]], n: int
+    int_like: list[tuple[str, np.ndarray]],
+    strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]],
+    n: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Factorize a classified mixed key into dense int64 codes in parallel.
 
@@ -410,7 +412,7 @@ def _string_hash_grouped_table(
 
     res_codes = selection_to_numpy(agg.column(code_name))
     key_rows = pa.array(reps[res_codes])
-    out: dict[Any, Any] = {}
+    out: ArrayDict = {}
     for c in group_cols:
         out[c] = table.column(c).take(key_rows)
     for name in agg.column_names:
@@ -1342,13 +1344,13 @@ def _sorted_key_columns(
     agg_specs: list[AggSpec],
     n_source: int,
     n: int,
-) -> tuple[dict[Any, None], set[tuple[Any, str]]] | None:
+) -> tuple[dict[str, None], set[tuple[str, str]]] | None:
     """What ``_sorted_key_aggs`` computes per run: the ``n_unique``
     columns (an ordered set) and the ``(column, reduction)`` pairs read by
     sum / min / max / mean / non-NaN count. None when a value column or a
     function is outside the fast path."""
-    spans: dict[Any, None] = {}
-    reduce_cols: set[tuple[Any, str]] = set()
+    spans: dict[str, None] = {}
+    reduce_cols: set[tuple[str, str]] = set()
     for _, in_col, func in agg_specs:
         v = input_arrays.get(in_col)
         if not isinstance(v, np.ndarray) or len(v) != n_source:
@@ -1427,8 +1429,8 @@ def _run_reduction(
 
 
 def _merge_run_reductions(
-    parts: list[dict[Any, np.ndarray]], offsets: np.ndarray
-) -> dict[Any, np.ndarray]:
+    parts: list[dict[tuple[str, str], np.ndarray]], offsets: np.ndarray
+) -> dict[tuple[str, str], np.ndarray]:
     """Concatenate the pieces' per-run reductions. Every piece copies its
     share of each output: the copies, and the first touch of the outputs'
     pages, run side by side (q18: two 12 MB concatenations were 7 ms on
@@ -1610,7 +1612,7 @@ def _sorted_key_aggs(
     if any(func in ("count", "mean") for _, _, func in agg_specs):
         merged["__size__"] = np.empty(total, dtype=np.int64)
 
-    def piece(j: int) -> dict[Any, np.ndarray] | None:
+    def piece(j: int) -> dict[tuple[str, str], np.ndarray] | None:
         lo, hi = cuts[j], cuts[j + 1]
         at, end = int(offsets[j]), int(offsets[j + 1])
         starts = all_starts[j]
@@ -1633,7 +1635,7 @@ def _sorted_key_aggs(
             else:
                 vals = np.ascontiguousarray(column(c, lo, hi), dtype=np.int64)
                 runs_nunique_i8(vals, starts64, counts)
-        res: dict[Any, np.ndarray] = {}
+        res: dict[tuple[str, str], np.ndarray] = {}
         for c, func in reduce_cols:
             reduced = _run_reduction(column(c, lo, hi), func, starts)
             if reduced is None:
@@ -1940,7 +1942,7 @@ def relevant_storage(storages: set[str]) -> str:
     return next(iter(storages))
 
 
-def _with_arguments(func: str, arguments: dict[str, Any]) -> Callable[..., Any]:
+def _with_arguments(func: str, arguments: dict[str, int]) -> Callable[..., Any]:
     """A pandas aggregation by name, called with keyword arguments."""
 
     def aggregate(values: pd.Series) -> float:
@@ -2007,7 +2009,7 @@ def _rebatch_fixed(batches: Any, block_rows: int = 2_000_000) -> Iterator[Any]:
         for name in names:
             parts = [b[name] for b in buf]
             if isinstance(parts[0], (pa.Array, pa.ChunkedArray)):
-                chunks: list[Any] = []
+                chunks: list[pa.Array] = []
                 for p in parts:
                     chunks.extend(p.chunks if isinstance(p, pa.ChunkedArray) else [p])
                 merged[name] = pa.chunked_array(chunks)
@@ -2593,10 +2595,10 @@ class PhysicalHashAggregate(PhysicalPlan):
                 out[name] = arr
         return out
 
-    def _agg_arguments(self) -> dict[str, dict[str, Any]]:
+    def _agg_arguments(self) -> dict[str, dict[str, int]]:
         """Per output, the arguments of its aggregate that differ from the
         defaults the kernels compute with (``ddof`` other than 1)."""
-        found: dict[str, dict[str, Any]] = {}
+        found: dict[str, dict[str, int]] = {}
         for expr in self.agg_exprs:
             ir = expr._ir
             if isinstance(ir, Alias):
@@ -3204,7 +3206,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
     def _merge_streaming_partials(
         self,
-        partial_tables: list[Any],
+        partial_tables: list[pa.Table],
         group_cols: list[str],
         agg_specs: list[AggSpec],
         mean_aggs: list[tuple[str, str]],

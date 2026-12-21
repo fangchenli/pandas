@@ -512,7 +512,7 @@ def _evaluate_join(
         The joined result.
     """
     index_cols: list[str] = []
-    index_names: list[Any] = []
+    index_names: list[str] = []
     if preserve_index:
         # pd.merge discards the index, so carry the left index through
         # the merge as temporary columns and restore it afterwards.

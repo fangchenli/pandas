@@ -15,7 +15,10 @@ for exact uniqueness before taking the reduced path.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 
@@ -30,6 +33,9 @@ from pandas.lazy.plan import (
     LogicalPlan,
     Project,
 )
+
+if TYPE_CHECKING:
+    from pandas import DataFrame
 
 # (determinant column, determined columns, guards)
 _FD = tuple[str, frozenset[str], tuple[Any, ...]]
@@ -102,10 +108,10 @@ def _fds(plan: LogicalPlan, candidates: set[str]) -> list[_FD] | None:
     return None
 
 
-def _closure(det: str, fds: list[_FD]) -> tuple[set[str], list[Any]]:
+def _closure(det: str, fds: list[_FD]) -> tuple[set[str], list[tuple[DataFrame, str]]]:
     """Columns ``det`` determines, and the guards that relies on."""
     closure = {det}
-    guards: list[Any] = []
+    guards: list[tuple[DataFrame, str]] = []
     changed = True
     while changed:
         changed = False
@@ -128,7 +134,7 @@ def _join_keys(plan: LogicalPlan, acc: set[str]) -> set[str]:
 
 def dependent_group_keys(
     plan: LogicalPlan, group_names: list[str]
-) -> tuple[tuple[str, ...], tuple[Any, ...]] | None:
+) -> tuple[tuple[str, ...], tuple[tuple[DataFrame, str], ...]] | None:
     """(dependent keys, guards) for grouping ``plan`` by ``group_names``:
     one key determines all the others. None when no such key is found."""
     if len(group_names) < 2 or len(set(group_names)) != len(group_names):

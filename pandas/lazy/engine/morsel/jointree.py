@@ -22,6 +22,7 @@ import itertools
 from typing import (
     TYPE_CHECKING,
     Any,
+    TypeAlias,
 )
 
 import numpy as np
@@ -82,6 +83,8 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import ArrayDict, ArrayLike
     from pandas.lazy.engine.morsel.project import PartialSums, ProjectionPlan
+    from pandas.lazy.ir import IRNode
+    from pandas.lazy.physical.base import ProjectionLevels
     from pandas.lazy.physical.join import PhysicalHashJoin
     from pandas.lazy.types import Schema
 
@@ -131,7 +134,7 @@ class Ineligible(Exception):
 # ---------------------------------------------------------------------------
 
 
-def _bound_test(source: ArrayDict, part: Call) -> tuple[Any, ...] | None:
+def _bound_test(source: ArrayDict, part: IRNode) -> tuple[Any, ...] | None:
     """A one-sided comparison of a NumPy int64 / datetime64 / float64
     column with a literal, as a range test."""
 
@@ -178,7 +181,7 @@ _RANK = {"empty": 0, "i8": 1, "f8": 1, "code": 2, "expr": 3}
 
 
 def compile_tests(
-    source: ArrayDict, irs: list[Any], schema: Schema | None
+    source: ArrayDict, irs: list[IRNode], schema: Schema | None
 ) -> list[Any] | None:
     """The filters ``irs`` (all must hold) as tests a morsel can run on its
     selection, cheapest first; None when some conjunct needs whole columns
@@ -331,7 +334,7 @@ _HASH_REGIONS_PER_THREAD = 4
 _HASH_MAX_REGIONS = 1 << 14
 
 
-def _run_tasks(tasks: list[Any]) -> list[Any]:
+def _run_tasks(tasks: list[Callable[..., Any]]) -> list[Any]:
     """Run zero-argument ``tasks`` side by side: on the scheduler's idle
     workers from inside a run, else on the join pool."""
 
@@ -481,7 +484,7 @@ _PARALLEL_COLLECT_MIN_ROWS = 100_000
 
 def _collect(
     parts: list[Any],
-    tasks: list[Any],
+    tasks: list[Callable[..., Any]],
     through: np.ndarray | None = None,
     source: np.ndarray | None = None,
 ) -> np.ndarray:
@@ -630,7 +633,7 @@ class Lookup:
         self.group_rows = group_rows
 
     @classmethod
-    def member_of(cls, pieces: list[Any]) -> Lookup | None:
+    def member_of(cls, pieces: list[np.ndarray]) -> Lookup | None:
         """A membership lookup over the keys in ``pieces`` (contiguous
         int64 arrays), marked piece by piece so the keys are never put
         together; None when their span is too wide or a key repeats."""
@@ -771,13 +774,20 @@ class _Edge:
         return 1.0
 
 
+# One morsel whose projection is evaluated later, with others:
+# (sequence number, rows, first row, selection, rows of each edge's side)
+_Pending: TypeAlias = (
+    "tuple[int, int, int, np.ndarray | None, list[tuple[_Edge, np.ndarray]]]"
+)
+
+
 class _State:
     """A worker's scratch buffers and its share of the sink."""
 
     def __init__(self, cap: int, n_edges: int = 0) -> None:
         self.pieces: list[Any] = []
         self.computed: list[Any] = []
-        self.pending: list[Any] = []
+        self.pending: list[_Pending] = []
         self.pending_rows = 0
         self.cap = 0
         self.n_edges = n_edges
@@ -879,7 +889,7 @@ class TablePipeline(MorselPipeline):
     def new_state(self) -> _State:
         return _State(self.morsel_size, len(self.edges))
 
-    def _compile(self) -> tuple[Any, bool]:
+    def _compile(self) -> tuple[lm.MorselProgram | None, bool]:
         """This pipeline's tests and probes as one kernel call per morsel:
         ``(program, whether it also applies post)``; the program is None
         when a step only runs in Python (a test that evaluates an
@@ -981,7 +991,7 @@ class TablePipeline(MorselPipeline):
 
     def _run_compiled(
         self, prog: Any, st: _State, lo: int, hi: int
-    ) -> tuple[int, Any, Any, list[Any]]:
+    ) -> tuple[int, np.ndarray | None, None, list[tuple[_Edge, np.ndarray]]]:
         """The morsel through ``prog``: ``(rows left, sel, buf, refs)`` as
         the steps of ``_run_steps`` leave them."""
         edges = self.edges
@@ -1031,7 +1041,9 @@ class TablePipeline(MorselPipeline):
 
     def _run_steps(
         self, st: _State, lo: int, hi: int
-    ) -> tuple[int, Any, Any, list[Any]]:
+    ) -> tuple[
+        int, np.ndarray | None, np.ndarray | None, list[tuple[_Edge, np.ndarray]]
+    ]:
         """The morsel's tests and probes, a kernel call each: ``(rows
         left, sel, buf, refs)``. ``sel`` holds the surviving rows (None:
         every row of the range), ``buf`` is the scratch buffer it lives in
@@ -1045,7 +1057,7 @@ class TablePipeline(MorselPipeline):
             sel = buf = out
             if n == 0:
                 break
-        refs: list[Any] = []
+        refs: list[tuple[_Edge, np.ndarray]] = []
         if n and self.edges:
             edges = self.edges
             if len(edges) > 1:
@@ -1142,8 +1154,8 @@ class TablePipeline(MorselPipeline):
         sel: np.ndarray | None,
         lo: int,
         n: int,
-        refs: list[Any],
-    ) -> dict[Any, Any]:
+        refs: list[tuple[_Edge, np.ndarray]],
+    ) -> ArrayDict:
         """The joined columns ``columns`` at the morsel's live rows."""
         local = {}
         rows: dict[int, Any] = {}
@@ -1168,7 +1180,11 @@ class TablePipeline(MorselPipeline):
         return local
 
     def _post_rows(
-        self, sel: np.ndarray | None, lo: int, n: int, refs: list[Any]
+        self,
+        sel: np.ndarray | None,
+        lo: int,
+        n: int,
+        refs: list[tuple[_Edge, np.ndarray]],
     ) -> np.ndarray:
         """Places, among the ``n`` live rows, of those ``post`` keeps."""
 
@@ -1189,8 +1205,8 @@ class TablePipeline(MorselPipeline):
             st.pending_rows = 0
             self._evaluate(pending, st.computed)
 
-    def finalize(self, states: list[Any]) -> None:
-        tasks: list[Any] = []
+    def finalize(self, states: list[_State]) -> None:
+        tasks: list[Callable[..., Any]] = []
         pieces = sorted((p for st in states for p in st.pieces), key=lambda p: p[0])
         identity = self.rows is None and all(p[3] is None for p in pieces)
         total = sum((p[2] - p[1]) if p[3] is None else len(p[3]) for p in pieces)
@@ -1259,7 +1275,9 @@ class TablePipeline(MorselPipeline):
         if self.build_keys is not None:
             self._build(whole, pieces, cols)
 
-    def _evaluate(self, pending: list[Any], out: list[Any]) -> None:
+    def _evaluate(
+        self, pending: list[_Pending], out: list[tuple[int, ArrayDict]]
+    ) -> None:
         """Evaluate the projection over the morsels ``pending`` (``(seq,
         rows, lo, sel, refs)``) at once; append each morsel's share of the
         result to ``out`` as ``(seq, columns)``."""
@@ -1318,7 +1336,7 @@ class TablePipeline(MorselPipeline):
             out.append((seq, share))
             start += n
 
-    def _ranks(self, pending: list[Any], total: int) -> np.ndarray:
+    def _ranks(self, pending: list[_Pending], total: int) -> np.ndarray:
         """The rank (see ``rank``) of each live row of ``pending``."""
         assert self.rank is not None
         bases, radices = self.rank
@@ -1332,7 +1350,7 @@ class TablePipeline(MorselPipeline):
             rank += rows
         return rank
 
-    def _pending_rows(self, base: int, pending: list[Any]) -> np.ndarray | slice:
+    def _pending_rows(self, base: int, pending: list[_Pending]) -> np.ndarray | slice:
         """The rows of ``base`` behind the live rows of ``pending``'s
         morsels: an index array, or a slice for one untouched morsel."""
         parts = []
@@ -1352,7 +1370,7 @@ class TablePipeline(MorselPipeline):
                     break
         return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
-    def _concat_computed(self, states: list[Any]) -> list[Any]:
+    def _concat_computed(self, states: list[_State]) -> list[Callable[..., Any]]:
 
         assert self.project is not None
         plan, columns = self.project
@@ -1496,9 +1514,9 @@ def plan_chain(
         shared = {rn for ln, rn in pairs if ln == rn}
         if (set(col_map) & set(right)) - shared:
             return None
-        for n in right:
-            if n not in shared:
-                col_map[n] = i
+        for col in right:
+            if col not in shared:
+                col_map[col] = i
         links.append((owners.pop(), left_keys, right_keys))
     root = max(range(len(sizes)), key=sizes.__getitem__)
     if sizes[root] < _MIN_ROWS:
@@ -1529,7 +1547,7 @@ _PILOT_RUNS = 32
 _PILOT_RUN_ROWS = 256
 
 
-def _keys_unique(keys: list[Any]) -> bool:
+def _keys_unique(keys: list[np.ndarray]) -> bool:
     from pandas import (
         Index,
         MultiIndex,
@@ -1541,7 +1559,7 @@ def _keys_unique(keys: list[Any]) -> bool:
 
 
 def _rank_plan(
-    sizes: list[int], links: list[Any]
+    sizes: list[int], links: list[tuple[int, list[np.ndarray], list[np.ndarray]]]
 ) -> tuple[list[int], list[int] | None]:
     """How to number the result's rows in the order the joins as written
     give them (eager's): ``(bases, radices)``. That order is the bases'
@@ -1606,7 +1624,7 @@ def _stable_order(rank: np.ndarray) -> np.ndarray:
     return np.argsort(rank, kind="stable")
 
 
-def _fuse(columns: list[Any], parallel: bool = True) -> np.ndarray | None:
+def _fuse(columns: list[np.ndarray], parallel: bool = True) -> np.ndarray | None:
     """One int64 per row that compares as ``columns`` do, left to right
     (each column counted from its smallest value); None when the number
     does not fit. Long columns are put together across threads
@@ -1648,7 +1666,7 @@ def _fuse(columns: list[Any], parallel: bool = True) -> np.ndarray | None:
 
 
 def _order_within(
-    rank: np.ndarray, pos: np.ndarray | None, rest: list[Any]
+    rank: np.ndarray, pos: np.ndarray | None, rest: list[np.ndarray]
 ) -> np.ndarray:
     """Stable argsort of the rows ``pos`` by (``rank``, then the columns
     ``rest`` at ``pos``)."""
@@ -1758,7 +1776,7 @@ def _rank_order(
     return order
 
 
-def _columns_order(columns: list[Any]) -> np.ndarray:
+def _columns_order(columns: list[np.ndarray]) -> np.ndarray:
     """Stable argsort of rows by int64 ``columns`` compared left to right,
     for columns whose joint number does not fit an int64: the leading
     columns that do fit make the rank the rows are split by, and each
@@ -1829,7 +1847,7 @@ def _restore_order(
             jobs.append((top.projected, name, arr))
     taken: list[Any] = []
 
-    def take(job: tuple[dict[Any, Any], int | str, ArrayLike]) -> None:
+    def take(job: tuple[dict[int | str, np.ndarray], int | str, np.ndarray]) -> None:
         into, key, arr = job
         if isinstance(arr, np.ndarray):
             into[key] = arr.take(order)
@@ -1902,7 +1920,7 @@ def _partial_sources(
     col_map: dict[str, int],
     coded: tuple[str, ...],
     encode: Callable[..., Any] | None,
-) -> tuple[list[Any], list[Any], dict[Any, Any]]:
+) -> tuple[list[tuple[str, str | None]], list[tuple[str, np.ndarray, int]], ArrayDict]:
     """Where the partial aggregate's key and summed columns come from.
 
     Returns ``(sources, extra, dictionaries)``: per aggregate column its
@@ -1910,8 +1928,8 @@ def _partial_sources(
     columns the morsels must read besides the projection's inputs, and the
     dictionary of each string key that goes through as int codes."""
     sources = []
-    extra: list[Any] = []
-    dictionaries: dict[Any, Any] = {}
+    extra: list[tuple[str, np.ndarray, int]] = []
+    dictionaries: ArrayDict = {}
     for name in partial.keys + partial.sums:
         source = plan.passthrough.get(name)
         if source is not None:
@@ -1930,9 +1948,9 @@ def _partial_sources(
 
 
 def _link_pipelines(
-    base_arrays: list[Any],
+    base_arrays: list[ArrayDict],
     datas: list[ArrayDict],
-    links: list[tuple[int, Any, Any]],
+    links: list[tuple[int, list[np.ndarray], list[np.ndarray]]],
     root: int,
 ) -> TablePipeline:
     """One pipeline per base table, linked into the tree that probes
@@ -1966,11 +1984,11 @@ def _link_pipelines(
 
 def run_chain(
     steps: tuple[PhysicalHashJoin, ...],
-    base_arrays: list[Any],
+    base_arrays: list[ArrayDict],
     names: set[str] | None = None,
     prefilter: Call | None = None,
     schema: Schema | None = None,
-    projection: tuple[tuple[Any, str], ...] | None = None,
+    projection: ProjectionLevels | None = None,
     late: set[str] | None = None,
     partial: PartialSums | None = None,
     coded: tuple[str, ...] = (),
@@ -2026,8 +2044,8 @@ def run_chain(
     post = _post_filter(prefilter, schema, datas, col_map)
     plan = None
     reduce = None
-    extra: list[Any] = []
-    dictionaries: dict[Any, Any] = {}
+    extra: list[tuple[str, np.ndarray, int]] = []
+    dictionaries: ArrayDict = {}
     if projection and (prefilter is None or post is not None):
         plan = plan_projection(projection, schema, set(col_map))
         if plan is not None:

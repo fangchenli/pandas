@@ -77,7 +77,9 @@ def infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
     """Infer output dtype of an IR node."""
     if not isinstance(node, Call):
         return _infer_expr_dtype(node, schema)
-    memo: dict[Any, Any] | None = getattr(_INFERRING, "memo", None)
+    memo: dict[Any, tuple[LazyDtype, IRNode, Schema]] | None = getattr(
+        _INFERRING, "memo", None
+    )
     outermost = memo is None
     if memo is None:
         memo = _INFERRING.memo = {}
@@ -1054,7 +1056,9 @@ def _dtype_from_first_argument(node: Call, schema: Schema) -> LazyDtype:
     return arg_dtype.with_nullable(nullable)
 
 
-def _by_function(handler: Callable[..., Any], *functions: str) -> dict[str, Any]:
+def _by_function(
+    handler: Callable[..., Any], *functions: str
+) -> dict[str, Callable[..., Any]]:
     return dict.fromkeys(functions, handler)
 
 
@@ -1172,7 +1176,7 @@ def _infer_call_dtype(node: Call, schema: Schema) -> LazyDtype:
         if result is not None:
             return result
     if node.is_aggregate:
-        result = _dtype_aggregate(node, schema)
-        if result is not None:
-            return result
+        aggregate = _dtype_aggregate(node, schema)
+        if aggregate is not None:
+            return aggregate
     return _dtype_from_first_argument(node, schema)

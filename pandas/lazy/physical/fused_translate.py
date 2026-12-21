@@ -81,7 +81,7 @@ def _literal_value(ir: IRNode) -> tuple[Any] | None:
     return None
 
 
-def _conjuncts(ir: IRNode, out: list[Any]) -> None:
+def _conjuncts(ir: IRNode, out: list[IRNode]) -> None:
     if isinstance(ir, Call) and ir.function == "and_":
         for a in ir.args:
             _conjuncts(a, out)
@@ -195,7 +195,7 @@ class _Translation:
             pred = getattr(op, "expr", None)
         if pred is None:
             return False
-        parts: list[Any] = []
+        parts: list[IRNode] = []
         _conjuncts(self.resolve(pred._ir), parts)
         for c in parts:
             if not (isinstance(c, Call) and len(c.args) == 2):

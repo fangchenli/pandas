@@ -6,7 +6,6 @@ import dataclasses
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
-    Any,
     Literal,
 )
 
@@ -47,6 +46,7 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from pandas.lazy.backends.types import ArrayLike
+    from pandas.lazy.physical.base import ProjectionLevels
     from pandas.lazy.types import Schema
 
 
@@ -55,7 +55,9 @@ if TYPE_CHECKING:
 # =============================================================================
 
 
-def passed_late(exprs: tuple[Expr, ...], input_arrays: LateColumns) -> dict[int, Any]:
+def passed_late(
+    exprs: tuple[Expr, ...], input_arrays: LateColumns
+) -> dict[int, tuple[str, LateColumn]]:
     """The expressions of ``exprs`` that pass a late column of
     ``input_arrays`` through unchanged, as ``{id(expr): (output name,
     LateColumn)}``; empty when another expression gives the same output
@@ -95,7 +97,7 @@ class PhysicalProject(PhysicalPlan):
     schema: Schema
     backend: Literal["auto", "arrow", "numpy"] = "auto"
 
-    def projection_levels(self) -> tuple[Any, ...] | None:
+    def projection_levels(self) -> ProjectionLevels | None:
         return ((self.exprs, self.backend),)
 
     @property
@@ -137,11 +139,11 @@ class PhysicalProject(PhysicalPlan):
                         dict.__setitem__(out, name, dict.__getitem__(done, name))
                 for e in self.exprs:
                     if id(e) in passed:
-                        name, column = passed[id(e)]
+                        name, late_column = passed[id(e)]
+                        dict.__setitem__(out, name, late_column)
                     else:
                         name = extract_output_name(e)
-                        column = dict.__getitem__(done, name)
-                    dict.__setitem__(out, name, column)
+                        dict.__setitem__(out, name, dict.__getitem__(done, name))
                 return out
 
         result: ArrayDict = {}

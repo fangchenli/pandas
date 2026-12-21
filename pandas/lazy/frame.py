@@ -756,7 +756,7 @@ class LazyDataFrame:
         new_plan = Project(self._plan, exprs)
         return LazyDataFrame(new_plan, new_plan.resolve_schema())
 
-    def cast(self, dtypes: dict[Any, Any]) -> LazyDataFrame:
+    def cast(self, dtypes: dict[str, str]) -> LazyDataFrame:
         """
         Cast columns to new dtypes.
 
@@ -1485,7 +1485,9 @@ class LazyDataFrame:
         """JSON format explain output for programmatic use."""
         plan, plan_type = self._get_plan_for_explain(optimized)
 
-        def plan_to_dict(plan_node: LogicalPlan) -> dict[Any, Any]:
+        def plan_to_dict(
+            plan_node: LogicalPlan,
+        ) -> dict[str, str | list[str] | dict[str, str]]:
             node_dict: dict[Any, Any] = {
                 "type": type(plan_node).__name__,
             }

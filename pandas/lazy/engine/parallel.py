@@ -139,7 +139,7 @@ def _expr_has_compute_bound(ir: IRNode) -> bool:
     return any(_expr_has_compute_bound(c) for c in children)
 
 
-def _morsel_operators(pipeline: Pipeline) -> list[Any]:
+def _morsel_operators(pipeline: Pipeline) -> list[PhysicalPlan]:
     """The operators to run per morsel.
 
     A *trailing* ``PhysicalMaterialize`` is transparent to morsel
@@ -213,7 +213,7 @@ def compile_chain(pipeline: Pipeline) -> list[Callable[..., Any]]:
     wrapper that M3's gate measured as the dominant serial fraction,
     with zero semantic divergence: it is literally the same logic.
     """
-    appliers: list[Any] = []
+    appliers: list[Callable[..., Any]] = []
     for op in _morsel_operators(pipeline):
         if isinstance(op, PhysicalFusedPipeline):
             appliers.append(op._execute_fused)
@@ -230,7 +230,7 @@ def _slice_arrays(arrays: ArrayDict, start: int, end: int) -> ArrayDict:
     return {name: arr[start:end] for name, arr in arrays.items()}
 
 
-def _concat_column(parts: list[Any]) -> ArrayLike:
+def _concat_column(parts: list[ArrayLike]) -> ArrayLike:
     """Concatenate one column's morsel results, storage-preserving."""
 
     return concat_parts(parts, "morsel_concat")

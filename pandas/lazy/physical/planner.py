@@ -98,6 +98,7 @@ from pandas.lazy.plan import (
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
+    import pandas as pd
     from pandas import DataFrame
     from pandas.lazy.backends.spill import SpillConfig
     from pandas.lazy.physical.fused import FusedAggSpec
@@ -661,7 +662,7 @@ class PhysicalPlanner:
         # Aggregate is a pipeline breaker - needs all rows per group
         # Wrap input in Materialize to make boundary explicit
         dependent: tuple[str, ...] = ()
-        guards: tuple[Any, ...] = ()
+        guards: tuple[tuple[pd.DataFrame, str], ...] = ()
         names = [g._ir.name for g in node.group_by if isinstance(g._ir, FieldRef)]
         if len(names) == len(node.group_by):
             found = dependent_group_keys(node.input, names)

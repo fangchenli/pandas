@@ -656,7 +656,7 @@ class ArrayEvaluator:
 
         record_fallback(node.function, reason, kind)  # type: ignore[arg-type]
         columns = {}
-        new_args: list[Any] = []
+        new_args: list[IRNode] = []
         for i, arg in enumerate(args):
             if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray)):
                 name = f"__eager_arg_{i}__"
@@ -704,7 +704,7 @@ class ArrayEvaluator:
             return extract_array(result)
         return result
 
-    def _coded_test(self, node: Call) -> tuple[CodedColumn, PyArrowArray, str] | None:
+    def _coded_test(self, node: IRNode) -> tuple[CodedColumn, PyArrowArray, str] | None:
         """``(codes, result on the dictionary, column)`` when ``node`` tests
         one dictionary-coded string column against literals: the test runs
         on the column's distinct values (plus a null, if it has one) with

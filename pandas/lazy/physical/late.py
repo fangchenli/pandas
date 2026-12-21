@@ -98,7 +98,7 @@ class LateColumns(dict[Any, Any]):
     def raw_get(self, name: str, default: Any = None) -> LateColumn | ArrayLike:
         return dict.get(self, name, default)
 
-    def late_names(self) -> list[Any]:
+    def late_names(self) -> list[str]:
         return [n for n, a in dict.items(self) if isinstance(a, LateColumn)]
 
     # -- every ordinary read gathers --------------------------------------
@@ -178,14 +178,16 @@ def n_rows(arrays: LateColumns) -> int:
     return 0
 
 
-def with_late(arrays: dict[Any, Any]) -> dict[Any, Any]:
+def with_late(arrays: dict[str, LateColumn | ArrayLike]) -> ArrayDict:
     """``arrays`` as ``LateColumns`` when it holds a late column."""
     if any(isinstance(a, LateColumn) for a in dict.values(arrays)):
         return arrays if isinstance(arrays, LateColumns) else LateColumns(arrays)
     return arrays
 
 
-def raw_update(out: dict[Any, Any], other: LateColumns | ArrayDict) -> None:
+def raw_update(
+    out: dict[str, LateColumn | ArrayLike], other: LateColumns | ArrayDict
+) -> None:
     """``out.update(other)`` that keeps ``other``'s late columns late. The
     result must be handed on through ``with_late``."""
     for name, arr in raw_items(other):
