@@ -34,6 +34,7 @@ import operator
 from typing import (
     TYPE_CHECKING,
     Literal,
+    cast,
 )
 import warnings
 import weakref
@@ -62,11 +63,13 @@ from pandas.lazy.ir import (
     Call,
     Cast,
     FieldRef,
+    Literal as Constant,
 )
 from pandas.lazy.optimize import (
     Optimizer,
     ProjectionPruning,
 )
+from pandas.lazy.optimize.shifted_sums import _shifted as shifted
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.plan import (
     _FRAME_STATS,
@@ -74,6 +77,7 @@ from pandas.lazy.plan import (
     LogicalPlan,
     Project,
 )
+from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -235,6 +239,8 @@ class Rows:
         self._resorted: _Resorted | None = None
         # finds the labels of a few rows at the top of such a sort
         self._top: Callable[[], DataFrame | None] | None = None
+        # single values computed over the rows: by the expression, see _key
+        self._computed: dict[object, object] = {}
         # tests of membership in other rows' values: flag -> (key, values)
         self._members: dict[str, tuple[Expr, LazyDataFrame]] = {}
         if given is None:  # a source's columns are there already
@@ -588,10 +594,56 @@ class Rows:
                 slot.kept = rows
 
     def aggregate(self, exprs: list[Expr]) -> list[object]:
-        """One value per expression, computed over the rows."""
-        named = [expr.alias(f"out{i}") for i, expr in enumerate(exprs)]
-        out = run(self.reading(exprs).agg(*named))
-        return [out[name].iloc[0] for name in out.columns]
+        """One value per expression, computed over the rows.
+
+        A value asked for before is not computed again, nor is ``sum(x + c)``
+        once ``sum(x)`` and ``count(x)`` are known.
+        """
+        shifts = [self._shifted_sum(expr) for expr in exprs]
+        parts = [
+            [expr] if shift is None else list(shift[:2])
+            for expr, shift in zip(exprs, shifts, strict=True)
+        ]
+        keys = [[_key(part._ir) or object() for part in group] for group in parts]
+        missing = {
+            key: part
+            for group, names in zip(parts, keys, strict=True)
+            for part, key in zip(group, names, strict=True)
+            if key not in self._computed
+        }
+        known = self._computed
+        if missing:
+            named = [part.alias(f"out{i}") for i, part in enumerate(missing.values())]
+            out = run(self.reading(list(missing.values())).agg(*named))
+            new = [out[name].iloc[0] for name in out.columns]
+            known = {**known, **dict(zip(missing, new, strict=True))}
+            self._computed.update(
+                (key, value) for key, value in known.items() if type(key) is tuple
+            )
+        values = []
+        for names, shift in zip(keys, shifts, strict=True):
+            value = known[names[0]]
+            if shift is not None:
+                count = int(cast("int", known[names[1]]))
+                total = int(cast("int", value)) + shift[2] * count
+                # an int64 sum that overflows wraps around
+                value = np.int64((total + 2**63) % 2**64 - 2**63)
+            values.append(value)
+        return values
+
+    def _shifted_sum(self, expr: Expr) -> tuple[Expr, Expr, int] | None:
+        """``sum(x), count(x), c`` for ``sum(x + c)`` of NumPy int64 values."""
+        node = expr._ir
+        if not isinstance(node, Call) or node.function != "sum" or node.kwargs:
+            return None
+        found = shifted(node.args[0])
+        if found is None:
+            return None
+        base = Expr(found[0])
+        schema = self.reading([base]).schema
+        if infer_expr_dtype(found[0], schema).to_pandas_dtype() != np.dtype("int64"):
+            return None  # narrower types wrap in the addition
+        return base.sum(), base.count(), found[1]
 
     def count(self) -> int:
         if self._count is None:
@@ -637,7 +689,11 @@ class _Resorted:
         from pandas.lazy.frame import LazyDataFrame
 
         groups, keys = self.groups.ldf, self.groups.keys
-        if not all(_has_simple_order(groups.schema[key]) for key in keys):
+        # the first keys may tell the groups apart, whatever the others are
+        first_keys = tuple(
+            itertools.takewhile(lambda key: _has_simple_order(groups.schema[key]), keys)
+        )
+        if not first_keys:
             return None
         read = {*self.by, *keys}.union(*map(get_referenced_columns, self.exprs))
         kept = _keep_columns(groups._plan, read)
@@ -645,27 +701,58 @@ class _Resorted:
             return None
         plan = DataFrameSource(kept)
         source = LazyDataFrame(plan, plan.resolve_schema())
-        places = [f"{INDEX_PREFIX}key_{i}" for i in range(len(keys))]
+        places = [f"{INDEX_PREFIX}key_{i}" for i in range(len(first_keys))]
         first = _first_rows(source, self.by, self.descending, start + length)
         out = _collect(
             first.lazy()  # type: ignore[no-untyped-call]
             .slice(start, length)
             .select(
-                *(col(key).alias(p) for key, p in zip(keys, places, strict=True)),
+                *(col(key).alias(p) for key, p in zip(first_keys, places, strict=True)),
                 *self.exprs,
             )
             .select(*(col(p) for p in places), *exprs)
         )
-        before = [
-            _comes_before(keys, values).sum().alias(f"n{i}")
-            for i, values in enumerate(
-                zip(*(out[p].tolist() for p in places), strict=True)
-            )
+        rows = list(zip(*(out[p].tolist() for p in places), strict=True))
+        counts = [
+            _comes_before(first_keys, values).sum().alias(f"n{i}")
+            for i, values in enumerate(rows)
         ]
-        positions = _collect(source.agg(*before)).iloc[0].tolist() if before else []
+        if len(first_keys) < len(keys):
+            counts += [
+                _equal(first_keys, values).sum().alias(f"same{i}")
+                for i, values in enumerate(rows)
+            ]
+        found = _collect(source.agg(*counts)).iloc[0].tolist() if counts else []
+        positions, same = found[: len(rows)], found[len(rows) :]
+        if any(count != 1 for count in same):
+            return None
         out = out.drop(columns=places)
         out.insert(0, label, np.array(positions, dtype="int64"))
         return out
+
+
+def _key(node: object) -> tuple[object, ...] | None:
+    """What an expression computes, to look it up by; None if that is not plain.
+
+    The types are part of it: ``1``, ``1.0`` and ``True`` are equal in Python.
+    """
+    if isinstance(node, FieldRef):
+        return ("column", node.name)
+    if isinstance(node, Constant) and node.dtype is None:
+        node = node.value
+    if isinstance(node, Cast):
+        parts = [_key(node.arg)]
+        head: tuple[object, ...] = ("cast", str(node.target_dtype))
+    elif isinstance(node, Call):
+        parts = [_key(arg) for arg in (*node.args, *node.kwargs.values())]
+        head = (node.function, node.is_aggregate, len(node.args), *node.kwargs)
+    elif node is None or isinstance(node, (bool, int, str, np.integer, np.bool_)):
+        return (type(node), node)
+    elif isinstance(node, (float, np.floating)):
+        return (type(node), repr(node))  # tells 0.0 from -0.0
+    else:
+        return None
+    return None if None in parts else (*head, *parts)
 
 
 def _first_rows(
@@ -678,13 +765,19 @@ def _first_rows(
     column: rows before it are in, and only those equal to it need the rest.
     """
     top = rows.sort(*by, descending=descending).head(n)
-    if len(by) == 1 or n == 0 or not _has_simple_order(rows.schema[by[0]]):
+    # missing floats come last, and compare as neither before nor equal
+    dtype = rows.schema[by[0]]
+    splits = _has_simple_order(dtype) or dtype.to_pandas_dtype() in ("f4", "f8")
+    if len(by) == 1 or n == 0 or not splits:
         return _collect(top)
     first, down = col(by[0]), descending[0]
-    values = _collect(rows.select(first).sort(by[0], descending=down).head(n))
-    last = values.iloc[-1, 0] if len(values) else None
+    values = _collect(rows.select(first).sort(by[0], descending=down).head(n + 1))
+    last = values.iloc[n - 1, 0] if len(values) > n else None
     if last is None or isna(last):
         return _collect(top)
+    if values.iloc[n, 0] != last:  # nothing is tied across the end
+        inside = first >= last if down else first <= last
+        return _collect(rows.filter(inside).sort(*by, descending=descending))
     better = first > last if down else first < last
     certain = _collect(rows.filter(better).sort(*by, descending=descending))
     tied = _first_rows(
@@ -707,6 +800,11 @@ def _comes_before(keys: tuple[str, ...], values: tuple[object, ...]) -> Expr:
     if len(keys) == 1:
         return first < value
     return (first < value) | ((first == value) & _comes_before(keys[1:], values[1:]))
+
+
+def _equal(keys: tuple[str, ...], values: tuple[object, ...]) -> Expr:
+    first = col(keys[0]) == values[0]
+    return first if len(keys) == 1 else first & _equal(keys[1:], values[1:])
 
 
 # --- running a query, with results reused across queries ---

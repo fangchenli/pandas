@@ -5,6 +5,7 @@ programs must also run without a single eager fallback, so a change that
 quietly stops planning a call fails here.
 """
 
+import functools
 import os
 import warnings
 
@@ -830,7 +831,8 @@ def test_top_of_groups(monkeypatch, keys, storage, top):
     got, session = _run(program, df, None)
     tm.assert_frame_equal(got, program(df, None), check_dtype=False)
     if top in ("head", "offset", "nlargest", "two columns", "columns after"):
-        # floats, categories and pandas' own time zone type keep the sort
+        # floats, categories and pandas' own time zone type have to come after
+        # keys that tell the groups apart, or else the sort is kept
         kept_sorted = "fc" if storage == "pyarrow" else "fcz"
         assert placed == [not set(keys) & set(kept_sorted)]
     if top.startswith("running total"):
@@ -839,3 +841,124 @@ def test_top_of_groups(monkeypatch, keys, storage, top):
     # keys as labels: no numbers to find, one sort all the same
     got, session = _run(lambda *args: program(*args, as_index=True), df, None)
     tm.assert_frame_equal(got, program(df, None, as_index=True), check_dtype=False)
+
+
+# --- values computed over the same rows more than once ---
+
+
+def _count_queries(monkeypatch):
+    from pandas.lazy.capture import rows
+
+    queries = []
+    original = rows._collect
+    monkeypatch.setattr(rows, "_collect", lambda q: queries.append(q) or original(q))
+    return queries
+
+
+@pytest.mark.parametrize("dtype", ["int64", "int8", "uint64", "float64", "Int64"])
+@pytest.mark.parametrize("extreme", [False, True])
+def test_shifted_sums(monkeypatch, dtype, extreme):
+    values = [100, 120, 3, 27]
+    if extreme and dtype in ("int64", "Int64"):
+        values = [2**63 - 1, 2**62, -5, 2**63 - 9]
+    x = pd.Series(values, dtype=dtype)
+    if dtype == "Int64":
+        x[2] = pd.NA
+    df = pd.DataFrame({"x": x, "k": [1, 0, 1, 1]})
+    queries = _count_queries(monkeypatch)
+    cap = Capture()
+    frame = cap.frame(df)
+    shifts = [0, 1, 7, 120, -3] if dtype != "uint64" else [0, 1, 7]
+
+    def program(d):
+        kept = d[d["k"] == 1]["x"]
+        with np.errstate(all="ignore"):
+            return [
+                *((kept + i).sum() for i in shifts),
+                *((3 + kept).sum(), (kept - 2).sum(), kept.sum()),
+                *((kept + 1.5).sum(), (kept + 1).mean(), (kept + 1).sum()),
+            ]
+
+    got = program(frame)
+    expected = program(df)
+    assert [type(v) for v in got] == [type(v) for v in expected]
+    assert got == expected
+    assert not cap.fallbacks
+    if dtype == "int64":
+        assert len(queries) <= 4  # both parts, with + 1.5, mean, rows kept
+
+
+def test_values_are_kept_by_what_they_compute(monkeypatch):
+    df = pd.DataFrame({"x": [1.0, -0.0, np.nan], "b": [True, False, True]})
+    queries = _count_queries(monkeypatch)
+    frame = Capture().frame(df)
+    for _ in range(3):
+        assert frame["x"].sum() == 1.0
+        assert frame["x"].count() == 2
+        assert frame["x"].max() == 1.0
+    assert len(queries) == 3
+    # equal in Python, different here
+    assert (frame["x"] + 1).sum() == 3.0
+    assert (frame["x"] * 0.0).min() == 0.0
+    assert np.isinf((1 / (frame["b"] * 0.0)).max())
+    assert np.isinf((1 / (frame["b"] * -0.0)).min())
+    assert (1 / (frame["b"] * -0.0)).min() < 0
+    # the column of that name holds something else now
+    frame["x"] = frame["x"] * 2
+    assert frame["x"].sum() == 2.0
+    assert frame[frame["b"]]["x"].sum() == 2.0
+    assert frame[~frame["b"]]["x"].sum() == 0.0
+
+
+def test_values_of_a_changed_source():
+    df = pd.DataFrame({"x": [1, 2]})
+    frame = Capture().frame(df)
+    assert frame["x"].sum() == 3
+    df.loc[0, "x"] = 10
+    assert frame["x"].sum() == 3
+    frame.loc[frame["x"] == 1, "x"] = 5
+    assert frame["x"].sum() == 7
+
+
+def test_membership_values_are_not_confused():
+    df = pd.DataFrame({"x": np.arange(3000)})
+    frame = Capture().frame(df)
+    one, two = list(range(2000)), [*range(1000), -1, *range(1001, 2000)]
+    assert frame["x"].isin(one).sum() == 2000
+    assert frame["x"].isin(two).sum() == 1999
+
+
+@pytest.mark.parametrize("unique", [True, False])
+@pytest.mark.parametrize("by", ["f", "v"])
+def test_top_of_groups_told_apart_by_the_first_key(monkeypatch, unique, by):
+    from pandas.lazy.capture import rows
+
+    monkeypatch.setattr(rows, "_MIN_GROUPS_TO_RANK", 0)
+    rng = np.random.default_rng(0)
+    n = 500
+    df = pd.DataFrame(
+        {
+            "a": rng.permutation(n) if unique else rng.integers(0, 9, n),
+            "b": rng.permutation(n) / 7,
+            "c": pd.Categorical(rng.choice(list("xyz"), n)),
+            "v": rng.integers(0, 4, n),
+            "f": np.where(rng.random(n) < 0.99, np.nan, rng.random(n)),
+        }
+    )
+    placed = []
+    original = rows._Resorted.top
+    monkeypatch.setattr(
+        rows._Resorted,
+        "top",
+        lambda *args: placed.append(original(*args)) or placed[-1],
+    )
+
+    def program(df, _, n):
+        out = df.groupby(["a", "b", "c"], as_index=False, observed=True)
+        return out.agg(t=(by, "max")).sort_values("t", kind="stable").head(n)
+
+    for n in (1, 3, 4, 5, 6, 7, 20, 60):
+        got, session = _run(functools.partial(program, n=n), df, None)
+        tm.assert_frame_equal(got, program(df, None, n), check_dtype=False)
+        assert not session.fallbacks
+        assert (placed.pop() is not None) == unique

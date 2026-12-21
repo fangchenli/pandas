@@ -103,21 +103,28 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 9,542 ms | 1,107 ms | 515 ms |
-| TPC-H SF-1, geometric mean | 217 ms | 42 ms | 21 ms |
-| ClickBench 2M rows, total | 10,664 ms | 3,536 ms | 2,036 ms |
-| ClickBench 2M rows, geometric mean | 87 ms | 41 ms | 26 ms |
+| TPC-H SF-1, total | 9,309 ms | 1,109 ms | 521 ms |
+| TPC-H SF-1, geometric mean | 215 ms | 42 ms | 21 ms |
+| ClickBench 2M rows, total | 10,113 ms | 2,769 ms | 1,909 ms |
+| ClickBench 2M rows, geometric mean | 80 ms | 34 ms | 24 ms |
 
 One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
 results). What is left between captured and by hand:
 
-- **Scalars are one query each.** q30 takes 90 sums, each forced where it is
-  written: 522 ms, eager 207, by hand 27.
+- **Scalars are one query each.** `df["x"].sum()` returns a number, so its query
+  runs before Python reaches the next line. A stand-in that waits would let
+  several run as one, but it is not a number: `pd.DataFrame({"s": [total]})`
+  would store the stand-in. Values already computed over the same rows are kept
+  instead, and `sum(x + c)` of int64 comes from `sum(x)` and `count(x)` (q30,
+  90 sums: 522 to 13 ms). Different totals are still a query each.
 - About 3 ms a query of fixed cost, which shows on the ones eager answers in
   under 5 ms.
 
-TPC-H q3, q7, q10 and q21 are 2.4 to 4 times the hand-written time; why has not
-been looked into beyond the sort of the groups in q3 and q10.
+TPC-H q3, q7, q10 and q21 are 2.8 to 3.7 times the hand-written time. For q3 the
+cause is a selection of columns between two joins, which stops the engine from
+running the chain of joins as one step: the hand-written q3 goes from 21 to 53
+ms with one. The other three have such selections too. Reported to the engine
+with a repro (`perf_projection_between_joins.py`).
 
 **Top rows of a group-by.** Eager's `groupby` sorts by its keys, and the row
 labels after `reset_index` are positions in that order. So a top 10 by count
@@ -126,7 +133,8 @@ used to sort every group for the labels of ten rows (q35 677 ms, q40 616). Now
 by count and then the keys gives eager's rows, ties included, and the label of
 a row is the number of groups whose keys come before its own, which is a count
 per row kept (q35 202 ms, q40 around 240). It applies from 20,000 groups and up
-to 64 rows, with integer, text and time keys; others sort as before.
+to 64 rows, with integer, text and time keys; others
+sort as before unless the keys ahead of them tell the kept groups apart.
 
 `isin` with another column's values is planned as a semi or anti join when it
 filters, and as a flag from a left join elsewhere. Missing values match each
