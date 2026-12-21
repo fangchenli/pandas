@@ -15,10 +15,10 @@ from pandas.lazy.backends import (
     dispatch_kernel,
 )
 from pandas.lazy.backends.convert import (
-    in_one_piece,
     array_to_pandas,
     extract_array,
     get_array_backend,
+    in_one_piece,
     record_fallback,
     selection_to_arrow,
     selection_to_numpy,

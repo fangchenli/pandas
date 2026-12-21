@@ -20,10 +20,10 @@ from pandas.lazy.backends import (
 )
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
-    in_one_piece,
     array_to_pandas,
     concat_parts,
     get_array_backend,
+    in_one_piece,
     selection_to_arrow,
     selection_to_numpy,
 )

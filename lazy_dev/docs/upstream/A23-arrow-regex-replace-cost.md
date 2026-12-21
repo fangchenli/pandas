@@ -1,7 +1,8 @@
 # A23: Arrow regex replace cost (ClickBench q29)
 
 **Status:** recorded 2026-12-21, measured on pyarrow 26.0.1, first-pass
-search for existing reports found none. **Nothing filed.** Any outward
+search for existing reports found none, cause found and worked around in
+lazy pandas the same day. **Nothing filed.** Any outward
 action needs the human's go-ahead (see README guardrails).
 
 **Substrate:** Arrow C++ compute, `replace_substring_regex` and
@@ -51,12 +52,39 @@ On 300,000 rows, other patterns:
 4. The `.*$` tail doubles the cost: the capture engine walks the rest of
    every URL to confirm the end anchor.
 
+## Why Polars' replace is cheaper (read 2026-12-21, polars-runtime 2.2.0)
+
+`crates/polars-ops/src/chunked_array/strings/namespace.rs`, `MatchesToEnd`:
+for `str.replace` (one replacement) of a pattern that parses (with
+`regex_syntax`) as `<head> .* $` at the top level, with a replacement that
+does not read the whole match (`$0`), Polars compiles the head alone. In a
+string without a newline, `.*$` matches whatever follows, so the whole
+match runs from the head's match to the end of the string and has the
+head's groups; only the head's groups are looked for (`head.captures(s)`).
+When the match starts at 0 and the replacement is one group (`${1}`), the
+group is returned as it is, without building a string. Rows holding a
+newline take the ordinary path. The `.*$` tail is what made captures
+expensive (item 4 above): the capture engine walks the rest of every URL.
+
+So the gap is not RE2 against Rust `regex`: it is one rewrite of the
+pattern that Arrow does not do.
+
+## What lazy pandas does now
+
+`pandas/lazy/backends/arrow/regex_tail.py` makes the same split with Arrow
+kernels for `^<head>.*$` (head anchored at the start, groups by number
+only, no flags; Python's parser checks the shape): `extract_regex` of the
+head with its groups named, the replacement filled in from the groups with
+`binary_join_element_wise`, unmatched rows unchanged, rows with a newline
+through `replace_substring_regex`. One thread, 1.85M referers: 826 to 318
+ns a row. ClickBench q29 (four threads, 2M rows): about 650 to 410 ms in
+memory, 750 to 590 ms from Parquet.
+
 ## Possible actions (none taken)
 
-- Report item 3 as a performance issue with the table above, after reading
-  the replacer source on Arrow `main` (`main`-first gate, README section 2.2).
-- Look at how Polars / Rust `regex` replace avoids the capture cost (it may
-  run the capture engine only over the matched span) and whether Arrow's
-  replacer can do the same with RE2.
-- In lazy pandas: nothing planned. Running the replace on the distinct
-  values only gains about 10% (most referers are distinct).
+- Arrow: the same split inside `replace_substring_regex` (RE2 can report
+  the head's groups with `RE2::Match` over the head pattern, anchored at
+  the start). That would give every Arrow user the gain. Read the replacer
+  on Arrow `main` first (`main`-first gate, README section 2.2).
+- Arrow: report item 3 (`max_replacements=1` slower than the default for
+  an anchored pattern) with the table above.

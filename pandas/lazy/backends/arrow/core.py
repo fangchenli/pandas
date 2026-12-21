@@ -26,6 +26,7 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
+from pandas.lazy.backends.arrow.regex_tail import cached_split_tail
 from pandas.lazy.backends.convert import (
     in_one_piece,
     mask_nan_to_null,
@@ -296,6 +297,9 @@ def arrow_str_replace(
 ) -> PyArrowArray:
     """Replace pattern in strings."""
     if regex:
+        tail = cached_split_tail(pattern, replacement)
+        if tail is not None:
+            return parallel_elementwise(tail.apply, arr)
         return parallel_elementwise(
             lambda a: pc.replace_substring_regex(a, pattern, replacement), arr
         )

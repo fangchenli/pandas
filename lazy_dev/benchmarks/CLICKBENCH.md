@@ -303,6 +303,14 @@ slower there were not when timed interleaved.
   with a fancy-indexed `+=` on one thread (`add_code_base` now does it per
   bucket in the thread pool, without the GIL).
 
-q29 is left. Its regular expression replace is bound by Arrow's replacer:
-see `lazy_dev/docs/upstream/A23-arrow-regex-replace-cost.md` for the
-measurements against Polars.
+The q29 round: its regular expression `^https?://(?:www\.)?([^/]+)/.*$`
+cost about 900 ns a row in Arrow's replace, against 260 in Polars. The
+cause is in neither regex library: Polars splits a pattern that ends in
+`.*$` and finds the capture groups of the part before it only, since in a
+text without a newline `.*$` matches the rest whatever it is. The replace
+kernel now does the same with Arrow's kernels
+(`pandas/lazy/backends/arrow/regex_tail.py`; rows with a newline and any
+other pattern take the ordinary kernel): q29 about 650 to 410 ms in memory
+and 750 to 590 ms from Parquet, timed old and new alternately. Measurements
+and the possible Arrow change are in
+`lazy_dev/docs/upstream/A23-arrow-regex-replace-cost.md`.
