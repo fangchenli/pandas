@@ -110,6 +110,8 @@ def _names(given: str | list[str] | None) -> tuple[str, ...]:
 
 # the temporary row index of the operations that choose rows by position
 _POSITION = "__position__"
+# The constant key behind ``LazyDataFrame.agg``.
+_WHOLE = "__whole__"
 
 
 def _is_bare_group_key(g: Expr) -> bool:
@@ -1137,6 +1139,35 @@ class LazyDataFrame:
         >>> ldf.pipe(lambda df: df.filter(col("a") > 0))
         """
         return func(self, *args, **kwargs)
+
+    def agg(self, *aggs: Expr) -> LazyDataFrame:
+        """
+        Aggregate the whole frame to one row.
+
+        ``select`` of an aggregate repeats its value on every row, as
+        ``assign`` does in pandas; this gives the one row a SQL query
+        without ``GROUP BY`` gives. An empty frame gives no row.
+
+        Parameters
+        ----------
+        *aggs : Expr
+            Aggregate expressions, each with an ``alias``.
+
+        Returns
+        -------
+        LazyDataFrame
+            One row with a column per aggregate.
+
+        Examples
+        --------
+        >>> ldf.agg(col("a").sum().alias("total"), col("a").count().alias("n"))
+        """
+        if not aggs:
+            raise ValueError("agg needs at least one aggregate expression")
+        if _WHOLE in self.columns:
+            raise ValueError(f"the column name {_WHOLE!r} is reserved")
+        grouped = self.with_columns(lit(1).alias(_WHOLE)).group_by(_WHOLE).agg(*aggs)
+        return grouped.drop(_WHOLE)
 
     def _frame_agg(self, method: str, numeric_only: bool) -> LazyDataFrame:
 
