@@ -417,18 +417,12 @@ _ROLLING_FLOAT = frozenset(
 
 
 def _storage_dtype(dtype: Any, numpy: str, masked: str, arrow: str) -> str:
-    """The name of a result dtype in the storage of ``dtype``."""
-    import pandas as pd
+    """The name of a result dtype in the storage of ``dtype`` (see
+    ``LazyDtype.na_semantics``: ``str`` and categoricals count as NumPy)."""
+    from pandas.lazy.types import LazyDtype
 
-    if isinstance(dtype, pd.ArrowDtype):
-        return arrow
-    if isinstance(dtype, pd.StringDtype):
-        return masked if dtype.na_value is pd.NA else numpy
-    if isinstance(dtype, pd.api.extensions.ExtensionDtype) and hasattr(
-        dtype, "numpy_dtype"
-    ):
-        return masked
-    return numpy
+    family = LazyDtype.from_pandas_dtype(dtype).na_semantics
+    return {"arrow": arrow, "na": masked}.get(family or "nan", numpy)
 
 
 def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> Any:

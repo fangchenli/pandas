@@ -456,10 +456,7 @@ def scalar_column(value: Any, length: int, dtype: LazyDtype | None) -> Any:
         return None
     import pandas as pd
 
-    plain = dtype.arrow_type is None and dtype.na_semantics != "na"
-    if dtype.pandas_dtype is not None or plain:
-        return None
-    if dtype.is_string() and str(dtype.to_pandas_dtype()) == "str":
+    if dtype.pandas_dtype is not None or dtype.na_semantics == "nan":
         return None
 
     if isinstance(value, pa.Scalar):
@@ -485,7 +482,7 @@ def broadcast_scalar(value: Any, length: int, dtype: LazyDtype | None = None) ->
     if (
         dtype is not None
         and dtype.arrow_type is not None
-        and not (dtype.is_string() and str(dtype.to_pandas_dtype()) == "str")
+        and dtype.na_semantics != "nan"
     ):
         # a whole-column aggregate keeps its column's storage (the output
         # contract turns the Arrow array into the planned dtype)

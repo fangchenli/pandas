@@ -379,9 +379,7 @@ def _dtype_isin(node: Call, schema: Schema) -> LazyDtype:
     column = dtypes[0]
     if column.na_semantics == "na":
         return _masked_bool()
-    if column.arrow_type is not None and not (
-        column.is_string() and str(column.to_pandas_dtype()) == "str"
-    ):
+    if column.na_semantics == "arrow":
         return LazyDtype("boolean", np.dtype("bool"), pa.bool_(), True)
     return _NUMPY_BOOL
 
@@ -889,8 +887,10 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
 
 
 def _in_storage(numpy_dtype: str, arrow_type: Any, like: LazyDtype) -> LazyDtype:
-    """A numeric dtype in the storage of ``like`` (Arrow, masked or NumPy)."""
-    if like.arrow_type is not None:
+    """A numeric dtype in the storage of ``like`` (Arrow, masked or NumPy;
+    ``str`` and categorical columns count as NumPy, see
+    ``LazyDtype.na_semantics``)."""
+    if like.na_semantics == "arrow":
         return LazyDtype("numeric", np.dtype(numpy_dtype), arrow_type, True)
     if like.na_semantics == "na":
         return LazyDtype("numeric", np.dtype(numpy_dtype), None, True, "na")
