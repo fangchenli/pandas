@@ -79,6 +79,9 @@ from pandas.lazy.plan import (
 )
 from pandas.lazy.type_inference import infer_expr_dtype
 
+# the temporary row index of the operations that choose rows by position
+_POSITION = "__position__"
+
 
 def _is_bare_group_key(g: Expr) -> bool:
     """True if ``g`` is a plain column reference whose output name is that
@@ -639,6 +642,179 @@ class LazyDataFrame:
         >>> ldf.limit(100)
         """
         return self.head(n)
+
+    def _by_position(
+        self, keep: Callable[[Expr], Expr] | None = None, reverse: bool = False
+    ) -> LazyDataFrame:
+        """Rows chosen (``keep``, a test of the row position) or reordered
+        (``reverse``) by their position, through a temporary row index."""
+        if _POSITION in self.columns:
+            raise ValueError(f"the column name {_POSITION!r} is reserved")
+        indexed = self.with_row_index(_POSITION)
+        if keep is not None:
+            indexed = indexed.filter(keep(col(_POSITION)))
+        if reverse:
+            indexed = indexed.sort(_POSITION, descending=True)
+        return indexed.drop(_POSITION)
+
+    def slice(self, offset: int, length: int | None = None) -> LazyDataFrame:
+        """
+        Rows ``offset`` to ``offset + length``, by position.
+
+        Parameters
+        ----------
+        offset : int
+            Position of the first row. A negative value counts from the end
+            (``-3`` is the third row from the end).
+        length : int, optional
+            Number of rows. All remaining rows when None.
+
+        Returns
+        -------
+        LazyDataFrame
+            The rows, in their order. Equal to
+            ``df.iloc[offset : offset + length]`` (to ``df.iloc[offset:]``
+            without a length, or when a negative offset plus the length
+            reaches the end), also where the frame has fewer rows than the
+            offset asks for.
+
+        Examples
+        --------
+        >>> ldf.slice(10, 5)
+        >>> ldf.slice(-3)
+        """
+        if length is not None and length < 0:
+            raise ValueError(f"length must be non-negative, got {length}")
+        if offset < 0:
+            rows = self.tail(-offset)
+            if length is None or length >= -offset:
+                return rows
+            # all but the last ``-offset - length`` of them: counted from
+            # the end, because the frame may have fewer than ``-offset`` rows
+            return rows.reverse().slice(-offset - length).reverse()
+        if length is None:
+            if offset == 0:
+                return self
+            return self._by_position(lambda position: position >= offset)
+        if offset == 0:
+            return self.head(length)
+        return self.head(offset + length)._by_position(
+            lambda position: position >= offset
+        )
+
+    def reverse(self) -> LazyDataFrame:
+        """
+        The rows in reverse order.
+
+        Returns
+        -------
+        LazyDataFrame
+            Equal to ``df.iloc[::-1]``.
+
+        Examples
+        --------
+        >>> ldf.reverse()
+        """
+        return self._by_position(reverse=True)
+
+    def gather_every(self, n: int, offset: int = 0) -> LazyDataFrame:
+        """
+        Every ``n``-th row, starting at ``offset``.
+
+        Parameters
+        ----------
+        n : int
+            Step between the rows kept; at least 1.
+        offset : int, default 0
+            Position of the first row kept; not negative.
+
+        Returns
+        -------
+        LazyDataFrame
+            Equal to ``df.iloc[offset::n]``.
+
+        Examples
+        --------
+        >>> ldf.gather_every(10)
+        >>> ldf.gather_every(10, offset=3)
+        """
+        if n < 1:
+            raise ValueError(f"n must be at least 1, got {n}")
+        if offset < 0:
+            raise ValueError(f"offset must be non-negative, got {offset}")
+        if n == 1:
+            return self.slice(offset)
+        return self._by_position(
+            lambda position: (position >= offset) & ((position - offset) % n == 0)
+        )
+
+    def top_k(
+        self,
+        k: int,
+        *,
+        by: Expr | str | list[Expr | str],
+        descending: bool | list[bool] = False,
+    ) -> LazyDataFrame:
+        """
+        The ``k`` rows with the largest values of ``by``, largest first.
+
+        Parameters
+        ----------
+        k : int
+            Number of rows.
+        by : Expr, str or list of them
+            What to order the rows by.
+        descending : bool or list of bool, default False
+            True for a key turns that key around (its smallest values
+            count as the largest).
+
+        Returns
+        -------
+        LazyDataFrame
+            Equal to ``sort(by, descending=True).head(k)``: rows with equal
+            keys come in their input order, missing values last.
+
+        Examples
+        --------
+        >>> ldf.top_k(10, by="amount")
+        >>> ldf.top_k(10, by=["region", "amount"], descending=[True, False])
+        """
+        keys = by if isinstance(by, list) else [by]
+        if isinstance(descending, bool):
+            descending = [descending] * len(keys)
+        return self.sort(*keys, descending=[not d for d in descending]).head(k)
+
+    def bottom_k(
+        self,
+        k: int,
+        *,
+        by: Expr | str | list[Expr | str],
+        descending: bool | list[bool] = False,
+    ) -> LazyDataFrame:
+        """
+        The ``k`` rows with the smallest values of ``by``, smallest first.
+
+        Parameters
+        ----------
+        k : int
+            Number of rows.
+        by : Expr, str or list of them
+            What to order the rows by.
+        descending : bool or list of bool, default False
+            True for a key turns that key around.
+
+        Returns
+        -------
+        LazyDataFrame
+            Equal to ``sort(by).head(k)``: rows with equal keys come in
+            their input order, missing values last.
+
+        Examples
+        --------
+        >>> ldf.bottom_k(10, by="amount")
+        """
+        keys = by if isinstance(by, list) else [by]
+        return self.sort(*keys, descending=descending).head(k)
 
     def distinct(self, *subset: str) -> LazyDataFrame:
         """

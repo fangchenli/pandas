@@ -883,9 +883,9 @@ grouped top-k (`GroupByHead`). Remaining, roughly by value:
 - **Time-series** — `join_asof` (as-of/nearest join), `group_by_dynamic`,
   `rolling` (time-windowed aggregation). The biggest area; a project on its
   own.
-- **Row ops** — frame-level `top_k`/`bottom_k`, `reverse`, `slice`, `gather`,
-  `gather_every` (mostly sort/limit reuse; grouped top-k already exists via
-  `sort → group_by().head(k)`).
+- **Row ops** — landed (Dec 2026): `top_k`/`bottom_k`, `reverse`, `slice`,
+  `gather_every`, composed from sort / head / tail and a temporary row index
+  (`LazyDataFrame._by_position`). `gather` (rows by an index list) is not.
 - **Reshape** — `pivot` (output schema is *data-dependent*, so it needs
   materialization — awkward in a lazy plan), `explode`/`unnest` (nested
   dtypes).
