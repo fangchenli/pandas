@@ -23,12 +23,16 @@ a join's own gather, a projection passing a column through) reads with
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from pandas.compat._optional import import_optional_dependency
 from pandas.lazy.backends.convert import selection_to_numpy
+
+if TYPE_CHECKING:
+    from pandas.lazy.backends.types import ArrayDict, ArrayLike, PyArrowArray
+
 
 pa = import_optional_dependency("pyarrow")
 
@@ -45,7 +49,7 @@ class LateColumn:
 
     __slots__ = ("rows", "source")
 
-    def __init__(self, source: Any, rows: np.ndarray) -> None:
+    def __init__(self, source: PyArrowArray, rows: np.ndarray) -> None:
         self.source = source
         self.rows = rows
         stats["made"] += 1
@@ -53,12 +57,12 @@ class LateColumn:
     def __len__(self) -> int:
         return len(self.rows)
 
-    def take(self, idx: Any) -> LateColumn:
+    def take(self, idx: ArrayLike) -> LateColumn:
         if not isinstance(idx, np.ndarray):
             idx = selection_to_numpy(idx)
         return LateColumn(self.source, self.rows.take(idx))
 
-    def gather(self) -> Any:
+    def gather(self) -> PyArrowArray:
         from pandas.lazy.physical.join import take_all_columns
 
         stats["gathered"] += 1
@@ -66,7 +70,7 @@ class LateColumn:
         return take_all_columns({"c": self.source}, self.rows, late=False)["c"]
 
 
-def late_source(arr: Any) -> bool:
+def late_source(arr: ArrayLike) -> bool:
     """Is ``arr`` a column whose gather is worth putting off (an Arrow
     string column in one piece), and is ``compute.lazy.late_gather`` on?"""
     from pandas import get_option
@@ -91,7 +95,7 @@ class LateColumns(dict[Any, Any]):
     def raw_items(self) -> Any:
         return dict.items(self)
 
-    def raw_get(self, name: Any, default: Any = None) -> Any:
+    def raw_get(self, name: str, default: Any = None) -> LateColumn | ArrayLike:
         return dict.get(self, name, default)
 
     def late_names(self) -> list[Any]:
@@ -99,7 +103,7 @@ class LateColumns(dict[Any, Any]):
 
     # -- every ordinary read gathers --------------------------------------
 
-    def _gathered(self, name: Any, value: Any) -> Any:
+    def _gathered(self, name: str, value: Any) -> ArrayLike:
         if isinstance(value, LateColumn):
             value = value.gather()
             if dict.__contains__(self, name):
@@ -110,10 +114,10 @@ class LateColumns(dict[Any, Any]):
         for name in self.late_names():
             self._gathered(name, dict.__getitem__(self, name))
 
-    def __getitem__(self, name: Any) -> Any:
+    def __getitem__(self, name: str) -> ArrayLike:
         return self._gathered(name, dict.__getitem__(self, name))
 
-    def get(self, name: Any, default: Any = None) -> Any:
+    def get(self, name: str, default: Any = None) -> Any:
         if dict.__contains__(self, name):
             return self[name]
         return default
@@ -126,7 +130,7 @@ class LateColumns(dict[Any, Any]):
         self.gather_all()
         return dict.values(self)
 
-    def pop(self, name: Any, *default: Any) -> Any:
+    def pop(self, name: str, *default: Any) -> Any:
         if dict.__contains__(self, name):
             value = self[name]
             dict.__delitem__(self, name)
@@ -135,17 +139,17 @@ class LateColumns(dict[Any, Any]):
             return default[0]
         raise KeyError(name)
 
-    def popitem(self) -> Any:
+    def popitem(self) -> tuple[str, ArrayLike]:
         self.gather_all()
         return dict.popitem(self)
 
-    def setdefault(self, name: Any, default: Any = None) -> Any:
+    def setdefault(self, name: str, default: Any = None) -> ArrayLike:
         if dict.__contains__(self, name):
             return self[name]
         dict.__setitem__(self, name, default)
         return default
 
-    def copy(self) -> Any:
+    def copy(self) -> ArrayDict:
         self.gather_all()
         return dict(dict.items(self))
 
@@ -160,14 +164,14 @@ class LateColumns(dict[Any, Any]):
         return (dict, (dict(dict.items(self)),))
 
 
-def raw_items(arrays: Any) -> Any:
+def raw_items(arrays: ArrayDict) -> Any:
     """``arrays.items()`` without gathering late columns."""
     if isinstance(arrays, LateColumns):
         return arrays.raw_items()
     return arrays.items()
 
 
-def n_rows(arrays: Any) -> int:
+def n_rows(arrays: LateColumns) -> int:
     """Row count of an ``ArrayDict`` without gathering anything."""
     for arr in dict.values(arrays):
         return len(arr)
@@ -181,7 +185,7 @@ def with_late(arrays: dict[Any, Any]) -> dict[Any, Any]:
     return arrays
 
 
-def raw_update(out: dict[Any, Any], other: Any) -> None:
+def raw_update(out: dict[Any, Any], other: LateColumns | ArrayDict) -> None:
     """``out.update(other)`` that keeps ``other``'s late columns late. The
     result must be handed on through ``with_late``."""
     for name, arr in raw_items(other):

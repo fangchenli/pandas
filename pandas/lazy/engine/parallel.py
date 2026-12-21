@@ -27,7 +27,12 @@ from __future__ import annotations
 
 import itertools
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    overload,
+)
 
 from pandas.lazy.cost import get_morsel_size
 from pandas.lazy.ir import (
@@ -47,8 +52,12 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
-    from pandas.lazy.backends.types import ArrayDict
+    from collections.abc import Callable
+
+    from pandas.lazy.backends.types import ArrayDict, ArrayLike
     from pandas.lazy.engine.pipeline import Pipeline
+    from pandas.lazy.ir import IRNode
+    from pandas.lazy.physical.base import PhysicalPlan
 
 # Tunables live in the cost model (pandas/lazy/cost.py, M2). Bound by
 # ASSIGNMENT, not import-as-name: ruff's unused-import autofix silently
@@ -73,12 +82,12 @@ MAX_WORKERS = _cost.MAX_WORKERS
 ORDER_SENSITIVE_FUNCTIONS = _expr_props.ORDER_SENSITIVE_FUNCTIONS
 
 
-def expr_is_morsel_safe(ir: Any) -> bool:
+def expr_is_morsel_safe(ir: IRNode) -> bool:
     """True if an expression IR is row-wise (safe to apply per morsel)."""
     return _expr_props.is_row_wise(ir)
 
 
-def _op_is_morsel_safe(op: Any) -> bool:
+def _op_is_morsel_safe(op: PhysicalPlan) -> bool:
     if isinstance(op, PhysicalFilter):
         return expr_is_morsel_safe(op.predicate._ir)
     if isinstance(op, PhysicalProject):
@@ -119,7 +128,7 @@ def _op_is_morsel_safe(op: Any) -> bool:
 _COMPUTE_BOUND_PREFIXES: tuple[str, ...] = ()
 
 
-def _expr_has_compute_bound(ir: Any) -> bool:
+def _expr_has_compute_bound(ir: IRNode) -> bool:
     if (
         _COMPUTE_BOUND_PREFIXES
         and isinstance(ir, Call)
@@ -194,7 +203,7 @@ def pipeline_is_morsel_parallel(pipeline: Pipeline) -> bool:
     return _chain_has_compute_bound(pipeline)
 
 
-def compile_chain(pipeline: Pipeline) -> Any:
+def compile_chain(pipeline: Pipeline) -> list[Callable[..., Any]]:
     """Compile the operator chain into lean per-morsel appliers, once.
 
     Each applier is the node's existing arrays-level core method
@@ -221,7 +230,7 @@ def _slice_arrays(arrays: ArrayDict, start: int, end: int) -> ArrayDict:
     return {name: arr[start:end] for name, arr in arrays.items()}
 
 
-def _concat_column(parts: list[Any]) -> Any:
+def _concat_column(parts: list[Any]) -> ArrayLike:
     """Concatenate one column's morsel results, storage-preserving."""
 
     return concat_parts(parts, "morsel_concat")
@@ -238,13 +247,33 @@ def concat_morsel_results(results: list[ArrayDict]) -> ArrayDict:
     return {name: _concat_column([r[name] for r in non_empty]) for name in names}
 
 
+@overload
+def run_morsel_parallel(
+    pipeline: Pipeline,
+    arrays: ArrayDict,
+    context: ExecutionContext,
+    n_rows: int,
+    return_batches: Literal[False] = ...,
+) -> ArrayDict: ...
+
+
+@overload
+def run_morsel_parallel(
+    pipeline: Pipeline,
+    arrays: ArrayDict,
+    context: ExecutionContext,
+    n_rows: int,
+    return_batches: Literal[True],
+) -> list[ArrayDict]: ...
+
+
 def run_morsel_parallel(
     pipeline: Pipeline,
     arrays: ArrayDict,
     context: ExecutionContext,
     n_rows: int,
     return_batches: bool = False,
-) -> Any:
+) -> list[ArrayDict] | ArrayDict:
     """Run the pipeline's operator chain morsel-parallel over ``arrays``.
 
     Workers self-dispatch: each claims the next morsel index from a

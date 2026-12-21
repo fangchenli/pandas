@@ -258,7 +258,7 @@ class Expr:
     # Logical operators
     # -------------------------------------------------------------------------
 
-    def __and__(self, other: Any) -> Expr:
+    def __and__(self, other: Expr) -> Expr:
         """Logical AND: (col("a") > 0) & (col("b") < 10)"""
         return Expr(Call("and_", (self._node, _to_expr(other)._node)))
 
@@ -266,7 +266,7 @@ class Expr:
         """Reverse AND"""
         return Expr(Call("and_", (_to_expr(other)._node, self._node)))
 
-    def __or__(self, other: Any) -> Expr:
+    def __or__(self, other: Expr) -> Expr:
         """Logical OR: (col("a") > 0) | (col("b") < 10)"""
         return Expr(Call("or_", (self._node, _to_expr(other)._node)))
 

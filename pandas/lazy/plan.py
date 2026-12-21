@@ -10,12 +10,18 @@ from __future__ import annotations
 import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    TypeAlias,
+)
 
 import numpy as np
 
 if TYPE_CHECKING:
     from pandas import DataFrame
+    from pandas.lazy.optimize.cardinality import ColumnStats
 
 
 import glob
@@ -51,7 +57,7 @@ from pandas.lazy.types import (
 )
 
 
-def _fresh_range_index_fields(data_names: Any) -> dict[str, LazyDtype]:
+def _fresh_range_index_fields(data_names: set[str]) -> dict[str, LazyDtype]:
     """Index metadata for an operator that emits a fresh default RangeIndex.
 
     Aggregate and Join produce a brand-new positional index, which a later
@@ -184,7 +190,7 @@ class LogicalPlan:
         # Default: unknown
         return None
 
-    def column_statistics(self, name: str) -> Any:
+    def column_statistics(self, name: str) -> ColumnStats | None:
         """Best-effort `ColumnStats` for a source column, or None.
 
         Sources compute statistics (sampled for in-memory frames, metadata for
@@ -211,7 +217,7 @@ class LogicalPlan:
 _FRAME_STATS: dict[int, tuple[weakref.ref[Any], dict[Any, Any]]] = {}
 
 
-def _frame_column_stats(df: DataFrame, name: Any) -> Any:
+def _frame_column_stats(df: DataFrame, name: str) -> ColumnStats:
     from pandas.lazy.optimize.cardinality import compute_column_stats
 
     key = id(df)
@@ -266,7 +272,7 @@ class DataFrameSource(LogicalPlan):
                 f"rename these columns before going lazy: {reserved}."
             )
         self._cached_schema = None
-        self._stats_cache: dict[str, object] = {}
+        self._stats_cache: dict[str, ColumnStats] = {}
 
     def _resolve_schema_impl(self) -> Schema:
 
@@ -278,7 +284,7 @@ class DataFrameSource(LogicalPlan):
     def _estimate_row_count_impl(self) -> int | None:
         return len(self.df)
 
-    def column_statistics(self, name: str) -> Any:
+    def column_statistics(self, name: str) -> ColumnStats | None:
         if name not in self.df.columns:
             return None
         if name not in self._stats_cache:
@@ -291,7 +297,9 @@ class DataFrameSource(LogicalPlan):
 
 
 def _eager_scan_schema(
-    arrow_schema: Any, dtype_backend: Any, null_columns: frozenset[str] = frozenset()
+    arrow_schema: pa.Schema,
+    dtype_backend: str | None,
+    null_columns: frozenset[str] = frozenset(),
 ) -> Schema:
     """The lazy schema of a file scan: the dtypes eager pandas would read.
 
@@ -315,7 +323,7 @@ def _eager_scan_schema(
     return Schema(fields)
 
 
-def _parquet_null_columns(files: Any) -> frozenset[str]:
+def _parquet_null_columns(files: list[str]) -> frozenset[str]:
     """Columns with a null in any row group, from Parquet footer statistics
     (no data is read). A column without statistics is not included."""
     names: set[str] = set()
@@ -457,7 +465,7 @@ class ParquetSource(LogicalPlan):
         except Exception:
             return None
 
-    def column_statistics(self, name: str) -> Any:
+    def column_statistics(self, name: str) -> ColumnStats | None:
         """`ColumnStats` from Parquet row-group metadata, or None.
 
         Min/max and null counts are aggregated across all row groups (and
@@ -746,7 +754,7 @@ class Project(LogicalPlan):
         # Projection doesn't change row count
         return self.input.estimate_row_count()
 
-    def column_statistics(self, name: str) -> Any:
+    def column_statistics(self, name: str) -> ColumnStats | None:
         # A column reaches the output unchanged only if it is projected by a
         # plain column reference; computed columns have an unknown
         # distribution. Delegate pass-throughs to the input.
@@ -1062,6 +1070,9 @@ class TopK(LogicalPlan):
         return f"TopK(k={self.k}, by={parts})"
 
 
+JoinHow: TypeAlias = Literal["inner", "left", "right", "outer", "cross", "semi", "anti"]
+
+
 @dataclass
 class Join(LogicalPlan):
     """Join two DataFrames."""
@@ -1071,7 +1082,7 @@ class Join(LogicalPlan):
     on: tuple[str, ...] | None = None  # Columns to join on (same name in both)
     left_on: tuple[str, ...] | None = None  # Left join columns
     right_on: tuple[str, ...] | None = None  # Right join columns
-    how: str = "inner"  # inner, left, right, outer, cross
+    how: JoinHow = "inner"
     suffix: tuple[str, str] = ("_x", "_y")  # Suffixes for overlapping columns
 
     def __post_init__(self) -> None:

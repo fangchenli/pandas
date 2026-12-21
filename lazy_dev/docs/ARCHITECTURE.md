@@ -70,6 +70,20 @@ passes and their base class, `expr` / `ir` / `types` / `type_inference`,
 `fused` / `groupby` / `join` / `late`, and `engine.pipeline` / `parallel` /
 `decisions`.
 
+## Annotations
+
+Signatures name what they take: `IRNode` (or the one node class a function
+is written for), `LogicalPlan`, `PhysicalPlan`, `Schema`, `LazyDtype`, and
+the aliases of `backends/types.py`: `ArrayLike` (a NumPy or Arrow column),
+`PyArrowArray`, `ArrayDict` (name to column; `LateColumns` and
+`SelectedArrays` are dicts too) and `AggSpec` (output name, input column,
+function). `plan.JoinHow` is the join kinds. A bare `Any` is left for a
+value of any scalar type (a literal, a fill value, the other operand of an
+operator) and for a result that is a scalar or a column depending on the
+call. `pandas/tests/lazy/test_typing.py` holds a ceiling on them; `mypy
+pandas/lazy` is clean. Imports needed only for annotations go under
+`TYPE_CHECKING`, where the layering rule does not apply.
+
 ## Expression IR (`ir.py`)
 
 User expressions built via the `Expr` API (`expr.py`) lower to a small IR:

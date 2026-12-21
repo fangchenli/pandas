@@ -33,7 +33,14 @@ from pandas.lazy.ir import (
 from pandas.lazy.threads import elementwise_pool, on_elementwise_thread
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Iterable,
+    )
+
     from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.ir import IRNode
+
 
 _LOWER = {"greater_equal": False, "greater": True}  # function -> strict
 _UPPER = {"less_equal": False, "less": True}
@@ -52,7 +59,7 @@ _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
 
 
-def literal_bound(node: Any) -> tuple[str, bool, bool, Any] | None:
+def literal_bound(node: IRNode) -> tuple[str, bool, bool, Any] | None:
     """``(column, is_lower, strict, value)`` of ``FieldRef <cmp> Literal``."""
     if not (isinstance(node, Call) and not node.kwargs and len(node.args) == 2):
         return None
@@ -66,7 +73,7 @@ def literal_bound(node: Any) -> tuple[str, bool, bool, Any] | None:
     return None
 
 
-def as_range(node: Any) -> tuple[str, Any, Any] | None:
+def as_range(node: IRNode) -> tuple[str, Any, Any] | None:
     """``(column, lower_node, upper_node)`` when ``node`` is the AND of one
     lower and one upper bound on the same column."""
     if not (
@@ -83,7 +90,7 @@ def as_range(node: Any) -> tuple[str, Any, Any] | None:
     return a[0], lo, hi
 
 
-def _range_bound(node: Any) -> tuple[str, bool, bool, Any]:
+def _range_bound(node: Call) -> tuple[str, bool, bool, Any]:
     """``literal_bound`` of a node known to be one side of a range."""
     bound = literal_bound(node)
     assert bound is not None
@@ -118,13 +125,13 @@ def is_number(value: Any) -> bool:
     )
 
 
-def _or_leaves(node: Any) -> list[Any]:
+def _or_leaves(node: IRNode) -> list[Any]:
     if isinstance(node, Call) and node.function == "or_" and not node.kwargs:
         return [leaf for a in node.args for leaf in _or_leaves(a)]
     return [node]
 
 
-def merge_range_union(node: Any) -> Any:
+def merge_range_union(node: Call) -> Call:
     """An OR of ranges on one column with numeric literal bounds, replaced
     by the single range they cover when they overlap or touch into one
     interval; otherwise ``node`` unchanged. A row is in the union exactly
@@ -162,7 +169,7 @@ def merge_range_union(node: Any) -> Any:
     return Call("and_", (first[4], hi_node))
 
 
-def int_bounds(lo: Any, hi: Any) -> tuple[int, int] | None:
+def int_bounds(lo: tuple[float, bool], hi: tuple[int, bool]) -> tuple[int, int] | None:
     """Closed int64 bounds of an integer range, or None if not integral."""
     (lo_val, lo_strict), (hi_val, hi_strict) = lo, hi
     if not (
@@ -194,7 +201,7 @@ def datetime_value(value: Any, unit: str) -> int | None:
     return int(lit.astype(np.int64))
 
 
-def range_spec(arrays: ArrayDict, node: Any) -> Any:
+def range_spec(arrays: ArrayDict, node: IRNode) -> tuple[Any, ...] | None:
     """A range predicate (see ``as_range``) over a NumPy int64 /
     datetime64 / float64 column as ``("i8", vals, lo, hi)``,
     ``("f8", vals, lo, hi, lo_strict, hi_strict)`` or ``("empty", vals)``;
@@ -237,7 +244,7 @@ def range_spec(arrays: ArrayDict, node: Any) -> Any:
     return None
 
 
-def range_mask(arrays: ArrayDict, node: Any) -> np.ndarray | None:
+def range_mask(arrays: ArrayDict, node: Call) -> np.ndarray | None:
     """Boolean mask of a range predicate (see ``as_range``) over a NumPy
     int64 / datetime64 / float64 column, in one pass; None when ``node`` is
     not such a range."""
@@ -257,7 +264,7 @@ def range_mask(arrays: ArrayDict, node: Any) -> np.ndarray | None:
     fn: Any = range_mask_i8 if spec[0] == "i8" else range_mask_f8
     params = spec[2:]
 
-    def kernel(out: Any, start: Any, end: Any) -> None:
+    def kernel(out: np.ndarray, start: int, end: int) -> None:
         fn(vals, start, end, *params, out)
 
     out = np.empty(n, dtype=np.uint8)
@@ -272,7 +279,7 @@ def range_mask(arrays: ArrayDict, node: Any) -> np.ndarray | None:
 
 def range_rows(
     arrays: ArrayDict,
-    node: Any,
+    node: IRNode,
     max_fraction: float | None = None,
     codes: np.ndarray | None = None,
     table: np.ndarray | None = None,
@@ -326,7 +333,7 @@ def range_rows(
     else:
         fn = range_rows_i8 if spec[0] == "i8" else range_rows_f8
 
-    def kernel(start: Any) -> Any:
+    def kernel(start: int) -> np.ndarray:
         end = min(start + step, n)
         # room for every row; only the pages actually written are touched
         out = np.empty(end - start, dtype=np.intp)
@@ -342,7 +349,9 @@ def range_rows(
     return kernel(0).copy()
 
 
-def _compared_columns(arrays: ArrayDict, node: Any) -> Any:
+def _compared_columns(
+    arrays: ArrayDict, node: IRNode
+) -> tuple[np.ndarray, np.ndarray, int, bool] | None:
     """``(a, b, op, nat)`` when ``node`` compares two NumPy columns of one
     dtype, int64 or datetime64 / timedelta64, as int64 views; else None."""
     if not (
@@ -374,7 +383,7 @@ _COMPARE_KEEP_PARALLEL_MIN_ROWS = 100_000
 
 
 def compare_keep_rows(
-    arrays: ArrayDict, node: Any, idx: np.ndarray
+    arrays: ArrayDict, node: Call, idx: np.ndarray
 ) -> np.ndarray | None:
     """The rows of ``idx`` (positions in the columns) where one column
     compares true to another, in order: the two values of each row are
@@ -403,7 +412,7 @@ def compare_keep_rows(
     return kernel(0).copy()
 
 
-def compare_rows(arrays: ArrayDict, node: Any) -> np.ndarray | None:
+def compare_rows(arrays: ArrayDict, node: IRNode) -> np.ndarray | None:
     """Ascending positions of the rows where one column compares true to
     another (``l_receiptdate > l_commitdate``), without the row-sized mask:
     a count per row slice, then every slice writes its rows into its range
@@ -424,6 +433,7 @@ def compare_rows(arrays: ArrayDict, node: Any) -> np.ndarray | None:
         compare_rows_i8,
     )
 
+    run: Callable[..., Iterable[int]]
     if n >= _PARALLEL_RANGE_MIN_ROWS and not on_elementwise_thread():
         pool = elementwise_pool()
         step = -(-n // pool._max_workers)

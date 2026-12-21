@@ -513,7 +513,9 @@ class Projected(dict[Any, Any]):
     levels: tuple[Any, ...] = ()
 
 
-def same_levels(a: Any, b: Any) -> bool:
+def same_levels(
+    a: tuple[tuple[Any, str]] | None, b: tuple[tuple[Any, str]] | None
+) -> bool:
     return (
         a is not None
         and b is not None
@@ -522,7 +524,7 @@ def same_levels(a: Any, b: Any) -> bool:
     )
 
 
-def take_finished(node: PhysicalPlan, arrays: Any) -> ArrayDict | None:
+def take_finished(node: PhysicalPlan, arrays: ArrayDict) -> ArrayDict | None:
     """``arrays`` as ``node``'s output when it is the ``Projected`` result
     of exactly ``node``'s projections; None for ordinary input."""
     if not isinstance(arrays, Projected):

@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
 )
+from typing import Literal as TypingLiteral
 
 import numpy as np
 
@@ -28,16 +29,21 @@ from pandas.lazy.types import LazyDtype
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import pandas as pd
     from pandas import (
         DataFrame,
         Series,
     )
+    from pandas._typing import DtypeObj
+    from pandas.api.extensions import ExtensionArray
     from pandas.lazy.ir import (
         IRNode,
     )
 
 
-def _convert_series_to_nullable(series: Series, original_dtype: Any = None) -> Any:
+def _convert_series_to_nullable(
+    series: Series, original_dtype: DtypeObj | None = None
+) -> ExtensionArray | pd.Series:
     """
     Convert a Series with NaN to nullable dtype (using pd.NA).
 
@@ -105,7 +111,10 @@ def _convert_series_to_nullable(series: Series, original_dtype: Any = None) -> A
 
 # Window functions (the inner call of ``.over()``) by how they are computed.
 _WINDOW_AGGREGATES = frozenset({"sum", "mean", "min", "max", "count", "std", "var"})
-_WINDOW_RANKS = {"rank": "min", "dense_rank": "dense"}
+_WINDOW_RANKS: dict[str, TypingLiteral["min", "dense"]] = {
+    "rank": "min",
+    "dense_rank": "dense",
+}
 _WINDOW_CUMULATIVE = {
     "cum_sum": "cumsum",
     "cum_min": "cummin",
@@ -169,7 +178,7 @@ class Evaluator:
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")
 
-    def _evaluate_call(self, node: Any) -> Any:
+    def _evaluate_call(self, node: Call) -> Any:
         """Evaluate a Call node."""
         args = [self.evaluate(arg) for arg in node.args]
         rule = _CALLS.get(node.function)
@@ -184,11 +193,11 @@ class Evaluator:
                 return result.astype(target)
         return result
 
-    def _evaluate_case_when(self, node: Any) -> Any:
+    def _evaluate_case_when(self, node: Call) -> pd.Series:
         """Evaluate a case_when (when/then/otherwise) expression."""
 
         cases = node.kwargs.get("cases", ())
-        otherwise_node = node.kwargs.get("otherwise")
+        otherwise_node: Any = node.kwargs.get("otherwise")
 
         # Evaluate the otherwise value first to get the base result
         otherwise_value = self.evaluate(otherwise_node)
@@ -221,7 +230,7 @@ class Evaluator:
 
         return result
 
-    def _evaluate_window(self, node: Any) -> Any:
+    def _evaluate_window(self, node: Call) -> ExtensionArray | pd.Series:
         """Evaluate a window function (aggregation with .over())."""
 
         inner_node = node.args[0]
@@ -243,7 +252,9 @@ class Evaluator:
             return self._global_window(inner_node, col_series)
         return self._partitioned_window(inner_node, col_series, partition_by)
 
-    def _shifted(self, shifted: Any, inner_node: Call, original_dtype: Any) -> Any:
+    def _shifted(
+        self, shifted: pd.Series, inner_node: Call, original_dtype: DtypeObj
+    ) -> ExtensionArray | pd.Series:
         """A lag/lead result with its gaps filled by the default, or (with
         no default) as the nullable dtype that can hold them."""
         default_node = inner_node.kwargs.get("default")
@@ -251,7 +262,9 @@ class Evaluator:
             return shifted.fillna(self.evaluate(default_node))
         return _convert_series_to_nullable(shifted, original_dtype)
 
-    def _global_window(self, inner_node: Call, col_series: Any) -> Any:
+    def _global_window(
+        self, inner_node: Call, col_series: pd.Series
+    ) -> ExtensionArray | pd.Series:
         """A window function over the whole frame (no partition)."""
         from pandas import Series
 
@@ -266,7 +279,7 @@ class Evaluator:
         if func_name in ("lag", "lead"):
             n = inner_node.kwargs.get("n", 1)
             original_dtype = col_series.dtype
-            shifted = col_series.shift(n if func_name == "lag" else -n)
+            shifted: Any = col_series.shift(n if func_name == "lag" else -n)
             return self._shifted(shifted, inner_node, original_dtype)
         if func_name in _WINDOW_CUMULATIVE:
             return getattr(col_series, _WINDOW_CUMULATIVE[func_name])()
@@ -275,8 +288,11 @@ class Evaluator:
         raise NotImplementedError(f"Window function not supported: {func_name}")
 
     def _partitioned_window(
-        self, inner_node: Call, col_series: Any, partition_by: Any
-    ) -> Any:
+        self,
+        inner_node: Call,
+        col_series: pd.Series,
+        partition_by: tuple[FieldRef, ...],
+    ) -> ExtensionArray | pd.Series:
         """A window function within each partition: group, then transform."""
 
         func_name = inner_node.function
@@ -326,7 +342,7 @@ class Evaluator:
             return column_groups().cumsum() / seen
         raise NotImplementedError(f"Window function not supported: {func_name}")
 
-    def _evaluate_fill_null(self, series: Any, fill_value: Any) -> Any:
+    def _evaluate_fill_null(self, series: pd.Series, fill_value: Any) -> pd.Series:
         """Evaluate fill_null operation."""
         import pandas as pd
 
@@ -338,7 +354,7 @@ class Evaluator:
         _check_fill_value(series, fill_value)
         return series.fillna(fill_value)
 
-    def _evaluate_coalesce(self, args: list[Any]) -> Any:
+    def _evaluate_coalesce(self, args: list[Any]) -> pd.Series:
         """Evaluate coalesce operation - return first non-null value."""
         import pandas as pd
         from pandas import Series
@@ -366,7 +382,7 @@ class Evaluator:
         return result
 
 
-def _check_fill_value(series: Any, value: Any) -> None:
+def _check_fill_value(series: pd.Series, value: Any) -> None:
     """Refuse a scalar fill value of another kind than the column.
 
     Eager decides this by storage and by the data: a NumPy or ``str``
@@ -391,13 +407,13 @@ def _check_fill_value(series: Any, value: Any) -> None:
     )
 
 
-def _call_is_null(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_is_null(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     import pandas as pd
 
     return pd.isna(args[0])
 
 
-def _call_is_not_null(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_is_not_null(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     import pandas as pd
 
     return pd.notna(args[0])
@@ -422,7 +438,7 @@ def _storage_dtype(dtype: Any, numpy: str, masked: str, arrow: str) -> str:
     return {"arrow": arrow, "na": masked}.get(family or "nan", numpy)
 
 
-def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     values = node.kwargs.get("values", [])
     result = args[0].isin(values)
     dtype = getattr(args[0], "dtype", None)
@@ -430,7 +446,7 @@ def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result.astype(_storage_dtype(dtype, "bool", "boolean", "bool[pyarrow]"))
 
 
-def _text_truth(function: str) -> Any:
+def _text_truth(function: str) -> Callable[..., Any]:
     def call(ev: Evaluator, node: Call, args: list[Any]) -> Any:
         import pandas as pd
 
@@ -444,7 +460,7 @@ def _text_truth(function: str) -> Any:
     return call
 
 
-def _call_between(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_between(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return args[0].between(
         node.kwargs["left"],
         node.kwargs["right"],
@@ -452,84 +468,84 @@ def _call_between(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     )
 
 
-def _call_str_contains(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_contains(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pattern = args[1]
     regex = node.kwargs.get("regex", True)
     return args[0].str.contains(pattern, regex=regex)
 
 
-def _call_str_startswith(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_startswith(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pattern = args[1]
     return args[0].str.startswith(pattern)
 
 
-def _call_str_endswith(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_endswith(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pattern = args[1]
     return args[0].str.endswith(pattern)
 
 
-def _call_str_replace(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_replace(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pat = args[1]
     repl = args[2]
     regex = node.kwargs.get("regex", True)
     return args[0].str.replace(pat, repl, regex=regex)
 
 
-def _call_str_slice(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_slice(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     start = node.kwargs.get("start")
     stop = node.kwargs.get("stop")
     return args[0].str.slice(start=start, stop=stop)
 
 
-def _call_str_center(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_center(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     width = args[1]
     fillchar = args[2] if len(args) > 2 else " "
     return args[0].str.center(width, fillchar)
 
 
-def _call_str_pad(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_pad(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     width = args[1]
     side = node.kwargs.get("side", "left")
     fillchar = node.kwargs.get("fillchar", " ")
     return args[0].str.pad(width, side=side, fillchar=fillchar)
 
 
-def _call_str_zfill(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_zfill(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     width = args[1]
     return args[0].str.zfill(width)
 
 
-def _call_str_count(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_count(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pattern = args[1]
     return args[0].str.count(pattern)
 
 
-def _call_str_find(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_find(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     sub = args[1]
     start = node.kwargs.get("start", 0)
     end = node.kwargs.get("end")
     return args[0].str.find(sub, start=start, end=end)
 
 
-def _call_str_match(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_match(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pattern = args[1]
     return args[0].str.match(pattern)
 
 
-def _call_str_split(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_split(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pattern = args[1]
     n = args[2] if len(args) > 2 else -1
     regex = node.kwargs.get("regex", False)
     return args[0].str.split(pattern, n=n, regex=regex)
 
 
-def _call_str_rsplit(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_str_rsplit(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pattern = args[1]
     n = args[2] if len(args) > 2 else -1
     return args[0].str.rsplit(pattern, n=n)
 
 
-def _arrow_bool_as_int(values: Any) -> Any:
+def _arrow_bool_as_int(values: pd.Series) -> pd.Series:
     """A ``bool[pyarrow]`` column as ``int64[pyarrow]``; anything else as
     it is.
 
@@ -545,7 +561,7 @@ def _arrow_bool_as_int(values: Any) -> Any:
     return values
 
 
-def _arrow_bool_extreme(values: Any, func: str) -> Any:
+def _arrow_bool_extreme(values: pd.Series, func: str) -> pd.Series:
     """cum_min / cum_max: a ``bool[pyarrow]`` column stays one."""
     as_int = _arrow_bool_as_int(values)
     result = getattr(as_int, func)()
@@ -557,24 +573,28 @@ def _call_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return _arrow_bool_as_int(args[0]).std(ddof=ddof)
 
 
+def _call_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+    return _arrow_bool_as_int(args[0]).median()
+
+
 def _call_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     ddof = node.kwargs.get("ddof", 1)
     return _arrow_bool_as_int(args[0]).var(ddof=ddof)
 
 
-def _call_ffill(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_ffill(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     func = node.function
     return getattr(args[0], func)(limit=node.kwargs.get("limit"))
 
 
-def _call_row_number(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_row_number(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     # Row number is 1-based
     from pandas import Series
 
     return Series(range(1, len(args[0]) + 1), index=args[0].index)
 
 
-def _call_row_index(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_row_index(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     # Row index is 0-based by default, with optional offset.
     # Align to the input index so downstream DataFrame construction
     # does not misalign rows for non-RangeIndex inputs.
@@ -584,7 +604,7 @@ def _call_row_index(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return Series(range(offset, offset + len(ev._df)), index=ev._df.index)
 
 
-def _call_lag(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_lag(ev: Evaluator, node: Call, args: list[Any]) -> ExtensionArray | pd.Series:
     n = node.kwargs.get("n", 1)
     default_node = node.kwargs.get("default")
     original_dtype = args[0].dtype
@@ -598,7 +618,9 @@ def _call_lag(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result
 
 
-def _call_lead(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_lead(
+    ev: Evaluator, node: Call, args: list[Any]
+) -> ExtensionArray | pd.Series:
     n = node.kwargs.get("n", 1)
     default_node = node.kwargs.get("default")
     original_dtype = args[0].dtype
@@ -612,7 +634,7 @@ def _call_lead(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result
 
 
-def _call_shift(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_shift(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     # Parity with the physical evaluator's shift (was unimplemented in
     # the eager path). pandas Series.shift handles positive/negative
     # periods and the optional fill value directly.
@@ -627,7 +649,7 @@ def _call_shift(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return _typed_missing(result, args[0])
 
 
-def _typed_missing(result: Any, source: Any) -> Any:
+def _typed_missing(result: pd.Series, source: pd.Series) -> pd.Series:
     """A shifted or differenced NumPy bool column as a masked ``boolean``
     column: the rows without a neighbour are missing, and eager's answer,
     an object column of bools and NaN, has no type to plan with."""
@@ -636,7 +658,7 @@ def _typed_missing(result: Any, source: Any) -> Any:
     return result
 
 
-def _call_clip(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_clip(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     # Parity with the physical evaluator (was eager-unimplemented).
     values = args[0]
     lower, upper = node.kwargs.get("lower"), node.kwargs.get("upper")
@@ -654,7 +676,7 @@ def _call_clip(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return values.clip(lower, upper)
 
 
-def _call_diff(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_diff(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     result = args[0].diff(node.kwargs.get("periods", 1))
     source = getattr(args[0], "dtype", None)
     if source in (np.dtype("int8"), np.dtype("int16")):
@@ -663,19 +685,19 @@ def _call_diff(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return _typed_missing(result, args[0])
 
 
-def _call_pct_change(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_pct_change(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     # fill_method=None: no implicit forward-fill (pandas' default
     # going forward, and what the NumPy kernel computes)
     return args[0].pct_change(node.kwargs.get("periods", 1), fill_method=None)
 
 
-def _cumulative_mean(values: Any) -> Any:
+def _cumulative_mean(values: pd.Series) -> pd.Series:
     """The mean of the values so far that are not missing; a missing row
     stays missing, as in ``cumsum`` (pandas has no ``cummean``)."""
     return values.cumsum() / values.notna().cumsum()
 
 
-def _first_valid(values: Any, last: bool = False) -> Any:
+def _first_valid(values: pd.Series, last: bool = False) -> Any:
     """The first (last) value that is not missing, as a grouped ``first``."""
     valid = values.dropna()
     if len(valid) == 0:
@@ -690,11 +712,11 @@ def _call_quantile(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     )
 
 
-def _call_cum_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_cum_mean(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return _cumulative_mean(_arrow_bool_as_int(args[0]))
 
 
-def _call_rolling_sum(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_sum(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     args[0].dtype
@@ -702,7 +724,7 @@ def _call_rolling_sum(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result
 
 
-def _call_rolling_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_mean(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     result = args[0].rolling(window, min_periods=min_periods).mean()
@@ -710,7 +732,7 @@ def _call_rolling_mean(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result
 
 
-def _call_rolling_apply(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_apply(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     # float64 with NaN where the window is short, as eager returns it
@@ -721,7 +743,7 @@ def _call_rolling_apply(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     )
 
 
-def _call_rolling_min(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_min(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     args[0].dtype
@@ -729,7 +751,7 @@ def _call_rolling_min(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result
 
 
-def _call_rolling_max(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_max(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     args[0].dtype
@@ -737,7 +759,7 @@ def _call_rolling_max(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result
 
 
-def _call_rolling_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_std(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     ddof = node.kwargs.get("ddof", 1)
@@ -746,7 +768,7 @@ def _call_rolling_std(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result
 
 
-def _call_rolling_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_var(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     ddof = node.kwargs.get("ddof", 1)
@@ -755,7 +777,7 @@ def _call_rolling_var(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result
 
 
-def _call_rolling_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_median(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     window = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
     result = args[0].rolling(window, min_periods=min_periods).median()
@@ -763,11 +785,11 @@ def _call_rolling_median(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     return result
 
 
-def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     window: Any = node.kwargs.get("window")
     min_periods = node.kwargs.get("min_periods")
 
-    def rolling_argmax_func(x: Any) -> Any:
+    def rolling_argmax_func(x: pd.Series) -> Any:
         if len(x.dropna()) < (min_periods or window):
             return np.nan
         return x.values.argmax()
@@ -803,11 +825,11 @@ def _rolling(node: Call, args: list[Any]) -> Any:
     )
 
 
-def _call_rolling_rank(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_rank(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return _rolling(node, args).rank(pct=node.kwargs.get("pct", False))
 
 
-def _call_rolling_quantile(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+def _call_rolling_quantile(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return _rolling(node, args).quantile(node.kwargs["quantile"])
 
 
@@ -889,7 +911,7 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "var": _call_var,
     "first": lambda ev, node, args: _first_valid(args[0]),
     "last": lambda ev, node, args: _first_valid(args[0], last=True),
-    "median": lambda ev, node, args: _arrow_bool_as_int(args[0]).median(),
+    "median": _call_median,
     "any": _text_truth("any"),
     "all": _text_truth("all"),
     "product": lambda ev, node, args: args[0].prod(),

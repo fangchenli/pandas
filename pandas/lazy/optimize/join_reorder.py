@@ -35,7 +35,7 @@ the relation's row count, and the least-selective single key per edge.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pandas.lazy.expr_props import is_order_transparent
 from pandas.lazy.ir import Alias, FieldRef
@@ -49,6 +49,10 @@ from pandas.lazy.plan import (
     Sort,
     TopK,
 )
+
+if TYPE_CHECKING:
+    from pandas.lazy.expr import Expr
+
 
 # Fallback relation size when a source cannot be estimated.
 _DEFAULT_ROWS = 10_000
@@ -73,7 +77,7 @@ def _order_free_joins(plan: LogicalPlan) -> set[int]:
     (TPC-H q7). Group order otherwise follows first appearance, which a
     different join order would change."""
 
-    def name(e: Any) -> Any:
+    def name(e: Expr) -> str | None:
         ir = e._ir.arg if isinstance(e._ir, Alias) else e._ir
         return ir.name if isinstance(ir, FieldRef) else None
 
@@ -141,7 +145,7 @@ class JoinReorder(PlanVisitor):
         return super().visit_join(plan)
 
     # -- block extraction ---------------------------------------------------
-    def _join_keys(self, node: Join) -> Any:
+    def _join_keys(self, node: Join) -> list[tuple[str, str]] | None:
         """(left_col, right_col) pairs for a simple equi-join, else None."""
         if node.on is not None:
             return [(c, c) for c in node.on]
@@ -151,7 +155,9 @@ class JoinReorder(PlanVisitor):
             return list(zip(node.left_on, node.right_on, strict=True))
         return None
 
-    def _collect_block(self, node: LogicalPlan) -> Any:
+    def _collect_block(
+        self, node: LogicalPlan
+    ) -> tuple[list[LogicalPlan], list[Any]] | None:
         """Flatten a connected inner-join block.
 
         Returns ``(relations, edges)`` where ``relations`` is a list of leaf
@@ -191,14 +197,14 @@ class JoinReorder(PlanVisitor):
         )
         return relations, edges
 
-    def _find_rel(self, relations: Any, col: Any) -> Any:
+    def _find_rel(self, relations: list[LogicalPlan], col: str) -> int | None:
         """Index of the single relation whose schema has ``col``; else None."""
         hits = [i for i, r in enumerate(relations) if col in self._cols(r)]
         return hits[0] if len(hits) == 1 else None
 
     _COLS_CACHE: dict[Any, Any] = {}
 
-    def _cols(self, rel: Any) -> frozenset[Any]:
+    def _cols(self, rel: LogicalPlan) -> frozenset[Any]:
         key = id(rel)
         cached = self._COLS_CACHE.get(key)
         if cached is None:
@@ -207,11 +213,11 @@ class JoinReorder(PlanVisitor):
         return cached
 
     # -- cardinality --------------------------------------------------------
-    def _rows(self, rel: Any) -> int:
+    def _rows(self, rel: LogicalPlan) -> int:
         n = rel.estimate_row_count()
         return max(1, n if n else _DEFAULT_ROWS)
 
-    def _ndv(self, rel: Any, col: Any, rows: int) -> int:
+    def _ndv(self, rel: LogicalPlan, col: str, rows: int) -> int:
         """NDV of ``col`` in ``rel``, capped at the relation's row count."""
         stats = rel.column_statistics(col)
         ndv = stats.ndv if stats is not None and stats.ndv else None
@@ -220,10 +226,12 @@ class JoinReorder(PlanVisitor):
             return max(1, min(rows, max(1, rows // 10)))
         return max(1, min(int(ndv), rows))
 
-    def _join_card(self, left_rows: Any, right_rows: Any, key_divisor: Any) -> int:
+    def _join_card(self, left_rows: int, right_rows: int, key_divisor: int) -> int:
         return max(1, int(left_rows * right_rows / max(1, key_divisor)))
 
-    def _edges_between(self, joined: set[Any], j: int, edges: Any) -> Any:
+    def _edges_between(
+        self, joined: set[Any], j: int, edges: list[tuple[int, int, str, str]]
+    ) -> list[tuple[str, str]]:
         """Key pairs (left_col_on_joined_side, right_col_on_j) linking j to the
         already-joined set."""
         pairs = []
@@ -235,7 +243,9 @@ class JoinReorder(PlanVisitor):
         return pairs
 
     # -- greedy reorder -----------------------------------------------------
-    def _reorder(self, relations: Any, edges: Any) -> Any:
+    def _reorder(
+        self, relations: list[LogicalPlan], edges: list[tuple[int, int, str, str]]
+    ) -> LogicalPlan | None:
         n = len(relations)
 
         # Guard: every non-key column must belong to exactly one relation, or
@@ -294,7 +304,13 @@ class JoinReorder(PlanVisitor):
 
         return self._build_left_deep(relations, edges, order)
 
-    def _greedy_from(self, relations: Any, edges: Any, rows: Any, start: Any) -> Any:
+    def _greedy_from(
+        self,
+        relations: list[LogicalPlan],
+        edges: list[tuple[int, int, str, str]],
+        rows: list[int],
+        start: int,
+    ) -> list[int] | None:
         """Left-deep order growing from ``start`` by the smallest next join
         output; None when the block is disconnected."""
         n = len(relations)
@@ -325,7 +341,13 @@ class JoinReorder(PlanVisitor):
         return order
 
     def _divisor(
-        self, relations: Any, joined: Any, j: Any, kps: Any, cur_rows: Any, rows: Any
+        self,
+        relations: list[LogicalPlan],
+        joined: set[int],
+        j: int,
+        kps: list[tuple[str, str]],
+        cur_rows: int,
+        rows: list[int],
     ) -> int:
         """Join-size divisor: the largest key NDV on either side. With
         several keys (partsupp's (partkey, suppkey)) the new relation's key
@@ -348,7 +370,13 @@ class JoinReorder(PlanVisitor):
             divisor = max(divisor, min(combo, rows[j]))
         return divisor
 
-    def _order_cost(self, relations: Any, edges: Any, rows: Any, order: Any) -> float:
+    def _order_cost(
+        self,
+        relations: list[LogicalPlan],
+        edges: list[tuple[int, int, str, str]],
+        rows: list[int],
+        order: list[int],
+    ) -> float:
         """Total estimated intermediate size for a left-deep ``order`` (sum of
         each join's output rows). ``inf`` if the order is disconnected."""
         joined = {order[0]}
@@ -365,16 +393,21 @@ class JoinReorder(PlanVisitor):
         return total
 
     def _key_ndv(
-        self, relations: Any, joined: set[Any], col: Any, cur_rows: int
+        self, relations: list[LogicalPlan], joined: set[Any], col: str, cur_rows: int
     ) -> int:
         for i in joined:
             if col in self._cols(relations[i]):
                 return self._ndv(relations[i], col, cur_rows)
         return max(1, cur_rows // 10)
 
-    def _build_left_deep(self, relations: Any, edges: Any, order: Any) -> Any:
+    def _build_left_deep(
+        self,
+        relations: list[LogicalPlan],
+        edges: list[tuple[int, int, str, str]],
+        order: list[int],
+    ) -> LogicalPlan:
         built = {order[0]}
-        tree = relations[order[0]]
+        tree: LogicalPlan = relations[order[0]]
         for j in order[1:]:
             pairs = self._edges_between(built, j, edges)
             left_keys = tuple(lk for lk, _ in pairs)

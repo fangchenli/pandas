@@ -244,7 +244,7 @@ def child_nodes(ir: IRNode) -> tuple[IRNode, ...] | None:
     return None
 
 
-def is_row_wise(ir: Any) -> bool:
+def is_row_wise(ir: IRNode) -> bool:
     """
     True if output row i of ``ir`` depends only on input row i.
 
@@ -260,7 +260,7 @@ def is_row_wise(ir: Any) -> bool:
     return all(is_row_wise(c) for c in children)
 
 
-def is_order_transparent(ir: Any) -> bool:
+def is_order_transparent(ir: IRNode) -> bool:
     """
     True if evaluating ``ir`` cannot observe input row order.
 

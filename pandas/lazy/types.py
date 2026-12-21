@@ -26,7 +26,10 @@ if TYPE_CHECKING:
 
     import pyarrow as pa
 
-    from pandas import DataFrame
+    from pandas import (
+        DataFrame,
+        Index,
+    )
     from pandas._typing import DtypeObj
     from pandas.lazy.expr import Expr
 
@@ -87,7 +90,7 @@ class LazyDtype:
         return "nan"
 
     @classmethod
-    def from_pandas_dtype(cls, dtype: Any, has_nulls: bool = False) -> LazyDtype:
+    def from_pandas_dtype(cls, dtype: DtypeObj, has_nulls: bool = False) -> LazyDtype:
         """
         Create LazyDtype from pandas/numpy dtype.
 
@@ -194,7 +197,7 @@ class LazyDtype:
             return cls("object", np.dtype("object"), None, has_nulls)
 
     @classmethod
-    def from_arrow_type(cls, arrow_type: Any) -> LazyDtype:
+    def from_arrow_type(cls, arrow_type: pa.DataType) -> LazyDtype:
         """Create LazyDtype from Arrow type."""
         import pyarrow as pa
 
@@ -365,7 +368,7 @@ def _cheap_has_nulls(ser: Any) -> bool:
     return False
 
 
-def _index_fields_from_index(index: Any) -> dict[str, LazyDtype]:
+def _index_fields_from_index(index: Index) -> dict[str, LazyDtype]:
     """Model a DataFrame's index as the columns ``reset_index()`` would add.
 
     Each level maps to the name reset_index would give it: the level's name,

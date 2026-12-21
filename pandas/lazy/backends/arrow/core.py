@@ -13,7 +13,9 @@ This module contains basic operations:
 - If-else / case-when operations
 """
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyarrow as pa
@@ -24,12 +26,17 @@ from pandas.lazy.backends import (
     register_kernel,
 )
 from pandas.lazy.backends.convert import mask_nan_to_null
-from pandas.lazy.backends.types import PyArrowArray
 from pandas.lazy.threads import (
     elementwise_pool,
     on_elementwise_thread,
     thread_count,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pandas.lazy.backends.types import PyArrowArray
+
 
 # String Operations (Major performance wins over pandas)
 # =============================================================================
@@ -110,7 +117,7 @@ def _literal_chain(pattern: str) -> list[bytes] | None:
     return [p.encode("utf-8") for p in pieces]
 
 
-def _string_buffers(ch: Any) -> Any:
+def _string_buffers(ch: pa.Array) -> tuple[np.ndarray, np.ndarray]:
     """(int64 offsets, uint8 data) of a string / large_string chunk."""
     n = len(ch)
     bufs = ch.buffers()
@@ -131,7 +138,7 @@ def _string_buffers(ch: Any) -> Any:
     return offsets, data
 
 
-def _string_chunks(arr: Any) -> Any:
+def _string_chunks(arr: PyArrowArray) -> list[pa.Array] | None:
     """The chunks of a plain string array, or None."""
     chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
     if not all(
@@ -141,7 +148,7 @@ def _string_chunks(arr: Any) -> Any:
     return chunks
 
 
-def _run_rows(kernel: Any, n: int) -> None:
+def _run_rows(kernel: Callable[..., Any], n: int) -> None:
     """``kernel(lo, hi)`` over row ranges of ``0..n``, on the elementwise
     pool when large (not from inside the pool: waiting on it there can
     deadlock)."""
@@ -153,7 +160,7 @@ def _run_rows(kernel: Any, n: int) -> None:
         kernel(0, n)
 
 
-def _bool_result(arr: Any, chunks_out: Any) -> Any:
+def _bool_result(arr: PyArrowArray, chunks_out: list[pa.Array]) -> PyArrowArray:
     if isinstance(arr, pa.ChunkedArray):
         return pa.chunked_array(chunks_out, type=pa.bool_())
     return chunks_out[0]
@@ -164,7 +171,9 @@ def _bool_result(arr: Any, chunks_out: Any) -> Any:
 _MASKED_STRING_DENSE_DIV = 16
 
 
-def string_literals_mask(arr: Any, literals: list[str], mask: np.ndarray) -> Any:
+def string_literals_mask(
+    arr: PyArrowArray, literals: list[str], mask: np.ndarray
+) -> np.ndarray | None:
     """``mask & (arr equals one of literals)`` as a new NumPy bool mask, for
     a plain string array, reading only the rows ``mask`` still keeps; None
     when the input is not a plain string array. A null string is False (a
@@ -197,7 +206,9 @@ def string_literals_mask(arr: Any, literals: list[str], mask: np.ndarray) -> Any
     return out.view(bool)
 
 
-def _contains_literal_chain(arr: Any, pattern: str, literals: list[bytes]) -> Any:
+def _contains_literal_chain(
+    arr: PyArrowArray, pattern: str, literals: list[bytes]
+) -> PyArrowArray | None:
     """``match_substring_regex`` for a literal-chain pattern through the
     Cython search (see pandas/_libs/lazy_string.pyx); None when the input is
     not a plain string array."""
@@ -343,7 +354,7 @@ def arrow_coalesce(*arrays: PyArrowArray) -> PyArrowArray:
 _PARALLEL_ELEMENTWISE_MIN_ROWS = 1_000_000
 
 
-def parallel_elementwise(func: Any, *operands: Any) -> Any:
+def parallel_elementwise(func: Callable[..., Any], *operands: Any) -> PyArrowArray:
     """``func(*operands)`` for an elementwise Arrow kernel, split by rows
     across threads when the array operands are large. Scalars and
     non-Arrow operands are passed to every slice unchanged."""
@@ -361,7 +372,7 @@ def parallel_elementwise(func: Any, *operands: Any) -> Any:
     n = len(arrays[0])
     step = -(-n // n_threads)
 
-    def run(lo: Any) -> Any:
+    def run(lo: Any) -> PyArrowArray:
         return func(
             *(
                 op.slice(lo, step)
@@ -510,7 +521,7 @@ def _is_int_arrow(x: Any) -> bool:
 
 
 def _both_integer(left: Any, right: Any) -> bool:
-    def _int(x: Any) -> Any:
+    def _int(x: Any) -> bool:
         return _is_int_arrow(x) or (isinstance(x, int) and not isinstance(x, bool))
 
     return _int(left) and _int(right)
@@ -531,7 +542,7 @@ def arrow_divide(left: PyArrowArray, right: PyArrowArray | float | int) -> PyArr
     return pc.divide(left, right)
 
 
-def _true_floor_quotient(left: Any, right: Any) -> Any:
+def _true_floor_quotient(left: Any, right: Any) -> PyArrowArray:
     """floor(left / right) rounded toward -inf (pandas), not toward zero.
 
     pc.divide truncates toward zero for integer operands and pc.floor on an
@@ -610,12 +621,12 @@ def _two_valued_operand(*operands: Any) -> bool:
 
 
 def _compare(
-    func: Any,
-    left: Any,
+    func: Callable[..., Any],
+    left: PyArrowArray,
     right: Any,
     missing: bool = False,
     two_valued: bool | None = None,
-) -> Any:
+) -> PyArrowArray:
     result = parallel_elementwise(func, left, right)
     if two_valued is None:
         two_valued = _two_valued_operand(left, right)
@@ -625,8 +636,11 @@ def _compare(
 
 
 def _order_compare(
-    func: Any, left: Any, right: Any, two_valued: bool | None = None
-) -> Any:
+    func: Callable[..., Any],
+    left: PyArrowArray,
+    right: Any,
+    two_valued: bool | None = None,
+) -> PyArrowArray:
     if any(
         isinstance(getattr(op, "type", None), pa.DataType)
         and pa.types.is_dictionary(op.type)
@@ -740,14 +754,14 @@ def _skipna(arr: PyArrowArray) -> PyArrowArray:
 
 
 @register_kernel("sum", "arrow")
-def arrow_sum(arr: PyArrowArray) -> Any:
+def arrow_sum(arr: PyArrowArray) -> float:
     """Sum of array elements."""
     result = pc.sum(_skipna(arr))
     return result.as_py()
 
 
 @register_kernel("mean", "arrow")
-def arrow_mean(arr: PyArrowArray) -> Any:
+def arrow_mean(arr: PyArrowArray) -> float:
     """Mean of array elements."""
     result = pc.mean(_skipna(arr))
     return result.as_py()
@@ -783,14 +797,14 @@ def arrow_count(arr: PyArrowArray) -> int:
 
 
 @register_kernel("std", "arrow")
-def arrow_std(arr: PyArrowArray, *, ddof: int = 1) -> Any:
+def arrow_std(arr: PyArrowArray, *, ddof: int = 1) -> float:
     """Standard deviation."""
     result = pc.stddev(_skipna(arr), ddof=ddof)
     return result.as_py()
 
 
 @register_kernel("var", "arrow")
-def arrow_var(arr: PyArrowArray, *, ddof: int = 1) -> Any:
+def arrow_var(arr: PyArrowArray, *, ddof: int = 1) -> float:
     """Variance."""
     result = pc.variance(_skipna(arr), ddof=ddof)
     return result.as_py()
@@ -805,7 +819,7 @@ def arrow_n_unique(arr: PyArrowArray) -> int:
 
 
 @register_kernel("median", "arrow")
-def arrow_median(arr: PyArrowArray) -> Any:
+def arrow_median(arr: PyArrowArray) -> float:
     """Median of array elements (exact, skipping nulls/NaN)."""
     # pc.approximate_median is a t-digest approximation; pandas median is
     # exact. pc.quantile is exact and skips nulls and NaN, so the column stays

@@ -44,15 +44,18 @@ from pandas.lazy.threads import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from types import ModuleType
 
+    from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.types import Schema
+
 
 # =============================================================================
 # Projection Nodes
 # =============================================================================
 
 
-def passed_late(exprs: Any, input_arrays: Any) -> dict[int, Any]:
+def passed_late(exprs: tuple[Expr, ...], input_arrays: LateColumns) -> dict[int, Any]:
     """The expressions of ``exprs`` that pass a late column of
     ``input_arrays`` through unchanged, as ``{id(expr): (output name,
     LateColumn)}``; empty when another expression gives the same output
@@ -176,8 +179,8 @@ class PhysicalProject(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         context: ExecutionContext,
-        np: Any,
-        pa: Any,
+        np: ModuleType,
+        pa: ModuleType,
     ) -> ArrayDict:
         """Evaluate expressions sequentially."""
 
@@ -209,14 +212,14 @@ class PhysicalProject(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         context: ExecutionContext,
-        np: Any,
-        pa: Any,
+        np: ModuleType,
+        pa: ModuleType,
     ) -> ArrayDict:
         """Evaluate expressions in parallel using ThreadPoolExecutor."""
 
         arr_len = len(next(iter(input_arrays.values()))) if input_arrays else 0
 
-        def evaluate_expr(expr: Expr) -> Any:
+        def evaluate_expr(expr: Expr) -> tuple[str, ArrayLike]:
             """Evaluate a single expression (thread worker function)."""
             # Each thread gets its own evaluator to avoid contention
             evaluator = ArrayEvaluator(

@@ -34,7 +34,7 @@ from dataclasses import (
     dataclass,
     field,
 )
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from pandas.lazy.engine.pipeline import (
     NodeSink,
@@ -77,7 +77,7 @@ _ORDER_FREE_SINKS = (
 )
 
 
-def _plain_name(expr: Any) -> tuple[str, str] | None:
+def _plain_name(expr: Expr) -> tuple[str, str] | None:
     """(source column, output name) of a bare (possibly renamed) column."""
     ir = expr._ir
     out = None
@@ -89,7 +89,9 @@ def _plain_name(expr: Any) -> tuple[str, str] | None:
     return None
 
 
-def _keys_through_project(keys: frozenset[str], exprs: Any) -> frozenset[str] | None:
+def _keys_through_project(
+    keys: frozenset[str], exprs: tuple[Expr, ...]
+) -> frozenset[str] | None:
     """Row-identifying columns as named after a projection, or None when
     one of them is dropped or recomputed."""
     renamed: dict[str, str] = {}
@@ -102,7 +104,9 @@ def _keys_through_project(keys: frozenset[str], exprs: Any) -> frozenset[str] | 
     return frozenset(renamed.values())
 
 
-def _keys_through_op(keys: frozenset[str] | None, op: Any) -> frozenset[str] | None:
+def _keys_through_op(
+    keys: frozenset[str] | None, op: PhysicalPlan
+) -> frozenset[str] | None:
     """Row-identifying columns that survive a streaming operator (filters
     keep them; projections keep them only as bare columns)."""
     if keys is None:
@@ -112,6 +116,7 @@ def _keys_through_op(keys: frozenset[str] | None, op: Any) -> frozenset[str] | N
     if isinstance(op, PhysicalFusedPipeline):
         for fop in op.operations:
             if fop.op_type == "project":
+                assert fop.exprs is not None
                 keys = _keys_through_project(keys, fop.exprs)
                 if keys is None:
                     return None
@@ -121,7 +126,9 @@ def _keys_through_op(keys: frozenset[str] | None, op: Any) -> frozenset[str] | N
     return None
 
 
-def _sort_cannot_tie(node: Any, keys: frozenset[str] | None) -> bool:
+def _sort_cannot_tie(
+    node: PhysicalSort | PhysicalTopK, keys: frozenset[str] | None
+) -> bool:
     """True when the sort keys include columns that identify each row."""
     if keys is None:
         return False
@@ -134,6 +141,9 @@ def _sort_cannot_tie(node: Any, keys: frozenset[str] | None) -> bool:
 
 
 if TYPE_CHECKING:
+    from pandas.lazy.expr import Expr
+    from pandas.lazy.ir import IRNode
+    from pandas.lazy.physical.base import PhysicalPlan
     from pandas.lazy.types import Schema
 
 
@@ -165,13 +175,13 @@ def _pipeline_output_schema(pipeline: Pipeline) -> Schema | None:
     return None
 
 
-def _expr_is_order_transparent(ir: Any) -> bool:
+def _expr_is_order_transparent(ir: IRNode) -> bool:
     """True if evaluating this expression cannot observe row order."""
 
     return is_order_transparent(ir)
 
 
-def _op_is_order_transparent(op: Any) -> bool:
+def _op_is_order_transparent(op: PhysicalPlan) -> bool:
     """True if this streaming operator neither observes nor depends on
     its input's row order (limits observe it; window/cumulative
     expressions depend on it; plain filters and projects do not)."""
@@ -303,7 +313,7 @@ class DecisionLayer:
         # Pipeline whose source is a given sink (downstream walk), and
         # feeder schemas per sink slot.
         consumer_pipeline: dict[int, Pipeline] = {}
-        feeder_schemas: dict[int, dict[int, object]] = {}
+        feeder_schemas: dict[int, dict[int, Schema | None]] = {}
         for p in graph.pipelines:
             if p.source_sink is not None:
                 consumer_pipeline[id(p.source_sink)] = p
@@ -448,7 +458,7 @@ def output_order_unobservable(
     return relaxed
 
 
-def _acero_keys_safe(schema: Any, names: Any) -> bool:
+def _acero_keys_safe(schema: Schema, names: list[str]) -> bool:
     """Whether acero matches these join keys exactly as pandas does: each
     is a non-nullable integer or string column of ``schema``."""
     for name in names:

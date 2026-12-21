@@ -6,7 +6,7 @@ This module contains groupby aggregation operations using PyArrow.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -15,6 +15,9 @@ from pandas.lazy.backends import register_kernel
 from pandas.lazy.backends.convert import mask_nan_to_null
 from pandas.lazy.backends.keycache import maybe_dictionary_encode
 from pandas.lazy.threads import arrow_use_threads
+
+if TYPE_CHECKING:
+    from pandas.lazy.backends.types import AggSpec
 
 # =============================================================================
 # Factorization
@@ -107,7 +110,7 @@ def _apply_pandas_nan_semantics(
 def arrow_group_by(
     table: pa.Table,
     group_keys: list[str],
-    aggregations: list[tuple[str, str, str]],
+    aggregations: list[AggSpec],
 ) -> pa.Table:
     """
     Perform grouped aggregation on an Arrow table.
@@ -118,7 +121,7 @@ def arrow_group_by(
         Input table to aggregate.
     group_keys : list[str]
         Column names to group by.
-    aggregations : list[tuple[str, str, str]]
+    aggregations : list[AggSpec]
         List of (output_name, input_column, agg_function) tuples.
         Supported agg_function values: "sum", "mean", "min", "max", "count",
         "first", "last", "std", "var", "any", "all", "count_distinct".

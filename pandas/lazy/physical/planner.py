@@ -8,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
+    TypeGuard,
 )
 
 import numpy as np
@@ -99,9 +100,10 @@ from pandas.lazy.types import Schema
 if TYPE_CHECKING:
     from pandas import DataFrame
     from pandas.lazy.backends.spill import SpillConfig
+    from pandas.lazy.physical.fused import FusedAggSpec
 
 
-def _unwrap_materialize(plan: Any) -> Any:
+def _unwrap_materialize(plan: PhysicalPlan) -> PhysicalPlan:
     """Look through the PhysicalMaterialize bookkeeping wrapper."""
     if isinstance(plan, PhysicalMaterialize):
         return plan.input
@@ -248,7 +250,7 @@ class PhysicalPlanner:
         """ids of non-source logical nodes referenced by 2+ parents."""
         counts: dict[int, int] = {}
 
-        def walk(node: Any) -> None:
+        def walk(node: LogicalPlan) -> None:
             nid = id(node)
             counts[nid] = counts.get(nid, 0) + 1
             if counts[nid] == 1:  # recurse each subtree once (DAG-safe)
@@ -259,7 +261,7 @@ class PhysicalPlanner:
         shared: set[int] = set()
         seen: set[int] = set()
 
-        def collect(node: Any) -> None:
+        def collect(node: LogicalPlan) -> None:
             nid = id(node)
             if nid in seen:
                 return
@@ -328,7 +330,7 @@ class PhysicalPlanner:
                 return plan
             term_exprs = list(ops[-1].exprs or ())
 
-            def _is_agg_expr(e: Any) -> Any:
+            def _is_agg_expr(e: Expr) -> bool:
                 ir = e._ir.arg if isinstance(e._ir, Alias) else e._ir
                 return isinstance(ir, Call) and ir.is_aggregate
 
@@ -352,7 +354,9 @@ class PhysicalPlanner:
         return plan
 
     @staticmethod
-    def _has_string_group_key(agg: Any, join: PhysicalHashJoin) -> bool:
+    def _has_string_group_key(
+        agg: PhysicalHashAggregate, join: PhysicalHashJoin
+    ) -> bool:
         """Whether a group key is a plain Arrow string column of the join."""
         fields = {**join.right.output_schema.fields}
         fields.update(join.left.output_schema.fields)
@@ -448,7 +452,9 @@ class PhysicalPlanner:
         )
 
     @staticmethod
-    def _translate_fused_agg(fused: Any, agg: Any) -> Any:
+    def _translate_fused_agg(
+        fused: PhysicalFusedPipeline, agg: Any
+    ) -> FusedAggSpec | None:
 
         return translate(fused, agg)
 
@@ -461,7 +467,7 @@ class PhysicalPlanner:
         node, which degrades per step to the original join semantics.
         """
 
-        def is_step(node: Any) -> bool:
+        def is_step(node: PhysicalPlan) -> TypeGuard[PhysicalHashJoin]:
             if not (isinstance(node, PhysicalHashJoin) and node.how == "inner"):
                 return False
             if node.on is not None:
@@ -585,14 +591,14 @@ class PhysicalPlanner:
                 f"Physical planning not implemented for: {type(logical_plan)}"
             )
 
-    def _plan_scan(self, node: Any) -> PhysicalScan:
+    def _plan_scan(self, node: DataFrameSource) -> PhysicalScan:
         """Plan a DataFrameSource."""
         return PhysicalScan(
             df=node.df,
             schema=node.resolve_schema(),
         )
 
-    def _plan_parquet_scan(self, node: Any) -> PhysicalParquetScan:
+    def _plan_parquet_scan(self, node: ParquetSource) -> PhysicalParquetScan:
         """Plan a ParquetSource."""
         return PhysicalParquetScan(
             path=node.path,
@@ -603,7 +609,7 @@ class PhysicalPlanner:
             dtype_backend=node.dtype_backend,
         )
 
-    def _plan_csv_scan(self, node: Any) -> PhysicalPlan:
+    def _plan_csv_scan(self, node: CSVSource) -> PhysicalPlan:
         """Plan a CSVSource.
 
         Unlike Parquet, CSV doesn't support native predicate pushdown.
@@ -632,7 +638,7 @@ class PhysicalPlanner:
 
         return scan
 
-    def _plan_project(self, node: Any) -> PhysicalProject:
+    def _plan_project(self, node: Project) -> PhysicalProject:
         """Plan a Project."""
         return PhysicalProject(
             input=self._plan_recursive(node.input),
@@ -641,7 +647,7 @@ class PhysicalPlanner:
             backend=self._choose_backend_for_exprs(node.exprs),
         )
 
-    def _plan_filter(self, node: Any) -> PhysicalFilter:
+    def _plan_filter(self, node: Filter) -> PhysicalFilter:
         """Plan a Filter."""
         return PhysicalFilter(
             input=self._plan_recursive(node.input),
@@ -650,16 +656,15 @@ class PhysicalPlanner:
             backend=self._choose_backend_for_exprs((node.predicate,)),
         )
 
-    def _plan_aggregate(self, node: Any) -> PhysicalHashAggregate:
+    def _plan_aggregate(self, node: Aggregate) -> PhysicalHashAggregate:
         """Plan an Aggregate."""
         # Aggregate is a pipeline breaker - needs all rows per group
         # Wrap input in Materialize to make boundary explicit
         dependent: tuple[str, ...] = ()
         guards: tuple[Any, ...] = ()
-        if all(isinstance(g._ir, FieldRef) for g in node.group_by):
-            found = dependent_group_keys(
-                node.input, [g._ir.name for g in node.group_by]
-            )
+        names = [g._ir.name for g in node.group_by if isinstance(g._ir, FieldRef)]
+        if len(names) == len(node.group_by):
+            found = dependent_group_keys(node.input, names)
             if found is not None:
                 dependent, guards = found
         return PhysicalHashAggregate(
@@ -671,7 +676,7 @@ class PhysicalPlanner:
             fd_guards=guards,
         )
 
-    def _plan_sort(self, node: Any) -> PhysicalSort:
+    def _plan_sort(self, node: Sort) -> PhysicalSort:
         """Plan a Sort."""
         # Sort is a pipeline breaker - needs all data for global ordering
         # Wrap input in Materialize to make boundary explicit
@@ -683,7 +688,7 @@ class PhysicalPlanner:
             algorithm="quicksort",
         )
 
-    def _plan_topk(self, node: Any) -> PhysicalTopK:
+    def _plan_topk(self, node: TopK) -> PhysicalTopK:
         """Plan a TopK."""
         return PhysicalTopK(
             input=self._plan_recursive(node.input),
@@ -693,7 +698,7 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
         )
 
-    def _plan_limit(self, node: Any) -> PhysicalLimit:
+    def _plan_limit(self, node: Limit) -> PhysicalLimit:
         """Plan a Limit."""
         return PhysicalLimit(
             input=self._plan_recursive(node.input),
@@ -702,7 +707,7 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
         )
 
-    def _plan_distinct(self, node: Any) -> PhysicalDistinct:
+    def _plan_distinct(self, node: Distinct) -> PhysicalDistinct:
         """Plan a Distinct."""
         # Distinct is a pipeline breaker - needs all values to deduplicate
         # Wrap input in Materialize to make boundary explicit
@@ -712,7 +717,7 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
         )
 
-    def _plan_group_by_head(self, node: Any) -> PhysicalGroupByHead:
+    def _plan_group_by_head(self, node: GroupByHead) -> PhysicalGroupByHead:
         """Plan a GroupByHead (group-wise head; a pipeline breaker)."""
         group_keys = tuple(extract_output_name(e) for e in node.group_by)
         return PhysicalGroupByHead(
@@ -722,7 +727,7 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
         )
 
-    def _plan_join(self, node: Any) -> PhysicalHashJoin:
+    def _plan_join(self, node: Join) -> PhysicalHashJoin:
         """Plan a Join."""
         # Get row count estimates for build/probe optimization
         left_rows = node.left.estimate_row_count()
@@ -747,7 +752,7 @@ class PhysicalPlanner:
             right_rows_estimate=right_rows,
         )
 
-    def _plan_set_index(self, node: Any) -> PhysicalSetIndex:
+    def _plan_set_index(self, node: SetIndex) -> PhysicalSetIndex:
         """Plan a SetIndex."""
         return PhysicalSetIndex(
             input=self._plan_recursive(node.input),
@@ -756,7 +761,7 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
         )
 
-    def _plan_reset_index(self, node: Any) -> PhysicalResetIndex:
+    def _plan_reset_index(self, node: ResetIndex) -> PhysicalResetIndex:
         """Plan a ResetIndex."""
         return PhysicalResetIndex(
             input=self._plan_recursive(node.input),
@@ -764,7 +769,7 @@ class PhysicalPlanner:
             schema=node.resolve_schema(),
         )
 
-    def _plan_concat(self, node: Any) -> PhysicalConcat:
+    def _plan_concat(self, node: Concat) -> PhysicalConcat:
         """Plan a Concat."""
         return PhysicalConcat(
             inputs=tuple(self._plan_recursive(inp) for inp in node.inputs),
@@ -1004,7 +1009,7 @@ def execute_physical_plan(
     )
 
 
-def _mark_chain_prefilters(plan: Any) -> None:
+def _mark_chain_prefilters(plan: PhysicalPlan) -> None:
     """Hand a fused pipeline's leading row-wise filter to the join chain
     right below it (``PhysicalJoinChain.prefilter``)."""
 
@@ -1037,7 +1042,7 @@ def _mark_chain_prefilters(plan: Any) -> None:
 _AGGREGATE_CHAIN_OUTPUTS = True
 
 
-def _mark_chain_outputs(plan: Any) -> None:
+def _mark_chain_outputs(plan: PhysicalPlan) -> None:
     """Tell a join chain which columns the projection right above it reads
     (``PhysicalJoinChain.outputs``), so its final gather skips the others.
     Applies under a ``PhysicalProject``, or a fused pipeline whose
@@ -1053,7 +1058,7 @@ def _mark_chain_outputs(plan: Any) -> None:
         seen.add(id(node))
         stack.extend(node.children())
         chain = getattr(node, "input", None)
-        owner = node
+        owner: Any = node  # whichever node reads the chain as its ``input``
         if isinstance(node, PhysicalHashAggregate) and isinstance(
             chain, PhysicalMaterialize
         ):
@@ -1099,7 +1104,7 @@ def _mark_chain_outputs(plan: Any) -> None:
 _GROUP_FILTERS = True
 
 
-def _group_filter(node: Any) -> Any:
+def _group_filter(node: PhysicalPlan) -> PhysicalPlan:
     """The aggregate with the filter of fused pipeline ``node`` moved into
     it (``PhysicalHashAggregate.having``), under what is left of the
     pipeline; ``node`` itself when the shape does not apply: a pipeline
@@ -1155,7 +1160,7 @@ def _group_filter(node: Any) -> Any:
     return dataclasses.replace(node, input=filtered, operations=rest)
 
 
-def _push_group_filters(plan: Any) -> Any:
+def _push_group_filters(plan: PhysicalPlan) -> PhysicalPlan:
     """Move a filter on a distinct count into the aggregate below it
     (``_group_filter``), and tell such an aggregate that builds a side of a
     join chain when the chain reads only its key
@@ -1165,7 +1170,7 @@ def _push_group_filters(plan: Any) -> Any:
     if not _GROUP_FILTERS:
         return plan
 
-    def rewrite(node: Any) -> Any:
+    def rewrite(node: PhysicalPlan) -> PhysicalPlan:
         node = _group_filter(with_rewritten_children(node, rewrite))
         if (
             not isinstance(node, PhysicalJoinChain)
@@ -1203,7 +1208,7 @@ def _push_group_filters(plan: Any) -> Any:
     return rewrite(plan)
 
 
-def _mark_deferred_key_gathers(plan: Any) -> None:
+def _mark_deferred_key_gathers(plan: PhysicalPlan) -> None:
     """Gather an aggregate's dependent keys after grouping: for each
     ``HashAggregate(dependent_keys) <- Materialize [<- Project] <- JoinChain``
     whose project (if any) passes those keys through unchanged, the chain leaves
@@ -1264,7 +1269,7 @@ def _mark_deferred_key_gathers(plan: Any) -> None:
         node.deferred_keys = True
 
 
-def _mark_coded_key_gathers(plan: Any) -> None:
+def _mark_coded_key_gathers(plan: PhysicalPlan) -> None:
     """Let a join chain hand string group keys to the aggregate above as
     int codes: for ``HashAggregate <- Materialize [<- projections] <-
     JoinChain``, a group key that is a chain column passed through the
@@ -1274,7 +1279,7 @@ def _mark_coded_key_gathers(plan: Any) -> None:
     coded is decided at run time (a string gathered for many more rows
     than its base has)."""
 
-    def source_of(name: str, exprs: Any) -> str | None:
+    def source_of(name: str, exprs: tuple[Expr, ...]) -> str | None:
         """The input column ``name`` passes through from, if no other
         expression of this projection reads that column."""
         src = None
@@ -1352,7 +1357,7 @@ def _mark_coded_key_gathers(plan: Any) -> None:
         node.coded_keys = tuple(pairs)
 
 
-def _mark_chain_projections(plan: Any) -> None:
+def _mark_chain_projections(plan: PhysicalPlan) -> None:
     """Tell a join chain the projections of the consumer right above it
     (``PhysicalJoinChain.projection``), so a chain run as morsel pipelines
     can compute them inside its morsels. Runs after every other pass that
@@ -1371,10 +1376,11 @@ def _mark_chain_projections(plan: Any) -> None:
             continue
         levels = projection_levels(node)
         if levels is not None:
-            node.input = dataclasses.replace(chain, projection=levels)
+            consumer: Any = node
+            consumer.input = dataclasses.replace(chain, projection=levels)
 
 
-def _mark_chain_partials(plan: Any) -> None:
+def _mark_chain_partials(plan: PhysicalPlan) -> None:
     """Tell a join chain whose projection (``PhysicalJoinChain.projection``)
     is read only by a grouped aggregate made of sums to reduce its morsels
     for that aggregate (``PhysicalJoinChain.partial``). Runs after
@@ -1416,7 +1422,7 @@ def _mark_chain_partials(plan: Any) -> None:
             consumer.input = dataclasses.replace(chain, partial=spec)
 
 
-def _can_select_for_chain(fused: Any) -> bool:
+def _can_select_for_chain(fused: PhysicalFusedPipeline) -> bool:
     """Filters, then at most a projection of plain columns under their own
     names: the output is the input's columns at the rows kept. Every filter
     after the first must be row-wise, since it is evaluated on all rows."""
@@ -1428,6 +1434,7 @@ def _can_select_for_chain(fused: Any) -> bool:
     for op in ops:
         if op.op_type != "filter":
             break
+        assert op.predicate is not None
         if n_filters and not is_row_wise(op.predicate._ir):
             return False
         n_filters += 1
@@ -1446,7 +1453,7 @@ def _can_select_for_chain(fused: Any) -> bool:
 _SHARED_SELECTION = True
 
 
-def _mark_shared_selection(inner: Any) -> None:
+def _mark_shared_selection(inner: PhysicalPlan) -> None:
     """A filter several consumers share hands over its kept rows too
     (``shared_selection``): a join chain or an aggregate over a sorted key
     reads the columns in place, and ``PhysicalCachedSubplan.execute``
@@ -1461,7 +1468,7 @@ def _mark_shared_selection(inner: Any) -> None:
         inner.shared_selection = True
 
 
-def _mark_chain_selections(plan: Any) -> None:
+def _mark_chain_selections(plan: PhysicalPlan) -> None:
     """Let a filter that feeds a join chain directly hand over its kept
     rows instead of gathered columns (``chain_selection``): the chain
     gathers the join key only and each payload column once, after the
@@ -1525,7 +1532,7 @@ def _can_defer_selection(fused: Any) -> bool:
     return filtered
 
 
-def _mark_deferred_selections(plan: Any) -> None:
+def _mark_deferred_selections(plan: PhysicalPlan) -> None:
     """Let a filter feeding a grouped aggregate pass its row mask through
     instead of gathering the kept rows: set ``defer_selection`` on each
     ``HashAggregate <- Materialize <- FusedPipeline`` whose pipeline filters

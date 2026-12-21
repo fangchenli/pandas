@@ -41,12 +41,16 @@ from pandas.lazy.physical.base import (  # noqa: F401
 from pandas.lazy.physical.fused import projected_schema
 
 if TYPE_CHECKING:
-    from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.backends.types import ArrayDict, ArrayLike
+    from pandas.lazy.physical.base import PhysicalPlan
+    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.types import Schema
+
 
 pa = import_optional_dependency("pyarrow")
 
 
-def projection_levels(node: Any) -> tuple[Any, ...] | None:
+def projection_levels(node: PhysicalPlan) -> tuple[Any, ...] | None:
     """``node.projection_levels()`` (see ``PhysicalPlan``)."""
     return node.projection_levels()
 
@@ -79,7 +83,9 @@ class ProjectionPlan:
                 value = evaluator.evaluate(expr._ir)
                 if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
                     if out_schema is None:
-                        out_schema = projected_schema([e for _, e in exprs], schema)
+                        out_schema = projected_schema(
+                            tuple(e for _, e in exprs), schema
+                        )
                     field = out_schema.fields.get(name) if out_schema else None
                     value = broadcast_scalar(value, n, field)
                 out[name] = value
@@ -88,7 +94,7 @@ class ProjectionPlan:
 
 
 def plan_projection(
-    levels: Any, schema: Any, available: set[str]
+    levels: tuple[tuple[Any, str], ...], schema: Schema | None, available: set[str]
 ) -> ProjectionPlan | None:
     """Split the outputs of ``levels`` over a source with columns
     ``available`` (and ``schema``) into passed-through and computed; None
@@ -149,7 +155,7 @@ def plan_projection(
     return ProjectionPlan(final_names, passthrough, need, steps, computed)
 
 
-def concat_pieces(pieces: list[Any]) -> Any:
+def concat_pieces(pieces: list[Any]) -> ArrayLike:
     """One column out of its per-morsel pieces, in order."""
     if all(isinstance(p, np.ndarray) for p in pieces):
         return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
@@ -190,7 +196,7 @@ class PartialSums:
     sums: tuple[str, ...]
 
 
-def partial_sums(aggregate: Any) -> PartialSums | None:
+def partial_sums(aggregate: PhysicalHashAggregate) -> PartialSums | None:
     """``aggregate`` (a ``PhysicalHashAggregate``) as ``PartialSums`` when
     every aggregate is a plain sum of a column and the group keys are
     columns read as they are; None otherwise."""
@@ -229,7 +235,7 @@ _PARTIAL_SLOTS_PER_ROW = 4
 
 
 def reduce_sums(
-    keys: list[Any], values: list[Any], n: int, order: Any = None
+    keys: list[Any], values: list[Any], n: int, order: np.ndarray | None = None
 ) -> tuple[Any, ...] | None:
     """One row per group of ``n`` rows: ``(keys, sums, first)``, groups in
     key order; ``first`` is each group's smallest value of ``order`` (the

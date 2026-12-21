@@ -8,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
+    TypeAlias,
 )
 
 import numpy as np
@@ -79,16 +80,28 @@ from pandas.lazy.types import Schema
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.groupby import PhysicalHashAggregate
     from pandas.lazy.physical.join import PhysicalHashJoin
+
 
 # =============================================================================
 # Fused Pipeline (Operator Fusion)
 # =============================================================================
 
+# What ``_derive_group_codes`` returns: (codes, cards, key_decode, total_card,
+# (key_bytes, luts)); either ``codes`` or the last item is None.
+_GroupCodes: TypeAlias = tuple[
+    "np.ndarray | None",
+    list[int],
+    list[tuple[Any, ...]],
+    int,
+    "tuple[list[np.ndarray], list[np.ndarray]] | None",
+]
 
-def _has_no_missing(arr: Any) -> bool:
+
+def _has_no_missing(arr: ArrayLike | None) -> bool:
     """Whether ``arr`` provably holds no missing value (null, NaN, NaT, None)."""
     if arr is None:
         return False
@@ -109,7 +122,7 @@ def _has_no_missing(arr: Any) -> bool:
     return False
 
 
-def projected_schema(exprs: Any, schema: Schema | None) -> Schema | None:
+def projected_schema(exprs: tuple[Expr, ...], schema: Schema | None) -> Schema | None:
     """The schema after a projection, or None when it cannot be inferred."""
     if schema is None:
         return None
@@ -209,7 +222,7 @@ def nonzero_rows(mask: np.ndarray) -> np.ndarray:
     pool = elementwise_pool()
     step = -(-n // pool._max_workers)
 
-    def run(lo: Any) -> Any:
+    def run(lo: Any) -> np.ndarray:
         part = np.flatnonzero(mask[lo : lo + step])
         part += lo
         return part
@@ -217,13 +230,15 @@ def nonzero_rows(mask: np.ndarray) -> np.ndarray:
     return np.concatenate(list(pool.map(run, range(0, n, step))))
 
 
-def split_conjuncts(ir: Any) -> list[Any]:
+def split_conjuncts(ir: IRNode) -> list[Any]:
     if isinstance(ir, Call) and ir.function == "and_" and not ir.kwargs:
         return [c for a in ir.args for c in split_conjuncts(a)]
     return [ir]
 
 
-def _coded_mask(arrays: ArrayDict, part: Any, schema: Any) -> np.ndarray | None:
+def _coded_mask(
+    arrays: ArrayDict, part: Call, schema: Schema | None
+) -> np.ndarray | None:
     """Selection mask of a test on a dictionary-coded string column (one
     byte per row); None when ``part`` is not such a test."""
 
@@ -235,7 +250,9 @@ def _coded_mask(arrays: ArrayDict, part: Any, schema: Any) -> np.ndarray | None:
     return selection(got[1], got[0])
 
 
-def _conjunct_cost(ir: Any, schema: Any, arrays: ArrayDict | None = None) -> int:
+def _conjunct_cost(
+    ir: Call, schema: Schema | None, arrays: ArrayDict | None = None
+) -> int:
     """0: compares numbers/dates to literals, or tests a dictionary-coded
     string column; 1: compares columns to each other; 2: touches a string
     or object column (hashing, byte scans)."""
@@ -255,7 +272,9 @@ def _conjunct_cost(ir: Any, schema: Any, arrays: ArrayDict | None = None) -> int
     return 0 if len(cols) <= 1 else 1
 
 
-def _masked_string_test(arrays: ArrayDict, part: Any, mask: np.ndarray) -> Any:
+def _masked_string_test(
+    arrays: ArrayDict, part: IRNode, mask: np.ndarray
+) -> np.ndarray | None:
     """``mask & part`` for ``col == "literal"`` or ``col.isin([literals])``
     on an Arrow string column, testing only the rows ``mask`` keeps; None
     when ``part`` is not that shape."""
@@ -306,7 +325,9 @@ def _gather_columns(columns: ArrayDict, idx: np.ndarray) -> ArrayDict:
     return {name: out[name] for name in columns}
 
 
-def _coded_rows(arrays: ArrayDict, part: Any, schema: Any, idx: np.ndarray) -> Any:
+def _coded_rows(
+    arrays: ArrayDict, part: Call, schema: Schema | None, idx: np.ndarray
+) -> np.ndarray | None:
     """``_coded_mask`` for the rows ``idx`` only (their codes gathered: one
     byte each); None when ``part`` is not a test on a coded column."""
 
@@ -329,8 +350,8 @@ def _coded_rows(arrays: ArrayDict, part: Any, schema: Any, idx: np.ndarray) -> A
 
 def _conjunctive_mask(
     arrays: ArrayDict,
-    ir: Any,
-    schema: Any,
+    ir: IRNode,
+    schema: Schema | None,
     initial: np.ndarray | None = None,
     rows_ok: bool = False,
 ) -> np.ndarray | None:
@@ -379,7 +400,7 @@ def _conjunctive_mask(
         # tests on coded string columns: one byte a row here, a packed
         # Arrow mask each through the evaluator
 
-    def coded(part: Any) -> bool:
+    def coded(part: Call) -> bool:
         name = coded_test_column(part)
         return name is not None and (
             column_codes(arrays.get(name), peek=True) is not None
@@ -584,7 +605,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
         schema = self.input.output_schema
         filters = [op for op in self.operations if op.op_type == "filter"]
 
-        def select(member: Any) -> Any:
+        def select(member: np.ndarray | None) -> np.ndarray:
             # ``member``: rows an inner join can keep at all; each filter
             # (row-wise or not, it reads the whole input) is ANDed onto it
             mask = member
@@ -909,7 +930,7 @@ FUSE_JOIN_AGG = False
 _SUM_KINDS = (0, 1, 5, 6)
 
 
-def _any_nan(a: Any) -> bool:
+def _any_nan(a: np.ndarray) -> bool:
     """``np.isnan(a).any()``, split across threads for large columns."""
     n = len(a)
     if n < 1_000_000:
@@ -968,7 +989,9 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         return self.schema
 
     @staticmethod
-    def _derive_group_codes(arrays: Any, spec: Any) -> Any:
+    def _derive_group_codes(
+        arrays: ArrayDict, spec: FusedAggSpec
+    ) -> _GroupCodes | None:
         """(codes, cards, key_decode, total_card, key_bytes) or None (bail
         to fallback). When every key is a one-byte string, ``codes`` is
         None and ``key_bytes`` holds the keys' uint8 arrays and the code
@@ -1046,32 +1069,32 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
 
     def _execute_grouped_fused(
         self,
-        arrays: Any,
-        spec: Any,
-        group_info: Any,
-        i64_cols: Any,
-        il: Any,
-        ih: Any,
-        f64_cols: Any,
-        fl: Any,
-        fh: Any,
-        kinds_arr: Any,
-        agg_a: Any,
-        agg_b: Any,
-        agg_c: Any,
-        n: Any,
-        n_workers: Any,
-        context: Any,
-    ) -> Any:
+        arrays: ArrayDict,
+        spec: FusedAggSpec,
+        group_info: _GroupCodes,
+        i64_cols: list[np.ndarray],
+        il: np.ndarray,
+        ih: np.ndarray,
+        f64_cols: list[np.ndarray],
+        fl: np.ndarray,
+        fh: np.ndarray,
+        kinds_arr: np.ndarray,
+        agg_a: list[np.ndarray | None],
+        agg_b: list[np.ndarray | None],
+        agg_c: list[np.ndarray | None],
+        n: int,
+        n_workers: int,
+        context: ExecutionContext,
+    ) -> ArrayDict:
         from pandas._libs.lazy_fused_agg import fused_filter_group_aggs
 
         codes, cards, key_decode, total_card, key_bytes = group_info
-        key_cards = key_luts = None
+        key_cards = key_luts = key_columns = None
         if key_bytes is not None:
-            key_bytes, key_luts = key_bytes
+            key_columns, key_luts = key_bytes
             key_cards = np.asarray(cards, dtype=np.int64)
 
-        def run(s: Any) -> Any:
+        def run(s: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             return fused_filter_group_aggs(
                 i64_cols,
                 il,
@@ -1087,7 +1110,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 total_card,
                 s[0],
                 s[1],
-                key_bytes,
+                key_columns,
                 key_cards,
                 key_luts,
             )
@@ -1165,7 +1188,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         # Grouped: derive group codes FIRST — the cardinality cap is the
         # common bail (q20's 600k x 30k key space), and bailing after the
         # predicate/agg fetches wasted ~100 ms of copies per run.
-        group_info = None
+        group_info: _GroupCodes | None = None
         if spec.group_cols:
             group_info = self._derive_group_codes(arrays, spec)
             if group_info is None:
@@ -1177,7 +1200,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             return self.fallback.execute(context)
         n_workers = thread_count()
 
-        if spec.group_cols:
+        if group_info is not None:
             return self._execute_grouped_fused(
                 arrays,
                 spec,
@@ -1223,7 +1246,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
         return result
 
 
-def _kernel_column(arrays: ArrayDict, name: Any) -> Any:
+def _kernel_column(arrays: ArrayDict, name: str) -> np.ndarray | None:
     """The column as the fused kernel reads it (a datetime as its int64
     values), or None."""
     arr = arrays.get(name)
@@ -1239,7 +1262,7 @@ def _kernel_column(arrays: ArrayDict, name: Any) -> Any:
     return arr
 
 
-def _planned_column(arrays: ArrayDict, name: Any, dtype: Any) -> Any:
+def _planned_column(arrays: ArrayDict, name: str, dtype: np.dtype) -> np.ndarray | None:
     """``_kernel_column`` if the column still has the dtype its range was
     written for at plan time (the bounds are in that dtype's values: a
     datetime's unit, a float's width), else None."""
@@ -1310,7 +1333,7 @@ def _kernel_inputs(arrays: ArrayDict, spec: FusedAggSpec) -> _FusedInputs | None
         if name is not None
     }
 
-    def fetch_f64(name: Any, kind: Any) -> Any:
+    def fetch_f64(name: str, kind: int) -> np.ndarray | None:
         # Memoized per column: q1 references the same 4 columns from
         # ~10 agg slots — repeating the isnan pass and the arrow->numpy
         # copy per slot cost more than the fused kernel itself.
@@ -1385,7 +1408,7 @@ def _ungrouped_fused_aggs(
         if agg_a[k] is None:
             agg_a[k] = np.empty(0)
 
-    def run(lo: int, hi: int) -> Any:
+    def run(lo: int, hi: int) -> tuple[np.ndarray, int]:
         return fused_filter_aggs(
             inputs.i64_cols,
             inputs.i64_lo,
@@ -1505,7 +1528,9 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             keys -= get_referenced_columns(e)
         return keys
 
-    def _reduce_rows(self, cols_idx: Any, reducer_arrays: Any) -> Any:
+    def _reduce_rows(
+        self, cols_idx: list[tuple[Any, np.ndarray]], reducer_arrays: ArrayDict
+    ) -> np.ndarray | None:
         """Positions of the joined rows the semi/anti join keeps, or None
         when its key is not a NumPy integer column of one join side."""
 

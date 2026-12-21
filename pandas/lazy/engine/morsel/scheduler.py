@@ -15,12 +15,18 @@ so the thread budget holds however many pipelines are in flight.
 from __future__ import annotations
 
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pandas.lazy.threads import (
     shared_pool,
     thread_count,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pandas.lazy.threads import LazyPool
+
 
 # Workers carry the elementwise pool's prefix: every kernel that checks it
 # before fanning out stays single-threaded inside a morsel.
@@ -35,7 +41,7 @@ def on_worker() -> bool:
     return threading.current_thread().name.startswith(WORKER_PREFIX)
 
 
-def _pool() -> Any:
+def _pool() -> LazyPool:
     return shared_pool(WORKER_PREFIX)
 
 
@@ -162,7 +168,7 @@ class _Run:
             raise self.error
         return group.results[::-1]
 
-    def _run_task(self, item: Any) -> None:
+    def _run_task(self, item: tuple[Any, int, Callable[..., Any]]) -> None:
         group, i, task = item
         try:
             group.results[i] = task()

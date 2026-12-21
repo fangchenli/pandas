@@ -25,7 +25,9 @@ from pandas.lazy.backends.convert import (
 )
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
+    AggSpec,
     ArrayDict,
+    PyArrowArray,
     index_col_name,
     is_index_col,
 )
@@ -65,8 +67,16 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Callable,
+        Iterable,
+        Iterator,
+    )
 
+    import pandas as pd
+    from pandas.lazy.backends.types import ArrayLike
+    from pandas.lazy.physical.late import LateColumns
+    from pandas.lazy.threads import LazyPool
     from pandas.lazy.types import Schema
 
 
@@ -105,12 +115,14 @@ _PARALLEL_GROUPBY_MIN_ROWS = 300_000
 _PARALLEL_GROUPBY_MIN_RATIO = 0.15
 
 
-def groupby_pool() -> Any:
+def groupby_pool() -> LazyPool:
     """Shared thread pool for per-bucket Arrow group_by (created once)."""
     return shared_pool("lazy-groupby", _PARALLEL_GROUPBY_BUCKETS)
 
 
-def _partition_key_arrays(table: Any, group_cols: list[str]) -> Any:
+def _partition_key_arrays(
+    table: pa.Table, group_cols: list[str]
+) -> list[np.ndarray] | None:
     """Extract the group-key columns as int64 numpy arrays for partitioning.
 
     Returns a list of int64 arrays, or None if the keys are not cheaply packable
@@ -136,7 +148,7 @@ def _partition_key_arrays(table: Any, group_cols: list[str]) -> Any:
     return arrays
 
 
-def _combine_partition_keys(key_arrays: Any) -> Any:
+def _combine_partition_keys(key_arrays: list[np.ndarray]) -> np.ndarray:
     """Combine int64 key arrays into one uint64 partition key per row.
 
     Collisions are harmless: a tuple always maps to one value, so a group never
@@ -174,7 +186,7 @@ _STRING_HASH_GROUPBY = True
 _DIRECT_ADDRESS_MAX_SPAN = 128_000_000
 
 
-def _hash_key_int64(chunked: Any) -> Any:
+def _hash_key_int64(chunked: pa.Array) -> list[np.ndarray] | None:
     """Return a list of int64 arrays representing one numeric/temporal/boolean/
     decimal key column for hashing, or None if the dtype isn't supported.
 
@@ -215,7 +227,7 @@ def _hash_key_int64(chunked: Any) -> Any:
     return None
 
 
-def _hash_str_buffers(chunked: Any) -> Any:
+def _hash_str_buffers(chunked: pa.Array) -> tuple[np.ndarray, np.ndarray] | None:
     """Return (int64 offsets, uint8 data) for an Arrow string column, or None.
 
     Only zero-offset, non-null arrays are handled (else fall back).
@@ -235,7 +247,7 @@ def _hash_str_buffers(chunked: Any) -> Any:
     return offsets, data
 
 
-def _classify_group_keys(table: Any) -> Any:
+def _classify_group_keys(table: pa.Table) -> tuple[list[Any], ...] | None:
     """Split a table's columns into (int_like, string) key sources for the
     factorize kernel, or return None if any key dtype is unsupported / null.
 
@@ -263,7 +275,12 @@ def _classify_group_keys(table: Any) -> Any:
     return int_like, strings
 
 
-def _combined_key_hash(int_like: Any, strings: Any, n: Any, parallel: Any) -> Any:
+def _combined_key_hash(
+    int_like: list[tuple[str, np.ndarray]],
+    strings: list[tuple[str, Any]],
+    n: int,
+    parallel: bool,
+) -> tuple[np.ndarray, np.ndarray]:
     """Compute the 128-bit combined row hash (acc, acc2) over the key sources,
     parallelising the string hashing across row ranges when ``parallel``.
     """
@@ -294,7 +311,9 @@ def _combined_key_hash(int_like: Any, strings: Any, n: Any, parallel: Any) -> An
     return acc, acc2
 
 
-def _factorize_from_classified(int_like: Any, strings: Any, n: Any) -> Any:
+def _factorize_from_classified(
+    int_like: list[tuple[str, np.ndarray]], strings: list[tuple[str, Any]], n: int
+) -> tuple[np.ndarray, np.ndarray]:
     """Factorize a classified mixed key into dense int64 codes in parallel.
 
     Returns (codes int64[n], reps int64[n_groups]). ``reps[c]`` is a row whose
@@ -311,7 +330,7 @@ def _factorize_from_classified(int_like: Any, strings: Any, n: Any) -> Any:
     perm, off = partition_by_key(np.ascontiguousarray(acc), nb)
     codes = np.empty(n, dtype=np.int64)
 
-    def fac(b: Any) -> Any:
+    def fac(b: Any) -> tuple[int, np.ndarray]:
         return bucket_factorize(perm, int(off[b]), int(off[b + 1]), acc, acc2, codes)
 
     parts = list(groupby_pool().map(fac, range(nb)))
@@ -330,7 +349,9 @@ def _factorize_from_classified(int_like: Any, strings: Any, n: Any) -> Any:
     return codes, reps
 
 
-def _string_hash_grouped_table(table: Any, group_cols: Any, agg_specs: Any) -> Any:
+def _string_hash_grouped_table(
+    table: pa.Table, group_cols: list[str], agg_specs: list[AggSpec]
+) -> pa.Table | None:
     """Parallel string-key grouped aggregate: factorize keys -> codes, aggregate
     on the codes via the Arrow kernel, attach real keys at the rep rows.
 
@@ -398,7 +419,7 @@ def _string_hash_grouped_table(table: Any, group_cols: Any, agg_specs: Any) -> A
     return pa.table(out)
 
 
-def _dense_int_keys(arr: Any) -> Any:
+def _dense_int_keys(arr: ArrayLike) -> np.ndarray | None:
     """Return a contiguous int64 view of a NumPy integer column, else None.
 
     NumPy only: the direct-address path runs on NumPy-stored columns (storage
@@ -411,7 +432,7 @@ def _dense_int_keys(arr: Any) -> Any:
     return None
 
 
-def _dense_float_vals(arr: Any) -> Any:
+def _dense_float_vals(arr: ArrayLike) -> np.ndarray | None:
     """Return a float64 view of NumPy ``arr`` if it is a NaN-free floating
     column, else None. Int columns return None: their sum must be exact, and
     a float-weight bincount loses precision above 2**53."""
@@ -426,7 +447,7 @@ def _dense_float_vals(arr: Any) -> Any:
     return v
 
 
-def _col_has_missing(arr: Any) -> bool:
+def _col_has_missing(arr: ArrayLike) -> bool:
     """True if NumPy ``arr`` has any NaN / NaT / None. count()/sum()
     skip missing, but the dense accumulator counts/sums EVERY row — so any
     missing in a referenced value column means the fast path would disagree
@@ -450,7 +471,7 @@ def _col_has_missing(arr: Any) -> bool:
 _DENSE_COUNT_KERNEL_MAX_ROWS = 2_000_000
 
 
-def _kernel_selection(selection: Any) -> bool:
+def _kernel_selection(selection: ArrayLike | None) -> bool:
     """Whether a deferred selection (or none) can go to the Cython kernel."""
     return selection is None or (
         isinstance(selection, np.ndarray)
@@ -465,7 +486,7 @@ def _kernel_selection(selection: Any) -> bool:
 _DENSE_COUNT_CHUNKS_MAX_SLOTS_PER_ROW = 4
 
 
-def _min_max(keys: Any) -> tuple[int, int]:
+def _min_max(keys: np.ndarray) -> tuple[int, int]:
     """Smallest and largest of a non-empty NumPy column, per row chunk on
     the pool when long (NumPy's reductions give up the GIL)."""
     n = len(keys)
@@ -474,7 +495,7 @@ def _min_max(keys: Any) -> tuple[int, int]:
         return int(keys.min()), int(keys.max())
     step = -(-n // nt)
 
-    def part(a: Any) -> Any:
+    def part(a: Any) -> tuple[Any, ...]:
         chunk = keys[a : a + step]
         return chunk.min(), chunk.max()
 
@@ -482,7 +503,9 @@ def _min_max(keys: Any) -> tuple[int, int]:
     return int(min(p[0] for p in parts)), int(max(p[1] for p in parts))
 
 
-def _dense_count_order_chunks(keys: Any, kmin: Any, span: Any, sel8: Any) -> Any:
+def _dense_count_order_chunks(
+    keys: np.ndarray, kmin: int, span: int, sel8: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
     """``dense_count_order`` across threads: ``(counts, slots in the order
     they first occur)``. Each row chunk counts into its own array and lists
     its slots in order; a slot belongs to the first chunk that saw it, and
@@ -495,7 +518,7 @@ def _dense_count_order_chunks(keys: Any, kmin: Any, span: Any, sel8: Any) -> Any
     step = -(-n // nt)
     starts = list(range(0, n, step))
 
-    def count(a: Any) -> Any:
+    def count(a: Any) -> tuple[np.ndarray, np.ndarray]:
         counts = np.empty(span, dtype=np.int32)
         order = np.empty(min(span, step), dtype=np.int32)
         m = lg.dense_count_chunk(keys, a, min(n, a + step), kmin, sel8, counts, order)
@@ -515,7 +538,7 @@ def _dense_count_order_chunks(keys: Any, kmin: Any, span: Any, sel8: Any) -> Any
         )
     )
 
-    def keep(t: Any) -> Any:
+    def keep(t: int) -> np.ndarray:
         order = parts[t][1]
         out = np.empty(len(order), dtype=np.int64)
         return out[: lg.dense_order_keep(order, owner, t, out)]
@@ -524,8 +547,11 @@ def _dense_count_order_chunks(keys: Any, kmin: Any, span: Any, sel8: Any) -> Any
 
 
 def _direct_address_grouped_arrays(
-    input_arrays: Any, group_cols: Any, agg_specs: Any, selection: Any = None
-) -> Any:
+    input_arrays: LateColumns | ArrayDict,
+    group_cols: list[str],
+    agg_specs: list[AggSpec],
+    selection: np.ndarray | None = None,
+) -> ArrayDict | None:
     """Numpy-native dense direct-address grouped aggregate for a single bounded
     int key. Reads the NumPy input columns directly and returns a NumPy result
     ``ArrayDict`` with eager's dtypes, or ``None`` to fall back.
@@ -583,7 +609,7 @@ def _direct_address_grouped_arrays(
 
     cols = list(fvals)
     nbins = span if selection is None else span + 1
-    idx = None
+    idx: Any = None  # only read when there is a column to sum or no fused pass
     fused = _kernel_selection(selection) and (
         n <= _DENSE_COUNT_KERNEL_MAX_ROWS
         or (
@@ -619,6 +645,7 @@ def _direct_address_grouped_arrays(
 
     # NumPy in, NumPy out: the grouped result stays in its inputs' storage.
     out: ArrayDict = {}
+    assert key_in is not None
     out[group_cols[0]] = (reps + kmin).astype(key_in.dtype, copy=False)
     for out_name, in_col, func in agg_specs:
         if func == "count":
@@ -653,7 +680,9 @@ _CODED_MINMAX_AGGS = frozenset({"min", "max"})
 _CODED_AGGS = _CODED_MOMENT_AGGS | _CODED_DISTINCT_AGGS | _CODED_MINMAX_AGGS
 
 
-def _grouped_min_max(gid: Any, v: Any, n_groups: Any, func: Any) -> Any:
+def _grouped_min_max(
+    gid: np.ndarray, v: np.ndarray, n_groups: int, func: str
+) -> np.ndarray | None:
     """Grouped min/max of a NumPy int/uint/float column on group codes
     (``-1`` = dropped null key), with pandas' own Cython kernel so NaN
     skipping and all-NaN groups match eager exactly. None to fall back."""
@@ -677,7 +706,9 @@ def _grouped_min_max(gid: Any, v: Any, n_groups: Any, func: Any) -> Any:
 _PARALLEL_NUNIQUE_MIN_ROWS = 200_000
 
 
-def _grouped_nunique(gid: Any, valid: Any, vcodes: Any, k: Any, n_groups: Any) -> Any:
+def _grouped_nunique(
+    gid: np.ndarray, valid: np.ndarray, vcodes: np.ndarray, k: int, n_groups: int
+) -> np.ndarray | None:
     """Distinct non-null values per group (pandas ``nunique`` with dropna),
     from (group, value-code) pairs. ``vcodes`` are int64 value codes with -1
     for missing, in ``0..k-1``. None to fall back."""
@@ -734,7 +765,7 @@ def _grouped_nunique(gid: Any, valid: Any, vcodes: Any, k: Any, n_groups: Any) -
 
         out = np.zeros(n_groups, dtype=np.int64)
 
-        def count_piece(j: Any) -> None:
+        def count_piece(j: int) -> None:
             # sort, dedup and count one piece; its groups are its own, so
             # the writes into ``out`` never overlap
             lo, hi = cuts[j], cuts[j + 1]
@@ -762,7 +793,7 @@ def _grouped_nunique(gid: Any, valid: Any, vcodes: Any, k: Any, n_groups: Any) -
     return _bincount(pairs // k, n_groups).astype(np.int64)
 
 
-def _arrow_value_codes(arr: Any) -> Any:
+def _arrow_value_codes(arr: PyArrowArray) -> tuple[np.ndarray, int] | None:
     """(int64 codes, -1 for null; code space) for an Arrow column, computed in
     Arrow; None for float (NaN is a value in Arrow) or a null in a
     dictionary."""
@@ -788,7 +819,7 @@ def _arrow_value_codes(arr: Any) -> Any:
     return codes, len(encoded.chunk(encoded.num_chunks - 1).dictionary)
 
 
-def _dense_value_codes(v: Any) -> Any:
+def _dense_value_codes(v: np.ndarray) -> tuple[np.ndarray, int]:
     """(int64 codes, -1 for missing; code space) for a NumPy column: offset
     codes for a small-range int column, else ``pd.factorize``."""
     if v.dtype.kind in "iu" and len(v) and v.dtype != np.dtype("uint64"):
@@ -801,12 +832,12 @@ def _dense_value_codes(v: Any) -> Any:
     return codes.astype(np.int64, copy=False), len(uniques)
 
 
-def _is_sorted(arr: Any) -> bool:
+def _is_sorted(arr: np.ndarray) -> bool:
     """Whether a NumPy array is non-decreasing (one cheap pass)."""
     return len(arr) > 1 and bool((arr[1:] >= arr[:-1]).all())
 
 
-def _run_codes(arr: Any) -> Any:
+def _run_codes(arr: np.ndarray) -> tuple[np.ndarray, int]:
     """First-appearance codes of a sorted (clustered) array: first appearance
     is ascending order, so a row's code is its run index. No scatter, argsort
     or gather. Returns (codes, n_runs)."""
@@ -824,7 +855,7 @@ _SMALL_SPACE = 1 << 16
 _SMALL_SPACE_MAX_GROUPS = 256
 
 
-def _small_space_remap(raw: Any, space: Any) -> Any:
+def _small_space_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, int] | None:
     """First-appearance codes for non-negative codes in a small space whose
     values all appear early (low-cardinality keys such as TPC-H flags). The
     distinct values and their first rows come from a short prefix; one gather
@@ -852,7 +883,7 @@ _DENSE_CODE_DTYPES = frozenset(
 )
 
 
-def _first_appearance_remap(raw: Any, space: Any) -> Any:
+def _first_appearance_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, int]:
     """Map dense codes ``raw`` (0..space-1, -1 missing) to first-appearance
     order. Returns (codes, n_present). O(n) with a ``space``-sized table."""
     n = len(raw)
@@ -895,7 +926,7 @@ _BYTE_CODES_CACHE: dict[Any, Any] = {}
 _BYTE_CODES_CACHE_SIZE = 32
 
 
-def single_byte_string_codes(arr: Any) -> Any:
+def single_byte_string_codes(arr: PyArrowArray) -> np.ndarray | None:
     """Codes for a null-free Arrow string key whose values are all one byte
     (TPC-H flags): the data buffer is the code array, so no hashing is
     needed. Returns raw uint8 codes, or None."""
@@ -945,7 +976,7 @@ def present_bytes(codes: np.ndarray) -> np.ndarray:
     return present
 
 
-def _chunk_byte_codes(ch: Any, bufs: Any) -> Any:
+def _chunk_byte_codes(ch: pa.Array, bufs: list[Any]) -> np.ndarray | None:
     """One chunk's uint8 codes if every value is exactly one byte, else None."""
     off_dt = np.int64 if pa.types.is_large_string(ch.type) else np.int32
     offsets = np.frombuffer(bufs[1], dtype=off_dt, count=ch.offset + len(ch) + 1)
@@ -991,7 +1022,9 @@ def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
     return codes, int(rank[-1]) + 1 if n else 0
 
 
-def _first_appearance_key_codes(arr: Any, ordered: bool = True) -> Any:
+def _first_appearance_key_codes(
+    arr: ArrayLike, ordered: bool = True
+) -> tuple[np.ndarray, int] | None:
     """(int64 codes with -1 for a null key, code space), computed in the key's
     storage; None when the key is not supported.
 
@@ -1034,9 +1067,9 @@ def _first_appearance_key_codes(arr: Any, ordered: bool = True) -> Any:
     if pa.types.is_dictionary(t) or pa.types.is_floating(t) or pa.types.is_null(t):
         return None
     if pa.types.is_string(t) or pa.types.is_large_string(t):
-        raw = single_byte_string_codes(arr)
-        if raw is not None:
-            return _first_appearance_remap(raw, 256) if ordered else (raw, 256)
+        flags = single_byte_string_codes(arr)
+        if flags is not None:
+            return _first_appearance_remap(flags, 256) if ordered else (flags, 256)
     encoded = pc.dictionary_encode(arr)  # nulls -> null indices
     chunks = encoded.chunks if isinstance(encoded, pa.ChunkedArray) else [encoded]
     if not chunks:
@@ -1048,7 +1081,9 @@ def _first_appearance_key_codes(arr: Any, ordered: bool = True) -> Any:
     return codes, len(chunks[-1].dictionary)
 
 
-def _combine_key_codes(code_list: Any, n_list: Any, n: Any) -> Any:
+def _combine_key_codes(
+    code_list: list[np.ndarray], n_list: list[int], n: int
+) -> tuple[np.ndarray, int] | None:
     """Group ids in first-appearance order of the key tuple (-1: any null key),
     and the number of groups; None when the key space cannot be combined."""
     if len(code_list) == 1:
@@ -1061,13 +1096,15 @@ def _combine_key_codes(code_list: Any, n_list: Any, n: Any) -> Any:
     if space <= _SMALL_SPACE and all(c.dtype.kind == "u" for c in code_list):
         # null-free small codes (single-byte string keys): build the composite
         # in uint32 rather than int64 and skip the null bookkeeping
-        comp = code_list[0].astype(np.uint16 if space <= 1 << 16 else np.uint32)
+        small: np.ndarray = code_list[0].astype(
+            np.uint16 if space <= 1 << 16 else np.uint32
+        )
         for codes, k in zip(code_list[1:], n_list[1:], strict=True):
-            comp *= max(k, 1)
-            comp += codes
-        return _first_appearance_remap(comp, space)
+            small *= max(k, 1)
+            small += codes
+        return _first_appearance_remap(small, space)
 
-    comp = None
+    comp: Any = None
     null = None
     space = 1
     for codes, k in zip(code_list, n_list, strict=True):
@@ -1108,7 +1145,7 @@ def _combine_key_codes(code_list: Any, n_list: Any, n: Any) -> Any:
     return gid, len(uniques)
 
 
-def _bincount(g: Any, n_groups: Any, weights: Any = None) -> Any:
+def _bincount(g: np.ndarray, n_groups: int, weights: Any = None) -> np.ndarray:
     """np.bincount over row chunks in the groupby pool for large inputs
     (bincount releases the GIL; ~2x at 6M rows)."""
     n = len(g)
@@ -1117,21 +1154,31 @@ def _bincount(g: Any, n_groups: Any, weights: Any = None) -> Any:
     nt = thread_count()
     step = (n + nt - 1) // nt
 
-    def part(i: Any) -> Any:
+    def part(i: int) -> np.ndarray:
         lo, hi = i * step, min(n, (i + 1) * step)
         w = None if weights is None else weights[lo:hi]
         return np.bincount(g[lo:hi], weights=w, minlength=n_groups)
 
-    return sum(groupby_pool().map(part, range(nt)))
+    return _summed(groupby_pool().map(part, range(nt)))
 
 
-def _apply_selection(arrays: Any, selection: Any) -> Any:
+def _summed(parts: Iterable[np.ndarray]) -> np.ndarray:
+    """The element-wise sum of chunk results, added in chunk order."""
+    total: Any = sum(parts)
+    return total
+
+
+def _apply_selection(
+    arrays: ArrayDict, selection: np.ndarray
+) -> LateColumns | ArrayDict:
     """Gather the rows a deferred filter selected."""
 
     return take_all_columns(arrays, np.flatnonzero(selection))
 
 
-def _reorder_selected(gid: Any, n_groups: Any) -> Any:
+def _reorder_selected(
+    gid: np.ndarray, n_groups: int
+) -> tuple[np.ndarray, int, np.ndarray] | None:
     """Group ids restricted to selected rows (``gid`` is -1 on rows a deferred
     filter dropped or with a null key): absent groups are removed and the rest
     renumbered in first-appearance order over the selected rows, as eager's
@@ -1157,7 +1204,7 @@ def _reorder_selected(gid: Any, n_groups: Any) -> Any:
     return None
 
 
-def _first_positions(idx: Any, nbins: Any) -> Any:
+def _first_positions(idx: np.ndarray, nbins: int) -> np.ndarray:
     """Each bin's first row in ``idx`` (int64; bins never hit are left
     unset). A reversed scatter leaves each slot's first position, as the last
     write of a repeated index wins. Large inputs scatter per row chunk in the
@@ -1170,7 +1217,7 @@ def _first_positions(idx: Any, nbins: Any) -> Any:
     nt = thread_count()
     step = (n + nt - 1) // nt
 
-    def part(i: Any) -> Any:
+    def part(i: int) -> np.ndarray:
         lo, hi = i * step, min(n, (i + 1) * step)
         out = np.full(nbins, n, dtype=np.int64)
         out[idx[lo:hi][::-1]] = np.arange(hi - 1, lo - 1, -1, dtype=np.int64)
@@ -1183,19 +1230,21 @@ def _first_positions(idx: Any, nbins: Any) -> Any:
     return first
 
 
-def _order_by_positions(pos: Any, n: Any) -> Any:
+def _order_by_positions(pos: np.ndarray, n: int) -> np.ndarray:
     """``np.argsort(pos)`` for distinct row positions in ``[0, n)``: scatter
     each entry's index to its position and compact, O(n) instead of a
     comparison sort (7 ms for 100K groups over 1.5M rows)."""
     if len(pos) * 16 < n:  # few groups: the comparison sort is cheaper
         return np.argsort(pos, kind="stable")
     dt = np.int32 if len(pos) < 2**31 - 1 else np.int64
-    at = np.full(n, -1, dtype=dt)
+    at: np.ndarray = np.full(n, -1, dtype=dt)
     at[pos] = np.arange(len(pos), dtype=dt)
     return at[at >= 0].astype(np.intp, copy=False)
 
 
-def _bincount_many(jobs: Any, n_groups: Any) -> Any:
+def _bincount_many(
+    jobs: list[tuple[np.ndarray, np.ndarray | None]], n_groups: int
+) -> list[np.ndarray]:
     """``_bincount`` for several ``(group_ids, weights)`` jobs in one pool map,
     so the columns of one group-by share a single dispatch and wait. Each
     job's chunk results are summed in chunk order, as ``_bincount`` does."""
@@ -1205,7 +1254,7 @@ def _bincount_many(jobs: Any, n_groups: Any) -> Any:
         return [np.bincount(g, weights=w, minlength=n_groups) for g, w in jobs]
     nt = thread_count()
 
-    def part(task: Any) -> Any:
+    def part(task: tuple[int, int]) -> np.ndarray:
         j, i = task
         g, w = jobs[j]
         step = (len(g) + nt - 1) // nt
@@ -1216,7 +1265,7 @@ def _bincount_many(jobs: Any, n_groups: Any) -> Any:
 
     tasks = [(j, i) for j in range(len(jobs)) for i in range(nt)]
     parts = list(groupby_pool().map(part, tasks))
-    return [sum(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
+    return [_summed(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
 
 
 _INCREASING_CHUNK_ROWS = 1_000_000
@@ -1241,7 +1290,7 @@ def _strictly_increasing(arr: np.ndarray) -> bool:
     return all(list(checks))
 
 
-def _source_key_unique(df: Any, name: Any) -> bool:
+def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
     """Whether NumPy int column ``name`` of source frame ``df`` holds no
     duplicate (checked at execution, as the frame may have changed since
     planning). A dense range takes one bincount; other columns hash."""
@@ -1272,7 +1321,7 @@ def _sum_in_eager_dtype(total: np.ndarray, dtype: np.dtype) -> np.ndarray:
     return total.astype(dtype, copy=False)
 
 
-def _arrow_sum_in_eager_type(total: Any, value_type: pa.DataType) -> Any:
+def _arrow_sum_in_eager_type(total: pa.Array, value_type: pa.DataType) -> pa.Array:
     """acero's grouped sums (always 64 bits wide) in the type eager gives
     them: the value column's when every sum fits it, int64 for booleans."""
     if pa.types.is_boolean(value_type):
@@ -1289,7 +1338,10 @@ def _arrow_sum_in_eager_type(total: Any, value_type: pa.DataType) -> Any:
 
 
 def _sorted_key_columns(
-    input_arrays: Any, agg_specs: Any, n_source: int, n: int
+    input_arrays: SelectedArrays | ArrayDict,
+    agg_specs: list[AggSpec],
+    n_source: int,
+    n: int,
 ) -> tuple[dict[Any, None], set[tuple[Any, str]]] | None:
     """What ``_sorted_key_aggs`` computes per run: the ``n_unique``
     columns (an ordered set) and the ``(column, reduction)`` pairs read by
@@ -1330,7 +1382,9 @@ def _sorted_key_columns(
     return spans, reduce_cols
 
 
-def _sorted_key_cuts(key: np.ndarray, rows: Any, n: int, pieces: int) -> list[int]:
+def _sorted_key_cuts(
+    key: np.ndarray, rows: np.ndarray | None, n: int, pieces: int
+) -> list[int]:
     """Row positions that cut ``n`` rows into at most ``pieces`` ranges at
     key boundaries (positions in ``rows`` when a filter kept only those)."""
     cuts = [0]
@@ -1348,7 +1402,9 @@ def _sorted_key_cuts(key: np.ndarray, rows: Any, n: int, pieces: int) -> list[in
     return cuts
 
 
-def _run_reduction(v: np.ndarray, func: str, starts: np.ndarray) -> Any:
+def _run_reduction(
+    v: np.ndarray, func: str, starts: np.ndarray
+) -> tuple[str, np.ndarray] | None:
     """One ``(name, per-run array)`` reduction of ``v`` over the runs that
     begin at ``starts``; None when a float sum met a NaN (skip-NaN sums are
     the general path's)."""
@@ -1399,7 +1455,10 @@ def _merge_run_reductions(
 
 
 def _sorted_key_outputs(
-    input_arrays: Any, agg_specs: Any, merged: dict[Any, Any], reduce_cols: Any
+    input_arrays: SelectedArrays | ArrayDict,
+    agg_specs: list[AggSpec],
+    merged: dict[Any, Any],
+    reduce_cols: set[tuple[str, str]],
 ) -> ArrayDict:
     """The output column of every aggregate, from the merged per-run
     results."""
@@ -1429,8 +1488,11 @@ def _sorted_key_outputs(
 
 
 def _sorted_key_aggs(
-    input_arrays: Any, group_cols: Any, agg_specs: Any, rows: Any = None
-) -> Any:
+    input_arrays: ArrayDict,
+    group_cols: list[str],
+    agg_specs: list[AggSpec],
+    rows: np.ndarray | None = None,
+) -> tuple[ArrayDict, np.ndarray] | None:
     """Grouped aggregation over one sorted NumPy int key, fused and
     parallel per key range (TPC-H lineitem by ``l_orderkey``: q18's sum,
     q21's ``n_unique``).
@@ -1492,7 +1554,7 @@ def _sorted_key_aggs(
     )
     cuts = _sorted_key_cuts(key, rows, n, nt)
 
-    def column(name: Any, lo: int, hi: int) -> np.ndarray:
+    def column(name: str, lo: int, hi: int) -> np.ndarray:
         col = input_arrays[name]
         if rows is None:
             return col[lo:hi]
@@ -1504,6 +1566,7 @@ def _sorted_key_aggs(
             # the piece's keys and distinct-count values are read through
             # ``rows``: gathering them first wrote two arrays of the
             # piece's length (q21 at SF-10: 600 MB a run, page faults)
+            assert rows is not None
             starts = np.empty(hi - lo, dtype=np.int64)
             m = sorted_run_starts_rows_i8(key, rows, lo, hi, starts)
             return None if m < 0 else starts[:m]
@@ -1527,8 +1590,8 @@ def _sorted_key_aggs(
 
     pool = groupby_pool()
     pieces = range(len(cuts) - 1)
-    all_starts = list(pool.map(piece_starts, pieces))
-    if any(st is None for st in all_starts):
+    all_starts = [st for st in pool.map(piece_starts, pieces) if st is not None]
+    if len(all_starts) != len(pieces):
         return None
     # The runs of every piece are known: each piece writes its group rows,
     # sizes and distinct counts straight into its range of the outputs.
@@ -1536,7 +1599,9 @@ def _sorted_key_aggs(
     # twice, and the sizes even when no aggregate read them: q21 at SF-10
     # has 15M groups, 64 bytes of fresh memory a group, and page faults
     # to match.)
-    offsets = np.concatenate(([0], np.cumsum([len(st) for st in all_starts])))
+    offsets: np.ndarray = np.concatenate(
+        ([0], np.cumsum([len(st) for st in all_starts]))
+    )
     total = int(offsets[-1])
     reps = np.empty(total, dtype=np.int64 if rows is None else rows.dtype)
     merged: dict[Any, np.ndarray] = {
@@ -1549,7 +1614,6 @@ def _sorted_key_aggs(
         lo, hi = cuts[j], cuts[j + 1]
         at, end = int(offsets[j]), int(offsets[j + 1])
         starts = all_starts[j]
-        assert starts is not None
         if rows is None:
             np.add(starts, lo, out=reps[at:end])
         else:
@@ -1564,6 +1628,7 @@ def _sorted_key_aggs(
             counts = merged[(c, "nunique")][at:end]
             source = input_arrays[c]
             if through_rows and source.dtype == np.int64 and source.flags.c_contiguous:
+                assert rows is not None
                 runs_nunique_rows_i8(source, rows, lo, hi, starts64, counts)
             else:
                 vals = np.ascontiguousarray(column(c, lo, hi), dtype=np.int64)
@@ -1576,8 +1641,8 @@ def _sorted_key_aggs(
             res[(c, reduced[0])] = reduced[1]
         return res
 
-    parts = list(pool.map(piece, pieces))
-    if any(p is None for p in parts):
+    parts = [p for p in pool.map(piece, pieces) if p is not None]
+    if len(parts) != len(pieces):
         return None
     merged.update(_merge_run_reductions(parts, offsets))
     return _sorted_key_outputs(input_arrays, agg_specs, merged, reduce_cols), reps
@@ -1598,8 +1663,8 @@ class _GroupsFiltered(dict[Any, Any]):
 
 
 def _sorted_key_having(
-    key: Any,
-    vals: Any,
+    key: ArrayLike,
+    vals: ArrayLike,
     rows: np.ndarray | None,
     op: int,
     bound: int,
@@ -1645,7 +1710,7 @@ def _sorted_key_having(
 
     cuts = _sorted_key_cuts(key, rows, n, nt)
 
-    def piece(j: int) -> Any:
+    def piece(j: int) -> tuple[np.ndarray, np.ndarray | None] | None:
         lo, hi = cuts[j], cuts[j + 1]
         if rows is None:
             if lo and key[lo - 1] >= key[lo]:
@@ -1663,19 +1728,20 @@ def _sorted_key_having(
         return keys_out[:m], None if counts_out is None else counts_out[:m]
 
     pool = groupby_pool()
-    parts = list(pool.map(piece, range(len(cuts) - 1)))
-    if any(p is None for p in parts):
+    parts = [p for p in pool.map(piece, range(len(cuts) - 1)) if p is not None]
+    if len(parts) != len(cuts) - 1:
         return None
-    offsets = np.concatenate(([0], np.cumsum([len(p[0]) for p in parts])))
+    offsets: np.ndarray = np.concatenate(([0], np.cumsum([len(p[0]) for p in parts])))
     total = int(offsets[-1])
     keys = np.empty(total, dtype=np.int64)
     counts = np.empty(total, dtype=np.int64) if with_counts else None
 
     def place(j: int) -> None:
         lo, hi = int(offsets[j]), int(offsets[j + 1])
-        keys[lo:hi] = parts[j][0]
-        if counts is not None:
-            counts[lo:hi] = parts[j][1]
+        part_keys, part_counts = parts[j]
+        keys[lo:hi] = part_keys
+        if counts is not None and part_counts is not None:
+            counts[lo:hi] = part_counts
 
     if total >= _PARALLEL_GROUPBY_MIN_ROWS and len(parts) > 1:
         list(pool.map(place, range(len(parts))))
@@ -1686,8 +1752,11 @@ def _sorted_key_having(
 
 
 def _coded_grouped_arrays(
-    input_arrays: Any, group_cols: Any, agg_specs: Any, selection: Any = None
-) -> Any:
+    input_arrays: ArrayDict,
+    group_cols: list[str],
+    agg_specs: list[AggSpec],
+    selection: np.ndarray | None = None,
+) -> tuple[ArrayDict, np.ndarray] | None:
     """Grouped sum/count/mean/min/max/nunique for NumPy value columns on
     first-appearance group codes (eager ``groupby(keys, sort=False)``
     semantics: null keys dropped, NaN values skipped). Returns
@@ -1819,18 +1888,18 @@ def _coded_grouped_arrays(
     nuniques: dict[str, np.ndarray] = {}
     for col, v in distinct.items():
         vcodes, n_values = _dense_value_codes(v)
-        res = _grouped_nunique(gid, valid, vcodes, n_values, n_groups)
-        if res is None:
+        counted = _grouped_nunique(gid, valid, vcodes, n_values, n_groups)
+        if counted is None:
             return None
-        nuniques[col] = res
+        nuniques[col] = counted
 
     minmax: dict[tuple[str, str], np.ndarray] = {}
     for _, in_col, func in agg_specs:
         if func in _CODED_MINMAX_AGGS and (in_col, func) not in minmax:
-            res = _grouped_min_max(gid, extremes[in_col], n_groups, func)
-            if res is None:
+            extreme = _grouped_min_max(gid, extremes[in_col], n_groups, func)
+            if extreme is None:
                 return None
-            minmax[(in_col, func)] = res
+            minmax[(in_col, func)] = extreme
 
     out: ArrayDict = {}
     used: set[int] = set()
@@ -1871,10 +1940,10 @@ def relevant_storage(storages: set[str]) -> str:
     return next(iter(storages))
 
 
-def _with_arguments(func: str, arguments: dict[str, Any]) -> Any:
+def _with_arguments(func: str, arguments: dict[str, Any]) -> Callable[..., Any]:
     """A pandas aggregation by name, called with keyword arguments."""
 
-    def aggregate(values: Any) -> Any:
+    def aggregate(values: pd.Series) -> float:
         return getattr(values, func)(**arguments)
 
     aggregate.__name__ = func
@@ -1907,7 +1976,9 @@ _PANDAS_AGG_NAMES = {
 _FIRST_ROW = "__first_row__"
 
 
-def _first_row_name(columns: Any, group_cols: Any, agg_specs: Any) -> str:
+def _first_row_name(
+    columns: ArrayDict, group_cols: list[str], agg_specs: list[AggSpec]
+) -> str:
     """A name for the first-input-row helper column that no input column,
     key or aggregate output has (``__first_row__`` is a label a user may
     use too)."""
@@ -1929,7 +2000,7 @@ def _rebatch_fixed(batches: Any, block_rows: int = 2_000_000) -> Iterator[Any]:
     buf: list[Any] = []
     rows = 0
 
-    def emit(n: Any) -> Any:
+    def emit(n: int) -> ArrayDict:
         nonlocal buf, rows
         names = buf[0].keys()
         merged = {}
@@ -2021,13 +2092,11 @@ class PhysicalHashAggregate(PhysicalPlan):
     keys_only: bool = False
 
     def _relevant_columns(
-        self, group_cols: list[str], agg_specs: list[tuple[str, str, str]]
+        self, group_cols: list[str], agg_specs: list[AggSpec]
     ) -> list[str]:
         return list(dict.fromkeys(list(group_cols) + [c for _, c, _ in agg_specs]))
 
-    def _schema_storage(
-        self, group_cols: list[str], agg_specs: list[tuple[str, str, str]]
-    ) -> str:
+    def _schema_storage(self, group_cols: list[str], agg_specs: list[AggSpec]) -> str:
         """Storage of the relevant columns, from the input schema."""
         schema = self.input.output_schema
         if schema is None:
@@ -2073,7 +2142,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             result = {k: v for k, v in result.items() if k not in outputs}
         return result
 
-    def _having_test(self, agg_specs: Any) -> tuple[int, int] | None:
+    def _having_test(self, agg_specs: list[AggSpec]) -> tuple[int, int] | None:
         """``(op, bound)`` when ``having`` compares the one ``n_unique``
         aggregate with an integer (the shape ``_sorted_key_having`` runs)."""
         if self.having is None or len(agg_specs) != 1 or len(self.agg_exprs) != 1:
@@ -2097,10 +2166,10 @@ class PhysicalHashAggregate(PhysicalPlan):
 
     def _try_sorted_having(
         self,
-        arrays: Any,
-        group_cols: Any,
-        agg_specs: Any,
-        rows: Any,
+        arrays: LateColumns | SelectedArrays | ArrayDict,
+        group_cols: list[str],
+        agg_specs: list[AggSpec],
+        rows: np.ndarray | None,
         context: ExecutionContext,
     ) -> ArrayDict | None:
         """The result through ``_sorted_key_having``, or None."""
@@ -2130,7 +2199,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         group_cols = [extract_output_name(e) for e in self.group_by]
 
         # Build aggregation list: (output_name, input_col, agg_func)
-        agg_specs: list[tuple[str, str, str]] = []
+        agg_specs: list[AggSpec] = []
         for expr in self.agg_exprs:
             output_name = extract_output_name(expr)
             ir = expr._ir
@@ -2246,7 +2315,11 @@ class PhysicalHashAggregate(PhysicalPlan):
         )
 
     def _execute_selected(
-        self, selected: Any, group_cols: Any, agg_specs: Any, context: Any
+        self,
+        selected: SelectedArrays,
+        group_cols: list[str],
+        agg_specs: list[AggSpec],
+        context: ExecutionContext,
     ) -> Any:
         """Group the rows a shared filter kept without gathering the
         columns first: one sorted int key (``_sorted_key_aggs``). None when
@@ -2274,12 +2347,12 @@ class PhysicalHashAggregate(PhysicalPlan):
 
     def _execute_dependent_keys(
         self,
-        input_arrays: Any,
-        group_cols: Any,
-        agg_specs: Any,
+        input_arrays: ArrayDict,
+        group_cols: list[str],
+        agg_specs: list[AggSpec],
         selection: Any,
-        deferred: Any,
-    ) -> Any:
+        deferred: dict[str, tuple[ArrayLike, np.ndarray]],
+    ) -> LateColumns | ArrayDict | None:
         """Group by the determining keys only; gather the dependent keys at
         each group's first row. None (regular path) when a guard fails or
         the coded path does not apply. ``deferred`` keys come as (base
@@ -2355,7 +2428,7 @@ class PhysicalHashAggregate(PhysicalPlan):
     def _execute_global_aggregation(
         self,
         input_arrays: ArrayDict,
-        agg_specs: list[tuple[str, str, str]],
+        agg_specs: list[AggSpec],
     ) -> ArrayDict:
         """Execute aggregation without grouping (global aggregates)."""
 
@@ -2394,7 +2467,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         group_cols: list[str],
-        agg_specs: list[tuple[str, str, str]],
+        agg_specs: list[AggSpec],
         backend: str,
         context: ExecutionContext,
         selection: np.ndarray | None = None,
@@ -2539,7 +2612,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         group_cols: list[str],
-        agg_specs: list[tuple[str, str, str]],
+        agg_specs: list[AggSpec],
         context: ExecutionContext,
     ) -> ArrayDict:
         """
@@ -2573,7 +2646,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             {c: array_to_pandas(input_arrays[c], fields.get(c)) for c in needed},
             copy=False,
         )
-        named = {}
+        named: dict[str, tuple[str, str | Callable[..., Any]]] = {}
         for output_name, col_name, agg_func in agg_specs:
             func = _PANDAS_AGG_NAMES.get(agg_func)
             if func is None:
@@ -2596,7 +2669,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             result[output_name] = extract_array(grouped[output_name])
         return self._place_group_keys(result, group_cols, context)
 
-    def _can_use_arrow_groupby(self, agg_specs: list[tuple[str, str, str]]) -> bool:
+    def _can_use_arrow_groupby(self, agg_specs: list[AggSpec]) -> bool:
         """Check if all aggregations are supported by Arrow's group_by."""
         # PyArrow's hash aggregation supports these functions
         arrow_supported_aggs = {
@@ -2637,7 +2710,9 @@ class PhysicalHashAggregate(PhysicalPlan):
                     total += int(getattr(arr, "nbytes", 0))
         return total
 
-    def _grouped_arrow_table(self, table: Any, group_cols: Any, agg_specs: Any) -> Any:
+    def _grouped_arrow_table(
+        self, table: pa.Table, group_cols: list[str], agg_specs: list[AggSpec]
+    ) -> pa.Table:
         """Run the Arrow group_by, parallel-partitioned when it pays off.
 
         Returns the result ``pa.Table`` (group keys + aggregate columns), with
@@ -2646,7 +2721,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         distinct (Arrow's is slow; handled by the hybrid path), or any error.
         """
 
-        def single() -> Any:
+        def single() -> pa.Table:
             return dispatch_kernel("group_by", "arrow", table, group_cols, agg_specs)
 
         n_rows = table.num_rows
@@ -2699,7 +2774,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             perm, off = partition_by_key(np.ascontiguousarray(comb), t_buckets)
             perm_pa = pa.array(perm)
 
-            def _bucket(i: Any) -> Any:
+            def _bucket(i: int) -> pa.Table | None:
                 lo = int(off[i])
                 hi = int(off[i + 1])
                 if hi == lo:
@@ -2726,7 +2801,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         group_cols: list[str],
-        agg_specs: list[tuple[str, str, str]],
+        agg_specs: list[AggSpec],
         context: ExecutionContext,
     ) -> ArrayDict:
         """
@@ -2820,7 +2895,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         self,
         input_arrays: ArrayDict,
         group_cols: list[str],
-        agg_specs: list[tuple[str, str, str]],
+        agg_specs: list[AggSpec],
         context: ExecutionContext,
     ) -> ArrayDict:
         """All-Arrow group-by with count-distinct aggregations.
@@ -2879,12 +2954,12 @@ class PhysicalHashAggregate(PhysicalPlan):
         values: ArrayDict = {}
         for out_name, col_name, _ in distinct:
             vcodes, n_values = value_codes[col_name]
-            res = _grouped_nunique(gid, valid, vcodes, n_values, n_groups)
-            if res is None:
+            counted = _grouped_nunique(gid, valid, vcodes, n_values, n_groups)
+            if counted is None:
                 return self._execute_arrow_table_groupby(
                     input_arrays, group_cols, agg_specs, context
                 )
-            values[out_name] = res
+            values[out_name] = counted
 
         other = [s for s in agg_specs if s[2] not in _CODED_DISTINCT_AGGS]
         if other:
@@ -2920,7 +2995,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         group_cols = [extract_output_name(e) for e in self.group_by]
         if not group_cols:
             return False
-        specs: list[tuple[str, str, str]] = []
+        specs: list[AggSpec] = []
         for expr in self.agg_exprs:
             ir = expr._ir
             if isinstance(ir, Alias):
@@ -2939,7 +3014,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             and self._schema_storage(group_cols, specs) == "arrow"
         )
 
-    def _can_stream_aggregation(self, agg_specs: list[tuple[str, str, str]]) -> bool:
+    def _can_stream_aggregation(self, agg_specs: list[AggSpec]) -> bool:
         """
         Check if all aggregations can be computed in streaming mode.
 
@@ -2948,7 +3023,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         Parameters
         ----------
-        agg_specs : list[tuple[str, str, str]]
+        agg_specs : list[AggSpec]
             Aggregation specs: (output_name, input_col, agg_func)
 
         Returns
@@ -2963,7 +3038,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         self,
         batch: ArrayDict,
         group_cols: list[str],
-        agg_specs: list[tuple[str, str, str]],
+        agg_specs: list[AggSpec],
         row_offset: int | None = None,
         first_row: str = "",
     ) -> pa.Table:
@@ -2997,7 +3072,7 @@ class PhysicalHashAggregate(PhysicalPlan):
     def _execute_streaming_aggregation(
         self,
         group_cols: list[str],
-        agg_specs: list[tuple[str, str, str]],
+        agg_specs: list[AggSpec],
         context: ExecutionContext,
     ) -> ArrayDict:
         """
@@ -3016,7 +3091,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         ----------
         group_cols : list[str]
             Column names to group by.
-        agg_specs : list[tuple[str, str, str]]
+        agg_specs : list[AggSpec]
             Aggregation specs: (output_name, input_col, agg_func)
         context : ExecutionContext
             Execution context.
@@ -3029,7 +3104,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         # Separate mean aggregations (need special handling)
         mean_aggs: list[tuple[str, str]] = []  # (output_name, input_col)
-        direct_aggs: list[tuple[str, str, str]] = []  # (output_name, input_col, agg)
+        direct_aggs: list[AggSpec] = []  # (output_name, input_col, agg)
 
         for output_name, col_name, agg_func in agg_specs:
             if agg_func == "mean":
@@ -3039,7 +3114,7 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         # Build per-batch aggregation specs
         # For mean, we need to compute sum and count, then divide at the end
-        batch_agg_specs: list[tuple[str, str, str]] = list(direct_aggs)
+        batch_agg_specs: list[AggSpec] = list(direct_aggs)
         # helper columns of this operator, under names no input column,
         # key or output has: each mean's partial sum and count, and each
         # group's first input row
@@ -3131,9 +3206,9 @@ class PhysicalHashAggregate(PhysicalPlan):
         self,
         partial_tables: list[Any],
         group_cols: list[str],
-        agg_specs: list[tuple[str, str, str]],
+        agg_specs: list[AggSpec],
         mean_aggs: list[tuple[str, str]],
-        direct_aggs: list[tuple[str, str, str]],
+        direct_aggs: list[AggSpec],
         context: ExecutionContext,
         mean_parts: dict[str, tuple[str, str]],
         first_row: str,
@@ -3155,7 +3230,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             merged_table = pa.concat_tables(partial_tables)
 
             # Build merge aggregation specs
-            merge_specs: list[tuple[str, str, str]] = []
+            merge_specs: list[AggSpec] = []
             for output_name, _, agg_func in direct_aggs:
                 merge_func = _STREAMING_MERGE_FUNCS[agg_func]
                 merge_specs.append((output_name, output_name, merge_func))
@@ -3242,7 +3317,7 @@ class PhysicalHashAggregate(PhysicalPlan):
     def _make_empty_aggregate_result(
         self,
         group_cols: list[str],
-        agg_specs: list[tuple[str, str, str]],
+        agg_specs: list[AggSpec],
         context: ExecutionContext,
     ) -> ArrayDict:
         """Create empty result for aggregation with no input rows."""

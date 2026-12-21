@@ -50,19 +50,26 @@ from pandas.lazy.backends.router import (
 )
 from pandas.lazy.eval import Evaluator
 from pandas.lazy.ir import Alias, Call, Cast, FieldRef
+from pandas.lazy.ir import Literal as LiteralNode
 from pandas.lazy.threads import elementwise_pool
 from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pandas import Timestamp
+    from pandas.lazy.backends.arrow.codes import CodedColumn
     from pandas.lazy.backends.types import (
         ArrayDict,
         ArrayLike,
+        PyArrowArray,
     )
     from pandas.lazy.ir import IRNode
     from pandas.lazy.types import (
         LazyDtype,
         Schema,
     )
+
 
 # Minimum elements for NumExpr to be beneficial
 _NUMEXPR_MIN_ELEMENTS = 100_000
@@ -71,13 +78,15 @@ _NUMEXPR_MIN_ELEMENTS = 100_000
 _PARALLEL_UFUNC_MIN_ROWS = 1_000_000
 
 
-def _Timestamp() -> Any:
+def _Timestamp() -> type[Timestamp]:
     from pandas import Timestamp
 
     return Timestamp
 
 
-def _parallel_ufunc(ufunc: Any, args: Any, out: Any) -> Any:
+def _parallel_ufunc(
+    ufunc: Callable[..., Any], args: list[Any], out: np.ndarray
+) -> np.ndarray:
     """``ufunc(*args, out=out)`` over row slices on the elementwise pool."""
 
     pool = elementwise_pool()
@@ -98,7 +107,7 @@ def _parallel_ufunc(ufunc: Any, args: Any, out: Any) -> Any:
     return out
 
 
-def _condition_to_bool_array(condition: Any) -> np.ndarray:
+def _condition_to_bool_array(condition: ArrayLike) -> np.ndarray:
     """Coerce a when()/case condition to a null-free NumPy bool array.
 
     Nulls (Arrow null, pandas NA, or ``None`` in an object array) become
@@ -193,7 +202,7 @@ _TWO_VALUED_FUNCS = frozenset(
 )
 
 
-def _masked_power(base: Any, exponent: Any) -> Any:
+def _masked_power(base: PyArrowArray, exponent: Any) -> pa.Array:
     """``base ** exponent`` as pandas' masked arrays compute it: ``NA ** 0``
     and ``1 ** NA`` are 1 (Arrow's power propagates the null)."""
     result = pc.power(base, exponent)
@@ -207,7 +216,7 @@ def _masked_power(base: Any, exponent: Any) -> Any:
     return pc.if_else(known, pa.scalar(1, result.type), result)
 
 
-def _eager_string_column(arr: Any) -> bool:
+def _eager_string_column(arr: PyArrowArray) -> bool:
     """An object or categorical column, whose string methods eager runs."""
     if isinstance(arr, np.ndarray):
         return arr.dtype == object
@@ -216,7 +225,7 @@ def _eager_string_column(arr: Any) -> bool:
     )
 
 
-def _arrow_nan_to_null(result: Any) -> Any:
+def _arrow_nan_to_null(result: PyArrowArray) -> PyArrowArray:
     """Make a float NaN in an Arrow arithmetic result null.
 
     With NaN treated as NA (the default), ``ArrowExtensionArray`` arithmetic
@@ -253,7 +262,7 @@ _PANDAS_REDUCTIONS = frozenset({"any", "all", "median", "product", "quantile"})
 _TEMPORAL_KERNEL_REDUCTIONS = frozenset({"count", "n_unique"})
 
 
-def _reduces_in_pandas(func: str, values: Any) -> bool:
+def _reduces_in_pandas(func: str, values: ArrayLike) -> bool:
     """Whether a whole-column aggregate is left to pandas: one of
     ``_PANDAS_REDUCTIONS``, or any but a count over a temporal column."""
     if func in _PANDAS_REDUCTIONS:
@@ -346,7 +355,7 @@ def _computes_in_pandas(func: str, values: Any) -> bool:
     return False
 
 
-def _clips_integers_to_fractions(values: Any, bounds: Any) -> bool:
+def _clips_integers_to_fractions(values: ArrayLike, bounds: dict[str, Any]) -> bool:
     """Whether a clip has a fractional bound on an integer column."""
     if isinstance(values, np.ndarray):
         integers = values.dtype.kind in "iu"
@@ -405,14 +414,14 @@ def _integers_divided_by_zero(func: str, left: Any, right: Any) -> np.ndarray | 
     return fill(_ZERO_DIVISION_OPS[func], left, right, result)
 
 
-def _reject_number_with_temporal(node: Any, args: list[Any]) -> None:
+def _reject_number_with_temporal(node: Call, args: list[Any]) -> None:
     """Refuse ``datetime + 1`` as eager does. NumPy would add the bare
     number as that many of the column's unit."""
     if len(args) != 2:
         return
     for literal, other in ((node.args[0], args[1]), (node.args[1], args[0])):
         if (
-            type(literal).__name__ == "Literal"
+            isinstance(literal, LiteralNode)
             and isinstance(literal.value, (int, float, np.integer, np.floating))
             and isinstance(other, np.ndarray)
             and other.dtype.kind in "mM"
@@ -587,7 +596,7 @@ class ArrayEvaluator:
         """Storage decides: the kernels of the inputs' format, or eager."""
         return decide_expr_backend(self._input_storage(input_arrays))
 
-    def _node_dtype(self, node: Any) -> LazyDtype | None:
+    def _node_dtype(self, node: IRNode) -> LazyDtype | None:
         """The declared dtype of a (non-literal) IR node, if the schema is
         known and covers it."""
         from pandas.lazy.ir import Literal as IRLiteral
@@ -602,7 +611,7 @@ class ArrayEvaluator:
                 self._dtype_cache[key] = None
         return self._dtype_cache[key]
 
-    def _two_valued(self, node: Any) -> bool | None:
+    def _two_valued(self, node: Call) -> bool | None:
         """Whether a comparison/string predicate has eager's NumPy-bool
         semantics (``str``, categorical), by the operands' declared dtypes;
         None when they are not known."""
@@ -615,7 +624,7 @@ class ArrayEvaluator:
             return None
         return any(d is not None and d.na_semantics == "nan" for d in dtypes)
 
-    def _refused_call(self, node: Any, err: Exception) -> ArrayLike:
+    def _refused_call(self, node: Call, err: Exception) -> ArrayLike:
         """
         A call its kernel refused (operand types it has no loop for, a value
         it cannot convert), decided by eager pandas instead: pandas either
@@ -631,7 +640,7 @@ class ArrayEvaluator:
         return self._eager_call(node, args, f"kernel refused: {type(err).__name__}")
 
     def _eager_call(
-        self, node: Any, args: list[Any], reason: str, kind: str = "coverage"
+        self, node: Call, args: list[Any], reason: str, kind: str = "coverage"
     ) -> ArrayLike:
         """
         Evaluate ``node`` with eager pandas over its already-evaluated args.
@@ -652,7 +661,7 @@ class ArrayEvaluator:
             if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray)):
                 name = f"__eager_arg_{i}__"
                 dtype = self._node_dtype(node.args[i]) if i < len(node.args) else None
-                wrapped = array_to_pandas(arg, dtype)
+                wrapped: Any = array_to_pandas(arg, dtype)
                 if isinstance(wrapped, np.ndarray) and wrapped.dtype == object:
                     # stays an object column (a frame would infer ``str``)
                     wrapped = pd.Series(wrapped, dtype=object, copy=False)
@@ -695,7 +704,7 @@ class ArrayEvaluator:
             return extract_array(result)
         return result
 
-    def _coded_test(self, node: Any) -> Any:
+    def _coded_test(self, node: Call) -> tuple[CodedColumn, PyArrowArray, str] | None:
         """``(codes, result on the dictionary, column)`` when ``node`` tests
         one dictionary-coded string column against literals: the test runs
         on the column's distinct values (plus a null, if it has one) with
@@ -716,7 +725,7 @@ class ArrayEvaluator:
         sub._no_codes = True
         return coded, sub.evaluate(node), name
 
-    def _evaluate_call(self, node: Any) -> Any:
+    def _evaluate_call(self, node: Call) -> Any:
         """Evaluate a Call node using kernel dispatch."""
         func = node.function
         if func == "window":
@@ -791,7 +800,7 @@ class ArrayEvaluator:
             return self._eager_call(node, args, "object or categorical strings")
         return self._run_kernel(node, args, backend, kwargs)
 
-    def _computed_by_pandas(self, node: Any, args: list[Any]) -> str | None:
+    def _computed_by_pandas(self, node: Call, args: list[Any]) -> str | None:
         """Why pandas computes this call whatever the storage of its
         operands (the reason, for the fallback ledger), or None when a
         kernel may."""
@@ -866,7 +875,7 @@ class ArrayEvaluator:
             return "numpy", args
         return backend, args
 
-    def _masked_binary(self, node: Any, args: list[Any]) -> bool:
+    def _masked_binary(self, node: Call, args: list[Any]) -> bool:
         """A two-operand call with a masked (``pd.NA``) operand."""
         return len(args) == 2 and any(
             d is not None and d.na_semantics == "na"
@@ -874,7 +883,7 @@ class ArrayEvaluator:
         )
 
     def _refused_on_backend(
-        self, node: Any, args: list[Any], backend: Literal["arrow", "numpy"]
+        self, node: Call, args: list[Any], backend: Literal["arrow", "numpy"]
     ) -> str | None:
         """Why this backend's kernel would give another answer than pandas
         for these operands, or None."""
@@ -909,7 +918,7 @@ class ArrayEvaluator:
 
     def _run_kernel(
         self,
-        node: Any,
+        node: Call,
         args: list[Any],
         backend: Literal["arrow", "numpy"],
         kwargs: Any,
@@ -946,8 +955,8 @@ class ArrayEvaluator:
         return _arrow_nan_to_null(result) if arrow_arith else result
 
     def _fallback_evaluate_call(
-        self, node: Any, args: list[Any], backend: Literal["arrow", "numpy"]
-    ) -> Any:
+        self, node: Call, args: list[Any], backend: Literal["arrow", "numpy"]
+    ) -> ArrayLike:
         """
         Fallback for operations without registered kernels.
 
@@ -987,7 +996,7 @@ class ArrayEvaluator:
         else:
             return self._eager_call(node, args, f"no {backend} kernel")
 
-    def _cast_array(self, arr: Any, target_dtype: Any) -> ArrayLike:
+    def _cast_array(self, arr: Any, target_dtype: str) -> ArrayLike:
         """Cast array to target dtype."""
         if is_arrow_backed(arr):
             # Arrow casting
@@ -997,7 +1006,7 @@ class ArrayEvaluator:
             # NumPy casting
             return arr.astype(target_dtype)
 
-    def _dtype_to_arrow(self, dtype: Any) -> Any:
+    def _dtype_to_arrow(self, dtype: str) -> pa.DataType:
         """Convert pandas/numpy dtype to Arrow type."""
         dtype_str = str(dtype)
         mapping = {
@@ -1069,10 +1078,10 @@ class ArrayEvaluator:
             result = getattr(s.dt, current.get(component, component))
             return result.to_numpy()
 
-    def _evaluate_case_when(self, node: Any) -> ArrayLike:
+    def _evaluate_case_when(self, node: Call) -> ArrayLike:
         """Evaluate case_when expression."""
         cases = node.kwargs.get("cases", ())
-        otherwise_node = node.kwargs.get("otherwise")
+        otherwise_node: Any = node.kwargs.get("otherwise")
 
         # Get array length from first array in context
         arr_len = len(next(iter(self._arrays.values())))
@@ -1120,7 +1129,7 @@ class ArrayEvaluator:
 
         return result
 
-    def _evaluate_window(self, node: Any) -> ArrayLike:
+    def _evaluate_window(self, node: Call) -> ArrayLike:
         """
         Evaluate window function.
 
@@ -1129,7 +1138,7 @@ class ArrayEvaluator:
         """
         return self._eager_node(node, "window functions run in eager pandas")
 
-    def _eager_node(self, node: Any, reason: str) -> ArrayLike:
+    def _eager_node(self, node: Call, reason: str) -> ArrayLike:
         """Evaluate a whole IR subtree with eager pandas over the input columns.
 
         Columns are wrapped zero-copy (no storage change); the result is taken
@@ -1233,7 +1242,7 @@ class ArrayEvaluator:
     # NumExpr Expression Fusion
     # =========================================================================
 
-    def _should_try_numexpr(self, node: Any) -> bool:
+    def _should_try_numexpr(self, node: Call) -> bool:
         """Check if NumExpr fusion should be attempted for this node."""
         if not self._use_numexpr:
             return False
@@ -1247,7 +1256,7 @@ class ArrayEvaluator:
         # can_fuse_expression rejects any FieldRef that is not NumPy.
         return any(isinstance(arr, np.ndarray) for arr in self._arrays.values())
 
-    def _try_numexpr_fusion(self, node: Any) -> ArrayLike | None:
+    def _try_numexpr_fusion(self, node: Call) -> ArrayLike | None:
         """
         Try to evaluate expression using NumExpr fusion.
 
@@ -1313,7 +1322,7 @@ class ArrayEvaluator:
     )
 
     @staticmethod
-    def _is_ephemeral(node: Any) -> bool:
+    def _is_ephemeral(node: IRNode) -> bool:
         """Whether evaluating ``node`` yields a freshly-owned array.
 
         A ``Call``/``Cast`` produces a single-use intermediate that is safe to

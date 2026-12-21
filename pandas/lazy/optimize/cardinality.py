@@ -90,7 +90,7 @@ class ColumnStats:
     approximate: bool = False
     # Equi-depth bucket edges (HIST_BUCKETS + 1 ascending floats), or None.
     # Used for range selectivity on skewed columns.
-    histogram: object | None = None
+    histogram: np.ndarray | None = None
 
 
 def _field_and_literal(ir: Call) -> tuple[str, object, bool] | None:
@@ -105,7 +105,9 @@ def _field_and_literal(ir: Call) -> tuple[str, object, bool] | None:
     return None
 
 
-def _fraction_below(value: float, lo: Any, hi: Any, hist: Any) -> float | None:
+def _fraction_below(
+    value: float, lo: Any, hi: Any, hist: np.ndarray | None
+) -> float | None:
     """Fraction of rows with ``col < value``.
 
     Uses the equi-depth histogram when present (each bucket holds 1/B of the
@@ -132,7 +134,12 @@ def _fraction_below(value: float, lo: Any, hi: Any, hist: Any) -> float | None:
 
 
 def _range_selectivity(
-    fn: str, value: Any, field_left: bool, lo: Any, hi: Any, hist: Any = None
+    fn: str,
+    value: Any,
+    field_left: bool,
+    lo: Any,
+    hi: Any,
+    hist: np.ndarray | None = None,
 ) -> float | None:
     """Selectivity for ``col <op> value`` from histogram or [lo, hi]."""
     if not isinstance(value, (int, float)) or isinstance(value, bool):

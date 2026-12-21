@@ -91,8 +91,9 @@ from pandas.lazy.backends.convert import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.backends.types import ArrayDict, ArrayLike
 
+from typing import TYPE_CHECKING, Self
 
 # =============================================================================
 # Grace-partition hashing
@@ -102,7 +103,7 @@ if TYPE_CHECKING:
 _NS_PER = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
 
 
-def _canonical_hash_input(arr: Any) -> Any:
+def _canonical_hash_input(arr: ArrayLike) -> np.ndarray | None:
     """A NumPy hash input on which merge-equal keys are equal, or None to hash
     the key as is (strings, objects).
 
@@ -247,7 +248,7 @@ class SpillConfig:
 # =============================================================================
 
 
-def get_array_bytes(arr: Any) -> int:
+def get_array_bytes(arr: ArrayLike) -> int:
     """
     Get memory size of an array in bytes.
 
@@ -538,7 +539,7 @@ class SpillFileManager:
 _STORAGE_KEY = b"pandas.lazy.storage"
 
 
-def _spill_table(arrays: ArrayDict) -> Any:
+def _spill_table(arrays: ArrayDict) -> pa.Table:
     """
     Arrays as an Arrow table for IPC/Parquet spill files.
 
@@ -563,7 +564,7 @@ def _spill_table(arrays: ArrayDict) -> Any:
     return table.replace_schema_metadata(meta)
 
 
-def _unspill_table(table: Any) -> ArrayDict:
+def _unspill_table(table: pa.Table) -> ArrayDict:
     """Arrays from a spill table, each restored to its original storage."""
 
     meta = table.schema.metadata or {}
@@ -943,7 +944,7 @@ class SpillManager:
         # equal, whatever each side's dtype or storage (int vs float, int32
         # vs int64, NumPy vs Arrow, ns vs us), so the hash runs over a
         # canonical hash input of the key (selection data), not its bits.
-        canon = _canonical_hash_input(arrays[partition_key])
+        canon: Any = _canonical_hash_input(arrays[partition_key])
         if canon is None:
             canon = pd.Series(array_to_pandas(arrays[partition_key]), copy=False)
         hashes = hash_pandas_object(
@@ -1039,7 +1040,7 @@ class SpillManager:
             "spilled_count": len(self._spilled),
         }
 
-    def __enter__(self) -> Any:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(

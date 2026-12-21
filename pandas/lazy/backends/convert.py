@@ -37,12 +37,15 @@ from pandas.lazy.backends.types import INDEX_COL_NAME, index_col_name, is_index_
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    import pandas as pd
+    from pandas.api.extensions import ExtensionArray, ExtensionDtype
     from pandas.lazy.backends.types import (
         ArrayDict,
         ArrayLike,
         PyArrowArray,
     )
-    from pandas.lazy.types import LazyDtype
+    from pandas.lazy.types import LazyDtype, Schema
+
 
 # =============================================================================
 # Conversion Ledger
@@ -249,7 +252,7 @@ def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
     return common.pyarrow_dtype if isinstance(common, pd.ArrowDtype) else None
 
 
-def concat_parts(parts: list[Any], op: str = "concat") -> Any:
+def concat_parts(parts: list[Any], op: str = "concat") -> ArrayLike:
     """Concatenate one column's parts, keeping their storage.
 
     All-Arrow parts become one ChunkedArray (no copy when the types agree;
@@ -300,7 +303,9 @@ def csv_convert_options() -> Any:
     )
 
 
-def eager_csv_nulls(table: Any, dtype_backend: Any = None) -> Any:
+def eager_csv_nulls(
+    table: Any, dtype_backend: Any = None
+) -> pa.RecordBatch | pa.Schema:
     """Cast all-null CSV columns to float64, as ``read_csv(engine="pyarrow")``
     does for the default backend. Takes and returns a schema, a table or a
     batch."""
@@ -315,7 +320,7 @@ def eager_csv_nulls(table: Any, dtype_backend: Any = None) -> Any:
     return schema if isinstance(table, pa.Schema) else table.cast(schema)
 
 
-def eager_source_frame(table: Any, dtype_backend: Any = None) -> Any:
+def eager_source_frame(table: Any, dtype_backend: str | None = None) -> pd.DataFrame:
     """
     An Arrow table/batch from a file scan, in the dtypes eager pandas reads.
 
@@ -338,10 +343,8 @@ def eager_source_frame(table: Any, dtype_backend: Any = None) -> Any:
             pandas_meta["index_columns"] = []
             metadata = {**metadata, b"pandas": json.dumps(pandas_meta).encode()}
             table = table.replace_schema_metadata(metadata)
-    frame = arrow_table_to_pandas(
-        table,
-        dtype_backend=lib.no_default if dtype_backend is None else dtype_backend,
-    )
+    backend: Any = lib.no_default if dtype_backend is None else dtype_backend
+    frame = arrow_table_to_pandas(table, dtype_backend=backend)
     if list(frame.columns) != table.column_names and len(frame.columns) == len(
         table.column_names
     ):
@@ -351,7 +354,9 @@ def eager_source_frame(table: Any, dtype_backend: Any = None) -> Any:
     return frame
 
 
-def eager_source_columns(table: Any, dtype_backend: Any = None) -> ArrayDict:
+def eager_source_columns(
+    table: pa.RecordBatch, dtype_backend: str | None = None
+) -> ArrayDict:
     """Scanned Arrow columns as engine arrays in eager's dtypes (``source``)."""
     df = eager_source_frame(table, dtype_backend)
     out = {name: extract_array(df[name]) for name in df.columns}
@@ -361,7 +366,9 @@ def eager_source_columns(table: Any, dtype_backend: Any = None) -> ArrayDict:
     return out
 
 
-def array_to_pandas(arr: ArrayLike, dtype: LazyDtype | None = None) -> Any:
+def array_to_pandas(
+    arr: ArrayLike, dtype: LazyDtype | None = None
+) -> np.ndarray | ExtensionArray:
     """
     Wrap an engine array as a pandas array without changing its storage.
 
@@ -417,7 +424,9 @@ def array_to_pandas(arr: ArrayLike, dtype: LazyDtype | None = None) -> Any:
     return arr
 
 
-def _wrap_declared(arr: ArrayLike, dtype: LazyDtype) -> Any:
+def _wrap_declared(
+    arr: ArrayLike, dtype: LazyDtype
+) -> ExtensionArray | np.ndarray | None:
     """``arr`` as a pandas array of ``dtype`` (``string``, masked or
     ``ArrowDtype``), or None when the storage does not fit it."""
     import pandas as pd
@@ -445,7 +454,9 @@ def _wrap_declared(arr: ArrayLike, dtype: LazyDtype) -> Any:
     return None
 
 
-def scalar_column(value: Any, length: int, dtype: LazyDtype | None) -> Any:
+def scalar_column(
+    value: Any, length: int, dtype: LazyDtype | None
+) -> ExtensionArray | None:
     """A scalar repeated over ``length`` rows as a column of the planned
     masked or Arrow dtype; None when the plan has a NumPy dtype, ``str`` or
     none, or the value does not fit it.
@@ -469,7 +480,9 @@ def scalar_column(value: Any, length: int, dtype: LazyDtype | None) -> Any:
     return one.take(np.zeros(length, dtype=np.intp))
 
 
-def broadcast_scalar(value: Any, length: int, dtype: LazyDtype | None = None) -> Any:
+def broadcast_scalar(
+    value: Any, length: int, dtype: LazyDtype | None = None
+) -> ArrayLike:
     """A scalar result (a whole-column aggregate) repeated over ``length``
     rows.
 
@@ -520,7 +533,7 @@ def broadcast_scalar(value: Any, length: int, dtype: LazyDtype | None = None) ->
     return np.full(length, value)
 
 
-def selection_to_numpy(sel: Any) -> np.ndarray:
+def selection_to_numpy(sel: ArrayLike) -> np.ndarray:
     """
     A selection vector (boolean mask or take indices) as a NumPy array.
 
@@ -537,7 +550,7 @@ def selection_to_numpy(sel: Any) -> np.ndarray:
     return np.asarray(sel)
 
 
-def selection_to_arrow(sel: Any) -> pa.Array:
+def selection_to_arrow(sel: ArrayLike) -> pa.Array:
     """A selection vector (boolean mask or take indices) as an Arrow array."""
     if isinstance(sel, pa.ChunkedArray):
         return sel.combine_chunks() if sel.num_chunks != 1 else sel.chunk(0)
@@ -847,7 +860,7 @@ def ensure_backend(arr: ArrayLike, backend: Literal["arrow", "numpy"]) -> ArrayL
 # pyarrow's pandas_compat.
 
 
-def _arrow_to_str(chunked: Any) -> Any:
+def _arrow_to_str(chunked: pa.ChunkedArray) -> ExtensionArray:
     """Arrow string chunked array -> pandas default ``str`` dtype.
 
     Zero-copy: stays in Arrow storage, only the na_value semantics
@@ -863,7 +876,9 @@ def _arrow_to_str(chunked: Any) -> Any:
         return chunked.to_pandas().astype("str")
 
 
-def _legacy_pandas_array(arr: Any, use_arrow_dtype: bool) -> Any:
+def _legacy_pandas_array(
+    arr: ArrayLike, use_arrow_dtype: bool
+) -> np.ndarray | ExtensionArray | pd.Series:
     """Legacy representation for internal round-trips (schema=None)."""
     import pandas as pd
 
@@ -894,7 +909,7 @@ def _legacy_pandas_array(arr: Any, use_arrow_dtype: bool) -> Any:
     return arr
 
 
-def _masked_target(dt: Any) -> Any:
+def _masked_target(dt: LazyDtype | None) -> Any:
     """The masked ``Int*``/``UInt*``/``Float*``/``boolean`` dtype of a
     column with pandas NA semantics, or None."""
     if (
@@ -908,7 +923,9 @@ def _masked_target(dt: Any) -> Any:
     return dt.to_pandas_dtype()
 
 
-def _arrow_string_contract(chunked: Any, dt: Any) -> Any:
+def _arrow_string_contract(
+    chunked: pa.ChunkedArray, dt: LazyDtype | None
+) -> ExtensionArray | pd.Series:
     """An Arrow string result as the string dtype the schema declares:
     ``str``, ``string`` or ``ArrowDtype`` (zero-copy, except
     ``string[python]``, which holds Python objects)."""
@@ -951,7 +968,9 @@ def _integers_overflow(values: np.ndarray, dtype: np.dtype) -> bool:
     return bool(values.min() < info.min or values.max() > info.max)
 
 
-def _wide_masked_integers(values: Any, target: Any) -> Any:
+def _wide_masked_integers(
+    values: np.ndarray, target: ExtensionDtype
+) -> ExtensionArray | None:
     """``values`` as masked 64-bit integers when they are integers that the
     declared masked integer dtype ``target`` cannot hold: eager gives a
     grouped sum 64 bits when it outgrows its column's width. None for
@@ -967,7 +986,7 @@ def _wide_masked_integers(values: Any, target: Any) -> Any:
         return None
 
 
-def _contract_pandas_array(arr: Any, dt: Any) -> Any:
+def _contract_pandas_array(arr: ArrayLike, dt: LazyDtype | None) -> Any:
     """Enforce the output dtype contract for a user-facing column."""
     import pandas as pd
 
@@ -997,7 +1016,9 @@ def _contract_pandas_array(arr: Any, dt: Any) -> Any:
     return _contract_numpy(arr, dt)
 
 
-def _contract_masked(arr: Any, target: Any) -> Any:
+def _contract_masked(
+    arr: ArrayLike, target: ExtensionDtype
+) -> ExtensionArray | np.ndarray | None:
     """``arr`` as the masked dtype ``target``; None when the values do not
     fit it (the caller then applies the rules of the array's own type)."""
     import pandas as pd
@@ -1035,7 +1056,9 @@ def _contract_masked(arr: Any, target: Any) -> Any:
     return None
 
 
-def _contract_arrow(arr: Any, dt: Any) -> Any:
+def _contract_arrow(
+    arr: PyArrowArray, dt: LazyDtype | None
+) -> np.ndarray | ExtensionArray | pd.Series:
     """The contract for an Arrow result whose plan is not a masked dtype."""
     import pandas as pd
 
@@ -1099,7 +1122,9 @@ def _contract_arrow(arr: Any, dt: Any) -> Any:
     return np_arr
 
 
-def _contract_numpy(arr: Any, dt: Any) -> Any:
+def _contract_numpy(
+    arr: ArrayLike, dt: LazyDtype | None
+) -> np.ndarray | ExtensionArray | pd.Series:
     """The contract for a NumPy (or object) result."""
     import pandas as pd
 
@@ -1155,7 +1180,10 @@ def _contract_numpy(arr: Any, dt: Any) -> Any:
 
 
 def _restore_index(
-    df: Any, index_cols: Any, index_names: Any, index_is_multi: bool
+    df: pd.DataFrame,
+    index_cols: ArrayDict,
+    index_names: list[str | None] | None,
+    index_is_multi: bool,
 ) -> None:
     """Set ``df.index`` from the stored index columns (a RangeIndex when
     there is none)."""
@@ -1163,7 +1191,7 @@ def _restore_index(
 
     if index_cols:
         # Convert index arrays to pandas-compatible format
-        def to_pandas_index_array(arr: Any) -> Any:
+        def to_pandas_index_array(arr: ArrayLike) -> np.ndarray | pd.Series:
             if isinstance(arr, (pa.Array, pa.ChunkedArray)):
                 return arr.to_pandas()
             return arr
@@ -1218,9 +1246,9 @@ def arrays_to_dataframe(
     index_is_multi: bool = False,
     preserve_index: bool = False,
     use_arrow_dtype: bool = True,
-    schema: Any = None,
+    schema: Schema | None = None,
     materialized_output: bool = False,
-) -> Any:
+) -> pd.DataFrame:
     """
     Convert ArrayDict back to pandas DataFrame with proper index.
 
@@ -1373,7 +1401,7 @@ def arrays_to_dataframe(
     return df
 
 
-def dataframe_to_arrays(df: Any) -> tuple[ArrayDict, list[str | None], bool]:
+def dataframe_to_arrays(df: pd.DataFrame) -> tuple[ArrayDict, list[str | None], bool]:
     """
     Convert DataFrame to ArrayDict, extracting index.
 

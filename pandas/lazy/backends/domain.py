@@ -63,7 +63,7 @@ _NUMPY_KINDS = {
 }
 
 
-def arrow_kind(arrow_type: Any) -> str:
+def arrow_kind(arrow_type: pa.DataType) -> str:
     types = pa.types
     if types.is_dictionary(arrow_type):
         arrow_type = arrow_type.value_type
@@ -149,8 +149,8 @@ def _integer(value: Any) -> bool:
     return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
 
 
-def _rolling_in_domain(column: str, kwargs: Any) -> bool:
-    window = kwargs.get("window")
+def _rolling_in_domain(column: str, kwargs: dict[str, Any]) -> bool:
+    window: Any = kwargs.get("window")
     periods = kwargs.get("min_periods")
     if column not in _NUMBERS or not _integer(window) or window < 1:
         return False

@@ -34,10 +34,11 @@ from pandas.lazy.ir import (
 from pandas.lazy.types import LazyDtype
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from pandas.lazy.ir import IRNode
     from pandas.lazy.types import Schema
+
 
 # Whether aggregates are being typed per group (a group-by or window) rather
 # than over the whole column (a ``select``). Eager gives different dtypes: a
@@ -223,7 +224,9 @@ def _unified_value_dtype(dtypes: list[LazyDtype]) -> LazyDtype | None:
     )
 
 
-def _numpy_arith_dtype(args: Any, dtypes: list[LazyDtype]) -> np.dtype | None:
+def _numpy_arith_dtype(
+    args: tuple[IRNode, ...], dtypes: list[LazyDtype]
+) -> np.dtype | None:
     """NumPy's result dtype for arithmetic on NumPy/masked numeric operands.
 
     A Python int/float literal is weak (NEP 50): ``int8 * 2`` stays int8 and
@@ -886,7 +889,9 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     return result_dtype.with_nullable(True)
 
 
-def _in_storage(numpy_dtype: str, arrow_type: Any, like: LazyDtype) -> LazyDtype:
+def _in_storage(
+    numpy_dtype: str, arrow_type: pa.DataType, like: LazyDtype
+) -> LazyDtype:
     """A numeric dtype in the storage of ``like`` (Arrow, masked or NumPy;
     ``str`` and categorical columns count as NumPy, see
     ``LazyDtype.na_semantics``)."""
@@ -1049,7 +1054,7 @@ def _dtype_from_first_argument(node: Call, schema: Schema) -> LazyDtype:
     return arg_dtype.with_nullable(nullable)
 
 
-def _by_function(handler: Any, *functions: str) -> dict[str, Any]:
+def _by_function(handler: Callable[..., Any], *functions: str) -> dict[str, Any]:
     return dict.fromkeys(functions, handler)
 
 

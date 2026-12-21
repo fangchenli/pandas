@@ -52,11 +52,12 @@ from pandas.lazy.threads import on_engine_thread, thread_count
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from pandas.lazy.backends.types import ArrayLike, PyArrowArray
     from pandas.lazy.expr import Expr
     from pandas.lazy.types import Schema
 
 
-def _keys_for_radix_lexsort(sort_key_arrays: Any) -> list[Any] | None:
+def _keys_for_radix_lexsort(sort_key_arrays: list[ArrayLike]) -> list[Any] | None:
     """Code each sort key into a radix-sortable NumPy array, or None.
 
     Only NumPy-stored keys are coded (Arrow keys are ordered by Arrow, see
@@ -91,7 +92,7 @@ def _keys_for_radix_lexsort(sort_key_arrays: Any) -> list[Any] | None:
     return keys
 
 
-def _lexsort_key(np_arr: Any, desc: bool) -> Any:
+def _lexsort_key(np_arr: np.ndarray, desc: bool) -> np.ndarray:
     """Transform one sort key so an ascending ``np.lexsort`` yields the wanted
     order for ``desc``.
 
@@ -118,7 +119,7 @@ def _lexsort_key(np_arr: Any, desc: bool) -> Any:
     return out
 
 
-def _is_dictionary(arr: Any) -> bool:
+def _is_dictionary(arr: ArrayLike) -> bool:
     """A dictionary (categorical) column: its single-key kernels sort by
     value, so it takes the order-code path (category order)."""
     return isinstance(arr, (pa.Array, pa.ChunkedArray)) and pa.types.is_dictionary(
@@ -126,7 +127,7 @@ def _is_dictionary(arr: Any) -> bool:
     )
 
 
-def _dictionary_codes(arr: Any) -> tuple[np.ndarray, int]:
+def _dictionary_codes(arr: PyArrowArray) -> tuple[np.ndarray, int]:
     """Global dictionary indices of a (chunked) dictionary column, -1 for
     null, and the dictionary size. Selection data: the indices, not the
     values."""
@@ -138,7 +139,7 @@ def _dictionary_codes(arr: Any) -> tuple[np.ndarray, int]:
     return codes.astype(np.int64, copy=False), len(combined.dictionary)
 
 
-def _arrow_rank_key(arr: Any, desc: bool) -> np.ndarray:
+def _arrow_rank_key(arr: PyArrowArray, desc: bool) -> np.ndarray:
     """Order codes of an Arrow-stored key, computed by Arrow.
 
     Dense ranks in the wanted direction (NaN, then nulls, last), so an
@@ -166,7 +167,7 @@ _RANK_BY_VALUE_MIN_ROWS = 1024
 _RANK_BY_VALUE_MAX_DISTINCT = 0.25
 
 
-def _string_rank_by_distinct_value(arr: Any, order: str) -> np.ndarray | None:
+def _string_rank_by_distinct_value(arr: PyArrowArray, order: str) -> np.ndarray | None:
     """Dense order codes of a string key through its distinct values (nulls
     last, as ``pc.rank`` places them); None when it has many distinct
     values, several chunks, or is not a string."""
@@ -191,7 +192,7 @@ def _string_rank_by_distinct_value(arr: Any, order: str) -> np.ndarray | None:
     return np.append(value_rank, k + 1)[codes]
 
 
-def _sort_key_codes(arr: Any, desc: bool) -> np.ndarray:
+def _sort_key_codes(arr: ArrayLike, desc: bool) -> np.ndarray:
     """A key for an ascending ``np.lexsort``, computed in the key's storage."""
     if isinstance(arr, np.ndarray):
         return _lexsort_key(arr, desc)
@@ -199,7 +200,7 @@ def _sort_key_codes(arr: Any, desc: bool) -> np.ndarray:
 
 
 def multikey_sort_indices(
-    sort_key_arrays: list[Any], descending: Any
+    sort_key_arrays: list[Any], descending: tuple[bool, ...]
 ) -> np.ndarray | pa.Array:
     """Stable sort permutation over several keys, each read in its storage.
 
@@ -265,14 +266,16 @@ def _kth_smallest(key: np.ndarray, k: int) -> Any:
 
     step = (n + n_chunks - 1) // n_chunks
 
-    def smallest(lo: Any) -> Any:
+    def smallest(lo: Any) -> np.ndarray:
         return np.partition(key[lo : lo + step], k - 1)[:k]
 
     parts = np.concatenate(list(join_pool().map(smallest, range(0, n, step))))
     return np.partition(parts, k - 1)[k - 1]
 
 
-def topk_multikey_indices(sort_key_arrays: list[Any], descending: Any, k: int) -> Any:
+def topk_multikey_indices(
+    sort_key_arrays: list[Any], descending: tuple[bool, ...], k: int
+) -> ArrayLike:
     """The first ``k`` entries of ``multikey_sort_indices``.
 
     With a NumPy number as first key and far more rows than ``k``, only
@@ -331,7 +334,7 @@ def _composite_key(codes: list[Any]) -> np.ndarray | None:
     return key
 
 
-def _distinct_codes(arr: Any) -> np.ndarray:
+def _distinct_codes(arr: ArrayLike) -> np.ndarray:
     """Equality codes of one column, computed in its storage (nulls coded)."""
     if isinstance(arr, np.ndarray):
         import pandas as pd
@@ -353,7 +356,7 @@ def _distinct_codes(arr: Any) -> np.ndarray:
     return selection_to_numpy(encoded.indices)
 
 
-def _take_rows(arrays: ArrayDict, indices: Any) -> ArrayDict:
+def _take_rows(arrays: ArrayDict, indices: ArrayLike) -> ArrayDict:
     """Every column of ``arrays`` at ``indices``, each with its own storage's
     take kernel."""
     return {
@@ -593,7 +596,9 @@ class PhysicalSort(PhysicalPlan):
 _LATE_ROWS = "__late_rows__"
 
 
-def _topk_with_late(node: Any, input_arrays: Any, context: Any) -> ArrayDict:
+def _topk_with_late(
+    node: PhysicalTopK, input_arrays: LateColumns, context: ExecutionContext
+) -> ArrayDict:
     """Top-k over an input with late columns (physical/late.py): the ones
     the sort keys do not read ride along as a row-number column and are
     selected at the kept rows only."""
@@ -813,7 +818,9 @@ class PhysicalTopK(PhysicalPlan):
             return _topk_with_late(self, input_arrays, context)
         return self._topk_rows(input_arrays, context)
 
-    def _topk_rows(self, input_arrays: ArrayDict, context: Any) -> ArrayDict:
+    def _topk_rows(
+        self, input_arrays: ArrayDict, context: ExecutionContext
+    ) -> ArrayDict:
         if self.k == 0:
             # Return empty arrays
             result: ArrayDict = {}
@@ -1131,7 +1138,7 @@ class PhysicalLimit(PhysicalPlan):
 # =============================================================================
 
 
-def _int_first_occurrence(arr: Any) -> Any:
+def _int_first_occurrence(arr: np.ndarray) -> np.ndarray | None:
     """Ascending first-occurrence row indices of a NumPy int column, or None.
 
     A sorted column (lineitem's ``l_orderkey`` after a filter, TPC-H q4's

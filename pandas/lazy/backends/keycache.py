@@ -22,12 +22,16 @@ hit the fast path from the second query on.
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.cost import MIN_ENCODE_ROWS
+
+if TYPE_CHECKING:
+    from pandas.lazy.backends.types import PyArrowArray
+
 
 MAX_ENTRIES = 32
 
@@ -41,7 +45,7 @@ _cache: OrderedDict[tuple[int, int], tuple[object, object]] = OrderedDict()
 _seen: OrderedDict[tuple[int, int], object] = OrderedDict()
 
 
-def _identity_key(arr: Any) -> tuple[int, int] | None:
+def _identity_key(arr: PyArrowArray) -> tuple[int, int] | None:
     first = arr.chunk(0) if isinstance(arr, pa.ChunkedArray) else arr
     if len(first) == 0:
         return None
@@ -51,7 +55,7 @@ def _identity_key(arr: Any) -> tuple[int, int] | None:
     return (len(arr), addr)
 
 
-def maybe_dictionary_encode(arr: Any) -> Any:
+def maybe_dictionary_encode(arr: PyArrowArray) -> pa.ChunkedArray:
     """Return a dictionary-encoded version of a string key array when
     the cache policy says it pays; otherwise return ``arr`` unchanged.
     """

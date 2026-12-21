@@ -70,7 +70,11 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas import DataFrame
+    from pandas.lazy.backends.types import ArrayLike
+    from pandas.lazy.ir import IRNode
     from pandas.lazy.types import Schema
 
 
@@ -151,7 +155,7 @@ def parallel_take_many(jobs: list[Any]) -> list[Any]:
             outs.append(None)
             tasks.append((arr, idx, None, j))
 
-    def run(task: Any) -> None:
+    def run(task: tuple[np.ndarray, np.ndarray, np.ndarray, int]) -> None:
         arr, idx, out, lo = task
         if out is None:
             outs[lo] = _take_one(arr, idx)
@@ -167,7 +171,7 @@ def _selected(rows: np.ndarray | None, idx: np.ndarray) -> np.ndarray:
     return idx if rows is None else parallel_index(rows, idx)
 
 
-def _take_one(arr: Any, idx: Any) -> Any:
+def _take_one(arr: ArrayLike, idx: ArrayLike) -> ArrayLike:
     if isinstance(arr, np.ndarray):
         if not isinstance(idx, np.ndarray):
             idx = selection_to_numpy(idx)
@@ -175,7 +179,9 @@ def _take_one(arr: Any, idx: Any) -> Any:
     return dispatch_kernel("take", get_array_backend(arr), arr, idx)
 
 
-def _dense_membership_keep(left: Any, right: Any, semi: bool) -> np.ndarray | None:
+def _dense_membership_keep(
+    left: ArrayLike, right: ArrayLike, semi: bool
+) -> np.ndarray | None:
     """Positions of ``left`` whose value is (semi) / is not (anti) in
     ``right``, through a byte table over ``right``'s value range; None
     unless both are NumPy integer arrays and that range is small next to
@@ -237,11 +243,11 @@ class SelectedArrays(dict[Any, Any]):
     def __init__(
         self,
         arrays: ArrayDict,
-        rows: Any = None,
-        select: Any = None,
-        filters: Any = None,
-        source: Any = None,
-        filter_schema: Any = None,
+        rows: np.ndarray | None = None,
+        select: Callable[..., Any] | None = None,
+        filters: list[IRNode] | None = None,
+        source: ArrayDict | None = None,
+        filter_schema: Schema | None = None,
     ) -> None:
         super().__init__(arrays)
         self._rows = rows
@@ -260,12 +266,13 @@ class SelectedArrays(dict[Any, Any]):
     @property
     def rows(self) -> np.ndarray:
         if self._rows is None:
+            assert self._select is not None
             self._rows = self._select(None)
         return self._rows
 
     def reduce(self, member: np.ndarray) -> None:
         """Run the pending filter on the rows ``member`` marks only."""
-        assert self._rows is None
+        assert self._rows is None and self._select is not None
         self._rows = self._select(member)
 
     def materialize(self) -> ArrayDict:
@@ -290,7 +297,7 @@ _MEMBER_RATIO = 8
 _MEMBER_MAX_SPAN = 1 << 27
 
 
-def _reduce_pending(pending: Any, key: str, present: Any) -> None:
+def _reduce_pending(pending: SelectedArrays, key: str, present: ArrayLike) -> None:
     """Narrow ``pending``'s filter to the rows whose ``key`` occurs in
     ``present`` (the other side's join keys), when that side is small
     enough for it to pay."""
@@ -333,7 +340,12 @@ class CompositeJoin:
     ``gather()``, by the topmost join of the chain.
     """
 
-    def __init__(self, bases: Any, indices: Any, col_map: Any) -> None:
+    def __init__(
+        self,
+        bases: list[LateColumns | ArrayDict],
+        indices: list[np.ndarray | None],
+        col_map: dict[str, int],
+    ) -> None:
         self.bases = bases  # list[ArrayDict]
         self.indices = indices  # list[np.ndarray | None]
         self.col_map = col_map  # dict[str, int] — column name -> base pos
@@ -342,14 +354,14 @@ class CompositeJoin:
         # kept of it, so a key gathered earlier in the chain is re-used by
         # a small in-cache take instead of a second gather out of the base.
         self._gathered: dict[str, np.ndarray] = {}
-        self._parent: tuple[CompositeJoin, np.ndarray] | None = None
+        self._parent: tuple[CompositeJoin, np.ndarray | None] | None = None
 
     @classmethod
     def from_arrays(cls, arrays: ArrayDict) -> CompositeJoin:
         data = with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
         return cls([data], [selected_rows(arrays)], dict.fromkeys(data, 0))
 
-    def column(self, name: str) -> Any:
+    def column(self, name: str) -> ArrayLike | None:
         """The (gathered) values of one column — used for join keys only."""
         b = self.col_map.get(name)
         if b is None:
@@ -363,7 +375,7 @@ class CompositeJoin:
             got = self._gathered[name] = parallel_index(arr, idx)
         return got
 
-    def _cached(self, name: str) -> Any:
+    def _cached(self, name: str) -> np.ndarray | None:
         """``name`` at this composite's rows if it (or an ancestor in the
         chain) already gathered it, else None."""
         got = self._gathered.get(name)
@@ -377,8 +389,12 @@ class CompositeJoin:
         return got
 
     def extend(
-        self, chain_rows: Any, right_arrays: Any, right_idx: Any, drop_right_keys: Any
-    ) -> Any:
+        self,
+        chain_rows: np.ndarray | None,
+        right_arrays: LateColumns | ArrayDict,
+        right_idx: np.ndarray,
+        drop_right_keys: set[str],
+    ) -> CompositeJoin:
         """One more chain step: re-map every base through ``chain_rows`` and
         append the right side with its own row indices. ``drop_right_keys``
         are shared-name join keys already provided by the left side.
@@ -402,7 +418,9 @@ class CompositeJoin:
         out._parent = (self, chain_rows)
         return out
 
-    def gather(self, names: Any = None, late: bool = False) -> ArrayDict:
+    def gather(
+        self, names: set[str] | frozenset[str] | None = None, late: bool = False
+    ) -> ArrayDict:
         """Materialize: one parallel gather per base, columns in merge order
         (only ``names``, when given). With ``late``, string columns come
         back as ``LateColumn``s (see physical/late.py)."""
@@ -414,7 +432,7 @@ class CompositeJoin:
 
         out: ArrayDict = {}
         jobs = []
-        names = []
+        taken: list[str] = []
         for b, (base, idx) in enumerate(zip(self.bases, self.indices, strict=True)):
             pa_idx = None
             for n, a in raw_items(base):
@@ -449,8 +467,8 @@ class CompositeJoin:
                     jobs.append((a, pa_idx))
                 else:
                     jobs.append((a, idx))
-                names.append(n)
-        out.update(zip(names, parallel_take_many(jobs), strict=True))
+                taken.append(n)
+        out.update(zip(taken, parallel_take_many(jobs), strict=True))
         return with_late({n: out[n] for n in col_map})
 
     def n_rows(self) -> int:
@@ -471,7 +489,7 @@ class CompositeJoin:
         ]
 
 
-def _is_arrow(arr: Any) -> bool:
+def _is_arrow(arr: ArrayLike) -> bool:
     return isinstance(arr, (pa.Array, pa.ChunkedArray))
 
 
@@ -488,7 +506,7 @@ def _data_storage(*sides: ArrayDict) -> str:
     return "mixed" if kinds else "numpy"
 
 
-def _key_sort_indices(key: Any) -> Any:
+def _key_sort_indices(key: np.ndarray) -> np.ndarray:
     """Stable ascending order of one join key, computed in its storage."""
     if _is_arrow(key):
         return pc.sort_indices(key)
@@ -510,7 +528,7 @@ _SPLIT_STRING_TAKE_MIN_ROWS = 20_000
 
 
 def take_all_columns(
-    input_arrays: ArrayDict, indices: Any, late: bool = True
+    input_arrays: ArrayDict, indices: ArrayLike, late: bool = True
 ) -> ArrayDict:
     """
     Apply gather indices to every column, in parallel for large data.
@@ -559,7 +577,7 @@ def take_all_columns(
     if isinstance(indices, np.ndarray) and "arrow" in backends.values():
         pa_indices = selection_to_arrow(indices)
 
-    def take_one(item: Any) -> Any:
+    def take_one(item: tuple[str, ArrayLike]) -> tuple[str, ArrayLike]:
         name, arr = item
         backend = backends[name]
         idx = np_indices if backend == "numpy" else pa_indices
@@ -609,7 +627,7 @@ def take_all_columns(
             else:
                 tasks.append((name, arr, None))
 
-        def run(task: Any) -> Any:
+        def run(task: tuple[str, ArrayLike, int | None]) -> tuple[str, ArrayLike]:
             name, arr, lo = task
             if lo is None:
                 return take_one((name, arr))
@@ -642,7 +660,7 @@ def take_all_columns(
 _CODE_KEYS_MIN_ROWS = 10_000
 
 
-def string_codes(arr: Any) -> Any:
+def string_codes(arr: ArrayLike) -> tuple[np.ndarray, pa.Array] | None:
     """(int64 codes, dictionary) of a single-chunk Arrow string array, a
     null coded -1; None for anything else."""
     cached = _cached_string_codes(arr)
@@ -661,7 +679,9 @@ def string_codes(arr: Any) -> Any:
     return codes.astype(np.int64, copy=False), encoded.dictionary
 
 
-def gathered_string_codes(arr: Any, idx: np.ndarray) -> Any:
+def gathered_string_codes(
+    arr: ArrayLike, idx: np.ndarray
+) -> tuple[tuple[np.ndarray, np.ndarray], Callable[..., Any], pa.Array] | None:
     """``string_codes(arr)`` at the rows ``idx``, as ``(gather job, finish,
     dictionary)``: the job is an ``(array, idx)`` pair for
     ``parallel_take_many`` and ``finish`` turns what it gathered into the
@@ -687,7 +707,7 @@ def gathered_string_codes(arr: Any, idx: np.ndarray) -> Any:
     return (res[0], idx), (lambda taken: taken), res[1]
 
 
-def _cached_string_codes(arr: Any) -> Any:
+def _cached_string_codes(arr: ArrayLike) -> tuple[np.ndarray, pa.Array] | None:
     """``string_codes`` from the column's kept one-byte codes, when it has
     them (``backends.arrow.codes``); None otherwise."""
 
@@ -1109,7 +1129,9 @@ class PhysicalHashJoin(PhysicalPlan):
             return self.left_on[0], self.right_on[0]
         return None
 
-    def _join_key_arrays_i64(self, left_get: Any, right_get: Any) -> Any:
+    def _join_key_arrays_i64(
+        self, left_get: Callable[..., Any], right_get: Callable[..., Any]
+    ) -> tuple[np.ndarray, np.ndarray, list[Any]] | None:
         """Resolve this join's key pair(s) to one int64 array per side.
 
         One int key pair passes through; TWO int key pairs pack into a
@@ -1200,7 +1222,7 @@ class PhysicalHashJoin(PhysicalPlan):
         right_get: Any = right_arrays.get
         if right_rows is not None:
 
-            def right_get(name: Any) -> Any:
+            def right_get(name: str) -> np.ndarray | None:
                 arr = right_arrays.get(name)
                 if not isinstance(arr, np.ndarray):
                     return None  # the driver materializes this side
@@ -1452,7 +1474,7 @@ class PhysicalHashJoin(PhysicalPlan):
         missing = right_idx < 0
         safe_idx = np.where(missing, 0, right_idx)
 
-        def gather(item: Any) -> Any:
+        def gather(item: tuple[str, ArrayLike]) -> tuple[str, ArrayLike]:
             name, a = item
             if _is_arrow(a):
                 return name, a.take(pa.array(right_idx, mask=missing))
@@ -1552,7 +1574,7 @@ class PhysicalHashJoin(PhysicalPlan):
             if isinstance(arr, np.ndarray)
         }
 
-        def _as_table(data: Any) -> Any:
+        def _as_table(data: ArrayDict) -> pa.Table:
             return pa.table(
                 {
                     name: selection_to_arrow(arr) if name in index_cols else arr
@@ -1867,10 +1889,10 @@ class PhysicalHashJoin(PhysicalPlan):
         left_context = context.clone_for_subplan()
         right_context = context.clone_for_subplan()
 
-        def execute_left() -> Any:
+        def execute_left() -> LateColumns | ArrayDict:
             return self.left.execute(left_context)
 
-        def execute_right() -> Any:
+        def execute_right() -> LateColumns | ArrayDict:
             return self.right.execute(right_context)
 
         if self.left.result_is_ready and self.right.result_is_ready:
@@ -2040,7 +2062,12 @@ class PhysicalJoinChain(PhysicalPlan):
                 if projected is None:
                     return self._finish(context, comp, prefiltered=prefiltered)
                 return self._finish_projected(context, comp, prefiltered, projected)
-        if compose_ok and getattr(first, "pending", False) and self.steps:
+        if (
+            compose_ok
+            and isinstance(first, SelectedArrays)
+            and first.pending
+            and self.steps
+        ):
             # the left-most base's filter is still pending: test only the
             # rows whose key the first step's (small) right side has
             pair = self.steps[0]._single_key_pair()
@@ -2060,7 +2087,7 @@ class PhysicalJoinChain(PhysicalPlan):
 
         for step, right in zip(self.steps, base_arrays[1:], strict=True):
             if comp is not None:
-                if getattr(right, "pending", False):
+                if isinstance(right, SelectedArrays) and right.pending:
                     pair = step._single_key_pair()
                     if pair is not None and (
                         comp.n_rows() * _MEMBER_RATIO <= len(right.get(pair[1], ()))
@@ -2093,7 +2120,11 @@ class PhysicalJoinChain(PhysicalPlan):
         return acc
 
     def _finish_projected(
-        self, context: Any, comp: Any, prefiltered: Any, projected: Any
+        self,
+        context: ExecutionContext,
+        comp: CompositeJoin,
+        prefiltered: bool,
+        projected: tuple[Any, ...],
     ) -> ArrayDict:
         """The finished output of the projection above (``self.projection``):
         its computed columns came out of the morsels; the columns it passes
@@ -2141,11 +2172,13 @@ class PhysicalJoinChain(PhysicalPlan):
             context.deferred_columns[d] = (comp.bases[b][d], comp.indices[b])
         coded: ArrayDict = {}
         for d in self.coded:
-            b = comp.col_map.get(d)
-            idx = None if b is None else comp.indices[b]
+            at = comp.col_map.get(d)
+            if at is None:
+                continue
+            idx = comp.indices[at]
             if idx is None:
                 continue
-            arr = comp.bases[b][d]
+            arr = comp.bases[at][d]
             if len(idx) < max(_CODE_KEYS_MIN_ROWS, 2 * len(arr)):
                 continue
             res = string_codes(arr)

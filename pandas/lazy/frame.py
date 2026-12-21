@@ -16,11 +16,14 @@ from typing import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterator,
     )
 
     from pandas import DataFrame
     from pandas.lazy.backends.spill import SpillConfig
+    from pandas.lazy.ir import IRNode
+    from pandas.lazy.physical.base import PhysicalPlan
     from pandas.lazy.types import Schema
 
 
@@ -778,7 +781,9 @@ class LazyDataFrame:
         new_plan = Project(self._plan, exprs)
         return LazyDataFrame(new_plan, new_plan.resolve_schema())
 
-    def pipe(self, func: Any, *args: Any, **kwargs: Any) -> Any:
+    def pipe(
+        self, func: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> LazyDataFrame:
         """
         Apply ``func(self, *args, **kwargs)`` — functional chaining.
 
@@ -1554,7 +1559,7 @@ class LazyDataFrame:
         lines.append("  [BREAKER] = pipeline breaker (materializes input)")
         lines.append("-" * 40)
 
-        def format_node(node: Any, indent: int = 0) -> None:
+        def format_node(node: PhysicalPlan, indent: int = 0) -> None:
             prefix = "  " * indent
 
             # Build node description
@@ -1620,7 +1625,7 @@ class LazyDataFrame:
 
         return _get_parquet_row_group_stats(source.path)
 
-    def _find_source_node(self, plan: LogicalPlan) -> Any:
+    def _find_source_node(self, plan: LogicalPlan) -> ParquetSource | None:
         """Recursively find the source node in the plan tree."""
 
         if isinstance(plan, ParquetSource):
@@ -1710,7 +1715,7 @@ def _plan_has_file_source(plan: LogicalPlan) -> bool:
     return any(_plan_has_file_source(child) for child in plan.children())
 
 
-def _is_trivial_agg(ir: Any) -> bool:
+def _is_trivial_agg(ir: IRNode) -> bool:
     """True if ``ir`` is an aggregate over bare column refs (optionally aliased).
 
     These need no rewrite - the Aggregate node handles them directly. Anything
@@ -1726,7 +1731,7 @@ def _is_trivial_agg(ir: Any) -> bool:
     )
 
 
-def _expr_contains_aggregate(ir: Any) -> bool:
+def _expr_contains_aggregate(ir: IRNode) -> bool:
     """True if any aggregate call appears anywhere in the expression tree."""
     if isinstance(ir, Call):
         if ir.is_aggregate:
@@ -1737,7 +1742,9 @@ def _expr_contains_aggregate(ir: Any) -> bool:
     return False
 
 
-def _extract_agg_leaves(ir: Any, counter: Any, leaves: Any, pre: Any) -> Any:
+def _extract_agg_leaves(
+    ir: IRNode, counter: Any, leaves: list[tuple[str, Call]], pre: dict[str, Expr]
+) -> IRNode:
     """Replace each aggregate-call subtree with a FieldRef to a temp column.
 
     Returns the rewritten (aggregate-free) expression. ``leaves`` collects

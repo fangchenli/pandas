@@ -69,6 +69,7 @@ from pandas.lazy.type_inference import infer_expr_dtype
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
+    from pandas.lazy.optimize.utils import JoinColumnMapping
     from pandas.lazy.types import Schema
 
 
@@ -393,7 +394,7 @@ class PredicatePushdown(PlanVisitor):
         return self._push_filter(new_input, plan.predicate)
 
     @staticmethod
-    def _flatten_ir(ir: Any, function: str) -> list[Any]:
+    def _flatten_ir(ir: IRNode, function: str) -> list[Any]:
         """Flatten a binary and_/or_ tree into its operand list."""
         if isinstance(ir, Call) and ir.function == function:
             out = []
@@ -402,7 +403,9 @@ class PredicatePushdown(PlanVisitor):
             return out
         return [ir]
 
-    def _derive_or_predicate(self, predicate: Expr, side_columns: Any) -> Expr | None:
+    def _derive_or_predicate(
+        self, predicate: Expr, side_columns: dict[str, str]
+    ) -> Expr | None:
         """Side-only predicate implied by an OR of conjunctions, or None.
 
         For ``(a1 & b1) | (a2 & b2) | ...`` where the ``a`` parts reference only
@@ -591,7 +594,7 @@ class PredicatePushdown(PlanVisitor):
         return Filter(input_plan, predicate)
 
     def _push_implied_through_join(
-        self, input_plan: Join, predicate: Expr, join_mapping: Any
+        self, input_plan: Join, predicate: Expr, join_mapping: JoinColumnMapping
     ) -> LogicalPlan | None:
         """Push what ``predicate`` implies for each side of an inner join;
         None when it implies nothing for either.
@@ -613,7 +616,7 @@ class PredicatePushdown(PlanVisitor):
         remainder = []
         changed = False
 
-        def _mapped(ir: Any, side_columns: Any) -> Any:
+        def _mapped(ir: Call, side_columns: dict[str, str]) -> Expr:
             mapping = {out: inp for out, inp in side_columns.items() if out != inp}
             return Expr(substitute_columns(ir, mapping) if mapping else ir)
 
@@ -708,7 +711,7 @@ class ProjectionPruning(PlanVisitor):
         self._parent_counts: dict[int, int] = {}
         seen: set[int] = set()
 
-        def walk(n: Any) -> None:
+        def walk(n: LogicalPlan) -> None:
             nid = id(n)
             self._parent_counts[nid] = self._parent_counts.get(nid, 0) + 1
             if nid in seen:
@@ -1901,7 +1904,7 @@ class ExpressionSimplification(PlanVisitor):
 
         return False
 
-    def _ir_equal(self, a: Any, b: Any) -> bool:
+    def _ir_equal(self, a: IRNode, b: IRNode) -> bool:
         """
         Check if two IR nodes are structurally equal.
 
@@ -1911,19 +1914,19 @@ class ExpressionSimplification(PlanVisitor):
         if type(a) is not type(b):
             return False
 
-        if isinstance(a, Literal):
+        if isinstance(a, Literal) and isinstance(b, Literal):
             return a.value == b.value
 
-        elif isinstance(a, FieldRef):
+        elif isinstance(a, FieldRef) and isinstance(b, FieldRef):
             return a.name == b.name
 
-        elif isinstance(a, Alias):
+        elif isinstance(a, Alias) and isinstance(b, Alias):
             return a.name == b.name and self._ir_equal(a.arg, b.arg)
 
-        elif isinstance(a, Cast):
+        elif isinstance(a, Cast) and isinstance(b, Cast):
             return a.target_dtype == b.target_dtype and self._ir_equal(a.arg, b.arg)
 
-        elif isinstance(a, Call):
+        elif isinstance(a, Call) and isinstance(b, Call):
             if (
                 a.function != b.function
                 or len(a.args) != len(b.args)

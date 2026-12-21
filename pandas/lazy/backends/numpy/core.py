@@ -12,6 +12,8 @@ This module contains basic operations:
 - If-else / where operations
 """
 
+from __future__ import annotations
+
 import operator
 from typing import Any
 
@@ -114,7 +116,7 @@ _REFLECTED = {
 }
 
 
-def _compare(op: Any, left: Any, right: Any) -> Any:
+def _compare(op: Callable[..., Any], left: ArrayLike, right: Any) -> np.ndarray:
     """``op(left, right)``; an object operand compares as eager compares it.
 
     NumPy's object comparison calls each element's operator, which raises for
@@ -124,11 +126,11 @@ def _compare(op: Any, left: Any, right: Any) -> Any:
     if isinstance(left, np.ndarray) and left.dtype == object:
         from pandas.core.ops.array_ops import comparison_op
 
-        return comparison_op(left, right, op)
+        return np.asarray(comparison_op(left, right, op))
     if isinstance(right, np.ndarray) and right.dtype == object:
         from pandas.core.ops.array_ops import comparison_op
 
-        return comparison_op(right, left, _REFLECTED[op])
+        return np.asarray(comparison_op(right, left, _REFLECTED[op]))
     try:
         return op(left, right)
     except OverflowError:
@@ -585,9 +587,15 @@ def numpy_str_strip(arr: np.ndarray) -> np.ndarray:
 # Measured crossover vs serial stable argsort: floats win from ~200K rows,
 # ints break even around 500K and win above.
 import threading
+from typing import TYPE_CHECKING
 
 from pandas.lazy.cost import PARALLEL_SORT_MIN_ROWS
 from pandas.lazy.threads import elementwise_pool
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pandas.lazy.backends.types import ArrayLike
 
 
 def _parallel_argsort(arr: np.ndarray) -> np.ndarray:

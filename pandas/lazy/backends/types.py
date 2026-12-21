@@ -32,6 +32,9 @@ PyArrowArray: TypeAlias = pa.Array | pa.ChunkedArray
 # Maps column names to their array data
 ArrayDict: TypeAlias = dict[str, ArrayLike]
 
+# One aggregate of a group-by: (output name, input column, function)
+AggSpec: TypeAlias = tuple[str, str, str]
+
 # =============================================================================
 # Index Column Naming Convention
 # =============================================================================

@@ -400,7 +400,7 @@ def _evaluate_limit(df: DataFrame, plan: Limit) -> DataFrame:
         return df.head(plan.n)
 
 
-def _evaluate_distinct(df: DataFrame, plan: Any) -> DataFrame:
+def _evaluate_distinct(df: DataFrame, plan: Distinct) -> DataFrame:
     """
     Evaluate a Distinct plan node.
 
@@ -420,7 +420,7 @@ def _evaluate_distinct(df: DataFrame, plan: Any) -> DataFrame:
     return df.drop_duplicates(subset=subset)
 
 
-def _evaluate_topk(df: DataFrame, plan: Any) -> DataFrame:
+def _evaluate_topk(df: DataFrame, plan: TopK) -> DataFrame:
     """
     Evaluate a TopK plan node.
 
@@ -489,7 +489,7 @@ def _evaluate_topk(df: DataFrame, plan: Any) -> DataFrame:
 
 
 def _evaluate_join(
-    left_df: DataFrame, right_df: DataFrame, plan: Any, *, preserve_index: bool = False
+    left_df: DataFrame, right_df: DataFrame, plan: Join, *, preserve_index: bool = False
 ) -> DataFrame:
     """
     Evaluate a Join plan node.
@@ -525,11 +525,11 @@ def _evaluate_join(
         for i, tmp_name in enumerate(index_cols):
             left_df[tmp_name] = left_df.index.get_level_values(i)
 
-    if plan.how in ("semi", "anti"):
+    if plan.how == "semi" or plan.how == "anti":  # noqa: PLR1714 (narrows the type)
         # the left rows with (semi) / without (anti) a match, left columns
         # only; pd.merge has no such join, so test key membership
-        left_keys = list(plan.on if plan.on is not None else plan.left_on)
-        right_keys = list(plan.on if plan.on is not None else plan.right_on)
+        left_keys = list(plan.on if plan.on is not None else plan.left_on or ())
+        right_keys = list(plan.on if plan.on is not None else plan.right_on or ())
         if len(left_keys) == 1:
             member = left_df[left_keys[0]].isin(right_df[right_keys[0]]).to_numpy()
         else:

@@ -93,7 +93,7 @@ def _datetime_value(literal: Any) -> tuple[int, int] | None:
     return int(literal.view("i8")), _NS_PER_UNIT[unit]
 
 
-def closed_range(dtype: Any, op: str, literal: Any) -> tuple[Any, Any] | None:
+def closed_range(dtype: np.dtype, op: str, literal: Any) -> tuple[Any, Any] | None:
     """``(lo, hi)`` such that ``lo <= x <= hi`` holds for exactly the stored
     values ``x`` of a ``dtype`` column with ``x <op> literal`` (``op`` one
     of ``OPS``), as eager pandas evaluates it; or None if there is no such

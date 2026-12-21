@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 from typing import (
+    TYPE_CHECKING,
     Any,
     overload,
 )
@@ -30,6 +31,11 @@ from pandas.lazy.threads import (
     shared_pool,
     thread_count,
 )
+
+if TYPE_CHECKING:
+    from pandas.api.extensions import ExtensionArray
+    from pandas.lazy.backends.types import ArrayLike
+
 
 # Join Operations
 # =============================================================================
@@ -85,7 +91,7 @@ def _create_composite_key_vectorized(arrays: list[np.ndarray]) -> np.ndarray:
     return composite
 
 
-def _key_for_indexer(arr: Any) -> Any:
+def _key_for_indexer(arr: ArrayLike) -> np.ndarray | ExtensionArray:
     """
     Normalize a key column for pandas' join-indexer machinery.
 
@@ -258,8 +264,8 @@ def _take_key_column_coalesced(
         if not (left_is_arrow and right_is_arrow):
             raise KernelUnavailable("join key coalesce across NumPy/Arrow keys")
         # coalesce in Arrow: left value, else the right value
-        taken_left = _take_with_missing(left_arr, left_indices)
-        taken_right = _take_with_missing(right_arr, right_indices)
+        taken_left: Any = _take_with_missing(left_arr, left_indices)
+        taken_right: Any = _take_with_missing(right_arr, right_indices)
         if taken_right.type != taken_left.type:
             raise KernelUnavailable("join key coalesce across Arrow types")
         return pc.coalesce(taken_left, taken_right)
@@ -299,7 +305,7 @@ def _take_key_column_coalesced(
     return result
 
 
-def _take_with_missing(arr: Any, indices: np.ndarray) -> Any:
+def _take_with_missing(arr: ArrayLike, indices: np.ndarray) -> ArrayLike:
     """
     Take elements from array, handling -1 as missing.
 
@@ -645,7 +651,7 @@ _DENSE_JOIN_MAX_SLOTS = 1 << 28
 _BAIL = object()
 
 
-def join_pool() -> Any:
+def join_pool() -> LazyPool:
     """One persistent pool for the join kernels' chunk tasks (all leaf
     tasks: nothing waits on this pool from inside it). A pool per call
     cost ~1 ms of thread start-up for each build and probe."""
@@ -669,7 +675,7 @@ _POS_SCRATCH_MIN_SLOTS = 1 << 18
 _POS_SCRATCH_KEEP = 4
 
 
-def take_pos(span: Any) -> Any:
+def take_pos(span: int) -> np.ndarray:
     if span >= _POS_SCRATCH_MIN_SLOTS:
         with _POS_SCRATCH_LOCK:
             fits = [i for i, buf in enumerate(_POS_SCRATCH) if len(buf) >= span]
@@ -681,7 +687,7 @@ def take_pos(span: Any) -> Any:
     return np.empty(span, dtype=np.int32)
 
 
-def give_pos(buf: Any) -> None:
+def give_pos(buf: np.ndarray) -> None:
     if len(buf) > _POS_SCRATCH_MAX_SLOTS or len(buf) < _POS_SCRATCH_MIN_SLOTS:
         return
     with _POS_SCRATCH_LOCK:
@@ -695,7 +701,7 @@ def give_pos(buf: Any) -> None:
             _POS_SCRATCH.pop()
 
 
-def _dense_build(keys: Any, kmin: Any, pos: Any) -> bool:
+def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
     """Fill ``pos[key - kmin] = row`` (-1 = absent) for a build side whose
     keys all lie in ``[kmin, kmin + len(pos))``; False on a repeated key.
     Large builds are split by slot range across threads (each thread fills
@@ -722,7 +728,9 @@ def _dense_build(keys: Any, kmin: Any, pos: Any) -> bool:
     return not any(dups)
 
 
-def dense_unique_join(left_keys: Any, right_keys: Any, max_hit_fraction: Any) -> Any:
+def dense_unique_join(
+    left_keys: np.ndarray, right_keys: np.ndarray, max_hit_fraction: float | None
+) -> Any:
     """Inner join through a key -> row position array, or ``None``.
 
     Applies when the build (right) keys are unique and span a small range.
@@ -754,7 +762,9 @@ def dense_unique_join(left_keys: Any, right_keys: Any, max_hit_fraction: Any) ->
         give_pos(scratch)
 
 
-def _dense_probe(left_keys: Any, pos: Any, kmin: Any, max_hit_fraction: Any) -> Any:
+def _dense_probe(
+    left_keys: np.ndarray, pos: np.ndarray, kmin: int, max_hit_fraction: float | None
+) -> Any:
     """Probe ``left_keys`` against a built position array (see
     ``dense_unique_join``)."""
     from pandas._libs.lazy_join import (
@@ -764,7 +774,7 @@ def _dense_probe(left_keys: Any, pos: Any, kmin: Any, max_hit_fraction: Any) -> 
 
     left_keys = np.ascontiguousarray(left_keys, dtype=np.int64)
 
-    def probe(lo: Any, hi: Any) -> Any:
+    def probe(lo: Any, hi: Any) -> tuple[np.ndarray, np.ndarray]:
         out_l = np.empty(hi - lo, dtype=np.int64)
         out_r = np.empty(hi - lo, dtype=np.int64)
         n = dense_probe_chunk(left_keys, lo, hi, pos, kmin, out_l, out_r)
@@ -793,7 +803,9 @@ def _dense_probe(left_keys: Any, pos: Any, kmin: Any, max_hit_fraction: Any) -> 
     return _parallel_concat_pairs(parts, ex)
 
 
-def _parallel_concat_pairs(parts: Any, ex: Any) -> Any:
+def _parallel_concat_pairs(
+    parts: list[tuple[np.ndarray, np.ndarray]], ex: LazyPool
+) -> tuple[np.ndarray, np.ndarray]:
     """``(concat(lefts), concat(rights))`` of per-chunk ``(left, right)``
     index pairs, each chunk copied into its slice on ``ex``'s threads (a
     serial concatenate of two multi-million-row outputs costs 3-5 ms)."""
@@ -802,7 +814,7 @@ def _parallel_concat_pairs(parts: Any, ex: Any) -> Any:
     out_l = np.empty(int(offs[-1]), dtype=np.int64)
     out_r = np.empty(int(offs[-1]), dtype=np.int64)
 
-    def copy(i: Any) -> None:
+    def copy(i: int) -> None:
         lo, hi = int(offs[i]), int(offs[i + 1])
         out_l[lo:hi] = parts[i][0]
         out_r[lo:hi] = parts[i][1]
@@ -1093,7 +1105,9 @@ def _probe_unique_table(
     return _parallel_concat_pairs(parts, ex)
 
 
-def _probe_table(left_keys: np.ndarray, table: Any) -> tuple[np.ndarray, np.ndarray]:
+def _probe_table(
+    left_keys: np.ndarray, table: tuple[np.ndarray, ...]
+) -> tuple[np.ndarray, np.ndarray]:
     """Probe ``build_join_table_i8``'s table in two passes: count the
     matches of each span, then fill the outputs at the spans' offsets."""
     from pandas._libs.lazy_join import (
@@ -1145,8 +1159,11 @@ _SHARED_BUILD_MIN_KEYS = 100_000
 
 
 def _shared_build_join(
-    left_keys: Any, right_keys: Any, max_hit_fraction: Any, info: Any
-) -> Any:
+    left_keys: np.ndarray,
+    right_keys: np.ndarray,
+    max_hit_fraction: float | None,
+    info: Any,
+) -> tuple[np.ndarray, np.ndarray] | None:
     """``inner_join_indexers_i8`` past its shortcuts, on the hash table the
     morsel joins build across threads. Same output: left rows in order,
     a left row's matches in right order."""
@@ -1157,7 +1174,7 @@ def _shared_build_join(
     unique = counts is None
     none = np.empty(0, dtype=np.intp)
 
-    def probe(lo: Any, hi: Any, cap: Any) -> Any:
+    def probe(lo: Any, hi: Any, cap: int) -> int | tuple[np.ndarray, np.ndarray]:
         """Matches of rows ``lo:hi`` as (left, right), or the row count
         the buffers lacked."""
         out_l = np.empty(cap, dtype=np.intp)
@@ -1187,11 +1204,16 @@ def _shared_build_join(
                 return -m
         return out_l[:m], out_r[:m]
 
-    def matches(lo: Any, hi: Any) -> Any:
+    def matches(lo: Any, hi: Any) -> tuple[np.ndarray, np.ndarray]:
         if unique:
-            return probe(lo, hi, hi - lo)
-        got = probe(lo, hi, (hi - lo) * len(right_keys) // len(counts) + 16)
-        return got if isinstance(got, tuple) else probe(lo, hi, got)
+            cap = hi - lo
+        else:
+            cap = (hi - lo) * len(right_keys) // len(counts) + 16
+        got = probe(lo, hi, cap)
+        if isinstance(got, int):  # the matches did not fit: their count
+            got = probe(lo, hi, got)
+        assert isinstance(got, tuple)
+        return got
 
     if max_hit_fraction is not None and n_left > 200_000:
         # the sampled selectivity pre-screen of the caller above
@@ -1249,7 +1271,7 @@ def partitioned_join_gather(
     right_payload_rm: np.ndarray,
     n_buckets: int = 16,
     preserve_order: bool = True,
-) -> Any:
+) -> tuple[np.ndarray, np.ndarray]:
     """Fused partitioned parallel inner join + row-major payload gather.
 
     For an inner join on a single ``int64`` key with a **unique build (right)
@@ -1285,7 +1307,7 @@ def partitioned_join_gather(
     lks, lrs, lb = partition_by_bucket(left_keys, n_buckets)
     rks, rrs, rb = partition_by_bucket(right_keys, n_buckets)
 
-    def _bucket(b: Any) -> Any:
+    def _bucket(b: Any) -> tuple[np.ndarray, np.ndarray] | None:
         cap = int(lb[b + 1] - lb[b])
         if cap == 0 or rb[b + 1] == rb[b]:
             return None

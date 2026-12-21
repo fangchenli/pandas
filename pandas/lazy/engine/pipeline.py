@@ -76,7 +76,9 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.engine.decisions import PipelineDecisions
+    from pandas.lazy.threads import LazyPool
     from pandas.lazy.types import Schema
+
 
 # Nodes that are pipeline sources (no plan inputs).
 SOURCE_TYPES = (PhysicalScan, PhysicalParquetScan, PhysicalCSVScan)
@@ -335,7 +337,7 @@ class PipelineCompiler:
 _CONCURRENT_INPUT_MIN_ROWS = 100_000
 
 
-def _plan_rows(node: Any, counted: set[int], top: bool = True) -> int:
+def _plan_rows(node: PhysicalPlan, counted: set[int], top: bool = True) -> int:
     """Rows of the largest scan that ``node``'s subtree does real work on;
     0 for a bare scan under projections, and for a shared subplan already
     counted for another input (it runs once; the other input waits)."""
@@ -353,7 +355,7 @@ def _plan_rows(node: Any, counted: set[int], top: bool = True) -> int:
     children = node.children()
     if isinstance(node, (PhysicalMaterialize, PhysicalProject)):
         return max((_plan_rows(c, counted, False) for c in children), default=0)
-    if getattr(node, "chain_selection", False):
+    if isinstance(node, PhysicalFusedPipeline) and node.chain_selection:
         # the join chain above runs this filter; here it stays pending
         if (
             not node.shared_selection
@@ -363,7 +365,7 @@ def _plan_rows(node: Any, counted: set[int], top: bool = True) -> int:
     return _scan_rows(node)
 
 
-def _scan_rows(node: Any) -> int:
+def _scan_rows(node: PhysicalPlan) -> int:
     from pandas.lazy.physical.scans import PhysicalScan
 
     best = 0
@@ -379,7 +381,9 @@ def _scan_rows(node: Any) -> int:
     return best
 
 
-def _subtree_rows(feeder: Any, producers: dict[Any, Any], counted: set[int]) -> int:
+def _subtree_rows(
+    feeder: Pipeline, producers: dict[Any, Any], counted: set[int]
+) -> int:
     """``_plan_rows`` over the pipelines that feed ``feeder``."""
     best = 0
     stack = [feeder]
@@ -401,20 +405,20 @@ def _subtree_rows(feeder: Any, producers: dict[Any, Any], counted: set[int]) -> 
     return best
 
 
-def _plan_rows_op(op: Any, rows: int) -> int:
+def _plan_rows_op(op: PhysicalPlan, rows: int) -> int:
     """``rows`` when the streaming operator ``op`` does work on them."""
     from pandas.lazy.physical.base import PhysicalMaterialize
     from pandas.lazy.physical.project_filter import PhysicalProject
 
     if isinstance(op, (PhysicalMaterialize, PhysicalProject)):
         return 0
-    if getattr(op, "chain_selection", False):
+    if isinstance(op, PhysicalFusedPipeline) and op.chain_selection:
         if not op.shared_selection and rows >= fused._CHAIN_PENDING_MIN_ROWS:
             return 0
     return rows
 
 
-def _takes_selection(pipeline: Any) -> bool:
+def _takes_selection(pipeline: Pipeline) -> bool:
     """Whether ``pipeline`` carries a shared subplan's result straight to
     a consumer that reads a row selection (``SelectedArrays``): a join
     chain, or an aggregate that may group the kept rows in place."""
@@ -434,11 +438,11 @@ def _takes_selection(pipeline: Any) -> bool:
     )
 
 
-def _breaker_rows(node: Any, counted: set[int]) -> int:
+def _breaker_rows(node: PhysicalPlan, counted: set[int]) -> int:
     return _scan_rows(node)
 
 
-def _inputs_pool() -> Any:
+def _inputs_pool() -> LazyPool:
     """Threads for the inputs of multi-input sinks (see ``run_inputs``).
     They mostly wait on the pools their inputs use, so their number does
     not follow the thread count."""
