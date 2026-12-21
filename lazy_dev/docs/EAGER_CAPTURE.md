@@ -92,6 +92,41 @@ Tests: `pandas/tests/lazy/test_capture.py` runs programs on 7 kinds of frame
 (NumPy, missing values, masked, Arrow, own labels, duplicate labels, empty), and
 random programs (`CAPTURE_SEEDS=600` for a long run).
 
+### TPC-H and ClickBench written in eager pandas
+
+`lazy_dev/capture/queries_tpch.py` and `queries_clickbench.py` hold the 22 and
+43 queries as ordinary pandas code, not written for capture.
+`run_benchmarks.py` runs each one eager, captured, and as the lazy query written
+by hand for `lazy_dev/benchmarks`. All 65 captured answers equal eager's (7
+ClickBench ones up to the choice or order of ties), and eager's equal the
+hand-written ones. In memory, 4 cores, best of 3:
+
+| | Eager | Captured | By hand |
+|---|---:|---:|---:|
+| TPC-H SF-1, total | 9,618 ms | 1,184 ms | 542 ms |
+| TPC-H SF-1, geometric mean | 218 ms | 44 ms | 22 ms |
+| ClickBench 2M rows, total | 10,158 ms | 4,686 ms | 1,993 ms |
+| ClickBench 2M rows, geometric mean | 82 ms | 43 ms | 25 ms |
+
+One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
+results). What is left between captured and by hand:
+
+- **Eager sorts the groups.** `groupby` sorts by its keys, and the row labels
+  after `reset_index` are positions in that order, so a top 10 by count needs
+  all groups sorted first. With `sort=False` in the query, captured times fall
+  from 677 to 146 ms (q35), 616 to 160 (q40), 312 to 112 (q19). A top-k that
+  takes its rows first and then ranks only those would keep the labels without
+  the sort. TPC-H q3, q7 and q21 have another cause, not looked into.
+- **Scalars are one query each.** q30 takes 90 sums, each forced where it is
+  written: 522 ms, eager 207, by hand 27.
+- About 3 ms a query of fixed cost, which shows on the ones eager answers in
+  under 5 ms.
+
+`isin` with another column's values is planned as a semi or anti join when it
+filters, and as a flag from a left join elsewhere. Missing values match each
+other in eager and in no join, so a query first checks for them where both
+sides may have some.
+
 ### pandas' own tests through capture
 
 `lazy_dev/capture/shadow.py` is a pytest plugin. Each DataFrame, Series and
@@ -101,17 +136,17 @@ indexing and method tests, 116,000 calls:
 
 | | First run | Now |
 |---|---:|---:|
-| Planned, same answer | 30,539 | 41,698 |
-| Planned, lazy's type | 1,083 | 126 |
-| Planned, another answer | 625 | 80 |
+| Planned, same answer | 30,539 | 41,746 |
+| Planned, lazy's type | 1,083 | 125 |
+| Planned, ties in another order | in the row below | 9 |
+| Planned, another answer | 625 | 69 |
 | Planned, raises | 268 | 12 |
-| Handed to eager pandas | 86,915 | 74,160 |
+| Handed to eager pandas | 86,915 | 74,115 |
 
-The 80: 64 run under a non-default missing-value option that capture does not
-read; 9 of the 10 sorts are ties in another order (now counted as `tie order`); one sort, one `diff`, and a
-grouped sum and mean are engine differences on extreme values; two are lazy's
-type for a shifted bool column; one is a DataFrame subclass. The 12 come from
-the plugin (a column added after the group-by was made).
+Of the 69, 64 run under a non-default missing-value option that capture does not
+read, two are lazy's type for a shifted bool column, two are grouped float sums
+rounded another way, and one is a DataFrame subclass. The 12 come from the
+plugin (a column added after the group-by was made).
 
 The counts say what pandas tests, not what users write: half or more of the
 fallbacks are group-by calls, many over arrays, functions or `observed=False`. About 230 tests fail
