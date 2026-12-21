@@ -57,10 +57,17 @@ import bench_tpch
 import duckdb
 import polars as pl
 import pyarrow.parquet as pq
-import pygoose
 
 SQL_DIR = Path(__file__).parent / "tpch_sql"
-ENGINES = ["lazy pandas", "Polars", "DuckDB", "GooseDB"]
+try:
+    import pygoose
+except ImportError:
+    # not packaged for every platform; the other engines still run
+    pygoose = None
+
+ENGINES = ["lazy pandas", "Polars", "DuckDB"]
+if pygoose is not None:
+    ENGINES.append("GooseDB")
 
 
 def _decimals_to_float(df):
@@ -110,9 +117,10 @@ def main() -> None:
         con.execute(f"CREATE TABLE {name} AS SELECT * FROM read_parquet('{path}')")
     tables = bench_tpch.load_tables(con)
     pl_tables = {name: pl.from_pandas(df) for name, df in tables.items()}
-    goose = pygoose.connect(num_threads=args.threads)
-    for name in bench_tpch.TABLES:
-        goose.register(name, pq.read_table(data / f"{name}.parquet"))
+    if pygoose is not None:
+        goose = pygoose.connect(num_threads=args.threads)
+        for name in bench_tpch.TABLES:
+            goose.register(name, pq.read_table(data / f"{name}.parquet"))
 
     sql = {n: (SQL_DIR / f"q{n:02d}.sql").read_text() for n in which}
     runners = {
@@ -195,7 +203,8 @@ def _write_report(args, rows, clean, summary, n_lineitem) -> None:
         f"in-memory input; results are validated against DuckDB.",
         "",
         f"Versions: pandas {pd.__version__}, polars {pl.__version__}, "
-        f"duckdb {duckdb.__version__}, pygoose {pygoose.version()}.",
+        f"duckdb {duckdb.__version__}, pygoose "
+        f"{pygoose.version() if pygoose is not None else 'not installed'}.",
         "",
         "| query | " + " | ".join(f"{e} (ms)" for e in ENGINES) + " |",
         "|---:|" + "---:|" * len(ENGINES),

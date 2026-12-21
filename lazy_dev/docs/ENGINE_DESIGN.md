@@ -449,8 +449,13 @@ NEON on arm64). The lazy engine adds two things in `pandas/_libs/simd/`:
   2.3 / 2.3, rows 2.6 / 3.8), so `pandas_lazy_select_compares()` is 0 on
   NEON and those callers keep their loops, as does the kernel over
   listed rows. The NEON kernels were checked on that machine against
-  plain loops (137 thousand random cases); the query-level effect on ARM
-  is not measured. Elsewhere the Cython loops run. The templates sit in an anonymous namespace so the linker
+  plain loops (137 thousand random cases). A native macOS build (Apple
+  M1, Apple clang 21, release) confirms it: the lazy suite passes, and
+  the kernels inside pandas run, loops / NEON in ms, range of ints
+  2.8 / 1.9, with a code table 5.4 / 2.8, range of floats 3.8 / 1.9,
+  floats with a code table 5.4 / 2.8. The 22 queries at SF-1 do not
+  move (NEON 277 ms, loops 274 ms, interleaved medians): on that core
+  the scans are too small a share of each query. Elsewhere the Cython loops run. The templates sit in an anonymous namespace so the linker
   cannot pick an AVX-512 instance of an inline function for baseline
   code.
 - `lazy_strfind.cpp`: the literal search behind `str.contains`, over a

@@ -14,7 +14,10 @@ int64 (datetimes) or float64 columns; open bounds pass INT64_MIN/MAX or
 """
 
 cimport cython
-from libc.stdint cimport INT64_MIN
+from libc.stdint cimport (
+    INT64_MIN,
+    int64_t as c_int64_t,
+)
 from libc.string cimport (
     memcpy,
     memset,
@@ -30,21 +33,23 @@ cimport numpy as cnp
 
 cnp.import_array()
 
+# The header's int64_t is C's (long long on macOS, where NumPy's is long), so
+# int64 columns are passed to it through a cast.
 cdef extern from "pandas/lazy_select.h":
     int pandas_lazy_select_simd() noexcept nogil
     int pandas_lazy_select_limit(int most) noexcept nogil
     int pandas_lazy_select_compares() noexcept nogil
     size_t pandas_lazy_range_rows_i64(
-        const cnp.int64_t* vals, size_t start, size_t end,
-        cnp.int64_t lo, cnp.int64_t hi, cnp.intp_t* out,
+        const c_int64_t* vals, size_t start, size_t end,
+        c_int64_t lo, c_int64_t hi, cnp.intp_t* out,
     ) noexcept nogil
     size_t pandas_lazy_range_rows_f64(
         const double* vals, size_t start, size_t end, double lo, double hi,
         int lo_strict, int hi_strict, cnp.intp_t* out,
     ) noexcept nogil
     size_t pandas_lazy_range_code_rows_i64(
-        const cnp.int64_t* vals, size_t start, size_t end,
-        cnp.int64_t lo, cnp.int64_t hi,
+        const c_int64_t* vals, size_t start, size_t end,
+        c_int64_t lo, c_int64_t hi,
         const cnp.uint8_t* codes, const cnp.uint8_t* table, cnp.intp_t* out,
     ) noexcept nogil
     size_t pandas_lazy_range_code_rows_f64(
@@ -53,7 +58,7 @@ cdef extern from "pandas/lazy_select.h":
         const cnp.uint8_t* codes, const cnp.uint8_t* table, cnp.intp_t* out,
     ) noexcept nogil
     size_t pandas_lazy_compare_rows_i64(
-        const cnp.int64_t* a, const cnp.int64_t* b, size_t start, size_t end,
+        const c_int64_t* a, const c_int64_t* b, size_t start, size_t end,
         int op, int nat, cnp.intp_t* out, size_t room,
     ) noexcept nogil
 
@@ -225,7 +230,9 @@ cdef cnp.int64_t _run(
             lo_i = ilo[0]
             hi_i = ihi[0]
             if simd:
-                k = pandas_lazy_range_rows_i64(icol, 0, m, lo_i, hi_i, rows)
+                k = pandas_lazy_range_rows_i64(
+                    <const c_int64_t*>icol, 0, m, lo_i, hi_i, rows
+                )
                 for i in range(k):
                     idx[i] = <cnp.uint16_t>rows[i]
             else:
@@ -732,7 +739,7 @@ def range_rows_i8(
     if _simd:
         with nogil:
             k = pandas_lazy_range_rows_i64(
-            &vals[0], start, end, lo, hi, &out[0]
+            <const c_int64_t*>&vals[0], start, end, lo, hi, &out[0]
         )
         return k
     with nogil:
@@ -802,7 +809,8 @@ def compare_count_i8(
     if _simd_compare and start < end:
         with nogil:
             k = pandas_lazy_compare_rows_i64(
-            &a[0], &b[0], start, end, op, nat, NULL, 0
+            <const c_int64_t*>&a[0], <const c_int64_t*>&b[0],
+            start, end, op, nat, NULL, 0,
         )
         return k
     with nogil:
@@ -888,7 +896,8 @@ def compare_rows_i8(
     if _simd_compare and start < end and 0 <= at < out.shape[0]:
         with nogil:
             found = pandas_lazy_compare_rows_i64(
-                &a[0], &b[0], start, end, op, nat, &out[at], out.shape[0] - at
+                <const c_int64_t*>&a[0], <const c_int64_t*>&b[0],
+                start, end, op, nat, &out[at], out.shape[0] - at,
             )
         if found == <size_t>-1:
             raise ValueError("out is too short")
@@ -941,7 +950,8 @@ def range_code_rows_i8(
     if _simd:
         with nogil:
             k = pandas_lazy_range_code_rows_i64(
-            &vals[0], start, end, lo, hi, &codes[0], &table[0], &out[0]
+            <const c_int64_t*>&vals[0], start, end, lo, hi,
+            &codes[0], &table[0], &out[0],
         )
         return k
     with nogil:

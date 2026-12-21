@@ -501,7 +501,11 @@ Queries valid on every engine: 22/22. Totals and geometric means are over those 
   A NEON build followed (`lazy_select_neon.cpp`, eight rows a step with
   a 256-entry table of kept offsets): on an Apple M-series core range
   scans go 3.8 -> 2.1 ms for 6M rows; comparisons of two columns keep
-  their loops there. Queries on ARM are not measured.
+  their loops there. Native macOS build on an Apple M1 (8 threads, best
+  of 3, SF-1, 22/22 valid): lazy pandas 274 ms total / 11.1 geomean,
+  DuckDB 354 / 13.4, Polars 511 / 16.4. Inside pandas the NEON kernels
+  are 1.5x to 2x the loops, and the 22 queries do not move (277 ms with
+  NEON, 274 ms with the loops, within noise).
   `lazy_fused_agg.use_simd(False)` switches to them for A/B and tests.
   One thread, 6M rows, warm: range 5.5 -> 2.7 ms, range + code 11.2 ->
   4.6, double range 15.3 -> 2.5, compare count 11.6 -> 4.2, compare rows
