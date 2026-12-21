@@ -31,6 +31,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from pyarrow import csv
 
+from pandas._libs.missing import NA
 from pandas.errors import PerformanceWarning
 from pandas.lazy.backends.types import INDEX_COL_NAME, index_col_name, is_index_col
 
@@ -564,6 +565,28 @@ def selection_to_numpy(sel: ArrayLike) -> np.ndarray:
                 sel = pc.fill_null(sel, False)
         return sel.to_numpy(zero_copy_only=False)
     return np.asarray(sel)
+
+
+def selection_mask(value: object, n_rows: int) -> np.ndarray:
+    """
+    A filter predicate's value as a selection vector over ``n_rows`` rows.
+
+    A predicate that reads no column (``lit(1) > 5``, often left behind
+    when the optimizer substitutes a constant column into a filter)
+    evaluates to one scalar: it keeps every row or none, and a missing
+    value keeps none.
+    """
+    if isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
+        out = selection_to_numpy(value)
+        if out.ndim:
+            return out
+        value = out.item()
+    elif isinstance(value, pa.Scalar):
+        value = value.as_py()
+    keep = value is not None and value is not NA and bool(value)
+    if isinstance(value, float) and value != value:
+        keep = False
+    return np.full(n_rows, keep, dtype=bool)
 
 
 def selection_to_arrow(sel: ArrayLike) -> pa.Array:
