@@ -1850,6 +1850,7 @@ class LazyDataFrame:
         *,
         optimized: bool = True,
         physical: bool = False,
+        distributed: bool = False,
         format: Literal["text", "tree", "json"] = "text",
     ) -> str:
         """
@@ -1863,8 +1864,12 @@ class LazyDataFrame:
             Show physical execution plan instead of logical plan.
             Physical plans show explicit materialization boundaries,
             backend choices, and algorithm selection.
+        distributed : bool, default False
+            Show the plan cut into stages for several workers: what runs on
+            every worker, and which rows move between the stages. Such a
+            plan cannot be executed yet.
         format : {"text", "tree", "json"}, default "text"
-            Output format.
+            Output format. A distributed plan has "text" and "json".
 
         Returns
         -------
@@ -1876,7 +1881,12 @@ class LazyDataFrame:
         >>> print(ldf.explain())  # Show optimized logical plan
         >>> print(ldf.explain(optimized=False))  # Show unoptimized plan
         >>> print(ldf.explain(physical=True))  # Show physical plan
+        >>> print(ldf.explain(distributed=True))  # Show stages for workers
         """
+        if distributed:
+            if physical:
+                raise ValueError("physical and distributed cannot both be True")
+            return self._explain_distributed(optimized=optimized, format=format)
         if physical:
             return self._explain_physical(format=format)
         elif format == "text":
@@ -1889,6 +1899,23 @@ class LazyDataFrame:
             raise ValueError(
                 f"Unknown format: {format!r}. Use 'text', 'tree', or 'json'."
             )
+
+    def _explain_distributed(self, optimized: bool, format: str) -> str:
+        """The stages a query would run in on several workers."""
+        from pandas.lazy.distributed import plan_distributed
+
+        if format not in ("text", "json"):
+            raise ValueError(
+                f"Unknown format for a distributed plan: {format!r}. "
+                "Use 'text' or 'json'."
+            )
+        plan, _ = self._get_plan_for_explain(optimized)
+        staged = plan_distributed(plan)
+        if format == "text":
+            return staged.to_text()
+        import json
+
+        return json.dumps(staged.to_dict(), indent=2, default=str)
 
     def _get_plan_for_explain(
         self, optimized: bool
