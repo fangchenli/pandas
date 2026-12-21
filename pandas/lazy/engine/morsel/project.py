@@ -123,7 +123,7 @@ def plan_projection(
     """Split the outputs of ``levels`` over a source with columns
     ``available`` (and ``schema``) into passed-through and computed; None
     when nothing is computed or an expression is not row-wise."""
-    from pandas.lazy.expr import extract_output_name
+    from pandas.lazy.naming import extract_output_name
     from pandas.lazy.expr_props import is_row_wise
     from pandas.lazy.ir import (
         Alias,

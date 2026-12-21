@@ -437,7 +437,7 @@ class Schema:
     @classmethod
     def from_exprs(cls, exprs: tuple[Expr, ...], input_schema: Schema) -> Schema:
         """Build schema from expression list."""
-        from pandas.lazy.expr import extract_output_name
+        from pandas.lazy.naming import extract_output_name
         from pandas.lazy.type_inference import infer_expr_dtype
 
         fields = {}
@@ -456,7 +456,7 @@ class Schema:
 
     def with_columns(self, exprs: tuple[Expr, ...]) -> Schema:
         """Return schema with additional/replaced columns."""
-        from pandas.lazy.expr import extract_output_name
+        from pandas.lazy.naming import extract_output_name
         from pandas.lazy.type_inference import infer_expr_dtype
 
         fields = dict(self.fields)

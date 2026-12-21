@@ -18,6 +18,7 @@ from pandas.lazy.ir import (
     IRNode,
     Literal,
 )
+from pandas.lazy.naming import extract_output_name  # noqa: F401
 
 if TYPE_CHECKING:
     from pandas.lazy.types import LazyDtype
@@ -2891,40 +2892,6 @@ def coalesce(*exprs: Expr | Any) -> Expr:
 
     expr_nodes = tuple(_to_expr(e)._node for e in exprs)
     return Expr(Call("coalesce", expr_nodes))
-
-
-def extract_output_name(expr: Expr) -> str:
-    """
-    Extract output column name from expression.
-
-    Parameters
-    ----------
-    expr : Expr
-        The expression to extract the name from.
-
-    Returns
-    -------
-    str
-        The output column name.
-
-    Raises
-    ------
-    ValueError
-        If the expression doesn't have a determinable output name.
-    """
-    node = expr._ir
-    if isinstance(node, Alias):
-        return node.name
-    elif isinstance(node, FieldRef):
-        return node.name
-    elif isinstance(node, Call):
-        # For computed expressions, we require an explicit alias
-        raise ValueError(
-            f"Computed expression requires .alias(): {node.function}(...). "
-            f"Use .alias('name') to give this expression an output name."
-        )
-    else:
-        raise ValueError(f"Cannot determine output name for {type(node).__name__}")
 
 
 def normalize_exprs(exprs: tuple[Expr | str, ...]) -> tuple[Expr, ...]:

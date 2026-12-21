@@ -24,6 +24,7 @@ from pandas.lazy.ir import (
     IRNode,
     Literal,
 )
+from pandas.lazy.naming import extract_output_name
 
 if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
@@ -153,39 +154,6 @@ def substitute_columns(node: IRNode, mapping: dict[str, str]) -> IRNode:
         return Cast(new_arg, node.target_dtype) if new_arg is not node.arg else node
 
     return node
-
-
-def extract_output_name(expr: Expr | IRNode) -> str:
-    """
-    Extract the output column name from an expression.
-
-    Parameters
-    ----------
-    expr : Expr or IRNode
-        The expression to analyze.
-
-    Returns
-    -------
-    str
-        The output column name.
-
-    Raises
-    ------
-    ValueError
-        If no output name can be determined.
-    """
-    # Handle Expr wrapper
-    if hasattr(expr, "_ir"):
-        node = expr._ir
-    else:
-        node = expr
-
-    if isinstance(node, Alias):
-        return node.name
-    elif isinstance(node, FieldRef):
-        return node.name
-    else:
-        raise ValueError(f"Cannot determine output name for {node!r}")
 
 
 # =============================================================================

@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from pandas.lazy.expr import extract_output_name
+from pandas.lazy.naming import extract_output_name
 from pandas.lazy.ir import (
     Alias,
     Call,

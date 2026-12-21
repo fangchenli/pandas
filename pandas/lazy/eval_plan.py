@@ -21,7 +21,7 @@ from pandas._libs import lib
 
 from pandas.lazy.backends.convert import scalar_column
 from pandas.lazy.eval import Evaluator
-from pandas.lazy.expr import extract_output_name
+from pandas.lazy.naming import extract_output_name
 from pandas.lazy.ir import (
     Alias,
     Call,
