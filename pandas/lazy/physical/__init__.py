@@ -53,6 +53,7 @@ from pandas.lazy.physical.project_filter import (
     PhysicalProject,
 )
 from pandas.lazy.physical.reshape import (
+    PhysicalAsofJoin,
     PhysicalCachedSubplan,
     PhysicalConcat,
     PhysicalResetIndex,
@@ -92,6 +93,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "ExecutionContext",
     "FusedOperation",
+    "PhysicalAsofJoin",
     "PhysicalCSVScan",
     "PhysicalCachedSubplan",
     "PhysicalConcat",

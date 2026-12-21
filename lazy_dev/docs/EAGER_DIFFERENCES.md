@@ -33,6 +33,7 @@ before a test passes.
 | `quantile` of a boolean column | NumPy `bool` raises `TypeError`; whole-column `boolean` / `bool[pyarrow]` raise; grouped masked and Arrow booleans count as 0 / 1 | counts as 0 / 1 on every storage, grouped or not; an element interpolation gives a boolean | Eager already defines the answer in its grouped masked path (record P13) |
 | `sum` / `mean` of a float32 column | adds in float32: the last bits are off for a good share of the groups of a large column | adds in float64 and rounds to float32 once (the float32 nearest the exact result). The whole-column mean of `float[pyarrow]` is `double[pyarrow]`, as Arrow's is | Correctly rounded, and independent of the order rows are added in, which a parallel engine does not fix (record P14) |
 | group key or `min` / `max` of an object column of strings | `str` (inferred from the values) | object | A type cannot depend on the values |
+| `join_asof`: columns of the right frame | typed from the data: a NumPy `int64` column stays `int64` when every left row found a match and is `float64` when one did not (`bool` becomes object) | always the type that can hold a missing row (`float64`, object; masked and Arrow columns keep theirs) | A type cannot depend on the values |
 | join with suffixes that produce duplicate column names | warns (deprecated) | raises `MergeError` | Lazy refuses duplicate labels |
 
 ## Eager behaviour lazy still copies

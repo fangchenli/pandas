@@ -11,7 +11,15 @@ from typing import (
 import numpy as np
 
 from pandas.lazy import engine_entry
-from pandas.lazy.backends.convert import concat_parts
+from pandas.lazy.backends.asof import (
+    AsofSpec,
+    asof_join_in_pandas,
+)
+from pandas.lazy.backends.convert import (
+    array_to_pandas,
+    concat_parts,
+    extract_array,
+)
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     ArrayDict,
@@ -31,6 +39,7 @@ from pandas.lazy.threads import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from pandas import DataFrame
     from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.types import Schema
 
@@ -316,3 +325,54 @@ class PhysicalConcat(PhysicalPlan):
     @property
     def output_schema(self) -> Schema:
         return self.schema
+
+
+@dataclass
+class PhysicalAsofJoin(PhysicalPlan):
+    """As-of join (see ``AsofSpec``), computed by ``pandas.merge_asof`` over
+    the two inputs' columns in their own storage.
+
+    Childless, as ``PhysicalCachedSubplan`` is: each input runs through the
+    pipeline engine as a query of its own, since the join needs every row of
+    both sides, in order.
+    """
+
+    left: PhysicalPlan
+    right: PhysicalPlan
+    spec: AsofSpec
+    schema: Schema
+
+    def children(self) -> list[PhysicalPlan]:
+        return []
+
+    @property
+    def output_schema(self) -> Schema:
+        return self.schema
+
+    def _input_frame(self, plan: PhysicalPlan, context: ExecutionContext) -> DataFrame:
+        from pandas import DataFrame
+
+        arrays = engine_entry.execute_plan(plan, context)
+        fields = plan.output_schema.fields
+        return DataFrame(
+            {
+                name: array_to_pandas(arrays[name], field)
+                for name, field in fields.items()
+            },
+            copy=False,
+        )
+
+    def execute(self, context: ExecutionContext) -> ArrayDict:
+        left = self._input_frame(self.left, context)
+        right = self._input_frame(self.right, context)
+        planned = {
+            name: field.to_pandas_dtype() for name, field in self.schema.fields.items()
+        }
+        merged = asof_join_in_pandas(left, right, self.spec, planned)
+        return {name: extract_array(merged[name]) for name in self.schema.fields}
+
+    def __repr__(self) -> str:
+        return (
+            f"PhysicalAsofJoin({self.spec.left_on} ~ {self.spec.right_on}, "
+            f"left={type(self.left).__name__}, right={type(self.right).__name__})"
+        )

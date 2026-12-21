@@ -18,6 +18,7 @@ from typing import (
 import numpy as np
 
 from pandas._libs import lib
+from pandas.lazy.backends.asof import asof_join_in_pandas
 from pandas.lazy.backends.convert import scalar_column
 from pandas.lazy.backends.grouped import (
     NamedAggregates,
@@ -38,6 +39,7 @@ from pandas.lazy.naming import (
 )
 from pandas.lazy.plan import (
     Aggregate,
+    AsofJoin,
     Concat,
     DataFrameSource,
     Distinct,
@@ -153,6 +155,15 @@ class _PlanInterpreter:
         right = self.evaluate(plan.right)
         return _evaluate_join(left, right, plan, preserve_index=self.preserve_index)
 
+    def _asof_join(self, plan: AsofJoin) -> DataFrame:
+        left = self.evaluate(plan.left)
+        right = self.evaluate(plan.right)
+        planned = {
+            name: field.to_pandas_dtype()
+            for name, field in plan.resolve_schema().fields.items()
+        }
+        return asof_join_in_pandas(left, right, plan.spec, planned)
+
     def _concat(self, plan: Concat) -> DataFrame:
         import pandas as pd
 
@@ -195,6 +206,7 @@ _NODE_RULES: dict[type, Callable[[_PlanInterpreter, Any], DataFrame]] = {
     SetIndex: _PlanInterpreter._set_index,
     ResetIndex: _PlanInterpreter._reset_index,
     GroupByHead: _PlanInterpreter._group_head,
+    AsofJoin: _PlanInterpreter._asof_join,
 }
 
 

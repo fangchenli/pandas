@@ -880,9 +880,11 @@ The basic manipulation verbs are landed (`rename`, `drop`, `drop_nulls`,
 also has `agg` with arithmetic-over-aggregates + `corr`, and `head(n)` /
 grouped top-k (`GroupByHead`). Remaining, roughly by value:
 
-- **Time-series** — `join_asof` (as-of/nearest join), `group_by_dynamic`,
-  `rolling` (time-windowed aggregation). The biggest area; a project on its
-  own.
+- **Time-series** — `join_asof` landed (Dec 2026): logical `AsofJoin`, one
+  `AsofSpec`, `pandas.merge_asof` under both evaluators
+  (`backends/asof.py`, `PhysicalAsofJoin`); the optimizer moves nothing
+  through it. Remaining: `group_by_dynamic`, `rolling` (time-windowed
+  aggregation).
 - **Row ops** — landed (Dec 2026): `top_k`/`bottom_k`, `reverse`, `slice`,
   `gather_every`, composed from sort / head / tail and a temporary row index
   (`LazyDataFrame._by_position`). `gather` (rows by an index list) is not.

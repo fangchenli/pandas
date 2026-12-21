@@ -60,6 +60,7 @@ from pandas.lazy.physical.project_filter import (
     PhysicalProject,
 )
 from pandas.lazy.physical.reshape import (
+    PhysicalAsofJoin,
     PhysicalCachedSubplan,
     PhysicalConcat,
     PhysicalResetIndex,
@@ -79,6 +80,7 @@ from pandas.lazy.physical.sort_limit import (
 )
 from pandas.lazy.plan import (
     Aggregate,
+    AsofJoin,
     Concat,
     CSVSource,
     DataFrameSource,
@@ -568,6 +570,14 @@ class PhysicalPlanner:
 
         elif isinstance(logical_plan, GroupByHead):
             return self._plan_group_by_head(logical_plan)
+
+        elif isinstance(logical_plan, AsofJoin):
+            return PhysicalAsofJoin(
+                left=self._plan_recursive(logical_plan.left),
+                right=self._plan_recursive(logical_plan.right),
+                spec=logical_plan.spec,
+                schema=logical_plan.resolve_schema(),
+            )
 
         elif isinstance(logical_plan, Join):
             return self._plan_join(logical_plan)

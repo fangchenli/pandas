@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from pandas.lazy.plan import (
     Aggregate,
+    AsofJoin,
     Concat,
     DataFrameSource,
     Distinct,
@@ -56,6 +57,7 @@ def _dispatch_table() -> dict[type, str]:
             SetIndex: "visit_set_index",
             ResetIndex: "visit_reset_index",
             Concat: "visit_concat",
+            AsofJoin: "visit_asof_join",
         }
     return _DISPATCH_TABLE
 
@@ -213,6 +215,16 @@ class PlanVisitor(OptimizationPass):
         new_input = self.visit(plan.input)
         if new_input is not plan.input:
             return GroupByHead(new_input, plan.group_by, plan.n)
+        return plan
+
+    def visit_asof_join(self, plan: AsofJoin) -> LogicalPlan:
+        """Visit an AsofJoin node. Default: recurse into both inputs. No
+        pass moves anything through it: its result depends on every row of
+        both sides and on their order."""
+        new_left = self.visit(plan.left)
+        new_right = self.visit(plan.right)
+        if new_left is not plan.left or new_right is not plan.right:
+            return AsofJoin(new_left, new_right, plan.spec)
         return plan
 
     def visit_join(self, plan: Join) -> LogicalPlan:

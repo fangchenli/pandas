@@ -20,7 +20,10 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from pandas import DataFrame
+    from pandas import (
+        DataFrame,
+        Timedelta,
+    )
     from pandas.lazy.backends.spill import SpillConfig
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import PhysicalPlan
@@ -33,6 +36,10 @@ from itertools import count
 
 import pyarrow.parquet as pq
 
+from pandas.lazy.backends.asof import (
+    AsofSpec,
+    AsofStrategy,
+)
 from pandas.lazy.backends.convert import (
     StrictModeError,
     arrays_to_dataframe,
@@ -62,6 +69,7 @@ from pandas.lazy.physical import (
 )
 from pandas.lazy.plan import (
     Aggregate,
+    AsofJoin,
     Concat,
     CSVSource,
     DataFrameSource,
@@ -78,6 +86,20 @@ from pandas.lazy.plan import (
     Sort,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
+
+
+def _as_lazy(frame: DataFrame) -> LazyDataFrame:
+    """An eager frame given as the other side of a join, as a lazy one."""
+    plan = Project(DataFrameSource(frame), tuple(col(c) for c in frame.columns))
+    return LazyDataFrame(plan, plan.resolve_schema())
+
+
+def _names(given: str | list[str] | None) -> tuple[str, ...]:
+    """Column names given as one name, a list or nothing."""
+    if given is None:
+        return ()
+    return (given,) if isinstance(given, str) else tuple(given)
+
 
 # the temporary row index of the operations that choose rows by position
 _POSITION = "__position__"
@@ -1106,15 +1128,8 @@ class LazyDataFrame:
         """
         from pandas import DataFrame
 
-        # Convert DataFrame to LazyDataFrame if needed
         if isinstance(other, DataFrame):
-            # Create a simple projection that selects all columns
-            other_exprs = tuple(col(c) for c in other.columns)
-            other_source = DataFrameSource(other)
-
-            other_plan = Project(other_source, other_exprs)
-            other_schema = other_plan.resolve_schema()
-            other = LazyDataFrame(other_plan, other_schema)
+            other = _as_lazy(other)
 
         # A cross join takes no keys; passing on/left_on/right_on is
         # contradictory. pandas raises MergeError, but the ``on`` branch below
@@ -1163,6 +1178,112 @@ class LazyDataFrame:
         )
         new_schema = new_plan.resolve_schema()
         return LazyDataFrame(new_plan, new_schema)
+
+    def join_asof(
+        self,
+        other: LazyDataFrame | DataFrame,
+        *,
+        on: str | None = None,
+        left_on: str | None = None,
+        right_on: str | None = None,
+        by: str | list[str] | None = None,
+        by_left: str | list[str] | None = None,
+        by_right: str | list[str] | None = None,
+        strategy: AsofStrategy = "backward",
+        tolerance: float | Timedelta | None = None,
+        allow_exact_matches: bool = True,
+        suffix: tuple[str, str] = ("_x", "_y"),
+    ) -> LazyDataFrame:
+        """
+        Join each row to the nearest row of ``other`` by an ordered key.
+
+        A left join on the nearest key instead of an equal one: every row of
+        this frame is kept, in order, with the columns of the matching row
+        of ``other``, or missing values when there is none. Both frames must
+        be sorted by the key.
+
+        Parameters
+        ----------
+        other : LazyDataFrame or DataFrame
+            The frame to look rows up in.
+        on : str, optional
+            Key column of that name in both frames (a number or a datetime).
+        left_on, right_on : str, optional
+            Key columns, when they are named differently.
+        by : str or list of str, optional
+            Columns that must be equal for a row to match (for example a
+            ticker); the nearest key is looked for among those rows only.
+        by_left, by_right : str or list of str, optional
+            The same, when the columns are named differently.
+        strategy : {"backward", "forward", "nearest"}, default "backward"
+            The last row at or before the key, the first at or after it, or
+            the closest.
+        tolerance : number or Timedelta, optional
+            The furthest a matching key may be.
+        allow_exact_matches : bool, default True
+            Whether a row with the same key matches.
+        suffix : tuple of str, default ("_x", "_y")
+            Added to column names both frames have.
+
+        Returns
+        -------
+        LazyDataFrame
+            Equal to ``pandas.merge_asof``, except that a column of
+            ``other`` always has the type that can hold a missing row
+            (a NumPy integer column comes back as float64 whether or not
+            every row found a match).
+
+        Examples
+        --------
+        >>> trades.join_asof(quotes, on="time", by="ticker")
+        >>> trades.join_asof(quotes, on="time", strategy="nearest", tolerance=5)
+        """
+        from pandas import DataFrame
+
+        if isinstance(other, DataFrame):
+            other = _as_lazy(other)
+        if on is not None:
+            if left_on is not None or right_on is not None:
+                raise ValueError("pass either 'on' or 'left_on' and 'right_on'")
+            left_on = right_on = on
+        if left_on is None or right_on is None:
+            raise ValueError(
+                "Must provide either 'on' or both 'left_on' and 'right_on'"
+            )
+        if by is not None:
+            if by_left is not None or by_right is not None:
+                raise ValueError("pass either 'by' or 'by_left' and 'by_right'")
+            by_left = by_right = by
+        if (by_left is None) != (by_right is None):
+            raise ValueError("'by_left' and 'by_right' must be given together")
+        left_by = _names(by_left)
+        right_by = _names(by_right)
+        if len(left_by) != len(right_by):
+            raise ValueError(
+                f"by_left and by_right must have same length, "
+                f"got {len(left_by)} and {len(right_by)}"
+            )
+        if strategy not in ("backward", "forward", "nearest"):
+            raise ValueError(f"unknown strategy {strategy!r}")
+        for side, frame, names in (
+            ("left", self, (left_on, *left_by)),
+            ("right", other, (right_on, *right_by)),
+        ):
+            unknown = [name for name in names if name not in frame.columns]
+            if unknown:
+                raise KeyError(f"join_asof: {side} frame has no columns {unknown}")
+        spec = AsofSpec(
+            left_on=left_on,
+            right_on=right_on,
+            left_by=left_by,
+            right_by=right_by,
+            strategy=strategy,
+            tolerance=tolerance,
+            allow_exact_matches=allow_exact_matches,
+            suffix=suffix,
+        )
+        new_plan = AsofJoin(self._plan, other._plan, spec)
+        return LazyDataFrame(new_plan, new_plan.resolve_schema())
 
     # --- Terminal Operations ---
 

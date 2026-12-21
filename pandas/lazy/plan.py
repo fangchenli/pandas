@@ -21,6 +21,7 @@ import numpy as np
 
 if TYPE_CHECKING:
     from pandas import DataFrame
+    from pandas.lazy.backends.asof import AsofSpec
     from pandas.lazy.optimize.cardinality import ColumnStats
 
 
@@ -1229,6 +1230,60 @@ class Join(LogicalPlan):
             right = list(self.right_on)
             return f"Join(left_on={left}, right_on={right}, how={self.how!r})"
         return f"Join(how={self.how!r})"
+
+
+@dataclass
+class AsofJoin(LogicalPlan):
+    """Join each left row to the nearest right row by an ordered key
+    (see ``AsofSpec``). One output row per left row, in the left order."""
+
+    left: LogicalPlan
+    right: LogicalPlan
+    spec: AsofSpec
+
+    def __post_init__(self) -> None:
+        self._cached_schema = None
+
+    def _resolve_schema_impl(self) -> Schema:
+        from pandas.errors import MergeError
+
+        spec = self.spec
+        left_schema = self.left.resolve_schema()
+        right_schema = self.right.resolve_schema()
+        merged = spec.merged_right_columns()
+        overlap = (set(left_schema.names) & set(right_schema.names)) - merged
+        columns: dict[str, LazyDtype] = {}
+
+        def add(name: str, dtype: LazyDtype) -> None:
+            if name in columns:
+                raise MergeError(
+                    f"Passing 'suffixes' which cause duplicate columns "
+                    f"{{'{name}'}} is not allowed."
+                )
+            columns[name] = dtype
+
+        for name in left_schema.names:
+            add(name + spec.suffix[0] if name in overlap else name, left_schema[name])
+        for name in right_schema.names:
+            if name in merged:
+                continue
+            # a left row without a match has no right values
+            dtype = right_schema[name].after_introducing_nulls()
+            add(name + spec.suffix[1] if name in overlap else name, dtype)
+        return Schema(columns, index_fields=_fresh_range_index_fields(set(columns)))
+
+    def children(self) -> list[LogicalPlan]:
+        return [self.left, self.right]
+
+    def _estimate_row_count_impl(self) -> int | None:
+        return self.left.estimate_row_count()
+
+    def __repr__(self) -> str:
+        spec = self.spec
+        by = f", by={list(spec.left_by)}" if spec.left_by else ""
+        return (
+            f"AsofJoin({spec.left_on} ~ {spec.right_on}{by}, strategy={spec.strategy})"
+        )
 
 
 @dataclass
