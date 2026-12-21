@@ -140,23 +140,13 @@ notebooks `repr` after every cell is one too. Three mechanisms keep this cheap:
 - **Explain and fallback reporting** exist; capture adds a per-session
   report of every break and its cause.
 
-## 5. Engine bugs the prototype hit (not fixed here)
+## 5. Engine bugs the prototype hit (fixed)
 
-1. Default evaluator: `group_by().agg().set_index(key)` raises
-   `KeyError: None of ['g'] are in the columns` (physical engine works).
-2. Physical engine: `group_by().agg().sort(key).set_index(key).select(...)`
-   raises `KeyError: 'g'`; the sort key is pruned below `SetIndex`.
-
-Repro:
-
-```python
-df = pd.DataFrame({"g": ["b", "a", "b"], "v": [1, 2, 3]})
-a = df.lazy().group_by("g").agg(col("v").sum().alias("v"))
-a.set_index("g").collect()                                       # 1
-a.sort("g").set_index("g").select("v").collect(use_physical_planner=True)  # 2
-```
-
-The prototype avoids both by keeping index keys as columns until the end.
+Two lazy engine bugs, both only with `preserve_index=True`, were found here and
+fixed on lazy-pandas at 0587ee3b4a: `group_by().agg().set_index(key)` in the
+default evaluator, and `group_by().agg().sort(key).set_index(key).select(...)`
+in the physical engine (the sort key was pruned). An aggregate now keeps its
+keys as columns while anything above it reads them.
 
 ## 6. Suggested next steps, if pursued
 
