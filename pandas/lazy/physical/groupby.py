@@ -1391,9 +1391,11 @@ def _strictly_increasing(arr: np.ndarray) -> bool:
 
 
 def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
-    """Whether NumPy int column ``name`` of source frame ``df`` holds no
-    duplicate (checked at execution, as the frame may have changed since
-    planning). A dense range takes one bincount; other columns hash."""
+    """Whether NumPy int column ``name`` of source frame ``df`` is known to
+    hold no duplicate (checked at execution, as the frame may have changed
+    since planning). An increasing column takes one pass and a dense range
+    one bincount; a small column of scattered ids hashes, and a large one
+    is not checked (False)."""
     arr = df[name].to_numpy() if name in df.columns else None
     if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iu" or len(arr) < 1:
         return False
@@ -1402,8 +1404,10 @@ def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
     lo, hi = int(arr.min()), int(arr.max())
     if hi - lo + 1 <= 4 * len(arr):
         return int(np.bincount(arr - lo).max()) <= 1
-    if _parallel_factorize_fits(arr):
-        return _parallel_factorize(arr)[1] == len(arr)
+    if len(arr) >= _PARALLEL_FACTORIZE_MIN_ROWS:
+        # scattered ids: a hash table over the whole source column costs
+        # more than grouping by every key does, so the guard does not hold
+        return False
     import pandas as pd
 
     return bool(pd.Index(arr).is_unique)

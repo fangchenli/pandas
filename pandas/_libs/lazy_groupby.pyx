@@ -90,6 +90,43 @@ cdef uint64_t GOLDEN2 = <uint64_t>0xD6E8FEB86659FD93ULL
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def string_prefix_keys(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    uint64_t[::1] out,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+):
+    """Write to ``out[lo:hi]`` each row's first eight bytes as one unsigned
+    integer, most significant byte first and zero-padded.
+
+    The integers order as the strings do byte-wise (Arrow's string order),
+    up to ties: two strings that share eight bytes, or differ only in
+    trailing zero bytes, get equal keys. The body is ``nogil``, so row ranges
+    run on separate threads.
+    """
+    cdef:
+        Py_ssize_t i, j, start, length
+        uint64_t key
+        const uint8_t* at
+        const uint8_t* base = NULL
+    if data.shape[0]:
+        base = &data[0]
+    with nogil:
+        for i in range(lo, hi):
+            start = offsets[i]
+            length = offsets[i + 1] - start
+            if length > 8:
+                length = 8
+            at = base + start
+            key = 0
+            for j in range(length):
+                key |= (<uint64_t>at[j]) << (56 - 8 * j)
+            out[i] = key
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def hash_string_col(
     const int64_t[::1] offsets,
     const uint8_t[::1] data,

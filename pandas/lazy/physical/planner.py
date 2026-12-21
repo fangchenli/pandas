@@ -38,6 +38,10 @@ from pandas.lazy.physical.base import (
     PhysicalPlan,
 )
 from pandas.lazy.physical.children import with_rewritten_children
+from pandas.lazy.physical.footer_agg import (
+    PhysicalFooterAggregate,
+    footer_specs,
+)
 from pandas.lazy.physical.fused import (
     FUSE_JOIN_AGG,
     FusedOperation,
@@ -671,7 +675,9 @@ class PhysicalPlanner:
             backend=self._choose_backend_for_exprs((node.predicate,)),
         )
 
-    def _plan_aggregate(self, node: Aggregate) -> PhysicalHashAggregate:
+    def _plan_aggregate(
+        self, node: Aggregate
+    ) -> PhysicalHashAggregate | PhysicalFooterAggregate:
         """Plan an Aggregate."""
         # Aggregate is a pipeline breaker - needs all rows per group
         # Wrap input in Materialize to make boundary explicit
@@ -682,7 +688,7 @@ class PhysicalPlanner:
             found = dependent_group_keys(node.input, names)
             if found is not None:
                 dependent, guards = found
-        return PhysicalHashAggregate(
+        aggregate = PhysicalHashAggregate(
             input=self._materialize_for_breaker(node.input, "aggregate"),
             group_by=node.group_by,
             agg_exprs=node.agg_exprs,
@@ -690,6 +696,24 @@ class PhysicalPlanner:
             dependent_keys=dependent,
             fd_guards=guards,
         )
+        source = node.input
+        if (
+            not node.group_by
+            and isinstance(source, ParquetSource)
+            and source.predicate is None
+            and source.limit is None
+            and source.dtype_backend is None
+        ):
+            # a whole-file count / min / max: the footers may answer it
+            specs = footer_specs(node.agg_exprs)
+            if specs is not None:
+                return PhysicalFooterAggregate(
+                    scan=self._plan_parquet_scan(source),
+                    aggregate=aggregate,
+                    specs=specs,
+                    schema=aggregate.schema,
+                )
+        return aggregate
 
     def _plan_sort(self, node: Sort) -> PhysicalSort:
         """Plan a Sort."""

@@ -399,6 +399,16 @@ def numpy_min(arr: np.ndarray) -> Any:
     """Minimum of array elements (ignoring NaN)."""
     if arr.size == 0:
         return _missing_extreme(arr)
+    if arr.dtype.kind in "mM":
+        # the integer view reduces several times faster; NaT is its
+        # smallest value, so a minimum that is NaT means one is present
+        least = arr.view(np.int64).min()
+        if least != np.iinfo(np.int64).min:
+            return np.array(least).view(arr.dtype)[()]
+    if arr.dtype.kind == "f":
+        # ``np.nanmin`` without its warning for a column of only NaN, whose
+        # minimum is NaN in eager pandas too
+        return np.fmin.reduce(arr)
     return np.nanmin(arr)
 
 
@@ -407,6 +417,13 @@ def numpy_max(arr: np.ndarray) -> Any:
     """Maximum of array elements (ignoring NaN)."""
     if arr.size == 0:
         return _missing_extreme(arr)
+    if arr.dtype.kind in "mM":
+        # NaT is the smallest integer: it is the maximum only of all NaT
+        most = arr.view(np.int64).max()
+        if most != np.iinfo(np.int64).min:
+            return np.array(most).view(arr.dtype)[()]
+    if arr.dtype.kind == "f":
+        return np.fmax.reduce(arr)
     return np.nanmax(arr)
 
 
@@ -1174,9 +1191,12 @@ def numpy_select_k(
     # the k-th value in the requested order; partition leaves ties unordered,
     # so the rows are chosen by comparison with it, in position order
     kth = len(arr) - k if descending else k - 1
-    boundary = np.partition(arr, kth)[kth]
-    better = np.flatnonzero(arr > boundary if descending else arr < boundary)
-    ties = np.flatnonzero(arr == boundary)[: k - len(better)]
+    # a datetime without NaT orders as its integer, which NumPy selects on
+    # several times faster
+    values = arr.view(np.int64) if arr.dtype.kind in "mM" else arr
+    boundary = np.partition(values, kth)[kth]
+    better = np.flatnonzero(values > boundary if descending else values < boundary)
+    ties = np.flatnonzero(values == boundary)[: k - len(better)]
     selected = np.sort(np.concatenate([better, ties]))
     return selected[_stable_order(arr[selected], descending)]
 

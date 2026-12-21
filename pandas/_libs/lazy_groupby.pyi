@@ -11,6 +11,13 @@ def hash_string_col(
     lo: int,
     hi: int,
 ) -> None: ...
+def string_prefix_keys(
+    offsets: np.ndarray,
+    data: np.ndarray,
+    out: np.ndarray,
+    lo: int,
+    hi: int,
+) -> None: ...
 def hash_int_col(
     vals: np.ndarray,
     acc: np.ndarray,

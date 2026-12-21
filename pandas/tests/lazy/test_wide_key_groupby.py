@@ -234,6 +234,17 @@ class TestSourceKeyUnique:
         if duplicate:
             ids[-1] = ids[17]
         frame = pd.DataFrame({"id": ids})
+        # the fixture lowers the size gate, so this column counts as large:
+        # scattered ids of a large column are not hashed, only "not known"
+        assert physical_groupby._source_key_unique(frame, "id") is False
+
+    @pytest.mark.parametrize("duplicate", [False, True])
+    def test_scattered_ids_of_a_small_source(self, duplicate):
+        rng = np.random.default_rng(5)
+        ids = rng.permutation(np.arange(5000, dtype=np.int64)) * 2**40
+        if duplicate:
+            ids[-1] = ids[17]
+        frame = pd.DataFrame({"id": ids})
         assert physical_groupby._source_key_unique(frame, "id") is not duplicate
 
 

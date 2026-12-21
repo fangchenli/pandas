@@ -27,58 +27,58 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, chdb 4.5.
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | ClickHouse (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 1.4 | 0.5 | 0.9 | 2.3 |
-| q2 | 4.6 | 1.2 | 2.0 | 1.8 |
-| q3 | 3.9 | 1.1 | 2.5 | 5.1 |
-| q4 | 4.2 | 1.1 | 3.8 | 6.1 \* |
-| q5 | 20.0 | 9.1 | 10.7 | 6.4 |
-| q6 | 57.7 | 18.1 | 14.9 | 15.0 |
-| q7 | 18.7 | 1.2 | 2.5 | 4.6 |
-| q8 | 6.2 | 2.4 | 5.8 | 6.0 |
-| q9 | 120.8 | 13.2 | 13.5 | 16.4 |
-| q10 | 122.8 | 18.3 | 23.4 | 20.4 |
-| q11 | 13.5 | 5.5 | 7.7 | 5.7 |
-| q12 | 18.1 | 6.3 | 8.4 | 6.8 |
-| q13 | 40.3 | 17.5 | 14.4 | 18.8 |
-| q14 | 50.0 | 17.4 | 18.8 | 29.4 |
-| q15 | 51.3 | 16.4 | 12.8 | 20.1 |
-| q16 | 77.4 | 16.8 | 15.7 | 14.4 |
-| q17 | 111.5 | 45.3 | 32.7 | 32.7 |
-| q18 | 105.0 | 43.1 | 29.6 | 5.9 |
-| q19 | 169.1 | 89.2 | 66.7 | 45.9 |
-| q20 | 4.1 | 1.3 | 1.8 | 1.4 |
-| q21 | 18.9 | 18.8 | 26.3 | 18.6 |
-| q22 | 24.3 | 21.1 | 20.3 | 14.1 |
-| q23 | 50.0 | 43.6 | 28.8 | 38.6 |
-| q24 | 24.1 | 25.6 | 18.6 | 65.7 |
-| q25 | 33.7 | 6.0 | 3.1 | 6.4 |
-| q26 | 61.9 | 7.8 | 6.6 | 6.4 |
-| q27 | 119.1 | 8.1 | 4.2 | 7.4 |
-| q28 | 136.9 | 12.6 | 16.4 | 7.4 |
-| q29 | 807.8 | 206.1 | 550.7 | 74.5 \* |
-| q30 | 41.0 | 26.9 | 21.8 | 17.7 |
-| q31 | 34.7 | 12.0 | 15.6 | 15.0 |
-| q32 | 99.5 | 12.2 | 17.4 | 23.0 |
-| q33 | 309.9 | 73.7 | 109.1 | 51.8 |
-| q34 | 232.2 | 148.5 | 91.5 | 88.9 |
-| q35 | 203.4 | 114.3 | 92.5 | 85.8 |
-| q36 | 135.1 | 26.7 | 11.6 | 13.7 |
-| q37 | 127.6 | 44.5 | 37.8 | 46.6 |
-| q38 | 86.9 | 26.1 | 14.7 | 24.5 |
-| q39 | 28.8 | 8.4 | 7.2 | 25.5 |
-| q40 | 214.5 | 94.9 | 70.0 | 95.3 |
-| q41 | 26.4 | 6.4 | 6.5 | 14.6 |
-| q42 | 20.6 | 6.3 | 6.3 | 9.6 |
-| q43 | 34.1 | 7.5 | 9.1 | 14.0 |
+| q1 | 1.4 | 0.4 | 1.1 | 1.7 |
+| q2 | 4.5 | 1.0 | 1.5 | 1.1 |
+| q3 | 3.9 | 1.2 | 1.8 | 2.9 |
+| q4 | 3.7 | 1.2 | 3.3 | 3.4 \* |
+| q5 | 15.8 | 7.7 | 8.8 | 4.8 |
+| q6 | 42.8 | 11.3 | 12.2 | 10.5 |
+| q7 | 2.9 | 0.6 | 1.4 | 2.8 |
+| q8 | 4.0 | 1.1 | 1.9 | 3.5 |
+| q9 | 93.0 | 11.6 | 12.3 | 12.7 |
+| q10 | 109.5 | 16.0 | 21.1 | 16.0 |
+| q11 | 14.7 | 5.0 | 5.8 | 7.6 |
+| q12 | 15.9 | 5.7 | 8.1 | 7.9 |
+| q13 | 39.2 | 15.3 | 14.6 | 20.8 |
+| q14 | 53.0 | 15.9 | 18.9 | 28.3 |
+| q15 | 46.7 | 15.7 | 14.1 | 22.0 |
+| q16 | 70.3 | 11.4 | 11.8 | 11.2 |
+| q17 | 120.1 | 45.4 | 25.5 | 25.2 |
+| q18 | 88.2 | 42.1 | 24.6 | 5.7 |
+| q19 | 171.2 | 66.8 | 51.8 | 41.0 |
+| q20 | 3.8 | 0.7 | 1.7 | 1.7 |
+| q21 | 17.5 | 17.9 | 26.9 | 20.9 |
+| q22 | 29.4 | 24.4 | 20.3 | 16.5 |
+| q23 | 50.1 | 42.9 | 23.3 | 38.2 |
+| q24 | 22.1 | 19.1 | 15.8 | 46.4 |
+| q25 | 10.9 | 5.9 | 3.4 | 5.3 |
+| q26 | 21.1 | 8.1 | 6.1 | 7.2 |
+| q27 | 16.6 | 8.1 | 3.2 | 4.8 |
+| q28 | 145.9 | 13.3 | 16.0 | 7.4 |
+| q29 | 748.4 | 215.7 | 414.0 | 79.3 \* |
+| q30 | 30.2 | 24.6 | 11.2 | 14.5 |
+| q31 | 40.2 | 10.0 | 14.0 | 20.1 |
+| q32 | 41.0 | 13.7 | 16.1 | 29.7 |
+| q33 | 190.4 | 52.9 | 68.9 | 38.3 |
+| q34 | 203.5 | 123.1 | 81.4 | 79.9 |
+| q35 | 187.9 | 114.5 | 83.5 | 85.1 |
+| q36 | 120.5 | 35.9 | 16.3 | 16.6 |
+| q37 | 105.0 | 46.0 | 29.5 | 38.2 |
+| q38 | 81.5 | 19.3 | 13.8 | 20.6 |
+| q39 | 25.9 | 6.7 | 7.4 | 24.6 |
+| q40 | 220.4 | 79.3 | 60.7 | 92.5 |
+| q41 | 27.8 | 6.0 | 6.3 | 11.5 |
+| q42 | 20.1 | 5.5 | 7.2 | 9.8 |
+| q43 | 36.1 | 6.5 | 6.9 | 12.6 |
 
 Queries valid on every engine: 43/43. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) |
 |---|---:|---:|
-| lazy pandas | 3872.0 | 43.0 |
-| Polars | 1283.0 | 13.0 |
-| DuckDB | 1474.9 | 13.7 |
-| ClickHouse | 1030.5 | 14.7 |
+| lazy pandas | 3297.0 | 34.1 |
+| Polars | 1175.6 | 11.4 |
+| DuckDB | 1194.3 | 11.7 |
+| ClickHouse | 951.1 | 13.1 |
 
 Failures and differences:
 
@@ -93,58 +93,58 @@ Versions: pandas 3.2.0.dev0+1552.gda921bd, polars 2.2.0, duckdb 2.0.1, chdb 4.5.
 
 | query | lazy pandas (ms) | Polars (ms) | DuckDB (ms) | ClickHouse (ms) |
 |---:|---:|---:|---:|---:|
-| q1 | 20.2 | 0.6 | 3.9 | 5.2 |
-| q2 | 14.7 | 2.3 | 6.0 | 6.7 |
-| q3 | 28.7 | 2.7 | 8.9 | 7.7 |
-| q4 | 20.1 | 3.1 | 9.1 | 7.8 \* |
-| q5 | 45.2 | 15.3 | 21.3 | 9.8 |
-| q6 | 98.4 | 20.2 | 34.2 | 16.5 |
-| q7 | 129.8 | 1.9 | 4.6 | 4.5 |
-| q8 | 17.0 | 2.8 | 6.7 | 5.9 |
-| q9 | 150.0 | 22.7 | 28.1 | 18.5 |
-| q10 | 194.5 | 30.1 | 38.5 | 23.8 |
-| q11 | 30.2 | 6.9 | 13.2 | 9.5 |
-| q12 | 30.5 | 8.5 | 21.2 | 15.3 |
-| q13 | 73.1 | 30.6 | 33.0 | 22.6 |
-| q14 | 87.8 | 21.9 | 46.8 | 31.3 |
-| q15 | 92.4 | 25.0 | 31.5 | 22.4 |
-| q16 | 99.5 | 17.4 | 17.7 | 10.8 |
-| q17 | 147.2 | 56.8 | 41.8 | 37.7 |
-| q18 | 164.2 | 46.0 | 40.0 | 21.3 |
-| q19 | 228.7 | 89.4 | 88.7 | 47.2 |
-| q20 | 15.0 | 4.8 | 11.5 | 7.2 |
-| q21 | 166.6 | 81.4 | 89.7 | 51.6 |
-| q22 | 165.4 | 87.7 | 85.4 | 60.4 |
-| q23 | 350.8 | 100.7 | 133.4 | 74.0 |
-| q24 | 673.4 | 272.6 | 267.4 | 146.8 |
-| q25 | 75.4 | 17.8 | 33.6 | 19.9 |
-| q26 | 103.2 | 11.8 | 19.6 | 18.5 |
-| q27 | 163.8 | 21.9 | 28.2 | 22.4 |
-| q28 | 224.2 | 80.0 | 78.0 | 56.2 |
-| q29 | 815.6 | 263.7 | 655.0 | 95.0 \* |
-| q30 | 51.0 | 27.3 | 18.4 | 22.9 |
-| q31 | 88.5 | 19.9 | 37.1 | 27.5 |
-| q32 | 82.1 | 22.5 | 46.4 | 41.8 |
-| q33 | 275.9 | 91.0 | 98.6 | 55.5 |
-| q34 | 409.3 | 196.6 | 194.2 | 106.8 |
-| q35 | 359.1 | 177.5 | 162.0 | 86.1 |
-| q36 | 131.9 | 30.8 | 19.1 | 12.9 |
-| q37 | 166.4 | 115.9 | 112.7 | 82.4 |
-| q38 | 83.3 | 22.0 | 29.1 | 31.1 |
-| q39 | 104.3 | 70.5 | 65.8 | 61.6 |
-| q40 | 274.8 | 228.0 | 245.0 | 158.1 |
-| q41 | 37.7 | 12.2 | 21.8 | 22.6 |
-| q42 | 30.9 | 10.6 | 14.9 | 19.3 |
-| q43 | 52.0 | 9.0 | 16.7 | 14.3 |
+| q1 | 2.8 | 0.7 | 3.8 | 4.3 |
+| q2 | 12.7 | 1.9 | 8.9 | 6.0 |
+| q3 | 21.7 | 3.5 | 6.4 | 5.8 |
+| q4 | 19.2 | 4.2 | 9.4 | 7.2 \* |
+| q5 | 43.4 | 11.5 | 15.6 | 11.1 |
+| q6 | 91.6 | 21.7 | 30.4 | 13.9 |
+| q7 | 2.4 | 1.8 | 4.0 | 3.2 |
+| q8 | 11.7 | 2.3 | 5.7 | 4.9 |
+| q9 | 127.8 | 18.2 | 20.3 | 16.3 |
+| q10 | 147.2 | 23.0 | 40.9 | 24.4 |
+| q11 | 29.6 | 6.9 | 13.4 | 9.5 |
+| q12 | 31.7 | 7.5 | 11.9 | 8.5 |
+| q13 | 66.9 | 21.5 | 27.7 | 18.0 |
+| q14 | 78.2 | 24.6 | 52.6 | 29.4 |
+| q15 | 87.6 | 30.4 | 41.9 | 33.1 |
+| q16 | 101.9 | 16.7 | 17.6 | 12.7 |
+| q17 | 171.0 | 45.6 | 42.3 | 26.0 |
+| q18 | 163.7 | 40.4 | 36.1 | 20.0 |
+| q19 | 229.6 | 81.0 | 82.0 | 44.8 |
+| q20 | 17.2 | 5.2 | 10.8 | 8.5 |
+| q21 | 182.0 | 76.1 | 80.9 | 46.4 |
+| q22 | 154.4 | 77.7 | 69.8 | 57.7 |
+| q23 | 295.5 | 113.6 | 124.3 | 78.6 |
+| q24 | 727.5 | 280.3 | 259.8 | 132.6 |
+| q25 | 48.7 | 13.3 | 25.3 | 19.2 |
+| q26 | 48.9 | 13.3 | 23.3 | 24.6 |
+| q27 | 56.4 | 25.3 | 34.6 | 24.1 |
+| q28 | 215.5 | 67.1 | 68.5 | 65.4 |
+| q29 | 906.9 | 244.4 | 505.9 | 96.4 \* |
+| q30 | 50.9 | 32.7 | 16.5 | 25.7 |
+| q31 | 75.1 | 16.6 | 37.6 | 28.5 |
+| q32 | 69.5 | 20.2 | 41.9 | 31.8 |
+| q33 | 219.0 | 60.8 | 86.4 | 48.9 |
+| q34 | 364.5 | 185.4 | 155.2 | 94.7 |
+| q35 | 391.9 | 182.0 | 163.9 | 93.8 |
+| q36 | 130.0 | 32.8 | 20.8 | 13.8 |
+| q37 | 152.2 | 116.5 | 85.9 | 63.9 |
+| q38 | 83.9 | 26.6 | 32.5 | 30.9 |
+| q39 | 97.0 | 68.1 | 54.3 | 50.1 |
+| q40 | 227.9 | 211.3 | 198.7 | 139.5 |
+| q41 | 32.7 | 13.6 | 22.1 | 29.2 |
+| q42 | 33.9 | 11.0 | 20.8 | 20.5 |
+| q43 | 47.9 | 9.5 | 16.9 | 16.0 |
 
 Queries valid on every engine: 43/43. Totals and geometric means are over those queries.
 
 | engine | total (ms) | geomean (ms) |
 |---|---:|---:|
-| lazy pandas | 6572.9 | 95.8 |
-| Polars | 2380.1 | 24.1 |
-| DuckDB | 2978.9 | 35.1 |
-| ClickHouse | 1619.5 | 24.9 |
+| lazy pandas | 6070.1 | 74.9 |
+| Polars | 2266.5 | 23.2 |
+| DuckDB | 2627.5 | 32.8 |
+| ClickHouse | 1539.9 | 23.7 |
 
 Failures and differences:
 
@@ -168,13 +168,12 @@ rounds below by their back-to-back pairs.
   groups, one per row) and the group-bys on long text (q34, q35, q40).
 - From Parquet the scan is now Arrow's own multi-threaded read of the
   columns a query uses, so a query costs about what it costs in memory
-  plus the decode. What is left of the gap there: `count(*)` (q1) still
-  decodes a column where the others answer from the file's metadata;
-  q24 (`SELECT *` with a text filter) decodes all 105 columns of every
-  row before filtering, where the others read the filter column first;
-  a Parquet `DATE` is read as Python dates, as `read_parquet` does, so
-  q7's min and max of `EventDate` take 120 ms against 5 on the
-  in-memory frame, where the column is `datetime64`.
+  plus the decode. `count(*)` and the `min` / `max` of an integer or
+  date column with nothing between them and the file are answered from
+  the footers (q1, q7). What is left of the gap there: q24 (`SELECT *`
+  with a text filter) decodes all 105 columns of every row before
+  filtering, where the others read the filter column first, and the
+  small queries cost what Arrow's decode of their columns costs.
 - `str.len()` counts characters; the SQL's length is in bytes (q28,
   q29). There is no byte length in the expression API.
 
@@ -250,3 +249,37 @@ Polars at 1,232 and 1,283; from Parquet 7,358 to 6,573 ms):
   and `max_replacements=1` is slower in RE2.
 
 TPC-H is unchanged by these (22/22 valid, same total within noise).
+
+The top-k and footer round (back to back; the machine was about a
+seventh slower in the second run of the in-memory pair, where Polars
+took 1,028 and then 1,176 ms):
+
+| source | before total / geomean (ms) | after | times Polars' total, before and after |
+|---|---:|---:|---:|
+| in-memory table | 3,275 / 35.5 | 3,297 / 34.1 | 3.2 and 2.8 |
+| Parquet | 6,427 / 88.6 | 6,070 / 74.9 | 2.9 and 2.7 |
+
+- `ORDER BY ... LIMIT k` on a text column, or on several columns, sorted
+  every row (q26 72 ms, q27 125 ms). The rows that can be among the
+  first `k` are now picked by a partition on a 64-bit key that orders
+  as the first sort column does (a number itself, a datetime's ticks,
+  the first eight bytes of a text), and only those are sorted in full:
+  q25 31 to 11, q26 72 to 21, q27 125 to 17 ms.
+- NumPy partitions and reduces `datetime64` many times slower than the
+  same bytes as integers (partition of two million values: 279 against
+  8 ms). `min`, `max` and top-k of a datetime column without `NaT` now
+  work on the integer view: q7 9 to 3, q32 90 to 41 ms.
+- The check that a group key of the source is unique hashed the whole
+  column for every query (q33: 60 ms of 310). For a large column whose
+  values are scattered it now answers "not known" and the ordinary
+  group-by runs.
+- A whole-frame `count`, or `min` / `max` of an integer or date column,
+  straight over a Parquet scan reads the row-group statistics in the
+  footers and no data (`PhysicalFooterAggregate`): q1 19 to 3, q7 119
+  to 2 ms. A filter, a limit, a `dtype_backend`, any other aggregate or
+  a file without statistics takes the ordinary path.
+
+Queries the round did not touch moved by up to a third either way
+between the two in-memory runs; timed again on their own, interleaved,
+none of them is slower. TPC-H is unchanged (22/22 valid, 450 to 525 ms
+either way).

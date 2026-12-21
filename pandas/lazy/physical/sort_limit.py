@@ -275,6 +275,79 @@ def _kth_smallest(key: np.ndarray, k: int) -> Any:
     return np.partition(parts, k - 1)[k - 1]
 
 
+def _coarse_first_key(first: ArrayLike, descending: bool) -> np.ndarray | None:
+    """A number for each row that is no larger for a row that sorts no later
+    by ``first`` (rows that tie on it may still differ), or None when the
+    key has no such number here.
+
+    A NumPy number is its own key (negated for a descending sort); a
+    datetime or timedelta without a missing value is its integer; text
+    without a missing value is its first eight bytes as an integer, which
+    orders as the text does up to ties.
+    """
+    if isinstance(first, np.ndarray):
+        if first.ndim != 1:
+            return None
+        if first.dtype.kind in "if":
+            return -first if descending else first
+        if first.dtype.kind in "mM" and len(first):
+            ticks = first.view(np.int64)
+            if ticks.min() == np.iinfo(np.int64).min:
+                return None  # NaT sorts last whatever the direction
+            return -ticks if descending else ticks
+        return None
+    if not isinstance(first, (pa.Array, pa.ChunkedArray)) or first.null_count:
+        return None
+    if not (pa.types.is_string(first.type) or pa.types.is_large_string(first.type)):
+        return None
+    from pandas._libs import lazy_groupby as lg
+
+    if isinstance(first, pa.ChunkedArray):
+        first = first.combine_chunks()
+    bufs = first.buffers()
+    if first.offset != 0 or len(bufs) < 3 or bufs[1] is None:
+        return None
+    n = len(first)
+    width = np.int64 if pa.types.is_large_string(first.type) else np.int32
+    offsets = np.ascontiguousarray(
+        np.frombuffer(bufs[1], dtype=width, count=n + 1).astype(np.int64, copy=False)
+    )
+    data = (
+        np.zeros(0, dtype=np.uint8)
+        if bufs[2] is None
+        else np.frombuffer(bufs[2], dtype=np.uint8)
+    )
+    keys = np.empty(n, dtype=np.uint64)
+    n_chunks = min(thread_count(), n // _TOPK_PREFILTER_CHUNK_ROWS)
+    if n_chunks < 2 or on_engine_thread():
+        lg.string_prefix_keys(offsets, data, keys, 0, n)
+    else:
+        step = (n + n_chunks - 1) // n_chunks
+        list(
+            join_pool().map(
+                lambda lo: lg.string_prefix_keys(
+                    offsets, data, keys, lo, min(n, lo + step)
+                ),
+                range(0, n, step),
+            )
+        )
+    if descending:
+        np.invert(keys, out=keys)
+    return keys
+
+
+def _coarse_first_key_applies(arr: ArrayLike, k: int) -> bool:
+    """Whether a single Arrow text key takes the candidate search of
+    ``topk_multikey_indices`` (large, no missing value)."""
+    return (
+        isinstance(arr, (pa.Array, pa.ChunkedArray))
+        and (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type))
+        and arr.null_count == 0
+        and len(arr) >= _TOPK_PREFILTER_MIN_ROWS
+        and len(arr) >= k * _TOPK_PREFILTER_MIN_RATIO
+    )
+
+
 def topk_multikey_indices(
     sort_key_arrays: list[ArrayLike], descending: tuple[bool, ...], k: int
 ) -> ArrayLike:
@@ -291,26 +364,25 @@ def topk_multikey_indices(
     first = sort_key_arrays[0] if sort_key_arrays else None
     n = len(first) if first is not None else 0
     if (
-        isinstance(first, np.ndarray)
-        and first.dtype.kind in "if"
-        and first.ndim == 1
+        first is not None
         and 0 < k
         and n >= _TOPK_PREFILTER_MIN_ROWS
         and n >= k * _TOPK_PREFILTER_MIN_RATIO
     ):
-        key = -first if descending[0] else first
-        kth = _kth_smallest(key, k)
-        if kth == kth:  # a NaN k-th value means every row is a candidate
-            candidates = np.flatnonzero(key <= kth)
-            if len(candidates) * 2 <= n:
-                subset = [
-                    arr[candidates]
-                    if isinstance(arr, np.ndarray)
-                    else arr.take(pa.array(candidates))
-                    for arr in sort_key_arrays
-                ]
-                order = multikey_sort_indices(subset, descending)
-                return candidates[np.asarray(order[:k])]
+        key = _coarse_first_key(first, descending[0])
+        if key is not None:
+            kth = _kth_smallest(key, k)
+            if kth == kth:  # a NaN k-th value means every row is a candidate
+                candidates = np.flatnonzero(key <= kth)
+                if len(candidates) * 2 <= n:
+                    subset = [
+                        arr[candidates]
+                        if isinstance(arr, np.ndarray)
+                        else arr.take(pa.array(candidates))
+                        for arr in sort_key_arrays
+                    ]
+                    order = multikey_sort_indices(subset, descending)
+                    return candidates[np.asarray(order[:k])]
     return multikey_sort_indices(sort_key_arrays, descending)[:k]
 
 
@@ -902,6 +974,10 @@ class PhysicalTopK(PhysicalPlan):
                     topk_indices = dispatch_kernel(
                         "select_k_unstable", backend, arr, self.k, order=order
                     )
+                elif _coarse_first_key_applies(arr, self.k):
+                    # long text: only rows whose first bytes are among the
+                    # k smallest are compared in full
+                    topk_indices = topk_multikey_indices([arr], (descending,), self.k)
                 else:
                     # Arrow: use sort_indices + slice
                     order = "descending" if descending else "ascending"
