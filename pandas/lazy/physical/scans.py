@@ -25,6 +25,7 @@ from pandas.lazy.backends.convert import (
     eager_csv_nulls,
     eager_source_columns,
     extract_array,
+    selection_mask,
     selection_to_arrow,
     selection_to_numpy,
 )
@@ -526,7 +527,7 @@ class PhysicalParquetScan(PhysicalPlan):
         )
         mask = ArrayEvaluator(cols0, schema=self.schema).evaluate(predicate)
         if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
-            mask = np.full(rows.num_rows, bool(mask))
+            mask = selection_mask(mask, rows.num_rows)
         return mask
 
     def reads_whole(self) -> bool:
@@ -649,9 +650,13 @@ class PhysicalParquetScan(PhysicalPlan):
         """
         Convert a lazy predicate to a PyArrow dataset filter expression.
 
-        Returns None if the predicate cannot be pushed down.
+        Returns None if the predicate cannot be pushed down. A predicate
+        that reads no column (``lit(1) > 5`` once a constant column is
+        substituted into it) is not pushed: Arrow would fold it to a
+        scalar, which a scanner does not take as a filter.
         """
-        return self._ir_to_arrow_expr(predicate._ir)
+        expr = self._ir_to_arrow_expr(predicate._ir)
+        return expr if isinstance(expr, pc.Expression) else None
 
     def _nan_semantics(self, name: str) -> bool:
         """Whether eager reads column ``name`` with NaN-like missing values.
@@ -709,6 +714,10 @@ class PhysicalParquetScan(PhysicalPlan):
             left = self._ir_to_arrow_expr(ir.args[0])
             right = self._ir_to_arrow_expr(ir.args[1])
             if left is None or right is None:
+                return None
+            if not isinstance(left, pc.Expression) and not isinstance(
+                right, pc.Expression
+            ):
                 return None
             expr = _ARROW_COMPARISONS[func](left, right)
             nan_fields = self._nan_fields(ir)
