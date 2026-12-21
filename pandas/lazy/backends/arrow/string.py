@@ -4,12 +4,15 @@ Arrow additional String kernel implementations.
 This module contains additional string operations beyond the core.
 """
 
+import re
 from typing import Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends import KernelUnavailable, register_kernel
+from pandas.lazy.backends.arrow.core import _regex_semantics
+from pandas.lazy.backends.arrow.regex_compat import answer_in_python
 from pandas.lazy.backends.types import PyArrowArray
 
 # Additional String Functions
@@ -276,7 +279,10 @@ def arrow_str_is_title(arr: PyArrowArray) -> PyArrowArray:
 
 @register_kernel("str_count", "arrow")
 def arrow_str_count(
-    arr: PyArrowArray, pattern: str, regex: bool = False
+    arr: PyArrowArray,
+    pattern: str,
+    regex: bool = True,
+    python_regex: bool = False,
 ) -> PyArrowArray:
     """
     Count occurrences of a pattern in strings.
@@ -287,8 +293,10 @@ def arrow_str_count(
         Input string array.
     pattern : str
         Pattern to count.
-    regex : bool, default False
-        Whether to treat pattern as regex.
+    regex : bool, default True
+        Whether to treat pattern as regex (``Series.str.count`` always does).
+    python_regex : bool, default False
+        Answer as Python's ``re`` does (see ``regex_compat``).
 
     Returns
     -------
@@ -296,7 +304,14 @@ def arrow_str_count(
         Integer array of counts.
     """
     if regex:
-        return pc.count_substring_regex(arr, pattern=pattern)
+        rows, pattern_re2 = _regex_semantics(pattern, python_regex)
+        result = pc.count_substring_regex(arr, pattern=pattern_re2)
+        if rows is not None:
+            compiled = re.compile(pattern)
+            result = answer_in_python(
+                arr, result, rows, lambda s: len(compiled.findall(s))
+            )
+        return result
     return pc.count_substring(arr, pattern=pattern)
 
 
@@ -422,7 +437,10 @@ def arrow_str_zfill(arr: PyArrowArray, width: int) -> PyArrowArray:
 
 @register_kernel("str_match", "arrow")
 def arrow_str_match(
-    arr: PyArrowArray, pattern: str, regex: bool = True
+    arr: PyArrowArray,
+    pattern: str,
+    regex: bool = True,
+    python_regex: bool = False,
 ) -> PyArrowArray:
     """
     Check if strings match a pattern.
@@ -435,6 +453,8 @@ def arrow_str_match(
         Pattern to match.
     regex : bool, default True
         Whether to treat pattern as regex.
+    python_regex : bool, default False
+        Answer as Python's ``re`` does (see ``regex_compat``).
 
     Returns
     -------
@@ -444,7 +464,14 @@ def arrow_str_match(
     # pandas .str.match is anchored at the start of the string (re.match),
     # whereas Arrow's match_substring[_regex] match anywhere. Anchor to agree.
     if regex:
-        return pc.match_substring_regex(arr, pattern="^(?:" + pattern + ")")
+        rows, pattern_re2 = _regex_semantics(pattern, python_regex)
+        result = pc.match_substring_regex(arr, pattern="^(?:" + pattern_re2 + ")")
+        if rows is not None:
+            compiled = re.compile(pattern)
+            result = answer_in_python(
+                arr, result, rows, lambda s: compiled.match(s) is not None
+            )
+        return result
     return pc.starts_with(arr, pattern=pattern)
 
 

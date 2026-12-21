@@ -47,6 +47,11 @@ NumPy 2.5.3.
 | P12 | `groupby.quantile` result dtype depends on storage and differs from `Series.quantile`: with `interpolation="lower"` a grouped NumPy `uint8` / `int16` column gives `int64` and a grouped NumPy `float32` gives `float64` (the whole-column call keeps the dtype); with "linear" a grouped `Float32` / `float[pyarrow]` stays float32 while NumPy gives `float64` | result dtype | 3 | not searched |
 | P13 | `quantile` of booleans: a NumPy `bool` column raises `TypeError` grouped and whole; `Series.quantile` of `boolean` / `bool[pyarrow]` raises, while the grouped call on the same columns answers (0 / 1) | missing implementation | 4 | not searched |
 | P14 | `groupby.sum` / `mean` (and `Series.sum`) of float32 accumulate in float32: against the exactly rounded result, 18 of 50 group sums and 26 of 50 group means of a 200K-row column were off in the last bits. Accumulating in float64 and rounding once costs nothing in the Cython kernels | precision | 4 | not searched; NumPy's pairwise float32 sum has the same character, so this may be judged intended |
+| P15 | Regex on `str` / `string[pyarrow]`: a pattern with `$` goes to the Python loop for the WHOLE column when any value contains a newline (`_needs_python_regex`), but RE2 and Python only differ on a value that ENDS in a newline | performance (results unchanged) | **2** | not searched |
+| P16 | Same check, by column instead of by row: for `$` and for `\w` / `\d` / `\b` the difference depends on the row (ends in a newline / not ASCII), yet one such value sends every row through Python | performance (results unchanged) | 3 | not searched |
+| P17 | `str.replace` of a pattern `^<head>.*$` runs RE2's capture search over the whole tail; capturing over the head only (Polars `MatchesToEnd`) gives the same result 2.6x faster | performance (results unchanged) | 3 | better in Arrow (A23); not searched |
+| P18 | Regex results depend on the string dtype: `ArrowDtype` strings get RE2 semantics (no check), `str` / `string[pyarrow]` get Python's; RE2-only failures raise `ArrowInvalid` on `ArrowDtype` only (`str.count("a(?=b)")`) | storage inconsistency | 3 | not searched; a behaviour change, discuss before filing |
+| P19 | (speculative) `\s`, `\d`, `\w` could stay on RE2 as Unicode classes (`\p{Nd}`, ...) instead of falling back to Python | performance | 4 | unverified: the classes must equal Python's exactly |
 
 ### Output
 
@@ -121,6 +126,48 @@ NumPy 2.5.3.
   upcast" for setitem-like operations (#39584) but `fillna` and `clip` on
   NumPy columns still upcast. Raise as a question, not as a bug report.
 
+## P15-P19 regex on Arrow-backed strings
+
+Found 2026-12-21 while making the lazy engine answer regexes as eager does
+(`pandas/lazy/backends/arrow/regex_compat.py`). How eager works today, on
+this branch's pandas (3.2 dev):
+
+- `object` / `string[python]`: `ObjectStringArrayMixin`, Python `re` in a
+  Python loop. Python semantics.
+- `str` / `string[pyarrow]` (`ArrowStringArray`): Arrow's RE2 kernels after
+  `ArrowStringArrayMixin._needs_python_regex`, which sends the whole column
+  to the Python loop for lookarounds, backreferences, `\u` / `\N{}`
+  escapes and `\s` / `\S` always; for `\w` / `\d` / `\b` when any value
+  is non-ASCII; for `$` when any value contains a newline. `\Z` is
+  rewritten to `\z`. Flags, `case=False`, compiled patterns, callables and
+  `\g<...>` go to Python too. Python semantics.
+- `ArrowDtype` strings (`ArrowExtensionArray`): RE2 directly; only flags,
+  `case=False`, compiled patterns, callables and `\g<` fall back. RE2
+  semantics.
+
+P15: Python's `$` (no MULTILINE) matches at the end or just before a final
+newline; RE2's only at the end. A newline elsewhere in the value changes
+nothing in either (`.` matches no newline in both, `^` only at the start),
+so the check could be `pc.ends_with(arr, "\n")` in place of
+`pc.match_substring(arr, "\n")`. One line, same results. ClickBench's 2M
+referers hold 35 values with a newline, so every `$` pattern on them runs
+in Python today.
+
+P16: run RE2 on every row, then redo in Python only the rows the check
+selects (finding them costs ~10 ms for 2M URLs on four threads: the last
+byte of each value read through the offsets) (non-ASCII for `\w` / `\d` / `\b`, ending in a newline for `$`),
+merged with `pc.replace_with_mask`. The lazy engine does this now
+(`answer_in_python`); 1,070 test cases agree with eager on four storages.
+
+P17: see [A23-arrow-regex-replace-cost.md](A23-arrow-regex-replace-cost.md).
+
+P18: the same pattern on the same values answers differently by dtype, for
+example `pd.Series(["ab\n"], dtype="str").str.contains("b$")` is True and
+with `ArrowDtype(pa.large_string())` False. Making `ArrowExtensionArray`
+use the same check would change results for `ArrowDtype` users.
+
+Measurements of eager for P15-P17 are not taken yet.
+
 ## Arrow items
 
 | Id | Gap | Kind | Priority | Tracker (first pass) |
@@ -188,5 +235,8 @@ The rules the engine follows where it does not mirror eager are in
 | P12 | Does **not** mirror: element interpolations keep the column's dtype, the others give float64 in the column's storage |
 | P13 | Does **not** mirror: booleans count as 0 / 1 on every storage, grouped or not |
 | P14 | Does **not** mirror: adds in float64, rounds to float32 once |
+| P15-P16 | The engine answers with Python's semantics on `str` / `string[pyarrow]`, by row (`backends/arrow/regex_compat.py`) |
+| P17 | Done in the engine (`backends/arrow/regex_tail.py`) |
+| P18 | Mirrors eager: RE2 on `ArrowDtype`, Python's semantics on `str` / `string[pyarrow]` |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

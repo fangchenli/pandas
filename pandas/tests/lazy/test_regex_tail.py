@@ -126,10 +126,10 @@ def test_query_matches_eager(mode, storage, threads, monkeypatch):
     # the row split across threads starts at a million rows; use it here
     monkeypatch.setattr(arrow_core, "_PARALLEL_ELEMENTWISE_MIN_ROWS", 16)
     rng = np.random.default_rng(3)
-    # no value ends in a newline: Python's ``$`` matches before one, RE2's
-    # does not, so eager and the Arrow kernels differ there with or
-    # without the split (lazy_dev/docs/EAGER_DIFFERENCES.md)
-    values = _texts(rng, 500, trailing_newline=False)
+    # values ending in a newline included: Python's ``$`` matches before
+    # one and RE2's does not; those rows are answered with Python's re
+    # (backends/arrow/regex_compat.py), as eager does
+    values = _texts(rng, 500)
     values[7] = None
     frame = pd.DataFrame({"u": pd.array(values, dtype=storage)})
     expected = frame.assign(h=frame["u"].str.replace(URL_HOST, r"\1", regex=True))

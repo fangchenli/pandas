@@ -26,6 +26,11 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
+from pandas.lazy.backends.arrow.regex_compat import (
+    PythonRows,
+    answer_in_python,
+    python_semantics,
+)
 from pandas.lazy.backends.arrow.regex_tail import cached_split_tail
 from pandas.lazy.backends.convert import (
     in_one_piece,
@@ -90,16 +95,26 @@ def arrow_str_contains(
     *,
     regex: bool = True,
     two_valued: bool | None = None,
+    python_regex: bool = False,
 ) -> PyArrowArray:
-    """Check if strings contain pattern."""
+    """Check if strings contain pattern.
+
+    ``python_regex``: answer as Python's ``re`` does (see
+    ``regex_compat``), for a ``str`` / ``string[pyarrow]`` column."""
     if regex:
-        literals = _literal_chain(pattern)
+        rows, pattern_re2 = _regex_semantics(pattern, python_regex)
+        literals = _literal_chain(pattern_re2)
         result = None
         if literals is not None:
-            result = _contains_literal_chain(arr, pattern, literals)
+            result = _contains_literal_chain(arr, pattern_re2, literals)
         if result is None:
             result = parallel_elementwise(
-                lambda a: pc.match_substring_regex(a, pattern), arr
+                lambda a: pc.match_substring_regex(a, pattern_re2), arr
+            )
+        if rows is not None:
+            compiled = re.compile(pattern)
+            result = answer_in_python(
+                arr, result, rows, lambda s: compiled.search(s) is not None
             )
     else:
         # a literal is a chain of one: the same search, nothing to recheck
@@ -111,6 +126,19 @@ def arrow_str_contains(
         if result is None:
             result = parallel_elementwise(lambda a: pc.match_substring(a, pattern), arr)
     return _str_predicate(arr, result, two_valued)
+
+
+def _regex_semantics(pattern: str, python_regex: bool) -> tuple[PythonRows | None, str]:
+    """(rows to answer with Python's ``re`` or None, the pattern for RE2);
+    raises ``KernelUnavailable`` when eager pandas must answer for the whole
+    column."""
+    if not python_regex:
+        return None, pattern
+    semantics = python_semantics(pattern)
+    if semantics == "eager":
+        raise KernelUnavailable("pattern needs Python's re for every row")
+    rows, pattern_re2 = semantics
+    return (rows if rows.any_rows() else None), pattern_re2
 
 
 _REGEX_META = frozenset(".^$*+?{}[]\\|()")
@@ -294,15 +322,26 @@ def arrow_str_replace(
     replacement: str,
     *,
     regex: bool = True,
+    python_regex: bool = False,
 ) -> PyArrowArray:
-    """Replace pattern in strings."""
+    """Replace pattern in strings (``python_regex``: see ``arrow_str_contains``)."""
     if regex:
-        tail = cached_split_tail(pattern, replacement)
+        if python_regex and r"\g<" in replacement:
+            raise KernelUnavailable("named group reference in the replacement")
+        rows, pattern_re2 = _regex_semantics(pattern, python_regex)
+        tail = cached_split_tail(pattern_re2, replacement)
         if tail is not None:
-            return parallel_elementwise(tail.apply, arr)
-        return parallel_elementwise(
-            lambda a: pc.replace_substring_regex(a, pattern, replacement), arr
-        )
+            result = parallel_elementwise(tail.apply, arr)
+        else:
+            result = parallel_elementwise(
+                lambda a: pc.replace_substring_regex(a, pattern_re2, replacement), arr
+            )
+        if rows is not None:
+            compiled = re.compile(pattern)
+            result = answer_in_python(
+                arr, result, rows, lambda s: compiled.sub(replacement, s)
+            )
+        return result
     return parallel_elementwise(
         lambda a: pc.replace_substring(a, pattern, replacement), arr
     )

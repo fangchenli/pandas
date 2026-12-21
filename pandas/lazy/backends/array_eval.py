@@ -313,6 +313,10 @@ def _as_eager_error(err: Exception) -> Exception:
     return new
 
 
+# Regex calls that take Python's semantics on a str / string[pyarrow]
+# column (backends/arrow/regex_compat.py).
+_REGEX_FUNCS = frozenset({"str_contains", "str_replace", "str_count", "str_match"})
+
 _MISSING_IS_FALSE = frozenset(
     {
         "between",
@@ -614,6 +618,22 @@ class ArrayEvaluator:
                 self._dtype_cache[key] = None
         return self._dtype_cache[key]
 
+    def _python_regex(self, node: Call) -> bool:
+        """Does eager answer this regex call with Python's ``re`` semantics:
+        is its column a ``str`` / ``string[pyarrow]`` one (Arrow data that
+        eager runs through RE2 only where the two agree)? An ``ArrowDtype``
+        column is run through RE2 as it is."""
+        import pandas as pd
+
+        dtype = self._node_dtype(node.args[0]) if node.args else None
+        if dtype is None:
+            return False
+        pandas_dtype = dtype.to_pandas_dtype()
+        return (
+            isinstance(pandas_dtype, pd.StringDtype)
+            and pandas_dtype.storage == "pyarrow"
+        )
+
     def _two_valued(self, node: Call) -> bool | None:
         """Whether a comparison/string predicate has eager's NumPy-bool
         semantics (``str``, categorical), by the operands' declared dtypes;
@@ -767,6 +787,14 @@ class ArrayEvaluator:
             two_valued = self._two_valued(node)
             if two_valued is not None:
                 kwargs = {**kwargs, "two_valued": two_valued}
+
+        if (
+            func in _REGEX_FUNCS
+            and backend == "arrow"
+            and node.kwargs.get("regex", True)
+            and self._python_regex(node)
+        ):
+            kwargs = {**kwargs, "python_regex": True}
 
         if func == "power" and backend == "arrow" and self._masked_binary(node, args):
             return _masked_power(*args)

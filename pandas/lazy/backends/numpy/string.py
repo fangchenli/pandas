@@ -235,7 +235,7 @@ def numpy_str_is_title(arr: np.ndarray) -> np.ndarray:
 
 
 @register_kernel("str_count", "numpy")
-def numpy_str_count(arr: np.ndarray, pattern: str, regex: bool = False) -> np.ndarray:
+def numpy_str_count(arr: np.ndarray, pattern: str, regex: bool = True) -> np.ndarray:
     """
     Count occurrences of a pattern in strings.
 
@@ -245,8 +245,8 @@ def numpy_str_count(arr: np.ndarray, pattern: str, regex: bool = False) -> np.nd
         Input string array.
     pattern : str
         Pattern to count.
-    regex : bool, default False
-        Whether to treat pattern as regex.
+    regex : bool, default True
+        Whether to treat pattern as regex (``Series.str.count`` always does).
 
     Returns
     -------

@@ -58,16 +58,3 @@ decision.
   missing rows) and a masked one answer with different types.
 - Aggregates of an object column that holds booleans and `None` are typed
   from the values (the plan says object).
-
-## Known differences not decided yet
-
-- Regular expressions: `collect()` runs them with Python's `re` (as eager
-  does), the physical engine with Arrow's RE2. The two read some patterns
-  differently. Found 2026-12-21: `$` without the multiline flag matches
-  before a final newline in Python and only at the very end in RE2, so
-  `str.replace(r"^https?://([^/]+)/.*$", r"\1")` of `"http://a.com/\n"` is
-  `"a.com\n"` in eager and in `collect()`, and the text unchanged in
-  `collect(use_physical_planner=True)`. Other known gaps of this kind:
-  lookarounds and backreferences, which RE2 does not have. One engine for
-  both evaluators, or a check that refuses the patterns the two read
-  differently, is open.
