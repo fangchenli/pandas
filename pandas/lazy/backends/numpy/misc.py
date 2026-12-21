@@ -1270,16 +1270,40 @@ def numpy_diff(arr: np.ndarray, periods: int = 1) -> np.ndarray:
     np.ndarray
         Array of differences.
     """
-    arr = arr.astype(float)
+    if arr.dtype.kind not in "iu":
+        arr = arr.astype(float)
     n = len(arr)
     result = np.full(n, np.nan)
 
     if periods > 0 and periods < n:
-        result[periods:] = arr[periods:] - arr[:-periods]
+        result[periods:] = _difference(arr[periods:], arr[:-periods])
     elif periods < 0 and -periods < n:
-        result[:periods] = arr[:periods] - arr[-periods:]
+        result[:periods] = _difference(arr[:periods], arr[-periods:])
 
     return result
+
+
+def _difference(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """``x - y`` as float64, the integers subtracted exactly first.
+
+    Casting to float first loses the difference of two integers above
+    2**53 (``2**53 + 1 - 2**53`` would be 0). Signed integers subtract in
+    int64; where that overflows, the floats are subtracted instead. An
+    unsigned 64-bit difference is taken in the direction that does not wrap.
+    """
+    if x.dtype.kind == "f":
+        return x - y
+    if x.dtype == np.uint64:
+        ge = x >= y
+        return np.where(ge, (x - y).astype(np.float64), -(y - x).astype(np.float64))
+    x = x.astype(np.int64, copy=False)
+    y = y.astype(np.int64, copy=False)
+    d = x - y
+    out = d.astype(np.float64)
+    overflow = ((x ^ y) & (x ^ d)) < 0
+    if overflow.any():
+        out[overflow] = x[overflow].astype(np.float64) - y[overflow].astype(np.float64)
+    return out
 
 
 @register_kernel("pct_change", "numpy")

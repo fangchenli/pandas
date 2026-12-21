@@ -18,9 +18,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pandas.core.util.hashing import hash_array
-
 import pandas as pd
+from pandas.core.util.hashing import hash_array
 from pandas.lazy.backends.convert import extract_array
 from pandas.lazy.backends.spill import canonical_hash_input
 from pandas.lazy.distributed.plan import (

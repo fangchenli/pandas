@@ -2,10 +2,10 @@
 (as eager ``groupby(...).agg(...)``), and operations above the aggregate can
 still read them by name (pandas/lazy/index_keys.py)."""
 
-import pandas as pd
-import pandas._testing as tm
 import pytest
 
+import pandas as pd
+import pandas._testing as tm
 from pandas.lazy import col
 from pandas.lazy.index_keys import group_keys_placed
 from pandas.lazy.plan import SetIndex

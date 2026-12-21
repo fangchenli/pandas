@@ -18,6 +18,8 @@ from pandas.lazy.backends.numpy.core import (
 )
 from pandas.lazy.physical import (
     groupby as physical_groupby,
+)
+from pandas.lazy.physical import (
     sort_limit,
 )
 

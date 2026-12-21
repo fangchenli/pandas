@@ -95,6 +95,16 @@ def _keys_for_radix_lexsort(
     return keys
 
 
+def _reversed_order(key: np.ndarray) -> np.ndarray:
+    """``key`` mapped so that ascending order of the result is descending
+    order of ``key``. An integer is bit-inverted (``~x == -x - 1``): its
+    negation overflows at the minimum, and an unsigned one wraps. A float
+    is negated, which keeps NaN as NaN."""
+    if key.dtype.kind in "iu":
+        return ~key
+    return -key
+
+
 def _lexsort_key(np_arr: np.ndarray, desc: bool) -> np.ndarray:
     """Transform one sort key so an ascending ``np.lexsort`` yields the wanted
     order for ``desc``.
@@ -106,7 +116,7 @@ def _lexsort_key(np_arr: np.ndarray, desc: bool) -> np.ndarray:
     mapped to sort last in either direction, matching pandas' ``na_position``.
     """
     if np.issubdtype(np_arr.dtype, np.number):
-        return -np_arr if desc else np_arr
+        return _reversed_order(np_arr) if desc else np_arr
 
     import pandas as pd
 
@@ -290,7 +300,7 @@ def _coarse_first_key(first: ArrayLike, descending: bool) -> np.ndarray | None:
         if first.ndim != 1:
             return None
         if first.dtype.kind in "if":
-            return -first if descending else first
+            return _reversed_order(first) if descending else first
         if first.dtype.kind in "mM" and len(first):
             ticks = first.view(np.int64)
             if ticks.min() == np.iinfo(np.int64).min:

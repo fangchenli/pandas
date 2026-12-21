@@ -257,6 +257,25 @@ def _frame_column_stats(df: DataFrame, name: str) -> ColumnStats:
     return stats
 
 
+def _in_native_byte_order(df: DataFrame) -> DataFrame:
+    """``df`` with its NumPy columns of the other byte order (``>i8`` on a
+    little-endian machine) in the machine's own, the same values.
+
+    pandas' take and group-by kernels refuse a big-endian buffer
+    (``ValueError: Big-endian buffer not supported``), so a filter of such a
+    frame failed in the default evaluator. Every evaluator now reads the
+    column in native order. Returns ``df`` itself when nothing changes.
+    """
+    swapped = {
+        name: dtype.newbyteorder("=")
+        for name, dtype in df.dtypes.items()
+        if isinstance(dtype, np.dtype) and not dtype.isnative
+    }
+    if not swapped:
+        return df
+    return df.astype(swapped)
+
+
 @dataclass
 class DataFrameSource(LogicalPlan):
     """Source node wrapping an eager DataFrame.
@@ -298,6 +317,7 @@ class DataFrameSource(LogicalPlan):
                 f"prefix and the name '__lazy_selection__' for internal use; "
                 f"rename these columns before going lazy: {reserved}."
             )
+        self.df = _in_native_byte_order(self.df)
         self._cached_schema = None
         self._stats_cache: dict[str, ColumnStats] = {}
 
@@ -1132,6 +1152,18 @@ class TopK(LogicalPlan):
 JoinHow: TypeAlias = Literal["inner", "left", "right", "outer", "cross", "semi", "anti"]
 
 
+def join_merged_keys(join: Join) -> tuple[str, ...]:
+    """The join keys that come out as one column: every ``on`` key, and
+    each ``left_on``/``right_on`` pair with one name on both sides."""
+    if join.on is not None:
+        return tuple(join.on)
+    if join.left_on is None or join.right_on is None:
+        return ()
+    return tuple(
+        ln for ln, rn in zip(join.left_on, join.right_on, strict=True) if ln == rn
+    )
+
+
 @dataclass
 class Join(LogicalPlan):
     """Join two DataFrames."""
@@ -1165,10 +1197,11 @@ class Join(LogicalPlan):
         right_set = set(right_names)
         columns: dict[str, LazyDtype] = {}
 
-        # Only an ``on`` join collapses a key to a single output column. With
-        # ``left_on``/``right_on`` both key columns are kept and are suffixed
-        # like any other overlap (matching pandas.merge).
-        merged_keys = set(self.on) if self.on is not None else set()
+        # An ``on`` key collapses to a single output column, and so does a
+        # ``left_on``/``right_on`` pair with the same name on both sides
+        # (pandas.merge). Other ``left_on``/``right_on`` keys are both kept
+        # and suffixed like any other overlap.
+        merged_keys = set(join_merged_keys(self))
 
         # pandas suffixes every column present on both sides except the
         # collapsed ``on`` keys. Deriving the overlap from the real column
