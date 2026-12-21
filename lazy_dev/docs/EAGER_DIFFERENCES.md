@@ -34,6 +34,8 @@ before a test passes.
 | `sum` / `mean` of a float32 column | adds in float32: the last bits are off for a good share of the groups of a large column | adds in float64 and rounds to float32 once (the float32 nearest the exact result). The whole-column mean of `float[pyarrow]` is `double[pyarrow]`, as Arrow's is | Correctly rounded, and independent of the order rows are added in, which a parallel engine does not fix (record P14) |
 | group key or `min` / `max` of an object column of strings | `str` (inferred from the values) | object | A type cannot depend on the values |
 | left / right / outer join and `join_asof`: columns of the side that can come up empty | typed from the data: a NumPy `int64` column stays `int64` when every row found a match and is `float64` when one did not; a NumPy `bool` stays `bool` or becomes object | always the type that can hold a missing row: `float64` for NumPy integers, masked `boolean` for NumPy bools; masked and Arrow columns keep theirs. A key collapsed by `on=` is never missing and keeps its type | A type cannot depend on the values; a masked boolean holds what eager's object column of True / False / NaN holds |
+| whole-column `first` / `last` / `min` / `max` of a categorical column in `select` | the value, broadcast as a `str` (or number) column | a categorical column with the input's categories | A whole-column aggregate keeps its column's storage, as for masked and Arrow columns |
+| `concat` of categoricals with different categories | one plain column typed from the data (`int64` for integer categories without a missing value, `float64` with one; object for bools) | one plain column that can hold a missing value: `str`, `float64`, masked `boolean` | A categorical can hold a missing value whatever its categories; a type cannot depend on the values |
 | join with suffixes that produce duplicate column names | warns (deprecated) | raises `MergeError` | Lazy refuses duplicate labels |
 
 ## Eager behaviour lazy still copies
@@ -41,6 +43,9 @@ before a test passes.
 These were looked at and left as they are; each is a candidate for a later
 decision.
 
+- `cast("category")` takes its categories from the values the column holds,
+  so the plan cannot name the dtype and says object; the result is the
+  categorical eager builds. `cast(pd.CategoricalDtype([...]))` is planned.
 - `lag` / `lead` of a NumPy integer column give a masked integer column
   (eager `shift` gives `float64`). This one is lazy's own choice, kept.
 - A rolling function with window 0 returns values instead of raising (a sum

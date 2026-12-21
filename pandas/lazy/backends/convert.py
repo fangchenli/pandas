@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     import pandas as pd
+    from pandas import CategoricalDtype
     from pandas._typing import DtypeObj
     from pandas.api.extensions import ExtensionArray, ExtensionDtype
     from pandas.lazy.backends.types import (
@@ -469,6 +470,9 @@ def scalar_column(
         return None
     import pandas as pd
 
+    if dtype.categorical is not None:
+        category = pd.Categorical([value], dtype=dtype.categorical)
+        return category.take(np.zeros(length, dtype=np.intp))
     if dtype.pandas_dtype is not None or dtype.na_semantics == "nan":
         return None
 
@@ -1021,6 +1025,49 @@ def _wide_masked_integers(
 
 def _contract_pandas_array(arr: ArrayLike, dt: LazyDtype | None) -> Any:
     """Enforce the output dtype contract for a user-facing column."""
+    if (
+        dt is not None
+        and isinstance(arr, (pa.Array, pa.ChunkedArray))
+        and pa.types.is_dictionary(arr.type)
+        and not (dt.arrow_type is not None and pa.types.is_dictionary(dt.arrow_type))
+        and dt.category != "object"
+    ):
+        # categoricals that the plan made one plain column of (a concat of
+        # different categories): the values themselves. A plan of object
+        # is a categorical whose categories it could not name (a cast to
+        # "category"), which stays one.
+        arr = arr.cast(arr.type.value_type)
+    result = _contract_by_storage(arr, dt)
+    if dt is not None and dt.categorical is not None:
+        return as_planned_categorical(result, dt.categorical)
+    return result
+
+
+def as_planned_categorical(
+    values: np.ndarray | ExtensionArray | pd.Series, dtype: CategoricalDtype
+) -> np.ndarray | ExtensionArray | pd.Series:
+    """A categorical result with the categories, and their order, of the
+    column it came from. A kernel hands back a dictionary of its own (the
+    values in the order it met them) or, for a whole-column ``first`` or
+    ``min``, a bare value."""
+    import pandas as pd
+
+    have = getattr(values, "dtype", None)
+    # (two unordered categorical dtypes are equal whatever the order of
+    # their categories)
+    if have == dtype and have.categories.equals(dtype.categories):
+        return values
+    column = pd.Series(values, copy=False)
+    if isinstance(column.dtype, pd.CategoricalDtype):
+        # ``astype`` to an equal dtype is a no-op
+        column = column.cat.set_categories(dtype.categories, ordered=dtype.ordered)
+        return column.array
+    return column.astype(dtype).array
+
+
+def _contract_by_storage(
+    arr: ArrayLike, dt: LazyDtype | None
+) -> np.ndarray | ExtensionArray | pd.Series:
     import pandas as pd
 
     # Restore pandas masked nullable dtypes (Int64/Float64/boolean) when

@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pandas import Timestamp
+    from pandas._typing import Dtype
     from pandas.lazy.backends.arrow.codes import CodedColumn
     from pandas.lazy.backends.types import (
         ArrayDict,
@@ -568,7 +569,9 @@ class ArrayEvaluator:
 
         elif isinstance(node, Cast):
             result = self.evaluate(node.arg)
-            return self._cast_array(result, node.target_dtype)
+            return self._cast_array(
+                result, node.target_dtype, self._node_dtype(node.arg)
+            )
 
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")
@@ -996,17 +999,51 @@ class ArrayEvaluator:
         else:
             return self._eager_call(node, args, f"no {backend} kernel")
 
-    def _cast_array(self, arr: Any, target_dtype: str) -> ArrayLike:
-        """Cast array to target dtype."""
-        if is_arrow_backed(arr):
-            # Arrow casting
-            pa_type = self._dtype_to_arrow(target_dtype)
-            return arr.cast(pa_type)
-        else:
-            # NumPy casting
-            return arr.astype(target_dtype)
+    def _cast_array(
+        self, arr: Any, target_dtype: Dtype, source: LazyDtype | None = None
+    ) -> ArrayLike:
+        """Cast array to target dtype.
 
-    def _dtype_to_arrow(self, dtype: str) -> pa.DataType:
+        A cast of numbers, bools or times to a NumPy number, bool or time
+        type runs here (NumPy ``astype``, Arrow ``cast``). Any other target
+        (``str``, ``string``, a masked or Arrow dtype, a categorical) and
+        any cast of a categorical or text column is pandas' ``astype`` over
+        the column in its own storage.
+        """
+        from pandas.core.dtypes.common import pandas_dtype
+
+        try:
+            dtype = pandas_dtype(target_dtype)
+        except TypeError:
+            dtype = None
+        kind = dtype.kind if isinstance(dtype, np.dtype) else ""
+        plain = kind != "" and kind in "iufbMm"
+        if not plain:
+            pass
+        elif is_arrow_backed(arr):
+            # pandas decides for a categorical, for text (the truth of a
+            # string, what parses as a number) and for missing values going
+            # to a type without room for them (it refuses)
+            plain = not (
+                pa.types.is_dictionary(arr.type)
+                or pa.types.is_string(arr.type)
+                or pa.types.is_large_string(arr.type)
+                or (arr.null_count and kind in "iub")
+            )
+        else:
+            plain = arr.dtype != object
+        if dtype is None or plain:
+            resolved = target_dtype if dtype is None else dtype
+            if is_arrow_backed(arr):
+                return arr.cast(self._dtype_to_arrow(resolved))
+            return arr.astype(resolved)
+        import pandas as pd
+
+        record_fallback("cast", f"no kernel for a cast to {dtype}", "coverage")
+        column = pd.Series(array_to_pandas(arr, source), copy=False)
+        return extract_array(column.astype(dtype))
+
+    def _dtype_to_arrow(self, dtype: Dtype) -> pa.DataType:
         """Convert pandas/numpy dtype to Arrow type."""
         dtype_str = str(dtype)
         mapping = {
@@ -1030,7 +1067,7 @@ class ArrayEvaluator:
         # ...) rather than silently defaulting to pa.string(), which would
         # stringify the column and corrupt a cast to e.g. datetime64[ns].
         try:
-            return pa.from_numpy_dtype(np.dtype(dtype))
+            return pa.from_numpy_dtype(np.dtype(dtype_str))
         except (pa.ArrowNotImplementedError, TypeError, ValueError) as err:
             raise NotImplementedError(
                 f"Arrow-backed cast to dtype {dtype!r} is not supported"

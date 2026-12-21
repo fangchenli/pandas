@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from pandas import (
+        CategoricalDtype,
         DataFrame,
         Index,
     )
@@ -69,6 +70,10 @@ class LazyDtype:
     # its own for it (timezone-aware datetimes, periods, intervals): the
     # values travel as Python objects and the result gets this dtype back.
     pandas_dtype: Any = None
+    # The CategoricalDtype of a categorical column (stored as an Arrow
+    # dictionary, see ``from_pandas_dtype``), for as long as an operation
+    # hands the column on as it is. None once the categories are unknown.
+    categorical: CategoricalDtype | None = None
 
     def __post_init__(self) -> None:
         if self.na_semantics is None:
@@ -150,6 +155,7 @@ class LazyDtype:
                     None,
                     pa.dictionary(pa.int32(), pa.large_string(), ordered=ordered),
                     True,
+                    categorical=dtype,
                 )
             return cls(
                 "numeric",
@@ -158,6 +164,7 @@ class LazyDtype:
                     pa.int32(), pa.from_numpy_dtype(cat_dtype), ordered=ordered
                 ),
                 True,
+                categorical=dtype,
             )
 
         # Handle nullable extension dtypes (Int64, Float64, boolean, etc.)
@@ -230,8 +237,8 @@ class LazyDtype:
         """The eager pandas dtype this stands for, as far as the model can tell.
 
         The inverse of :meth:`from_pandas_dtype` where that is one-to-one. A
-        dictionary type is a categorical whose categories are unknown, so it
-        maps to object.
+        dictionary type is a categorical: its ``CategoricalDtype`` while the
+        categories are known (``categorical``), object once they are not.
         """
         import pyarrow as pa
 
@@ -243,6 +250,8 @@ class LazyDtype:
         if self.arrow_type is not None and na == "arrow":
             return pd.ArrowDtype(self.arrow_type)
         if self.arrow_type is not None and pa.types.is_dictionary(self.arrow_type):
+            if self.categorical is not None:
+                return self.categorical
             return np.dtype("object")
         if self.is_string():
             storage = "pyarrow" if self.arrow_type is not None else "python"

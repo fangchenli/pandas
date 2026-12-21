@@ -129,6 +129,14 @@ profitable.
 
 Null values use nullable dtypes with `pd.NA` semantics.
 
+A categorical column is an Arrow dictionary in the engine. Its
+`CategoricalDtype` travels in `LazyDtype.categorical` for as long as an
+operation hands the column on as it is (a filter, a sort, a join, a group key,
+`first` / `last` / `min` / `max`, `shift`, a `when` whose branches share it);
+the output contract (`convert.as_planned_categorical`) gives the result those
+categories in that order, whatever dictionary a kernel built. An operation on
+the values (a string function, a comparison) plans the value type.
+
 ## Physical Execution
 
 ### ArrayDict Convention

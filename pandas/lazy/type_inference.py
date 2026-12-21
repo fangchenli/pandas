@@ -37,6 +37,7 @@ from pandas.lazy.types import LazyDtype
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from pandas._typing import Dtype
     from pandas.lazy.ir import IRNode
     from pandas.lazy.types import Schema
 
@@ -132,13 +133,32 @@ def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
         return _infer_call_dtype(node, schema)
 
     elif isinstance(node, Cast):
-        return LazyDtype.from_pandas_dtype(node.target_dtype)
+        return _cast_target(node.target_dtype)
 
     elif isinstance(node, Alias):
         return infer_expr_dtype(node.arg, schema)
 
     else:
         return LazyDtype("object", np.dtype("object"), None, True)
+
+
+def _cast_target(target: LazyDtype | Dtype) -> LazyDtype:
+    """The dtype a cast names: a LazyDtype, a pandas dtype, or what eager
+    ``astype`` takes for one (``"string"``, ``int``, ``"int64[pyarrow]"``)."""
+    if isinstance(target, LazyDtype):
+        return target
+    from pandas import CategoricalDtype
+    from pandas.core.dtypes.common import pandas_dtype
+
+    try:
+        dtype = pandas_dtype(target)
+    except TypeError:
+        return LazyDtype("object", np.dtype("object"), None, True)
+    if isinstance(dtype, CategoricalDtype) and dtype.categories is None:
+        # ``"category"``: the categories would be whatever values the
+        # column holds, which no plan can name
+        return LazyDtype("object", np.dtype("object"), None, True)
+    return LazyDtype.from_pandas_dtype(dtype)
 
 
 def _arrow_operand(node: Call, schema: Schema, temporal: bool = False) -> bool:
@@ -885,6 +905,10 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     if not value_types:
         return _OBJECT
 
+    first = value_types[0].categorical
+    if first is not None and all(d.categorical == first for d in value_types):
+        # every branch is the same categorical: so is the result
+        return value_types[0].with_nullable(True)
     # numeric values are promoted together (int and float give float,
     # ArrowDtype if any value is Arrow); otherwise the first value's type
     result_dtype = _unified_value_dtype(value_types) or value_types[0]

@@ -97,17 +97,29 @@ def _unify_concat_dtypes(dtypes: list[LazyDtype]) -> LazyDtype:
         and _npdt(d) == _npdt(first)
         and d.arrow_type == first.arrow_type
         and d.na_semantics == first.na_semantics
+        and d.categorical == first.categorical
         for d in dtypes[1:]
     ):
         return first.with_nullable(nullable)
 
-    # Categoricals whose categories differ concat to object; the schema does
-    # not know the categories, so differing dictionary types are object.
+    # Categoricals whose categories differ concat to the common type of
+    # their values (two categoricals of strings give ``str``); a dictionary
+    # column whose categories the schema does not know gives object.
     if any(
         d.arrow_type is not None and pa.types.is_dictionary(d.arrow_type)
         for d in dtypes
     ):
-        return LazyDtype("object", np.dtype("object"), None, True)
+        values = [
+            d.categorical.categories.dtype
+            if d.categorical is not None
+            else d.to_pandas_dtype()
+            for d in dtypes
+        ]
+        common = find_common_type(values)
+        if common == np.dtype("object"):
+            return LazyDtype("object", np.dtype("object"), None, True)
+        # a categorical can hold a missing value whatever its categories
+        return LazyDtype.from_pandas_dtype(common).after_introducing_nulls()
 
     common = find_common_type([d.to_pandas_dtype() for d in dtypes])
     return LazyDtype.from_pandas_dtype(common, has_nulls=nullable)

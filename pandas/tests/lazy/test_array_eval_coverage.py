@@ -74,7 +74,9 @@ class TestArrayEvaluatorCast:
 
         node = Cast(arg=FieldRef("a"), target_dtype="string")
         result = evaluator.evaluate(node)
-        assert result.type == pa.string()
+        # pandas' ``astype("string")`` over the Arrow column
+        assert pa.types.is_string(result.type) or pa.types.is_large_string(result.type)
+        assert result.to_pylist() == ["1", "2", "3"]
 
     def test_cast_arrow_chunked_array(self):
         """Test casting Arrow ChunkedArray."""

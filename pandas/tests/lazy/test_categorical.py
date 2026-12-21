@@ -1,0 +1,185 @@
+"""Categorical columns: the plan names the CategoricalDtype, and every mode
+returns it, with the column's categories in their order, for as long as an
+operation hands the column on as it is."""
+
+import numpy as np
+import pytest
+
+import pandas as pd
+import pandas._testing as tm
+import pandas.lazy as pl
+from pandas.lazy import col
+
+pytest.importorskip("pyarrow")
+
+pytestmark = pytest.mark.filterwarnings(
+    "ignore::pandas.lazy.backends.convert.LazyFallbackWarning"
+)
+
+MODES = {
+    "default": {},
+    "default unoptimized": {"optimize": False},
+    "physical": {"use_physical_planner": True},
+    "physical unoptimized": {"use_physical_planner": True, "optimize": False},
+}
+COLUMNS = ["text", "ordered", "number"]
+
+
+def _frame(missing):
+    rng = np.random.default_rng(0)
+    rows = 60
+    frame = pd.DataFrame(
+        {
+            "k": rng.integers(0, 5, rows),
+            "x": rng.normal(size=rows),
+            "text": pd.Categorical(rng.choice(list("pqr"), rows)),
+            # categories in an order of their own, not the values' order
+            "ordered": pd.Categorical(
+                rng.choice(list("abc"), rows), categories=list("cba"), ordered=True
+            ),
+            "number": pd.Categorical(rng.integers(0, 4, rows)),
+        }
+    )
+    if missing:
+        for name in COLUMNS:
+            frame.loc[rng.random(rows) < 0.2, name] = np.nan
+    return frame
+
+
+def _check(query, dtype=None, column=None):
+    """Every mode returns the planned dtypes and the same rows."""
+    planned = {
+        name: field.to_pandas_dtype() for name, field in query.schema.fields.items()
+    }
+    if column is not None:
+        assert planned[column] == dtype
+    results = {mode: query.collect(**kwargs) for mode, kwargs in MODES.items()}
+    by = list(planned)
+    reference = results["default"].sort_values(by, ignore_index=True)
+    for mode, got in results.items():
+        assert dict(got.dtypes) == planned, mode
+        for name, dtype in planned.items():
+            if isinstance(dtype, pd.CategoricalDtype):
+                # also in the same order (an unordered dtype compares equal
+                # to one with its categories in another order)
+                assert list(got[name].cat.categories) == list(dtype.categories)
+        tm.assert_frame_equal(got.sort_values(by, ignore_index=True), reference)
+    return results["default"]
+
+
+OPERATIONS = {
+    "select": lambda f, c: f.select(c, "x"),
+    "filter": lambda f, c: f.filter(col("x") > 0),
+    "sort": lambda f, c: f.sort(c),
+    "head": lambda f, c: f.head(5),
+    "tail": lambda f, c: f.tail(5),
+    "reverse": lambda f, c: f.reverse(),
+    "distinct": lambda f, c: f.select(c).distinct(),
+    "group key": lambda f, c: f.group_by(c).agg(col("x").sum().alias("s")),
+    "grouped first": lambda f, c: f.group_by("k").agg(col(c).first().alias(c)),
+    "grouped last": lambda f, c: f.group_by("k").agg(col(c).last().alias(c)),
+    "whole first": lambda f, c: f.select(col(c).first().alias(c)),
+    "whole last": lambda f, c: f.select(col(c).last().alias(c)),
+    "shift": lambda f, c: f.select(col(c).shift(1).alias(c)),
+    "ffill": lambda f, c: f.select(col(c).ffill().alias(c)),
+    "when": lambda f, c: f.select(
+        pl.when(col("x") > 0).then(col(c)).otherwise(col(c)).alias(c)
+    ),
+    "concat": lambda f, c: pl.concat([f, f]),
+    "self join": lambda f, c: f.join(
+        f.select(c, col("x").alias("x2")).distinct(c), on=c
+    ),
+}
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("column", COLUMNS)
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_the_column_stays_its_categorical(missing, column, operation):
+    frame = _frame(missing)
+    query = OPERATIONS[operation](frame.lazy(), column)
+    _check(query, frame[column].dtype, column)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("how", ["inner", "left", "outer"])
+def test_join_payload(missing, how):
+    frame = _frame(missing)
+    other = (
+        frame[["k", "text", "ordered"]]
+        .drop_duplicates("k")
+        .rename(columns={"text": "t2", "ordered": "o2"})
+    )
+    other = other[other["k"] < 3]
+    got = _check(frame.lazy().join(other.lazy(), on="k", how=how))
+    assert got["t2"].dtype == frame["text"].dtype
+    assert got["o2"].dtype == frame["ordered"].dtype
+
+
+def test_extremes_of_an_ordered_categorical():
+    frame = _frame(False)
+    dtype = frame["ordered"].dtype
+    got = _check(
+        frame.lazy()
+        .group_by("k")
+        .agg(col("ordered").min().alias("lo"), col("ordered").max().alias("hi")),
+    )
+    eager = frame.groupby("k", observed=True)["ordered"].agg(["min", "max"])
+    got = got.sort_values("k", ignore_index=True)
+    assert got["lo"].dtype == dtype
+    assert got["lo"].tolist() == eager["min"].tolist()
+    assert got["hi"].tolist() == eager["max"].tolist()
+    whole = _check(frame.lazy().select(col("ordered").max().alias("hi")).head(1))
+    assert whole["hi"].dtype == dtype
+    assert whole["hi"].iloc[0] == frame["ordered"].max()
+
+
+def test_extremes_of_an_unordered_categorical_are_refused():
+    query = _frame(False).lazy().select(col("text").max().alias("hi"))
+    for kwargs in MODES.values():
+        with pytest.raises(TypeError, match="not ordered"):
+            query.collect(**kwargs)
+
+
+def test_operations_on_the_values_drop_the_categorical():
+    frame = _frame(False)
+    got = _check(
+        frame.lazy().select(
+            col("text").str.upper().alias("upper"),
+            (col("text") == "p").alias("is_p"),
+            col("text").is_null().alias("missing"),
+            col("text").count().alias("n"),
+        )
+    )
+    assert not any(isinstance(t, pd.CategoricalDtype) for t in got.dtypes)
+    assert got["upper"].tolist() == frame["text"].str.upper().tolist()
+
+
+@pytest.mark.parametrize(
+    "first, second, expected",
+    [
+        (["a", "b"], ["c"], "str"),
+        (["a", None], ["c"], "str"),
+        ([1, 2], [3], "float64"),
+        ([1, None], [3], "float64"),
+        ([True, None], [False], "boolean"),
+    ],
+)
+def test_concat_of_different_categories(first, second, expected):
+    # eager makes one plain column of the values too, typed from the data
+    # (int64 without a missing value); lazy always leaves room for one
+    a = pd.DataFrame({"c": pd.Categorical(first)})
+    b = pd.DataFrame({"c": pd.Categorical(second)})
+    got = _check(pl.concat([a.lazy(), b.lazy()]))
+    assert str(got["c"].dtype) == expected
+    eager = pd.concat([a, b], ignore_index=True)["c"]
+    assert got["c"].isna().tolist() == eager.isna().tolist()
+    assert got["c"].dropna().tolist() == eager.dropna().tolist()
+
+
+def test_concat_of_the_same_categories():
+    dtype = pd.CategoricalDtype(["b", "a"], ordered=True)
+    a = pd.DataFrame({"c": pd.Categorical(["a", "b"], dtype=dtype)})
+    b = pd.DataFrame({"c": pd.Categorical(["b"], dtype=dtype)})
+    got = _check(pl.concat([a.lazy(), b.lazy()]), dtype, "c")
+    assert got["c"].tolist() == ["a", "b", "b"]

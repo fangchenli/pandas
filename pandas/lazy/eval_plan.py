@@ -180,7 +180,16 @@ class _PlanInterpreter:
         import pandas as pd
 
         frames = [self.evaluate(part) for part in plan.inputs]
-        return pd.concat(frames, ignore_index=not self.preserve_index)
+        result = pd.concat(frames, ignore_index=not self.preserve_index)
+        # categoricals of different categories become one plain column,
+        # which eager types from the values (int64 without a missing one)
+        fields = plan.resolve_schema().fields
+        for name in result.columns:
+            if name in fields and needs_room_for_missing(
+                result[name].dtype, fields[name]
+            ):
+                result[name] = result[name].astype(fields[name].to_pandas_dtype())
+        return result
 
     def _set_index(self, plan: SetIndex) -> DataFrame:
         input_df = self.evaluate(plan.input)
