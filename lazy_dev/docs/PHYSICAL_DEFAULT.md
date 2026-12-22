@@ -1,19 +1,44 @@
 # The physical engine as the default of `collect()`
 
-Status 2026-12-22. Investigation only: nothing was switched.
+**Switched 2026-12-22** (user: "do 1 then 2", item 1 being this switch).
+`collect()` now runs the physical engine; `collect(use_physical_planner=False)`
+is the old default evaluator (`eval_plan.py` + `eval.py`, eager pandas calls),
+kept as the reference the engine is tested against. A file source and
+`workers=...` use the physical engine whatever the flag says.
+`streaming=True`, `spill_config` and `order="relaxed"` raise only with
+`use_physical_planner=False`.
 
-## Where things stand
+What the switch took (the rest of this file is the investigation before it):
 
-`LazyDataFrame.collect()` runs the plan in the **default evaluator**
-(`eval_plan.py` + `eval.py`, eager pandas calls) unless one of these sends it
-to the physical engine:
+1. **Hand-offs to eager pandas are quiet** (`compute.lazy.fallback_warnings`,
+   default False). They are recorded in any open `conversion_ledger`, and
+   `strict=True` raises; the option brings `LazyFallbackWarning` back. The
+   lazy test conftest turns it on, so tests still see every hand-off.
+2. **A probe of ordinary queries** (casts, windows, aggregates, text, dates;
+   150 queries, both evaluators, 2K and 1M rows) found one wrong value
+   (when/then text cut to the other value's width) and four spots where the
+   physical engine was slower than the eager evaluator (a whole-column text
+   min / max / first / last beside row columns, integer `diff`; casts to
+   masked types and a whole-column text `n_unique`, a few ms at 1M rows,
+   are left). All fixed but the last two.
+3. **Tests name the evaluator they mean.** Every test file that compares
+   the two now passes `use_physical_planner=False` for the reference (the
+   "default" modes of the `MODES` tables too), so the suite checks the same
+   pairs as before; files that never named an evaluator now run the
+   physical engine.
 
-- `use_physical_planner=True`
-- a file source (Parquet, CSV): the default evaluator has no scan
-- `workers=...` (distributed)
+Still handed to eager pandas (correct, recorded, quiet): grouped std / var /
+median / quantile / any / all on the engine's key codes, datetime min / max
+by group, whole-column median / quantile, casts to masked / Arrow / `str`,
+windows over groups of other value types, `str + str` of `str` columns.
+Neither evaluator has `shift` / `diff` / `first` / `last` / `median` /
+`n_unique` / `pct_change` over partitions yet.
 
-`streaming=True`, `spill_config` and `order="relaxed"` raise without
-`use_physical_planner=True`.
+## Before the switch
+
+`LazyDataFrame.collect()` ran the plan in the default evaluator unless
+`use_physical_planner=True`, a file source or `workers=...` sent it to the
+physical engine.
 
 ## The experiment
 

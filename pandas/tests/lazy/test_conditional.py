@@ -86,7 +86,7 @@ class TestWhenThenOtherwiseEvaluation:
                 .otherwise("non-positive")
                 .alias("sign")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["sign"] = [
@@ -102,7 +102,7 @@ class TestWhenThenOtherwiseEvaluation:
         result = (
             sample_df.lazy()
             .with_columns(when(col("a") > 0).then(1).otherwise(-1).alias("sign"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["sign"] = [1, -1, 1, -1, -1]
@@ -114,7 +114,7 @@ class TestWhenThenOtherwiseEvaluation:
             .with_columns(
                 when(col("a") > 0).then(col("b")).otherwise(0).alias("result")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["result"] = [10, 0, 30, 0, 0]
@@ -126,7 +126,7 @@ class TestWhenThenOtherwiseEvaluation:
             .with_columns(
                 when(col("a") > 0).then(100).otherwise(col("b")).alias("result")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["result"] = [100, 20, 100, 40, 50]
@@ -143,7 +143,7 @@ class TestWhenThenOtherwiseEvaluation:
                 .otherwise("zero")
                 .alias("sign")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["sign"] = ["positive", "negative", "positive", "negative", "zero"]
@@ -163,7 +163,7 @@ class TestWhenThenOtherwiseEvaluation:
                 .otherwise("F")
                 .alias("grade")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["grade"] = ["A", "B", "C", "F", "B"]
@@ -178,7 +178,7 @@ class TestWhenThenOtherwiseEvaluation:
                 .otherwise(col("a"))
                 .alias("doubled_positive")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["doubled_positive"] = [2, -2, 6, -4, 0]
@@ -190,7 +190,7 @@ class TestWhenThenOtherwiseEvaluation:
             sample_df.lazy()
             .with_columns(when(col("a") > 0).then(1).otherwise(0).alias("flag"))
             .filter(col("flag") == 1)
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df[sample_df["a"] > 0].copy().reset_index(drop=True)
         expected["flag"] = 1
@@ -249,7 +249,7 @@ class TestWhenThenOtherwiseEdgeCases:
         result = (
             df.lazy()
             .with_columns(when(col("a") > 0).then(1).otherwise(0).alias("flag"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         # For empty DataFrames, verify structure is correct
         # (dtype may vary for empty series depending on pandas version)
@@ -264,7 +264,7 @@ class TestWhenThenOtherwiseEdgeCases:
             .with_columns(
                 when(col("a") > 0).then("positive").otherwise("negative").alias("sign")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["sign"] = ["positive"] * 5
@@ -277,7 +277,7 @@ class TestWhenThenOtherwiseEdgeCases:
             .with_columns(
                 when(col("a") > 0).then("positive").otherwise("negative").alias("sign")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["sign"] = ["negative"] * 5
@@ -293,7 +293,7 @@ class TestWhenThenOtherwiseEdgeCases:
                 .otherwise(-1)
                 .alias("filled")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["filled"] = [1.0, -1.0, 3.0, -1.0, 5.0]
@@ -306,7 +306,7 @@ class TestWhenThenOtherwiseEdgeCases:
             .with_columns(
                 when(col("a") > 0).then(True).otherwise(False).alias("is_positive")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["is_positive"] = [True, False, True, False, False]
@@ -418,7 +418,7 @@ class TestWhenNullCondition:
         cond = pd.array([True, False, pd.NA], dtype="boolean")
         df = pd.DataFrame({"c": cond})
         q = df.lazy(when(col("c")).then(1).otherwise(0).alias("r"))
-        assert q.collect()["r"].tolist() == [1, 0, 0]
+        assert q.collect(use_physical_planner=False)["r"].tolist() == [1, 0, 0]
         # Physical path must not raise "boolean value of NA is ambiguous" and
         # must agree (null condition -> otherwise branch).
         assert q.collect(use_physical_planner=True)["r"].tolist() == [1, 0, 0]

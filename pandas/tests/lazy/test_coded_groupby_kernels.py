@@ -421,7 +421,7 @@ def test_all_arrow_text_key_group_by_on_codes(monkeypatch, dtype, filtered, aggs
         # q29's shapes; others (an Arrow number's sum, first, last) may be
         # declined, and acero answers
         assert coded == [True]
-    tm.assert_frame_equal(got, q.collect())
+    tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
 
 
 @pytest.mark.parametrize(
@@ -458,4 +458,4 @@ def test_sum_of_arrow_numbers_beside_numpy(dtype, with_missing, beside):
         aggs.append(col("w").min().alias("w"))
     q = df.lazy().group_by("k").agg(*aggs)
     got = q.collect(use_physical_planner=True, strict=True)
-    tm.assert_frame_equal(got, q.collect())
+    tm.assert_frame_equal(got, q.collect(use_physical_planner=False))

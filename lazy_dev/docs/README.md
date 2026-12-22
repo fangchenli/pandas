@@ -21,7 +21,7 @@ result = (
 
 # From files (Parquet/CSV, with predicate + projection pushdown)
 ldf = scan("data/*.parquet").filter(col("value") > 100).select("id", "value")
-result = ldf.collect(use_physical_planner=True)
+result = ldf.collect()
 
 # Inspect what will run
 print(ldf.explain())  # logical plan (text | tree | json)

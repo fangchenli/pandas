@@ -127,7 +127,9 @@ def test_files_are_removed_with_the_last_reference(path, tmp_path):
         assert isinstance(kept, Kept)
         query = _source(kept).group_by("s").agg(col("x").max().alias("m"))
         expected = kept.frame().lazy().group_by("s").agg(col("x").max().alias("m"))
-        tm.assert_frame_equal(query.collect(workers=workers), expected.collect())
+        tm.assert_frame_equal(
+            query.collect(workers=workers), expected.collect(use_physical_planner=False)
+        )
         assert all(Path(name).exists() for name in kept.names)
         del query, kept, expected
         workers.last_plan = None

@@ -1027,10 +1027,8 @@ class TestCollectSpillConfigAPI:
 
         config = SpillConfig(enabled=True)
 
-        with pytest.raises(
-            ValueError, match="spill_config requires use_physical_planner=True"
-        ):
-            ldf.collect(spill_config=config)
+        with pytest.raises(ValueError, match="spill_config needs the physical planner"):
+            ldf.collect(spill_config=config, use_physical_planner=False)
 
     def test_spill_config_with_physical_planner(self):
         """Test that spill_config works with use_physical_planner=True."""

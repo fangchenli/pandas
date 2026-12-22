@@ -23,8 +23,8 @@ from pandas.lazy.optimize.passes import AggregatePushdown
 from pandas.lazy.physical import fused
 
 MODES = [
-    {},
-    {"optimize": False},
+    {"use_physical_planner": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True},
     {"use_physical_planner": True, "optimize": False},
 ]
@@ -47,7 +47,7 @@ def _frame(n=6):
 
 
 def _check(build, mode):
-    expected = build().collect(optimize=False)
+    expected = build().collect(optimize=False, use_physical_planner=False)
     result = build().collect(**mode)
     tm.assert_frame_equal(
         result.reset_index(drop=True), expected.reset_index(drop=True)
@@ -115,7 +115,7 @@ def test_constant_filter_from_parquet(tmp_path, mode):
     d.to_parquet(path)
     for case in ("substituted_false", "substituted_true", "constant_and_column_true"):
         build = CONSTANT_FILTERS[case]
-        expected = build(d.lazy()).collect(optimize=False)
+        expected = build(d.lazy()).collect(optimize=False, use_physical_planner=False)
         result = build(lz.scan(str(path))).collect(**mode)
         tm.assert_frame_equal(
             result.reset_index(drop=True), expected.reset_index(drop=True)

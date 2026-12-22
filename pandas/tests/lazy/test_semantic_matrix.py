@@ -141,7 +141,7 @@ def _run(lazy_query, storage: str, mode: str) -> pd.DataFrame:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         if mode == "eager_collect":
-            return q.collect()
+            return q.collect(use_physical_planner=False)
         if mode == "unoptimized":
             return q.collect(use_physical_planner=True, optimize=False)
         with pytest.MonkeyPatch.context() as mp, contextlib.ExitStack() as stack:

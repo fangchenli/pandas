@@ -21,7 +21,7 @@ from pandas.lazy.plan import (
 )
 
 MODES = [
-    {},
+    {"use_physical_planner": False},
     {"use_physical_planner": True},
 ]
 
@@ -113,7 +113,7 @@ CASES = {
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_same_result(case, how, mode):
     query = CASES[case](how)
-    expected = query.collect(optimize=False)
+    expected = query.collect(optimize=False, use_physical_planner=False)
     result = query.collect(**mode)
     if how in ("right", "outer") or case == "then_group":
         sort = list(expected.columns)
@@ -174,7 +174,8 @@ def test_a_dropped_name_on_the_other_side_stays():
     lifted = ProjectAboveJoin().optimize(query._plan)
     assert _has_project_between_joins(lifted)
     tm.assert_frame_equal(
-        query.collect(use_physical_planner=True), query.collect(optimize=False)
+        query.collect(use_physical_planner=True),
+        query.collect(optimize=False, use_physical_planner=False),
     )
 
 
@@ -193,7 +194,8 @@ def test_semi_join_is_left_alone():
     lifted = ProjectAboveJoin().optimize(query._plan)
     assert _has_project_between_joins(lifted)
     tm.assert_frame_equal(
-        query.collect(use_physical_planner=True), query.collect(optimize=False)
+        query.collect(use_physical_planner=True),
+        query.collect(optimize=False, use_physical_planner=False),
     )
 
 
@@ -240,7 +242,9 @@ SORT_CASES = {
 @pytest.mark.parametrize("case", sorted(SORT_CASES))
 def test_sort_removal_keeps_the_result(case, how, mode):
     query = SORT_CASES[case](how)
-    tm.assert_frame_equal(query.collect(**mode), query.collect(optimize=False))
+    tm.assert_frame_equal(
+        query.collect(**mode), query.collect(optimize=False, use_physical_planner=False)
+    )
 
 
 @pytest.mark.parametrize(
@@ -293,4 +297,6 @@ def test_stacked_selection_merged_after_lift(mode):
         return any(stacked(c) for c in node.children())
 
     assert not stacked(plan)
-    tm.assert_frame_equal(query.collect(**mode), query.collect(optimize=False))
+    tm.assert_frame_equal(
+        query.collect(**mode), query.collect(optimize=False, use_physical_planner=False)
+    )

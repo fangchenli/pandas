@@ -272,11 +272,11 @@ def test_collect(workers, tables):
     fact, _ = tables
     query = fact.group_by("k").agg(col("id").sum().alias("s"))
     result = query.collect(workers=workers)
-    tm.assert_frame_equal(result, query.collect())
+    tm.assert_frame_equal(result, query.collect(use_physical_planner=False))
     assert workers.stage_runs
     # a function without a name cannot be sent to the machines
     largest = col("x").rolling_apply(3, lambda values: values.max())
     query = fact.select("id", largest.alias("m"))
     with tm.assert_produces_warning(LazyFallbackWarning, match="cannot be sent"):
         result = query.collect(workers=workers)
-    tm.assert_frame_equal(result, query.collect())
+    tm.assert_frame_equal(result, query.collect(use_physical_planner=False))

@@ -1479,7 +1479,7 @@ class LazyDataFrame:
         optimize: bool = True,
         strict: bool = False,
         engine: Literal["auto", "arrow", "numpy"] = "auto",
-        use_physical_planner: bool = False,
+        use_physical_planner: bool | None = None,
         streaming: bool = False,
         batch_size: int = 65536,
         preserve_index: bool = False,
@@ -1500,21 +1500,24 @@ class LazyDataFrame:
             for its inputs' storage (an eager pandas fallback: otherwise
             recorded, and a ``LazyFallbackWarning`` when the option
             ``compute.lazy.fallback_warnings`` is on) or a column would
-            change between NumPy and Arrow. Applies to the physical
-            planner; the default collect is eager pandas throughout.
+            change between NumPy and Arrow. With use_physical_planner=False
+            everything is eager pandas, so nothing raises.
         engine : {"auto", "arrow", "numpy"}, default "auto"
             Preferred execution engine. "auto" selects based on data types
             and operation support.
-        use_physical_planner : bool, default False
-            If True, use the physical planner for execution. The physical
-            planner converts the logical plan to a physical plan with
-            concrete execution strategies (algorithm selection, backend
-            choice). If False, use direct eager evaluation with pandas
-            native operations.
+        use_physical_planner : bool or None, default None
+            The physical planner (None or True, the default) converts the
+            logical plan to a physical plan with concrete execution
+            strategies (algorithm selection, backend choice) and runs it on
+            the lazy engine's kernels, handing an operation without a kernel
+            to eager pandas (recorded; see ``strict``). False evaluates the
+            plan node by node with eager pandas calls (the reference the
+            engine is tested against); it cannot stream, spill or relax the
+            row order, and reads files through the physical planner anyway.
         streaming : bool, default False
             If True, return an iterator of DataFrames (one per batch).
             This enables memory-efficient processing of large datasets.
-            Requires use_physical_planner=True.
+            Not with use_physical_planner=False.
 
             Streaming execution is useful for:
             - Processing data larger than available RAM
@@ -1538,13 +1541,13 @@ class LazyDataFrame:
             order — only the terminal output order is relaxed. A sort or
             top-k that ends the query may then also place rows with equal
             keys in any order (a top-k may keep any of the rows that tie at
-            its cut-off). Requires use_physical_planner=True; ignored when
+            its cut-off). Not with use_physical_planner=False; ignored when
             preserve_index=True.
         spill_config : SpillConfig or None, default None
             Configuration for disk spilling when memory pressure is detected.
             When enabled, intermediate results from memory-intensive operations
             (sort, join, groupby) can be spilled to disk. This allows processing
-            datasets larger than available RAM. Requires use_physical_planner=True.
+            datasets larger than available RAM. Not with use_physical_planner=False.
 
             Example::
 
@@ -1556,10 +1559,7 @@ class LazyDataFrame:
                     operator_budget_mb=512,  # Per-operator budget
                     spill_dir="/tmp/spill",  # Optional custom directory
                 )
-                result = ldf.collect(
-                    use_physical_planner=True,
-                    spill_config=config,
-                )
+                result = ldf.collect(spill_config=config)
 
         workers : LocalWorkers or RayWorkers, optional
             Run the query on several processes of this machine, or on a Ray
@@ -1587,22 +1587,22 @@ class LazyDataFrame:
             If strict=True and an eager fallback or a data conversion
             was required.
         ValueError
-            If streaming=True but use_physical_planner=False.
-            If spill_config is provided but use_physical_planner=False.
+            If streaming=True, spill_config or order="relaxed" is given with
+            use_physical_planner=False.
             If workers is combined with an option it does not support.
 
         Examples
         --------
         >>> result = ldf.collect()
         >>> result = ldf.collect(optimize=False)  # Skip optimization
-        >>> result = ldf.collect(use_physical_planner=True)  # Use physical planner
+        >>> result = ldf.collect(use_physical_planner=False)  # Eager pandas calls
 
         >>> # Streaming execution for large datasets
-        >>> for batch_df in ldf.collect(streaming=True, use_physical_planner=True):
+        >>> for batch_df in ldf.collect(streaming=True):
         ...     process(batch_df)
 
         >>> # Early termination with head()
-        >>> result = ldf.head(100).collect(use_physical_planner=True)
+        >>> result = ldf.head(100).collect()
 
         >>> # Preserve original index
         >>> result = ldf.collect(preserve_index=True)
@@ -1610,7 +1610,7 @@ class LazyDataFrame:
         >>> # Out-of-core processing with disk spilling
         >>> from pandas.lazy.backends.spill import SpillConfig
         >>> config = SpillConfig(enabled=True, threshold_mb=2048)
-        >>> result = ldf.collect(use_physical_planner=True, spill_config=config)
+        >>> result = ldf.collect(spill_config=config)
 
         >>> # On four processes, which can run any number of queries
         >>> from pandas.lazy.distributed import LocalWorkers
@@ -1627,19 +1627,21 @@ class LazyDataFrame:
             if names := [name for name, given in refused.items() if given]:
                 raise ValueError(f"workers cannot be combined with {', '.join(names)}")
             use_physical_planner = True
+        if use_physical_planner is None:
+            use_physical_planner = True
 
         # Validate spill_config requires physical planner
         if spill_config is not None and not use_physical_planner:
-            raise ValueError("spill_config requires use_physical_planner=True")
+            raise ValueError("spill_config needs the physical planner")
 
         if order not in ("stable", "relaxed"):
             raise ValueError(f"order must be 'stable' or 'relaxed', got {order!r}")
         if order == "relaxed" and not use_physical_planner:
-            raise ValueError('order="relaxed" requires use_physical_planner=True')
+            raise ValueError('order="relaxed" needs the physical planner')
 
         if streaming:
             if not use_physical_planner:
-                raise ValueError("streaming=True requires use_physical_planner=True")
+                raise ValueError("streaming=True needs the physical planner")
             return self._collect_streaming(
                 optimize=optimize,
                 strict=strict,

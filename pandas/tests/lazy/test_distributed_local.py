@@ -93,7 +93,7 @@ def test_rows_in_memory(workers):
     df = pd.DataFrame({"k": [2, 1, 2], "s": ["x", None, "y"]})
     query = df.lazy().group_by("k").agg(col("s").count().alias("n"))
     plan = plan_distributed(query._get_optimized_plan())
-    tm.assert_frame_equal(workers.run(plan), query.collect())
+    tm.assert_frame_equal(workers.run(plan), query.collect(use_physical_planner=False))
 
 
 def test_an_error_reaches_the_caller_and_the_workers_go_on(workers, tables, tmp_path):

@@ -185,7 +185,11 @@ class TestPipelineExecutorEquivalence:
         ldf = (
             df.lazy().filter(col("v") > 0).group_by("g").agg(col("v").sum().alias("s"))
         )
-        eager = ldf.collect().sort_values("g").reset_index(drop=True)
+        eager = (
+            ldf.collect(use_physical_planner=False)
+            .sort_values("g")
+            .reset_index(drop=True)
+        )
         physical = (
             ldf.collect(use_physical_planner=True)
             .sort_values("g")
@@ -265,7 +269,11 @@ class TestDecisionLayer:
             .sort_values("g")
             .reset_index(drop=True)
         )
-        eager = ldf.collect().sort_values("g").reset_index(drop=True)
+        eager = (
+            ldf.collect(use_physical_planner=False)
+            .sort_values("g")
+            .reset_index(drop=True)
+        )
         assert np.allclose(
             physical["s"].to_numpy(dtype="float64"),
             eager["s"].to_numpy(dtype="float64"),
@@ -284,7 +292,8 @@ class TestDecisionLayer:
         ldf = df.lazy().filter((col("s") != "b") & (col("f") > 0))
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(
-            physical.reset_index(drop=True), ldf.collect().reset_index(drop=True)
+            physical.reset_index(drop=True),
+            ldf.collect(use_physical_planner=False).reset_index(drop=True),
         )
 
     def test_join_build_side_annotated_from_estimates(self):
@@ -418,7 +427,7 @@ class TestMorselParallelism:
         # and the executed result still matches eager (dtype check relaxed: the
         # physical/eager string na_value nuance is orthogonal to routing)
         result = ldf.collect(use_physical_planner=True)
-        expected = ldf.collect()
+        expected = ldf.collect(use_physical_planner=False)
         tm.assert_frame_equal(
             result.sort_values("id").reset_index(drop=True),
             expected.sort_values("id").reset_index(drop=True),
@@ -628,7 +637,11 @@ class TestDirectAddressGroupBy:
             .sort_values("k")
             .reset_index(drop=True)
         )
-        eager = ldf.collect().sort_values("k").reset_index(drop=True)
+        eager = (
+            ldf.collect(use_physical_planner=False)
+            .sort_values("k")
+            .reset_index(drop=True)
+        )
         assert list(physical["k"]) == list(eager["k"])
         assert np.allclose(
             physical["s"].to_numpy(dtype="float64"),
@@ -1067,8 +1080,8 @@ class TestOrderRelaxedCollect:
     def test_relaxed_requires_physical_planner(self):
         left, right = self._frames()
         q = left.lazy().join(right.lazy(), on="k", how="inner")
-        with pytest.raises(ValueError, match="requires use_physical_planner"):
-            q.collect(order="relaxed")
+        with pytest.raises(ValueError, match="needs the physical planner"):
+            q.collect(order="relaxed", use_physical_planner=False)
 
     def test_invalid_order_value_raises(self):
         left, right = self._frames()

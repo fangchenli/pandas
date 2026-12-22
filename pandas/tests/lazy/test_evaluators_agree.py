@@ -27,7 +27,7 @@ pa = pytest.importorskip("pyarrow")
 pytestmark = pytest.mark.filterwarnings("ignore")
 
 MODES = {
-    "default": {},
+    "default": {"use_physical_planner": False},
     "physical": {"use_physical_planner": True},
     "unoptimized": {"use_physical_planner": True, "optimize": False},
 }
@@ -272,8 +272,14 @@ class TestAggregates:
         # one (the width may differ: a whole int8 sum is 64 bits wide)
         df = _frame(storage)
         expr = getattr(col(column), func)().alias("o")
-        whole = _outcome(lambda: df.lazy().select(expr).collect())
-        grouped = _outcome(lambda: df.lazy().group_by("g").agg(expr).collect())
+        whole = _outcome(
+            lambda: df.lazy().select(expr).collect(use_physical_planner=False)
+        )
+        grouped = _outcome(
+            lambda: (
+                df.lazy().group_by("g").agg(expr).collect(use_physical_planner=False)
+            )
+        )
         if isinstance(whole, Exception) or isinstance(grouped, Exception):
             return
         assert _storage(whole["o"].dtype) == _storage(grouped["o"].dtype)

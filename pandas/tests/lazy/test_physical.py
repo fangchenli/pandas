@@ -446,7 +446,7 @@ class TestEndToEndPhysicalExecution:
         )
 
         # Get result via collect()
-        expected = lf.collect()
+        expected = lf.collect(use_physical_planner=False)
 
         # Get result via physical planner
         planner = PhysicalPlanner()
@@ -464,7 +464,7 @@ class TestEndToEndPhysicalExecution:
 
         lf = df1.lazy().join(df2.lazy(), on="id").select("name", "score")
 
-        expected = lf.collect()
+        expected = lf.collect(use_physical_planner=False)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -477,7 +477,7 @@ class TestEndToEndPhysicalExecution:
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
         lf = df.lazy().filter(col("a") > 1).filter(col("b") < 50)
 
-        expected = lf.collect()
+        expected = lf.collect(use_physical_planner=False)
 
         planner = PhysicalPlanner()
         physical = planner.plan(lf._plan)
@@ -798,7 +798,11 @@ class TestParallelExecutionPaths:
             (["g", "f"], [True, False]),
             (["u", "g", "f"], [False, True, False]),
         ]:
-            eager = df.lazy().sort(*keys, descending=desc).collect()
+            eager = (
+                df.lazy()
+                .sort(*keys, descending=desc)
+                .collect(use_physical_planner=False)
+            )
             physical_res = (
                 df.lazy()
                 .sort(*keys, descending=desc)
@@ -837,7 +841,11 @@ class TestParallelExecutionPaths:
             (["snull", "v"], [True, False]),
             (["i", "s", "v"], [False, True, False]),
         ]:
-            eager = df.lazy().sort(*keys, descending=desc).collect()
+            eager = (
+                df.lazy()
+                .sort(*keys, descending=desc)
+                .collect(use_physical_planner=False)
+            )
             physical_res = (
                 df.lazy()
                 .sort(*keys, descending=desc)
@@ -893,7 +901,7 @@ class TestParallelExecutionPaths:
         )
 
         ldf = df.lazy().sort("k", descending=descending)
-        eager = ldf.collect()
+        eager = ldf.collect(use_physical_planner=False)
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, physical, check_dtype=False)
         # Stability: tied rows keep original (ascending payload) order
@@ -917,7 +925,7 @@ class TestParallelExecutionPaths:
         )
 
         ldf = df.lazy().sort("k1", "k2")
-        eager = ldf.collect()
+        eager = ldf.collect(use_physical_planner=False)
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, physical, check_dtype=False)
 
@@ -1029,7 +1037,7 @@ class TestParallelExecutionPaths:
             .with_columns((col("v1") / col("total")).alias("score"))
         )
 
-        eager = ldf.collect()
+        eager = ldf.collect(use_physical_planner=False)
         physical = ldf.collect(use_physical_planner=True)
         assert len(eager) > 0  # non-trivial result
         tm.assert_frame_equal(eager, physical, check_dtype=False)
@@ -1207,7 +1215,7 @@ class TestParallelExecutionPaths:
             }
         )
         ldf = df.lazy().filter(col("value1") > 0).select("id", "group", "value1")
-        eager = ldf.collect()
+        eager = ldf.collect(use_physical_planner=False)
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, physical, check_dtype=False)
 
@@ -1225,7 +1233,7 @@ class TestParallelExecutionPaths:
             }
         )
         ldf = df.lazy().filter(col("a") > 0).select((col("value2") * 2).alias("d"))
-        eager = ldf.collect()
+        eager = ldf.collect(use_physical_planner=False)
         physical = ldf.collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, physical, check_dtype=False)
 
@@ -1264,7 +1272,7 @@ class TestOutputDtypeContract:
     )
     def test_physical_dtypes_match_eager(self, build):
         ldf = build(self._frame())
-        eager = ldf.collect()
+        eager = ldf.collect(use_physical_planner=False)
         physical = ldf.collect(use_physical_planner=True)
         assert {c: str(physical[c].dtype) for c in physical.columns} == {
             c: str(eager[c].dtype) for c in eager.columns
@@ -1752,12 +1760,14 @@ class TestDuplicateOutputNames:
     def test_duplicate_alias_raises(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [10, 20, 30]})
         with pytest.raises(ValueError, match="[Dd]uplicate output column"):
-            df.lazy(col("a").alias("x"), col("b").alias("x")).collect()
+            df.lazy(col("a").alias("x"), col("b").alias("x")).collect(
+                use_physical_planner=False
+            )
 
     def test_rename_collision_raises(self):
         df = pd.DataFrame({"a": [1, 2, 3], "b": [10, 20, 30]})
         with pytest.raises(ValueError, match="[Dd]uplicate output column"):
-            df.lazy().rename({"a": "x", "b": "x"}).collect()
+            df.lazy().rename({"a": "x", "b": "x"}).collect(use_physical_planner=False)
 
 
 class TestCodedGroupByMinMax:

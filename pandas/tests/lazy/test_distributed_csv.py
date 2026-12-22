@@ -328,7 +328,7 @@ def test_worker_processes(tmp_path, table):
         for q in (query, query.group_by("k").agg(col("late").sum().alias("s"))):
             with tm.assert_produces_warning(None):
                 result = q.collect(workers=workers)
-            tm.assert_frame_equal(result, q.collect())
+            tm.assert_frame_equal(result, q.collect(use_physical_planner=False))
         rows = [run.rows for run in workers.stage_runs if run.stage == 1]
         assert len(rows) == 2 and all(rows), workers.stage_runs
 

@@ -189,7 +189,7 @@ class TestFilterFusion:
         assert not isinstance(optimized_plan.input, Filter)
 
         # Verify result is correct
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [2, 3, 4]})
         tm.assert_frame_equal(result, expected)
 
@@ -197,7 +197,7 @@ class TestFilterFusion:
         df = pd.DataFrame({"a": range(10)})
         ldf = df.lazy().filter(col("a") > 1).filter(col("a") < 8).filter(col("a") != 5)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [2, 3, 4, 6, 7]})
         tm.assert_frame_equal(result, expected)
 
@@ -215,7 +215,7 @@ class TestPredicatePushdown:
         assert isinstance(optimized_plan, Project)
 
         # Verify result is correct
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [2, 3], "b": [5, 6]})
         tm.assert_frame_equal(result, expected)
 
@@ -223,7 +223,7 @@ class TestPredicatePushdown:
         df = pd.DataFrame({"original": [1, 2, 3, 4, 5]})
         ldf = df.lazy(col("original").alias("renamed")).filter(col("renamed") > 2)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"renamed": [3, 4, 5]})
         tm.assert_frame_equal(result, expected)
 
@@ -232,7 +232,7 @@ class TestPredicatePushdown:
         ldf = df.lazy("x", (col("x") * 2).alias("doubled")).filter(col("doubled") > 4)
 
         # Filter on "doubled" cannot be pushed because it's computed
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"x": [3, 4, 5], "doubled": [6, 8, 10]})
         tm.assert_frame_equal(result, expected)
 
@@ -245,7 +245,7 @@ class TestPredicatePushdown:
             .filter(col("total") > 2)
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # A: 1+2=3, B: 3 - both > 2
         assert len(result) == 2
 
@@ -253,7 +253,7 @@ class TestPredicatePushdown:
         df = pd.DataFrame({"a": [3, 1, 2, 5, 4]})
         ldf = df.lazy().sort("a").filter(col("a") > 2)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [3, 4, 5]})
         tm.assert_frame_equal(result, expected)
 
@@ -263,7 +263,7 @@ class TestPredicatePushdown:
 
         # Filter should NOT be pushed below limit
         # First 3 rows are [5, 1, 4], then filter keeps [5, 4]
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 2
         assert set(result["a"]) == {5, 4}
 
@@ -276,7 +276,7 @@ class TestProjectionPruning:
         ldf = df.lazy("a", "b", "c").select("a")
 
         # After optimization, intermediate Project should only keep "a"
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2]})
         tm.assert_frame_equal(result, expected)
 
@@ -285,7 +285,7 @@ class TestProjectionPruning:
         ldf = df.lazy("a", "b").filter(col("b") > 4).select("a")
 
         # "b" needed for filter even though not in output
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -293,7 +293,7 @@ class TestProjectionPruning:
         df = pd.DataFrame({"a": [3, 1, 2], "b": [30, 10, 20]})
         ldf = df.lazy("a", "b").sort("b").select("a")
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -305,7 +305,7 @@ class TestLimitPushdown:
         df = pd.DataFrame({"a": range(10), "b": range(10, 20)})
         ldf = df.lazy("a", "b").select("a").limit(5)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [0, 1, 2, 3, 4]})
         tm.assert_frame_equal(result, expected)
 
@@ -314,7 +314,7 @@ class TestLimitPushdown:
         ldf = df.lazy().limit(7).limit(5)
 
         # Should take min(7, 5) = 5
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 5
 
     def test_does_not_push_limit_below_filter(self):
@@ -322,7 +322,7 @@ class TestLimitPushdown:
         ldf = df.lazy().filter(col("a") > 5).limit(2)
 
         # Filter first (keep 6,7,8,9), then limit to 2
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 2
         assert list(result["a"]) == [6, 7]
 
@@ -331,7 +331,7 @@ class TestLimitPushdown:
         ldf = df.lazy().sort("a").limit(3)
 
         # Sort first, then limit
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -343,7 +343,7 @@ class TestOptimizerIntegration:
         df = pd.DataFrame({"a": range(10), "b": range(10)})
         ldf = df.lazy("a", "b").filter(col("a") > 2).filter(col("a") < 7)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [3, 4, 5, 6], "b": [3, 4, 5, 6]})
         tm.assert_frame_equal(result, expected)
 
@@ -365,7 +365,7 @@ class TestOptimizerIntegration:
             .limit(2)
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # A rows: (1,10), (3,30), (5,50) -> value>15: (3,30), (5,50) -> limit 2
         expected = pd.DataFrame({"id": [3, 5], "value": [30, 50]})
         tm.assert_frame_equal(result, expected)
@@ -381,8 +381,8 @@ class TestOptimizerIntegration:
 
         ldf = df.lazy("a", "b").filter(col("a") > 1).select("b").filter(col("b") < 40)
 
-        result_optimized = ldf.collect(optimize=True)
-        result_unoptimized = ldf.collect(optimize=False)
+        result_optimized = ldf.collect(optimize=True, use_physical_planner=False)
+        result_unoptimized = ldf.collect(optimize=False, use_physical_planner=False)
 
         tm.assert_frame_equal(result_optimized, result_unoptimized)
 
@@ -422,7 +422,7 @@ class TestEdgeCaseSelfReferential:
         df = pd.DataFrame({"a": [1, 2, 3]})
         ldf = df.lazy("a", (col("a") + col("a")).alias("doubled"))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3], "doubled": [2, 4, 6]})
         tm.assert_frame_equal(result, expected)
 
@@ -431,7 +431,7 @@ class TestEdgeCaseSelfReferential:
         df = pd.DataFrame({"a": [1, 2, 3]})
         ldf = df.lazy("a", (col("a") * col("a")).alias("squared"))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3], "squared": [1, 4, 9]})
         tm.assert_frame_equal(result, expected)
 
@@ -440,7 +440,7 @@ class TestEdgeCaseSelfReferential:
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
         ldf = df.lazy().filter(col("a") + col("a") > 6)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [4, 5]})
         tm.assert_frame_equal(result, expected)
 
@@ -458,7 +458,7 @@ class TestEdgeCaseEmptyDataFrame:
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
         ldf = df.lazy().filter(col("a") > 0)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
         assert list(result.columns) == ["a"]
 
@@ -467,7 +467,7 @@ class TestEdgeCaseEmptyDataFrame:
         df = pd.DataFrame({"a": [1, 2, 3]})
         ldf = df.lazy().filter(col("a") > 100)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
     def test_empty_df_project(self):
@@ -476,7 +476,7 @@ class TestEdgeCaseEmptyDataFrame:
         )
         ldf = df.lazy("a")
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
         assert list(result.columns) == ["a"]
 
@@ -484,14 +484,14 @@ class TestEdgeCaseEmptyDataFrame:
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
         ldf = df.lazy().sort("a")
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
     def test_empty_df_limit(self):
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
         ldf = df.lazy().limit(10)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
     def test_empty_df_filter_fusion(self):
@@ -499,7 +499,7 @@ class TestEdgeCaseEmptyDataFrame:
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
         ldf = df.lazy().filter(col("a") > 0).filter(col("a") < 10)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
 
@@ -510,7 +510,7 @@ class TestEdgeCaseSingleRow:
         df = pd.DataFrame({"a": [5]})
         ldf = df.lazy().filter(col("a") > 0)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 1
         assert result["a"].iloc[0] == 5
 
@@ -518,35 +518,35 @@ class TestEdgeCaseSingleRow:
         df = pd.DataFrame({"a": [5]})
         ldf = df.lazy().filter(col("a") > 10)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
     def test_single_row_sort(self):
         df = pd.DataFrame({"a": [5], "b": [10]})
         ldf = df.lazy().sort("a")
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 1
 
     def test_single_row_limit_0(self):
         df = pd.DataFrame({"a": [5]})
         ldf = df.lazy().limit(0)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
     def test_single_row_limit_1(self):
         df = pd.DataFrame({"a": [5]})
         ldf = df.lazy().limit(1)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 1
 
     def test_single_row_limit_larger(self):
         df = pd.DataFrame({"a": [5]})
         ldf = df.lazy().limit(100)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 1
 
 
@@ -558,7 +558,7 @@ class TestEdgeCaseNullHandling:
         df = pd.DataFrame({"a": [1, None, 3, None, 5]})
         ldf = df.lazy().filter(col("a") > 2)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # NA comparisons return False, so only 3 and 5 pass
         assert len(result) == 2
         assert list(result["a"].dropna()) == [3.0, 5.0]
@@ -573,7 +573,7 @@ class TestEdgeCaseNullHandling:
         )
         ldf = df.lazy().filter(col("a") > 2)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 3
         assert pd.isna(result["b"].iloc[1])
 
@@ -582,7 +582,7 @@ class TestEdgeCaseNullHandling:
         df = pd.DataFrame({"a": [1, None, 3]})
         ldf = df.lazy("a", (col("a") * 2).alias("doubled"))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 3
         assert pd.isna(result["doubled"].iloc[1])
 
@@ -591,7 +591,7 @@ class TestEdgeCaseNullHandling:
         df = pd.DataFrame({"a": [1, None, 3, None, 5, 6]})
         ldf = df.lazy().filter(col("a") > 1).filter(col("a") < 6)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # Only 3 and 5 pass both conditions (nulls fail both)
         assert len(result) == 2
 
@@ -604,7 +604,7 @@ class TestEdgeCaseStackedProjects:
         df = pd.DataFrame({"a": [1, 2], "b": [3, 4], "c": [5, 6]})
         ldf = df.lazy("a", "b", "c").select("a", "b").select("a")
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2]})
         tm.assert_frame_equal(result, expected)
 
@@ -617,7 +617,7 @@ class TestEdgeCaseStackedProjects:
             .select("z")
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"z": [3, 5, 7]})
         tm.assert_frame_equal(result, expected)
 
@@ -630,7 +630,7 @@ class TestEdgeCaseStackedProjects:
             .select(col("renamed2").alias("final"))
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"final": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -653,7 +653,7 @@ class TestEdgeCaseFilterThroughAggregate:
             .filter(col("total") > 25)
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # A: 30, B: 70 -> B passes (70 > 25), A passes (30 > 25)
         assert len(result) == 2
 
@@ -672,7 +672,7 @@ class TestEdgeCaseFilterThroughAggregate:
             .filter(col("cnt") > 2)
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # A has 3 rows, B has 2 rows -> only A passes
         assert len(result) == 1
         assert result["category"].iloc[0] == "A"
@@ -692,7 +692,7 @@ class TestEdgeCaseFilterThroughAggregate:
             .filter(col("avg") > 50)
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # Only B's average (150) > 50
         assert len(result) == 1
         assert result["category"].iloc[0] == "B"
@@ -706,7 +706,7 @@ class TestEdgeCaseLimitBoundary:
         df = pd.DataFrame({"a": [1, 2, 3]})
         ldf = df.lazy().limit(0)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
     def test_limit_larger_than_data(self):
@@ -714,7 +714,7 @@ class TestEdgeCaseLimitBoundary:
         df = pd.DataFrame({"a": [1, 2, 3]})
         ldf = df.lazy().limit(100)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 3
 
     def test_limit_exact_size(self):
@@ -722,7 +722,7 @@ class TestEdgeCaseLimitBoundary:
         df = pd.DataFrame({"a": [1, 2, 3]})
         ldf = df.lazy().limit(3)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 3
 
     def test_multiple_limits_take_minimum(self):
@@ -730,7 +730,7 @@ class TestEdgeCaseLimitBoundary:
         df = pd.DataFrame({"a": range(10)})
         ldf = df.lazy().limit(5).limit(3).limit(7)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # min(5, 3, 7) = 3
         assert len(result) == 3
 
@@ -748,7 +748,7 @@ class TestEdgeCaseSortStability:
         )
         ldf = df.lazy().sort("key")
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # Within each key, original order should be preserved
         key1_orders = list(result[result["key"] == 1]["order"])
         assert key1_orders == [1, 2, 3]
@@ -758,7 +758,7 @@ class TestEdgeCaseSortStability:
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
         ldf = df.lazy().sort("a")
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
     def test_sort_single_value(self):
@@ -766,7 +766,7 @@ class TestEdgeCaseSortStability:
         df = pd.DataFrame({"a": [5, 5, 5, 5]})
         ldf = df.lazy().sort("a")
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 4
         assert all(result["a"] == 5)
 
@@ -784,7 +784,7 @@ class TestEdgeCasePredicatePushdownComplex:
         )
         ldf = df.lazy("a", "b").filter((col("a") + col("b")) > 25)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # a+b: 11, 22, 33, 44, 55 -> 33, 44, 55 pass
         assert len(result) == 3
 
@@ -795,7 +795,7 @@ class TestEdgeCasePredicatePushdownComplex:
 
         ldf = df.lazy().filter(col("a") > lit(3))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [4, 5]})
         tm.assert_frame_equal(result, expected)
 
@@ -809,7 +809,7 @@ class TestEdgeCasePredicatePushdownComplex:
         )
         ldf = df.lazy().filter((col("a") > 2) & (col("b") > 2))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # a>2 AND b>2: row 3 (a=3, b=3) passes
         assert len(result) == 1
         assert result["a"].iloc[0] == 3
@@ -819,7 +819,7 @@ class TestEdgeCasePredicatePushdownComplex:
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
         ldf = df.lazy().filter(~(col("a") > 3))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -832,7 +832,7 @@ class TestEdgeCaseDistinct:
         df = pd.DataFrame({"a": [1, 1, 1, 1]})
         ldf = df.lazy().distinct()
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 1
 
     def test_distinct_all_unique(self):
@@ -840,7 +840,7 @@ class TestEdgeCaseDistinct:
         df = pd.DataFrame({"a": [1, 2, 3, 4]})
         ldf = df.lazy().distinct()
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 4
 
     def test_distinct_empty(self):
@@ -848,7 +848,7 @@ class TestEdgeCaseDistinct:
         df = pd.DataFrame({"a": pd.Series([], dtype="int64")})
         ldf = df.lazy().distinct()
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
     def test_distinct_with_nulls(self):
@@ -856,7 +856,7 @@ class TestEdgeCaseDistinct:
         df = pd.DataFrame({"a": [1, None, 2, None, 3]})
         ldf = df.lazy().distinct()
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # 1, None, 2, 3 -> 4 unique values
         assert len(result) == 4
 
@@ -882,8 +882,8 @@ class TestEdgeCaseOptimizationCorrectness:
             .limit(5)
         )
 
-        result_opt = ldf.collect(optimize=True)
-        result_no_opt = ldf.collect(optimize=False)
+        result_opt = ldf.collect(optimize=True, use_physical_planner=False)
+        result_no_opt = ldf.collect(optimize=False, use_physical_planner=False)
 
         tm.assert_frame_equal(result_opt, result_no_opt)
 
@@ -897,8 +897,8 @@ class TestEdgeCaseOptimizationCorrectness:
         # Equivalent single filter
         ldf2 = df.lazy().filter((col("a") > 5) & (col("a") < 15))
 
-        result1 = ldf1.collect()
-        result2 = ldf2.collect()
+        result1 = ldf1.collect(use_physical_planner=False)
+        result2 = ldf2.collect(use_physical_planner=False)
 
         tm.assert_frame_equal(result1, result2)
 
@@ -909,7 +909,7 @@ class TestEdgeCaseOptimizationCorrectness:
         # Chain that allows limit pushdown
         ldf = df.lazy("a", "b").select("a").limit(3)
 
-        result = ldf.collect(optimize=True)
+        result = ldf.collect(optimize=True, use_physical_planner=False)
         expected = pd.DataFrame({"a": [0, 1, 2]})
 
         tm.assert_frame_equal(result, expected)
@@ -935,7 +935,7 @@ class TestConstantFolding:
         ConstantFolding().optimize(ldf._plan)
 
         # Execute and verify result is correct
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
         tm.assert_frame_equal(result, expected)
 
@@ -946,7 +946,7 @@ class TestConstantFolding:
         df = pd.DataFrame({"a": [1, 2, 3]})
         ldf = df.lazy("a", (col("a") * (lit(3) * lit(4))).alias("b"))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3], "b": [12, 24, 36]})
         tm.assert_frame_equal(result, expected)
 
@@ -958,7 +958,7 @@ class TestConstantFolding:
         # Filter using constant comparison
         ldf = df.lazy().filter((col("a") > 0) & (lit(5) > lit(3)))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -970,7 +970,7 @@ class TestConstantFolding:
         # Filter with constant False (should filter all)
         ldf = df.lazy().filter((col("a") > 0) & (lit(True) & lit(False)))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # All rows should be filtered because the constant is False
         # But since it's AND with col("a") > 0, the filter may not work as intended
         # Let's verify the expression itself
@@ -984,7 +984,7 @@ class TestConstantFolding:
         # String concatenation
         ldf = df.lazy("a", (lit("hello") + lit(" world")).alias("greeting"))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert list(result["greeting"]) == ["hello world"] * 3
 
     def test_fold_nested_arithmetic(self):
@@ -995,7 +995,7 @@ class TestConstantFolding:
         # ((1 + 2) * 3) = 9
         ldf = df.lazy("a", (col("a") + ((lit(1) + lit(2)) * lit(3))).alias("b"))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [10, 20, 30], "b": [19, 29, 39]})
         tm.assert_frame_equal(result, expected)
 
@@ -1006,7 +1006,7 @@ class TestConstantFolding:
         df = pd.DataFrame({"a": [1, 2, 3]})
         ldf = df.lazy("a", (col("a") + (lit(10) / lit(2))).alias("b"))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3], "b": [6.0, 7.0, 8.0]})
         tm.assert_frame_equal(result, expected)
 
@@ -1027,7 +1027,7 @@ class TestConstantFolding:
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
         ldf = df.lazy("a", (col("a") + col("b")).alias("sum"))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3], "sum": [5, 7, 9]})
         tm.assert_frame_equal(result, expected)
 
@@ -1085,7 +1085,7 @@ class TestSortLimitToTopK:
         df = pd.DataFrame({"a": [5, 1, 3, 2, 4]})
         ldf = df.lazy().sort("a").limit(3)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -1094,7 +1094,7 @@ class TestSortLimitToTopK:
         df = pd.DataFrame({"a": [5, 1, 3, 2, 4]})
         ldf = df.lazy().sort("a", descending=True).limit(3)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [5, 4, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -1108,7 +1108,7 @@ class TestSortLimitToTopK:
         )
         ldf = df.lazy().sort("a").limit(3)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3], "b": ["a", "b", "c"]})
         tm.assert_frame_equal(result, expected)
 
@@ -1143,7 +1143,7 @@ class TestSortLimitToTopK:
         df = pd.DataFrame({"a": [5, 1, 3, 2, 4]})
         ldf = df.lazy().sort("a").limit(0)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 0
 
     def test_topk_k_larger_than_data(self):
@@ -1151,7 +1151,7 @@ class TestSortLimitToTopK:
         df = pd.DataFrame({"a": [3, 1, 2]})
         ldf = df.lazy().sort("a").limit(100)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -1165,7 +1165,7 @@ class TestSortLimitToTopK:
         )
         ldf = df.lazy().sort("category", "value").limit(3)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # Sorted by category then value: A,1 -> A,2 -> A,3 -> B,1 -> B,2
         expected = pd.DataFrame(
             {
@@ -1202,7 +1202,7 @@ class TestSortLimitToTopK:
         assert _has_topk(optimized)
         # And the result is still correct in both engines.
         tm.assert_frame_equal(
-            ldf.collect().reset_index(drop=True),
+            ldf.collect(use_physical_planner=False).reset_index(drop=True),
             ldf.collect(use_physical_planner=True).reset_index(drop=True),
             check_dtype=False,
         )
@@ -1279,7 +1279,7 @@ class TestCommonSubexpressionElimination:
         assert isinstance(optimized_plan, Project)
 
         # Result should still be correct
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert list(result["doubled1"]) == [2, 4, 6]
         assert list(result["doubled2"]) == [2, 4, 6]
 
@@ -1301,7 +1301,7 @@ class TestCommonSubexpressionElimination:
         assert len(optimized_plan.exprs) == len(original_plan.exprs)
 
         # Result should be correct
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert list(result["times2"]) == [2, 4, 6]
         assert list(result["times3"]) == [3, 6, 9]
 
@@ -1344,7 +1344,7 @@ class TestCommonSubexpressionElimination:
         # No CSE temp columns should be added
         assert len(optimized_plan.exprs) == len(original_plan.exprs)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert list(result["a"]) == [1, 2, 3]
         assert list(result["a_copy"]) == [1, 2, 3]
 
@@ -1358,7 +1358,7 @@ class TestCommonSubexpressionElimination:
             (col("a") + 5).alias("z"),
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert list(result["x"]) == [15, 25, 35]
         assert list(result["y"]) == [15, 25, 35]
         assert list(result["z"]) == [15, 25, 35]
@@ -1373,7 +1373,7 @@ class TestCommonSubexpressionElimination:
             ((col("a") * 2) + 1).alias("expr2"),
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # a * 2 + 1 = [3, 5, 7]
         assert list(result["expr1"]) == [3, 5, 7]
         assert list(result["expr2"]) == [3, 5, 7]
@@ -1388,8 +1388,8 @@ class TestCommonSubexpressionElimination:
         )
 
         # Results with and without optimization
-        result_opt = ldf.collect(optimize=True)
-        result_no_opt = ldf.collect(optimize=False)
+        result_opt = ldf.collect(optimize=True, use_physical_planner=False)
+        result_no_opt = ldf.collect(optimize=False, use_physical_planner=False)
 
         tm.assert_frame_equal(
             result_opt[["a", "squared1", "squared2"]],
@@ -1414,7 +1414,7 @@ class TestCommonSubexpressionElimination:
         optimized_plan = cse.optimize(original_plan)
 
         # Result should have exactly the columns we asked for, no __cse_*
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert list(result.columns) == ["a", "doubled1", "doubled2"]
         assert "__cse_0" not in result.columns
 
@@ -1499,7 +1499,7 @@ class TestDeadCodeElimination:
         # Filter should remain
         assert isinstance(optimized, Filter)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [3, 4, 5]})
         tm.assert_frame_equal(result, expected)
 
@@ -1532,7 +1532,7 @@ class TestDeadCodeElimination:
         # Project should remain
         assert isinstance(optimized, Project)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -1547,7 +1547,7 @@ class TestDeadCodeElimination:
         # Project should remain (has computation)
         assert isinstance(optimized, Project)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert list(result["doubled"]) == [2, 4, 6]
 
     def test_dce_removes_empty_sort(self):
@@ -1577,7 +1577,7 @@ class TestDeadCodeElimination:
         # Sort should remain
         assert isinstance(optimized, Sort)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame({"a": [1, 2, 3]})
         tm.assert_frame_equal(result, expected)
 
@@ -1609,8 +1609,8 @@ class TestDeadCodeElimination:
         # Select all columns (identity) then filter
         ldf = df.lazy("a").filter(col("a") > 2)
 
-        result_opt = ldf.collect(optimize=True)
-        result_no_opt = ldf.collect(optimize=False)
+        result_opt = ldf.collect(optimize=True, use_physical_planner=False)
+        result_no_opt = ldf.collect(optimize=False, use_physical_planner=False)
 
         tm.assert_frame_equal(result_opt, result_no_opt)
 
@@ -1625,7 +1625,7 @@ class TestDeadCodeElimination:
         # Project should remain (renames column)
         assert isinstance(optimized, Project)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert "b" in result.columns
         assert list(result["b"]) == [1, 2, 3]
 
@@ -1640,7 +1640,7 @@ class TestDeadCodeElimination:
         # Project should remain (reorders columns)
         assert isinstance(optimized, Project)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert list(result.columns) == ["b", "a"]
 
 
@@ -1675,7 +1675,7 @@ class TestAggregatePushdown:
 
         # The aggregate should be pushed through/combined with project
         # Result should still be correct
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "category": ["A", "B"],
@@ -1703,7 +1703,7 @@ class TestAggregatePushdown:
             .agg(col("value").sum().alias("total"))
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "category": ["A", "B"],
@@ -1740,7 +1740,7 @@ class TestAggregatePushdown:
         assert isinstance(optimized, (Aggregate, Project))
 
         # Result should still be correct
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "category": ["A", "B"],
@@ -1770,8 +1770,8 @@ class TestAggregatePushdown:
             )
         )
 
-        result_opt = ldf.collect(optimize=True)
-        result_no_opt = ldf.collect(optimize=False)
+        result_opt = ldf.collect(optimize=True, use_physical_planner=False)
+        result_no_opt = ldf.collect(optimize=False, use_physical_planner=False)
 
         # Sort for comparison
         result_opt = result_opt.sort_values("category").reset_index(drop=True)
@@ -1795,7 +1795,7 @@ class TestAggregatePushdown:
             .agg(col("value").sum().alias("total"))
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # After filter: A:20, B:30,40
         expected = pd.DataFrame(
             {
@@ -1824,7 +1824,7 @@ class TestAggregatePushdown:
             .agg(col("value").sum().alias("total"))
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         assert len(result) == 4  # 4 unique combinations
 
     def test_aggregate_count(self):
@@ -1842,7 +1842,7 @@ class TestAggregatePushdown:
             .agg(col("value").count().alias("cnt"))
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "category": ["A", "B"],
@@ -1872,7 +1872,7 @@ class TestAggregatePushdown:
             .agg(col("value").sum().alias("total"))
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "category": ["A", "B"],
@@ -1895,7 +1895,7 @@ class TestPredicatePushdownThroughJoin:
 
         ldf = left.lazy().join(right.lazy(), on="id").filter(col("a") > 15)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "id": [2, 3],
@@ -1912,7 +1912,7 @@ class TestPredicatePushdownThroughJoin:
 
         ldf = left.lazy().join(right.lazy(), on="id").filter(col("b") > 150)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "id": [2, 3],
@@ -1929,7 +1929,7 @@ class TestPredicatePushdownThroughJoin:
 
         ldf = left.lazy().join(right.lazy(), on="id").filter(col("id") > 1)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "id": [2, 3],
@@ -1950,7 +1950,7 @@ class TestPredicatePushdownThroughJoin:
             .filter(col("val_x") > 15)  # Left's val
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "id": [2, 3],
@@ -1967,7 +1967,7 @@ class TestPredicatePushdownThroughJoin:
 
         ldf = left.lazy().join(right.lazy(), on="id").filter(col("a") > col("b"))
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # a > b: 10>5 (yes), 20>25 (no), 30>35 (no)
         expected = pd.DataFrame(
             {
@@ -1986,7 +1986,7 @@ class TestPredicatePushdownThroughJoin:
         # Filter on left column should be pushed through left join
         ldf = left.lazy().join(right.lazy(), on="id", how="left").filter(col("a") > 15)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # After left join: id=1,2,3,4, a=10,20,30,40, b=100,200,NA,NA
         # After filter a > 15: id=2,3,4
         expected = pd.DataFrame(
@@ -2011,7 +2011,7 @@ class TestPredicatePushdownThroughJoin:
         # Filter on right column should NOT be pushed through left join
         ldf = left.lazy().join(right.lazy(), on="id", how="left").filter(col("b") > 150)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # After left join: id=1,2,3,4, a=10,20,30,40, b=100,200,NA,NA
         # After filter b > 150: only id=2 (b=200 > 150)
         # NA values don't pass b > 150
@@ -2034,7 +2034,7 @@ class TestPredicatePushdownThroughJoin:
             left.lazy().join(right.lazy(), on="id", how="right").filter(col("b") > 150)
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # After right join: id=1,2,3,4, a=10,20,NA,NA, b=100,200,300,400
         # After filter b > 150: id=2,3,4
         expected = pd.DataFrame(
@@ -2054,7 +2054,7 @@ class TestPredicatePushdownThroughJoin:
         # Filter on left column should NOT be pushed through right join
         ldf = left.lazy().join(right.lazy(), on="id", how="right").filter(col("a") > 15)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # After right join: id=1,2,3,4, a=10,20,NA,NA, b=100,200,300,400
         # After filter a > 15: only id=2 (a=20 > 15)
         # NA values don't pass a > 15
@@ -2075,7 +2075,7 @@ class TestPredicatePushdownThroughJoin:
         # Filter on left column should NOT be pushed through outer join
         ldf = left.lazy().join(right.lazy(), on="id", how="outer").filter(col("a") > 5)
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         # After outer join: id=1,2,3, a=10,20,NA, b=NA,200,300
         # After filter a > 5: id=1,2 (NA doesn't pass)
         expected = pd.DataFrame(
@@ -2097,7 +2097,7 @@ class TestPredicatePushdownThroughJoin:
             left.lazy().join(right.lazy(), on="id", how="inner").filter(col("b") > 150)
         )
 
-        result = ldf.collect()
+        result = ldf.collect(use_physical_planner=False)
         expected = pd.DataFrame(
             {
                 "id": [2, 3],
@@ -2399,7 +2399,7 @@ class TestExpressionSimplificationAdvanced:
         result = df.lazy(
             col("b"),
             (col("a") - col("a")).alias("diff"),
-        ).collect()
+        ).collect(use_physical_planner=False)
 
         # NaN - NaN = NaN, not 0
         assert np.isnan(result["diff"].iloc[1])
@@ -2413,7 +2413,9 @@ class TestExpressionSimplificationAdvanced:
         # With NaN values, x == x should NOT return all rows
         df = pd.DataFrame({"a": [1.0, np.nan, 3.0], "b": [4, 5, 6]})
 
-        result = df.lazy().filter(col("a") == col("a")).collect()
+        result = (
+            df.lazy().filter(col("a") == col("a")).collect(use_physical_planner=False)
+        )
 
         # NaN == NaN is False, so that row should be filtered out
         expected = pd.DataFrame({"a": [1.0, 3.0], "b": [4, 6]})
@@ -2427,7 +2429,7 @@ class TestExpressionSimplificationAdvanced:
         result = df.lazy(
             col("b"),
             (col("a") - col("a")).alias("zero"),
-        ).collect()
+        ).collect(use_physical_planner=False)
 
         expected = pd.DataFrame({"b": [4, 5, 6], "zero": [0, 0, 0]})
         tm.assert_frame_equal(result, expected)
@@ -2438,7 +2440,9 @@ class TestExpressionSimplificationAdvanced:
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
 
         # All rows should be returned since a == a is always True for ints
-        result = df.lazy().filter(col("a") == col("a")).collect()
+        result = (
+            df.lazy().filter(col("a") == col("a")).collect(use_physical_planner=False)
+        )
 
         tm.assert_frame_equal(result, df)
 
@@ -2449,7 +2453,7 @@ class TestExpressionSimplificationAdvanced:
         result = df.lazy(
             col("b"),
             (col("a") / col("a")).alias("div"),
-        ).collect()
+        ).collect(use_physical_planner=False)
 
         # 0/0 should be NaN, not 1
         import numpy as np
@@ -2466,7 +2470,7 @@ class TestExpressionSimplificationAdvanced:
         result = df.lazy(
             col("b"),
             (col("a") - col("a")).alias("diff"),
-        ).collect()
+        ).collect(use_physical_planner=False)
 
         # pd.NA - pd.NA should stay as pd.NA, not become 0
         assert pd.isna(result["diff"].iloc[1])
@@ -2478,7 +2482,9 @@ class TestExpressionSimplificationAdvanced:
         df = pd.DataFrame({"a": [1.0, np.nan, 3.0], "b": [4, 5, 6]})
 
         # Filter should NOT return all rows because NaN == NaN is False
-        result = df.lazy().filter(col("a") == col("a")).collect()
+        result = (
+            df.lazy().filter(col("a") == col("a")).collect(use_physical_planner=False)
+        )
 
         # Row with NaN should be filtered out
         assert len(result) == 2

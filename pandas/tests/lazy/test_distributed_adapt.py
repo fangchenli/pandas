@@ -135,7 +135,7 @@ def test_filter_on_groups_is_known_before_the_other_input_moves(tables, small_li
     groups = fact.group_by("k").agg(col("x").sum().alias("s"))
     few = groups.filter(col("s") > 32_000).select(col("k").alias("big"))
     query = fact.join(few, left_on="k", right_on="big")
-    assert 0 < len(few.collect()) < 50
+    assert 0 < len(few.collect(use_physical_planner=False)) < 50
     execution = run(query)
     (join,) = (s for s in execution.plan.steps if isinstance(s.node, Join))
     assert not isinstance(join.inputs[0], Exchange)
@@ -248,7 +248,7 @@ def test_stage_cut_for_a_hash_can_be_moved_otherwise(tables, ordered):
         first.run_stage(stage.number, (), number, i)
     assert first.is_cut(hashed)
 
-    expected = query.collect()
+    expected = query.collect(use_physical_planner=False)
     gathered = planner.move(scanned, "gather", ordered=True)
     second = DistributedPlan(scanned, gathered, {scanned: stage.number})
     result = Tasks(second, 3, store, 1, first).result()

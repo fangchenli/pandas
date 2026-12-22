@@ -337,7 +337,7 @@ def _eager(query):
     fact, dim = _tables()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return query(fact.lazy(), dim.lazy()).collect()
+        return query(fact.lazy(), dim.lazy()).collect(use_physical_planner=False)
 
 
 def _sorted(df: pd.DataFrame) -> pd.DataFrame:

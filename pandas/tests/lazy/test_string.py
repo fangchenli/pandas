@@ -226,14 +226,22 @@ class TestLazyFrameStringOps:
         )
 
     def test_filter_with_str_contains(self, sample_df):
-        result = sample_df.lazy().filter(col("email").str.contains("test")).collect()
+        result = (
+            sample_df.lazy()
+            .filter(col("email").str.contains("test"))
+            .collect(use_physical_planner=False)
+        )
         expected = sample_df[sample_df["email"].str.contains("test")].reset_index(
             drop=True
         )
         tm.assert_frame_equal(result, expected)
 
     def test_filter_with_str_startswith(self, sample_df):
-        result = sample_df.lazy().filter(col("name").str.startswith("A")).collect()
+        result = (
+            sample_df.lazy()
+            .filter(col("name").str.startswith("A"))
+            .collect(use_physical_planner=False)
+        )
         expected = sample_df[sample_df["name"].str.startswith("A")].reset_index(
             drop=True
         )
@@ -243,7 +251,7 @@ class TestLazyFrameStringOps:
         result = (
             sample_df.lazy()
             .with_columns(col("name").str.lower().alias("name_lower"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["name_lower"] = sample_df["name"].str.lower()
@@ -253,7 +261,7 @@ class TestLazyFrameStringOps:
         result = (
             sample_df.lazy()
             .with_columns(col("name").str.upper().alias("name_upper"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["name_upper"] = sample_df["name"].str.upper()
@@ -263,7 +271,7 @@ class TestLazyFrameStringOps:
         result = (
             sample_df.lazy()
             .with_columns(col("name").str.len().alias("name_len"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["name_len"] = sample_df["name"].str.len()
@@ -273,7 +281,7 @@ class TestLazyFrameStringOps:
         result = (
             sample_df.lazy()
             .with_columns(col("notes").str.strip().alias("notes_stripped"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["notes_stripped"] = sample_df["notes"].str.strip()
@@ -285,7 +293,7 @@ class TestLazyFrameStringOps:
             .with_columns(
                 col("email").str.replace("@.*", "@company.com").alias("new_email")
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["new_email"] = sample_df["email"].str.replace(
@@ -297,7 +305,7 @@ class TestLazyFrameStringOps:
         result = (
             sample_df.lazy()
             .with_columns(col("name").str.slice(0, 3).alias("initials"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["initials"] = sample_df["name"].str.slice(start=0, stop=3)
@@ -308,7 +316,7 @@ class TestLazyFrameStringOps:
         result = (
             sample_df.lazy()
             .with_columns(col("notes").str.strip().str.upper().alias("clean_notes"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["clean_notes"] = sample_df["notes"].str.strip().str.upper()
@@ -321,7 +329,7 @@ class TestLazyFrameStringOps:
             .filter(col("email").str.endswith(".com"))
             .with_columns(col("name").str.lower().alias("name_lower"))
             .select("name", "email", "name_lower")
-            .collect()
+            .collect(use_physical_planner=False)
         )
         filtered = sample_df[sample_df["email"].str.endswith(".com")].reset_index(
             drop=True
@@ -347,13 +355,17 @@ class TestNullMethods:
 
     def test_filter_is_null(self):
         df = pd.DataFrame({"a": [1.0, None, 3.0, None, 5.0]})
-        result = df.lazy().filter(col("a").is_null()).collect()
+        result = (
+            df.lazy().filter(col("a").is_null()).collect(use_physical_planner=False)
+        )
         expected = df[df["a"].isna()].reset_index(drop=True)
         tm.assert_frame_equal(result, expected)
 
     def test_filter_is_not_null(self):
         df = pd.DataFrame({"a": [1.0, None, 3.0, None, 5.0]})
-        result = df.lazy().filter(col("a").is_not_null()).collect()
+        result = (
+            df.lazy().filter(col("a").is_not_null()).collect(use_physical_planner=False)
+        )
         expected = df[df["a"].notna()].reset_index(drop=True)
         tm.assert_frame_equal(result, expected)
 
@@ -375,7 +387,9 @@ class TestStringSplitMethods:
         """Test split without limit."""
         df = pd.DataFrame({"text": ["a_b_c_d", "e_f_g", "x"]})
         result = (
-            df.lazy().with_columns(col("text").str.split("_").alias("parts")).collect()
+            df.lazy()
+            .with_columns(col("text").str.split("_").alias("parts"))
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["parts"] = df["text"].str.split("_")
@@ -387,7 +401,7 @@ class TestStringSplitMethods:
         result = (
             df.lazy()
             .with_columns(col("text").str.split("_", n=1).alias("parts"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["parts"] = df["text"].str.split("_", n=1)
@@ -397,7 +411,9 @@ class TestStringSplitMethods:
         """Test rsplit without limit (same as split)."""
         df = pd.DataFrame({"text": ["a_b_c_d", "e_f_g", "x"]})
         result = (
-            df.lazy().with_columns(col("text").str.rsplit("_").alias("parts")).collect()
+            df.lazy()
+            .with_columns(col("text").str.rsplit("_").alias("parts"))
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["parts"] = df["text"].str.rsplit("_")
@@ -409,7 +425,7 @@ class TestStringSplitMethods:
         result = (
             df.lazy()
             .with_columns(col("text").str.rsplit("_", n=1).alias("parts"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["parts"] = df["text"].str.rsplit("_", n=1)
@@ -423,7 +439,7 @@ class TestStringSplitMethods:
         result = (
             df.lazy()
             .with_columns(col("text").str.rsplit("_", n=2).alias("parts"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["parts"] = df["text"].str.rsplit("_", n=2)
@@ -437,7 +453,7 @@ class TestStringSplitMethods:
         result = (
             df.lazy()
             .with_columns(col("text").str.rsplit("_", n=1).alias("parts"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["parts"] = df["text"].str.rsplit("_", n=1)
@@ -453,7 +469,7 @@ class TestStringSplitMethods:
         result = (
             df.lazy()
             .with_columns(col("text").str.rsplit("::", n=1).alias("parts"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["parts"] = df["text"].str.rsplit("::", n=1)

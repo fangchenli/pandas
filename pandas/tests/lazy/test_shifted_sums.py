@@ -9,8 +9,8 @@ import pandas._testing as tm
 from pandas.lazy import col
 
 MODES = [
-    {},
-    {"optimize": False},
+    {"use_physical_planner": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True},
     {"use_physical_planner": True, "optimize": False},
 ]
@@ -48,7 +48,7 @@ def _rewritten(query):
 
 def _check(query, mode, by=None):
     result = query.collect(**mode)
-    expected = query.collect(optimize=False)
+    expected = query.collect(optimize=False, use_physical_planner=False)
     if by is not None:
         result = result.sort_values(by).reset_index(drop=True)
         expected = expected.sort_values(by).reset_index(drop=True)

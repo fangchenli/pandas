@@ -227,7 +227,7 @@ class TestFusedCountNulls:
         df = pd.DataFrame({"x": [1.0, np.nan, 3.0, 5.0], "f": [10, 20, 30, 40]})
         got = df.lazy().filter(col("f") > 0).count()
         phys = got.collect(use_physical_planner=True)
-        eager = got.collect()
+        eager = got.collect(use_physical_planner=False)
         assert int(phys["x"].iloc[0]) == 3
         assert int(eager["x"].iloc[0]) == 3
 

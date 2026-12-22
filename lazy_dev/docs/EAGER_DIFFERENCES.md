@@ -3,8 +3,8 @@
 Eager pandas is the reference for values, not ground truth for types. Where
 eager's result depends on the storage of a column, on its width, or on whether
 a row happens to be missing, lazy picks one rule and applies it to every
-storage and in both evaluators (`collect()` and
-`collect(use_physical_planner=True)`). This file lists every such rule. Each
+storage and in both evaluators (`collect()`, the physical engine, and
+`collect(use_physical_planner=False)`, eager pandas calls). This file lists every such rule. Each
 one is also a line in the eager-gap record
 ([upstream/P-pandas-eager-gaps.md](upstream/P-pandas-eager-gaps.md)).
 
