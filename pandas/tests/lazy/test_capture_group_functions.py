@@ -7,6 +7,7 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
+from pandas.core import nanops
 from pandas.tests.lazy.capture_cases import (
     KINDS,
     captured_frame,
@@ -274,7 +275,11 @@ def test_a_part_without_rows():
         (lambda g: g.loc[g["w"] > 0, "v"].mean(), True),
         (lambda g: g.loc[g["w"] > 0, "w"].sum(), True),
         (lambda g: g.loc[g["w"] > 0, "v"].count(), True),
-        (lambda g: g["w"].sum() / g.loc[g["w"] > 0, "w"].count(), True),
+        # Python's own numbers with Bottleneck, which raise an error
+        (
+            lambda g: g["w"].sum() / g.loc[g["w"] > 0, "w"].count(),
+            not nanops._USE_BOTTLENECK,
+        ),
         (lambda g: 6 / len(g[g["w"] > 0]) if len(g[g["w"] > 0]) else 0.0, True),
         # ZeroDivisionError, or IndexError, which eager has to raise
         (lambda g: 6 / len(g[g["w"] > 0]), False),

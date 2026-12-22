@@ -200,8 +200,8 @@ or aligned if their labels are unique.
 - `rolling` over a duration, centered or weighted; bins of weeks and months, and
   `first` and `last` of bins; `expanding` and `ewm`.
 - Joins on several index levels, tuples or dates as column labels.
-- `stack`, `pivot`, `get_dummies`, margins of a mean, `.T`, `interpolate`, methods of categories, and the
-  rest of `.str`.
+- `stack`, `pivot`, `get_dummies`, margins of a mean, `.T`, `interpolate`, methods
+  of categories, and the rest of `.str`.
 
 A function imported straight from pandas does not know the stand-ins: use
 `cap.pandas`, where `isinstance(df, pd.DataFrame)` is true too. An eager frame's
@@ -253,6 +253,8 @@ over a day, so compare within a row.
 | `apply` of a mean of some rows, `g[g.w > 0]["v"]`, 5,000 groups | 500K | 1,632 | 26 |
 | `agg` of a quantile range, 5,000 groups | 500K | 2,020 | 48 |
 | `groupby.describe`, 5,000 groups | 500K | 2,875 | 90 |
+| `melt` of three columns | 1M | 73 | 35 |
+| `crosstab` with margins | 1M | 187 | 57 |
 | `drop_duplicates` of two columns, `keep="last"` | 2M | 138 | 84 |
 | `groupby.ffill` | 2M | 42 | 46 |
 

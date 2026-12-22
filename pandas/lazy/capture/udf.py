@@ -41,6 +41,7 @@ from pandas import (
     Timedelta,
     Timestamp,
 )
+from pandas.core import nanops
 from pandas.lazy.capture.reductions import (
     WINDOWED,
     reduce_by,
@@ -547,6 +548,8 @@ class Value(_Stand):
             zero = value._expr == lit(0)
             if python or name != "__truediv__":
                 trace.trouble(zero)
+            elif nanops._USE_BOTTLENECK:
+                trace.trouble(zero)  # its aggregates are Python's own numbers
             elif value._python and self._kind == "f":
                 # what an aggregate of nothing gives is Python's own NaN
                 trace.trouble(zero & self._expr.is_null())
