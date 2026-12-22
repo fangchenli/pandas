@@ -215,7 +215,7 @@ def _low_gates(mp):
         ),
         (codes, ("_PARALLEL_MIN_ROWS",)),
         (pipeline, ("_CONCURRENT_INPUT_MIN_ROWS",)),
-        (array_eval, ("_PARALLEL_UFUNC_MIN_ROWS",)),
+        (array_eval, ("_PARALLEL_UFUNC_MIN_ROWS", "_CHUNKED_PREDICATE_MIN_ROWS")),
         (acore, ("_PARALLEL_ELEMENTWISE_MIN_ROWS",)),
         (fused, ("_PARALLEL_NONZERO_MIN_ROWS", "_CHAIN_PENDING_MIN_ROWS")),
         (ncore, ("_ISIN_TABLE_MIN_ROWS",)),
@@ -224,6 +224,7 @@ def _low_gates(mp):
             mp.setattr(mod, name, 1)
     mp.setattr(pjoin, "_SPLIT_STRING_TAKE_MIN_ROWS", 2)
     mp.setattr(ncore, "_TAKE_CLIP_MIN_ROWS", 1)
+    mp.setattr(array_eval, "_PREDICATE_CHUNK_ROWS", 7)  # several slices
 
 
 def _low_optimizer_gates(mp):

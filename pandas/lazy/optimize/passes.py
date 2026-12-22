@@ -92,6 +92,22 @@ def _exprs_changed(new_exprs: tuple[Expr, ...], old_exprs: tuple[Expr, ...]) -> 
 # =============================================================================
 
 
+def _selects_whole_frame(plan: Project) -> bool:
+    """Whether ``plan`` is every column of an unnarrowed frame source, in
+    order, unrenamed."""
+    source = plan.input
+    if not isinstance(source, DataFrameSource) or source.columns is not None:
+        return False
+    names = source.df.columns
+    if len(plan.exprs) != len(names):
+        return False
+    for expr, name in zip(plan.exprs, names, strict=True):
+        ir = expr._ir
+        if not isinstance(ir, FieldRef) or ir.name != name:
+            return False
+    return True
+
+
 class ConstantFolding(PlanVisitor):
     """
     Evaluate constant expressions at optimization time.
@@ -105,6 +121,11 @@ class ConstantFolding(PlanVisitor):
     """
 
     def visit_project(self, plan: Project) -> LogicalPlan:
+        if _selects_whole_frame(plan):
+            # ``df.lazy()``: every column of the frame as it is. Gone before
+            # the other passes walk its expressions (one per column: 105 for
+            # ClickBench's table, on every query)
+            return plan.input
         new_input = self.visit(plan.input)
         new_exprs = tuple(self._fold_expr(e) for e in plan.exprs)
         if new_input is not plan.input or _exprs_changed(new_exprs, plan.exprs):

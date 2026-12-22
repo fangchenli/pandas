@@ -440,10 +440,15 @@ class Schema:
             # column arrays straight from the block manager: building a
             # Series per column cost ~1 ms per 16-column frame, on every
             # df.lazy() (a tenth of a 10 ms query)
+            # one LazyDtype per distinct (dtype, nulls): a wide frame repeats
+            # a few dtypes (ClickBench's 105 columns: 105 -> 8 conversions)
+            seen: dict[tuple[object, bool], LazyDtype] = {}
             for col, arr in zip(columns, df._iter_column_arrays(), strict=True):
-                fields[str(col)] = LazyDtype.from_pandas_dtype(
-                    arr.dtype, _cheap_has_nulls(arr)
-                )
+                key = (arr.dtype, _cheap_has_nulls(arr))
+                found = seen.get(key)
+                if found is None:
+                    found = seen[key] = LazyDtype.from_pandas_dtype(*key)
+                fields[str(col)] = found
             return cls(fields, index_fields=_index_fields_from_index(df.index))
         for col in columns:
             ser = df[col]

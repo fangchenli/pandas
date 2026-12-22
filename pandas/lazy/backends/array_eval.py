@@ -52,7 +52,10 @@ from pandas.lazy.backends.router import (
 from pandas.lazy.eval import Evaluator
 from pandas.lazy.ir import Alias, Call, Cast, FieldRef
 from pandas.lazy.ir import Literal as LiteralNode
-from pandas.lazy.threads import elementwise_pool
+from pandas.lazy.threads import (
+    elementwise_pool,
+    on_elementwise_thread,
+)
 from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:
@@ -78,6 +81,22 @@ _NUMEXPR_MIN_ELEMENTS = 100_000
 # NumPy ufuncs release the GIL: at this size a pooled elementwise call is
 # split across threads (column-at-a-time pipelines otherwise run it on one).
 _PARALLEL_UFUNC_MIN_ROWS = 1_000_000
+# A filter that ands / ors comparisons of plain NumPy columns with literals
+# runs slice by slice, every test of a slice while it is in cache, the
+# slices side by side (``_chunked_predicate``): from this many rows.
+_CHUNKED_PREDICATE_MIN_ROWS = 1_000_000
+_PREDICATE_CHUNK_ROWS = 262_144
+_PREDICATE_COMPARISONS: dict[str, np.ufunc] = {
+    "equal": np.equal,
+    "not_equal": np.not_equal,
+    "less": np.less,
+    "less_equal": np.less_equal,
+    "greater": np.greater,
+    "greater_equal": np.greater_equal,
+}
+# a predicate as a tree: ("cmp", ufunc, left, right) with each side a NumPy
+# column or a scalar; ("and_" | "or_", left, right); ("invert", operand)
+PredicateTree = tuple[object, ...]
 
 
 def _Timestamp() -> type[Timestamp]:
@@ -109,6 +128,121 @@ def _parallel_ufunc(
 
     list(pool.map(run, range(0, n, step)))
     return out
+
+
+def _comparable(left: object, right: object) -> tuple[object, object] | None:
+    """The two sides of a comparison as NumPy would take them without
+    surprise: columns of numbers / bools, or of datetimes of one unit, and
+    literals that fit them exactly (an int in the column's range, a
+    tz-naive time in the column's unit). None otherwise (the general path
+    decides)."""
+    arrays = [side for side in (left, right) if isinstance(side, np.ndarray)]
+    if not arrays:
+        return None
+    kinds = {a.dtype.kind for a in arrays}
+    if kinds <= set("iufb"):
+        temporal = None
+    elif len({a.dtype for a in arrays}) == 1 and kinds == {"M"}:
+        temporal = arrays[0].dtype
+    else:
+        return None
+    sides: list[object] = []
+    for side in (left, right):
+        if isinstance(side, np.ndarray):
+            sides.append(side)
+            continue
+        if temporal is not None:
+            value = getattr(side, "to_datetime64", lambda: side)()
+            if not isinstance(value, np.datetime64) or np.isnat(value):
+                return None
+            if getattr(side, "tz", None) is not None:
+                return None
+            try:
+                exact = value.astype(temporal)
+            except (OverflowError, ValueError):
+                return None
+            if exact.astype(value.dtype) != value:
+                return None
+            sides.append(exact)
+            continue
+        if isinstance(side, bool) or not isinstance(side, (int, float)):
+            return None
+        if isinstance(side, int):
+            for a in arrays:
+                if a.dtype.kind in "iu" and not (
+                    np.iinfo(a.dtype).min <= side <= np.iinfo(a.dtype).max
+                ):
+                    return None
+                if a.dtype.kind == "b":
+                    return None
+        elif any(a.dtype.kind in "b" for a in arrays):
+            return None
+        sides.append(side)
+    if len({len(a) for a in arrays}) != 1:
+        return None
+    return sides[0], sides[1]
+
+
+_NAT_TICKS = np.iinfo(np.int64).min
+# the comparisons NaT's ticks (the smallest int64) would pass on the left
+_TRUE_FOR_SMALLEST = {np.less, np.less_equal, np.not_equal}
+
+
+def _on_ticks(ufunc: np.ufunc, left: object, right: object) -> PredicateTree:
+    """A comparison of a datetime column with a literal on the int64 ticks
+    (NumPy's datetime comparison is three times slower), and with a test
+    that keeps NaT out where its ticks would pass (``d <= t``); NumPy's
+    own answer for NaT (False, True for ``!=``) either way."""
+    column = left if isinstance(left, np.ndarray) else right
+    other = right if column is left else left
+    if (
+        not isinstance(column, np.ndarray)
+        or column.dtype.kind != "M"
+        or isinstance(other, np.ndarray)
+    ):
+        return ("cmp", ufunc, left, right)
+    ticks = column.view(np.int64)
+    value = np.asarray(other).view(np.int64)[()]
+    if column is left:
+        leaf: PredicateTree = ("cmp", ufunc, ticks, value)
+        passes = ufunc in _TRUE_FOR_SMALLEST
+    else:
+        leaf = ("cmp", ufunc, value, ticks)
+        passes = ufunc in (np.greater, np.greater_equal, np.not_equal)
+    if not passes or ufunc is np.not_equal:
+        return leaf
+    return ("and_", ("cmp", np.not_equal, ticks, _NAT_TICKS), leaf)
+
+
+def _predicate_rows(tree: PredicateTree) -> int | None:
+    """The rows of the columns a predicate tree tests."""
+    if tree[0] == "cmp":
+        for side in tree[2:]:
+            if isinstance(side, np.ndarray):
+                return len(side)
+        return None
+    found = {_predicate_rows(sub) for sub in tree[1:]}  # type: ignore[arg-type]
+    return found.pop() if len(found) == 1 else None
+
+
+def _predicate_slice(tree: PredicateTree, lo: int, hi: int) -> np.ndarray:
+    """The booleans of ``tree`` for rows ``lo..hi-1``."""
+    kind = tree[0]
+    if kind == "cmp":
+        ufunc = tree[1]
+        assert isinstance(ufunc, np.ufunc)
+        return ufunc(*(s[lo:hi] if isinstance(s, np.ndarray) else s for s in tree[2:]))
+    if kind == "invert":
+        inner = _predicate_slice(tree[1], lo, hi)  # type: ignore[arg-type]
+        return np.logical_not(inner, out=inner)
+    left = _predicate_slice(tree[1], lo, hi)  # type: ignore[arg-type]
+    if kind == "and_":
+        if not left.any():
+            return left  # nothing left for the other side to drop
+        return np.logical_and(left, _predicate_slice(tree[2], lo, hi), out=left)  # type: ignore[arg-type]
+    if left.all():
+        return left
+    return np.logical_or(left, _predicate_slice(tree[2], lo, hi), out=left)  # type: ignore[arg-type]
 
 
 def _missing_beside(otherwise: object, values: list[object], n: int) -> np.ndarray:
@@ -571,6 +705,10 @@ class ArrayEvaluator:
             return self.evaluate(node.arg)
 
         elif isinstance(node, Call):
+            if node.function in _MASK_COMBINATORS or node.function == "invert":
+                chunked = self._chunked_predicate(node)
+                if chunked is not None:
+                    return chunked
             # Try NumExpr fusion for complex arithmetic on large NumPy arrays
             if self._should_try_numexpr(node):
                 result = self._try_numexpr_fusion(node)
@@ -770,6 +908,84 @@ class ArrayEvaluator:
         )
         sub._no_codes = True
         return coded, sub.evaluate(node), name
+
+    def _chunked_predicate(self, node: Call) -> np.ndarray | None:
+        """A filter of and / or / not over comparisons of plain NumPy
+        columns with literals (``CounterID == 62 & EventDate >= d & ...``),
+        computed slice by slice on the elementwise pool: each slice's tests
+        stay in cache and no whole-column mask is made per test (ClickBench
+        q39's six tests over 2M rows: 15 -> 4 ms). The same booleans as
+        the ufuncs over whole columns. None for any other shape."""
+        if on_elementwise_thread():
+            return None
+        tree = self._predicate_tree(node)
+        if tree is None:
+            return None
+        n = _predicate_rows(tree)
+        if n is None or n < _CHUNKED_PREDICATE_MIN_ROWS:
+            return None
+        pool = elementwise_pool()
+        if pool._max_workers <= 1:
+            return None
+        out = np.empty(n, dtype=bool)
+        step = _PREDICATE_CHUNK_ROWS
+
+        def run(lo: int) -> None:
+            hi = min(lo + step, n)
+            with np.errstate(all="ignore"):  # a pool thread has its own state
+                out[lo:hi] = _predicate_slice(tree, lo, hi)
+
+        list(pool.map(run, range(0, n, step)))
+        return out
+
+    def _predicate_tree(self, node: IRNode) -> PredicateTree | None:
+        """``node`` as a ``PredicateTree``, None when any part of it is not
+        a comparison of a plain NumPy column (number, bool, datetime) with
+        a literal or another such column."""
+        from pandas.lazy.ir import (
+            Alias,
+            Call,
+        )
+
+        while isinstance(node, Alias):
+            node = node.arg
+        if not isinstance(node, Call):
+            return None
+        func = node.function
+        if func in ("and_", "or_") and len(node.args) == 2:
+            left = self._predicate_tree(node.args[0])
+            right = self._predicate_tree(node.args[1]) if left is not None else None
+            return None if right is None else (func, left, right)
+        if func == "invert" and len(node.args) == 1:
+            inner = self._predicate_tree(node.args[0])
+            return None if inner is None else ("invert", inner)
+        ufunc = _PREDICATE_COMPARISONS.get(func)
+        if ufunc is None or len(node.args) != 2:
+            return None
+        sides = [self._predicate_side(arg) for arg in node.args]
+        operands = _comparable(sides[0], sides[1])
+        if operands is None:
+            return None
+        return _on_ticks(ufunc, operands[0], operands[1])
+
+    def _predicate_side(self, node: IRNode) -> object:
+        """A column's NumPy array or a literal's value; None otherwise."""
+        from pandas.lazy.ir import (
+            Alias,
+            FieldRef,
+            Literal,
+        )
+
+        while isinstance(node, Alias):
+            node = node.arg
+        if isinstance(node, FieldRef):
+            arr = self._arrays.get(node.name)
+            if isinstance(arr, np.ndarray) and arr.ndim == 1:
+                return arr
+            return None
+        if isinstance(node, Literal):
+            return node.value
+        return None
 
     def _evaluate_call(self, node: Call) -> Any:
         """Evaluate a Call node using kernel dispatch."""
