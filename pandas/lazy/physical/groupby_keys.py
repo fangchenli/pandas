@@ -666,17 +666,20 @@ _HASHED_STRING_KEY_MIN_BYTES = 24
 
 
 def _hashed_string_key_codes(
-    arr: pa.Array | pa.ChunkedArray, ordered: bool
+    arr: pa.Array | pa.ChunkedArray,
+    ordered: bool,
+    min_bytes: int = _HASHED_STRING_KEY_MIN_BYTES,
 ) -> tuple[np.ndarray, int] | None:
-    """Codes of a long, null-free text key from the parallel hash factorize;
-    None when the key is small, short, has nulls or threads are not free."""
+    """Codes of a null-free text key of at least ``min_bytes`` a row from
+    the parallel hash factorize; None when the key is small, short, has
+    nulls or threads are not free."""
     n = len(arr)
     if (
         n < gates.PARALLEL_FACTORIZE_MIN_ROWS
         or arr.null_count
         or thread_count() <= 1
         or on_engine_thread()
-        or arr.nbytes < _HASHED_STRING_KEY_MIN_BYTES * n
+        or arr.nbytes < min_bytes * n
     ):
         return None
     if isinstance(arr, pa.ChunkedArray):
@@ -692,12 +695,62 @@ def _hashed_string_key_codes(
 
 # Arrow's dictionary encode is one thread (~16 ns a short string). A text
 # key of few distinct values is encoded by row slices in parallel past this
-# many rows, the slices' small dictionaries merged after; a sample of the
-# first rows tells few from many (for many, the merge costs more than it
+# many rows, the slices' small dictionaries merged after; a sample spread
+# over the rows tells few from many (for many, the merge costs more than it
 # saves)
 _SLICED_ENCODE_MIN_ROWS = 300_000
 _SLICED_ENCODE_SAMPLE = 4096
 _SLICED_ENCODE_MAX_SAMPLED = 512
+# Values seen once in the sample, as a share of it: about the chance that
+# the next row holds a value the sample has not seen (Good-Turing). Above
+# this, the key has many values however few the sample shows (a search
+# phrase column empty on 90% of rows: 400 phrases in the sample, 100K in
+# all).
+_SLICED_ENCODE_MAX_UNSEEN = 0.01
+_SAMPLE_PIECES = 8
+
+
+def _spread_sample(arr: pa.Array | pa.ChunkedArray, size: int) -> pa.Array:
+    """About ``size`` rows of ``arr`` from pieces spread evenly over it (the
+    first rows alone can all be alike: blank before the filled ones)."""
+    n = len(arr)
+    piece = max(size // _SAMPLE_PIECES, 1)
+    starts = np.unique(np.linspace(0, max(n - piece, 0), _SAMPLE_PIECES).astype(int))
+    chunks = [c for lo in starts for c in _chunks_of(arr.slice(int(lo), piece))]
+    return pa.concat_arrays(chunks) if chunks else arr.slice(0, 0)
+
+
+def few_text_values(arr: pa.Array | pa.ChunkedArray) -> bool:
+    """Whether a long text column looks to hold few distinct values, from a
+    sample spread over its rows."""
+    sample = _spread_sample(arr, _SLICED_ENCODE_SAMPLE)
+    counts = pc.value_counts(sample).field("counts")
+    if len(counts) > _SLICED_ENCODE_MAX_SAMPLED:
+        return False
+    seen_once = pc.sum(pc.equal(counts, 1)).as_py() or 0
+    return seen_once <= _SLICED_ENCODE_MAX_UNSEEN * len(sample)
+
+
+def few_text_distinct_count(arr: pa.Array | pa.ChunkedArray) -> int | None:
+    """The number of distinct non-null values of a long text column that
+    looks to hold few: the distinct values of each row slice on the pool,
+    then of those (MobilePhoneModel, 2M rows: 3.7 ms, against 13 for codes
+    and 9.5 for one Arrow ``unique``). None for a short column, one of many
+    values, or busy threads."""
+    n = len(arr)
+    if (
+        n < _SLICED_ENCODE_MIN_ROWS
+        or thread_count() <= 1
+        or on_engine_thread()
+        or not few_text_values(arr)
+    ):
+        return None
+    if isinstance(arr, pa.ChunkedArray):
+        arr = in_one_piece(arr)
+    pool = groupby_pool()
+    step = -(-n // pool._max_workers)
+    parts = list(pool.map(lambda lo: pc.unique(arr.slice(lo, step)), range(0, n, step)))
+    return len(pc.unique(pa.concat_arrays(parts))) - (1 if arr.null_count else 0)
 
 
 def _sliced_dictionary_codes(
@@ -713,9 +766,7 @@ def _sliced_dictionary_codes(
     n = len(arr)
     if n < _SLICED_ENCODE_MIN_ROWS or thread_count() <= 1 or on_engine_thread():
         return None
-    sample = pc.dictionary_encode(arr.slice(0, _SLICED_ENCODE_SAMPLE))
-    sampled = sum(len(c.dictionary) for c in _chunks_of(sample))
-    if sampled > _SLICED_ENCODE_MAX_SAMPLED:
+    if not few_text_values(arr):
         return None
     if isinstance(arr, pa.ChunkedArray):
         arr = in_one_piece(arr)
@@ -972,6 +1023,12 @@ def _first_appearance_key_codes(
         sliced = _sliced_dictionary_codes(arr)
         if sliced is not None:
             return sliced
+        # short text of many values: still the parallel hash (Arrow's
+        # dictionary encode of 2M numbers as text, one thread: 267 ms,
+        # against 38)
+        hashed = _hashed_string_key_codes(arr, ordered, min_bytes=0)
+        if hashed is not None:
+            return hashed
     encoded = pc.dictionary_encode(arr)  # nulls -> null indices
     chunks = encoded.chunks if isinstance(encoded, pa.ChunkedArray) else [encoded]
     if not chunks:

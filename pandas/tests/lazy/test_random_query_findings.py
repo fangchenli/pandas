@@ -1010,3 +1010,23 @@ def test_text_literal_column_is_arrow_from_the_start(make):
     assert isinstance(
         broadcast_scalar("q1", 3, planned["x"]), (pa.Array, pa.ChunkedArray)
     )
+
+
+def test_text_values_judged_from_rows_spread_over_the_column(monkeypatch):
+    # the first rows alone (all blank here) made a column of many values
+    # look like one of few
+    from pandas.lazy.physical import groupby_keys as gb_keys
+
+    monkeypatch.setattr(gb_keys, "_SLICED_ENCODE_MIN_ROWS", 0)
+    n = 40_000
+    many = np.array([""] * n, dtype=object)
+    many[n // 2 :] = [f"phrase {i}" for i in range(n - n // 2)]
+    few = np.array(["a", "b", None, ""], dtype=object)[np.arange(n) % 4]
+    for values, is_few in [(many, False), (few, True)]:
+        arr = pa.array(values, pa.large_string())
+        assert gb_keys.few_text_values(arr) is is_few
+        df = pd.DataFrame({"s": pd.array(values, dtype="str")})
+        query = df.lazy().select(col("s").n_unique().alias("u"))
+        result = query.collect()
+        assert result["u"].iloc[0] == df["s"].nunique()
+        tm.assert_frame_equal(result, query.collect(use_physical_planner=False))
