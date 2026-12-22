@@ -1434,7 +1434,12 @@ def _count_queries(monkeypatch):
 
     queries = []
     original = rows._collect
-    monkeypatch.setattr(rows, "_collect", lambda q: queries.append(q) or original(q))
+
+    def spy(query, *args):
+        queries.append(query)
+        return original(query, *args)
+
+    monkeypatch.setattr(rows, "_collect", spy)
     return queries
 
 

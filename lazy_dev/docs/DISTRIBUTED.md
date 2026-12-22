@@ -37,6 +37,40 @@ query.collect(workers=RayWorkers(threads=4))
 - With `order="relaxed"` no row carries positions for the order of the result.
 - `engine`, `streaming`, `preserve_index` and `spill_config` are refused.
 
+## Code written for eager pandas
+
+`pandas.lazy.capture` turns eager pandas calls into lazy queries (see
+EAGER_CAPTURE.md), and with workers it runs those on them:
+
+```python
+from pandas.lazy.capture import Capture
+from pandas.lazy.distributed import LocalWorkers
+
+with LocalWorkers(4) as workers:
+    session = Capture(workers=workers)
+    pd = session.pandas  # instead of ``import pandas as pd``
+    orders = pd.read_parquet("orders")  # a file or a directory
+    print(orders[orders["price"] > 10].groupby("customer")["price"].sum())
+print(session.report())
+```
+
+- `read_parquet` plans a scan when that gives what eager gives: a local path, at
+  most `columns=`, a default index, no categorical columns. Anything else is
+  loaded by eager pandas and reported, and is then not divided. So is
+  `read_csv`, because the engine's CSV scan infers other types than eager's.
+- The file is read when a result is needed. If it has changed by then, that is a
+  `RuntimeError`.
+- Rows are not kept between queries, as they are without workers: that would
+  bring them to the calling process. A result that is there already is reused.
+- A call without a plan needs its input in the calling process, like in eager.
+  So does looking up single rows (`df.loc[label]`, `df.iloc[n]`) a second time
+  in the same frame, which brings the whole frame there.
+- `report()` lists queries that the workers could not run as `local`.
+
+The eager versions of all 22 TPC-H queries (SF-1) and all 43 ClickBench queries
+(2M rows) in `lazy_dev/capture/` give eager's answers on four workers, up to
+the choice among ties, and no query over a file ran in the calling process.
+
 ## Shape
 
 Partitions are distributed, not morsels. A morsel relies on memory all threads
