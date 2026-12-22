@@ -245,7 +245,7 @@ def test_stage_cut_for_a_hash_can_be_moved_otherwise(tables, ordered):
     (stage,) = first.plan.stages
     number = first.cut_at_once(stage)
     for i in range(3):
-        first.run_stage(stage.number, number, i)
+        first.run_stage(stage.number, (), number, i)
     assert first.is_cut(hashed)
 
     expected = query.collect()
@@ -280,7 +280,7 @@ def test_shared_cut_with_and_without_positions(tables):
     number = tasks.cut_at_once(stage)
     assert number == 1
     for i in range(3):
-        tasks.run_stage(stage.number, number, i)
+        tasks.run_stage(stage.number, (), number, i)
     assert tasks.is_cut(plain) and tasks.is_cut(numbered)
     for i in range(3):
         one, other = tasks.received(plain, i), tasks.received(numbered, i)

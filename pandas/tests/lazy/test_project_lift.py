@@ -269,3 +269,28 @@ def test_unique_on():
     assert unique_on(plan, frozenset({"b", "ks"}))
     assert not unique_on(plan, frozenset({"ks"}))
     assert not unique_on(B.lazy()._plan, frozenset({"b"}))
+
+
+def test_stacked_selection_merged_after_lift(mode):
+    # what a lift leaves under a computed projection: merged into one
+    from pandas.lazy.optimize.base import Optimizer
+
+    query = (
+        _inner()
+        .select("k", "v", "x_x")
+        .join(C.lazy(), on="k")
+        .select("k", "v", "w", "x_x")
+        .select("x_x", (col("v") * col("w")).alias("vw"))
+        .group_by("x_x")
+        .agg(col("vw").sum().alias("s"))
+        .sort("x_x")
+    )
+    plan = Optimizer().optimize(query._plan)
+
+    def stacked(node):
+        if isinstance(node, Project) and isinstance(node.input, Project):
+            return True
+        return any(stacked(c) for c in node.children())
+
+    assert not stacked(plan)
+    tm.assert_frame_equal(query.collect(**mode), query.collect(optimize=False))

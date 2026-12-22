@@ -1344,6 +1344,19 @@ class CommonSubexpressionElimination(PlanVisitor):
 # =============================================================================
 
 
+def _plain_columns(plan: LogicalPlan) -> bool:
+    """A Project that only selects input columns, unrenamed."""
+    return isinstance(plan, Project) and all(
+        isinstance(e._ir, FieldRef) and e._ir.name != "*" for e in plan.exprs
+    )
+
+
+def _reads_no_star(exprs: tuple[Expr, ...]) -> bool:
+    """No entry of ``exprs`` reads every column (``*``), which would see
+    the columns an inner selection dropped."""
+    return not any("*" in get_referenced_columns(e) for e in exprs)
+
+
 class DeadCodeElimination(PlanVisitor):
     """
     Remove unreachable or useless code from the plan.
@@ -1373,6 +1386,15 @@ class DeadCodeElimination(PlanVisitor):
         # Check if this is an identity projection
         if self._is_identity_projection(plan):
             return new_input
+
+        if _plain_columns(new_input) and _reads_no_star(plan.exprs):
+            # Project(exprs, Project(plain columns, X)) -> Project(exprs, X):
+            # the inner selection changes no name or value (a lift above a
+            # join leaves one); a group-by over a join chain is planned
+            # from the Project right over the chain (eager-style q10: 51 ms
+            # with both, 38 merged)
+            assert isinstance(new_input, Project)
+            return Project(new_input.input, plan.exprs)
 
         if new_input is not plan.input:
             return Project(new_input, plan.exprs)

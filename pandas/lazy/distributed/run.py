@@ -136,7 +136,7 @@ class Run:
         for exchange in tasks.exchanges_into(stage):
             self._prepare(tasks, exchange)
         partitions = tasks.partitions(stage)
-        work = (stage.number, cut_for)
+        work = (stage.number, tasks.cut_before(stage), cut_for)
         runs = self.runtime.on_all(tasks, "run_stage", work, partitions)
         done = cast("list[StageRun]", runs)
         self.stage_runs += done

@@ -6,7 +6,8 @@ This package sits above the engine and nothing in the engine imports it
 cuts it into stages: a stage runs on every worker over that worker's share
 of the rows, with the ordinary single-node engine, and rows move only
 between stages. ``local`` runs the stages on several processes of this
-machine, ``simulate`` in this one, to check that plans give the right rows.
+machine, ``on_ray`` on a Ray cluster, and ``simulate`` in this process, to
+check that plans give the right rows.
 
 - ``properties``: what an expression or a plan node needs from the way rows
   are split (all rows of a key together, the preceding rows, ...).
@@ -16,7 +17,7 @@ machine, ``simulate`` in this one, to check that plans give the right rows.
 - ``split``: a node as a first half per partition and a second that merges.
 - ``tasks``: what a worker does for a stage or an exchange, in any runtime.
 - ``run``: the order of the stages, planning again when one has finished.
-- ``simulate``, ``local``: the runtimes (not imported here).
+- ``simulate``, ``local``, ``on_ray``: the runtimes (not imported here).
 """
 
 from pandas.lazy.distributed.plan import (

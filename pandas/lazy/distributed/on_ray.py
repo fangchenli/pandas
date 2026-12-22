@@ -1,0 +1,284 @@
+"""
+Running a distributed plan on a Ray cluster.
+
+Every task of ``tasks.py`` is a Ray task, and what it stores are values that it
+returns. Ray keeps those on the machine that made them and brings them to the
+ones that read them. When a machine is lost, Ray runs the tasks again whose
+values were there, which it could not do for values that workers put in its
+store themselves. A partition goes to the same machine in every stage where
+possible, so that rows that do not move are read where they are.
+
+The coordinator is the calling process. It holds references and sees only
+samples and summaries, and the result. Every machine has to reach the files
+that the query scans by the same path.
+"""
+
+from __future__ import annotations
+
+import io
+import pickle
+from typing import (
+    TYPE_CHECKING,
+    TypeAlias,
+    cast,
+)
+import uuid
+
+from pandas.compat._optional import import_optional_dependency
+
+import pandas as pd
+from pandas import DataFrame
+from pandas.lazy.distributed.run import Run
+from pandas.lazy.distributed.tasks import (
+    StageRun,
+    Tasks,
+)
+from pandas.lazy.threads import LazyPool
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Sequence,
+    )
+    from concurrent.futures import Future
+
+    import ray
+
+    from pandas.lazy.distributed.plan import DistributedPlan
+    from pandas.lazy.distributed.tasks import (
+        Store,
+        Value,
+    )
+
+    Ref: TypeAlias = ray.ObjectRef
+    # the query, the version of its plan, and the plan with the frames in it
+    Planned: TypeAlias = tuple[str, int, Ref]
+
+
+class RayWorkers:
+    """The machines of the Ray cluster that this process is connected to.
+
+    Parameters
+    ----------
+    threads : int, default 1
+        Threads of the engine in each task, and the CPUs that Ray reserves for
+        it. A machine runs as many tasks at a time as it has CPUs for.
+
+    Examples
+    --------
+    >>> ray.init()  # doctest: +SKIP
+    >>> result = RayWorkers(threads=4).run(plan_distributed(plan))  # doctest: +SKIP
+    """
+
+    def __init__(self, threads: int = 1) -> None:
+        if threads < 1:
+            raise ValueError("threads must be at least 1")
+        self._ray = import_optional_dependency("ray")
+        self.threads = threads
+        # of the last query
+        self.stage_runs: list[StageRun] = []
+        self.last_plan: DistributedPlan | None = None
+
+    def run(
+        self,
+        plan: DistributedPlan,
+        n_partitions: int | None = None,
+        adapt: bool = True,
+    ) -> DataFrame:
+        """The result of ``plan``.
+
+        Parameters
+        ----------
+        plan : DistributedPlan
+        n_partitions : int, optional
+            By default as many as tasks can run at a time. More of them need
+            less memory at a time.
+        adapt : bool, default True
+            Plan again after each stage, with the number of its rows.
+        """
+        machines = [
+            (node["NodeID"], int(node["Resources"].get("CPU", 0)) // self.threads)
+            for node in self._ray.nodes()
+            if node["Alive"]
+        ]
+        # as often as tasks fit there
+        places = [name for name, fit in machines for _ in range(fit)]
+        if not places:
+            raise ValueError(f"no machine has {self.threads} CPUs")
+        n = len(places) if n_partitions is None else n_partitions
+        with LazyPool(thread_name_prefix="distributed") as threads:
+            run = Run(plan, n, _OnRay(places, self.threads, threads))
+            result = run.result(adapt)
+        self.stage_runs = run.stage_runs
+        self.last_plan = run.plan
+        return result
+
+
+class _OnRay:
+    """The tasks of one query on a Ray cluster."""
+
+    def __init__(self, places: list[str], cpus: int, threads: LazyPool) -> None:
+        self._ray = import_optional_dependency("ray")
+        self._refs = _Refs()
+        self.store: Store = self._refs
+        self._query = uuid.uuid4().hex
+        self._places = places
+        self._threads = threads
+        self._task = self._ray.remote(num_cpus=cpus)(_run_task)
+        self._cpus = cpus
+        self._plans: dict[int, Ref] = {}
+        # frames in the query by identity, which are stored once
+        self._frames: dict[int, Ref] = {}
+
+    def planned(self, tasks: Tasks) -> None:
+        file = io.BytesIO()
+        pickler = _Pickler(file, self._frame)
+        pickler.dump((tasks.plan, tasks.n))
+        self._plans[tasks.version] = self._ray.put((file.getvalue(), pickler.frames))
+
+    def _frame(self, frame: DataFrame) -> Ref:
+        if id(frame) not in self._frames:
+            self._frames[id(frame)] = self._ray.put(frame)
+        return self._frames[id(frame)]
+
+    def on_all(
+        self, tasks: Tasks, task: str, args: tuple[object, ...], partitions: range
+    ) -> list[object]:
+        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+        plan = self._plans[tasks.version]
+        results = []
+        for i in partitions:
+            reads = tasks.reads(task, args, i)
+            writes = tasks.writes(task, args, i)
+            place = self._places[i % len(self._places)]
+            returned = self._task.options(
+                name=f"{task} {args[0]}",
+                num_returns=1 + len(writes),
+                # elsewhere when that machine is gone
+                scheduling_strategy=NodeAffinitySchedulingStrategy(place, soft=True),
+            ).remote(
+                (self._query, tasks.version, [plan]),
+                self._cpus,
+                (task, args, i),
+                reads,
+                writes,
+                *map(self._refs.ref, reads),
+            )
+            result, *values = returned if writes else [returned]
+            results.append(result)
+            self._refs.add(dict(zip(writes, values, strict=True)))
+        try:
+            return self._ray.get(results)
+        except self._ray.exceptions.RayTaskError as error:
+            for result in results:
+                self._ray.cancel(result)
+            # as if it was raised here
+            raise error.cause from error
+
+    def beside(self, work: Callable[[], int]) -> Future[int]:
+        return self._threads.submit(work)
+
+
+class _Refs:
+    """Rows in the store of Ray, by name."""
+
+    def __init__(self) -> None:
+        self._ray = import_optional_dependency("ray")
+        self._refs: dict[str, Ref] = {}
+
+    def ref(self, name: str) -> Ref:
+        return self._refs[name]
+
+    def add(self, refs: dict[str, Ref]) -> None:
+        self._refs.update(refs)
+
+    def put(self, name: str, value: Value) -> None:
+        self._refs[name] = self._ray.put(value)
+
+    def get(self, name: str) -> Value:
+        ref = self._refs[name]
+        # ``get`` alone sometimes took a second longer for a value on another
+        # machine, as if it had missed that the value arrived
+        self._ray.wait([ref], fetch_local=True)
+        return self._ray.get(ref)
+
+
+class _Pickler(pickle.Pickler):
+    """Leaves out frames, and has references to them in ``frames``."""
+
+    def __init__(self, file: io.BytesIO, ref: Callable[[DataFrame], Ref]) -> None:
+        super().__init__(file, protocol=5)
+        self._ref = ref
+        self.frames: list[Ref] = []
+
+    def persistent_id(self, obj: object) -> int | None:
+        if not isinstance(obj, DataFrame):
+            return None
+        self.frames.append(self._ref(obj))
+        return len(self.frames) - 1
+
+
+class _Unpickler(pickle.Unpickler):
+    def __init__(self, data: bytes, frames: Sequence[DataFrame]) -> None:
+        super().__init__(io.BytesIO(data))
+        self._frames = frames
+
+    def persistent_load(self, pid: int) -> DataFrame:
+        return self._frames[pid]
+
+
+# -- in a worker -------------------------------------------------------------
+
+# the query this worker last ran a task of
+_current: tuple[str, Tasks] | None = None
+
+
+class _Values:
+    """What a task was given, and what it has to return."""
+
+    def __init__(self, given: dict[str, Value]) -> None:
+        self._given = given
+        self.put_there: dict[str, Value] = {}
+
+    def put(self, name: str, value: Value) -> None:
+        self.put_there[name] = value
+
+    def get(self, name: str) -> Value:
+        return self._given[name]
+
+
+def _run_task(
+    planned: tuple[str, int, list[Ref]],
+    threads: int,
+    work: tuple[str, tuple[object, ...], int],
+    reads: list[str],
+    writes: list[str],
+    *values: Value,
+) -> object:
+    """Run a method of the ``Tasks`` of a plan. Returns its result and then
+    what it stored, in the order of ``writes``."""
+    global _current
+    import pyarrow as pa
+    import ray
+
+    if pd.get_option("compute.lazy.threads") != threads:
+        pd.set_option("compute.lazy.threads", threads)
+        pa.set_cpu_count(threads)
+    query, version, (plan_ref,) = planned
+    store = _Values(dict(zip(reads, values, strict=True)))
+    tasks = None
+    if _current is not None and _current[0] == query:
+        tasks = _current[1]
+    if tasks is None or tasks.version != version:
+        data, frames = ray.get(plan_ref)
+        unpickled = _Unpickler(data, ray.get(frames)).load()
+        plan, n = cast("tuple[DistributedPlan, int]", unpickled)
+        tasks = Tasks(plan, n, store, version, tasks)
+        _current = (query, tasks)
+    tasks.store = store
+    task, args, partition = work
+    result = getattr(tasks, task)(*args, partition)
+    if not writes:
+        return result
+    return (result, *(store.put_there[name] for name in writes))
