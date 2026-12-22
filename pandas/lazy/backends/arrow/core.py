@@ -638,11 +638,60 @@ def _true_floor_quotient(left: Any, right: Any) -> PyArrowArray:
     return pc.floor(pc.divide(dividend, right))
 
 
+def _signed_operand(x: object) -> bool:
+    """A signed Arrow integer array or a Python int in the int64 range."""
+    if isinstance(x, (pa.Array, pa.ChunkedArray)):
+        return pa.types.is_signed_integer(x.type)
+    return (
+        isinstance(x, (int, np.integer))
+        and not isinstance(x, (bool, np.bool_))
+        and -(1 << 63) <= int(x) < (1 << 63)
+    )
+
+
+def _integer_floor_divmod(
+    left: PyArrowArray | int, right: PyArrowArray | int
+) -> tuple[PyArrowArray, PyArrowArray]:
+    """Exact floor quotient and remainder of signed integers, in int64
+    (through float, values past 2**53 lost digits or failed the cast). A
+    division by zero is missing in both."""
+    a = pc.cast(left, pa.int64()) if not isinstance(left, int) else left
+    b = pc.cast(right, pa.int64()) if not isinstance(right, int) else right
+    if isinstance(b, int):
+        if b == 0:
+            n = len(a) if not isinstance(a, int) else 1
+            empty = pa.nulls(n, pa.int64())
+            return empty, empty
+        zero = None
+        safe = b
+    else:
+        zero = pc.equal(b, 0)
+        safe = pc.if_else(zero, 1, b)
+    quotient = pc.divide(a, safe)  # truncates toward zero
+    remainder = pc.subtract(a, pc.multiply(quotient, safe))
+    # floor: one less where the remainder and the divisor differ in sign
+    behind = pc.and_(
+        pc.not_equal(remainder, 0),
+        pc.not_equal(pc.less(remainder, 0), pc.less(safe, 0)),
+    )
+    quotient = pc.subtract(quotient, pc.cast(behind, pa.int64()))
+    remainder = pc.if_else(behind, pc.add(remainder, safe), remainder)
+    if zero is not None:
+        missing = pa.scalar(None, pa.int64())
+        quotient = pc.if_else(zero, missing, quotient)
+        remainder = pc.if_else(zero, missing, remainder)
+    return quotient, remainder
+
+
 @register_kernel("floor_divide", "arrow")
 def arrow_floor_divide(
     left: PyArrowArray, right: PyArrowArray | float | int
 ) -> PyArrowArray:
     """Floor divide two arrays or array and scalar (rounds toward -inf)."""
+    if _signed_operand(left) and _signed_operand(right):
+        quotient, _ = _integer_floor_divmod(left, right)
+        target = left.type if _is_int_arrow(left) else pa.int64()
+        return pc.cast(quotient, target)
     result = _true_floor_quotient(left, right)
     # int // int -> int in pandas, in the left operand's type (int64 for a
     # Python int on the left), as ``ArrowExtensionArray.__floordiv__`` does.
@@ -657,6 +706,9 @@ def arrow_modulo(left: PyArrowArray, right: PyArrowArray | float | int) -> PyArr
     """Modulo of two arrays or array and scalar (result follows sign of divisor)."""
     # a % b = a - floor(a / b) * b, with floor toward -inf so the sign follows
     # the divisor (pandas semantics), unlike a truncating integer divide.
+    if _signed_operand(left) and _signed_operand(right):
+        _, remainder = _integer_floor_divmod(left, right)
+        return remainder
     quotient = _true_floor_quotient(left, right)
     result = pc.subtract(left, pc.multiply(quotient, right))
     if _both_integer(left, right):
@@ -900,6 +952,8 @@ def arrow_n_unique(arr: PyArrowArray) -> int:
     """Count unique values, excluding nulls (pandas nunique dropna=True)."""
     # len(pc.unique(arr)) counts null (and NaN) as a distinct value, which is
     # an off-by-one vs pandas nunique.
+    if pa.types.is_floating(arr.type):
+        arr = pc.add(arr, pa.scalar(0.0, arr.type))  # -0.0 is 0.0
     return pc.count_distinct(arr, mode="only_valid").as_py()
 
 

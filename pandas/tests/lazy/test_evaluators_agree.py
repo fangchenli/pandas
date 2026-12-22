@@ -560,7 +560,42 @@ class TestDivisionByZero:
         expr, eager = DIVISIONS[name]
         df = _division_frame(storage)
         expected = _outcome(lambda: eager(df).rename("o").to_frame())
+        if storage == "arrow" and name in _ARROW_FLOOR:
+            # eager raises (no ``%`` for Arrow, ``//`` by zero): lazy gives
+            # the floor quotient or remainder, missing for a zero divisor
+            expected = _outcome(lambda: _arrow_floor_reference(df, name))
         check(df.lazy().select(expr.alias("o")), expected, plan=False)
+
+
+_ARROW_FLOOR = {
+    "floordiv": ("x", "z", "//"),
+    "mod": ("x", "z", "%"),
+    "floordiv_zero": ("x", 0, "//"),
+    "mod_zero": ("x", 0, "%"),
+    "scalar_floordiv": (5, "z", "//"),
+    "floordiv_float": ("x", "f", "//"),
+    "mod_float": ("x", "f", "%"),
+}
+
+
+def _arrow_floor_reference(df, name):
+    """The lazy answer for Arrow ``//`` and ``%``: NumPy's floor quotient or
+    remainder, missing where the divisor is zero, in the Arrow type."""
+    left, right, op = _ARROW_FLOOR[name]
+
+    def values(side):
+        if isinstance(side, str):
+            return df[side].to_numpy()
+        return np.full(len(df), side)
+
+    a, b = values(left), values(right)
+    zero = b == 0
+    safe = np.where(zero, 1, b)
+    out = a // safe if op == "//" else a % safe
+    floating = out.dtype.kind == "f"
+    arrow = "double[pyarrow]" if floating else "int64[pyarrow]"
+    result = pd.Series(out, dtype=arrow).mask(zero)
+    return result.rename("o").to_frame()
 
 
 def _text_frame(kind, n=400):

@@ -28,6 +28,7 @@ from pandas.lazy.backends.grouped import (
     NamedAggregates,
     Quantiles,
     grouped_in_pandas,
+    one_zero,
     quantile_arguments,
 )
 from pandas.lazy.backends.rolling_time import rolling_in_pandas
@@ -463,7 +464,11 @@ def _evaluate_sort(df: DataFrame, plan: Sort) -> DataFrame:
     ascending = [not d for d in plan.descending]
     # kind="stable" so tie order matches the physical engine, whose
     # NumPy and Arrow sort paths are both stable
-    result = df.sort_values(by=sort_keys, ascending=ascending, kind="stable")
+    # (key: -0.0 is 0.0 in an Arrow float key; eager's multi-key sort of
+    # one holding both raises "Categorical categories must be unique")
+    result = df.sort_values(
+        by=sort_keys, ascending=ascending, kind="stable", key=one_zero
+    )
 
     # Remove temporary columns
     if temp_cols:
@@ -515,8 +520,14 @@ def _evaluate_distinct(df: DataFrame, plan: Distinct) -> DataFrame:
     DataFrame
         The deduplicated result.
     """
-    subset = list(plan.subset) if plan.subset else None
-    return df.drop_duplicates(subset=subset)
+    subset = list(plan.subset) if plan.subset else list(df.columns)
+    # -0.0 and 0.0 are one value on every storage: eager's multi-column
+    # drop_duplicates tells them apart in an Arrow float column
+    zeros = {c: one_zero(df[c]) for c in subset}
+    read = {c: z for c, z in zeros.items() if z is not df[c]}
+    if not read:
+        return df.drop_duplicates(subset=plan.subset or None)
+    return df[~df.assign(**read).duplicated(subset=subset)]
 
 
 def _evaluate_topk(df: DataFrame, plan: TopK) -> DataFrame:
@@ -576,9 +587,9 @@ def _evaluate_topk(df: DataFrame, plan: TopK) -> DataFrame:
     else:
         # Multiple keys or mixed directions - fall back to sort + head
         ascending = [not d for d in plan.descending]
-        result = df.sort_values(by=sort_keys, ascending=ascending, kind="stable").head(
-            k
-        )
+        result = df.sort_values(
+            by=sort_keys, ascending=ascending, kind="stable", key=one_zero
+        ).head(k)
 
     # Remove temporary columns
     if temp_cols:

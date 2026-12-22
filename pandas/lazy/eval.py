@@ -7,6 +7,7 @@ against pandas DataFrames.
 
 from __future__ import annotations
 
+import operator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -122,6 +123,51 @@ _WINDOW_RANKS: dict[str, TypingLiteral["min", "dense"]] = {
     "rank": "min",
     "dense_rank": "dense",
 }
+
+
+def _arrow_or_eager(
+    function: str,
+    left: object,
+    right: object,
+    eager: Callable[[object, object], object],
+) -> object:
+    """``//`` and ``%`` with an Arrow number column through the engine's
+    Arrow kernel, as the physical engine computes them: eager has no
+    ``%`` for Arrow columns, and its ``//`` by zero raises. Anything else
+    as eager computes it."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    import pandas as pd
+    from pandas._config import is_nan_na
+    from pandas.lazy.backends import dispatch_kernel
+
+    def arrow(x: object) -> object:
+        dtype = getattr(x, "dtype", None)
+        if isinstance(x, pd.Series) and isinstance(dtype, pd.ArrowDtype):
+            arrow_type = dtype.pyarrow_dtype
+            if pa.types.is_integer(arrow_type) or pa.types.is_floating(arrow_type):
+                return x.array._pa_array  # type: ignore[attr-defined]
+        return None
+
+    a, b = arrow(left), arrow(right)
+    if a is None and b is None:
+        return eager(left, right)
+    if (a is None and isinstance(left, pd.Series)) or (
+        b is None and isinstance(right, pd.Series)
+    ):
+        return eager(left, right)
+    result = dispatch_kernel(
+        function, "arrow", left if a is None else a, right if b is None else b
+    )
+    if pa.types.is_floating(result.type) and is_nan_na():
+        # as Arrow arithmetic in pandas: a NaN it produces is missing
+        result = pc.if_else(pc.is_nan(result), pa.scalar(None, result.type), result)
+    column = left if a is not None else right
+    assert isinstance(column, pd.Series)
+    return pd.Series(
+        pd.arrays.ArrowExtensionArray(result), index=column.index, copy=False
+    )
 
 
 def _rank_options(
@@ -352,8 +398,15 @@ class Evaluator:
             # Use transform to broadcast aggregate back to each row
             return column_groups().transform(func_name)
         if func_name in _WINDOW_RANKS:
+            from pandas import ArrowDtype
+
             tie, ascending = _rank_options(inner_node)
-            return column_groups().rank(method=tie, ascending=ascending)
+            ranks = column_groups().rank(method=tie, ascending=ascending)
+            if isinstance(col_series.dtype, ArrowDtype) and ranks.dtype == np.float64:
+                # eager's grouped rank of an Arrow timestamp is NumPy; its
+                # whole-column rank and every other Arrow type stay Arrow
+                return ranks.astype("double[pyarrow]")
+            return ranks
         if func_name == "row_number":
             # Row number within each group
             return grouped.cumcount() + 1
@@ -896,8 +949,12 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "subtract": lambda ev, node, args: args[0] - args[1],
     "multiply": lambda ev, node, args: args[0] * args[1],
     "divide": lambda ev, node, args: args[0] / args[1],
-    "floor_divide": lambda ev, node, args: args[0] // args[1],
-    "modulo": lambda ev, node, args: args[0] % args[1],
+    "floor_divide": lambda ev, node, args: _arrow_or_eager(
+        "floor_divide", args[0], args[1], operator.floordiv
+    ),
+    "modulo": lambda ev, node, args: _arrow_or_eager(
+        "modulo", args[0], args[1], operator.mod
+    ),
     "power": lambda ev, node, args: args[0] ** args[1],
     # Unary operations
     "negate": lambda ev, node, args: -args[0],
@@ -971,7 +1028,7 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "all": _text_truth("all"),
     "product": lambda ev, node, args: args[0].prod(),
     "quantile": _call_quantile,
-    "n_unique": lambda ev, node, args: args[0].nunique(),
+    "n_unique": lambda ev, node, args: one_zero(args[0]).nunique(),
     # Datetime operations
     "dt_year": lambda ev, node, args: args[0].dt.year,
     "dt_month": lambda ev, node, args: args[0].dt.month,
