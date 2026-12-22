@@ -32,7 +32,10 @@ from pandas.api.types import (
     is_number,
     pandas_dtype,
 )
-from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.rows import (
+    Unsupported,
+    as_output,
+)
 from pandas.lazy.expr import (
     col,
     lit,
@@ -148,15 +151,17 @@ def level_numbers(rows: Rows, level: Any) -> list[int]:
         names = [*rows.index.names]
     if level is None:
         return [*range(len(names))]
-    found = set()
-    for item in level if isinstance(level, (list, tuple)) else [level]:
-        if type(item) is int and item not in names and -len(names) <= item < len(names):
-            found.add(item % len(names))
-        elif isinstance(item, str) and names.count(item) == 1:
-            found.add(names.index(item))
-        else:
-            raise Unsupported("a level that is not in the index")
-    return sorted(found)
+    items = level if isinstance(level, (list, tuple)) else [level]
+    return sorted({level_number(names, item) for item in items})
+
+
+def level_number(names: list[Hashable], level: object) -> int:
+    """The position among ``names`` of a level given by name or position."""
+    if type(level) in (int, str) and names.count(level) == 1:
+        return names.index(level)
+    if type(level) is int and level not in names and -len(names) <= level < len(names):
+        return level % len(names)
+    raise Unsupported("a level that is not in the index")
 
 
 def is_label(value: object) -> bool:
@@ -186,8 +191,10 @@ def is_missing(value: object) -> bool:
 
 
 def missing_value(stored: Any) -> Expr:
-    """No value; NaN keeps the engine in its fast code for NumPy floats."""
-    return lit(np.nan) if getattr(stored, "kind", "") == "f" else lit(None)
+    """No value; NaN keeps the engine in its fast code for NumPy floats. To
+    Arrow's floats it would be a number."""
+    of_numpy = isinstance(stored, np.dtype) and stored.kind == "f"
+    return lit(np.nan) if of_numpy else lit(None)
 
 
 def may_equal(dtype: LazyDtype, value: object) -> bool:
@@ -221,6 +228,16 @@ def replacements(old: Any, new: Any) -> list[tuple[object, object]]:
     if any(isinstance(item, (bool, np.bool_)) for pair in pairs for item in pair):
         raise Unsupported("true or false, which equal 1 and 0")
     return pairs
+
+
+def numbers_only(rows: Rows, columns: dict[Hashable, Expr]) -> dict[Hashable, Expr]:
+    """The columns that ``numeric_only=True`` leaves."""
+    dtypes = {label: dtype_of(rows, expr) for label, expr in columns.items()}
+    return {
+        label: expr
+        for label, expr in columns.items()
+        if dtypes[label].is_numeric() or dtypes[label].is_boolean()
+    }
 
 
 def sample_frame(dtypes: dict[Hashable, LazyDtype]) -> DataFrame:
@@ -373,10 +390,19 @@ def split_missing(rows: Rows, keys: dict[str, Expr]) -> dict[str, Expr]:
     return out
 
 
+def count_rows(rows: Rows, by: dict[str, Expr]) -> LazyDataFrame:
+    """How many rows have each combination of the values ``by``, as ``count``."""
+    # not a count of a key, which may be long text
+    keys = rows.reading(by.values()).select(
+        *(as_output(expr, name) for name, expr in by.items()), lit(1).alias("one")
+    )
+    return keys.group_by(*by).agg(col("one").count().alias("count"))
+
+
 def join_missing(
     ldf: LazyDataFrame, keys: dict[str, Expr], rows: Rows, stored: dict[str, Expr]
 ) -> LazyDataFrame:
-    """Undo ``_split_missing`` on the columns of a result."""
+    """Undo ``split_missing`` on the columns of a result."""
     out = []
     for name in ldf.columns:
         if name.startswith(_MISSING):
@@ -384,11 +410,8 @@ def join_missing(
         expr = col(name)
         if f"{_MISSING}{name}" in keys:
             dtype = dtype_of(rows, stored[name]).to_pandas_dtype()
-            missing = np.nan if getattr(dtype, "kind", "O") == "f" else None
-            if not isinstance(dtype, np.dtype):
-                missing = None
-            chosen = when(col(f"{_MISSING}{name}")).then(lit(missing)).otherwise(expr)
-            expr = chosen.cast(dtype).alias(name)
+            missing = when(col(f"{_MISSING}{name}")).then(missing_value(dtype))
+            expr = missing.otherwise(expr).cast(dtype).alias(name)
         out.append(expr)
     return ldf.select(*out)
 

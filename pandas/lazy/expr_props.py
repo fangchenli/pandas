@@ -277,6 +277,13 @@ def _with_kwarg_nodes(value: object, visit: Callable[[IRNode], IRNode]) -> objec
     return value
 
 
+def split_conjuncts(ir: IRNode) -> list[IRNode]:
+    """The conditions that ``ir`` joins with ``&``."""
+    if isinstance(ir, Call) and ir.function == "and_" and not ir.kwargs:
+        return [c for a in ir.args for c in split_conjuncts(a)]
+    return [ir]
+
+
 def is_row_wise(ir: IRNode) -> bool:
     """
     True if output row i of ``ir`` depends only on input row i.
