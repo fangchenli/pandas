@@ -149,9 +149,9 @@ total (14.5 s before the two changes below).
 - Row groups in which nothing passes the filter, by their statistics, are left
   out before the rest is divided. The file is sorted by `CounterID`, so a filter
   on it had put nearly all rows on one or two workers (q37: 0.82 to 0.29 s).
-- q10 runs in the calling process: its grouped sum of int16 has another type on
-  some partitions. q28 and q29 use eager's group-by inside the workers, for the
-  sum of an Arrow number.
+- All 43 run on the workers and pass with `strict=True`, since the engine sums
+  narrow integers in 64 bits (q10) and Arrow numbers beside NumPy columns (q28,
+  q29).
 - Left: a group-by expected to have few groups is planned to merge on one
   worker. When it has many, its rows are written twice (about 0.1 s in q34).
 
@@ -162,10 +162,8 @@ total (14.5 s before the two changes below).
   `std` and `var` from each partition's count, mean and `var(ddof=0)`, moved to
   the overall mean, which does not lose digits when the mean is large.
 - Not split, so whole groups move: `median`, `quantile`, `n_unique`, sums of
-  text, `sum`/`mean`/`std` of dates and durations, and **grouped `sum` and
-  `product` of integers under 64 bits**. Eager returns those in the column's
-  width when every group fits and in 64 bits when not, which the partitions
-  cannot know. Always returning 64 bits would allow the split.
+  text, and `sum`/`mean`/`std` of dates and durations. Sums of integers under 64
+  bits are split since the engine returns them in 64 bits whatever their values.
 - Float sums are added in another order than on one machine, so their last
   digits can differ.
 
