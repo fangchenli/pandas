@@ -398,6 +398,9 @@ capture's side, at 2M rows: `nunique` of eight columns 890 ms against 520, sorts
 by a time and another key (the engine factorizes times), and `rolling`, `ffill`
 and `resample` within groups, which stay eager.
 
+With the engine thread's fixes of the same day (window keys renamed past a sort,
+aggregates of several columns side by side) the ratio at 300K rows is 1.18.
+
 Checks: 2,800 random programs with 9 new kinds of step; pandas' own tests: same
 52,974 (52,763 before), wrong 126 (138), one of them since fixed; user guide: 3,343
 of 4,083 statements without a fallback. TPC-H 920 ms and ClickBench 2,657 ms
