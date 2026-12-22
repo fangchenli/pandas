@@ -34,10 +34,8 @@ import numpy as np
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import Capture
-from pandas.lazy.capture.proxies import (
-    CaptureSeries,
-    unwrap,
-)
+from pandas.lazy.capture.base import unwrap
+from pandas.lazy.capture.series import CaptureSeries
 
 DOCS = pathlib.Path(__file__).resolve().parents[2] / "doc" / "source"
 PAGES = [

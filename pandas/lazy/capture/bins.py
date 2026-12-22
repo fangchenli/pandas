@@ -23,11 +23,17 @@ from pandas import (
     Grouper,
     Timedelta,
 )
-
-from pandas.lazy.capture.rows import (
-    Rows,
-    Unsupported,
+from pandas.lazy.capture import kinds
+from pandas.lazy.capture.base import (
+    call_eager,
+    wrap,
 )
+from pandas.lazy.capture.rows import (
+    REFUSALS,
+    Unsupported,
+    reason,
+)
+from pandas.lazy.capture.values import dtype_of
 
 from pandas.tseries.frequencies import to_offset
 from pandas.tseries.offsets import (
@@ -41,11 +47,9 @@ if TYPE_CHECKING:
         Hashable,
     )
 
-    from pandas.lazy.capture.proxies import (
-        CaptureFrame,
-        CaptureGroupBy,
-        CaptureSeries,
-    )
+    from pandas.lazy.capture.frame import CaptureFrame
+    from pandas.lazy.capture.groupby import CaptureGroupBy
+    from pandas.lazy.capture.series import CaptureSeries
     from pandas.lazy.capture.session import Capture
     from pandas.lazy.expr import Expr
     from pandas.lazy.types import LazyDtype
@@ -139,18 +143,14 @@ class CaptureBins:
         return name in self.by or name == self.name
 
     def _grouped(self) -> CaptureGroupBy:
-        from pandas.lazy.capture.proxies import CaptureGroupBy
-
         rows, columns = self.frame._plan()
         keys = {name: columns[name] for name in self.by}
         if self.name in keys:
             raise Unsupported("a key named like the times")
         keys[self.name] = self.key
-        return CaptureGroupBy(self.frame, {}, keys, None, as_index=True, sort=True)
+        return kinds.groupby(self.frame, {}, keys, None, as_index=True, sort=True)
 
     def _fallback(self, name: str, why: str, args: Any, kwargs: Any) -> Any:
-        from pandas.lazy.capture.proxies import call_eager
-
         self._session._record("fallback", f"Bins.{name}", why)
         with self._session._lines:
             grouped = self.group(self.source.to_pandas())
@@ -192,13 +192,11 @@ class CaptureBins:
     def _try(
         self, name: str, args: Any, kwargs: Any, plan: Callable[[], DataFrame]
     ) -> Any:
-        from pandas.lazy.capture.proxies import wrap
-
         with self._session._lines:
             try:
                 out: Any = plan()
-            except Exception as err:
-                why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+            except REFUSALS as err:
+                why = reason(err)
                 return self._fallback(name, why, args, kwargs)
             return wrap(self._session, out)
 
@@ -272,8 +270,6 @@ class CaptureBins:
         return len(self.group(self.source.to_pandas()))
 
     def __iter__(self) -> Any:
-        from pandas.lazy.capture.proxies import wrap
-
         self._session._record("fallback", "Bins.__iter__", "not captured")
         for label, part in self.group(self.source.to_pandas()):
             yield label, wrap(self._session, part)
@@ -297,7 +293,7 @@ def resample(
         lambda eager: eager.resample(rule, **given),
         frame,
         (),
-        bin_of(time, _dtype(rows, time), rule),
+        bin_of(time, dtype_of(rows, time), rule),
         name,
         lambda cells: cells.resample(rule),
     )
@@ -313,7 +309,7 @@ def grouped_by_time(frame: CaptureFrame, grouper: Any) -> CaptureBins:
         lambda eager: eager.groupby(grouper),
         frame,
         (),
-        bin_of(time, _dtype(rows, time), grouper.freq),
+        bin_of(time, dtype_of(rows, time), grouper.freq),
         name,
         lambda cells: cells.groupby(Grouper(freq=grouper.freq)),
     )
@@ -346,7 +342,7 @@ def resample_groups(
         lambda eager: eager.groupby(keys).resample(rule, **given),
         frame,
         by,
-        bin_of(time, _dtype(rows, time), rule),
+        bin_of(time, dtype_of(rows, time), rule),
         name,
         lambda cells: cells.groupby(keys).resample(rule),
     )
@@ -366,9 +362,3 @@ def _times(frame: CaptureFrame, on: Hashable) -> tuple[Hashable, Expr]:
     if rows.index.names[0] in columns:
         raise Unsupported("an index named like a column")
     return rows.index.names[0], col(rows.index.columns[0])
-
-
-def _dtype(rows: Rows, expr: Expr) -> LazyDtype:
-    from pandas.lazy.capture import proxies
-
-    return proxies._dtype(rows, expr)

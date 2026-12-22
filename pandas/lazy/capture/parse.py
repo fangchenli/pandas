@@ -27,7 +27,6 @@ from pandas import (
     factorize,
     to_datetime,
 )
-
 from pandas.core.arrays._arrow_string_mixins import ArrowStringArrayMixin
 from pandas.lazy.backends.arrow.regex_compat import python_rows
 from pandas.lazy.threads import (

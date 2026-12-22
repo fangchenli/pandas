@@ -12,28 +12,33 @@ from typing import (
 
 import pandas as pd
 
-from pandas.lazy.capture.files import read_parquet
-from pandas.lazy.capture.proxies import (
-    CaptureSeries,
+# These two are not called from here, but the stand-ins need them.
+from pandas.lazy.capture import groupby  # noqa: F401
+from pandas.lazy.capture import operators  # noqa: F401
+from pandas.lazy.capture.base import (
     CapturedClass,
-    CaptureFrame,
-    _check_stored,
+    call_eager,
     note_eager,
     unwrap,
-    call_eager,
     wrap,
 )
 from pandas.lazy.capture.concat import stack_rows
+from pandas.lazy.capture.files import read_parquet
+from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.lines import Lines
 from pandas.lazy.capture.parse import (
     any_numbers,
     dates,
 )
 from pandas.lazy.capture.rows import (
+    REFUSALS,
     Rows,
     Unsupported,
     _without_rows,
+    reason,
 )
+from pandas.lazy.capture.series import CaptureSeries
+from pandas.lazy.capture.values import check_stored
 from pandas.lazy.expr import col
 
 if TYPE_CHECKING:
@@ -159,15 +164,15 @@ class CapturedPandas(_CapturedModule):
 
             columns = kwargs.get("columns")
             rows = read_parquet(path, columns, session.workers, refused)
-            _check_stored(_without_rows(rows._plan).df)
+            check_stored(_without_rows(rows._plan).df)
             return CaptureFrame(
                 session,
                 Rows.unlabelled(rows),
                 {name: col(name) for name in rows.columns},
             )
-        except Exception as err:
+        except (*REFUSALS, OSError) as err:
             # an error of the call itself is eager's to raise
-            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+            why = reason(err)
             session._record("fallback", "read_parquet", why)
             with session._lines:
                 return wrap(session, pd.read_parquet(path, *args, **kwargs))
@@ -219,8 +224,8 @@ class CapturedPandas(_CapturedModule):
             objs = list(objs)  # it can be read once
         try:
             return stack_rows(self._session, objs, *args, **kwargs)
-        except Exception as err:
-            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+        except REFUSALS as err:
+            why = reason(err)
             self._session._record("fallback", "concat", why)
             with self._session._lines:
                 return wrap(self._session, pd.concat(unwrap(objs), *args, **kwargs))

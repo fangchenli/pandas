@@ -42,6 +42,8 @@ import warnings
 import weakref
 
 import numpy as np
+import pyarrow as pa
+
 
 from pandas import (
     CategoricalDtype,
@@ -126,6 +128,20 @@ _SLOT = "_capture_slot"
 
 class Unsupported(Exception):
     """The call has no plan with eager's answer: run it in eager pandas."""
+
+
+# What a step without a plan raises, here or where the plan is checked: eager
+# pandas does it then, or raises its own error. Anything else, such as an
+# ``AttributeError``, is a mistake in this code and must not pass for that.
+REFUSALS = (
+    *(Unsupported, TypeError, ValueError, KeyError, NotImplementedError),
+    *(OverflowError, pa.ArrowException),
+)
+
+
+def reason(err: Exception) -> str:
+    """Why a step has no plan, for the report."""
+    return str(err) if isinstance(err, Unsupported) else type(err).__name__
 
 
 def as_output(expr: Expr, name: str) -> Expr:

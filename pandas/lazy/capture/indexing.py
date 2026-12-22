@@ -1,0 +1,213 @@
+"""``loc``, ``iloc``, ``at`` and ``iat``, and ``[]`` for rows."""
+
+from __future__ import annotations
+
+import contextlib
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from pandas import (
+    Series,
+    Timestamp,
+)
+from pandas.lazy.capture import kinds
+from pandas.lazy.capture.base import (
+    Naming,
+    planned_method,
+    timed,
+    unwrap,
+    wrap,
+)
+from pandas.lazy.capture.rows import (
+    REFUSALS,
+    Unsupported,
+)
+from pandas.lazy.capture.values import (
+    dtype_of,
+    first_and_length,
+    fits,
+    is_scalar,
+)
+from pandas.lazy.expr import (
+    col,
+    lit,
+)
+
+if TYPE_CHECKING:
+    from typing import Any
+
+    from pandas.lazy.capture.base import Proxy
+    from pandas.lazy.capture.frame import CaptureFrame
+
+
+class Indexer:
+    """``loc`` / ``iloc`` / ``at`` / ``iat``."""
+
+    def __init__(self, owner: Proxy, name: str) -> None:
+        self._owner = owner
+        self._session = owner._session
+        self._name = name
+        self._axis: Any = None
+
+    def __call__(self, axis: Any = None) -> Indexer:
+        """``df.loc(axis=0)``"""
+        out = Indexer(self._owner, self._name)
+        out._axis = axis
+        return out
+
+    def _of(self, eager: Any) -> Any:
+        if self._name == "[]":
+            return eager
+        indexer = getattr(eager, self._name)
+        return indexer if self._axis is None else indexer(axis=self._axis)
+
+    def __getitem__(self, key: Any) -> Any:
+        owner = self._owner
+        if self._axis is not None:
+            return self._read(key)
+        if callable(key):
+            key = key(owner)
+        elif type(key) is tuple:
+            key = tuple(part(owner) if callable(part) else part for part in key)
+        naming = Naming.of("loc", owner)
+        with naming:
+            return naming.named(self._item(owner, key))
+
+    def _item(self, owner: Any, key: Any) -> Any:
+        try:
+            if isinstance(owner, kinds.frame) and type(key) is tuple:
+                if len(key) == 2 and isinstance(key[0], kinds.series):
+                    if self._name == "iloc":
+                        raise Unsupported("a mask of another kind")
+                    kept = planned_method(kinds.frame, "__getitem__")(owner, key[0])
+                    return Indexer(kept, self._name)[:, key[1]]
+                part = self._columns(owner, key)
+                if part is not None:
+                    owner, key = part
+                    if type(key) is slice and key == slice(None):
+                        return owner
+            if isinstance(key, kinds.series):
+                if self._name == "iloc":
+                    raise Unsupported("a mask of another kind")
+                kind = type(owner)
+                return planned_method(kind, "__getitem__")(owner, key)
+            if self._name == "iloc" and type(key) is slice:
+                return owner._slice(*first_and_length(key, owner))
+        except REFUSALS:
+            # no plan for it: eager does it, or raises
+            owner, key = self._owner, key if owner is self._owner else None
+            if key is None:
+                raise
+        return Indexer(owner, self._name)._read(key)
+
+    def _columns(
+        self, owner: CaptureFrame, key: tuple[Any, ...]
+    ) -> tuple[Any, Any] | None:
+        """The columns that the second half of a key takes, and the first half.
+
+        None if there is no such half: a tuple may be the label of one row.
+        """
+        if len(key) != 2:
+            return None
+        rows, columns = owner._plan()
+        if len(rows._labels_index().columns) != 1 and not isinstance(
+            key[0], (slice, kinds.series, np.ndarray)
+        ):
+            return None
+        places = Series(range(len(columns)), index=owner.columns)
+        found = getattr(places, self._name)[unwrap(key[1])]
+        labels = list(columns)
+        if isinstance(found, Series):
+            names = [labels[place] for place in found]
+            if not names or len(set(names)) != len(names):
+                raise Unsupported("no columns, or one taken twice")
+            out: Any = kinds.frame(owner._session, rows, {n: columns[n] for n in names})
+        else:
+            name = labels[found]
+            out = kinds.series(owner._session, name, rows, columns[name])
+        if owner._eager is not None:
+            # as ready as the frame is
+            out._eager = getattr(owner._eager, self._name)[:, unwrap(key[1])]
+        return out, key[0]
+
+    @timed
+    def _read(self, key: Any) -> Any:
+        """Rows that are few, or picked from a frame that is ready."""
+        owner = self._owner
+        what = f"{owner._kind}.{self._name.strip('[]')}[]"
+        owner._settle()
+        if owner._eager is None and self._axis is None and not owner._picked:
+            # once: more of them are had for less from the whole result
+            owner._picked = True
+            with contextlib.suppress(Exception):
+                few, at = self._few(key)
+                owner._session._record("run", what, "a few rows needed")
+                return wrap(owner._session, self._of(few)[at])
+        if type(key) is not int and not is_scalar(key):
+            owner._direct(what)
+        elif owner._eager is None:
+            owner._session._record("run", what, "result needed")
+        return wrap(owner._session, self._of(owner.to_pandas())[unwrap(key)])
+
+    def _few(self, key: Any) -> tuple[Any, Any]:
+        """The rows that ``key`` names, computed alone, and the key for them."""
+        owner: Any = self._owner
+        frame = owner if isinstance(owner, kinds.frame) else owner.to_frame("value")
+        rows, columns = frame._plan()
+        if self._name in ("iloc", "iat"):
+            if type(key) is not int:
+                raise Unsupported("several rows by position")
+            few = frame._slice(key, 1) if key >= 0 else frame.tail(-key)
+            key = max(key, 0) and 0 if key >= 0 else key
+        elif rows.index.kind == "range":
+            if type(key) is not int or key < 0:
+                raise Unsupported("several labels")
+            few = frame._slice(key, 1)
+        else:
+            labels = key if type(key) is list else [key]
+            (stored,) = rows.index.columns
+            level = col(stored)
+            dtype = dtype_of(rows, level)
+            if not all(
+                fits(dtype, label)
+                or (dtype.is_datetime() and type(label) is Timestamp and not label.tz)
+                for label in labels
+            ):
+                raise Unsupported("labels of another type")
+            mask = level == lit(key) if labels is not key else level.isin(labels)
+            few = frame._derived(lambda ldf: ldf.filter(mask), by_label=True)
+        out = few.to_pandas()
+        return (out if frame is owner else out["value"].rename(owner.name)), key
+
+    @timed
+    def __setitem__(self, key: Any, value: Any) -> None:
+        owner = self._owner
+        if (
+            self._name == "loc"
+            and self._axis is None
+            and isinstance(owner, kinds.frame)
+        ):
+            try:
+                with Naming.of("loc", owner):
+                    self._assign_where(owner, key, value)
+                return
+            except REFUSALS:
+                pass  # no plan for it: eager does it, or raises
+        owner._direct(f"{owner._kind}.{self._name}[] =")
+        eager = owner.to_pandas()
+        self._of(eager)[unwrap(key)] = unwrap(value)
+        owner._become(eager)
+
+    @staticmethod
+    def _assign_where(owner: CaptureFrame, key: Any, value: Any) -> None:
+        """``df.loc[mask, "column"] = value``"""
+        mask, label = key
+        if not isinstance(mask, kinds.series) or not owner._has_columns(label):
+            raise Unsupported("a key that is not a mask and a column")
+        rows, columns = owner._plan()
+        series = kinds.series(owner._session, label, rows, columns[label])
+        owner[label] = series._choose(mask, value, keep=False)
+
+
+kinds.indexer = Indexer

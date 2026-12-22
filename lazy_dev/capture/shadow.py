@@ -29,11 +29,9 @@ from pandas.core.groupby import (
     SeriesGroupBy,
 )
 from pandas.lazy.capture import Capture
-from pandas.lazy.capture.proxies import (
-    CaptureFrame,
-    CaptureSeries,
-    unwrap,
-)
+from pandas.lazy.capture.base import unwrap
+from pandas.lazy.capture.frame import CaptureFrame
+from pandas.lazy.capture.series import CaptureSeries
 
 OUT = pathlib.Path(os.environ.get("SHADOW_OUT", "/tmp/shadow"))
 counts: collections.Counter = collections.Counter()

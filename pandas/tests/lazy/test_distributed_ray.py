@@ -20,7 +20,7 @@ ray = pytest.importorskip("ray")
 cluster_utils = pytest.importorskip("ray.cluster_utils")
 
 from pandas.lazy.capture import Capture
-from pandas.lazy.capture.proxies import unwrap
+from pandas.lazy.capture.base import unwrap
 from pandas.lazy.distributed import (
     on_ray,
     plan_distributed,
