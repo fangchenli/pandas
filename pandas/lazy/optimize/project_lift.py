@@ -16,10 +16,12 @@ then runs each join on its own and gathers every carried column after it
 
 The Project above keeps the result's columns, their order and their names.
 It is only done when that holds exactly: the selection reads plain
-columns (no computed value, no rename), and no column it dropped shares a
-name with the other side of the outer join (which would change the
-suffixes the join adds). Projection pruning later narrows the joins to
-what is read above, as it does for a chain written without the selection.
+columns (no computed value, no rename; ``col(x).alias(x)`` is plain),
+and no column it dropped shares a name with the other side of the outer
+join (which would change the suffixes the join adds). Projection pruning
+later narrows the joins to what is read above, as it does for a chain
+written without the selection. Selections stacked by an earlier lift are
+merged first, so every selection of a longer chain is lifted.
 """
 
 from __future__ import annotations
@@ -28,7 +30,10 @@ from typing import TYPE_CHECKING
 
 from pandas.errors import MergeError
 from pandas.lazy.expr import Expr
-from pandas.lazy.ir import FieldRef
+from pandas.lazy.ir import (
+    Alias,
+    FieldRef,
+)
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.plan import (
     Join,
@@ -41,18 +46,47 @@ if TYPE_CHECKING:
 _ROW_JOINS = ("inner", "left", "right", "outer")
 
 
+def _selected_name(expr: Expr) -> str | None:
+    """The column a selection entry reads unchanged: ``col(x)`` or
+    ``col(x).alias(x)``; None for anything computed or renamed."""
+    ir = expr._ir
+    if isinstance(ir, Alias):
+        if not isinstance(ir.arg, FieldRef) or ir.arg.name != ir.name:
+            return None
+        return ir.name
+    if isinstance(ir, FieldRef) and ir.name != "*":
+        return ir.name
+    return None
+
+
+def _selected_names(node: Project) -> tuple[str, ...] | None:
+    names = tuple(_selected_name(e) for e in node.exprs)
+    if any(n is None for n in names):
+        return None
+    return names  # type: ignore[return-value]
+
+
+def _merged_selections(node: LogicalPlan) -> LogicalPlan:
+    """``node`` with stacked plain selections made one: after a lift, the
+    user's next selection sits over the Project the lift left, and the
+    join under both is then found again (a chain of three or more joins
+    with a selection after each)."""
+    while (
+        isinstance(node, Project)
+        and isinstance(node.input, Project)
+        and _selected_names(node) is not None
+        and _selected_names(node.input) is not None
+    ):
+        node = Project(node.input.input, node.exprs)
+    return node
+
+
 def _plain_selection(node: LogicalPlan) -> tuple[str, ...] | None:
     """The columns a Project over a Join selects, when it only selects
     (plain column references, no rename); None otherwise."""
     if not isinstance(node, Project) or not isinstance(node.input, Join):
         return None
-    names = []
-    for expr in node.exprs:
-        ir = expr._ir
-        if not isinstance(ir, FieldRef):
-            return None
-        names.append(ir.name)
-    return tuple(names)
+    return _selected_names(node)
 
 
 class ProjectAboveJoin(PlanVisitor):
@@ -80,7 +114,8 @@ class ProjectAboveJoin(PlanVisitor):
     def _lifted(
         self, plan: Join, left: LogicalPlan, right: LogicalPlan
     ) -> LogicalPlan | None:
-        new_left, new_right = left, right
+        merged_left, merged_right = _merged_selections(left), _merged_selections(right)
+        new_left, new_right = merged_left, merged_right
         for side in ("left", "right"):
             node = new_left if side == "left" else new_right
             other = new_right if side == "left" else new_left
@@ -96,7 +131,7 @@ class ProjectAboveJoin(PlanVisitor):
                 new_left = inner
             else:
                 new_right = inner
-        if new_left is left and new_right is right:
+        if new_left is merged_left and new_right is merged_right:
             return None
 
         wanted = Join(
