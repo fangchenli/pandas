@@ -122,6 +122,18 @@ _WINDOW_RANKS: dict[str, TypingLiteral["min", "dense"]] = {
     "rank": "min",
     "dense_rank": "dense",
 }
+
+
+def _rank_options(
+    node: Call,
+) -> tuple[TypingLiteral["min", "max", "average", "dense"], bool]:
+    """``method`` and ``ascending`` of a rank call, for ``Series.rank``."""
+    return (
+        node.kwargs.get("method", _WINDOW_RANKS[node.function]),
+        node.kwargs.get("ascending", True),
+    )
+
+
 _WINDOW_CUMULATIVE = {
     "cum_sum": "cumsum",
     "cum_min": "cummin",
@@ -285,7 +297,8 @@ class Evaluator:
             agg_value = getattr(col_series, func_name)()
             return Series([agg_value] * len(self._df), index=self._df.index)
         if func_name in _WINDOW_RANKS:
-            return col_series.rank(method=_WINDOW_RANKS[func_name])
+            tie, ascending = _rank_options(inner_node)
+            return col_series.rank(method=tie, ascending=ascending)
         if func_name == "row_number":
             return Series(range(1, len(self._df) + 1), index=self._df.index)
         if func_name in ("lag", "lead"):
@@ -339,7 +352,8 @@ class Evaluator:
             # Use transform to broadcast aggregate back to each row
             return column_groups().transform(func_name)
         if func_name in _WINDOW_RANKS:
-            return column_groups().rank(method=_WINDOW_RANKS[func_name])
+            tie, ascending = _rank_options(inner_node)
+            return column_groups().rank(method=tie, ascending=ascending)
         if func_name == "row_number":
             # Row number within each group
             return grouped.cumcount() + 1
@@ -990,7 +1004,10 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "interpolate_linear": lambda ev, node, args: args[0].interpolate(method="linear"),
     # Window functions
     "window": lambda ev, node, args: ev._evaluate_window(node),
-    "rank": lambda ev, node, args: args[0].rank(method="min"),
+    "rank": lambda ev, node, args: args[0].rank(
+        method=node.kwargs.get("method", "min"),
+        ascending=node.kwargs.get("ascending", True),
+    ),
     "dense_rank": lambda ev, node, args: args[0].rank(method="dense"),
     "row_number": _call_row_number,
     "row_index": _call_row_index,

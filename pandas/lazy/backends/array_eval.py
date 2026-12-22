@@ -1205,10 +1205,47 @@ class ArrayEvaluator:
         """
         Evaluate window function.
 
-        Window functions are complex and currently fall back to pandas.
-        Future: implement native Arrow/NumPy window operations.
+        A rank within partitions runs here (``grouped_rank``, one sort);
+        other window functions fall back to pandas.
         """
+        ranked = self._partitioned_rank(node)
+        if ranked is not None:
+            return ranked
         return self._eager_node(node, "window functions run in eager pandas")
+
+    def _partitioned_rank(self, node: Call) -> ArrayLike | None:
+        """``col(v).rank(...).over(keys)`` of plain columns, as eager's
+        ``groupby(keys).rank``: float64 in the value's storage. None for
+        any other shape or a column type the kernel does not cover."""
+        from pandas.lazy.backends.numpy.grouped_rank import grouped_rank
+
+        inner = node.args[0] if node.args else None
+        partition_by = node.kwargs.get("partition_by", ())
+        if not (
+            isinstance(inner, Call)
+            and inner.function in ("rank", "dense_rank")
+            and len(inner.args) == 1
+            and isinstance(inner.args[0], FieldRef)
+            and partition_by
+            and all(isinstance(p, FieldRef) for p in partition_by)
+        ):
+            return None
+        names = [inner.args[0].name, *(p.name for p in partition_by)]
+        if not all(name in self._arrays for name in names):
+            return None
+        values = self._arrays[names[0]]
+        method = "dense" if inner.function == "dense_rank" else "min"
+        ranks = grouped_rank(
+            values,
+            [self._arrays[name] for name in names[1:]],
+            method=inner.kwargs.get("method", method),
+            ascending=inner.kwargs.get("ascending", True),
+        )
+        if ranks is None:
+            return None
+        if is_arrow_backed(values):
+            return pa.array(ranks, from_pandas=True)
+        return ranks
 
     def _eager_node(self, node: Call, reason: str) -> ArrayLike:
         """Evaluate a whole IR subtree with eager pandas over the input columns.

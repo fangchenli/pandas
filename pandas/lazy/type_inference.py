@@ -666,9 +666,14 @@ def _dtype_rank(node: Call, schema: Schema) -> LazyDtype | None:
         return None
     ranked = infer_expr_dtype(node.args[0], schema)
     storage = _rank_storage(ranked)
+    average = node.kwargs.get("method") == "average"
     if storage == "arrow":
+        if average:
+            return LazyDtype("numeric", np.dtype("float64"), pa.float64(), True)
         return LazyDtype("numeric", np.dtype("uint64"), pa.uint64(), True)
     if storage == "masked":
+        if average:
+            return LazyDtype("numeric", np.dtype("float64"), None, True, "na")
         return LazyDtype("numeric", np.dtype("uint64"), None, True)
     if (
         ranked.is_string()

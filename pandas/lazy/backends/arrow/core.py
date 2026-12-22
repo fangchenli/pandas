@@ -1162,14 +1162,15 @@ def arrow_rank(
     arr : PyArrowArray
         Input array.
     method : str, default "min"
-        How to handle ties: "min", "max", "first" or "dense".
+        How to handle ties: "min", "max", "first", "dense" or "average".
     ascending : bool, default True
         Rank in ascending order.
 
     Returns
     -------
     PyArrowArray
-        1-based ranks as uint64; a null stays null (``na_option="keep"``).
+        1-based ranks as uint64 (float64 for "average"); a null stays null
+        (``na_option="keep"``).
     """
     from pandas.compat import pa_version_under25p0
 
@@ -1179,12 +1180,22 @@ def arrow_rank(
     if isinstance(arr, pa.ChunkedArray):
         arr = in_one_piece(arr)
     order = "ascending" if ascending else "descending"
-    if pa_version_under25p0:
-        ranks = pc.rank(
-            arr, sort_keys=order, null_placement="at_end", tiebreaker=method
+
+    def ranked(tiebreaker: str) -> PyArrowArray:
+        if pa_version_under25p0:
+            return pc.rank(
+                arr, sort_keys=order, null_placement="at_end", tiebreaker=tiebreaker
+            )
+        return pc.rank(arr, sort_keys=[("", order, "at_end")], tiebreaker=tiebreaker)
+
+    if method == "average":
+        # Arrow has no average tiebreaker: the mean of the min and max ranks
+        ranks = pc.divide(
+            pc.add(ranked("min").cast(pa.float64()), ranked("max").cast(pa.float64())),
+            2.0,
         )
     else:
-        ranks = pc.rank(arr, sort_keys=[("", order, "at_end")], tiebreaker=method)
+        ranks = ranked(method)
     if arr.null_count:
         ranks = pc.if_else(pc.is_null(arr), pa.scalar(None, type=ranks.type), ranks)
     return ranks
