@@ -442,12 +442,18 @@ class Schema:
             # df.lazy() (a tenth of a 10 ms query)
             # one LazyDtype per distinct (dtype, nulls): a wide frame repeats
             # a few dtypes (ClickBench's 105 columns: 105 -> 8 conversions)
-            seen: dict[tuple[object, bool], LazyDtype] = {}
-            for col, arr in zip(columns, df._iter_column_arrays(), strict=True):
-                key = (arr.dtype, _cheap_has_nulls(arr))
-                found = seen.get(key)
+            # (keyed by the dtype object: hashing an extension dtype is slow,
+            # and the objects are alive for the whole loop)
+            seen: dict[tuple[int, bool], LazyDtype] = {}
+            for col, arr in zip(
+                columns.tolist(), df._iter_column_arrays(), strict=True
+            ):
+                dtype = arr.dtype
+                nulls = _cheap_has_nulls(arr)
+                found = seen.get((id(dtype), nulls))
                 if found is None:
-                    found = seen[key] = LazyDtype.from_pandas_dtype(*key)
+                    found = LazyDtype.from_pandas_dtype(dtype, nulls)
+                    seen[id(dtype), nulls] = found
                 fields[str(col)] = found
             return cls(fields, index_fields=_index_fields_from_index(df.index))
         for col in columns:

@@ -96,3 +96,43 @@ def test_arrow_use_threads():
             assert not pool.submit(threads.arrow_use_threads).result()
     with pd.option_context("compute.lazy.threads", 1):
         assert not threads.arrow_use_threads()
+
+
+def test_pool_map_runs_its_first_task_on_the_caller():
+    # the caller does a share instead of waiting, and that share runs as if
+    # on the pool (no fan-out from inside it)
+    pool = threads.shared_pool("lazy-test-map", workers=2)
+    try:
+        caller = threading.current_thread().name
+
+        def where(i):
+            return i, threading.current_thread().name, threads.on_engine_thread()
+
+        got = list(pool.map(where, range(4)))
+        assert [i for i, _, _ in got] == [0, 1, 2, 3]
+        assert got[0][1] == caller
+        assert all(on for _, _, on in got)
+        assert not threads.on_engine_thread()
+        assert list(pool.map(where, [])) == []
+        assert list(pool.map(lambda a, b: a + b, [1, 2], [10, 20])) == [11, 22]
+    finally:
+        threads._pools.pop("lazy-test-map").shutdown()
+
+
+@pytest.mark.parametrize("failing", [0, 2])
+def test_pool_map_raises_in_order(failing):
+    pool = threads.shared_pool("lazy-test-raise", workers=2)
+    try:
+
+        def run(i):
+            if i == failing:
+                raise ValueError(i)
+            return i
+
+        results = pool.map(run, range(4))  # nothing raised yet
+        seen = []
+        with pytest.raises(ValueError, match=str(failing)):
+            seen.extend(results)
+        assert seen == list(range(failing))
+    finally:
+        threads._pools.pop("lazy-test-raise").shutdown()

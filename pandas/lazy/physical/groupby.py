@@ -32,6 +32,7 @@ from pandas.lazy.backends.grouped import (
     grouped_in_pandas,
     quantile_arguments,
 )
+from pandas.lazy.backends.numpy.core import sliced_reduce
 from pandas.lazy.backends.numpy.grouped_window import (
     register_key_coding as _register_window_key_coding,
 )
@@ -1660,6 +1661,25 @@ def _summed(parts: Iterable[np.ndarray]) -> np.ndarray:
     return total
 
 
+def _selected_counts(
+    arrays: ArrayDict, agg_specs: list[AggSpec], selection: np.ndarray
+) -> ArrayDict | None:
+    """Whole-input counts of columns that hold no missing value, from a
+    deferred filter's mask alone (``COUNT(*) ... WHERE``: no gather of the
+    kept rows); None when an output is not such a count."""
+    if selection.dtype != np.bool_ or not agg_specs:
+        return None
+    for _, name, func in agg_specs:
+        arr = arrays.get(name)
+        if func != "count" or arr is None:
+            return None
+        # (NumPy only: an Arrow column's count comes back in Arrow)
+        if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iub":
+            return None
+    kept = np.int64(np.count_nonzero(selection))
+    return {output: np.array([kept]) for output, _, _ in agg_specs}
+
+
 def _apply_selection(
     arrays: ArrayDict, selection: np.ndarray
 ) -> LateColumns | ArrayDict:
@@ -3267,6 +3287,10 @@ class PhysicalHashAggregate(PhysicalPlan):
                 for k, v in input_arrays.items()
                 if k in keep or (is_index_col(k) and k != SELECTION_COL)
             }
+            if not group_cols:
+                counted = _selected_counts(input_arrays, agg_specs, selection)
+                if counted is not None:
+                    return counted
             if not group_cols or selection.all():
                 input_arrays = _apply_selection(input_arrays, selection)
                 selection = None
@@ -3463,6 +3487,10 @@ class PhysicalHashAggregate(PhysicalPlan):
                 if coded is not None:
                     return self._one_arrow_row(output_name, coded[1])
             kernel_name = agg_func  # e.g., "sum", "mean", "min", "max"
+            if arr_backend == "numpy" and not given:
+                sliced = sliced_reduce(kernel_name, arr)
+                if sliced is not None:
+                    return np.array([sliced])
             try:
                 value = dispatch_kernel(kernel_name, arr_backend, arr, **given)
                 # Scalar results - wrap in single-element array

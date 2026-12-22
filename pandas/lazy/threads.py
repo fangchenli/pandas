@@ -15,17 +15,25 @@ from concurrent.futures import (
     Future,
     ThreadPoolExecutor,
 )
+from contextlib import contextmanager
 from contextvars import copy_context
 from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
+    TypeVar,
 )
 
 from pandas.lazy.cost import MAX_WORKERS
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Iterable,
+        Iterator,
+    )
+
+_T = TypeVar("_T")
 
 # The option's value, kept here by its callback so that a hot path does not
 # go through ``get_option``. None: not set.
@@ -57,17 +65,39 @@ _ENGINE_PREFIX = "lazy-"
 _ELEMENTWISE_PREFIX = "lazy-arrow-elementwise"
 
 
+# The pool whose task the calling thread is running in place of one of the
+# pool's workers (``LazyPool.map`` runs its first task on the caller): that
+# task is treated as running on the pool.
+_standing_in = threading.local()
+
+
+def _pool_name() -> str:
+    return getattr(_standing_in, "prefix", None) or threading.current_thread().name
+
+
 def on_engine_thread() -> bool:
     """Is the caller a worker of one of the lazy engine's pools? Such a
     caller runs its work inline: waiting on a pool from inside it can
     deadlock, and its siblings already hold the cores."""
-    return threading.current_thread().name.startswith(_ENGINE_PREFIX)
+    return _pool_name().startswith(_ENGINE_PREFIX)
 
 
 def on_elementwise_thread() -> bool:
     """Is the caller a worker of the elementwise pool or the morsel
     scheduler?"""
-    return threading.current_thread().name.startswith(_ELEMENTWISE_PREFIX)
+    return _pool_name().startswith(_ELEMENTWISE_PREFIX)
+
+
+@contextmanager
+def _standing_in_for(prefix: str) -> Iterator[None]:
+    """Mark the calling thread as running one of the pool ``prefix``'s
+    tasks (an empty prefix: no pool of the engine)."""
+    before = getattr(_standing_in, "prefix", None)
+    _standing_in.prefix = prefix or None
+    try:
+        yield
+    finally:
+        _standing_in.prefix = before
 
 
 def arrow_use_threads() -> bool:
@@ -106,6 +136,49 @@ class LazyPool(ThreadPoolExecutor):
         self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
     ) -> Future[Any]:
         return super().submit(copy_context().run, fn, *args, **kwargs)
+
+    def map(
+        self,
+        fn: Callable[..., _T],
+        *iterables: Iterable[object],
+        timeout: float | None = None,
+        chunksize: int = 1,
+    ) -> Iterator[_T]:
+        """``Executor.map`` that runs the first task on the calling thread
+        while the pool runs the rest: the caller would only wait, and
+        handing a task to a sleeping worker and back costs ~0.1-0.2 ms, as
+        much as a whole cheap kernel over 2M rows. The first task runs as if
+        on the pool (``on_engine_thread`` is true in it). Its error, like a
+        worker's, is raised when the results reach it."""
+        calls = list(zip(*iterables, strict=False))
+        if not calls:
+            return iter(())
+        futures = [self.submit(fn, *call) for call in calls[1:]]
+        first: list[_T] = []
+        failed: BaseException | None = None
+        try:
+            with _standing_in_for(self._thread_name_prefix or ""):
+                first.append(copy_context().run(fn, *calls[0]))
+        except BaseException as err:  # raised in order, like a worker's
+            failed = err
+        return self._results(first, failed, futures, timeout)
+
+    @staticmethod
+    def _results(
+        first: list[_T],
+        failed: BaseException | None,
+        futures: list[Future[_T]],
+        timeout: float | None,
+    ) -> Iterator[_T]:
+        try:
+            if failed is not None:
+                raise failed
+            yield from first
+            for future in futures:
+                yield future.result(timeout)
+        finally:
+            for future in futures:
+                future.cancel()
 
 
 def in_context(fn: Callable[..., Any]) -> Callable[..., Any]:

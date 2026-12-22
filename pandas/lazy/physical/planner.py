@@ -1614,17 +1614,39 @@ def _mark_deferred_selections(plan: PhysicalPlan) -> None:
         if id(node) in seen:
             continue
         seen.add(id(node))
-        if isinstance(node, PhysicalHashAggregate) and node.group_by:
+        if isinstance(node, PhysicalHashAggregate) and (
+            node.group_by or _only_counts(node)
+        ):
             mat = node.input
             fused = mat.input if isinstance(mat, PhysicalMaterialize) else None
             if isinstance(fused, PhysicalFusedPipeline):
                 if _can_defer_selection(fused):
                     fused.defer_selection = True
-                    fused.defer_sparse_selection = _groups_text_in_place(fused, node)
+                    # a whole-input count of rows that may not be missing
+                    # counts the mask: no gather, no row numbers
+                    fused.defer_sparse_selection = not node.group_by or (
+                        _groups_text_in_place(fused, node)
+                    )
         stack.extend(node.children())
         if isinstance(node, PhysicalFusedFilterAgg):
             # the plan it runs when its single pass does not apply
             stack.append(node.fallback)
+
+
+def _only_counts(aggregate: PhysicalHashAggregate) -> bool:
+    """Whether every output of ``aggregate`` is ``count`` of a column."""
+    for expr in aggregate.agg_exprs:
+        ir = expr._ir
+        if isinstance(ir, Alias):
+            ir = ir.arg
+        if not (
+            isinstance(ir, Call)
+            and ir.function == "count"
+            and len(ir.args) == 1
+            and isinstance(ir.args[0], FieldRef)
+        ):
+            return False
+    return bool(aggregate.agg_exprs)
 
 
 def _groups_text_in_place(

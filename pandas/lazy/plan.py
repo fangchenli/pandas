@@ -176,6 +176,30 @@ class LogicalPlan:
         for child in self.children():
             child.invalidate_schema_cache()
 
+    def refresh_schema_cache(self, seen: dict[int, bool] | None = None) -> bool:
+        """Read the frames under this plan again, and clear the cached
+        schemas that a changed frame makes stale; True if one changed.
+
+        The cheap form of ``invalidate_schema_cache`` run before every
+        optimization: a source whose frame still has the same column types
+        keeps the schemas cached above it (re-deriving the schema of a
+        105-column ``df.lazy()`` on every query cost ~0.4 ms). ``seen``
+        holds each node's answer, so a node several parents share is read
+        once.
+        """
+        seen = {} if seen is None else seen
+        known = seen.get(id(self))
+        if known is not None:
+            return known
+        changed = False
+        for child in self.children():
+            # every child, not up to the first change
+            changed = child.refresh_schema_cache(seen) or changed
+        if changed:
+            self._cached_schema = None
+        seen[id(self)] = changed
+        return changed
+
     def _resolve_schema_impl(self) -> Schema:
         """Actual schema resolution - override in subclasses."""
         raise NotImplementedError(
@@ -326,16 +350,35 @@ class DataFrameSource(LogicalPlan):
         # pushdown makes one per query: 105 columns cost ~0.5 ms each time);
         # read again from the frame before each optimization
         self._frame_schema: list[Schema] = []
+        # the frame schema this node's cached schema was cut from
+        self._read_from: Schema | None = None
 
     def invalidate_schema_cache(self) -> None:
         # the frame may have changed: its narrowed copies read it again too
         super().invalidate_schema_cache()
         self._frame_schema.clear()
 
+    def refresh_schema_cache(self, seen: dict[int, bool] | None = None) -> bool:
+        seen = {} if seen is None else seen
+        known = seen.get(id(self))
+        if known is not None:
+            return known
+        current = Schema.from_dataframe(self.df)
+        changed = self._read_from is None or self._read_from != current
+        if changed:
+            # (the list is shared: narrowed copies compare their own
+            # ``_read_from``, so each clears its cache)
+            self._frame_schema[:] = [current]
+            self._cached_schema = None
+            self._read_from = None
+        seen[id(self)] = changed
+        return changed
+
     def _resolve_schema_impl(self) -> Schema:
         if not self._frame_schema:
             self._frame_schema.append(Schema.from_dataframe(self.df))
         schema = self._frame_schema[0]
+        self._read_from = schema
         if self.columns is None:
             return schema
         return Schema(

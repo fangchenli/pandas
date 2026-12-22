@@ -540,3 +540,77 @@ def test_chunked_predicate_matches_whole_columns(monkeypatch, threads):
             )
             s = df.lazy().select(predicate.alias("m"))
             tm.assert_frame_equal(s.collect(), s.collect(use_physical_planner=False))
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_sliced_whole_column_reductions(monkeypatch, threads):
+    # one long column's sum / mean / min / max by row slices: the same as
+    # the one-pass kernels (integer sums wrap alike, floats within rounding)
+    from pandas.lazy.backends.numpy import core
+
+    monkeypatch.setattr(core, "_SLICED_REDUCE_MIN_ROWS", 1)
+    rng = np.random.default_rng(3)
+    n = 101
+    f = rng.random(n)
+    f[::4] = np.nan
+    t = pd.to_datetime(rng.integers(0, 9, n), unit="D").to_numpy().copy()
+    t[::5] = np.array("NaT", dtype=t.dtype)
+    columns = {
+        "big": rng.integers(2**61, 2**62, n),  # the int64 sum wraps
+        "i16": rng.integers(-9, 9, n).astype(np.int16),
+        "u": rng.integers(0, 2**63, n, dtype=np.uint64),
+        "b": rng.random(n) < 0.5,
+        "f": f,
+        "nan": np.full(n, np.nan),
+        "f32": rng.random(n).astype(np.float32),
+        "t": t,
+    }
+    df = pd.DataFrame(columns)
+    with pd.option_context("compute.lazy.threads", threads):
+        for name in columns:
+            for how in ("sum", "mean", "min", "max"):
+                if name == "t" and how in ("sum", "mean"):
+                    continue
+                q = df.lazy().agg(getattr(col(name), how)().alias("v"))
+                tm.assert_frame_equal(
+                    q.collect(), q.collect(use_physical_planner=False), rtol=1e-12
+                )
+
+
+def test_filtered_count_counts_the_mask():
+    # COUNT(*) WHERE: the filter's mask is counted, the rows not gathered;
+    # a column that may be missing is still counted on its kept rows
+    rng = np.random.default_rng(4)
+    n = 5000
+    f = rng.random(n)
+    f[::3] = np.nan
+    df = pd.DataFrame({"k": rng.integers(0, 5, n), "f": f, "b": rng.random(n) < 0.2})
+    queries = [
+        df.lazy().filter(col("k") != 0).agg(col("k").count().alias("n")),
+        df.lazy().filter(col("k") == 9).agg(col("k").count().alias("n")),
+        df.lazy()
+        .filter((col("k") > 1) & col("b"))
+        .agg(col("k").count().alias("n"), col("b").count().alias("m")),
+        df.lazy().filter(col("k") > 1).agg(col("f").count().alias("n")),
+        df.lazy()
+        .filter(col("k") > 1)
+        .agg(col("k").count().alias("n"), col("f").count().alias("m")),
+    ]
+    for q in queries:
+        tm.assert_frame_equal(q.collect(), q.collect(use_physical_planner=False))
+    got = queries[0].collect()["n"].iloc[0]
+    assert got == (df["k"] != 0).sum()
+
+
+def test_frame_changed_between_queries_is_read_again():
+    # the source keeps its frame's types between queries: a column that
+    # changed type since is seen, also by the source's narrowed copies
+    df = pd.DataFrame({"v": np.array([1, 2, 3]), "w": np.array([4, 5, 6])})
+    base = df.lazy()
+    first = base.select((col("v") - col("v")).alias("d"))
+    assert first.collect()["d"].tolist() == [0, 0, 0]
+    df.loc[0, "v"] = np.nan  # v becomes float64 with a NaN
+    again = base.select((col("v") - col("v")).alias("d"), col("w"))
+    got = again.collect()
+    assert got["d"].isna().tolist() == [True, False, False]
+    tm.assert_frame_equal(got, again.collect(use_physical_planner=False))

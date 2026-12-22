@@ -218,7 +218,7 @@ def _low_gates(mp):
         (array_eval, ("_PARALLEL_UFUNC_MIN_ROWS", "_CHUNKED_PREDICATE_MIN_ROWS")),
         (acore, ("_PARALLEL_ELEMENTWISE_MIN_ROWS",)),
         (fused, ("_PARALLEL_NONZERO_MIN_ROWS", "_CHAIN_PENDING_MIN_ROWS")),
-        (ncore, ("_ISIN_TABLE_MIN_ROWS",)),
+        (ncore, ("_ISIN_TABLE_MIN_ROWS", "_SLICED_REDUCE_MIN_ROWS")),
     ):
         for name in names:
             mp.setattr(mod, name, 1)

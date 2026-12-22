@@ -31,6 +31,8 @@ from pandas.lazy.backends._bottleneck import (
 )
 from pandas.lazy.threads import (
     LazyPool,
+    elementwise_pool,
+    on_engine_thread,
     thread_count,
 )
 
@@ -518,6 +520,58 @@ def numpy_max(arr: np.ndarray) -> Any:
     return np.nanmax(arr)
 
 
+# Past this many rows a whole-column sum / mean / min / max of one NumPy
+# column runs by row slices on the elementwise pool, the parts combined
+# after (the mean of 2M int64 on one core: ~1.3 ms, a ClickBench query)
+_SLICED_REDUCE_MIN_ROWS = 1_000_000
+_SLICED_KINDS = {"sum": "iub", "mean": "iub", "min": "iubfmM", "max": "iubfmM"}
+_SLICED_KERNELS = {"sum": numpy_sum, "min": numpy_min, "max": numpy_max}
+
+
+def sliced_reduce(name: str, arr: np.ndarray) -> np.generic | None:
+    """``name`` (sum, mean, min or max, NaN skipped) of a long column, by
+    row slices in parallel; None when not taken (short, other dtypes or
+    already on a pool thread). Integer sums wrap as the one-pass sum does;
+    float sums and means add the slices' totals (within rounding of it)."""
+    kinds = _SLICED_KINDS.get(name)
+    if (
+        kinds is None
+        or arr.ndim != 1
+        or len(arr) < _SLICED_REDUCE_MIN_ROWS
+        or (arr.dtype.kind not in kinds and arr.dtype != np.float64)
+        or thread_count() <= 1
+        or on_engine_thread()
+    ):
+        return None
+    n = len(arr)
+    pool = elementwise_pool()
+    step = -(-n // pool._max_workers)
+    starts = range(0, n, step)
+    if name == "mean":
+
+        def part(lo: int) -> tuple[float, int]:
+            piece = arr[lo : lo + step]
+            if piece.dtype.kind != "f":
+                return float(np.add.reduce(piece, dtype=np.float64)), len(piece)
+            total = piece.sum()
+            if not np.isnan(total):
+                return float(total), len(piece)
+            missing = np.isnan(piece)
+            return float(np.nansum(piece)), len(piece) - int(missing.sum())
+
+        parts = list(pool.map(part, starts))
+        count = sum(c for _, c in parts)
+        if count == 0:
+            return np.float64(np.nan)
+        return np.float64(np.add.reduce(np.array([t for t, _ in parts])) / count)
+    kernel = _SLICED_KERNELS[name]
+    found = list(pool.map(lambda lo: kernel(arr[lo : lo + step]), starts))
+    if name == "sum":
+        # integer totals in their own type (wrapping as one pass does)
+        return np.add.reduce(np.array(found))
+    return kernel(np.array(found, dtype=arr.dtype))
+
+
 @register_kernel("count", "numpy")
 def numpy_count(arr: np.ndarray) -> int:
     """Count non-missing elements (NaN, NaT, None and pd.NA are missing)."""
@@ -732,7 +786,6 @@ import threading
 from typing import TYPE_CHECKING
 
 from pandas.lazy.cost import PARALLEL_SORT_MIN_ROWS
-from pandas.lazy.threads import elementwise_pool
 
 if TYPE_CHECKING:
     from collections.abc import Callable
