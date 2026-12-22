@@ -371,18 +371,15 @@ class Rows:
             return ldf
         read = set().union(*(get_referenced_columns(expr) for expr in exprs))
         for flag in self._members.keys() & read - set(ldf.columns):
-            key, (values, name) = self._members[flag][0], self._values(flag)
+            key, values = self._members[flag]
             ldf, on = self._key_column(ldf, flag, key)
+            name = f"{flag}_value"  # not a name that ``ldf`` has
+            values = values.select(col(values.columns[0]).alias(name))
             unique = values.distinct().with_columns(lit(1).alias(flag))
             columns = [col(c) for c in ldf.columns]
             ldf = ldf.join(unique, left_on=on, right_on=name, how="left")
             ldf = ldf.select(*columns, col(flag))
         return ldf
-
-    def _values(self, flag: str) -> tuple[LazyDataFrame, str]:
-        values = self._members[flag][1]
-        name = f"{flag}_value"
-        return values.select(col(values.columns[0]).alias(name)), name
 
     @staticmethod
     def _key_column(
@@ -408,9 +405,11 @@ class Rows:
             other = functools.reduce(operator.and_, rest)
             ldf = self._with_flags(ldf, [other]).filter(other)
         for flag, how in joins:
-            ldf, on = self._key_column(ldf, flag, self._members[flag][0])
-            values, name = self._values(flag)
-            ldf = ldf.join(values, left_on=on, right_on=name, how=how)  # type: ignore[arg-type]
+            key, values = self._members[flag]
+            ldf, on = self._key_column(ldf, flag, key)
+            # the values keep their name: the optimizer filters a large table
+            # by the keys first, but does not look for its column behind another
+            ldf = ldf.join(values, left_on=on, right_on=values.columns[0], how=how)  # type: ignore[arg-type]
         return ldf
 
     def reading(self, exprs: Iterable[Expr]) -> LazyDataFrame:

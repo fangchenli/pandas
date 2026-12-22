@@ -103,10 +103,10 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 9,069 ms | 811 ms | 470 ms |
-| TPC-H SF-1, geometric mean | 204 ms | 31 ms | 19 ms |
-| ClickBench 2M rows, total | 10,113 ms | 2,678 ms | 1,881 ms |
-| ClickBench 2M rows, geometric mean | 80 ms | 33 ms | 23 ms |
+| TPC-H SF-1, total | 9,170 ms | 709 ms | 459 ms |
+| TPC-H SF-1, geometric mean | 203 ms | 28 ms | 19 ms |
+| ClickBench 2M rows, total | 10,156 ms | 2,697 ms | 1,862 ms |
+| ClickBench 2M rows, geometric mean | 81 ms | 33 ms | 23 ms |
 
 One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
 results). What is left between captured and by hand:
@@ -120,16 +120,15 @@ results). What is left between captured and by hand:
 - About 3 ms a query of fixed cost, which shows on the ones eager answers in
   under 5 ms.
 
-TPC-H q7, q9 and q10 are 2.2 to 2.9 times the hand-written time. A selection of
-columns between two joins used to stop the engine from running the chain of
-joins as one step. It now lifts such selections (`optimize/project_lift.py`),
-if they are plain columns and not aliases (`as_output` in `rows.py`): q3 went
-from 69 to 39 ms. In a chain of three or more joins it still misses every other
-one, which is reported (q7 would go from 60 to 26 ms). q4 is a semi join with a large
-right side, which the engine hashes whole (`perf_between_and_semi_join.py`).
+TPC-H q10 is 3 times the hand-written time, q9 1.8 times. q9 joins
+in the order it is written, and q10 labels 20 rows of 38,000 groups. The others were gaps in the
+engine, now closed: a selection of columns between joins hid the chain of joins
+(`optimize/project_lift.py`; q3 69 to 36 ms, q7 60 to 24), and a semi join
+hashed all of a large right side (`optimize/semijoin.py`; q4 50 to 26). The
+last needs the values of `isin` to keep their column's name.
 
-`between` is planned as two comparisons, which is what eager does and which the
-engine runs faster than its own `between` (q6 30 to 10 ms, q7 100 to 66).
+`between` is planned as two comparisons, as eager computes it, which
+the engine's filters run fast (q6 30 to 10 ms, q7 100 to 66).
 
 **Top rows of a group-by.** Eager's `groupby` sorts by its keys, and the row
 labels after `reset_index` are positions in that order. So a top 10 by count

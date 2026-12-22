@@ -1265,10 +1265,11 @@ class CaptureSeries(_Proxy):
             self._session._record("run", "Series.isin", "missing values among them?")
             if source.aggregate([value.is_null().any()])[0]:
                 raise Unsupported("missing values among the values")
-        plan = source.reading([value]).select(value.alias("value"))
+        name = value._ir.name if isinstance(value._ir, FieldRef) else "value"
+        plan = source.reading([value]).select(as_output(value, name))
         if _may_miss(dtypes[1]):
             # a left join, unlike a semi join, pairs missing keys
-            plan = plan.filter(col("value").is_not_null())
+            plan = plan.filter(col(name).is_not_null())
         test = rows.member(expr, plan)
         return self._with(test.cast("boolean") if masked else test, self.name)
 

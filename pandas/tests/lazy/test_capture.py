@@ -1011,3 +1011,24 @@ def test_merges_select_plain_columns():
     assert all(isinstance(expr._ir, FieldRef) for expr in selection.exprs)
     expected = pd.DataFrame({"o": [1, 2], "s": [1, 2], "p": [1.0, 2.0]})
     tm.assert_frame_equal(out.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("inverted", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_isin_a_column_of_the_same_name(inverted, missing):
+    a = pd.DataFrame({"k": [1.0, 2.0, 3.0, 2.0], "v": [1, 2, 3, 4]})
+    b = pd.DataFrame({"k": [2.0, np.nan if missing else 5.0, 2.0], "v": [9, 8, 7]})
+
+    def program(a, b):
+        test = a["k"].isin(b["k"])
+        kept = a[~test if inverted else test]
+        own = a[a["v"].isin(a[a["k"] == 2.0]["v"])]
+        flagged = a.assign(flag=test, v=a["v"] + 1)
+        return kept, own, flagged
+
+    cap = Capture()
+    got = program(cap.frame(a), cap.frame(b))
+    for left, right in zip(got, program(a, b), strict=True):
+        tm.assert_frame_equal(left.to_pandas(), right)
+    # missing floats match each other in eager and in no join
+    assert bool(cap.fallbacks) == missing
