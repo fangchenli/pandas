@@ -79,9 +79,11 @@ Known limits:
 - Functions called through the real `pandas` module (`pd.concat`, `pd.merge`)
   raise on a captured frame; use `cap.pandas`. `isinstance(df, pd.DataFrame)`
   is False.
-- Not planned yet, so they fall back: `apply`, `rank`, `value_counts` and
-  `transform` of most kinds on a group-by, `dropna=False` when keys may be
-  missing, joins on the index, `quantile`, arrays and functions as group keys,
+- Not planned yet, so they fall back: `apply`, `transform` with a function or
+  with `first`, `last`, `median` and `nunique`, a rank by order of appearance
+  or that ranks missing values, several quantiles at once, `dropna=False` when
+  keys may be missing, joins on several index levels, arrays and functions as
+  group keys,
   list aggregates of several columns, a group for every category
   (`observed=False`), tuples or dates as column labels, `reindex`, `replace`.
 - An eager DataFrame's own methods do not accept a captured frame
@@ -120,9 +122,11 @@ results). What is left between captured and by hand:
 - About 3 ms a query of fixed cost, which shows on the ones eager answers in
   under 5 ms.
 
-TPC-H q10 is 3 times the hand-written time, q9 1.8 times. q9 joins
-in the order it is written, and q10 labels 20 rows of 38,000 groups. The others were gaps in the
-engine, now closed: a selection of columns between joins hid the chain of joins
+TPC-H q9 and q10 are 1.7 times the hand-written time. q9 joins in the order it
+is written. q10 was 3 times: it labels 20 rows of 38,000 groups, and finding the
+groups ahead of them key by key took 40 predicates in the engine for 20 rows
+(now Python's `bisect`, 22 to 2 ms); the engine also gathered columns twice for
+two selections in a row (now merged). The others were gaps in the engine, now closed: a selection of columns between joins hid the chain of joins
 (`optimize/project_lift.py`; q3 69 to 36 ms, q7 60 to 24), and a semi join
 hashed all of a large right side (`optimize/semijoin.py`; q4 50 to 26). The
 last needs the values of `isin` to keep their column's name.
@@ -144,6 +148,38 @@ sort as before unless the keys ahead of them tell the kept groups apart.
 filters, and as a flag from a left join elsewhere. Missing values match each
 other in eager and in no join, so a query first checks for them where both
 sides may have some.
+
+### Ranks, running values and joins on an index
+
+Planned per group: `rank` (average, min, max, dense; up or down; `pct`),
+`cumsum`, `cumprod`, `cummin`, `cummax`, `shift`, `diff`, `cumcount`, their
+names in `transform`, `quantile` of one value, and `value_counts`. On a column:
+`rank` and `quantile`. On a frame: `join` with a table's one-level index, by a
+column (`on=`) or by the labels.
+
+The engine has the smallest and the dense rank. The others come from those and
+the number of equal values, counted in a second window.
+
+2M rows, 100,000 groups, best of 3 (one call, so nothing to fuse):
+
+| Call | Eager | Captured |
+|---|---:|---:|
+| `groupby(k)[v].rank()` | 607 ms | 1,206 ms |
+| `groupby(k)[v].rank("min")` | 613 ms | 938 ms |
+| `groupby(k)[v].cumsum()` | 81 ms | 93 ms |
+| `groupby(k)[v].shift()` | 72 ms | 91 ms |
+| `groupby(k)[v].quantile(0.9)` | 124 ms | 126 ms |
+| `groupby(g)[w].value_counts()`, 50,000 pairs | 108 ms | 71 ms |
+| `join(dim, on=k)` | 45 ms | 65 ms |
+| filter, `join(dim, on=k)`, `groupby(g)[p].sum()` | 66 ms | 37 ms |
+
+These calls alone gain nothing from a plan. They are planned so that what comes
+before and after them stays one plan. A grouped **rank is slower than eager**
+until the engine's grouped rank improves (asked for).
+
+Two eager answers are not copied: `value_counts` per group orders equal counts
+by an unstable sort (capture: by order of appearance), and an inner join names
+the index only when the left frame is empty (upstream record P25 and P26).
 
 ### pandas' own tests through capture
 
