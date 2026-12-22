@@ -46,10 +46,13 @@ from pandas.lazy.backends.asof import (
     AsofStrategy,
 )
 from pandas.lazy.backends.convert import (
+    FallbackEvent,
     LazyFallbackWarning,
     StrictModeError,
+    active_ledgers,
     arrays_to_dataframe,
     conversion_ledger,
+    fallback_warnings,
 )
 from pandas.lazy.backends.rolling_time import (
     ROLLING_FUNCTIONS,
@@ -1494,10 +1497,11 @@ class LazyDataFrame:
             Set to False for debugging or when optimization causes issues.
         strict : bool, default False
             If True, raise ``StrictModeError`` when an operation has no kernel
-            for its inputs' storage (an eager pandas fallback, otherwise a
-            ``LazyFallbackWarning``) or a column would change between NumPy
-            and Arrow. Applies to the physical planner; the default collect
-            is eager pandas throughout.
+            for its inputs' storage (an eager pandas fallback: otherwise
+            recorded, and a ``LazyFallbackWarning`` when the option
+            ``compute.lazy.fallback_warnings`` is on) or a column would
+            change between NumPy and Arrow. Applies to the physical
+            planner; the default collect is eager pandas throughout.
         engine : {"auto", "arrow", "numpy"}, default "auto"
             Preferred execution engine. "auto" selects based on data types
             and operation support.
@@ -1562,8 +1566,9 @@ class LazyDataFrame:
             cluster (both in ``pandas.lazy.distributed``). The result is the
             same. Only the reading of files is divided among workers,
             so a query over DataFrames in memory alone runs in this process,
-            and so does one that cannot be distributed, with a
-            ``LazyFallbackWarning`` (``StrictModeError`` if strict=True).
+            and so does one that cannot be distributed (recorded; a
+            ``LazyFallbackWarning`` under ``compute.lazy.fallback_warnings``,
+            ``StrictModeError`` if strict=True).
             ``explain(distributed=True)`` shows which steps need every row on
             one worker. Always uses the physical planner. Cannot be combined
             with ``engine``, ``streaming``, ``preserve_index`` or
@@ -1694,6 +1699,12 @@ class LazyDataFrame:
             message = f"lazy: the query cannot run on workers ({error})"
             if strict:
                 raise StrictModeError(message) from error
+            for ledger in active_ledgers():
+                ledger.fallback_events.append(
+                    FallbackEvent("workers", str(error), "coverage")
+                )
+            if not fallback_warnings():
+                return None
             warnings.warn(
                 f"{message}, so it runs in this process",
                 LazyFallbackWarning,

@@ -165,6 +165,17 @@ lazy_string_code_cache_doc = """
     Valid values: True, False
 """
 
+lazy_fallback_warnings_doc = """
+: bool
+    Warn (``LazyFallbackWarning``) each time the lazy engine hands an
+    operation to eager pandas because it has no kernel for the inputs'
+    storage, or a query to this process because the workers cannot run it
+    (default False: the answer is the same, so ``collect()`` stays quiet).
+    Every hand-off is recorded either way, in any open
+    ``conversion_ledger``; ``collect(strict=True)`` raises at the first.
+    Valid values: True, False
+"""
+
 
 def _is_positive_int_or_none(value: object) -> None:
     """Validate that a value is None or a strictly positive integer.
@@ -198,6 +209,12 @@ with cf.config_prefix("compute.lazy"):
         lazy_threads_doc,
         validator=_is_positive_int_or_none,
         cb=_lazy_threads_changed,
+    )
+    cf.register_option(
+        "fallback_warnings",
+        False,
+        lazy_fallback_warnings_doc,
+        validator=is_bool,
     )
     cf.register_option(
         "join_reorder",

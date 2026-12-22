@@ -791,6 +791,33 @@ class TestStrictMode:
         with pytest.raises(StrictModeError, match="evaluated by eager pandas"):
             q.collect(use_physical_planner=True, strict=True)
 
+    def test_fallback_is_quiet_by_default_and_recorded(self, df):
+        # compute.lazy.fallback_warnings is off outside the lazy tests: the
+        # answer is the same, so collect() does not warn; a ledger sees it
+        from pandas.lazy.backends.convert import conversion_ledger
+
+        q = df.lazy().select(col("v").cum_prod().over("g").alias("r"))
+        with (
+            pd.option_context("compute.lazy.fallback_warnings", False),
+            tm.assert_produces_warning(None),
+            conversion_ledger() as ledger,
+        ):
+            got = q.collect(use_physical_planner=True)
+        assert got["r"].tolist() == [1.0, 2.0, 3.0]
+        assert [e.op for e in ledger.fallback_events] == ["window"]
+        with pytest.raises(StrictModeError, match="evaluated by eager pandas"):
+            q.collect(use_physical_planner=True, strict=True)
+
+    def test_fallback_warns_under_the_option(self, df):
+        q = df.lazy().select(col("v").cum_prod().over("g").alias("r"))
+        with (
+            pd.option_context("compute.lazy.fallback_warnings", True),
+            tm.assert_produces_warning(
+                LazyFallbackWarning, match="'window'", check_stacklevel=False
+            ),
+        ):
+            q.collect(use_physical_planner=True)
+
     def test_streaming_fallback_raises(self, df):
         batches = (
             df.lazy()

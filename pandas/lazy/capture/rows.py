@@ -53,6 +53,7 @@ from pandas import (
     Series,
     concat,
     isna,
+    option_context,
 )
 
 from pandas.lazy.backends.convert import LazyFallbackWarning
@@ -1250,7 +1251,10 @@ def _computed(
     for read in found:
         read.check()
         workers = workers or read.workers
-    with warnings.catch_warnings(record=True) as warned:
+    with (
+        warnings.catch_warnings(record=True) as warned,
+        option_context("compute.lazy.fallback_warnings", True),
+    ):
         warnings.simplefilter("always", LazyFallbackWarning)
         # NumPy's "mean of empty slice", which eager catches itself
         warnings.simplefilter("ignore", RuntimeWarning)

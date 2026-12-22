@@ -43,6 +43,16 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture(autouse=True)
+def _fallback_warnings():
+    """Hand-offs to eager pandas warn in the lazy tests (off by default), so
+    tests can check that a query has none, or which it has."""
+    from pandas import option_context
+
+    with option_context("compute.lazy.fallback_warnings", True):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _threaded_inputs(monkeypatch):
     """Test frames are small: give every input of a multi-input sink its own
     thread, as inputs with real work over many rows get (the row floor

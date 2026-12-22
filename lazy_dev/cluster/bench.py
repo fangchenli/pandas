@@ -80,7 +80,10 @@ def on_the_cluster(args: argparse.Namespace, nodes: list, number: int) -> dict:
     workers = RayWorkers(args.threads, args.partitions)
     sent = sum(on_machines.on_each(nodes, bytes_sent))
     try:
-        with warnings.catch_warnings(record=True) as warned:
+        with (
+            warnings.catch_warnings(record=True) as warned,
+            pd.option_context("compute.lazy.fallback_warnings", True),
+        ):
             warnings.simplefilter("always", LazyFallbackWarning)
             got, seconds = timed(number, args.data, args.repeat, workers=workers)
     except Exception as error:

@@ -29,8 +29,9 @@ query.collect(workers=RayWorkers(threads=4))
   less memory at a time.
 - Only the reading of Parquet and CSV files is divided. A query over DataFrames in
   memory alone runs in the calling process.
-- A query that cannot be distributed runs in the calling process too, with a
-  `LazyFallbackWarning`, or raises `StrictModeError` with `strict=True`. That
+- A query that cannot be distributed runs in the calling process too
+  (recorded; a `LazyFallbackWarning` under `compute.lazy.fallback_warnings`),
+  or raises `StrictModeError` with `strict=True`. That
   can happen after some stages have run. A query with a lambda in it is one,
   because it cannot be pickled.
 - `strict` also applies in the workers. All 22 TPC-H queries pass with it at SF-1.

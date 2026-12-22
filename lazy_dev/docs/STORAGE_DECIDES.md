@@ -18,8 +18,12 @@ storage and has no preferences (`backends/router.py`):
 | NumPy and Arrow mixed | eager pandas, on the columns as stored |
 | a format with no kernel for the op | eager pandas, on the columns as stored |
 
-An eager evaluation is a **recorded fallback**. It emits
-`LazyFallbackWarning` (a `PerformanceWarning`), and its arrays are wrapped
+An eager evaluation is a **recorded fallback**: it goes in every open
+`conversion_ledger`, raises `StrictModeError` under `collect(strict=True)`,
+and emits `LazyFallbackWarning` (a `PerformanceWarning`) only when the option
+`compute.lazy.fallback_warnings` is on (off by default since 2026-12-22: the
+answer is the same, so `collect()` stays quiet; the lazy tests turn it on).
+Its arrays are wrapped
 zero-copy (`convert.array_to_pandas`), so pandas' own semantics pick the
 result format, as they would in eager code. A kernel that cannot serve an
 input raises `KernelUnavailable`; the evaluator then hands the call to eager

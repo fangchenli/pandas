@@ -219,8 +219,23 @@ class LazyFallbackWarning(PerformanceWarning):
     """
 
 
+def active_ledgers() -> tuple[ConversionLedger, ...]:
+    """The ledgers open around the running query, innermost last."""
+    return _LEDGERS.get()
+
+
+def fallback_warnings() -> bool:
+    """Whether a hand-off to eager pandas warns
+    (``compute.lazy.fallback_warnings``; off by default)."""
+    from pandas._config import get_option
+
+    return bool(get_option("compute.lazy.fallback_warnings"))
+
+
 def record_fallback(op: str, reason: str, kind: FallbackKind = "coverage") -> None:
-    """Record (and warn about) an operation handed to eager pandas.
+    """Record an operation handed to eager pandas in the open ledgers;
+    raise under ``strict``, warn when ``compute.lazy.fallback_warnings`` is
+    on.
 
     ``kind`` is ``"coercion"`` when the inputs' storage differs (see
     ``FallbackKind``), ``"coverage"`` when their one storage lacks a kernel.
@@ -232,6 +247,8 @@ def record_fallback(op: str, reason: str, kind: FallbackKind = "coverage") -> No
     message = f"lazy: {op!r} evaluated by eager pandas ({reason})"
     if any(ledger.raise_on_fallback for ledger in ledgers):
         raise StrictModeError(message)
+    if not fallback_warnings():
+        return
     warnings.warn(
         message,
         LazyFallbackWarning,
