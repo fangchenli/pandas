@@ -11,6 +11,7 @@ import operator
 from typing import (
     TYPE_CHECKING,
     Any,
+    cast,
 )
 from typing import Literal as TypingLiteral
 
@@ -719,14 +720,11 @@ def _call_lag(ev: Evaluator, node: Call, args: list[Any]) -> ExtensionArray | pd
     n = node.kwargs.get("n", 1)
     default_node = node.kwargs.get("default")
     original_dtype = args[0].dtype
-    result = _exact_shift_input(args[0], node).shift(n)
+    shifted = cast("pd.Series", _exact_shift_input(args[0], node).shift(n))
     if default_node is not None:
-        default_val = ev.evaluate(default_node)
-        result = result.fillna(default_val)
-    else:
-        # Convert to nullable dtype, preserving original type
-        result = _convert_series_to_nullable(result, original_dtype)
-    return result
+        return shifted.fillna(ev.evaluate(default_node))
+    # the nullable dtype of the original type
+    return _convert_series_to_nullable(shifted, original_dtype)
 
 
 def _call_lead(
@@ -735,14 +733,11 @@ def _call_lead(
     n = node.kwargs.get("n", 1)
     default_node = node.kwargs.get("default")
     original_dtype = args[0].dtype
-    result = _exact_shift_input(args[0], node).shift(-n)
+    shifted = cast("pd.Series", _exact_shift_input(args[0], node).shift(-n))
     if default_node is not None:
-        default_val = ev.evaluate(default_node)
-        result = result.fillna(default_val)
-    else:
-        # Convert to nullable dtype, preserving original type
-        result = _convert_series_to_nullable(result, original_dtype)
-    return result
+        return shifted.fillna(ev.evaluate(default_node))
+    # the nullable dtype of the original type
+    return _convert_series_to_nullable(shifted, original_dtype)
 
 
 def _call_shift(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
