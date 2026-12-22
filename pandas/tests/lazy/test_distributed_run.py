@@ -16,7 +16,7 @@ from pandas.lazy import (
     when,
 )
 
-pytest.importorskip("pyarrow")
+pa = pytest.importorskip("pyarrow")
 
 from pandas.lazy.distributed import plan_distributed
 from pandas.lazy.distributed.frames import together
@@ -32,7 +32,11 @@ from pandas.lazy.distributed.positions import carries_positions
 from pandas.lazy.distributed.simulate import simulate
 from pandas.lazy.distributed.split import split_node
 from pandas.lazy.frame import LazyDataFrame
-from pandas.lazy.plan import DataFrameSource
+from pandas.lazy.distributed.tasks import Tasks
+from pandas.lazy.plan import (
+    DataFrameSource,
+    ParquetSource,
+)
 
 # ---------------------------------------------------------------------------
 # Aggregates in two halves
@@ -465,6 +469,51 @@ def test_equal_keys_of_any_type_go_to_one_worker():
     assert len(where) == 1
 
 
+def test_equal_text_goes_to_one_worker():
+    values = ["a", "", "\u00e9" * 9, None, "http://x/" * 20, "b"]
+    dtypes = [
+        "str",
+        "object",
+        "category",
+        "string[python]",
+        "string[pyarrow]",
+        *(pd.ArrowDtype(t) for t in (pa.string(), pa.large_string())),
+    ]
+    where = set()
+    for dtype in dtypes:
+        column = pd.Series(values, dtype=dtype)
+        # also when the values start within a buffer
+        for frame in (column, pd.concat([column, column])[len(values) :]):
+            frame = frame.reset_index(drop=True).to_frame("t")
+            where.add(tuple(by_hash(frame, ("t",), 1000)[1]))
+    # beside values that are not text
+    mixed = pd.DataFrame({"t": pd.Series([*values, 1.5, b"a"], dtype=object)})
+    where.add(tuple(by_hash(mixed, ("t",), 1000)[1][: len(values)]))
+    assert len(where) == 1
+    assert len(set(where.pop())) == len(values)
+
+
+def test_text_that_is_not_utf8():
+    frame = pd.DataFrame({"t": pd.Series(["\ud800", "a", "\ud800"], dtype=object)})
+    worker = by_hash(frame, ("t",), 1000)[1]
+    assert worker[0] == worker[2] != worker[1]
+
+
+@pytest.mark.parametrize(
+    "categories, dtype",
+    [
+        ([1, 2], "float64"),
+        ([1.5, 2.0], "float64"),
+        (pd.to_datetime(["2020", "2021"]), "datetime64[ms]"),
+    ],
+)
+def test_categories_go_where_their_values_go(categories, dtype):
+    column = pd.Series(pd.Categorical.from_codes([0, 1, -1, 0], categories))
+    plain = column.astype(dtype)
+    workers = [by_hash(c.to_frame("a"), ("a",), 1000)[1] for c in (column, plain)]
+    tm.assert_numpy_array_equal(*workers)
+
+
 @pytest.mark.parametrize("descending", [True, False])
 def test_ranges_follow_the_sort(descending):
     frame = pd.DataFrame({"a": [3.0, np.nan, 1.0, 2.0, 3.0, 5.0, 1.0]})
@@ -535,3 +584,27 @@ def test_partitions_of_different_types_are_refused():
         together(frames)
     # one without rows has no say
     assert together([frames[0], frames[1][:0]])["a"].dtype == "int64"
+
+
+@pytest.mark.parametrize(
+    "test, groups",
+    [
+        (lambda: col("a") == 3, 2),
+        (lambda: (col("a") > 5) & (col("t").str.len() == 1), 3),
+        (lambda: col("a").isin(list(range(2, 2000))), 8),
+        (lambda: col("a") > 100, 0),
+        # nothing that statistics can tell
+        (lambda: col("t").str.len() == 1, 10),
+    ],
+)
+def test_row_groups_that_cannot_match_are_not_divided(tmp_path, test, groups):
+    frame = pd.DataFrame({"a": np.arange(400) // 50, "t": "x", "x": np.arange(400)})
+    frame.to_parquet(tmp_path / "f.parquet", row_group_size=40)
+    query = scan(str(tmp_path / "f.parquet")).filter(test())
+    plan = plan_distributed(query._get_optimized_plan())
+    tasks = Tasks(plan, 2, None)
+    (source,) = [s.node for s in plan.steps if isinstance(s.node, ParquetSource)]
+    counts = [sum(len(f.row_groups) for f in p.files) for p in tasks._parts(source)]
+    assert sum(counts) == groups
+    assert max(counts) - min(counts) <= 1
+    tm.assert_frame_equal(simulate(plan, 3), query.collect(use_physical_planner=True))

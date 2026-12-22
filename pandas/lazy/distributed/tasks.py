@@ -63,6 +63,7 @@ from pandas.lazy.distributed.summary import (
 )
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.parquet_pieces import find_pieces
+from pandas.lazy.physical.scans import PhysicalParquetScan
 from pandas.lazy.plan import (
     CSVSource,
     DataFrameSource,
@@ -160,7 +161,9 @@ class Tasks:
         self._stages = {id(stage.root): stage for stage in plan.stages}
         self._by_number = {stage.number: stage for stage in plan.stages}
         self._numbers = {id(e): i for i, e in enumerate(plan.exchanges)}
-        self._pieces: dict[str, list[ParquetPieces]] = {}
+        self._files: dict[str, ParquetPieces] = {}
+        # by the identity of the source, which is kept alive beside them
+        self._pieces: dict[int, tuple[ParquetSource, list[ParquetPieces]]] = {}
         self._csv_pieces: dict[CSVPieces, list[CSVPieces]] = {}
         # by stage, rows that every partition gets, for the next one here
         self._everywhere: dict[int, Stored] = {}
@@ -170,6 +173,7 @@ class Tasks:
         # in a worker, the exchanges whose rows were cut like that
         self._ready: set[int] = set()
         if before is not None:
+            self._files = before._files
             self._pieces, self._everywhere = before._pieces, before._everywhere
             self._csv_pieces = before._csv_pieces
             self._cut_for = before._cut_for
@@ -565,10 +569,23 @@ class Tasks:
         return self._fragment(stage, item, partition)
 
     def _parts(self, source: ParquetSource) -> list[ParquetPieces]:
-        """The share of the file that each partition reads."""
-        if source.path not in self._pieces:
-            self._pieces[source.path] = find_pieces(source.path).split(self.n)
-        return self._pieces[source.path]
+        """The share of the file that each partition reads. Row groups in
+        which nothing passes the filter are left out before the rest is
+        divided: in a sorted file the others would all go to a few."""
+        if id(source) not in self._pieces:
+            if source.path not in self._files:
+                self._files[source.path] = find_pieces(source.path)
+            scan = PhysicalParquetScan(
+                source.path,
+                source.resolve_schema(),
+                predicate=source.predicate,
+                limit=source.limit,
+                dtype_backend=source.dtype_backend,
+                pieces=self._files[source.path],
+            )
+            parts = scan.pieces_that_can_match().split(self.n)
+            self._pieces[id(source)] = (source, parts)
+        return self._pieces[id(source)][1]
 
     def _csv_parts(self, source: CSVSource) -> list[CSVPieces]:
         pieces = source.pieces
