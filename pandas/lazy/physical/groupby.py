@@ -1271,6 +1271,21 @@ def _hashed_key_tuple_codes(
     return _first_appearance_remap(codes, len(reps))
 
 
+# The kept share of rows below which ``_selected_text_key_codes`` leaves the
+# kept rows to be gathered (q39 keeps 2%: 17 ms in place).
+_IN_PLACE_MIN_FRACTION = 0.125
+
+
+def _mostly_selected(selection: np.ndarray) -> bool:
+    """Whether a deferred filter kept at least the share of rows the fused
+    pipeline hands on as a mask (``DEFER_SELECTION_MIN_FRACTION``)."""
+    from pandas.lazy.physical.fused import DEFER_SELECTION_MIN_FRACTION
+
+    return bool(
+        np.count_nonzero(selection) >= DEFER_SELECTION_MIN_FRACTION * len(selection)
+    )
+
+
 def _selected_text_key_codes(
     keys: list[ArrayLike], selection: np.ndarray
 ) -> tuple[np.ndarray, int, np.ndarray] | None:
@@ -1311,10 +1326,12 @@ def _selected_text_key_codes(
         if buffers is None:
             return None
         strings.append((f"s{i}", buffers))
-    rows = np.flatnonzero(selection).astype(np.int64, copy=False)
-    m = len(rows)
-    if m == 0:
+    m = int(np.count_nonzero(selection))
+    if m < n * _IN_PLACE_MIN_FRACTION:
+        # few rows kept: gathering them costs less than the row-sized
+        # arrays this path writes
         return None
+    rows = np.flatnonzero(selection).astype(np.int64, copy=False)
     int_like = [
         (f"i{i}", np.take(key, rows).astype(np.int64, copy=False))
         for i, key in enumerate(ints)
@@ -2613,6 +2630,11 @@ def _coded_grouped_arrays(
         in_place = _selected_text_key_codes(
             [input_arrays[k] for k in group_cols], selection
         )
+        if in_place is None and not _mostly_selected(selection):
+            # a sparse mask handed on for text keys that turned out short
+            # (``defer_sparse_selection``): coding every row costs more
+            # than gathering the kept ones (the caller does)
+            return None
     combined: tuple[np.ndarray, int] | None
     if in_place is not None:
         # the kept rows are already numbered; dropped rows are -1
