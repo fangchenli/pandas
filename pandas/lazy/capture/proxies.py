@@ -645,6 +645,11 @@ class _Indexer:
             key = tuple(part(owner) if callable(part) else part for part in key)
         try:
             if isinstance(owner, CaptureFrame) and type(key) is tuple:
+                if len(key) == 2 and isinstance(key[0], CaptureSeries):
+                    if self._name == "iloc":
+                        raise Unsupported("a mask of another kind")
+                    kept = _planned(CaptureFrame, "__getitem__")(owner, key[0])
+                    return _Indexer(kept, self._name)[:, key[1]]
                 part = self._columns(owner, key)
                 if part is not None:
                     owner, key = part
@@ -2270,8 +2275,10 @@ class CaptureSeries(_Proxy):
             return _Now(lambda: _Indexer(self, "[]")._read(key))
         if not key._dtype().is_boolean():
             raise Unsupported("a key that is not a mask")
-        frame = CaptureFrame(self._session, rows, {"value": expr})._filter(key)
-        return CaptureSeries(self._session, self.name, frame._rows, col("value"))
+        # under its own name, by which the optimizer finds it (see ``isin``)
+        name = expr._ir.name if isinstance(expr._ir, FieldRef) else "value"
+        frame = CaptureFrame(self._session, rows, {name: expr})._filter(key)
+        return CaptureSeries(self._session, self.name, *_only(frame))
 
     def __setitem__(self, key: Any, value: Any) -> None:
         self._direct("Series[] =")
