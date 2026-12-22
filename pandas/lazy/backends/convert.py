@@ -580,6 +580,17 @@ def broadcast_scalar(
         # text (``str`` too, Arrow underneath): a NumPy column of it would
         # be parsed back into Arrow string by string
         return pa.repeat(pa.scalar(value, type=dtype.arrow_type), length)
+    if (
+        dtype is not None
+        and dtype.category == "string"
+        and dtype.arrow_type is None
+        and dtype.numpy_dtype is None
+        and isinstance(value, str)
+    ):
+        # a text literal planned as ``str`` (Arrow underneath): a NumPy
+        # column of it would be parsed back into Arrow string by string
+        # (64 ms a million rows, against 1 ms)
+        return pa.repeat(pa.scalar(value, type=pa.large_string()), length)
     if dtype is not None and dtype.arrow_type is not None:
         # an Arrow kernel's datetime/duration scalar is a Python object;
         # eager broadcasts a Timestamp/Timedelta into a datetime64 column

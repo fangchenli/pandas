@@ -487,6 +487,17 @@ class _EagerError(Exception):
 _EAGER_ERROR_CLASSES: dict[type, type] = {}
 
 
+def _is_text_dtype(target: Dtype) -> bool:
+    """Whether ``target`` is pandas' ``str`` or ``string`` type."""
+    from pandas.core.dtypes.common import pandas_dtype
+    from pandas.core.arrays.string_ import StringDtype
+
+    try:
+        return isinstance(pandas_dtype(target), StringDtype)
+    except TypeError:
+        return False
+
+
 def _as_eager_error(err: Exception) -> Exception:
     """``err`` as an instance of a class that is both its own and
     ``_EagerError``, so callers catch it as what pandas raised and the
@@ -787,7 +798,13 @@ class ArrayEvaluator:
                 # a literal or a whole-column aggregate: a column of it, whose
                 # type is then the wanted one
                 length = len(next(iter(self._arrays.values()), ()))
-                result = broadcast_scalar(result, length, source)
+                if isinstance(result, str) and _is_text_dtype(node.target_dtype):
+                    # text to text: Arrow from the start (a NumPy column of
+                    # it is parsed into Arrow string by string, 70 ms a
+                    # million rows)
+                    result = pa.repeat(pa.scalar(result, pa.large_string()), length)
+                else:
+                    result = broadcast_scalar(result, length, source)
             return self._cast_array(result, node.target_dtype, source)
 
         else:

@@ -986,3 +986,27 @@ def test_index_levels_named_like_positions(names):
         assert got.index.tolist() == [(2, "y"), (1, "y")]
         assert list(got.index.names) == names
     tm.assert_frame_equal(q.collect(), expected)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: lit("q1"),
+        lambda: lit("q1").cast(str),
+        lambda: lit("q1").cast(pd.StringDtype()),
+        lambda: lit("q1").cast(pd.StringDtype(na_value=np.nan)),
+    ],
+)
+def test_text_literal_column_is_arrow_from_the_start(make):
+    # a text literal was made a NumPy column and parsed into Arrow string by
+    # string (64 ms a million rows); it is now repeated in Arrow
+    from pandas.lazy.backends.convert import broadcast_scalar
+    from pandas.lazy.types import Schema
+
+    df = pd.DataFrame({"q": np.arange(5)})
+    query = df.lazy().select(col("q"), make().alias("x"))
+    tm.assert_frame_equal(query.collect(), query.collect(use_physical_planner=False))
+    planned = Schema.from_exprs((lit("q1").alias("x"),), Schema.from_dataframe(df))
+    assert isinstance(
+        broadcast_scalar("q1", 3, planned["x"]), (pa.Array, pa.ChunkedArray)
+    )
