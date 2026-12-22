@@ -233,6 +233,15 @@ class _Slot:
     owners: list[weakref.ref[Rows]] = field(default_factory=list)
     _kept: DataFrame | Kept | Callable[[], DataFrame] | None = None
 
+    def in_use(self, node: LogicalPlan) -> set[str]:
+        """The columns that the caller still has, if this is of ``node``."""
+        found: set[str] = set()
+        for ref in self.owners:
+            rows = ref()
+            if rows is not None:
+                found |= rows.in_use(node)
+        return found
+
     @property
     def kept(self) -> DataFrame | Kept | None:
         """The rows, or where workers keep them."""
@@ -836,6 +845,10 @@ class Rows:
         }
         known = self._computed
         if missing:
+            if _has_windows(self.plain._plan):
+                # The caller goes on from here, and to compute the windows for
+                # one value and again for the rows costs more than to keep them.
+                self.compute()
             outputs = [part.alias(f"out{i}") for i, part in enumerate(missing.values())]
             plan = self.reading(list(missing.values()))
             if with_count and self._count is None:
@@ -1301,11 +1314,7 @@ def _is_kept(slot: _Slot, node: LogicalPlan, whole: bool) -> bool:
 def _is_wanted_later(slot: _Slot, node: LogicalPlan, whole: bool) -> bool:
     """Whether to keep rows the first time: the caller still has them, and they
     cost more to compute than to keep. ``whole``: this query needs all rows."""
-    in_use: set[str] = set()
-    for ref in slot.owners:
-        rows = ref()
-        if rows is not None:
-            in_use |= rows.in_use(node)
+    in_use = slot.in_use(node)
     if not in_use:
         return False
     below = node
@@ -1322,6 +1331,18 @@ def _is_wanted_later(slot: _Slot, node: LogicalPlan, whole: bool) -> bool:
             if extract_output_name(expr) in in_use
         )
     )
+
+
+def _has_windows(node: LogicalPlan) -> bool:
+    """Whether the rows take windows, or the like, that are not kept yet."""
+    slot = _slot(node)
+    if slot is not None and slot.columns:
+        return False
+    if isinstance(node, Project) and not all(
+        is_row_wise(expr._ir) for expr in node.exprs
+    ):
+        return True
+    return any(_has_windows(child) for child in node.children())
 
 
 def _makes_text(ir: IRNode) -> bool:
@@ -1506,6 +1527,9 @@ def _keep_columns(
     if not have or not read <= have:
         # A row count reads no column, but needs one to count. Columns already
         # kept are not computed again: a plan gives its rows in one order.
+        if workers is None and _has_windows(node):
+            # one column at a time would compute the windows again for each
+            read = read | slot.in_use(node)
         wanted = [name for name in names if name in read - have] or names[:1]
         if workers is not None and not have:
             # The others could not be computed later in the same places. The

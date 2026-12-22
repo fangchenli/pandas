@@ -519,6 +519,32 @@ also works where labels repeat.
 All 19 scripts, one run each: 1,882 and 1,573 ms at 300K rows (16% faster), 13,626
 and 7,097 ms at 2M rows (48% faster).
 
+### Wide frames, lengths of time, and windows before a total (2026-12-22)
+
+`unstack` and `pivot_table` give the columns a name (`df.columns.name`), and a
+frame with one used to stop every plan. A plan still knows nothing of that name:
+the frame keeps it, and the methods that eager gives it on are listed
+(`_CARRY_NAMES`, `Naming`); `merge` and `join` drop it, as in eager, and any
+other method refuses such a frame. The layout itself is eager's, since the
+labels become columns and that takes the values. Column labels of a type that a
+list of them would not have (categories, Arrow text) are refused.
+
+`.dt.days` and `.dt.total_seconds()` are planned, except the seconds of times in
+nanoseconds, where eager's `%` rounds (P34).
+
+A total between windows and a filter (`df[df["x"] > df["x"].mean()]` after
+`shift` or `rolling`) ran the windows up to three times: for the total, for the
+filter, and once for each column read later. Such a total now first computes the
+columns that are still in use and keeps them, and columns over windows are kept
+together. 2M rows, eager and captured ms: 450 and 1,330 before, 500 and 540 now.
+It is not done where the script ends in one query, which reads fewer columns.
+
+Left to eager on purpose, because the rows are computed once either way:
+
+- quantiles of dates: a plan for the one column repeats the sort below it, and
+  the engine rounds some to the next tick;
+- `drop` of rows by label, and `round`.
+
 ## 1. Prototype result
 
 The prototype had `CFrame` / `CSeries` / `CGroupBy` proxies.

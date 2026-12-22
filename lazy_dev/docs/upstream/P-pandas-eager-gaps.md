@@ -68,6 +68,7 @@ NumPy 2.5.3.
 | P31 | `DataFrame.corr` goes over the rows once for each pair of columns; without missing values one matrix product gives it (16 columns, 300K rows: 162 and 30 ms, equal to 2e-16) | speed | 1 | not searched |
 | P32 | Text to dates and numbers reads one value at a time on one core, although the text is Arrow's and Arrow has casts for both (2M rows, four cores: `to_datetime` of ISO dates 309 and 15 ms, `astype(float)` 170 and 13 ms, `astype(int)` 162 and 6.5 ms) | speed | 1 | not searched |
 | P33 | A period column to text, and `dt.strftime`, format every row, although days and months repeat (2M rows, periods of a month to text: 278 ms) | speed | 1 | not searched |
+| P34 | `timedelta % timedelta` (and `divmod`) is rounded where any value of the column is missing, because the quotient becomes a float: `Series([Timedelta(-8395459644501640337, "ns"), NaT]) % Timedelta(seconds=1)` gives ...498359151 ns, without the `NaT` ...498359663 ns | wrong value | 1 | not searched |
 | P34 | A `NaT` scalar broadcast into a column is nanoseconds whatever the unit: `DataFrame({"r": np.datetime64("NaT", "s")}, index=range(2))` is `datetime64[ns]`, while `np.datetime64("2020-01-01", "s")` gives `datetime64[s]`; so `Series(['NaT','NaT'], dtype='M8[s]').quantile(.5)` assigned back changes the unit | type | 1 | not searched (found 2026-12-22 by the capture thread) |
 
 ### Output
@@ -310,6 +311,7 @@ The rules the engine follows where it does not mirror eager are in
 | P31 | Capture uses the matrix product; missing values go to eager |
 | P32 | Capture uses Arrow's casts where they are sure to give eager's values; other text goes to eager |
 | P33 | Capture formats each different value once |
+| P34 | Capture leaves `total_seconds` of nanoseconds to eager, which is exact, as a plan would take `%` |
 | P34 | Does **not** mirror: the default evaluator broadcasts a datetime / timedelta scalar as an array of its own unit (`eval_plan._project`) |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

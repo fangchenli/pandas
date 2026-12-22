@@ -25,6 +25,7 @@ from pandas.lazy.capture import (
     capture,
 )
 from pandas.lazy.capture.proxies import unwrap
+from pandas.lazy.capture.rows import _slot
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.plan import Join
 
@@ -1615,6 +1616,132 @@ def test_a_column_that_eager_makes_stays_beside_its_rows():
     assert not any("other rows" in why for _, _, why in session.events)
 
 
+# --- columns that have a name ---
+
+
+def _wide(pd):
+    """What ``unstack`` gives, with columns named ``m``."""
+    return pd.DataFrame(
+        {"a": [1.0, 2.0, None, 2.0], "b": [3.0, 1.0, 2.0, 0.0]},
+        index=pd.Index([5, 6, 7, 8], name="k"),
+    ).rename_axis(columns="m")
+
+
+def _set_name(name):
+    def change(df, _):
+        df.columns.name = name
+        return df[df["a"] > 1]
+
+    return change
+
+
+NAMED = {
+    "columns": lambda df, _: df[["b"]],
+    "mask": lambda df, _: df[df["b"] > 1],
+    "loc": lambda df, _: df.loc[df["b"] > 1, ["a"]],
+    "assign": lambda df, _: df.assign(c=df["a"] * 2, d=1),
+    "rename": lambda df, _: df.rename(columns={"a": "c"}),
+    "fillna": lambda df, _: df.fillna(0) + 1,
+    "sort": lambda df, _: df.sort_values("a", kind="stable").head(2),
+    "reindex": lambda df, _: df.reindex(columns=["b", "a"]),
+    "reset_index": lambda df, _: df.reset_index(),
+    "share": lambda df, _: df / df.sum(),
+    "sum": lambda df, _: df.sum(),
+    "missing": lambda df, _: df.isna().sum(),
+    "summary": lambda df, _: df.agg(["sum", "max"]),
+    "describe": lambda df, _: df.describe(),
+    "corr": lambda df, _: df[["b"]].assign(c=df["b"] % 2).corr(),
+    "query": lambda df, _: df.query("a > 1"),
+    "dtypes": lambda df, _: df.dtypes,
+    "other name": lambda df, _: df.rename_axis(columns="z").dropna(),
+    "no name": lambda df, _: df.rename_axis(columns=None).dropna(),
+    "name set": _set_name("z"),
+    "name taken away": _set_name(None),
+    "merge": lambda df, other: df.reset_index().merge(other, on="k"),
+    "merge, right": lambda df, other: other.merge(df.reset_index(), on="k"),
+    "join": lambda df, other: other.join(df, on="k"),
+    "name of the left": lambda df, _: df + df.rename_axis(columns=None),
+    "no name on the left": lambda df, _: df.rename_axis(columns=None) + df,
+}
+
+
+@pytest.mark.parametrize("is_ready", [True, False])
+@pytest.mark.parametrize("name", NAMED)
+def test_columns_with_a_name(name, is_ready):
+    other = pd.DataFrame({"k": [5, 6, 6], "z": [1, 2, 3]})
+    session = Capture()
+
+    def program(pd, other):
+        df = _wide(pd)
+        if not is_ready:
+            df = df[df["b"] >= 0]
+        return NAMED[name](df, other)
+
+    expected = program(pd, other)
+    got = program(session.pandas, session.frame(other))
+    assert session.fallbacks == [] or is_ready
+    if expected.ndim == 1:
+        tm.assert_series_equal(unwrap(got), expected)
+        assert unwrap(got).index.name == expected.index.name
+    else:
+        tm.assert_frame_equal(got.to_pandas(), expected)
+        assert got.columns.name == expected.columns.name
+
+
+def test_concat_of_columns_with_a_name():
+    session = Capture()
+    for axis in (0, 1):
+        for name in ("m", "z", None):
+
+            def program(pd, axis=axis, name=name):
+                df = _wide(pd)
+                other = df.rename(columns=lambda c: c + "2" * axis)
+                return pd.concat([df, other.rename_axis(columns=name)], axis=axis)
+
+            got, expected = program(session.pandas), program(pd)
+            tm.assert_frame_equal(got.to_pandas(), expected)
+            assert got.columns.name == expected.columns.name
+    assert "concat" not in session.fallbacks
+
+
+# --- times between times ---
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_lengths_of_time(unit, missing):
+    rng = np.random.default_rng(3)
+    limit = {"s": 10**11, "ms": 10**14, "us": 10**17, "ns": 9 * 10**18}[unit]
+    times = pd.Series(rng.integers(-limit, limit, 500)).astype(f"m8[{unit}]")
+    if missing:
+        times[7] = pd.NaT
+    df = pd.DataFrame({"d": times, "k": np.arange(500) % 3})
+    session, cap = _captured(df)
+
+    def program(df):
+        return df.assign(days=df["d"].dt.days, s=df["d"].dt.total_seconds() / 60)
+
+    tm.assert_frame_equal(program(cap).to_pandas(), program(df), check_exact=True)
+    # in eager a remainder of long times in ns is rounded if one is missing
+    assert session.fallbacks == ["Series.dt.total_seconds"] * (unit == "ns")
+
+
+def test_windows_are_computed_once_for_a_total_and_the_rows():
+    df = _frame("duplicate labels")
+    session, cap = _captured(df)
+
+    def program(df):
+        df = df.assign(x=df.groupby("k")["w"].cumsum(), y=df.groupby("k")["w"].shift())
+        middle = df["x"].mean()
+        node = getattr(getattr(df, "_rows", None), "plain", None)
+        return df[df["x"] > middle]["y"].sum(), node
+
+    got, plan = program(cap)
+    assert got == program(df)[0]
+    slot = _slot(plan._plan)
+    assert slot is not None and {"x", "y"} <= slot.columns
+
+
 # --- the report ---
 
 
@@ -1675,7 +1802,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(58)
+            step = rng.integers(61)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -1853,6 +1980,23 @@ def _random_program(seed):
                 # made by eager, but still beside the rows
                 near = np.sqrt(df["w"].abs())
                 df = df.assign(x=near.round(1))[near > 2]
+            elif step == 58 and "g" in df.columns:
+                sums = df.groupby(["k", "g"])["w"].sum()
+                wide = sums.unstack() if bound % 2 else sums.unstack(fill_value=0)
+                results.append(wide - wide.mean())
+                wide = wide.rename(columns=lambda name: f"of {name}")
+                results.append(wide[wide.isna().sum(axis=0).index].fillna(1))
+                results.append(wide.reset_index().merge(df[["k", "w"]], on="k"))
+            elif step == 59 and "t" in df.columns:
+                since = df["t"] - pd.Timestamp("2024-01-15")
+                if isinstance(since.dtype, np.dtype):
+                    df = df.assign(x=since.dt.total_seconds() / 60)
+                    df = df[since.dt.days != bound]
+            elif step == 60:
+                df = df.assign(x=df.groupby("k")["w"].cumsum())
+                middle = [df["x"].mean(), df["x"].quantile(0.4)][bound % 2]
+                results.append(df[df["x"] > middle]["w"].sum())
+                df = df[df["x"] <= middle]
             elif step == 51:
                 name = ["ffill", "bfill"][bound % 2]
                 limit = [None, 1, 2][abs(bound) % 3]
