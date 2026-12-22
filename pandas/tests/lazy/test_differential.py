@@ -148,6 +148,8 @@ def _low_gates(mp):
     mp.setattr(codes, "_ENCODE_AT_TEST", 1)
     mp.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
     mp.setattr(gb, "_PARALLEL_GROUPBY_MIN_RATIO", 0.0)
+    mp.setattr(gb, "_GLOBAL_AGGREGATES_PARALLEL_ROWS", 0)
+    mp.setattr(gb, "_TEXT_DISTINCT_MIN_ROWS", 0)
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)
     mp.setattr(pjoin, "PARALLEL_TAKE_MIN_ROWS", 0)
     mp.setattr(ncore, "PARALLEL_SORT_MIN_ROWS", 0)

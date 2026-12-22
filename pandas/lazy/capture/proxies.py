@@ -35,6 +35,7 @@ from pandas import (
     CategoricalDtype,
     DataFrame,
     DatetimeTZDtype,
+    Grouper,
     Index,
     MultiIndex,
     Series,
@@ -56,6 +57,7 @@ from pandas.core.window.rolling import BaseWindow
 
 from pandas.lazy.capture import (
     ahead,
+    bins,
     query as text,
     udf,
 )
@@ -1803,6 +1805,10 @@ class CaptureFrame(_Proxy):
         # group_keys says how eager labels what a function gives for a whole
         # group; the functions planned here give a value for one
         rows, columns = self._plan()
+        if isinstance(by, Grouper):
+            if not (as_index and sort and dropna) or level is not None:
+                raise Unsupported("arguments beside a Grouper")
+            return bins.grouped_by_time(self, by)
         given = by
         planned = None
         if level is None and (outside := self._keys_from_outside(by)) is not None:
@@ -1827,6 +1833,15 @@ class CaptureFrame(_Proxy):
                 name, expr = item.name, item._expr
                 if columns.get(name) is expr:
                     excluded.add(name)
+            elif isinstance(item, Grouper):
+                bins.check_grouper(item)
+                name = item.key
+                if name not in columns:
+                    raise Unsupported("a Grouper of the index")
+                expr = bins.bin_of(
+                    columns[name], _dtype(rows, columns[name]), item.freq
+                )
+                excluded.add(name)
             else:
                 name = item
                 if not isinstance(name, Hashable) or name is None:
@@ -1867,6 +1882,10 @@ class CaptureFrame(_Proxy):
             excluded=excluded,
             planned=planned,
         )
+
+    @captured
+    def resample(self, rule: Any, *, on: Any = None, **kwargs: Any) -> Any:
+        return bins.resample(self, self, rule, {"on": on, **kwargs})
 
     def _keys_from_outside(
         self, by: Any
@@ -2966,6 +2985,15 @@ class CaptureSeries(_Proxy):
             chosen.otherwise(lit(np.nan)).cast(np.dtype("float64")), self.name
         )
 
+    @captured
+    def resample(self, rule: Any, **kwargs: Any) -> Any:
+        rows, expr = self._plan()
+        name = "value" if self.name is None else self.name
+        if not _is_label(name):
+            raise Unsupported("a name that is not a label")
+        frame = CaptureFrame(self._session, rows, {name: expr})
+        return bins.resample(self, frame, rule, kwargs)[name]
+
     def groupby(self, by: Any = None, **kwargs: Any) -> Any:
         items = by if isinstance(by, list) else [by]
         if not _is_label(self.name) or any(
@@ -3469,7 +3497,11 @@ class CaptureGroupBy:
         ):
             # only what the group-by reads
             eager = eager[list(dict.fromkeys([*items, *_as_list(self._selection)]))]
-        if self._planned is None and any(
+        if any(isinstance(item, Grouper) for item in items):
+            if any(columns.get(k) is not self._columns.get(k) for k in self._keys):
+                # keys as they were when the group-by was made
+                eager = CaptureFrame(session, self._rows, self._columns)
+        elif self._planned is None and any(
             k in columns and columns[k] is not expr for k, expr in self._keys.items()
         ):
             given["level"] = None
@@ -3942,6 +3974,10 @@ class CaptureGroupBy:
             return expr - self._shifted(dtype, expr, keys, periods)
 
         return self._windows(window)
+
+    @captured
+    def resample(self, rule: Any, *, on: Any = None, **kwargs: Any) -> Any:
+        return bins.resample_groups(self, rule, {"on": on, **kwargs})
 
     @captured
     def head(self, n: int = 5) -> Any:
