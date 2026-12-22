@@ -441,7 +441,10 @@ def numpy_sum(arr: np.ndarray) -> Any:
         # added up in float64 and rounded once: the float32 nearest the sum
         return np.float32(np.nansum(arr, dtype=np.float64))
     if use_bottleneck() and arr.dtype.kind == "f":
-        return bn.nansum(arr) if _has_nan(arr) else arr.sum()
+        # one pass when nothing is missing: a NaN total means a NaN (or
+        # inf - inf, which the NaN-skipping sum gives as NaN too)
+        total = arr.sum()
+        return bn.nansum(arr) if np.isnan(total) else total
     return np.nansum(arr)
 
 
@@ -463,7 +466,9 @@ def numpy_mean(arr: np.ndarray) -> Any:
     if use_bottleneck() and arr.dtype.kind == "f":
         if len(arr) == 0:
             return np.nan
-        return bn.nanmean(arr) if _has_nan(arr) else arr.mean()
+        # one pass when nothing is missing (as the sum above)
+        mean = arr.mean()
+        return bn.nanmean(arr) if np.isnan(mean) else mean
     return np.nanmean(arr) if _has_more_than(arr, 0) else np.nan
 
 
