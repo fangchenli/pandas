@@ -311,3 +311,49 @@ def test_sparse_selection_only_for_plain_columns_and_text_keys(monkeypatch):
             seen.clear()
             query.collect(use_physical_planner=True)
             assert seen == want, name
+
+
+@pytest.mark.parametrize("words", ["short", "long"])
+@pytest.mark.parametrize("cut", [1, 3])  # ~2% or ~30% of the rows kept
+def test_sparse_filter_short_text_or_few_rows_gathers(monkeypatch, words, cut):
+    # short text, or few rows kept: the coded group-by declines the mask
+    # and the kept rows are gathered (q12's SearchPhrase, q39's 2%)
+    seen = []
+    real = G._selected_text_key_codes
+
+    def spy(keys, selection):
+        found = real(keys, selection)
+        seen.append(found is not None)
+        return found
+
+    monkeypatch.setattr(G, "_selected_text_key_codes", spy)
+    rng = np.random.default_rng(11)
+    n = 600_000
+    vocab = (
+        np.array(["", "ab", "cd", "efg"])
+        if words == "short"
+        else np.array([f"https://example.com/{i}/" + "y" * 30 for i in range(400)])
+    )
+    df = pd.DataFrame(
+        {
+            "c": rng.integers(0, 100, n),
+            "s": pd.array(
+                vocab[rng.integers(0, len(vocab), n)], dtype="string[pyarrow]"
+            ),
+            "v": rng.integers(0, 9, n),
+        }
+    )
+    pred = col("c") < (2 if cut == 1 else 30)
+    with pd.option_context("compute.lazy.threads", 4):
+        got = (
+            df.lazy()
+            .filter(pred)
+            .group_by("s")
+            .agg(col("v").sum().alias("t"))
+            .collect(use_physical_planner=True)
+        )
+    kept = df[df["c"] < (2 if cut == 1 else 30)]
+    expected = kept.groupby("s", sort=False).agg(t=("v", "sum")).reset_index()
+    tm.assert_frame_equal(got.reset_index(drop=True), expected, check_dtype=False)
+    assert seen in ([], [False], [True])
+    assert (seen == [True]) == (words == "long" and cut == 3)
