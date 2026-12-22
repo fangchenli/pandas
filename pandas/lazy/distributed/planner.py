@@ -13,6 +13,8 @@ correct and shows up in ``DistributedPlan.fallbacks``.
 from __future__ import annotations
 
 from dataclasses import replace
+import io
+import pickle
 from typing import TYPE_CHECKING
 
 from pandas.lazy import cost
@@ -106,6 +108,11 @@ class Planner:
         self._n = n_partitions
         self._given = dict(rows or {})
         self._observed = order_observed(root)
+        # scans that read the same rows, by the id of each to all of them
+        self._alike = _equal_scans(root)
+        for scans in self._alike.values():
+            seen = any(self._observed[id(scan)] for scan in scans)
+            self._observed[id(scans[0])] = seen
         # a subplan with several consumers is planned, and run, once
         self._steps: dict[int, Step] = {}
         # by node, the first half of those computed in two
@@ -157,7 +164,8 @@ class Planner:
                 n = n if estimate is None else min(n, estimate)
                 known.setdefault(id(step.node), n)
             else:
-                known[id(step.node)] = n
+                for node in self._alike.get(id(step.node), [step.node]):
+                    known[id(node)] = n
         self._sizes = Sizes(known)
         kept = self._kept
         self._steps = {i: step for i, step in self._steps.items() if step in kept}
@@ -167,6 +175,8 @@ class Planner:
 
     def step(self, node: LogicalPlan) -> Step:
         """The last step of ``node``."""
+        if (scans := self._alike.get(id(node))) is not None:
+            node = scans[0]
         step = self._steps.get(id(node))
         if step is None:
             step = self._steps[id(node)] = self._plan(node)
@@ -495,6 +505,43 @@ class Planner:
         # the by columns are in the output under their names
         kept = [(name, name) for name in by]
         return self._whole(node, (source,), _renamed(source.placement, kept))
+
+
+def _equal_scans(root: LogicalPlan) -> dict[int, list[ParquetSource]]:
+    """For each file scan that ``root`` has several times, by ``id``, all of
+    them. What they return is stored, and moved, once."""
+    scans: dict[bytes, list[ParquetSource]] = {}
+    done: set[int] = set()
+
+    def visit(node: LogicalPlan) -> None:
+        if id(node) in done:
+            return
+        done.add(id(node))
+        if isinstance(node, ParquetSource):
+            # not ``==``, which takes 1 and True as equal. Scans that are
+            # equal and pickle differently are read twice, as written.
+            fields = (
+                node.path,
+                node.columns,
+                node.predicate,
+                node.limit,
+                node.dtype_backend,
+                node.pieces,
+            )
+            file = io.BytesIO()
+            pickler = pickle.Pickler(file)
+            # the same bytes whether or not equal parts are one object
+            pickler.fast = True
+            try:
+                pickler.dump(fields)
+            except (pickle.PicklingError, TypeError, AttributeError):
+                return
+            scans.setdefault(file.getvalue(), []).append(node)
+        for child in node.children():
+            visit(child)
+
+    visit(root)
+    return {id(scan): same for same in scans.values() if len(same) > 1 for scan in same}
 
 
 _STRATEGIES: dict[type, Callable[..., Step]] = {

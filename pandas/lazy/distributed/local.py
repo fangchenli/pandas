@@ -50,10 +50,9 @@ if TYPE_CHECKING:
     from typing import Self
 
     from pandas.lazy.distributed.plan import DistributedPlan
-    from pandas.lazy.distributed.summary import Received
     from pandas.lazy.distributed.tasks import (
         Store,
-        Stored,
+        Value,
     )
 
 _ALIGNMENT = 64
@@ -244,11 +243,11 @@ class _Files:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
 
-    def put(self, name: str, value: Stored | Received) -> None:
+    def put(self, name: str, value: Value) -> None:
         _write(self.directory / name, value)
 
-    def get(self, name: str) -> Stored | Received:
-        return cast("Stored | Received", _read(self.directory / name))
+    def get(self, name: str) -> Value:
+        return cast("Value", _read(self.directory / name))
 
 
 class _Pickler(pickle.Pickler):

@@ -21,6 +21,7 @@ pytest.importorskip("pyarrow")
 from pandas.lazy.distributed import plan_distributed
 from pandas.lazy.distributed.frames import together
 from pandas.lazy.distributed.exchange import (
+    before_hash,
     by_hash,
     by_position,
     by_range,
@@ -441,9 +442,11 @@ def test_equal_keys_of_any_type_go_to_one_worker():
     ]
     where = set()
     for frame in frames:
-        parts = by_hash(frame, ("a", "t"), 5)
-        where.add(tuple(tuple(part.index) for part in parts))
-        assert sorted(i for part in parts for i in part.index) == [0, 1, 2, 3]
+        parts, worker = by_hash(frame, ("a", "t"), 5)
+        where.add(tuple(worker))
+        for i, part in enumerate(parts):
+            tm.assert_frame_equal(part, frame[worker == i].reset_index(drop=True))
+        tm.assert_frame_equal(before_hash(parts, worker), frame)
     assert len(where) == 1
 
 
