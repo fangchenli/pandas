@@ -422,3 +422,38 @@ def test_all_arrow_text_key_group_by_on_codes(monkeypatch, dtype, filtered, aggs
         # declined, and acero answers
         assert coded == [True]
     tm.assert_frame_equal(got, q.collect())
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "int64[pyarrow]",
+        "uint64[pyarrow]",
+        "float[pyarrow]",
+        "double[pyarrow]",
+    ],
+)
+@pytest.mark.parametrize("with_missing", [False, True])
+@pytest.mark.parametrize("beside", [False, True])
+def test_sum_of_arrow_numbers_beside_numpy(dtype, with_missing, beside):
+    # the grouped sum of an Arrow number column with a NumPy key (or a NumPy
+    # column aggregated beside it) went to eager pandas as a fallback, so
+    # strict mode raised (ClickBench q28 / q29 on distributed workers)
+    n = 300
+    values = [
+        None if with_missing and (i % 5 == 0 or i % 7 == 6) else i % 11
+        for i in range(n)
+    ]
+    df = pd.DataFrame(
+        {
+            "k": np.arange(n) % 7,
+            "v": pd.array(values, dtype=dtype),
+            "w": np.arange(n) * 0.5,
+        }
+    )
+    aggs = [col("v").sum().alias("s"), col("v").mean().alias("m")]
+    if beside:
+        aggs.append(col("w").min().alias("w"))
+    q = df.lazy().group_by("k").agg(*aggs)
+    got = q.collect(use_physical_planner=True, strict=True)
+    tm.assert_frame_equal(got, q.collect())

@@ -2382,19 +2382,21 @@ _ARROW_BY_CODES = {
     "nunique": "count_distinct",
     "count_distinct": "count_distinct",
     "mean": "mean",
+    "sum": "sum",
 }
 
 
 def _aggregates_in_arrow(v: object, func: str) -> bool:
     """Whether aggregate ``func`` of value column ``v`` is acero's to compute
     on the coded group ids: the min, max or distinct count of Arrow text, or
-    the mean of an Arrow integer column (a text length)."""
+    the mean (a text length) or sum of an Arrow integer column."""
     if func not in _ARROW_BY_CODES or not isinstance(v, (pa.Array, pa.ChunkedArray)):
         return False
     t = v.type
     if pa.types.is_string(t) or pa.types.is_large_string(t):
-        return func != "mean"
-    return func == "mean" and pa.types.is_integer(t)
+        return func not in ("mean", "sum")
+    # (the sum of an integer column with missing values)
+    return func in ("mean", "sum") and pa.types.is_integer(t)
 
 
 def _coded_beats_acero(
@@ -2437,6 +2439,28 @@ def _arrow_number_as_numpy(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
             return np.concatenate([c.to_numpy() for c in v.chunks])
         v = v.chunk(0)
     return v.to_numpy()
+
+
+def _arrow_number_for_sum(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
+    """An Arrow integer column with no missing value, or an Arrow float
+    column (a missing value as NaN, which a sum skips and a count or mean
+    does not count), as NumPy for a grouped sum or a float's mean. None
+    otherwise."""
+    t = v.type
+    if pa.types.is_integer(t):
+        # (with missing values acero sums by the codes: a 0 in place of a
+        # missing value would be counted by a count of the same column)
+        return _arrow_number_as_numpy(v)
+    if pa.types.is_floating(t):
+        if not v.null_count:
+            return _arrow_number_as_numpy(v)
+        if isinstance(v, pa.ChunkedArray):
+            return np.concatenate(
+                [c.to_numpy(zero_copy_only=False) for c in v.chunks]
+                or [np.empty(0, dtype=t.to_pandas_dtype())]
+            )
+        return v.to_numpy(zero_copy_only=False)
+    return None
 
 
 def _validity_as_float(v: pa.Array | pa.ChunkedArray) -> np.ndarray:
@@ -2491,6 +2515,11 @@ def _arrow_by_codes(
             arr = in_one_piece(arr)
         if func in _CODED_DISTINCT_AGGS:
             out[out_name] = selection_to_numpy(arr).astype(np.int64, copy=False)
+        elif func == "sum":
+            # a group with no value sums to 0, as eager's
+            out[out_name] = _arrow_sum_in_eager_type(
+                pc.fill_null(arr, 0), columns[in_col].type
+            )
         else:
             out[out_name] = arr
     return out
@@ -2597,6 +2626,7 @@ def _coded_grouped_arrays(
     in_arrow: dict[str, pa.Array | pa.ChunkedArray] = {}  # see _arrow_by_codes
     arrow_specs: list[AggSpec] = []
     text_extremes: dict[tuple[str, str], pa.Array | pa.ChunkedArray] = {}
+    arrow_typed: dict[str, pa.DataType] = {}  # Arrow columns summed in NumPy
     for spec in agg_specs:
         _, in_col, func = spec
         v = input_arrays.get(in_col)
@@ -2604,8 +2634,19 @@ def _coded_grouped_arrays(
             if func in _CODED_MINMAX_AGGS and _is_text(v):
                 text_extremes[(in_col, func)] = v
                 continue
-            plain = _arrow_number_as_numpy(v) if func in ("mean", "count") else None
+            plain = (
+                _arrow_number_for_sum(v)
+                if func == "sum" or (func == "mean" and pa.types.is_floating(v.type))
+                else _arrow_number_as_numpy(v)
+                if func in ("mean", "count")
+                else None
+            )
             if plain is not None:
+                if func in ("sum", "mean"):
+                    # summed in NumPy, handed back in Arrow (the plan's
+                    # storage: a NumPy column would turn a later
+                    # ``otherwise(None)`` into object)
+                    arrow_typed[in_col] = v.type
                 v = plain
             elif func == "count":
                 # only whether a row has a value counts
@@ -2804,6 +2845,9 @@ def _coded_grouped_arrays(
                     )
                 else:
                     arr = sums[in_col] / counts[in_col]
+        if func in ("sum", "mean") and in_col in arrow_typed:
+            out[out_name] = _summed_as_arrow(arr, arrow_typed[in_col], func)
+            continue
         # shared buffers (NaN-free counts, a column summed twice) must not
         # become aliased output columns
         if id(arr) in used:
@@ -2811,6 +2855,17 @@ def _coded_grouped_arrays(
         used.add(id(arr))
         out[out_name] = arr
     return out, reps
+
+
+def _summed_as_arrow(arr: np.ndarray, value_type: pa.DataType, func: str) -> pa.Array:
+    """A grouped sum or mean of an Arrow column computed in NumPy, in the
+    Arrow type the plan gives it: an integer sum as acero's would be, a
+    float column's own float type, a mean as float64 (float32 for float32);
+    a mean of a group with no value is missing."""
+    if func == "sum" and pa.types.is_integer(value_type):
+        return _arrow_sum_in_eager_type(pa.array(arr), value_type)
+    target = pa.float32() if pa.types.is_float32(value_type) else pa.float64()
+    return pa.array(arr.astype(target.to_pandas_dtype(), copy=False), from_pandas=True)
 
 
 def relevant_storage(storages: set[str]) -> str:
