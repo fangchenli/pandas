@@ -15,6 +15,7 @@ import pandas as pd
 # These two are not called from here, but the stand-ins need them.
 from pandas.lazy.capture import groupby  # noqa: F401
 from pandas.lazy.capture import operators  # noqa: F401
+from pandas.lazy.capture import reshape
 from pandas.lazy.capture.base import (
     CapturedClass,
     call_eager,
@@ -192,6 +193,51 @@ class CapturedPandas(_CapturedModule):
             return any_numbers(values)
 
         return self._read("to_numeric", read, arg, args, kwargs)
+
+    def cut(self, x: Any, bins: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._binned("cut", x, (bins, *args), kwargs)
+
+    def qcut(self, x: Any, q: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._binned("qcut", x, (q, *args), kwargs)
+
+    def _binned(self, name: str, x: Any, args: Any, kwargs: dict[str, Any]) -> Any:
+        """Bins of a column, which become a column of its rows."""
+        if not isinstance(x, CaptureSeries) or len(args) > 2:
+            return super().__getattr__(name)(x, *args, **kwargs)
+        args, kwargs = unwrap(args), unwrap(kwargs)
+        with_edges = kwargs.pop("retbins", False)
+        edges = None
+
+        def read(values: pd.Series) -> pd.Series:
+            nonlocal edges
+            out, edges = getattr(reshape, name)(values, *args, **kwargs)
+            return out
+
+        with self._session._lines:
+            out = x._parsed(f"pandas.{name}", read, "the bins of the values")
+        return (out, edges) if with_edges else out
+
+    def melt(self, frame: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._of_frame("melt", frame, args, kwargs)
+
+    def pivot_table(self, data: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._of_frame("pivot_table", data, args, kwargs)
+
+    def _of_frame(self, name: str, frame: Any, args: Any, kwargs: Any) -> Any:
+        """A function that is a method of its first argument too."""
+        if isinstance(frame, CaptureFrame):
+            return getattr(frame, name)(*args, **kwargs)
+        return super().__getattr__(name)(frame, *args, **kwargs)
+
+    def crosstab(self, *args: Any, **kwargs: Any) -> Any:
+        session = self._session
+        with session._lines:
+            try:
+                out = reshape.crosstab(session, *args, **kwargs)
+            except REFUSALS as err:
+                session._record("fallback", "crosstab", reason(err))
+                return wrap(session, pd.crosstab(*unwrap(args), **unwrap(kwargs)))
+            return out.run()
 
     def _read(
         self,
