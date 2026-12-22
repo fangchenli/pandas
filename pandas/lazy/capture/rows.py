@@ -610,8 +610,17 @@ class Rows:
             ):
                 slot.kept = rows
 
-    def aggregate(self, exprs: list[Expr]) -> list[object]:
+    def has_value(self, expr: Expr) -> bool:
+        """Whether ``aggregate`` knows the value already."""
+        return _key(expr._ir) in self._computed
+
+    def has_count(self) -> bool:
+        return self._count is not None
+
+    def aggregate(self, exprs: list[Expr], *, with_count: bool = False) -> list[object]:
         """One value per expression, computed over the rows.
+
+        ``with_count``: find out the number of rows with them.
 
         A value asked for before is not computed again, nor is ``sum(x + c)``
         once ``sum(x)`` and ``count(x)`` are known.
@@ -631,7 +640,14 @@ class Rows:
         known = self._computed
         if missing:
             outputs = [part.alias(f"out{i}") for i, part in enumerate(missing.values())]
-            out = run(self.reading(list(missing.values())).agg(*outputs))
+            plan = self.reading(list(missing.values()))
+            if with_count and self._count is None:
+                one = f"{INDEX_PREFIX}one"
+                outputs.append(col(one).count().alias("count"))
+                plan = plan.with_columns(lit(1).alias(one))
+            out = run(plan.agg(*outputs))
+            if "count" in out.columns:
+                self._count = int(out.pop("count").iloc[0])
             new = [out[name].iloc[0] for name in out.columns]
             known = {**known, **dict(zip(missing, new, strict=True))}
             self._computed.update(
