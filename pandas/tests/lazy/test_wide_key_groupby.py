@@ -12,7 +12,10 @@ import pandas._testing as tm
 from pandas.lazy import col
 from pandas.lazy.backends.convert import LazyFallbackWarning
 from pandas.lazy.backends.grouped import ints_as_64_bits
-from pandas.lazy.physical import groupby as physical_groupby
+from pandas.lazy.physical import groupby_coded as physical_groupby_coded
+from pandas.lazy.physical import groupby_gates as physical_groupby_gates
+from pandas.lazy.physical import groupby_keys as physical_groupby_keys
+from pandas.lazy.physical import groupby_reduce as physical_groupby_reduce
 
 MODES = [
     {"use_physical_planner": False},
@@ -30,8 +33,8 @@ def mode(request):
 @pytest.fixture(params=[1, 4], ids=["one-thread", "four-threads"])
 def threads(request, monkeypatch):
     # the parallel key paths start at 100,000 rows; run them on small frames
-    monkeypatch.setattr(physical_groupby, "_PARALLEL_FACTORIZE_MIN_ROWS", 16)
-    monkeypatch.setattr(physical_groupby, "_PARALLEL_GROUPBY_MIN_ROWS", 16)
+    monkeypatch.setattr(physical_groupby_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 16)
+    monkeypatch.setattr(physical_groupby_gates, "PARALLEL_GROUPBY_MIN_ROWS", 16)
     with pd.option_context("compute.lazy.threads", request.param):
         yield request.param
 
@@ -194,7 +197,7 @@ class TestWideKeys:
             frame["ip"].to_numpy(),
             pa.array(frame["url"].to_numpy(dtype=object), type=pa.string()),
         ]
-        codes = physical_groupby._hashed_key_tuple_codes(keys, len(frame))
+        codes = physical_groupby_keys._hashed_key_tuple_codes(keys, len(frame))
         if threads == 1:
             assert codes is None
             return
@@ -206,7 +209,7 @@ class TestWideKeys:
     def test_small_keys_keep_the_direct_path(self, threads):
         frame = _hits()
         keys = [frame["region"].to_numpy(), frame["refresh"].to_numpy()]
-        assert physical_groupby._hashed_key_tuple_codes(keys, len(frame)) is None
+        assert physical_groupby_keys._hashed_key_tuple_codes(keys, len(frame)) is None
 
     def test_text_key_with_nulls(self, mode, threads):
         frame = _hits(text="string[pyarrow]")
@@ -237,7 +240,7 @@ class TestSourceKeyUnique:
         frame = pd.DataFrame({"id": ids})
         # the fixture lowers the size gate, so this column counts as large:
         # scattered ids of a large column are not hashed, only "not known"
-        assert physical_groupby._source_key_unique(frame, "id") is False
+        assert physical_groupby_reduce._source_key_unique(frame, "id") is False
 
     @pytest.mark.parametrize("duplicate", [False, True])
     def test_scattered_ids_of_a_small_source(self, duplicate):
@@ -246,7 +249,7 @@ class TestSourceKeyUnique:
         if duplicate:
             ids[-1] = ids[17]
         frame = pd.DataFrame({"id": ids})
-        assert physical_groupby._source_key_unique(frame, "id") is not duplicate
+        assert physical_groupby_reduce._source_key_unique(frame, "id") is not duplicate
 
 
 class TestTextHash:
@@ -263,7 +266,7 @@ class TestTextHash:
         )
         rows = texts + texts[::-1]
         arr = pa.array(rows, type=pa.string())
-        offsets, data = physical_groupby._hash_str_buffers(arr)
+        offsets, data = physical_groupby_keys._hash_str_buffers(arr)
         n = len(rows)
         first = np.empty(n, dtype=np.uint64)
         second = np.empty(n, dtype=np.uint64)
@@ -469,13 +472,13 @@ class TestOneRowGroups:
     @pytest.fixture
     def taken(self, monkeypatch):
         calls = []
-        original = physical_groupby._one_row_totals
+        original = physical_groupby_reduce._one_row_totals
 
         def spy(*args):
             calls.append(1)
             return original(*args)
 
-        monkeypatch.setattr(physical_groupby, "_one_row_totals", spy)
+        monkeypatch.setattr(physical_groupby_coded, "_one_row_totals", spy)
         return calls
 
     @pytest.mark.parametrize("value", VALUES)
@@ -530,7 +533,7 @@ class TestOneRowGroups:
             "f": np.array([1.5, np.nan, 2.0]),
             "b": np.array([True, False, True]),
         }
-        counts, sums, wide, floats = physical_groupby._one_row_totals(
+        counts, sums, wide, floats = physical_groupby_reduce._one_row_totals(
             values, {"i", "f", "b"}, {"i", "f", "b"}
         )
         tm.assert_numpy_array_equal(counts["f"], np.array([1, 0, 1]))
@@ -546,19 +549,19 @@ class TestDenseGroups:
     one per column, instead of splitting each by rows."""
 
     def test_dense_rule(self):
-        assert physical_groupby._groups_dense(1000, 4000, 4)
-        assert not physical_groupby._groups_dense(10, 4000, 4)
+        assert physical_groupby_reduce._groups_dense(1000, 4000, 4)
+        assert not physical_groupby_reduce._groups_dense(10, 4000, 4)
 
     @pytest.mark.parametrize("n_groups", [1, 7, 500, 1999])
     def test_bincount_many_matches_numpy(self, n_groups, threads):
         rng = np.random.default_rng(n_groups)
         g = rng.integers(0, n_groups, 2000)
         w = rng.normal(size=2000)
-        got = physical_groupby._bincount_many([(g, None), (g, w)], n_groups)
+        got = physical_groupby_reduce._bincount_many([(g, None), (g, w)], n_groups)
         tm.assert_numpy_array_equal(got[0], np.bincount(g, minlength=n_groups))
         tm.assert_almost_equal(got[1], np.bincount(g, w, minlength=n_groups))
         tm.assert_almost_equal(
-            physical_groupby._bincount(g, n_groups, w),
+            physical_groupby_reduce._bincount(g, n_groups, w),
             np.bincount(g, w, minlength=n_groups),
         )
 
@@ -566,7 +569,7 @@ class TestDenseGroups:
     def test_first_positions(self, nbins, threads):
         rng = np.random.default_rng(nbins)
         idx = rng.integers(0, nbins, 2000)
-        got = physical_groupby._first_positions(idx, nbins)
+        got = physical_groupby_reduce._first_positions(idx, nbins)
         present = np.unique(idx)
         expected = np.array([np.flatnonzero(idx == b)[0] for b in present])
         tm.assert_numpy_array_equal(got[present], expected)
@@ -580,7 +583,7 @@ class TestParallelPartition:
 
         keys = np.random.default_rng(n).integers(0, 2**63, n, dtype=np.uint64)
         keys[::3] = keys[0]  # repeated keys keep their row order
-        perm, off = physical_groupby._partition_by_key(keys, n_buckets)
+        perm, off = physical_groupby_keys._partition_by_key(keys, n_buckets)
         expected_perm, expected_off = partition_by_key(keys, n_buckets)
         tm.assert_numpy_array_equal(perm, expected_perm)
         tm.assert_numpy_array_equal(off, expected_off)
@@ -592,7 +595,7 @@ class TestDistinctCountOfWideValues:
 
     @pytest.fixture
     def low(self, monkeypatch):
-        monkeypatch.setattr(physical_groupby, "_PARALLEL_NUNIQUE_MIN_ROWS", 16)
+        monkeypatch.setattr(physical_groupby_reduce, "_PARALLEL_NUNIQUE_MIN_ROWS", 16)
 
     @pytest.mark.parametrize("seed", range(4))
     @pytest.mark.parametrize("skew", [False, True])
@@ -644,7 +647,7 @@ class TestFactorizeRanks:
     @pytest.mark.parametrize("n", [0, 1, 7, 5000])
     def test_parallel_factorize_matches_pandas(self, n, threads):
         keys = np.random.default_rng(n).integers(0, max(n // 3, 1), n)
-        codes, n_keys = physical_groupby._parallel_factorize(keys)
+        codes, n_keys = physical_groupby_keys._parallel_factorize(keys)
         expected, uniques = pd.factorize(keys)
         tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
         assert n_keys == len(uniques)
@@ -703,7 +706,9 @@ class TestSortedKeyAfterFilter:
     def test_renumbering(self):
         gid = np.array([0, 0, 1, 1, 2, 3, 3, 4], dtype=np.int64)
         masked = np.array([-1, 0, -1, -1, 2, 3, -1, 4], dtype=np.int64)
-        out, k, first = physical_groupby._reorder_selected_in_order(gid, masked, 5)
+        out, k, first = physical_groupby_reduce._reorder_selected_in_order(
+            gid, masked, 5
+        )
         tm.assert_numpy_array_equal(out, np.array([-1, 0, -1, -1, 1, 2, -1, 3]))
         assert k == 4
         # each group's key row: where its run starts in the codes

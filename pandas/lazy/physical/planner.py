@@ -51,11 +51,9 @@ from pandas.lazy.physical.fused import (
     blanked_text_parts,
 )
 from pandas.lazy.physical.fused_translate import translate
-from pandas.lazy.physical.groupby import (
-    _CODED_DISTINCT_AGGS,
-    _HAVING_OPS,
-    PhysicalHashAggregate,
-)
+from pandas.lazy.physical.groupby import PhysicalHashAggregate
+from pandas.lazy.physical.groupby_reduce import _CODED_DISTINCT_AGGS
+from pandas.lazy.physical.groupby_sorted import _HAVING_OPS
 from pandas.lazy.physical.join import (
     PhysicalHashJoin,
     PhysicalJoinChain,

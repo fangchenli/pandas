@@ -658,9 +658,9 @@ def test_grouped_temporal_extremes_run_in_the_engine(keys):
 def test_sliced_text_key_codes(monkeypatch, threads):
     # a text key of few values coded by row slices: the slices' dictionaries
     # merged give first-appearance codes over all rows, nulls -1
-    from pandas.lazy.physical import groupby as gb
+    from pandas.lazy.physical import groupby_keys as gb_keys
 
-    monkeypatch.setattr(gb, "_SLICED_ENCODE_MIN_ROWS", 1)
+    monkeypatch.setattr(gb_keys, "_SLICED_ENCODE_MIN_ROWS", 1)
     rng = np.random.default_rng(6)
     n = 1001
     words = np.array(["x", "yy", "", "zzz", "w"], dtype=object)[rng.integers(0, 5, n)]
@@ -670,7 +670,7 @@ def test_sliced_text_key_codes(monkeypatch, threads):
     df = pd.DataFrame({"k": s, "v": rng.random(n)})
     with pd.option_context("compute.lazy.threads", threads):
         for arr in (s.array._pa_array, chunked):
-            got = gb._first_appearance_key_codes(arr, True)
+            got = gb_keys._first_appearance_key_codes(arr, True)
             codes, uniques = pd.factorize(pd.Series(arr.to_pylist()), sort=False)
             tm.assert_numpy_array_equal(got[0], codes.astype(np.int64))
             assert got[1] == len(uniques)
@@ -708,9 +708,11 @@ def test_blanked_text_key_grouped_in_place(monkeypatch, threads, top):
     # with a real empty string, a missing condition is false, and the key
     # is only built for the groups returned
     from pandas.lazy.physical import groupby as gb
+    from pandas.lazy.physical import groupby_gates as gb_gates
+    from pandas.lazy.physical import groupby_keys as gb_keys
 
-    monkeypatch.setattr(gb, "_PARALLEL_FACTORIZE_MIN_ROWS", 1)
-    monkeypatch.setattr(gb, "_HASHED_STRING_KEY_MIN_BYTES", 0)
+    monkeypatch.setattr(gb_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 1)
+    monkeypatch.setattr(gb_keys, "_HASHED_STRING_KEY_MIN_BYTES", 0)
     rng = np.random.default_rng(8)
     n = 3000
     refs = np.array(["", "http://a/x", "http://b/y", "http://c/zz"], dtype=object)
@@ -756,10 +758,11 @@ def test_blanked_text_key_grouped_in_place(monkeypatch, threads, top):
 def test_blanked_text_key_built_when_not_grouped_in_place(monkeypatch):
     # an aggregate the coded group-by does not take: the blanked key is
     # built for every row and grouped as before
-    from pandas.lazy.physical import groupby as gb
+    from pandas.lazy.physical import groupby_gates as gb_gates
+    from pandas.lazy.physical import groupby_keys as gb_keys
 
-    monkeypatch.setattr(gb, "_PARALLEL_FACTORIZE_MIN_ROWS", 1)
-    monkeypatch.setattr(gb, "_HASHED_STRING_KEY_MIN_BYTES", 0)
+    monkeypatch.setattr(gb_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 1)
+    monkeypatch.setattr(gb_keys, "_HASHED_STRING_KEY_MIN_BYTES", 0)
     rng = np.random.default_rng(9)
     n = 2000
     words = np.array(["", "p", "qq"], dtype=object)
@@ -847,7 +850,7 @@ def test_floor_on_ticks_and_stepped_time_keys(monkeypatch, threads, unit):
     # dt.floor to a fixed step on the ticks (NaT kept), and a key of times
     # on a common step coded as (ticks - least) // step
     from pandas.lazy.backends.numpy import datetime as ndatetime
-    from pandas.lazy.physical import groupby as gb
+    from pandas.lazy.physical import groupby_keys as gb_keys
 
     monkeypatch.setattr(ndatetime, "_PARALLEL_FLOOR_MIN_ROWS", 1)
     rng = np.random.default_rng(9)
@@ -873,7 +876,7 @@ def test_floor_on_ticks_and_stepped_time_keys(monkeypatch, threads, unit):
             tm.assert_frame_equal(q.collect(), q.collect(use_physical_planner=False))
     minutes = df["t"].dt.floor("min").to_numpy()
     for ordered in (True, False):
-        got = gb._stepped_tick_codes(minutes, ordered)
+        got = gb_keys._stepped_tick_codes(minutes, ordered)
         assert got is not None
         codes, space = got
         if ordered:
@@ -886,8 +889,8 @@ def test_floor_on_ticks_and_stepped_time_keys(monkeypatch, threads, unit):
             tm.assert_numpy_array_equal(codes, (ticks - ticks.min()) // step)
     off_step = minutes.copy()
     off_step[-1] += np.timedelta64(1, unit)  # one value off the step
-    assert gb._stepped_tick_codes(off_step, True) is None
-    assert gb._stepped_tick_codes(df["n"].to_numpy(), True) is None  # NaT
+    assert gb_keys._stepped_tick_codes(off_step, True) is None
+    assert gb_keys._stepped_tick_codes(df["n"].to_numpy(), True) is None  # NaT
 
 
 def test_filtered_group_by_gathers_only_what_it_reads(monkeypatch):

@@ -375,16 +375,16 @@ class TestTopKCandidates:
     @pytest.mark.parametrize("threads", [1, 4])
     def test_strictly_increasing_chunks(self, threads, monkeypatch):
         import pandas as pd
-        from pandas.lazy.physical import groupby as gb
+        from pandas.lazy.physical import groupby_reduce as gb_reduce
 
-        monkeypatch.setattr(gb, "_INCREASING_CHUNK_ROWS", 7)
+        monkeypatch.setattr(gb_reduce, "_INCREASING_CHUNK_ROWS", 7)
         with pd.option_context("compute.lazy.threads", threads):
             for n in (2, 3, 29, 64, 1001):
                 arr = np.arange(n, dtype=np.int64) * 3
-                assert gb._strictly_increasing(arr)
-                assert gb._strictly_increasing(arr.astype(np.int32))
-                assert gb._strictly_increasing(arr[::-1][::-1][: n // 2 + 1])
+                assert gb_reduce._strictly_increasing(arr)
+                assert gb_reduce._strictly_increasing(arr.astype(np.int32))
+                assert gb_reduce._strictly_increasing(arr[::-1][::-1][: n // 2 + 1])
                 for at in range(1, n, max(1, n // 13)):
                     bad = arr.copy()
                     bad[at] = bad[at - 1]
-                    assert not gb._strictly_increasing(bad)
+                    assert not gb_reduce._strictly_increasing(bad)
