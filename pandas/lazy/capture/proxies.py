@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Collection,
+        Iterable,
         Iterator,
     )
 
@@ -564,6 +565,22 @@ class _Proxy:
     _lent: dict[str, tuple[Index, list[Hashable]]]
     _picked: bool = False  # whether single rows of it were computed alone
 
+    _held: Rows | None = None
+
+    @property
+    def _rows(self) -> Rows | None:
+        return self._held
+
+    @_rows.setter
+    def _rows(self, rows: Rows | None) -> None:
+        self._held = rows
+        if rows is not None:
+            rows.held_by(self)
+
+    def _expressions(self) -> Iterable[Expr]:
+        """What this has of its rows."""
+        raise NotImplementedError
+
     def to_pandas(self) -> Any:
         raise NotImplementedError
 
@@ -909,6 +926,9 @@ class CaptureFrame(_Proxy):
         self._eager = None if eager is None else eager.copy(deep=False)
         if eager is not None and self._eager is not None:
             share_statistics(eager, self._eager)
+
+    def _expressions(self) -> Iterable[Expr]:
+        return self._columns.values()
 
     def _plan(self) -> tuple[Rows, dict[Hashable, Expr]]:
         """The frame as expressions over rows; starts a plan if it has none."""
@@ -1511,6 +1531,30 @@ class CaptureFrame(_Proxy):
             for label, *values in zip(columns, *lines, strict=True)
         }
         return CaptureFrame(self._session, eager=DataFrame(out))
+
+    @captured
+    def corr(self, method: str = "pearson", *, numeric_only: bool = False) -> Any:
+        """By one product of matrices, where eager goes over each two columns."""
+        if method != "pearson":
+            raise Unsupported("a correlation of ranks, or by a function")
+        rows, columns = self._plan()
+        if numeric_only:
+            dtypes = {label: _dtype(rows, expr) for label, expr in columns.items()}
+            columns = {
+                label: expr
+                for label, expr in columns.items()
+                if dtypes[label].is_numeric() or dtypes[label].is_boolean()
+            }
+        if not columns:
+            raise Unsupported("no columns")
+        numbers = {
+            label: expr.cast(np.dtype("float64"))
+            for label, expr in _numbers_of(rows, columns).items()
+        }
+        self._session._record("run", "DataFrame.corr", "result needed")
+        values = rows.collect(numbers).to_numpy(np.float64, na_value=np.nan)
+        out = DataFrame(_correlations(values), index=[*columns], columns=[*columns])
+        return CaptureFrame(self._session, eager=out)
 
     @captured
     def describe(self) -> Any:
@@ -2159,6 +2203,28 @@ def _numbers_of(rows: Rows, columns: dict[Hashable, Expr]) -> dict[Hashable, Exp
     return out
 
 
+def _correlations(values: np.ndarray) -> np.ndarray:
+    """What eager gives for columns without a missing value."""
+    if len(values) == 0:
+        raise Unsupported("no rows")
+    with np.errstate(all="ignore"):
+        # a column of one value has no correlation, whatever its mean rounds to
+        one_value = values.max(axis=0) == values.min(axis=0)
+        around = values - values.mean(axis=0)
+        products = around.T @ around
+        size = np.sqrt(np.diag(products))
+        spread = size / np.sqrt(len(values))
+        exact = spread > 1e-6 * np.abs(values).max(axis=0)
+        size[one_value] = np.nan
+        out = products / size / size[:, None]
+    # missing or infinite values, squares too small or large for a float, or
+    # values so close that the rounded mean matters
+    exact &= size > 1e-100
+    if not (np.isfinite(products).all() and exact[~one_value].all()):
+        raise Unsupported("values that are missing, or very small, large or close")
+    return np.clip(out, -1.0, 1.0)
+
+
 def _apply(name: str, left: CaptureSeries, right: CaptureSeries) -> Expr:
     result = getattr(CaptureSeries, name).__wrapped__(left, right)
     return result._plan()[1]
@@ -2359,6 +2425,7 @@ class CaptureSeries(_Proxy):
     """Stands in for a Series: an expression over ``Rows``, or a Series."""
 
     _kind = "Series"
+    _is_new_text = False  # an expression that makes text, not a column yet
     _own_rows = False  # made for this Series, which came without a plan
     # For rows sorted by group: the levels before the labels of the rows they
     # were, those rows, and the values as a column of them.
@@ -2380,8 +2447,15 @@ class CaptureSeries(_Proxy):
         self._expr = expr
         self._eager = None if eager is None else eager.copy(deep=False)
 
+    def _expressions(self) -> Iterable[Expr]:
+        return () if self._expr is None else (self._expr,)
+
     def _plan(self) -> tuple[Rows, Expr]:
         """The values as an expression over rows; starts a plan if it has none."""
+        if self._is_new_text and self._rows is not None and self._expr is not None:
+            # a column of the plan, which can be kept
+            self._expr = self._rows.as_column("text", self._expr)
+            self._is_new_text = False
         self._settle()
         if self._rows is None or self._expr is None:
             series = self._eager
@@ -2994,9 +3068,9 @@ class CaptureSeries(_Proxy):
         keys = rows.reading([expr]).select(
             *(value.alias(name) for name, value in by.items()), lit(1).alias("one")
         )
-        if dropna and _may_miss(keys.schema[index.columns[0]]):
-            keys = keys.filter(col(index.columns[0]).is_not_null())
         counts = keys.group_by(*by).agg(col("one").count().alias("count"))
+        if dropna and _may_miss(keys.schema[index.columns[0]]):
+            counts = counts.filter(col(index.columns[0]).is_not_null())
         name, count = "count", col("count").cast(_count_dtype(self.dtype))
         if normalize:
             name, count = "proportion", col("count") / col("count").sum()
@@ -3217,10 +3291,12 @@ class _Accessor:
 
     def __getattr__(self, name: str) -> Any:
         series = self._series
-        with contextlib.suppress(Unsupported):
-            series._plan()
+        if series._expr is None:
+            with contextlib.suppress(Unsupported):
+                series._plan()
         if series._expr is not None:
-            dtype = series._dtype()
+            assert series._rows is not None
+            dtype = _dtype(series._rows, series._expr)
             if self._kind == "dt" and name in self._DT and dtype.is_datetime():
                 return series._with(getattr(series._expr.dt, name), series.name)
             methods = _StrMethods if self._kind == "str" else _DtMethods
@@ -3238,7 +3314,9 @@ class _Accessor:
                         expr = method(series._expr, *args, **kwargs)
                     except (TypeError, Unsupported):
                         return self._eager(name)(*args, **kwargs)
-                    return series._with(expr, series.name)
+                    out = series._with(expr, series.name)
+                    out._is_new_text = out._dtype().is_string()
+                    return out
 
                 return call
         return self._eager(name)

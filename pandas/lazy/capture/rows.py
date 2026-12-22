@@ -103,6 +103,7 @@ from pandas.lazy.plan import (
     Filter,
     LogicalPlan,
     Project,
+    Sort,
     TimeRolling,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
@@ -227,6 +228,8 @@ class _Slot:
 
     runs: int = 0
     columns: set[str] = field(default_factory=set)  # those of ``kept``
+    # the rows this is the plan of, to see whether the caller still has them
+    owners: list[weakref.ref[Rows]] = field(default_factory=list)
     _kept: DataFrame | Kept | Callable[[], DataFrame] | None = None
 
     @property
@@ -320,7 +323,10 @@ class Rows:
         source: DataFrame | None = None,
         groups: Groups | None = None,
     ) -> None:
-        self.plain = plain
+        self._holders: dict[int, weakref.ref[Any]] = {}  # frames and columns
+        self._plain = plain  # a source's columns are there already
+        if given is None:
+            self.plain = plain
         self._labelled = labelled
         self.index = index
         # the index itself, while the rows are those of a source DataFrame
@@ -346,10 +352,37 @@ class Rows:
         self._computed: dict[object, object] = {}
         # tests of membership in other rows' values: flag -> (key, values)
         self._members: dict[str, tuple[Expr, LazyDataFrame]] = {}
-        if given is None:  # a source's columns are there already
-            _mark(plain)
-            if not callable(labelled):
-                _mark(labelled)
+        if given is None and not callable(labelled):
+            _mark(labelled)
+
+    @property
+    def plain(self) -> LazyDataFrame:
+        return self._plain
+
+    @plain.setter
+    def plain(self, ldf: LazyDataFrame) -> None:
+        self._plain = ldf
+        _mark(ldf)
+        slot = _slot(ldf._plan)
+        if slot is not None:
+            slot.owners.append(weakref.ref(self))
+
+    def held_by(self, proxy: Any) -> None:
+        """``proxy`` is a frame or a column of these rows, for now."""
+        self._holders[id(proxy)] = weakref.ref(proxy)
+
+    def in_use(self, plan: LogicalPlan) -> set[str]:
+        """The columns of ``plan`` that frames and columns still around have,
+        if it is the plan of these rows."""
+        if self._plain._plan is not plan:
+            return set()
+        found: set[str] = set()
+        for holder in self._holders.values():
+            proxy = holder()
+            if proxy is not None and proxy._rows is self:
+                for expr in proxy._expressions():
+                    found |= get_referenced_columns(expr)
+        return found
 
     @property
     def labelled(self) -> LazyDataFrame:
@@ -708,7 +741,7 @@ class Rows:
         ]
         query = self._with_flags(self._labelled_to_run(), exprs)
         query = query.select(*(col(name) for name in labels), *exprs)
-        out = run(query)
+        out = run(query, of=self)
         self._keep(dict(zip(names, columns.values(), strict=True)), labels, out)
         if labels:
             out = self.index.build(out)
@@ -734,14 +767,17 @@ class Rows:
         return self._index is not None
 
     def compute(self) -> None:
-        """Compute every column at once and keep them.
+        """Compute every column that is still in use at once and keep them.
 
         For a caller that runs a step in eager pandas and is likely to go on
         with these rows. Asked one column at a time, the plan would run twice.
         """
         labels = self.index.columns
-        names = [name for name in self.plain.columns if name not in labels]
         plan = self.plain._plan
+        in_use = self.in_use(plan) - {*labels}
+        names = [name for name in self.plain.columns if name in in_use]
+        if not names:
+            return
         if _is_worth_keeping(plan, {*names}) and workers_of(plan) is None:
             self.collect({name: col(name) for name in names})
 
@@ -1131,7 +1167,7 @@ def _split_text(
 # --- running a query, with results reused across queries ---
 
 
-def run(query: LazyDataFrame) -> DataFrame:
+def run(query: LazyDataFrame, *, of: Rows | None = None) -> DataFrame:
     """Collect ``query``, reusing rows an earlier query already computed.
 
     The first query over some rows runs as one plan, so that nothing is
@@ -1141,11 +1177,13 @@ def run(query: LazyDataFrame) -> DataFrame:
     Workers compute the rows again, which costs less than to bring them here.
     Only what may come out differently the second time is kept, and it stays
     with the workers (see ``_rounds``).
+
+    ``of``: the query is these rows themselves, and its result will be kept.
     """
     found = tuple(reads(query._plan))
     workers = next((read.workers for read in found if read.workers), None)
     if workers is None:
-        plan = _reuse(query._plan)
+        plan = _reuse(query._plan, of)
     else:
         plan = _on_kept_rows(query._plan, _kept_or_rounds, workers, found)
     if plan is not query._plan:
@@ -1153,8 +1191,9 @@ def run(query: LazyDataFrame) -> DataFrame:
     return _collect(query, workers, found)
 
 
-def _picked(plan: LogicalPlan) -> DataFrame | None:
-    """The result of a plan that only picks columns of a DataFrame, uncopied."""
+def _picked(plan: LogicalPlan) -> tuple[DataFrame, dict[str, str]] | None:
+    """The DataFrame that ``plan`` reads, if it only computes columns beside its
+    rows; and the output columns that are columns of it: name -> name there."""
     names: dict[str, str] | None = None  # output column -> column of ``plan``
     while isinstance(plan, Project):
         picked = {}
@@ -1162,18 +1201,21 @@ def _picked(plan: LogicalPlan) -> DataFrame | None:
             node, name = expr._ir, ""
             if isinstance(node, Alias):
                 name, node = node.name, node.arg
-            if not isinstance(node, FieldRef):
-                return None
-            picked[name or node.name] = node.name
+            if isinstance(node, FieldRef):
+                picked[name or node.name] = node.name
         names = (
             picked
             if names is None
-            else {name: picked[below] for name, below in names.items()}
+            else {
+                name: picked[below] for name, below in names.items() if below in picked
+            }
         )
+        if not names:
+            return None
         plan = plan.input
     if names is None or not isinstance(plan, DataFrameSource):
         return None
-    return plan.df[list(names.values())].set_axis(list(names), axis=1)
+    return plan.df, names
 
 
 def _collect(
@@ -1188,7 +1230,22 @@ def _collect(
     """
     picked = _picked(query._plan)
     if picked is not None:
-        return picked
+        # columns of the source as they are, which the engine would copy
+        source, names = picked
+        out = source[list(names.values())].set_axis(list(names), axis=1)
+        rest = [name for name in query.columns if name not in names]
+        if not rest:
+            return out
+        new = _computed(query.select(*rest), workers, asked)
+        new = concat([out, new.set_axis(out.index, axis=0)], axis=1)
+        return new[query.columns]
+    return _computed(query, workers, asked)
+
+
+def _computed(
+    query: LazyDataFrame, workers: Workers | None, asked: tuple[Read, ...]
+) -> DataFrame:
+    """The result of ``query`` from the engine."""
     found = reads(query._plan)
     for read in found:
         read.check()
@@ -1220,21 +1277,72 @@ def _slot(plan: LogicalPlan) -> _Slot | None:
     return plan.__dict__.get(_SLOT)
 
 
-def _reuse(root: LogicalPlan) -> LogicalPlan:
+def _reuse(root: LogicalPlan, of: Rows | None) -> LogicalPlan:
     """``root`` reading kept rows where an earlier query needed the same."""
+    own = (None, None) if of is None else (of.plain._plan, of.labelled._plan)
 
-    def seen_before(slot: _Slot, _: LogicalPlan) -> bool:
+    def seen_before(slot: _Slot, node: LogicalPlan, whole: bool) -> bool:
         slot.runs += 1
-        return slot.runs > 1 or bool(slot.columns)
+        if node is own[0] or node is own[1]:
+            return slot.runs > 1 or bool(slot.columns)
+        return slot.runs > 1 or _is_kept(slot, node, whole)
 
     return _on_kept_rows(root, seen_before)
 
 
-def _is_kept(slot: _Slot, _: LogicalPlan) -> bool:
-    return bool(slot.columns)
+def _is_kept(slot: _Slot, node: LogicalPlan, whole: bool) -> bool:
+    return bool(slot.columns) or _is_wanted_later(slot, node, whole)
 
 
-def _kept_or_rounds(slot: _Slot, node: LogicalPlan) -> bool:
+def _is_wanted_later(slot: _Slot, node: LogicalPlan, whole: bool) -> bool:
+    """Whether to keep rows the first time: the caller still has them, and they
+    cost more to compute than to keep. ``whole``: this query needs all rows."""
+    in_use: set[str] = set()
+    for ref in slot.owners:
+        rows = ref()
+        if rows is not None:
+            in_use |= rows.in_use(node)
+    if not in_use:
+        return False
+    below = node
+    while isinstance(below, (Project, Sort)):
+        below = below.input
+    if isinstance(below, Aggregate):
+        return True
+    return (
+        whole
+        and isinstance(node, Project)
+        and any(
+            _makes_text(expr._ir)
+            for expr in node.exprs
+            if extract_output_name(expr) in in_use
+        )
+    )
+
+
+def _makes_text(ir: IRNode) -> bool:
+    if isinstance(ir, (Alias, Cast)):
+        return _makes_text(ir.arg)
+    return isinstance(ir, Call) and ir.function in _TEXT_FUNCTIONS
+
+
+_TEXT_FUNCTIONS = frozenset(
+    {
+        *("str_lower", "str_upper", "str_title", "str_capitalize", "str_replace"),
+        *("str_strip", "str_lstrip", "str_rstrip", "str_slice"),
+    }
+)
+
+
+def _needs_whole(node: LogicalPlan, whole: bool) -> bool:
+    """Whether a plan needs every row of what is below it, when it is needed
+    ``whole`` itself."""
+    if isinstance(node, Aggregate):
+        return True
+    return whole and isinstance(node, (Project, Sort))
+
+
+def _kept_or_rounds(slot: _Slot, node: LogicalPlan, _: bool) -> bool:
     return bool(slot.columns) or bool(_rounded(node))
 
 
@@ -1329,7 +1437,7 @@ def _may_round(ir: IRNode, schema: Schema) -> bool:
 
 def _on_kept_rows(
     root: LogicalPlan,
-    wanted: Callable[[_Slot, LogicalPlan], bool],
+    wanted: Callable[[_Slot, LogicalPlan, bool], bool],
     workers: Workers | None = None,
     asked: tuple[Read, ...] = (),
 ) -> LogicalPlan:
@@ -1340,18 +1448,19 @@ def _on_kept_rows(
     nodes: dict[int, LogicalPlan] = {}  # id of the stand-in's frame -> node
     seen: dict[int, LogicalPlan] = {}
 
-    def visit(node: LogicalPlan) -> LogicalPlan:
+    def visit(node: LogicalPlan, whole: bool) -> LogicalPlan:
         if id(node) not in seen:
             slot = _slot(node)
-            if slot is not None and wanted(slot, node):
+            if slot is not None and wanted(slot, node, whole):
                 stand_in = _without_rows(node)
                 nodes[id(stand_in.df)] = node
                 seen[id(node)] = stand_in
             else:
-                seen[id(node)] = _with_children(node, visit)
+                below = functools.partial(visit, whole=_needs_whole(node, whole))
+                seen[id(node)] = _with_children(node, below)
         return seen[id(node)]
 
-    plan = visit(root)
+    plan = visit(root, True)
     if not nodes:
         return root
     plan = Optimizer([ProjectionPruning()]).optimize(plan)
@@ -1434,10 +1543,17 @@ def _keep(
 
 def _without_rows(node: LogicalPlan) -> DataFrameSource:
     schema = node.resolve_schema()
-    dtypes = {name: schema[name].to_pandas_dtype() for name in schema.names}
-    empty = {dtype: Series([], dtype=dtype) for dtype in set(dtypes.values())}
-    return DataFrameSource(
-        DataFrame({name: empty[dtype] for name, dtype in dtypes.items()})
+    names = tuple(schema.names)
+    empty = _empty_frame(names, tuple(schema[name].to_pandas_dtype() for name in names))
+    # an object of its own: nodes are told apart by it
+    return DataFrameSource(empty.copy(deep=False))
+
+
+@functools.lru_cache(maxsize=256)
+def _empty_frame(names: tuple[str, ...], dtypes: tuple[Any, ...]) -> DataFrame:
+    empty = {dtype: Series([], dtype=dtype) for dtype in set(dtypes)}
+    return DataFrame(
+        {name: empty[dtype] for name, dtype in zip(names, dtypes, strict=True)}
     )
 
 

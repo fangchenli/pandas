@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P30) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P31) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
@@ -65,6 +65,7 @@ NumPy 2.5.3.
 | P28 | `%` of an `int64[pyarrow]` / `double[pyarrow]` Series raises `NotImplementedError: mod not implemented`; `//` by zero raises `ArrowInvalid` where NumPy and masked give a value | missing operation | 2 | #56693, #58723 found closed; still raises on this branch |
 | P29 | `df.groupby(k).resample(f).sum()` raises `TypeError: Setting a MultiIndex dtype ...` when the index holds Arrow timestamps; `df.resample(f)` works | bug | 2 | not searched |
 | P30 | `resample` and a single `pd.Grouper(freq=...)` give an index without `freq` when any time is missing, although the bins are regular and the rows of missing times are left out | inconsistency | 1 | not searched |
+| P31 | `DataFrame.corr` goes over the rows once for each pair of columns; without missing values one matrix product gives it (16 columns, 300K rows: 162 and 30 ms, equal to 2e-16) | speed | 1 | not searched |
 
 ### Output
 
@@ -303,5 +304,6 @@ The rules the engine follows where it does not mirror eager are in
 | P28 | Does **not** mirror: exact floor quotient and remainder of Arrow columns (`arrow/core._integer_floor_divmod`), missing where the divisor is zero, in both evaluators |
 | P29 | Mirrors eager (capture): the call falls back and raises |
 | P30 | Does **not** mirror (capture): the index has its `freq` |
+| P31 | Capture uses the matrix product; missing values go to eager |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

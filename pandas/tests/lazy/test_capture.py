@@ -1462,6 +1462,63 @@ def test_windows_beside_rows_with_repeated_labels():
         unwrap(_back_beside(Capture().frame(df)))
 
 
+# --- rows computed once ---
+
+
+def test_text_in_use_is_computed_once(monkeypatch):
+    df = _frame("plain")
+    queries = _count_queries(monkeypatch)
+    session, cap = _captured(df)
+    text = cap["g"].str.upper()
+    counts = text.value_counts()
+    counts.to_pandas()
+    text.isna().sum()
+
+    def makes_text(plan):
+        return "str_upper" in str(getattr(plan, "exprs", "")) or any(
+            makes_text(child) for child in plan.children()
+        )
+
+    assert sum(makes_text(query._plan) for query in queries) == 1
+    tm.assert_series_equal(text.to_pandas(), df["g"].str.upper())
+    assert not session.fallbacks
+
+
+def test_groups_in_use_are_computed_once(monkeypatch):
+    df = _frame("plain")
+    queries = _count_queries(monkeypatch)
+    _, cap = _captured(df)
+    sums = cap.groupby("k", as_index=False)["w"].sum()
+    top = sums.sort_values("w", kind="stable").head(2)
+    assert len(top.to_pandas()) == 2
+    n = len(queries)
+    sums.to_pandas()
+    assert all(not hasattr(q._plan.input, "group_by") for q in queries[n:])
+    tm.assert_frame_equal(sums.to_pandas(), df.groupby("k", as_index=False)["w"].sum())
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "missing", "infinite", "tiny", "close", "one value"]
+)
+def test_corr(change):
+    df = _frame("plain")[["v", "w", "k"]].fillna(1.0)
+    left = change in ("missing", "infinite", "tiny", "close")
+    if change == "missing":
+        df.loc[3, "v"] = np.nan
+    elif change == "infinite":
+        df.loc[3, "v"] = np.inf
+    elif change == "tiny":
+        df["v"] *= 1e-170
+    elif change == "close":
+        df["v"] = 1.35951 + (df["k"] > 1) * 7e-16
+    elif change == "one value":
+        df["v"] = 0.1
+    session = Capture()
+    got = session.frame(df).corr().to_pandas()
+    tm.assert_frame_equal(got, df.corr())
+    assert _left_the_plan(session) == left
+
+
 # --- the report ---
 
 
@@ -1515,7 +1572,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(52)
+            step = rng.integers(54)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -1668,6 +1725,14 @@ def _random_program(seed):
                             lambda s: s - getattr(s.rolling(window, least), func)()
                         )
                     )
+            elif step == 52 and "g" in df.columns:
+                label = df["g"].str.upper().str.strip()
+                counts = label.value_counts()
+                common = counts[counts > 3].index
+                results.append(label.where(label.isin(common), "other").value_counts())
+                df = df[label != "A"]
+            elif step == 53 and len(df) > 1:
+                results.append(df.corr(numeric_only=True))
             elif step == 51:
                 name = ["ffill", "bfill"][bound % 2]
                 limit = [None, 1, 2][abs(bound) % 3]
@@ -1700,11 +1765,12 @@ def test_random_programs(monkeypatch, kind, seed):
     program = _random_program(seed)
     expected = program(df, other)
     got = capture(program)(df, other)
+    loose = {"check_dtype": False, "check_freq": False}
     for a, b in zip(got, expected, strict=True):
-        if isinstance(b, pd.DataFrame):
-            tm.assert_frame_equal(a, b, check_dtype=False, check_freq=False)
-        elif isinstance(b, pd.Series):
-            tm.assert_series_equal(a, b, check_dtype=False, check_freq=False)
+        if isinstance(b, (pd.DataFrame, pd.Series)):
+            # a type may depend on the values in eager: here, on having none
+            labels = "equiv" if len(b) else False
+            tm.assert_equal(a, b, **loose, check_index_type=labels)
         else:
             tm.assert_almost_equal(a, b)
 

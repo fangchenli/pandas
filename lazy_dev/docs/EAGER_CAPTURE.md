@@ -468,6 +468,28 @@ rolling mean alone 350 and 420, 658 and 319; `ffill` 42 and 46, 23 and 26.
 The 19 typical scripts after this: 1,951 and 2,141 ms at 300K rows (10% slower),
 14,573 and 11,282 ms at 2M rows (23% faster). All answers are eager's.
 
+### Rows that are computed once (2026-12-22)
+
+A query used to run as one plan the first time, and to keep the rows it shares
+with others from the second time on. Two kinds of rows are now kept at once, if
+the caller's code still has a frame or column of them (weak references tell):
+
+- group-bys, which have few rows;
+- a column of text made from other text (`.str.lower()` and the like), if the
+  query needs every row. With a filter above, only the rows it leaves are made.
+
+Before a step in eager pandas, only the columns that are still in use are
+computed. Columns that a query takes from its source as they are do not pass the
+engine, which copies them.
+
+`corr()` is one product of matrices, where eager goes over the rows once for each
+pair of columns (300K rows and 16 columns: 30 ms, not 162). Missing values, and
+those that are very small, large or close, are left to eager.
+
+300K rows, eager and captured ms: word_counts 20 and 37 (87 before), top_products
+20 and 30 (52), features 244 and 168 (334). All 19 scripts: 1,740 and 1,717 ms at
+300K rows, 12,848 and 8,415 ms at 2M rows (35% faster).
+
 ## 1. Prototype result
 
 The prototype had `CFrame` / `CSeries` / `CGroupBy` proxies.
