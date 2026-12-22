@@ -33,8 +33,11 @@ median / quantile, casts to masked / Arrow / `str`,
 windows over groups of other value types, `str + str` of `str` columns.
 (Grouped min / max of datetimes and durations runs in the engine since
 2026-12-22: pandas' own kernel on the int64 view, NaT skipped.)
-Neither evaluator has `shift` / `diff` / `first` / `last` / `median` /
-`n_unique` / `pct_change` over partitions yet.
+`median` / `first` / `last` / `n_unique` / `quantile` over partitions
+(and over the whole frame) are in the default evaluator since 2026-12-22,
+eager's `groupby(keys).transform` values and types; the physical engine
+hands them to it. Neither evaluator has `shift` / `diff` / `pct_change`
+over partitions yet, nor a `quantile` of booleans (eager has none either).
 
 ## Before the switch
 

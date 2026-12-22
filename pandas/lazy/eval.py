@@ -142,6 +142,10 @@ def _convert_series_to_nullable(
 
 # Window functions (the inner call of ``.over()``) by how they are computed.
 _WINDOW_AGGREGATES = frozenset({"sum", "mean", "min", "max", "count", "std", "var"})
+# summaries of a partition broadcast to its rows, as the aggregate without
+# ``over()`` computes them (first / last skip missing values, n_unique counts
+# -0.0 and 0.0 once)
+_WINDOW_SUMMARIES = frozenset({"median", "first", "last", "n_unique", "quantile"})
 _WINDOW_RANKS: dict[str, TypingLiteral["min", "dense"]] = {
     "rank": "min",
     "dense_rank": "dense",
@@ -422,6 +426,10 @@ class Evaluator:
         if func_name in _WINDOW_AGGREGATES:
             agg_value = getattr(col_series, func_name)(**_ddof_of(inner_node))
             return Series([agg_value] * len(self._df), index=self._df.index)
+        if func_name in _WINDOW_SUMMARIES:
+            # one partition of every row: the types of the partitioned form
+            whole = Series(np.zeros(len(self._df), dtype=np.int8), index=self._df.index)
+            return self._partition_summary(inner_node, col_series, [whole])
         if func_name in _WINDOW_RANKS:
             tie, ascending = _rank_options(inner_node)
             return col_series.rank(method=tie, ascending=ascending)
@@ -484,6 +492,37 @@ class Evaluator:
         result = Series(out, index=self._df.index)
         return result.astype(target) if target else result
 
+    def _partition_summary(
+        self,
+        inner_node: Call,
+        col_series: pd.Series,
+        partition_cols: list[str | pd.Series],
+    ) -> pd.Series:
+        """median / first / last / n_unique / quantile of each partition on
+        each of its rows; missing for a row whose key is missing."""
+        func_name = inner_node.function
+        values = col_series
+        if func_name == "n_unique":
+            values = one_zero(values)
+        elif func_name in ("median", "quantile"):
+            if func_name == "quantile" and values.dtype.kind == "b":
+                # eager has no grouped quantile of booleans either
+                raise NotImplementedError(
+                    "Window function not supported: quantile of booleans"
+                )
+            values = bools_as_integers(_arrow_bool_as_int(values))
+        keys = [self._df[c] if isinstance(c, str) else c for c in partition_cols]
+        groups: Any = values.groupby(keys, sort=False)
+        if func_name == "n_unique":
+            return groups.transform("nunique")
+        if func_name == "quantile":
+            return groups.transform(
+                "quantile",
+                q=inner_node.kwargs.get("q", 0.5),
+                interpolation=inner_node.kwargs.get("interpolation", "linear"),
+            )
+        return groups.transform(func_name)
+
     def _partitioned_window(
         self,
         inner_node: Call,
@@ -519,6 +558,8 @@ class Evaluator:
         if func_name in _WINDOW_AGGREGATES:
             # Use transform to broadcast aggregate back to each row
             return column_groups().transform(func_name, **_ddof_of(inner_node))
+        if func_name in _WINDOW_SUMMARIES:
+            return self._partition_summary(inner_node, col_series, partition_cols)
         if func_name in _WINDOW_RANKS:
             from pandas import ArrowDtype
 

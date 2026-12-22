@@ -291,3 +291,45 @@ def test_std_var_over_keep_ddof(function, ddof, use_physical_planner):
     tm.assert_series_equal(
         result["whole"], pd.Series([whole] * len(df)), check_names=False
     )
+
+
+SUMMARIES = {
+    "median": (lambda c: c.median(), lambda g: g.transform("median")),
+    "first": (lambda c: c.first(), lambda g: g.transform("first")),
+    "last": (lambda c: c.last(), lambda g: g.transform("last")),
+    "n_unique": (lambda c: c.n_unique(), lambda g: g.transform("nunique")),
+    "quantile": (
+        lambda c: c.quantile(0.25, interpolation="lower"),
+        lambda g: g.transform("quantile", q=0.25, interpolation="lower"),
+    ),
+}
+
+
+@pytest.mark.parametrize("function", list(SUMMARIES))
+@pytest.mark.parametrize(
+    "values",
+    [
+        pd.array([1.5, -0.0, 0.0, np.nan, 3.0, 1.5, 0.0, np.nan]),
+        pd.array([3, 1, 1, 2, 3, 0, 1, 2]),
+        pd.array([1, None, 2, 2, None, 1, 3, 3], dtype="Int64"),
+        pd.array(["a", None, "b", "b", "a", None, "c", "a"], dtype="str"),
+    ],
+    ids=["float", "int", "Int64", "str"],
+)
+def test_partition_summaries(function, values):
+    # median, first, last, n_unique and quantile had no ``over()`` form
+    if values.dtype == "str" and function in ("median", "quantile"):
+        pytest.skip("no median of text")
+    make, eager = SUMMARIES[function]
+    df = pd.DataFrame({"k": [1, 2, 1, 2, 2, 1, 3, 3], "v": values})
+    query = df.lazy().select(
+        make(col("v")).over("k").alias("by_key"), make(col("v")).over().alias("all")
+    )
+    result = query.collect(use_physical_planner=False)
+    tm.assert_frame_equal(query.collect(), result)
+    expected_by_key = eager(df.groupby("k", sort=False)["v"])
+    expected_all = eager(df.groupby(np.zeros(len(df)), sort=False)["v"])
+    tm.assert_series_equal(result["by_key"], expected_by_key, check_names=False)
+    tm.assert_series_equal(result["all"], expected_all, check_names=False)
+    planned = query._plan.resolve_schema()
+    assert result["by_key"].dtype == planned["by_key"].to_pandas_dtype()
