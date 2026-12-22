@@ -243,20 +243,19 @@ On 2M rows, one call at a time:
 
 | | Eager | Captured |
 |---|---:|---:|
-| `drop_duplicates([a, b])` | 106 ms | 82 ms |
-| `drop_duplicates([a, b], keep="last")` | 110 ms | 141 ms |
-| `duplicated(a, keep="last")` | 13 ms | 76 ms |
-| `groupby(category, observed=False).sum()` | 13 ms | 32 ms |
-| `groupby([int, category], observed=False).agg([sum, max])` | 88 ms | 86 ms |
-| `groupby(float, dropna=False).sum()` | 83 ms | 116 ms |
-| `groupby(float, dropna=False).cumsum()` | 100 ms | 143 ms |
-| `groupby(int)[text].value_counts(normalize=True)` | 113 ms | 77 ms |
-| `value_counts(normalize=True)` of a text | 29 ms | 55 ms |
-| `map` of 20 texts to integers | 392 ms | 130 ms |
+| `drop_duplicates([a, b])` | 123 ms | 96 ms |
+| `drop_duplicates([a, b], keep="last")` | 138 ms | 84 ms |
+| `duplicated(a, keep="last")` | 21 ms | 32 ms |
+| `groupby(category, observed=False).sum()` | 11 ms | 25 ms |
+| `groupby([int, category], observed=False).agg([sum, max])` | 81 ms | 77 ms |
+| `groupby(float, dropna=False).sum()` | 94 ms | 120 ms |
+| `groupby(float, dropna=False).cumsum()` | 88 ms | 54 ms |
+| `groupby(int)[text].value_counts(normalize=True)` | 111 ms | 70 ms |
+| `value_counts(normalize=True)` of a text | 28 ms | 37 ms |
+| `map` of 20 texts to integers | 471 ms | 146 ms |
 
-Some are still slower than eager as a single call, mostly windows, which the
-engine computes with eager's code. Planning them keeps a longer plan in one
-piece.
+Computed keys of a window are first stored as columns (`Rows.as_column`): the
+engine's own window code takes plain columns only.
 
 `pipe` hands the stand-in to the function, so the steps inside are captured.
 
