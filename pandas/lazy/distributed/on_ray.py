@@ -86,6 +86,26 @@ class RayWorkers:
         self.stage_runs: list[StageRun] = []
         self.last_plan: DistributedPlan | None = None
 
+    def steady(self) -> RayWorkers:
+        """These workers, with a number of parts that does not change.
+
+        It is ``n_partitions``, or as many as tasks can run at a time now.
+        Machines that join later are used for no more parts than that.
+        """
+        return RayWorkers(self.threads, self.n_partitions or len(self._places()))
+
+    def _places(self) -> list[str]:
+        """The machines, each as often as tasks fit there."""
+        places = [
+            node["NodeID"]
+            for node in self._ray.nodes()
+            if node["Alive"]
+            for _ in range(int(node["Resources"].get("CPU", 0)) // self.threads)
+        ]
+        if not places:
+            raise ValueError(f"no machine has {self.threads} CPUs")
+        return places
+
     def run(
         self,
         plan: DistributedPlan,
@@ -102,15 +122,7 @@ class RayWorkers:
         adapt : bool, default True
             Plan again after each stage, with the number of its rows.
         """
-        machines = [
-            (node["NodeID"], int(node["Resources"].get("CPU", 0)) // self.threads)
-            for node in self._ray.nodes()
-            if node["Alive"]
-        ]
-        # as often as tasks fit there
-        places = [name for name, fit in machines for _ in range(fit)]
-        if not places:
-            raise ValueError(f"no machine has {self.threads} CPUs")
+        places = self._places()
         n = self.n_partitions if n_partitions is None else n_partitions
         if n is None:
             n = len(places)

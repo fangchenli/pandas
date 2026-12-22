@@ -23,6 +23,9 @@ class Simulated:
         self.n = n
         self.plans = []
 
+    def steady(self):
+        return self
+
     def run(self, plan):
         self.plans.append(plan)
         return simulate(plan, self.n)
@@ -219,7 +222,7 @@ def test_file_that_changes(data, tmp_path):
 
 
 def test_why_workers_do_not_run_a_query(path):
-    class Refusing:
+    class Refusing(Simulated):
         def run(self, plan):
             raise NotImplementedError("today")
 
