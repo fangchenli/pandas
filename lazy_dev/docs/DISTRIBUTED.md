@@ -80,12 +80,9 @@ print(session.report())
 - A session divides all its queries into the same number of parts, also when a
   Ray machine is lost or joins, because kept rows are in that many parts.
 
-The eager versions of all 22 TPC-H queries (SF-1) and all 43 ClickBench queries
-(2M rows) in `lazy_dev/capture/` give eager's answers on four workers, up to
-the choice among ties, and no query over a file ran in the calling process.
-They also do on four Ray nodes of one CPU each, all on one machine (TPC-H 24.8 s,
-ClickBench 32.0 s; eager 18.6 s and 21.5 s without reading the files), and when
-one of four nodes is lost after the first stage of each script.
+The eager versions of all 22 TPC-H and 43 ClickBench queries in
+`lazy_dev/capture/` give eager's answers, up to the choice among ties, on four
+local workers, on four Ray nodes, and when a node is lost partway.
 
 ## Shape
 
@@ -94,19 +91,24 @@ share (join lookups, output buffers), so it stays inside one worker. The query
 is cut where rows have to move, and each worker runs the ordinary engine on its
 own rows between those points.
 
-`pandas/lazy/distributed/` sits above the engine, and only `explain` imports it
-(pinned by `test_distributed_plan.py`):
+`pandas/lazy/distributed/` sits above the engine. Only `frame.py` (`explain`,
+`collect(workers=...)`) and captured code import it (pinned by
+`test_distributed_plan.py`):
 
 | Module | What it decides |
 |---|---|
 | `properties.py` | What an expression needs: nothing, neighbouring rows, all rows of a key, a whole-column aggregate, or every row. Where row order is seen downstream. Unknown functions need every row. |
+| `placement.py` | Where the rows of a step are, and which rows share a worker. |
 | `planner.py` | The strategy of each logical node, from where its input's rows are. |
 | `plan.py` | Steps, exchanges, the cut into stages, the text and JSON output. |
 | `sizes.py` | How many rows a node returns, from estimates and from what finished stages returned. |
 | `split.py` | A node as two ordinary logical plans: a first half per partition and a second half that merges. |
 | `positions.py` | A step over one partition's rows, with the columns that keep row order across partitions. |
 | `summary.py` | A step whose functions read other rows: what each partition returns, how the summaries are combined, and what each partition gets back. |
+| `kept.py` | Results whose rows stay on the workers for later queries. |
+| `csv_files.py` | The types of CSV files, and reading again with others. |
 | `exchange.py` | Which worker each row goes to, and putting received rows together. |
+| `stored.py` | The rows that tasks leave for each other. |
 | `tasks.py` | Everything a worker does for a stage or an exchange. Both runtimes use it. |
 | `run.py` | The order of the stages, and planning again when one has finished. Both runtimes use it. |
 | `simulate.py` | Runs the tasks in one process. Not used by `explain`. |
@@ -178,35 +180,6 @@ Compressed files and files under 1 MB are not cut, but several files are still
 shared out. A scan with `n_rows` runs on one worker. All workers need to see the
 files under the same path.
 
-A 551 MB file (3 million rows of `lineitem`), engine on 4 cores and 4 local
-workers with one thread each, best of 3 in seconds:
-
-| Query | Engine | Workers |
-|---|---|---|
-| Filter and group by two text columns | 0.45 | 0.76 |
-| Group by an integer column | 0.33 | 0.68 |
-| Sort by a computed key | 0.43 | 0.92 |
-
-## ClickBench
-
-The 43 queries over 2M rows in 20 row groups (`bench_clickbench.py`'s lazy
-pandas versions), December 2026, four one-thread workers against the engine on
-the same four cores, best of 3: all results equal, 10.6 s against 5.1 s in
-total (14.5 s before the two changes below).
-
-- Text keys are hashed by the engine's kernel over the Arrow buffers, not
-  through Python strings: 693,000 URLs in 0.2 s, was 2.4 s (q34, q35, q40).
-- Row groups in which nothing passes the filter, by their statistics, are left
-  out before the rest is divided. The file is sorted by `CounterID`, so a filter
-  on it had put nearly all rows on one or two workers (q37: 0.82 to 0.29 s).
-- All 43 run on the workers and pass with `strict=True`, since the engine sums
-  narrow integers in 64 bits (q10) and Arrow numbers beside NumPy columns (q28,
-  q29).
-- A group-by expected to have few groups is planned to merge on one worker. When
-  it has many, its rows are written twice. Tried: planning for many groups from
-  the start. q34, q35 and q40 stayed within their run-to-run noise (0.6 to
-  0.8 s), so the plan is left as it is.
-
 ## Aggregates in two halves
 
 - `sum`, `count`, `min`, `max`, `first`, `last`, `any`, `all`, `product` merge
@@ -214,8 +187,7 @@ total (14.5 s before the two changes below).
   `std` and `var` from each partition's count, mean and `var(ddof=0)`, moved to
   the overall mean, which does not lose digits when the mean is large.
 - Not split, so whole groups move: `median`, `quantile`, `n_unique`, sums of
-  text, and `sum`/`mean`/`std` of dates and durations. Sums of integers under 64
-  bits are split since the engine returns them in 64 bits whatever their values.
+  text, and `sum`/`mean`/`std` of dates and durations.
 - Float sums are added in another order than on one machine, so their last
   digits can differ.
 
@@ -256,16 +228,9 @@ Every result is either equal to the single-node engine's or refused with
 - partitions whose types disagree: the type of a running total over missing
   keys depends on the values, and a partition may have none.
 
-TPC-H at SF-0.1 in 24 row groups, on 1, 3 and 8 partitions, floats compared to
-1e-9:
-
-| Sizes | Equal |
-|---|---|
-| The planner's thresholds | 22 of 22 |
-| Nothing small enough to broadcast or to merge on one worker | 22 of 22 |
-
-`test_distributed_random.py` does the same for random queries of up to five
-steps over small files.
+The tests set the planner's size limits to 0 as well, so that nothing is small
+enough to broadcast or to merge on one worker. `test_distributed_random.py`
+compares random queries of up to five steps over small files.
 
 ## Worker processes
 
@@ -297,17 +262,6 @@ to reach the scanned files by the same path.
 - `test_distributed_ray.py` runs two nodes, and removes a third one after the
   first stage. The result is right and tasks ran twice; with retries turned off
   the same query fails, so rows were really lost.
-
-Two nodes with 2 CPUs each in the container below, 1 thread for each task,
-data in the page cache:
-
-| | Engine | 4 local workers | Ray |
-|---|---|---|---|
-| SF-1, 22 queries | 3.7 s | 5.2 s | 7.1 s |
-| SF-10, 22 queries, 8 partitions, best of 2 | 30.9 s | 42.7 s (one run) | 49.0 s |
-
-Every result was equal to the engine's. Ray adds a roughly fixed cost for each
-stage, which is why it is further behind at SF-1.
 
 ## Planning again while a query runs
 
@@ -344,65 +298,27 @@ for this. Every other node uses its own formula over these sizes.
 
 ## Measurements
 
-TPC-H in one container with 4 cores and 15 GB, 4 workers with 1 thread each
-against the engine with 4 threads. Best of 3 at SF-1; one run at SF-10, each
-query in processes of its own. Every result was equal to the engine's.
+December 2026, one container with 4 cores and 15 GB. The workers share the cores
+that the engine has to itself, so the difference is overhead. Every result was
+equal to the engine's. A cluster with a real network has not been tried
+(`lazy_dev/cluster/` has the scripts).
 
-| | Engine | 4 workers |
-|---|---|---|
-| SF-1, 22 queries, 4 partitions | 3.4 to 3.6 s | 5.2 to 5.4 s (1.5x) |
-| SF-10, 22 queries, 8 partitions | 30.9 s | 42.7 s (1.38x) |
-| the same without q5 and q21 | 26.7 s | 33.2 s (1.24x) |
+| Seconds in total | Engine, 4 threads | 4 local workers | Ray, 2 nodes of 2 CPUs |
+|---|---|---|---|
+| TPC-H SF-1, 4 partitions | 3.7 | 5.2 | 7.1 |
+| TPC-H SF-10, 8 partitions | 30.9 | 42.7 | 49.0 |
+| ClickBench, 2M rows | 5.1 | 10.6 | |
 
-The workers share the cores that the engine has to itself, so the difference is
-overhead.
-
-Seconds at SF-10. "Planned once" is before planning again and the better
-estimates; the last step is hashed rows written once and equal scans run once:
-
-| | Planned once | Planned again | Now | Engine |
-|---|---|---|---|---|
-| q5 | 4.8 | 3.5 | 3.0 | 1.3 |
-| q9 | out of memory | 4.0 | 3.8 | 2.0 |
-| q18 | 3.6 | 3.2 | 3.1 | 1.7 |
-| q21 | 10.1 | 11.1 | 6.5 | 2.8 |
-
-- The last step cut the bytes written over all queries from 18.5 to 10.8 GB, and
-  for q21 from 8.3 to 2.5 GB.
-- Planning again costs about 0.3 s over the 22 queries at SF-1, measured before
-  the last step. Stages wait for each other, and no wrong guess is expensive.
-- q21 is still the slowest. It hashes 98 million rows of `lineitem`, which the
-  engine does not have to move at all.
+- Ray adds a roughly fixed cost for each stage.
+- q21 is the slowest query at SF-10 (6.5 s, engine 2.8 s). It hashes 98 million
+  rows that the engine does not have to move.
 - A worker reads its whole part of a file at once, so more partitions need less
   memory. Each partition builds its own lookup for a broadcast table, so more
   partitions cost more there.
-
-## The 22 TPC-H queries
-
-`lazy_dev/benchmarks/count_exchanges.py`, planned for SF-100. Row counts were
-measured by running every plan node on one machine at SF-0.1 and SF-1 and
-extrapolating the growth; the first column of numbers uses the planner's SF-1
-estimates (`sizes.py`) with the same growth instead.
-
-| Over all queries | Estimated rows | Measured rows |
-|---|---|---|
-| Nodes that could not be split | 0 | 0 |
-| Hash exchanges | 58 | 59 |
-| Range exchanges | 4 | 1 |
-| Broadcasts | 31 | 30 |
-| Gathers | 26 | 26 |
-| Queries with a hash or range exchange | 19 | 19 |
-| Queries where some rows carry positions | 12 | 11 |
-
-- q1, q6 and q19 need no hash or range exchange.
-- The thresholds (`cost.BROADCAST_MAX_ROWS`, `cost.MERGE_ON_ONE_MAX_ROWS`) are
-  not measured, and the counts depend on them.
-- These are plans made before anything has run. The estimates are now close
-  enough that both columns nearly agree. What is still far off is mostly a
-  filter that compares with an aggregate (q15, q18, q22), which only a finished
-  stage can tell.
-- q14 and q17 carry positions only because the benchmark groups by a constant
-  column to get one total.
+- `lazy_dev/benchmarks/count_exchanges.py` counts the exchanges planned for each
+  TPC-H query at SF-100. Every node can be split; q1, q6 and q19 need no hash or
+  range exchange. `cost.BROADCAST_MAX_ROWS` and `cost.MERGE_ON_ONE_MAX_ROWS` are
+  guesses, and the counts depend on them.
 
 ## Not decided here
 

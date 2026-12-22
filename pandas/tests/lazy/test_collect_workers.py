@@ -147,14 +147,11 @@ def test_relaxed_order_moves_no_positions(workers, ldf, tmp_path, monkeypatch):
 @pytest.mark.parametrize("n", [1, 2, 5])
 def test_relaxed_order_keeps_a_last_sort(ldf, n, monkeypatch):
     monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", 0)
-    for query in (ldf.sort("k"), ldf.sort("x").head(20), ldf.sort("x").tail(9)):
+    for key, query in {
+        "k": ldf.sort("k"),
+        "x": ldf.sort("x").head(20),
+        "id": ldf.sort("id").tail(9),
+    }.items():
         plan = plan_distributed(query._get_optimized_plan(), ordered=False)
-        key = (
-            "k"
-            if query.collect(use_physical_planner=False)["k"].is_monotonic_increasing
-            else "x"
-        )
-        result = simulate(plan, n)
-        tm.assert_series_equal(
-            result[key], query.collect(use_physical_planner=False)[key]
-        )
+        expected = query.collect(use_physical_planner=False)
+        tm.assert_series_equal(simulate(plan, n)[key], expected[key])

@@ -2,7 +2,7 @@
 Planning a query for several workers.
 
 This package sits above the engine and nothing in the engine imports it
-(``tests/lazy/test_layering.py``). It takes the optimized logical plan and
+(``tests/lazy/test_distributed_plan.py``). It takes the optimized logical plan and
 cuts it into stages: a stage runs on every worker over that worker's share
 of the rows, with the ordinary single-node engine, and rows move only
 between stages. ``local`` runs the stages on several processes of this

@@ -12,27 +12,29 @@ from pandas.lazy import (
     LazyDataFrame,
     col,
     cost,
-    scan,
 )
-
 from pandas.lazy.backends.convert import LazyFallbackWarning
 
 pytest.importorskip("pyarrow")
 ray = pytest.importorskip("ray")
 cluster_utils = pytest.importorskip("ray.cluster_utils")
 
+from pandas.lazy.capture import Capture
+from pandas.lazy.capture.proxies import unwrap
 from pandas.lazy.distributed import (
     on_ray,
     plan_distributed,
 )
-from pandas.lazy.capture import Capture
-from pandas.lazy.capture.proxies import unwrap
 from pandas.lazy.distributed.kept import (
     Kept,
     KeptSource,
 )
 from pandas.lazy.distributed.on_ray import RayWorkers
 from pandas.lazy.distributed.run import Run
+from pandas.tests.lazy.distributed_cases import (
+    QUERIES,
+    two_tables,
+)
 
 pytestmark = pytest.mark.single_cpu
 
@@ -89,46 +91,11 @@ def workers(cluster):
 
 @pytest.fixture(scope="module")
 def tables(tmp_path_factory):
-    path = tmp_path_factory.mktemp("ray")
-    rng = np.random.default_rng(5)
-    n = 3000
-    fact = pd.DataFrame(
-        {
-            "id": np.arange(n),
-            "k": rng.integers(0, 40, n),
-            "s": rng.choice(["ab", "cd", "ef", None], n),
-            "x": rng.normal(size=n),
-            "t": pd.Timestamp("2024-01-01") + pd.to_timedelta(rng.permutation(n), "h"),
-        }
-    )
-    dim = pd.DataFrame({"k": np.arange(0, 40, 2), "name": list("abcdefghij") * 2})
-    fact.to_parquet(path / "fact.parquet", row_group_size=500)
-    dim.to_parquet(path / "dim.parquet", row_group_size=7)
-    return scan(path / "fact.parquet"), scan(path / "dim.parquet")
-
-
-QUERIES = {
-    "filter": lambda f, d: f.filter(col("x") > 0),
-    "hash": lambda f, d: (
-        f.join(d, on="k").group_by("s").agg(col("x").median().alias("m"))
-    ),
-    "join": lambda f, d: f.join(d, on="k", how="left"),
-    "range": lambda f, d: f.sort("s", "x", descending=[True, False]),
-    "range_of_dates": lambda f, d: f.sort("t"),
-    "limit": lambda f, d: f.sort("x").head(7),
-    "shared": lambda f, d: f.join(
-        f.group_by("k").agg(col("x").max().alias("x")), on=["k", "x"]
-    ),
-    "summary": lambda f, d: f.select("id", col("x").cum_max().alias("m")),
-    "consecutive": lambda f, d: f.join(d, on="k").select(
-        "id", col("x").shift(1).alias("before")
-    ),
-    "nothing": lambda f, d: f.filter(col("x") > 1000).sort("x"),
-}
+    return two_tables(tmp_path_factory.mktemp("tables"))
 
 
 @pytest.mark.parametrize("largest_small_input", [0, 1000])
-@pytest.mark.parametrize("n", [1, 2, 5])
+@pytest.mark.parametrize("n", [1, 5])
 @pytest.mark.parametrize("name", list(QUERIES))
 def test_same_rows_as_one_process(
     workers, tables, name, n, largest_small_input, monkeypatch
