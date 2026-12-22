@@ -269,6 +269,7 @@ class Rows:
         self._count = None if given is None else len(given)
         # columns added to the plans, in order
         self._added: list[Expr] = []
+        self._stored: dict[tuple[object, ...], str] = {}  # what ``as_column`` added
         # the rows these were filtered from, and the filter: enough to count them
         self._filtered: tuple[LazyDataFrame, Expr] | None = None
         self._numbered: LazyDataFrame | None = None
@@ -370,6 +371,18 @@ class Rows:
             )
         self._numbered = None
         return stored
+
+    def as_column(self, name: str, expr: Expr) -> Expr:
+        """``expr`` as a plain column, added once; the engine has faster windows
+        over those than over computed keys."""
+        if isinstance(expr._ir, FieldRef):
+            return expr
+        key = _key(expr._ir)
+        if key is None:
+            return col(self.add(name, expr))
+        if key not in self._stored:
+            self._stored[key] = self.add(name, expr)
+        return col(self._stored[key])
 
     def member(self, key: Expr, values: LazyDataFrame) -> Expr:
         """Whether ``key`` is among the values of a one-column plan.

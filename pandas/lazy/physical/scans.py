@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import glob as glob_module
 import os
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -38,6 +41,7 @@ from pandas.lazy.csv_pieces import (
     ColumnHasNulls,
     columns_with_nulls,
 )
+from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -58,6 +62,7 @@ from pandas.lazy.physical.base import (
     empty_schema_arrays,
     get_ordered_columns,
 )
+from pandas.lazy.physical.fused import split_conjuncts
 from pandas.lazy.physical.late import with_late
 from pandas.lazy.threads import arrow_use_threads
 
@@ -67,7 +72,6 @@ if TYPE_CHECKING:
     from pandas import DataFrame
     from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.csv_pieces import CSVPieces
-    from pandas.lazy.expr import Expr
     from pandas.lazy.ir import IRNode
     from pandas.lazy.parquet_pieces import ParquetPieces
     from pandas.lazy.types import (
@@ -684,6 +688,36 @@ class PhysicalParquetScan(PhysicalPlan):
             return None
         expr = self._ir_to_arrow_expr(predicate._ir)
         return expr if isinstance(expr, pc.Expression) else None
+
+    def pieces_that_can_match(self) -> ParquetPieces:
+        """``pieces`` without the row groups in which, by their statistics, no
+        row passes the predicate. The Arrow scanner skips the same ones."""
+        assert self.pieces is not None
+        if self.predicate is None or self.limit is not None:
+            return self.pieces
+        tests = [
+            test
+            for part in split_conjuncts(self.predicate._ir)
+            if (test := self._build_arrow_filters(Expr(part))) is not None
+        ]
+        if not tests:
+            return self.pieces
+        files = []
+        fragments = self.pieces.dataset().get_fragments()
+        for piece, fragment in zip(self.pieces.files, fragments, strict=True):
+            keep = set(piece.row_groups)
+            for test in tests:
+                kept = fragment.subset(filter=test, schema=self.pieces.schema)
+                keep &= {group.id for group in kept.row_groups}
+            groups = [
+                (group, rows)
+                for group, rows in zip(piece.row_groups, piece.rows, strict=True)
+                if group in keep
+            ]
+            if groups:
+                ids, counts = zip(*groups, strict=True)
+                files.append(replace(piece, row_groups=ids, rows=counts))
+        return replace(self.pieces, files=tuple(files))
 
     def _reads_view_types(self) -> bool:
         """Whether the file stores a string or binary *view* column (as

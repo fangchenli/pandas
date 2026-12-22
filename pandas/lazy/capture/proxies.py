@@ -883,12 +883,13 @@ class CaptureFrame(_Proxy):
         if not all(name in columns for name in names):
             raise MissingColumn(names)
         named = {f"key{i}": columns[name] for i, name in enumerate(names)}
-        filled = list(_split_missing(rows, named).values())
+        split = _split_missing(rows, named)
+        filled = [rows.as_column(name, expr) for name, expr in split.items()]
         keys: list[str | Expr] = [*filled]
         if keep is False:
             repeats = filled[-1].count().over(keys) > 1
         elif keep in ("first", "last"):
-            place = col(rows.add("row", filled[-1].row_number()))
+            place = rows.as_column("row", filled[-1].row_number())
             kept = place.min() if keep == "first" else place.max()
             repeats = place != kept.over(keys)
         else:
@@ -2511,7 +2512,8 @@ class CaptureGroupBy:
     def _window_keys(self, rows: Rows) -> list[str | Expr]:
         """The keys to compute windows over, without missing values to keep."""
         named = {f"key{i}": expr for i, expr in enumerate(self._keys.values())}
-        return list(self._split_missing(rows, named).values())
+        split = self._split_missing(rows, named)
+        return [rows.as_column(name, expr) for name, expr in split.items()]
 
     def _size_dtype(self) -> Any:
         """How a count of rows is stored: as the one column it is asked of."""

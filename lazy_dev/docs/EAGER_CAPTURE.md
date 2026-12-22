@@ -106,10 +106,10 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 8,969 ms | 694 ms | 496 ms |
-| TPC-H SF-1, geometric mean | 209 ms | 28 ms | 20 ms |
-| ClickBench 2M rows, total | 10,433 ms | 2,645 ms | 1,952 ms |
-| ClickBench 2M rows, geometric mean | 82 ms | 33 ms | 25 ms |
+| TPC-H SF-1, total | 9,839 ms | 833 ms | 625 ms |
+| TPC-H SF-1, geometric mean | 231 ms | 34 ms | 25 ms |
+| ClickBench 2M rows, total | 11,133 ms | 2,386 ms | 1,721 ms |
+| ClickBench 2M rows, geometric mean | 89 ms | 33 ms | 25 ms |
 
 The machine was slower than for the times quoted below (by hand 459 and 1,862
 ms then), so compare across a row.
@@ -132,8 +132,7 @@ results). What is left between captured and by hand:
 - **Row labels of top rows**, see below: up to 60 ms on ClickBench q40, which
   counts rows ahead of ten long texts, 10 to 30 ms on q15, q33 and q35.
 - **Plans written in another order.** TPC-H q9, q16 and q20 join in an order the
-  optimizer keeps and that costs 25 to 35 ms each. ClickBench q29 counts a text
-  column, which the engine does 100 ms slower than an integer one.
+  optimizer keeps and that costs 25 to 35 ms each.
 - 1 to 5 ms a query for building the plan, and about 1 ms for each small query.
 
 TPC-H q9 and q10 are 1.7 times the hand-written time. q9 joins in the order it
@@ -243,20 +242,19 @@ On 2M rows, one call at a time:
 
 | | Eager | Captured |
 |---|---:|---:|
-| `drop_duplicates([a, b])` | 106 ms | 82 ms |
-| `drop_duplicates([a, b], keep="last")` | 110 ms | 141 ms |
-| `duplicated(a, keep="last")` | 13 ms | 76 ms |
-| `groupby(category, observed=False).sum()` | 13 ms | 32 ms |
-| `groupby([int, category], observed=False).agg([sum, max])` | 88 ms | 86 ms |
-| `groupby(float, dropna=False).sum()` | 83 ms | 116 ms |
-| `groupby(float, dropna=False).cumsum()` | 100 ms | 143 ms |
-| `groupby(int)[text].value_counts(normalize=True)` | 113 ms | 77 ms |
-| `value_counts(normalize=True)` of a text | 29 ms | 55 ms |
-| `map` of 20 texts to integers | 392 ms | 130 ms |
+| `drop_duplicates([a, b])` | 123 ms | 96 ms |
+| `drop_duplicates([a, b], keep="last")` | 138 ms | 84 ms |
+| `duplicated(a, keep="last")` | 21 ms | 32 ms |
+| `groupby(category, observed=False).sum()` | 11 ms | 25 ms |
+| `groupby([int, category], observed=False).agg([sum, max])` | 81 ms | 77 ms |
+| `groupby(float, dropna=False).sum()` | 94 ms | 120 ms |
+| `groupby(float, dropna=False).cumsum()` | 88 ms | 54 ms |
+| `groupby(int)[text].value_counts(normalize=True)` | 111 ms | 70 ms |
+| `value_counts(normalize=True)` of a text | 28 ms | 37 ms |
+| `map` of 20 texts to integers | 471 ms | 146 ms |
 
-Some are still slower than eager as a single call, mostly windows, which the
-engine computes with eager's code. Planning them keeps a longer plan in one
-piece.
+Computed keys of a window are first stored as columns (`Rows.as_column`): the
+engine's own window code takes plain columns only.
 
 `pipe` hands the stand-in to the function, so the steps inside are captured.
 

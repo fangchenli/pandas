@@ -1,0 +1,51 @@
+# Four r6id.4xlarge for the Ray cluster launcher. ``up.sh`` fills in @...@.
+cluster_name: lazy-pandas
+max_workers: 3
+idle_timeout_minutes: 600
+
+provider:
+  type: aws
+  region: @REGION@
+  availability_zone: @ZONE@
+  # ``ray down`` ends the machines instead of stopping them
+  cache_stopped_nodes: false
+
+auth:
+  ssh_user: ubuntu
+
+available_node_types:
+  head:
+    min_workers: 0
+    max_workers: 0
+    resources: {"CPU": 16}
+    node_config: &machine
+      InstanceType: r6id.4xlarge
+      ImageId: @IMAGE@
+      Placement:
+        GroupName: lazy-pandas
+      # a machine that shuts itself down is gone, and costs nothing
+      InstanceInitiatedShutdownBehavior: terminate
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: {VolumeSize: 60, VolumeType: gp3, DeleteOnTermination: true}
+  worker:
+    min_workers: 3
+    max_workers: 3
+    resources: {"CPU": 16}
+    node_config: *machine
+
+head_node_type: head
+
+file_mounts:
+  "/home/ubuntu/setup.sh": "@HERE@/setup.sh"
+
+setup_commands:
+  - bash ~/setup.sh @COMMIT@ @HOURS@
+
+head_start_ray_commands:
+  - ~/env/bin/ray stop
+  - ulimit -n 65536; RAY_USAGE_STATS_ENABLED=0 ~/env/bin/ray start --head --port=6379 --object-manager-port=8076 --autoscaling-config=~/ray_bootstrap_config.yaml --object-spilling-directory=/data/spill
+
+worker_start_ray_commands:
+  - ~/env/bin/ray stop
+  - ulimit -n 65536; RAY_USAGE_STATS_ENABLED=0 ~/env/bin/ray start --address=$RAY_HEAD_IP:6379 --object-manager-port=8076 --object-spilling-directory=/data/spill
