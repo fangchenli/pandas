@@ -82,10 +82,11 @@ Known limits:
 - Not planned yet, so they fall back: functions of a group that do more than
   reduce and compute (below), `transform` with `first`, `last`, `median` and
   `nunique`, a rank by order of appearance or that ranks missing values, several
-  quantiles at once, `dropna=False` when keys may be missing, joins on several
-  index levels, `Grouper` and tuples as group keys,
-  list aggregates of several columns, a group for every category
-  (`observed=False`), tuples or dates as column labels, `reindex`, `replace`.
+  quantiles at once, `dropna=False` when categorical, object or Arrow float
+  keys may be missing, joins on several index levels, `Grouper` and tuples as group keys,
+  list aggregates of several columns, unsorted groups for every category,
+  tuples or dates as column labels, `reindex`, `replace`, `map` with a function
+  or more than 32 entries.
 - An eager DataFrame's own methods do not accept a captured frame
   (`eager.merge(captured)` raises). Results of a fallback are captured again.
 - Kept rows use memory that eager would have used for its intermediates.
@@ -105,10 +106,10 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 10,670 ms | 851 ms | 615 ms |
-| TPC-H SF-1, geometric mean | 257 ms | 34 ms | 25 ms |
-| ClickBench 2M rows, total | 12,606 ms | 3,233 ms | 2,491 ms |
-| ClickBench 2M rows, geometric mean | 105 ms | 42 ms | 32 ms |
+| TPC-H SF-1, total | 8,969 ms | 694 ms | 496 ms |
+| TPC-H SF-1, geometric mean | 209 ms | 28 ms | 20 ms |
+| ClickBench 2M rows, total | 10,433 ms | 2,645 ms | 1,952 ms |
+| ClickBench 2M rows, geometric mean | 82 ms | 33 ms | 25 ms |
 
 The machine was slower than for the times quoted below (by hand 459 and 1,862
 ms then), so compare across a row.
@@ -223,6 +224,35 @@ of one value per row. They are stored beside the frame's columns as a new
 source, so a filtered frame is computed first. That alone is no faster than
 eager (22 against 23 ms, and 26 against 16 for a mean).
 
+### Groups without rows, missing keys, and options
+
+- `observed=False`: the plan builds all categories, crossed with the values of
+  the other keys that occur together, and joins the aggregates to them. Groups
+  without rows get what eager gives them (0 for a sum or count, 1 for a product,
+  missing for the rest). Integer sums pass the join as masked integers, so they
+  stay exact.
+- `dropna=False`: the engine leaves out missing keys, so such a key is grouped as
+  two columns, whether it is missing and a value without gaps. `duplicated` and
+  `drop_duplicates(keep=...)` compare rows the same way.
+- `value_counts` with `normalize`, `sort`, `ascending` and `dropna`, on a column
+  and per group; `set_index` with `drop` and `append`; `df[2:5]` on a default
+  index; `group_keys`; `map` with a dict of up to 32 numbers or texts. Integers
+  that `map` gives are floats, since a value may be missing from the dict.
+
+On 2M rows, one call at a time:
+
+| | Eager | Captured |
+|---|---:|---:|
+| `groupby(category, observed=False).sum()` | 9 ms | 51 ms |
+| `groupby([int, category], observed=False).agg([sum, max])` | 79 ms | 134 ms |
+| `groupby(float, dropna=False).sum()` | 110 ms | 140 ms |
+| `groupby(int)[text].value_counts(normalize=True)` | 105 ms | 72 ms |
+| `drop_duplicates([a, b], keep="last")` | 105 ms | 320 ms |
+| `map` of 20 texts to integers | 461 ms | 123 ms |
+
+So most of these are slower than eager as a single call. What they add is that a
+longer plan is no longer cut in two by them.
+
 `pipe` hands the stand-in to the function, so the steps inside are captured.
 
 ### pandas' own tests through capture
@@ -234,20 +264,21 @@ indexing and method tests, 117,000 calls:
 
 | | First run | Now |
 |---|---:|---:|
-| Planned, same answer | 30,539 | 44,694 |
-| Planned, lazy's type | 1,083 | 175 |
+| Planned, same answer | 30,539 | 48,265 |
+| Planned, lazy's type | 1,083 | 206 |
 | Planned, ties in another order | in the row below | 9 |
-| Planned, another answer | 625 | 70 |
+| Planned, another answer | 625 | 118 |
 | Planned, raises | 268 | 24 |
-| Handed to eager pandas | 86,915 | 61,653 |
+| Handed to eager pandas | 86,915 | 50,548 |
 
-Of the 70, 64 run under a non-default missing-value option that capture does not
-read, three are lazy's type for a bool column with missing values, two are
+Of the 118, 64 run under a non-default missing-value option that capture does not
+read, 28 are the index type of keys that are all missing, 20 are equal shares in
+another order from `value_counts` (P27), three are lazy's type for a bool column with missing values, two are
 grouped float sums rounded another way, and one is a DataFrame subclass. The 24
 come from the plugin (a column added after the group-by was made).
 
 The counts say what pandas tests, not what users write: half or more of the
-fallbacks are group-by calls, many over arrays, functions or `observed=False`. About 230 tests fail
+fallbacks are group-by calls. About 230 tests fail
 under the plugin itself; without it all pass.
 
 ## 1. Prototype result

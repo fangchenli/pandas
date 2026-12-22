@@ -7,6 +7,7 @@ quietly stops planning a call fails here.
 
 import functools
 import os
+import collections
 import warnings
 
 import numpy as np
@@ -418,6 +419,62 @@ PLANNED = {
     "group present keys": lambda df, other: (
         df[["k", "v"]].groupby("k", dropna=False)["v"].sum()
     ),
+    "group missing keys": lambda df, other: df.groupby("g", dropna=False)["w"].sum(),
+    "group two missing keys": lambda df, other: df.groupby(
+        ["t", "g"], dropna=False, as_index=False
+    ).agg(a=("w", "sum"), b=("v", "max")),
+    "group missing keys, unsorted": lambda df, other: df.groupby(
+        "g", dropna=False, sort=False
+    )[["v", "w"]].max(),
+    "group missing keys, size": lambda df, other: df.groupby(
+        ["g", "k"], dropna=False
+    ).size(),
+    "windows with missing keys": lambda df, other: df.assign(
+        a=df.groupby("g", dropna=False)["w"].cumsum(),
+        b=df.groupby("g", dropna=False)["v"].transform("max"),
+        c=df.groupby(["t", "g"], dropna=False).cumcount(),
+        d=df.groupby("g", dropna=False)["w"].transform(lambda s: s - s.mean()),
+        e=df.groupby("g", dropna=False)["w"].rank(pct=True),
+    ),
+    "group_keys": lambda df, other: df.groupby("k", group_keys=False)["v"].max(),
+    "group value counts up": lambda df, other: (
+        df.groupby("k")["g"]
+        .value_counts(ascending=True)
+        .reset_index(name="n")
+        .sort_values(["k", "n", "g"], ignore_index=True)
+    ),
+    "group value counts, missing too": lambda df, other: (
+        df.groupby("k", as_index=False)["g"]
+        .value_counts(dropna=False)
+        .sort_values(["k", "count", "g"], ignore_index=True)
+    ),
+    "group value shares": lambda df, other: (
+        df.groupby("k")["g"].value_counts(normalize=True).sort_index()
+    ),
+    "group value shares, missing too": lambda df, other: (
+        df.groupby("g", dropna=False)["k"]
+        .value_counts(normalize=True, dropna=False)
+        .sort_index()
+    ),
+    "value counts up": lambda df, other: (
+        df["g"].value_counts(ascending=True).sort_index()
+    ),
+    "value shares, missing too": lambda df, other: (
+        df["g"].value_counts(normalize=True, dropna=False).sort_index()
+    ),
+    "value counts, unsorted": lambda df, other: df["g"].value_counts(
+        sort=False, dropna=False
+    ),
+    "distinct, last": lambda df, other: df.drop_duplicates(["k", "g"], keep="last"),
+    "distinct, none": lambda df, other: df.drop_duplicates(["g", "k"], keep=False),
+    "distinct values, last": lambda df, other: df["g"].drop_duplicates(keep="last"),
+    "duplicated": lambda df, other: df.assign(
+        a=df.duplicated(["k", "g"]),
+        b=df["g"].duplicated(keep="last"),
+        c=df["t"].duplicated(keep=False),
+    ),
+    "set index, keep the column": lambda df, other: df.set_index("k", drop=False),
+    "set index, append": lambda df, other: df.set_index("k", append=True),
     "size of a column": lambda df, other: df.groupby("k")["w"].size(),
     "sort by index": lambda df, other: df[df["w"] > 0].sort_index(kind="stable"),
     "sort by index down": lambda df, other: df.set_index("k").sort_index(
@@ -453,7 +510,6 @@ MIXED = {
     "inplace": lambda df, other: _inplace(df),
     "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.iloc[-1]),
     "apply rows": lambda df, other: df.groupby("k").apply(lambda g: g.head(2)),
-    "group missing keys": lambda df, other: df.groupby("g", dropna=False)["w"].sum(),
     "transpose": lambda df, other: df[["k", "w"]].T,
     "describe": lambda df, other: df[["w"]].describe(),
 }
@@ -482,7 +538,7 @@ def _assert_same(got, expected):
 
 # need eager where a condition or a key may be missing
 ONLY_NUMPY = {
-    *("where", "mask", "loc assignment", "group present keys", "frame astype"),
+    *("where", "mask", "loc assignment", "frame astype"),
 }
 
 
@@ -503,6 +559,9 @@ def _as_lazy(expected, name, kind):
         return expected.rename_axis(None)
     if kind == "arrow" and name == "group rank of times":
         return expected.astype("double[pyarrow]")
+    if kind == "masked" and name.startswith("value "):
+        # eager counts text in Arrow's integers here, and masked ones per group
+        return expected.astype("Float64" if "shares" in name else "Int64")
     if kind in ("masked", "arrow") and name in STORED_AS_THE_COLUMN:
         return expected.astype("Float64" if kind == "masked" else "double[pyarrow]")
     return expected
@@ -540,9 +599,7 @@ def test_mixed(frames, name):
         return
     got, session = _run(MIXED[name], df, other)
     _assert_same(got, expected)
-    # the engine has no group of missing keys, and needs none without them
-    if name != "group missing keys" or df["g"].isna().any():
-        assert session.fallbacks != []
+    assert session.fallbacks != []
 
 
 @pytest.mark.parametrize("name", [*PLANNED, *MIXED])
@@ -636,8 +693,177 @@ def test_group_by_category(sort, observed):
 
     got, session = _run(program, df, None)
     tm.assert_series_equal(got, program(df, None))
-    # the plan has no groups for categories without a row
-    assert bool(session.fallbacks) == (not observed)
+    # unsorted, eager puts the categories without a row last
+    assert bool(session.fallbacks) == (not observed and not sort)
+
+
+_OF_CATEGORIES = {
+    "one": lambda df: df.groupby("g", observed=False).agg(
+        **{f: ("w", f) for f in ["sum", "count", "min", "mean", "nunique", "prod"]},
+        first=("t", "first"),
+        text=("s", "max"),
+        total=("v", "sum"),
+        large=("w", "median"),
+    ),
+    "whole numbers past a float": lambda df: (
+        df.assign(w=df["w"] + 2**60).groupby("g", observed=False)["w"].sum()
+    ),
+    "truth": lambda df: (
+        df.assign(b=df["w"] > 0)
+        .groupby("g", observed=False)
+        .agg(any=("b", "any"), all=("b", "all"), n=("b", "sum"))
+    ),
+    "two": lambda df: df.groupby(["h", "g"], observed=False)["w"].agg(["sum", "min"]),
+    "with values": lambda df: df.groupby(["k", "g"], observed=False)["v"].sum(),
+    "with text that may be missing": lambda df: df.groupby(
+        ["g", "s"], observed=False, as_index=False
+    )["w"].max(),
+    "size": lambda df: df.groupby(["g", "k"], observed=False).size(),
+    "infinite": lambda df: (
+        df.assign(v=np.inf * df["w"]).groupby("g", observed=False)["v"].sum()
+    ),
+    "function": lambda df: df.groupby("g", observed=False)["w"].agg(
+        lambda s: s.max() - s.min()
+    ),
+    "windows": lambda df: df.groupby("g", observed=False)["w"].transform("sum"),
+    # not every pair of k and s occurs
+    "pairs that occur": lambda df: (
+        df.head(9).groupby(["k", "s", "g"], observed=False)["w"].sum()
+    ),
+    "in between": lambda df: (
+        df.head(9).groupby(["k", "g", "h"], observed=False)["w"].sum()
+    ),
+    "top": lambda df: (
+        df.groupby("g", observed=False, as_index=False)["w"]
+        .count()
+        .sort_values("w", ascending=False, kind="stable")
+        .head(2)
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _OF_CATEGORIES)
+@pytest.mark.parametrize("kind", ["missing", "masked", "arrow"])
+@pytest.mark.parametrize("ordered", [True, False])
+def test_a_group_for_every_category(name, kind, ordered):
+    df = _frame(kind)
+    df["s"] = df["g"]
+    df["g"] = (
+        df["g"]
+        .astype("str")
+        .astype(pd.CategoricalDtype(["z", "unused", "x", "y"], ordered=ordered))
+    )
+    df["h"] = pd.Categorical(np.arange(len(df)) % 2, categories=[1, 7, 0])
+    program = _OF_CATEGORIES[name]
+    got, session = _run(lambda df, _: program(df), df, None)
+    expected = program(df)
+    check = tm.assert_series_equal
+    if isinstance(expected, pd.DataFrame):
+        check = tm.assert_frame_equal
+    # lazy's types: the nullable ones of masked and Arrow columns
+    check(got, expected, check_dtype=kind == "missing")
+    assert session.fallbacks == []
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        *("str", "string", "string[pyarrow]", "float64", "float32", "Float64"),
+        *("Int64", "UInt8", "int8[pyarrow]", "boolean", "bool[pyarrow]"),
+        *("datetime64[us]", "datetime64[ns, UTC]", "timestamp[us][pyarrow]"),
+        *("timedelta64[s]", "duration[ms][pyarrow]"),
+    ],
+)
+@pytest.mark.parametrize("sort", [True, False])
+def test_missing_keys_of_every_type(dtype, sort):
+    values = [1, 0, None, 1, None, 0, 1]
+    if "str" in dtype:
+        keys = pd.Series(["b", "", None, "b", None, "", "b"], dtype=dtype)
+    elif "time" in dtype and "delta" not in dtype:
+        zone = "UTC" if "UTC" in dtype else None
+        keys = pd.Series(pd.to_datetime(values, unit="D")).dt.tz_localize(zone)
+    elif "delta" in dtype or "duration" in dtype:
+        keys = pd.Series(pd.to_timedelta(values, unit="s"))
+    else:
+        keys = pd.Series(values, dtype="Float64")
+    df = pd.DataFrame({"k": keys.astype(dtype), "v": range(7)})
+
+    def program(df, _):
+        grouped = df.groupby("k", dropna=False, sort=sort)
+        return [
+            grouped["v"].sum(),
+            df["k"].drop_duplicates(),
+            grouped["v"].agg(["min", "count"]).reset_index(),
+        ]
+
+    got, session = _run(program, df, None)
+    for a, b in zip(got, program(df, None), strict=True):
+        _assert_same(a, b)
+    assert session.fallbacks == []
+
+
+@pytest.mark.parametrize("kind", ["plain", "missing"])
+def test_map_with_a_dict(kind):
+    df = _frame(kind)
+
+    def program(df, _):
+        return df.assign(
+            a=df["g"].map({"x": 1, "y": 2}),
+            b=df["g"].map({"x": "one", "z": "two"}),
+            c=df["k"].map({1: 0.5, 2.0: 1.5, 9: 7.0}),
+            d=df["w"].map({7: "seven"}),
+        )
+
+    got, session = _run(program, df, None)
+    tm.assert_frame_equal(got, program(df, None))
+    assert session.fallbacks == []
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        *({"x": 1, "y": None}, {"x": True}, {1: 2}, {"x": 2**60 + 1, "y": 1}, {}),
+        *(str.upper, collections.defaultdict(int, x=3), pd.Series({"x": 3.0})),
+    ],
+)
+def test_map_by_eager(table):
+    df = _frame("plain")
+    got, session = _run(lambda df, _: df["g"].map(table), df, None)
+    tm.assert_series_equal(got, df["g"].map(table))
+    assert session.fallbacks != []
+
+
+def test_group_value_counts_in_order_of_appearance():
+    # as eager documents; its sort by group is not stable
+    df = pd.DataFrame({"k": [1, 0, 1, 0, 0, 1, 0], "g": list("bzayzbx")})
+    got, session = _run(lambda d, _: d.groupby("k").g.value_counts(sort=False), df, 0)
+    assert got.to_dict() == {
+        (0, "z"): 2,
+        (0, "y"): 1,
+        (0, "x"): 1,
+        (1, "b"): 2,
+        (1, "a"): 1,
+    }
+    assert list(got.index) == [(0, "z"), (0, "y"), (0, "x"), (1, "b"), (1, "a")]
+    assert session.fallbacks == []
+
+
+@pytest.mark.parametrize("part", [(None, 3), (2, 9), (50, None), (7, 3), (-3, None)])
+def test_rows_by_a_slice(part):
+    def program(df, _):
+        rows = slice(*part)
+        return [df[rows], df["w"][rows], df[df["w"] > 0].iloc[rows]]
+
+    df = _frame("plain")
+    got, session = _run(program, df, None)
+    for a, b in zip(got, program(df, None), strict=True):
+        _assert_same(a, b)
+    assert bool(session.fallbacks) == (part == (-3, None))
+
+    # labels that a slice may or may not read: eager decides
+    df.index = np.arange(len(df)) / 2
+    got, session = _run(lambda df, _: df[1:4], df, None)
+    tm.assert_frame_equal(got, df[1:4])
 
 
 def test_results_of_an_eager_group_by_combine_with_captured_frames(frames):
@@ -848,7 +1074,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(20)
+            step = rng.integers(25)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -891,6 +1117,27 @@ def _random_program(seed):
                 df = df.assign(x=x)
             elif step == 18:
                 results.append(df.groupby(np.arange(len(df)) % 3)[c].max())
+            elif step == 20:
+                grouped = df.groupby([c, "k"][: 1 + bound % 2], dropna=False)
+                results.append(grouped["w"].count())
+                df = df.assign(x=grouped["w"].cumsum())
+            elif step == 21:
+                last = df.duplicated(["k", c], keep=["last", False][bound % 2])
+                df = df[~last] if bound > 0 else df.assign(m=last)
+            elif step == 22:
+                known = df["k"].astype(pd.CategoricalDtype([5, 1, 0, 9, 2, 4, 3]))
+                keys = ["q", "k"][: 1 + bound % 2]
+                grouped = df.assign(q=known).groupby(keys, observed=False)["w"]
+                results.append(grouped.agg(["sum", "count"]))
+                results.append(grouped.max())
+            elif step == 23:
+                counts = df.groupby("k")[c if c != "k" else "w"].value_counts(
+                    normalize=bound > 0, dropna=bound % 2 == 0
+                )
+                results.append(counts.sort_index())
+            elif step == 24:
+                df = df[abs(bound) // 4 :].reset_index(drop=True)
+                df = df[: 40 + bound]
             elif step == 15 and "label" not in df.columns:
                 table = other.rename(columns={"name": "label"}).set_index("k")
                 # eager names the labels "k" where an inner join has no rows
