@@ -196,6 +196,17 @@ def _rank_options(
     )
 
 
+# rolling statistics a window over partitions computes, as Rolling methods
+_WINDOW_ROLLING = {
+    "rolling_sum": "sum",
+    "rolling_mean": "mean",
+    "rolling_min": "min",
+    "rolling_max": "max",
+    "rolling_std": "std",
+    "rolling_var": "var",
+    "rolling_count": "count",
+    "rolling_median": "median",
+}
 _WINDOW_CUMULATIVE = {
     "cum_sum": "cumsum",
     "cum_min": "cummin",
@@ -387,6 +398,46 @@ class Evaluator:
             return _cumulative_mean(col_series)
         raise NotImplementedError(f"Window function not supported: {func_name}")
 
+    def _grouped_rolling(
+        self,
+        inner_node: Call,
+        col_series: pd.Series,
+        partition_cols: list[str | pd.Series],
+    ) -> pd.Series:
+        """A rolling statistic within each partition, as eager's
+        ``groupby(keys)[col].rolling(window, min_periods).<stat>()`` with
+        its rows put back in their own order (eager orders them by group);
+        missing for a row whose key is missing. float64 in the column's
+        storage, as the rolling statistic without ``over()``."""
+        from pandas import (
+            RangeIndex,
+            Series,
+        )
+
+        n = len(self._df)
+        positions = RangeIndex(n)
+        values = col_series.set_axis(positions)
+        keys = [
+            (self._df[c] if isinstance(c, str) else c).set_axis(positions)
+            for c in partition_cols
+        ]
+        kwargs = inner_node.kwargs
+        rolling = values.groupby(keys, sort=False).rolling(
+            int(kwargs["window"]), min_periods=kwargs.get("min_periods")
+        )
+        method = _WINDOW_ROLLING[inner_node.function]
+        if method in ("std", "var"):
+            rolled = getattr(rolling, method)(ddof=kwargs.get("ddof", 1))
+        else:
+            rolled = getattr(rolling, method)()
+        out = np.full(n, np.nan)
+        out[rolled.index.get_level_values(-1).to_numpy()] = rolled.to_numpy(
+            dtype=np.float64, na_value=np.nan
+        )
+        target = _storage_dtype(col_series.dtype, "", "Float64", "double[pyarrow]")
+        result = Series(out, index=self._df.index)
+        return result.astype(target) if target else result
+
     def _partitioned_window(
         self,
         inner_node: Call,
@@ -396,7 +447,7 @@ class Evaluator:
         """A window function within each partition: group, then transform."""
 
         func_name = inner_node.function
-        partition_cols: list[Any] = []
+        partition_cols: list[str | pd.Series] = []
         for p in partition_by:
             if isinstance(p, FieldRef):
                 # -0.0 and 0.0 are one partition on every storage
@@ -459,6 +510,14 @@ class Evaluator:
             if values is not col_series:
                 return values.groupby(keys, sort=False).cumsum() / seen
             return column_groups().cumsum() / seen
+        if func_name in _WINDOW_ROLLING:
+            return self._grouped_rolling(inner_node, col_series, partition_cols)
+        if func_name in ("ffill", "bfill"):
+            # rows of a group in row order; a row whose key is missing is in
+            # no group and stays missing
+            return getattr(column_groups(), func_name)(
+                limit=inner_node.kwargs.get("limit")
+            )
         raise NotImplementedError(f"Window function not supported: {func_name}")
 
     def _evaluate_fill_null(self, series: pd.Series, fill_value: Any) -> pd.Series:

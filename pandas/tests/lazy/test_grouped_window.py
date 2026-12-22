@@ -163,3 +163,111 @@ def test_lag_lead_of_large_ints_is_exact(dtype, make):
         with tm.assert_produces_warning(None, raise_on_extra_warnings=False):
             got = q.collect(use_physical_planner=physical)["x"]
         assert {int(x) for x in got.dropna()} <= {int(x) for x in values}
+
+
+ROLLING = [
+    "rolling_sum",
+    "rolling_mean",
+    "rolling_min",
+    "rolling_max",
+    "rolling_std",
+    "rolling_var",
+    "rolling_count",
+    "rolling_median",
+]
+
+
+def _eager_rolling(df, value, keys, function, window, min_periods):
+    """Eager pandas' ``groupby(keys).rolling(window)`` back in row order."""
+    rolled = getattr(
+        df[value]
+        .astype(float)
+        .groupby([df[k] for k in keys], sort=False)
+        .rolling(window, min_periods=min_periods),
+        function.removeprefix("rolling_"),
+    )()
+    out = np.full(len(df), np.nan)
+    out[rolled.index.get_level_values(-1)] = rolled.to_numpy()
+    return pd.Series(out, name="r")
+
+
+@pytest.mark.parametrize("function", ROLLING)
+@pytest.mark.parametrize("value", ["i64", "f64", "f32", "b"])
+@pytest.mark.parametrize("keys", [["k_int"], ["k_whole"], ["k_int", "k_bool"]])
+@pytest.mark.parametrize(("window", "min_periods"), [(3, None), (5, 2), (1, 1), (4, 0)])
+def test_rolling_over_groups_matches_eager(function, value, keys, window, min_periods):
+    # rows of a group in row order, results in the rows' own order, a row
+    # whose key is missing missing; the floats are eager's (one kernel call
+    # over the rows group after group, state restarting at each group)
+    df = _frame(n=1_500)
+    df.loc[::97, "f64"] = np.inf
+    expr = getattr(col(value), function)(window, min_periods=min_periods)
+    query = df.lazy().select(expr.over(keys).alias("r"))
+    expected = _eager_rolling(df, value, keys, function, window, min_periods)
+    for physical in (False, True):
+        with tm.assert_produces_warning(None, raise_on_extra_warnings=False):
+            got = query.collect(use_physical_planner=physical)["r"]
+        tm.assert_series_equal(got, expected, check_exact=True)
+
+
+@pytest.mark.parametrize("function", ["ffill", "bfill"])
+@pytest.mark.parametrize("limit", [None, 1, 3])
+@pytest.mark.parametrize("value", ["i64", "f64", "f32", "t", "s"])
+@pytest.mark.parametrize("keys", [["k_int"], ["k_whole"], ["k_int", "k_bool"]])
+def test_fills_over_groups_match_eager(function, limit, value, keys):
+    df = _frame(n=1_500)
+    rng = np.random.default_rng(6)
+    df["t"] = pd.to_datetime(rng.integers(0, 10**9, len(df)), unit="s")
+    df.loc[rng.random(len(df)) < 0.3, "t"] = pd.NaT
+    df["s"] = pd.array(rng.choice(["x", "y", None], len(df)), dtype="str")
+    expr = getattr(col(value), function)(limit=limit).over(keys)
+    query = df.lazy().select(expr.alias("r"))
+    grouped = df[value].groupby([df[k] for k in keys], sort=False)
+    expected = getattr(grouped, function)(limit=limit).rename("r")
+    for physical in (False, True):
+        with tm.assert_produces_warning(None, raise_on_extra_warnings=False):
+            got = query.collect(use_physical_planner=physical)["r"]
+        tm.assert_series_equal(got, expected, check_exact=True)
+
+
+@pytest.mark.parametrize("function", ["rolling_mean", "rolling_std", "ffill"])
+@pytest.mark.parametrize("dtype", ["Int64", "Float64", "double[pyarrow]"])
+def test_windows_over_groups_of_other_storage(function, dtype):
+    # eager pandas answers (both evaluators agree)
+    df = _frame(n=300)
+    source = (
+        df["i64"].astype(float).mask(df["f64"].isna())
+        if dtype == "Int64"
+        else df["f64"]
+    )
+    df["v"] = source.astype(dtype)
+    make = (
+        (lambda c: c.ffill())
+        if function == "ffill"
+        else (lambda c: getattr(c, function)(3))
+    )
+    _check(df, make(col("v")).over("k_int"))
+
+
+def test_rolling_and_fills_over_groups_do_not_fall_back():
+    df = _frame(seed=7)
+    with tm.assert_produces_warning(None):
+        for function in ROLLING:
+            expr = getattr(col("f64"), function)(4, min_periods=2).over("k_int")
+            df.lazy().select(expr.alias("r")).collect(use_physical_planner=True)
+        for function in ("ffill", "bfill"):
+            expr = getattr(col("f64"), function)(limit=2).over(["k_int", "k_bool"])
+            df.lazy().select(expr.alias("r")).collect(use_physical_planner=True)
+
+
+def test_rolling_window_eager_refuses_falls_back():
+    df = _frame(n=50)
+    assert (
+        W.grouped_window(
+            "rolling_sum",
+            df["f64"].to_numpy(),
+            [df["k_int"].to_numpy()],
+            options={"window": 2, "min_periods": 3},
+        )
+        is None
+    )
