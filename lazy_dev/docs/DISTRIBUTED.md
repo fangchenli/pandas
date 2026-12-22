@@ -1,12 +1,13 @@
 # Lazy pandas on several workers
 
-Status, December 2026: **planning, a simulator in one process, and a runtime
-on several processes of one machine**.
+Status, December 2026: **planning, a simulator in one process, a runtime on
+several processes of one machine, and one on a Ray cluster**.
 `ldf.explain(distributed=True)` shows how a query would be cut into stages.
 `distributed.simulate.simulate` runs those stages one partition after another
-to check the results, and `distributed.local.LocalWorkers` runs them on worker
-processes. Nothing runs on several machines, and there is no public way to
-collect a query with either.
+to check the results, `distributed.local.LocalWorkers` runs them on worker
+processes, and `distributed.on_ray.RayWorkers` on the machines of a Ray cluster.
+Ray has only been tried with several of its nodes on one machine, not over a
+real network. There is no public way to collect a query with any of them.
 
 ## Shape
 
@@ -32,6 +33,7 @@ own rows between those points.
 | `run.py` | The order of the stages, and planning again when one has finished. Both runtimes use it. |
 | `simulate.py` | Runs the tasks in one process. Not used by `explain`. |
 | `local.py` | Runs them on worker processes of this machine. |
+| `on_ray.py` | Runs them as tasks of a Ray cluster. |
 
 Exchanges are `hash`, `range`, `broadcast`, `gather`, and `summary` (rows stay;
 a few values per partition go to the coordinator and back, for running totals,
@@ -150,6 +152,35 @@ steps over small files.
   partition, so no worker needs all keys.
 - Workers are forked from a server that has only imported pandas (spawned where
   there is none), and end when the calling process does, however it ends.
+
+## Ray
+
+`RayWorkers(threads).run(plan)` uses the cluster that `ray.init` connected to.
+Ray is an optional dependency that only this module imports. Every machine has
+to reach the scanned files by the same path.
+
+- A task of `tasks.py` is a Ray task, and what it stores are values it returns.
+  Ray can run a task again when a machine with its values is lost. It cannot do
+  that for values that a task puts in the store itself, or by default for those
+  of an actor. Losing the calling process or its machine ends the query.
+- What a task will read is known before it starts (`Tasks.reads`), so Ray brings
+  it there first and the task does not wait while it holds its CPUs.
+- A partition goes to the same machine in every stage where possible, so rows
+  that stay are read in place.
+- `test_distributed_ray.py` runs two nodes, and removes a third one after the
+  first stage. The result is right and tasks ran twice; with retries turned off
+  the same query fails, so rows were really lost.
+
+Two nodes with 2 CPUs each in the container below, 1 thread for each task,
+data in the page cache:
+
+| | Engine | 4 local workers | Ray |
+|---|---|---|---|
+| SF-1, 22 queries | 3.7 s | 5.2 s | 7.1 s |
+| SF-10, 22 queries, 8 partitions, best of 2 | 30.9 s | 42.7 s (one run) | 49.0 s |
+
+Every result was equal to the engine's. Ray adds a roughly fixed cost for each
+stage, which is why it is further behind at SF-1.
 
 ## Planning again while a query runs
 

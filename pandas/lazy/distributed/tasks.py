@@ -28,6 +28,7 @@ from typing import (
     TYPE_CHECKING,
     Protocol,
     TypeAlias,
+    cast,
 )
 
 import numpy as np
@@ -159,6 +160,8 @@ class Tasks:
         # the exchange that a stage stored its rows for; only the coordinator
         # knows
         self._cut_for: dict[int, Exchange] = {}
+        # in a worker, the exchanges whose rows were cut like that
+        self._ready: set[int] = set()
         if before is not None:
             self._pieces, self._everywhere = before._pieces, before._everywhere
             self._cut_for = before._cut_for
@@ -187,17 +190,75 @@ class Tasks:
 
     def exchanges_into(self, stage: Stage) -> list[Exchange]:
         """The exchanges that ``stage`` reads."""
-        found: list[Exchange] = []
+        return self._inputs(stage)[0]
+
+    def _inputs(self, stage: Stage) -> tuple[list[Exchange], list[Stage]]:
+        """The exchanges that ``stage`` reads, and the stages whose rows it
+        reads where they are."""
+        exchanges: list[Exchange] = []
+        in_place: list[Stage] = []
 
         def visit(step: Step) -> None:
             for item in step.inputs:
                 if isinstance(item, Exchange):
-                    found.append(item)
-                elif self._read_in_place(stage, item) is None:
+                    exchanges.append(item)
+                elif (read := self._read_in_place(stage, item)) is not None:
+                    in_place.append(read)
+                else:
                     visit(item)
 
         visit(stage.root)
-        return found
+        return exchanges, in_place
+
+    # -- names -------------------------------------------------------------
+
+    def reads(self, task: str, args: tuple[object, ...], partition: int) -> list[str]:
+        """What the method ``task`` may get from the store, for a store that
+        has to bring it there first."""
+        if task != "run_stage":
+            exchange = self.plan.exchanges[cast("int", args[0])]
+            return self._stage_names(self.sender(exchange), partition)
+        exchanges, in_place = self._inputs(self._by_number[cast("int", args[0])])
+        names = []
+        for exchange in exchanges:
+            sender = self.sender(exchange)
+            if exchange.kind == "summary":
+                names.append(self._name(exchange, partition))
+                in_place.append(sender)
+                continue
+            for i in self.partitions(sender):
+                if exchange.kind in ("gather", "broadcast"):
+                    names += self._stage_names(sender, i)
+                elif self.is_cut(exchange):
+                    name = f"stage-{sender.number}-{i}"
+                    names += [name, f"{name}-{partition}"]
+                else:
+                    names.append(self._name(exchange, i, partition))
+        for read in in_place:
+            names += self._stage_names(read, partition)
+        return list(dict.fromkeys(names))
+
+    def writes(self, task: str, args: tuple[object, ...], partition: int) -> list[str]:
+        """What the method ``task`` puts in the store."""
+        number = cast("int", args[0])
+        if task == "report":
+            return []
+        if task == "run_stage":
+            name = f"stage-{number}-{partition}"
+            return [name] if args[-1] is None else self._cut_names(name)
+        exchange = self.plan.exchanges[number]
+        names = self._cut_names(self._name(exchange, partition))
+        # a range has only the shares
+        return names if exchange.kind == "hash" else names[: self.n]
+
+    def _cut_names(self, name: str) -> list[str]:
+        shares = [f"{name}-{to}" for to in range(self.n)]
+        return [*shares, f"{name}-worker", name]
+
+    def _stage_names(self, stage: Stage, partition: int) -> list[str]:
+        """Where all that a stage returned for a partition is."""
+        name = f"stage-{stage.number}-{partition}"
+        return self._cut_names(name) if stage.number in self._cut_for else [name]
 
     def cut_at_once(self, stage: Stage, finished: set[int] | None = None) -> int | None:
         """The hash exchange that ``stage`` cuts its rows for when it stores
@@ -222,6 +283,14 @@ class Tasks:
         self._cut_for[stage.number] = chosen
         return self.number(chosen)
 
+    def cut_before(self, stage: Stage) -> tuple[int, ...]:
+        """The exchanges that ``stage`` reads and that were cut at once."""
+        return tuple(
+            self.number(exchange)
+            for exchange in self.exchanges_into(stage)
+            if self.is_cut(exchange)
+        )
+
     def _may_stay(self, exchange: Exchange, finished: set[int]) -> bool:
         most = cost.BROADCAST_MAX_ROWS * cost.BROADCAST_MAX_FACTOR
         return any(
@@ -235,15 +304,25 @@ class Tasks:
 
     def is_cut(self, exchange: Exchange) -> bool:
         """Whether the stage has stored its rows cut for ``exchange``."""
+        if self.number(exchange) in self._ready:
+            return True
         earlier = self._cut_for.get(self.sender(exchange).number)
         return earlier is not None and _cut_for(earlier).serves(exchange)
 
     # -- tasks -------------------------------------------------------------
 
-    def run_stage(self, number: int, cut_for: int | None, partition: int) -> StageRun:
+    def run_stage(
+        self,
+        number: int,
+        cut_before: tuple[int, ...],
+        cut_for: int | None,
+        partition: int,
+    ) -> StageRun:
         """Run a stage on a partition and store its rows, cut for the
-        exchange ``cut_for``."""
+        exchange ``cut_for``. ``cut_before`` has the exchanges whose rows the
+        stage before has stored cut."""
         start = time.perf_counter()
+        self._ready.update(cut_before)
         stage = self._by_number[number]
         rows = self._fragment(stage, stage.root, partition)
         result = Stored(run_plan(rows.plan), rows.positions)
@@ -371,10 +450,11 @@ class Tasks:
         """The rows that a partition of the stage before sends to another."""
         if exchange.kind == "range":
             return self._stored(self._name(exchange, sender, partition))
+        if not self.is_cut(exchange):
+            return self._stored(self._name(exchange, sender, partition))
         name = f"stage-{self.sender(exchange).number}-{sender}"
         cut = self.store.get(name)
-        if not (isinstance(cut, Cut) and cut.serves(exchange)):
-            return self._stored(f"{self._name(exchange, sender)}-{partition}")
+        assert isinstance(cut, Cut)
         share = self._stored(f"{name}-{partition}")
         if cut.numbered and not exchange.with_positions:
             return Stored(share.frame.drop(columns=list(share.positions)))
