@@ -37,10 +37,15 @@ from pandas import (
     MultiIndex,
     Series,
     StringDtype,
+    Timedelta,
+    Timestamp,
     isna,
 )
 from pandas.api.extensions import ExtensionArray
-from pandas.api.types import is_number
+from pandas.api.types import (
+    is_number,
+    pandas_dtype,
+)
 from pandas._libs.lib import no_default
 from pandas.core.dtypes.cast import find_common_type
 from pandas.core.dtypes.dtypes import BaseMaskedDtype
@@ -110,8 +115,8 @@ def captured[F: Callable[..., object]](func: F) -> F:
     def method(self: _Proxy, *args: object, **kwargs: object) -> object:
         try:
             signature.bind(self, *args, **kwargs)
-        except TypeError:
-            return self._fallback(name, "arguments", args, kwargs)
+        except TypeError as err:
+            return self._fallback(name, f"arguments: {err}", args, kwargs)
         try:
             result = func(self, *args, **kwargs)
         except MissingColumn:
@@ -204,6 +209,13 @@ def _count_dtype(dtype: Any) -> Any:
     ):
         return Int64Dtype()
     return np.dtype("int64")
+
+
+def _share_dtype(count: Any) -> Any:
+    """How a share of the rows is stored where a count is stored as ``count``."""
+    if isinstance(count, ArrowDtype):
+        return ArrowDtype(pa.float64())
+    return pandas_dtype("float64" if isinstance(count, np.dtype) else "Float64")
 
 
 def _check_sort_kind(kind: object) -> None:
@@ -351,8 +363,15 @@ class _Proxy:
         return wrap(self._session, result)
 
 
-def _bounds(key: slice) -> tuple[Any, Any]:
-    return key.start, key.stop
+def _first_and_length(key: slice) -> tuple[int, int | None]:
+    """The rows of a slice by position."""
+    start, stop = 0 if key.start is None else key.start, key.stop
+    if key.step not in (None, 1) or not all(
+        type(bound) is int and bound >= 0
+        for bound in (start, 0 if stop is None else stop)
+    ):
+        raise Unsupported("a slice from the end, or of labels")
+    return start, None if stop is None else max(stop - start, 0)
 
 
 class _Indexer:
@@ -375,14 +394,11 @@ class _Indexer:
             ):
                 out = owner._filter(rows)
                 return out if columns is None else out[columns]
-        if (
-            self._name == "iloc"
-            and isinstance(key, slice)
-            and key.step is None
-            and all(b is None or (type(b) is int and b >= 0) for b in _bounds(key))
-        ):
-            start, stop = key.start or 0, key.stop
-            return owner._slice(start, None if stop is None else max(stop - start, 0))
+        if self._name == "iloc" and isinstance(key, slice):
+            try:
+                return owner._slice(*_first_and_length(key))
+            except Unsupported:
+                pass
         owner._session._record(
             "fallback", f"{owner._kind}.{self._name}[]", "not captured"
         )
@@ -634,6 +650,11 @@ class CaptureFrame(_Proxy):
                 raise Unsupported("a mask from other rows")
             return self._filter(key)
         rows, columns = self._plan()
+        if type(key) is slice:
+            # by position, unless the labels are of a kind that eager reads
+            if rows.index.kind != "range" and not key == slice(None):
+                raise Unsupported("rows between labels")
+            return self._slice(*_first_and_length(key))
         if _is_label(key):
             if key not in columns:
                 raise MissingColumn(key)
@@ -838,12 +859,43 @@ class CaptureFrame(_Proxy):
         return CaptureFrame(self._session, *rows.slice(values, 0, n))
 
     @captured
-    def drop_duplicates(self, subset: Any = None, *, ignore_index: bool = False) -> Any:
+    def drop_duplicates(
+        self, subset: Any = None, *, keep: Any = "first", ignore_index: bool = False
+    ) -> Any:
         _, columns = self._plan()
         names = _names(list(columns) if subset is None else subset)
-        on = [self._stored(name) for name in names]
-        out = self._derived(lambda ldf: ldf.distinct(*on))
+        if keep == "first":
+            on = [self._stored(name) for name in names]
+            out = self._derived(lambda ldf: ldf.distinct(*on))
+        else:
+            out = self._filtered(~self._repeats(names, keep))
         return out.reset_index(drop=True) if ignore_index else out
+
+    @captured
+    def duplicated(self, subset: Any = None, keep: Any = "first") -> Any:
+        rows, columns = self._plan()
+        names = _names(list(columns) if subset is None else subset)
+        return CaptureSeries(self._session, None, rows, self._repeats(names, keep))
+
+    def _repeats(self, names: list[Hashable], keep: object) -> Expr:
+        """Whether a row's values are those of another row, one that is kept."""
+        rows, columns = self._plan()
+        if not all(name in columns for name in names):
+            raise MissingColumn(names)
+        named = {f"key{i}": columns[name] for i, name in enumerate(names)}
+        filled = list(_split_missing(rows, named).values())
+        keys: list[str | Expr] = [*filled]
+        place = filled[-1].row_number().over(keys)
+        count = filled[-1].count().over(keys)
+        if keep == "first":
+            repeats = place > 1
+        elif keep == "last":
+            repeats = place < count
+        elif keep is False:
+            repeats = count > 1
+        else:
+            raise Unsupported("an unknown row to keep")
+        return repeats.cast(np.dtype("bool"))
 
     @captured
     def dropna(self, *, subset: Any = None, ignore_index: bool = False) -> Any:
@@ -947,18 +999,28 @@ class CaptureFrame(_Proxy):
         )
 
     @captured
-    def set_index(self, keys: Any) -> Any:
+    def set_index(self, keys: Any, *, drop: bool = True, append: bool = False) -> Any:
         rows, columns = self._plan()
         names = _names(keys)
-        left = {name: expr for name, expr in columns.items() if name not in names}
+        left = {
+            name: expr
+            for name, expr in columns.items()
+            if not drop or name not in names
+        }
         if not left or len(set(names)) != len(names):
             raise Unsupported("no column left")
         if any(name not in columns for name in names):
             raise MissingColumn(f"{names} are in the columns")
+        levels = [columns[name] for name in names]
+        if append:
+            labelled, before = rows.with_labels()
+            rows = Rows(labelled, labelled, before)
+            levels = [*map(col, before.columns), *levels]
+            names = [*before.names, *names]
         index = RowIndex.of(names)
         labels = [
-            columns[name].alias(stored)
-            for name, stored in zip(names, index.columns, strict=True)
+            expr.alias(stored)
+            for expr, stored in zip(levels, index.columns, strict=True)
         ]
         names_left = stored_names(left)
         exprs = [as_output(expr, names_left[label]) for label, expr in left.items()]
@@ -994,7 +1056,10 @@ class CaptureFrame(_Proxy):
         dropna: bool = True,
         observed: bool = True,
         level: Any = None,
+        group_keys: bool = True,
     ) -> Any:
+        # group_keys says how eager labels what a function gives for a whole
+        # group; the functions planned here give a value for one
         rows, columns = self._plan()
         given = by
         planned = None
@@ -1033,18 +1098,25 @@ class CaptureFrame(_Proxy):
                     raise Unsupported("a key that is not a column")
             if not (_is_label(name) or name is None) or name in keys:
                 raise Unsupported("a key without a name of its own")
+            stored = _dtype(rows, expr).to_pandas_dtype()
+            if (
+                isinstance(stored, CategoricalDtype)
+                and stored.categories.dtype == object
+            ):
+                raise Unsupported("categories of several types")
             if name is None and not as_index:
                 raise Unsupported("a column of keys without a name")
-            if observed is not True and isinstance(
-                _dtype(rows, expr).to_pandas_dtype(), CategoricalDtype
-            ):
-                raise Unsupported("a group for every category")
             keys[name] = expr
         if not keys:
             raise Unsupported("no keys")
         return CaptureGroupBy(
             self,
-            {"by": given, "level": level, "observed": observed},
+            {
+                "by": given,
+                "level": level,
+                "observed": observed,
+                "group_keys": group_keys,
+            },
             keys,
             None,
             as_index=as_index,
@@ -1223,6 +1295,15 @@ _REDUCTIONS = {
 }
 _GROUPED_ONLY = {"first": "first", "last": "last"}
 _AGGREGATES = _REDUCTIONS | _GROUPED_ONLY
+# what they give for no rows at all, where that is not a missing value
+_WITHOUT_ROWS = {
+    "sum": 0,
+    "prod": 1,
+    "count": 0,
+    "nunique": 0,
+    "any": False,
+    "all": True,
+}
 _NUMBERS_ONLY = {"std", "var", "median", "prod"}
 _NUMBERS_OR_BOOLEANS = {"sum", "mean", "any", "all"}
 
@@ -1489,6 +1570,8 @@ class CaptureSeries(_Proxy):
     @captured
     def __getitem__(self, key: Any) -> Any:
         rows, expr = self._plan()
+        if type(key) is slice:
+            return self._through("__getitem__", key)
         if not isinstance(key, CaptureSeries) or key._rows is not rows:
             raise Unsupported("a key that is not a mask of these rows")
         if not key._dtype().is_boolean():
@@ -1626,8 +1709,16 @@ class CaptureSeries(_Proxy):
         return self._with(chosen.cast(dtype.to_pandas_dtype()), self.name)
 
     @captured
-    def drop_duplicates(self) -> Any:
-        return self._through("drop_duplicates")
+    def drop_duplicates(
+        self, *, keep: Any = "first", ignore_index: bool = False
+    ) -> Any:
+        return self._through("drop_duplicates", keep=keep, ignore_index=ignore_index)
+
+    @captured
+    def duplicated(self, keep: Any = "first") -> Any:
+        rows, expr = self._plan()
+        frame = CaptureFrame(self._session, rows, {"value": expr})
+        return self._with(frame._repeats(["value"], keep), self.name)
 
     @captured
     def sort_index(
@@ -1791,21 +1882,77 @@ class CaptureSeries(_Proxy):
         return CaptureSeries(self._session, self.name, *_only(out))
 
     @captured
-    def value_counts(self) -> Any:
+    def value_counts(
+        self,
+        normalize: bool = False,
+        sort: bool = True,
+        ascending: bool = False,
+        *,
+        dropna: bool = True,
+    ) -> Any:
         rows, expr = self._plan()
         if isinstance(self.dtype, CategoricalDtype):
             raise Unsupported("a categorical")
         index = RowIndex.of([self.name])
-        key = index.columns[0]
+        stored = {index.columns[0]: expr}
+        by = stored if dropna else _split_missing(rows, stored)
         # not a count of the key, which may be long text
-        keys = rows.reading([expr]).select(expr.alias(key), lit(1).alias("one"))
-        if _may_miss(keys.schema[key]):
-            keys = keys.filter(col(key).is_not_null())
-        counts = keys.group_by(key).agg(col("one").count().alias("count"))
-        count = col("count").cast(_count_dtype(self.dtype)).alias("count")
-        counts = counts.select(col(key), count).sort("count", descending=True)
+        keys = rows.reading([expr]).select(
+            *(value.alias(name) for name, value in by.items()), lit(1).alias("one")
+        )
+        if dropna and _may_miss(keys.schema[index.columns[0]]):
+            keys = keys.filter(col(index.columns[0]).is_not_null())
+        counts = keys.group_by(*by).agg(col("one").count().alias("count"))
+        name, count = "count", col("count").cast(_count_dtype(self.dtype))
+        if normalize:
+            name, count = "proportion", col("count") / col("count").sum()
+            count = count.cast(_share_dtype(_count_dtype(self.dtype)))
+        counts = counts.select(*map(col, by), col("count"), count.alias("out"))
+        if sort:
+            counts = counts.sort("count", descending=not ascending)
+        counts = _join_missing(counts, by, rows, stored)
         return CaptureSeries(
-            self._session, "count", Rows(counts, counts, index), col("count")
+            self._session, name, Rows(counts, counts, index), col("out")
+        )
+
+    @captured
+    def map(self, func: Any) -> Any:
+        """``func`` as a dict of a few values; a function runs in eager pandas."""
+        stored = self._dtype().to_pandas_dtype()
+        if type(func) is not dict or not 0 < len(func) <= _MAX_MAPPED:
+            raise Unsupported("a function, or a large table")
+        found = Series(list(func.values()))
+        text = self._dtype().is_string()
+        if (
+            not (isinstance(stored, np.dtype) and stored.kind in "iuf")
+            and not (
+                text and isinstance(stored, StringDtype) and stored.na_value is not NA
+            )
+        ) or not all(
+            isinstance(key, str)
+            if text
+            else _is_scalar(key)
+            and is_number(key)
+            and not isinstance(key, (bool, np.bool_))
+            for key in func
+        ):
+            raise Unsupported("keys of another type")
+        # what is not in the dict becomes missing, so integers become floats
+        if found.isna().any() or not (
+            found.dtype == "str"
+            or found.dtype.kind == "f"
+            or (found.dtype.kind == "i" and (found.abs() < 2**53).all())
+        ):
+            raise Unsupported("values without a type for missing ones")
+        value = self._plan()[1]
+        chosen: Any = None
+        for key, item in func.items():
+            chosen = (when if chosen is None else chosen.when)(value == lit(key))
+            chosen = chosen.then(lit(item))
+        if found.dtype == "str":
+            return self._with(chosen.otherwise(lit(None)).cast(found.dtype), self.name)
+        return self._with(
+            chosen.otherwise(lit(np.nan)).cast(np.dtype("float64")), self.name
         )
 
     def groupby(self, by: Any = None, **kwargs: Any) -> Any:
@@ -2010,6 +2157,72 @@ def _as_list(value: Any) -> list[Any]:
     return list(value) if isinstance(value, list) else [value]
 
 
+def _masked(dtype: np.dtype) -> Any:
+    """The type with a mask that holds the same integers or booleans."""
+    return pandas_dtype(
+        "boolean"
+        if dtype.kind == "b"
+        else str(dtype).replace("i", "I", 1)
+        if dtype.kind == "i"
+        else str(dtype).replace("ui", "UI", 1)
+    )
+
+
+def _split_missing(rows: Rows, keys: dict[str, Expr]) -> dict[str, Expr]:
+    """``keys`` with those that may be missing as a flag and a filled value."""
+    out: dict[str, Expr] = {}
+    for name, expr in keys.items():
+        lazy = _dtype(rows, expr)
+        dtype = lazy.to_pandas_dtype()
+        if not _may_miss(lazy):
+            out[name] = expr
+            continue
+        kind = getattr(dtype, "kind", "O")
+        filler: Any
+        if lazy.is_string() and dtype != object:
+            filler = ""
+        elif kind == "M":
+            filler = Timestamp(0, tz=getattr(dtype, "tz", None))
+        elif kind == "m":
+            filler = Timedelta(0)
+        elif kind == "b":
+            filler = False
+        elif kind in "iu" or (kind == "f" and not isinstance(dtype, ArrowDtype)):
+            filler = 0
+        else:
+            # Arrow's floats have both NaN and missing values
+            raise Unsupported("dropna=False with keys that may be missing")
+        out[f"{_MISSING}{name}"] = expr.is_null()
+        out[name] = expr.fill_null(filler)
+    return out
+
+
+def _join_missing(
+    ldf: LazyDataFrame, keys: dict[str, Expr], rows: Rows, stored: dict[str, Expr]
+) -> LazyDataFrame:
+    """Undo ``_split_missing`` on the columns of a result."""
+    out = []
+    for name in ldf.columns:
+        if name.startswith(_MISSING):
+            continue
+        expr = col(name)
+        if f"{_MISSING}{name}" in keys:
+            dtype = _dtype(rows, stored[name]).to_pandas_dtype()
+            missing = np.nan if getattr(dtype, "kind", "O") == "f" else None
+            if not isinstance(dtype, np.dtype):
+                missing = None
+            chosen = when(col(f"{_MISSING}{name}")).then(lit(missing)).otherwise(expr)
+            expr = chosen.cast(dtype).alias(name)
+        out.append(expr)
+    return ldf.select(*out)
+
+
+# a flag for a missing key has the name of the key after this
+_MISSING = "no "
+# entries of a dict given to ``Series.map`` that become one expression
+_MAX_MAPPED = 32
+
+
 def _missing_unless(tests: list[Expr], column: CaptureSeries) -> CaptureSeries:
     """``column`` where every test holds, else a missing value of its storage."""
     dtype = column._dtype().to_pandas_dtype()
@@ -2151,12 +2364,11 @@ class CaptureGroupBy:
         if self._planned is None and any(
             k in columns and columns[k] is not expr for k, expr in self._keys.items()
         ):
-            given = {
-                "by": [
-                    CaptureSeries(session, name, self._rows, expr)
-                    for name, expr in self._keys.items()
-                ]
-            }
+            given["level"] = None
+            given["by"] = [
+                CaptureSeries(session, name, self._rows, expr)
+                for name, expr in self._keys.items()
+            ]
         grouped: Any = eager.to_pandas().groupby(
             **unwrap({k: v for k, v in given.items() if v is not None}),
             as_index=self._as_index,
@@ -2185,31 +2397,123 @@ class CaptureGroupBy:
         }
         for value, (_, func) in zip(values.values(), outputs.values(), strict=True):
             _reduce(rows, value, func)
+        keys = self._split_missing(rows, stored)
         ldf = rows.reading(self._keys.values()).select(
-            *(as_output(expr, name) for name, expr in {**stored, **values}.items())
+            *(as_output(expr, name) for name, expr in {**keys, **values}.items())
         )
-        # a group-by of the engine leaves out missing keys, as eager's default
-        for name in stored:
-            if _may_miss(ldf.schema[name]) and not self._dropna:
-                raise Unsupported("dropna=False with keys that may be missing")
+        funcs = [func for _, func in outputs.values()]
         reduced = [
             _aggregated(col(f"v{i}"), cast("str", func)).alias(f"out{i}")
-            for i, (_, func) in enumerate(outputs.values())
+            for i, func in enumerate(funcs)
         ]
-        ldf = ldf.group_by(*stored).agg(*reduced)
         groups = None
-        if self._sort:
-            groups = Groups.of(ldf, stored)
-            ldf = ldf.sort(*stored)
+        if self._has_every_category(rows):
+            ldf = self._every_category(rows, stored, ldf, reduced, funcs)
+        else:
+            ldf = ldf.group_by(*keys).agg(*reduced)
+            if self._sort and len(keys) == len(stored):
+                groups = Groups.of(ldf, stored)
+            if self._sort:
+                ldf = ldf.sort(*keys)
+        if len(keys) > len(stored):
+            ldf = _join_missing(ldf, keys, rows, stored)
         named = {name: col(f"out{i}") for i, name in enumerate(outputs)}
         session = self._frame._session
         if self._as_index:
             return CaptureFrame(session, Rows(ldf, ldf, index, groups=groups), named)
-        keys = {k: col(s) for k, s in zip(self._keys, stored, strict=True)}
-        if keys.keys() & named.keys():
+        labels = {k: col(s) for k, s in zip(self._keys, stored, strict=True)}
+        if labels.keys() & named.keys():
             raise Unsupported("an aggregate named like a key")
         rows = Rows(ldf, ldf, RANGE, groups=groups)
-        return CaptureFrame(session, rows, {**keys, **named})
+        return CaptureFrame(session, rows, {**labels, **named})
+
+    def _split_missing(self, rows: Rows, keys: dict[str, Expr]) -> dict[str, Expr]:
+        """``keys`` that the engine groups as eager does.
+
+        It leaves out missing keys, as is eager's default. To keep them, such a
+        key becomes two: whether it is missing, and a value without any.
+        """
+        return keys if self._dropna else _split_missing(rows, keys)
+
+    def _has_every_category(self, rows: Rows) -> bool:
+        """Whether there is a group for each category, with rows or without."""
+        return self._given.get("observed", True) is not True and any(
+            isinstance(_dtype(rows, expr).to_pandas_dtype(), CategoricalDtype)
+            for expr in self._keys.values()
+        )
+
+    def _every_category(
+        self,
+        rows: Rows,
+        keys: dict[str, Expr],
+        values: LazyDataFrame,
+        reduced: list[Expr],
+        funcs: list[object],
+    ) -> LazyDataFrame:
+        """The aggregates for each combination of the values of the keys.
+
+        Those are all categories, with rows or without, and the values of the
+        other keys that occur together.
+        """
+        if not self._sort:
+            raise Unsupported("unsorted groups for every category")
+        if not self._dropna:
+            raise Unsupported("dropna=False with a group for every category")
+        levels = []
+        others = {}
+        for name, expr in keys.items():
+            dtype = _dtype(rows, expr).to_pandas_dtype()
+            if isinstance(dtype, CategoricalDtype):
+                level = DataFrame({name: Series(dtype.categories, dtype=dtype)})
+                levels.append(level.lazy())  # type: ignore[no-untyped-call]
+            else:
+                others[name] = expr
+        if others:
+            # as they occur together, also with a category that is missing
+            stored = [as_output(expr, name) for name, expr in others.items()]
+            known = [col(name).is_not_null() for name in others]
+            occur = rows.reading(others.values()).select(*stored)
+            occur = occur.filter(functools.reduce(operator.and_, known)).distinct()
+            levels.insert(0, occur)
+        grid = functools.reduce(lambda a, b: a.join(b, how="cross"), levels)
+        found = values.group_by(*keys).agg(*reduced, lit(1).count().alias("found"))
+        types = {}
+        # The join gives groups without rows a missing value, for which NumPy's
+        # integers would become floats.
+        for i, func in enumerate(funcs):
+            dtype = found.schema[f"out{i}"].to_pandas_dtype()
+            if isinstance(dtype, np.dtype) and dtype.kind in "iub":
+                if func in _WITHOUT_ROWS:
+                    types[f"out{i}"] = dtype
+                elif dtype.kind == "b":
+                    raise Unsupported("booleans of groups without rows")
+        held = [
+            col(f"out{i}").cast(_masked(types[f"out{i}"])).alias(f"out{i}")
+            if f"out{i}" in types
+            else col(f"out{i}")
+            for i in range(len(funcs))
+        ]
+        found = found.select(*map(col, keys), col("found"), *held)
+        joined = grid.join(found, on=list(keys), how="left").sort(*keys)
+        out = []
+        for i, func in enumerate(funcs):
+            name = f"out{i}"
+            value = col(name)
+            if func in _WITHOUT_ROWS:
+                value = (
+                    when(col("found").is_not_null())
+                    .then(value)
+                    .otherwise(lit(_WITHOUT_ROWS[func]))
+                    .cast(types.get(name, found.schema[name].to_pandas_dtype()))
+                    .alias(name)
+                )
+            out.append(value)
+        return joined.select(*map(col, keys), *out)
+
+    def _window_keys(self, rows: Rows) -> list[str | Expr]:
+        """The keys to compute windows over, without missing values to keep."""
+        named = {f"key{i}": expr for i, expr in enumerate(self._keys.values())}
+        return list(self._split_missing(rows, named).values())
 
     def _size_dtype(self) -> Any:
         """How a count of rows is stored: as the one column it is asked of."""
@@ -2259,7 +2563,7 @@ class CaptureGroupBy:
 
     def _trace(self) -> udf.Trace:
         rows, _ = self._plan()
-        keys: list[str | Expr] = list(self._keys.values())
+        keys = self._window_keys(rows)
 
         def over(column: CaptureSeries, func: str) -> CaptureSeries:
             if func not in _WINDOWED:
@@ -2272,7 +2576,13 @@ class CaptureGroupBy:
                 self._frame._session, rows, {"value": column._plan()[1]}
             )
             grouped = CaptureGroupBy(
-                frame, {}, self._keys, "value", as_index=True, sort=self._sort
+                frame,
+                {},
+                self._keys,
+                "value",
+                as_index=True,
+                sort=self._sort,
+                dropna=self._dropna,
             )
             out = _planned(CaptureGroupBy, name)(grouped, *args, **kw)
             return out._with(out._plan()[1], column.name)
@@ -2406,9 +2716,7 @@ class CaptureGroupBy:
     ) -> Any:
         """The selected columns, each through ``window(its type, it, keys)``."""
         rows, columns = self._plan()
-        if not self._dropna:
-            raise Unsupported("dropna=False")
-        keys: list[str | Expr] = list(self._keys.values())
+        keys = self._window_keys(rows)
         session = self._frame._session
         out = {
             name: CaptureSeries(session, name, rows, columns[name])._with(
@@ -2450,8 +2758,6 @@ class CaptureGroupBy:
 
     def _transform_by(self, func: Callable[..., object]) -> Any:
         rows, _ = self._plan()
-        if not self._dropna:
-            raise Unsupported("dropna=False")
         out: dict[Hashable, CaptureSeries] = {}
         for name in self._values():
             trace = self._trace()
@@ -2462,7 +2768,9 @@ class CaptureGroupBy:
                 series = value._series
             else:
                 raise Unsupported("a function that does not give a value per row")
-            if any(_may_miss(_dtype(rows, key)) for key in self._keys.values()):
+            if self._dropna and any(
+                _may_miss(_dtype(rows, key)) for key in self._keys.values()
+            ):
                 # rows without a group have no value, whatever the function gives
                 series = _missing_unless(
                     [key.is_not_null() for key in self._keys.values()], series
@@ -2526,9 +2834,7 @@ class CaptureGroupBy:
     @captured
     def cumcount(self) -> Any:
         rows, _ = self._plan()
-        if not self._dropna:
-            raise Unsupported("dropna=False")
-        keys: list[str | Expr] = list(self._keys.values())
+        keys = self._window_keys(rows)
         key = next(iter(self._keys.values()))
         rows_so_far = key.row_number().over(keys) - 1
         return CaptureSeries(self._frame._session, None, rows, rows_so_far)
@@ -2540,10 +2846,19 @@ class CaptureGroupBy:
         return self._run("quantile", _quantile(q, interpolation))
 
     @captured
-    def value_counts(self) -> Any:
+    def value_counts(
+        self,
+        normalize: bool = False,
+        sort: bool = True,
+        ascending: bool = False,
+        dropna: bool = True,
+        bins: None = None,
+    ) -> Any:
         rows, columns = self._plan()
+        if bins is not None:
+            raise Unsupported("bins")
         values = {name: columns[name] for name in self._values()}
-        if not self._sort or not self._as_index or not self._dropna:
+        if not self._sort:
             raise Unsupported("groups in another order")
         if not values or values.keys() & self._keys.keys():
             raise Unsupported("counts of a key")
@@ -2553,26 +2868,49 @@ class CaptureGroupBy:
         ):
             raise Unsupported("a categorical")
         index = RowIndex.of([*self._keys, *values])
-        exprs = [*self._keys.values(), *values.values()]
-        stored = [
-            as_output(expr, name)
-            for expr, name in zip(exprs, index.columns, strict=True)
-        ]
+        stored = dict(
+            zip(index.columns, [*self._keys.values(), *values.values()], strict=True)
+        )
+        names = index.columns[: len(self._keys)]
+        keys = self._split_missing(rows, {name: stored[name] for name in names})
+        counted = {n: expr for n, expr in stored.items() if n not in names}
+        if not dropna:
+            counted = _split_missing(rows, counted)
+        by = {**keys, **counted}
         counts = (
-            rows.reading(exprs)
-            .select(*stored, lit(1).alias("one"))
-            .group_by(*index.columns)
-            .agg(col("one").count().alias("count"))
+            rows.reading(stored.values())
             .select(
-                *map(col, index.columns),
-                col("count").cast(self._size_dtype()).alias("count"),
+                *(as_output(expr, name) for name, expr in by.items()),
+                lit(1).alias("one"),
             )
+            .group_by(*by)
+            .agg(col("one").count().alias("count"))
         )
-        keys = index.columns[: len(self._keys)]
-        counts = counts.sort(*keys, "count", descending=[False] * len(keys) + [True])
-        return CaptureSeries(
-            self._frame._session, "count", Rows(counts, counts, index), col("count")
-        )
+        label = "proportion" if normalize else "count"
+        value = col("count").cast(self._size_dtype())
+        if normalize:
+            value = col("count") / col("count").sum().over(list(keys))
+            value = value.cast(_share_dtype(self._size_dtype()))
+        counts = counts.select(*map(col, by), col("count"), value.alias("out"))
+        order = {
+            **dict.fromkeys(keys, False),
+            **({"count": not ascending} if sort else {}),
+        }
+        counts = counts.sort(*order, descending=list(order.values()))
+        counts = _join_missing(counts, by, rows, stored)
+        session = self._frame._session
+        if self._as_index:
+            return CaptureSeries(
+                session, label, Rows(counts, counts, index), col("out")
+            )
+        labels = {
+            name: col(column)
+            for name, column in zip(index.names, index.columns, strict=True)
+        }
+        if label in labels:
+            raise Unsupported("counts named like a key")
+        out = Rows(counts, counts, RANGE)
+        return CaptureFrame(session, out, {**labels, label: col("out")})
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
