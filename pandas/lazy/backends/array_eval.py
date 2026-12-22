@@ -831,6 +831,35 @@ class ArrayEvaluator:
                 self._dtype_cache[key] = None
         return self._dtype_cache[key]
 
+    def _integers_widened_to_plan(self, node: Call, args: list[object]) -> list[object]:
+        """Narrow NumPy integer columns of an arithmetic call with a scalar
+        operand cast to the planned integer type first: beside a Python int
+        (a whole-column count, n_unique or sum) NumPy keeps the column's
+        width, so ``int32 + n_unique`` wrapped around although planned
+        int64, and ``int32 + sum`` raised when the sum left int32."""
+        if not any(
+            isinstance(a, (int, np.integer)) and not isinstance(a, (bool, np.bool_))
+            for a in args
+        ):
+            return args
+        planned = self._node_dtype(node)
+        if (
+            planned is None
+            or planned.arrow_type is not None
+            or planned.numpy_dtype is None
+            or planned.numpy_dtype.kind not in "iu"
+        ):
+            return args
+        target = planned.numpy_dtype
+        return [
+            a.astype(target)
+            if isinstance(a, np.ndarray)
+            and a.dtype.kind in "iu"
+            and a.dtype.itemsize < target.itemsize
+            else a
+            for a in args
+        ]
+
     def _python_regex(self, node: Call) -> bool:
         """Does eager answer this regex call with Python's ``re`` semantics:
         is its column a ``str`` / ``string[pyarrow]`` one (Arrow data that
@@ -1112,6 +1141,8 @@ class ArrayEvaluator:
             if result is not None:
                 return result
         args = [self.evaluate(arg) for arg in node.args]
+        if func in _ARITHMETIC:
+            args = self._integers_widened_to_plan(node, args)
         if func in ("add", "subtract"):
             _reject_number_with_temporal(node, args)
         reason = self._computed_by_pandas(node, args)

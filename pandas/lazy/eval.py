@@ -31,8 +31,15 @@ from pandas.lazy.ir import (
     FieldRef,
     Literal,
 )
-from pandas.lazy.type_inference import TEXT_TRUTH_MESSAGE, operand_kind
-from pandas.lazy.types import LazyDtype
+from pandas.lazy.type_inference import (
+    TEXT_TRUTH_MESSAGE,
+    infer_expr_dtype,
+    operand_kind,
+)
+from pandas.lazy.types import (
+    LazyDtype,
+    Schema,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -234,6 +241,7 @@ class Evaluator:
             The DataFrame to evaluate expressions against.
         """
         self._df = df
+        self._schema: Schema | None = None
 
     def evaluate(self, node: IRNode) -> Series | Any:
         """
@@ -278,6 +286,8 @@ class Evaluator:
     def _evaluate_call(self, node: Call) -> Any:
         """Evaluate a Call node."""
         args = [self.evaluate(arg) for arg in node.args]
+        if node.function in _WIDENED_ARITHMETIC:
+            args = self._integers_widened_to_plan(node, args)
         rule = _CALLS.get(node.function)
         if rule is None:
             raise NotImplementedError(f"Function not implemented: {node.function}")
@@ -289,6 +299,35 @@ class Evaluator:
             if target and getattr(result, "dtype", None) == np.float64:
                 return result.astype(target)
         return result
+
+    def _integers_widened_to_plan(self, node: Call, args: list[object]) -> list[object]:
+        """NumPy integer columns narrower than the planned integer type cast
+        to it when the other operand is a scalar integer (a whole-column
+        count, n_unique or sum): pandas keeps the column's width beside a
+        Python int, wrapping around (``int32 + n_unique``) or raising
+        (``int32 + sum`` past int32). The physical engine does the same
+        (``ArrayEvaluator._integers_widened_to_plan``)."""
+        if not any(
+            isinstance(a, (int, np.integer)) and not isinstance(a, (bool, np.bool_))
+            for a in args
+        ):
+            return args
+        widths = [_numpy_int_width(a) for a in args]
+        if not any(widths):
+            return args
+        if self._schema is None:
+            self._schema = Schema.from_dataframe(self._df)
+        try:
+            planned = infer_expr_dtype(node, self._schema)
+        except (KeyError, TypeError, ValueError):
+            return args
+        target = planned.numpy_dtype
+        if planned.arrow_type is not None or target is None or target.kind not in "iu":
+            return args
+        return [
+            cast("Series", a).astype(target) if 0 < width < target.itemsize else a
+            for a, width in zip(args, widths, strict=True)
+        ]
 
     def _evaluate_case_when(self, node: Call) -> pd.Series:
         """Evaluate a case_when (when/then/otherwise) expression."""
@@ -1055,6 +1094,20 @@ def _call_rolling_rank(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
 def _call_rolling_quantile(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return _rolling(node, args).quantile(node.kwargs["quantile"])
 
+
+def _numpy_int_width(value: object) -> int:
+    """The bytes of a NumPy integer column's values, 0 for anything else."""
+    dtype = getattr(value, "dtype", None)
+    if isinstance(dtype, np.dtype) and dtype.kind in "iu":
+        return dtype.itemsize
+    return 0
+
+
+# Arithmetic whose narrow integer columns are widened to the planned type
+# beside a scalar integer (``Evaluator._integers_widened_to_plan``).
+_WIDENED_ARITHMETIC = frozenset(
+    {"add", "subtract", "multiply", "floor_divide", "modulo", "power"}
+)
 
 # How the pandas evaluator computes each function: ``rule(evaluator, node,
 # args)`` with ``args`` the evaluated arguments.
