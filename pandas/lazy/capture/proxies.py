@@ -1193,12 +1193,8 @@ def _ranks(
     ascending: object,
     na_option: object,
     pct: object,
-    stored: Callable[[Expr], object],
 ) -> Expr:
-    """``Series.rank`` out of the engine's two ranks, the smallest and the dense.
-
-    ``stored``: the pandas type of an expression.
-    """
+    """``Series.rank`` of ``value`` within the rows of equal ``keys``."""
     if (
         method not in ("average", "min", "max", "dense")
         or na_option != "keep"
@@ -1206,26 +1202,10 @@ def _ranks(
         or not isinstance(pct, bool)
     ):
         raise Unsupported("a rank by order of appearance, or of missing values")
-    if method == "dense":
-        rank = _over(value.dense_rank(), keys)
-        total = _over(rank.max(), keys)
-        if not ascending:
-            rank = total + 1 - rank
-    else:
-        rank = _over(value.rank(), keys)
-        total = _over(value.count(), keys)
-        ties = value.count().over([*keys, value])
-        if not ascending:
-            rank = total + 2 - rank - ties
-        if method == "average":
-            rank = rank + (ties - 1) / 2
-        elif method == "max":
-            rank = rank + ties - 1
-    if pct:
-        return rank / total
-    if method == "average" or (ascending and method != "max"):
+    rank = _over(value.rank(str(method), descending=not ascending), keys)
+    if not pct:
         return rank
-    return rank.cast(stored(_over(value.rank(), keys)))
+    return rank / _over(rank.max() if method == "dense" else value.count(), keys)
 
 
 class CaptureSeries(_Proxy):
@@ -1546,15 +1526,7 @@ class CaptureSeries(_Proxy):
     ) -> Any:
         rows, value = self._plan()
         _refuse_unranked(_dtype(rows, value))
-        ranks = _ranks(
-            value,
-            [],
-            method,
-            ascending,
-            na_option,
-            pct,
-            lambda e: _dtype(rows, e).to_pandas_dtype(),
-        )
+        ranks = _ranks(value, [], method, ascending, na_option, pct)
         return self._with(ranks, self.name)
 
     # --- to one value, or to other rows ---
@@ -2095,19 +2067,9 @@ class CaptureGroupBy:
         na_option: str = "keep",
         pct: bool = False,
     ) -> Any:
-        rows, _ = self._plan()
-
         def window(dtype: LazyDtype, expr: Expr, keys: list[str | Expr]) -> Expr:
             _refuse_unranked(dtype)
-            return _ranks(
-                expr,
-                keys,
-                method,
-                ascending,
-                na_option,
-                pct,
-                lambda e: _dtype(rows, e).to_pandas_dtype(),
-            )
+            return _ranks(expr, keys, method, ascending, na_option, pct)
 
         return self._windows(window)
 

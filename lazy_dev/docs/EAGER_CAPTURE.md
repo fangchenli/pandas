@@ -160,25 +160,21 @@ names in `transform`, `quantile` of one value, and `value_counts`. On a column:
 `rank` and `quantile`. On a frame: `join` with a table's one-level index, by a
 column (`on=`) or by the labels.
 
-The engine has the smallest and the dense rank. The others come from those and
-the number of equal values, counted in a second window.
-
 2M rows, 100,000 groups, best of 3 (one call, so nothing to fuse):
 
 | Call | Eager | Captured |
 |---|---:|---:|
-| `groupby(k)[v].rank()` | 607 ms | 1,206 ms |
-| `groupby(k)[v].rank("min")` | 613 ms | 938 ms |
-| `groupby(k)[v].cumsum()` | 81 ms | 93 ms |
-| `groupby(k)[v].shift()` | 72 ms | 91 ms |
-| `groupby(k)[v].quantile(0.9)` | 124 ms | 126 ms |
-| `groupby(g)[w].value_counts()`, 50,000 pairs | 108 ms | 71 ms |
-| `join(dim, on=k)` | 45 ms | 65 ms |
-| filter, `join(dim, on=k)`, `groupby(g)[p].sum()` | 66 ms | 37 ms |
+| `groupby(k)[v].rank()` | 855 ms | 549 ms |
+| `groupby(k)[v].rank("min")` | 809 ms | 564 ms |
+| `groupby(k)[v].cumsum()` | 71 ms | 95 ms |
+| `groupby(k)[v].shift()` | 98 ms | 123 ms |
+| `groupby(k)[v].quantile(0.9)` | 101 ms | 113 ms |
+| `groupby(g)[w].value_counts()`, 50,000 pairs | 105 ms | 71 ms |
+| `join(dim, on=k)` | 36 ms | 77 ms |
+| filter, `join(dim, on=k)`, `groupby(g)[p].sum()` | 63 ms | 40 ms |
 
-These calls alone gain nothing from a plan. They are planned so that what comes
-before and after them stays one plan. A grouped **rank is slower than eager**
-until the engine's grouped rank improves (asked for).
+Apart from rank and the counts, these calls alone gain nothing from a plan. They
+are planned so that what comes before and after them stays one plan.
 
 Two eager answers are not copied: `value_counts` per group orders equal counts
 by an unstable sort (capture: by order of appearance), and an inner join names
