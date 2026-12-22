@@ -9,6 +9,7 @@ from typing import (
     Any,
     Literal,
     TypeAlias,
+    cast,
 )
 
 import numpy as np
@@ -414,6 +415,107 @@ def _coded_rows(
     return table[got[0].codes[idx]]
 
 
+def _opening_range_rows(
+    arrays: ArrayDict,
+    parts: list[IRNode],
+    order: list[int],
+    costs: list[int],
+    coded: Callable[[IRNode], bool],
+    schema: Schema | None,
+) -> tuple[np.ndarray | None, list[int]]:
+    """The row positions a sparse range (``parts[order[0]]``) keeps, and
+    the tests left to run on them; ``(None, order)`` when the range is not
+    sparse.
+
+    A sparse range opens in row positions: the tests after it then read
+    only its rows (q12: a year of receipt dates, 15% of lineitem, then one
+    byte per row for the ship mode and two date comparisons on the 4%
+    left). A coded string test is read in the same pass: one more byte a
+    row."""
+    with_code = next((i for i in order[1:] if costs[i] == 0 and coded(parts[i])), None)
+    table = code_column = None
+    if with_code is not None:
+        got = ArrayEvaluator(
+            arrays, preferred_backend="auto", schema=schema
+        )._coded_test(parts[with_code])
+        if got is not None:
+            table = selection_table(got[1], got[0])
+            code_column = got[0].codes
+        if table is None:
+            with_code = code_column = None
+    idx = range_rows(arrays, parts[order[0]], _CONJUNCT_ROWS_BELOW, code_column, table)
+    if idx is None:
+        return None, order
+    return idx, [i for i in order[1:] if i != with_code]
+
+
+def _cheap_tests_together(
+    arrays: ArrayDict,
+    parts: list[IRNode],
+    order: list[int],
+    costs: list[int],
+    schema: Schema | None,
+) -> tuple[np.ndarray | None, np.ndarray | None, list[int]]:
+    """``(mask, rows, tests left)`` after the cheap tests of plain NumPy
+    columns run together, slice by slice
+    (``ArrayEvaluator._chunked_predicate``); the rest then reads the rows
+    they keep (``rows`` when those are few). ``(None, None, order)`` when
+    fewer than two such tests apply."""
+    evaluator = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
+    together = [
+        i
+        for i in order
+        if costs[i] == 0 and evaluator._predicate_tree(parts[i]) is not None
+    ]
+    if len(together) < 2:
+        return None, None, order
+    joined = parts[together[0]]
+    for i in together[1:]:
+        joined = Call("and_", (joined, parts[i]))
+    assert isinstance(joined, Call)
+    mask = evaluator._chunked_predicate(joined)
+    if mask is None:
+        return None, None, order
+    order = [i for i in order if i not in together]
+    idx = None
+    n = len(mask)
+    if order and np.count_nonzero(mask) < _CONJUNCT_SPARSE_BELOW * n:
+        idx = nonzero_rows(mask)
+    return mask, idx, order
+
+
+def _conjunct_mask(
+    arrays: ArrayDict, part: IRNode, schema: Schema | None, n: int
+) -> np.ndarray:
+    """One conjunct's mask over every row: a range, a coded string test,
+    else the evaluator."""
+    m = range_mask(arrays, part)
+    if m is None:
+        m = _coded_mask(arrays, part, schema)
+    if m is None:
+        value = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
+        m = selection_mask(value.evaluate(part), n)
+    return m
+
+
+def _conjunct_rows(
+    arrays: ArrayDict, part: IRNode, schema: Schema | None, idx: np.ndarray
+) -> np.ndarray:
+    """The positions of ``idx`` whose rows pass one conjunct, testing only
+    those rows."""
+    kept = compare_keep_rows(arrays, part, idx)
+    if kept is not None:
+        return kept
+    keep = _coded_rows(arrays, part, schema, idx)
+    if keep is None:
+        cols: set[str] = set()
+        collect_columns(part, cols)
+        sub = _gather_columns({c: arrays[c] for c in cols if c in arrays}, idx)
+        value = ArrayEvaluator(sub, preferred_backend="auto", schema=schema)
+        keep = selection_mask(value.evaluate(part), len(idx))
+    return idx[keep]
+
+
 def _conjunctive_mask(
     arrays: ArrayDict,
     ir: IRNode,
@@ -484,50 +586,9 @@ def _conjunctive_mask(
     mask: np.ndarray | None = initial
     idx: np.ndarray | None = None  # kept rows, once gathered
     if mask is None and is_range[order[0]]:
-        # A sparse range opens in row positions: the tests after it then
-        # read only its rows (q12: a year of receipt dates, 15% of
-        # lineitem, then one byte per row for the ship mode and two date
-        # comparisons on the 4% left).
-        # A coded string test is read in the same pass: one more byte a row.
-        with_code = next(
-            (i for i in order[1:] if costs[i] == 0 and coded(parts[i])), None
-        )
-        table = code_column = None
-        if with_code is not None:
-            got = ArrayEvaluator(
-                arrays, preferred_backend="auto", schema=schema
-            )._coded_test(parts[with_code])
-            if got is not None:
-                table = selection_table(got[1], got[0])
-                code_column = got[0].codes
-            if table is None:
-                with_code = code_column = None
-        idx = range_rows(
-            arrays, parts[order[0]], _CONJUNCT_ROWS_BELOW, code_column, table
-        )
-        if idx is not None:
-            order = [i for i in order[1:] if i != with_code]
+        idx, order = _opening_range_rows(arrays, parts, order, costs, coded, schema)
     if idx is None and mask is None:
-        # the cheap tests of plain NumPy columns together, slice by slice
-        # (``ArrayEvaluator._chunked_predicate``); the rest then reads the
-        # rows they keep
-        evaluator = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
-        together = [
-            i
-            for i in order
-            if costs[i] == 0 and evaluator._predicate_tree(parts[i]) is not None
-        ]
-        if len(together) >= 2:
-            joined = parts[together[0]]
-            for i in together[1:]:
-                joined = Call("and_", (joined, parts[i]))
-            assert isinstance(joined, Call)
-            found = evaluator._chunked_predicate(joined)
-            if found is not None:
-                mask = found
-                order = [i for i in order if i not in together]
-                if order and np.count_nonzero(mask) < _CONJUNCT_SPARSE_BELOW * n:
-                    idx = nonzero_rows(mask)
+        mask, idx, order = _cheap_tests_together(arrays, parts, order, costs, schema)
     for i in order:
         part = parts[i]
         if idx is None and mask is not None and costs[i] == 2:
@@ -547,28 +608,12 @@ def _conjunctive_mask(
             if np.count_nonzero(mask) < _CONJUNCT_GATHER_COLUMNS_BELOW * n:
                 idx = nonzero_rows(mask)
         if idx is None:
-            m = range_mask(arrays, part)
-            if m is None:
-                m = _coded_mask(arrays, part, schema)
-            if m is None:
-                value = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
-                m = selection_mask(value.evaluate(part), n)
+            m = _conjunct_mask(arrays, part, schema, n)
             mask = m if mask is None else (mask & m)
             continue
         if not len(idx):
             break
-        kept = compare_keep_rows(arrays, part, idx)
-        if kept is not None:
-            idx = kept
-            continue
-        keep = _coded_rows(arrays, part, schema, idx)
-        if keep is None:
-            cols: set[str] = set()
-            collect_columns(part, cols)
-            sub = _gather_columns({c: arrays[c] for c in cols if c in arrays}, idx)
-            value = ArrayEvaluator(sub, preferred_backend="auto", schema=schema)
-            keep = selection_mask(value.evaluate(part), len(idx))
-        idx = idx[keep]
+        idx = _conjunct_rows(arrays, part, schema, idx)
     if idx is None:
         return mask
     if rows_ok:
@@ -576,6 +621,52 @@ def _conjunctive_mask(
     out = np.zeros(n, dtype=bool)
     out[idx] = True
     return out
+
+
+def _merged_fused_parts(
+    parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]], kinds: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(out, counts, first)`` of the whole input from the fused kernel's
+    per-range results (in row order), merged into the first's arrays."""
+    out, counts, first = parts[0]
+    for po, pc_, pf in parts[1:]:
+        counts += pc_
+        # parts are in row order: a later part only supplies the
+        # groups no earlier one has seen
+        first = np.where(first < 0, pf, first)
+        for k, kind in enumerate(kinds):
+            if kind in (0, 1, 5, 6):
+                out[k] += po[k]
+            elif kind == 3:
+                out[k] = np.fmin(out[k], po[k])
+            elif kind == 4:
+                out[k] = np.fmax(out[k], po[k])
+    for k, kind in enumerate(kinds):
+        if kind == 2:
+            out[k] = counts.astype(np.float64)
+    return out, counts, first
+
+
+def _decoded_group_keys(
+    group_cols: list[str],
+    ids: np.ndarray,
+    cards: list[int],
+    key_decode: list[tuple[object, ...]],
+) -> ArrayDict:
+    """The key columns of the groups numbered ``ids`` (mixed-radix over
+    the keys' cardinalities ``cards``, the last key fastest)."""
+    built: ArrayDict = {}
+    rem = ids.copy()
+    for j in range(len(group_cols) - 1, -1, -1):
+        cj = rem % cards[j]
+        rem = rem // cards[j]
+        how, decode = key_decode[j][:2]
+        if how == "int":
+            built[group_cols[j]] = cj + cast("int", decode)
+        else:
+            byte_values = cast("np.ndarray", decode)[cj]
+            built[group_cols[j]] = np.array([chr(b) for b in byte_values], dtype=object)
+    return built
 
 
 @dataclass
@@ -1252,24 +1343,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
                 (i * n // n_workers, (i + 1) * n // n_workers) for i in range(n_workers)
             ]
             parts = list(groupby_pool().map(run, bounds))
-            out = parts[0][0]
-            counts = parts[0][1]
-            first = parts[0][2]
-            for po, pc_, pf in parts[1:]:
-                counts += pc_
-                # parts are in row order: a later part only supplies the
-                # groups no earlier one has seen
-                first = np.where(first < 0, pf, first)
-                for k, kind in enumerate(kinds_arr):
-                    if kind in (0, 1, 5, 6):
-                        out[k] += po[k]
-                    elif kind == 3:
-                        out[k] = np.fmin(out[k], po[k])
-                    elif kind == 4:
-                        out[k] = np.fmax(out[k], po[k])
-            for k, kind in enumerate(kinds_arr):
-                if kind == 2:
-                    out[k] = counts.astype(np.float64)
+            out, counts, first = _merged_fused_parts(parts, kinds_arr)
 
         idx = np.flatnonzero(counts > 0)
         if len(idx) == 0:
@@ -1282,34 +1356,16 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             # among a group's kept rows, which the exact path handles
             if kind in _SUM_KINDS and np.isnan(out[k][idx]).any():
                 return self.fallback.execute(context)
-        built: ArrayDict = {}
-        rem = idx.copy()
-        for j in range(len(spec.group_cols) - 1, -1, -1):
-            cj = rem % cards[j]
-            rem = rem // cards[j]
-            dec = key_decode[j]
-            if dec[0] == "int":
-                built[spec.group_cols[j]] = cj + dec[1]
-            else:
-                built[spec.group_cols[j]] = np.array(
-                    [chr(b) for b in dec[1][cj]], dtype=object
-                )
-        slots = {}
+        built = _decoded_group_keys(spec.group_cols, idx, cards, key_decode)
         for k, (oname, kind, _a, _b, _c) in enumerate(spec.aggs):
-            slots[oname] = (out[k][idx], kind)
-        for oname, kind, _a, _b, _c in spec.aggs:
             if oname in spec.mean_outs or oname.startswith("__fused_"):
                 continue
-            vals, knd = slots[oname]
-            built[oname] = vals.astype(np.int64) if knd == 2 else vals
+            vals = out[k][idx]
+            built[oname] = vals.astype(np.int64) if kind == 2 else vals
         for oname, (s_slot, c_slot) in spec.mean_outs.items():
             cnt = out[c_slot][idx]
             built[oname] = np.where(cnt > 0, out[s_slot][idx] / cnt, np.nan)
-        result: ArrayDict = {}
-        for name in self.schema.names:
-            if name in built:
-                result[name] = built[name]
-        return result
+        return {name: built[name] for name in self.schema.names if name in built}
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         arrays = self.scan.execute(context)
