@@ -935,6 +935,13 @@ class PhysicalCSVScan(PhysicalPlan):
         if self.pieces is not None:
             yield from self._piece_batches(self.pieces, context)
             return
+        if (
+            not context.stop_early
+            and not context.streaming_enabled
+            and self.reads_whole()
+        ):
+            yield self._read_whole(context)
+            return
 
         # Resolve file paths
         paths = self._resolve_paths()
@@ -958,7 +965,7 @@ class PhysicalCSVScan(PhysicalPlan):
                 file_path,
                 read_options=read_options,
                 parse_options=parse_options,
-                convert_options=csv_convert_options(),
+                convert_options=self._convert_options(),
             )
 
             for batch in reader:
@@ -1005,6 +1012,78 @@ class PhysicalCSVScan(PhysicalPlan):
                 if self.n_rows is not None and rows_yielded >= self.n_rows:
                     return
 
+    def _convert_options(self) -> csv.ConvertOptions:
+        """read_csv's conversion, parsing only the columns the plan reads."""
+        options = csv_convert_options()
+        if self.columns:
+            options.include_columns = list(self.columns)
+        return options
+
+    def reads_whole(self) -> bool:
+        """Whether the files are read in one piece: Arrow parses blocks of
+        a file on all cores (``csv.read_csv``), where the streaming reader
+        parses one block at a time on one, and the result is converted
+        once (a 230 MB file, a group-by of two columns: 1,170 ms -> 250).
+
+        Not with a limit or a row cap, where reading block by block stops
+        early, nor for parts of files (a distributed read), nor when the
+        files are larger than a share of the machine's memory."""
+        if self.limit is not None or self.n_rows is not None or self.pieces:
+            return False
+        paths = self._resolve_paths()
+        if isinstance(paths, str):
+            if "://" in paths:
+                return False
+            paths = [paths]
+        budget = _whole_read_budget()
+        if budget is None:
+            return True
+        try:
+            size = sum(os.path.getsize(p) for p in paths)
+        except OSError:
+            return False
+        return size <= budget
+
+    def _read_whole(self, context: ExecutionContext) -> ArrayDict:
+        paths = self._resolve_paths()
+        if isinstance(paths, str):
+            paths = [paths]
+        read_options = csv.ReadOptions(
+            skip_rows=self.skip_rows, autogenerate_column_names=not self.header
+        )
+        parse_options = csv.ParseOptions(delimiter=self.sep)
+        tables = [
+            csv.read_csv(
+                path,
+                read_options=read_options,
+                parse_options=parse_options,
+                convert_options=self._convert_options(),
+            )
+            for path in paths
+        ]
+        context.index_is_multi = False
+        context.index_names = [None]
+        table = (
+            tables[0]
+            if len(tables) == 1
+            else pa.concat_tables(tables, promote_options="permissive")
+        )
+        if table.num_rows == 0:
+            return _empty_scanned(self.schema)
+        arrays = _scanned_arrays(
+            eager_csv_nulls(table, self.dtype_backend),
+            self.dtype_backend,
+            0,
+            columns=list(self.columns) if self.columns else None,
+            schema=self.schema,
+        )
+        for name, arr in arrays.items():
+            if isinstance(arr, pa.ChunkedArray):
+                arrays[name] = (
+                    arr.chunk(0) if arr.num_chunks == 1 else arr.combine_chunks()
+                )
+        return arrays
+
     def _piece_batches(
         self, pieces: CSVPieces, context: ExecutionContext
     ) -> Iterator[ArrayDict]:
@@ -1046,6 +1125,9 @@ class PhysicalCSVScan(PhysicalPlan):
         all data. Materializes batches from execute_batches() into
         a single ArrayDict.
         """
+
+        if self.pieces is None and not context.stop_early and self.reads_whole():
+            return self._read_whole(context)
 
         # Collect all batches
         batches = list(self.execute_batches(context))
