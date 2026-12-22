@@ -429,7 +429,8 @@ def test_nothing_below_imports_the_distributed_planner():
     importers = set()
     for path in root.rglob("*.py"):
         name = str(path.relative_to(root))
-        if name.startswith("distributed/"):
+        # captured code calls the engine from above, like a user
+        if name.startswith(("distributed/", "capture/")):
             continue
         for node in ast.walk(ast.parse(path.read_text())):
             modules = []

@@ -12,18 +12,27 @@ from typing import (
 
 import pandas as pd
 
+from pandas.lazy.capture.files import read_parquet
 from pandas.lazy.capture.proxies import (
     CapturedClass,
     CaptureFrame,
+    _check_stored,
     call_eager,
     unwrap,
     wrap,
 )
 from pandas.lazy.capture.concat import stack_rows
-from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.rows import (
+    Rows,
+    Unsupported,
+    _without_rows,
+)
+from pandas.lazy.expr import col
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from pandas.lazy.distributed.run import Workers
 
 
 class Capture:
@@ -37,6 +46,14 @@ class Capture:
     Values, row order and the index are eager's. Types follow the lazy rules
     where eager's depend on the data, and a sort keeps tied rows in order.
 
+    Parameters
+    ----------
+    workers : LocalWorkers or RayWorkers, optional
+        What queries over files read with ``Capture().pandas.read_parquet``
+        run on (see ``pandas.lazy.distributed``). By default they run in this
+        process, as everything else does. A query that the workers cannot run
+        does too, and :meth:`report` tells why.
+
     Examples
     --------
     >>> from pandas.lazy.capture import Capture
@@ -49,7 +66,8 @@ class Capture:
     Name: v, dtype: int64
     """
 
-    def __init__(self) -> None:
+    def __init__(self, workers: Workers | None = None) -> None:
+        self.workers = workers
         self.events: Counter[tuple[str, str, str]] = Counter()
 
     def _record(self, kind: str, what: str, why: str) -> None:
@@ -112,6 +130,30 @@ class _CapturedModule:
 
 class CapturedPandas(_CapturedModule):
     """The pandas namespace, taking and returning captured frames."""
+
+    def read_parquet(self, path: Any, *args: Any, **kwargs: Any) -> Any:
+        """A frame that reads the file when a result is needed."""
+        session = self._session
+        try:
+            if args or not kwargs.keys() <= {"columns"}:
+                raise Unsupported("arguments")
+
+            def refused(why: str) -> None:
+                session._record("local", "query over a file", why)
+
+            columns = kwargs.get("columns")
+            rows = read_parquet(path, columns, session.workers, refused)
+            _check_stored(_without_rows(rows._plan).df)
+            return CaptureFrame(
+                session,
+                Rows.unlabelled(rows),
+                {name: col(name) for name in rows.columns},
+            )
+        except Exception as err:
+            # an error of the call itself is eager's to raise
+            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+            session._record("fallback", "read_parquet", why)
+            return wrap(session, pd.read_parquet(path, *args, **kwargs))
 
     def merge(self, left: Any, right: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(left, pd.DataFrame):
