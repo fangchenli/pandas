@@ -371,3 +371,26 @@ def test_whole_column_aggregates_side_by_side():
         col("s").count().alias("cs"),
     )
     tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
+
+
+@pytest.mark.parametrize(
+    "dtype", ["str", "string[pyarrow]", pd.ArrowDtype(pa.large_string())]
+)
+@pytest.mark.parametrize("kind", ["few", "unique", "missing"])
+def test_n_unique_of_a_large_text_column(monkeypatch, dtype, kind):
+    # from _TEXT_DISTINCT_MIN_ROWS rows a text n_unique counts the group-by's
+    # key codes (Arrow's count_distinct was slow on nearly unique text)
+    import pandas.lazy.physical.groupby as G
+
+    monkeypatch.setattr(G, "_TEXT_DISTINCT_MIN_ROWS", 10)
+    n = 500
+    values = {
+        "few": [None if i % 9 == 0 else "ab"[i % 2] * (i % 3) for i in range(n)],
+        "unique": [f"v{i}" for i in range(n)],
+        "missing": [None] * n,
+    }[kind]
+    df = pd.DataFrame({"s": pd.array(values, dtype=dtype)})
+    q = df.lazy().agg(col("s").n_unique().alias("n"))
+    got = q.collect(use_physical_planner=True)
+    tm.assert_frame_equal(got, q.collect())
+    assert got["n"].iloc[0] == df["s"].nunique()

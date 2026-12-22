@@ -126,6 +126,8 @@ _PARALLEL_GROUPBY_BUCKETS = 16
 _PARALLEL_GROUPBY_MIN_ROWS = 300_000
 # rows from which the whole-column aggregates of several columns run side by side
 _GLOBAL_AGGREGATES_PARALLEL_ROWS = 100_000
+# rows from which a whole-column n_unique of text uses the group-by's key codes
+_TEXT_DISTINCT_MIN_ROWS = 100_000
 # Minimum sampled distinct-key ratio to go parallel: few groups => Arrow's
 # single group_by is already fast and partitioning is pure overhead.
 _PARALLEL_GROUPBY_MIN_RATIO = 0.15
@@ -3448,6 +3450,18 @@ class PhysicalHashAggregate(PhysicalPlan):
             # NaN-skip helper expects ``arr.type``).
             arr_backend = get_array_backend(arr)
 
+            if (
+                agg_func in _CODED_DISTINCT_AGGS
+                and isinstance(arr, (pa.Array, pa.ChunkedArray))
+                and _is_text(arr)
+                and len(arr) >= _TEXT_DISTINCT_MIN_ROWS
+            ):
+                # the group-by's text key codes (parallel hashing) count the
+                # distinct values; Arrow's count_distinct of a nearly unique
+                # column is slow (300K dates as text: 73 ms, these 12)
+                coded = _first_appearance_key_codes(arr, False)
+                if coded is not None:
+                    return self._one_arrow_row(output_name, coded[1])
             kernel_name = agg_func  # e.g., "sum", "mean", "min", "max"
             try:
                 value = dispatch_kernel(kernel_name, arr_backend, arr, **given)
