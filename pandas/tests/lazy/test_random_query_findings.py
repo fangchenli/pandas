@@ -157,3 +157,72 @@ class TestWhenThenTypes:
             )
         )
         assert out["s"].isna().tolist() == [False, False, True]
+
+
+class TestCaptureRequests:
+    """Speed asks from eager capture, checked for the same answers."""
+
+    @pytest.mark.parametrize("wide", [False, True])
+    def test_distinct_on_several_keys(self, wide):
+        rng = np.random.default_rng(0)
+        n = 3000
+        i = rng.integers(0, 300, n)
+        if wide:
+            # codes of the folded key overflow and are coded again
+            i = i * (2**40) + rng.integers(0, 2, n)
+        df = pd.DataFrame(
+            {
+                "i": i,
+                "g": i % 7,
+                "s": pd.Series(rng.choice(["a", "b", None], n), dtype="str"),
+                "f": rng.choice([0.0, -0.0, np.nan, 1.5], n),
+                "c": pd.Categorical(rng.choice(["x", "y"], n)),
+            }
+        )
+        for query in (
+            df.lazy().distinct("i", "g"),
+            df.lazy().select("i", "s").distinct(),
+            df.lazy().select("s", "f", "c").distinct(),
+            df.lazy().distinct(),
+        ):
+            _all_modes(query)
+
+    @pytest.mark.parametrize("keys", [["c"], ["c", "k"], ["d", "c"], ["k", "d"]])
+    def test_group_by_categorical_key(self, keys):
+        rng = np.random.default_rng(1)
+        n = 2000
+        df = pd.DataFrame(
+            {
+                "c": pd.Categorical(
+                    rng.choice(["z", "a", None, "m"], n),
+                    categories=["z", "a", "m", "q"],
+                ),
+                "d": pd.Categorical(rng.choice(["u", "v"], n)),
+                "k": rng.integers(0, 3, n),
+                "f": rng.standard_normal(n),
+                "i": rng.integers(0, 9, n),
+            }
+        )
+        out = _all_modes(
+            df.lazy()
+            .group_by(*keys)
+            .agg(
+                col("f").sum().alias("t"),
+                col("i").min().alias("m"),
+                col("f").first().alias("fi"),
+            )
+        )
+        if "c" in keys:
+            assert out["c"].dtype == df["c"].dtype
+
+
+def test_concat_of_parts_with_no_chunks_keeps_their_type():
+    # found by the distributed random test: a partition with no rows
+    from pandas.lazy.backends.convert import concat_parts
+
+    part = pa.chunked_array([], type=pa.large_string())
+    assert concat_parts([part, part]).type == pa.large_string()
+    one = pa.chunked_array([pa.array([1], pa.int64())])
+    assert concat_parts([pa.chunked_array([], type=pa.int64()), one]).type == (
+        pa.int64()
+    )
