@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.asof import AsofSpec
     from pandas.lazy.backends.rolling_time import TimeRollingSpec
     from pandas.lazy.optimize.cardinality import ColumnStats
+    from pandas.lazy.csv_pieces import CSVPieces
     from pandas.lazy.parquet_pieces import ParquetPieces
 
 
@@ -661,6 +662,8 @@ class CSVSource(LogicalPlan):
     n_rows: int | None = None
     # Storage of the scanned columns, as read_csv's ``dtype_backend``.
     dtype_backend: str | None = None
+    # The parts of the files to read; None reads all of ``path``.
+    pieces: CSVPieces | None = None
 
     # Cached schema from CSV header/inference
     _csv_schema: Schema | None = None
@@ -683,6 +686,15 @@ class CSVSource(LogicalPlan):
         if self.columns is not None:
             return Schema({c: schema[c] for c in self.columns if c in schema})
         return schema
+
+    def part(self, pieces: CSVPieces) -> CSVSource:
+        """This source restricted to some parts of its files, with the types
+        that ``pieces`` knows."""
+        arrow_schema = eager_csv_nulls(pieces.first, self.dtype_backend)
+        schema = _eager_scan_schema(
+            arrow_schema, self.dtype_backend, pieces.null_columns
+        )
+        return replace(self, pieces=pieces, _csv_schema=schema)
 
     def _read_csv_schema(self) -> Schema:
         """Read schema from CSV file by scanning first rows."""

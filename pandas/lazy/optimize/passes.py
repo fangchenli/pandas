@@ -505,6 +505,8 @@ class PredicatePushdown(PlanVisitor):
                 skip_rows=input_plan.skip_rows,
                 n_rows=input_plan.n_rows,
                 dtype_backend=input_plan.dtype_backend,
+                pieces=input_plan.pieces,
+                _csv_schema=input_plan._csv_schema,
             )
 
         if isinstance(input_plan, Concat):
@@ -811,6 +813,8 @@ class ProjectionPruning(PlanVisitor):
                     skip_rows=plan.skip_rows,
                     n_rows=plan.n_rows,
                     dtype_backend=plan.dtype_backend,
+                    pieces=plan.pieces,
+                    _csv_schema=plan._csv_schema,
                 )
             return plan
 

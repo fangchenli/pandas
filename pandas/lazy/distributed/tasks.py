@@ -56,6 +56,7 @@ from pandas.lazy.distributed.positions import (
     first_position,
     position_names,
 )
+from pandas.lazy.distributed.properties import plain_columns
 from pandas.lazy.distributed.summary import (
     Received,
     summary_of,
@@ -69,10 +70,12 @@ from pandas.lazy.plan import (
     Project,
     ResetIndex,
     SetIndex,
+    Sort,
 )
 
 if TYPE_CHECKING:
     from pandas import DataFrame
+    from pandas.lazy.csv_pieces import CSVPieces
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.parquet_pieces import ParquetPieces
     from pandas.lazy.plan import LogicalPlan
@@ -81,6 +84,9 @@ if TYPE_CHECKING:
     Report: TypeAlias = dict[str, DataFrame]
     # what tasks leave for each other
     Value: TypeAlias = "Stored | Cut | Received | np.ndarray"
+
+
+_SORT_KEY = "__sort_key__"
 
 
 @dataclass(frozen=True)
@@ -155,6 +161,7 @@ class Tasks:
         self._by_number = {stage.number: stage for stage in plan.stages}
         self._numbers = {id(e): i for i, e in enumerate(plan.exchanges)}
         self._pieces: dict[str, list[ParquetPieces]] = {}
+        self._csv_pieces: dict[CSVPieces, list[CSVPieces]] = {}
         # by stage, rows that every partition gets, for the next one here
         self._everywhere: dict[int, Stored] = {}
         # the exchange that a stage stored its rows for; only the coordinator
@@ -164,6 +171,7 @@ class Tasks:
         self._ready: set[int] = set()
         if before is not None:
             self._pieces, self._everywhere = before._pieces, before._everywhere
+            self._csv_pieces = before._csv_pieces
             self._cut_for = before._cut_for
 
     def partitions(self, stage: Stage) -> range:
@@ -347,9 +355,17 @@ class Tasks:
         if exchange.keys == (ROW_POSITION,):
             sent = _numbered(sent, partition)
             return {"sample": sample(sent.frame, list(sent.positions))}
-        if exchange.keys[0] not in sent.frame.columns:
-            raise NotImplementedError("a range of a computed key")
-        return {"sample": sample(sent.frame, [exchange.keys[0]])}
+        return {"sample": sample(self._sort_key(exchange, sent), [_SORT_KEY])}
+
+    def _sort_key(self, exchange: Exchange, sent: Stored) -> DataFrame:
+        """The values that decide which range a row is in: those of the first
+        key of the sort, which may be an expression."""
+        node = self._reader(exchange).node
+        assert isinstance(node, Sort)
+        for column, _ in plain_columns(node.by[:1]):
+            return pd.DataFrame({_SORT_KEY: sent.frame[column]}, copy=False)
+        key = node.by[0].alias(_SORT_KEY)
+        return self._run(Project(DataFrameSource(sent.frame), (key,)))
 
     def decide(self, number: int, reports: list[Report]) -> DataFrame | None:
         """Combine the reports of all partitions, on the coordinator. Returns
@@ -488,8 +504,10 @@ class Tasks:
     ) -> list[DataFrame]:
         if exchange.keys == (ROW_POSITION,):
             return by_position(sent.frame, sent.positions, ends, self.n)
-        key = exchange.keys[0]
-        return by_range(sent.frame, key, exchange.descending[0], ends[key], self.n)
+        key = self._sort_key(exchange, sent)[_SORT_KEY]
+        return by_range(
+            sent.frame, key, exchange.descending[0], ends[_SORT_KEY], self.n
+        )
 
     # -- a stage as a logical plan -----------------------------------------
 
@@ -499,10 +517,10 @@ class Tasks:
         node = step.node
         if isinstance(node, ParquetSource):
             return Rows(node.part(self._parts(node)[partition]))
-        if isinstance(node, DataFrameSource):
+        if isinstance(node, CSVSource) and step.placement.split:
+            return Rows(node.part(self._csv_parts(node)[partition]))
+        if isinstance(node, (DataFrameSource, CSVSource)):
             return Rows(node)
-        if isinstance(node, CSVSource):
-            raise NotImplementedError("a CSV file read in parts")
         if isinstance(node, (SetIndex, ResetIndex)):
             raise NotImplementedError("an index carried between workers")
         (item, *others) = step.inputs
@@ -549,6 +567,14 @@ class Tasks:
         if source.path not in self._pieces:
             self._pieces[source.path] = find_pieces(source.path).split(self.n)
         return self._pieces[source.path]
+
+    def _csv_parts(self, source: CSVSource) -> list[CSVPieces]:
+        pieces = source.pieces
+        if pieces is None:
+            raise NotImplementedError(f"reading {source.path} in parts")
+        if pieces not in self._csv_pieces:
+            self._csv_pieces[pieces] = pieces.split(self.n)
+        return self._csv_pieces[pieces]
 
 
 def _cut_for(exchange: Exchange, unnumbered: bool = False) -> Cut:

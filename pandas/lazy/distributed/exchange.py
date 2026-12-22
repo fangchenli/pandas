@@ -103,12 +103,12 @@ def _check_categories(columns: list[Series]) -> None:
 
 
 def by_range(
-    frame: DataFrame, key: str, descending: bool, ends: Series, n: int
+    frame: DataFrame, values: Series, descending: bool, ends: Series, n: int
 ) -> list[DataFrame]:
-    """The rows for each of ``n`` workers: the first rows of the sort go to
-    the first one. Rows with equal keys share a worker, where the other keys
-    of the sort order them, and missing keys go last."""
-    values = frame[key]
+    """The rows for each of ``n`` workers, by the ``values`` that the first
+    key of the sort has in them: the first rows of the sort go to the first
+    one. Rows with equal keys share a worker, where the other keys of the sort
+    order them, and missing keys go last."""
     if isinstance(values.dtype, CategoricalDtype):
         # in the order of the categories
         missing = (values.cat.codes == -1).to_numpy()

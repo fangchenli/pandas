@@ -1560,7 +1560,7 @@ class LazyDataFrame:
         workers : LocalWorkers or RayWorkers, optional
             Run the query on several processes of this machine, or on a Ray
             cluster (both in ``pandas.lazy.distributed``). The result is the
-            same. Only the reading of Parquet files is divided among workers,
+            same. Only the reading of files is divided among workers,
             so a query over DataFrames in memory alone runs in this process,
             and so does one that cannot be distributed, with a
             ``LazyFallbackWarning`` (``StrictModeError`` if strict=True).
@@ -1682,14 +1682,11 @@ class LazyDataFrame:
         self, workers: Workers, optimize: bool, strict: bool, ordered: bool
     ) -> DataFrame | None:
         """The result computed by ``workers``, None if this process has to."""
-        from pandas.lazy.distributed import plan_distributed
+        from pandas.lazy.distributed.run import collect_on
 
         plan = self._get_optimized_plan() if optimize else self._plan
-        staged = plan_distributed(plan, ordered=ordered, strict=strict)
-        if not any(stage.split for stage in staged.stages):
-            return None
         try:
-            return workers.run(staged)
+            return collect_on(workers, plan, ordered, strict)
         except NotImplementedError as error:
             message = f"lazy: the query cannot run on workers ({error})"
             if strict:

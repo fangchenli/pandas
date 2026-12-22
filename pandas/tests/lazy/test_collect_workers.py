@@ -77,7 +77,7 @@ def test_options_it_does_not_have(workers, ldf, option):
 def test_query_that_cannot_be_distributed(workers, ldf, reason, monkeypatch):
     monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", 0)
     if reason == "refused":
-        query, match = ldf.sort(col("x") * 2), "a range of a computed key"
+        query, match = ldf.set_index("k"), "an index carried"
     else:
         largest = col("x").rolling_apply(3, lambda values: values.max())
         query, match = ldf.select("id", largest.alias("m")), "cannot be sent"
