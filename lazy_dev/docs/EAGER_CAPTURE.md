@@ -490,6 +490,35 @@ those that are very small, large or close, are left to eager.
 20 and 30 (52), features 244 and 168 (334). All 19 scripts: 1,740 and 1,717 ms at
 300K rows, 12,848 and 8,415 ms at 2M rows (35% faster).
 
+### Dates and numbers from text, and months as text (2026-12-22)
+
+`pd.to_datetime`, `pd.to_numeric` and `astype(float)` / `astype(int)` of text can
+raise, and an error has to come from the line that made it. So these still run at
+the call, but with Arrow's casts on all cores (`capture/parse.py`), and the plan
+goes on: the result is a column beside the same rows. 2M rows, eager and captured
+ms: dates 309 and 15, floats 170 and 13, integers 162 and 6.5.
+
+Arrow and pandas do not read all text alike, so the fast way is taken only where
+both are sure to agree, and any other text goes to eager, with its errors and
+warnings:
+
+- dates: ISO, all written in one way (one length, one separator), year 1 or later;
+- numbers: `astype` has eager's refusals (`"x"`, a missing value to `int`), and
+  `to_numeric` leaves `"+1"`, `"nan"` and integers past int64 to eager.
+
+78,000 odd texts read both ways gave no difference.
+
+`dt.to_period("M").astype(str)`, `dt.strftime`, `dt.day_name()` and
+`dt.month_name()` format each different value once. The period column itself is
+made by eager: the engine has no such type.
+
+A column that eager makes from rows of a plan (`np.sqrt(df["w"])`) is known to
+have the same rows, so it is put back beside them without comparing labels, which
+also works where labels repeat.
+
+All 19 scripts, one run each: 1,882 and 1,573 ms at 300K rows (16% faster), 13,626
+and 7,097 ms at 2M rows (48% faster).
+
 ## 1. Prototype result
 
 The prototype had `CFrame` / `CSeries` / `CGroupBy` proxies.

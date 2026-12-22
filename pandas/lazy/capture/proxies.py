@@ -51,13 +51,17 @@ from pandas.api.types import (
 )
 from pandas._libs.lib import no_default
 from pandas.core.dtypes.cast import find_common_type
-from pandas.core.dtypes.dtypes import BaseMaskedDtype
+from pandas.core.dtypes.dtypes import (
+    BaseMaskedDtype,
+    PeriodDtype,
+)
 from pandas.core.groupby.groupby import BaseGroupBy
 from pandas.core.window.rolling import BaseWindow
 
 from pandas.lazy.capture import (
     ahead,
     bins,
+    parse,
     query as text,
     udf,
 )
@@ -204,10 +208,15 @@ def call_eager(
     func: Callable[..., Any],
     args: tuple[object, ...],
     kwargs: dict[str, Any],
+    owner: _Proxy | None = None,
 ) -> Any:
-    """Call into eager pandas with what the arguments stand for."""
+    """Call into eager pandas with what the arguments stand for.
+
+    ``owner``: what ``func`` is a method of.
+    """
     with session._lines:
-        return _called(session, func, args, kwargs)
+        given = () if owner is None else (owner,)
+        return _called(session, func, args, kwargs, given)
 
 
 def _called(
@@ -215,6 +224,7 @@ def _called(
     func: Callable[..., Any],
     args: tuple[object, ...],
     kwargs: dict[str, Any],
+    given: tuple[_Proxy, ...],
 ) -> Any:
     if kwargs.get("engine") == "numba":
         # compiles the caller's function, so that has to be the function itself
@@ -222,7 +232,8 @@ def _called(
     for value in (*args, *kwargs.values()):
         if isinstance(value, CaptureSeries):
             value._compute_rows()
-    return wrap(session, func(*unwrap(args), **unwrap(kwargs)))
+    result = func(*unwrap(args), **unwrap(kwargs))
+    return wrap(session, result, [*given, *_proxies_in([args, kwargs])])
 
 
 def _proxies_in(value: object) -> Iterator[_Proxy]:
@@ -304,11 +315,22 @@ class CapturedClass:
         return repr(self.real)
 
 
-def wrap(session: Capture, value: Any) -> Any:
+def wrap(session: Capture, value: Any, given: Iterable[_Proxy] = ()) -> Any:
+    """``value`` captured. ``given``: what eager pandas made it of."""
     if type(value) is DataFrame:
         return CaptureFrame(session, eager=value)
     if type(value) is Series:
-        return CaptureSeries(session, value.name, eager=value)
+        out = CaptureSeries(session, value.name, eager=value)
+        for proxy in given:
+            # the very index of the rows: each value belongs to one of them
+            if (
+                proxy._eager is not None
+                and proxy._rows is not None
+                and value.index.is_(proxy._eager.index)
+            ):
+                out._made_of = proxy._rows
+                break
+        return out
     if isinstance(value, (BaseGroupBy, BaseWindow)):
         return _EagerGroups(session, value)
     return value
@@ -591,7 +613,8 @@ class _Proxy:
         self._session._record("fallback", f"{self._kind}.{name}", why)
         self._compute_rows()
         eager = self.to_pandas()
-        result = call_eager(self._session, getattr(eager, name), args, kwargs)
+        method = getattr(eager, name)
+        result = call_eager(self._session, method, args, kwargs, self)
         if name in _CHANGES_ITSELF or kwargs.get("inplace") is True:
             self._become(eager)
         return result
@@ -713,7 +736,7 @@ class _Proxy:
             if isinstance(value, _Proxy):
                 value._compute_rows()
         result = getattr(ufunc, method)(*unwrap(inputs), **unwrap(kwargs))
-        return wrap(self._session, result)
+        return wrap(self._session, result, _proxies_in(inputs))
 
 
 def _first_and_length(key: slice, owner: Any) -> tuple[int, int | None]:
@@ -2425,6 +2448,8 @@ class CaptureSeries(_Proxy):
     """Stands in for a Series: an expression over ``Rows``, or a Series."""
 
     _kind = "Series"
+    # the rows that eager pandas made this of, one value for each
+    _made_of: Rows | None = None
     _is_new_text = False  # an expression that makes text, not a column yet
     _own_rows = False  # made for this Series, which came without a plan
     # For rows sorted by group: the levels before the labels of the rows they
@@ -2447,8 +2472,37 @@ class CaptureSeries(_Proxy):
         self._expr = expr
         self._eager = None if eager is None else eager.copy(deep=False)
 
+    @property
+    def _rows(self) -> Rows | None:
+        if self._made_of is not None:
+            # now that something reads it, a column of those rows
+            rows, self._made_of = self._made_of, None
+            values = self._eager
+            with contextlib.suppress(Unsupported):
+                _check_stored(values.to_frame("value"))
+                self._expr = rows.attach("value", values)
+                self._rows = rows
+        return self._held
+
+    @_rows.setter
+    def _rows(self, rows: Rows | None) -> None:
+        self._made_of = None
+        self._held = rows
+        if rows is not None:
+            rows.held_by(self)
+
     def _expressions(self) -> Iterable[Expr]:
         return () if self._expr is None else (self._expr,)
+
+    def _parsed(self, what: builtins.str, read: Callable[[Series], Any]) -> Any:
+        """What ``read`` makes of the values, beside them; None if it cannot."""
+        self._compute_rows()
+        kind = "run" if self._eager is None else "direct"
+        out = read(self.to_pandas())
+        if out is not None:
+            self._session._record(kind, what, "text that may not be readable")
+            return wrap(self._session, out, [self])
+        return None
 
     def _plan(self) -> tuple[Rows, Expr]:
         """The values as an expression over rows; starts a plan if it has none."""
@@ -2896,12 +2950,23 @@ class CaptureSeries(_Proxy):
 
     @captured
     def astype(self, dtype: Any) -> Any:
+        if self._eager is not None and isinstance(self._eager.dtype, PeriodDtype):
+            out = None
+            if dtype is str or (isinstance(dtype, str) and dtype == "str"):
+                out = self._parsed("Series.astype", parse.periods_as_text)
+            if out is None:
+                raise Unsupported("periods to another type")
+            return out
         have = self._dtype()
         want = (
             np.dtype(dtype)
             if dtype in (int, float) or isinstance(dtype, (str, np.dtype))
             else None
         )
+        if want is not None and have.is_string():
+            out = self._parsed("Series.astype", lambda s: parse.numbers(s, want))
+            if out is not None:
+                return out
         if want is None or want.kind not in "if" or have.na_semantics != "nan":
             raise Unsupported(f"astype({dtype!r})")
         old = have.to_pandas_dtype()
@@ -3299,6 +3364,8 @@ class _Accessor:
             dtype = _dtype(series._rows, series._expr)
             if self._kind == "dt" and name in self._DT and dtype.is_datetime():
                 return series._with(getattr(series._expr.dt, name), series.name)
+            if name in ("strftime", "day_name", "month_name") and dtype.is_datetime():
+                return functools.partial(self._as_text, name)
             methods = _StrMethods if self._kind == "str" else _DtMethods
             method = getattr(methods, name, None)
             if method is not None and (
@@ -3321,6 +3388,14 @@ class _Accessor:
                 return call
         return self._eager(name)
 
+    def _as_text(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        """Times as text, by way of the different ones."""
+        out = self._series._parsed(
+            f"Series.dt.{name}",
+            lambda times: parse.times_as_text(times, name, args, kwargs),
+        )
+        return self._eager(name)(*args, **kwargs) if out is None else out
+
     def _eager(self, name: str) -> Any:
         series = self._series
         what = f"Series.{self._kind}.{name}"
@@ -3328,8 +3403,10 @@ class _Accessor:
         series._compute_rows()
         value = getattr(getattr(series.to_pandas(), self._kind), name)
         if not callable(value):
-            return wrap(series._session, value)
-        return lambda *args, **kwargs: call_eager(series._session, value, args, kwargs)
+            return wrap(series._session, value, [series])
+        return lambda *args, **kwargs: call_eager(
+            series._session, value, args, kwargs, series
+        )
 
     def __getitem__(self, key: Any) -> Any:
         if isinstance(key, slice) and key.step is None and self._kind == "str":
