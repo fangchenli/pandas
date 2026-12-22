@@ -36,6 +36,7 @@ from pandas.lazy.backends.convert import (
     conversion_ledger,
     to_arrow,
 )
+from pandas.lazy.backends.grouped import ints_as_64_bits
 
 
 def _mixed_frame(n=12):
@@ -1341,6 +1342,9 @@ class TestNASemantics:
         if grouped:
             q = df.lazy().group_by("g").agg(expr)
             expected = df.groupby("g", sort=False).agg(x=("v", agg)).reset_index()
+            if agg == "sum" and ints_as_64_bits(df["v"]).dtype != df["v"].dtype:
+                # a grouped integer sum is 64 bits wide (EAGER_DIFFERENCES.md)
+                expected["x"] = expected["x"].astype(ints_as_64_bits(df["v"]).dtype)
             tm.assert_frame_equal(q.collect(use_physical_planner=True), expected)
         else:
             physical, eager, _ = _collect_both(df.lazy().select(expr))

@@ -1058,7 +1058,6 @@ def _grouped_aggregate_dtype(node: Call, schema: Schema) -> LazyDtype | None:
         result = LazyDtype("numeric", np.dtype("int64"), arrow, arg_dtype.nullable)
     elif (
         node.function == "sum"
-        and not grouped
         and arg_dtype.arrow_type is not None
         and pa.types.is_integer(arg_dtype.arrow_type)
     ):
@@ -1072,13 +1071,15 @@ def _grouped_aggregate_dtype(node: Call, schema: Schema) -> LazyDtype | None:
         )
     elif (
         node.function == "sum"
-        and not grouped
         and arg_dtype.arrow_type is None
         and arg_dtype.numpy_dtype is not None
         and np.dtype(arg_dtype.numpy_dtype).kind in "iu"
     ):
-        # the sum of a whole NumPy or masked integer column is 64 bits
-        # wide, whatever the column's width
+        # the sum of NumPy or masked integers is 64 bits wide, whatever
+        # the column's width, over the whole column or per group (eager's
+        # grouped sum keeps a narrow type while every group's total fits
+        # and widens when one does not: the type would depend on the data;
+        # lazy_dev/docs/EAGER_DIFFERENCES.md)
         kind = np.dtype(arg_dtype.numpy_dtype).kind
         if arg_dtype.na_semantics == "na":
             return LazyDtype("numeric", np.dtype(f"{kind}8"), None, True, "na")

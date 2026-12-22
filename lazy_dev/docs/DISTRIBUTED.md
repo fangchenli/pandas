@@ -137,6 +137,24 @@ workers with one thread each, best of 3 in seconds:
 | Group by an integer column | 0.33 | 0.68 |
 | Sort by a computed key | 0.43 | 0.92 |
 
+## ClickBench
+
+The 43 queries over 2M rows in 20 row groups (`bench_clickbench.py`'s lazy
+pandas versions), December 2026, four one-thread workers against the engine on
+the same four cores, best of 3: all results equal, 10.6 s against 5.1 s in
+total (14.5 s before the two changes below).
+
+- Text keys are hashed by the engine's kernel over the Arrow buffers, not
+  through Python strings: 693,000 URLs in 0.2 s, was 2.4 s (q34, q35, q40).
+- Row groups in which nothing passes the filter, by their statistics, are left
+  out before the rest is divided. The file is sorted by `CounterID`, so a filter
+  on it had put nearly all rows on one or two workers (q37: 0.82 to 0.29 s).
+- All 43 run on the workers and pass with `strict=True`, since the engine sums
+  narrow integers in 64 bits (q10) and Arrow numbers beside NumPy columns (q28,
+  q29).
+- Left: a group-by expected to have few groups is planned to merge on one
+  worker. When it has many, its rows are written twice (about 0.1 s in q34).
+
 ## Aggregates in two halves
 
 - `sum`, `count`, `min`, `max`, `first`, `last`, `any`, `all`, `product` merge
@@ -144,10 +162,8 @@ workers with one thread each, best of 3 in seconds:
   `std` and `var` from each partition's count, mean and `var(ddof=0)`, moved to
   the overall mean, which does not lose digits when the mean is large.
 - Not split, so whole groups move: `median`, `quantile`, `n_unique`, sums of
-  text, `sum`/`mean`/`std` of dates and durations, and **grouped `sum` and
-  `product` of integers under 64 bits**. Eager returns those in the column's
-  width when every group fits and in 64 bits when not, which the partitions
-  cannot know. Always returning 64 bits would allow the split.
+  text, and `sum`/`mean`/`std` of dates and durations. Sums of integers under 64
+  bits are split since the engine returns them in 64 bits whatever their values.
 - Float sums are added in another order than on one machine, so their last
   digits can differ.
 

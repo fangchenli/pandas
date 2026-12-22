@@ -20,6 +20,7 @@ from pandas.lazy import (
     col,
     lit,
 )
+from pandas.lazy.backends.grouped import ints_as_64_bits
 
 pa = pytest.importorskip("pyarrow")
 
@@ -252,6 +253,11 @@ class TestAggregates:
         ):
             # eager's any / all of an Arrow duration is a NumPy bool
             expected = expected.astype({"o": "bool[pyarrow]"})
+        if func in ("sum", "product") and not isinstance(expected, Exception):
+            # a grouped integer total is 64 bits wide (EAGER_DIFFERENCES.md)
+            wide = ints_as_64_bits(df[column]).dtype
+            if wide != df[column].dtype:
+                expected = expected.astype({"o": wide})
         check(
             df.lazy().group_by("g").agg(getattr(col(column), func)().alias("o")),
             expected,

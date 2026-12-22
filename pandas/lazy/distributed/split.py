@@ -171,10 +171,6 @@ class _States:
         if kind is None:
             raise _NoSplitError
         if function in ("sum", "product"):
-            if self.keys and kind == "i" and _is_narrow(dtype):
-                # a group's sum has the column's width when it fits and 64
-                # bits when not, which the sums of its parts do not tell
-                raise _NoSplitError
             values = self._floats(column) if kind == "f" else col(column)
             state = self._add(self.partial, _aggregate(function, values))
             if kind == "i":
@@ -266,13 +262,6 @@ def _number_kind(dtype: LazyDtype) -> str | None:
     if kind in "iub":
         return "i"
     return "f" if kind == "f" else None
-
-
-def _is_narrow(dtype: LazyDtype) -> bool:
-    """An integer type of less than 64 bits."""
-    return np.dtype(dtype.numpy_dtype).kind in "iu" and (
-        np.dtype(dtype.numpy_dtype).itemsize < 8
-    )
 
 
 def _with_columns(

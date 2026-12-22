@@ -17,6 +17,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
+from pandas.lazy.backends.grouped import ints_as_64_bits
 from pandas.tests.lazy.test_evaluators_agree import room_for_missing
 
 N = 40
@@ -183,6 +184,9 @@ class TestStorageMatrix:
             )
             .reset_index()
         )
+        # a grouped integer sum is 64 bits wide (EAGER_DIFFERENCES.md)
+        eager["is_"] = eager["is_"].astype(ints_as_64_bits(df["i"]).dtype)
+        eager["as_"] = eager["as_"].astype(ints_as_64_bits(df["ai"]).dtype)
         _check(q, eager)
 
     def test_groupby_nunique_minmax(self, kind):

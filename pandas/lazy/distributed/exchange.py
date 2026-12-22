@@ -6,7 +6,16 @@ import itertools
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pyarrow as pa
 
+from pandas._libs import lib
+from pandas._libs.lazy_groupby import hash_string_col
+
+from pandas.core.dtypes.common import (
+    is_bool_dtype,
+    is_datetime64_any_dtype,
+    is_numeric_dtype,
+)
 from pandas.core.dtypes.dtypes import CategoricalDtype
 
 from pandas.core.util.hashing import hash_array
@@ -25,6 +34,8 @@ if TYPE_CHECKING:
 # how many rows of a partition decide where the ranges end
 _SAMPLE = 1024
 _WEIGHT = "__sample_weight__"
+# the hash of a missing value beside text
+_MISSING = np.uint64(0)
 
 
 def in_order(frames: list[DataFrame], positions: tuple[str, ...]) -> DataFrame:
@@ -46,16 +57,83 @@ def by_hash(
     equal go to the same one, whatever their types."""
     combined = np.zeros(len(frame), dtype=np.uint64)
     for key in keys:
-        values = canonical_hash_input(extract_array(frame[key]))
-        if values is None:
-            values = frame[key].astype(object).to_numpy()
-        combined = combined * np.uint64(1_000_003) + hash_array(values)
+        combined = combined * np.uint64(1_000_003) + _hash_key(frame[key])
     worker = (combined % np.uint64(n)).astype(np.min_scalar_type(n - 1))
     # stable, and linear in the number of rows for so small a type
     order = np.argsort(worker, kind="stable")
     ends = np.bincount(worker, minlength=n).cumsum()
     shares = np.split(order, ends[:-1])
     return [frame.take(share).reset_index(drop=True) for share in shares], worker
+
+
+def _hash_key(column: Series) -> np.ndarray:
+    """A hash of each value, the same for values that are equal, in whatever
+    way the column stores them."""
+    if isinstance(column.dtype, CategoricalDtype):
+        categories = column.cat.categories
+        if is_numeric_dtype(categories.dtype) or is_bool_dtype(categories.dtype):
+            return _hash_key(column.astype("float64"))
+        if is_datetime64_any_dtype(categories.dtype):
+            return _hash_key(column.astype(categories.dtype))
+        of_category = _hash_key(categories.to_series())
+        return np.append(of_category, _MISSING)[column.cat.codes.to_numpy()]
+    values = extract_array(column)
+    numbers = canonical_hash_input(values)
+    if numbers is not None:
+        return hash_array(numbers)
+    if isinstance(values, (pa.Array, pa.ChunkedArray)) and _is_text(values.type):
+        return _hash_text(values)
+    values = column.astype(object).to_numpy()
+    # each value for itself: another partition can have only text in the column
+    hashes = np.full(len(values), _MISSING)
+    missing = np.asarray(pd.isna(values))
+    if lib.infer_dtype(values, skipna=True) == "string":
+        text = ~missing
+    else:
+        text = np.fromiter((isinstance(v, str) for v in values), bool, len(values))
+        other = ~(text | missing)
+        if other.any():
+            hashes[other] = hash_array(values[other])
+    if text.any():
+        hashes[text] = _hash_text(_utf8(values[text]))
+    return hashes
+
+
+def _is_text(dtype: pa.DataType) -> bool:
+    return pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
+
+
+def _utf8(values: np.ndarray) -> pa.Array:
+    try:
+        return pa.array(values, type=pa.large_string())
+    except UnicodeEncodeError:
+        # half of a surrogate pair, which Arrow does not take as text
+        encoded = [value.encode("utf-8", "surrogatepass") for value in values]
+        return pa.array(encoded, type=pa.large_binary())
+
+
+def _hash_text(values: pa.Array | pa.ChunkedArray) -> np.ndarray:
+    """A hash of the bytes of each text."""
+    hashes = np.empty(len(values), dtype=np.uint64)
+    unused = np.empty_like(hashes)
+    chunks = values.chunks if isinstance(values, pa.ChunkedArray) else [values]
+    start = 0
+    for chunk in chunks:
+        end = start + len(chunk)
+        if len(chunk):
+            _, ends, data = chunk.buffers()
+            wide = not pa.types.is_string(chunk.type)
+            size = np.int64 if wide else np.int32
+            offsets = np.frombuffer(
+                ends, size, len(chunk) + 1, chunk.offset * size().itemsize
+            ).astype(np.int64, copy=False)
+            text = np.frombuffer(b"" if data is None else data, np.uint8)
+            into, beside = hashes[start:end], unused[start:end]
+            hash_string_col(offsets, text, into, beside, True, 0, len(chunk))
+            if chunk.null_count:
+                into[chunk.is_null().to_numpy(zero_copy_only=False)] = _MISSING
+        start = end
+    return hashes
 
 
 def before_hash(shares: list[DataFrame], worker: np.ndarray) -> DataFrame:
