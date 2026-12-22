@@ -27,7 +27,7 @@ query.collect(workers=RayWorkers(threads=4))
 - The workers are an object because starting processes takes seconds; it runs
   any number of queries. It also has the number of partitions: more of them need
   less memory at a time.
-- Only the reading of Parquet files is divided. A query over DataFrames in
+- Only the reading of Parquet and CSV files is divided. A query over DataFrames in
   memory alone runs in the calling process.
 - A query that cannot be distributed runs in the calling process too, with a
   `LazyFallbackWarning`, or raises `StrictModeError` with `strict=True`. That
@@ -108,6 +108,38 @@ normal plan whose scans are restricted to a partition's row groups. The pieces
 carry the whole source's schema, because the type of an integer column depends
 on whether any file has a null in it.
 
+## Parts of a CSV file
+
+`CSVSource.pieces` (`pandas/lazy/csv_pieces.py`) does the same with ranges of
+bytes that end at a line break. A CSV file does not say what a reader needs to
+know when it starts in the middle:
+
+- **Types.** The engine infers them from the first 64 MB of a file. The
+  coordinator does the same once, and every part is read with those types.
+- **Missing values.** One missing value makes a whole integer or bool column
+  another type. The first 64 MB show most of them. When a later part finds one
+  in a column that had none, the query starts again with the right type, up to
+  five times.
+- **Quoted line breaks.** A cut may be inside a quoted value. Each reader
+  checks that no quote is open at the end of its part. If that holds for all of
+  them, no cut was. Otherwise, and for a quote in the middle of a value, the
+  query is refused.
+
+Compressed files and files under 1 MB are not cut, but several files are still
+shared out. A scan with `n_rows` runs on one worker. All workers need to see the
+files under the same path.
+
+A 551 MB file (3 million rows of `lineitem`), engine on 4 cores and 4 local
+workers with one thread each, best of 3 in seconds:
+
+| Query | Engine | Workers |
+|---|---|---|
+| Filter and group by two text columns | 3.9 | 1.1 |
+| Group by an integer column | 3.8 | 1.1 |
+| Sort by a computed key | 3.3 | 1.4 |
+
+The workers are faster because the engine reads CSV as one stream.
+
 ## Aggregates in two halves
 
 - `sum`, `count`, `min`, `max`, `first`, `last`, `any`, `all`, `product` merge
@@ -152,7 +184,7 @@ last digits can differ.
 Every result is either equal to the single-node engine's or refused with
 `NotImplementedError`. Refused so far:
 
-- CSV sources, `set_index` / `reset_index`, a range of a computed key, and an
+- `set_index` / `reset_index`, CSV files that cannot be cut safely, and an
   in-memory frame concatenated with a file;
 - the row order of an outer join (sorted by key) or of a time window over
   hashed rows;

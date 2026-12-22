@@ -1,6 +1,6 @@
 """Random queries, simulated on several partitions and run by the engine.
 
-Each query is a few random steps over three small files of many row groups.
+Each query is a few random steps over three small files of many parts.
 The two results have to be equal, rows in the same order, or the simulator has
 to refuse.
 """
@@ -16,6 +16,7 @@ from pandas.lazy import (
     col,
     concat,
     cost,
+    csv_pieces,
     scan,
 )
 
@@ -43,8 +44,8 @@ STEPS = {
 }
 
 
-@pytest.fixture(scope="module")
-def files(tmp_path_factory):
+@pytest.fixture(scope="module", params=["parquet", "csv"])
+def files(tmp_path_factory, request):
     path = tmp_path_factory.mktemp("random")
     rng = np.random.default_rng(5)
     for value, n in (("x", 90), ("y", 60), ("z", 40)):
@@ -57,8 +58,11 @@ def files(tmp_path_factory):
             }
         )
         df.loc[::5, value] = np.nan
-        df.to_parquet(path / f"{value}.parquet", row_group_size=7)
-    return [str(path / f"{value}.parquet") for value in "xyz"]
+        if request.param == "csv":
+            df.to_csv(path / f"{value}.csv", index=False)
+        else:
+            df.to_parquet(path / f"{value}.parquet", row_group_size=7)
+    return [str(path / f"{value}.{request.param}") for value in "xyz"]
 
 
 class _RandomQuery:
@@ -122,6 +126,8 @@ class _RandomQuery:
 
     def sort(self, frame):
         by = self.rng.choice(frame.columns)
+        if frame.schema[by].is_numeric() and self.rng.random() < 0.5:
+            by = (col(by) - 3) ** 2
         return frame.sort(by, descending=self.rng.random() < 0.5)
 
     def slice(self, frame):
@@ -176,6 +182,7 @@ class _RandomQuery:
 @pytest.mark.parametrize("largest_small_input", [0, 20, 45])
 @pytest.mark.parametrize("first_seed", range(0, 100, 10))
 def test_random_query(files, first_seed, largest_small_input, monkeypatch):
+    monkeypatch.setattr(csv_pieces, "MIN_BYTES_TO_CUT", 0)
     monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", largest_small_input)
     monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", largest_small_input)
     refused = 0

@@ -158,8 +158,8 @@ def test_frame_in_the_query_is_stored_once(workers, tables, monkeypatch):
 def test_errors_are_those_of_the_task(workers, tables, monkeypatch):
     monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", 0)
     fact, _ = tables
-    plan = plan_distributed(fact.sort(col("x") * 2)._get_optimized_plan())
-    with pytest.raises(NotImplementedError, match="a range of a computed key"):
+    plan = plan_distributed(fact.set_index("k")._get_optimized_plan())
+    with pytest.raises(NotImplementedError, match="an index carried"):
         workers.run(plan, 2)
 
 

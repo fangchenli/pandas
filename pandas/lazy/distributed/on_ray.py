@@ -15,6 +15,7 @@ that the query scans by the same path.
 
 from __future__ import annotations
 
+from contextlib import suppress
 import io
 import pickle
 from typing import (
@@ -155,6 +156,7 @@ class _OnRay:
 
         plan = self._plans[tasks.version]
         results = []
+        stored: list[list[Ref]] = []
         for i in partitions:
             reads = tasks.reads(task, args, i)
             writes = tasks.writes(task, args, i)
@@ -174,12 +176,22 @@ class _OnRay:
             )
             result, *values = returned if writes else [returned]
             results.append(result)
+            stored.append(values)
             self._refs.add(dict(zip(writes, values, strict=True)))
         try:
             return self._ray.get(results)
         except self._ray.exceptions.RayTaskError as error:
             for result in results:
                 self._ray.cancel(result)
+            # Ray prints the errors that nobody asked for, and those of a
+            # failed task are in all that it returns
+            for result, values in zip(results, stored, strict=True):
+                try:
+                    self._ray.get(result)
+                except self._ray.exceptions.RayError:
+                    for value in values:
+                        with suppress(self._ray.exceptions.RayError):
+                            self._ray.get(value)
             # as if it was raised here
             raise error.cause from error
 

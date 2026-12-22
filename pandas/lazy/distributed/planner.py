@@ -12,12 +12,16 @@ correct and shows up in ``DistributedPlan.fallbacks``.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import (
+    fields,
+    replace,
+)
 import io
 import pickle
 from typing import TYPE_CHECKING
 
 from pandas.lazy import cost
+from pandas.lazy.distributed.csv_files import with_csv_pieces
 from pandas.lazy.distributed.plan import (
     ONE_WORKER,
     ROW_POSITION,
@@ -66,6 +70,7 @@ if TYPE_CHECKING:
         Mapping,
     )
 
+    from pandas.lazy.distributed.csv_files import NullColumns
     from pandas.lazy.distributed.plan import (
         ExchangeKind,
         Role,
@@ -86,14 +91,18 @@ def plan_distributed(
     *,
     ordered: bool = True,
     strict: bool = False,
+    null_columns: NullColumns | None = None,
 ) -> DistributedPlan:
     """Cut a logical plan (best an optimized one) into stages.
 
     ``rows`` has the numbers of rows that are known, by the id of the node.
     ``ordered`` and ``strict`` are ``order="stable"`` and ``strict`` of
-    ``collect``.
+    ``collect``. ``null_columns`` has the columns of CSV files, by path, that
+    raised ``ColumnHasNulls``.
     """
-    return Planner(plan, rows, ordered=ordered, strict=strict).plan()
+    nodes = with_csv_pieces(plan, null_columns or {})
+    rows = {id(nodes[node]): n for node, n in (rows or {}).items() if node in nodes}
+    return Planner(nodes[id(plan)], rows, ordered=ordered, strict=strict).plan()
 
 
 class Planner:
@@ -208,8 +217,11 @@ class Planner:
 
     def _plan(self, node: LogicalPlan) -> Step:
         if isinstance(node, (ParquetSource, CSVSource, DataFrameSource)):
-            # a frame in memory is on the worker that holds it
-            split = not isinstance(node, DataFrameSource)
+            # a frame in memory is on the worker that holds it, and the first
+            # rows of a file are not known to be in one part of it
+            split = not isinstance(node, DataFrameSource) and not (
+                isinstance(node, CSVSource) and node.n_rows is not None
+            )
             return self._whole(node, (), Placement(split))
         inputs = [self.step(child) for child in node.children()]
         if not any(step.placement.split for step in inputs):
@@ -526,33 +538,30 @@ class Planner:
         return self._whole(node, (source,), _renamed(source.placement, kept))
 
 
-def _equal_scans(root: LogicalPlan) -> dict[int, list[ParquetSource]]:
+def _equal_scans(root: LogicalPlan) -> dict[int, list[LogicalPlan]]:
     """For each file scan that ``root`` has several times, by ``id``, all of
     them. What they return is stored, and moved, once."""
-    scans: dict[bytes, list[ParquetSource]] = {}
+    scans: dict[bytes, list[LogicalPlan]] = {}
     done: set[int] = set()
 
     def visit(node: LogicalPlan) -> None:
         if id(node) in done:
             return
         done.add(id(node))
-        if isinstance(node, ParquetSource):
+        if isinstance(node, (ParquetSource, CSVSource)):
             # not ``==``, which takes 1 and True as equal. Scans that are
             # equal and pickle differently are read twice, as written.
-            fields = (
-                node.path,
-                node.columns,
-                node.predicate,
-                node.limit,
-                node.dtype_backend,
-                node.pieces,
-            )
+            written = [
+                (field.name, getattr(node, field.name))
+                for field in fields(node)
+                if not field.name.startswith("_")
+            ]
             file = io.BytesIO()
             pickler = pickle.Pickler(file)
             # the same bytes whether or not equal parts are one object
             pickler.fast = True
             try:
-                pickler.dump(fields)
+                pickler.dump((type(node), written))
             except (pickle.PicklingError, TypeError, AttributeError):
                 return
             scans.setdefault(file.getvalue(), []).append(node)
