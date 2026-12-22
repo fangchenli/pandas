@@ -206,3 +206,108 @@ def test_filtered_group_by_on_sorted_key_matches_eager():
         }
     )
     tm.assert_frame_equal(got.reset_index(drop=True), expected, check_dtype=False)
+
+
+def test_hash_string_col_rows_matches_whole_column():
+    import pyarrow as pa
+
+    words = ["", "a", "hello", "a much longer string than eight bytes", "é"]
+    arr = pa.array([words[i % 5] for i in range(50)], pa.large_string())
+    offsets = np.frombuffer(arr.buffers()[1], np.int64)[: len(arr) + 1].copy()
+    data = np.frombuffer(arr.buffers()[2], np.uint8)
+    acc = np.empty(50, np.uint64)
+    acc2 = np.empty(50, np.uint64)
+    lg.hash_string_col(offsets, data, acc, acc2, True, 0, 50)
+    rows = np.array([3, 7, 8, 49], dtype=np.int64)
+    got = np.empty(4, np.uint64)
+    got2 = np.empty(4, np.uint64)
+    lg.hash_string_col_rows(offsets, data, rows, got, got2, True, 0, 4)
+    tm.assert_numpy_array_equal(got, acc[rows])
+    tm.assert_numpy_array_equal(got2, acc2[rows])
+    with pytest.raises(IndexError):
+        lg.hash_string_col_rows(offsets, data, np.array([50]), got, got2, True, 0, 1)
+
+
+def _text_frame(n, seed, storage="pyarrow"):
+    rng = np.random.default_rng(seed)
+    urls = np.array(
+        [f"https://example.com/page/{i}/" + "x" * (i % 40) for i in range(5_000)]
+    )
+    return pd.DataFrame(
+        {
+            "c": rng.integers(0, 10, n),
+            "u": pd.array(urls[rng.integers(0, 5_000, n)], dtype=f"string[{storage}]"),
+            "t": rng.integers(0, 4, n).astype(np.int16),
+            "v": rng.integers(0, 100, n),
+        }
+    )
+
+
+@pytest.mark.parametrize("keys", [["u"], ["t", "u"], ["u", "t"]])
+def test_sparse_filter_before_text_group_by_matches_eager(keys):
+    # a filter keeping ~20% of the rows, then a group-by on a text key:
+    # the kept strings are hashed in place (q37 / q38)
+    df = _text_frame(600_000, 8)
+    with pd.option_context("compute.lazy.threads", 4):
+        got = (
+            df.lazy()
+            .filter((col("c") < 2) & (col("u") != ""))
+            .group_by(*keys)
+            .agg(col("v").sum().alias("s"), col("v").count().alias("n"))
+            .collect(use_physical_planner=True)
+        )
+    kept = df[(df["c"] < 2) & (df["u"] != "")]
+    expected = (
+        kept.groupby(keys, sort=False)
+        .agg(s=("v", "sum"), n=("v", "count"))
+        .reset_index()
+    )
+    tm.assert_frame_equal(got.reset_index(drop=True), expected, check_dtype=False)
+
+
+def test_sparse_filter_text_key_with_missing_value_matches_eager():
+    df = _text_frame(600_000, 9)
+    df.loc[5, "u"] = pd.NA
+    with pd.option_context("compute.lazy.threads", 4):
+        got = (
+            df.lazy()
+            .filter(col("c") < 2)
+            .group_by("u")
+            .agg(col("v").count().alias("n"))
+            .collect(use_physical_planner=True)
+        )
+    expected = (
+        df[df["c"] < 2].groupby("u", sort=False).agg(n=("v", "count")).reset_index()
+    )
+    tm.assert_frame_equal(got.reset_index(drop=True), expected, check_dtype=False)
+
+
+def test_sparse_selection_only_for_plain_columns_and_text_keys(monkeypatch):
+    # the kept strings are hashed in place only for a text key reached
+    # through plain columns; a computed column keeps the gathering path
+    seen = []
+    real = G._selected_text_key_codes
+
+    def spy(keys, selection):
+        found = real(keys, selection)
+        seen.append(found is not None)
+        return found
+
+    monkeypatch.setattr(G, "_selected_text_key_codes", spy)
+    df = _text_frame(600_000, 10)
+    lf = df.lazy().filter(col("c") < 2)
+    cases = {
+        "text key": (lf.group_by("u").agg(col("v").sum().alias("s")), [True]),
+        "int key": (lf.group_by("t").agg(col("v").sum().alias("s")), []),
+        "computed": (
+            lf.with_columns((col("v") * 2).alias("w"))
+            .group_by("u")
+            .agg(col("w").sum().alias("s")),
+            [],
+        ),
+    }
+    with pd.option_context("compute.lazy.threads", 4):
+        for name, (query, want) in cases.items():
+            seen.clear()
+            query.collect(use_physical_planner=True)
+            assert seen == want, name

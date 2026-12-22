@@ -183,3 +183,13 @@ def grouped_int_sum(
     codes: np.ndarray, values: np.ndarray, lo: int, hi: int, out: np.ndarray
 ) -> None: ...
 def grouped_row_count(codes: np.ndarray, lo: int, hi: int, out: np.ndarray) -> None: ...
+def hash_string_col_rows(
+    offsets: np.ndarray,
+    data: np.ndarray,
+    rows: np.ndarray,
+    acc: np.ndarray,
+    acc2: np.ndarray,
+    first: bool,
+    lo: int,
+    hi: int,
+) -> None: ...

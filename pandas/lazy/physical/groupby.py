@@ -290,13 +290,19 @@ def _combined_key_hash(
     strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]],
     n: int,
     parallel: bool,
+    rows: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute the 128-bit combined row hash (acc, acc2) over the key sources,
     parallelising the string hashing across row ranges when ``parallel``.
+
+    With ``rows`` (int64), the ``n`` hashes are of the strings at those rows
+    (read in place); the ``int_like`` arrays are then already the ``n``
+    values at those rows.
     """
     from pandas._libs.lazy_groupby import (
         hash_int_col,
         hash_string_col,
+        hash_string_col_rows,
     )
 
     acc = np.empty(n, dtype=np.uint64)
@@ -308,7 +314,10 @@ def _combined_key_hash(
             hash_int_col(iv, acc, acc2, first, lo, hi)
             first = False
         for _, (off, data) in strings:
-            hash_string_col(off, data, acc, acc2, first, lo, hi)
+            if rows is None:
+                hash_string_col(off, data, acc, acc2, first, lo, hi)
+            else:
+                hash_string_col_rows(off, data, rows, acc, acc2, first, lo, hi)
             first = False
 
     if parallel and n >= _PARALLEL_GROUPBY_MIN_ROWS:
@@ -367,19 +376,22 @@ def _factorize_from_classified(
     int_like: list[tuple[str, np.ndarray]],
     strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]],
     n: int,
+    rows: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Factorize a classified mixed key into dense int64 codes in parallel.
 
     Returns (codes int64[n], reps int64[n_groups]). ``reps[c]`` is a row whose
     key equals group ``c`` (to recover the real key values). Groups are exact
     (128-bit key hash; see lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md).
+    With ``rows`` the ``n`` keys are those at ``rows`` (``_combined_key_hash``)
+    and ``reps`` are positions in ``rows``.
     """
     from pandas._libs.lazy_groupby import (
         add_code_base,
         bucket_factorize,
     )
 
-    acc, acc2 = _combined_key_hash(int_like, strings, n, parallel=True)
+    acc, acc2 = _combined_key_hash(int_like, strings, n, parallel=True, rows=rows)
     nb = _PARALLEL_GROUPBY_BUCKETS
     perm, off = _partition_by_key(np.ascontiguousarray(acc), nb)
     codes = np.empty(n, dtype=np.int64)
@@ -1257,6 +1269,62 @@ def _hashed_key_tuple_codes(
         return None
     codes, reps = _factorize_from_classified(int_like, strings, n)
     return _first_appearance_remap(codes, len(reps))
+
+
+def _selected_text_key_codes(
+    keys: list[ArrayLike], selection: np.ndarray
+) -> tuple[np.ndarray, int, np.ndarray] | None:
+    """Group ids of the rows a deferred filter kept, for keys holding long
+    text: the kept strings are hashed where they lie (with the int keys
+    at those rows) and factorized, never gathered into new columns (q37:
+    600K URLs, a 54 MB copy). Returns (gid over every row, -1 where
+    dropped, in order of first appearance; the number of groups; each
+    group's first row), or None when the keys do not fit."""
+    n = len(selection)
+    if (
+        selection.dtype != bool
+        or n < _PARALLEL_FACTORIZE_MIN_ROWS
+        or thread_count() <= 1
+        or on_engine_thread()
+    ):
+        return None
+    texts: list[pa.Array] = []
+    ints: list[np.ndarray] = []
+    for key in keys:
+        if isinstance(key, np.ndarray):
+            if key.dtype.kind not in "iu" or key.dtype == np.dtype("uint64"):
+                return None
+            ints.append(key)
+            continue
+        if not isinstance(key, (pa.Array, pa.ChunkedArray)):
+            return None
+        if not (pa.types.is_string(key.type) or pa.types.is_large_string(key.type)):
+            return None
+        if key.null_count:
+            return None
+        texts.append(in_one_piece(key) if isinstance(key, pa.ChunkedArray) else key)
+    if not texts or sum(t.nbytes for t in texts) < _HASHED_STRING_KEY_MIN_BYTES * n:
+        return None
+    strings = []
+    for i, text in enumerate(texts):
+        buffers = _hash_str_buffers(text)
+        if buffers is None:
+            return None
+        strings.append((f"s{i}", buffers))
+    rows = np.flatnonzero(selection).astype(np.int64, copy=False)
+    m = len(rows)
+    if m == 0:
+        return None
+    int_like = [
+        (f"i{i}", np.take(key, rows).astype(np.int64, copy=False))
+        for i, key in enumerate(ints)
+    ]
+    codes, reps = _factorize_from_classified(int_like, strings, m, rows=rows)
+    codes, n_groups = _first_appearance_remap(codes, len(reps))
+    first = _first_rows_of_ordered_codes(codes, codes >= 0, True, n_groups)
+    gid = np.full(n, -1, dtype=np.int64)
+    gid[rows] = codes
+    return gid, n_groups, rows[first]
 
 
 def _dictionary_key_codes(
@@ -2540,7 +2608,17 @@ def _coded_grouped_arrays(
     if n == 0:
         return None
 
-    combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
+    in_place = None
+    if selection is not None:
+        in_place = _selected_text_key_codes(
+            [input_arrays[k] for k in group_cols], selection
+        )
+    combined: tuple[np.ndarray, int] | None
+    if in_place is not None:
+        # the kept rows are already numbered; dropped rows are -1
+        combined = (in_place[0], in_place[1])
+    else:
+        combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
     if combined is None:
         code_list, n_list = [], []
         for k in group_cols:
@@ -2554,7 +2632,9 @@ def _coded_grouped_arrays(
             return None
     gid, n_groups = combined
     known_reps = None
-    if selection is not None:
+    if in_place is not None:
+        known_reps = in_place[2]
+    elif selection is not None:
         masked = np.where(selection, gid, -1)
         reordered = (
             _reorder_selected_in_order(gid, masked, n_groups)

@@ -127,6 +127,36 @@ def string_prefix_keys(
             out[i] = key
 
 
+cdef inline void _str_hash128(
+    const uint8_t* at, Py_ssize_t left, uint64_t* out1, uint64_t* out2
+) noexcept nogil:
+    """The 128-bit hash of one string's bytes (``hash_string_col``)."""
+    cdef uint64_t h, h2, k, k2, word
+    # the length goes in first: a tail word is padded with zeros,
+    # which a string ending in zero bytes would otherwise match
+    h = STR_SEED1 ^ (<uint64_t>left * STR_M1)
+    h2 = STR_SEED2 ^ (<uint64_t>left * STR_M2)
+    while left > 0:
+        word = 0
+        memcpy(&word, at, 8 if left >= 8 else left)
+        at += 8
+        left -= 8
+        k = word * STR_M1
+        k ^= k >> 47
+        h = (h ^ (k * STR_M1)) * STR_M1
+        k2 = word * STR_M2
+        k2 ^= k2 >> 44
+        h2 = (h2 ^ (k2 * STR_M2)) * STR_M2
+    h ^= h >> 47
+    h *= STR_M1
+    h ^= h >> 47
+    h2 ^= h2 >> 44
+    h2 *= STR_M2
+    h2 ^= h2 >> 44
+    out1[0] = h
+    out2[0] = h2
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def hash_string_col(
@@ -148,44 +178,65 @@ def hash_string_col(
     is ``nogil``).
     """
     cdef:
-        Py_ssize_t i, start, left
-        uint64_t h, h2, k, k2, word
-        const uint8_t* at
+        Py_ssize_t i, start
+        uint64_t h, h2
         const uint8_t* base = NULL
     if data.shape[0]:
         base = &data[0]
     with nogil:
         for i in range(lo, hi):
             start = offsets[i]
-            left = offsets[i + 1] - start
-            at = base + start
-            # the length goes in first: a tail word is padded with zeros,
-            # which a string ending in zero bytes would otherwise match
-            h = STR_SEED1 ^ (<uint64_t>left * STR_M1)
-            h2 = STR_SEED2 ^ (<uint64_t>left * STR_M2)
-            while left > 0:
-                word = 0
-                memcpy(&word, at, 8 if left >= 8 else left)
-                at += 8
-                left -= 8
-                k = word * STR_M1
-                k ^= k >> 47
-                h = (h ^ (k * STR_M1)) * STR_M1
-                k2 = word * STR_M2
-                k2 ^= k2 >> 44
-                h2 = (h2 ^ (k2 * STR_M2)) * STR_M2
-            h ^= h >> 47
-            h *= STR_M1
-            h ^= h >> 47
-            h2 ^= h2 >> 44
-            h2 *= STR_M2
-            h2 ^= h2 >> 44
+            _str_hash128(base + start, offsets[i + 1] - start, &h, &h2)
             if first:
                 acc[i] = h
                 acc2[i] = h2
             else:
                 acc[i] = acc[i] * MIX + h
                 acc2[i] = acc2[i] * MIX2 + h2
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def hash_string_col_rows(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    const int64_t[::1] rows,
+    uint64_t[::1] acc,
+    uint64_t[::1] acc2,
+    bint first,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+):
+    """``hash_string_col`` of the strings at ``rows[lo:hi]`` into
+    ``(acc, acc2)[lo:hi]``: a filter's kept rows are hashed where they lie,
+    without gathering them into a new column first."""
+    cdef:
+        Py_ssize_t j, start
+        int64_t r
+        uint64_t h, h2
+        uint64_t n_rows = <uint64_t>(offsets.shape[0] - 1)
+        const uint8_t* base = NULL
+        bint bad = False
+    if lo < 0 or hi > rows.shape[0] or hi > acc.shape[0] or hi > acc2.shape[0]:
+        raise ValueError("rows do not fit the hashes")
+    if data.shape[0]:
+        base = &data[0]
+    with nogil:
+        for j in range(lo, hi):
+            r = rows[j]
+            if <uint64_t>r >= n_rows:
+                bad = True
+                break
+            start = offsets[r]
+            _str_hash128(base + start, offsets[r + 1] - start, &h, &h2)
+            if first:
+                acc[j] = h
+                acc2[j] = h2
+            else:
+                acc[j] = acc[j] * MIX + h
+                acc2[j] = acc2[j] * MIX2 + h2
+    if bad:
+        raise IndexError("row outside the column")
 
 
 @cython.boundscheck(False)
