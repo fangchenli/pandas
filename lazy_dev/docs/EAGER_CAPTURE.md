@@ -55,6 +55,7 @@ raised.
 | `frame.py`, `series.py`, `groupby.py` | the stand-ins; `accessors.py` (`.str`, `.dt`), `indexing.py` (`loc` ...), `operators.py` |
 | `joins.py`, `concat.py`, `group_keys.py`, `windows.py`, `bins.py`, `query.py` | one subject each: `merge` and `join`, `concat`, what `by=` says, `rolling`, `resample`, `query` and `eval` |
 | `udf.py`, `rowwise.py` | functions of a group, and of a value or a row, traced |
+| `reshape.py` | `melt`, `pivot_table`, `crosstab`, `cut` and `qcut` |
 | `ways.py`, `user_code.py` | the branches of a function, and what its code may use |
 | `reductions.py`, `totals.py`, `ahead.py` | aggregates, and totals computed together |
 | `values.py`, `parse.py` | types, labels and literals; text to dates, numbers and parts |
@@ -157,7 +158,17 @@ way, and numbers without `"+1"`, `"nan"` or values past int64. `str.split`,
 where the two differ. `strftime`, `day_name` and periods as text format each
 different value once.
 
-### Bins and windows
+### Tables and bins of values
+
+`crosstab` and `pivot_table` have a plan for the cells, one group-by, and eager
+pandas lays out the few rows it gives. It also adds the margins, from the cells
+where that is the same: counts, sums, minima and maxima without missing values.
+`melt` is one plan for each value column, one below the other. `cut` and `qcut`
+run at the call, on all cores, as their categories depend on the values and
+their errors belong to that line; the bins become a column of the same rows, so
+the plan goes on.
+
+### Bins of time and windows
 
 `resample` and `pd.Grouper(freq=)` have a plan where the bins divide a day, start
 and are named on the left, and hold times without a zone. The engine reduces each
@@ -189,7 +200,7 @@ or aligned if their labels are unique.
 - `rolling` over a duration, centered or weighted; bins of weeks and months, and
   `first` and `last` of bins; `expanding` and `ewm`.
 - Joins on several index levels, tuples or dates as column labels.
-- `stack`, `melt`, `pivot`, `.T`, `interpolate`, methods of categories, and the
+- `stack`, `pivot`, `get_dummies`, margins of a mean, `.T`, `interpolate`, methods of categories, and the
   rest of `.str`.
 
 A function imported straight from pandas does not know the stand-ins: use
@@ -202,7 +213,7 @@ own methods do not take them either (`eager.merge(captured)` raises).
 |---|---|
 | Programs on seven kinds of frame, and a file per subject | `pandas/tests/lazy/test_capture*.py` |
 | Random functions of a group | `test_capture_group_functions.py`, `CAPTURE_SEEDS` too |
-| Random programs, 64 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
+| Random programs, 67 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
 | pandas' own tests, each call run twice and compared | `lazy_dev/capture/shadow.py` |
 | Every example of the user guide | `lazy_dev/capture/doc_examples.py` |
 | TPC-H and ClickBench as eager pandas code | `lazy_dev/capture/run_benchmarks.py` |

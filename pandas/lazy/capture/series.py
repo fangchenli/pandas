@@ -166,12 +166,17 @@ class CaptureSeries(Proxy):
         self._compute_rows()
         return "run" if self._eager is None else "direct"
 
-    def _parsed(self, what: builtins.str, read: Callable[[Series], Any]) -> Any:
+    def _parsed(
+        self,
+        what: builtins.str,
+        read: Callable[[Series], Any],
+        why: builtins.str = "text that may not be readable",
+    ) -> Any:
         """What ``read`` makes of the values, beside them; None if it cannot."""
         kind = self._ready()
         out = read(self.to_pandas())
         if out is not None:
-            self._session._record(kind, what, "text that may not be readable")
+            self._session._record(kind, what, why)
             return wrap(self._session, out, [self])
         return None
 

@@ -73,7 +73,7 @@ _CARRY_NAMES = frozenset(
 )
 
 
-_LOSE_NAMES = frozenset({"merge", "join"})
+_LOSE_NAMES = frozenset({"merge", "join", "melt"})
 
 
 class Naming:

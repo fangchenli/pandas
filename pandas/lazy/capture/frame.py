@@ -45,7 +45,6 @@ from pandas.lazy.capture.base import (
 from pandas.lazy.capture.group_keys import Keys
 from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.reductions import (
-    AGGREGATES,
     REDUCTIONS,
     check_rows,
     reduce_by,
@@ -79,7 +78,6 @@ from pandas.lazy.capture.values import (
     is_a_name,
     is_label,
     is_scalar,
-    labels_of,
     level_numbers,
     literal,
     may_equal,
@@ -1175,49 +1173,6 @@ class CaptureFrame(Proxy):
     @captured
     def resample(self, rule: Any, *, on: Any = None, **kwargs: Any) -> Any:
         return bins.resample(self, self, rule, {"on": on, **kwargs})
-
-    @captured
-    def pivot_table(
-        self,
-        values: Any = None,
-        index: Any = None,
-        columns: Any = None,
-        aggfunc: Any = "mean",
-        fill_value: Any = None,
-        sort: bool = True,
-        observed: bool = True,
-        dropna: bool = True,
-    ) -> Any:
-        """One plan for the cells; eager pandas lays them out."""
-        rows, mine = self._plan()
-        keys = [*labels_of(index), *labels_of(columns)]
-        if not isinstance(aggfunc, str) or aggfunc not in AGGREGATES:
-            raise Unsupported("an aggregate that is not a name")
-        if sort is not True or dropna is not True:
-            raise Unsupported("arguments")
-        if not keys or len(set(keys)) != len(keys) or not {*keys} <= {*mine}:
-            raise Unsupported("keys that are not columns")
-        if any(
-            isinstance(dtype_of(rows, mine[key]).to_pandas_dtype(), CategoricalDtype)
-            for key in keys
-        ):
-            raise Unsupported("a categorical key")
-        names = [name for name in mine if name not in keys]
-        if values is not None:
-            names = labels_of(values)
-        if not names or {*names} & {*keys} or not {*names} <= {*mine}:
-            raise Unsupported("values that are not columns")
-        grouped = planned_method(CaptureFrame, "groupby")(self, keys, as_index=False)
-        cells = grouped[names]._run(aggfunc, aggfunc)
-        # each cell has one row now, which is what is ``first`` in it
-        return Now(
-            lambda: wrap(
-                self._session,
-                cells.to_pandas().pivot_table(
-                    values, index, columns, "first", fill_value, observed=observed
-                ),
-            )
-        )
 
     @captured
     def merge(

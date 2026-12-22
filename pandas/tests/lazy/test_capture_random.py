@@ -42,7 +42,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(64)
+            step = rng.integers(67)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -267,6 +267,23 @@ def _random_program(seed):
                 results.append(text.str.extract(r"(\w)-(?P<last>\w)$"))
                 results.append(df["g"].map(lambda x: x.upper() + "!", "ignore"))
                 df = df.assign(g=text.str.split("-", expand=True)[bound % 2])
+            elif step == 64 and len(df):
+                values = [name for name in ("w", "v") if name in df.columns]
+                long = df.melt("k", values, var_name="what", value_name="much")
+                results.append(long[long["much"] > bound])
+                results.append(long.groupby(["what", "k"])["much"].agg("max"))
+            elif step == 65 and len(df) and df[c].notna().any():
+                edges = [-100, bound, bound + 5, 100]
+                df = df.assign(bin=pd_.cut(df[c], edges, labels=[1, 2, 3]))
+                results.append(df.groupby("bin", observed=True)["w"].sum())
+                results.append(pd_.qcut(df[c], 3, labels=False, duplicates="drop"))
+                df = df.assign(x=pd_.cut(df[c], edges, labels=False)).drop(
+                    columns="bin"
+                )
+            elif step == 66 and len(df) and "g" in df.columns and df["g"].notna().any():
+                how = {"margins": bound > 0, "normalize": [False, "index"][bound % 2]}
+                results.append(pd_.crosstab(df["k"], df["g"], **how))
+                results.append(pd_.crosstab(df["g"], df["k"] > 2))
             elif step == 51:
                 name = ["ffill", "bfill"][bound % 2]
                 limit = [None, 1, 2][abs(bound) % 3]
