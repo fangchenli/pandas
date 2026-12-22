@@ -701,10 +701,11 @@ class CSVSource(LogicalPlan):
         # Handle glob patterns
         path = self.path
         if "*" in path:
-            files = glob.glob(path)
+            # the first file the scan reads (it reads them sorted)
+            files = sorted(glob.glob(path))
             if not files:
                 raise FileNotFoundError(f"No files match pattern: {path}")
-            path = files[0]  # Use first file for schema
+            path = files[0]
 
         # Configure CSV read options
         read_options = csv.ReadOptions(
@@ -724,11 +725,24 @@ class CSVSource(LogicalPlan):
             )
             # Get schema from reader
             arrow_schema = reader.schema
+            # an integer column with a missing value in the first block is
+            # read as float64 (as read_csv reads it)
+            try:
+                first = reader.read_next_batch()
+            except StopIteration:
+                first = None
         except pa.ArrowInvalid as e:
             raise ValueError(f"Cannot read CSV schema from {path}: {e}") from e
 
+        from pandas.lazy.csv_pieces import columns_with_nulls
+
+        null_columns = (
+            columns_with_nulls(first)
+            if first is not None and self.dtype_backend is None
+            else frozenset()
+        )
         arrow_schema = eager_csv_nulls(arrow_schema, self.dtype_backend)
-        return _eager_scan_schema(arrow_schema, self.dtype_backend)
+        return _eager_scan_schema(arrow_schema, self.dtype_backend, null_columns)
 
     def children(self) -> list[LogicalPlan]:
         return []
