@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Hashable
+import contextlib
 import datetime
 import functools
 import inspect
 import itertools
 import operator
 import re
+import types
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -148,7 +150,100 @@ def unwrap(value: Any) -> Any:
         return type(value)(unwrap(item) for item in value)
     if type(value) is dict:
         return {key: unwrap(item) for key, item in value.items()}
+    if isinstance(value, CapturedClass):
+        return value.real
+    if isinstance(value, functools.partial):
+        out = functools.partial(
+            unwrap(value.func), *unwrap(value.args), **unwrap(value.keywords)
+        )
+        vars(out).update(vars(value))  # it may have been given a name
+        return out
+    if isinstance(value, (types.FunctionType, types.MethodType)):
+        return _returning_pandas(value)
     return value
+
+
+def _returning_pandas(func: Callable[..., object]) -> Callable[..., object]:
+    """``func`` for eager pandas to call: what it makes may be captured."""
+    module = func.__module__ or ""
+    if module.split(".")[0] in ("pandas", "numpy") and ".tests." not in module:
+        return func  # makes nothing captured, and pandas knows some by identity
+
+    @functools.wraps(func)
+    def call(*args: object, **kwargs: object) -> object:
+        return unwrap(func(*args, **kwargs))
+
+    return call
+
+
+def call_eager(
+    session: Capture,
+    func: Callable[..., Any],
+    args: tuple[object, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Call into eager pandas with what the arguments stand for."""
+    if kwargs.get("engine") == "numba":
+        # compiles the caller's function, so that has to be the function itself
+        return wrap(session, func(*args, **kwargs))
+    return wrap(session, func(*unwrap(args), **unwrap(kwargs)))
+
+
+class CapturedClass:
+    """A class of pandas in captured code, such as ``pd.DataFrame``.
+
+    Calling it, or a constructor like ``from_dict``, takes and gives captured
+    objects. ``isinstance`` accepts those too.
+    """
+
+    def __init__(self, session: Capture, real: type) -> None:
+        self._session = session
+        self.real = real
+        self.__name__ = real.__name__
+        self.__doc__ = real.__doc__
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return call_eager(self._session, self.real, args, kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self.real, name)
+        if not callable(value):
+            return value
+
+        @functools.wraps(value)
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if args and isinstance(args[0], _Proxy) and not inspect.ismethod(value):
+                return getattr(args[0], name)(*args[1:], **kwargs)
+            return call_eager(self._session, value, args, kwargs)
+
+        return call
+
+    def __instancecheck__(self, value: object) -> bool:
+        kind = {DataFrame: CaptureFrame, Series: CaptureSeries}.get(self.real)
+        return isinstance(value, self.real) or (
+            kind is not None and isinstance(value, kind)
+        )
+
+    def __subclasscheck__(self, cls: type) -> bool:
+        return issubclass(cls, self.real)
+
+    def __mro_entries__(self, bases: tuple[object, ...]) -> tuple[type]:
+        return (self.real,)
+
+    def __or__(self, other: Any) -> Any:
+        return self.real | unwrap(other)
+
+    def __ror__(self, other: Any) -> Any:
+        return unwrap(other) | self.real
+
+    def __eq__(self, other: object) -> bool:
+        return self.real is unwrap(other)
+
+    def __hash__(self) -> int:
+        return hash(self.real)
+
+    def __repr__(self) -> str:
+        return repr(self.real)
 
 
 def wrap(session: Capture, value: Any) -> Any:
@@ -175,16 +270,17 @@ class _EagerGroups:
         value = getattr(self._eager, name)
         if name.startswith("_") or not callable(value):
             return wrap(self._session, value)
-        return lambda *args, **kwargs: wrap(
-            self._session, value(*unwrap(args), **unwrap(kwargs))
-        )
+        return lambda *args, **kwargs: call_eager(self._session, value, args, kwargs)
 
     def __getitem__(self, key: Any) -> Any:
         return wrap(self._session, self._eager[unwrap(key)])
 
     def __iter__(self) -> Iterator[Any]:
-        for key, group in self._eager:
-            yield key, wrap(self._session, group)
+        for item in self._eager:
+            if isinstance(self._eager, BaseWindow):
+                yield wrap(self._session, item)
+            else:
+                yield item[0], wrap(self._session, item[1])
 
     def __len__(self) -> int:
         return len(self._eager)
@@ -297,9 +393,17 @@ def _check_stored(df: DataFrame) -> None:
             raise Unsupported(f"a column of type {dtype}")
 
 
+# the methods that write to the frame or Series they are called on
+_CHANGES_ITSELF = {"__delitem__", "insert", "isetitem", "pop", "update"}
+
+
 class _Proxy:
     _session: Capture
     _kind: str
+    _eager: Any
+    copy: Callable[..., Any]
+    # labels given to the caller, and the names they had then
+    _lent: dict[str, tuple[Index, list[Hashable]]]
 
     def to_pandas(self) -> Any:
         raise NotImplementedError
@@ -309,13 +413,50 @@ class _Proxy:
     ) -> Any:
         self._session._record("fallback", f"{self._kind}.{name}", why)
         eager = self.to_pandas()
-        result = getattr(eager, name)(*unwrap(args), **unwrap(kwargs))
-        if kwargs.get("inplace") is True:
+        result = call_eager(self._session, getattr(eager, name), args, kwargs)
+        if name in _CHANGES_ITSELF or kwargs.get("inplace") is True:
             self._become(eager)
-        return wrap(self._session, result)
+        return result
 
     def _become(self, eager: Any) -> None:
         raise NotImplementedError
+
+    def _lend(self, axis: str, labels: Index) -> Index:
+        self._lent[axis] = labels, list(labels.names)
+        return labels
+
+    def _settle(self) -> None:
+        """Take over names given to the labels, as in ``df.index.name = "day"``."""
+        if not self._lent:
+            return
+        lent, self._lent = self._lent, {}
+        for axis, (labels, names) in lent.items():
+            if list(labels.names) != names:
+                eager = self.to_pandas()
+                setattr(eager, axis, labels)
+                self._become(eager)
+            else:
+                self._lent[axis] = labels, names
+
+    def _handed_out(self, name: str) -> Any:
+        """An attribute whose owner is changed by what is written to it."""
+        self._session._record("fallback", f"{self._kind}.{name}", "not captured")
+        self._become(self.to_pandas())
+        return getattr(self._eager, name)
+
+    @property
+    def flags(self) -> Any:
+        return self._handed_out("flags")
+
+    @property
+    def attrs(self) -> dict[Hashable, Any]:
+        return self._handed_out("attrs")
+
+    @attrs.setter
+    def attrs(self, value: Any) -> None:
+        eager = self.to_pandas()
+        eager.attrs = value
+        self._become(eager)
 
     def __getattr__(self, name: str) -> Any:
         """Everything the proxy does not define runs in eager pandas."""
@@ -355,6 +496,18 @@ class _Proxy:
     def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
         return self.to_pandas().__array__(dtype, copy=copy)
 
+    def __arrow_array__(self, type: Any = None) -> pa.Array:
+        return pa.array(self.to_pandas(), type=type)
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> object:
+        return self.to_pandas().__arrow_c_stream__(requested_schema)
+
+    def __copy__(self) -> Any:
+        return self.copy()
+
+    def __deepcopy__(self, memo: object) -> Any:
+        return self.copy()
+
     def __array_ufunc__(
         self, ufunc: np.ufunc, method: str, *inputs: object, **kwargs: object
     ) -> Any:
@@ -380,10 +533,23 @@ class _Indexer:
     def __init__(self, owner: _Proxy, name: str) -> None:
         self._owner = owner
         self._name = name
+        self._axis: Any = None
+
+    def __call__(self, axis: Any = None) -> _Indexer:
+        """``df.loc(axis=0)``"""
+        out = _Indexer(self._owner, self._name)
+        out._axis = axis
+        return out
+
+    def _of(self, eager: Any) -> Any:
+        indexer = getattr(eager, self._name)
+        return indexer if self._axis is None else indexer(axis=self._axis)
 
     def __getitem__(self, key: Any) -> Any:
         owner = self._owner
-        if self._name == "loc" and isinstance(owner, CaptureFrame):
+        if self._axis is not None:
+            pass
+        elif self._name == "loc" and isinstance(owner, CaptureFrame):
             rows, columns = (
                 key if isinstance(key, tuple) and len(key) == 2 else (key, None)
             )
@@ -394,20 +560,21 @@ class _Indexer:
             ):
                 out = owner._filter(rows)
                 return out if columns is None else out[columns]
-        if self._name == "iloc" and isinstance(key, slice):
+        elif self._name == "iloc" and isinstance(key, slice):
             try:
                 return owner._slice(*_first_and_length(key))
-            except Unsupported:
-                pass
+            except Exception:
+                pass  # no plan for it: eager does it, or raises
         owner._session._record(
             "fallback", f"{owner._kind}.{self._name}[]", "not captured"
         )
-        indexer = getattr(owner.to_pandas(), self._name)
-        return wrap(owner._session, indexer[unwrap(key)])
+        return wrap(owner._session, self._of(owner.to_pandas())[unwrap(key)])
 
     def __setitem__(self, key: Any, value: Any) -> None:
         owner = self._owner
-        if self._name == "loc" and isinstance(owner, CaptureFrame):
+        if (self._name, self._axis) == ("loc", None) and isinstance(
+            owner, CaptureFrame
+        ):
             try:
                 self._assign_where(owner, key, value)
                 return
@@ -417,7 +584,7 @@ class _Indexer:
             "fallback", f"{owner._kind}.{self._name}[] =", "not captured"
         )
         eager = owner.to_pandas()
-        getattr(eager, self._name)[unwrap(key)] = unwrap(value)
+        self._of(eager)[unwrap(key)] = unwrap(value)
         owner._become(eager)
 
     @staticmethod
@@ -457,6 +624,7 @@ class CaptureFrame(_Proxy):
         eager: DataFrame | None = None,
     ) -> None:
         self._session = session
+        self._lent = {}
         self._rows = rows
         self._columns = columns or {}
         # Copy-on-Write: neither side sees what the other writes later
@@ -466,6 +634,7 @@ class CaptureFrame(_Proxy):
 
     def _plan(self) -> tuple[Rows, dict[Hashable, Expr]]:
         """The frame as expressions over rows; starts a plan if it has none."""
+        self._settle()
         if self._rows is None:
             df = self._eager
             assert df is not None
@@ -476,6 +645,8 @@ class CaptureFrame(_Proxy):
                 raise Unsupported("no columns, or one label twice")
             if labels.name is not None or df.attrs:
                 raise Unsupported("columns.name or attrs")
+            if not df.flags.allows_duplicate_labels:
+                raise Unsupported("labels that must be unique")
             if type(df) is not DataFrame:
                 raise Unsupported("a subclass of DataFrame")
             _check_stored(df)
@@ -483,6 +654,7 @@ class CaptureFrame(_Proxy):
         return self._rows, self._columns
 
     def _become(self, eager: DataFrame) -> None:
+        self._lent = {}
         self._rows, self._columns, self._eager = None, {}, eager
 
     def _derived(
@@ -513,6 +685,7 @@ class CaptureFrame(_Proxy):
 
     def to_pandas(self) -> DataFrame:
         """The DataFrame this stands for."""
+        self._settle()
         if self._eager is None:
             assert self._rows is not None
             self._session._record("run", "DataFrame", "result needed")
@@ -529,10 +702,11 @@ class CaptureFrame(_Proxy):
 
     @property
     def columns(self) -> Index:
+        self._settle()
         if self._rows is None:
             assert self._eager is not None
-            return self._eager.columns
-        return Index(list(self._columns))
+            return self._lend("columns", self._eager.columns.view())
+        return self._lend("columns", Index(list(self._columns)))
 
     @columns.setter
     def columns(self, labels: Any) -> None:
@@ -555,10 +729,11 @@ class CaptureFrame(_Proxy):
 
     @property
     def index(self) -> Index:
+        self._settle()
         if self._rows is None or self._eager is not None:
             assert self._eager is not None
-            return self._eager.index
-        return self._rows.labels()
+            return self._lend("index", self._eager.index.view())
+        return self._lend("index", self._rows.labels().view())
 
     @index.setter
     def index(self, labels: Any) -> None:
@@ -692,6 +867,36 @@ class CaptureFrame(_Proxy):
         self._columns = {**columns, key: expr}
         self._eager = None
 
+    def __delitem__(self, key: Any) -> None:
+        self.pop(key)
+
+    @captured
+    def pop(self, item: Any) -> Any:
+        out = _planned(CaptureFrame, "__getitem__")(self, item)
+        if not isinstance(out, CaptureSeries) or len(self._columns) == 1:
+            raise Unsupported("something that is not one of several columns")
+        self._columns = {k: v for k, v in self._columns.items() if k != item}
+        self._eager = None
+        return out
+
+    @captured
+    def insert(self, loc: int, column: Any, value: Any) -> None:
+        rows, columns = self._plan()
+        if column in columns or not 0 <= loc <= len(columns):
+            raise Unsupported("a column that exists, or no place for it")
+        if isinstance(value, CaptureSeries) and value._rows is not rows:
+            raise Unsupported("a column of other rows")
+        self[column] = value
+        if self._rows is None:
+            order = [name for name in self.columns if name != column]
+            order.insert(loc, column)
+            eager = self.to_pandas()
+            self._become(eager[order])
+            return
+        names = [name for name in self._columns if name != column]
+        names.insert(loc, column)
+        self._columns = {name: self._columns[name] for name in names}
+
     def copy(self, deep: bool = True) -> CaptureFrame:
         out = CaptureFrame(self._session, self._rows, dict(self._columns))
         out._eager = None if self._eager is None else self._eager.copy(deep=False)
@@ -729,6 +934,17 @@ class CaptureFrame(_Proxy):
             raise Unsupported("labels a plan cannot hold")
         renamed = dict(zip(names, mine.values(), strict=True))
         return CaptureFrame(self._session, rows, renamed)
+
+    @captured
+    def __neg__(self) -> Any:
+        return self._each("__neg__")
+
+    @captured
+    def __invert__(self) -> Any:
+        return self._each("__invert__")
+
+    def __abs__(self) -> Any:
+        return self.abs()
 
     def _each(self, method: str, *args: object) -> CaptureFrame:
         """The Series method of that name on every column."""
@@ -811,7 +1027,6 @@ class CaptureFrame(_Proxy):
         rows, columns = self._plan()
         return CaptureFrame(self._session, *rows.slice(columns, 0, n))
 
-    @captured
     def _slice(self, start: int, length: int | None) -> Any:
         rows, columns = self._plan()
         return CaptureFrame(self._session, *rows.slice(columns, start, length))
@@ -1482,20 +1697,33 @@ class CaptureSeries(_Proxy):
         eager: Series | None = None,
     ) -> None:
         self._session = session
+        self._lent = {}
         self.name = name
         self._rows = rows
         self._expr = expr
         self._eager = None if eager is None else eager.copy(deep=False)
 
     def _plan(self) -> tuple[Rows, Expr]:
+        """The values as an expression over rows; starts a plan if it has none."""
+        self._settle()
         if self._rows is None or self._expr is None:
-            raise Unsupported("a Series that is not part of a plan")
+            series = self._eager
+            assert series is not None
+            if series.attrs or not series.flags.allows_duplicate_labels:
+                raise Unsupported("attrs or flags")
+            if type(series) is not Series:
+                raise Unsupported("a subclass of Series")
+            df = series.to_frame("value")
+            _check_stored(df)
+            self._rows, columns = Rows.of_frame(df)
+            self._expr = columns["value"]
         return self._rows, self._expr
 
     def _dtype(self) -> LazyDtype:
         return _dtype(*self._plan())
 
     def _become(self, eager: Series) -> None:
+        self._lent = {}
         self._rows, self._expr, self._eager = None, None, eager
         self.name = eager.name
 
@@ -1508,6 +1736,7 @@ class CaptureSeries(_Proxy):
 
     def to_pandas(self) -> Series:
         """The Series this stands for."""
+        self._settle()
         if self._eager is None:
             rows, expr = self._plan()
             self._session._record("run", "Series", "result needed")
@@ -1549,6 +1778,21 @@ class CaptureSeries(_Proxy):
 
     def __contains__(self, key: object) -> bool:
         return key in self.to_pandas()
+
+    def __getattr__(self, name: builtins.str) -> Any:
+        if not name.startswith("_") and not hasattr(Series, name):
+            if name in self.index:  # ``s.label``
+                self._session._record("fallback", "Series[]", "a label")
+                return self.to_pandas()[name]
+        return super().__getattr__(name)
+
+    def __setattr__(self, name: builtins.str, value: Any) -> None:
+        if not name.startswith("_") and name not in ("name", "index"):
+            eager = self.to_pandas()
+            setattr(eager, name, unwrap(value))
+            self._become(eager)
+            return
+        object.__setattr__(self, name, value)
 
     def __bool__(self) -> bool:
         raise ValueError(
@@ -1594,6 +1838,9 @@ class CaptureSeries(_Proxy):
         if not self._dtype().is_boolean():
             raise Unsupported("~ of a column that is not boolean")
         return self._with(~self._plan()[1], self.name)
+
+    def __abs__(self) -> Any:
+        return self.abs()
 
     @captured
     def __neg__(self) -> Any:
@@ -1728,9 +1975,9 @@ class CaptureSeries(_Proxy):
 
     @property
     def index(self) -> Index:
-        if self._eager is not None:
-            return self._eager.index
-        return self._plan()[0].labels()
+        self._settle()
+        labels = self._plan()[0].labels() if self._eager is None else self._eager.index
+        return self._lend("index", labels.view())
 
     @index.setter
     def index(self, labels: Any) -> None:
@@ -1820,9 +2067,13 @@ class CaptureSeries(_Proxy):
 
     def to_frame(self, name: Any = no_default) -> Any:
         label = self.name if name is no_default else name
-        if self._rows is None or self._expr is None or not _is_label(label):
-            return self._fallback("to_frame", "arguments", (), {"name": label})
-        return CaptureFrame(self._session, self._rows, {label: self._expr})
+        try:
+            rows, expr = self._plan()
+            if not _is_label(label):
+                raise Unsupported("arguments")
+        except Unsupported as err:
+            return self._fallback("to_frame", str(err), (), {"name": name})
+        return CaptureFrame(self._session, rows, {label: expr})
 
     @captured
     def reset_index(self, *, drop: bool = False, name: Any = None) -> Any:
@@ -1844,9 +2095,12 @@ class CaptureSeries(_Proxy):
     def tail(self, n: int = 5) -> Any:
         return self._through("tail", n)
 
-    @captured
     def _slice(self, start: int, length: int | None) -> Any:
-        return self._through("_slice", start, length)
+        rows, expr = self._plan()
+        frame = CaptureFrame(self._session, rows, {"value": expr})
+        return CaptureSeries(
+            self._session, self.name, *_only(frame._slice(start, length))
+        )
 
     @captured
     def rename_axis(self, mapper: Any) -> Any:
@@ -1963,12 +2217,9 @@ class CaptureSeries(_Proxy):
             return self._fallback("groupby", "a key named as the column", (by,), kwargs)
         if kwargs.get("as_index", True) is not True:
             return self._fallback("groupby", "arguments", (by,), kwargs)
-        if self._rows is None:
-            frame = CaptureFrame(self._session, eager=self.to_pandas().to_frame())
-        else:
-            assert self._expr is not None
-            frame = CaptureFrame(self._session, self._rows, {self.name: self._expr})
         try:
+            rows, expr = self._plan()
+            frame = CaptureFrame(self._session, rows, {self.name: expr})
             grouped = _planned(CaptureFrame, "groupby")(frame, by, **kwargs)
         except Exception as err:
             why = str(err) if isinstance(err, Unsupported) else type(err).__name__
@@ -2022,6 +2273,44 @@ for _name in [*_ARITHMETIC, *_COMPARISONS, *_LOGICAL, *_REFLECTED]:
 CaptureFrame.__hash__ = None  # type: ignore[assignment]
 
 
+def _unplanned(name: str) -> Callable[..., Any]:
+    def method(self: _Proxy, *args: Any, **kwargs: Any) -> Any:
+        return self._fallback(name, "not captured", args, kwargs)
+
+    method.__name__ = name
+    return method
+
+
+def _in_place(name: str) -> Callable[..., Any]:
+    """``a += b`` changes the object, which other names may stand for too."""
+
+    def method(self: Any, other: Any) -> Any:
+        out = getattr(self, name.replace("__i", "__"))(other)
+        if type(out) is not type(self):
+            return out
+        self._rows, self._eager = out._rows, out._eager
+        if isinstance(self, CaptureFrame):
+            self._columns = out._columns
+        else:
+            self._expr = out._expr
+        return self
+
+    method.__name__ = name
+    return method
+
+
+for _cls in (CaptureFrame, CaptureSeries):
+    for _name in (
+        *("__xor__", "__rxor__", "__divmod__", "__rdivmod__", "__matmul__"),
+        *("__rmatmul__", "__pos__", "__round__", "__delitem__"),
+    ):
+        if _name not in vars(_cls):
+            setattr(_cls, _name, _unplanned(_name))
+    for _name in (*_ARITHMETIC, "__and__", "__or__", "__xor__"):
+        _name = _name.replace("__", "__i", 1)
+        setattr(_cls, _name, _in_place(_name))
+
+
 def _reduction(name: str) -> Callable[..., Any]:
     def method(self: CaptureSeries) -> Any:
         return self._value(name)
@@ -2047,6 +2336,8 @@ class _Accessor:
 
     def __getattr__(self, name: str) -> Any:
         series = self._series
+        with contextlib.suppress(Unsupported):
+            series._plan()
         if series._expr is not None:
             dtype = series._dtype()
             if self._kind == "dt" and name in self._DT and dtype.is_datetime():
@@ -2065,7 +2356,7 @@ class _Accessor:
                         inspect.signature(method).bind(series._expr, *args, **kwargs)
                         expr = method(series._expr, *args, **kwargs)
                     except (TypeError, Unsupported):
-                        return self._eager(name)(*unwrap(args), **unwrap(kwargs))
+                        return self._eager(name)(*args, **kwargs)
                     return series._with(expr, series.name)
 
                 return call
@@ -2078,7 +2369,7 @@ class _Accessor:
         value = getattr(getattr(series.to_pandas(), self._kind), name)
         if not callable(value):
             return wrap(series._session, value)
-        return lambda *args, **kwargs: wrap(series._session, value(*args, **kwargs))
+        return lambda *args, **kwargs: call_eager(series._session, value, args, kwargs)
 
     def __getitem__(self, key: Any) -> Any:
         if isinstance(key, slice) and key.step is None and self._kind == "str":
@@ -2346,7 +2637,7 @@ class CaptureGroupBy:
         attr = getattr(self._eager_grouped(), name)
         if not callable(attr):
             return wrap(session, attr)
-        return wrap(session, attr(*unwrap(args), **unwrap(kwargs)))
+        return call_eager(session, attr, args, kwargs)
 
     def _eager_grouped(self) -> Any:
         session = self._frame._session
@@ -2934,6 +3225,11 @@ class CaptureGroupBy:
         return lambda *args, **kwargs: self._fallback(
             name, "not captured", args, kwargs
         )
+
+    def __len__(self) -> int:
+        session = self._frame._session
+        session._record("fallback", "GroupBy.__len__", "not captured")
+        return len(self._eager_grouped())
 
     def __iter__(self) -> Iterator[Any]:
         session = self._frame._session

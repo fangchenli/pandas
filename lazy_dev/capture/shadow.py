@@ -100,11 +100,7 @@ def shadow_of(obj):
     session = ShadowCapture()
     if isinstance(obj, pd.DataFrame):
         return session.frame(obj)
-    # a Series is a column of a frame
-    frame = session.frame(obj.to_frame("shadowed"))
-    out = frame["shadowed"]
-    out.name = obj.name
-    return out
+    return CaptureSeries(session, obj.name, eager=obj)
 
 
 def captured_args(value):
@@ -130,7 +126,9 @@ def patch(cls, name, label):
         try:
             shadow = failure = None
             try:
-                source = getattr(self, "_shadow", None) or shadow_of(self)
+                source = getattr(self, "_shadow", None)
+                if source is None:
+                    source = shadow_of(self)
                 shadow_args = [captured_args(arg) for arg in args]
                 shadow_kwargs = {k: captured_args(v) for k, v in kwargs.items()}
                 shadow = getattr(source, name)(*shadow_args, **shadow_kwargs)

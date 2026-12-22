@@ -284,6 +284,48 @@ The counts say what pandas tests, not what users write: half or more of the
 fallbacks are group-by calls. About 230 tests fail
 under the plugin itself; without it all pass.
 
+### The user guide as a test (2026-12-22)
+
+`lazy_dev/capture/doc_examples.py` runs every example of the user guide, the
+cookbook, the tutorials and the comparison pages twice, with pandas and with
+`Capture().pandas`, and compares after each statement (15 s; `scale` takes four
+minutes, by name only). These are what no benchmark shows: frames that are
+changed in place, classes that are called or asked about, functions that make
+frames of their own.
+
+The first run: 4,116 statements, 42 raised through capture alone and 16 gave
+another answer. Fixed: operators without a method on the stand-ins (`-df`,
+`^`, `divmod`), `del`, `pop` and `insert` (which changed nothing), `a += b`
+(other names of the object did not see it), `df.index.name = ...`, `flags` and
+`attrs`, `pd.DataFrame.from_dict` and `isinstance(x, pd.DataFrame)`, functions
+that return captured frames to eager pandas, arguments of eager `.str` methods.
+A Series that is made on its own is now planned.
+
+What is left differs by contract (order of ties, lazy's types) or cannot be
+seen: a function imported straight from pandas (`from pandas.api.types import
+union_categoricals`) gets the stand-in. `pd.api.types.union_categoricals` works.
+
+Calls without a plan, in statements out of 4,083 (a statement can count twice):
+
+| what | statements | pages |
+|---|---|---|
+| rows by label (`loc`, `s["a"]`, label slices) | 239 | 20 |
+| writing into some rows | 85 | 16 |
+| the rest of group-by | 72 | 5 |
+| categories | 69 | 13 |
+| `replace`, `where` on frames, `interpolate` | 62 | 9 |
+| totals of a whole frame, `describe` | 56 | 9 |
+| `reindex`, `align` | 54 | 9 |
+| own functions (`apply`, `transform`, `map`) | 54 | 10 |
+| the rest of `.str` | 50 | 4 |
+| `stack`, `pivot`, `melt`, `.T` | 46 | 11 |
+| rows by position | 42 | 11 |
+| `resample`, `Grouper` | 39 | 8 |
+| `rolling` and the like | 37 | 3 |
+| Series of other rows combined | 33 | 11 |
+| `concat` | 30 | 9 |
+| `query` | 26 | 3 |
+
 ## 1. Prototype result
 
 The prototype had `CFrame` / `CSeries` / `CGroupBy` proxies.

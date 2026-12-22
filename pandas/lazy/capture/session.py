@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import functools
+import types
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -12,7 +13,9 @@ from typing import (
 import pandas as pd
 
 from pandas.lazy.capture.proxies import (
+    CapturedClass,
     CaptureFrame,
+    call_eager,
     unwrap,
     wrap,
 )
@@ -84,23 +87,32 @@ class Capture:
         return CapturedPandas(self)
 
 
-class CapturedPandas:
-    """The pandas namespace, taking and returning captured frames."""
+class _CapturedModule:
+    """A module of pandas, such as ``pd.api.types``."""
 
-    def __init__(self, session: Capture) -> None:
+    def __init__(self, session: Capture, module: types.ModuleType = pd) -> None:
         self._session = session
+        self._module = module
 
     def __getattr__(self, name: str) -> Any:
-        value = getattr(pd, name)
-        if isinstance(value, type) and value not in (pd.DataFrame, pd.Series):
+        value = getattr(self._module, name)
+        if isinstance(value, types.ModuleType) and value.__name__.startswith("pandas."):
+            return _CapturedModule(self._session, value)
+        if isinstance(value, type):
+            if issubclass(value, (pd.DataFrame, pd.Series, pd.Index, pd.Categorical)):
+                return CapturedClass(self._session, value)
             return value
         if not callable(value):
             return value
 
         def call(*args: Any, **kwargs: Any) -> Any:
-            return wrap(self._session, value(*unwrap(args), **unwrap(kwargs)))
+            return call_eager(self._session, value, args, kwargs)
 
         return call
+
+
+class CapturedPandas(_CapturedModule):
+    """The pandas namespace, taking and returning captured frames."""
 
     def merge(self, left: Any, right: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(left, pd.DataFrame):
