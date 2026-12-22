@@ -272,7 +272,9 @@ def concat_parts(parts: list[ArrayLike], op: str = "concat") -> ArrayLike:
         for p in parts:
             chunks.extend(p.chunks if isinstance(p, pa.ChunkedArray) else [p])
         # the parts' own types: a part with no chunks still has one
-        types = list({p.type: None for p in parts})
+        types = list(
+            {p.type: None for p in parts if isinstance(p, (pa.Array, pa.ChunkedArray))}
+        )
         if len(types) <= 1:
             return pa.chunked_array(chunks, type=types[0] if types else None)
         target = _arrow_common_type(types)

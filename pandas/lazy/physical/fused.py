@@ -564,6 +564,12 @@ class PhysicalFusedPipeline(PhysicalPlan):
     # selection mask (SELECTION_COL) instead of gathered rows. A dense filter
     # then leaves the rows in place, so the columns are not copied.
     defer_selection: bool = False
+    # With ``defer_selection``, when every operation after the first filter
+    # is a filter or plain columns and the aggregate groups by text: a
+    # sparse filter's mask is handed on too. The aggregate hashes the kept
+    # strings in place (``_selected_text_key_codes``); gathering them first
+    # copied every kept string.
+    defer_sparse_selection: bool = False
     # Set by the planner on a filter (plus a projection of plain columns)
     # that feeds a join chain directly: ``execute`` then returns the columns
     # in place with the kept rows (``SelectedArrays``) and the chain gathers
@@ -739,9 +745,13 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 # A sparse filter may come back as the kept rows themselves
                 # in place of a mask (``_apply_mask`` takes either), unless
                 # its result is still to be ANDed with another filter's.
-                rows_ok = current_mask is None and (
-                    i_op + 1 == len(self.operations)
-                    or self.operations[i_op + 1].op_type != "filter"
+                rows_ok = (
+                    current_mask is None
+                    and not self.defer_sparse_selection
+                    and (
+                        i_op + 1 == len(self.operations)
+                        or self.operations[i_op + 1].op_type != "filter"
+                    )
                 )
                 new_mask = self._filter_mask(op, current_arrays, schema, rows_ok)
                 # Combine with existing mask
@@ -834,7 +844,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
         if (
             current_mask is not None
             and self.defer_selection
-            and _is_dense(current_mask)
+            and self._hands_on(current_mask)
         ):
             # Dense filter feeding a grouped aggregate: evaluate the
             # projection on every row and hand the mask downstream
@@ -885,6 +895,14 @@ class PhysicalFusedPipeline(PhysicalPlan):
             result[name] = value
         return result, current_mask, out_schema
 
+    def _hands_on(self, mask: np.ndarray) -> bool:
+        """Whether a deferring pipeline passes ``mask`` downstream rather
+        than gathering the kept rows: a dense one, or any boolean mask with
+        ``defer_sparse_selection``."""
+        if self.defer_sparse_selection:
+            return mask.dtype == bool
+        return _is_dense(mask)
+
     def _with_selection_column(
         self, arrays: ArrayDict, mask: np.ndarray | None
     ) -> ArrayDict:
@@ -892,7 +910,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
         pending mask when it is dense, otherwise all True over the kept
         rows. Every batch carries the column, so materialized batches
         concat."""
-        if mask is not None and _is_dense(mask):
+        if mask is not None and self._hands_on(mask):
             return {**arrays, SELECTION_COL: mask}
         if mask is not None:
             arrays = self._apply_mask(arrays, mask)

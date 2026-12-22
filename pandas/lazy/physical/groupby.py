@@ -14,6 +14,7 @@ import pyarrow.compute as pc
 from pandas.lazy.backends import (
     dispatch_kernel,
 )
+from pandas.lazy.backends.arrow.core import grouped_text_extremes
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     extract_array,
@@ -289,13 +290,19 @@ def _combined_key_hash(
     strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]],
     n: int,
     parallel: bool,
+    rows: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute the 128-bit combined row hash (acc, acc2) over the key sources,
     parallelising the string hashing across row ranges when ``parallel``.
+
+    With ``rows`` (int64), the ``n`` hashes are of the strings at those rows
+    (read in place); the ``int_like`` arrays are then already the ``n``
+    values at those rows.
     """
     from pandas._libs.lazy_groupby import (
         hash_int_col,
         hash_string_col,
+        hash_string_col_rows,
     )
 
     acc = np.empty(n, dtype=np.uint64)
@@ -307,7 +314,10 @@ def _combined_key_hash(
             hash_int_col(iv, acc, acc2, first, lo, hi)
             first = False
         for _, (off, data) in strings:
-            hash_string_col(off, data, acc, acc2, first, lo, hi)
+            if rows is None:
+                hash_string_col(off, data, acc, acc2, first, lo, hi)
+            else:
+                hash_string_col_rows(off, data, rows, acc, acc2, first, lo, hi)
             first = False
 
     if parallel and n >= _PARALLEL_GROUPBY_MIN_ROWS:
@@ -366,19 +376,22 @@ def _factorize_from_classified(
     int_like: list[tuple[str, np.ndarray]],
     strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]],
     n: int,
+    rows: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Factorize a classified mixed key into dense int64 codes in parallel.
 
     Returns (codes int64[n], reps int64[n_groups]). ``reps[c]`` is a row whose
     key equals group ``c`` (to recover the real key values). Groups are exact
     (128-bit key hash; see lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md).
+    With ``rows`` the ``n`` keys are those at ``rows`` (``_combined_key_hash``)
+    and ``reps`` are positions in ``rows``.
     """
     from pandas._libs.lazy_groupby import (
         add_code_base,
         bucket_factorize,
     )
 
-    acc, acc2 = _combined_key_hash(int_like, strings, n, parallel=True)
+    acc, acc2 = _combined_key_hash(int_like, strings, n, parallel=True, rows=rows)
     nb = _PARALLEL_GROUPBY_BUCKETS
     perm, off = _partition_by_key(np.ascontiguousarray(acc), nb)
     codes = np.empty(n, dtype=np.int64)
@@ -962,8 +975,19 @@ def _dense_value_codes(v: np.ndarray) -> tuple[np.ndarray, int]:
     return codes.astype(np.int64, copy=False), len(uniques)
 
 
+_EARLY_EXIT_SORT_CHECK = frozenset(
+    np.dtype(t)
+    for t in (np.int64, np.int32, np.int16, np.int8, np.uint32, np.uint16, np.uint8)
+)
+
+
 def _is_sorted(arr: np.ndarray) -> bool:
-    """Whether a NumPy array is non-decreasing (one cheap pass)."""
+    """Whether a NumPy array is non-decreasing (one cheap pass). Ints stop
+    at the first step down (Cython), without a row-sized temporary."""
+    if arr.dtype in _EARLY_EXIT_SORT_CHECK and arr.ndim == 1:
+        from pandas._libs.lazy_groupby import nondecreasing
+
+        return bool(nondecreasing(arr))
     return len(arr) > 1 and bool((arr[1:] >= arr[:-1]).all())
 
 
@@ -1247,6 +1271,62 @@ def _hashed_key_tuple_codes(
     return _first_appearance_remap(codes, len(reps))
 
 
+def _selected_text_key_codes(
+    keys: list[ArrayLike], selection: np.ndarray
+) -> tuple[np.ndarray, int, np.ndarray] | None:
+    """Group ids of the rows a deferred filter kept, for keys holding long
+    text: the kept strings are hashed where they lie (with the int keys
+    at those rows) and factorized, never gathered into new columns (q37:
+    600K URLs, a 54 MB copy). Returns (gid over every row, -1 where
+    dropped, in order of first appearance; the number of groups; each
+    group's first row), or None when the keys do not fit."""
+    n = len(selection)
+    if (
+        selection.dtype != bool
+        or n < _PARALLEL_FACTORIZE_MIN_ROWS
+        or thread_count() <= 1
+        or on_engine_thread()
+    ):
+        return None
+    texts: list[pa.Array] = []
+    ints: list[np.ndarray] = []
+    for key in keys:
+        if isinstance(key, np.ndarray):
+            if key.dtype.kind not in "iu" or key.dtype == np.dtype("uint64"):
+                return None
+            ints.append(key)
+            continue
+        if not isinstance(key, (pa.Array, pa.ChunkedArray)):
+            return None
+        if not (pa.types.is_string(key.type) or pa.types.is_large_string(key.type)):
+            return None
+        if key.null_count:
+            return None
+        texts.append(in_one_piece(key) if isinstance(key, pa.ChunkedArray) else key)
+    if not texts or sum(t.nbytes for t in texts) < _HASHED_STRING_KEY_MIN_BYTES * n:
+        return None
+    strings = []
+    for i, text in enumerate(texts):
+        buffers = _hash_str_buffers(text)
+        if buffers is None:
+            return None
+        strings.append((f"s{i}", buffers))
+    rows = np.flatnonzero(selection).astype(np.int64, copy=False)
+    m = len(rows)
+    if m == 0:
+        return None
+    int_like = [
+        (f"i{i}", np.take(key, rows).astype(np.int64, copy=False))
+        for i, key in enumerate(ints)
+    ]
+    codes, reps = _factorize_from_classified(int_like, strings, m, rows=rows)
+    codes, n_groups = _first_appearance_remap(codes, len(reps))
+    first = _first_rows_of_ordered_codes(codes, codes >= 0, True, n_groups)
+    gid = np.full(n, -1, dtype=np.int64)
+    gid[rows] = codes
+    return gid, n_groups, rows[first]
+
+
 def _dictionary_key_codes(
     arr: PyArrowArray, ordered: bool
 ) -> tuple[np.ndarray, int] | None:
@@ -1293,6 +1373,18 @@ def _first_appearance_key_codes(
             space = kmax - kmin + 1
             if space <= max(4 * len(arr), 1 << 16):
                 # bounded int key: direct-addressed, no hashing
+                if (
+                    ordered
+                    and space > _SMALL_SPACE
+                    and arr.dtype in _EARLY_EXIT_SORT_CHECK
+                    and arr.flags.c_contiguous
+                ):
+                    # one pass, no shifted int64 copy of the keys
+                    from pandas._libs.lazy_groupby import (
+                        first_appearance_offset_codes,
+                    )
+
+                    return first_appearance_offset_codes(arr, kmin, space)
                 raw = arr.astype(np.int64) - kmin
                 return _first_appearance_remap(raw, space) if ordered else (raw, space)
         if arr.dtype.kind in "iu" and arr.dtype != np.dtype("uint64"):
@@ -1418,11 +1510,14 @@ def _bincount_totals(
             nan = np.isnan(v)
             if not nan.any():
                 nan = None
-        elif v.dtype.kind in "iu" and col in exact:
+        int_sum = v.dtype.kind == "b"
+        if v.dtype.kind in "iu" and col in summed:
             # Python ints: np.abs(int64.min) overflows
             vmax = max(abs(int(v.min())), abs(int(v.max()))) if len(v) else 0
-            if vmax and vmax * n >= 2**53:  # float accumulation not exact
-                return None
+            # int64 totals are exact while they cannot overflow
+            int_sum = vmax * n < 2**63
+            if col in exact and not int_sum and vmax * n >= 2**53:
+                return None  # float accumulation not exact
         if nan is None:
             g = g_all
             w = v
@@ -1436,7 +1531,7 @@ def _bincount_totals(
             jobs.append((g, None))
         if col in summed:
             sum_job[col] = len(jobs)
-            jobs.append((g, w.astype(np.float64, copy=False)))
+            jobs.append((g, w if int_sum else w.astype(np.float64, copy=False)))
     results = [r[:n_groups] for r in _bincount_many(jobs, n_groups + 1)]
     as_counts = {j: results[j].astype(np.int64) for j in set(count_job.values())}
 
@@ -1454,10 +1549,12 @@ def _bincount_totals(
             # it may be past what an int64 holds
             float_sums[col] = total
             continue
-        if v.dtype.kind == "b":
+        if total.dtype.kind == "f" and v.dtype.kind in "iub":
             total = np.rint(total).astype(np.int64)
+        if v.dtype.kind == "b":
+            total = total.astype(np.int64, copy=False)
         elif v.dtype.kind in "iu":
-            total = _sum_in_eager_dtype(np.rint(total).astype(np.int64), v.dtype)
+            total = _sum_in_eager_dtype(total.astype(np.int64, copy=False), v.dtype)
         else:
             # the mean divides the float64 total: one rounding to float32
             wide_sums[col] = total
@@ -1641,6 +1738,56 @@ def _order_by_positions(pos: np.ndarray, n: int) -> np.ndarray:
     return at[at >= 0].astype(np.intp, copy=False)
 
 
+def _counts_in_int64(g: np.ndarray, w: np.ndarray | None) -> bool:
+    """Whether a ``_bincount_many`` job can count or add up in int64
+    (Cython): int64 codes and no weights or integer / bool weights."""
+    if g.dtype != np.int64 or not g.flags.c_contiguous:
+        return False
+    if w is None:
+        return True
+    return (
+        w.dtype in _EARLY_EXIT_SORT_CHECK or w.dtype == np.bool_
+    ) and w.flags.c_contiguous
+
+
+def _int_counts_many(
+    jobs: list[tuple[np.ndarray, np.ndarray | None]], n_groups: int
+) -> list[np.ndarray]:
+    """``_bincount_many`` in int64 for count and integer-sum jobs: one
+    scatter-add pass a job (no float64 copy of the weights), row chunks
+    side by side with their own totals unless the groups are dense."""
+    from pandas._libs.lazy_groupby import grouped_int_sum, grouped_row_count
+
+    def run(g: np.ndarray, w: np.ndarray | None, lo: int, hi: int) -> np.ndarray:
+        out = np.zeros(n_groups, dtype=np.int64)
+        if w is None:
+            grouped_row_count(g, lo, hi, out)
+        else:
+            grouped_int_sum(
+                g, w.view(np.uint8) if w.dtype == np.bool_ else w, lo, hi, out
+            )
+        return out
+
+    n = max(len(g) for g, _ in jobs)
+    nt = thread_count()
+    if n < _PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
+        return [run(g, w, 0, len(g)) for g, w in jobs]
+    if _groups_dense(n_groups, n, nt):
+        return list(
+            groupby_pool().map(lambda job: run(job[0], job[1], 0, len(job[0])), jobs)
+        )
+
+    def part(task: tuple[int, int]) -> np.ndarray:
+        j, i = task
+        g, w = jobs[j]
+        step = (len(g) + nt - 1) // nt
+        return run(g, w, i * step, min(len(g), (i + 1) * step))
+
+    tasks = [(j, i) for j in range(len(jobs)) for i in range(nt)]
+    parts = list(groupby_pool().map(part, tasks))
+    return [_summed(parts[j * nt : (j + 1) * nt]) for j in range(len(jobs))]
+
+
 def _bincount_many(
     jobs: list[tuple[np.ndarray, np.ndarray | None]], n_groups: int
 ) -> list[np.ndarray]:
@@ -1649,6 +1796,8 @@ def _bincount_many(
     job's chunk results are summed in chunk order, as ``_bincount`` does."""
     if not jobs:
         return []
+    if all(_counts_in_int64(g, w) for g, w in jobs):
+        return _int_counts_many(jobs, n_groups)
     if max(len(g) for g, _ in jobs) < _PARALLEL_GROUPBY_MIN_ROWS:
         return [np.bincount(g, weights=w, minlength=n_groups) for g, w in jobs]
     nt = thread_count()
@@ -1902,6 +2051,42 @@ def _sorted_key_outputs(
     return out
 
 
+def _sorted_key_aggs_selected(
+    input_arrays: ArrayDict,
+    group_cols: list[str],
+    agg_specs: list[AggSpec],
+    selection: np.ndarray,
+) -> tuple[ArrayDict, np.ndarray] | None:
+    """``_sorted_key_aggs`` under a deferred filter's dense mask: the
+    sorted key's runs are reduced over the kept rows' positions, not by
+    renumbering row-sized group codes (q28: ``URL <> ''`` before a group-by
+    on ``CounterID``, 36 -> 8 ms). Arrow number columns without missing
+    values are read as NumPy. None when the shape does not apply."""
+    if len(group_cols) != 1 or selection.dtype != bool:
+        return None
+    key = input_arrays.get(group_cols[0])
+    if not (
+        isinstance(key, np.ndarray)
+        and key.dtype.kind in "iu"
+        and len(key) >= _PARALLEL_GROUPBY_MIN_ROWS
+        and key[0] <= key[-1]
+        and _is_sorted(key)
+    ):
+        return None
+    arrays: ArrayDict = {group_cols[0]: key}
+    for _, in_col, _ in agg_specs:
+        v = input_arrays.get(in_col)
+        if isinstance(v, (pa.Array, pa.ChunkedArray)):
+            v = _arrow_number_as_numpy(v)
+        if not isinstance(v, np.ndarray):
+            return None
+        arrays[in_col] = v
+    rows = np.flatnonzero(selection)
+    if len(rows) == 0:
+        return None
+    return _sorted_key_aggs(arrays, group_cols, agg_specs, rows=rows)
+
+
 def _sorted_key_aggs(
     input_arrays: ArrayDict,
     group_cols: list[str],
@@ -1941,6 +2126,8 @@ def _sorted_key_aggs(
     if n == 0 or n < _PARALLEL_GROUPBY_MIN_ROWS or nt == 1:
         return None
     if rows is None:
+        if not _is_sorted(key):
+            return None  # (stops at the first step down)
         kmin, kmax = int(key[0]), int(key[-1])
     else:
         kmin, kmax = int(key[rows[0]]), int(key[rows[-1]])
@@ -2190,6 +2377,32 @@ def _aggregates_in_arrow(v: object, func: str) -> bool:
     return func == "mean" and pa.types.is_integer(t)
 
 
+def _is_text(v: pa.Array | pa.ChunkedArray) -> bool:
+    return pa.types.is_string(v.type) or pa.types.is_large_string(v.type)
+
+
+def _arrow_number_as_numpy(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
+    """An Arrow integer or float column with no missing value as NumPy (a
+    view of a single chunk), for the bincount paths; None otherwise."""
+    t = v.type
+    if v.null_count or not (pa.types.is_integer(t) or pa.types.is_floating(t)):
+        return None
+    if isinstance(v, pa.ChunkedArray):
+        if v.num_chunks == 0:
+            return None
+        if v.num_chunks > 1:
+            return np.concatenate([c.to_numpy() for c in v.chunks])
+        v = v.chunk(0)
+    return v.to_numpy()
+
+
+def _validity_as_float(v: pa.Array | pa.ChunkedArray) -> np.ndarray:
+    """0.0 for a row with a value, NaN for a missing one: counted like a
+    float column."""
+    missing = v.is_null().to_numpy(zero_copy_only=False)
+    return np.where(missing, np.nan, 0.0)
+
+
 def _arrow_by_codes(
     codes: np.ndarray,
     n_groups: int,
@@ -2289,6 +2502,30 @@ def _grouped_at_position(
     return out
 
 
+def _first_rows_of_ordered_codes(
+    gid: np.ndarray, valid: np.ndarray, all_valid: bool, n_groups: int
+) -> np.ndarray:
+    """Each group's first row, for codes in order of first appearance (-1
+    for a dropped row): a scan that stops once every group has shown up
+    (Cython), else a reversed scatter over every row."""
+    from pandas._libs.lazy_groupby import first_rows_in_order
+
+    reps = np.empty(n_groups, dtype=np.int64)
+    if (
+        gid.dtype == np.int64
+        and gid.flags.c_contiguous
+        and first_rows_in_order(gid, reps) == n_groups
+    ):
+        return reps
+    n = len(gid)
+    rows = np.arange(n, dtype=np.int64)
+    reps = np.full(n_groups, n, dtype=np.int64)
+    g_valid = gid if all_valid else gid[valid]
+    r_valid = rows if all_valid else rows[valid]
+    reps[g_valid[::-1]] = r_valid[::-1]  # first row of each group
+    return reps
+
+
 def _coded_grouped_arrays(
     input_arrays: ArrayDict,
     group_cols: list[str],
@@ -2315,10 +2552,26 @@ def _coded_grouped_arrays(
     extremes = {}  # columns whose min / max is taken
     placed = {}  # columns whose first / last value is taken
     in_arrow: dict[str, pa.Array | pa.ChunkedArray] = {}  # see _arrow_by_codes
-    for _, in_col, func in agg_specs:
+    arrow_specs: list[AggSpec] = []
+    text_extremes: dict[tuple[str, str], pa.Array | pa.ChunkedArray] = {}
+    for spec in agg_specs:
+        _, in_col, func = spec
         v = input_arrays.get(in_col)
+        if isinstance(v, (pa.Array, pa.ChunkedArray)):
+            if func in _CODED_MINMAX_AGGS and _is_text(v):
+                text_extremes[(in_col, func)] = v
+                continue
+            plain = _arrow_number_as_numpy(v) if func in ("mean", "count") else None
+            if plain is not None:
+                v = plain
+            elif func == "count":
+                # only whether a row has a value counts
+                if in_col not in values:
+                    values[in_col] = _validity_as_float(v)
+                continue
         if _aggregates_in_arrow(v, func):
             in_arrow[in_col] = v
+            arrow_specs.append(spec)
             continue
         if not isinstance(v, np.ndarray):
             return None
@@ -2339,12 +2592,33 @@ def _coded_grouped_arrays(
                 return None
             values[in_col] = v
     n = len(
-        next(iter({**values, **distinct, **extremes, **placed, **in_arrow}.values()))
+        next(
+            iter(
+                {
+                    **values,
+                    **distinct,
+                    **extremes,
+                    **placed,
+                    **in_arrow,
+                    **{c: v for (c, _), v in text_extremes.items()},
+                }.values()
+            )
+        )
     )
     if n == 0:
         return None
 
-    combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
+    in_place = None
+    if selection is not None:
+        in_place = _selected_text_key_codes(
+            [input_arrays[k] for k in group_cols], selection
+        )
+    combined: tuple[np.ndarray, int] | None
+    if in_place is not None:
+        # the kept rows are already numbered; dropped rows are -1
+        combined = (in_place[0], in_place[1])
+    else:
+        combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
     if combined is None:
         code_list, n_list = [], []
         for k in group_cols:
@@ -2358,7 +2632,9 @@ def _coded_grouped_arrays(
             return None
     gid, n_groups = combined
     known_reps = None
-    if selection is not None:
+    if in_place is not None:
+        known_reps = in_place[2]
+    elif selection is not None:
         masked = np.where(selection, gid, -1)
         reordered = (
             _reorder_selected_in_order(gid, masked, n_groups)
@@ -2391,11 +2667,7 @@ def _coded_grouped_arrays(
         reps[0] = 0
         reps[1:] = np.flatnonzero(gid[1:] != gid[:-1]) + 1
     else:
-        rows = np.arange(n, dtype=np.int64)
-        reps = np.full(n_groups, n, dtype=np.int64)
-        g_valid = gid if all_valid else gid[valid]
-        r_valid = rows if all_valid else rows[valid]
-        reps[g_valid[::-1]] = r_valid[::-1]  # first row of each group
+        reps = _first_rows_of_ordered_codes(gid, valid, all_valid, n_groups)
 
     # Dropped rows (null key / deselected) go to an extra trash bucket
     # (index n_groups) rather than being compressed out of every column.
@@ -2425,8 +2697,9 @@ def _coded_grouped_arrays(
         nuniques[col] = counted
 
     minmax: dict[tuple[str, str], np.ndarray] = {}
-    for _, in_col, func in agg_specs:
-        if in_col in in_arrow:
+    for spec in agg_specs:
+        _, in_col, func = spec
+        if spec in arrow_specs or (in_col, func) in text_extremes:
             continue
         if func in _CODED_MINMAX_AGGS and (in_col, func) not in minmax:
             extreme = _grouped_min_max(gid, extremes[in_col], n_groups, func)
@@ -2442,20 +2715,26 @@ def _coded_grouped_arrays(
             )
 
     from_arrow = _arrow_by_codes(
-        g_all,
-        n_groups,
-        in_arrow,
-        [spec for spec in agg_specs if spec[1] in in_arrow],
-        dropped=not all_valid,
+        g_all, n_groups, in_arrow, arrow_specs, dropped=not all_valid
     )
     if from_arrow is None:
         return None
+    texts = {}
+    for (in_col, func), v in text_extremes.items():
+        found_text = grouped_text_extremes(v, g_all, n_groups, func == "max")
+        if found_text is None:
+            return None
+        texts[(in_col, func)] = found_text
 
     out: ArrayDict = {}
     used: set[int] = set()
-    for out_name, in_col, func in agg_specs:
-        if in_col in in_arrow:
+    for spec in agg_specs:
+        out_name, in_col, func = spec
+        if spec in arrow_specs:
             out[out_name] = from_arrow[out_name]
+            continue
+        if (in_col, func) in texts:
+            out[out_name] = texts[(in_col, func)]
             continue
         if func in _CODED_MINMAX_AGGS:
             arr = minmax[(in_col, func)]
@@ -3082,6 +3361,18 @@ class PhysicalHashAggregate(PhysicalPlan):
                 input_arrays, group_cols, agg_specs, context
             )
         if selection is not None:
+            if backend != "arrow":
+                fast = _sorted_key_aggs_selected(
+                    input_arrays, group_cols, agg_specs, selection
+                )
+                if fast is not None:
+                    values, reps = fast
+                    keys = {
+                        group_cols[0]: parallel_index(input_arrays[group_cols[0]], reps)
+                    }
+                    return self._place_group_keys(
+                        {**keys, **values}, group_cols, context
+                    )
             if backend == "numpy":
                 da = _direct_address_grouped_arrays(
                     input_arrays, group_cols, agg_specs, selection=selection
