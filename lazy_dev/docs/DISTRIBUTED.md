@@ -23,11 +23,13 @@ own rows between those points.
 | `properties.py` | What an expression needs: nothing, neighbouring rows, all rows of a key, a whole-column aggregate, or every row. Where row order is seen downstream. Unknown functions need every row. |
 | `planner.py` | The strategy of each logical node, from where its input's rows are. |
 | `plan.py` | Steps, exchanges, the cut into stages, the text and JSON output. |
+| `sizes.py` | How many rows a node returns, from estimates and from what finished stages returned. |
 | `split.py` | A node as two ordinary logical plans: a first half per partition and a second half that merges. |
 | `positions.py` | A step over one partition's rows, with the columns that keep row order across partitions. |
 | `summary.py` | A step whose functions read other rows: what each partition returns, how the summaries are combined, and what each partition gets back. |
 | `exchange.py` | Which worker each row goes to, and putting received rows together. |
 | `tasks.py` | Everything a worker does for a stage or an exchange. Both runtimes use it. |
+| `run.py` | The order of the stages, and planning again when one has finished. Both runtimes use it. |
 | `simulate.py` | Runs the tasks in one process. Not used by `explain`. |
 | `local.py` | Runs them on worker processes of this machine. |
 
@@ -149,54 +151,86 @@ steps over small files.
 - Workers are forked from a server that has only imported pandas (spawned where
   there is none), and end when the calling process does, however it ends.
 
-TPC-H in one container with 4 cores and 15 GB, best of 2 at SF-1 and one run at
-SF-10, 4 workers with 1 thread each against the engine with 4 threads. Every
-result was equal to the engine's.
+## Planning again while a query runs
+
+An estimate decides nothing that a finished stage can decide (`run.py`):
+
+- A stage stores its rows as they are. They are cut or sent to every worker only
+  when the stage that reads them starts.
+- After every stage the rest of the query is planned again, with the real
+  number of rows. Stages that have started are kept.
+- When a join would move both inputs, the one expected to be smaller runs first.
+  If it is small, the other input does not move and is not stored. The same
+  holds when the smaller one is already where the larger one would move to, as a
+  filter over groups (q18).
+- An input is broadcast when it has up to `cost.BROADCAST_MAX_ROWS` rows. It is
+  also broadcast up to ten times that many, when a copy for every partition is
+  no more rows than the other input has. The second rule needs the number of
+  partitions, so `explain` does not use it.
+
+`sizes.py` estimates the rows of what has not run. An inner join has the rows of
+its larger input times the share its smaller one kept. The engine takes the
+smaller input's rows, which is right for choosing a build side and far too low
+for this. Every other node uses its own formula over these sizes.
+
+## Measurements
+
+TPC-H in one container with 4 cores and 15 GB, 4 workers with 1 thread each
+against the engine with 4 threads. Best of 3 at SF-1; one run at SF-10, each
+query in processes of its own. Every result was equal to the engine's.
 
 | | Engine | 4 workers |
 |---|---|---|
-| SF-1, 22 queries, 4 partitions | 3.8 s | 5.2 s (1.35x) |
-| SF-10, 20 queries, 8 partitions (q3: 16) | 25.5 s | 44.4 s (1.74x) |
-| the same without q5 and q21 | 21.4 s | 29.4 s (1.37x) |
+| SF-1, 22 queries, 4 partitions | 3.5 to 3.7 s | 5.2 to 5.6 s (1.5x) |
+| SF-10, 22 queries, 8 partitions | 31.8 s | 48.1 s (1.51x) |
+| the same without q5 and q21 | 27.7 s | 33.5 s (1.21x) |
 
 The workers share the cores that the engine has to itself, so the difference is
 overhead.
 
-- **q9 at SF-10 did not finish** (out of memory). The planner expects 25 rows
-  of a join that returns about as many as `lineitem`, 60 million, and
-  broadcasts them. q5 and q21 move the most rows (3.2 and 4.7 GB).
-- q1 at SF-10 ran out of memory beside the engine's own run, which the table's
-  numbers were taken with. In a process of its own it took 2.4 s, the engine
-  4.0 s. A worker reads its whole part of a file at once, so more partitions
-  need less memory.
-- Each partition builds its own lookup for a broadcast table, so more
-  partitions cost more there: q3 took 2.0 s with 4 and 2.5 s with 16.
+What planning again changed at SF-10:
+
+| | Planned once, old estimates | Now | Engine |
+|---|---|---|---|
+| q9 | out of memory | 4.0 s | 2.3 s |
+| q5 | 4.8 s | 3.5 s | 1.5 s |
+| q18 | 3.6 s | 3.2 s | 1.9 s |
+| q21 | 10.1 s | 11.1 s | 2.6 s |
+
+- At SF-1 it costs time: 5.2 to 5.6 s, against 4.9 to 5.1 s when the same query is
+  planned once. Stages wait for each other, and no wrong guess is expensive.
+- **q21 is the slowest left.** It hashes `lineitem` three times, twice from the
+  same filtered scan, and moves 8.3 GB. Hashed rows are written twice, once by
+  the stage and once cut. Cutting them in the stage when no size can change the
+  plan, and running equal stages once, would each save a good part of that.
+- A worker reads its whole part of a file at once, so more partitions need less
+  memory. Each partition builds its own lookup for a broadcast table, so more
+  partitions cost more there.
 
 ## The 22 TPC-H queries
 
 `lazy_dev/benchmarks/count_exchanges.py`, planned for SF-100. Row counts were
 measured by running every plan node on one machine at SF-0.1 and SF-1 and
 extrapolating the growth; the first column of numbers uses the planner's SF-1
-estimates with the same growth instead.
+estimates (`sizes.py`) with the same growth instead.
 
 | Over all queries | Estimated rows | Measured rows |
 |---|---|---|
 | Nodes that could not be split | 0 | 0 |
-| Hash exchanges | 45 | 59 |
-| Range exchanges | 2 | 1 |
-| Broadcasts | 35 | 30 |
-| Gathers | 28 | 26 |
-| Queries with a hash or range exchange | 15 | 19 |
-| Queries where some rows carry positions | 11 | 11 |
+| Hash exchanges | 58 | 59 |
+| Range exchanges | 4 | 1 |
+| Broadcasts | 31 | 30 |
+| Gathers | 26 | 26 |
+| Queries with a hash or range exchange | 19 | 19 |
+| Queries where some rows carry positions | 12 | 11 |
 
 - q1, q6 and q19 need no hash or range exchange.
 - The thresholds (`cost.BROADCAST_MAX_ROWS`, `cost.MERGE_ON_ONE_MAX_ROWS`) are
   not measured, and the counts depend on them.
-- **Join estimates are too low for this.** An inner join is estimated as the
-  smaller input, so a join to `nation` can count as one row: q8 estimates 1 row
-  where there are 365,091 at SF-1. The planner would then broadcast large
-  inputs. An executor has to choose from the sizes a finished stage reports, or
-  the estimates have to improve first.
+- These are plans made before anything has run. The estimates are now close
+  enough that both columns nearly agree. What is still far off is mostly a
+  filter that compares with an aggregate (q15, q18, q22), which only a finished
+  stage can tell.
 - q14 and q17 carry positions only because the benchmark groups by a constant
   column to get one total.
 

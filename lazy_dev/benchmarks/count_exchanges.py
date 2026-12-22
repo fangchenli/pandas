@@ -27,6 +27,7 @@ import pyarrow.parquet as pq
 
 from pandas.lazy import scan
 from pandas.lazy.distributed import plan_distributed
+from pandas.lazy.distributed.sizes import Sizes
 from pandas.lazy.frame import LazyDataFrame
 
 if TYPE_CHECKING:
@@ -101,12 +102,6 @@ def row_count(node: LogicalPlan) -> int:
     return len(frame.collect(use_physical_planner=True, optimize=False))
 
 
-def set_rows(plan: LogicalPlan, rows: list[int | None]) -> None:
-    """Make the planner see ``rows`` as the estimates of the plan's nodes."""
-    for node, n in zip(nodes(plan), rows, strict=True):
-        node.estimate_row_count = lambda n=n: n
-
-
 def at_scale(small: int, large: int, target: float) -> int:
     """A count extrapolated from its growth between the two scales."""
     step = SCALES[1] / SCALES[0]
@@ -142,7 +137,7 @@ def main() -> None:
             # the optimizer chose another shape at the small scale: take
             # every node to grow with the data
             counted[0] = [n // 10 for n in counted[1]]
-        estimates = [node.estimate_row_count() for node in nodes(plan)]
+        estimates = [Sizes({}).rows(node) for node in nodes(plan)]
         errors += [
             (query, repr(node)[:60], est, real)
             for node, est, real in zip(nodes(plan), estimates, counted[1], strict=True)
@@ -156,8 +151,12 @@ def main() -> None:
                 None if est is None else int(est * real / max(b, 1))
             )
         for source, rows in by_source.items():
-            set_rows(plan, rows)
-            staged = plan_distributed(plan)
+            known = {
+                id(node): n
+                for node, n in zip(nodes(plan), rows, strict=True)
+                if n is not None
+            }
+            staged = plan_distributed(plan, rows=known)
             counts = [staged.count(kind) for kind in KINDS]
             moved = [e for e in staged.exchanges if e.kind != "summary"]
             positions = sum(e.with_positions for e in moved)

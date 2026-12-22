@@ -17,9 +17,9 @@ Defined in `optimize/base.py`; implementations in `optimize/passes.py`.
 | # | Pass | Effect |
 |---|------|--------|
 | 1 | `ConstantFolding` | Evaluate constant subexpressions at plan time (`2 + 3` → `5`) |
-| 2 | `ExpressionSimplification` | Algebraic identities: `x*1→x`, `x+0→x`, De Morgan's laws, self-cancellation (`x-x→0`, `x==x→True`), idempotence (`x&x→x`) |
+| 2 | `ExpressionSimplification` | Algebraic identities: `x*1→x`, `x+0→x`, De Morgan's laws, self-cancellation (`x-x→0`, `x==x→True`), idempotence (`x&x→x`); `x.between(a, b)` of a number column and number bounds as the two comparisons, which the filter kernels know (25 → 3 ms over 6M rows) |
 | 3 | `FilterFusion` | `Filter(p1, Filter(p2, X))` → `Filter(p1 AND p2, X)` |
-| 3b | `ProjectAboveJoin` (`optimize/project_lift.py`) | `Join(Project(Join(a, b), cols), c)` → `Project(Join(Join(a, b), c), <its columns>)` for a plain selection (no rename, no computed column) whose dropped names are not on the other side. The chain of joins then reaches join reordering and the physical join chain; eager-style code selects after each merge (TPC-H q3 written so: 54 → 24 ms at SF-1) |
+| 3b | `ProjectAboveJoin` (`optimize/project_lift.py`) | `Join(Project(Join(a, b), cols), c)` → `Project(Join(Join(a, b), c), <its columns>)` for a plain selection (no rename, no computed column; `col(x).alias(x)` counts as plain) whose dropped names are not on the other side. Selections a lift stacks are merged first, so a chain of three or more joins with a selection after each becomes one chain. The chain of joins then reaches join reordering and the physical join chain; eager-style code selects after each merge (TPC-H q3 written so: 54 → 24 ms at SF-1) |
 | 3c | `UnseenSortRemoval` (`optimize/unseen_sort.py`) | Drop a `Sort` under a join's right side when no row order can show it: inner or left join with at most one right row per key (grouped by the keys, or distinct on them), or any semi / anti join |
 | 4 | `PredicatePushdown` | Move filters toward sources (through Project/Join/Concat/file sources) |
 | 5 | `AggregatePushdown` | Push aggregates through pass-through projects |

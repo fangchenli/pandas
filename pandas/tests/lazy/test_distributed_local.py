@@ -84,7 +84,7 @@ def test_same_rows_as_one_process(workers, tables, name, n, monkeypatch):
     tm.assert_frame_equal(workers.run(plan, n), expected, rtol=1e-9)
     assert {(run.stage, run.partition) for run in workers.stage_runs} == {
         (stage.number, i)
-        for stage in plan.stages
+        for stage in workers.last_plan.stages
         for i in range(n if stage.split else 1)
     }
 
