@@ -291,20 +291,27 @@ class Evaluator:
         # If otherwise is a scalar, we need to broadcast it
         from pandas import Series
 
+        evaluated = [
+            (self.evaluate(condition_node), self.evaluate(value_node))
+            for condition_node, value_node in reversed(cases)
+        ]
         if not hasattr(otherwise_value, "__len__") or isinstance(otherwise_value, str):
-            result = Series([otherwise_value] * len(self._df), index=self._df.index)
+            result = Series(
+                _missing_beside(
+                    otherwise_value, [v for _, v in evaluated], len(self._df)
+                ),
+                index=self._df.index,
+            )
         else:
             result = otherwise_value.copy()
 
         # Apply cases in reverse order (last case has lowest priority)
-        for condition_node, value_node in reversed(cases):
-            condition = self.evaluate(condition_node)
+        for condition, value in evaluated:
             # A null in the condition must fall through to the otherwise branch
             # (treat NA as False), matching pandas/physical when/then semantics;
             # otherwise Series.mask/where would propagate or mistreat the NA.
             if hasattr(condition, "fillna"):
                 condition = condition.fillna(False).astype(bool)
-            value = self.evaluate(value_node)
 
             # Use np.where or Series.where to apply the condition
             if hasattr(value, "__len__") and not isinstance(value, str):
@@ -714,6 +721,25 @@ def _call_row_index(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
 
     offset = node.kwargs.get("offset", 0)
     return Series(range(offset, offset + len(ev._df)), index=ev._df.index)
+
+
+def _missing_beside(
+    otherwise: object, values: list[object], n: int
+) -> np.ndarray | list[object]:
+    """A scalar ``otherwise`` as ``n`` values: a missing one (None) beside
+    branch values that are all NumPy float, datetime or timedelta columns
+    is NaN / NaT in their type, as planned (backends/array_eval.py does
+    the same); anything else a list of it."""
+    if otherwise is None and values:
+        dtypes = [
+            d for v in values if isinstance(d := getattr(v, "dtype", None), np.dtype)
+        ]
+        if len(dtypes) == len(values):
+            if all(d.kind == "f" for d in dtypes):
+                return np.full(n, np.nan, dtype=np.result_type(*dtypes))
+            if all(d.kind in "mM" for d in dtypes) and len(set(dtypes)) == 1:
+                return np.full(n, np.array("NaT", dtype=dtypes[0]))
+    return [otherwise] * n
 
 
 def _call_lag(ev: Evaluator, node: Call, args: list[Any]) -> ExtensionArray | pd.Series:
