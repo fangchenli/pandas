@@ -152,8 +152,10 @@ total (14.5 s before the two changes below).
 - All 43 run on the workers and pass with `strict=True`, since the engine sums
   narrow integers in 64 bits (q10) and Arrow numbers beside NumPy columns (q28,
   q29).
-- Left: a group-by expected to have few groups is planned to merge on one
-  worker. When it has many, its rows are written twice (about 0.1 s in q34).
+- A group-by expected to have few groups is planned to merge on one worker. When
+  it has many, its rows are written twice. Tried: planning for many groups from
+  the start. q34, q35 and q40 stayed within their run-to-run noise (0.6 to
+  0.8 s), so the plan is left as it is.
 
 ## Aggregates in two halves
 
