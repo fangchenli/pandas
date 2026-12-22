@@ -459,3 +459,49 @@ def test_literal_over_concat_with_an_empty_join(empty_first, mode):
     query = concat(parts).select("k", "i", lit(7).alias("p"))
     expected = pd.DataFrame({"k": [1, 2, 2], "i": [1, 1, 1], "p": [7, 7, 7]})
     _same(query.collect(**mode), expected)
+
+
+# Rolling statistics over windows with no value, with and without
+# Bottleneck: no "All-NaN slice" warning (nanargmin raised), and argmin /
+# argmax count from the window's start and take the first of equal values
+# in every evaluator (Bottleneck's move_argmin counts from the end and
+# takes the last).
+ROLLING_GAPS = pd.DataFrame(
+    {"a": [3.0, 1, 2, np.nan, np.nan, np.nan, 5, 4, 4, 1, 1, np.inf, 2]}
+)
+
+
+@pytest.mark.parametrize("bottleneck", [True, False])
+@pytest.mark.parametrize(
+    "func",
+    [
+        "rolling_min",
+        "rolling_max",
+        "rolling_median",
+        "rolling_argmin",
+        "rolling_argmax",
+    ],
+)
+@pytest.mark.parametrize("min_periods", [None, 0, 1, 2])
+def test_rolling_over_windows_without_values(
+    monkeypatch, mode, bottleneck, func, min_periods
+):
+    from pandas.lazy.backends.numpy import misc
+
+    if bottleneck and misc.bn is None:
+        pytest.skip("Bottleneck is not installed")
+    monkeypatch.setattr(misc, "use_bottleneck", lambda: bottleneck)
+    query = ROLLING_GAPS.lazy().select(
+        getattr(col("a"), func)(3, min_periods=min_periods).alias("r")
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        result = query.collect(**mode)["r"]
+    expected = query.collect(optimize=False)["r"]
+    tm.assert_series_equal(result, expected)
+    if func.endswith(("argmin", "argmax")):
+        # [5, 4, 4], [4, 4, 1] and [4, 1, 1]: the first of equal values,
+        # counted from the window's start
+        assert result.iloc[8] == (1 if func.endswith("argmin") else 0)
+        assert result.iloc[9] == (2 if func.endswith("argmin") else 0)
+        assert result.iloc[10] == (1 if func.endswith("argmin") else 0)
