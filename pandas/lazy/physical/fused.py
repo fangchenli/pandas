@@ -347,9 +347,6 @@ def _masked_string_test(
     """``mask & part`` for ``col == "literal"`` or ``col.isin([literals])``
     on an Arrow string column, testing only the rows ``mask`` keeps; None
     when ``part`` is not that shape."""
-    from pandas.lazy.ir import (
-        Literal as IRLiteral,
-    )
 
     if not isinstance(part, Call) or not part.args:
         return None
@@ -1054,15 +1051,9 @@ class PhysicalFusedPipeline(PhysicalPlan):
 # contract entirely. Probed in lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md: 0.43x->~1.0x vs
 # Polars on the agg-terminated shape, scoped to the low-cardinality final group
 # (high-card falls through to the existing parallel groupby path unchanged).
-# Module toggle for controlled A/B. DEFAULT-OFF: the node is correct and
-# regression-free, but its direct-adjacency match (HashAggregate over a bare
-# inner HashJoin) only fires on q4 of TPC-H — real queries put a filter/project
-# or a JoinChain between the join and the group (see
-# lazy_dev/docs/BUFFER_JOIN_AGG_PROBE.md "Engine integration"). Kept as the
-# validated foundation for those extensions. The planner still builds the
-# node, whatever this says, for the shapes it is aimed at (``targeted``): a
-# semi/anti join between the join and the group, or a string group key.
-FUSE_JOIN_AGG = False
+# Built only for the shapes where the plain plan loses (a semi/anti join
+# between the join and the group, or string group keys carried as codes;
+# planner ``_fuse_join_aggregates``).
 
 
 # fused_filter_group_aggs kinds that add up (a NaN addend shows in the sum)
@@ -1631,10 +1622,6 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
     reducer_join: PhysicalHashJoin | None = None
     # neither the aggregates nor anything downstream see the join's order
     order_free: bool = False
-    # Built for a shape the plain plan handles badly (a semi/anti join in
-    # between, or string group keys to carry as codes): runs whatever the
-    # ``FUSE_JOIN_AGG`` toggle says.
-    targeted: bool = False
 
     def children(self) -> list[PhysicalPlan]:
         if self.reducer is not None:
@@ -1821,8 +1808,6 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
         return {c: out[c] for c in needed}, dictionaries
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        if not (FUSE_JOIN_AGG or self.targeted):
-            return self.fallback.execute(context)
         left_arrays = self.left.execute(context)
         right_arrays = self.right.execute(context)
         reducer_arrays = None

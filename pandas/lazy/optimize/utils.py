@@ -16,6 +16,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from pandas.lazy.expr_props import (
+    child_nodes,
+    with_child_nodes,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -80,31 +84,17 @@ def get_referenced_columns(expr: Expr) -> set[str]:
 
 
 def collect_columns(node: IRNode, columns: set[str]) -> None:
-    """Recursively collect column references from an IR node."""
-    if isinstance(node, FieldRef):
-        columns.add(node.name)
-    elif isinstance(node, Alias):
-        collect_columns(node.arg, columns)
-    elif isinstance(node, Call):
-        for arg in node.args:
-            collect_columns(arg, columns)
-        # Handle kwargs that might contain IR nodes (e.g., case_when)
-        for value in node.kwargs.values():
-            if isinstance(value, IRNode):
-                collect_columns(value, columns)
-            elif isinstance(value, tuple):
-                for item in value:
-                    if isinstance(item, tuple):
-                        # case_when cases: ((condition, value), ...)
-                        for sub_item in item:
-                            if isinstance(sub_item, IRNode):
-                                collect_columns(sub_item, columns)
-                    elif isinstance(item, IRNode):
-                        collect_columns(item, columns)
-    elif isinstance(node, Cast):
-        collect_columns(node.arg, columns)
-    elif isinstance(node, Literal):
-        pass  # Literals don't reference columns
+    """Add the columns ``node`` reads to ``columns`` (keyword values too:
+    a window's keys, a case_when's pairs, any node in a dict or list)."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, FieldRef):
+            columns.add(current.name)
+            continue
+        children = child_nodes(current)
+        if children:
+            stack.extend(children)
 
 
 def substitute_columns(node: IRNode, mapping: dict[str, str]) -> IRNode:
@@ -121,52 +111,13 @@ def substitute_columns(node: IRNode, mapping: dict[str, str]) -> IRNode:
     Returns
     -------
     IRNode
-        New expression with column names substituted.
+        New expression with column names substituted (``node`` itself when
+        no name changes).
     """
     if isinstance(node, FieldRef):
         new_name = mapping.get(node.name, node.name)
         return FieldRef(new_name) if new_name != node.name else node
-
-    elif isinstance(node, Alias):
-        new_arg = substitute_columns(node.arg, mapping)
-        return Alias(new_arg, node.name) if new_arg is not node.arg else node
-
-    elif isinstance(node, Call):
-        new_args = tuple(substitute_columns(arg, mapping) for arg in node.args)
-        # Handle kwargs
-        new_kwargs = {}
-        kwargs_changed = False
-        for key, value in node.kwargs.items():
-            # (a window's ``partition_by`` / ``order_by`` and a case_when's
-            # ``cases`` are tuples of nodes, or of pairs of them)
-            new_value = _substitute_in(value, mapping)
-            if new_value is not value:
-                kwargs_changed = True
-            new_kwargs[key] = new_value
-
-        if new_args != node.args or kwargs_changed:
-            return Call(node.function, new_args, new_kwargs, node.is_aggregate)
-        return node
-
-    elif isinstance(node, Cast):
-        new_arg = substitute_columns(node.arg, mapping)
-        return Cast(new_arg, node.target_dtype) if new_arg is not node.arg else node
-
-    return node
-
-
-def _substitute_in(value: object, mapping: dict[str, str]) -> object:
-    """``substitute_columns`` of a keyword value: a node, or a tuple / list
-    holding nodes (nested once more for case_when pairs). The value itself
-    when nothing in it changes."""
-    if isinstance(value, IRNode):
-        return substitute_columns(value, mapping)
-    if isinstance(value, (tuple, list)):
-        items = [_substitute_in(item, mapping) for item in value]
-        if all(new is old for new, old in zip(items, value, strict=True)):
-            return value
-        return type(value)(items)
-    return value
+    return with_child_nodes(node, lambda child: substitute_columns(child, mapping))
 
 
 # =============================================================================
