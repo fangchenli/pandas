@@ -13,6 +13,7 @@ from collections.abc import Hashable
 import datetime
 import functools
 import inspect
+import itertools
 import operator
 import re
 from typing import (
@@ -863,6 +864,66 @@ class CaptureFrame(_Proxy):
         )
 
     @captured
+    def join(self, other: Any, on: Any = None, how: JoinHow = "left") -> Any:
+        if isinstance(other, Series):
+            other = CaptureSeries(self._session, other.name, eager=other)
+        elif isinstance(other, DataFrame):
+            other = CaptureFrame(self._session, eager=other)
+        if isinstance(other, CaptureSeries):
+            other = other.to_frame()
+        if not isinstance(other, CaptureFrame):
+            raise Unsupported("several frames")
+        if how != "left" and (how != "inner" or on is None):
+            raise Unsupported(f"how={how!r}")
+        rows, columns = self._plan()
+        right, added = other._plan()
+        if columns.keys() & added.keys():
+            raise Unsupported("a column of both frames")
+        labelled, index = right.with_labels()
+        if len(index.columns) != 1:
+            raise Unsupported("several levels")
+        if on is None:
+            if len(rows._labels_index().columns) != 1:
+                raise Unsupported("several levels")
+            left_plan, left_index = rows.with_labels()
+            key: Expr = col(left_index.columns[0])
+            left_type = left_plan.schema[left_index.columns[0]]
+        elif _is_label(on) and on in columns:
+            key = columns[on]
+            left_type = _dtype(rows, key)
+        else:
+            raise Unsupported("a key that is not a column")
+        (stored,) = index.columns
+        if left_type.to_pandas_dtype() != labelled.schema[stored].to_pandas_dtype():
+            raise Unsupported("keys of two types")
+        taken = {*rows.plain.columns, *stored_names(columns).values()}
+        free = (
+            name
+            for name in (f"joined {i}" for i in itertools.count())
+            if name not in taken
+        )
+        left_key, right_key = next(free), next(free)
+        names = dict(zip(added, free, strict=False))
+        table = right._with_flags(labelled, added.values()).select(
+            col(stored).alias(right_key),
+            *(as_output(expr, names[label]) for label, expr in added.items()),
+        )
+
+        def join(ldf: LazyDataFrame) -> LazyDataFrame:
+            return ldf.with_columns(key.alias(left_key)).join(
+                table, left_on=left_key, right_on=right_key, how=how
+            )
+
+        return CaptureFrame(
+            self._session,
+            *rows.derive(
+                {**columns, **{label: col(name) for label, name in names.items()}},
+                join,
+                by_label=on is None,
+            ),
+        )
+
+    @captured
     def set_index(self, keys: Any) -> Any:
         rows, columns = self._plan()
         names = _names(keys)
@@ -1078,17 +1139,73 @@ _NUMBERS_OR_BOOLEANS = {"sum", "mean", "any", "all"}
 
 
 def _reduce(rows: Rows, expr: Expr, func: object) -> Expr:
-    """``expr`` reduced by the pandas aggregate called ``func``."""
-    if not isinstance(func, str) or func not in _AGGREGATES:
+    """``expr`` reduced by the pandas aggregate called ``func``.
+
+    A float is that quantile.
+    """
+    if not isinstance(func, float) and (
+        not isinstance(func, str) or func not in _AGGREGATES
+    ):
         raise Unsupported(f"aggregate {func!r}")
     dtype = _dtype(rows, expr)
-    if (func in _NUMBERS_ONLY and not dtype.is_numeric()) or (
+    if (
+        (func in _NUMBERS_ONLY or isinstance(func, float)) and not dtype.is_numeric()
+    ) or (
         func in _NUMBERS_OR_BOOLEANS and not (dtype.is_numeric() or dtype.is_boolean())
     ):
         raise Unsupported(f"{func} of a column that is not a number")
     if isinstance(dtype.to_pandas_dtype(), CategoricalDtype):
         raise Unsupported("an aggregate of a categorical")
+    return _aggregated(expr, func)
+
+
+def _aggregated(expr: Expr, func: str | float) -> Expr:
+    if isinstance(func, float):
+        return expr.quantile(func)
     return getattr(expr, _AGGREGATES[func])()
+
+
+def _quantile(q: object, interpolation: object) -> float:
+    if not isinstance(q, (int, float)) or not 0 <= q <= 1 or interpolation != "linear":
+        raise Unsupported("several quantiles, or not between two values")
+    return float(q)
+
+
+def _refuse_objects(dtype: LazyDtype) -> None:
+    if dtype.to_pandas_dtype() == object:
+        raise Unsupported("a column of objects")
+
+
+def _refuse_unranked(dtype: LazyDtype) -> None:
+    if not (dtype.is_numeric() or dtype.is_datetime()):
+        raise Unsupported("a rank of values that are not numbers or times")
+
+
+def _over(expr: Expr, keys: list[str | Expr]) -> Expr:
+    """``expr`` within the rows of equal ``keys``, or over all rows."""
+    return expr.over(keys) if keys else expr
+
+
+def _ranks(
+    value: Expr,
+    keys: list[str | Expr],
+    method: object,
+    ascending: object,
+    na_option: object,
+    pct: object,
+) -> Expr:
+    """``Series.rank`` of ``value`` within the rows of equal ``keys``."""
+    if (
+        method not in ("average", "min", "max", "dense")
+        or na_option != "keep"
+        or not isinstance(ascending, bool)
+        or not isinstance(pct, bool)
+    ):
+        raise Unsupported("a rank by order of appearance, or of missing values")
+    rank = _over(value.rank(str(method), descending=not ascending), keys)
+    if not pct:
+        return rank
+    return rank / _over(rank.max() if method == "dense" else value.count(), keys)
 
 
 class CaptureSeries(_Proxy):
@@ -1360,8 +1477,7 @@ class CaptureSeries(_Proxy):
         return self._with(self._plan()[1].diff(periods), self.name)
 
     def _refuse_objects(self) -> None:
-        if self._dtype().to_pandas_dtype() == object:
-            raise Unsupported("a column of objects")
+        _refuse_objects(self._dtype())
 
     @captured
     def cumsum(self) -> Any:
@@ -1399,12 +1515,31 @@ class CaptureSeries(_Proxy):
     def dt(self) -> _Accessor:
         return _Accessor(self, "dt")
 
+    @captured
+    def rank(
+        self,
+        *,
+        method: builtins.str = "average",
+        na_option: builtins.str = "keep",
+        ascending: bool = True,
+        pct: bool = False,
+    ) -> Any:
+        rows, value = self._plan()
+        _refuse_unranked(_dtype(rows, value))
+        ranks = _ranks(value, [], method, ascending, na_option, pct)
+        return self._with(ranks, self.name)
+
     # --- to one value, or to other rows ---
 
-    def _value(self, func: builtins.str) -> _Now:
+    @captured
+    def quantile(self, q: Any = 0.5, interpolation: builtins.str = "linear") -> Any:
+        return self._value(_quantile(q, interpolation))
+
+    def _value(self, func: builtins.str | float) -> _Now:
         rows, expr = self._plan()
         reduced = _reduce(rows, expr, func)
-        self._session._record("run", f"Series.{func}", "result needed")
+        name = "quantile" if isinstance(func, float) else func
+        self._session._record("run", f"Series.{name}", "result needed")
         return _Now(lambda: rows.aggregate([reduced])[0])
 
     def to_frame(self, name: Any = no_default) -> Any:
@@ -1795,15 +1930,12 @@ class CaptureGroupBy:
         ldf = rows.reading(self._keys.values()).select(
             *(as_output(expr, name) for name, expr in {**stored, **values}.items())
         )
-        # eager leaves out rows with a missing key
+        # a group-by of the engine leaves out missing keys, as eager's default
         for name in stored:
-            may_miss = _may_miss(ldf.schema[name])
-            if may_miss and not self._dropna:
+            if _may_miss(ldf.schema[name]) and not self._dropna:
                 raise Unsupported("dropna=False with keys that may be missing")
-            if ldf.schema[name].nullable:
-                ldf = ldf.filter(col(name).is_not_null())
         reduced = [
-            getattr(col(f"v{i}"), _AGGREGATES[cast("str", func)])().alias(f"out{i}")
+            _aggregated(col(f"v{i}"), cast("str", func)).alias(f"out{i}")
             for i, (_, func) in enumerate(outputs.values())
         ]
         ldf = ldf.group_by(*stored).agg(*reduced)
@@ -1894,22 +2026,153 @@ class CaptureGroupBy:
             why = str(err) if isinstance(err, Unsupported) else type(err).__name__
             return self._fallback("size", why, (), {})
 
-    def transform(self, func: Any = None, *args: Any, **kwargs: Any) -> Any:
-        try:
-            rows, columns = self._plan()
-            if args or kwargs or not self._one_column() or not self._dropna:
-                raise Unsupported("arguments")
-            if func not in ("sum", "mean", "min", "max", "count", "std", "var"):
-                raise Unsupported("a function without a window form")
-            expr = _reduce(rows, columns[self._selection], func)
-            out = expr.over(list(self._keys.values()))
-            series = CaptureSeries(
-                self._frame._session, self._selection, rows, columns[self._selection]
+    # --- as many rows as before ---
+
+    def _windows(
+        self, window: Callable[[LazyDtype, Expr, list[str | Expr]], Expr]
+    ) -> Any:
+        """The selected columns, each through ``window(its type, it, keys)``."""
+        rows, columns = self._plan()
+        if not self._dropna:
+            raise Unsupported("dropna=False")
+        keys: list[str | Expr] = list(self._keys.values())
+        session = self._frame._session
+        out = {
+            name: CaptureSeries(session, name, rows, columns[name])._with(
+                window(_dtype(rows, columns[name]), columns[name], keys), name
             )
-            return series._with(out, self._selection)
-        except Exception as err:
-            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
-            return self._fallback("transform", why, (func, *args), kwargs)
+            for name in self._values()
+        }
+        if self._one_column():
+            return out[self._selection]
+        if not out:
+            raise Unsupported("no column left")
+        exprs = {name: series._plan()[1] for name, series in out.items()}
+        return CaptureFrame(session, rows, exprs)
+
+    @captured
+    def transform(self, func: Any = None) -> Any:
+        if func in ("cumsum", "cumprod", "cummin", "cummax", "shift", "diff", "rank"):
+            return getattr(type(self), func).__wrapped__(self)
+        if func not in ("sum", "mean", "min", "max", "count", "std", "var"):
+            raise Unsupported("a function without a window form")
+        rows, _ = self._plan()
+        return self._windows(lambda _, expr, keys: _reduce(rows, expr, func).over(keys))
+
+    @captured
+    def rank(
+        self,
+        method: str = "average",
+        ascending: bool = True,
+        na_option: str = "keep",
+        pct: bool = False,
+    ) -> Any:
+        def window(dtype: LazyDtype, expr: Expr, keys: list[str | Expr]) -> Expr:
+            _refuse_unranked(dtype)
+            return _ranks(expr, keys, method, ascending, na_option, pct)
+
+        return self._windows(window)
+
+    def _running(self, name: str) -> Any:
+        def window(dtype: LazyDtype, expr: Expr, keys: list[str | Expr]) -> Expr:
+            if not dtype.is_numeric():
+                raise Unsupported(f"{name} of a column that is not a number")
+            return getattr(expr, name)().over(keys)
+
+        return self._windows(window)
+
+    @captured
+    def cumsum(self) -> Any:
+        return self._running("cum_sum")
+
+    @captured
+    def cumprod(self) -> Any:
+        return self._running("cum_prod")
+
+    @captured
+    def cummin(self) -> Any:
+        return self._running("cum_min")
+
+    @captured
+    def cummax(self) -> Any:
+        return self._running("cum_max")
+
+    @captured
+    def shift(self, periods: int = 1) -> Any:
+        return self._windows(
+            lambda dtype, expr, keys: self._shifted(dtype, expr, keys, periods)
+        )
+
+    def _shifted(
+        self, dtype: LazyDtype, expr: Expr, keys: list[str | Expr], periods: object
+    ) -> Expr:
+        _refuse_objects(dtype)
+        if type(periods) is not int:
+            raise Unsupported("several periods")
+        moved = expr.lag(periods) if periods >= 0 else expr.lead(-periods)
+        # the engine's lag has missing values of its own, whatever the storage
+        stored = _dtype(self._plan()[0], expr.shift(periods)).to_pandas_dtype()
+        return moved.over(keys).cast(stored)
+
+    @captured
+    def diff(self, periods: int = 1) -> Any:
+        def window(dtype: LazyDtype, expr: Expr, keys: list[str | Expr]) -> Expr:
+            if not dtype.is_numeric():
+                raise Unsupported("diff of a column that is not a number")
+            return expr - self._shifted(dtype, expr, keys, periods)
+
+        return self._windows(window)
+
+    @captured
+    def cumcount(self) -> Any:
+        rows, _ = self._plan()
+        if not self._dropna:
+            raise Unsupported("dropna=False")
+        keys: list[str | Expr] = list(self._keys.values())
+        key = next(iter(self._keys.values()))
+        rows_so_far = key.row_number().over(keys) - 1
+        return CaptureSeries(self._frame._session, None, rows, rows_so_far)
+
+    # --- one row for each group, or for each of its values ---
+
+    @captured
+    def quantile(self, q: Any = 0.5, interpolation: str = "linear") -> Any:
+        return self._run("quantile", _quantile(q, interpolation))
+
+    @captured
+    def value_counts(self) -> Any:
+        rows, columns = self._plan()
+        values = {name: columns[name] for name in self._values()}
+        if not self._sort or not self._as_index or not self._dropna:
+            raise Unsupported("groups in another order")
+        if not values or values.keys() & self._keys.keys():
+            raise Unsupported("counts of a key")
+        if any(
+            isinstance(_dtype(rows, expr).to_pandas_dtype(), CategoricalDtype)
+            for expr in (*self._keys.values(), *values.values())
+        ):
+            raise Unsupported("a categorical")
+        index = RowIndex.of([*self._keys, *values])
+        exprs = [*self._keys.values(), *values.values()]
+        stored = [
+            as_output(expr, name)
+            for expr, name in zip(exprs, index.columns, strict=True)
+        ]
+        counts = (
+            rows.reading(exprs)
+            .select(*stored, lit(1).alias("one"))
+            .group_by(*index.columns)
+            .agg(col("one").count().alias("count"))
+            .select(
+                *map(col, index.columns),
+                col("count").cast(self._size_dtype()).alias("count"),
+            )
+        )
+        keys = index.columns[: len(self._keys)]
+        counts = counts.sort(*keys, "count", descending=[False] * len(keys) + [True])
+        return CaptureSeries(
+            self._frame._session, "count", Rows(counts, counts, index), col("count")
+        )
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):

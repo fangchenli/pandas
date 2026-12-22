@@ -88,10 +88,10 @@ def _scan_reads_whole(pipeline: Pipeline) -> bool:
     """Whether a file-scan pipeline reads its file in one piece and then
     runs as a pipeline over an in-memory source does (morsel-parallel
     operators, partial aggregates): a Parquet scan that agrees to
-    (``PhysicalParquetScan.reads_whole``) under operators that work row by
+    or CSV scan that agrees to (``reads_whole``) under operators that work row by
     row. A limit among them wants the batches, to stop the read early."""
     return (
-        isinstance(pipeline.source_node, PhysicalParquetScan)
+        isinstance(pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan))
         and all(
             isinstance(op, (PhysicalProject, PhysicalFilter))
             for op in pipeline.operators

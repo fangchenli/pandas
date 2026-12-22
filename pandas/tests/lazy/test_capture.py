@@ -221,6 +221,85 @@ PLANNED = {
     "merge then group": lambda df, other: (
         df.merge(other, on="k").groupby("name")["w"].sum()
     ),
+    "group rank average up": lambda df, other: df.groupby("k")["v"].rank(
+        "average", ascending=True
+    ),
+    "group rank average down": lambda df, other: df.groupby("k")["v"].rank(
+        "average", ascending=False
+    ),
+    "group rank min up": lambda df, other: df.groupby("k")["v"].rank(
+        "min", ascending=True
+    ),
+    "group rank min down": lambda df, other: df.groupby("k")["v"].rank(
+        "min", ascending=False
+    ),
+    "group rank max up": lambda df, other: df.groupby("k")["v"].rank(
+        "max", ascending=True
+    ),
+    "group rank max down": lambda df, other: df.groupby("k")["v"].rank(
+        "max", ascending=False
+    ),
+    "group rank dense up": lambda df, other: df.groupby("k")["v"].rank(
+        "dense", ascending=True
+    ),
+    "group rank dense down": lambda df, other: df.groupby("k")["v"].rank(
+        "dense", ascending=False
+    ),
+    "group rank of ties": lambda df, other: (
+        df.assign(r=df["w"] // 25).groupby(["k", "g"])["r"].rank(pct=True)
+    ),
+    "group rank dense part": lambda df, other: (
+        df.assign(r=df["w"] // 25).groupby("k")["r"].rank("dense", pct=True)
+    ),
+    "group rank of times": lambda df, other: df.groupby("k")["t"].rank(ascending=False),
+    "rank": lambda df, other: df["v"].rank(),
+    "rank of ties": lambda df, other: df["k"].rank(ascending=False, pct=True),
+    "rank dense": lambda df, other: df["k"].rank(method="dense", ascending=False),
+    "filter by rank": lambda df, other: df[
+        df.groupby("k")["v"].rank("dense", ascending=False) <= 2
+    ],
+    "running totals": lambda df, other: df.assign(
+        a=df.groupby("k")["w"].cumsum(),
+        b=df.groupby("k")["v"].cummin(),
+        c=df.groupby("g")["v"].cummax(),
+        d=df.groupby("k")["v"].cumprod(),
+        e=df.groupby("g")["w"].transform("cumsum"),
+    ),
+    "group shift": lambda df, other: df.groupby("k")["w"].shift(),
+    "group shift back": lambda df, other: df.groupby("g")["v"].shift(-2),
+    "group shift frame": lambda df, other: df.groupby("k")[["g", "t"]].shift(1),
+    "group diff": lambda df, other: df.groupby("g")["w"].diff(2),
+    "group cumcount": lambda df, other: df.groupby("g").cumcount(),
+    "group windows": lambda df, other: df.groupby(["k", "g"])[["v", "w"]].cumsum(),
+    "group transform frame": lambda df, other: df.groupby("k")[["v", "w"]].transform(
+        "mean"
+    ),
+    "group quantile": lambda df, other: df.groupby("k")["v"].quantile(0.3),
+    "group quantile frame": lambda df, other: df.groupby("g")[["v", "w"]].quantile(),
+    # eager's order of equal counts is that of an unstable sort
+    "group value counts": lambda df, other: (
+        df.groupby("k")["g"]
+        .value_counts()
+        .reset_index(name="n")
+        .sort_values(["k", "n", "g"], ignore_index=True)
+    ),
+    "group value counts frame": lambda df, other: df.groupby("g")[
+        ["k", "w"]
+    ].value_counts(),
+    "join on a column": lambda df, other: df.join(
+        other.drop_duplicates("k").set_index("k"), on="k"
+    ),
+    "join repeats": lambda df, other: df.join(other.set_index("k")["name"], on="k"),
+    "join inner": lambda df, other: df.join(other.set_index("k"), on="k", how="inner"),
+    "join filtered": lambda df, other: df[df["w"] > 0].join(
+        other[other["k"] < 3].set_index("k"), on="k"
+    )["name"],
+    "join by labels": lambda df, other: df.set_index("k").join(other.set_index("k"))[
+        ["w", "name"]
+    ],
+    "join default labels": lambda df, other: df.reset_index(drop=True).join(
+        other[["name"]]
+    ),
     "overwritten column": _overwritten,
     "mask made before a column": _mask_made_before_a_column,
     "caller keeps its frame": _caller_keeps_its_frame,
@@ -348,6 +427,17 @@ ONLY_NUMPY = {
 }
 
 
+def _as_lazy(expected, name, kind):
+    """What eager answers, where its type or name depends on the values."""
+    if kind == "empty" and name in ("group shift", "group diff"):
+        return expected.astype("float64")
+    if kind == "empty" and name == "join inner":
+        return expected.rename_axis(None)
+    if kind == "arrow" and name == "group rank of times":
+        return expected.astype("double[pyarrow]")
+    return expected
+
+
 def _run(program, df, other):
     captured = capture(program)
     got = captured(df, other)
@@ -355,7 +445,7 @@ def _run(program, df, other):
 
 
 @pytest.mark.parametrize("name", PLANNED)
-def test_planned(frames, name):
+def test_planned(request, frames, name):
     df, other = frames
     may_fall_back = name in ONLY_NUMPY and not isinstance(df["k"].dtype, np.dtype)
     try:
@@ -363,7 +453,7 @@ def test_planned(frames, name):
     except NotImplementedError:
         pytest.skip("eager has no answer")
     got, session = _run(PLANNED[name], df, other)
-    _assert_same(got, expected)
+    _assert_same(got, _as_lazy(expected, name, request.node.callspec.params["frames"]))
     assert bool(session.fallbacks) == may_fall_back, session.report()
 
 
@@ -686,7 +776,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(13)
+            step = rng.integers(17)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -713,6 +803,18 @@ def _random_program(seed):
             elif step == 11:
                 results.append(df[c].sum())
                 results.append(len(df))
+            elif step == 12:
+                method = ["average", "min", "max", "dense"][bound % 4]
+                by = df[c].groupby(df["k"].rename("by"))
+                df = df.assign(x=by.rank(method, ascending=bound > 0))
+            elif step == 13:
+                df = df.assign(x=df.groupby("k")["w"].shift(bound % 3 - 1))
+            elif step == 14:
+                df = df.assign(x=df.groupby("k")["w"].cumsum())
+            elif step == 15 and "label" not in df.columns:
+                table = other.rename(columns={"name": "label"}).set_index("k")
+                # eager names the labels "k" where an inner join has no rows
+                df = df.join(table, on="k", how="inner" if len(df) else "left")
             else:
                 results.append(df.groupby("k")[c].agg("sum" if c != "k" else "count"))
             frames.append(df)
@@ -1032,3 +1134,79 @@ def test_isin_a_column_of_the_same_name(inverted, missing):
         tm.assert_frame_equal(left.to_pandas(), right)
     # missing floats match each other in eager and in no join
     assert bool(cap.fallbacks) == missing
+
+
+# --- windows, ranks, counts and joins with missing values ---
+
+
+def _windows_of(kind, seed):
+    rng = np.random.default_rng(seed)
+    n = 80
+    df = pd.DataFrame(
+        {
+            "k": rng.choice([1.0, 2.0, 3.0, np.nan], n),
+            "g": rng.choice(["x", "y", None], n),
+            "v": rng.choice([-np.inf, -1.5, -0.0, 0.0, 2.0, np.inf, np.nan], n),
+        }
+    ).astype({"g": "str"})
+    if kind != "numpy":
+        df = df.astype({"k": "Int64", "v": "Float64", "g": "string"})
+    if kind == "arrow":
+        df = df.convert_dtypes(dtype_backend="pyarrow").astype(
+            {"k": "int64[pyarrow]", "g": "string[pyarrow]"}
+        )
+        df["v"] = df["v"].astype("double[pyarrow]")
+    return df
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("by", ["k", "g", ["k", "g"]])
+@pytest.mark.parametrize("kind", ["numpy", "masked", "arrow"])
+def test_windows_with_missing_values(kind, by, seed):
+    df = _windows_of(kind, seed)
+    session, cap = _captured(df)
+    grouped, captured = df.groupby(by)["v"], cap.groupby(by)["v"]
+    for method in ("average", "min", "max", "dense"):
+        for ascending in (True, False):
+            for pct in (True, False):
+                options = {"method": method, "ascending": ascending, "pct": pct}
+                got = captured.rank(**options).to_pandas()
+                tm.assert_series_equal(got, grouped.rank(**options))
+                got = cap["v"].rank(**options).to_pandas()
+                tm.assert_series_equal(got, df["v"].rank(**options))
+    for func in ("cumsum", "cummin", "cummax", "shift", "cumcount"):
+        got = getattr(captured, func)().to_pandas()
+        tm.assert_series_equal(got, getattr(grouped, func)())
+    assert session.fallbacks == []
+
+
+def test_group_value_counts_keep_equal_counts_in_order():
+    df = pd.DataFrame({"k": [2, 1, 1, 1, 1, 2, 2], "g": list("azbzbyy")})
+    session, cap = _captured(df)
+    got = cap.groupby("k")["g"].value_counts().to_pandas()
+    expected = pd.MultiIndex.from_tuples(
+        [(1, "z"), (1, "b"), (2, "y"), (2, "a")], names=["k", "g"]
+    )
+    tm.assert_series_equal(got, pd.Series([2, 2, 2, 1], expected, name="count"))
+    assert session.fallbacks == []
+
+
+@pytest.mark.parametrize("how", ["left", "inner"])
+@pytest.mark.parametrize("kind", ["numpy", "masked", "arrow"])
+def test_join_with_missing_keys(kind, how):
+    df = _windows_of(kind, 0)
+    other = _windows_of(kind, 1).head(6).rename(columns={"k": "id", "v": "u"})
+    other = other[["id", "u"]].set_index("id")
+    session, cap = _captured(df)
+    got = cap.join(session.frame(other), on="k", how=how).to_pandas()
+    tm.assert_frame_equal(got, df.join(other, on="k", how=how))
+    assert session.fallbacks == []
+
+
+@pytest.mark.parametrize("q", [0, 0.25, 0.5, 1])
+def test_quantile(frames, q):
+    df, _ = frames
+    session, cap = _captured(df)
+    tm.assert_almost_equal(cap["v"].quantile(q), df["v"].quantile(q))
+    tm.assert_almost_equal(cap["w"].quantile(q), df["w"].quantile(q))
+    assert session.fallbacks == []

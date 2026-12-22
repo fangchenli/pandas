@@ -79,9 +79,11 @@ Known limits:
 - Functions called through the real `pandas` module (`pd.concat`, `pd.merge`)
   raise on a captured frame; use `cap.pandas`. `isinstance(df, pd.DataFrame)`
   is False.
-- Not planned yet, so they fall back: `apply`, `rank`, `value_counts` and
-  `transform` of most kinds on a group-by, `dropna=False` when keys may be
-  missing, joins on the index, `quantile`, arrays and functions as group keys,
+- Not planned yet, so they fall back: `apply`, `transform` with a function or
+  with `first`, `last`, `median` and `nunique`, a rank by order of appearance
+  or that ranks missing values, several quantiles at once, `dropna=False` when
+  keys may be missing, joins on several index levels, arrays and functions as
+  group keys,
   list aggregates of several columns, a group for every category
   (`observed=False`), tuples or dates as column labels, `reindex`, `replace`.
 - An eager DataFrame's own methods do not accept a captured frame
@@ -103,10 +105,13 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 9,170 ms | 709 ms | 459 ms |
-| TPC-H SF-1, geometric mean | 203 ms | 28 ms | 19 ms |
-| ClickBench 2M rows, total | 10,156 ms | 2,697 ms | 1,862 ms |
-| ClickBench 2M rows, geometric mean | 81 ms | 33 ms | 23 ms |
+| TPC-H SF-1, total | 10,389 ms | 840 ms | 574 ms |
+| TPC-H SF-1, geometric mean | 240 ms | 34 ms | 23 ms |
+| ClickBench 2M rows, total | 11,697 ms | 3,132 ms | 2,247 ms |
+| ClickBench 2M rows, geometric mean | 91 ms | 37 ms | 27 ms |
+
+The machine was slower than for the times quoted below (by hand 459 and 1,862
+ms then), so compare across a row.
 
 One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
 results). What is left between captured and by hand:
@@ -120,9 +125,11 @@ results). What is left between captured and by hand:
 - About 3 ms a query of fixed cost, which shows on the ones eager answers in
   under 5 ms.
 
-TPC-H q10 is 3 times the hand-written time, q9 1.8 times. q9 joins
-in the order it is written, and q10 labels 20 rows of 38,000 groups. The others were gaps in the
-engine, now closed: a selection of columns between joins hid the chain of joins
+TPC-H q9 and q10 are 1.7 times the hand-written time. q9 joins in the order it
+is written. q10 was 3 times: it labels 20 rows of 38,000 groups, and finding the
+groups ahead of them key by key took 40 predicates in the engine for 20 rows
+(now Python's `bisect`, 22 to 2 ms); the engine also gathered columns twice for
+two selections in a row (now merged). The others were gaps in the engine, now closed: a selection of columns between joins hid the chain of joins
 (`optimize/project_lift.py`; q3 69 to 36 ms, q7 60 to 24), and a semi join
 hashed all of a large right side (`optimize/semijoin.py`; q4 50 to 26). The
 last needs the values of `isin` to keep their column's name.
@@ -145,26 +152,55 @@ filters, and as a flag from a left join elsewhere. Missing values match each
 other in eager and in no join, so a query first checks for them where both
 sides may have some.
 
+### Ranks, running values and joins on an index
+
+Planned per group: `rank` (average, min, max, dense; up or down; `pct`),
+`cumsum`, `cumprod`, `cummin`, `cummax`, `shift`, `diff`, `cumcount`, their
+names in `transform`, `quantile` of one value, and `value_counts`. On a column:
+`rank` and `quantile`. On a frame: `join` with a table's one-level index, by a
+column (`on=`) or by the labels.
+
+2M rows, 100,000 groups, best of 3 (one call, so nothing to fuse):
+
+| Call | Eager | Captured |
+|---|---:|---:|
+| `groupby(k)[v].rank()` | 855 ms | 549 ms |
+| `groupby(k)[v].rank("min")` | 809 ms | 564 ms |
+| `groupby(k)[v].cumsum()` | 71 ms | 95 ms |
+| `groupby(k)[v].shift()` | 98 ms | 123 ms |
+| `groupby(k)[v].quantile(0.9)` | 101 ms | 113 ms |
+| `groupby(g)[w].value_counts()`, 50,000 pairs | 105 ms | 71 ms |
+| `join(dim, on=k)` | 36 ms | 77 ms |
+| filter, `join(dim, on=k)`, `groupby(g)[p].sum()` | 63 ms | 40 ms |
+
+Apart from rank and the counts, these calls alone gain nothing from a plan. They
+are planned so that what comes before and after them stays one plan.
+
+Two eager answers are not copied: `value_counts` per group orders equal counts
+by an unstable sort (capture: by order of appearance), and an inner join names
+the index only when the left frame is empty (upstream record P26 and P27).
+
 ### pandas' own tests through capture
 
 `lazy_dev/capture/shadow.py` is a pytest plugin. Each DataFrame, Series and
 group-by call that a test makes runs as always, then once more through capture,
 and the answers are compared (usage in its docstring). Over the group-by, merge,
-indexing and method tests, 116,000 calls:
+indexing and method tests, 117,000 calls:
 
 | | First run | Now |
 |---|---:|---:|
-| Planned, same answer | 30,539 | 41,746 |
-| Planned, lazy's type | 1,083 | 125 |
+| Planned, same answer | 30,539 | 43,894 |
+| Planned, lazy's type | 1,083 | 141 |
 | Planned, ties in another order | in the row below | 9 |
-| Planned, another answer | 625 | 69 |
-| Planned, raises | 268 | 12 |
-| Handed to eager pandas | 86,915 | 74,115 |
+| Planned, another answer | 625 | 78 |
+| Planned, raises | 268 | 13 |
+| Handed to eager pandas | 86,915 | 71,941 |
 
-Of the 69, 64 run under a non-default missing-value option that capture does not
-read, two are lazy's type for a shifted bool column, two are grouped float sums
-rounded another way, and one is a DataFrame subclass. The 12 come from the
-plugin (a column added after the group-by was made).
+Of the 78, 72 run under a non-default missing-value option that capture does not
+read, three are lazy's type for a bool column with missing
+values, two are grouped float sums
+rounded another way, and one is a DataFrame subclass. Of the 13, 12 come from the
+plugin (a column added after the group-by was made) and one from that option.
 
 The counts say what pandas tests, not what users write: half or more of the
 fallbacks are group-by calls, many over arrays, functions or `observed=False`. About 230 tests fail

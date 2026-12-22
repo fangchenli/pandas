@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pandas import DataFrame
+    from pandas.lazy.types import Schema
 
 
 def evaluate_plan(
@@ -84,6 +85,34 @@ def evaluate_plan(
     result = interpreter.evaluate(plan)
     if not interpreter.user_set_index and not preserve_index:
         result = result.reset_index(drop=True)
+    if len(result) == 0:
+        result = _empty_as_planned(result, plan.resolve_schema())
+    return result
+
+
+def _empty_as_planned(result: DataFrame, schema: Schema) -> DataFrame:
+    """A result with no rows in the plan's types: a value computed from no
+    rows (the ``min`` of an empty integer column is NaN, a ``last`` None)
+    changes a type only through its values."""
+    changed = {}
+    for name in result.columns:
+        planned = schema.fields.get(name)
+        if planned is None or planned.categorical is not None:
+            continue
+        try:
+            target = planned.to_pandas_dtype()
+        except (TypeError, ValueError):
+            continue
+        if result[name].dtype != target:
+            try:
+                changed[name] = result[name].astype(target)
+            except (TypeError, ValueError):
+                continue
+    if not changed:
+        return result
+    result = result.copy(deep=False)
+    for name, column in changed.items():
+        result[name] = column
     return result
 
 
