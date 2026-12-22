@@ -12,6 +12,7 @@ pa = pytest.importorskip("pyarrow")
 
 from pandas.lazy import cost
 from pandas.lazy.capture import Capture
+from pandas.lazy.capture.proxies import unwrap
 from pandas.lazy.distributed import LocalWorkers
 from pandas.lazy.distributed.simulate import simulate
 
@@ -219,6 +220,22 @@ def test_file_that_changes(data, tmp_path):
         other["x"].sum()
     # the result is here already
     assert df["x"].sum() == before["x"].sum()
+
+
+@pytest.mark.parametrize("by", ["k", "d"])  # both have ties
+def test_column_that_eager_computed(path, by):
+    # it is here, and the workers compute the columns beside it
+    def program(pd_):
+        df = pd_.read_parquet(path).sort_values(by, kind="stable")
+        df["y"] = pd_.to_numeric(df["x"].astype(str), errors="coerce")
+        return df.groupby("k")["y"].max(), df[df["x"] > 0][["k", "x", "y"]]
+
+    workers = Simulated()
+    session = Capture(workers=workers)
+    for result, expected in zip(program(session.pandas), program(pd), strict=True):
+        tm.assert_equal(unwrap(result), expected)
+    assert workers.plans
+    assert session.fallbacks
 
 
 def test_why_workers_do_not_run_a_query(path):
