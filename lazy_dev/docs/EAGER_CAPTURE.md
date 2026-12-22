@@ -38,6 +38,10 @@ Layout: `rows.py` (plans, the index, reuse), `proxies.py` (DataFrame, Series,
 group-by), `session.py` (entry points). It uses the lazy API and plan nodes;
 nothing in the engine imports it.
 
+`cap.pandas.read_parquet` reads a file as a scan, and `Capture(workers=...)` runs
+the queries over it on several workers: see "Code written for eager pandas" in
+[DISTRIBUTED.md](DISTRIBUTED.md).
+
 How it works:
 
 - **Fails closed.** A method plans only the arguments it declares. Any other

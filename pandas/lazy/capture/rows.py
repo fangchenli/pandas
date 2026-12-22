@@ -56,6 +56,10 @@ from pandas import (
 )
 
 from pandas.lazy.backends.convert import LazyFallbackWarning
+from pandas.lazy.capture.reads import (
+    reads,
+    workers_of,
+)
 from pandas.lazy.expr_props import is_row_wise
 from pandas.core.arrays import (
     ArrowExtensionArray,
@@ -97,6 +101,7 @@ if TYPE_CHECKING:
         Iterator,
     )
 
+    from pandas.lazy.distributed.run import Workers
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.ir import IRNode
     from pandas.lazy.types import LazyDtype
@@ -764,6 +769,8 @@ class _Resorted:
         from pandas.lazy.frame import LazyDataFrame
 
         groups, keys = self.groups.ldf, self.groups.keys
+        if workers_of(groups._plan) is not None:
+            return None  # they have the groups, not this process
         # the first keys may tell the groups apart, whatever the others are
         first_keys = tuple(
             itertools.takewhile(lambda key: _has_simple_order(groups.schema[key]), keys)
@@ -1017,19 +1024,33 @@ def run(query: LazyDataFrame) -> DataFrame:
     computed that it does not need. When a second one arrives over the same
     rows they are computed once (only the columns read) and kept.
     """
-    plan = _reuse(query._plan)
+    workers = workers_of(query._plan)
+    plan = _reuse(query._plan, only_kept=workers is not None)
     if plan is not query._plan:
         query = type(query)(plan, plan.resolve_schema())
-    return _collect(query)
+    return _collect(query, workers)
 
 
-def _collect(query: LazyDataFrame) -> DataFrame:
-    with warnings.catch_warnings():
-        # Eager warns of neither: which engine runs a step, and NumPy's "mean
-        # of empty slice", which it catches itself.
-        warnings.simplefilter("ignore", LazyFallbackWarning)
+def _collect(query: LazyDataFrame, workers: Workers | None = None) -> DataFrame:
+    """The result of ``query``, by ``workers`` or by those of a file it reads."""
+    found = reads(query._plan)
+    for read in found:
+        read.check()
+        workers = workers or read.workers
+    with warnings.catch_warnings(record=True) as warned:
+        warnings.simplefilter("always", LazyFallbackWarning)
+        # NumPy's "mean of empty slice", which eager catches itself
         warnings.simplefilter("ignore", RuntimeWarning)
-        result = query.collect(use_physical_planner=True)
+        result = query.collect(use_physical_planner=True, workers=workers)
+    for warning in warned:
+        if not issubclass(warning.category, LazyFallbackWarning):
+            warnings.warn_explicit(
+                warning.message, warning.category, warning.filename, warning.lineno
+            )
+        elif workers is not None and "cannot run on workers" in str(warning.message):
+            # which engine runs a step is not told, as eager would not
+            for read in found:
+                read.refused(str(warning.message))
     return result  # type: ignore[return-value]
 
 
@@ -1043,10 +1064,16 @@ def _slot(plan: LogicalPlan) -> _Slot | None:
     return plan.__dict__.get(_SLOT)
 
 
-def _reuse(root: LogicalPlan) -> LogicalPlan:
-    """``root`` reading kept rows where an earlier query needed the same."""
+def _reuse(root: LogicalPlan, *, only_kept: bool = False) -> LogicalPlan:
+    """``root`` reading kept rows where an earlier query needed the same.
+
+    ``only_kept``: do not compute rows to keep them. With workers that would
+    bring all of them to this process, so they compute the rows again.
+    """
 
     def seen_before(slot: _Slot) -> bool:
+        if only_kept:
+            return bool(slot.columns)
         slot.runs += 1
         return slot.runs > 1 or bool(slot.columns)
 
