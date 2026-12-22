@@ -7,13 +7,13 @@ query that can be optimized and executed.
 
 from __future__ import annotations
 
+import warnings
 from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
 )
-import warnings
 
 from pandas.util._exceptions import find_stack_level
 
@@ -75,6 +75,7 @@ from pandas.lazy.ir import (
     Cast,
     FieldRef,
 )
+from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize import Optimizer
 from pandas.lazy.physical import (
     ExecutionContext,
@@ -1737,13 +1738,10 @@ class LazyDataFrame:
         while isinstance(node, Project):
             this_map: dict[str, str] = {}
             for expr in node.exprs:
-                ir = expr._ir
-                if isinstance(ir, Alias) and isinstance(ir.arg, FieldRef):
-                    this_map[ir.name] = ir.arg.name
-                elif isinstance(ir, FieldRef):
-                    this_map[ir.name] = ir.name
-                else:
+                pair = renamed_column(expr)
+                if pair is None:
                     return None  # computed expression - not trivial
+                this_map[pair[0]] = pair[1]
             if mapping is None:
                 mapping = this_map
             else:

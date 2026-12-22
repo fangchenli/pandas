@@ -7,8 +7,9 @@ and physical planning.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 import copy
+import weakref
+from contextlib import nullcontext
 from dataclasses import (
     dataclass,
     fields,
@@ -20,7 +21,6 @@ from typing import (
     Literal,
     TypeAlias,
 )
-import weakref
 
 import numpy as np
 
@@ -43,9 +43,9 @@ import os
 import zlib
 
 import pyarrow as pa
-from pyarrow import csv
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
+from pyarrow import csv
 
 from pandas.lazy.backends.convert import (
     csv_convert_options,
@@ -57,10 +57,7 @@ from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
-from pandas.lazy.ir import (
-    Alias,
-    FieldRef,
-)
+from pandas.lazy.naming import renamed_column
 from pandas.lazy.type_inference import (
     float_in_storage,
     grouped_aggregates,
@@ -935,11 +932,9 @@ class Project(LogicalPlan):
                 continue
             if out_name != name:
                 continue
-            ir = expr._ir
-            if isinstance(ir, Alias):
-                ir = ir.arg
-            if isinstance(ir, FieldRef):
-                return self.input.column_statistics(ir.name)
+            pair = renamed_column(expr)
+            if pair is not None:
+                return self.input.column_statistics(pair[1])
             return None  # computed column: distribution unknown
         return None
 
@@ -1049,11 +1044,9 @@ class Aggregate(LogicalPlan):
         # column group-by we can use that column's NDV directly instead of
         # the sqrt heuristic.
         if len(self.group_by) == 1:
-            ir = self.group_by[0]._ir
-            if isinstance(ir, Alias):
-                ir = ir.arg
-            if isinstance(ir, FieldRef):
-                st = self.input.column_statistics(ir.name)
+            pair = renamed_column(self.group_by[0])
+            if pair is not None:
+                st = self.input.column_statistics(pair[1])
                 if st is not None and st.ndv:
                     return max(1, min(input_count, st.ndv))
 

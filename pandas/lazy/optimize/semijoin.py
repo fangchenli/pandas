@@ -34,9 +34,9 @@ from __future__ import annotations
 
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
-    Alias,
     FieldRef,
 )
+from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.utils import (
     get_referenced_columns,
@@ -74,7 +74,7 @@ def _key_sources(
     out.append((plan, name))
     if isinstance(plan, Project):
         for e in plan.exprs:
-            f = _field(e)
+            f = renamed_column(e)
             if f is not None and f[0] == name:
                 _key_sources(plan.input, f[1], out)
                 return
@@ -136,17 +136,6 @@ def _smallest_key_source(plan: LogicalPlan, name: str) -> tuple[LogicalPlan, str
     return best
 
 
-def _field(e: Expr) -> tuple[str, str] | None:
-    """(output name, input name) of a plain column reference."""
-    ir = e._ir
-    out = ir.name if isinstance(ir, Alias) else None
-    if isinstance(ir, Alias):
-        ir = ir.arg
-    if not isinstance(ir, FieldRef):
-        return None
-    return (out or ir.name, ir.name)
-
-
 def _reduce(
     plan: LogicalPlan,
     keys: dict[str, Project],
@@ -164,7 +153,7 @@ def _reduce(
     if isinstance(plan, Project):
         down: dict[str, Project] = {}
         for e in plan.exprs:
-            f = _field(e)
+            f = renamed_column(e)
             if f is not None and f[0] in keys:
                 down[f[1]] = keys[f[0]]
         if not down:
@@ -174,7 +163,7 @@ def _reduce(
     if isinstance(plan, Aggregate):
         down = {}
         for e in plan.group_by:
-            f = _field(e)
+            f = renamed_column(e)
             if f is not None and f[0] in keys:
                 down[f[1]] = keys[f[0]]
         target = plan.input
@@ -316,7 +305,7 @@ def _push_through_joins(
         assert isinstance(plan, Project)
         below = None
         for e in plan.exprs:
-            f = _field(e)
+            f = renamed_column(e)
             if f is not None and f[0] == name:
                 below = f[1]
         if below is None:
@@ -358,7 +347,7 @@ def _push_through_joins(
 def _reads_only_keys_of(plan: LogicalPlan, name: str, other: Project) -> bool:
     """Are the values of ``plan``'s column ``name`` all among ``other``'s
     (a one-column selection of a relation)?"""
-    column = _field(other.exprs[0])
+    column = renamed_column(other.exprs[0])
     found: list[tuple[LogicalPlan, str]] = []
     _key_sources(plan, name, found)
     return column is not None and any(
