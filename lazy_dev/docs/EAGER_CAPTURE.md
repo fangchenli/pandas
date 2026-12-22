@@ -106,10 +106,10 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 8,969 ms | 694 ms | 496 ms |
-| TPC-H SF-1, geometric mean | 209 ms | 28 ms | 20 ms |
-| ClickBench 2M rows, total | 10,433 ms | 2,645 ms | 1,952 ms |
-| ClickBench 2M rows, geometric mean | 82 ms | 33 ms | 25 ms |
+| TPC-H SF-1, total | 9,839 ms | 833 ms | 625 ms |
+| TPC-H SF-1, geometric mean | 231 ms | 34 ms | 25 ms |
+| ClickBench 2M rows, total | 11,133 ms | 2,386 ms | 1,721 ms |
+| ClickBench 2M rows, geometric mean | 89 ms | 33 ms | 25 ms |
 
 The machine was slower than for the times quoted below (by hand 459 and 1,862
 ms then), so compare across a row.
@@ -132,8 +132,7 @@ results). What is left between captured and by hand:
 - **Row labels of top rows**, see below: up to 60 ms on ClickBench q40, which
   counts rows ahead of ten long texts, 10 to 30 ms on q15, q33 and q35.
 - **Plans written in another order.** TPC-H q9, q16 and q20 join in an order the
-  optimizer keeps and that costs 25 to 35 ms each. ClickBench q29 counts a text
-  column, which the engine does 100 ms slower than an integer one.
+  optimizer keeps and that costs 25 to 35 ms each.
 - 1 to 5 ms a query for building the plan, and about 1 ms for each small query.
 
 TPC-H q9 and q10 are 1.7 times the hand-written time. q9 joins in the order it
