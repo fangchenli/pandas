@@ -122,7 +122,10 @@ def grouped_in_pandas(
     plain = {}
     for name, (column, func) in named.items():
         values = df[column]
-        wide = float32_as_float64(values) if func in _ACCUMULATED else values
+        if func == "nunique":
+            wide = one_zero(values)  # -0.0 and 0.0 are one value
+        else:
+            wide = float32_as_float64(values) if func in _ACCUMULATED else values
         if wide is values:
             plain[name] = (column, func)
         else:

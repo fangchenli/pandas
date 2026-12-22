@@ -39,7 +39,9 @@ before a test passes.
 | join with suffixes that produce duplicate column names | warns (deprecated) | raises `MergeError` | Lazy refuses duplicate labels |
 | `diff` of a 64-bit integer column | subtracts in the column's type, so it wraps: `[2**63 - 1, -2**63]` gives 1.0, a uint64 `[5, 2]` gives 1.8e19 | the exact difference as float64: int64 subtraction where it does not overflow, float subtraction where it does, uint64 in the direction that does not wrap | A difference is a value, not an overflow accident (record P22) |
 | a NumPy column of the other byte order (`>i8`) | kept; `df[mask]` and `take` of the frame raise `ValueError` | read in the machine's byte order (`int64`), same values | Every operation then works (record P23) |
-| `0.0` and `-0.0` as a `double[pyarrow]` / `float[pyarrow]` group key (`group_by`, window `over()`) | two groups (Arrow hashes the bits); `drop_duplicates` makes one | one group, as for NumPy and masked floats | Equal values are one key (record P25) |
+| `0.0` and `-0.0` in a `double[pyarrow]` / `float[pyarrow]` column: group key (`group_by`, window `over()`), `nunique`, multi-column `drop_duplicates`, a sort on two keys | two groups and two distinct values (Arrow hashes the bits); one-column `drop_duplicates` makes one; `sort_values` on two keys raises `Categorical categories must be unique` | one value everywhere, as for NumPy and masked floats | Equal values are one key (record P25) |
+| Rank within partitions (`over()`) of a `timestamp[pyarrow]` column | `float64` (the whole-column rank is `double[pyarrow]`) | `double[pyarrow]` | A column's storage is kept |
+| `//` and `%` of an Arrow number column (`int64[pyarrow]`, `double[pyarrow]`) | `%` raises `NotImplementedError`; `//` by zero raises `ArrowInvalid`; integers are divided through float64 (wrong past 2**53) | the floor quotient and remainder, exact for integers, missing where the divisor is zero, in both evaluators | Arrow columns support the arithmetic NumPy and masked columns do |
 
 ## Eager behaviour lazy still copies
 
@@ -64,6 +66,10 @@ decision.
 - `fill_null` of an Arrow timestamp or duration column with a value of a
   finer unit (`timestamp[s]` filled with half a second) truncates the value,
   as eager does; a NumPy column widens its unit to hold it (record P24).
+- An integer divided by zero (`//`, `%`) follows each storage's eager
+  answer: a NumPy column becomes `float64` with `inf` / `NaN` (a type that
+  depends on the values: the plan says `int64`), a masked column gives
+  `0`. An Arrow column gives a missing value (see above).
 - Rolling windows read `inf` and `-inf` as missing values, as eager does
   on every storage: `rolling_max(2)` of `[inf, 1.0]` is missing at the
   second row, not `inf`. Sums, means and deviations use pandas' own

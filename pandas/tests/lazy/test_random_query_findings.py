@@ -1,0 +1,124 @@
+"""Findings of a random-query run over NumPy, masked and Arrow columns:
+both evaluators, with and without the optimizer, answer the same."""
+
+import numpy as np
+import pytest
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy import col
+
+pa = pytest.importorskip("pyarrow")
+
+MODES = [
+    {},
+    {"optimize": False},
+    {"use_physical_planner": True},
+    {"use_physical_planner": True, "optimize": False},
+]
+
+
+def _all_modes(query):
+    results = [query.collect(**mode) for mode in MODES]
+    for result in results[1:]:
+        tm.assert_frame_equal(result, results[0])
+    return results[0]
+
+
+class TestArrowFloorDivideModulo:
+    @pytest.mark.parametrize("dtype", ["int64[pyarrow]", "int32[pyarrow]"])
+    def test_by_a_column(self, dtype):
+        df = pd.DataFrame(
+            {
+                "y": pd.Series([7, -7, 0, 5, 9], dtype=dtype),
+                "d": pd.Series([3, -2, 0, 4, -5], dtype=dtype),
+            }
+        )
+        out = _all_modes(
+            df.lazy().select(
+                (col("y") // col("d")).alias("q"), (col("y") % col("d")).alias("m")
+            )
+        )
+        assert out["q"].tolist()[:2] == [2, 3]
+        assert out["m"].tolist()[:2] == [1, -1]
+        assert out["q"].isna().tolist() == [False, False, True, False, False]
+        assert out["m"].isna().tolist() == [False, False, True, False, False]
+
+    def test_exact_past_float_precision(self):
+        big = 2**60 + 1
+        df = pd.DataFrame({"y": pd.Series([big, -big], dtype="int64[pyarrow]")})
+        out = _all_modes(
+            df.lazy().select((col("y") // 3).alias("q"), (col("y") % 3).alias("m"))
+        )
+        assert out["q"].tolist() == [big // 3, -big // 3]
+        assert out["m"].tolist() == [big % 3, -big % 3]
+
+    @pytest.mark.parametrize("divisor", [2.5, -2, 0])
+    def test_float(self, divisor):
+        df = pd.DataFrame(
+            {"y": pd.Series([7.0, -7.0, 0.0, None], dtype="double[pyarrow]")}
+        )
+        out = _all_modes(
+            df.lazy().select(
+                (col("y") // divisor).alias("q"), (col("y") % divisor).alias("m")
+            )
+        )
+        assert out["q"].dtype == "double[pyarrow]"
+
+    def test_in_a_filter(self):
+        df = pd.DataFrame({"y": pd.Series(range(10), dtype="int64[pyarrow]")})
+        out = _all_modes(df.lazy().filter(col("y") % 3 == 0))
+        assert out["y"].tolist() == [0, 3, 6, 9]
+
+
+class TestSignedZero:
+    """-0.0 and 0.0 are one value on every storage."""
+
+    @pytest.mark.parametrize("dtype", ["float64", "Float64", "double[pyarrow]"])
+    def test_sort_by_two_keys(self, dtype):
+        df = pd.DataFrame(
+            {
+                "j": [3, 3, 3, 3, 3],
+                "x": pd.array([2.0, -0.0, 0.0, np.nan, 1.0], dtype=dtype),
+            }
+        )
+        _all_modes(df.lazy().sort("j", "x", descending=True))
+        _all_modes(df.lazy().sort("j", "x").head(3))
+
+    @pytest.mark.parametrize(
+        "dtype", ["float64", "Float64", "double[pyarrow]", "float[pyarrow]"]
+    )
+    def test_n_unique(self, dtype):
+        df = pd.DataFrame(
+            {"s": ["a"] * 4, "x": pd.array([0.0, -0.0, 1.0, None], dtype=dtype)}
+        )
+        grouped = _all_modes(
+            df.lazy().group_by("s").agg(col("x").n_unique().alias("n"))
+        )
+        assert grouped["n"].tolist() == [2]
+        beside_min = _all_modes(
+            df.lazy()
+            .group_by("s")
+            .agg(col("x").n_unique().alias("n"), col("x").min().alias("m"))
+        )
+        assert beside_min["n"].tolist() == [2]
+        whole = _all_modes(df.lazy().select(col("x").n_unique().alias("n")))
+        assert set(whole["n"].tolist()) == {2}
+
+    @pytest.mark.parametrize("dtype", ["float64", "Float64", "double[pyarrow]"])
+    def test_distinct_rows(self, dtype):
+        df = pd.DataFrame(
+            {
+                "j": pd.array([1, 1, 1, 1], dtype="int64[pyarrow]"),
+                "x": pd.array([0.0, -0.0, None, 1.0], dtype=dtype),
+            }
+        )
+        assert len(_all_modes(df.lazy().distinct())) == 3
+        assert len(_all_modes(df.lazy().select("x").distinct())) == 3
+
+
+def test_grouped_rank_of_arrow_timestamp_stays_arrow():
+    t = pd.Series(pd.to_datetime([1, None, 1, 5])).astype("timestamp[ns][pyarrow]")
+    df = pd.DataFrame({"k": [1, 1, 2, 2], "t": t})
+    out = _all_modes(df.lazy().select(col("t").rank().over("k").alias("r")))
+    assert out["r"].dtype == "double[pyarrow]"

@@ -858,6 +858,31 @@ def _grouped_nunique(
     return _bincount(pairs // k, n_groups).astype(np.int64)
 
 
+def _one_zero_distinct(
+    columns: dict[str, PyArrowArray],
+    group_cols: list[str],
+    agg_specs: list[AggSpec],
+) -> list[AggSpec]:
+    """Read -0.0 as 0.0 in an Arrow float column counted distinctly: Arrow's
+    distinct count tells the two zeros apart, every other path and storage
+    counts them once. The read column is added to ``columns`` under a fresh
+    name; returns the specs that count it."""
+    out = []
+    for spec in agg_specs:
+        name, c, func = spec
+        arr = columns.get(c)
+        if (
+            func in _CODED_DISTINCT_AGGS
+            and arr is not None
+            and pa.types.is_floating(arr.type)
+        ):
+            read = fresh_name(f"__one_zero_{c}__", {*columns, *group_cols})
+            columns[read] = pc.add(arr, pa.scalar(0.0, arr.type))
+            spec = (name, read, func)
+        out.append(spec)
+    return out
+
+
 def _arrow_value_codes(arr: PyArrowArray) -> tuple[np.ndarray, int] | None:
     """(int64 codes, -1 for null; code space) for an Arrow column, computed in
     Arrow; None for float (NaN is a value in Arrow) or a null in a
@@ -3402,6 +3427,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         columns = {
             c: input_arrays[c] for c in self._relevant_columns(group_cols, agg_specs)
         }
+        agg_specs = _one_zero_distinct(columns, group_cols, agg_specs)
         # Each group's first input position: Arrow's threaded hash aggregate
         # and the partitioned parallel paths do not keep eager's
         # first-appearance group order, so it is restored from this.
