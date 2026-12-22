@@ -649,6 +649,7 @@ class PhysicalPlanner:
             skip_rows=node.skip_rows,
             n_rows=node.n_rows,
             dtype_backend=node.dtype_backend,
+            pieces=node.pieces,
         )
 
         # If there's a predicate, add a filter step after scanning

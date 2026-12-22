@@ -28,10 +28,12 @@ from typing import (
     cast,
 )
 
+from pandas.lazy.csv_pieces import ColumnHasNulls
 from pandas.lazy.distributed.plan import (
     Exchange,
     Step,
 )
+from pandas.lazy.distributed.planner import plan_distributed
 from pandas.lazy.distributed.tasks import (
     StageRun,
     Store,
@@ -49,6 +51,10 @@ if TYPE_CHECKING:
         Stage,
     )
     from pandas.lazy.distributed.tasks import Report
+    from pandas.lazy.plan import LogicalPlan
+
+# of a query over CSV files with missing values that show late
+_MOST_STARTS = 5
 
 
 class Runtime(Protocol):
@@ -72,6 +78,29 @@ class Workers(Protocol):
     """What ``collect`` can run a query on."""
 
     def run(self, plan: DistributedPlan) -> DataFrame: ...
+
+
+def collect_on(
+    workers: Workers, plan: LogicalPlan, ordered: bool, strict: bool
+) -> DataFrame | None:
+    """The result of ``plan``, or None when nothing in it can be divided.
+
+    Starts again when a CSV file has a missing value that the types it was
+    planned with do not allow, now with the right types.
+    """
+    nulls: dict[str, frozenset[str]] = {}
+    for _ in range(_MOST_STARTS):
+        staged = plan_distributed(
+            plan, ordered=ordered, strict=strict, null_columns=nulls
+        )
+        if not any(stage.split for stage in staged.stages):
+            return None
+        try:
+            return workers.run(staged)
+        except ColumnHasNulls as error:
+            nulls[error.path] = nulls.get(error.path, frozenset()) | error.columns
+            reason = error
+    raise reason
 
 
 class Run:

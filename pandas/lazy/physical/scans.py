@@ -34,6 +34,10 @@ from pandas.lazy.backends.types import (
     ArrayDict,
     index_col_name,
 )
+from pandas.lazy.csv_pieces import (
+    ColumnHasNulls,
+    columns_with_nulls,
+)
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -62,6 +66,7 @@ if TYPE_CHECKING:
 
     from pandas import DataFrame
     from pandas.lazy.backends.types import ArrayLike
+    from pandas.lazy.csv_pieces import CSVPieces
     from pandas.lazy.expr import Expr
     from pandas.lazy.ir import IRNode
     from pandas.lazy.parquet_pieces import ParquetPieces
@@ -885,6 +890,8 @@ class PhysicalCSVScan(PhysicalPlan):
         Number of rows to skip at the start.
     n_rows : int | None
         Maximum number of rows to read from source.
+    pieces : CSVPieces | None
+        The parts of the files to read instead of all of ``path``.
     """
 
     path: str
@@ -897,6 +904,7 @@ class PhysicalCSVScan(PhysicalPlan):
     skip_rows: int = 0
     n_rows: int | None = None
     dtype_backend: str | None = None
+    pieces: CSVPieces | None = None
 
     @property
     def supports_streaming(self) -> bool:
@@ -924,6 +932,10 @@ class PhysicalCSVScan(PhysicalPlan):
         ArrayDict
             Batches of data from the CSV file(s).
         """
+        if self.pieces is not None:
+            yield from self._piece_batches(self.pieces, context)
+            return
+
         # Resolve file paths
         paths = self._resolve_paths()
         if isinstance(paths, str):
@@ -992,6 +1004,39 @@ class PhysicalCSVScan(PhysicalPlan):
                     return
                 if self.n_rows is not None and rows_yielded >= self.n_rows:
                     return
+
+    def _piece_batches(
+        self, pieces: CSVPieces, context: ExecutionContext
+    ) -> Iterator[ArrayDict]:
+        """The rows of ``pieces``. The query was planned with a type for each
+        column, which a missing value in one of integers would change."""
+        without = frozenset(
+            name
+            for name in self.schema.names
+            if self.dtype_backend is None
+            and (dtype := self.schema[name].numpy_dtype) is not None
+            and np.dtype(dtype).kind in "iub"
+        )
+        row_offset = 0
+        for file, batch in pieces.batches():
+            if missing := columns_with_nulls(batch) & without:
+                raise ColumnHasNulls(
+                    f"missing values in {sorted(missing)} of {file}, "
+                    "which the start of the source does not have",
+                    self.path,
+                    missing,
+                )
+            if batch.num_rows:
+                yield _scanned_arrays(
+                    eager_csv_nulls(batch, self.dtype_backend),
+                    self.dtype_backend,
+                    row_offset,
+                    columns=list(self.columns) if self.columns else None,
+                    schema=self.schema,
+                )
+                context.index_is_multi = False
+                context.index_names = [None]
+                row_offset += batch.num_rows
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         """

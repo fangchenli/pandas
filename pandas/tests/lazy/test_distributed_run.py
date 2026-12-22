@@ -189,7 +189,6 @@ def tables(tmp_path_factory):
     dim = pd.DataFrame({"k": np.arange(5, 45), "name": np.arange(40) % 6})
     fact.to_parquet(path / "fact.parquet", row_group_size=37)
     dim.to_parquet(path / "dim.parquet", row_group_size=9)
-    fact.head(20).to_csv(path / "fact.csv", index=False)
     return path
 
 
@@ -417,7 +416,6 @@ def test_positions_that_are_refused(fact, dim, monkeypatch):
 def test_what_it_cannot_run_raises(tables, fact):
     small = pd.DataFrame({"id": [1], "k": [2]})
     cases = {
-        "CSV": scan(str(tables / "fact.csv")),
         "index": fact.set_index("k"),
         "beside": concat([fact.select("id", "k"), small.lazy()]).agg(
             col("id").sum().alias("s")
@@ -456,7 +454,7 @@ def test_ranges_follow_the_sort(descending):
     # the ranges are the same however the rows are cut into partitions
     frames = [frame[:2], frame[2:2], frame[2:]]
     ends = range_ends([sample(f, ["a"]) for f in frames], 3)
-    cut = [by_range(f, "a", descending, ends["a"], 3) for f in frames]
+    cut = [by_range(f, f["a"], descending, ends["a"], 3) for f in frames]
     parts = [pd.concat(shares) for shares in zip(*cut, strict=True)]
     together = pd.concat([p.sort_values("a", ascending=not descending) for p in parts])
     expected = frame.sort_values("a", ascending=not descending)
@@ -479,7 +477,7 @@ def test_ranges_of_other_types(dtype, descending):
     frame = pd.DataFrame({"a": values.mask(np.arange(300) % 7 == 0)})
     frames = [frame[:100], frame[100:]]
     ends = range_ends([sample(f, ["a"]) for f in frames], 4)
-    cut = [by_range(f, "a", descending, ends["a"], 4) for f in frames]
+    cut = [by_range(f, f["a"], descending, ends["a"], 4) for f in frames]
     parts = [pd.concat(shares) for shares in zip(*cut, strict=True)]
     assert min(map(len, parts)) > 30
     ordered = [p.sort_values("a", ascending=not descending) for p in parts]
