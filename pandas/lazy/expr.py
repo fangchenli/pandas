@@ -877,24 +877,45 @@ class Expr:
             )
         )
 
-    def rank(self) -> Expr:
+    def rank(self, method: str = "min", descending: bool = False) -> Expr:
         """
         Compute rank of values within each partition.
 
-        Equal values share the smallest of their ranks and the next rank
-        skips ahead (SQL ``RANK()``), which is ``Series.rank(method="min")``
-        in eager pandas, not its default ``method="average"``.
+        By default equal values share the smallest of their ranks and the
+        next rank skips ahead (SQL ``RANK()``), which is
+        ``Series.rank(method="min")`` in eager pandas, not its default
+        ``method="average"``.
+
+        Parameters
+        ----------
+        method : {"min", "max", "average", "dense"}, default "min"
+            The rank equal values share: the smallest of their ranks, the
+            largest, the mean of them, or ranks without gaps.
+        descending : bool, default False
+            Rank the largest value first.
 
         Returns
         -------
         Expr
-            Expression with rank values (1-based).
+            Expression with rank values (1-based); a missing value ranks
+            as missing.
 
         Examples
         --------
         >>> col("value").rank().over("group")
+        >>> col("value").rank("average", descending=True).over("group")
         """
-        return Expr(Call("rank", (self._node,)))
+        if method not in ("min", "max", "average", "dense"):
+            raise ValueError(
+                "rank method must be min, max, average or dense, "
+                f"got {method!r}"
+            )
+        kwargs: dict[str, object] = {}
+        if method != "min":
+            kwargs["method"] = method
+        if descending:
+            kwargs["ascending"] = False
+        return Expr(Call("rank", (self._node,), kwargs))
 
     def dense_rank(self) -> Expr:
         """
