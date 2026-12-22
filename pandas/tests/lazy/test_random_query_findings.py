@@ -323,3 +323,51 @@ def test_concat_result_does_not_share_its_inputs():
         result.loc[0, "x"] = 99.0
         assert a["x"].iloc[0] == 0.0
         assert b["x"].iloc[0] == 0.0
+
+
+def test_window_keys_follow_a_rename_moved_past_a_sort():
+    # a projection renaming a column, moved past a sort, renamed a window's
+    # argument but not its partition keys (KeyError: 'c'); found by the
+    # eager capture
+    d = pd.DataFrame({"c": list("abab") * 5, "p": range(20), "v": np.arange(20.0)})
+    renamed = (
+        d.lazy()
+        .select(col("c").alias("c0"), col("p"), col("v"))
+        .sort("v")
+        .select(col("c0").alias("c"), col("p"), col("v"))
+    )
+    q = renamed.filter(col("p").row_number().over(["c"]) <= 3)
+    expected = d.sort_values("v")
+    expected = expected[expected.groupby("c").cumcount() < 3].reset_index(drop=True)
+    for physical in (False, True):
+        tm.assert_frame_equal(q.collect(use_physical_planner=physical), expected)
+    q = renamed.filter(when(col("c") == "a").then(col("p")).otherwise(col("v")) > 3)
+    tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
+
+
+@pytest.mark.filterwarnings("ignore::pandas.lazy.backends.convert.LazyFallbackWarning")
+def test_whole_column_aggregates_side_by_side():
+    # past _GLOBAL_AGGREGATES_PARALLEL_ROWS the columns' aggregates run on
+    # the pool: the same answer as the default evaluator, a fallback
+    # (median of text raises the same) included
+    rng = np.random.default_rng(2)
+    n = 120_000
+    df = pd.DataFrame(
+        {
+            "s": pd.array(rng.choice(["a", "bb", None, "ccc"], n), dtype="str"),
+            "i": rng.integers(0, 1000, n),
+            "f": np.where(rng.random(n) < 0.1, np.nan, rng.normal(size=n)),
+        }
+    )
+    q = df.lazy().agg(
+        col("s").n_unique().alias("ns"),
+        col("i").n_unique().alias("ni"),
+        col("f").mean().alias("mf"),
+        col("f").quantile(0.25).alias("q1"),
+        col("f").quantile(0.75).alias("q3"),
+        col("i").quantile(0.5).alias("qi"),
+        col("i").quantile(0.9).alias("qi9"),
+        col("i").std().alias("si"),
+        col("s").count().alias("cs"),
+    )
+    tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
