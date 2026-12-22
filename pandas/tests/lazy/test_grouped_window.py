@@ -140,3 +140,26 @@ def test_covered_windows_do_not_fall_back():
             df.lazy().select(function(col("f64")).over("k_int").alias("r")).collect(
                 use_physical_planner=True
             )
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda c: c.lag(1).over("g"),
+        lambda c: c.lead(1).over("g"),
+        lambda c: c.lag(1),
+        lambda c: c.lead(1),
+    ],
+)
+def test_lag_lead_of_large_ints_is_exact(dtype, make):
+    # eager shifts a NumPy int column through float64 (2**53 + 1 came back
+    # as 2**53); the physical engine also lost it handing the masked window
+    # result to broadcast_scalar, which read it as a scalar
+    values = np.array([2**53 + 1, 3, 2**60 + 1, 5], dtype=dtype)
+    df = pd.DataFrame({"g": [1, 1, 2, 2], "v": values})
+    q = df.lazy().select(make(col("v")).alias("x"))
+    for physical in (False, True):
+        with tm.assert_produces_warning(None, raise_on_extra_warnings=False):
+            got = q.collect(use_physical_planner=physical)["x"]
+        assert {int(x) for x in got.dropna()} <= {int(x) for x in values}

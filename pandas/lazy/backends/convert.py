@@ -531,6 +531,13 @@ def broadcast_scalar(
     NumPy dtype otherwise (an ``int8`` min, a ``float32`` sum; a kernel may
     hand back a Python scalar).
     """
+    from pandas.api.extensions import ExtensionArray
+
+    if isinstance(value, ExtensionArray):
+        # already a column (a masked window result): every caller tests
+        # only for NumPy / Arrow arrays, and np.full would read it through
+        # float64, rounding ints past 2**53 and losing its type
+        return value
     if isinstance(value, pa.Scalar):
         value = value.as_py()
     if (
