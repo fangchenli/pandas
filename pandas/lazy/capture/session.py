@@ -19,14 +19,8 @@ from pandas.lazy.capture.proxies import (
     unwrap,
     wrap,
 )
-from pandas.lazy.capture.rows import (
-    Rows,
-    Unsupported,
-    as_output,
-    stored_names,
-)
-from pandas.lazy.expr import col
-from pandas.lazy.frame import concat
+from pandas.lazy.capture.concat import stack_rows
+from pandas.lazy.capture.rows import Unsupported
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -67,7 +61,12 @@ class Capture:
         return [what for kind, what, _ in self.events if kind == "fallback"]
 
     def report(self) -> str:
-        """Every plan that was run and every call that had no plan."""
+        """Every plan that was run and every call that had no plan.
+
+        ``run``: a query, because its result was needed. ``fallback``: a call
+        that eager pandas ran, which ends a plan. ``direct``: a step on rows
+        that were ready, such as ``df.loc["a"]``, where no plan would help.
+        """
         lines = [
             f"{count:5d}  {kind:8s}  {what}: {why}"
             for (kind, what, why), count in self.events.items()
@@ -120,38 +119,14 @@ class CapturedPandas(_CapturedModule):
         return left.merge(right, *args, **kwargs)
 
     def concat(self, objs: Any, *args: Any, **kwargs: Any) -> Any:
-        frames = list(objs) if isinstance(objs, (list, tuple)) else []
+        if not isinstance(objs, (list, tuple, dict)):
+            objs = list(objs)  # it can be read once
         try:
-            if args or kwargs != {"ignore_index": True} or not frames:
-                raise Unsupported("arguments")
-            plans = []
-            for frame in frames:
-                if not isinstance(frame, CaptureFrame):
-                    raise Unsupported("something that is not a captured frame")
-                rows, columns = frame._plan()
-                names = stored_names(columns)
-                if any(name != label for label, name in names.items()):
-                    raise Unsupported("column labels that are not strings")
-                exprs = [
-                    as_output(expr, names[label]) for label, expr in columns.items()
-                ]
-                plans.append(rows.reading(exprs).select(*exprs))
-            if any(
-                list(plan.columns) != list(plans[0].columns)
-                or plan.schema.fields != plans[0].schema.fields
-                for plan in plans
-            ):
-                raise Unsupported("frames of different columns or types")
-            out = concat(plans)
+            return stack_rows(self._session, objs, *args, **kwargs)
         except Exception as err:
             why = str(err) if isinstance(err, Unsupported) else type(err).__name__
             self._session._record("fallback", "concat", why)
             return wrap(self._session, pd.concat(unwrap(objs), *args, **kwargs))
-        return CaptureFrame(
-            self._session,
-            Rows.unlabelled(out),
-            {name: col(name) for name in out.columns},
-        )
 
 
 def _captured(session: Capture, value: Any) -> Any:

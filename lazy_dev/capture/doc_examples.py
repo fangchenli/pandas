@@ -136,7 +136,7 @@ def run_page(path):
     session = Capture()
     eager = {"np": np, "pd": pd, "__name__": "doc"}
     ours = {"np": np, "pd": session.pandas, "__name__": "doc"}
-    out = {"statements": 0, "clean": 0, "events": []}
+    out = {"statements": 0, "clean": 0, "direct": 0, "events": []}
     os.chdir(tempfile.mkdtemp())
     for source in blocks(text):
         for node in statements(source):
@@ -150,6 +150,9 @@ def run_page(path):
                 continue
             new = session.events - before
             out["statements"] += 1
+            out["direct"] += any(kind == "direct" for kind, *_ in new) and not any(
+                kind == "fallback" for kind, *_ in new
+            )
             events = [
                 ("fallback", what, why)
                 for (kind, what, why) in new
@@ -230,7 +233,10 @@ def main():
             if kind == "fallback":
                 calls.setdefault((what, why), []).append(line)
                 pages.setdefault((what, why), set()).add(page)
-    print(dict(kinds))
+    total = collections.Counter()
+    for result in results.values():
+        total.update({key: result[key] for key in ("statements", "clean", "direct")})
+    print(dict(total), dict(kinds))
     for key, lines in sorted(calls.items(), key=lambda item: -len(item[1]))[:70]:
         print(f"{len(lines):4} {len(pages[key]):3} pages  {key[0]}: {key[1][:70]}")
 

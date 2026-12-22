@@ -76,6 +76,64 @@ def frames(request):
     return df, other
 
 
+def capture_concat(objs, **kwargs):
+    """``pd.concat``, or the captured one if the frames are captured."""
+    items = list(objs.values()) if isinstance(objs, dict) else objs
+    session = getattr(items[0], "_session", None)
+    return (pd if session is None else session.pandas).concat(objs, **kwargs)
+
+
+def _frame_totals(df):
+    numbers = df[["k", "w"]]
+    parts = {name: getattr(numbers, name)() for name in ("sum", "min", "max", "count")}
+    parts["mean"] = df[["k", "v"]].mean()
+    parts["std"] = df.std(numeric_only=True)
+    parts["filled"] = df.count()
+    return {name: part.sort_index() for name, part in parts.items()}
+
+
+def _queries(df):
+    low = -10  # noqa: F841
+    names = ["x", "y"]  # noqa: F841
+    return [
+        df.query("w > @low and g in @names"),
+        df.query("(k == [1, 2, 3]) | v < 0 & w > 0"),
+        df.query("not (w + 1) * 2 <= k and 'x' != g"),
+        df[df["w"] > 0].query("-5 < v <= 1"),
+    ]
+
+
+def _replaced(df):
+    return [
+        df[["g", "w", "k"]].replace({"x": "new", 3: 4}),
+        df["g"].replace(["x", "y"], ["y", "x"]),
+        df["v"].replace(np.nan, 0.0),
+        df[["v", "k"]].replace({"k": {0: 9}}),
+        df["g"].replace("z", np.nan) if df["g"].dtype == "str" else None,
+    ]
+
+
+def _picked(df):
+    totals = df[df["w"] != 0].groupby("k")["w"].agg(["sum", "count"])
+    if len(totals) == 0:
+        return totals
+    again = df.groupby("g")["w"].sum()
+    return [
+        *(totals.loc[2], totals.loc[3, "sum"], totals.iloc[0], totals.iloc[-2, 1]),
+        *(totals["sum"].loc[[4, 1]], again["x"], again["y"], again.iloc[-1]),
+        df[df["w"] > 0]["w"].iloc[3],
+    ]
+
+
+def _reindexed(df):
+    sums = df.groupby("k")["w"].sum()
+    return [
+        sums.reindex(pd.Index(range(3, 9), dtype=sums.index.dtype)),
+        sums.reindex(pd.Index([7, 1], dtype=sums.index.dtype), fill_value=0),
+        df.groupby("g")[["w", "k"]].max().reindex(["z", "q", "x"]),
+    ]
+
+
 def _overwritten(df, other):
     v = df["v"]
     df["v"] = df["w"] * 2
@@ -486,6 +544,39 @@ PLANNED = {
     ),
     "sort column by index": lambda df, other: df["w"].sort_index(kind="stable"),
     "loc assignment": lambda df, other: _loc_assignment(df),
+    "describe": lambda df, other: df.loc[df["k"] > 0, ["w", "g", "v"]].describe(),
+    "describe a column": lambda df, other: df["v"].describe(),
+    "frame totals": lambda df, other: _frame_totals(df),
+    "frame agg": lambda df, other: df[["k", "w"]].agg(["min", "max", "sum"]),
+    "query": lambda df, other: _queries(df),
+    "eval": lambda df, other: df.eval("x = w * 2 + k").eval("x > 3 and not k == 2"),
+    "replace": lambda df, other: _replaced(df),
+    "frame where": lambda df, other: df[["v"]].where(df[["v"]] > 0),
+    "frame mask": lambda df, other: df[["k", "w"]].mask(df[["k", "w"]] < 2, 0),
+    "where other column": lambda df, other: df["k"].where(df["k"] > 2, df["w"]),
+    "frame running": lambda df, other: df[["k", "w"]].cumsum().shift(1).diff(),
+    "fill down": lambda df, other: df[["v", "g"]].ffill().bfill(),
+    "columns by loc": lambda df, other: df[df["w"] > 0].loc[:, ["g", "v"]],
+    "mask and columns by loc": lambda df, other: df.loc[df["w"] > 0, "k":"v"],
+    "columns by iloc": lambda df, other: df[df["w"] > 0].iloc[2:9, [0, 3]],
+    "last rows by iloc": lambda df, other: df[df["w"] > 0].iloc[-4:],
+    "one group": lambda df, other: _picked(df),
+    "callable loc": lambda df, other: df.loc[lambda d: d["w"] > 3, "w"],
+    "array mask": lambda df, other: df[np.arange(len(df)) % 3 == 0]["w"] + 1,
+    "mask of other rows": lambda df, other: df[df[df["w"] > -99]["w"] > 0],
+    "concat": lambda df, other: capture_concat([df, df[df["w"] > 0]]),
+    "concat columns that differ": lambda df, other: capture_concat(
+        [df[["w", "v"]], df[["g", "w"]].head(5)]
+    ),
+    "concat keys": lambda df, other: capture_concat(
+        {"a": df[["w"]], "b": df[["w"]].tail(3)}, names=["part"]
+    ),
+    "concat columns": lambda df, other: capture_concat(
+        [df["w"], df[["k", "g"]]], axis=1
+    ),
+    "concat series": lambda df, other: capture_concat([df["k"], df["w"]]),
+    "reindex columns": lambda df, other: df.reindex(columns=["w", "new", "g"]),
+    "unique": lambda df, other: pd.Series(df["g"].unique()),
     "frame arithmetic": lambda df, other: df[["k", "v"]] * 2 - 1,
     "frame comparison": lambda df, other: df[["k", "v"]] > df[["k", "v"]] / 2,
     "frame maps": lambda df, other: df[["k", "v"]].abs().fillna(1).isna(),
@@ -503,6 +594,7 @@ PLANNED = {
 
 # programs with a step that has no plan
 MIXED = {
+    "reindex": lambda df, other: _reindexed(df),
     "pivot": lambda df, other: df[df["w"] > 0].pivot_table(
         index="k", columns="g", values="w", aggfunc="sum"
     ),
@@ -515,7 +607,6 @@ MIXED = {
     "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.iloc[-1]),
     "apply rows": lambda df, other: df.groupby("k").apply(lambda g: g.head(2)),
     "transpose": lambda df, other: df[["k", "w"]].T,
-    "describe": lambda df, other: df[["w"]].describe(),
 }
 
 
@@ -533,6 +624,17 @@ def _inplace(df):
 
 
 def _assert_same(got, expected):
+    if isinstance(expected, (list, dict)):
+        assert len(got) == len(expected)
+        for key in expected if isinstance(expected, dict) else range(len(expected)):
+            _assert_same(got[key], expected[key])
+        return
+    if expected is None:
+        assert got is None
+        return
+    if not isinstance(expected, (pd.DataFrame, pd.Series)):
+        tm.assert_almost_equal(got, expected)
+        return
     assert type(got) is type(expected)
     if isinstance(expected, pd.DataFrame):
         tm.assert_frame_equal(got, expected)
@@ -543,6 +645,8 @@ def _assert_same(got, expected):
 # need eager where a condition or a key may be missing
 ONLY_NUMPY = {
     *("where", "mask", "loc assignment", "frame astype"),
+    *("describe", "describe a column", "frame where", "frame mask"),
+    "where other column",
 }
 
 
@@ -571,6 +675,10 @@ def _as_lazy(expected, name, kind):
     return expected
 
 
+def _left_the_plan(session):
+    return not {"fallback", "direct"}.isdisjoint(kind for kind, *_ in session.events)
+
+
 def _run(program, df, other):
     captured = capture(program)
     got = captured(df, other)
@@ -583,13 +691,15 @@ def test_planned(request, frames, name):
     if df.empty and name in NEED_A_GROUP:
         pytest.skip("eager answers without calling the function")
     may_fall_back = name in ONLY_NUMPY and not isinstance(df["k"].dtype, np.dtype)
+    if df.empty and name in ("frame agg", "frame totals"):
+        may_fall_back = True  # eager's types of totals depend on it
     try:
         expected = PLANNED[name](df.copy(), other.copy())
     except NotImplementedError:
         pytest.skip("eager has no answer")
     got, session = _run(PLANNED[name], df, other)
     _assert_same(got, _as_lazy(expected, name, request.node.callspec.params["frames"]))
-    assert bool(session.fallbacks) == may_fall_back, session.report()
+    assert _left_the_plan(session) == may_fall_back, session.report()
 
 
 @pytest.mark.parametrize("name", MIXED)
@@ -603,7 +713,7 @@ def test_mixed(frames, name):
         return
     got, session = _run(MIXED[name], df, other)
     _assert_same(got, expected)
-    assert session.fallbacks != []
+    assert _left_the_plan(session) or df.empty
 
 
 @pytest.mark.parametrize("name", [*PLANNED, *MIXED])
@@ -666,7 +776,7 @@ def test_isin_with_an_array():
 
     got, session = _run(program, df, None)
     tm.assert_frame_equal(got, program(df, None))
-    assert session.fallbacks == ["Series.unique"]
+    assert session.fallbacks == []
 
 
 def test_a_membership_test_leaves_the_plan_of_its_frame_alone():
@@ -864,7 +974,7 @@ def test_rows_by_a_slice(part):
     got, session = _run(program, df, None)
     for a, b in zip(got, program(df, None), strict=True):
         _assert_same(a, b)
-    assert bool(session.fallbacks) == (part == (-3, None))
+    assert session.fallbacks == []
 
     # labels that a slice may or may not read: eager decides
     df.index = np.arange(len(df)) / 2
@@ -1080,7 +1190,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(25)
+            step = rng.integers(36)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -1092,7 +1202,9 @@ def _random_program(seed):
                 df[c] = df[c] - df["k"]
             elif step == 5:
                 by = [c, *(name for name in ("k", "t", "n") if name in df.columns)]
-                df = df.sort_values(list(dict.fromkeys(by)), ascending=bound > 0)
+                by = list(dict.fromkeys(by))
+                # one key alone may have ties, which only this keeps in order
+                df = df.sort_values(by, ascending=bound > 0, kind="stable")
             elif step == 6:
                 df = df.head(abs(bound))
             elif step == 7:
@@ -1144,6 +1256,40 @@ def _random_program(seed):
             elif step == 24:
                 df = df[abs(bound) // 4 :].reset_index(drop=True)
                 df = df[: 40 + bound]
+            elif step == 25:
+                df = capture_concat([df, df[df[c] > bound].head(20)])
+                df = df.reset_index(drop=True) if bound > 0 else df
+            elif step == 26:
+                part = df.drop(columns=[n for n in ("g", "name") if n in df.columns])
+                df = capture_concat([part.tail(7), df], ignore_index=True)
+            elif step == 27:
+                results.append(df[["k", "w"]].sum())
+                results.append(df[["k", "w"]].agg(["count", "max"]))
+            elif step == 28:
+                df = df.query(f"{c} > {bound} or not k == [1, 3]")
+            elif step == 29:
+                df = df.assign(x=df["w"].replace({1: 2, bound: 0, 2: 1}))
+            elif step == 30:
+                sums = df.groupby("k")["w"].sum()
+                labels = pd.Index([4, 9, 0], dtype=sums.index.dtype)
+                results.append(sums.reindex(labels, fill_value=-1))
+                if len(sums):
+                    results.append(sums.iloc[-1])
+                    results.append(sums.loc[sums.index[0]])
+            elif step == 31:
+                df = df.iloc[:-3] if bound > 0 else df.iloc[-abs(bound) - 1 :]
+            elif step == 32:
+                df = df[["k", "w"]].mask(df[["k", "w"]] > bound, 5)
+            elif step == 33:
+                columns = [name for name in ("k", "w", c) if name in df.columns]
+                df = df.loc[df[c] > bound, list(dict.fromkeys(columns))]
+            elif step == 34:
+                df = df.copy()
+                taken = df.pop("w")
+                df.insert(0, "w", taken + 1)
+            elif step == 35:
+                # the same labels, but rows of another plan
+                results.append(df["k"] + df[df["k"] > -1]["w"])
             elif step == 15 and "label" not in df.columns:
                 table = other.rename(columns={"name": "label"}).set_index("k")
                 # eager names the labels "k" where an inner join has no rows
@@ -1973,3 +2119,59 @@ class TestObjectsLikePandas:
         df = pd.DataFrame({"p": pd.period_range("2020", periods=4, freq="M")})
         self.check(lambda pd, df: df["p"].iloc[1:n], df)
         self.check(lambda pd, df: df.iloc[1:n], df)
+
+    @pytest.mark.parametrize(
+        "program",
+        [
+            lambda pd, df: df.clip(5, 1),
+            lambda pd, df: df["a"].clip(2, 0),
+            lambda pd, df: df[["b"]].replace(np.nan, None),
+            lambda pd, df: pd.Series(list("ab")).replace({"b": None}),
+            lambda pd, df: df["b"].replace(1.5, pd.NA),
+            lambda pd, df: df["b"].replace({np.nan: 1.0, 1.5: np.nan}),
+            lambda pd, df: df.reindex(pd.Series(["w", "z"], name="n")),
+            lambda pd, df: df.reindex(columns=pd.Index(["a", "b"], name="n")),
+            lambda pd, df: df.reindex(columns=[]),
+            lambda pd, df: df.loc[["x", "w"], "a"],
+            lambda pd, df: df[df["a"] > 0].loc["w"],
+            lambda pd, df: df[df["a"] > 0].at["w", "c"],
+            lambda pd, df: df[df["a"] > 0]["a"][["y", "w"]],
+            lambda pd, df: df.set_index("c")[["a"]].loc[7],
+            lambda pd, df: pd.concat([df, df[["c", "a"]]], join="inner"),
+            lambda pd, df: pd.concat(part for part in (df, df)),
+            lambda pd, df: pd.concat([df["a"], df["c"]], keys=["p", "q"], names=["n"]),
+            lambda pd, df: pd.concat([df[df.a > 0]["a"], df[df.a > 0]["b"]], axis=1),
+        ],
+    )
+    def test_picked_rows_and_joined_frames(self, df, program):
+        self.check(program, df)
+
+    def test_a_missing_label_raises(self, df):
+        frame = Capture().frame(df)
+        for planned in (frame, frame[frame["a"] > 0]):
+            for key in ("x2", ["w", "x2"]):
+                with pytest.raises(KeyError, match="x2"):
+                    planned.loc[key]
+            with pytest.raises(IndexError, match="out-of-bounds"):
+                planned.iloc[9]
+            with pytest.raises(IndexError, match="out-of-bounds"):
+                planned["a"].iloc[-9]
+
+    def test_one_row_does_not_run_the_whole_plan(self, df):
+        session = Capture()
+        frame = session.frame(df)
+        sums = frame.groupby("c")["a"].sum()
+        assert sums.loc[7] == 5
+        assert sums._eager is None
+        assert sums.loc[8] == -1  # the second is read from the whole result
+        assert sums._eager is not None
+        assert session.fallbacks == []
+
+    def test_what_is_direct_and_what_stops_a_plan(self, df):
+        session = Capture()
+        frame = session.frame(df)
+        frame.loc["w", "a"] = 5
+        assert {kind for kind, *_ in session.events} == {"direct"}
+        kept = frame[frame["a"] > 0]
+        kept.loc["w", "a"] = 6
+        assert session.fallbacks == ["DataFrame.loc[] ="]

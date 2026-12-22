@@ -77,15 +77,15 @@ on the number of rows, which contract 2 rules out.
 Known limits:
 
 - Functions called through the real `pandas` module (`pd.concat`, `pd.merge`)
-  raise on a captured frame; use `cap.pandas`. `isinstance(df, pd.DataFrame)`
-  is False.
+  raise on a captured frame; use `cap.pandas`, where `isinstance(df,
+  pd.DataFrame)` is true too.
 - Not planned yet, so they fall back: functions of a group that do more than
   reduce and compute (below), `transform` with `first`, `last`, `median` and
   `nunique`, a rank by order of appearance or that ranks missing values, several
   quantiles at once, `dropna=False` when categorical, object or Arrow float
   keys may be missing, joins on several index levels, `Grouper` and tuples as group keys,
   list aggregates of several columns, unsorted groups for every category,
-  tuples or dates as column labels, `reindex`, `replace`, `map` with a function
+  tuples or dates as column labels, `map` with a function
   or more than 32 entries.
 - An eager DataFrame's own methods do not accept a captured frame
   (`eager.merge(captured)` raises). Results of a fallback are captured again.
@@ -305,26 +305,51 @@ What is left differs by contract (order of ties, lazy's types) or cannot be
 seen: a function imported straight from pandas (`from pandas.api.types import
 union_categoricals`) gets the stand-in. `pd.api.types.union_categoricals` works.
 
-Calls without a plan, in statements out of 4,083 (a statement can count twice):
+Statements without a fallback went from 2,764 of 4,116 to 3,335 of 4,083 (the
+count now leaves out `scale`). Part of that is a change of what counts: a step
+that touches a few rows, or writes into them, of a frame whose rows are ready
+has no plan to stop, and eager does it at once. `report()` calls it `direct`,
+and 257 of the statements have one. The same step on a planned frame stays a
+`fallback`.
+
+Planned since:
+
+- **Rows by label or position.** `loc`, `iloc`, `at`, `s["a"]`: the column half
+  of a key is a selection; a single label or a list of them becomes a filter on
+  the labels, once per frame (`groupby(...).sum().loc[77]` reads one group). The
+  second lookup computes the whole result and reads from that.
+- **Whole-frame totals**, `agg` with a list of names and `describe`, in one query.
+- **`query` and `eval`** (`query.py`), **`replace`**, `where` and `mask` of
+  frames, `cumsum`, `shift`, `diff`, `clip`, `ffill` and `bfill` of frames.
+- **`concat`** (`concat.py`) of rows with their labels, `keys`, columns that
+  differ, and columns side by side.
+- `reindex` of columns. Of rows it stays eager: it needs the index at hand, and
+  then a take is fastest.
+
+Single calls on 2M rows, eager and captured ms: `query` and a sum 31 and 4,
+`concat` and a group-by 90 and 49, one group of a group-by 48 and 16, text
+`replace` 38 and 13. Slower than eager, in the engine: `describe` 131 and 309
+(each quantile partitions again), plain `concat` 38 and 109 (copied twice), mean
+of three columns 8 and 17, frame `where` 25 and 42.
+
+Checks: 4,900 random programs with 11 new kinds of step, and pandas' own tests:
+same 52,763, wrong 138, before `replace` with a missing value was cut back to
+NaN (13 of the 20 new ones came from it). 3 are generators that the comparison
+itself uses up, the rest are types.
+
+Still without a plan, in statements out of 4,083 (one can count twice):
 
 | what | statements | pages |
 |---|---|---|
-| rows by label (`loc`, `s["a"]`, label slices) | 239 | 20 |
-| writing into some rows | 85 | 16 |
 | the rest of group-by | 72 | 5 |
 | categories | 69 | 13 |
-| `replace`, `where` on frames, `interpolate` | 62 | 9 |
-| totals of a whole frame, `describe` | 56 | 9 |
-| `reindex`, `align` | 54 | 9 |
 | own functions (`apply`, `transform`, `map`) | 54 | 10 |
 | the rest of `.str` | 50 | 4 |
 | `stack`, `pivot`, `melt`, `.T` | 46 | 11 |
-| rows by position | 42 | 11 |
+| the rest of `replace` and `where`, `interpolate` | 45 | 6 |
 | `resample`, `Grouper` | 39 | 8 |
 | `rolling` and the like | 37 | 3 |
-| Series of other rows combined | 33 | 11 |
-| `concat` | 30 | 9 |
-| `query` | 26 | 3 |
+
 
 ## 1. Prototype result
 
