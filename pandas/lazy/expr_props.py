@@ -264,7 +264,7 @@ def with_child_nodes(ir: IRNode, visit: Callable[[IRNode], IRNode]) -> IRNode:
     return replace(ir, args=args, kwargs=kwargs)
 
 
-def _with_kwarg_nodes(value: Any, visit: Callable[[IRNode], IRNode]) -> Any:
+def _with_kwarg_nodes(value: object, visit: Callable[[IRNode], IRNode]) -> object:
     if isinstance(value, IRNode):
         return visit(value)
     if isinstance(value, (tuple, list)):
