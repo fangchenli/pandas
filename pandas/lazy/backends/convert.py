@@ -1107,7 +1107,33 @@ def _contract_pandas_array(arr: ArrayLike, dt: LazyDtype | None) -> Any:
     result = _contract_by_storage(arr, dt)
     if dt is not None and dt.categorical is not None:
         return as_planned_categorical(result, dt.categorical)
+    if dt is not None and len(result) == 0:
+        result = _empty_as_planned(result, dt)
     return result
+
+
+def _empty_as_planned(
+    result: np.ndarray | ExtensionArray | pd.Series, dt: LazyDtype
+) -> np.ndarray | ExtensionArray | pd.Series:
+    """A column with no rows in its planned type. A value computed from
+    no rows (the ``min`` of an empty integer column is NaN) can change a
+    type only through its values; with no rows the plan's type is exact."""
+    import pandas as pd
+
+    try:
+        target = dt.to_pandas_dtype()
+    except (TypeError, ValueError):
+        return result
+    if getattr(result, "dtype", None) == target:
+        return result
+    try:
+        return (
+            pd.array([], dtype=target)
+            if not isinstance(target, np.dtype)
+            else np.array([], dtype=target)
+        )
+    except (TypeError, ValueError):
+        return result
 
 
 def as_planned_categorical(

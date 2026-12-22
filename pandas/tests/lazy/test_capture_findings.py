@@ -549,3 +549,21 @@ def test_signed_zero_is_one_key(mode, dtype, values):
     assert len(grouped) == len({v for v in values if v is not None})
     assert [over["x"].iloc[i] for i in zeros] == [sum(zeros)] * len(zeros)
     assert len(distinct) == len({0.0 if v == 0 else v for v in values})
+
+
+# A value computed from no rows changed the type of a column with no rows:
+# `j - j.min()` of an int64 column filtered to nothing was float64, and
+# `j - j.last()` object. With no rows the plan's type is exact.
+@pytest.mark.parametrize("func", ["min", "max", "last", "first", "sum", "mean"])
+@pytest.mark.parametrize("dtype", ["int64", "Int64", "int64[pyarrow]", "float64"])
+def test_value_of_no_rows_keeps_planned_type(mode, func, dtype):
+    df = pd.DataFrame({"k": [1, 2, 2], "j": [1, 2, 3]}).astype({"j": dtype})
+    query = (
+        df.lazy()
+        .filter(col("j") > 9)
+        .with_columns((col("j") - getattr(col("j"), func)()).alias("n"))
+    )
+    result = query.collect(**mode)
+    assert len(result) == 0
+    assert result["n"].dtype == query.schema["n"].to_pandas_dtype()
+    assert result["j"].dtype == df["j"].dtype
