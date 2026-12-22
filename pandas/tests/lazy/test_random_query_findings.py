@@ -214,3 +214,15 @@ class TestCaptureRequests:
         )
         if "c" in keys:
             assert out["c"].dtype == df["c"].dtype
+
+
+def test_concat_of_parts_with_no_chunks_keeps_their_type():
+    # found by the distributed random test: a partition with no rows
+    from pandas.lazy.backends.convert import concat_parts
+
+    part = pa.chunked_array([], type=pa.large_string())
+    assert concat_parts([part, part]).type == pa.large_string()
+    one = pa.chunked_array([pa.array([1], pa.int64())])
+    assert concat_parts([pa.chunked_array([], type=pa.int64()), one]).type == (
+        pa.int64()
+    )
