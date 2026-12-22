@@ -6,7 +6,10 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
+from pandas.lazy import (
+    col,
+    when,
+)
 
 pa = pytest.importorskip("pyarrow")
 
@@ -122,3 +125,35 @@ def test_grouped_rank_of_arrow_timestamp_stays_arrow():
     df = pd.DataFrame({"k": [1, 1, 2, 2], "t": t})
     out = _all_modes(df.lazy().select(col("t").rank().over("k").alias("r")))
     assert out["r"].dtype == "double[pyarrow]"
+
+
+class TestWhenThenTypes:
+    """Found by running the suite with the physical engine as the default."""
+
+    @pytest.mark.parametrize(
+        "then, otherwise, dtype",
+        [(1, 0, "int64"), (True, False, "bool"), (1.5, 0, "float64")],
+    )
+    def test_every_row_has_a_value(self, then, otherwise, dtype):
+        df = pd.DataFrame({"x": [-1, 0, 3]})
+        query = df.lazy().select(
+            when(col("x") > 0).then(then).otherwise(otherwise).alias("s")
+        )
+        assert not query.schema["s"].nullable
+        assert _all_modes(query)["s"].dtype == dtype
+
+    def test_missing_branch_is_planned_nullable(self):
+        df = pd.DataFrame({"x": [-1, 0, 3]})
+        query = df.lazy().select(when(col("x") > 0).then(1).otherwise(None).alias("s"))
+        assert query.schema["s"].nullable
+
+    @pytest.mark.parametrize("otherwise", [0, 2.5])
+    def test_none_taken_by_a_numpy_column(self, otherwise):
+        # the physical engine raised in np.full_like
+        df = pd.DataFrame({"x": [-1, 0, 3]})
+        out = _all_modes(
+            df.lazy().select(
+                when(col("x") > 0).then(None).otherwise(otherwise).alias("s")
+            )
+        )
+        assert out["s"].isna().tolist() == [False, False, True]

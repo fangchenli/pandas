@@ -1195,8 +1195,21 @@ class ArrayEvaluator:
                 # is False (falls through to otherwise) rather than raising
                 # "boolean value of NA is ambiguous".
                 condition = _condition_to_bool_array(condition)
+                if value is None:
+                    # as eager's Series.mask: the column widens to hold it
+                    import pandas as pd
+
+                    masked = pd.Series(result).mask(condition, None)
+                    result = np.asarray(masked)
+                    continue
                 if not isinstance(value, np.ndarray):
-                    value = np.full_like(result, value)
+                    # a fraction taken into an int column makes it float
+                    # (full_like would cut 1.5 to 1)
+                    try:
+                        common = np.result_type(result, value)
+                    except TypeError:
+                        common = result.dtype
+                    value = np.full(len(result), value, dtype=common)
                 result = np.where(condition, value, result)
 
         return result
