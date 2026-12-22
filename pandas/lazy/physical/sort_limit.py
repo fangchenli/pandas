@@ -1265,6 +1265,35 @@ def _int_first_occurrence(arr: np.ndarray) -> np.ndarray | None:
     return dense_first_rows(keys, lo, span)
 
 
+def _first_rows_of_combinations(codes: list[np.ndarray]) -> np.ndarray:
+    """Ascending first row of each distinct combination of the columns'
+    equality codes (each from 0). The codes fold into one int64 key, coded
+    again whenever the next column would overflow it, and the first rows
+    of that key come from one hash pass, not a sort of the rows (``np.unique``
+    over stacked rows sorted them as byte strings: 1.7 s for 2M rows)."""
+    import pandas as pd
+
+    combined = codes[0].astype(np.int64, copy=False)
+    span = int(combined.max()) + 1 if len(combined) else 1
+    for nxt in codes[1:]:
+        nxt = nxt.astype(np.int64, copy=False)
+        width = int(nxt.max()) + 1 if len(nxt) else 1
+        if span * width >= 1 << 62:
+            combined, uniques = pd.factorize(combined)
+            combined = combined.astype(np.int64, copy=False)
+            span = len(uniques)
+        combined = combined * width + nxt
+        span *= width
+    fast = _int_first_occurrence(combined)
+    if fast is not None:
+        return fast
+    from pandas._libs.lazy_groupby import dense_first_rows
+
+    dense, uniques = pd.factorize(combined)
+    keys = np.ascontiguousarray(dense, dtype=np.int64)
+    return dense_first_rows(keys, 0, len(uniques))
+
+
 @dataclass
 class PhysicalDistinct(PhysicalPlan):
     """
@@ -1317,15 +1346,9 @@ class PhysicalDistinct(PhysicalPlan):
 
         # Multi-column distinct: each column is coded for equality in its own
         # storage, and the first occurrence of each code row is kept.
-        codes = np.stack(
-            [
-                _distinct_codes(input_arrays[c]).astype(np.int64, copy=False)
-                for c in check_cols
-            ],
-            axis=1,
+        unique_indices = _first_rows_of_combinations(
+            [_distinct_codes(input_arrays[c]) for c in check_cols]
         )
-        _, unique_indices = np.unique(codes, axis=0, return_index=True)
-        unique_indices = np.sort(unique_indices)
 
         # Apply indices to all arrays
         return _take_rows(input_arrays, unique_indices)
