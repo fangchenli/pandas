@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P25) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P27) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
@@ -211,6 +211,20 @@ Measurements of eager for P15-P17 are not taken yet.
 | A22 | `cumulative_sum` / `cumulative_min` / `cumulative_max` have no kernel for boolean, duration, timestamp or string input | missing kernels | 4 | #39233 "duration add missing kernels" (closed): check whether it covered the cumulative functions |
 
 ```
+## P26 an inner `join(other, on=...)` names the index only when the left frame is empty
+
+`df.head(0).join(other.set_index("k"), on="k", how="inner").index.name` is `"k"`,
+and `None` as soon as `df` has a row. A later `sort_values("k")` then raises
+"'k' is both an index level and a column label" on the empty input only.
+`reshape/merge.py` takes the right labels when the left frame has no rows.
+
+## P27 `GroupBy.value_counts` orders equal counts by an unstable sort
+
+`_value_counts` sorts the counts with `kind="stable"`, then calls
+`sort_index(level=..., sort_remaining=False)` with the default kind, which is
+not stable: equal counts come in order of appearance for some inputs and not
+for others. Passing `kind="stable"` there would keep the first sort's order.
+
 ## A21 pyarrow: a hash aggregate given another function's options
   stddev, VarianceOptions(ddof=1): [0.7071067811865476, 1.4142135623730951]
   stddev, ScalarAggregateOptions(): [None, None]
@@ -280,5 +294,7 @@ The rules the engine follows where it does not mirror eager are in
 | P23 | Does **not** mirror: a lazy source reads such a column in native byte order, so every operation works (`plan._in_native_byte_order`) |
 | P24 | NumPy columns widen as eager does; the Arrow column still truncates, as eager (see `../EAGER_DIFFERENCES.md`, "still copies") |
 | P25 | Does **not** mirror: `0.0` and `-0.0` are one key to group_by, `over()`, `distinct()` and joins on every storage (`backends/grouped.one_zero`) |
+| P26 | Does **not** mirror (capture): the index keeps the left frame's name |
+| P27 | Does **not** mirror (capture): equal counts come in order of appearance |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

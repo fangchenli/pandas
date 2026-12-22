@@ -23,6 +23,7 @@ the two are one plan, and pruning drops labels that nobody reads.
 
 from __future__ import annotations
 
+import bisect
 import copy
 from dataclasses import (
     dataclass,
@@ -33,6 +34,7 @@ import itertools
 import operator
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     cast,
 )
@@ -221,7 +223,7 @@ class Groups:
 # Sorting this few groups is as fast as finding the positions of the top rows.
 _MIN_GROUPS_TO_RANK = 20_000
 _MAX_ROWS_TO_RANK = 64
-# Few enough rows to compare with every row that is placed.
+# Few enough rows to sort as Python values.
 _FEW_ROWS = 10_000
 
 
@@ -814,21 +816,22 @@ def _places(
     keys: tuple[str, ...],
     rows: list[tuple[object, ...]],
     *,
-    total: int,
+    total: int | None,
     unique: bool,
 ) -> list[int] | None:
     """For each of ``rows``, how many of ``source`` come before it by ``keys``.
 
-    ``source`` has ``total`` rows. By the first key, and then the others among
-    the rows that share it. None if ``keys`` are not ``unique`` and one of
-    ``rows`` turns out not to be alone.
+    By the first key, and then the others among the rows that share it. None
+    if ``keys`` are not ``unique`` and one of ``rows`` turns out not to be
+    alone. ``total`` is the number of rows of ``source``, if that is known.
     """
     if not rows:
         return []
     values = list(dict.fromkeys(row[0] for row in rows))
     key, rest = col(keys[0]), keys[1:]
     counts = [(key < value).sum().alias(f"n{i}") for i, value in enumerate(values)]
-    if rest or not unique:
+    # for one value: whether all rows share it; at the end: whether it is alone
+    if (rest and len(values) == 1) or not (rest or unique):
         counts += [(key == v).sum().alias(f"same{i}") for i, v in enumerate(values)]
     found = [int(n) for n in _collect(source.agg(*counts)).iloc[0]]
     equal = found[len(values) :]
@@ -844,14 +847,22 @@ def _places(
         plan = DataFrameSource(shared)
         source = type(source)(plan, plan.resolve_schema())
         if len(shared) < _FEW_ROWS:
-            tests = [(key == row[0]) & _comes_before(rest, row[1:]) for row in rows]
-            if not unique:
-                tests += [_equal(keys, row) for row in rows]
-            counts = [test.sum().alias(f"n{i}") for i, test in enumerate(tests)]
-            found = [int(n) for n in _collect(source.agg(*counts)).iloc[0]]
-            if any(count != 1 for count in found[len(rows) :]):
+            near: list[tuple[Any, ...]] = sorted(
+                zip(*(shared[k].tolist() for k in keys), strict=True)
+            )
+            if not unique and any(
+                bisect.bisect_right(near, row) - bisect.bisect_left(near, row) != 1
+                for row in rows
+            ):
                 return None
-            return [before[row[0]] + n for row, n in zip(rows, found, strict=False)]
+            # those of lower first keys among them are counted in ``before``
+            first = [row[0] for row in near]
+            return [
+                before[row[0]]
+                + bisect.bisect_left(near, row)
+                - bisect.bisect_left(first, cast("Any", row[0]))
+                for row in rows
+            ]
     positions = [0] * len(rows)
     for value in values:
         at = [i for i, row in enumerate(rows) if row[0] == value]
@@ -859,7 +870,7 @@ def _places(
             (source if alike else source.filter(key == value)).select(*rest),
             rest,
             [rows[i][1:] for i in at],
-            total=equal[values.index(value)],
+            total=equal[0] if equal else None,
             unique=unique,
         )
         if inner is None:
@@ -867,19 +878,6 @@ def _places(
         for i, n in zip(at, inner, strict=True):
             positions[i] = before[value] + n
     return positions
-
-
-def _equal(keys: tuple[str, ...], values: tuple[object, ...]) -> Expr:
-    first = col(keys[0]) == values[0]
-    return first if len(keys) == 1 else first & _equal(keys[1:], values[1:])
-
-
-def _comes_before(keys: tuple[str, ...], values: tuple[object, ...]) -> Expr:
-    """Whether a row's ``keys`` are lower than ``values``, in lexical order."""
-    first, value = col(keys[0]), values[0]
-    if len(keys) == 1:
-        return first < value
-    return (first < value) | ((first == value) & _comes_before(keys[1:], values[1:]))
 
 
 # --- running a query, with results reused across queries ---
