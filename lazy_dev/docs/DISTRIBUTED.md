@@ -33,9 +33,7 @@ query.collect(workers=RayWorkers(threads=4))
   `LazyFallbackWarning`, or raises `StrictModeError` with `strict=True`. That
   can happen after some stages have run. A query with a lambda in it is one,
   because it cannot be pickled.
-- `strict` also applies in the workers. There it refuses more than the engine
-  alone does: groups that keep the row order get a `first` of their positions,
-  which has no kernel yet (at SF-1: q2, q3, q5, q10, q17, q18 and q20).
+- `strict` also applies in the workers. All 22 TPC-H queries pass with it at SF-1.
 - With `order="relaxed"` no row carries positions for the order of the result.
 - `engine`, `streaming`, `preserve_index` and `spill_config` are refused.
 
