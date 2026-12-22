@@ -25,6 +25,7 @@ from pandas.lazy.capture import (
     capture,
 )
 from pandas.lazy.capture.proxies import unwrap
+from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.plan import Join
 
 
@@ -1203,6 +1204,79 @@ def test_filter_on_a_constant_column():
         return df[df["one"] > 5]
 
     tm.assert_frame_equal(capture(program)(df), program(df.copy()))
+
+
+# --- going on after a step in eager pandas ---
+
+
+def test_plan_goes_on_after_a_fallback(monkeypatch):
+    df = _frame("plain")
+
+    def program(df):
+        df = df.sort_values(["w", "t"]).drop_duplicates(subset=["k", "w"])
+        df["root"] = np.sqrt(df["w"].abs())
+        df["place"] = np.arange(len(df))
+        df["late"] = df["t"].dt.strftime("%Y") + df["g"]
+        return df[df["root"] > 2].groupby("k")["place"].sum()
+
+    session = Capture()
+    frame = session.frame(df)
+    computed = []
+    collect = LazyDataFrame.collect
+
+    def count(self, *args, **kwargs):
+        computed.append("Distinct" in self.explain())
+        return collect(self, *args, **kwargs)
+
+    monkeypatch.setattr(LazyDataFrame, "collect", count)
+    got = program(frame).to_pandas()
+    tm.assert_series_equal(got, program(df.copy()))
+    assert sum(computed) == 1  # the rows are computed once, whatever eager adds
+
+
+def test_column_from_eager_leaves_older_objects_alone():
+    df = _frame("plain")
+
+    def program(df):
+        part = df[df["w"] > 0]
+        other = part[["k"]]
+        twice = part["w"] * 2
+        values = np.arange(len(part))
+        part["n"] = values
+        values[:] = 0
+        part["n"] = part["n"] + twice
+        part["k"] = part["k"].map(lambda value: -value)
+        return [part, other, twice]
+
+    for got, expected in zip(capture(program)(df), program(df.copy()), strict=True):
+        tm.assert_equal(got, expected)
+
+
+@pytest.mark.parametrize("value", [[1, 2], np.zeros((20, 2)), {"a": 1}])
+def test_column_that_eager_refuses(value):
+    def program(df):
+        df = df[df["w"] > 0]
+        df["n"] = value
+        return df
+
+    df = _frame("plain")
+    try:
+        expected = program(df.copy())
+    except Exception as err:
+        with pytest.raises(type(err)):
+            capture(program)(df)
+    else:
+        tm.assert_frame_equal(capture(program)(df), expected)
+
+
+@pytest.mark.parametrize("func", ["count", "nunique", "any", "all"])
+def test_numeric_only_where_eager_has_none(func):
+    df = _frame("plain")
+    try:
+        getattr(df.groupby("k"), func)(numeric_only=True)
+    except TypeError:
+        with pytest.raises(TypeError, match="numeric_only"):
+            capture(lambda df: getattr(df.groupby("k"), func)(numeric_only=True))(df)
 
 
 # --- random programs ---

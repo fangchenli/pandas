@@ -1115,9 +1115,9 @@ def _picked(plan: LogicalPlan) -> DataFrame | None:
     while isinstance(plan, Project):
         picked = {}
         for expr in plan.exprs:
-            node, name = expr._ir, None
+            node, name = expr._ir, ""
             if isinstance(node, Alias):
-                node, name = node.arg, node.name
+                name, node = node.name, node.arg
             if not isinstance(node, FieldRef):
                 return None
             picked[name or node.name] = node.name

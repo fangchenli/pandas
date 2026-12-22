@@ -2061,6 +2061,8 @@ _WITHOUT_ROWS = {
     "any": False,
     "all": True,
 }
+# those whose group-by form takes no ``numeric_only``
+_ANY_TYPE = {"count", "nunique", "any", "all"}
 _NUMBERS_ONLY = {"std", "var", "median", "prod"}
 _NUMBERS_OR_BOOLEANS = {"sum", "mean", "any", "all"}
 
@@ -2863,6 +2865,8 @@ class CaptureSeries(_Proxy):
             table = unwrap(func)
             if not table.index.is_unique or table.index.hasnans:
                 raise Unsupported("a table with a label twice, or a missing one")
+            if table.dtype not in ("str", np.int64, np.float64):
+                raise Unsupported("a table of another type")
             func = dict(zip(table.index.tolist(), table.tolist(), strict=True))
         if type(func) is not dict or not 0 < len(func) <= _MAX_MAPPED:
             raise Unsupported("a function, or a large table")
@@ -3991,9 +3995,11 @@ class CaptureGroupBy:
 
             def reduce(*args: Any, **kwargs: Any) -> Any:
                 try:
-                    if args or kwargs not in ({}, {"numeric_only": True}):
+                    if args or kwargs.keys() - {"numeric_only"}:
                         raise Unsupported("arguments")
                     if kwargs:
+                        if kwargs["numeric_only"] is not True or name in _ANY_TYPE:
+                            raise Unsupported("arguments")
                         return self._of_numbers()._run(name, name)
                     return self._run(name, name)
                 except Exception as err:
