@@ -637,10 +637,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         fast = _sorted_key_aggs(selected, group_cols, agg_specs, rows=rows)
         if fast is None:
             return None
-        values, reps = fast
-
-        keys = {group_cols[0]: parallel_index(selected[group_cols[0]], reps)}
-        return self._place_group_keys({**keys, **values}, group_cols, context)
+        return self._sorted_key_result(selected, group_cols, fast, context)
 
     def _execute_dependent_keys(
         self,
@@ -847,72 +844,14 @@ class PhysicalHashAggregate(PhysicalPlan):
                 input_arrays, group_cols, agg_specs, context
             )
         if selection is not None:
-            if backend != "arrow":
-                fast = _sorted_key_aggs_selected(
-                    input_arrays, group_cols, agg_specs, selection
-                )
-                if fast is not None:
-                    values, reps = fast
-                    keys = {
-                        group_cols[0]: parallel_index(input_arrays[group_cols[0]], reps)
-                    }
-                    return self._place_group_keys(
-                        {**keys, **values}, group_cols, context
-                    )
-            if backend == "numpy":
-                da = _direct_address_grouped_arrays(
-                    input_arrays, group_cols, agg_specs, selection=selection
-                )
-                if da is not None:
-                    return self._place_group_keys(da, group_cols, context)
-            coded = None
-            if backend != "arrow" or _coded_beats_acero(
-                input_arrays, group_cols, agg_specs
-            ):
-                coded = _coded_grouped_arrays(
-                    input_arrays, group_cols, agg_specs, selection=selection
-                )
-            if coded is not None:
-                values, reps = coded
-
-                keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
-                return self._place_group_keys(
-                    _keys_beside_values(keys, values), group_cols, context
-                )
-            input_arrays = _apply_selection(input_arrays, selection)
-
-        if backend == "arrow" and _coded_beats_acero(
-            input_arrays, group_cols, agg_specs
-        ):
-            coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
-            if coded is not None:
-                values, reps = coded
-                keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
-                return self._place_group_keys(
-                    _keys_beside_values(keys, values), group_cols, context
-                )
-        if backend == "arrow":
-            if self._can_use_arrow_groupby(agg_specs):
-                # count-distinct: acero's hash_count_distinct is slow; the
-                # hybrid path factorizes in Arrow and counts by codes.
-                try:
-                    if any(spec[2] in _CODED_DISTINCT_AGGS for spec in agg_specs):
-                        return self._execute_hybrid_groupby(
-                            input_arrays, group_cols, agg_specs, context
-                        )
-                    return self._execute_arrow_table_groupby(
-                        input_arrays, group_cols, agg_specs, context
-                    )
-                except pa.ArrowNotImplementedError:
-                    # no acero kernel for this column type (the sum of a
-                    # duration, any() of an integer): pandas groups it
-                    pass
-            # An aggregation acero lacks (e.g. median): pandas groups the
-            # Arrow columns itself.
-            return self._execute_pandas_groupby(
-                input_arrays, group_cols, agg_specs, context
+            done = self._grouped_selected(
+                input_arrays, group_cols, agg_specs, backend, context, selection
             )
-
+            if done is not None:
+                return done
+            input_arrays = _apply_selection(input_arrays, selection)
+        if backend == "arrow":
+            return self._grouped_arrow(input_arrays, group_cols, agg_specs, context)
         if backend == "numpy":
             # one sorted int key: fused, parallel per key range
             kept = self._try_sorted_having(
@@ -922,33 +861,113 @@ class PhysicalHashAggregate(PhysicalPlan):
                 return kept
             fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
             if fast is not None:
-                values, reps = fast
-
-                keys = {
-                    group_cols[0]: parallel_index(input_arrays[group_cols[0]], reps)
-                }
-                return self._place_group_keys({**keys, **values}, group_cols, context)
-
-        if backend == "numpy":
+                return self._sorted_key_result(input_arrays, group_cols, fast, context)
             # Dense single-int-key sum/count/mean over high-card groups:
             # np.bincount on the NumPy columns, NumPy out (lazy_dev/docs/Q18_DECOMP.md).
             da = _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs)
             if da is not None:
                 return self._place_group_keys(da, group_cols, context)
-
         coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
         if coded is not None:
-            values, reps = coded
-
-            keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
-            return self._place_group_keys(
-                _keys_beside_values(keys, values), group_cols, context
-            )
-
+            return self._coded_result(input_arrays, group_cols, coded, context)
         # NumPy or mixed storage: pandas' Cython groupby over a zero-copy
         # frame of the relevant columns (each stays in its own format).
         return self._execute_pandas_groupby(
             input_arrays, group_cols, agg_specs, context
+        )
+
+    def _grouped_selected(
+        self,
+        input_arrays: ArrayDict,
+        group_cols: list[str],
+        agg_specs: list[AggSpec],
+        backend: str,
+        context: ExecutionContext,
+        selection: np.ndarray,
+    ) -> ArrayDict | None:
+        """The paths that read a deferred filter's mask themselves; None
+        when none applies (the kept rows are then gathered)."""
+        if backend != "arrow":
+            fast = _sorted_key_aggs_selected(
+                input_arrays, group_cols, agg_specs, selection
+            )
+            if fast is not None:
+                return self._sorted_key_result(input_arrays, group_cols, fast, context)
+        if backend == "numpy":
+            da = _direct_address_grouped_arrays(
+                input_arrays, group_cols, agg_specs, selection=selection
+            )
+            if da is not None:
+                return self._place_group_keys(da, group_cols, context)
+        if backend == "arrow" and not _coded_beats_acero(
+            input_arrays, group_cols, agg_specs
+        ):
+            return None
+        coded = _coded_grouped_arrays(
+            input_arrays, group_cols, agg_specs, selection=selection
+        )
+        if coded is None:
+            return None
+        return self._coded_result(input_arrays, group_cols, coded, context)
+
+    def _grouped_arrow(
+        self,
+        input_arrays: ArrayDict,
+        group_cols: list[str],
+        agg_specs: list[AggSpec],
+        context: ExecutionContext,
+    ) -> ArrayDict:
+        """Grouped aggregation of Arrow columns: on group codes when that
+        beats acero, else acero (Table.group_by), else pandas."""
+        if _coded_beats_acero(input_arrays, group_cols, agg_specs):
+            coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
+            if coded is not None:
+                return self._coded_result(input_arrays, group_cols, coded, context)
+        if self._can_use_arrow_groupby(agg_specs):
+            # count-distinct: acero's hash_count_distinct is slow; the
+            # hybrid path factorizes in Arrow and counts by codes.
+            try:
+                if any(spec[2] in _CODED_DISTINCT_AGGS for spec in agg_specs):
+                    return self._execute_hybrid_groupby(
+                        input_arrays, group_cols, agg_specs, context
+                    )
+                return self._execute_arrow_table_groupby(
+                    input_arrays, group_cols, agg_specs, context
+                )
+            except pa.ArrowNotImplementedError:
+                # no acero kernel for this column type (the sum of a
+                # duration, any() of an integer): pandas groups it
+                pass
+        # An aggregation acero lacks (e.g. median): pandas groups the
+        # Arrow columns itself.
+        return self._execute_pandas_groupby(
+            input_arrays, group_cols, agg_specs, context
+        )
+
+    def _sorted_key_result(
+        self,
+        input_arrays: ArrayDict,
+        group_cols: list[str],
+        fast: tuple[ArrayDict, np.ndarray],
+        context: ExecutionContext,
+    ) -> ArrayDict:
+        """A sorted-key group-by's values beside its key at ``reps``."""
+        values, reps = fast
+        keys = {group_cols[0]: parallel_index(input_arrays[group_cols[0]], reps)}
+        return self._place_group_keys({**keys, **values}, group_cols, context)
+
+    def _coded_result(
+        self,
+        input_arrays: ArrayDict,
+        group_cols: list[str],
+        coded: tuple[ArrayDict, np.ndarray],
+        context: ExecutionContext,
+    ) -> ArrayDict:
+        """A coded group-by's values beside the group keys at ``reps``."""
+        values, reps = coded
+        keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
+        return self._place_group_keys(
+            _keys_beside_values(keys, values), group_cols, context
         )
 
     def _keys_to_index(self, context: ExecutionContext) -> bool:

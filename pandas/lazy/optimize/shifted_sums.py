@@ -25,10 +25,10 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.expr import Expr
+from pandas.lazy.expr_props import with_child_nodes
 from pandas.lazy.ir import (
     Alias,
     Call,
-    Cast,
     FieldRef,
     IRNode,
     Literal,
@@ -115,25 +115,7 @@ def _plain_sum_of(ir: IRNode) -> tuple[str, str] | None:
 def _replace_fields(node: IRNode, replacements: dict[str, IRNode]) -> IRNode:
     if isinstance(node, FieldRef):
         return replacements.get(node.name, node)
-    if isinstance(node, Alias):
-        return Alias(_replace_fields(node.arg, replacements), node.name)
-    if isinstance(node, Cast):
-        return Cast(_replace_fields(node.arg, replacements), node.target_dtype)
-    if isinstance(node, Call):
-        args = tuple(_replace_fields(a, replacements) for a in node.args)
-        kwargs = {k: _replace_in(v, replacements) for k, v in node.kwargs.items()}
-        return Call(node.function, args, kwargs, node.is_aggregate)
-    return node
-
-
-def _replace_in(value: object, replacements: dict[str, IRNode]) -> object:
-    """``_replace_fields`` of a keyword value: a node, or a tuple / list of
-    them (a window's partition keys, case_when pairs)."""
-    if isinstance(value, IRNode):
-        return _replace_fields(value, replacements)
-    if isinstance(value, (tuple, list)):
-        return type(value)(_replace_in(item, replacements) for item in value)
-    return value
+    return with_child_nodes(node, lambda child: _replace_fields(child, replacements))
 
 
 def _fresh(prefix: str, taken: set[str]) -> str:
@@ -162,101 +144,14 @@ class ShiftedSumRewrite(PlanVisitor):
         below = aggregate.input
         if not isinstance(below, Project):
             return None
-        source_schema = below.input.resolve_schema()
         computed = {
             e._ir.name: e._ir.arg for e in below.exprs if isinstance(e._ir, Alias)
         }
-
-        # the sums of a shifted int64 expression, by that expression
-        # (an IR call holds a dict and does not hash: its repr is the key)
-        by_base: dict[str, list[_ShiftedSum]] = {}
-        for expr in aggregate.agg_exprs:
-            plain = _plain_sum_of(expr._ir)
-            if plain is None or plain[1] not in computed:
-                continue
-            parts = _shifted(computed[plain[1]])
-            if parts is None:
-                continue
-            base, shift = parts
-            try:
-                if not _is_int64(infer_expr_dtype(base, source_schema)):
-                    continue
-            except (KeyError, TypeError, ValueError):
-                continue
-            by_base.setdefault(repr(base), []).append(
-                _ShiftedSum(plain[0], base, shift)
-            )
-        groups = [sums for sums in by_base.values() if len(sums) >= 2]
+        groups = _shifted_sum_groups(aggregate, computed)
         if not groups:
             return None
-
         old_schema = aggregate.resolve_schema()
-        taken = (
-            set(source_schema.names)
-            | set(below.resolve_schema().names)
-            | set(old_schema.names)
-        )
-        dropped = {s.name for sums in groups for s in sums}
-        pre_exprs = list(below.exprs)
-        agg_exprs = [
-            e
-            for e in aggregate.agg_exprs
-            if not (isinstance(e._ir, Alias) and e._ir.name in dropped)
-        ]
-        # the expression or its plain sum may be there already (``sum(x)``
-        # beside ``sum(x + 1)``)
-        already_computed = {repr(ir): name for name, ir in computed.items()}
-        plain_sums: dict[str, str] = {}
-        for e in agg_exprs:
-            plain = _plain_sum_of(e._ir)
-            if plain is not None:
-                plain_sums.setdefault(plain[1], plain[0])
-        replacements: dict[str, IRNode] = {}
-        for sums in groups:
-            base = sums[0].base
-            if isinstance(base, FieldRef) and base.name in below.resolve_schema():
-                column = base.name
-            elif repr(base) in already_computed:
-                column = already_computed[repr(base)]
-            else:
-                column = _fresh("__pre_shift_", taken)
-                pre_exprs.append(Expr(Alias(base, column)))
-            if column in plain_sums:
-                total = plain_sums[column]
-            else:
-                total = _fresh("__agg_shift_sum_", taken)
-                agg_exprs.append(
-                    Expr(Alias(Call("sum", (FieldRef(column),), {}, True), total))
-                )
-            count = _fresh("__agg_shift_count_", taken)
-            agg_exprs.append(
-                Expr(Alias(Call("count", (FieldRef(column),), {}, True), count))
-            )
-            for s in sums:
-                if s.shift == 0:
-                    replacements[s.name] = FieldRef(total)
-                else:
-                    replacements[s.name] = (
-                        Expr(FieldRef(total)) + Expr(FieldRef(count)) * s.shift
-                    )._ir
-
-        # helper columns only the dropped sums read are no longer computed
-        still_read: set[str] = set()
-        for e in (*aggregate.group_by, *agg_exprs):
-            still_read |= get_referenced_columns(e)
-        pre_exprs = [
-            e
-            for e in pre_exprs
-            if not (
-                isinstance(e._ir, Alias)
-                and e._ir.name in computed
-                and e._ir.name.startswith("__pre_")
-                and e._ir.name not in still_read
-            )
-        ]
-
-        new_below = Project(below.input, tuple(pre_exprs))
-        new_aggregate = Aggregate(new_below, aggregate.group_by, tuple(agg_exprs))
+        new_aggregate, replacements = _one_sum_and_count(aggregate, computed, groups)
         try:
             new_schema = new_aggregate.resolve_schema()
             for name, replacement in replacements.items():
@@ -272,6 +167,111 @@ class ShiftedSumRewrite(PlanVisitor):
         ):
             return None
         return Project(new_aggregate, new_exprs)
+
+
+def _shifted_sum_groups(
+    aggregate: Aggregate, computed: dict[str, IRNode]
+) -> list[list[_ShiftedSum]]:
+    """The plain sums of shifted int64 expressions computed below
+    ``aggregate``, grouped by the unshifted expression when it has two or
+    more of them."""
+    assert isinstance(aggregate.input, Project)
+    source_schema = aggregate.input.input.resolve_schema()
+    # (an IR call holds a dict and does not hash: its repr is the key)
+    by_base: dict[str, list[_ShiftedSum]] = {}
+    for expr in aggregate.agg_exprs:
+        plain = _plain_sum_of(expr._ir)
+        if plain is None or plain[1] not in computed:
+            continue
+        parts = _shifted(computed[plain[1]])
+        if parts is None:
+            continue
+        base, shift = parts
+        try:
+            if not _is_int64(infer_expr_dtype(base, source_schema)):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        by_base.setdefault(repr(base), []).append(_ShiftedSum(plain[0], base, shift))
+    return [sums for sums in by_base.values() if len(sums) >= 2]
+
+
+def _one_sum_and_count(
+    aggregate: Aggregate,
+    computed: dict[str, IRNode],
+    groups: list[list[_ShiftedSum]],
+) -> tuple[Aggregate, dict[str, IRNode]]:
+    """``aggregate`` with each group's sums replaced by one sum and one
+    count of the unshifted expression, and the arithmetic over those that
+    stands for each dropped sum."""
+    below = aggregate.input
+    assert isinstance(below, Project)
+    below_names = below.resolve_schema()
+    taken = (
+        set(below.input.resolve_schema().names)
+        | set(below_names.names)
+        | set(aggregate.resolve_schema().names)
+    )
+    dropped = {s.name for sums in groups for s in sums}
+    pre_exprs = list(below.exprs)
+    agg_exprs = [
+        e
+        for e in aggregate.agg_exprs
+        if not (isinstance(e._ir, Alias) and e._ir.name in dropped)
+    ]
+    # the expression or its plain sum may be there already (``sum(x)``
+    # beside ``sum(x + 1)``)
+    already_computed = {repr(ir): name for name, ir in computed.items()}
+    plain_sums: dict[str, str] = {}
+    for e in agg_exprs:
+        plain = _plain_sum_of(e._ir)
+        if plain is not None:
+            plain_sums.setdefault(plain[1], plain[0])
+    replacements: dict[str, IRNode] = {}
+    for sums in groups:
+        base = sums[0].base
+        if isinstance(base, FieldRef) and base.name in below_names:
+            column = base.name
+        elif repr(base) in already_computed:
+            column = already_computed[repr(base)]
+        else:
+            column = _fresh("__pre_shift_", taken)
+            pre_exprs.append(Expr(Alias(base, column)))
+        if column in plain_sums:
+            total = plain_sums[column]
+        else:
+            total = _fresh("__agg_shift_sum_", taken)
+            agg_exprs.append(
+                Expr(Alias(Call("sum", (FieldRef(column),), {}, True), total))
+            )
+        count = _fresh("__agg_shift_count_", taken)
+        agg_exprs.append(
+            Expr(Alias(Call("count", (FieldRef(column),), {}, True), count))
+        )
+        for s in sums:
+            if s.shift == 0:
+                replacements[s.name] = FieldRef(total)
+            else:
+                replacements[s.name] = (
+                    Expr(FieldRef(total)) + Expr(FieldRef(count)) * s.shift
+                )._ir
+
+    # helper columns only the dropped sums read are no longer computed
+    still_read: set[str] = set()
+    for e in (*aggregate.group_by, *agg_exprs):
+        still_read |= get_referenced_columns(e)
+    pre_exprs = [
+        e
+        for e in pre_exprs
+        if not (
+            isinstance(e._ir, Alias)
+            and e._ir.name in computed
+            and e._ir.name.startswith("__pre_")
+            and e._ir.name not in still_read
+        )
+    ]
+    new_below = Project(below.input, tuple(pre_exprs))
+    return Aggregate(new_below, aggregate.group_by, tuple(agg_exprs)), replacements
 
 
 def _same_output(new: Schema, old: Expr, old_schema: Schema) -> bool:

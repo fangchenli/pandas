@@ -48,6 +48,17 @@ def extract_output_name(expr: Expr | IRNode) -> str:
     raise ValueError(f"Cannot determine output name for {type(node).__name__}")
 
 
+def renamed_column(expr: Expr | IRNode) -> tuple[str, str] | None:
+    """``(output name, source column)`` of a column as it is, renamed or
+    not (``col(x)`` or ``col(x).alias(y)``); None for anything computed."""
+    node = getattr(expr, "_ir", expr)
+    if isinstance(node, FieldRef):
+        return node.name, node.name
+    if isinstance(node, Alias) and isinstance(node.arg, FieldRef):
+        return node.name, node.arg.name
+    return None
+
+
 def fresh_name(base: str, taken: Container[str]) -> str:
     """``base``, or ``base`` with a number appended, whichever is first not
     in ``taken``."""

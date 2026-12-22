@@ -47,7 +47,10 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
 )
-from pandas.lazy.naming import extract_output_name
+from pandas.lazy.naming import (
+    extract_output_name,
+    renamed_column,
+)
 from pandas.lazy.physical import (
     PhysicalConcat,
     PhysicalDistinct,
@@ -78,18 +81,6 @@ _ORDER_FREE_SINKS = (
 )
 
 
-def _plain_name(expr: Expr) -> tuple[str, str] | None:
-    """(source column, output name) of a bare (possibly renamed) column."""
-    ir = expr._ir
-    out = None
-    if isinstance(ir, Alias):
-        out = ir.name
-        ir = ir.arg
-    if isinstance(ir, FieldRef):
-        return ir.name, out if out is not None else ir.name
-    return None
-
-
 def _keys_through_project(
     keys: frozenset[str], exprs: tuple[Expr, ...]
 ) -> frozenset[str] | None:
@@ -97,9 +88,9 @@ def _keys_through_project(
     one of them is dropped or recomputed."""
     renamed: dict[str, str] = {}
     for e in exprs:
-        pair = _plain_name(e)
-        if pair is not None and pair[0] in keys:
-            renamed.setdefault(pair[0], pair[1])
+        pair = renamed_column(e)
+        if pair is not None and pair[1] in keys:
+            renamed.setdefault(pair[1], pair[0])
     if len(renamed) != len(keys):
         return None
     return frozenset(renamed.values())
@@ -135,9 +126,9 @@ def _sort_cannot_tie(
         return False
     by = set()
     for e in node.by:
-        pair = _plain_name(e)
+        pair = renamed_column(e)
         if pair is not None:
-            by.add(pair[0])
+            by.add(pair[1])
     return keys <= by
 
 

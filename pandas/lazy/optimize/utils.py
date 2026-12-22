@@ -97,6 +97,21 @@ def collect_columns(node: IRNode, columns: set[str]) -> None:
             stack.extend(children)
 
 
+def counted_column(ir: IRNode) -> str | None:
+    """The column of ``count(col)`` (aliased or not); None for anything
+    else."""
+    inner = ir.arg if isinstance(ir, Alias) else ir
+    if (
+        isinstance(inner, Call)
+        and inner.function == "count"
+        and not inner.kwargs
+        and len(inner.args) == 1
+        and isinstance(inner.args[0], FieldRef)
+    ):
+        return inner.args[0].name
+    return None
+
+
 def substitute_columns(node: IRNode, mapping: dict[str, str]) -> IRNode:
     """
     Rename column references in an expression tree.

@@ -193,6 +193,13 @@ def _arrow_or_eager(
     )
 
 
+def _ddof_of(node: Call) -> dict[str, int]:
+    """``{"ddof": n}`` of a std / var call that names one, else empty."""
+    if node.function in ("std", "var") and "ddof" in node.kwargs:
+        return {"ddof": int(node.kwargs["ddof"])}
+    return {}
+
+
 def _rank_options(
     node: Call,
 ) -> tuple[TypingLiteral["min", "max", "average", "dense"], bool]:
@@ -413,7 +420,7 @@ class Evaluator:
 
         func_name = inner_node.function
         if func_name in _WINDOW_AGGREGATES:
-            agg_value = getattr(col_series, func_name)()
+            agg_value = getattr(col_series, func_name)(**_ddof_of(inner_node))
             return Series([agg_value] * len(self._df), index=self._df.index)
         if func_name in _WINDOW_RANKS:
             tie, ascending = _rank_options(inner_node)
@@ -511,7 +518,7 @@ class Evaluator:
 
         if func_name in _WINDOW_AGGREGATES:
             # Use transform to broadcast aggregate back to each row
-            return column_groups().transform(func_name)
+            return column_groups().transform(func_name, **_ddof_of(inner_node))
         if func_name in _WINDOW_RANKS:
             from pandas import ArrowDtype
 

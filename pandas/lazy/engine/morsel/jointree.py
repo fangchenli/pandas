@@ -345,6 +345,74 @@ def _run_tasks(tasks: list[Callable[..., Any]]) -> list[Any]:
     return list(join_pool().map(lambda task: task(), tasks))
 
 
+def _hash_regions(n: int, n_threads: int) -> tuple[int, int]:
+    """``(slots, regions)`` of a parallel hash build over ``n`` keys: a
+    power of two at least twice ``n``, cut into a power of two of regions
+    (at least _HASH_REGIONS_PER_THREAD a thread, about _HASH_REGION_SLOTS
+    slots each)."""
+    m = 8
+    while m < 2 * n:
+        m <<= 1
+    regions = 1
+    while regions < _HASH_MAX_REGIONS and (
+        regions < n_threads * _HASH_REGIONS_PER_THREAD
+        or m // regions > _HASH_REGION_SLOTS
+    ):
+        regions <<= 1
+    return m, min(regions, m)
+
+
+def _rows_by_region(
+    keys: np.ndarray, m: int, regions: int, n_threads: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(firsts, rows, listed)``: the rows of each key slot region listed
+    together, region ``r`` at ``firsts[r]:firsts[r + 1]`` (each region in
+    row order), with their keys' hashes."""
+    from pandas._libs import lazy_join as lj
+
+    n = len(keys)
+    shift = (m // regions).bit_length() - 1
+    mask = m - 1
+    step = -(-n // n_threads)
+    starts = list(range(0, n, step))
+    counted = np.zeros((len(starts), regions), dtype=np.int64)
+    _run_tasks(
+        [
+            lambda i=i, a=a: lj.region_counts(
+                keys, a, min(n, a + step), mask, shift, counted[i]
+            )
+            for i, a in enumerate(starts)
+        ]
+    )
+    firsts = np.zeros(regions + 1, dtype=np.int64)
+    np.cumsum(counted.sum(axis=0), out=firsts[1:])
+    # a region lists its rows chunk after chunk: in row order
+    at = np.ascontiguousarray(firsts[None, :-1] + np.cumsum(counted, axis=0) - counted)
+    rows = np.empty(n, dtype=np.int64)
+    listed = np.empty(n, dtype=np.int64)
+    _run_tasks(
+        [
+            lambda i=i, a=a: lj.region_scatter(
+                keys, a, min(n, a + step), mask, shift, at[i], rows, listed
+            )
+            for i, a in enumerate(starts)
+        ]
+    )
+    return firsts, rows, listed
+
+
+def _region_spans(firsts: np.ndarray, share: int) -> list[tuple[int, int]]:
+    """Runs of neighbouring regions holding about ``share`` rows each: one
+    task's work."""
+    regions = len(firsts) - 1
+    cuts = [0]
+    for r in range(1, regions):
+        if firsts[r] - firsts[cuts[-1]] >= share:
+            cuts.append(r)
+    cuts.append(regions)
+    return list(itertools.pairwise(cuts))
+
+
 def hash_build(
     keys: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
@@ -360,53 +428,10 @@ def hash_build(
         if len(counts) == n:
             return slots, None, None, None
         return slots, counts, offsets, group_rows
-    m = 8
-    while m < 2 * n:
-        m <<= 1
-    regions = 1
-    while regions < _HASH_MAX_REGIONS and (
-        regions < n_threads * _HASH_REGIONS_PER_THREAD
-        or m // regions > _HASH_REGION_SLOTS
-    ):
-        regions <<= 1
-    regions = min(regions, m)
+    m, regions = _hash_regions(n, n_threads)
     width = m // regions
-    shift = width.bit_length() - 1
-    mask = m - 1
-    step = -(-n // n_threads)
-    starts = list(range(0, n, step))
-    counted = np.zeros((len(starts), regions), dtype=np.int64)
-    _run_tasks(
-        [
-            lambda i=i, a=a: lj.region_counts(
-                keys, a, min(n, a + step), mask, shift, counted[i]
-            )
-            for i, a in enumerate(starts)
-        ]
-    )
-    sizes = counted.sum(axis=0)
-    firsts = np.zeros(regions + 1, dtype=np.int64)
-    np.cumsum(sizes, out=firsts[1:])
-    # a region lists its rows chunk after chunk: in row order
-    at = np.ascontiguousarray(firsts[None, :-1] + np.cumsum(counted, axis=0) - counted)
-    rows = np.empty(n, dtype=np.int64)
-    listed = np.empty(n, dtype=np.int64)
-    _run_tasks(
-        [
-            lambda i=i, a=a: lj.region_scatter(
-                keys, a, min(n, a + step), mask, shift, at[i], rows, listed
-            )
-            for i, a in enumerate(starts)
-        ]
-    )
-    # a task: neighbouring regions holding about an equal share of the rows
-    share = -(-n // (n_threads * _HASH_REGIONS_PER_THREAD))
-    cuts = [0]
-    for r in range(1, regions):
-        if firsts[r] - firsts[cuts[-1]] >= share:
-            cuts.append(r)
-    cuts.append(regions)
-    spans = list(itertools.pairwise(cuts))
+    firsts, rows, listed = _rows_by_region(keys, m, regions, n_threads)
+    spans = _region_spans(firsts, -(-n // (n_threads * _HASH_REGIONS_PER_THREAD)))
 
     slots = np.empty(2 * m, dtype=np.int64)
     spill = np.empty(n, dtype=np.int64)
@@ -438,6 +463,7 @@ def hash_build(
         n_groups += lj.spill_insert(listed, rows, spill, a, a + int(spilled[r]), slots)
     if n_groups == n:
         return slots, None, None, None
+    # keys repeat: number the groups, then list each group's rows
     bases = np.cumsum(placed) - placed
     gid = np.empty(n, dtype=np.int64)
     counts = np.empty(n_groups, dtype=np.int64)
@@ -2089,20 +2115,8 @@ def run_chain(
             carried = carried | set(rank_bases)
     _mark_carried(top, carried)
     top.wanted = wanted
-    try:
-        if restore:
-            for edge in top.edges:
-                run_pipelines(edge.child)
-            top.children_done = True
-            if top.estimate_rows() > max(
-                _RESTORE_MAX_ROWS, top.n_rows * _RESTORE_MAX_FRACTION
-            ):
-                return None
-        run_pipelines(top)
-    except Ineligible:
+    if not _run_tree(top, restore):
         return None
-    finally:
-        top.release()
     if restore:
         _restore_order(top, rank_bases, radices, reduce is not None)
     keep = sorted(range(len(datas)) if wanted is None else wanted)
@@ -2120,6 +2134,27 @@ def run_chain(
     elif plan is not None:
         projected = (plan, top.projected)
     return comp, post is not None, projected
+
+
+def _run_tree(top: TablePipeline, restore: bool) -> bool:
+    """Run the pipelines probing out from ``top``; False when a step is
+    ineligible or, keeping the joins' order, the result would be too
+    large to reorder."""
+    try:
+        if restore:
+            for edge in top.edges:
+                run_pipelines(edge.child)
+            top.children_done = True
+            if top.estimate_rows() > max(
+                _RESTORE_MAX_ROWS, top.n_rows * _RESTORE_MAX_FRACTION
+            ):
+                return False
+        run_pipelines(top)
+    except Ineligible:
+        return False
+    finally:
+        top.release()
+    return True
 
 
 engine_entry.run_chain = run_chain

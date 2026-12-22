@@ -31,9 +31,9 @@ from typing import TYPE_CHECKING
 from pandas.errors import MergeError
 from pandas.lazy.expr import Expr
 from pandas.lazy.ir import (
-    Alias,
     FieldRef,
 )
+from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.plan import (
     Join,
@@ -49,14 +49,10 @@ _ROW_JOINS = ("inner", "left", "right", "outer")
 def _selected_name(expr: Expr) -> str | None:
     """The column a selection entry reads unchanged: ``col(x)`` or
     ``col(x).alias(x)``; None for anything computed or renamed."""
-    ir = expr._ir
-    if isinstance(ir, Alias):
-        if not isinstance(ir.arg, FieldRef) or ir.arg.name != ir.name:
-            return None
-        return ir.name
-    if isinstance(ir, FieldRef) and ir.name != "*":
-        return ir.name
-    return None
+    pair = renamed_column(expr)
+    if pair is None or pair[0] != pair[1] or pair[0] == "*":
+        return None
+    return pair[0]
 
 
 def _selected_names(node: Project) -> tuple[str, ...] | None:
