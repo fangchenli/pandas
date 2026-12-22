@@ -1214,9 +1214,7 @@ def _ranks(
     else:
         rank = _over(value.rank(), keys)
         total = _over(value.count(), keys)
-        # a rank ties 0.0 with -0.0, which partitions may tell apart
-        floats = getattr(stored(value), "kind", "O") == "f"
-        ties = value.count().over([*keys, value + 0.0 if floats else value])
+        ties = value.count().over([*keys, value])
         if not ascending:
             rank = total + 2 - rank - ties
         if method == "average":
