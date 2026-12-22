@@ -110,7 +110,7 @@ def test_frames_in_memory_stay_here(ldf):
 def test_strict_reaches_the_workers(workers, ldf):
     # evaluated by eager pandas: there is no kernel for both together
     query = ldf.group_by("k").agg(
-        col("s").max().alias("m"), col("x").first().alias("f")
+        col("s").max().alias("m"), col("x").median().alias("f")
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", LazyFallbackWarning)

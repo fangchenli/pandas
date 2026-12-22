@@ -736,7 +736,13 @@ def _direct_address_grouped_arrays(
 _CODED_MOMENT_AGGS = frozenset({"sum", "count", "mean"})
 _CODED_DISTINCT_AGGS = frozenset({"nunique", "n_unique", "count_distinct"})
 _CODED_MINMAX_AGGS = frozenset({"min", "max"})
-_CODED_AGGS = _CODED_MOMENT_AGGS | _CODED_DISTINCT_AGGS | _CODED_MINMAX_AGGS
+_CODED_POSITION_AGGS = frozenset({"first", "last"})
+_CODED_AGGS = (
+    _CODED_MOMENT_AGGS
+    | _CODED_DISTINCT_AGGS
+    | _CODED_MINMAX_AGGS
+    | _CODED_POSITION_AGGS
+)
 
 
 def _grouped_min_max(
@@ -2195,6 +2201,45 @@ def _keys_beside_values(keys: ArrayDict, values: ArrayDict) -> ArrayDict:
     return with_late(out)
 
 
+def _grouped_at_position(
+    gid: np.ndarray,
+    valid: np.ndarray,
+    all_valid: bool,
+    v: np.ndarray,
+    n_groups: int,
+    reps: np.ndarray,
+    func: str,
+) -> np.ndarray:
+    """Each group's first or last non-missing value of the NumPy column
+    ``v`` (eager ``first`` / ``last`` skip NaN and NaT); missing where a
+    group has none. ``reps`` are the groups' first rows."""
+    n = len(v)
+    present = None
+    if v.dtype.kind == "f":
+        present = ~np.isnan(v)
+    elif v.dtype.kind in "mM":
+        present = ~np.isnat(v)
+    if present is not None and present.all():
+        present = None
+    if func == "first" and present is None:
+        return v[reps]
+    keep = valid if present is None else valid & present
+    every = all_valid and present is None
+    rows = np.arange(n, dtype=np.int64) if every else np.flatnonzero(keep)
+    groups = gid if every else gid[keep]
+    position = np.full(n_groups, -1, dtype=np.int64)
+    if func == "first":
+        position[groups[::-1]] = rows[::-1]  # the last write of a slot wins
+    else:
+        position[groups] = rows
+    found = position >= 0
+    out = v[np.where(found, position, 0)] if n else v[:0].repeat(n_groups)
+    if not found.all():
+        out = out.astype(np.float64) if v.dtype.kind in "iub" else out.copy()
+        out[~found] = np.nan if out.dtype.kind == "f" else np.array("NaT", out.dtype)
+    return out
+
+
 def _coded_grouped_arrays(
     input_arrays: ArrayDict,
     group_cols: list[str],
@@ -2219,6 +2264,7 @@ def _coded_grouped_arrays(
     values = {}  # columns summed / counted / averaged
     distinct = {}  # columns counted distinct
     extremes = {}  # columns whose min / max is taken
+    placed = {}  # columns whose first / last value is taken
     in_arrow: dict[str, pa.Array | pa.ChunkedArray] = {}  # see _arrow_by_codes
     for _, in_col, func in agg_specs:
         v = input_arrays.get(in_col)
@@ -2231,6 +2277,10 @@ def _coded_grouped_arrays(
             if v.dtype.kind not in "iuf":
                 return None
             extremes[in_col] = v
+        elif func in _CODED_POSITION_AGGS:
+            if v.dtype.kind not in "iubfmM":
+                return None
+            placed[in_col] = v
         elif func in _CODED_DISTINCT_AGGS:
             if v.dtype.kind not in "iubfOUSMm":
                 return None
@@ -2239,7 +2289,9 @@ def _coded_grouped_arrays(
             if v.dtype.kind not in "iubf":
                 return None
             values[in_col] = v
-    n = len(next(iter({**values, **distinct, **extremes, **in_arrow}.values())))
+    n = len(
+        next(iter({**values, **distinct, **extremes, **placed, **in_arrow}.values()))
+    )
     if n == 0:
         return None
 
@@ -2333,6 +2385,13 @@ def _coded_grouped_arrays(
                 return None
             minmax[(in_col, func)] = extreme
 
+    at_rows: dict[tuple[str, str], np.ndarray] = {}
+    for _, in_col, func in agg_specs:
+        if func in _CODED_POSITION_AGGS and (in_col, func) not in at_rows:
+            at_rows[(in_col, func)] = _grouped_at_position(
+                gid, valid, all_valid, placed[in_col], n_groups, reps, func
+            )
+
     from_arrow = _arrow_by_codes(
         g_all,
         n_groups,
@@ -2351,6 +2410,8 @@ def _coded_grouped_arrays(
             continue
         if func in _CODED_MINMAX_AGGS:
             arr = minmax[(in_col, func)]
+        elif func in _CODED_POSITION_AGGS:
+            arr = at_rows[(in_col, func)]
         elif func in _CODED_DISTINCT_AGGS:
             arr = nuniques[in_col]
         elif func == "count":
