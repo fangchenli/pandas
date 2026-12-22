@@ -224,7 +224,8 @@ and `None` as soon as `df` has a row. A later `sort_values("k")` then raises
 `_value_counts` sorts the counts with `kind="stable"`, then calls
 `sort_index(level=..., sort_remaining=False)` with the default kind, which is
 not stable: equal counts come in order of appearance for some inputs and not
-for others. Passing `kind="stable"` there would keep the first sort's order.
+for others. `sort=False`, documented as order of appearance, is affected the same
+way (nine pairs are enough). Passing `kind="stable"` there would keep the order.
 
 ## A21 pyarrow: a hash aggregate given another function's options
   stddev, VarianceOptions(ddof=1): [0.7071067811865476, 1.4142135623730951]
