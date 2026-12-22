@@ -1279,6 +1279,113 @@ def test_numeric_only_where_eager_has_none(func):
             capture(lambda df: getattr(df.groupby("k"), func)(numeric_only=True))(df)
 
 
+# --- bins of time ---
+
+
+def _timed(kind):
+    n = 200
+    rng = np.random.default_rng(1)
+    seconds = rng.integers(0, 6 * 86400, n) * (rng.random(n) < 0.5)
+    df = pd.DataFrame(
+        {
+            "t": pd.Timestamp("2024-01-01 03:17") + pd.to_timedelta(seconds, unit="s"),
+            "k": rng.integers(0, 4, n),
+            "g": rng.choice(list("abc"), n),
+            "v": rng.normal(size=n),
+            "n": rng.integers(0, 99, n),
+        }
+    )
+    if kind == "missing":
+        df.loc[::9, "t"] = pd.NaT
+        df.loc[rng.random(n) < 0.6, "v"] = np.nan
+        df.loc[::7, "g"] = np.nan
+    return df.convert_dtypes() if kind == "masked" else df
+
+
+BINNED = {
+    "grouper": lambda df, f: df.groupby(pd.Grouper(key="t", freq=f))["v"].mean(),
+    "grouper size": lambda df, f: df.groupby(pd.Grouper(key="t", freq=f)).size(),
+    "grouper and key": lambda df, f: df.groupby(["g", pd.Grouper(key="t", freq=f)])[
+        ["n", "v"]
+    ].agg({"n": "first", "v": "max"}),
+    "grouper window": lambda df, f: df.groupby([pd.Grouper(key="t", freq=f), "k"])[
+        "n"
+    ].cumsum(),
+    "resample": lambda df, f: df.set_index("t").resample(f)["n"].max(),
+    "resample on": lambda df, f: df.resample(f, on="t").sum(numeric_only=True),
+    "resample size": lambda df, f: df.set_index("t").resample(f)["v"].size(),
+    "resample a series": lambda df, f: (
+        df.set_index("t")["n"].resample(f).agg(["min", "std", "nunique", "sum"])
+    ),
+    "resample by column": lambda df, f: (
+        df.set_index("t").resample(f).agg({"n": "sum", "v": "median", "g": "max"})
+    ),
+    "resample named": lambda df, f: df.resample(f, on="t").agg(
+        a=("n", "sum"), b=("v", "var")
+    ),
+    "resample groups": lambda df, f: (
+        df.set_index("t").groupby("k").resample(f)["v"].mean()
+    ),
+    "resample groups of two keys": lambda df, f: (
+        df.groupby(["g", "k"]).resample(f, on="t")["n"].count()
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", ["plain", "missing", "masked"])
+@pytest.mark.parametrize("name", BINNED)
+@pytest.mark.parametrize("freq", ["h", "D", "6h", "7D", "7h", "W"])
+def test_bins_of_time(kind, name, freq):
+    df = _timed(kind)
+    session = Capture()
+    got = unwrap(BINNED[name](session.frame(df), freq))
+    # eager's index has no freq where some times are missing
+    tm.assert_equal(got, BINNED[name](df, freq), check_freq=False)
+    # the others do not divide a day, or end on a certain one
+    assert _left_the_plan(session) == (freq not in ("h", "D", "6h"))
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        lambda df: df.resample("D", on="t")["v"].first(),  # by time, not by row
+        lambda df: df.resample("D", on="t", closed="right")["n"].sum(),
+        lambda df: df.groupby(pd.Grouper(key="t", freq="D"))["n"].cumsum(),
+        lambda df: df.groupby(pd.Grouper(key="t", freq="D"), sort=False)["n"].sum(),
+        lambda df: df.groupby(pd.Grouper(key="t", freq="D", origin="epoch")).size(),
+        lambda df: df[:0].resample("D", on="t")["n"].sum(),
+        lambda df: len(df.resample("D", on="t")),
+    ],
+)
+def test_bins_by_eager(program):
+    df = _timed("plain")
+    session = Capture()
+    tm.assert_equal(unwrap(program(session.frame(df))), program(df))
+    assert _left_the_plan(session)
+
+
+def test_bins_with_a_sum_that_is_missing():
+    df = _timed("plain")
+    df.loc[[0, 1], "v"] = [np.inf, -np.inf]
+    df["t"] = df["t"].dt.normalize()
+
+    def program(df):
+        return df.resample("D", on="t")["v"].sum()
+
+    tm.assert_series_equal(capture(program)(df), program(df))
+
+
+def test_key_changed_after_grouping_by_time():
+    df = _timed("plain")
+
+    def program(df):
+        grouped = df.groupby(["k", pd.Grouper(key="t", freq="D")])
+        df["k"] = 0
+        return grouped["n"].agg(lambda s: s.iloc[0])
+
+    tm.assert_series_equal(capture(program)(df), program(df.copy()))
+
+
 # --- the report ---
 
 
@@ -1332,7 +1439,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(45)
+            step = rng.integers(48)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -1454,6 +1561,21 @@ def _random_program(seed):
             elif step == 44 and df.index.is_unique:
                 # takes its places by label
                 df = df.assign(x=df["w"].tail(50))
+            elif step in (45, 46, 47) and df.get("t", df["k"]).notna().any():
+                if "t" not in df.columns or df["t"].dtype.kind != "M":
+                    continue
+                freq = ["D", "12h"][bound % 2]
+                func = ["sum", "mean", "count", "max"][abs(bound) % 4]
+                times = pd.Grouper(key="t", freq=freq)
+                if step == 45:
+                    results.append(df.groupby(["k", times])["w"].agg(func))
+                    df = df.assign(x=df.groupby([times, "k"])["w"].transform("sum"))
+                elif step == 46:
+                    results.append(df.groupby(times)[["w"]].agg(func))
+                    results.append(df[["t", "w"]].resample(freq, on="t").agg(func))
+                elif isinstance(df["t"].dtype, np.dtype):  # eager raises for Arrow's
+                    binned = df.set_index("t")[["k", "w"]].groupby("k").resample(freq)
+                    results.append(binned["w"].agg(func))
             elif step == 15 and "label" not in df.columns:
                 table = other.rename(columns={"name": "label"}).set_index("k")
                 # eager names the labels "k" where an inner join has no rows
@@ -1483,9 +1605,9 @@ def test_random_programs(monkeypatch, kind, seed):
     got = capture(program)(df, other)
     for a, b in zip(got, expected, strict=True):
         if isinstance(b, pd.DataFrame):
-            tm.assert_frame_equal(a, b, check_dtype=False)
+            tm.assert_frame_equal(a, b, check_dtype=False, check_freq=False)
         elif isinstance(b, pd.Series):
-            tm.assert_series_equal(a, b, check_dtype=False)
+            tm.assert_series_equal(a, b, check_dtype=False, check_freq=False)
         else:
             tm.assert_almost_equal(a, b)
 
