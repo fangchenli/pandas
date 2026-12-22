@@ -67,7 +67,33 @@ CASES = {
         .select("k", "v")
         .join(C.lazy(), on="k", how=how)
         .select("k", "w")
-        .join(B.lazy().select(col("k").alias("k2"), "b"), left_on="k", right_on="k2")
+        .join(
+            B.lazy().select(col("k").alias("k2"), col("b").alias("b2")),
+            left_on="k",
+            right_on="k2",
+        )
+    ),
+    "four_joins": lambda how: (
+        _inner()
+        .select("k", "v", "a")
+        .join(C.lazy(), on="k", how=how)
+        .select("k", "w", "a")
+        .join(
+            B.lazy().select(col("k").alias("k2"), col("b").alias("b2")),
+            left_on="k",
+            right_on="k2",
+        )
+        .select("a", "w", "b2")
+        .join(
+            A.lazy().select(col("a").alias("a3"), col("v").alias("v3")),
+            left_on="b2",
+            right_on="a3",
+        )
+    ),
+    "aliased": lambda how: (
+        _inner()
+        .select(col("k").alias("k"), col("v").alias("v"))
+        .join(C.lazy(), on="k", how=how)
     ),
     "then_filter": lambda how: (
         _inner().select("k", "v").join(C.lazy(), on="k", how=how).filter(col("v") > 0.3)
@@ -99,8 +125,10 @@ def test_same_result(case, how, mode):
 def _has_project_between_joins(plan):
     if isinstance(plan, Join):
         for side in (plan.left, plan.right):
-            if isinstance(side, Project) and isinstance(side.input, Join):
-                return True
+            while isinstance(side, Project):
+                side = side.input
+                if isinstance(side, Join):
+                    return True
     return any(_has_project_between_joins(c) for c in plan.children())
 
 
@@ -118,6 +146,25 @@ def test_three_joins_are_one_chain():
     lifted = ProjectAboveJoin().optimize(plan)
     assert not _has_project_between_joins(lifted)
     assert lifted.resolve_schema().names == plan.resolve_schema().names
+
+
+@pytest.mark.parametrize("case", ["three_joins", "four_joins", "aliased"])
+def test_every_selection_of_a_chain_is_lifted(case):
+    plan = CASES[case]("inner")._plan
+    assert _has_project_between_joins(plan)
+    lifted = ProjectAboveJoin().optimize(plan)
+    assert not _has_project_between_joins(lifted)
+    assert lifted.resolve_schema() == plan.resolve_schema()
+
+
+def test_a_renaming_alias_is_not_a_selection():
+    query = (
+        _inner()
+        .select(col("k").alias("kk"), "v")
+        .join(C.lazy(), left_on="kk", right_on="k")
+    )
+    lifted = ProjectAboveJoin().optimize(query._plan)
+    assert _has_project_between_joins(lifted)
 
 
 def test_a_dropped_name_on_the_other_side_stays():

@@ -21,6 +21,11 @@ of each part (partsupp joined to supplier, nation and region, 160k rows in
 same chain is also joined to the reducing side directly, that use reads the
 filtered chain too, so the chain still runs once.
 
+A semi or anti join's own right side is reduced the same way when it is a
+large filtered table and the left side a small, selective one: only right
+rows whose key the left has can decide anything, so they are kept first and
+the right side's filters test only those (`_reduce_semi_right`).
+
 Only plain integer keys qualify: pd.merge matches missing keys to each other
 and a semi-join need not, and integers have none.
 """
@@ -467,11 +472,61 @@ def _reduce_base(
     )
 
 
+def _reduce_semi_right(plan: Join) -> LogicalPlan:
+    """A semi or anti join's large right side, filtered first to the keys
+    of a small, selective left side.
+
+    Only right rows whose key the left has can decide anything, so the
+    answer is unchanged; the right side's own filters then test only those
+    rows, and its key is gathered for them only (a quarter's orders against
+    the late lineitem rows: 33 ms -> 13, as the inner join with a distinct
+    right side already ran)."""
+    if plan.on is not None:
+        pairs = [(c, c) for c in plan.on]
+    elif plan.left_on and plan.right_on:
+        pairs = list(zip(plan.left_on, plan.right_on, strict=True))
+    else:
+        return plan
+    if len(pairs) != 1:
+        return plan
+    ((lk, rk),) = pairs
+    left, right = plan.left, plan.right
+    if not (
+        _is_table(right) and is_plain_int_key(left, lk) and is_plain_int_key(right, rk)
+    ):
+        return plan
+    rows = right.estimate_row_count() or 0
+    if rows < _MIN_ROWS:
+        return plan
+    rel, c = _smallest_key_source(left, lk)
+    other_rows = rel.estimate_row_count()
+    if (
+        other_rows is None
+        or other_rows * _RATIO > rows
+        or _kept_fraction(rel) > _MAX_KEPT
+    ):
+        return plan
+    reduced = _semi_below_filters(right, rk, Project(rel, (Expr(FieldRef(c)),)), {rk})
+    if reduced is None:
+        return plan
+    return Join(
+        left,
+        reduced,
+        on=plan.on,
+        left_on=plan.left_on,
+        right_on=plan.right_on,
+        how=plan.how,
+        suffix=plan.suffix,
+    )
+
+
 class SemiJoinReduction(PlanVisitor):
     """Filter an aggregate/distinct joined on its keys to the other side's keys."""
 
     def visit_join(self, plan: Join) -> LogicalPlan:
         visited = super().visit_join(plan)
+        if isinstance(visited, Join) and visited.how in ("semi", "anti"):
+            return _reduce_semi_right(visited)
         if not isinstance(visited, Join) or visited.how != "inner":
             return visited
         plan = visited
