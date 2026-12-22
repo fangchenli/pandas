@@ -34,6 +34,7 @@ from pandas.lazy.capture.rows import (
     reason,
 )
 from pandas.lazy.capture.values import dtype_of
+from pandas.lazy.expr import col
 
 from pandas.tseries.frequencies import to_offset
 from pandas.tseries.offsets import (
@@ -282,12 +283,9 @@ def resample(
     options: dict[str, Any],
 ) -> CaptureBins:
     """``source.resample(rule, **options)``; ``frame`` has the same rows."""
-    on = options.pop("on", None)
-    if any(value is not None for value in options.values()):
-        raise Unsupported("bins that are closed, named or placed otherwise")
+    on, given = _on(options)
     name, time = _times(frame, on)
     rows = frame._plan()[0]
-    given = {} if on is None else {"on": on}
     return CaptureBins(
         source,
         lambda eager: eager.resample(rule, **given),
@@ -319,9 +317,7 @@ def resample_groups(
     grouped: CaptureGroupBy, rule: Any, options: dict[str, Any]
 ) -> CaptureBins:
     """``frame.groupby(by).resample(rule, **options)``"""
-    on = options.pop("on", None)
-    if any(value is not None for value in options.values()):
-        raise Unsupported("bins that are closed, named or placed otherwise")
+    on, given = _on(options)
     frame = grouped._frame
     rows, columns = grouped._plan()
     by = (*grouped._keys,)
@@ -336,7 +332,6 @@ def resample_groups(
         raise Unsupported("a column selected before resampling")
     name, time = _times(frame, on)
     keys = by[0] if len(by) == 1 else [*by]
-    given = {} if on is None else {"on": on}
     return CaptureBins(
         frame,
         lambda eager: eager.groupby(keys).resample(rule, **given),
@@ -348,10 +343,16 @@ def resample_groups(
     )
 
 
+def _on(options: dict[str, Any]) -> tuple[Hashable, dict[str, Any]]:
+    """The column of times that ``resample`` is given, also as its argument."""
+    on = options.pop("on", None)
+    if any(value is not None for value in options.values()):
+        raise Unsupported("bins that are closed, named or placed otherwise")
+    return on, {} if on is None else {"on": on}
+
+
 def _times(frame: CaptureFrame, on: Hashable) -> tuple[Hashable, Expr]:
     """The column ``on``, or the index, and its name."""
-    from pandas.lazy.expr import col
-
     rows, columns = frame._plan()
     if on is not None:
         if on not in columns:

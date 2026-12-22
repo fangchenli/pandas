@@ -39,7 +39,7 @@ from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
-from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.expr_props import is_row_wise, split_conjuncts
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -303,12 +303,6 @@ def _blanked_text(
     if isinstance(text, pa.ChunkedArray):
         text = in_one_piece(text)
     return BlankedText(text, None, keep)
-
-
-def split_conjuncts(ir: IRNode) -> list[IRNode]:
-    if isinstance(ir, Call) and ir.function == "and_" and not ir.kwargs:
-        return [c for a in ir.args for c in split_conjuncts(a)]
-    return [ir]
 
 
 def _coded_mask(

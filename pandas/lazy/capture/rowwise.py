@@ -47,7 +47,7 @@ from pandas import (
 )
 from pandas.lazy.capture.rows import (
     Unsupported,
-    _key,
+    key_of,
 )
 from pandas.lazy.expr import (
     lit,
@@ -386,9 +386,9 @@ class _Trace:
     # --- the ways through ---
 
     def decide(self, test: Expr) -> bool:
-        key = _key(test._ir)
+        key = key_of(test._ir)
         for other, answer in self._taken:
-            if other is test or (key is not None and _key(other._ir) == key):
+            if other is test or (key is not None and key_of(other._ir) == key):
                 return answer
         at = len(self._taken)
         if at >= _MAX_WAYS:

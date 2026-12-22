@@ -68,6 +68,7 @@ from pandas.lazy.capture.values import (
     check_sort_kind,
     check_stored,
     count_dtype,
+    count_rows,
     dtype_of,
     fits,
     is_label,
@@ -203,6 +204,17 @@ class CaptureSeries(Proxy):
         self._rows, self._expr, self._eager = None, None, eager
         self.name = eager.name
 
+    def _as_frame(self, name: Hashable = "value") -> CaptureFrame:
+        """The plan of a frame of this one column."""
+        rows, expr = self._plan()
+        return kinds.frame(self._session, rows, {name: expr})
+
+    def _of_frame(self, frame: CaptureFrame) -> CaptureSeries:
+        """The column that a method made of ``_as_frame()``, with this name."""
+        rows, columns = frame._plan()
+        (expr,) = columns.values()
+        return CaptureSeries(self._session, self.name, rows, expr)
+
     def _with(self, expr: Expr, name: Hashable) -> CaptureSeries:
         out = CaptureSeries(self._session, name, self._rows, expr)
         out._dtype()  # an expression the plan refuses fails here
@@ -317,19 +329,17 @@ class CaptureSeries(Proxy):
         if (isinstance(key, CaptureSeries) and key._rows is not rows) or (
             isinstance(key, np.ndarray) and key.dtype == bool
         ):
-            frame = kinds.frame(self._session, rows, {"value": expr})
+            frame = self._as_frame()
             if self._eager is not None:
                 frame._eager = self._eager.to_frame("value")
-            out = _only(frame._filter_outside(key))
-            return CaptureSeries(self._session, self.name, *out)
+            return self._of_frame(frame._filter_outside(key))
         if not isinstance(key, CaptureSeries):
             return Now(lambda: Indexer(self, "[]")._read(key))
         if not key._dtype().is_boolean():
             raise Unsupported("a key that is not a mask")
         # under its own name, by which the optimizer finds it (see ``isin``)
         name = expr._ir.name if isinstance(expr._ir, FieldRef) else "value"
-        frame = kinds.frame(self._session, rows, {name: expr})._filter(key)
-        return CaptureSeries(self._session, self.name, *_only(frame))
+        return self._of_frame(self._as_frame(name)._filter(key))
 
     @timed
     def __setitem__(self, key: Any, value: Any) -> None:
@@ -488,9 +498,8 @@ class CaptureSeries(Proxy):
         return self._summed_up("describe")
 
     def _summed_up(self, method: builtins.str, *args: object) -> CaptureSeries:
-        rows, expr = self._plan()
-        frame = kinds.frame(self._session, rows, {"value": expr})
-        out = planned_method(kinds.frame, method)(frame, *args).to_pandas()["value"]
+        planned = planned_method(kinds.frame, method)
+        out = planned(self._as_frame(), *args).to_pandas()["value"]
         return CaptureSeries(self._session, self.name, eager=out)
 
     @captured
@@ -574,9 +583,8 @@ class CaptureSeries(Proxy):
 
     @captured
     def duplicated(self, keep: Any = "first") -> Any:
-        rows, expr = self._plan()
-        frame = kinds.frame(self._session, rows, {"value": expr})
-        return self._with(frame._repeats(["value"], keep), self.name)
+        repeats = self._as_frame()._repeats(["value"], keep)
+        return self._with(repeats, self.name)
 
     @captured
     def sort_index(
@@ -704,23 +712,20 @@ class CaptureSeries(Proxy):
     def to_frame(self, name: Any = no_default) -> Any:
         label = self.name if name is no_default else name
         try:
-            rows, expr = self._plan()
             if not is_label(label):
                 raise Unsupported("arguments")
+            return self._as_frame(label)
         except Unsupported as err:
             return self._fallback("to_frame", str(err), (), {"name": name})
-        return kinds.frame(self._session, rows, {label: expr})
 
     @captured
     def reset_index(
         self, level: Any = None, *, drop: bool = False, name: Any = None
     ) -> Any:
         label = self.name if name is None else name
-        rows, expr = self._plan()
+        rows, _ = self._plan()
         if drop:
-            frame = kinds.frame(self._session, rows, {"value": expr})
-            out = frame.reset_index(level, drop=True)
-            series = CaptureSeries(self._session, self.name, *_only(out))
+            series = self._of_frame(self._as_frame().reset_index(level, drop=True))
             if self._home is not None and self._home[0]:
                 before, home, moved = self._home
                 if level_numbers(rows, level) == [*range(before)]:
@@ -728,7 +733,7 @@ class CaptureSeries(Proxy):
             return series
         if not is_label(label):
             raise Unsupported("a Series without a name")
-        return kinds.frame(self._session, rows, {label: expr}).reset_index(level)
+        return self._as_frame(label).reset_index(level)
 
     @captured
     def droplevel(self, level: Any) -> Any:
@@ -764,11 +769,7 @@ class CaptureSeries(Proxy):
         return self._through("tail", n)
 
     def _slice(self, start: int, length: int | None) -> Any:
-        rows, expr = self._plan()
-        frame = kinds.frame(self._session, rows, {"value": expr})
-        return CaptureSeries(
-            self._session, self.name, *_only(frame._slice(start, length))
-        )
+        return self._of_frame(self._as_frame()._slice(start, length))
 
     @captured
     def rename_axis(self, mapper: Any) -> Any:
@@ -797,10 +798,8 @@ class CaptureSeries(Proxy):
         self, method: builtins.str, *args: object, **kwargs: object
     ) -> CaptureSeries:
         """The frame method of that name on this one column."""
-        rows, expr = self._plan()
-        frame = kinds.frame(self._session, rows, {"value": expr})
-        out = planned_method(kinds.frame, method)(frame, *args, **kwargs)
-        return CaptureSeries(self._session, self.name, *_only(out))
+        planned = planned_method(kinds.frame, method)
+        return self._of_frame(planned(self._as_frame(), *args, **kwargs))
 
     @captured
     def value_counts(
@@ -817,12 +816,8 @@ class CaptureSeries(Proxy):
         index = RowIndex.of([self.name])
         stored = {index.columns[0]: expr}
         by = stored if dropna else split_missing(rows, stored)
-        # not a count of the key, which may be long text
-        keys = rows.reading([expr]).select(
-            *(value.alias(name) for name, value in by.items()), lit(1).alias("one")
-        )
-        counts = keys.group_by(*by).agg(col("one").count().alias("count"))
-        if dropna and may_miss(keys.schema[index.columns[0]]):
+        counts = count_rows(rows, by)
+        if dropna and may_miss(dtype_of(rows, expr)):
             counts = counts.filter(col(index.columns[0]).is_not_null())
         name, count = "count", col("count").cast(count_dtype(self.dtype))
         if normalize:
@@ -937,12 +932,6 @@ class CaptureSeries(Proxy):
         return grouped[self.name]
 
 
-def _only(frame: CaptureFrame) -> tuple[Rows, Expr]:
-    rows, columns = frame._plan()
-    (expr,) = columns.values()
-    return rows, expr
-
-
 class Strict(CaptureSeries):
     """A column whose steps are planned or fail: none runs in eager pandas."""
 
@@ -1013,12 +1002,13 @@ class _OfPieces(Accessor):
 
 def missing_unless(tests: list[Expr], column: CaptureSeries) -> CaptureSeries:
     """``column`` where every test holds, else a missing value of its storage."""
+    if not tests:
+        return column
     dtype = column._dtype().to_pandas_dtype()
     if isinstance(dtype, np.dtype) and dtype.kind != "f":
         raise Unsupported("rows without a group, in a type without missing values")
-    missing = lit(np.nan) if isinstance(dtype, np.dtype) else lit(None)
     test = functools.reduce(operator.and_, tests)
-    chosen = when(test).then(column._plan()[1]).otherwise(missing)
+    chosen = when(test).then(column._plan()[1]).otherwise(missing_value(dtype))
     return column._with(chosen.cast(dtype), column.name)
 
 

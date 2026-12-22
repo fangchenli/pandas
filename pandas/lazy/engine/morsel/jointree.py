@@ -54,13 +54,12 @@ from pandas.lazy.engine.morsel.scheduler import (
     run_pipelines,
     worker_count,
 )
-from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.expr_props import is_row_wise, split_conjuncts
 from pandas.lazy.ir import (
     Call,
     FieldRef,
 )
 from pandas.lazy.optimize.utils import collect_columns
-from pandas.lazy.physical.fused import split_conjuncts
 from pandas.lazy.physical.join import (
     CompositeJoin,
     SelectedArrays,

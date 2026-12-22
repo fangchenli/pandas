@@ -42,6 +42,7 @@ from pandas.lazy.csv_pieces import (
     columns_with_nulls,
 )
 from pandas.lazy.expr import Expr
+from pandas.lazy.expr_props import split_conjuncts
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -62,7 +63,6 @@ from pandas.lazy.physical.base import (
     empty_schema_arrays,
     get_ordered_columns,
 )
-from pandas.lazy.physical.fused import split_conjuncts
 from pandas.lazy.physical.late import with_late
 from pandas.lazy.threads import arrow_use_threads
 

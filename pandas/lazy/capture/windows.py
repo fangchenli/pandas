@@ -6,6 +6,8 @@ from dataclasses import (
     dataclass,
     replace,
 )
+import functools
+import operator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -29,7 +31,6 @@ from pandas.lazy.capture.rows import (
 )
 from pandas.lazy.capture.values import (
     dtype_of,
-    may_miss,
 )
 from pandas.lazy.expr import (
     Expr,
@@ -140,13 +141,25 @@ class CaptureRolling:
             raise Unsupported("a window of a key")
         return rows, {name: columns[name] for name in names}, one
 
+    def _labels(self) -> Any:
+        """The columns of the frame that has the windows."""
+        if isinstance(self.source, kinds.series):
+            return ()
+        frame = self.source if self._grouped is None else self._grouped._frame
+        return cast("CaptureFrame", frame).columns
+
+    def _is_picked(self) -> bool:
+        """Whether some of the columns were taken already."""
+        grouped = self._grouped
+        return self.selection is not None or (
+            grouped is not None and grouped._selection is not None
+        )
+
     def __getitem__(self, key: Any) -> Any:
-        source = self.source
-        taken = self.selection is not None or isinstance(source, kinds.series)
-        if taken or (self._grouped is not None and self._grouped._selection):
+        if self._is_picked() or isinstance(self.source, kinds.series):
             raise IndexError("Column(s) already selected")
         for name in key if isinstance(key, list) else [key]:
-            if name not in getattr(source, "_frame", source).columns:
+            if name not in self._labels():
                 raise KeyError(f"Column not found: {name}")
         return replace(self, selection=key)
 
@@ -176,16 +189,15 @@ class CaptureRolling:
 
     def _rolled(self, funcs: dict[Hashable, tuple[Hashable, str]], ddof: int) -> Any:
         """``funcs``: result column -> (value column, function)."""
-        rows, columns, one = self._columns()
+        rows, columns, _ = self._columns()
         grouped = self._grouped
-        labels = [*funcs]
         if grouped is None:
             values = {
                 label: self.window.over(rows, columns[name], func, None, ddof)
                 for label, (name, func) in funcs.items()
             }
             return rows, values
-        return _in_groups(grouped, self.window, columns, funcs, labels, ddof)
+        return _in_groups(grouped, self.window, columns, funcs, ddof)
 
     def _reduce(self, func: str, args: Any, kwargs: Any) -> Any:
         def plan() -> Any:
@@ -241,8 +253,7 @@ class CaptureRolling:
             return lambda *args, **kwargs: self._reduce(name, args, kwargs)
         if name in ("min_periods", "win_type", "center", "closed", "step", "method"):
             return self._fallback(name, "not captured", (), {})
-        columns = getattr(self.source, "columns", ())
-        if self.selection is None and self._grouped is None and name in columns:
+        if name in self._labels() and not self._is_picked():
             return self[name]
         return lambda *args, **kwargs: self._fallback(
             name, "not captured", args, kwargs
@@ -258,7 +269,6 @@ def _in_groups(
     window: Window,
     columns: dict[Hashable, Expr],
     funcs: dict[Hashable, tuple[Hashable, str]],
-    labels: list[Hashable],
     ddof: int,
 ) -> tuple[Rows, dict[Hashable, Expr]]:
     """The windows, group after group, under the key and the label of the row."""
@@ -282,15 +292,12 @@ def _in_groups(
     index = RowIndex.of([*grouped._keys, *before.names], rows.plain.columns)
     read |= dict(zip(index.columns[: len(keys)], keys, strict=True))
     order = [rows.as_column(f"key{i}", key)._ir.name for i, key in enumerate(keys)]  # type: ignore[attr-defined]
-    dropped = [key.is_not_null() for key in keys if may_miss(dtype_of(rows, key))]
-    if grouped._dropna and dropped:
+    tests = grouped._key_tests(rows)
+    if tests:
         # after the windows, which keep the rows of missing keys apart
         for i, (name, expr) in enumerate(read.items()):
             read[name] = rows.as_column(f"rolled{i}", expr)
-        test = dropped[0]
-        for other in dropped[1:]:
-            test = test & other
-        rows, read = rows.filter(read, test)
+        rows, read = rows.filter(read, functools.reduce(operator.and_, tests))
         order = [read[name]._ir.name for name in index.columns[: len(keys)]]  # type: ignore[attr-defined]
     rows, read = rows.sort(read, order, [False] * len(order))
     ldf, before = rows.with_labels()
@@ -304,5 +311,5 @@ def _in_groups(
         *(read[name].alias(name) for name in names),
     )
     return Rows(ldf, ldf, index), {
-        label: col(name) for label, name in zip(labels, names, strict=True)
+        label: col(name) for label, name in zip(funcs, names, strict=True)
     }

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from pandas.lazy.expr_props import split_conjuncts
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -79,14 +80,6 @@ def _literal_value(ir: IRNode) -> tuple[Any] | None:
     ):
         return (v,)
     return None
-
-
-def _conjuncts(ir: IRNode, out: list[IRNode]) -> None:
-    if isinstance(ir, Call) and ir.function == "and_":
-        for a in ir.args:
-            _conjuncts(a, out)
-    else:
-        out.append(ir)
 
 
 def _is_one(ir: IRNode) -> bool:
@@ -195,9 +188,7 @@ class _Translation:
             pred = getattr(op, "expr", None)
         if pred is None:
             return False
-        parts: list[IRNode] = []
-        _conjuncts(self.resolve(pred._ir), parts)
-        for c in parts:
+        for c in split_conjuncts(self.resolve(pred._ir)):
             if not (isinstance(c, Call) and len(c.args) == 2):
                 return False
             a, b = c.args

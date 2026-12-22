@@ -151,37 +151,10 @@ def _above_each_other(
     names: Any,
 ) -> CaptureFrame:
     plans = [frame._plan() for frame in frames]
-    everywhere = set(plans[0][1]).intersection(*(columns for _, columns in plans))
-    labels = list(dict.fromkeys(label for _, columns in plans for label in columns))
-    if join == "inner":
-        labels = [label for label in labels if label in everywhere]
-    if not labels or (sort and len(everywhere) < len(labels)):
-        raise Unsupported("no column in common, or columns to sort")
-    types = {}
-    for label in labels:
-        found = [
-            dtype_of(rows, columns[label]).to_pandas_dtype()
-            for rows, columns in plans
-            if label in columns
-        ]
-        types[label] = _common(found, missing=label not in everywhere)
-        if any(dtype != types[label] for dtype in found) and any(
-            frame._eager is not None and len(frame._eager) == 0 for frame in frames
-        ):
-            raise Unsupported("types of a frame without rows")
-    stored = stored_names(labels)
-    exprs: list[list[Expr]] = []
-    for rows, columns in plans:
-        part = []
-        for label in labels:
-            if label not in columns:
-                expr = lit(None).cast(types[label])
-            else:
-                expr = columns[label]
-                if dtype_of(rows, expr).to_pandas_dtype() != types[label]:
-                    expr = expr.cast(types[label])
-            part.append(as_output(expr, stored[label]))
-        exprs.append(part)
+    empty = any(f._eager is not None and len(f._eager) == 0 for f in frames)
+    types = _types(plans, join, sort, empty=empty)
+    stored = stored_names(types)
+    exprs = [_as_types(rows, columns, types, stored) for rows, columns in plans]
     new = {label: col(name) for label, name in stored.items()}
 
     def plain() -> LazyDataFrame:
@@ -219,6 +192,52 @@ def _above_each_other(
         return CaptureFrame(session, Rows(plain(), labelled, index), new)
     one = labelled()
     return CaptureFrame(session, Rows(one, one, index), new)
+
+
+def _types(
+    plans: list[tuple[Rows, dict[Hashable, Expr]]],
+    join: str,
+    sort: bool,
+    *,
+    empty: bool,
+) -> dict[Hashable, Any]:
+    """The columns of the result and their types.
+
+    ``empty``: one of the frames is known to have no rows.
+    """
+    everywhere = set(plans[0][1]).intersection(*(columns for _, columns in plans))
+    labels = list(dict.fromkeys(label for _, columns in plans for label in columns))
+    if join == "inner":
+        labels = [label for label in labels if label in everywhere]
+    if not labels or (sort and len(everywhere) < len(labels)):
+        raise Unsupported("no column in common, or columns to sort")
+    types = {}
+    for label in labels:
+        found = [
+            dtype_of(rows, columns[label]).to_pandas_dtype()
+            for rows, columns in plans
+            if label in columns
+        ]
+        types[label] = _common(found, missing=label not in everywhere)
+        if empty and any(dtype != types[label] for dtype in found):
+            raise Unsupported("types of a frame without rows")
+    return types
+
+
+def _as_types(
+    rows: Rows,
+    columns: dict[Hashable, Expr],
+    types: dict[Hashable, Any],
+    stored: dict[Hashable, str],
+) -> list[Expr]:
+    """The columns of one frame as those of the result."""
+    out = []
+    for label, dtype in types.items():
+        expr = columns.get(label, lit(None))
+        if label not in columns or dtype_of(rows, expr).to_pandas_dtype() != dtype:
+            expr = expr.cast(dtype)
+        out.append(as_output(expr, stored[label]))
+    return out
 
 
 def _labels(

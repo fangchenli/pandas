@@ -34,9 +34,9 @@ from pandas.lazy.capture.rows import (
     REFUSALS,
     Rows,
     Unsupported,
-    _without_rows,
     reason,
 )
+from pandas.lazy.capture.running import without_rows
 from pandas.lazy.capture.series import CaptureSeries
 from pandas.lazy.capture.values import check_stored
 from pandas.lazy.expr import col
@@ -164,7 +164,7 @@ class CapturedPandas(_CapturedModule):
 
             columns = kwargs.get("columns")
             rows = read_parquet(path, columns, session.workers, refused)
-            check_stored(_without_rows(rows._plan).df)
+            check_stored(without_rows(rows._plan).df)
             return CaptureFrame(
                 session,
                 Rows.unlabelled(rows),
