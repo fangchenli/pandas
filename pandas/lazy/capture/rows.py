@@ -666,6 +666,14 @@ class Rows:
         """Whether the labels are known, so that values can be put beside them."""
         return self._index is not None
 
+    def has_ready(self, expr: Expr) -> bool:
+        """Whether ``expr`` is a column that takes no query."""
+        return (
+            self.is_ready
+            and isinstance(expr._ir, FieldRef)
+            and stored_column(self.plain._plan, expr._ir.name) is not None
+        )
+
     def compute(self) -> None:
         """Compute every column that is still in use at once and keep them.
 

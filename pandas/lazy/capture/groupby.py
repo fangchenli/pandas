@@ -104,6 +104,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.capture.session import Capture
     from pandas.lazy.frame import LazyDataFrame
+    from pandas.lazy.ir import FieldRef
     from pandas.lazy.types import LazyDtype
 
 
@@ -801,6 +802,77 @@ class CaptureGroupBy:
         place = keys[0].row_number().over(list(keys))
         out, named = out.filter(named, out.as_column("place", place) <= n)
         return CaptureSeries(self._session, self._selection, out, named["value"])
+
+    @captured
+    def idxmax(self) -> Any:
+        return self._labels_of("max")
+
+    @captured
+    def idxmin(self) -> Any:
+        return self._labels_of("min")
+
+    def _labels_of(self, func: str) -> Any:
+        """The label of the first row with the largest or smallest value of its
+        group. ``loc`` with these takes the rows themselves (see ``picked``).
+        """
+        rows, columns = self._plan()
+        if rows.is_ready:
+            # a cheap step, and few rows to pick from those at hand
+            self._session._record("direct", f"GroupBy.idx{func}", "the rows were ready")
+            eager = getattr(self._eager_grouped(), f"idx{func}")
+            return call_eager(self._session, eager, (), {})
+        if (
+            not (self._one_column() and self._as_index and self._sort and self._dropna)
+            or self._planned is not None
+            or self._has_every_category(rows)
+        ):
+            raise Unsupported("several columns, or options of the group-by")
+        value = columns[self._selection]
+        stored = dtype_of(rows, value).to_pandas_dtype()
+        if not isinstance(stored, np.dtype) or stored.kind not in "ifMm":
+            raise Unsupported("the place of a value of this type")
+        if rows.n_levels > 1 or not rows.has_unique_labels:
+            raise Unsupported("labels of several levels, or that are there twice")
+        self._refuse_groups_without(rows, value)
+        keys = self._window_keys(rows)
+        value = rows.as_column("ordered", value)
+        tests = [value == getattr(value, func)().over(keys), *self._key_tests(rows)]
+        largest = functools.reduce(operator.and_, tests)
+
+        def picked(columns: dict[Hashable, Expr]) -> tuple[Rows, dict[Hashable, Expr]]:
+            """The rows that have these labels, in the order of the groups."""
+            by: dict[Hashable, Expr] = {
+                ("key", i): key for i, key in enumerate(self._keys.values())
+            }
+            out, named = rows.filter({**by, **columns}, largest)
+            first = named["key", 0].row_number().over([named[name] for name in by])
+            out, named = out.filter(named, out.as_column("place", first) == lit(1))
+            order = [cast("FieldRef", named[name]._ir).name for name in by]
+            return out.sort(named, order, [False] * len(by))
+
+        out, named = picked({})
+        ldf, labels = out.with_labels()
+        index = RowIndex.of(self._keys, ldf.columns)
+        ldf = ldf.select(
+            *(
+                expr.alias(name)
+                for name, expr in zip(index.columns, named.values(), strict=True)
+            ),
+            col(labels.columns[0]).alias("out"),
+        )
+        series = CaptureSeries(
+            self._session, self._selection, Rows(ldf, ldf, index), col("out")
+        )
+        series._picks = rows, picked
+        return series
+
+    def _refuse_groups_without(self, rows: Rows, value: Expr) -> None:
+        """For a group without a value, eager raises an error."""
+        if not may_miss(dtype_of(rows, value)) or not any_row(rows, value.is_null()):
+            return
+        counts = value.count().over(self._window_keys(rows))
+        tests = [counts == lit(0), *self._key_tests(rows)]
+        check_rows(rows, functools.reduce(operator.and_, tests))
 
     def _of_numbers(self) -> CaptureGroupBy:
         """This without the columns that ``numeric_only=True`` leaves out."""

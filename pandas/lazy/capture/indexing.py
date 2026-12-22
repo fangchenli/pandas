@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.capture.base import Proxy
     from pandas.lazy.capture.frame import CaptureFrame
+    from pandas.lazy.capture.series import CaptureSeries
 
 
 class Indexer:
@@ -80,7 +81,7 @@ class Indexer:
                 if len(key) == 2 and isinstance(key[0], kinds.series):
                     if self._name == "iloc":
                         raise Unsupported("a mask of another kind")
-                    kept = planned_method(kinds.frame, "__getitem__")(owner, key[0])
+                    kept = _rows_of(owner, key[0])
                     return Indexer(kept, self._name)[:, key[1]]
                 part = self._columns(owner, key)
                 if part is not None:
@@ -90,8 +91,7 @@ class Indexer:
             if isinstance(key, kinds.series):
                 if self._name == "iloc":
                     raise Unsupported("a mask of another kind")
-                kind = type(owner)
-                return planned_method(kind, "__getitem__")(owner, key)
+                return _rows_of(owner, key)
             if self._name == "iloc" and type(key) is slice:
                 return owner._slice(*first_and_length(key, owner))
         except REFUSALS:
@@ -208,6 +208,19 @@ class Indexer:
         rows, columns = owner._plan()
         series = kinds.series(owner._session, label, rows, columns[label])
         owner[label] = series._choose(mask, value, keep=False)
+
+
+def _rows_of(owner: Any, key: CaptureSeries) -> Any:
+    """The rows for which a mask holds, or those that ``idxmax`` found."""
+    if key._picks is None or not isinstance(owner, kinds.frame):
+        return planned_method(type(owner), "__getitem__")(owner, key)
+    rows, picked = key._picks
+    mine, columns = owner._plan()
+    if mine is not rows:
+        raise Unsupported("labels of other rows")
+    out, named = picked(columns)
+    columns = {name: named[name] for name in columns}
+    return kinds.frame(owner._session, out, columns)
 
 
 kinds.indexer = Indexer
