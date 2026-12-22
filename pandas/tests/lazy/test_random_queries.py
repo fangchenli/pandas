@@ -117,6 +117,12 @@ class Gen:
             out.append((e.alias(f"a{i}"), f"{f}({c})"))
         return out
 
+    @staticmethod
+    def joined(cols, dim):
+        # a column of the dimension already here (also after a select
+        # dropped its name): joining again would suffix it
+        return bool(set(cols) & (set(dim.columns) - {"k"}))
+
     def build(self, df, dim):
         r = self.r
         lf = df.lazy()
@@ -177,13 +183,13 @@ class Gen:
                 lf = lf.group_by(*keys).agg(*[e for e, _ in a])
                 cols = keys + [f"a{i}" for i in range(len(a))]
                 self.desc.append(f"group_by({keys}).agg({[t for _, t in a]})")
-            elif step == "join" and "k" in cols and "name" not in cols:
+            elif step == "join" and "k" in cols and not self.joined(cols, dim):
                 how = r.choice(["inner", "left", "semi", "anti"])
                 lf = lf.join(dim.lazy(), on="k", how=how)
                 if how in ("inner", "left"):
                     cols = cols + [c for c in dim.columns if c != "k"]
                 self.desc.append(f"join dim {how}")
-            elif step == "join2" and "k" in cols and "name" not in cols:
+            elif step == "join2" and "k" in cols and not self.joined(cols, dim):
                 # selection between two joins, eager style
                 keep = [c for c in cols if r.random() < 0.6 or c == "k"]
                 lf = (

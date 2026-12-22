@@ -946,3 +946,22 @@ def test_filtered_group_by_gathers_only_what_it_reads(monkeypatch):
     taken.clear()
     queries[1].collect()
     assert taken and "f" in taken[0]
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int32", "uint16"])
+def test_narrow_ints_beside_a_whole_column_count_take_the_planned_type(dtype):
+    # beside a count / n_unique / sum (planned int64) a narrow column is
+    # widened first: it wrapped around, or the eager evaluator raised
+    info = np.iinfo(dtype)
+    df = pd.DataFrame({"j": np.array([info.max, 5], dtype=dtype)})
+    j = col("j")
+    for expr in (j + j.count(), j + j.n_unique(), j + j.sum(), j - j.max()):
+        q = df.lazy().select(expr.alias("v"))
+        planned = q.schema["v"].to_pandas_dtype()
+        for physical in (True, False):
+            got = q.collect(use_physical_planner=physical)["v"]
+            assert got.dtype == planned
+        expected = q.collect(use_physical_planner=False)
+        tm.assert_frame_equal(q.collect(), expected)
+    got = df.lazy().select((j + j.n_unique()).alias("v")).collect()["v"]
+    assert got.tolist() == [int(info.max) + 2, 7]
