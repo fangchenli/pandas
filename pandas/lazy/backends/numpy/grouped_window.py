@@ -22,7 +22,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Mapping,
+    )
 
     from pandas._typing import ArrayLike
     from pandas.lazy.backends.convert import PyArrowArray
@@ -31,7 +34,17 @@ if TYPE_CHECKING:
 _AGGREGATES = frozenset({"sum", "mean", "min", "max", "count"})
 _CUMULATIVE = frozenset({"cum_sum", "cum_min", "cum_max"})
 _SHIFTS = frozenset({"lag", "lead"})
-WINDOW_FUNCTIONS = frozenset({"row_number", *_AGGREGATES, *_CUMULATIVE, *_SHIFTS})
+# rolling statistics within a group (eager: groupby(keys).rolling(...))
+_ROLLING = frozenset(
+    {
+        *("rolling_sum", "rolling_mean", "rolling_min", "rolling_max"),
+        *("rolling_std", "rolling_var", "rolling_count", "rolling_median"),
+    }
+)
+_FILLS = frozenset({"ffill", "bfill"})
+WINDOW_FUNCTIONS = frozenset(
+    {"row_number", *_AGGREGATES, *_CUMULATIVE, *_SHIFTS, *_ROLLING, *_FILLS}
+)
 
 # value dtypes the sum / mean / min / max / cumulative kernels take as they
 # are (booleans are added up as int64, as eager does)
@@ -182,16 +195,25 @@ def grouped_window(
     values: np.ndarray | None,
     keys: list[np.ndarray | PyArrowArray],
     n: int = 1,
+    options: Mapping[str, object] | None = None,
 ) -> ArrayLike | None:
     """``function`` of ``values`` within the partitions of ``keys``, as
     eager's ``groupby(keys, sort=False)`` window; None when not covered
-    (the caller runs eager pandas). ``n`` is a lag / lead distance."""
+    (the caller runs eager pandas). ``n`` is a lag / lead distance;
+    ``options`` a rolling statistic's ``window`` / ``min_periods`` /
+    ``ddof`` and a fill's ``limit``."""
     if function not in WINDOW_FUNCTIONS or not keys or len(keys[0]) == 0:
         return None
     if function != "row_number":
         if not isinstance(values, np.ndarray) or values.ndim != 1:
             return None
-        if function == "count":
+        if function in _ROLLING:
+            if values.dtype.kind not in "iubf":
+                return None  # (eager raises for datetimes)
+        elif function in _FILLS:
+            if values.dtype.kind not in "iubfmM":
+                return None
+        elif function == "count":
             if values.dtype.kind not in "iubfM":
                 return None
         elif function in _SHIFTS:
@@ -213,6 +235,11 @@ def grouped_window(
         return _count(values, labels, n_groups, missing, has_missing)
     if function in _SHIFTS:
         return _shift(values, labels, n_groups, n if function == "lag" else -n)
+    if function in _ROLLING:
+        return _rolling(function, values, labels, n_groups, options or {})
+    if function in _FILLS:
+        filled = _fill(function, values, labels, n_groups, options or {})
+        return None if filled is None else _with_missing(filled, missing, has_missing)
     if values.dtype == np.bool_ and has_missing and function in ("min", "max"):
         return None  # eager: object
     if function in _AGGREGATES:
@@ -226,6 +253,10 @@ def _with_missing(
     """``result`` with NaN at the rows whose key is missing (float64 for an
     integer or boolean result, as eager reindexes its groups)."""
     if not has_missing:
+        return result
+    if result.dtype.kind in "mM":
+        result = result.copy()
+        result[missing] = np.array("NaT", dtype=result.dtype)
         return result
     if result.dtype.kind != "f":
         result = result.astype(np.float64)
@@ -378,3 +409,122 @@ def _shift(
     if values.dtype.kind == "f":
         return pd.arrays.FloatingArray(data, mask)
     return pd.arrays.IntegerArray(data, mask)
+
+
+def _group_order(
+    labels: np.ndarray, n_groups: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The rows that have a group, group after group and in row order
+    within each (``order``), whether each of them starts its group
+    (``first``), and its position from the start of its group's run
+    (``since``: the run's first row has 0)."""
+    from pandas._libs.algos import groupsort_indexer
+
+    # a counting sort (eager's own): rows with no group come first
+    order, counts = groupsort_indexer(labels.astype(np.intp, copy=False), n_groups)
+    order = order[int(counts[0]) :]
+    ordered = labels[order]
+    first = np.empty(len(order), dtype=bool)
+    if len(order):
+        first[0] = True
+        np.not_equal(ordered[1:], ordered[:-1], out=first[1:])
+    positions = np.arange(len(order), dtype=np.int64)
+    starts = np.maximum.accumulate(np.where(first, positions, 0))
+    return order, first, positions - starts
+
+
+def _rolling(
+    function: str,
+    values: np.ndarray,
+    labels: np.ndarray,
+    n_groups: int,
+    options: Mapping[str, object],
+) -> np.ndarray | None:
+    """A rolling statistic within each group: pandas' own window kernels
+    (``pandas._libs.window.aggregations``) over the rows group after group,
+    with each window cut at its group's start, so their state restarts at
+    every group, as eager's ``groupby(keys).rolling(window)`` (one call,
+    ``GroupbyIndexer``): the same floats. float64; missing for a row whose
+    key is missing. None for a window or ``min_periods`` eager refuses."""
+    from pandas._libs.window import aggregations as wa
+
+    window = options.get("window")
+    min_periods = options.get("min_periods")
+    ddof = options.get("ddof", 1)
+    if not isinstance(window, int) or isinstance(window, bool) or window < 0:
+        return None
+    if min_periods is None:
+        min_periods = window
+    if (
+        not isinstance(min_periods, int)
+        or isinstance(min_periods, bool)
+        or not 0 <= min_periods <= window
+        or not isinstance(ddof, int)
+    ):
+        return None
+    order, _, since = _group_order(labels, n_groups)
+    picked = values[order]
+    if function == "rolling_count":
+        x = ~np.isnan(picked) if picked.dtype.kind == "f" else np.ones(len(picked))
+        x = x.astype(np.float64)
+    else:
+        x = picked.astype(np.float64)  # (a new array: written below)
+        x[np.isinf(x)] = np.nan  # as eager's _prep_values
+    positions = np.arange(len(order), dtype=np.int64)
+    end = positions + 1
+    start = np.maximum(positions - since, end - window)
+    if function == "rolling_std":
+        variance = wa.roll_var(x, start, end, min_periods, ddof=ddof)
+        with np.errstate(invalid="ignore"):
+            rolled = np.sqrt(variance)
+        rolled[variance < 0] = 0.0  # as eager's zsqrt
+    elif function == "rolling_var":
+        rolled = wa.roll_var(x, start, end, min_periods, ddof=ddof)
+    else:
+        kernel = {
+            "rolling_sum": wa.roll_sum,
+            "rolling_count": wa.roll_sum,
+            "rolling_mean": wa.roll_mean,
+            "rolling_min": wa.roll_min,
+            "rolling_max": wa.roll_max,
+            "rolling_median": wa.roll_median_c,
+        }[function]
+        rolled = kernel(x, start, end, min_periods)
+    out = np.full(len(labels), np.nan)
+    out[order] = rolled
+    return out
+
+
+def _fill(
+    function: str,
+    values: np.ndarray,
+    labels: np.ndarray,
+    n_groups: int,
+    options: Mapping[str, object],
+) -> np.ndarray | None:
+    """ffill / bfill within each group, at most ``limit`` rows from the
+    value: eager's own kernel (``group_fillna_indexer``, one pass in row
+    order, no sort) on the group-by's codes. The column's own dtype; a row
+    whose key is missing is left as it is (the caller makes it missing)."""
+    from pandas._libs.groupby import group_fillna_indexer
+
+    limit = options.get("limit")
+    if limit is not None and (
+        not isinstance(limit, int) or isinstance(limit, bool) or limit < 0
+    ):
+        return None
+    kind = values.dtype.kind
+    if kind not in "fmM":
+        return values  # nothing is missing
+    missing = np.isnat(values) if kind in "mM" else np.isnan(values)
+    source = np.empty(len(values), dtype=np.intp)
+    group_fillna_indexer(
+        source,
+        labels.astype(np.intp, copy=False),
+        missing.view(np.uint8),
+        -1 if limit is None else limit,
+        function == "ffill",
+        n_groups,
+    )
+    out = values.take(np.where(source < 0, np.arange(len(values)), source))
+    return out

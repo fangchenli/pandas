@@ -63,9 +63,13 @@ Only `with_columns` at 1,000 rows was slower (0.08 ms).
      `shift().over()`, `count().over()` (1,758 in the suite). Since
      2026-12-22 row_number, count, sum, mean, min, max, cum_sum / cum_min /
      cum_max and lag / lead of int64, float64 and bool columns over plain
-     key columns run in the engine (backends/numpy/grouped_window.py);
+     key columns run in the engine (backends/numpy/grouped_window.py),
+     and so do the rolling statistics (sum / mean / min / max / std / var /
+     count / median, on pandas' own window kernels, eager's floats) and
+     ffill / bfill with a limit (eager's own fill kernel; also datetimes);
      other value types, std / var, cum_prod and lag with a default still
-     fall back
+     fall back. Neither evaluator had rolling or fills over partitions
+     before that ("Window function not supported")
    - grouped `median` and `quantile` on every storage, grouped `std` of a
      NumPy column
    - `diff` and rolling statistics of masked and Arrow columns

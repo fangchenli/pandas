@@ -1253,8 +1253,9 @@ class ArrayEvaluator:
 
     def _partitioned_window(self, node: Call) -> ArrayLike | None:
         """``row_number`` / ``count`` / ``sum`` / ``mean`` / ``min`` / ``max``
-        / ``cum_sum`` / ``cum_min`` / ``cum_max`` / ``lag`` / ``lead`` of a
-        plain NumPy column over plain key columns, on the group-by's key
+        / ``cum_sum`` / ``cum_min`` / ``cum_max`` / ``lag`` / ``lead``, the
+        rolling statistics and ``ffill`` / ``bfill`` of a plain NumPy column
+        over plain key columns, on the group-by's key
         codes (``backends/numpy/grouped_window.py``). None for any other
         shape."""
         from pandas.lazy.backends.numpy.grouped_window import (
@@ -1286,6 +1287,7 @@ class ArrayEvaluator:
             self._arrays[names[0]],
             [self._arrays[name] for name in names[1:]],
             n=inner.kwargs.get("n", 1),
+            options=inner.kwargs,
         )
 
     def _partitioned_rank(self, node: Call) -> ArrayLike | None:
