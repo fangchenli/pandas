@@ -23,12 +23,20 @@ from typing import TYPE_CHECKING
 from pandas.lazy import cost
 from pandas.lazy.distributed.csv_files import with_csv_pieces
 from pandas.lazy.distributed.kept import KeptSource
-from pandas.lazy.distributed.plan import (
+from pandas.lazy.distributed.placement import (
     ONE_WORKER,
+    Placement,
+    join_placement,
+    key_pairs,
+    matching_keys,
+    placed_alike,
+    placed_within,
+    renamed,
+)
+from pandas.lazy.distributed.plan import (
     ROW_POSITION,
     DistributedPlan,
     Exchange,
-    Placement,
     Step,
 )
 from pandas.lazy.distributed.properties import (
@@ -320,7 +328,7 @@ class Planner:
                 return self._on_one(node, "windows beside functions of all rows")
             if needs.aggregates:
                 return self._on_one(node, "windows beside whole-column aggregates")
-            if not _placed_within(placement, shared):
+            if not placed_within(placement, shared):
                 source = self.move(source, "hash", sorted(shared))
                 placement = source.placement
         elif needs.carries or needs.aggregates:
@@ -350,7 +358,7 @@ class Planner:
     def _project(self, node: Project) -> Step:
         renames = plain_columns(node.exprs)
         return self._computed(
-            node, node.exprs, lambda placement: _renamed(placement, renames)
+            node, node.exprs, lambda placement: renamed(placement, renames)
         )
 
     def _filter(self, node: Filter) -> Step:
@@ -376,9 +384,9 @@ class Planner:
             return self._on_one(node, "computed group keys")
         source = self.step(node.input)
         renames = plain_columns(node.group_by)
-        if keys and _placed_within(source.placement, keys):
+        if keys and placed_within(source.placement, keys):
             # every group is on one worker already
-            return self._whole(node, (source,), _renamed(source.placement, renames))
+            return self._whole(node, (source,), renamed(source.placement, renames))
         # the first value of a group is not in the partition with the group's
         # first row when that one is missing there
         order_free = all(is_order_transparent(e._ir) for e in node.agg_exprs)
@@ -387,12 +395,12 @@ class Planner:
         if not keys:
             return self._on_one(node, "an aggregate over all rows that does not merge")
         moved = self.move(source, "hash", keys, why="aggregates that do not merge")
-        return self._whole(node, (moved,), _renamed(moved.placement, renames))
+        return self._whole(node, (moved,), renamed(moved.placement, renames))
 
     def _distinct(self, node: Distinct) -> Step:
         keys = node.subset or tuple(node.input.resolve_schema().names)
         source = self.step(node.input)
-        if _placed_within(source.placement, keys):
+        if placed_within(source.placement, keys):
             return self._whole(node, (source,), source.placement)
         return self._merged(node, keys)
 
@@ -401,7 +409,7 @@ class Planner:
         if len(keys) < len(node.group_by):
             return self._on_one(node, "computed group keys")
         source = self.step(node.input)
-        if _placed_within(source.placement, keys):
+        if placed_within(source.placement, keys):
             return self._whole(node, (source,), source.placement)
         return self._merged(node, keys)
 
@@ -431,20 +439,20 @@ class Planner:
 
     def _join(self, node: Join) -> Step:
         left, right = self.step(node.left), self.step(node.right)
-        pairs = _key_pairs(node)
+        pairs = key_pairs(node)
         if not pairs and node.how != "cross":
             return self._on_one(node, "a join without keys")
 
         # both inputs already placed by matching keys, or one of them placed
         # by some of the join keys: at most the other one has to move
-        if _placed_alike(left.placement, right.placement, pairs):
+        if placed_alike(left.placement, right.placement, pairs):
             return self._joined(node, left, right, pairs)
-        if keys := _matching_keys(left.placement, pairs):
+        if keys := matching_keys(left.placement, pairs):
             if node.how in _LEFT_CAN_BROADCAST and self._stays(right, left):
                 return self._joined(node, self.move(left, "broadcast"), right, pairs)
             return self._joined(node, left, self.move(right, "hash", keys), pairs)
         flipped = [(theirs, ours) for ours, theirs in pairs]
-        if keys := _matching_keys(right.placement, flipped):
+        if keys := matching_keys(right.placement, flipped):
             if node.how in _RIGHT_CAN_BROADCAST and self._stays(left, right):
                 return self._joined(node, left, self.move(right, "broadcast"), pairs)
             return self._joined(node, self.move(left, "hash", keys), right, pairs)
@@ -509,7 +517,9 @@ class Planner:
         pairs: list[tuple[str, str]],
     ) -> Step:
         return self._whole(
-            node, (left, right), _join_placement(node, left, right, pairs)
+            node,
+            (left, right),
+            join_placement(node, left.placement, right.placement, pairs),
         )
 
     def _asof_join(self, node: AsofJoin) -> Step:
@@ -533,12 +543,12 @@ class Planner:
         if not by:
             return self._on_one(node, "a time window without by")
         source: Step | Exchange = self.step(node.input)
-        if not _placed_within(source.placement, by):
+        if not placed_within(source.placement, by):
             assert isinstance(source, Step)
             source = self.move(source, "hash", by)
         # the by columns are in the output under their names
         kept = [(name, name) for name in by]
-        return self._whole(node, (source,), _renamed(source.placement, kept))
+        return self._whole(node, (source,), renamed(source.placement, kept))
 
 
 def _equal_scans(root: LogicalPlan) -> dict[int, list[LogicalPlan]]:
@@ -591,119 +601,3 @@ _STRATEGIES: dict[type, Callable[..., Step]] = {
     ResetIndex: Planner._reset_index,
     Concat: Planner._concat,
 }
-
-
-# ---------------------------------------------------------------------------
-# Placements
-# ---------------------------------------------------------------------------
-
-
-def _placed_within(placement: Placement, columns: Iterable[str]) -> bool:
-    """True if rows with equal values in all of ``columns`` share a worker."""
-    columns = set(columns)
-    return bool(placement.keys) and all(entry & columns for entry in placement.keys)
-
-
-def _renamed(placement: Placement, renames: list[tuple[str, str]]) -> Placement:
-    """``placement`` of an output that has only the renamed input columns.
-    Without one of its keys the rows are where they were, but no column says
-    where."""
-    keys = tuple(
-        frozenset(name for column, name in renames if column in entry)
-        for entry in placement.keys
-    )
-    return Placement(placement.split, keys if all(keys) else (), placement.in_order)
-
-
-def _key_pairs(node: Join) -> list[tuple[str, str]]:
-    if node.on is not None:
-        return [(key, key) for key in node.on]
-    return list(zip(node.left_on or (), node.right_on or (), strict=True))
-
-
-def _placed_alike(
-    left: Placement, right: Placement, pairs: list[tuple[str, str]]
-) -> bool:
-    """True if the rows of both inputs that match are on the same worker."""
-    return (
-        bool(left.keys)
-        and len(left.keys) == len(right.keys)
-        and all(
-            any(a in left_entry and b in right_entry for a, b in pairs)
-            for left_entry, right_entry in zip(left.keys, right.keys, strict=True)
-        )
-    )
-
-
-def _matching_keys(placed: Placement, pairs: list[tuple[str, str]]) -> list[str]:
-    """The other input's keys that put its rows where ``placed`` has the
-    matching ones; empty when ``placed`` is not by keys of the join."""
-    keys = []
-    for entry in placed.keys:
-        other = next((theirs for ours, theirs in pairs if ours in entry), None)
-        if other is None:
-            return []
-        keys.append(other)
-    return keys
-
-
-def _join_placement(
-    node: Join,
-    left: Step | Exchange,
-    right: Step | Exchange,
-    pairs: list[tuple[str, str]],
-) -> Placement:
-    """Where a join leaves its rows, by the names of its output."""
-    left_broadcast = isinstance(left, Exchange) and left.kind == "broadcast"
-    right_broadcast = isinstance(right, Exchange) and right.kind == "broadcast"
-    stays = right.placement if left_broadcast else left.placement
-    # rows come in the left input's order (the right one's for how="right")
-    ordered_by = right_broadcast if node.how != "right" else left_broadcast
-    in_order = ordered_by and stays.in_order
-
-    left_names, right_names = _output_names(node)
-    # the columns that hold a row's key value: not those of an input whose
-    # rows can be missing from a result row
-    from_left = node.how in ("inner", "left", "semi", "anti", "cross")
-    from_right = node.how in ("inner", "right", "cross")
-    keys = []
-    for i, entry in enumerate(stays.keys):
-        names = set()
-        ours = set() if left_broadcast else set(entry)
-        theirs = set(entry) if left_broadcast else set()
-        if not (left_broadcast or right_broadcast):
-            theirs |= right.placement.keys[i]
-        if node.how == "inner":
-            ours |= {a for a, b in pairs if b in theirs}
-            theirs |= {b for a, b in pairs if a in ours}
-        if from_left:
-            names |= {left_names[name] for name in ours if name in left_names}
-        if from_right:
-            names |= {right_names[name] for name in theirs if name in right_names}
-        # the one column of an ``on`` key has the value of whichever input
-        # has the row
-        merged = set(node.on or ())
-        if from_right:
-            names |= theirs & merged
-        elif node.how == "outer":
-            names |= ours & theirs & merged
-        keys.append(frozenset(names))
-    return Placement(True, tuple(keys) if all(keys) else (), in_order)
-
-
-def _output_names(node: Join) -> tuple[dict[str, str], dict[str, str]]:
-    """Each input's columns to their names in the result."""
-    left = node.left.resolve_schema().names
-    if node.how in ("semi", "anti"):
-        return {name: name for name in left}, {}
-    right = node.right.resolve_schema().names
-    merged = set(node.on or ())
-    overlap = (set(left) & set(right)) - merged
-    return (
-        {n: n + node.suffix[0] if n in overlap else n for n in left},
-        {
-            n: n + node.suffix[1] if n in overlap else n
-            for n in right
-            if n not in merged
-        },
-    )

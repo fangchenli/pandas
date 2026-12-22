@@ -30,24 +30,13 @@ from pandas.lazy.distributed import (
 from pandas.lazy.distributed.run import collect_on
 from pandas.lazy.distributed.simulate import simulate
 from pandas.lazy.physical.base import ExecutionContext
+from pandas.tests.lazy.distributed_cases import Simulated
 
 
 @pytest.fixture(autouse=True)
 def cut_small_files(monkeypatch):
     monkeypatch.setattr(csv_pieces, "MIN_BYTES_TO_CUT", 0)
     monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", 0)
-
-
-class Simulated:
-    """Workers for ``collect_on``."""
-
-    def __init__(self, n):
-        self.n = n
-        self.starts = 0
-
-    def run(self, plan):
-        self.starts += 1
-        return simulate(plan, self.n)
 
 
 def check(query, n=4):
@@ -303,7 +292,7 @@ def late_nulls(tmp_path, monkeypatch):
 )
 def test_starts_again_with_the_right_types(late_nulls, query):
     workers = check(query(late_nulls), 4)
-    assert workers.starts > 1
+    assert len(workers.plans) > 1
 
 
 def test_says_which_columns_have_missing_values(late_nulls):

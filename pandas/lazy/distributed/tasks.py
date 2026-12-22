@@ -26,7 +26,6 @@ from dataclasses import (
 import time
 from typing import (
     TYPE_CHECKING,
-    Protocol,
     TypeAlias,
     cast,
 )
@@ -54,10 +53,14 @@ from pandas.lazy.distributed.plan import (
 from pandas.lazy.distributed.positions import (
     Rows,
     computed,
-    first_position,
-    position_names,
 )
 from pandas.lazy.distributed.properties import plain_columns
+from pandas.lazy.distributed.stored import (
+    Cut,
+    Stored,
+    cut_as,
+    numbered,
+)
 from pandas.lazy.distributed.summary import (
     Received,
     summary_of,
@@ -80,55 +83,17 @@ if TYPE_CHECKING:
     from pandas.lazy.csv_pieces import CSVPieces
     from pandas.lazy.distributed.kept import Kept
     from pandas.lazy.distributed.plan import DistributedPlan
+    from pandas.lazy.distributed.stored import (
+        Store,
+    )
     from pandas.lazy.parquet_pieces import ParquetPieces
     from pandas.lazy.plan import LogicalPlan
 
     # what a partition tells the coordinator about its rows
     Report: TypeAlias = dict[str, DataFrame]
-    # what tasks leave for each other
-    Value: TypeAlias = "Stored | Cut | Received | np.ndarray"
 
 
 _SORT_KEY = "__sort_key__"
-
-
-@dataclass(frozen=True)
-class Cut:
-    """In place of a partition's rows, when they are stored apart for each
-    partition that a hash of ``keys`` sends them to.
-
-    ``numbered`` is True when the row positions were added for it.
-    """
-
-    keys: tuple[str, ...]
-    with_positions: bool
-    numbered: bool
-
-    def serves(self, exchange: Exchange) -> bool:
-        return (
-            exchange.kind == "hash"
-            and self.keys == exchange.keys
-            and self.with_positions >= exchange.with_positions
-        )
-
-
-@dataclass(frozen=True)
-class Stored:
-    """A partition's rows, and the columns that are row positions."""
-
-    frame: DataFrame
-    positions: tuple[str, ...] = ()
-
-    def rows(self) -> Rows:
-        return Rows(DataFrameSource(self.frame), self.positions)
-
-
-class Store(Protocol):
-    """Where rows are between tasks, by name."""
-
-    def put(self, name: str, value: Value) -> None: ...
-
-    def get(self, name: str) -> Value: ...
 
 
 @dataclass(frozen=True)
@@ -341,7 +306,7 @@ class Tasks:
         if self.number(exchange) in self._ready:
             return True
         earlier = self._cut_for.get(self.sender(exchange).number)
-        return earlier is not None and _cut_for(earlier).serves(exchange)
+        return earlier is not None and cut_as(earlier).serves(exchange)
 
     # -- tasks -------------------------------------------------------------
 
@@ -381,7 +346,7 @@ class Tasks:
             plans = summary.summaries(sent.rows().plan)
             return {name: self._run(plan) for name, plan in plans.items()}
         if exchange.keys == (ROW_POSITION,):
-            sent = _numbered(sent, partition)
+            sent = numbered(sent, partition)
             return {"sample": sample(sent.frame, list(sent.positions))}
         return {"sample": sample(self._sort_key(exchange, sent), [_SORT_KEY])}
 
@@ -419,7 +384,7 @@ class Tasks:
             self._put_cut(name, exchange, sent, partition)
             return
         if exchange.with_positions or exchange.keys == (ROW_POSITION,):
-            sent = _numbered(sent, partition)
+            sent = numbered(sent, partition)
         assert ends is not None
         for to, share in enumerate(self._by_range(exchange, sent, ends)):
             stored = Stored(share, sent.positions)
@@ -518,9 +483,9 @@ class Tasks:
     ) -> None:
         """Store rows apart for each partition that ``exchange`` sends them
         to, and what puts them back in their order."""
-        cut = _cut_for(exchange, not sent.positions)
+        cut = cut_as(exchange, not sent.positions)
         if cut.numbered:
-            sent = _numbered(sent, partition)
+            sent = numbered(sent, partition)
         shares, worker = by_hash(sent.frame, exchange.keys, self.n)
         for to, share in enumerate(shares):
             self.store.put(f"{name}-{to}", Stored(share, sent.positions))
@@ -622,17 +587,3 @@ class Tasks:
         if pieces not in self._csv_pieces:
             self._csv_pieces[pieces] = pieces.split(self.n)
         return self._csv_pieces[pieces]
-
-
-def _cut_for(exchange: Exchange, unnumbered: bool = False) -> Cut:
-    positions = exchange.with_positions
-    return Cut(exchange.keys, positions, positions and unnumbered)
-
-
-def _numbered(sent: Stored, partition: int) -> Stored:
-    """A partition of consecutive rows with a position for each row."""
-    if sent.positions:
-        return sent
-    (name,) = names = position_names(1)
-    numbers = first_position(partition) + np.arange(len(sent.frame))
-    return Stored(sent.frame.assign(**{name: numbers}), names)

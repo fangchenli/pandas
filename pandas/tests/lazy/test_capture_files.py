@@ -14,29 +14,7 @@ from pandas.lazy import cost
 from pandas.lazy.capture import Capture
 from pandas.lazy.capture.base import unwrap
 from pandas.lazy.distributed import LocalWorkers
-from pandas.lazy.distributed.simulate import (
-    simulate,
-    simulate_keep,
-)
-
-
-class Simulated:
-    """Workers that are this process."""
-
-    def __init__(self, n=3):
-        self.n = n
-        self.plans = []
-
-    def steady(self):
-        return self
-
-    def run(self, plan):
-        self.plans.append(plan)
-        return simulate(plan, self.n)
-
-    def keep(self, plan):
-        self.plans.append(plan)
-        return simulate_keep(plan, self.n)
+from pandas.tests.lazy.distributed_cases import Simulated
 
 
 @pytest.fixture(scope="module")

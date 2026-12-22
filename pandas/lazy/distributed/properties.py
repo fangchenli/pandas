@@ -14,6 +14,8 @@ from dataclasses import (
 )
 from typing import TYPE_CHECKING
 
+from pandas.core.dtypes.common import is_integer_dtype
+
 from pandas.lazy.expr_props import (
     ROW_WISE_FUNCTIONS,
     child_nodes,
@@ -41,6 +43,7 @@ from pandas.lazy.plan import (
     Sort,
     TopK,
 )
+from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -48,6 +51,7 @@ if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
     from pandas.lazy.ir import IRNode
     from pandas.lazy.plan import LogicalPlan
+    from pandas.lazy.types import Schema
 
 # Aggregates that can be computed per partition and merged from a state of
 # fixed size: mean from (sum, count), std and var from (count, mean, sum of
@@ -85,7 +89,6 @@ CARRY_FUNCTIONS = frozenset(
         "cum_max",
         "cum_min",
         "cum_prod",
-        "cum_count",
         "cum_mean",
         "ffill",
         "bfill",
@@ -184,6 +187,64 @@ def _contains_window(ir: IRNode) -> bool:
     if isinstance(ir, Call) and ir.function == "window":
         return True
     return any(_contains_window(child) for child in child_nodes(ir) or ())
+
+
+# ---------------------------------------------------------------------------
+# Rounding
+# ---------------------------------------------------------------------------
+
+# Functions of several rows whose result is one of their values, or counts
+# them. Any other that returns a float may add floats, and the last digits of
+# a sum depend on how the workers divided the rows.
+_EXACT = frozenset(
+    {
+        "all",
+        "any",
+        "bfill",
+        "count",
+        "cum_max",
+        "cum_min",
+        "dense_rank",
+        "diff",
+        "ffill",
+        "first",
+        "lag",
+        "last",
+        "lead",
+        "max",
+        "median",
+        "min",
+        "n_unique",
+        "pct_change",
+        "quantile",
+        "rank",
+        "rolling_argmax",
+        "rolling_argmin",
+        "rolling_count",
+        "rolling_max",
+        "rolling_median",
+        "rolling_min",
+        "rolling_quantile",
+        "rolling_rank",
+        "row_index",
+        "row_number",
+        "shift",
+    }
+)
+
+
+def may_round(ir: IRNode, schema: Schema) -> bool:
+    """Whether the last digits of ``ir`` can depend on how rows are divided."""
+    if is_row_wise(ir):
+        return False
+    below = child_nodes(ir)
+    if below is None:
+        return True
+    if isinstance(ir, Call) and ir.function not in ROW_WISE_FUNCTIONS | _EXACT:
+        dtype = infer_expr_dtype(ir, schema).to_pandas_dtype()
+        if not is_integer_dtype(dtype):
+            return True
+    return any(may_round(child, schema) for child in below)
 
 
 # ---------------------------------------------------------------------------

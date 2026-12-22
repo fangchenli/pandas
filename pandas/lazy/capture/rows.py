@@ -44,7 +44,6 @@ import weakref
 import numpy as np
 import pyarrow as pa
 
-from pandas.core.dtypes.common import is_integer_dtype
 
 from pandas import (
     CategoricalDtype,
@@ -69,17 +68,14 @@ from pandas.lazy.capture.reads import (
     workers_of,
 )
 from pandas.lazy.distributed.kept import KeptSource
+from pandas.lazy.distributed.properties import may_round
 from pandas.lazy.distributed.run import keep_on
 from pandas.lazy.expr import (
     Expr,
     col,
     lit,
 )
-from pandas.lazy.expr_props import (
-    ROW_WISE_FUNCTIONS,
-    child_nodes,
-    is_row_wise,
-)
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -103,6 +99,7 @@ from pandas.lazy.plan import (
     Project,
     Sort,
     TimeRolling,
+    with_inputs,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
 
@@ -1510,47 +1507,6 @@ def _kept_or_rounds(slot: _Slot, node: LogicalPlan, _: bool) -> bool:
     return bool(slot.columns) or bool(_rounded(node))
 
 
-# Functions of several rows whose result is one of their values, or counts
-# them. Any other that returns a float may add floats, and the last digits of
-# a sum depend on how the workers divided the rows.
-_EXACT = frozenset(
-    {
-        "all",
-        "any",
-        "bfill",
-        "count",
-        "cum_count",
-        "cum_max",
-        "cum_min",
-        "dense_rank",
-        "diff",
-        "ffill",
-        "first",
-        "lag",
-        "last",
-        "lead",
-        "max",
-        "median",
-        "min",
-        "n_unique",
-        "pct_change",
-        "quantile",
-        "rank",
-        "rolling_argmax",
-        "rolling_argmin",
-        "rolling_count",
-        "rolling_max",
-        "rolling_median",
-        "rolling_min",
-        "rolling_quantile",
-        "rolling_rank",
-        "row_index",
-        "row_number",
-        "shift",
-    }
-)
-
-
 def _rounded(node: LogicalPlan) -> set[str]:
     """The columns of ``node`` that may not have the same digits when workers
     compute them again: those it computes itself, or that nodes below without
@@ -1565,10 +1521,10 @@ def _rounded(node: LogicalPlan) -> set[str]:
     if isinstance(node, (Project, Aggregate)):
         exprs = node.exprs if isinstance(node, Project) else node.agg_exprs
         for expr in exprs:
-            if _may_round(expr._ir, schemas[0]):
+            if may_round(expr._ir, schemas[0]):
                 found.add(extract_output_name(expr))
     elif isinstance(node, TimeRolling) or any(
-        _may_round(expr._ir, schemas[0]) for expr in _expressions(node)
+        may_round(expr._ir, schemas[0]) for expr in _expressions(node)
     ):
         return names
     for child in node.children():
@@ -1584,19 +1540,6 @@ def _expressions(node: LogicalPlan) -> Iterator[Expr]:
             yield value
         elif isinstance(value, tuple):
             yield from (item for item in value if isinstance(item, Expr))
-
-
-def _may_round(ir: IRNode, schema: Schema) -> bool:
-    if is_row_wise(ir):
-        return False
-    below = child_nodes(ir)
-    if below is None:
-        return True
-    if isinstance(ir, Call) and ir.function not in ROW_WISE_FUNCTIONS | _EXACT:
-        dtype = infer_expr_dtype(ir, schema).to_pandas_dtype()
-        if not is_integer_dtype(dtype):
-            return True
-    return any(_may_round(child, schema) for child in below)
 
 
 def _on_kept_rows(
@@ -1625,7 +1568,7 @@ def _on_kept_rows(
                 seen[id(node)] = stand_in
             else:
                 below = functools.partial(visit, whole=_needs_whole(node, whole))
-                seen[id(node)] = _with_children(node, below)
+                seen[id(node)] = with_inputs(node, below)
         return seen[id(node)]
 
     plan = visit(root, True)
@@ -1649,7 +1592,7 @@ def _on_kept_rows(
             if node.columns is not None:
                 df = select(df, node.columns)
             return DataFrameSource(df)
-        return _with_children(node, fill)
+        return with_inputs(node, fill)
 
     return fill(plan)
 
@@ -1761,30 +1704,4 @@ def _is_worth_keeping(node: LogicalPlan, names: set[str]) -> bool:
 def _unslotted(node: LogicalPlan) -> LogicalPlan:
     out = copy.copy(node)
     out.__dict__.pop(_SLOT, None)
-    return out
-
-
-def _with_children(
-    node: LogicalPlan, visit: Callable[[LogicalPlan], LogicalPlan]
-) -> LogicalPlan:
-    """``node`` over visited children; ``node`` itself when none changed."""
-    changes: dict[str, object] = {}
-    for f in fields(node):  # type: ignore[arg-type]
-        value = getattr(node, f.name)
-        if isinstance(value, LogicalPlan):
-            new = visit(value)
-            if new is not value:
-                changes[f.name] = new
-        elif isinstance(value, tuple) and any(
-            isinstance(item, LogicalPlan) for item in value
-        ):
-            items = tuple(visit(item) for item in value)
-            if any(a is not b for a, b in zip(items, value, strict=True)):
-                changes[f.name] = items
-    if not changes:
-        return node
-    out = copy.copy(node)
-    out.__dict__.pop(_SLOT, None)
-    out.__dict__.update(changes)
-    out._cached_schema = None
     return out

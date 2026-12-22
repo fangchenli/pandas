@@ -16,6 +16,11 @@ from typing import (
     TypeAlias,
 )
 
+from pandas.lazy.distributed.placement import (
+    ONE_WORKER,
+    Placement,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
         Mapping,
@@ -35,34 +40,6 @@ Role: TypeAlias = Literal["whole", "partial", "merge"]
 
 # the ``keys`` of a range exchange that puts rows back in row order
 ROW_POSITION = "<row position>"
-
-
-@dataclass(frozen=True)
-class Placement:
-    """Where the rows of a step's output are.
-
-    Parameters
-    ----------
-    split : bool
-        False when they are all on one worker.
-    keys : tuple of frozenset of str
-        Columns whose hash decides a row's worker, in the order they were
-        hashed; empty when no hash does. The columns of one entry hold equal
-        values in every row (both keys of an inner join), so any of them
-        names it. Every hash exchange of a query makes the same number of
-        partitions and hashes values that compare equal to the same number
-        whatever their dtype, so two inputs placed by matching keys are
-        placed alike.
-    in_order : bool
-        True when each partition is a run of consecutive rows.
-    """
-
-    split: bool
-    keys: tuple[frozenset[str], ...] = ()
-    in_order: bool = True
-
-
-ONE_WORKER = Placement(split=False)
 
 
 @dataclass(frozen=True, eq=False)
@@ -150,7 +127,6 @@ class Stage:
     root: Step
     # stages this one reads, in the order their inputs appear
     reads: list[Stage] = field(default_factory=list)
-    n_steps: int = 0
 
     @property
     def split(self) -> bool:
@@ -221,7 +197,6 @@ class DistributedPlan:
         self._stage_of[id(root)] = stage
 
         def walk(step: Step) -> None:
-            stage.n_steps += 1
             for item in step.inputs:
                 source = self._stage_input(item)
                 if source is None:

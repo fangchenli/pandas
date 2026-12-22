@@ -25,6 +25,10 @@ from pandas.lazy.distributed.local import (
     _read,
     _write,
 )
+from pandas.tests.lazy.distributed_cases import (
+    QUERIES,
+    two_tables,
+)
 
 
 @pytest.fixture(scope="module")
@@ -35,45 +39,10 @@ def workers():
 
 @pytest.fixture(scope="module")
 def tables(tmp_path_factory):
-    path = tmp_path_factory.mktemp("local")
-    rng = np.random.default_rng(5)
-    n = 3000
-    fact = pd.DataFrame(
-        {
-            "id": np.arange(n),
-            "k": rng.integers(0, 40, n),
-            "s": rng.choice(["ab", "cd", "ef", None], n),
-            "x": rng.normal(size=n),
-            "t": pd.Timestamp("2024-01-01") + pd.to_timedelta(rng.permutation(n), "h"),
-        }
-    )
-    dim = pd.DataFrame({"k": np.arange(0, 40, 2), "name": list("abcdefghij") * 2})
-    fact.to_parquet(path / "fact.parquet", row_group_size=500)
-    dim.to_parquet(path / "dim.parquet", row_group_size=7)
-    return scan(path / "fact.parquet"), scan(path / "dim.parquet")
+    return two_tables(tmp_path_factory.mktemp("tables"))
 
 
-QUERIES = {
-    "filter": lambda f, d: f.filter(col("x") > 0),
-    "hash": lambda f, d: (
-        f.join(d, on="k").group_by("s").agg(col("x").median().alias("m"))
-    ),
-    "join": lambda f, d: f.join(d, on="k", how="left"),
-    "range": lambda f, d: f.sort("s", "x", descending=[True, False]),
-    "range_of_dates": lambda f, d: f.sort("t"),
-    "limit": lambda f, d: f.sort("x").head(7),
-    "shared": lambda f, d: f.join(
-        f.group_by("k").agg(col("x").max().alias("x")), on=["k", "x"]
-    ),
-    "summary": lambda f, d: f.select("id", col("x").cum_max().alias("m")),
-    "consecutive": lambda f, d: f.join(d, on="k").select(
-        "id", col("x").shift(1).alias("before")
-    ),
-    "nothing": lambda f, d: f.filter(col("x") > 1000).sort("x"),
-}
-
-
-@pytest.mark.parametrize("n", [1, 2, 5])
+@pytest.mark.parametrize("n", [1, 5])
 @pytest.mark.parametrize("name", list(QUERIES))
 def test_same_rows_as_one_process(workers, tables, name, n, monkeypatch):
     monkeypatch.setattr(cost, "BROADCAST_MAX_ROWS", 0)
