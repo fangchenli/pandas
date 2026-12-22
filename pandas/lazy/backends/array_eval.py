@@ -86,6 +86,9 @@ _PARALLEL_UFUNC_MIN_ROWS = 1_000_000
 # slices side by side (``_chunked_predicate``): from this many rows.
 _CHUNKED_PREDICATE_MIN_ROWS = 1_000_000
 _PREDICATE_CHUNK_ROWS = 262_144
+# An ``isin`` of at most this many values joins a sliced predicate as ORed
+# equality tests.
+_PREDICATE_ISIN_MAX = 8
 _PREDICATE_COMPARISONS: dict[str, np.ufunc] = {
     "equal": np.equal,
     "not_equal": np.not_equal,
@@ -181,6 +184,45 @@ def _comparable(left: object, right: object) -> tuple[object, object] | None:
     if len({len(a) for a in arrays}) != 1:
         return None
     return sides[0], sides[1]
+
+
+def _text_offsets(values: object) -> np.ndarray | None:
+    """The offsets of a ``large_string`` column in one piece with no
+    missing value, as int64 (``len + 1`` of them); None otherwise."""
+    if isinstance(values, pa.ChunkedArray):
+        if values.num_chunks != 1:
+            return None
+        values = values.chunk(0)
+    if (
+        not isinstance(values, pa.Array)
+        or not pa.types.is_large_string(values.type)
+        or values.null_count
+    ):
+        return None
+    start = values.offset
+    return np.frombuffer(values.buffers()[1], dtype=np.int64)[
+        start : start + len(values) + 1
+    ]
+
+
+def _blank_text_sides(
+    func: str, left: object, right: object
+) -> tuple[np.ufunc, np.ndarray, np.ndarray] | None:
+    """``text == ""`` / ``text != ""`` as a comparison of the column's
+    offsets with themselves shifted by one (a value is empty when its end
+    is its start): an 8-byte read a row, no string kernel (ClickBench's
+    ``SearchPhrase <> ''``: 3.7 -> 0.8 ms on 2M rows). None for any other
+    comparison."""
+    if func not in ("equal", "not_equal"):
+        return None
+    column, other = (left, right) if isinstance(right, str) else (right, left)
+    if not isinstance(other, str) or other != "":
+        return None
+    offsets = _text_offsets(column)
+    if offsets is None:
+        return None
+    ufunc = np.equal if func == "equal" else np.not_equal
+    return ufunc, offsets[1:], offsets[:-1]
 
 
 _NAT_TICKS = np.iinfo(np.int64).min
@@ -709,6 +751,16 @@ class ArrayEvaluator:
                 chunked = self._chunked_predicate(node)
                 if chunked is not None:
                     return chunked
+            elif node.function in ("equal", "not_equal"):
+                blank = self._blank_text_test(node)
+                if blank is not None:
+                    ufunc, ends, starts = blank
+                    out = np.empty(len(ends), dtype=bool)
+                    if len(out) >= _CHUNKED_PREDICATE_MIN_ROWS and not (
+                        on_elementwise_thread()
+                    ):
+                        return _parallel_ufunc(ufunc, [ends, starts], out)
+                    return ufunc(ends, starts, out=out)
             # Try NumExpr fusion for complex arithmetic on large NumPy arrays
             if self._should_try_numexpr(node):
                 result = self._try_numexpr_fusion(node)
@@ -959,14 +1011,73 @@ class ArrayEvaluator:
         if func == "invert" and len(node.args) == 1:
             inner = self._predicate_tree(node.args[0])
             return None if inner is None else ("invert", inner)
+        if func == "isin" and len(node.args) == 1:
+            return self._isin_tree(node)
         ufunc = _PREDICATE_COMPARISONS.get(func)
         if ufunc is None or len(node.args) != 2:
             return None
+        blank = self._blank_text_test(node)
+        if blank is not None:
+            return ("cmp", *blank)
         sides = [self._predicate_side(arg) for arg in node.args]
         operands = _comparable(sides[0], sides[1])
         if operands is None:
             return None
         return _on_ticks(ufunc, operands[0], operands[1])
+
+    def _blank_text_test(
+        self, node: Call
+    ) -> tuple[np.ufunc, np.ndarray, np.ndarray] | None:
+        """``_blank_text_sides`` of a comparison of a ``str`` column (NumPy
+        bool semantics, so the NumPy booleans are its planned result) with
+        the empty string."""
+        from pandas.lazy.ir import (
+            Alias,
+            FieldRef,
+            Literal,
+        )
+
+        if node.function not in ("equal", "not_equal") or len(node.args) != 2:
+            return None
+        sides: list[object] = []
+        for arg in node.args:
+            while isinstance(arg, Alias):
+                arg = arg.arg
+            if isinstance(arg, FieldRef):
+                sides.append(self._arrays.get(arg.name))
+            elif isinstance(arg, Literal):
+                sides.append(arg.value)
+            else:
+                return None
+        found = _blank_text_sides(node.function, sides[0], sides[1])
+        if found is None or self._two_valued(node) is not True:
+            return None
+        return found
+
+    def _isin_tree(self, node: IRNode) -> PredicateTree | None:
+        """``isin`` of an integer or bool column with a few literals, as
+        equality tests joined by OR (no NaN: an ``isin`` NaN matches NaN,
+        an equality does not)."""
+        from pandas.lazy.ir import Call
+
+        assert isinstance(node, Call)
+        column = self._predicate_side(node.args[0])
+        values = node.kwargs.get("values")
+        if (
+            not isinstance(column, np.ndarray)
+            or column.dtype.kind not in "iub"
+            or not isinstance(values, (list, tuple))
+            or not 0 < len(values) <= _PREDICATE_ISIN_MAX
+        ):
+            return None
+        tree: PredicateTree | None = None
+        for value in values:
+            operands = _comparable(column, value)
+            if operands is None:
+                return None
+            leaf = _on_ticks(np.equal, operands[0], operands[1])
+            tree = leaf if tree is None else ("or_", tree, leaf)
+        return tree
 
     def _predicate_side(self, node: IRNode) -> object:
         """A column's NumPy array or a literal's value; None otherwise."""

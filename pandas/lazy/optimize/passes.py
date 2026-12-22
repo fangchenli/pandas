@@ -92,6 +92,86 @@ def _exprs_changed(new_exprs: tuple[Expr, ...], old_exprs: tuple[Expr, ...]) -> 
 # =============================================================================
 
 
+def _never_missing(schema: Schema, name: str) -> bool:
+    """A NumPy int / uint / bool column: no value can be missing."""
+    if name not in schema:
+        return False
+    dtype = schema[name]
+    return (
+        not dtype.nullable
+        and dtype.arrow_type is None
+        and dtype.pandas_dtype is None
+        and dtype.numpy_dtype is not None
+        and dtype.numpy_dtype.kind in "iub"
+    )
+
+
+def _counted_column(ir: IRNode) -> str | None:
+    """The column of ``count(col)`` (aliased or not)."""
+    inner = ir.arg if isinstance(ir, Alias) else ir
+    if (
+        isinstance(inner, Call)
+        and inner.function == "count"
+        and not inner.kwargs
+        and len(inner.args) == 1
+        and isinstance(inner.args[0], FieldRef)
+    ):
+        return inner.args[0].name
+    return None
+
+
+def _joins_below(plan: LogicalPlan) -> bool:
+    """Whether a join or a concat feeds ``plan``."""
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (Join, Concat)):
+            return True
+        stack.extend(node.children())
+    return False
+
+
+def _counts_on_read_columns(
+    source: LogicalPlan, group_by: tuple[Expr, ...], agg_exprs: tuple[Expr, ...]
+) -> tuple[Expr, ...] | None:
+    """``count(x)`` of a column that cannot miss a value counts rows, so it
+    may count any other such column instead: one the aggregate reads
+    anyway, which leaves ``x`` unread (ClickBench's COUNT(*) is
+    ``count(WatchID)``; q31 gathered 8 bytes a kept row for it). None when
+    nothing changes."""
+    counted = {
+        i: name
+        for i, e in enumerate(agg_exprs)
+        if (name := _counted_column(e._ir)) is not None
+    }
+    if not counted:
+        return None
+    aggregated: set[str] = set()
+    for i, e in enumerate(agg_exprs):
+        if i not in counted:
+            aggregated |= get_referenced_columns(e)
+    read = set(aggregated)
+    for e in group_by:
+        read |= get_referenced_columns(e)
+    if all(name in read for name in counted.values()) or _joins_below(source):
+        return None
+    schema = source.resolve_schema()
+    # (an aggregated column, not a key: a count of a join's one side is
+    # pushed below the join, ``eager_agg``)
+    stand_in = next((c for c in sorted(aggregated) if _never_missing(schema, c)), None)
+    if stand_in is None:
+        return None
+    new_exprs = list(agg_exprs)
+    for i, name in counted.items():
+        if name in read or not _never_missing(schema, name):
+            continue
+        out = extract_output_name(agg_exprs[i])
+        new_exprs[i] = Expr(
+            Alias(Call("count", (FieldRef(stand_in),), is_aggregate=True), out)
+        )
+    return tuple(new_exprs)
+
+
 def _selects_whole_frame(plan: Project) -> bool:
     """Whether ``plan`` is every column of an unnarrowed frame source, in
     order, unrenamed."""
@@ -143,6 +223,10 @@ class ConstantFolding(PlanVisitor):
         new_input = self.visit(plan.input)
         new_group_by = tuple(self._fold_expr(e) for e in plan.group_by)
         new_agg_exprs = tuple(self._fold_expr(e) for e in plan.agg_exprs)
+        new_agg_exprs = (
+            _counts_on_read_columns(new_input, new_group_by, new_agg_exprs)
+            or new_agg_exprs
+        )
         if (
             new_input is not plan.input
             or _exprs_changed(new_group_by, plan.group_by)
