@@ -12,8 +12,10 @@ machine, ``simulate`` in this one, to check that plans give the right rows.
   are split (all rows of a key together, the preceding rows, ...).
 - ``plan``: the result, steps and exchanges, and its cut into stages.
 - ``planner``: the strategy of each logical node.
+- ``sizes``: how many rows a node returns, from estimates and known sizes.
 - ``split``: a node as a first half per partition and a second that merges.
 - ``tasks``: what a worker does for a stage or an exchange, in any runtime.
+- ``run``: the order of the stages, planning again when one has finished.
 - ``simulate``, ``local``: the runtimes (not imported here).
 """
 

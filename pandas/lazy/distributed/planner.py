@@ -29,6 +29,7 @@ from pandas.lazy.distributed.properties import (
     order_observed,
     plain_columns,
 )
+from pandas.lazy.distributed.sizes import Sizes
 from pandas.lazy.distributed.split import split_node
 from pandas.lazy.distributed.summary import summary_of
 from pandas.lazy.expr import col
@@ -60,11 +61,13 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterable,
+        Mapping,
     )
 
     from pandas.lazy.distributed.plan import (
         ExchangeKind,
         Role,
+        Stage,
     )
     from pandas.lazy.expr import Expr
     from pandas.lazy.plan import LogicalPlan
@@ -75,21 +78,92 @@ _RIGHT_CAN_BROADCAST = frozenset({"inner", "left", "semi", "anti", "cross"})
 _LEFT_CAN_BROADCAST = frozenset({"inner", "right", "cross"})
 
 
-def plan_distributed(plan: LogicalPlan) -> DistributedPlan:
-    """Cut a logical plan (best an optimized one) into stages."""
-    planner = _Planner(plan)
-    root = planner.step(plan)
-    result = None
-    if root.placement.split:
-        result = planner.move(root, "gather", why="result", ordered=True)
-    return DistributedPlan(root, result)
+def plan_distributed(
+    plan: LogicalPlan, rows: Mapping[int, int] | None = None
+) -> DistributedPlan:
+    """Cut a logical plan (best an optimized one) into stages.
+
+    ``rows`` has the numbers of rows that are known, by the id of the node.
+    """
+    return Planner(plan, rows).plan()
 
 
-class _Planner:
-    def __init__(self, root: LogicalPlan) -> None:
+class Planner:
+    """Plans a query, and again with what is known once stages have run.
+
+    Started stages stay as they are. The rest is planned as if it were new,
+    from where the rows of those stages are and how many they turned out to
+    be.
+    """
+
+    def __init__(
+        self,
+        root: LogicalPlan,
+        rows: Mapping[int, int] | None = None,
+        n_partitions: int | None = None,
+    ) -> None:
+        self._root = root
+        self._n = n_partitions
+        self._given = dict(rows or {})
         self._observed = order_observed(root)
         # a subplan with several consumers is planned, and run, once
         self._steps: dict[int, Step] = {}
+        # by node, the first half of those computed in two
+        self._partials: dict[int, Step] = {}
+        # by the step whose rows they put in order
+        self._ordering: dict[Step, Step] = {}
+        # of started stages: the last steps with their numbers, all steps
+        self._started: dict[Step, int] = {}
+        self._kept: set[Step] = set()
+        # of finished stages, by the last step
+        self._rows: dict[Step, int] = {}
+        self._sizes = Sizes(self._given)
+        # steps whose size decides whether another input has to move
+        self._apart: set[Step] = set()
+
+    def again(self, n_partitions: int) -> Planner:
+        """A planner of the same query that has not started."""
+        return Planner(self._root, self._given, n_partitions)
+
+    def plan(self) -> DistributedPlan:
+        root = self.step(self._root)
+        result = None
+        if root.placement.split:
+            result = self.move(root, "gather", why="result", ordered=True)
+        apart = frozenset(self._apart)
+        return DistributedPlan(root, result, dict(self._started), apart, self)
+
+    def start(self, stage: Stage) -> None:
+        """Keep ``stage`` in the plans from now on."""
+        self._started[stage.root] = stage.number
+        others = {read.root for read in stage.reads}
+
+        def keep(step: Step) -> None:
+            self._kept.add(step)
+            for item in step.inputs:
+                if isinstance(item, Step) and item not in others:
+                    keep(item)
+
+        keep(stage.root)
+
+    def finish(self, stage: Stage, rows: int) -> None:
+        """Take note of the rows ``stage`` returned, for the next ``plan``."""
+        self._rows[stage.root] = rows
+        known = dict(self._given)
+        for step, n in self._rows.items():
+            if step.role == "partial":
+                # the second half returns no more than that
+                estimate = self._sizes.rows(step.node)
+                n = n if estimate is None else min(n, estimate)
+                known.setdefault(id(step.node), n)
+            else:
+                known[id(step.node)] = n
+        self._sizes = Sizes(known)
+        kept = self._kept
+        self._steps = {i: step for i, step in self._steps.items() if step in kept}
+        self._partials = {i: s for i, s in self._partials.items() if s in kept}
+        self._ordering = {i: s for i, s in self._ordering.items() if s in kept}
+        self._apart &= kept
 
     def step(self, node: LogicalPlan) -> Step:
         """The last step of ``node``."""
@@ -97,6 +171,11 @@ class _Planner:
         if step is None:
             step = self._steps[id(node)] = self._plan(node)
         return step
+
+    def _size(self, step: Step) -> float:
+        """The rows of ``step``; an unknown size counts as large."""
+        rows = self._rows.get(step, step.rows)
+        return float("inf") if rows is None else rows
 
     def _plan(self, node: LogicalPlan) -> Step:
         if isinstance(node, (ParquetSource, CSVSource, DataFrameSource)):
@@ -123,7 +202,7 @@ class _Planner:
     ) -> Step:
         if ordered is None:
             ordered = self._observed[id(node)]
-        return Step(node, inputs, placement, role, node.estimate_row_count(), ordered)
+        return Step(node, inputs, placement, role, self._sizes.rows(node), ordered)
 
     def move(
         self,
@@ -160,9 +239,12 @@ class _Planner:
         ordered = self._observed[id(node.input)]
         source = self.step(node.input)
         placement = Placement(True, in_order=source.placement.in_order)
-        partial = self._whole(node, (source,), placement, "partial", ordered)
+        partial = self._partials.get(id(node))
+        if partial is None:
+            partial = self._whole(node, (source,), placement, "partial", ordered)
+            self._partials[id(node)] = partial
         keys = tuple(keys)
-        small = partial.rows is not None and partial.rows <= cost.MERGE_ON_ONE_MAX_ROWS
+        small = self._size(partial) <= cost.MERGE_ON_ONE_MAX_ROWS
         if not keys or small:
             moved = self.move(partial, "gather")
             return self._whole(node, (moved,), ONE_WORKER, "merge")
@@ -211,10 +293,13 @@ class _Planner:
     def _consecutive(self, source: Step, why: str) -> Step:
         """``source``'s rows in runs of consecutive rows, for a function that
         reads the rows next to its own."""
-        moved = self.move(source, "range", (ROW_POSITION,), ordered=True, why=why)
-        names = source.node.resolve_schema().names
-        same = Project(source.node, tuple(map(col, names)))
-        return self._whole(same, (moved,), moved.placement, ordered=True)
+        if source not in self._ordering:
+            moved = self.move(source, "range", (ROW_POSITION,), ordered=True, why=why)
+            names = source.node.resolve_schema().names
+            same = Project(source.node, tuple(map(col, names)))
+            step = self._whole(same, (moved,), moved.placement, ordered=True)
+            self._ordering[source] = step
+        return self._ordering[source]
 
     # -- strategies --------------------------------------------------------
 
@@ -290,7 +375,7 @@ class _Planner:
         if not all(is_row_wise(expr._ir) for expr in node.by):
             return self._on_one(node, "sort keys that are not row-wise")
         source = self.step(node.input)
-        if source.rows is not None and source.rows <= cost.MERGE_ON_ONE_MAX_ROWS:
+        if self._size(source) <= cost.MERGE_ON_ONE_MAX_ROWS:
             return self._whole(node, (self.move(source, "gather"),), ONE_WORKER)
         named = plain_columns(node.by)
         if len(named) == len(node.by):
@@ -311,9 +396,13 @@ class _Planner:
         if _placed_alike(left.placement, right.placement, pairs):
             return self._joined(node, left, right, pairs)
         if keys := _matching_keys(left.placement, pairs):
+            if node.how in _LEFT_CAN_BROADCAST and self._stays(right, left):
+                return self._joined(node, self.move(left, "broadcast"), right, pairs)
             return self._joined(node, left, self.move(right, "hash", keys), pairs)
         flipped = [(theirs, ours) for ours, theirs in pairs]
         if keys := _matching_keys(right.placement, flipped):
+            if node.how in _RIGHT_CAN_BROADCAST and self._stays(left, right):
+                return self._joined(node, left, self.move(right, "broadcast"), pairs)
             return self._joined(node, self.move(left, "hash", keys), right, pairs)
 
         # an input that is on one worker cannot be the one that stays
@@ -322,9 +411,12 @@ class _Planner:
             candidates.append(right)
         if node.how in _LEFT_CAN_BROADCAST and right.placement.split:
             candidates.append(left)
-        candidates.sort(key=_size)
+        candidates.sort(key=self._size)
         if candidates and (
-            not pairs or _size(candidates[0]) <= cost.BROADCAST_MAX_ROWS
+            not pairs
+            or self._broadcasts(
+                candidates[0], left if candidates[0] is right else right
+            )
         ):
             if candidates[0] is right:
                 return self._joined(node, left, self.move(right, "broadcast"), pairs)
@@ -336,6 +428,33 @@ class _Planner:
             self.move(left, "hash", (ours for ours, _ in pairs)),
             self.move(right, "hash", (theirs for _, theirs in pairs)),
             pairs,
+        )
+
+    def _stays(self, step: Step, placed: Step) -> bool:
+        """Whether the rows of ``step`` stay where they are, and those of
+        ``placed`` go to every partition, although moving only the rows of
+        ``step`` would do.
+
+        When the size of ``placed`` is an estimate, it is made to be known
+        before ``step`` moves (``run.py`` waits for it)."""
+        if self._n is None or not step.placement.split:
+            return False
+        rows = self._size(placed)
+        if placed not in self._rows and rows <= self._size(step):
+            self._apart.add(placed)
+        most = cost.BROADCAST_MAX_ROWS * cost.BROADCAST_MAX_FACTOR
+        return rows <= most and rows * self._n <= self._size(step)
+
+    def _broadcasts(self, small: Step, other: Step) -> bool:
+        """Whether to send ``small`` to every partition, so that the rows of
+        ``other`` can stay where they are."""
+        rows = self._size(small)
+        if rows <= cost.BROADCAST_MAX_ROWS:
+            return True
+        return (
+            self._n is not None
+            and rows <= cost.BROADCAST_MAX_ROWS * cost.BROADCAST_MAX_FACTOR
+            and rows * self._n <= self._size(other)
         )
 
     def _joined(
@@ -352,7 +471,7 @@ class _Planner:
     def _asof_join(self, node: AsofJoin) -> Step:
         left, right = self.step(node.left), self.step(node.right)
         spec = node.spec
-        if left.placement.split and _size(right) <= cost.BROADCAST_MAX_ROWS:
+        if left.placement.split and self._size(right) <= cost.BROADCAST_MAX_ROWS:
             # one row out per left row, in the left order
             moved = self.move(right, "broadcast")
             placement = Placement(True, in_order=left.placement.in_order)
@@ -379,31 +498,26 @@ class _Planner:
 
 
 _STRATEGIES: dict[type, Callable[..., Step]] = {
-    Project: _Planner._project,
-    Filter: _Planner._filter,
-    Aggregate: _Planner._aggregate,
-    Sort: _Planner._sort,
-    Limit: _Planner._limit,
-    Distinct: _Planner._distinct,
-    GroupByHead: _Planner._group_by_head,
-    TopK: _Planner._top_k,
-    Join: _Planner._join,
-    AsofJoin: _Planner._asof_join,
-    TimeRolling: _Planner._time_rolling,
-    SetIndex: _Planner._set_index,
-    ResetIndex: _Planner._reset_index,
-    Concat: _Planner._concat,
+    Project: Planner._project,
+    Filter: Planner._filter,
+    Aggregate: Planner._aggregate,
+    Sort: Planner._sort,
+    Limit: Planner._limit,
+    Distinct: Planner._distinct,
+    GroupByHead: Planner._group_by_head,
+    TopK: Planner._top_k,
+    Join: Planner._join,
+    AsofJoin: Planner._asof_join,
+    TimeRolling: Planner._time_rolling,
+    SetIndex: Planner._set_index,
+    ResetIndex: Planner._reset_index,
+    Concat: Planner._concat,
 }
 
 
 # ---------------------------------------------------------------------------
 # Placements
 # ---------------------------------------------------------------------------
-
-
-def _size(step: Step) -> float:
-    """Estimated rows; an unknown size counts as large."""
-    return float("inf") if step.rows is None else step.rows
 
 
 def _placed_within(placement: Placement, columns: Iterable[str]) -> bool:
