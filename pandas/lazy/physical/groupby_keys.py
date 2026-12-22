@@ -1,0 +1,1070 @@
+"""Group-by key coding: hash, partition and factorize the keys into dense
+group ids (first-appearance order), for every key storage the engine takes."""
+
+from __future__ import annotations
+
+import weakref
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from pandas.lazy.backends import (
+    dispatch_kernel,
+)
+from pandas.lazy.backends.convert import (
+    in_one_piece,
+    selection_to_numpy,
+)
+from pandas.lazy.naming import (
+    fresh_name,
+)
+from pandas.lazy.physical import groupby_gates as gates
+from pandas.lazy.physical.late import (
+    BlankedText,
+)
+from pandas.lazy.threads import (
+    on_engine_thread,
+    shared_pool,
+    thread_count,
+)
+
+if TYPE_CHECKING:
+    from pandas.lazy.backends.types import (
+        AggSpec,
+        ArrayDict,
+        ArrayLike,
+        PyArrowArray,
+    )
+    from pandas.lazy.threads import LazyPool
+
+
+def groupby_pool() -> LazyPool:
+    """Shared thread pool for per-bucket Arrow group_by (created once)."""
+    return shared_pool("lazy-groupby", gates.PARALLEL_GROUPBY_BUCKETS)
+
+
+def _partition_key_arrays(
+    table: pa.Table, group_cols: list[str]
+) -> list[np.ndarray] | None:
+    """Extract the group-key columns as int64 numpy arrays for partitioning.
+
+    Returns a list of int64 arrays, or None if the keys are not cheaply packable
+    (non-integer/temporal dtype, or any nulls — fall back to single group_by).
+    """
+    arrays = []
+    for c in group_cols:
+        chunked = table.column(c)
+        if chunked.null_count:
+            return None
+        if isinstance(chunked, pa.ChunkedArray):
+            chunked = in_one_piece(chunked)
+        t = chunked.type
+        if not (pa.types.is_integer(t) or pa.types.is_temporal(t)):
+            return None
+        # int64 view of a null-free key: hash input for partition ids
+        npv = selection_to_numpy(chunked)
+        if npv.dtype.kind == "M":
+            iv = npv.view(np.int64)
+        else:
+            iv = npv.astype(np.int64, copy=False)
+        arrays.append(iv)
+    return arrays
+
+
+def _combine_partition_keys(key_arrays: list[np.ndarray]) -> np.ndarray:
+    """Combine int64 key arrays into one uint64 partition key per row.
+
+    Collisions are harmless: a tuple always maps to one value, so a group never
+    splits across buckets; distinct tuples colliding only co-locate groups.
+    """
+    comb = key_arrays[0].astype(np.uint64)
+    for a in key_arrays[1:]:
+        comb = comb * np.uint64(1000003) + a.astype(np.uint64)
+    return comb
+
+
+def _hash_key_int64(chunked: pa.Array) -> list[np.ndarray] | None:
+    """Return a list of int64 arrays representing one numeric/temporal/boolean/
+    decimal key column for hashing, or None if the dtype isn't supported.
+
+    Most dtypes yield one array; ``decimal128``/``decimal256`` yield two/four
+    (the raw value bytes viewed as int64 halves — equal decimals have equal
+    bytes, matching Arrow's group_by). Floats are bit-viewed after adding
+    0.0 (so -0.0 and +0.0 are one key, as for NumPy floats); any NaN float
+    key returns None (Arrow/pandas NaN-group semantics differ, so fall back).
+    """
+    t = chunked.type
+    # The returned arrays are hash inputs for group codes (selection data);
+    # the key column itself stays Arrow and is attached to the output.
+    if pa.types.is_integer(t) or pa.types.is_temporal(t):
+        npv = selection_to_numpy(chunked)
+        if npv.dtype.kind == "M":
+            return [np.ascontiguousarray(npv.view(np.int64))]
+        return [np.ascontiguousarray(npv.astype(np.int64, copy=False))]
+    if pa.types.is_boolean(t):
+        return [np.ascontiguousarray(selection_to_numpy(chunked).astype(np.int64))]
+    if pa.types.is_floating(t):
+        f = selection_to_numpy(chunked).astype(np.float64, copy=False)
+        if np.isnan(f).any():
+            return None  # Arrow/pandas float-NaN group semantics differ; fall back
+        return [np.ascontiguousarray(f + 0.0).view(np.int64)]
+    if pa.types.is_decimal(t):
+        # A decimal128/256 value is byte_width raw bytes (a two's-complement
+        # scaled integer); equal values have equal bytes within a column (same
+        # scale), so hash the bytes as int64 halves. Requires zero offset.
+        if chunked.offset != 0:
+            return None
+        bufs = chunked.buffers()
+        if len(bufs) < 2 or bufs[1] is None:
+            return None
+        k = t.byte_width // 8  # 2 for decimal128, 4 for decimal256
+        raw = np.frombuffer(bufs[1], dtype=np.int64, count=len(chunked) * k)
+        limbs = raw.reshape(len(chunked), k)
+        return [np.ascontiguousarray(limbs[:, j]) for j in range(k)]
+    return None
+
+
+def _hash_str_buffers(chunked: pa.Array) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return (int64 offsets, uint8 data) for an Arrow string column, or None.
+
+    Only zero-offset, non-null arrays are handled (else fall back).
+    """
+    if chunked.null_count or chunked.offset != 0:
+        return None
+    bufs = chunked.buffers()
+    if len(bufs) < 3 or bufs[1] is None:
+        return None
+    off_dt = np.int64 if pa.types.is_large_string(chunked.type) else np.int32
+    offsets = np.frombuffer(bufs[1], dtype=off_dt, count=len(chunked) + 1)
+    offsets = np.ascontiguousarray(offsets.astype(np.int64, copy=False))
+    if bufs[2] is None:
+        data = np.zeros(0, dtype=np.uint8)
+    else:
+        data = np.ascontiguousarray(np.frombuffer(bufs[2], dtype=np.uint8))
+    return offsets, data
+
+
+def _classify_group_keys(table: pa.Table) -> tuple[list[Any], ...] | None:
+    """Split a table's columns into (int_like, string) key sources for the
+    factorize kernel, or return None if any key dtype is unsupported / null.
+
+    int_like: list of (name, int64 array); string: list of (name, (offsets, data)).
+    """
+    int_like: list[tuple[str, np.ndarray]] = []
+    strings: list[tuple[str, tuple[np.ndarray, ...]]] = []
+    for c in table.column_names:
+        ch = table.column(c)
+        if isinstance(ch, pa.ChunkedArray):
+            ch = in_one_piece(ch)
+        if ch.null_count:
+            return None
+        t = ch.type
+        if pa.types.is_string(t) or pa.types.is_large_string(t):
+            sb = _hash_str_buffers(ch)
+            if sb is None:
+                return None
+            strings.append((c, sb))
+        else:
+            parts = _hash_key_int64(ch)
+            if parts is None:
+                return None
+            int_like.extend((c, p) for p in parts)
+    return int_like, strings
+
+
+def _combined_key_hash(
+    int_like: list[tuple[str, np.ndarray]],
+    strings: list[tuple[str, tuple[np.ndarray, ...]]],
+    n: int,
+    parallel: bool,
+    rows: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute the 128-bit combined row hash (acc, acc2) over the key sources,
+    parallelising the string hashing across row ranges when ``parallel``.
+
+    With ``rows`` (int64), the ``n`` hashes are of the strings at those rows
+    (read in place); the ``int_like`` arrays are then already the ``n``
+    values at those rows.
+    """
+    from pandas._libs.lazy_groupby import (
+        hash_int_col,
+        hash_string_col,
+        hash_string_col_rows,
+    )
+
+    acc = np.empty(n, dtype=np.uint64)
+    acc2 = np.empty(n, dtype=np.uint64)
+
+    def hash_range(lo: Any, hi: Any) -> None:
+        first = True
+        for _, iv in int_like:
+            hash_int_col(iv, acc, acc2, first, lo, hi)
+            first = False
+        for _, buffers in strings:
+            off, data = buffers[0], buffers[1]
+            # (a third buffer: this key's own rows, -1 for a blank)
+            at = buffers[2] if len(buffers) > 2 else rows
+            if at is None:
+                hash_string_col(off, data, acc, acc2, first, lo, hi)
+            else:
+                hash_string_col_rows(off, data, at, acc, acc2, first, lo, hi)
+            first = False
+
+    if parallel and n >= gates.PARALLEL_GROUPBY_MIN_ROWS:
+        nt = min(gates.PARALLEL_GROUPBY_BUCKETS, thread_count())
+        step = (n + nt - 1) // nt
+        spans = [(i * step, min(n, (i + 1) * step)) for i in range(nt) if i * step < n]
+        list(groupby_pool().map(lambda s: hash_range(s[0], s[1]), spans))
+    else:
+        hash_range(0, n)
+    return acc, acc2
+
+
+def _partition_by_key(
+    keys: np.ndarray, n_buckets: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """``partition_by_key`` (rows grouped by a hash bucket of their key, in
+    row order within a bucket), counted and scattered by row chunks side by
+    side for large inputs: each chunk's rows go to slots after the earlier
+    chunks' rows of the same bucket."""
+    from pandas._libs.lazy_groupby import (
+        partition_by_key,
+        partition_counts,
+        partition_scatter,
+    )
+
+    n = len(keys)
+    nt = thread_count()
+    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt <= 1 or n_buckets <= 1:
+        return partition_by_key(keys, n_buckets)
+    shift = 64 - (n_buckets.bit_length() - 1)
+    step = (n + nt - 1) // nt
+    spans = [(lo, min(n, lo + step)) for lo in range(0, n, step)]
+    counts = np.zeros((len(spans), n_buckets), dtype=np.int64)
+    list(
+        groupby_pool().map(
+            lambda c: partition_counts(keys, *spans[c], shift, counts[c]),
+            range(len(spans)),
+        )
+    )
+    off = np.zeros(n_buckets + 1, dtype=np.int64)
+    np.cumsum(counts.sum(axis=0), out=off[1:])
+    # chunk c's first slot in bucket b: the bucket's start plus the rows
+    # of b in the chunks before c
+    starts = off[:-1] + np.cumsum(counts, axis=0) - counts
+    perm = np.empty(n, dtype=np.int64)
+    list(
+        groupby_pool().map(
+            lambda c: partition_scatter(keys, *spans[c], shift, starts[c], perm),
+            range(len(spans)),
+        )
+    )
+    return perm, off
+
+
+def _factorize_from_classified(
+    int_like: list[tuple[str, np.ndarray]],
+    strings: list[tuple[str, tuple[np.ndarray, ...]]],
+    n: int,
+    rows: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Factorize a classified mixed key into dense int64 codes in parallel.
+
+    Returns (codes int64[n], reps int64[n_groups]). ``reps[c]`` is a row whose
+    key equals group ``c`` (to recover the real key values). Groups are exact
+    (128-bit key hash; see lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md).
+    With ``rows`` the ``n`` keys are those at ``rows`` (``_combined_key_hash``)
+    and ``reps`` are positions in ``rows``.
+    """
+    from pandas._libs.lazy_groupby import (
+        add_code_base,
+        bucket_factorize,
+    )
+
+    acc, acc2 = _combined_key_hash(int_like, strings, n, parallel=True, rows=rows)
+    # one bucket a thread for fewer rows: sixteen small buckets cost more in
+    # hand-offs and table set-up than they gain in balance (q31's 200K kept
+    # rows: 2.2 -> 1.2 ms)
+    nb = (
+        gates.PARALLEL_GROUPBY_BUCKETS
+        if n >= gates.BALANCED_BUCKETS_MIN_ROWS
+        # (a power of two: the bucket is the hash's top bits)
+        else 1
+        << (
+            max(1, min(gates.PARALLEL_GROUPBY_BUCKETS, thread_count())).bit_length() - 1
+        )
+    )
+    perm, off = _partition_by_key(np.ascontiguousarray(acc), nb)
+    codes = np.empty(n, dtype=np.int64)
+
+    def fac(b: Any) -> tuple[int, np.ndarray]:
+        return bucket_factorize(perm, int(off[b]), int(off[b + 1]), acc, acc2, codes)
+
+    parts = list(groupby_pool().map(fac, range(nb)))
+    # offset each bucket's local codes by its global base; concat reps in order
+    base = 0
+    reps_list = []
+    shifts = []
+    for b in range(nb):
+        ng, rep = parts[b]
+        if ng:
+            if base:
+                shifts.append((int(off[b]), int(off[b + 1]), base))
+            reps_list.append(rep)
+            base += ng
+    if shifts:
+        list(
+            groupby_pool().map(
+                lambda s: add_code_base(perm, s[0], s[1], codes, s[2]), shifts
+            )
+        )
+    reps = np.concatenate(reps_list) if reps_list else np.empty(0, dtype=np.int64)
+    return codes, reps
+
+
+def _string_hash_grouped_table(
+    table: pa.Table, group_cols: list[str], agg_specs: list[AggSpec]
+) -> pa.Table | None:
+    """Parallel string-key grouped aggregate: factorize keys -> codes, aggregate
+    on the codes via the Arrow kernel, attach real keys at the rep rows.
+
+    Returns the result ``pa.Table`` (same schema as the single group_by) or None
+    to fall back. Cardinality-gated on a cheap sample FIRST so low-card string
+    groups (e.g. q1) don't pay to touch the full key columns.
+    """
+    n = table.num_rows
+    if n == 0:
+        return None
+
+    # Cheap pre-check: any string key at all? (schema only, no data touched.)
+    schema = table.schema
+    if not any(
+        pa.types.is_string(schema.field(c).type)
+        or pa.types.is_large_string(schema.field(c).type)
+        for c in group_cols
+    ):
+        return None
+
+    sub = table.select(group_cols)
+
+    # Cardinality gate on a strided sample BEFORE combining the full columns
+    # (factorize only pays with many groups; the full combine_chunks on a wide
+    # 18M-row string key is exactly the q1 cost we must avoid when rejecting).
+    step = max(1, n // 8192)
+    idx = pa.array(np.arange(0, n, step, dtype=np.int64))
+    s_cls = _classify_group_keys(sub.take(idx))
+    if s_cls is None:
+        return None
+    s_int, s_str = s_cls
+    if not s_str:
+        return None
+    sacc, _ = _combined_key_hash(s_int, s_str, len(idx), parallel=False)
+    if len(np.unique(sacc)) / len(sacc) < gates.PARALLEL_GROUPBY_MIN_RATIO:
+        return None
+
+    # Gate passed: classify the full columns once and factorize.
+    cls = _classify_group_keys(sub)
+    if cls is None:
+        return None
+    int_like, strings = cls
+    if not strings:
+        return None
+    codes, reps = _factorize_from_classified(int_like, strings, n)
+
+    value_cols = list(dict.fromkeys(in_col for _, in_col, _ in agg_specs))
+    code_name = fresh_name(
+        "__lazy_grp_code__", {*value_cols, *(out for out, _, _ in agg_specs)}
+    )
+    cols = {code_name: pa.array(codes)}
+    for vc in value_cols:
+        cols[vc] = table.column(vc)
+    code_table = pa.table(cols)
+    agg = dispatch_kernel("group_by", "arrow", code_table, [code_name], agg_specs)
+
+    res_codes = selection_to_numpy(agg.column(code_name))
+    key_rows = pa.array(reps[res_codes])
+    out: ArrayDict = {}
+    for c in group_cols:
+        out[c] = table.column(c).take(key_rows)
+    for name in agg.column_names:
+        if name != code_name:
+            out[name] = agg.column(name)
+    return pa.table(out)
+
+
+def _dense_value_codes(v: np.ndarray) -> tuple[np.ndarray, int]:
+    """(int64 codes, -1 for missing; code space) for a NumPy column: offset
+    codes for a small-range int column, else ``pd.factorize``."""
+    if v.dtype.kind in "iu" and len(v) and v.dtype != np.dtype("uint64"):
+        vmin, vmax = int(v.min()), int(v.max())
+        if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
+            return v.astype(np.int64) - vmin, vmax - vmin + 1
+    import pandas as pd
+
+    codes, uniques = pd.factorize(v, sort=False)  # NaN/None/NaT -> -1
+    return codes.astype(np.int64, copy=False), len(uniques)
+
+
+_EARLY_EXIT_SORT_CHECK = frozenset(
+    np.dtype(t)
+    for t in (np.int64, np.int32, np.int16, np.int8, np.uint32, np.uint16, np.uint8)
+)
+
+
+def _is_sorted(arr: np.ndarray) -> bool:
+    """Whether a NumPy array is non-decreasing (one cheap pass). Ints stop
+    at the first step down (Cython), without a row-sized temporary."""
+    if arr.dtype.kind in "mM" and arr.ndim == 1 and arr.dtype.itemsize == 8:
+        # on the ticks (NaT the smallest: sorted only when it leads, which
+        # the callers check)
+        arr = arr.view(np.int64)
+    if arr.dtype in _EARLY_EXIT_SORT_CHECK and arr.ndim == 1:
+        from pandas._libs.lazy_groupby import nondecreasing
+
+        return bool(nondecreasing(arr))
+    return len(arr) > 1 and bool((arr[1:] >= arr[:-1]).all())
+
+
+def _stepped_tick_codes(
+    arr: np.ndarray, ordered: bool
+) -> tuple[np.ndarray, int] | None:
+    """Codes of a datetime / timedelta key whose values lie on a common
+    step (``dt.floor("min")``: minutes in microsecond ticks), addressed
+    directly as ``(ticks - least) // step`` with no hash table. None with a
+    NaT, no common step in a sample, or too wide a range."""
+    n = len(arr)
+    if n < 2 or arr.dtype.itemsize != 8:
+        return None
+    ticks = arr.view(np.int64)
+    least = int(ticks.min())
+    if least == np.iinfo(np.int64).min:
+        return None  # NaT
+    step = int(np.gcd.reduce(ticks[:256] - least))
+    if step <= 1:
+        return None
+    space = (int(ticks.max()) - least) // step + 1
+    if space > max(4 * n, 1 << 16):
+        return None
+    offsets = ticks - least
+    slots = offsets // step
+    if not np.array_equal(slots * step, offsets):
+        return None  # a value off the sample's step
+    if not ordered:
+        return slots, space
+    from pandas._libs.lazy_groupby import first_appearance_offset_codes
+
+    return first_appearance_offset_codes(slots, 0, space)
+
+
+def _run_codes(arr: np.ndarray) -> tuple[np.ndarray, int]:
+    """First-appearance codes of a sorted (clustered) array: first appearance
+    is ascending order, so a row's code is its run index. No scatter, argsort
+    or gather. Returns (codes, n_runs)."""
+    n = len(arr)
+    codes = np.empty(n, dtype=np.int64)
+    codes[0] = 0
+    np.not_equal(arr[1:], arr[:-1], out=codes[1:], casting="unsafe")
+    np.cumsum(codes, out=codes)
+    return codes, int(codes[-1]) + 1
+
+
+# A code space this small is remapped through a prefix scan and one gather
+# (below) instead of a row-sized scatter; up to this many present groups.
+_SMALL_SPACE = 1 << 16
+_SMALL_SPACE_MAX_GROUPS = 256
+
+
+def _small_space_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, int] | None:
+    """First-appearance codes for non-negative codes in a small space whose
+    values all appear early (low-cardinality keys such as TPC-H flags). The
+    distinct values and their first rows come from a short prefix; one gather
+    through a ``space``-sized table maps every row, and a row whose value the
+    prefix missed maps to -1, which sends the call back to the general path.
+    No ``n``-sized scatter, argsort, ``arange`` or bincount is built. Returns
+    (codes, n_present) or None."""
+    n = len(raw)
+    for m in (4096, 1 << 18):
+        prefix = raw[: min(m, n)]
+        values, first = np.unique(prefix, return_index=True)
+        k = len(values)
+        if k > _SMALL_SPACE_MAX_GROUPS:
+            return None
+        remap = np.full(space, -1, dtype=np.int64)
+        remap[values[np.argsort(first, kind="stable")]] = np.arange(k, dtype=np.int64)
+        codes = remap[raw]
+        if m >= n or not (codes < 0).any():
+            return codes, k
+    return None  # values keep appearing late: the scatter path is cheaper
+
+
+_DENSE_CODE_DTYPES = frozenset(
+    np.dtype(t) for t in (np.int64, np.uint32, np.uint16, np.uint8)
+)
+
+
+def _first_appearance_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, int]:
+    """Map dense codes ``raw`` (0..space-1, -1 missing) to first-appearance
+    order. Returns (codes, n_present). O(n) with a ``space``-sized table."""
+    n = len(raw)
+    if raw.dtype.kind == "u":
+        valid = None  # unsigned codes have no -1 (missing) entries
+        all_valid = True
+    else:
+        valid = raw >= 0
+        all_valid = bool(valid.all())
+    if all_valid and _is_sorted(raw):
+        return _run_codes(raw)
+    if all_valid and space <= _SMALL_SPACE:
+        res = _small_space_remap(raw, space)
+        if res is not None:
+            return res
+    if raw.dtype in _DENSE_CODE_DTYPES and raw.flags.c_contiguous:
+        # one pass, no sort: the kernel numbers codes as it first sees them
+        from pandas._libs.lazy_groupby import first_appearance_codes
+
+        return first_appearance_codes(raw, space)
+    rows = np.arange(n, dtype=np.int64)
+    first = np.full(space, n, dtype=np.int64)
+    vc = raw if all_valid else raw[valid]
+    vr = rows if all_valid else rows[valid]
+    first[vc[::-1]] = vr[::-1]  # last write wins -> smallest row
+    present = np.flatnonzero(first < n)
+    order = np.argsort(first[present], kind="stable")
+    remap = np.full(space, -1, dtype=np.int64)
+    remap[present[order]] = np.arange(len(present), dtype=np.int64)
+    if all_valid:
+        return remap[raw], len(present)
+    assert valid is not None
+    return np.where(valid, remap[np.where(valid, raw, 0)], -1), len(present)
+
+
+# Arrow buffers are immutable, so whether a chunk is all one-byte strings is
+# cached by its buffers (the entry holds them, so an address cannot be
+# reused while cached). Repeated queries on one frame skip the offsets scan.
+_BYTE_CODES_CACHE: dict[Any, Any] = {}
+_BYTE_CODES_CACHE_SIZE = 32
+
+
+def single_byte_string_codes(arr: PyArrowArray) -> np.ndarray | None:
+    """Codes for a null-free Arrow string key whose values are all one byte
+    (TPC-H flags): the data buffer is the code array, so no hashing is
+    needed. Returns raw uint8 codes, or None."""
+    chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+    parts = []
+    for ch in chunks:
+        if ch.null_count or len(ch) == 0:
+            return None
+        bufs = ch.buffers()
+        if len(bufs) < 3 or bufs[2] is None:
+            return None
+        key = (bufs[1].address, bufs[2].address, ch.offset, len(ch), str(ch.type))
+        hit = _BYTE_CODES_CACHE.get(key)
+        if hit is not None:
+            if hit[1] is None:
+                return None
+            parts.append(hit[1])
+            continue
+        part = _chunk_byte_codes(ch, bufs)
+        if len(_BYTE_CODES_CACHE) >= _BYTE_CODES_CACHE_SIZE:
+            _BYTE_CODES_CACHE.pop(next(iter(_BYTE_CODES_CACHE)))
+        _BYTE_CODES_CACHE[key] = (bufs, part)
+        if part is None:
+            return None
+        parts.append(part)
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+
+_PRESENT_BYTES: dict[Any, Any] = {}
+
+
+def present_bytes(codes: np.ndarray) -> np.ndarray:
+    """The distinct bytes of a uint8 code array, ascending. Remembered
+    for the arrays ``single_byte_string_codes`` caches (one pass over a
+    6M-row key is 1.5 ms)."""
+    from pandas._libs.lazy_fused_agg import byte_histogram
+
+    hit = _PRESENT_BYTES.get(id(codes))
+    if hit is not None and hit[0]() is codes:
+        return hit[1]
+    present = np.flatnonzero(byte_histogram(np.ascontiguousarray(codes))).astype(
+        np.uint8
+    )
+    if len(_PRESENT_BYTES) >= _BYTE_CODES_CACHE_SIZE:
+        _PRESENT_BYTES.pop(next(iter(_PRESENT_BYTES)))
+    _PRESENT_BYTES[id(codes)] = (weakref.ref(codes), present)
+    return present
+
+
+def _chunk_byte_codes(ch: pa.Array, bufs: list[Any]) -> np.ndarray | None:
+    """One chunk's uint8 codes if every value is exactly one byte, else None."""
+    off_dt = np.int64 if pa.types.is_large_string(ch.type) else np.int32
+    offsets = np.frombuffer(bufs[1], dtype=off_dt, count=ch.offset + len(ch) + 1)
+    offs = offsets[ch.offset : ch.offset + len(ch) + 1]
+    if not (np.diff(offs) == 1).all():
+        return None  # not every value is exactly one byte
+    start, stop = int(offs[0]), int(offs[-1])
+    return np.frombuffer(bufs[2], dtype=np.uint8)[start:stop]
+
+
+def _parallel_factorize_fits(keys: np.ndarray) -> bool:
+    """Whether ``_parallel_factorize`` takes ``keys`` and pays for them."""
+    return (
+        keys.dtype == np.int64
+        and keys.flags.c_contiguous
+        and len(keys) >= gates.PARALLEL_FACTORIZE_MIN_ROWS
+        and thread_count() > 1
+        and not on_engine_thread()
+    )
+
+
+def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
+    """First-appearance codes of contiguous int64 ``keys`` and the number
+    of distinct keys, with each thread hashing the keys of its own part
+    (``pd.factorize`` on one core: 14 of TPC-H q3's 100 ms at SF-10, for
+    305K joined rows).
+
+    Each part ranks its keys in its own order of first appearance and
+    reports the rows where they first appear; a key's code is the number
+    of first appearances before its own."""
+    from pandas._libs.lazy_groupby import (
+        factorize_part_i8,
+        merge_ranks,
+        remap_part_i8,
+    )
+
+    n = len(keys)
+    nt = thread_count()
+    codes = np.empty(n, dtype=np.int64)
+    pool = groupby_pool()
+    firsts = list(pool.map(lambda p: factorize_part_i8(keys, p, nt, codes), range(nt)))
+    # a part's ranks over all parts: merge the parts' first rows (each in
+    # increasing order) instead of a cumulative sum over every row
+    bounds = np.zeros(nt + 1, dtype=np.int64)
+    np.cumsum([len(f) for f in firsts], out=bounds[1:])
+    merged = np.concatenate(firsts).astype(np.int64, copy=False)
+    ranks = np.empty(len(merged), dtype=np.int64)
+    merge_ranks(merged, bounds, ranks)
+    list(
+        pool.map(
+            lambda p: remap_part_i8(
+                keys, p, nt, codes, ranks[bounds[p] : bounds[p + 1]]
+            ),
+            range(nt),
+        )
+    )
+    return codes, len(merged)
+
+
+# Arrow's dictionary encode is one thread; long text keys (URLs, titles) are
+# coded faster by hashing row ranges in parallel. Short keys are not.
+_HASHED_STRING_KEY_MIN_BYTES = 24
+
+
+def _hashed_string_key_codes(
+    arr: pa.Array | pa.ChunkedArray, ordered: bool
+) -> tuple[np.ndarray, int] | None:
+    """Codes of a long, null-free text key from the parallel hash factorize;
+    None when the key is small, short, has nulls or threads are not free."""
+    n = len(arr)
+    if (
+        n < gates.PARALLEL_FACTORIZE_MIN_ROWS
+        or arr.null_count
+        or thread_count() <= 1
+        or on_engine_thread()
+        or arr.nbytes < _HASHED_STRING_KEY_MIN_BYTES * n
+    ):
+        return None
+    if isinstance(arr, pa.ChunkedArray):
+        arr = in_one_piece(arr)
+    buffers = _hash_str_buffers(arr)
+    if buffers is None:
+        return None
+    codes, reps = _factorize_from_classified([], [("key", buffers)], n)
+    if ordered:
+        return _first_appearance_remap(codes, len(reps))
+    return codes, len(reps)
+
+
+# Arrow's dictionary encode is one thread (~16 ns a short string). A text
+# key of few distinct values is encoded by row slices in parallel past this
+# many rows, the slices' small dictionaries merged after; a sample of the
+# first rows tells few from many (for many, the merge costs more than it
+# saves)
+_SLICED_ENCODE_MIN_ROWS = 300_000
+_SLICED_ENCODE_SAMPLE = 4096
+_SLICED_ENCODE_MAX_SAMPLED = 512
+
+
+def _sliced_dictionary_codes(
+    arr: pa.Array | pa.ChunkedArray,
+) -> tuple[np.ndarray, int] | None:
+    """First-appearance codes (-1 for null) of a text key with few distinct
+    values, from a dictionary encode of each row slice on the pool; None
+    when the key is short, looks to have many values or threads are busy.
+
+    The slices' dictionaries are each in first-appearance order, so
+    encoding them one after another numbers the values in first-appearance
+    order over all rows."""
+    n = len(arr)
+    if n < _SLICED_ENCODE_MIN_ROWS or thread_count() <= 1 or on_engine_thread():
+        return None
+    sample = pc.dictionary_encode(arr.slice(0, _SLICED_ENCODE_SAMPLE))
+    sampled = sum(len(c.dictionary) for c in _chunks_of(sample))
+    if sampled > _SLICED_ENCODE_MAX_SAMPLED:
+        return None
+    if isinstance(arr, pa.ChunkedArray):
+        arr = in_one_piece(arr)
+    pool = groupby_pool()
+    step = -(-n // pool._max_workers)
+
+    def encode(lo: int) -> pa.DictionaryArray:
+        return pc.dictionary_encode(arr.slice(lo, step))
+
+    parts = list(pool.map(encode, range(0, n, step)))
+    merged = pc.dictionary_encode(pa.concat_arrays([p.dictionary for p in parts]))
+    to_global = selection_to_numpy(merged.indices).astype(np.int64)
+    codes = np.empty(n, dtype=np.int64)
+    at = start = 0
+    for part in parts:
+        k = len(part.dictionary)
+        lookup = np.empty(k + 1, dtype=np.int64)
+        lookup[:k] = to_global[at : at + k]
+        lookup[k] = -1  # a null index, filled as -1 below
+        indices = part.indices
+        if indices.null_count:
+            indices = indices.fill_null(-1)
+        rows = selection_to_numpy(indices)
+        np.take(lookup, rows, out=codes[start : start + len(rows)])
+        at += k
+        start += len(rows)
+    return codes, len(merged.dictionary)
+
+
+def _chunks_of(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
+    return list(arr.chunks) if isinstance(arr, pa.ChunkedArray) else [arr]
+
+
+def _hashed_key_tuple_codes(
+    keys: list[ArrayLike], n: int
+) -> tuple[np.ndarray, int] | None:
+    """First-appearance group ids of several keys from ONE parallel hash
+    factorize of the key tuple, in place of coding each key and combining
+    the codes (one hash table a key, then one more for the tuple).
+
+    Taken when a key is wide (an int range too large to address directly, or
+    text longer than a byte), where the per-key codes each cost a hash table.
+    None when the keys are few, small, hold nulls or are of another kind."""
+    if (
+        len(keys) < 2
+        or n < gates.PARALLEL_FACTORIZE_MIN_ROWS
+        or thread_count() <= 1
+        or on_engine_thread()
+    ):
+        return None
+    int_like: list[tuple[str, np.ndarray]] = []
+    strings: list[tuple[str, tuple[np.ndarray, ...]]] = []
+    wide = False
+    for i, key in enumerate(keys):
+        name = str(i)
+        if isinstance(key, np.ndarray):
+            if key.dtype.kind not in "iu" or key.dtype == np.dtype("uint64"):
+                return None
+            if not wide:
+                wide = int(key.max()) - int(key.min()) + 1 > max(4 * n, 1 << 16)
+            int_like.append((name, np.ascontiguousarray(key, dtype=np.int64)))
+            continue
+        if not isinstance(key, (pa.Array, pa.ChunkedArray)):
+            return None
+        if not (pa.types.is_string(key.type) or pa.types.is_large_string(key.type)):
+            return None
+        if key.null_count:
+            return None
+        if isinstance(key, pa.ChunkedArray):
+            key = in_one_piece(key)
+        buffers = _hash_str_buffers(key)
+        if buffers is None:
+            return None
+        wide = wide or len(buffers[1]) > n
+        strings.append((name, buffers))
+    if not wide:
+        return None
+    codes, reps = _factorize_from_classified(int_like, strings, n)
+    return _first_appearance_remap(codes, len(reps))
+
+
+# The kept share of rows below which ``_selected_text_key_codes`` leaves the
+# kept rows to be gathered (q39 keeps 2%: 17 ms in place).
+_IN_PLACE_MIN_FRACTION = 0.125
+
+
+def _mostly_selected(selection: np.ndarray) -> bool:
+    """Whether a deferred filter kept at least the share of rows the fused
+    pipeline hands on as a mask (``DEFER_SELECTION_MIN_FRACTION``)."""
+    from pandas.lazy.physical.fused import DEFER_SELECTION_MIN_FRACTION
+
+    return bool(
+        np.count_nonzero(selection) >= DEFER_SELECTION_MIN_FRACTION * len(selection)
+    )
+
+
+def _selected_text_key_codes(
+    keys: list[ArrayLike], selection: np.ndarray
+) -> tuple[np.ndarray, int, np.ndarray] | None:
+    """Group ids of the rows a deferred filter kept, for keys holding long
+    text: the kept strings are hashed where they lie (with the int keys
+    at those rows) and factorized, never gathered into new columns (q37:
+    600K URLs, a 54 MB copy). Returns (gid over every row, -1 where
+    dropped, in order of first appearance; the number of groups; each
+    group's first row), or None when the keys do not fit."""
+    n = len(selection)
+    if (
+        selection.dtype != bool
+        or n < gates.PARALLEL_FACTORIZE_MIN_ROWS
+        or thread_count() <= 1
+        or on_engine_thread()
+    ):
+        return None
+    texts: list[pa.Array] = []
+    blanked: dict[int, BlankedText] = {}  # by position in ``texts``
+    ints: list[np.ndarray] = []
+    for key in keys:
+        if isinstance(key, BlankedText):
+            if key.source.null_count or len(key) != n:
+                return None
+            blanked[len(texts)] = key
+            texts.append(key.source)
+            continue
+        if isinstance(key, np.ndarray):
+            if key.dtype.kind not in "iu" or key.dtype == np.dtype("uint64"):
+                return None
+            ints.append(key)
+            continue
+        if not isinstance(key, (pa.Array, pa.ChunkedArray)):
+            return None
+        if not (pa.types.is_string(key.type) or pa.types.is_large_string(key.type)):
+            return None
+        if key.null_count:
+            return None
+        texts.append(in_one_piece(key) if isinstance(key, pa.ChunkedArray) else key)
+    if not texts or sum(t.nbytes for t in texts) < _HASHED_STRING_KEY_MIN_BYTES * n:
+        return None
+    m = int(np.count_nonzero(selection))
+    if m < n * _IN_PLACE_MIN_FRACTION and not blanked:
+        # few rows kept: gathering them costs less than the row-sized
+        # arrays this path writes
+        return None
+    rows = np.flatnonzero(selection).astype(np.int64, copy=False)
+    strings: list[tuple[str, tuple[np.ndarray, ...]]] = []
+    for i, text in enumerate(texts):
+        found = _hash_str_buffers(text)
+        if found is None:
+            return None
+        buffers: tuple[np.ndarray, ...] = found
+        if i in blanked:
+            # the text's own rows, a blank hashed as the empty string
+            own = blanked[i].source_rows(rows).astype(np.int64, copy=False)
+            buffers = (*found, own)
+        strings.append((f"s{i}", buffers))
+    int_like = [
+        (f"i{i}", np.take(key, rows).astype(np.int64, copy=False))
+        for i, key in enumerate(ints)
+    ]
+    codes, reps = _factorize_from_classified(int_like, strings, m, rows=rows)
+    codes, n_groups = _first_appearance_remap(codes, len(reps))
+    first = _first_rows_of_ordered_codes(codes, codes >= 0, True, n_groups)
+    gid = np.full(n, -1, dtype=np.int64)
+    gid[rows] = codes
+    return gid, n_groups, rows[first]
+
+
+def _dictionary_key_codes(
+    arr: PyArrowArray, ordered: bool
+) -> tuple[np.ndarray, int] | None:
+    """Key codes of a dictionary (categorical) column: its indices into the
+    unified dictionary, -1 for a null. Only the categories present become
+    groups, as eager's ``observed=True``. None for a dictionary of floats
+    (NaN) or one holding a null."""
+    chunked = arr if isinstance(arr, pa.ChunkedArray) else pa.chunked_array([arr])
+    if chunked.num_chunks == 0:
+        return None
+    combined = chunked.unify_dictionaries().combine_chunks()
+    dictionary = combined.dictionary
+    if dictionary.null_count or pa.types.is_floating(dictionary.type):
+        return None
+    raw = selection_to_numpy(combined.indices.fill_null(-1)).astype(
+        np.int64, copy=False
+    )
+    space = len(dictionary)
+    if ordered:
+        return _first_appearance_remap(raw, space)
+    return raw, space
+
+
+def _first_appearance_key_codes(
+    arr: ArrayLike, ordered: bool = True
+) -> tuple[np.ndarray, int] | None:
+    """(int64 codes with -1 for a null key, code space), computed in the key's
+    storage; None when the key is not supported.
+
+    With ``ordered`` the codes are in first-appearance order and the space is
+    the number of distinct keys. Without it they are any dense codes in
+    ``0..space-1`` (cheaper: one of several keys only needs that, since
+    ``_combine_key_codes`` orders the combined key)."""
+    if isinstance(arr, np.ndarray):
+        if arr.dtype.kind not in "iubfOUSMm":
+            return None
+        if arr.dtype.kind in "iuM" and _is_sorted(arr):
+            # sorted keys (NaT sorts first in datetime64, so a NaT-free
+            # sorted column is checked by its first value)
+            if arr.dtype.kind != "M" or not np.isnat(arr[0]):
+                return _run_codes(arr)
+        if arr.dtype.kind in "iu" and len(arr) and arr.dtype != np.dtype("uint64"):
+            kmin, kmax = int(arr.min()), int(arr.max())
+            space = kmax - kmin + 1
+            if space <= max(4 * len(arr), 1 << 16):
+                # bounded int key: direct-addressed, no hashing
+                if (
+                    ordered
+                    and space > _SMALL_SPACE
+                    and arr.dtype in _EARLY_EXIT_SORT_CHECK
+                    and arr.flags.c_contiguous
+                ):
+                    # one pass, no shifted int64 copy of the keys
+                    from pandas._libs.lazy_groupby import (
+                        first_appearance_offset_codes,
+                    )
+
+                    return first_appearance_offset_codes(arr, kmin, space)
+                raw = arr.astype(np.int64) - kmin
+                return _first_appearance_remap(raw, space) if ordered else (raw, space)
+        if arr.dtype.kind in "mM":
+            stepped = _stepped_tick_codes(arr, ordered)
+            if stepped is not None:
+                return stepped
+        if arr.dtype.kind in "iu" and arr.dtype != np.dtype("uint64"):
+            wide = np.ascontiguousarray(arr, dtype=np.int64)
+            if _parallel_factorize_fits(wide):
+                return _parallel_factorize(wide)
+        import pandas as pd
+
+        codes, uniques = pd.factorize(arr, sort=False)  # NaN/None/NaT -> -1
+        return codes.astype(np.int64, copy=False), len(uniques)
+    if not isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        return None
+    t = arr.type
+    if pa.types.is_dictionary(t):
+        return _dictionary_key_codes(arr, ordered)
+    # Arrow float NaN is a value, not missing, unlike pandas' NaN grouping
+    if pa.types.is_floating(t) or pa.types.is_null(t):
+        return None
+    if pa.types.is_string(t) or pa.types.is_large_string(t):
+        flags = single_byte_string_codes(arr)
+        if flags is not None:
+            return _first_appearance_remap(flags, 256) if ordered else (flags, 256)
+        hashed = _hashed_string_key_codes(arr, ordered)
+        if hashed is not None:
+            return hashed
+        sliced = _sliced_dictionary_codes(arr)
+        if sliced is not None:
+            return sliced
+    encoded = pc.dictionary_encode(arr)  # nulls -> null indices
+    chunks = encoded.chunks if isinstance(encoded, pa.ChunkedArray) else [encoded]
+    if not chunks:
+        return np.empty(0, dtype=np.int64), 0
+    # chunk dictionaries extend one memo table: indices are global codes
+    codes = np.concatenate(
+        [selection_to_numpy(c.indices.fill_null(-1)) for c in chunks]
+    ).astype(np.int64, copy=False)
+    return codes, len(chunks[-1].dictionary)
+
+
+def _combine_key_codes(
+    code_list: list[np.ndarray], n_list: list[int], n: int
+) -> tuple[np.ndarray, int] | None:
+    """Group ids in first-appearance order of the key tuple (-1: any null key),
+    and the number of groups; None when the key space cannot be combined."""
+    if len(code_list) == 1:
+        return code_list[0].astype(np.int64, copy=False), n_list[0]
+    import pandas as pd
+
+    space = 1
+    for k in n_list:
+        space *= max(k, 1)
+    if space <= _SMALL_SPACE and all(c.dtype.kind == "u" for c in code_list):
+        # null-free small codes (single-byte string keys): build the composite
+        # in uint32 rather than int64 and skip the null bookkeeping
+        small: np.ndarray = code_list[0].astype(
+            np.uint16 if space <= 1 << 16 else np.uint32
+        )
+        for codes, k in zip(code_list[1:], n_list[1:], strict=True):
+            small *= max(k, 1)
+            small += codes
+        return _first_appearance_remap(small, space)
+
+    comp: Any = None
+    null = None
+    space = 1
+    for codes, k in zip(code_list, n_list, strict=True):
+        k = max(k, 1)
+        # one reduction to skip the null bookkeeping for null-free keys
+        if n and codes.min() < 0:
+            neg = codes < 0
+            null = neg if null is None else null | neg
+            codes = np.where(neg, 0, codes)
+        if comp is None:
+            comp = codes.astype(np.int64, copy=True)
+            space = k
+            continue
+        if space * k > 2**62:
+            # compress the keys combined so far to their observed tuples
+            # (as pandas' get_group_index does) so many keys fit int64
+            sub, uniques = pd.factorize(comp, sort=False)
+            comp, space = sub.astype(np.int64, copy=False), max(len(uniques), 1)
+            if space * k > 2**62:
+                return None
+        comp *= k
+        comp += codes
+        space *= k
+    if null is None:
+        null = np.zeros(n, dtype=bool)
+    elif null.any():
+        comp[null] = -1
+    if space <= max(4 * n, 1 << 16):
+        # direct-addressed: rank composite values by first row, O(n)
+        return _first_appearance_remap(comp, space)
+    # large key space: hash the composite of the rows with no null key
+    if not null.any():
+        if _parallel_factorize_fits(comp):
+            return _parallel_factorize(comp)
+        gid, uniques = pd.factorize(comp, sort=False)
+        return gid.astype(np.int64, copy=False), len(uniques)
+    gid = np.full(n, -1, dtype=np.int64)
+    sub, uniques = pd.factorize(comp[~null], sort=False)
+    gid[~null] = sub
+    return gid, len(uniques)
+
+
+def _first_rows_of_ordered_codes(
+    gid: np.ndarray, valid: np.ndarray, all_valid: bool, n_groups: int
+) -> np.ndarray:
+    """Each group's first row, for codes in order of first appearance (-1
+    for a dropped row): a scan that stops once every group has shown up
+    (Cython), else a reversed scatter over every row."""
+    from pandas._libs.lazy_groupby import first_rows_in_order
+
+    reps = np.empty(n_groups, dtype=np.int64)
+    if (
+        gid.dtype == np.int64
+        and gid.flags.c_contiguous
+        and first_rows_in_order(gid, reps) == n_groups
+    ):
+        return reps
+    n = len(gid)
+    rows = np.arange(n, dtype=np.int64)
+    reps = np.full(n_groups, n, dtype=np.int64)
+    g_valid = gid if all_valid else gid[valid]
+    r_valid = rows if all_valid else rows[valid]
+    reps[g_valid[::-1]] = r_valid[::-1]  # first row of each group
+    return reps

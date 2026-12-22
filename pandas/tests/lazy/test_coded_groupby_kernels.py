@@ -12,6 +12,9 @@ import pandas._testing as tm
 from pandas._libs import lazy_groupby as lg
 from pandas.lazy import col
 from pandas.lazy.physical import groupby as G
+from pandas.lazy.physical import groupby_coded as G_coded
+from pandas.lazy.physical import groupby_gates as G_gates
+from pandas.lazy.physical import groupby_keys as G_keys
 
 INT_DTYPES = ["int64", "int32", "int16", "int8", "uint32", "uint16", "uint8"]
 
@@ -26,7 +29,7 @@ def test_nondecreasing(dtype):
     b = a.copy()
     b[-1] = 0
     assert lg.nondecreasing(b) == bool((b[1:] >= b[:-1]).all())
-    assert G._is_sorted(a[::2])  # strided
+    assert G_keys._is_sorted(a[::2])  # strided
 
 
 @pytest.mark.parametrize("dtype", INT_DTYPES)
@@ -45,7 +48,7 @@ def test_first_appearance_offset_codes(dtype):
 def test_key_codes_take_offset_path():
     rng = np.random.default_rng(2)
     keys = rng.integers(0, 200_000, 300_000).astype(np.int32)
-    codes, n = G._first_appearance_key_codes(keys, True)
+    codes, n = G_keys._first_appearance_key_codes(keys, True)
     expected, uniques = pd.factorize(keys, sort=False)
     tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
     assert n == len(uniques)
@@ -65,7 +68,7 @@ def test_first_rows_in_order():
 def test_first_rows_of_ordered_codes_falls_back():
     gid = np.array([1, 0, 1, -1, 2], dtype=np.int64)  # not in first order
     valid = gid >= 0
-    reps = G._first_rows_of_ordered_codes(gid, valid, False, 3)
+    reps = G_keys._first_rows_of_ordered_codes(gid, valid, False, 3)
     tm.assert_numpy_array_equal(reps, np.array([1, 0, 4]))
 
 
@@ -105,7 +108,7 @@ def test_parallel_factorize_tables_grow(n_distinct):
     pool = rng.integers(-(2**62), 2**62, n_distinct)
     keys = pool[rng.integers(0, n_distinct, 400_000)]
     with pd.option_context("compute.lazy.threads", 4):
-        codes, n = G._parallel_factorize(keys)
+        codes, n = G_keys._parallel_factorize(keys)
     expected, uniques = pd.factorize(keys, sort=False)
     tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
     assert n == len(uniques)
@@ -287,14 +290,14 @@ def test_sparse_selection_only_for_plain_columns_and_text_keys(monkeypatch):
     # the kept strings are hashed in place only for a text key reached
     # through plain columns; a computed column keeps the gathering path
     seen = []
-    real = G._selected_text_key_codes
+    real = G_keys._selected_text_key_codes
 
     def spy(keys, selection):
         found = real(keys, selection)
         seen.append(found is not None)
         return found
 
-    monkeypatch.setattr(G, "_selected_text_key_codes", spy)
+    monkeypatch.setattr(G_coded, "_selected_text_key_codes", spy)
     df = _text_frame(600_000, 10)
     lf = df.lazy().filter(col("c") < 2)
     cases = {
@@ -320,14 +323,14 @@ def test_sparse_filter_short_text_or_few_rows_gathers(monkeypatch, words, cut):
     # short text, or few rows kept: the coded group-by declines the mask
     # and the kept rows are gathered (q12's SearchPhrase, q39's 2%)
     seen = []
-    real = G._selected_text_key_codes
+    real = G_keys._selected_text_key_codes
 
     def spy(keys, selection):
         found = real(keys, selection)
         seen.append(found is not None)
         return found
 
-    monkeypatch.setattr(G, "_selected_text_key_codes", spy)
+    monkeypatch.setattr(G_coded, "_selected_text_key_codes", spy)
     rng = np.random.default_rng(11)
     n = 600_000
     vocab = (
@@ -377,7 +380,7 @@ def test_all_arrow_text_key_group_by_on_codes(monkeypatch, dtype, filtered, aggs
     # an all-Arrow group-by on a text key goes through the coded group-by
     # (ClickBench q29 as captured: acero's hash group-by took 240 ms), with
     # the same answer as the default evaluator
-    monkeypatch.setattr(G, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+    monkeypatch.setattr(G_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
     coded = []
     original = G._coded_grouped_arrays
 

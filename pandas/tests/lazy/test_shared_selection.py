@@ -19,6 +19,7 @@ from pandas.lazy.physical import (
 from pandas.lazy.physical import (
     groupby as gb,
 )
+from pandas.lazy.physical import groupby_gates as gb_gates
 from pandas.lazy.physical.join import SelectedArrays
 
 OPS = {
@@ -41,8 +42,8 @@ def small(monkeypatch):
     """The large-input paths on test-sized data."""
     monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
     monkeypatch.setattr(range_mask, "_COMPARE_ROWS_MIN_ROWS", 0)
-    monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
-    monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_RATIO", 0.0)
+    monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
+    monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_RATIO", 0.0)
 
 
 def _compare(a, b, op):

@@ -25,6 +25,9 @@ from pandas.lazy.ir import (
 from pandas.lazy.physical import (
     groupby as gb,
 )
+from pandas.lazy.physical import groupby_gates as gb_gates
+from pandas.lazy.physical import groupby_keys as gb_keys
+from pandas.lazy.physical import groupby_reduce as gb_reduce
 from pandas.lazy.physical import (
     join as pj,
 )
@@ -119,8 +122,8 @@ class TestGroupedNunique:
         gid = rng.integers(0, n_groups, n).astype(np.int64)
         vals = rng.integers(-1, k, n).astype(np.int64)  # -1: a missing value
         valid = np.ones(n, dtype=bool) if seed % 2 else rng.random(n) < 0.8
-        monkeypatch.setattr(gb, "_PARALLEL_NUNIQUE_MIN_ROWS", 0)
-        got = gb._grouped_nunique(gid, valid, vals, k, n_groups)
+        monkeypatch.setattr(gb_reduce, "_PARALLEL_NUNIQUE_MIN_ROWS", 0)
+        got = gb_reduce._grouped_nunique(gid, valid, vals, k, n_groups)
         frame = pd.DataFrame({"g": gid, "v": vals})[valid & (vals >= 0)]
         want = (
             frame.groupby("g")["v"]
@@ -142,7 +145,7 @@ class TestGroupedNunique:
             tm.assert_numpy_array_equal(out, whole)
 
     def test_query(self, rng, monkeypatch):
-        monkeypatch.setattr(gb, "_PARALLEL_NUNIQUE_MIN_ROWS", 0)
+        monkeypatch.setattr(gb_reduce, "_PARALLEL_NUNIQUE_MIN_ROWS", 0)
         df = pd.DataFrame(
             {"g": rng.integers(0, 40, 3000), "v": rng.integers(0, 25, 3000)}
         )
@@ -166,7 +169,7 @@ class TestParallelFactorize:
         span = int(rng.integers(1, 3000))
         scale = int(rng.choice([1, 523, 2**40 + 7]))
         keys = (rng.integers(-span, span, n) * scale).astype(np.int64)
-        codes, n_keys = gb._parallel_factorize(keys)
+        codes, n_keys = gb_keys._parallel_factorize(keys)
         want, uniques = pd.factorize(keys)
         tm.assert_numpy_array_equal(codes, want.astype(np.int64))
         assert n_keys == len(uniques)
@@ -174,13 +177,13 @@ class TestParallelFactorize:
     def test_extreme_keys(self):
         info = np.iinfo(np.int64)
         keys = np.array([info.max, info.min, 0, -1, info.max, -1], dtype=np.int64)
-        codes, n_keys = gb._parallel_factorize(keys)
+        codes, n_keys = gb_keys._parallel_factorize(keys)
         assert codes.tolist() == [0, 1, 2, 3, 0, 3] and n_keys == 4
 
     def test_used_for_wide_int_keys(self, rng, monkeypatch):
-        monkeypatch.setattr(gb, "_PARALLEL_FACTORIZE_MIN_ROWS", 0)
+        monkeypatch.setattr(gb_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 0)
         keys = rng.integers(0, 500, 4000) * 10**9  # too wide to address
-        codes, n_keys = gb._first_appearance_key_codes(keys)
+        codes, n_keys = gb_keys._first_appearance_key_codes(keys)
         want, uniques = pd.factorize(keys)
         tm.assert_numpy_array_equal(codes, want.astype(np.int64))
         assert n_keys == len(uniques)
@@ -411,7 +414,7 @@ class TestGroupsKeptByDistinctCount:
     @pytest.mark.parametrize("seed", range(8))
     def test_pieces_match_aggregate_then_filter(self, seed, monkeypatch):
         rng = np.random.default_rng(seed)
-        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         n = int(rng.integers(50, 4000))
         key = np.sort(rng.integers(0, max(2, n // 4), n)).astype(np.int64)
         vals = rng.integers(0, 6, n).astype(np.int64)
@@ -430,7 +433,7 @@ class TestGroupsKeptByDistinctCount:
         tm.assert_numpy_array_equal(only_keys, keys)
 
     def test_pieces_decline(self, rng, monkeypatch):
-        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         key = np.sort(rng.integers(0, 50, 400)).astype(np.int64)
         vals = rng.integers(0, 5, 400).astype(np.int64)
         having = gb._sorted_key_having
@@ -492,7 +495,7 @@ class TestGroupsKeptByDistinctCount:
         from pandas.lazy.physical import planner
 
         monkeypatch.setattr(planner, "_GROUP_FILTERS", pushed)
-        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         c = pd.lazy.col
         line, supplier = self._frames(rng, sorted_key)
         test = {
@@ -536,7 +539,7 @@ class TestGroupsKeptByDistinctCount:
     @pytest.mark.parametrize("dtype", ["int32", "float64", "string[pyarrow]"])
     def test_other_value_types_filter_the_result(self, rng, monkeypatch, dtype):
         # not the one-pass kernel's shape: the aggregate filters its result
-        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         c = pd.lazy.col
         line, _ = self._frames(rng)
         line["supp"] = line["supp"].astype("int64").astype(dtype)
@@ -555,7 +558,7 @@ class TestGroupsKeptByDistinctCount:
         )
 
     def test_keeps_nothing(self, rng, monkeypatch):
-        monkeypatch.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+        monkeypatch.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         c = pd.lazy.col
         line, _ = self._frames(rng)
         got = (

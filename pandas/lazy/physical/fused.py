@@ -44,6 +44,8 @@ from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
+)
+from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
 from pandas.lazy.optimize.utils import collect_columns, get_referenced_columns
@@ -54,7 +56,7 @@ from pandas.lazy.physical.base import (
     PrecomputedInput,
     take_finished,
 )
-from pandas.lazy.physical.groupby import (
+from pandas.lazy.physical.groupby_keys import (
     groupby_pool,
     present_bytes,
     single_byte_string_codes,

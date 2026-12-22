@@ -16,9 +16,8 @@ from pandas.lazy.backends.numpy.core import (
     numpy_min,
     numpy_select_k,
 )
-from pandas.lazy.physical import (
-    groupby as physical_groupby,
-)
+from pandas.lazy.physical import groupby_gates as physical_groupby_gates
+from pandas.lazy.physical import groupby_reduce as physical_groupby_reduce
 from pandas.lazy.physical import (
     sort_limit,
 )
@@ -253,11 +252,13 @@ def test_scattered_ids_of_a_large_source_are_not_checked(monkeypatch):
     # grouping by every key: the guard says "not known"
     ids = np.random.default_rng(0).permutation(np.arange(2000, dtype=np.int64)) * 2**40
     frame = pd.DataFrame({"id": ids})
-    assert physical_groupby._source_key_unique(frame, "id") is True
-    monkeypatch.setattr(physical_groupby, "_PARALLEL_FACTORIZE_MIN_ROWS", 1000)
-    assert physical_groupby._source_key_unique(frame, "id") is False
+    assert physical_groupby_reduce._source_key_unique(frame, "id") is True
+    monkeypatch.setattr(physical_groupby_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 1000)
+    assert physical_groupby_reduce._source_key_unique(frame, "id") is False
     # the cheap proofs still hold at any size
-    assert physical_groupby._source_key_unique(pd.DataFrame({"id": np.sort(ids)}), "id")
-    assert physical_groupby._source_key_unique(
+    assert physical_groupby_reduce._source_key_unique(
+        pd.DataFrame({"id": np.sort(ids)}), "id"
+    )
+    assert physical_groupby_reduce._source_key_unique(
         pd.DataFrame({"id": np.random.default_rng(1).permutation(2000)}), "id"
     )

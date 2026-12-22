@@ -141,17 +141,20 @@ def _low_gates(mp):
     import pandas.lazy.physical.join as pjoin
     from pandas.lazy.backends.arrow import codes
     from pandas.lazy.physical import fused
+    from pandas.lazy.physical import groupby_gates as gb_gates
+    from pandas.lazy.physical import groupby_keys as gb_keys
+    from pandas.lazy.physical import groupby_reduce as gb_reduce
 
     mp.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
     mp.setattr(fused, "_CONJUNCT_GATHER_BELOW", 0.5)
     mp.setattr(fused, "_CONJUNCT_GATHER_COLUMNS_BELOW", 0.5)
     mp.setattr(codes, "_MIN_ROWS", 0)
     mp.setattr(codes, "_ENCODE_AT_TEST", 1)
-    mp.setattr(gb, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
-    mp.setattr(gb, "_PARALLEL_GROUPBY_MIN_RATIO", 0.0)
-    mp.setattr(gb, "_GLOBAL_AGGREGATES_PARALLEL_ROWS", 0)
+    mp.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
+    mp.setattr(gb_gates, "PARALLEL_GROUPBY_MIN_RATIO", 0.0)
+    mp.setattr(gb_gates, "GLOBAL_AGGREGATES_PARALLEL_ROWS", 0)
     mp.setattr(gb, "_TEXT_DISTINCT_MIN_ROWS", 0)
-    mp.setattr(gb, "_BALANCED_BUCKETS_MIN_ROWS", 0)
+    mp.setattr(gb_gates, "BALANCED_BUCKETS_MIN_ROWS", 0)
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)
     mp.setattr(pjoin, "PARALLEL_TAKE_MIN_ROWS", 0)
     mp.setattr(ncore, "PARALLEL_SORT_MIN_ROWS", 0)
@@ -167,7 +170,7 @@ def _low_gates(mp):
     mp.setattr(jointree, "_HASH_REGION_SLOTS", 16)
     mp.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
     mp.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
-    mp.setattr(gb, "_DENSE_COUNT_KERNEL_MAX_ROWS", 0)
+    mp.setattr(gb_reduce, "_DENSE_COUNT_KERNEL_MAX_ROWS", 0)
     from pandas.lazy.physical import late
 
     mp.setattr(late, "_LATE_MIN_ROWS", 0)
@@ -183,14 +186,9 @@ def _low_gates(mp):
     from pandas.lazy.physical import sort_limit
 
     for mod, names in (
-        (
-            gb,
-            (
-                "_PARALLEL_NUNIQUE_MIN_ROWS",
-                "_PARALLEL_FACTORIZE_MIN_ROWS",
-                "_SLICED_ENCODE_MIN_ROWS",
-            ),
-        ),
+        (gb_reduce, ("_PARALLEL_NUNIQUE_MIN_ROWS",)),
+        (gb_gates, ("PARALLEL_FACTORIZE_MIN_ROWS",)),
+        (gb_keys, ("_SLICED_ENCODE_MIN_ROWS",)),
         (
             jointree,
             (

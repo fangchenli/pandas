@@ -531,7 +531,7 @@ class TestGroupedKernel:
 
 def test_byte_histogram_and_present_bytes():
     from pandas._libs.lazy_fused_agg import byte_histogram
-    from pandas.lazy.physical.groupby import present_bytes
+    from pandas.lazy.physical.groupby_keys import present_bytes
 
     rng = np.random.default_rng(8)
     for n in (0, 1, 3, 4, 5, 10_007):
@@ -552,7 +552,7 @@ def test_byte_histogram_and_present_bytes():
 def test_dense_count_order_chunks_is_the_single_pass(n, span, selected, threads):
     import pandas as pd
     from pandas._libs.lazy_groupby import dense_count_order
-    from pandas.lazy.physical import groupby as gb
+    from pandas.lazy.physical import groupby_reduce as gb_reduce
 
     rng = np.random.default_rng(n + span)
     keys = rng.integers(7, 7 + span, n)
@@ -561,7 +561,7 @@ def test_dense_count_order_chunks_is_the_single_pass(n, span, selected, threads)
     slots = np.empty(span, dtype=np.int64)
     m = dense_count_order(keys, 7, sel8, counts, slots)
     with pd.option_context("compute.lazy.threads", threads):
-        got_counts, got_slots = gb._dense_count_order_chunks(keys, 7, span, sel8)
+        got_counts, got_slots = gb_reduce._dense_count_order_chunks(keys, 7, span, sel8)
     tm.assert_numpy_array_equal(got_counts, counts)
     tm.assert_numpy_array_equal(got_slots, slots[:m])
 
@@ -599,9 +599,12 @@ def test_string_hash_groupby_declines_an_empty_table():
     # the sampled cardinality gate divided by the sample's length
     import pyarrow as pa
 
-    from pandas.lazy.physical import groupby as gb
+    from pandas.lazy.physical import groupby_keys as gb_keys
 
     table = pa.table(
         {"k": pa.array([], type=pa.string()), "v": pa.array([], pa.int64())}
     )
-    assert gb._string_hash_grouped_table(table, ["k"], [("v_sum", "v", "sum")]) is None
+    assert (
+        gb_keys._string_hash_grouped_table(table, ["k"], [("v_sum", "v", "sum")])
+        is None
+    )
