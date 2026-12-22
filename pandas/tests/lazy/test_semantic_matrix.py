@@ -32,6 +32,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
+from pandas.lazy.backends.grouped import ints_as_64_bits
 from pandas.tests.lazy.test_differential import CONFIGS as _DIFF_CONFIGS
 from pandas.tests.lazy.test_evaluators_agree import room_for_missing
 
@@ -978,7 +979,7 @@ def _():
                 col("i8").min().alias("lo"),
             )
         ),
-        lambda f, d, d2: _agg(
+        lambda f, d, d2: _small_int_sums(
             f.assign(
                 i8=f["x"].astype(
                     "int8" if f["x"].dtype.kind in "iu" else "int8[pyarrow]"
@@ -986,13 +987,27 @@ def _():
                 u2=f["gi"].astype(
                     "uint16" if f["gi"].dtype.kind in "iu" else "uint16[pyarrow]"
                 ),
-            ),
-            "gs",
-            s8=("i8", "sum"),
-            su=("u2", "sum"),
-            mu=("u2", "max"),
-            lo=("i8", "min"),
+            )
         ),
+    )
+
+
+def _small_int_sums(f: pd.DataFrame) -> pd.DataFrame:
+    # a grouped sum of integers is 64 bits wide (eager's is the column's
+    # width while every total fits; lazy_dev/docs/EAGER_DIFFERENCES.md)
+    result = _agg(
+        f,
+        "gs",
+        s8=("i8", "sum"),
+        su=("u2", "sum"),
+        mu=("u2", "max"),
+        lo=("i8", "min"),
+    )
+    return result.astype(
+        {
+            "s8": ints_as_64_bits(f["i8"]).dtype,
+            "su": ints_as_64_bits(f["u2"]).dtype,
+        }
     )
 
 
@@ -1290,10 +1305,14 @@ def _sum_frame(dtype: str, flavor: str, n: int, large: bool) -> pd.DataFrame:
 @pytest.mark.parametrize(
     "dtype", ["int8", "int16", "int32", "uint8", "uint16", "uint32", "bool"]
 )
-def test_integer_sums_have_eager_values_and_dtype(dtype, flavor, n, large, physical):
+def test_integer_sums_have_eager_values_and_64_bits(dtype, flavor, n, large, physical):
+    # eager's grouped sum keeps the column's width while every total fits;
+    # lazy's is 64 bits wide as a whole-column sum (EAGER_DIFFERENCES.md)
     df = _sum_frame(dtype, flavor, n, large)
     for keys in (["g"], ["s"], ["g", "s"]):
         expected = df.groupby(keys, sort=False).agg(t=("v", "sum")).reset_index()
+        if dtype != "bool":
+            expected["t"] = expected["t"].astype(ints_as_64_bits(df["v"]).dtype)
         result = (
             df.lazy()
             .group_by(*keys)

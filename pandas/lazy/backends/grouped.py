@@ -67,6 +67,32 @@ _WIDE = {
 }
 
 
+# aggregates whose integer result is 64 bits wide, per group as over the
+# whole column (eager keeps a grouped sum narrow while every group's total
+# fits and widens when one does not; lazy_dev/docs/EAGER_DIFFERENCES.md)
+_TOTALS = frozenset({"sum", "prod"})
+_WIDE_INTS = {
+    **dict.fromkeys(("int8", "int16", "int32"), "int64"),
+    **dict.fromkeys(("uint8", "uint16", "uint32"), "uint64"),
+    **dict.fromkeys(("Int8", "Int16", "Int32"), "Int64"),
+    **dict.fromkeys(("UInt8", "UInt16", "UInt32"), "UInt64"),
+    **dict.fromkeys(
+        ("int8[pyarrow]", "int16[pyarrow]", "int32[pyarrow]"), "int64[pyarrow]"
+    ),
+    **dict.fromkeys(
+        ("uint8[pyarrow]", "uint16[pyarrow]", "uint32[pyarrow]"), "uint64[pyarrow]"
+    ),
+}
+
+
+def ints_as_64_bits(values: Series) -> Series:
+    """An integer column narrower than 64 bits as the 64-bit integer of its
+    sign, in its own storage; anything else as it is. A grouped sum or
+    product of it is then 64 bits wide whatever the totals."""
+    wide = _WIDE_INTS.get(str(values.dtype))
+    return values if wide is None else values.astype(wide)
+
+
 def float32_as_float64(values: Series) -> Series:
     """A float32 column as float64 in its own storage; anything else as it
     is.
@@ -126,6 +152,8 @@ def grouped_in_pandas(
             wide = one_zero(values)  # -0.0 and 0.0 are one value
         else:
             wide = float32_as_float64(values) if func in _ACCUMULATED else values
+            if func in _TOTALS:
+                wide = ints_as_64_bits(wide)
         if wide is values:
             plain[name] = (column, func)
         else:

@@ -427,6 +427,8 @@ def test_all_arrow_text_key_group_by_on_codes(monkeypatch, dtype, filtered, aggs
 @pytest.mark.parametrize(
     "dtype",
     [
+        "int8[pyarrow]",
+        "int32[pyarrow]",
         "int64[pyarrow]",
         "uint64[pyarrow]",
         "float[pyarrow]",

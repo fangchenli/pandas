@@ -1612,8 +1612,7 @@ def _one_row_totals(
         if v.dtype.kind == "b":
             total = v.astype(np.int64)
         elif v.dtype.kind in "iu":
-            # a one-row sum always fits the column's own dtype
-            total = v.copy()
+            total = _sum_in_eager_dtype(v, v.dtype).copy()
         else:
             wide = v.astype(np.float64)
             if nan is not None:
@@ -1892,28 +1891,26 @@ def _source_key_unique(df: pd.DataFrame, name: str) -> bool:
 
 
 def _sum_in_eager_dtype(total: np.ndarray, dtype: np.dtype) -> np.ndarray:
-    """Grouped sums in the dtype eager gives them: the value column's when
-    every sum fits it (float32 sums stay float32, int32 sums int32), and
-    64 bits when one does not (eager sums in 64 bits and narrows only
-    without loss)."""
-    if dtype.kind in "iu" and dtype.itemsize < 8 and len(total):
-        info = np.iinfo(dtype)
-        if total.min() < info.min or total.max() > info.max:
-            return total.astype(
-                np.uint64 if dtype.kind == "u" else np.int64, copy=False
-            )
+    """Grouped sums in their planned dtype: 64 bits wide for any integer
+    column (int64, or uint64 for an unsigned one), whatever the totals;
+    the value column's own float dtype (float32 sums stay float32). Eager
+    keeps a narrow integer sum narrow while every total fits, a type that
+    depends on the data (lazy_dev/docs/EAGER_DIFFERENCES.md)."""
+    if dtype.kind in "iu":
+        return total.astype(np.uint64 if dtype.kind == "u" else np.int64, copy=False)
     return total.astype(dtype, copy=False)
 
 
 def _arrow_sum_in_eager_type(total: pa.Array, value_type: pa.DataType) -> pa.Array:
-    """acero's grouped sums (always 64 bits wide) in the type eager gives
-    them: the value column's when every sum fits it, int64 for booleans."""
+    """acero's grouped sums in their planned type: 64-bit integers (int64
+    for booleans and signed integers, uint64 for unsigned ones), the
+    column's own type for floats."""
     if pa.types.is_boolean(value_type):
         return pc.cast(total, pa.int64())
-    narrow = (pa.types.is_integer(value_type) and value_type.bit_width < 64) or (
-        pa.types.is_float32(value_type)
-    )
-    if not narrow or total.type == value_type:
+    if pa.types.is_integer(value_type):
+        wide = pa.uint64() if pa.types.is_unsigned_integer(value_type) else pa.int64()
+        return total if total.type == wide else pc.cast(total, wide)
+    if not pa.types.is_float32(value_type) or total.type == value_type:
         return total
     try:
         return pc.cast(total, value_type)  # a checked cast

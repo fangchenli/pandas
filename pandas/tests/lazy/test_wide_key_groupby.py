@@ -11,6 +11,7 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
 from pandas.lazy.backends.convert import LazyFallbackWarning
+from pandas.lazy.backends.grouped import ints_as_64_bits
 from pandas.lazy.physical import groupby as physical_groupby
 
 MODES = [
@@ -496,6 +497,13 @@ class TestOneRowGroups:
             frame.lazy().group_by(*keys).agg(*aggs).collect(use_physical_planner=True)
         )
         expected = frame.groupby(keys, as_index=False, sort=False).agg(**named)
+        # a grouped integer sum is 64 bits wide (EAGER_DIFFERENCES.md)
+        # (eager's sum of one bool is a bool)
+        expected["total"] = expected["total"].astype(
+            "int64"
+            if frame[value].dtype == bool
+            else ints_as_64_bits(frame[value]).dtype
+        )
         tm.assert_frame_equal(result, expected)
 
     def test_taken_for_a_unique_key(self, threads, taken):
@@ -525,8 +533,7 @@ class TestOneRowGroups:
         )
         tm.assert_numpy_array_equal(counts["f"], np.array([1, 0, 1]))
         tm.assert_numpy_array_equal(counts["i"], np.array([1, 1, 1]))
-        tm.assert_numpy_array_equal(sums["i"], values["i"])
-        assert sums["i"] is not values["i"]
+        tm.assert_numpy_array_equal(sums["i"], values["i"].astype(np.int64))
         tm.assert_numpy_array_equal(sums["f"], np.array([1.5, 0.0, 2.0]))
         tm.assert_numpy_array_equal(sums["b"], np.array([1, 0, 1]))
         assert not floats
