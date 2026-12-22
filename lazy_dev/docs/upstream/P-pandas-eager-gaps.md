@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P28) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P30) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
@@ -63,6 +63,8 @@ NumPy 2.5.3.
 | P24 | `fillna` of `timestamp[s][pyarrow]` with `Timestamp("2021-01-01 00:00:00.5")` silently drops the half second; the NumPy `datetime64[s]` column widens to `datetime64[us]` and keeps it (same for durations) | silent truncation, storage inconsistency | 3 | not searched |
 | P25 | `groupby` of a `double[pyarrow]` key makes two groups of `0.0` and `-0.0` (Arrow hashes the bits), while `drop_duplicates` of the same column, and `groupby` of NumPy and `Float64` keys, make one; `nunique` and multi-column `drop_duplicates` count two values too, and `sort_values` on two keys of such a frame raises `Categorical categories must be unique` | wrong group count, inconsistency | 2 | not searched |
 | P28 | `%` of an `int64[pyarrow]` / `double[pyarrow]` Series raises `NotImplementedError: mod not implemented`; `//` by zero raises `ArrowInvalid` where NumPy and masked give a value | missing operation | 2 | #56693, #58723 found closed; still raises on this branch |
+| P29 | `df.groupby(k).resample(f).sum()` raises `TypeError: Setting a MultiIndex dtype ...` when the index holds Arrow timestamps; `df.resample(f)` works | bug | 2 | not searched |
+| P30 | `resample` and a single `pd.Grouper(freq=...)` give an index without `freq` when any time is missing, although the bins are regular and the rows of missing times are left out | inconsistency | 1 | not searched |
 
 ### Output
 
@@ -299,5 +301,7 @@ The rules the engine follows where it does not mirror eager are in
 | P26 | Does **not** mirror (capture): the index keeps the left frame's name |
 | P27 | Does **not** mirror (capture): equal counts come in order of appearance |
 | P28 | Does **not** mirror: exact floor quotient and remainder of Arrow columns (`arrow/core._integer_floor_divmod`), missing where the divisor is zero, in both evaluators |
+| P29 | Mirrors eager (capture): the call falls back and raises |
+| P30 | Does **not** mirror (capture): the index has its `freq` |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

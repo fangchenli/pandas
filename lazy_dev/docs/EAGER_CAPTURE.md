@@ -426,6 +426,23 @@ as `pd.to_datetime`, are recorded too when they are given captured objects; they
 were not before. That takes the user guide from 3,343 statements without a
 fallback to 3,331.
 
+### Bins of time (2026-12-22)
+
+`df.resample(f)`, `df.groupby(k).resample(f)` and `pd.Grouper(key=, freq=)`
+(`bins.py`). Beside other keys a Grouper is an ordinary key, `dt.floor`. Alone,
+and in `resample`, eager also gives the bins without rows. So the engine reduces
+each bin to one row, a cell, and eager runs the same call on the cells: `sum` of
+sums and counts, `mean` of means. It fills the gaps and gives the index.
+
+Planned where the bins divide a day (`h`, `15min`, `D`; eager counts from the
+first midnight, the engine from 1970), start and are named on the left, and hold
+times without a zone. Not planned: `first` and `last` (by time in eager, not by
+row), `W`, `ME`, other origins, `ffill` and `interpolate` of a resampler. The
+index keeps its `freq` where some times are missing, which eager's loses.
+
+2M rows, eager and captured ms: hourly mean 188 and 74, daily sum 149 and 65,
+hourly mean in 10 groups 300 and 143, an hourly Grouper beside a key 417 and 150.
+
 ## 1. Prototype result
 
 The prototype had `CFrame` / `CSeries` / `CGroupBy` proxies.
