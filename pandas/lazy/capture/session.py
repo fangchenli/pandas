@@ -14,16 +14,21 @@ import pandas as pd
 
 from pandas.lazy.capture.files import read_parquet
 from pandas.lazy.capture.proxies import (
+    CaptureSeries,
     CapturedClass,
     CaptureFrame,
     _check_stored,
-    call_eager,
     note_eager,
     unwrap,
+    call_eager,
     wrap,
 )
 from pandas.lazy.capture.concat import stack_rows
 from pandas.lazy.capture.lines import Lines
+from pandas.lazy.capture.parse import (
+    any_numbers,
+    dates,
+)
 from pandas.lazy.capture.rows import (
     Rows,
     Unsupported,
@@ -167,6 +172,43 @@ class CapturedPandas(_CapturedModule):
             with session._lines:
                 return wrap(session, pd.read_parquet(path, *args, **kwargs))
 
+    def to_datetime(self, arg: Any, *args: Any, **kwargs: Any) -> Any:
+        def read(values: pd.Series) -> pd.Series | None:
+            if args or not _reads(kwargs, "format"):
+                return None
+            return dates(values, kwargs.get("format"))
+
+        return self._read("to_datetime", read, arg, args, kwargs)
+
+    def to_numeric(self, arg: Any, *args: Any, **kwargs: Any) -> Any:
+        def read(values: pd.Series) -> pd.Series | None:
+            if args or not _reads(kwargs):
+                return None
+            return any_numbers(values)
+
+        return self._read("to_numeric", read, arg, args, kwargs)
+
+    def _read(
+        self,
+        name: str,
+        read: Callable[[pd.Series], pd.Series | None],
+        arg: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        """Text read by ``read``, or by eager pandas where that gives None."""
+        if isinstance(arg, CaptureSeries):
+            planned = arg._eager is None
+            with self._session._lines:
+                out = arg._parsed(f"pandas.{name}", read)
+            if out is not None:
+                return out
+            if planned:  # its rows were computed just now
+                self._session._record("fallback", f"pandas.{name}", "not captured")
+                func = getattr(pd, name)
+                return call_eager(self._session, func, (arg, *args), kwargs)
+        return super().__getattr__(name)(arg, *args, **kwargs)
+
     def merge(self, left: Any, right: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(left, pd.DataFrame):
             left = self._session.frame(left)
@@ -182,6 +224,12 @@ class CapturedPandas(_CapturedModule):
             self._session._record("fallback", "concat", why)
             with self._session._lines:
                 return wrap(self._session, pd.concat(unwrap(objs), *args, **kwargs))
+
+
+def _reads(kwargs: dict[str, Any], *names: str) -> bool:
+    """Whether the arguments leave readable text as it is read by default."""
+    errors = kwargs.get("errors", "raise")
+    return kwargs.keys() <= {"errors", *names} and errors in ("raise", "coerce")
 
 
 def _captured(session: Capture, value: Any) -> Any:

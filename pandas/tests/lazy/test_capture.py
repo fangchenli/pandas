@@ -1519,6 +1519,102 @@ def test_corr(change):
     assert _left_the_plan(session) == left
 
 
+# --- text that is read, and times as text ---
+
+READ = {
+    "date": (["0001-01-01", "2024-02-29"], True),
+    "date and time": (["2024-02-29 10:11:12", "2024-01-01 00:00:00"], True),
+    "date T time": (["2024-02-29T10:11:12.25", "2024-01-01T00:00:00.00"], True),
+    "dates of two lengths": (["2024-02-29", "2024-02-29 10:11:12"], False),
+    "two marks": (["2024-02-29 10:11:12", "2024-02-29T10:11:12"], False),
+    "no such day": (["2024-02-29", "2023-02-29"], False),
+    "year zero": (["2024-02-29", "0000-01-01"], False),
+    "other dates": (["29/02/2024", "01/01/2024"], False),
+    "a zone": (["2024-02-29T10:11:12Z"], False),
+}
+
+
+@pytest.mark.filterwarnings("ignore:Could not infer format")
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("name", READ)
+def test_dates_of_text(name, missing):
+    text, is_read = READ[name]
+    text = pd.Series([*text, None] if missing else text, name="t", dtype="str")
+    df = pd.DataFrame({"t": text, "n": 1})[::-1]
+    session = Capture()
+
+    def program(pd, df):
+        return df.assign(d=pd.to_datetime(df["t"].str.strip()))
+
+    try:
+        expected = program(pd, df)
+    except ValueError as err:
+        with pytest.raises(type(err)):
+            program(session.pandas, session.frame(df)).to_pandas()
+    else:
+        got = program(session.pandas, session.frame(df)).to_pandas()
+        tm.assert_frame_equal(got, expected)
+    assert (session.fallbacks == []) == is_read
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *(["1", "-20"], ["1.5", ".5", "1e300"], ["1", None], ["1", "2.0"]),
+        *(["0x1f"], ["+1"], ["nan", "1"], ["inf"], [""], [" 1"], ["1_000"], ["x"]),
+        *(["9223372036854775808"], ["1", "99999999999999999999"], [None]),
+    ],
+)
+@pytest.mark.parametrize("func", ["to_numeric", "float", "int"])
+def test_numbers_of_text(text, func):
+    text = pd.Series(text, dtype="str", index=range(5, 5 + len(text)))
+
+    def program(pd, text):
+        if func == "to_numeric":
+            return pd.to_numeric(text)
+        return text.astype(func)
+
+    session = Capture()
+    captured = session.frame(text.to_frame("t"))["t"].rename(None)
+    try:
+        expected = program(pd, text)
+    except (ValueError, TypeError, OverflowError) as err:
+        with pytest.raises(type(err)):
+            unwrap(program(session.pandas, captured))
+    else:
+        tm.assert_series_equal(unwrap(program(session.pandas, captured)), expected)
+
+
+@pytest.mark.parametrize("n", [3, 20_000])
+def test_times_as_text(n):
+    times = pd.Series(pd.date_range("2024-01-31", periods=n, freq="7h"), name="t")
+    times[1] = pd.NaT
+    session = Capture()
+    captured = session.frame(times.to_frame())["t"]
+    for func in (
+        lambda t: t.dt.strftime("%Y-%m"),
+        lambda t: t.dt.day_name(),
+        lambda t: t.dt.to_period("M").astype(str),
+        lambda t: t.dt.to_period("D").astype("str"),
+        lambda t: t.dt.to_period("D").astype(object),
+        lambda t: t.dt.to_period("D").dt.month,
+    ):
+        tm.assert_series_equal(func(captured).to_pandas(), func(times))
+
+
+def test_a_column_that_eager_makes_stays_beside_its_rows():
+    df = _frame("duplicate labels")
+    session, cap = _captured(df)
+
+    def program(df):
+        near = np.sqrt(df["w"].abs())
+        return df.assign(x=near.round(1))[near > 1]["x"].sum()
+
+    assert program(cap) == program(df)
+    # labels are never looked at, which here would be an error
+    assert not any("other rows" in why for _, _, why in session.events)
+
+
 # --- the report ---
 
 
@@ -1550,7 +1646,7 @@ def test_report_names_the_lines():
 def test_report_of_functions_of_pandas():
     session = Capture()
     pd_ = session.pandas
-    df = session.frame(pd.DataFrame({"t": ["2024-01-01", "2024-02-01"]}))
+    df = session.frame(pd.DataFrame({"t": ["01/01/2024", "01/02/2024"]}))
     pd_.to_datetime("2024-01-01")
     assert session.report() == "nothing was run"
     pd_.to_datetime(df["t"].str.strip())
@@ -1560,10 +1656,17 @@ def test_report_of_functions_of_pandas():
 # --- random programs ---
 
 
+def _as_float(text):
+    return text.astype(float)
+
+
 def _random_program(seed):
     """A program of random steps with results taken along the way."""
 
     def program(df, other):
+        # the functions of pandas for these frames
+        captured = hasattr(df, "_session")
+        pd_ = df._session.pandas if captured else pd
         rng = np.random.default_rng(seed)
         results = []
         frames = [df]
@@ -1572,7 +1675,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(54)
+            step = rng.integers(58)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -1733,6 +1836,23 @@ def _random_program(seed):
                 df = df[label != "A"]
             elif step == 53 and len(df) > 1:
                 results.append(df.corr(numeric_only=True))
+            elif step == 54:
+                text = df["k"].astype(str)
+                text = text if bound % 2 else text + ".5"
+                df = df.assign(x=[pd_.to_numeric, _as_float][bound % 3 > 0](text))
+            elif step == 55 and "t" in df.columns:
+                text = df["t"].dt.strftime(["%Y-%m-%d", "%d/%m/%Y"][bound % 2])
+                form = [None, "%d/%m/%Y"][bound % 2]
+                if text.dtype == "str" and text.notna().any():
+                    df = df.assign(t2=pd_.to_datetime(text, format=form))
+            elif step == 56 and "t" in df.columns:
+                if isinstance(df["t"].dtype, np.dtype):
+                    df = df.assign(month=df["t"].dt.to_period("M").astype(str))
+                    df = df[df["month"] != "2024-02"]
+            elif step == 57:
+                # made by eager, but still beside the rows
+                near = np.sqrt(df["w"].abs())
+                df = df.assign(x=near.round(1))[near > 2]
             elif step == 51:
                 name = ["ffill", "bfill"][bound % 2]
                 limit = [None, 1, 2][abs(bound) % 3]
