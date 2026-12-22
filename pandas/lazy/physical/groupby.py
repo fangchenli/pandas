@@ -72,7 +72,12 @@ from pandas.lazy.physical.join import (
     parallel_index,
     take_all_columns,
 )
-from pandas.lazy.physical.late import LateColumn, late_source, with_late
+from pandas.lazy.physical.late import (
+    BlankedText,
+    LateColumn,
+    late_source,
+    with_late,
+)
 from pandas.lazy.threads import (
     arrow_use_threads,
     on_engine_thread,
@@ -273,7 +278,7 @@ def _classify_group_keys(table: pa.Table) -> tuple[list[Any], ...] | None:
     int_like: list of (name, int64 array); string: list of (name, (offsets, data)).
     """
     int_like: list[tuple[str, np.ndarray]] = []
-    strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]] = []
+    strings: list[tuple[str, tuple[np.ndarray, ...]]] = []
     for c in table.column_names:
         ch = table.column(c)
         if isinstance(ch, pa.ChunkedArray):
@@ -296,7 +301,7 @@ def _classify_group_keys(table: pa.Table) -> tuple[list[Any], ...] | None:
 
 def _combined_key_hash(
     int_like: list[tuple[str, np.ndarray]],
-    strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]],
+    strings: list[tuple[str, tuple[np.ndarray, ...]]],
     n: int,
     parallel: bool,
     rows: np.ndarray | None = None,
@@ -322,11 +327,14 @@ def _combined_key_hash(
         for _, iv in int_like:
             hash_int_col(iv, acc, acc2, first, lo, hi)
             first = False
-        for _, (off, data) in strings:
-            if rows is None:
+        for _, buffers in strings:
+            off, data = buffers[0], buffers[1]
+            # (a third buffer: this key's own rows, -1 for a blank)
+            at = buffers[2] if len(buffers) > 2 else rows
+            if at is None:
                 hash_string_col(off, data, acc, acc2, first, lo, hi)
             else:
-                hash_string_col_rows(off, data, rows, acc, acc2, first, lo, hi)
+                hash_string_col_rows(off, data, at, acc, acc2, first, lo, hi)
             first = False
 
     if parallel and n >= _PARALLEL_GROUPBY_MIN_ROWS:
@@ -383,7 +391,7 @@ def _partition_by_key(
 
 def _factorize_from_classified(
     int_like: list[tuple[str, np.ndarray]],
-    strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]],
+    strings: list[tuple[str, tuple[np.ndarray, ...]]],
     n: int,
     rows: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1314,7 +1322,7 @@ def _hashed_key_tuple_codes(
     ):
         return None
     int_like: list[tuple[str, np.ndarray]] = []
-    strings: list[tuple[str, tuple[np.ndarray, np.ndarray]]] = []
+    strings: list[tuple[str, tuple[np.ndarray, ...]]] = []
     wide = False
     for i, key in enumerate(keys):
         name = str(i)
@@ -1377,8 +1385,15 @@ def _selected_text_key_codes(
     ):
         return None
     texts: list[pa.Array] = []
+    blanked: dict[int, BlankedText] = {}  # by position in ``texts``
     ints: list[np.ndarray] = []
     for key in keys:
+        if isinstance(key, BlankedText):
+            if key.source.null_count or len(key) != n:
+                return None
+            blanked[len(texts)] = key
+            texts.append(key.source)
+            continue
         if isinstance(key, np.ndarray):
             if key.dtype.kind not in "iu" or key.dtype == np.dtype("uint64"):
                 return None
@@ -1393,18 +1408,23 @@ def _selected_text_key_codes(
         texts.append(in_one_piece(key) if isinstance(key, pa.ChunkedArray) else key)
     if not texts or sum(t.nbytes for t in texts) < _HASHED_STRING_KEY_MIN_BYTES * n:
         return None
-    strings = []
-    for i, text in enumerate(texts):
-        buffers = _hash_str_buffers(text)
-        if buffers is None:
-            return None
-        strings.append((f"s{i}", buffers))
     m = int(np.count_nonzero(selection))
-    if m < n * _IN_PLACE_MIN_FRACTION:
+    if m < n * _IN_PLACE_MIN_FRACTION and not blanked:
         # few rows kept: gathering them costs less than the row-sized
         # arrays this path writes
         return None
     rows = np.flatnonzero(selection).astype(np.int64, copy=False)
+    strings: list[tuple[str, tuple[np.ndarray, ...]]] = []
+    for i, text in enumerate(texts):
+        found = _hash_str_buffers(text)
+        if found is None:
+            return None
+        buffers: tuple[np.ndarray, ...] = found
+        if i in blanked:
+            # the text's own rows, a blank hashed as the empty string
+            own = blanked[i].source_rows(rows).astype(np.int64, copy=False)
+            buffers = (*found, own)
+        strings.append((f"s{i}", buffers))
     int_like = [
         (f"i{i}", np.take(key, rows).astype(np.int64, copy=False))
         for i, key in enumerate(ints)
@@ -3362,6 +3382,18 @@ class PhysicalHashAggregate(PhysicalPlan):
                 input_arrays = _apply_selection(input_arrays, selection)
                 selection = None
 
+        if any(isinstance(dict.get(input_arrays, k), BlankedText) for k in group_cols):
+            grouped = self._group_blanked(
+                input_arrays, group_cols, agg_specs, selection, context
+            )
+            if grouped is not None:
+                return grouped
+            # built after all, for every row
+            input_arrays = {
+                k: v.gather() if isinstance(v, BlankedText) else v
+                for k, v in dict.items(input_arrays)
+            }
+
         # Storage decides: the relevant columns' own format picks the path.
         present = [
             c
@@ -3393,6 +3425,40 @@ class PhysicalHashAggregate(PhysicalPlan):
         # Grouped aggregation - prefer Arrow table-based groupby for efficiency
         return self._execute_grouped_aggregation(
             input_arrays, group_cols, agg_specs, backend, context, selection
+        )
+
+    def _group_blanked(
+        self,
+        input_arrays: ArrayDict,
+        group_cols: list[str],
+        agg_specs: list[AggSpec],
+        selection: np.ndarray | None,
+        context: ExecutionContext,
+    ) -> ArrayDict | None:
+        """Group by keys some of which are ``BlankedText`` without building
+        them: the coded group-by hashes the kept rows where they lie, and
+        the keys are taken at each group's first row unbuilt (a top-k above
+        builds the few groups it keeps). None when that does not apply."""
+        if (
+            selection is None
+            or self.dependent_keys
+            or self.deferred_keys
+            or self.coded_keys
+            or self._agg_arguments()
+            or self._quantiles()
+        ):
+            return None
+        coded = _coded_grouped_arrays(
+            input_arrays, group_cols, agg_specs, selection=selection
+        )
+        if coded is None:
+            return None
+        values, reps = coded
+        keys = take_all_columns(
+            {k: dict.get(input_arrays, k) for k in group_cols}, reps
+        )
+        return self._place_group_keys(
+            _keys_beside_values(keys, values), group_cols, context
         )
 
     def takes_selection(self) -> bool:

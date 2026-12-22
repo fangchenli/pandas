@@ -82,6 +82,51 @@ class LateColumn:
         return [c.gather() for c in columns]
 
 
+class BlankedText(LateColumn):
+    """``when(keep).then(source).otherwise("")`` at ``rows`` of ``source``
+    (None: every row of it, in order), not built yet.
+
+    A deferred filter hands it to a group-by on that text (ClickBench q40's
+    ``Src``): the group-by hashes the kept strings where they lie, a blank
+    as the empty string (``source_rows``), and only the groups a top-k
+    above keeps are ever built. Read any other way, it is built first."""
+
+    __slots__ = ("keep",)
+
+    def __init__(
+        self, source: PyArrowArray, rows: np.ndarray | None, keep: np.ndarray
+    ) -> None:
+        super().__init__(source, rows)  # type: ignore[arg-type]
+        self.keep = keep
+
+    def __len__(self) -> int:
+        return len(self.keep)
+
+    def take(self, idx: ArrayLike) -> BlankedText:
+        if not isinstance(idx, np.ndarray):
+            idx = selection_to_numpy(idx)
+        rows = idx if self.rows is None else self.rows.take(idx)
+        return BlankedText(self.source, rows, self.keep.take(idx))
+
+    def source_rows(self, at: np.ndarray) -> np.ndarray:
+        """The rows of ``source`` behind the positions ``at``: -1 for a
+        blank."""
+        rows = at if self.rows is None else self.rows.take(at)
+        return np.where(self.keep.take(at), rows, -1)
+
+    def gather(self) -> PyArrowArray:
+        import pyarrow.compute as pc
+
+        from pandas.lazy.physical.join import take_all_columns
+
+        stats["gathered"] += 1
+        stats["rows"] += len(self.keep)
+        values = self.source
+        if self.rows is not None:
+            values = take_all_columns({"c": values}, self.rows, late=False)["c"]
+        return pc.if_else(self.keep, values, pa.scalar("", self.source.type))
+
+
 def late_source(arr: ArrayLike) -> bool:
     """Is ``arr`` a column whose gather is worth putting off (an Arrow
     string column in one piece), and is ``compute.lazy.late_gather`` on?"""

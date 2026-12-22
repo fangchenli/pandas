@@ -26,7 +26,9 @@ from pandas.lazy.backends.arrow.codes import (
 from pandas.lazy.backends.arrow.core import string_literals_mask
 from pandas.lazy.backends.convert import (
     broadcast_scalar,
+    in_one_piece,
     selection_mask,
+    selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.join import inner_join_indexers_i8, key_member_mask
 from pandas.lazy.backends.types import (
@@ -38,7 +40,12 @@ from pandas.lazy.expr import (
     extract_output_name,
 )
 from pandas.lazy.expr_props import is_row_wise
-from pandas.lazy.ir import Call, FieldRef
+from pandas.lazy.ir import (
+    Alias,
+    Call,
+    FieldRef,
+    Literal as IRLiteral,
+)
 from pandas.lazy.optimize.utils import collect_columns, get_referenced_columns
 from pandas.lazy.physical.base import (
     SELECTION_COL,
@@ -62,6 +69,7 @@ from pandas.lazy.physical.join import (
     selected_rows,
     take_all_columns,
 )
+from pandas.lazy.physical.late import BlankedText
 from pandas.lazy.physical.range_mask import (
     as_range,
     compare_keep_rows,
@@ -242,6 +250,52 @@ def nonzero_rows(mask: np.ndarray) -> np.ndarray:
         return part
 
     return np.concatenate(list(pool.map(run, range(0, n, step))))
+
+
+def blanked_text_parts(ir: IRNode) -> tuple[IRNode, str] | None:
+    """(condition, text column) of ``when(cond).then(col(text))
+    .otherwise("")``, aliased or not; None for anything else."""
+    if isinstance(ir, Alias):
+        ir = ir.arg
+    if not (isinstance(ir, Call) and ir.function == "case_when"):
+        return None
+    cases = ir.kwargs.get("cases", ())
+    otherwise = ir.kwargs.get("otherwise")
+    if len(cases) != 1 or not (
+        isinstance(otherwise, IRLiteral) and otherwise.value == ""
+    ):
+        return None
+    condition, value = cases[0]
+    if not isinstance(value, FieldRef):
+        return None
+    return condition, value.name
+
+
+def _blanked_text(
+    evaluator: ArrayEvaluator, ir: IRNode, arrays: ArrayDict, n: int
+) -> BlankedText | None:
+    """``ir`` (``blanked_text_parts``) over every row, unbuilt: the text
+    column in place and the condition (a missing one is false). None when
+    the text is not one null-free Arrow string column."""
+    parts = blanked_text_parts(ir)
+    if parts is None:
+        return None
+    condition, name = parts
+    text = dict.get(arrays, name)
+    if not isinstance(text, (pa.Array, pa.ChunkedArray)) or not (
+        pa.types.is_string(text.type) or pa.types.is_large_string(text.type)
+    ):
+        return None
+    if text.null_count or len(text) != n:
+        return None
+    keep = evaluator.evaluate(condition)
+    if isinstance(keep, (pa.Array, pa.ChunkedArray)):
+        keep = selection_to_numpy(pc.fill_null(keep, False))
+    if not isinstance(keep, np.ndarray) or keep.dtype != np.bool_ or len(keep) != n:
+        return None
+    if isinstance(text, pa.ChunkedArray):
+        text = in_one_piece(text)
+    return BlankedText(text, None, keep)
 
 
 def split_conjuncts(ir: IRNode) -> list[IRNode]:
@@ -589,6 +643,11 @@ class PhysicalFusedPipeline(PhysicalPlan):
     # strings in place (``_selected_text_key_codes``); gathering them first
     # copied every kept string.
     defer_sparse_selection: bool = False
+    # With ``defer_sparse_selection``: outputs of the last projection that
+    # are ``when(cond).then(text).otherwise("")`` group keys. Each is handed
+    # on unbuilt (``BlankedText``: the text in place and ``cond`` over every
+    # row); the aggregate hashes it where it lies (ClickBench q40).
+    blanked_text: frozenset[str] = frozenset()
     # Set by the planner on a filter (plus a projection of plain columns)
     # that feeds a join chain directly: ``execute`` then returns the columns
     # in place with the kept rows (``SelectedArrays``) and the chain gathers
@@ -902,8 +961,14 @@ class PhysicalFusedPipeline(PhysicalPlan):
         else:
             arr_len = 0
         out_schema = projected_schema(op.projection, schema)
+        blanking = current_mask is not None and bool(self.blanked_text)
         for expr in op.projection:
             name = extract_output_name(expr)
+            if blanking and name in self.blanked_text:
+                blanked = _blanked_text(evaluator, expr._ir, current_arrays, arr_len)
+                if blanked is not None:
+                    result[name] = blanked
+                    continue
             value = evaluator.evaluate(expr._ir)
             if not isinstance(value, (np.ndarray, pa.Array, pa.ChunkedArray)):
                 value = broadcast_scalar(

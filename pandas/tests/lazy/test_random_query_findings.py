@@ -698,3 +698,87 @@ def test_text_n_unique_skips_the_null():
     got = q.collect()
     assert got.iloc[0].tolist() == [2, 0, 2]
     tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("top", [False, True])
+def test_blanked_text_key_grouped_in_place(monkeypatch, threads, top):
+    # ClickBench q40's shape: filter, then group by when(cond).then(text)
+    # .otherwise("") beside a renamed text column. The blank must group
+    # with a real empty string, a missing condition is false, and the key
+    # is only built for the groups returned
+    from pandas.lazy.physical import groupby as gb
+
+    monkeypatch.setattr(gb, "_PARALLEL_FACTORIZE_MIN_ROWS", 1)
+    monkeypatch.setattr(gb, "_HASHED_STRING_KEY_MIN_BYTES", 0)
+    rng = np.random.default_rng(8)
+    n = 3000
+    refs = np.array(["", "http://a/x", "http://b/y", "http://c/zz"], dtype=object)
+    a = pd.array(rng.integers(0, 3, n), dtype="int64[pyarrow]")
+    a[::17] = None
+    df = pd.DataFrame(
+        {
+            "keep": rng.random(n) < 0.6,
+            "s": rng.integers(0, 3, n),
+            "a": a,
+            "ref": pd.array(refs[rng.integers(0, 4, n)], dtype="str"),
+            "url": pd.array(refs[rng.integers(1, 4, n)], dtype="str"),
+            "v": rng.random(n),
+        }
+    )
+    src = when((col("s") == 0) & (col("a") == 0)).then(col("ref")).otherwise("")
+    q = (
+        df.lazy()
+        .filter(col("keep"))
+        .with_columns(src.alias("src"), col("url").alias("dst"))
+        .group_by("s", "src", "dst")
+        .agg(col("v").count().alias("c"), col("v").sum().alias("t"))
+    )
+    if top:
+        q = q.sort("t", descending=True).head(5)
+    taken = []
+    group_blanked = gb.PhysicalHashAggregate._group_blanked
+
+    def spy(self, *args):
+        grouped = group_blanked(self, *args)
+        taken.append(grouped is not None)
+        return grouped
+
+    monkeypatch.setattr(gb.PhysicalHashAggregate, "_group_blanked", spy)
+    with pd.option_context("compute.lazy.threads", threads):
+        got = q.collect()
+    expected = q.collect(use_physical_planner=False)
+    tm.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True))
+    # the key went unbuilt into the group-by (with threads to hash on)
+    assert taken == [threads > 1]
+
+
+def test_blanked_text_key_built_when_not_grouped_in_place(monkeypatch):
+    # an aggregate the coded group-by does not take: the blanked key is
+    # built for every row and grouped as before
+    from pandas.lazy.physical import groupby as gb
+
+    monkeypatch.setattr(gb, "_PARALLEL_FACTORIZE_MIN_ROWS", 1)
+    monkeypatch.setattr(gb, "_HASHED_STRING_KEY_MIN_BYTES", 0)
+    rng = np.random.default_rng(9)
+    n = 2000
+    words = np.array(["", "p", "qq"], dtype=object)
+    df = pd.DataFrame(
+        {
+            "k": rng.integers(0, 4, n),
+            "t": pd.array(words[rng.integers(0, 3, n)], dtype="str"),
+            "v": rng.random(n),
+        }
+    )
+    src = when(col("k") > 1).then(col("t")).otherwise("")
+    for agg in (col("v").median().alias("m"), col("v").std().alias("m")):
+        q = (
+            df.lazy()
+            .filter(col("v") < 0.5)
+            .with_columns(src.alias("src"))
+            .group_by("k", "src")
+            .agg(agg)
+        )
+        with pd.option_context("compute.lazy.threads", 4):
+            got = q.collect()
+        tm.assert_frame_equal(got, q.collect(use_physical_planner=False))

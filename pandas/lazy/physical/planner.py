@@ -48,6 +48,7 @@ from pandas.lazy.physical.fused import (
     PhysicalFusedFilterAgg,
     PhysicalFusedJoinAgg,
     PhysicalFusedPipeline,
+    blanked_text_parts,
 )
 from pandas.lazy.physical.fused_translate import translate
 from pandas.lazy.physical.groupby import (
@@ -109,6 +110,7 @@ if TYPE_CHECKING:
     import pandas as pd
     from pandas import DataFrame
     from pandas.lazy.backends.spill import SpillConfig
+    from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.fused import FusedAggSpec
 
 
@@ -1627,10 +1629,44 @@ def _mark_deferred_selections(plan: PhysicalPlan) -> None:
                     fused.defer_sparse_selection = not node.group_by or (
                         _groups_text_in_place(fused, node)
                     )
+                    if fused.defer_sparse_selection and node.group_by:
+                        fused.blanked_text = _blanked_text_keys(fused, node)
         stack.extend(node.children())
         if isinstance(node, PhysicalFusedFilterAgg):
             # the plan it runs when its single pass does not apply
             stack.append(node.fallback)
+
+
+def _plain_column(ir: IRNode) -> bool:
+    """A column as it is, renamed or not."""
+    return isinstance(ir.arg if isinstance(ir, Alias) else ir, FieldRef)
+
+
+def _blanked_text_keys(
+    fused: PhysicalFusedPipeline, aggregate: PhysicalHashAggregate
+) -> frozenset[str]:
+    """Group keys made by the pipeline's last operation, a projection, as
+    ``when(cond).then(text).otherwise("")`` with ``cond`` row-wise and read
+    by nothing else: the pipeline may hand them on unbuilt
+    (``PhysicalFusedPipeline.blanked_text``)."""
+    if not fused.operations or fused.operations[-1].op_type != "project":
+        return frozenset()
+    keys = {extract_output_name(k) for k in aggregate.group_by}
+    read = {
+        name for expr in aggregate.agg_exprs for name in get_referenced_columns(expr)
+    }
+    found = set()
+    for expr in fused.operations[-1].exprs or ():
+        name = extract_output_name(expr)
+        parts = blanked_text_parts(expr._ir)
+        if (
+            parts is not None
+            and name in keys
+            and name not in read
+            and is_row_wise(parts[0])
+        ):
+            found.add(name)
+    return frozenset(found)
 
 
 def _only_counts(aggregate: PhysicalHashAggregate) -> bool:
@@ -1654,14 +1690,22 @@ def _groups_text_in_place(
 ) -> bool:
     """Whether a deferred filter may hand on a sparse mask too: the
     aggregate groups by a text column and everything after the first filter
-    is a filter or plain columns, so the unselected rows cost the pipeline
-    nothing (the aggregate hashes the kept strings in place)."""
+    is a filter or plain columns (renamed or not), so the unselected rows
+    cost the pipeline nothing (the aggregate hashes the kept strings in
+    place). Group keys of the last projection may also be ``when(cond)
+    .then(text).otherwise("")`` (``_blanked_text_keys``)."""
     filtered = False
-    for op in fused.operations:
+    blankable = _blanked_text_keys(fused, aggregate)
+    last = len(fused.operations) - 1
+    for i, op in enumerate(fused.operations):
         if op.op_type == "filter":
             filtered = True
         elif filtered and op.op_type == "project":
-            if not all(isinstance(e._ir, FieldRef) for e in op.exprs or ()):
+            for e in op.exprs or ():
+                if _plain_column(e._ir):
+                    continue
+                if i == last and extract_output_name(e) in blankable:
+                    continue
                 return False
     schema = fused.schema
     if schema is None:

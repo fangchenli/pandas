@@ -211,7 +211,9 @@ def hash_string_col_rows(
 ):
     """``hash_string_col`` of the strings at ``rows[lo:hi]`` into
     ``(acc, acc2)[lo:hi]``: a filter's kept rows are hashed where they lie,
-    without gathering them into a new column first."""
+    without gathering them into a new column first. A row of -1 stands for
+    the empty string (``when(...).then(text).otherwise("")`` hashed in
+    place)."""
     cdef:
         Py_ssize_t j, start
         int64_t r
@@ -226,11 +228,14 @@ def hash_string_col_rows(
     with nogil:
         for j in range(lo, hi):
             r = rows[j]
-            if <uint64_t>r >= n_rows:
+            if r == -1:
+                _str_hash128(base, 0, &h, &h2)
+            elif <uint64_t>r >= n_rows:
                 bad = True
                 break
-            start = offsets[r]
-            _str_hash128(base + start, offsets[r + 1] - start, &h, &h2)
+            else:
+                start = offsets[r]
+                _str_hash128(base + start, offsets[r + 1] - start, &h, &h2)
             if first:
                 acc[j] = h
                 acc2[j] = h2
