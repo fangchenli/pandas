@@ -8,6 +8,8 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import (
     col,
+    concat,
+    lit,
     when,
 )
 
@@ -263,3 +265,61 @@ def test_group_by_over_no_rows_is_not_a_fallback(keys, function):
     )
     got = q.collect(use_physical_planner=True, strict=True)
     tm.assert_frame_equal(got, q.collect())
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        np.array([1.5, 2.5, np.nan, 4.0]),
+        np.array([1.5, 2.5, 3.5, 4.0], dtype=np.float32),
+        pd.to_datetime(["2020", "2021", "2022", None]).to_numpy(),
+        pd.to_timedelta([1, 2, None, 4], unit="s").to_numpy(),
+    ],
+)
+def test_otherwise_none_keeps_a_float_or_datetime_type(values):
+    # otherwise(None) beside a NumPy float / datetime column made an object
+    # column of Python values in both evaluators (the plan says the
+    # column's type); it is NaN / NaT now (the eager capture's when / then)
+    df = pd.DataFrame({"a": [1.0, -1.0, 2.0, 3.0], "v": values})
+    q = df.lazy().select(
+        when(col("a") > 0).then(col("v")).otherwise(lit(None)).alias("w")
+    )
+    expected = df["v"].where(df["a"] > 0).rename("w").to_frame()
+    for physical in (False, True):
+        tm.assert_frame_equal(q.collect(use_physical_planner=physical), expected)
+
+
+@pytest.mark.parametrize("interpolation", ["linear", "lower", "nearest"])
+@pytest.mark.filterwarnings("ignore:Mean of empty slice:RuntimeWarning")
+@pytest.mark.filterwarnings("ignore:invalid value:RuntimeWarning")
+def test_several_quantiles_of_a_column_at_once(interpolation):
+    # a describe: the quantiles of one column computed in one call (one
+    # partition), the same values as one at a time
+    rng = np.random.default_rng(5)
+    df = pd.DataFrame(
+        {"f": rng.normal(size=501), "i": rng.integers(-9, 9, 501).astype(np.int16)}
+    )
+    df.loc[::7, "f"] = np.nan
+    qs = [0.1, 0.25, 0.5, 0.9]
+    q = df.lazy().agg(
+        *(
+            col(c).quantile(x, interpolation=interpolation).alias(f"{c}{x}")
+            for c in "fi"
+            for x in qs
+        ),
+        col("f").mean().alias("m"),
+    )
+    tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
+    empty = df.iloc[:0].lazy().agg(*(col("f").quantile(x).alias(f"f{x}") for x in qs))
+    tm.assert_frame_equal(empty.collect(use_physical_planner=True), empty.collect())
+
+
+def test_concat_result_does_not_share_its_inputs():
+    # the concatenated NumPy columns are fresh and are not copied again
+    a = pd.DataFrame({"x": np.arange(5.0)})
+    b = pd.DataFrame({"x": np.arange(3.0)})
+    for parts in ([a, b], [a, a.iloc[:0]], [a.iloc[:0], b]):
+        result = concat([p.lazy() for p in parts]).collect(use_physical_planner=True)
+        result.loc[0, "x"] = 99.0
+        assert a["x"].iloc[0] == 0.0
+        assert b["x"].iloc[0] == 0.0

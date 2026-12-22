@@ -84,6 +84,7 @@ if TYPE_CHECKING:
         Callable,
         Iterable,
         Iterator,
+        Mapping,
     )
 
     import pandas as pd
@@ -2865,6 +2866,42 @@ def _summed_as_arrow(arr: np.ndarray, value_type: pa.DataType, func: str) -> pa.
     return pa.array(arr.astype(target.to_pandas_dtype(), copy=False), from_pandas=True)
 
 
+def _quantiles_together(
+    input_arrays: ArrayDict,
+    agg_specs: list[AggSpec],
+    quantiles: Mapping[str, tuple[float, str]],
+) -> dict[str, np.generic]:
+    """Several whole-column quantiles of one NumPy number column (a
+    ``describe``) in one ``np.nanquantile`` call: one copy without the NaN
+    and one partition for every quantile, not one each. The same values as
+    the kernel gives one at a time. Output name to value."""
+    by_column: dict[tuple[str, str], list[tuple[str, float]]] = {}
+    for output_name, col_name, agg_func in agg_specs:
+        if agg_func != "quantile" or output_name not in quantiles:
+            continue
+        arr = input_arrays.get(col_name)
+        if (
+            not isinstance(arr, np.ndarray)
+            or arr.dtype.kind not in "iuf"
+            or not len(arr)
+        ):
+            continue
+        q, interpolation = quantiles[output_name]
+        by_column.setdefault((col_name, interpolation), []).append((output_name, q))
+    out: dict[str, np.generic] = {}
+    for (col_name, interpolation), wanted in by_column.items():
+        if len(wanted) < 2:
+            continue
+        found = np.nanquantile(
+            input_arrays[col_name],
+            [q for _, q in wanted],
+            method=interpolation,  # type: ignore[call-overload]
+        )
+        for (output_name, _), value in zip(wanted, found, strict=True):
+            out[output_name] = value
+    return out
+
+
 def relevant_storage(storages: set[str]) -> str:
     """Summarize the storage of a groupby's keys and value columns.
 
@@ -3379,8 +3416,12 @@ class PhysicalHashAggregate(PhysicalPlan):
         result: ArrayDict = {}
         arguments = self._agg_arguments()
         quantiles = self._quantiles()
+        together = _quantiles_together(input_arrays, agg_specs, quantiles)
 
         for output_name, col_name, agg_func in agg_specs:
+            if output_name in together:
+                result[output_name] = np.array([together[output_name]])
+                continue
             arr = input_arrays[col_name]
             given: dict[str, Any] = dict(arguments.get(output_name, {}))
             if output_name in quantiles:

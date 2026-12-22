@@ -1064,6 +1064,9 @@ def execute_physical_plan(
             PhysicalTopK,
             PhysicalHashJoin,
         ),
+    ) or (
+        # several inputs: every NumPy column is a fresh np.concatenate
+        isinstance(plan, PhysicalConcat) and len(plan.inputs) > 1
     )
     return arrays_to_dataframe(
         arrays,
