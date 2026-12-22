@@ -31,7 +31,7 @@ def report(orders, customers): ...
 cap = Capture()               # or by hand
 df = cap.frame(orders)        # looks like a DataFrame
 pd = cap.pandas               # pandas module functions that take captured frames
-print(cap.report())           # every plan run, every eager fallback and why
+print(cap.report())           # the lines that ran something, why, and the time
 ```
 
 Layout: `rows.py` (plans, the index, reuse), `proxies.py` (DataFrame, Series,
@@ -402,6 +402,26 @@ Checks: 2,800 random programs with 9 new kinds of step; pandas' own tests: same
 52,974 (52,763 before), wrong 126 (138), one of them since fixed; user guide: 3,343
 of 4,083 statements without a fallback. TPC-H 920 ms and ClickBench 2,657 ms
 captured, as before within the noise.
+
+### The report (2026-12-22)
+
+`cap.report()` lists the caller's lines that ran a query or eager pandas, the
+longest first, each with its time, what ran and why (`lines.py`). From the script
+`monthly_sales`:
+
+```
+   403.4 ms  in all: fallback 8, run 5, direct 5
+   163.3 ms  typical_scripts.py:103  df["amount"] = df["amount"].str.replace("$", "").astype(float)
+             fallback  Series.astype: astype from str
+             run       Series: result needed
+             direct    DataFrame[] =: the rows were ready
+```
+
+A line's time includes the queries that a fallback needed first: here most of it
+is the `drop_duplicates` of an earlier line. Functions of the pandas module, such
+as `pd.to_datetime`, are recorded too when they are given captured objects; they
+were not before. That takes the user guide from 3,343 statements without a
+fallback to 3,331.
 
 ## 1. Prototype result
 

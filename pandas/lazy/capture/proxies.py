@@ -110,12 +110,27 @@ class _Now:
         self.run = run
 
 
+def _timed[F: Callable[..., object]](func: F) -> F:
+    """Count the time of a method that may run something (see ``Lines``)."""
+
+    @functools.wraps(func)
+    def method(self: Any, *args: object, **kwargs: object) -> object:
+        with self._session._lines:
+            return func(self, *args, **kwargs)
+
+    return cast("F", method)
+
+
 def captured[F: Callable[..., object]](func: F) -> F:
     signature = inspect.signature(func)
     name = func.__name__
 
     @functools.wraps(func)
     def method(self: _Proxy, *args: object, **kwargs: object) -> object:
+        with self._session._lines:
+            return tried(self, *args, **kwargs)
+
+    def tried(self: _Proxy, *args: object, **kwargs: object) -> object:
         try:
             signature.bind(self, *args, **kwargs)
         except TypeError as err:
@@ -184,6 +199,16 @@ def call_eager(
     kwargs: dict[str, Any],
 ) -> Any:
     """Call into eager pandas with what the arguments stand for."""
+    with session._lines:
+        return _called(session, func, args, kwargs)
+
+
+def _called(
+    session: Capture,
+    func: Callable[..., Any],
+    args: tuple[object, ...],
+    kwargs: dict[str, Any],
+) -> Any:
     if kwargs.get("engine") == "numba":
         # compiles the caller's function, so that has to be the function itself
         return wrap(session, func(*args, **kwargs))
@@ -191,6 +216,27 @@ def call_eager(
         if isinstance(value, CaptureSeries):
             value._compute_rows()
     return wrap(session, func(*unwrap(args), **unwrap(kwargs)))
+
+
+def _proxies_in(value: object) -> Iterator[_Proxy]:
+    if isinstance(value, _Proxy):
+        yield value
+    elif type(value) in (list, tuple):
+        for item in cast("list[object]", value):
+            yield from _proxies_in(item)
+    elif type(value) is dict:
+        yield from _proxies_in([*value.values()])
+
+
+def note_eager(
+    session: Capture, name: str, args: tuple[object, ...], kwargs: dict[str, Any]
+) -> None:
+    """Record a function of pandas that is called with captured objects."""
+    given = [*_proxies_in([args, kwargs])]
+    if any(proxy._eager is None for proxy in given):
+        session._record("fallback", f"pandas.{name}", "not captured")
+    elif given:
+        session._record("direct", f"pandas.{name}", "the rows were ready")
 
 
 class CapturedClass:
@@ -207,6 +253,7 @@ class CapturedClass:
         self.__doc__ = real.__doc__
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        note_eager(self._session, self.__name__, args, kwargs)
         return call_eager(self._session, self.real, args, kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -485,6 +532,7 @@ class _Proxy:
     def to_pandas(self) -> Any:
         raise NotImplementedError
 
+    @_timed
     def _fallback(
         self, name: str, why: str, args: tuple[object, ...], kwargs: dict[str, object]
     ) -> Any:
@@ -526,6 +574,7 @@ class _Proxy:
             else:
                 self._lent[axis] = labels, names
 
+    @_timed
     def _handed_out(self, name: str) -> Any:
         """An attribute whose owner is changed by what is written to it."""
         self._session._record("fallback", f"{self._kind}.{name}", "not captured")
@@ -603,6 +652,7 @@ class _Proxy:
     def __deepcopy__(self, memo: object) -> Any:
         return self.copy()
 
+    @_timed
     def __array_ufunc__(
         self, ufunc: np.ufunc, method: str, *inputs: object, **kwargs: object
     ) -> Any:
@@ -631,6 +681,7 @@ class _Indexer:
 
     def __init__(self, owner: _Proxy, name: str) -> None:
         self._owner = owner
+        self._session = owner._session
         self._name = name
         self._axis: Any = None
 
@@ -712,6 +763,7 @@ class _Indexer:
             out._eager = getattr(owner._eager, self._name)[:, unwrap(key[1])]
         return out, key[0]
 
+    @_timed
     def _read(self, key: Any) -> Any:
         """Rows that are few, or picked from a frame that is ready."""
         owner = self._owner
@@ -760,6 +812,7 @@ class _Indexer:
         out = few.to_pandas()
         return (out if frame is owner else out["value"].rename(owner.name)), key
 
+    @_timed
     def __setitem__(self, key: Any, value: Any) -> None:
         owner = self._owner
         if (
@@ -873,6 +926,7 @@ class CaptureFrame(_Proxy):
 
     # --- results ---
 
+    @_timed
     def to_pandas(self) -> DataFrame:
         """The DataFrame this stands for."""
         self._settle()
@@ -882,6 +936,7 @@ class CaptureFrame(_Proxy):
             self._eager = self._rows.collect(self._columns)
         return self._eager.copy(deep=False)
 
+    @_timed
     def __len__(self) -> int:
         if self._eager is not None:
             return len(self._eager)
@@ -918,6 +973,7 @@ class CaptureFrame(_Proxy):
         self._become(eager)
 
     @property
+    @_timed
     def index(self) -> Index:
         self._settle()
         if self._rows is None or self._eager is not None:
@@ -1058,6 +1114,7 @@ class CaptureFrame(_Proxy):
             return CaptureFrame(self._session, rows, {n: columns[n] for n in names})
         raise Unsupported(f"key of type {type(key).__name__}")
 
+    @_timed
     def __setitem__(self, key: Any, value: Any) -> None:
         try:
             rows, columns = self._plan()
@@ -1084,6 +1141,7 @@ class CaptureFrame(_Proxy):
         self._columns = {**columns, key: expr}
         self._eager = None
 
+    @_timed
     def _attached(self, key: Hashable, value: Any) -> Expr:
         """A column that eager pandas makes of ``value`` for the labels here."""
         rows, _ = self._plan()
@@ -2281,6 +2339,7 @@ class CaptureSeries(_Proxy):
 
     # --- results ---
 
+    @_timed
     def to_pandas(self) -> Series:
         """The Series this stands for."""
         self._settle()
@@ -2290,6 +2349,7 @@ class CaptureSeries(_Proxy):
             self._eager = rows.collect({"value": expr})["value"]
         return self._eager.rename(self.name)
 
+    @_timed
     def __len__(self) -> int:
         if self._eager is not None:
             return len(self._eager)
@@ -2400,6 +2460,7 @@ class CaptureSeries(_Proxy):
         frame = CaptureFrame(self._session, rows, {name: expr})._filter(key)
         return CaptureSeries(self._session, self.name, *_only(frame))
 
+    @_timed
     def __setitem__(self, key: Any, value: Any) -> None:
         self._direct("Series[] =")
         eager = self.to_pandas()
@@ -2651,6 +2712,7 @@ class CaptureSeries(_Proxy):
         return self._through("sort_index", ascending=ascending)
 
     @property
+    @_timed
     def index(self) -> Index:
         self._settle()
         labels = self._plan()[0].labels() if self._eager is None else self._eager.index
@@ -3380,6 +3442,11 @@ class CaptureGroupBy:
             return [n for n in self._frame._columns if n not in self._excluded]
         return _names(self._selection)
 
+    @property
+    def _session(self) -> Capture:
+        return self._frame._session
+
+    @_timed
     def _fallback(self, name: str, why: str, args: Any, kwargs: Any) -> Any:
         session = self._frame._session
         session._record("fallback", f"GroupBy.{name}", why)

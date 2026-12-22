@@ -18,10 +18,12 @@ from pandas.lazy.capture.proxies import (
     CaptureFrame,
     _check_stored,
     call_eager,
+    note_eager,
     unwrap,
     wrap,
 )
 from pandas.lazy.capture.concat import stack_rows
+from pandas.lazy.capture.lines import Lines
 from pandas.lazy.capture.rows import (
     Rows,
     Unsupported,
@@ -69,9 +71,11 @@ class Capture:
     def __init__(self, workers: Workers | None = None) -> None:
         self.workers = workers
         self.events: Counter[tuple[str, str, str]] = Counter()
+        self._lines = Lines()
 
     def _record(self, kind: str, what: str, why: str) -> None:
         self.events[kind, what, why] += 1
+        self._lines.record((kind, what, why))
 
     @property
     def fallbacks(self) -> list[str]:
@@ -79,17 +83,22 @@ class Capture:
         return [what for kind, what, _ in self.events if kind == "fallback"]
 
     def report(self) -> str:
-        """Every plan that was run and every call that had no plan.
+        """Every line that ran a query or eager pandas, by the time it took.
 
         ``run``: a query, because its result was needed. ``fallback``: a call
         that eager pandas ran, which ends a plan. ``direct``: a step on rows
         that were ready, such as ``df.loc["a"]``, where no plan would help.
+
+        The time of a line includes the queries that a fallback needed first.
         """
-        lines = [
-            f"{count:5d}  {kind:8s}  {what}: {why}"
-            for (kind, what, why), count in self.events.items()
-        ]
-        return "\n".join(lines) or "nothing was run"
+        if not self.events:
+            return "nothing was run"
+        kinds: Counter[str] = Counter()
+        for (kind, _, _), count in self.events.items():
+            kinds[kind] += count
+        total = sum(self._lines.seconds.values())
+        counts = ", ".join(f"{kind} {count}" for kind, count in kinds.items())
+        return f"{total * 1e3:8.1f} ms  in all: {counts}\n{self._lines.report()}"
 
     def frame(self, df: pd.DataFrame) -> CaptureFrame:
         """A frame that stands for ``df`` as it is now."""
@@ -123,6 +132,7 @@ class _CapturedModule:
             return value
 
         def call(*args: Any, **kwargs: Any) -> Any:
+            note_eager(self._session, name, args, kwargs)
             return call_eager(self._session, value, args, kwargs)
 
         return call
@@ -153,7 +163,8 @@ class CapturedPandas(_CapturedModule):
             # an error of the call itself is eager's to raise
             why = str(err) if isinstance(err, Unsupported) else type(err).__name__
             session._record("fallback", "read_parquet", why)
-            return wrap(session, pd.read_parquet(path, *args, **kwargs))
+            with session._lines:
+                return wrap(session, pd.read_parquet(path, *args, **kwargs))
 
     def merge(self, left: Any, right: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(left, pd.DataFrame):
@@ -168,7 +179,8 @@ class CapturedPandas(_CapturedModule):
         except Exception as err:
             why = str(err) if isinstance(err, Unsupported) else type(err).__name__
             self._session._record("fallback", "concat", why)
-            return wrap(self._session, pd.concat(unwrap(objs), *args, **kwargs))
+            with self._session._lines:
+                return wrap(self._session, pd.concat(unwrap(objs), *args, **kwargs))
 
 
 def _captured(session: Capture, value: Any) -> Any:

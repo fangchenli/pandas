@@ -1279,6 +1279,44 @@ def test_numeric_only_where_eager_has_none(func):
             capture(lambda df: getattr(df.groupby("k"), func)(numeric_only=True))(df)
 
 
+# --- the report ---
+
+
+def test_report_names_the_lines():
+    def program(df):
+        df = df.sort_values("w", kind="stable")
+        df["root"] = np.sqrt(df["w"].abs())  # leaves the plan
+        df["w"] = df["w"] + 1  # stays in it
+        return df["w"].map(lambda value: inner(df, value)).sum()
+
+    def inner(df, value):
+        return value + df["w"].max()  # part of the line that calls it
+
+    capture_program = capture(program)
+    capture_program(_frame("plain"))
+    report = capture_program.last_capture.report().splitlines()
+    assert "in all: fallback 2, run " in report[0]
+    *timed, rest = [line for line in report[1:] if " ms " in line]
+    assert any("leaves the plan" in line for line in timed)
+    assert not any("stays in it" in line for line in timed)
+    assert all("test_capture.py:" in line for line in timed)
+    times = [float(line.split()[0]) for line in timed]
+    assert times == sorted(times, reverse=True)
+    assert times[-1] == 0  # the inner line
+    times.append(float(rest.split()[0]))
+    assert float(report[0].split()[0]) == pytest.approx(sum(times), abs=0.3)
+
+
+def test_report_of_functions_of_pandas():
+    session = Capture()
+    pd_ = session.pandas
+    df = session.frame(pd.DataFrame({"t": ["2024-01-01", "2024-02-01"]}))
+    pd_.to_datetime("2024-01-01")
+    assert session.report() == "nothing was run"
+    pd_.to_datetime(df["t"].str.strip())
+    assert session.fallbacks == ["pandas.to_datetime"]
+
+
 # --- random programs ---
 
 
