@@ -190,7 +190,12 @@ own methods do not take them either (`eager.merge(captured)` raises).
 | TPC-H and ClickBench as eager pandas code | `lazy_dev/capture/run_benchmarks.py` |
 | 33 scripts as people write them | `lazy_dev/capture/typical_scripts.py` |
 
-`shadow.py` over pandas' group-by, merge, indexing and method tests: @SHADOW@
+`shadow.py` over pandas' group-by, merge, indexing and method tests: of 99,000 calls,
+53,441 are planned with eager's answer, 192 with lazy's type and 9 with ties in
+another order; 45,291 go to eager. Of 125 other answers most are from missing-value
+options that capture does not read, index types of keys that are all missing, and
+the order of equal shares. It counts what pandas tests, not what users write, and
+about 230 tests fail under the plugin itself.
 
 User guide: 3,335 of 4,083 statements run without a fallback (2026-12-22). The
 other examples need mostly the rest of group-by, categories, functions, `.str`
@@ -201,7 +206,23 @@ and reshaping.
 4 cores, in memory, eager's and captured time in ms. The machine drifts by a third
 over a day, so compare within a row.
 
-@TIMES@
+| 2026-12-22 | Eager | Captured | By hand |
+|---|---:|---:|---:|
+| TPC-H SF-1, 22 queries | 10,075 | 855 | 609 |
+| ClickBench 2M rows, 43 queries | 11,325 | 2,252 | 1,484 |
+| Typical scripts, 20K rows | 509 | 722 | |
+| Typical scripts, 300K rows | 3,555 | 2,705 | |
+| Typical scripts, 2M rows | 26,652 | 13,738 | |
+
+| Single steps | Rows | Eager | Captured |
+|---|---:|---:|---:|
+| `apply` of a function with a branch, `axis=1` | 300K | 2,240 | 13 |
+| `str.split("-").str[0]` | 1M | 1,223 | 83 |
+| `to_datetime` of ISO dates | 2M | 309 | 15 |
+| `df["r"] =` a rolling mean in 20,000 groups | 2M | 822 | 155 |
+| `groupby.apply` of a weighted mean, 1,000 groups | 2M | 291 | 63 |
+| `drop_duplicates` of two columns, `keep="last"` | 2M | 138 | 84 |
+| `groupby.ffill` | 2M | 42 | 46 |
 
 Small frames are slower: queries and capture itself cost a few milliseconds a
 script, about half each. Code that is one pass over one column after the other
