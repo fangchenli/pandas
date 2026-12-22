@@ -18,7 +18,8 @@ from pandas.lazy.distributed import plan_distributed
 from pandas.lazy.distributed.simulate import simulate
 
 N = 80
-NUMBERS = ["x", "i", "i32", "f32", "b", "I", "w", "B"]
+# and "f32", which is compared less closely
+NUMBERS = ["x", "i", "i32", "b", "I", "w", "B"]
 OTHERS = ["s", "t"]
 
 FUNCTIONS = {
@@ -115,22 +116,19 @@ def check(query, split=True, rtol=1e-9, atol=1e-9):
         tm.assert_frame_equal(result, whole, rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize(
-    "column, name",
-    [(c, f) for c in NUMBERS + OTHERS for f in FUNCTIONS]
-    + [
-        (c, f)
-        for c in NUMBERS
-        for f in OF_NUMBERS
+@pytest.mark.parametrize("name", [*FUNCTIONS, *OF_NUMBERS])
+def test_function(frame, shuffled, name):
+    # one function a query: another one could ask for the rows this one needs
+    function = {**FUNCTIONS, **OF_NUMBERS}[name]
+    columns = NUMBERS + OTHERS if name in FUNCTIONS else list(NUMBERS)
+    if name == "cum_sum_over_all":
         # the engine has no running total of a masked bool over a window
-        if (c, f) != ("B", "cum_sum_over_all")
-    ],
-)
-def test_function(frame, shuffled, column, name):
-    value = {**FUNCTIONS, **OF_NUMBERS}[name](col(column)).alias("o")
-    tolerance = {"rtol": 1e-5, "atol": 1e-5} if column == "f32" else {}
-    check(frame.select("id", value), **tolerance)
-    check(shuffled.select("id", value), **tolerance)
+        columns.remove("B")
+    values = [function(col(column)).alias(f"{column}_o") for column in columns]
+    single = function(col("f32")).alias("o")
+    for rows in (frame, shuffled):
+        check(rows.select("id", *values))
+        check(rows.select("id", single), rtol=1e-5, atol=1e-5)
 
 
 EXPRESSIONS = {

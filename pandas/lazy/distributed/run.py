@@ -37,7 +37,6 @@ from pandas.lazy.distributed.plan import (
 from pandas.lazy.distributed.planner import plan_distributed
 from pandas.lazy.distributed.tasks import (
     StageRun,
-    Store,
     Tasks,
 )
 
@@ -47,12 +46,13 @@ if TYPE_CHECKING:
     )
 
     from pandas import DataFrame
+    from pandas.lazy.distributed.kept import Kept
+    from pandas.lazy.distributed.placement import Placement
     from pandas.lazy.distributed.plan import (
         DistributedPlan,
-        Placement,
         Stage,
     )
-    from pandas.lazy.distributed.kept import Kept
+    from pandas.lazy.distributed.stored import Store
     from pandas.lazy.distributed.tasks import Report
     from pandas.lazy.plan import LogicalPlan
     from pandas.lazy.types import Schema

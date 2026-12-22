@@ -26,16 +26,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pandas import DataFrame
-    from pandas.lazy.distributed.plan import (
-        DistributedPlan,
-        Placement,
-    )
-    from pandas.lazy.distributed.tasks import (
+    from pandas.lazy.distributed.placement import Placement
+    from pandas.lazy.distributed.plan import DistributedPlan
+    from pandas.lazy.distributed.stored import (
         Store,
         Stored,
-        Tasks,
         Value,
     )
+    from pandas.lazy.distributed.tasks import Tasks
     from pandas.lazy.types import Schema
 
 

@@ -17,19 +17,17 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.distributed import plan_distributed
-from pandas.lazy.distributed.plan import (
-    Exchange,
+from pandas.lazy.distributed.placement import (
+    ONE_WORKER,
     Placement,
-    Step,
-)
-from pandas.lazy.distributed.planner import (
-    _join_placement,
-    _key_pairs,
+    join_placement,
+    key_pairs,
 )
 from pandas.lazy.distributed.properties import (
     CARRY_FUNCTIONS,
     MERGEABLE_AGGREGATES,
 )
+from pandas.lazy.distributed.summary import _FUNCTIONS
 from pandas.lazy.expr_props import (
     ORDER_FREE_AGGREGATES,
     ORDER_SENSITIVE_FUNCTIONS,
@@ -85,6 +83,9 @@ def test_every_function_has_a_class():
     assert frozenset().union(*classes) == known
     assert sum(map(len, classes)) == len(known)
     assert not known & ROW_WISE_FUNCTIONS
+    # the functions planned with a summary are those that it can compute
+    rolling = {name for name in CARRY_FUNCTIONS if name.startswith("rolling_")}
+    assert CARRY_FUNCTIONS - rolling == _FUNCTIONS
 
 
 def test_row_wise_query_only_returns_its_result(tables):
@@ -355,19 +356,19 @@ def test_join_placement_holds(how, keys, moved):
     ):
         pytest.skip("not an input this join may broadcast")
     node = Join(left.lazy()._plan, right.lazy()._plan, how=how, **keys)
-    pairs = _key_pairs(node)
+    pairs = key_pairs(node)
     left_keys, right_keys = zip(*pairs, strict=True)
     left_part, right_part = _part_of(left, left_keys), _part_of(right, right_keys)
 
-    def side(plan, names, broadcast):
-        placed = Placement(True, tuple(frozenset({n}) for n in names), in_order=False)
-        step = Step(plan, (), placed)
-        return Exchange(step, "broadcast") if broadcast else step
+    def side(names, broadcast):
+        if broadcast:
+            return ONE_WORKER
+        return Placement(True, tuple(frozenset({n}) for n in names), in_order=False)
 
-    placement = _join_placement(
+    placement = join_placement(
         node,
-        side(node.left, left_keys, moved == "left"),
-        side(node.right, right_keys, moved == "right"),
+        side(left_keys, moved == "left"),
+        side(right_keys, moved == "right"),
         pairs,
     )
     parts = []
@@ -410,10 +411,9 @@ def test_broadcast_join_keeps_runs_of_rows(how, moved):
     if (moved == "left") != (how == "right") and how != "inner":
         pytest.skip("not an input this join may broadcast")
     node = Join(left.lazy()._plan, right.lazy()._plan, on=("a",), how=how)
-    steps = [Step(plan, (), Placement(True)) for plan in (node.left, node.right)]
-    sent = 0 if moved == "left" else 1
-    steps[sent] = Exchange(steps[sent], "broadcast")
-    placement = _join_placement(node, *steps, _key_pairs(node))
+    sides = [Placement(True), Placement(True)]
+    sides[0 if moved == "left" else 1] = ONE_WORKER
+    placement = join_placement(node, *sides, key_pairs(node))
     stays = right if moved == "left" else left
     parts = []
     for rows in np.array_split(np.arange(len(stays)), N_PARTS):

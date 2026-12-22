@@ -25,6 +25,8 @@ from typing import (
 )
 import uuid
 
+import pyarrow as pa
+
 from pandas.compat._optional import import_optional_dependency
 
 import pandas as pd
@@ -49,11 +51,9 @@ if TYPE_CHECKING:
 
     import ray
 
-    from pandas.lazy.distributed.plan import (
-        DistributedPlan,
-        Placement,
-    )
-    from pandas.lazy.distributed.tasks import (
+    from pandas.lazy.distributed.placement import Placement
+    from pandas.lazy.distributed.plan import DistributedPlan
+    from pandas.lazy.distributed.stored import (
         Store,
         Stored,
         Value,
@@ -335,7 +335,6 @@ def _run_task(
     """Run a method of the ``Tasks`` of a plan. Returns its result and then
     what it stored, in the order of ``writes``."""
     global _current
-    import pyarrow as pa
     import ray
 
     if pd.get_option("compute.lazy.threads") != threads:

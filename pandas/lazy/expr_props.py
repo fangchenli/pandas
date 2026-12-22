@@ -24,6 +24,7 @@ order-transparent
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -39,7 +40,10 @@ from pandas.lazy.ir import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
 # Functions whose output row i depends only on input row i.
 ROW_WISE_FUNCTIONS = frozenset(
@@ -185,7 +189,6 @@ ORDER_SENSITIVE_FUNCTIONS = frozenset(
         "cum_max",
         "cum_min",
         "cum_prod",
-        "cum_count",
         "cum_mean",
         "ffill",
         "bfill",
@@ -242,6 +245,36 @@ def child_nodes(ir: IRNode) -> tuple[IRNode, ...] | None:
     if isinstance(ir, Call):
         return tuple(_call_children(ir))
     return None
+
+
+def with_child_nodes(ir: IRNode, visit: Callable[[IRNode], IRNode]) -> IRNode:
+    """``ir`` over the result of ``visit`` for each of its ``child_nodes``;
+    ``ir`` itself when none changed."""
+    if isinstance(ir, (Alias, Cast)):
+        arg = visit(ir.arg)
+        return ir if arg is ir.arg else replace(ir, arg=arg)
+    if not isinstance(ir, Call):
+        return ir
+    args = tuple(map(visit, ir.args))
+    kwargs = {key: _with_kwarg_nodes(value, visit) for key, value in ir.kwargs.items()}
+    if all(new is old for new, old in zip(args, ir.args, strict=True)) and all(
+        kwargs[key] is value for key, value in ir.kwargs.items()
+    ):
+        return ir
+    return replace(ir, args=args, kwargs=kwargs)
+
+
+def _with_kwarg_nodes(value: object, visit: Callable[[IRNode], IRNode]) -> object:
+    if isinstance(value, IRNode):
+        return visit(value)
+    if isinstance(value, (tuple, list)):
+        items = [_with_kwarg_nodes(item, visit) for item in value]
+        changed = any(new is not old for new, old in zip(items, value, strict=True))
+        return type(value)(items) if changed else value
+    if isinstance(value, dict):
+        new = {key: _with_kwarg_nodes(item, visit) for key, item in value.items()}
+        return new if any(new[key] is not value[key] for key in value) else value
+    return value
 
 
 def is_row_wise(ir: IRNode) -> bool:

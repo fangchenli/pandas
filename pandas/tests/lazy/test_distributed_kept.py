@@ -31,6 +31,7 @@ from pandas.lazy.distributed.simulate import (
     simulate,
     simulate_keep,
 )
+from pandas.tests.lazy.distributed_cases import Simulated
 
 
 @pytest.fixture(autouse=True)
@@ -137,25 +138,6 @@ def test_files_are_removed_with_the_last_reference(path, tmp_path):
         assert not list(tmp_path.iterdir())
 
 
-class Refusing:
-    """Workers that are this process, and refuse some queries."""
-
-    refuses = False
-
-    def steady(self):
-        return self
-
-    def run(self, plan):
-        if self.refuses:
-            raise NotImplementedError("today")
-        return simulate(plan, 3)
-
-    def keep(self, plan):
-        if self.refuses:
-            raise NotImplementedError("today")
-        return simulate_keep(plan, 3)
-
-
 def _totals(df):
     return df.groupby("k", as_index=False)["x"].sum()
 
@@ -173,7 +155,7 @@ def _running(df):
 @pytest.mark.parametrize("rows", [_totals, _means, _running])
 def test_values_of_two_queries_are_the_same(path, rows, first_refused):
     # computed in this process a sum adds in another order than on workers
-    workers = Refusing()
+    workers = Simulated()
     session = Capture(workers=workers)
     df = rows(session.pandas.read_parquet(path))
     workers.refuses = first_refused
@@ -189,7 +171,7 @@ def test_values_of_two_queries_are_the_same(path, rows, first_refused):
 
 
 def test_only_what_rounds_is_kept(path, monkeypatch):
-    workers = Refusing()
+    workers = Simulated()
     kept = []
     keep = workers.keep
     monkeypatch.setattr(

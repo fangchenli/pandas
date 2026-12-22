@@ -12,11 +12,7 @@ it depends on how the rows were divided.
 
 from __future__ import annotations
 
-from dataclasses import (
-    dataclass,
-    fields,
-    replace,
-)
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 import uuid
 
@@ -24,6 +20,7 @@ from pandas.lazy.distributed.exchange import in_order
 from pandas.lazy.plan import (
     DataFrameSource,
     LogicalPlan,
+    with_inputs,
 )
 from pandas.lazy.types import Schema
 
@@ -34,8 +31,8 @@ if TYPE_CHECKING:
     )
 
     from pandas import DataFrame
-    from pandas.lazy.distributed.plan import Placement
-    from pandas.lazy.distributed.tasks import Stored
+    from pandas.lazy.distributed.placement import Placement
+    from pandas.lazy.distributed.stored import Stored
     from pandas.lazy.frame import LazyDataFrame
 
 
@@ -139,22 +136,15 @@ def with_rows_here(query: LazyDataFrame) -> LazyDataFrame:
 
     def visit(node: LogicalPlan) -> LogicalPlan:
         if id(node) not in new:
-            new[id(node)] = _here(node) if isinstance(node, KeptSource) else _with(node)
+            if isinstance(node, KeptSource):
+                new[id(node)] = _here(node)
+            else:
+                new[id(node)] = with_inputs(node, visit)
         return new[id(node)]
 
     def _here(node: KeptSource) -> DataFrameSource:
         if id(node.kept) not in frames:
             frames[id(node.kept)] = node.kept.frame()
         return DataFrameSource(frames[id(node.kept)], node.columns)
-
-    def _with(node: LogicalPlan) -> LogicalPlan:
-        changed: dict[str, object] = {}
-        for field in fields(node):  # type: ignore[arg-type]
-            value = getattr(node, field.name)
-            if isinstance(value, LogicalPlan):
-                changed[field.name] = visit(value)
-            elif field.name == "inputs":
-                changed[field.name] = tuple(map(visit, value))
-        return replace(node, **changed) if changed else node  # type: ignore[type-var]
 
     return type(query)(visit(query._plan), query._schema)
