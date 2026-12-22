@@ -127,6 +127,9 @@ _STREAMING_MERGE_FUNCS: dict[str, str] = {
 # Arrow group_by. Module toggle for controlled A/B.
 _PARALLEL_GROUPBY = True
 _PARALLEL_GROUPBY_BUCKETS = 16
+# rows from which a parallel factorize splits the keys into all
+# ``_PARALLEL_GROUPBY_BUCKETS`` buckets (fewer: one a thread)
+_BALANCED_BUCKETS_MIN_ROWS = 1_000_000
 # Below this row count the partition + thread-spinup overhead outweighs the
 # parallel speedup; the single Arrow group_by stays faster.
 _PARALLEL_GROUPBY_MIN_ROWS = 300_000
@@ -409,7 +412,16 @@ def _factorize_from_classified(
     )
 
     acc, acc2 = _combined_key_hash(int_like, strings, n, parallel=True, rows=rows)
-    nb = _PARALLEL_GROUPBY_BUCKETS
+    # one bucket a thread for fewer rows: sixteen small buckets cost more in
+    # hand-offs and table set-up than they gain in balance (q31's 200K kept
+    # rows: 2.2 -> 1.2 ms)
+    nb = (
+        _PARALLEL_GROUPBY_BUCKETS
+        if n >= _BALANCED_BUCKETS_MIN_ROWS
+        # (a power of two: the bucket is the hash's top bits)
+        else 1
+        << (max(1, min(_PARALLEL_GROUPBY_BUCKETS, thread_count())).bit_length() - 1)
+    )
     perm, off = _partition_by_key(np.ascontiguousarray(acc), nb)
     codes = np.empty(n, dtype=np.int64)
 
@@ -1006,11 +1018,46 @@ _EARLY_EXIT_SORT_CHECK = frozenset(
 def _is_sorted(arr: np.ndarray) -> bool:
     """Whether a NumPy array is non-decreasing (one cheap pass). Ints stop
     at the first step down (Cython), without a row-sized temporary."""
+    if arr.dtype.kind in "mM" and arr.ndim == 1 and arr.dtype.itemsize == 8:
+        # on the ticks (NaT the smallest: sorted only when it leads, which
+        # the callers check)
+        arr = arr.view(np.int64)
     if arr.dtype in _EARLY_EXIT_SORT_CHECK and arr.ndim == 1:
         from pandas._libs.lazy_groupby import nondecreasing
 
         return bool(nondecreasing(arr))
     return len(arr) > 1 and bool((arr[1:] >= arr[:-1]).all())
+
+
+def _stepped_tick_codes(
+    arr: np.ndarray, ordered: bool
+) -> tuple[np.ndarray, int] | None:
+    """Codes of a datetime / timedelta key whose values lie on a common
+    step (``dt.floor("min")``: minutes in microsecond ticks), addressed
+    directly as ``(ticks - least) // step`` with no hash table. None with a
+    NaT, no common step in a sample, or too wide a range."""
+    n = len(arr)
+    if n < 2 or arr.dtype.itemsize != 8:
+        return None
+    ticks = arr.view(np.int64)
+    least = int(ticks.min())
+    if least == np.iinfo(np.int64).min:
+        return None  # NaT
+    step = int(np.gcd.reduce(ticks[:256] - least))
+    if step <= 1:
+        return None
+    space = (int(ticks.max()) - least) // step + 1
+    if space > max(4 * n, 1 << 16):
+        return None
+    offsets = ticks - least
+    slots = offsets // step
+    if not np.array_equal(slots * step, offsets):
+        return None  # a value off the sample's step
+    if not ordered:
+        return slots, space
+    from pandas._libs.lazy_groupby import first_appearance_offset_codes
+
+    return first_appearance_offset_codes(slots, 0, space)
 
 
 def _run_codes(arr: np.ndarray) -> tuple[np.ndarray, int]:
@@ -1497,6 +1544,10 @@ def _first_appearance_key_codes(
                     return first_appearance_offset_codes(arr, kmin, space)
                 raw = arr.astype(np.int64) - kmin
                 return _first_appearance_remap(raw, space) if ordered else (raw, space)
+        if arr.dtype.kind in "mM":
+            stepped = _stepped_tick_codes(arr, ordered)
+            if stepped is not None:
+                return stepped
         if arr.dtype.kind in "iu" and arr.dtype != np.dtype("uint64"):
             wide = np.ascontiguousarray(arr, dtype=np.int64)
             if _parallel_factorize_fits(wide):

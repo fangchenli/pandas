@@ -782,3 +782,167 @@ def test_blanked_text_key_built_when_not_grouped_in_place(monkeypatch):
         with pd.option_context("compute.lazy.threads", 4):
             got = q.collect()
         tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_isin_and_empty_text_tests_slice_by_slice(monkeypatch, threads):
+    # isin of a few ints / bools as equalities ORed, and text == "" / != ""
+    # on the offsets: the same rows as the whole-column kernels; values out
+    # of the column's range, many values, missing text and Arrow-typed text
+    # take the general path
+    from pandas.lazy.backends import array_eval
+
+    monkeypatch.setattr(array_eval, "_CHUNKED_PREDICATE_MIN_ROWS", 1)
+    monkeypatch.setattr(array_eval, "_PREDICATE_CHUNK_ROWS", 7)
+    rng = np.random.default_rng(8)
+    n = 211
+    words = rng.choice(["", "a", "bb"], n)
+    df = pd.DataFrame(
+        {
+            "i": rng.integers(-3, 4, n).astype(np.int16),
+            "u": rng.integers(0, 5, n).astype(np.uint8),
+            "b": rng.random(n) < 0.5,
+            "t": pd.array(words, dtype="str"),
+            "m": pd.array(np.where(rng.random(n) < 0.2, None, words), dtype="str"),
+            "p": pd.array(words, dtype="string[pyarrow]"),
+        }
+    )
+    predicates = [
+        col("i").isin([1, -2]) & (col("u") > 0),
+        col("i").isin([1, 70000, -3]) | (col("u") == 4),
+        col("u").isin([0, 4]) & col("b"),
+        col("b").isin([True]) & (col("i") > 0),
+        col("i").isin(list(range(-2, 9))) & (col("u") > 1),
+        (col("t") != "") & (col("i") > 0),
+        (col("t") == "") | (col("u") == 1),
+        (lit("") != col("t")) & col("b"),
+        (col("m") != "") & (col("i") > 0),
+        (col("m") == "") & (col("i") > 0),
+        (col("p") != "") & (col("i") > 0),
+        col("t") != "",
+        col("t") == "",
+        col("m") != "",
+        # few rows kept by the sliced tests: the rest reads only those
+        (col("i") == 1) & (col("u") == 2) & col("p").str.contains("b"),
+    ]
+    with pd.option_context("compute.lazy.threads", threads):
+        for predicate in predicates:
+            q = df.lazy().filter(predicate)
+            tm.assert_frame_equal(
+                q.collect(),
+                q.collect(use_physical_planner=False),
+                check_index_type=False,
+            )
+            s = df.lazy().select(predicate.alias("m"))
+            tm.assert_frame_equal(s.collect(), s.collect(use_physical_planner=False))
+    for name in ("t", "m"):
+        got = df.lazy().select((col(name) != "").alias("x")).collect()["x"]
+        assert got.dtype == np.bool_
+        assert got.tolist() == (df[name] != "").tolist()
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_floor_on_ticks_and_stepped_time_keys(monkeypatch, threads, unit):
+    # dt.floor to a fixed step on the ticks (NaT kept), and a key of times
+    # on a common step coded as (ticks - least) // step
+    from pandas.lazy.backends.numpy import datetime as ndatetime
+    from pandas.lazy.physical import groupby as gb
+
+    monkeypatch.setattr(ndatetime, "_PARALLEL_FLOOR_MIN_ROWS", 1)
+    rng = np.random.default_rng(9)
+    n = 307
+    t = pd.to_datetime(rng.integers(-(10**6), 10**6, n), unit="s").to_numpy()
+    t = t.astype(f"M8[{unit}]")
+    with_nat = t.copy()
+    with_nat[::11] = np.array("NaT", dtype=t.dtype)
+    df = pd.DataFrame({"t": t, "n": with_nat, "v": rng.random(n)})
+    with pd.option_context("compute.lazy.threads", threads):
+        for freq in ("min", "15s", "h", "D"):
+            for name in ("t", "n"):
+                got = df.lazy().select(col(name).dt.floor(freq).alias("f")).collect()
+                tm.assert_series_equal(
+                    got["f"], df[name].dt.floor(freq), check_names=False
+                )
+            q = (
+                df.lazy()
+                .with_columns(col("t").dt.floor(freq).alias("m"))
+                .group_by("m")
+                .agg(col("v").sum().alias("s"), col("v").count().alias("c"))
+            )
+            tm.assert_frame_equal(q.collect(), q.collect(use_physical_planner=False))
+    minutes = df["t"].dt.floor("min").to_numpy()
+    for ordered in (True, False):
+        got = gb._stepped_tick_codes(minutes, ordered)
+        assert got is not None
+        codes, space = got
+        if ordered:
+            expected, uniques = pd.factorize(minutes, sort=False)
+            tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
+            assert space == len(uniques)
+        else:
+            step = np.timedelta64(1, "m").astype(f"m8[{unit}]").view(np.int64)
+            ticks = minutes.view(np.int64)
+            tm.assert_numpy_array_equal(codes, (ticks - ticks.min()) // step)
+    off_step = minutes.copy()
+    off_step[-1] += np.timedelta64(1, unit)  # one value off the step
+    assert gb._stepped_tick_codes(off_step, True) is None
+    assert gb._stepped_tick_codes(df["n"].to_numpy(), True) is None  # NaT
+
+
+def test_filtered_group_by_gathers_only_what_it_reads(monkeypatch):
+    # a sparse filter before a group-by gathers the columns the aggregate
+    # reads; COUNT of a column that cannot miss a value counts another
+    # column the aggregate reads (or the rows), never one that may miss
+    from pandas.lazy.physical import fused
+
+    taken = []
+    apply_mask = fused.PhysicalFusedPipeline._apply_mask
+
+    def spy(self, arrays, mask):
+        taken.append(sorted(arrays))
+        return apply_mask(self, arrays, mask)
+
+    monkeypatch.setattr(fused.PhysicalFusedPipeline, "_apply_mask", spy)
+    rng = np.random.default_rng(10)
+    n = 4000
+    f = rng.random(n)
+    f[::5] = np.nan
+    df = pd.DataFrame(
+        {
+            "k": rng.integers(0, 50, n),
+            "w": rng.integers(0, 10**9, n),
+            "x": rng.integers(0, 3, n).astype(np.int16),
+            "f": f,
+            "s": pd.array(rng.choice(["", "a"], n, p=[0.95, 0.05]), dtype="str"),
+        },
+        index=pd.RangeIndex(5, 5 + 2 * n, 2),
+    )
+    queries = [
+        df.lazy()
+        .filter(col("s") != "")
+        .group_by("k")
+        .agg(col("w").count().alias("c"), col("x").sum().alias("r")),
+        df.lazy()
+        .filter(col("s") != "")
+        .group_by("k")
+        .agg(col("f").count().alias("c"), col("x").sum().alias("r")),
+        df.lazy().filter(col("s") != "").group_by("k").agg(col("w").count().alias("c")),
+        df.lazy()
+        .filter(col("x") == 1)
+        .group_by("k")
+        .agg(col("w").count().alias("c"), col("f").mean().alias("m")),
+    ]
+    for q in queries:
+        taken.clear()
+        got = q.collect()
+        tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
+        for names in taken:
+            assert "s" not in names
+            assert not any(name.startswith("__") for name in names), names
+    taken.clear()
+    queries[0].collect()
+    assert taken and "w" not in taken[0]
+    taken.clear()
+    queries[1].collect()
+    assert taken and "f" in taken[0]
