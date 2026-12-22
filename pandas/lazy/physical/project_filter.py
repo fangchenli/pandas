@@ -30,7 +30,7 @@ from pandas.lazy.expr import (
     extract_output_name,
 )
 from pandas.lazy.expr_props import is_row_wise
-from pandas.lazy.ir import Alias, FieldRef
+from pandas.lazy.naming import renamed_column
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
@@ -67,11 +67,9 @@ def passed_late(
     passed = {}
     names = [extract_output_name(e) for e in exprs]
     for e, name in zip(exprs, names, strict=True):
-        ir = e._ir
-        if isinstance(ir, Alias):
-            ir = ir.arg
-        if isinstance(ir, FieldRef):
-            column = input_arrays.raw_get(ir.name)
+        pair = renamed_column(e)
+        if pair is not None:
+            column = input_arrays.raw_get(pair[1])
             if isinstance(column, LateColumn):
                 passed[id(e)] = (name, column)
     if len(set(names)) != len(names):
