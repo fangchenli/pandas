@@ -496,3 +496,47 @@ def test_whole_frame_temporal_quantile_is_eagers(values, q, interpolation):
             if len(got):
                 value = got.iloc[0]
                 assert (pd.isna(value) and pd.isna(expected)) or value == expected
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_chunked_predicate_matches_whole_columns(monkeypatch, threads):
+    # tests of plain NumPy columns against literals, slice by slice on the
+    # pool; NaT, NaN, ints out of a column's range and Arrow columns beside
+    from pandas.lazy.backends import array_eval
+
+    monkeypatch.setattr(array_eval, "_CHUNKED_PREDICATE_MIN_ROWS", 1)
+    monkeypatch.setattr(array_eval, "_PREDICATE_CHUNK_ROWS", 5)
+    rng = np.random.default_rng(7)
+    n = 203
+    t = pd.to_datetime(rng.integers(0, 4, n), unit="D").to_numpy().copy()
+    t[::9] = np.array("NaT", dtype=t.dtype)
+    f = rng.choice([0.5, 1.0, np.nan, -2.0], n)
+    df = pd.DataFrame(
+        {
+            "i": rng.integers(-3, 4, n).astype(np.int16),
+            "f": f,
+            "t": t,
+            "b": rng.random(n) < 0.5,
+            "s": pd.array(rng.choice(["x", "", None], n), dtype="str"),
+        }
+    )
+    day = pd.Timestamp("1970-01-02")
+    predicates = [
+        (col("i") == 1) & (col("f") > 0),
+        (col("t") <= day) & (col("i") != 0),
+        (lit(day) >= col("t")) | (col("f") == 0.5),
+        ~((col("t") > day) & (col("i") < 2)),
+        (col("t") != day) & (col("i") == 70000) & (col("b") == True),  # noqa: E712
+        (col("i") >= -1) & (col("f") <= 1.0) & (col("s") != ""),
+        (col("i") == 2) | (col("t") < day) | (col("f") != col("f")),
+    ]
+    with pd.option_context("compute.lazy.threads", threads):
+        for predicate in predicates:
+            q = df.lazy().filter(predicate)
+            tm.assert_frame_equal(
+                q.collect(),
+                q.collect(use_physical_planner=False),
+                check_index_type=False,
+            )
+            s = df.lazy().select(predicate.alias("m"))
+            tm.assert_frame_equal(s.collect(), s.collect(use_physical_planner=False))

@@ -7,6 +7,7 @@ and physical planning.
 
 from __future__ import annotations
 
+import copy
 import weakref
 from contextlib import nullcontext
 from dataclasses import (
@@ -28,8 +29,8 @@ if TYPE_CHECKING:
     from pandas import DataFrame
     from pandas.lazy.backends.asof import AsofSpec
     from pandas.lazy.backends.rolling_time import TimeRollingSpec
-    from pandas.lazy.optimize.cardinality import ColumnStats
     from pandas.lazy.csv_pieces import CSVPieces
+    from pandas.lazy.optimize.cardinality import ColumnStats
     from pandas.lazy.parquet_pieces import ParquetPieces
 
 
@@ -321,10 +322,20 @@ class DataFrameSource(LogicalPlan):
         self.df = _in_native_byte_order(self.df)
         self._cached_schema = None
         self._stats_cache: dict[str, ColumnStats] = {}
+        # the whole frame's schema, shared with narrowed copies (projection
+        # pushdown makes one per query: 105 columns cost ~0.5 ms each time);
+        # read again from the frame before each optimization
+        self._frame_schema: list[Schema] = []
+
+    def invalidate_schema_cache(self) -> None:
+        # the frame may have changed: its narrowed copies read it again too
+        super().invalidate_schema_cache()
+        self._frame_schema.clear()
 
     def _resolve_schema_impl(self) -> Schema:
-
-        schema = Schema.from_dataframe(self.df)
+        if not self._frame_schema:
+            self._frame_schema.append(Schema.from_dataframe(self.df))
+        schema = self._frame_schema[0]
         if self.columns is None:
             return schema
         return Schema(
@@ -334,9 +345,12 @@ class DataFrameSource(LogicalPlan):
 
     def narrowed(self, columns: tuple[str, ...]) -> DataFrameSource:
         """This source with only ``columns``, sharing its statistics."""
-        source = DataFrameSource(self.df, columns)
-        source._stats_cache = self._stats_cache
-        return source
+        # a copy, not a new source: the frame was checked when this one
+        # was made (column pruning narrows the source of every query)
+        source = copy.copy(self)
+        source.columns = columns
+        source._cached_schema = None
+        return source  # (statistics and the frame's schema shared)
 
     def frame(self) -> DataFrame:
         """The frame this source stands for (a narrowed one selects)."""

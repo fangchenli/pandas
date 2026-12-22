@@ -455,6 +455,25 @@ def _conjunctive_mask(
         )
         if idx is not None:
             order = [i for i in order[1:] if i != with_code]
+    if idx is None and mask is None:
+        # the cheap tests of plain NumPy columns together, slice by slice
+        # (``ArrayEvaluator._chunked_predicate``); the rest then reads the
+        # rows they keep
+        evaluator = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
+        together = [
+            i
+            for i in order
+            if costs[i] == 0 and evaluator._predicate_tree(parts[i]) is not None
+        ]
+        if len(together) >= 2:
+            joined = parts[together[0]]
+            for i in together[1:]:
+                joined = Call("and_", (joined, parts[i]))
+            assert isinstance(joined, Call)
+            found = evaluator._chunked_predicate(joined)
+            if found is not None:
+                mask = found
+                order = [i for i in order if i not in together]
     for i in order:
         part = parts[i]
         if idx is None and mask is not None and costs[i] == 2:
