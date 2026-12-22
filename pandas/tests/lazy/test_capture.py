@@ -25,6 +25,7 @@ from pandas.lazy.capture import (
     capture,
 )
 from pandas.lazy.capture.proxies import unwrap
+from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.plan import Join
 
 
@@ -54,6 +55,9 @@ def _frame(kind):
         df.index = np.arange(n) % 7
     return df
 
+
+# eager's query says that numexpr, where it is installed, cannot read a type
+pytestmark = pytest.mark.filterwarnings("ignore:Engine has switched:RuntimeWarning")
 
 KINDS = [
     "plain",
@@ -212,6 +216,32 @@ def _integer_labels(df):
 
 
 PLANNED = {
+    "pivot": lambda df, other: df[df["w"] > 0].pivot_table(
+        index="k", columns="g", values="w", aggfunc="sum"
+    ),
+    "pivot means": lambda df, other: df.pivot_table(
+        index=["k"], columns="g", values=["w", "v"], fill_value=0
+    ),
+    "pivot rows": lambda df, other: df.pivot_table(
+        index=["g", "k"], values="w", aggfunc="count"
+    ),
+    "group head": lambda df, other: (
+        df.sort_values(["w", "k"], kind="stable").groupby("g").head(2)
+    ),
+    "group head of a column": lambda df, other: df.groupby(["g", "k"])["w"].head(1),
+    "numeric_only": lambda df, other: (
+        df[["g", "k", "w"]].groupby("k").sum(numeric_only=True)
+    ),
+    "standardized": lambda df, other: (
+        (df[["w", "k"]] - df[["w", "k"]].mean()) / df[["w", "k"]].std()
+    ),
+    "several quantiles": lambda df, other: (
+        df["w"].astype("float64").quantile([0.1, 0.5, 1])
+    ),
+    "map a series": lambda df, other: df["k"].map(
+        pd.Series([1.5, 2.5], index=pd.Index([1, 3], dtype=df["k"].dtype))
+    ),
+    "title": lambda df, other: df["g"].str.title().str.lstrip(),
     "filter": lambda df, other: df[df["w"] > 3],
     "filter twice": lambda df, other: df[df["w"] > 3][["k", "v"]].head(4),
     "filter and": lambda df, other: df[(df["w"] > 3) & ~(df["k"] == 2)],
@@ -595,9 +625,6 @@ PLANNED = {
 # programs with a step that has no plan
 MIXED = {
     "reindex": lambda df, other: _reindexed(df),
-    "pivot": lambda df, other: df[df["w"] > 0].pivot_table(
-        index="k", columns="g", values="w", aggfunc="sum"
-    ),
     "apply": lambda df, other: df.assign(a=df["w"].apply(lambda x: x + 1)),
     "other rows": lambda df, other: df.assign(z=other["k"]),
     "array column": lambda df, other: df.assign(z=np.arange(len(df)))[["z", "k"]],
@@ -644,6 +671,9 @@ def _assert_same(got, expected):
 
 # need eager where a condition or a key may be missing
 ONLY_NUMPY = {
+    "map a series",
+    "several quantiles",
+    "standardized",
     *("where", "mask", "loc assignment", "frame astype"),
     *("describe", "describe a column", "frame where", "frame mask"),
     "where other column",
@@ -939,7 +969,8 @@ def test_map_with_a_dict(kind):
     "table",
     [
         *({"x": 1, "y": None}, {"x": True}, {1: 2}, {"x": 2**60 + 1, "y": 1}, {}),
-        *(str.upper, collections.defaultdict(int, x=3), pd.Series({"x": 3.0})),
+        *(str.upper, collections.defaultdict(int, x=3)),
+        pd.Series({"x": True}),
     ],
 )
 def test_map_by_eager(table):
@@ -1175,6 +1206,79 @@ def test_filter_on_a_constant_column():
     tm.assert_frame_equal(capture(program)(df), program(df.copy()))
 
 
+# --- going on after a step in eager pandas ---
+
+
+def test_plan_goes_on_after_a_fallback(monkeypatch):
+    df = _frame("plain")
+
+    def program(df):
+        df = df.sort_values(["w", "t"]).drop_duplicates(subset=["k", "w"])
+        df["root"] = np.sqrt(df["w"].abs())
+        df["place"] = np.arange(len(df))
+        df["late"] = df["t"].dt.strftime("%Y") + df["g"]
+        return df[df["root"] > 2].groupby("k")["place"].sum()
+
+    session = Capture()
+    frame = session.frame(df)
+    computed = []
+    collect = LazyDataFrame.collect
+
+    def count(self, *args, **kwargs):
+        computed.append("Distinct" in self.explain())
+        return collect(self, *args, **kwargs)
+
+    monkeypatch.setattr(LazyDataFrame, "collect", count)
+    got = program(frame).to_pandas()
+    tm.assert_series_equal(got, program(df.copy()))
+    assert sum(computed) == 1  # the rows are computed once, whatever eager adds
+
+
+def test_column_from_eager_leaves_older_objects_alone():
+    df = _frame("plain")
+
+    def program(df):
+        part = df[df["w"] > 0]
+        other = part[["k"]]
+        twice = part["w"] * 2
+        values = np.arange(len(part))
+        part["n"] = values
+        values[:] = 0
+        part["n"] = part["n"] + twice
+        part["k"] = part["k"].map(lambda value: -value)
+        return [part, other, twice]
+
+    for got, expected in zip(capture(program)(df), program(df.copy()), strict=True):
+        tm.assert_equal(got, expected)
+
+
+@pytest.mark.parametrize("value", [[1, 2], np.zeros((20, 2)), {"a": 1}])
+def test_column_that_eager_refuses(value):
+    def program(df):
+        df = df[df["w"] > 0]
+        df["n"] = value
+        return df
+
+    df = _frame("plain")
+    try:
+        expected = program(df.copy())
+    except Exception as err:
+        with pytest.raises(type(err)):
+            capture(program)(df)
+    else:
+        tm.assert_frame_equal(capture(program)(df), expected)
+
+
+@pytest.mark.parametrize("func", ["count", "nunique", "any", "all"])
+def test_numeric_only_where_eager_has_none(func):
+    df = _frame("plain")
+    try:
+        getattr(df.groupby("k"), func)(numeric_only=True)
+    except TypeError:
+        with pytest.raises(TypeError, match="numeric_only"):
+            capture(lambda df: getattr(df.groupby("k"), func)(numeric_only=True))(df)
+
+
 # --- random programs ---
 
 
@@ -1190,7 +1294,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(36)
+            step = rng.integers(45)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -1290,6 +1394,28 @@ def _random_program(seed):
             elif step == 35:
                 # the same labels, but rows of another plan
                 results.append(df["k"] + df[df["k"] > -1]["w"])
+            elif step == 36:
+                df = df.assign(x=np.log1p(df[c].abs()))
+            elif step == 37:
+                df = df.groupby([c, "k"][: 1 + bound % 2]).head(abs(bound) % 4)
+            elif step == 38 and "g" in df.columns and c != "k":
+                func = ["sum", "mean", "count", "max"][bound % 4]
+                results.append(df.pivot_table(c, "k", "g", func))
+            elif step == 39:
+                results.append(df.groupby("k").mean(numeric_only=True))
+            elif step == 40 and "t" in df.columns:
+                df = df.assign(gap=df.groupby("k")["t"].diff())
+            elif step == 41:
+                numbers = df[["k", "w"]]
+                results.append((numbers - numbers.mean()) / numbers.std())
+            elif step == 42:
+                df = df.assign(x=df["w"].map(lambda value: value * 2))
+            elif step == 43:
+                df = df.copy()
+                df["x"] = np.arange(len(df))
+            elif step == 44 and df.index.is_unique:
+                # takes its places by label
+                df = df.assign(x=df["w"].tail(50))
             elif step == 15 and "label" not in df.columns:
                 table = other.rename(columns={"name": "label"}).set_index("k")
                 # eager names the labels "k" where an inner join has no rows

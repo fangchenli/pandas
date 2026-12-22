@@ -105,18 +105,41 @@ def _reversed_order(key: np.ndarray) -> np.ndarray:
     return -key
 
 
+def _temporal_ticks(np_arr: np.ndarray, desc: bool) -> np.ndarray | None:
+    """A datetime or timedelta key as its int64 ticks, NaT last in either
+    direction, without factorizing it (60 of 94 ms of a two-key sort of
+    285K rows). NaT is the smallest int64: descending, the bit-inverted
+    ticks put it last; ascending, it becomes the largest int64, unless
+    that value occurs (None: factorize)."""
+    ticks = np_arr.view(np.int64)
+    if desc:
+        return ~ticks
+    nat = ticks == np.iinfo(np.int64).min
+    if not nat.any():
+        return ticks
+    largest = np.iinfo(np.int64).max
+    if (ticks == largest).any():
+        return None
+    return np.where(nat, largest, ticks)
+
+
 def _lexsort_key(np_arr: np.ndarray, desc: bool) -> np.ndarray:
     """Transform one sort key so an ascending ``np.lexsort`` yields the wanted
     order for ``desc``.
 
-    Numeric keys are negated for descending. Non-numeric keys (strings,
-    datetimes, objects) are factorized into order-preserving int codes — this
+    Numeric keys are negated for descending, datetimes and timedeltas taken
+    as their ticks (``_temporal_ticks``). Other keys (strings, objects) are
+    factorized into order-preserving int codes — this
     both applies descending order (which plain negation cannot) and lets
     ``np.lexsort`` handle keys with nulls, which it otherwise cannot. Nulls are
     mapped to sort last in either direction, matching pandas' ``na_position``.
     """
     if np.issubdtype(np_arr.dtype, np.number):
         return _reversed_order(np_arr) if desc else np_arr
+    if np_arr.dtype.kind in "mM":
+        ticks = _temporal_ticks(np_arr, desc)
+        if ticks is not None:
+            return ticks
 
     import pandas as pd
 

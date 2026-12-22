@@ -124,6 +124,8 @@ _PARALLEL_GROUPBY_BUCKETS = 16
 # Below this row count the partition + thread-spinup overhead outweighs the
 # parallel speedup; the single Arrow group_by stays faster.
 _PARALLEL_GROUPBY_MIN_ROWS = 300_000
+# rows from which the whole-column aggregates of several columns run side by side
+_GLOBAL_AGGREGATES_PARALLEL_ROWS = 100_000
 # Minimum sampled distinct-key ratio to go parallel: few groups => Arrow's
 # single group_by is already fast and partitioning is pure overhead.
 _PARALLEL_GROUPBY_MIN_RATIO = 0.15
@@ -2888,15 +2890,28 @@ def _quantiles_together(
             continue
         q, interpolation = quantiles[output_name]
         by_column.setdefault((col_name, interpolation), []).append((output_name, q))
-    out: dict[str, np.generic] = {}
-    for (col_name, interpolation), wanted in by_column.items():
-        if len(wanted) < 2:
-            continue
-        found = np.nanquantile(
+    jobs = [(key, wanted) for key, wanted in by_column.items() if len(wanted) > 1]
+
+    def run(job: tuple[tuple[str, str], list[tuple[str, float]]]) -> np.ndarray:
+        (col_name, interpolation), wanted = job
+        return np.nanquantile(
             input_arrays[col_name],
             [q for _, q in wanted],
             method=interpolation,  # type: ignore[call-overload]
         )
+
+    if (
+        len(jobs) > 1
+        and len(input_arrays[jobs[0][0][0]]) >= _GLOBAL_AGGREGATES_PARALLEL_ROWS
+        and thread_count() > 1
+        and not on_engine_thread()
+    ):
+        # the columns side by side (np.partition holds no lock)
+        results = list(groupby_pool().map(run, jobs))
+    else:
+        results = [run(job) for job in jobs]
+    out: dict[str, np.generic] = {}
+    for (_, wanted), found in zip(jobs, results, strict=True):
         for (output_name, _), value in zip(wanted, found, strict=True):
             out[output_name] = value
     return out
@@ -3418,10 +3433,10 @@ class PhysicalHashAggregate(PhysicalPlan):
         quantiles = self._quantiles()
         together = _quantiles_together(input_arrays, agg_specs, quantiles)
 
-        for output_name, col_name, agg_func in agg_specs:
+        def one(spec: AggSpec) -> ArrayLike:
+            output_name, col_name, agg_func = spec
             if output_name in together:
-                result[output_name] = np.array([together[output_name]])
-                continue
+                return np.array([together[output_name]])
             arr = input_arrays[col_name]
             given: dict[str, Any] = dict(arguments.get(output_name, {}))
             if output_name in quantiles:
@@ -3440,9 +3455,8 @@ class PhysicalHashAggregate(PhysicalPlan):
                 if isinstance(value, (pa.Scalar,)):
                     value = value.as_py()
                 if arr_backend == "arrow":
-                    result[output_name] = self._one_arrow_row(output_name, value)
-                else:
-                    result[output_name] = np.array([value])
+                    return self._one_arrow_row(output_name, value)
+                return np.array([value])
             except NotImplementedError:
                 # No kernel for this storage: eager pandas reduces the column.
                 import pandas as pd
@@ -3450,8 +3464,22 @@ class PhysicalHashAggregate(PhysicalPlan):
                 record_fallback(agg_func, f"no {arr_backend} kernel")
                 ser = pd.Series(array_to_pandas(arr), copy=False)
                 value = ser.agg(_PANDAS_AGG_NAMES.get(agg_func, agg_func), **given)
-                result[output_name] = extract_array(pd.Series([value]))
+                return extract_array(pd.Series([value]))
 
+        n_rows = len(next(iter(input_arrays.values()), ()))
+        if (
+            len(agg_specs) > 1
+            and n_rows >= _GLOBAL_AGGREGATES_PARALLEL_ROWS
+            and thread_count() > 1
+            and not on_engine_thread()
+        ):
+            # the columns side by side (a frame's n_unique of 8 columns:
+            # Arrow's count_distinct and pandas' unique each on one core)
+            values = list(groupby_pool().map(one, agg_specs))
+        else:
+            values = [one(spec) for spec in agg_specs]
+        for spec, value in zip(agg_specs, values, strict=True):
+            result[spec[0]] = value
         return result
 
     def _one_arrow_row(self, output_name: str, value: object) -> pa.Array:

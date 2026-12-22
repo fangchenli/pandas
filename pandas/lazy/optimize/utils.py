@@ -137,13 +137,12 @@ def substitute_columns(node: IRNode, mapping: dict[str, str]) -> IRNode:
         new_kwargs = {}
         kwargs_changed = False
         for key, value in node.kwargs.items():
-            if isinstance(value, IRNode):
-                new_value = substitute_columns(value, mapping)
-                if new_value is not value:
-                    kwargs_changed = True
-                new_kwargs[key] = new_value
-            else:
-                new_kwargs[key] = value
+            # (a window's ``partition_by`` / ``order_by`` and a case_when's
+            # ``cases`` are tuples of nodes, or of pairs of them)
+            new_value = _substitute_in(value, mapping)
+            if new_value is not value:
+                kwargs_changed = True
+            new_kwargs[key] = new_value
 
         if new_args != node.args or kwargs_changed:
             return Call(node.function, new_args, new_kwargs, node.is_aggregate)
@@ -154,6 +153,20 @@ def substitute_columns(node: IRNode, mapping: dict[str, str]) -> IRNode:
         return Cast(new_arg, node.target_dtype) if new_arg is not node.arg else node
 
     return node
+
+
+def _substitute_in(value: object, mapping: dict[str, str]) -> object:
+    """``substitute_columns`` of a keyword value: a node, or a tuple / list
+    holding nodes (nested once more for case_when pairs). The value itself
+    when nothing in it changes."""
+    if isinstance(value, IRNode):
+        return substitute_columns(value, mapping)
+    if isinstance(value, (tuple, list)):
+        items = [_substitute_in(item, mapping) for item in value]
+        if all(new is old for new, old in zip(items, value, strict=True)):
+            return value
+        return type(value)(items)
+    return value
 
 
 # =============================================================================
