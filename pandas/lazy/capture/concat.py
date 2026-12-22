@@ -20,6 +20,7 @@ from pandas.core.dtypes.cast import find_common_type
 from pandas.core.dtypes.dtypes import BaseMaskedDtype
 
 from pandas.lazy.capture.proxies import (
+    Naming,
     CaptureFrame,
     CaptureSeries,
     _dtype,
@@ -69,6 +70,27 @@ def stack_rows(
         isinstance(x, (CaptureFrame, CaptureSeries)) for x in items
     ):
         raise Unsupported("something that is not a frame or a Series")
+    # the name of the columns, where all have the same
+    of_columns = {getattr(item, "_columns_name", None) for item in items}
+    naming = Naming(items, of_columns.pop() if len(of_columns) == 1 else None)
+    with naming:
+        out = _stacked(
+            session, items, axis, join, ignore_index, keys, names=names, sort=sort
+        )
+    return naming.named(out)
+
+
+def _stacked(
+    session: Capture,
+    items: list[Any],
+    axis: Any,
+    join: str,
+    ignore_index: bool,
+    keys: Any,
+    *,
+    names: Any,
+    sort: bool,
+) -> Any:
     if axis in (1, "columns"):
         if ignore_index or keys is not None or sort:
             raise Unsupported("columns with new labels")

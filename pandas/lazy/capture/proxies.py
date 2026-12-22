@@ -22,6 +22,7 @@ import types
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
     cast,
 )
 
@@ -114,6 +115,67 @@ _SCALARS = (
 )
 
 
+# Methods whose result has the name of the frame's columns, as ``pivot`` and
+# ``unstack`` give them one, and those that give up the names of both frames.
+_CARRY_NAMES = frozenset(
+    """
+    __getitem__ __setitem__ __delitem__ pop insert copy assign drop rename __neg__
+    __invert__ abs isna notna isnull notnull cumsum shift diff clip where mask
+    replace fillna astype round sort_values sort_index head tail nlargest nsmallest
+    drop_duplicates duplicated dropna reset_index droplevel set_index rename_axis
+    query eval ffill bfill corr describe agg aggregate isin loc reindex
+    __add__ __sub__ __mul__ __truediv__ __radd__ __rsub__ __rmul__ __rtruediv__
+    __gt__ __ge__ __lt__ __le__ __eq__ __ne__
+    """.split()
+)
+_LOSE_NAMES = frozenset({"merge", "join"})
+
+
+class Naming:
+    """Lets a method plan frames whose columns have a name of their own.
+
+    A plan knows nothing of that name (``df.columns.name``): the frames keep it,
+    and other methods refuse them.
+    """
+
+    def __init__(self, frames: Iterable[object], name: Hashable) -> None:
+        self._frames = [frame for frame in frames if isinstance(frame, CaptureFrame)]
+        self._name = name  # of the result
+        self._before: list[bool] = []
+
+    @classmethod
+    def of(
+        cls, method: str, owner: object, args: object = (), kwargs: Any = None
+    ) -> Naming:
+        """For a method of ``owner``."""
+        kwargs = kwargs or {}
+        name = owner._columns_name if isinstance(owner, CaptureFrame) else None
+        if method in _LOSE_NAMES:
+            return cls([owner, *_proxies_in([args, kwargs])], None)
+        if name is None or method not in _CARRY_NAMES | _REDUCTIONS.keys():
+            return cls([], None)
+        renames = method == "rename_axis" and "columns" in kwargs
+        return cls([owner], None if renames else name)
+
+    def __enter__(self) -> Self:
+        self._before = [frame._may_plan_names for frame in self._frames]
+        for frame in self._frames:
+            frame._may_plan_names = True
+        return self
+
+    def __exit__(self, *error: object) -> None:
+        for frame, before in zip(self._frames, self._before, strict=True):
+            frame._may_plan_names = before
+
+    def named(self, result: Any) -> Any:
+        """``result`` with the name, on its columns or on its totals."""
+        if self._name is None:
+            return result
+        if isinstance(result, CaptureFrame):
+            result._name_columns(self._name)
+        return result
+
+
 class _Now:
     """A result to compute at once; its errors are the engine's own."""
 
@@ -146,8 +208,10 @@ def captured[F: Callable[..., object]](func: F) -> F:
             signature.bind(self, *args, **kwargs)
         except TypeError as err:
             return self._fallback(name, f"arguments: {err}", args, kwargs)
+        naming = Naming.of(name, self, args, kwargs)
         try:
-            result = func(self, *args, **kwargs)
+            with naming:
+                result = func(self, *args, **kwargs)
         except MissingColumn:
             raise
         except Unsupported as err:
@@ -155,7 +219,7 @@ def captured[F: Callable[..., object]](func: F) -> F:
         except Exception as err:
             # the plan refused it: eager gives its answer, or its own error
             return self._fallback(name, type(err).__name__, args, kwargs)
-        return result.run() if isinstance(result, _Now) else result
+        return naming.named(result.run() if isinstance(result, _Now) else result)
 
     return cast("F", method)
 
@@ -406,6 +470,16 @@ def _may_miss(dtype: LazyDtype) -> bool:
     return dtype.nullable or (kind in "mMO" and not dtype.is_string())
 
 
+def _is_a_name(value: object) -> bool:
+    """Whether a plan's frame can keep ``value`` as the name of its columns."""
+    return value is None or _is_label(value)
+
+
+def _name_of(columns: Index) -> Hashable:
+    """The name of the columns; those of several levels have no plan anyway."""
+    return columns.name if columns.nlevels == 1 else None
+
+
 def _number(dtype: LazyDtype, value: object) -> None:
     if not dtype.is_numeric() or not (_is_scalar(value) and is_number(value)):
         raise Unsupported("something that is not a number")
@@ -642,7 +716,9 @@ class _Proxy:
             return
         lent, self._lent = self._lent, {}
         for axis, (labels, names) in lent.items():
-            if list(labels.names) != names:
+            if axis == "columns" and labels.nlevels == 1 and _is_a_name(labels.name):
+                cast("CaptureFrame", self)._name_columns(labels.name)
+            elif list(labels.names) != names:
                 eager = self.to_pandas()
                 setattr(eager, axis, labels)
                 self._become(eager)
@@ -780,6 +856,11 @@ class _Indexer:
             key = key(owner)
         elif type(key) is tuple:
             key = tuple(part(owner) if callable(part) else part for part in key)
+        naming = Naming.of("loc", owner)
+        with naming:
+            return naming.named(self._item(owner, key))
+
+    def _item(self, owner: Any, key: Any) -> Any:
         try:
             if isinstance(owner, CaptureFrame) and type(key) is tuple:
                 if len(key) == 2 and isinstance(key[0], CaptureSeries):
@@ -896,7 +977,8 @@ class _Indexer:
             and isinstance(owner, CaptureFrame)
         ):
             try:
-                self._assign_where(owner, key, value)
+                with Naming.of("loc", owner):
+                    self._assign_where(owner, key, value)
                 return
             except Exception:
                 pass  # no plan for it: eager does it, or raises
@@ -947,6 +1029,8 @@ class CaptureFrame(_Proxy):
         self._columns = columns or {}
         # Copy-on-Write: neither side sees what the other writes later
         self._eager = None if eager is None else eager.copy(deep=False)
+        self._columns_name = None if eager is None else _name_of(eager.columns)
+        self._may_plan_names = False
         if eager is not None and self._eager is not None:
             share_statistics(eager, self._eager)
 
@@ -956,6 +1040,8 @@ class CaptureFrame(_Proxy):
     def _plan(self) -> tuple[Rows, dict[Hashable, Expr]]:
         """The frame as expressions over rows; starts a plan if it has none."""
         self._settle()
+        if self._columns_name is not None and not self._may_plan_names:
+            raise Unsupported("columns that have a name")
         if self._rows is None:
             df = self._eager
             assert df is not None
@@ -964,8 +1050,11 @@ class CaptureFrame(_Proxy):
                 raise Unsupported("column labels that are not strings or integers")
             if len(labels) == 0 or not labels.is_unique:
                 raise Unsupported("no columns, or one label twice")
-            if labels.name is not None or df.attrs:
-                raise Unsupported("columns.name or attrs")
+            if labels.dtype != Index(list(labels)).dtype:
+                # as ``unstack`` makes them of categories, or of Arrow text
+                raise Unsupported("column labels of a type of their own")
+            if df.attrs:
+                raise Unsupported("attrs")
             if not df.flags.allows_duplicate_labels:
                 raise Unsupported("labels that must be unique")
             if type(df) is not DataFrame:
@@ -974,8 +1063,14 @@ class CaptureFrame(_Proxy):
             self._rows, self._columns = Rows.of_frame(df)
         return self._rows, self._columns
 
+    def _name_columns(self, name: Hashable) -> None:
+        self._columns_name = name
+        if self._eager is not None:
+            self._eager.columns = self._eager.columns.rename(name)
+
     def _become(self, eager: DataFrame) -> None:
         self._lent = {}
+        self._columns_name = _name_of(eager.columns)
         self._rows, self._columns, self._eager = None, {}, eager
 
     def _derived(
@@ -1012,6 +1107,8 @@ class CaptureFrame(_Proxy):
             assert self._rows is not None
             self._session._record("run", "DataFrame", "result needed")
             self._eager = self._rows.collect(self._columns)
+            if self._columns_name is not None:
+                self._name_columns(self._columns_name)
         return self._eager.copy(deep=False)
 
     @_timed
@@ -1029,7 +1126,9 @@ class CaptureFrame(_Proxy):
         if self._rows is None:
             assert self._eager is not None
             return self._lend("columns", self._eager.columns.view())
-        return self._lend("columns", Index(list(self._columns)))
+        return self._lend(
+            "columns", Index(list(self._columns), name=self._columns_name)
+        )
 
     @columns.setter
     def columns(self, labels: Any) -> None:
@@ -1043,6 +1142,7 @@ class CaptureFrame(_Proxy):
             and all(_is_label(n) for n in names)
         ):
             self._columns = dict(zip(names, self._columns.values(), strict=True))
+            self._columns_name = None
             if eager is not None:
                 self._eager = eager.set_axis(names, axis=1)
             return
@@ -1090,7 +1190,7 @@ class CaptureFrame(_Proxy):
             name: _dtype(self._rows, expr).to_pandas_dtype()
             for name, expr in self._columns.items()
         }
-        return Series(types, dtype=object)
+        return Series(types, dtype=object).rename_axis(self._columns_name)
 
     def __iter__(self) -> Iterator[Hashable]:
         return iter(self.columns)
@@ -1195,19 +1295,20 @@ class CaptureFrame(_Proxy):
     @_timed
     def __setitem__(self, key: Any, value: Any) -> None:
         try:
-            rows, columns = self._plan()
-            if not _is_label(key):
-                raise Unsupported("a key that is not a column name")
-            if isinstance(value, CaptureSeries) and value._rows is rows:
-                expr = value._plan()[1]
-            elif _is_scalar(value):
-                expr = _literal(value)
-            elif (moved := _beside(value, rows)) is not None:
-                expr = moved
-            else:
-                expr = self._attached(key, value)
-            if not isinstance(expr._ir, FieldRef):
-                expr = col(rows.add(str(key), expr))
+            with Naming.of("__setitem__", self):
+                rows, columns = self._plan()
+                if not _is_label(key):
+                    raise Unsupported("a key that is not a column name")
+                if isinstance(value, CaptureSeries) and value._rows is rows:
+                    expr = value._plan()[1]
+                elif _is_scalar(value):
+                    expr = _literal(value)
+                elif (moved := _beside(value, rows)) is not None:
+                    expr = moved
+                else:
+                    expr = self._attached(key, value)
+                if not isinstance(expr._ir, FieldRef):
+                    expr = col(rows.add(str(key), expr))
         except Exception as err:
             why = str(err) if isinstance(err, Unsupported) else type(err).__name__
             if self._eager is None:
@@ -1270,6 +1371,7 @@ class CaptureFrame(_Proxy):
     def copy(self, deep: bool = True) -> CaptureFrame:
         out = CaptureFrame(self._session, self._rows, dict(self._columns))
         out._eager = None if self._eager is None else self._eager.copy(deep=False)
+        out._columns_name = self._columns_name
         return out
 
     @captured
@@ -1324,7 +1426,8 @@ class CaptureFrame(_Proxy):
             labels, given["columns"] = None, labels
         if labels is None and list(given) == ["columns"]:
             with contextlib.suppress(Unsupported):
-                return self._with_columns(given["columns"])
+                with Naming.of("reindex", self) as naming:
+                    return naming.named(self._with_columns(given["columns"]))
         self._direct("DataFrame.reindex")
         eager = self.to_pandas().reindex
         return call_eager(self._session, eager, (labels,), given)
@@ -1521,8 +1624,9 @@ class CaptureFrame(_Proxy):
                 for label, expr in columns.items()
             }
         (values,) = self._totals([name], columns)
+        index = Index([*columns], name=self._columns_name)
         return CaptureSeries(
-            self._session, None, eager=Series(values, index=[*columns], dtype=stored)
+            self._session, None, eager=Series(values, index=index, dtype=stored)
         )
 
     @captured
@@ -1576,7 +1680,8 @@ class CaptureFrame(_Proxy):
         }
         self._session._record("run", "DataFrame.corr", "result needed")
         values = rows.collect(numbers).to_numpy(np.float64, na_value=np.nan)
-        out = DataFrame(_correlations(values), index=[*columns], columns=[*columns])
+        labels = Index([*columns], name=self._columns_name)
+        out = DataFrame(_correlations(values), index=labels, columns=labels)
         return CaptureFrame(self._session, eager=out)
 
     @captured
@@ -1664,7 +1769,15 @@ class CaptureFrame(_Proxy):
         return CaptureFrame(self._session, *rows.slice(columns, start, length))
 
     @captured
-    def rename_axis(self, mapper: Any) -> Any:
+    def rename_axis(
+        self, mapper: Any = no_default, *, columns: Any = no_default
+    ) -> Any:
+        if columns is not no_default:
+            if mapper is not no_default or not _is_a_name(columns):
+                raise Unsupported("names of both axes")
+            out = self.copy()
+            out._name_columns(columns)
+            return out
         rows, columns = self._plan()
         if not _is_label(mapper):
             raise Unsupported("a name that is not a label")
@@ -3064,6 +3177,21 @@ class CaptureSeries(_Proxy):
         return self.reset_index(level, drop=True)
 
     @captured
+    def unstack(
+        self, level: Any = -1, fill_value: Any = None, sort: bool = True
+    ) -> Any:
+        """The labels become columns, so this takes the values; eager pandas
+        lays them out, and a plan can start from the result."""
+        self._plan()
+
+        def lay_out() -> Any:
+            self._compute_rows()
+            wide = self.to_pandas().unstack(level, fill_value, sort)
+            return wrap(self._session, wide)
+
+        return _Now(lay_out)
+
+    @captured
     def rolling(self, window: Any, min_periods: Any = None, **kwargs: Any) -> Any:
         return CaptureRolling(self, Window.of(window, min_periods, **kwargs))
 
@@ -3364,6 +3492,12 @@ class _Accessor:
             dtype = _dtype(series._rows, series._expr)
             if self._kind == "dt" and name in self._DT and dtype.is_datetime():
                 return series._with(getattr(series._expr.dt, name), series.name)
+            if self._kind == "dt" and name in _LENGTHS_OF_TIME:
+                parts = _length_of_time(name, series._expr, dtype)
+                if parts is not None:
+                    if name == "total_seconds":
+                        return lambda: series._with(parts, series.name)
+                    return series._with(parts, series.name)
             if name in ("strftime", "day_name", "month_name") and dtype.is_datetime():
                 return functools.partial(self._as_text, name)
             methods = _StrMethods if self._kind == "str" else _DtMethods
@@ -3412,6 +3546,28 @@ class _Accessor:
         if isinstance(key, slice) and key.step is None and self._kind == "str":
             return self.slice(key.start, key.stop)
         return self._eager("__getitem__")(key)
+
+
+_LENGTHS_OF_TIME = ("days", "total_seconds")
+
+
+def _length_of_time(name: str, value: Expr, dtype: LazyDtype) -> Expr | None:
+    """An attribute of times between times; None if they are not NumPy's."""
+    stored = dtype.to_pandas_dtype()
+    if not isinstance(stored, np.dtype) or stored.kind != "m":
+        return None
+    unit = cast("Any", np.datetime_data(stored)[0])
+    if unit not in ("s", "ms", "us", "ns"):
+        return None
+    day = lit(Timedelta(days=1).as_unit(unit))
+    second = lit(Timedelta(seconds=1).as_unit(unit))
+    if name == "days":
+        return value // day
+    if unit == "ns":
+        return None  # eager's ``%`` rounds long ones where a value is missing
+    # Whole seconds and the rest each on their own, as eager does: one division
+    # rounds a long time given in short units.
+    return value // second + (value % second) / second
 
 
 class _DtMethods:
