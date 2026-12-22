@@ -105,10 +105,13 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 9,170 ms | 709 ms | 459 ms |
-| TPC-H SF-1, geometric mean | 203 ms | 28 ms | 19 ms |
-| ClickBench 2M rows, total | 10,156 ms | 2,697 ms | 1,862 ms |
-| ClickBench 2M rows, geometric mean | 81 ms | 33 ms | 23 ms |
+| TPC-H SF-1, total | 10,389 ms | 840 ms | 574 ms |
+| TPC-H SF-1, geometric mean | 240 ms | 34 ms | 23 ms |
+| ClickBench 2M rows, total | 11,697 ms | 3,132 ms | 2,247 ms |
+| ClickBench 2M rows, geometric mean | 91 ms | 37 ms | 27 ms |
+
+The machine was slower than for the times quoted below (by hand 459 and 1,862
+ms then), so compare across a row.
 
 One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
 results). What is left between captured and by hand:
@@ -179,28 +182,29 @@ until the engine's grouped rank improves (asked for).
 
 Two eager answers are not copied: `value_counts` per group orders equal counts
 by an unstable sort (capture: by order of appearance), and an inner join names
-the index only when the left frame is empty (upstream record P25 and P26).
+the index only when the left frame is empty (upstream record P26 and P27).
 
 ### pandas' own tests through capture
 
 `lazy_dev/capture/shadow.py` is a pytest plugin. Each DataFrame, Series and
 group-by call that a test makes runs as always, then once more through capture,
 and the answers are compared (usage in its docstring). Over the group-by, merge,
-indexing and method tests, 116,000 calls:
+indexing and method tests, 117,000 calls:
 
 | | First run | Now |
 |---|---:|---:|
-| Planned, same answer | 30,539 | 41,746 |
-| Planned, lazy's type | 1,083 | 125 |
+| Planned, same answer | 30,539 | 43,894 |
+| Planned, lazy's type | 1,083 | 141 |
 | Planned, ties in another order | in the row below | 9 |
-| Planned, another answer | 625 | 69 |
-| Planned, raises | 268 | 12 |
-| Handed to eager pandas | 86,915 | 74,115 |
+| Planned, another answer | 625 | 78 |
+| Planned, raises | 268 | 13 |
+| Handed to eager pandas | 86,915 | 71,941 |
 
-Of the 69, 64 run under a non-default missing-value option that capture does not
-read, two are lazy's type for a shifted bool column, two are grouped float sums
-rounded another way, and one is a DataFrame subclass. The 12 come from the
-plugin (a column added after the group-by was made).
+Of the 78, 72 run under a non-default missing-value option that capture does not
+read, three are lazy's type for a bool column with missing
+values, two are grouped float sums
+rounded another way, and one is a DataFrame subclass. Of the 13, 12 come from the
+plugin (a column added after the group-by was made) and one from that option.
 
 The counts say what pandas tests, not what users write: half or more of the
 fallbacks are group-by calls, many over arrays, functions or `observed=False`. About 230 tests fail

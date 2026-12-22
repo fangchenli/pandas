@@ -81,6 +81,19 @@ def float32_as_float64(values: Series) -> Series:
     return values if wide is None else values.astype(wide)
 
 
+def one_zero(ser: Series) -> Series:
+    """A group key column with -0.0 read as 0.0 when it is an Arrow float
+    column: eager groups those by their bits (two groups for the two
+    zeros), unlike NumPy and masked floats, and unlike its own
+    ``drop_duplicates``."""
+    import pyarrow as pa
+
+    arrow = getattr(ser.dtype, "pyarrow_dtype", None)
+    if arrow is not None and pa.types.is_floating(arrow):
+        return ser + 0.0  # -0.0 + 0.0 is 0.0; NaN and nulls stay
+    return ser
+
+
 def grouped_in_pandas(
     df: DataFrame,
     keys: list[str],
@@ -101,6 +114,9 @@ def grouped_in_pandas(
     """
     from pandas import DataFrame
 
+    zeros = {key: one_zero(df[key]) for key in keys}
+    if any(zeros[key] is not df[key] for key in keys):
+        df = df.assign(**zeros)
     by = [df[key] for key in keys]
     columns = {}
     plain = {}

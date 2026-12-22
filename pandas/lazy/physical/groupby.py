@@ -201,9 +201,9 @@ def _hash_key_int64(chunked: pa.Array) -> list[np.ndarray] | None:
 
     Most dtypes yield one array; ``decimal128``/``decimal256`` yield two/four
     (the raw value bytes viewed as int64 halves — equal decimals have equal
-    bytes, matching Arrow's group_by). Floats are bit-viewed (so -0.0 and +0.0
-    stay distinct, as in Arrow); any NaN float key returns None (Arrow/pandas
-    NaN-group semantics differ, so fall back).
+    bytes, matching Arrow's group_by). Floats are bit-viewed after adding
+    0.0 (so -0.0 and +0.0 are one key, as for NumPy floats); any NaN float
+    key returns None (Arrow/pandas NaN-group semantics differ, so fall back).
     """
     t = chunked.type
     # The returned arrays are hash inputs for group codes (selection data);
@@ -219,7 +219,7 @@ def _hash_key_int64(chunked: pa.Array) -> list[np.ndarray] | None:
         f = selection_to_numpy(chunked).astype(np.float64, copy=False)
         if np.isnan(f).any():
             return None  # Arrow/pandas float-NaN group semantics differ; fall back
-        return [np.ascontiguousarray(f).view(np.int64)]
+        return [np.ascontiguousarray(f + 0.0).view(np.int64)]
     if pa.types.is_decimal(t):
         # A decimal128/256 value is byte_width raw bytes (a two's-complement
         # scaled integer); equal values have equal bytes within a column (same
@@ -2889,10 +2889,14 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         result: ArrayDict = {}
         arguments = self._agg_arguments()
+        quantiles = self._quantiles()
 
         for output_name, col_name, agg_func in agg_specs:
             arr = input_arrays[col_name]
-            given = arguments.get(output_name, {})
+            given: dict[str, Any] = dict(arguments.get(output_name, {}))
+            if output_name in quantiles:
+                q, interpolation = quantiles[output_name]
+                given = {**given, "q": q, "interpolation": interpolation}
             # Backend must follow the column's actual array, not a single
             # frame-wide choice: a mixed frame (NumPy numerics + Arrow strings)
             # would otherwise route a NumPy column to an Arrow kernel (whose

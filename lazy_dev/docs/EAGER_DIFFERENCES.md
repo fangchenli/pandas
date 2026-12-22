@@ -39,6 +39,7 @@ before a test passes.
 | join with suffixes that produce duplicate column names | warns (deprecated) | raises `MergeError` | Lazy refuses duplicate labels |
 | `diff` of a 64-bit integer column | subtracts in the column's type, so it wraps: `[2**63 - 1, -2**63]` gives 1.0, a uint64 `[5, 2]` gives 1.8e19 | the exact difference as float64: int64 subtraction where it does not overflow, float subtraction where it does, uint64 in the direction that does not wrap | A difference is a value, not an overflow accident (record P22) |
 | a NumPy column of the other byte order (`>i8`) | kept; `df[mask]` and `take` of the frame raise `ValueError` | read in the machine's byte order (`int64`), same values | Every operation then works (record P23) |
+| `0.0` and `-0.0` as a `double[pyarrow]` / `float[pyarrow]` group key (`group_by`, window `over()`) | two groups (Arrow hashes the bits); `drop_duplicates` makes one | one group, as for NumPy and masked floats | Equal values are one key (record P25) |
 
 ## Eager behaviour lazy still copies
 
