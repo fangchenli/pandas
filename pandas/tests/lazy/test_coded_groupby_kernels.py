@@ -4,6 +4,7 @@ ordered codes, int64 grouped sums, and the hash sets that grow with the
 distinct values (ClickBench q10 / q16 / q28)."""
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 import pandas as pd
@@ -357,3 +358,67 @@ def test_sparse_filter_short_text_or_few_rows_gathers(monkeypatch, words, cut):
     tm.assert_frame_equal(got.reset_index(drop=True), expected, check_dtype=False)
     assert seen in ([], [False], [True])
     assert (seen == [True]) == (words == "long" and cut == 3)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["str", "string[pyarrow]", pd.ArrowDtype(pa.string())]
+)
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize(
+    "aggs",
+    [
+        ("count", "min", "max"),
+        ("len_mean", "len_count", "count"),
+        ("sum", "mean", "count"),
+        ("first", "last"),
+    ],
+)
+def test_all_arrow_text_key_group_by_on_codes(monkeypatch, dtype, filtered, aggs):
+    # an all-Arrow group-by on a text key goes through the coded group-by
+    # (ClickBench q29 as captured: acero's hash group-by took 240 ms), with
+    # the same answer as the default evaluator
+    monkeypatch.setattr(G, "_PARALLEL_GROUPBY_MIN_ROWS", 0)
+    coded = []
+    original = G._coded_grouped_arrays
+
+    def spy(*args, **kwargs):
+        found = original(*args, **kwargs)
+        coded.append(found is not None)
+        return found
+
+    monkeypatch.setattr(G, "_coded_grouped_arrays", spy)
+    rng = np.random.default_rng(3)
+    n = 400
+    text = pd.array(
+        [None if i % 37 == 0 else f"u{i % 23}/{i}" for i in range(n)], dtype=dtype
+    )
+    df = pd.DataFrame(
+        {
+            "k": pd.array(
+                [None if i % 41 == 0 else f"h{i % 17}" for i in range(n)], dtype=dtype
+            ),
+            "t": text,
+            "v": pd.array(rng.integers(0, 9, n), dtype="int64[pyarrow]"),
+        }
+    )
+    exprs = {
+        "count": col("t").count(),
+        "min": col("t").min(),
+        "max": col("t").max(),
+        "len_mean": col("t").str.len().mean(),
+        "len_count": col("t").str.len().count(),
+        "sum": col("v").sum(),
+        "mean": col("v").mean(),
+        "first": col("v").first(),
+        "last": col("v").last(),
+    }
+    q = df.lazy()
+    if filtered:
+        q = q.filter(col("v") > 2)
+    q = q.group_by("k").agg(*(exprs[a].alias(a) for a in aggs))
+    got = q.collect(use_physical_planner=True)
+    if "count" in aggs[:1] or "len_mean" in aggs:
+        # q29's shapes; others (an Arrow number's sum, first, last) may be
+        # declined, and acero answers
+        assert coded == [True]
+    tm.assert_frame_equal(got, q.collect())

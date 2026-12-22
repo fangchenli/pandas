@@ -32,6 +32,9 @@ from pandas.lazy.backends.grouped import (
     grouped_in_pandas,
     quantile_arguments,
 )
+from pandas.lazy.backends.numpy.grouped_window import (
+    register_key_coding as _register_window_key_coding,
+)
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     AggSpec,
@@ -2394,6 +2397,29 @@ def _aggregates_in_arrow(v: object, func: str) -> bool:
     return func == "mean" and pa.types.is_integer(t)
 
 
+def _coded_beats_acero(
+    input_arrays: ArrayDict, group_cols: list[str], agg_specs: list[AggSpec]
+) -> bool:
+    """Whether an all-Arrow group-by on a text key goes through the coded
+    group-by (parallel text-key codes, counts and means by codes, text
+    min / max by row shares) rather than acero's single-threaded hash
+    group-by: at ``_PARALLEL_GROUPBY_MIN_ROWS`` rows or more (ClickBench
+    q29 as the eager capture writes it: 240 -> ~100 ms). A distinct
+    count keeps the hybrid path."""
+    if not group_cols or any(f in _CODED_DISTINCT_AGGS for _, _, f in agg_specs):
+        return False
+    first = input_arrays.get(group_cols[0])
+    if not isinstance(first, (pa.Array, pa.ChunkedArray)) or len(first) < (
+        _PARALLEL_GROUPBY_MIN_ROWS
+    ):
+        return False
+    return any(
+        isinstance(input_arrays.get(c), (pa.Array, pa.ChunkedArray))
+        and _is_text(input_arrays[c])
+        for c in group_cols
+    )
+
+
 def _is_text(v: pa.Array | pa.ChunkedArray) -> bool:
     return pa.types.is_string(v.type) or pa.types.is_large_string(v.type)
 
@@ -3402,7 +3428,9 @@ class PhysicalHashAggregate(PhysicalPlan):
                 if da is not None:
                     return self._place_group_keys(da, group_cols, context)
             coded = None
-            if backend != "arrow":
+            if backend != "arrow" or _coded_beats_acero(
+                input_arrays, group_cols, agg_specs
+            ):
                 coded = _coded_grouped_arrays(
                     input_arrays, group_cols, agg_specs, selection=selection
                 )
@@ -3415,6 +3443,16 @@ class PhysicalHashAggregate(PhysicalPlan):
                 )
             input_arrays = _apply_selection(input_arrays, selection)
 
+        if backend == "arrow" and _coded_beats_acero(
+            input_arrays, group_cols, agg_specs
+        ):
+            coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
+            if coded is not None:
+                values, reps = coded
+                keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
+                return self._place_group_keys(
+                    _keys_beside_values(keys, values), group_cols, context
+                )
         if backend == "arrow":
             if self._can_use_arrow_groupby(agg_specs):
                 # count-distinct: acero's hash_count_distinct is slow; the
@@ -3552,11 +3590,15 @@ class PhysicalHashAggregate(PhysicalPlan):
             }
         )
         aggs = ",".join(sorted({f for _, _, f in agg_specs}))
-        record_fallback(
-            "groupby",
-            f"no {storage} group-by kernel for {aggs}",
-            "coercion" if storage == "mixed" else "coverage",
-        )
+        if needed and len(input_arrays[needed[0]]):
+            # (no rows: pandas only shapes the empty result in the planned
+            # types, so a partition or filter that leaves nothing does not
+            # count as a fallback, and strict mode does not depend on it)
+            record_fallback(
+                "groupby",
+                f"no {storage} group-by kernel for {aggs}",
+                "coercion" if storage == "mixed" else "coverage",
+            )
         fields = self.input.output_schema.fields
         df = pd.DataFrame(
             {c: array_to_pandas(input_arrays[c], fields.get(c)) for c in needed},
@@ -4297,3 +4339,8 @@ class PhysicalHashAggregate(PhysicalPlan):
     def is_pipeline_breaker(self) -> bool:
         """Aggregate requires all rows per group before emitting results."""
         return True
+
+
+# windows over partitions (backends/numpy/grouped_window.py) code their keys
+# as the group-by does
+_register_window_key_coding(_first_appearance_key_codes, _combine_key_codes)

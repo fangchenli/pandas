@@ -193,3 +193,28 @@ def hash_string_col_rows(
     lo: int,
     hi: int,
 ) -> None: ...
+def running_group_count(codes: np.ndarray, out: np.ndarray) -> None: ...
+def window_sums(
+    codes: np.ndarray, values: np.ndarray, sums: np.ndarray, counts: np.ndarray, mean: bool
+) -> None: ...
+def window_extremes(
+    codes: np.ndarray,
+    values: np.ndarray,
+    out: np.ndarray,
+    counts: np.ndarray,
+    want_max: bool,
+) -> None: ...
+def window_running(
+    codes: np.ndarray, values: np.ndarray, out: np.ndarray, n_groups: int, kind: int
+) -> None: ...
+def whole_float_key_codes(
+    values: np.ndarray, max_space: int
+) -> tuple[np.ndarray, int] | None: ...
+def window_shift_values(
+    codes: np.ndarray,
+    values: np.ndarray,
+    n_groups: int,
+    periods: int,
+    out: np.ndarray,
+    gap: np.ndarray,
+) -> None: ...

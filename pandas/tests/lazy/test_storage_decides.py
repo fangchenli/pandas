@@ -688,14 +688,24 @@ class TestShiftAndArithmeticDtypes:
         ],
         ids=["lag", "lead", "lag_over"],
     )
-    def test_lag_lead_match_eager(self, dtype, expr):
+    def test_lag_lead_match_eager(self, dtype, expr, request):
         # the registered lag/lead kernels were called with the expression's
         # ``n=``/``default=`` and raised TypeError, also inside ``over``
         values = list("abcd") if dtype == "str" else [1, 0, 1, 1]
         df = pd.DataFrame({"g": [1, 1, 2, 2], "x": pd.array(values, dtype=dtype)})
         q = df.lazy().select(expr(col("x")).alias("r"))
+        # a lag over partitions of a NumPy column runs in the engine
+        # (grouped_window); the rest go to eager pandas
+        in_engine = "lag_over" in request.node.name and dtype in (
+            "int8",
+            "int64",
+            "uint16",
+            "bool",
+        )
         with tm.assert_produces_warning(
-            LazyFallbackWarning, match="by eager pandas", check_stacklevel=False
+            None if in_engine else LazyFallbackWarning,
+            match=None if in_engine else "by eager pandas",
+            check_stacklevel=False,
         ):
             physical, eager, ledger = _collect_both(q)
         tm.assert_frame_equal(physical, eager)
@@ -772,7 +782,7 @@ class TestStrictMode:
 
     @pytest.mark.parametrize(
         "expr",
-        [col("v").lag(1), col("v").cum_sum().over("g")],
+        [col("v").lag(1), col("v").cum_prod().over("g")],
         ids=["lag", "window"],
     )
     def test_fallback_raises(self, df, expr):

@@ -1228,7 +1228,47 @@ class ArrayEvaluator:
         ranked = self._partitioned_rank(node)
         if ranked is not None:
             return ranked
+        windowed = self._partitioned_window(node)
+        if windowed is not None:
+            return windowed
         return self._eager_node(node, "window functions run in eager pandas")
+
+    def _partitioned_window(self, node: Call) -> ArrayLike | None:
+        """``row_number`` / ``count`` / ``sum`` / ``mean`` / ``min`` / ``max``
+        / ``cum_sum`` / ``cum_min`` / ``cum_max`` / ``lag`` / ``lead`` of a
+        plain NumPy column over plain key columns, on the group-by's key
+        codes (``backends/numpy/grouped_window.py``). None for any other
+        shape."""
+        from pandas.lazy.backends.numpy.grouped_window import (
+            WINDOW_FUNCTIONS,
+            grouped_window,
+        )
+
+        inner = node.args[0] if node.args else None
+        partition_by = node.kwargs.get("partition_by", ())
+        if not (
+            isinstance(inner, Call)
+            and inner.function in WINDOW_FUNCTIONS
+            and len(inner.args) == 1
+            and isinstance(inner.args[0], FieldRef)
+            and partition_by
+            and all(isinstance(p, FieldRef) for p in partition_by)
+        ):
+            return None
+        if inner.function in ("lag", "lead") and (
+            inner.kwargs.get("default") is not None
+            or not isinstance(inner.kwargs.get("n", 1), int)
+        ):
+            return None
+        names = [inner.args[0].name, *(p.name for p in partition_by)]
+        if not all(name in self._arrays for name in names):
+            return None
+        return grouped_window(
+            inner.function,
+            self._arrays[names[0]],
+            [self._arrays[name] for name in names[1:]],
+            n=inner.kwargs.get("n", 1),
+        )
 
     def _partitioned_rank(self, node: Call) -> ArrayLike | None:
         """``col(v).rank(...).over(keys)`` of plain columns, as eager's

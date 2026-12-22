@@ -32,11 +32,13 @@ from libc.stdint cimport (
     uint64_t,
 )
 from libc.stdlib cimport (
+    calloc,
     free,
     malloc,
     qsort,
     realloc,
 )
+from libc.math cimport isfinite
 from libc.string cimport (
     memcpy,
     memset,
@@ -1523,3 +1525,343 @@ def dense_first_rows(const int64_t[::1] keys, int64_t kmin, Py_ssize_t span):
                 out[m] = i
                 m += 1
     return out_arr[:m]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def running_group_count(const int64_t[::1] codes, int64_t[::1] out):
+    """``out[i]``: how many rows of row ``i``'s group come up to and
+    including it (1, 2, 3, ... in row order; 0 for a code below 0). Codes
+    index a table as large as the largest code."""
+    cdef:
+        Py_ssize_t i, n = codes.shape[0]
+        int64_t c, top = -1
+        int64_t* seen
+    if out.shape[0] < n:
+        raise ValueError("out is shorter than codes")
+    with nogil:
+        for i in range(n):
+            if codes[i] > top:
+                top = codes[i]
+    seen = <int64_t*>calloc(top + 2, sizeof(int64_t))
+    if seen == NULL:
+        raise MemoryError
+    with nogil:
+        for i in range(n):
+            c = codes[i]
+            if c < 0:
+                out[i] = 0
+            else:
+                seen[c] += 1
+                out[i] = seen[c]
+    free(seen)
+
+
+# ---------------------------------------------------------------------------
+# Window functions over partitions (backends/numpy/grouped_window.py): one
+# pass in row order over group codes (-1: a row in no group). The float
+# sums add up as pandas' grouped kernels do (Kahan, in row order), so the
+# results match eager's bit for bit; NaN values are skipped.
+# ---------------------------------------------------------------------------
+
+ctypedef fused win_t:
+    int64_t
+    double
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def window_sums(
+    const int64_t[::1] codes,
+    const win_t[::1] values,
+    win_t[::1] sums,
+    int64_t[::1] counts,
+    bint mean,
+):
+    """Per-group totals and counts of the values that are not NaN into
+    ``sums`` / ``counts`` (zeros on entry). Floats add up with Kahan's
+    compensation, reset as pandas' ``group_sum`` (not finite) or
+    ``group_mean`` (NaN) resets it."""
+    cdef:
+        Py_ssize_t i, n = codes.shape[0]
+        uint64_t m = <uint64_t>sums.shape[0]
+        int64_t c
+        win_t v
+        double y, t
+        double* comp = NULL
+        bint bad = False
+    if values.shape[0] < n or counts.shape[0] < sums.shape[0]:
+        raise ValueError("arrays do not fit")
+    if win_t is double:
+        comp = <double*>calloc(m + 1, sizeof(double))
+        if comp == NULL:
+            raise MemoryError
+    with nogil:
+        for i in range(n):
+            c = codes[i]
+            if c < 0:
+                continue
+            if <uint64_t>c >= m:
+                bad = True
+                break
+            v = values[i]
+            if win_t is double:
+                if v != v:
+                    continue
+                counts[c] += 1
+                y = v - comp[c]
+                t = sums[c] + y
+                comp[c] = t - sums[c] - y
+                if mean:
+                    if comp[c] != comp[c]:
+                        comp[c] = 0.0
+                elif not isfinite(comp[c]):
+                    comp[c] = 0.0
+                sums[c] = t
+            else:
+                counts[c] += 1
+                sums[c] += v
+    free(comp)
+    if bad:
+        raise IndexError("code outside the groups")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def window_extremes(
+    const int64_t[::1] codes,
+    const win_t[::1] values,
+    win_t[::1] out,
+    int64_t[::1] counts,
+    bint want_max,
+):
+    """Per-group min or max of the values that are not NaN into ``out``
+    (filled by the caller with the identity) and their counts."""
+    cdef:
+        Py_ssize_t i, n = codes.shape[0]
+        uint64_t m = <uint64_t>out.shape[0]
+        int64_t c
+        win_t v
+        bint bad = False
+    if values.shape[0] < n or counts.shape[0] < out.shape[0]:
+        raise ValueError("arrays do not fit")
+    with nogil:
+        for i in range(n):
+            c = codes[i]
+            if c < 0:
+                continue
+            if <uint64_t>c >= m:
+                bad = True
+                break
+            v = values[i]
+            if win_t is double:
+                if v != v:
+                    continue
+            counts[c] += 1
+            if want_max:
+                if v > out[c]:
+                    out[c] = v
+            elif v < out[c]:
+                out[c] = v
+    if bad:
+        raise IndexError("code outside the groups")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def window_running(
+    const int64_t[::1] codes,
+    const win_t[::1] values,
+    win_t[::1] out,
+    Py_ssize_t n_groups,
+    int kind,
+):
+    """Running sum (``kind`` 0, Kahan for floats as pandas'
+    ``group_cumsum``), min (1) or max (2) within each group in row order.
+    A NaN value gives NaN and is skipped; a row in no group is left as it
+    is (the caller marks it)."""
+    cdef:
+        Py_ssize_t i, n = codes.shape[0]
+        uint64_t m = <uint64_t>n_groups
+        int64_t c
+        win_t v
+        double y, t
+        win_t* acc
+        double* comp
+        uint8_t* started
+        bint bad = False
+    if values.shape[0] < n or out.shape[0] < n:
+        raise ValueError("arrays do not fit")
+    acc = <win_t*>calloc(m + 1, sizeof(win_t))
+    comp = <double*>calloc(m + 1, sizeof(double))
+    started = <uint8_t*>calloc(m + 1, sizeof(uint8_t))
+    if acc == NULL or comp == NULL or started == NULL:
+        free(acc)
+        free(comp)
+        free(started)
+        raise MemoryError
+    with nogil:
+        for i in range(n):
+            c = codes[i]
+            if c < 0:
+                continue
+            if <uint64_t>c >= m:
+                bad = True
+                break
+            v = values[i]
+            if win_t is double:
+                if v != v:
+                    out[i] = v
+                    continue
+            if kind == 0:
+                if win_t is double:
+                    y = v - comp[c]
+                    t = acc[c] + y
+                    comp[c] = t - acc[c] - y
+                    acc[c] = t
+                else:
+                    acc[c] = acc[c] + v
+            elif not started[c]:
+                acc[c] = v
+                started[c] = 1
+            elif kind == 1:
+                if v < acc[c]:
+                    acc[c] = v
+            elif v > acc[c]:
+                acc[c] = v
+            out[i] = acc[c]
+    free(acc)
+    free(comp)
+    free(started)
+    if bad:
+        raise IndexError("code outside the groups")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def whole_float_key_codes(const double[::1] values, Py_ssize_t max_space):
+    """Codes of a float key holding whole numbers (an int column that had a
+    missing value): ``value - min`` with -1 for NaN, in two passes and one
+    output array. Returns ``(codes, space)``, or None when a value has a
+    fraction, is infinite, or the range passes ``max_space``."""
+    cdef:
+        Py_ssize_t i, n = values.shape[0]
+        double v, lo = 0.0, hi = 0.0
+        bint seen = False, whole = True
+        int64_t base
+        cnp.ndarray[int64_t, ndim=1] out_arr
+        int64_t[::1] out
+    with nogil:
+        for i in range(n):
+            v = values[i]
+            if v != v:
+                continue
+            if v != <double><int64_t>v or v > 9.0e15 or v < -9.0e15:
+                whole = False
+                break
+            if not seen:
+                lo = v
+                hi = v
+                seen = True
+            elif v < lo:
+                lo = v
+            elif v > hi:
+                hi = v
+    if not whole or hi - lo + 1 > max_space:
+        return None
+    out_arr = np.empty(n, dtype=np.int64)
+    out = out_arr
+    base = <int64_t>lo
+    with nogil:
+        for i in range(n):
+            v = values[i]
+            out[i] = -1 if v != v else <int64_t>v - base
+    return out_arr, <Py_ssize_t>(hi - lo) + 1
+
+
+ctypedef fused shift_t:
+    int64_t
+    int32_t
+    int16_t
+    int8_t
+    uint64_t
+    uint32_t
+    uint16_t
+    uint8_t
+    double
+    float
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def window_shift_values(
+    const int64_t[::1] codes,
+    const shift_t[::1] values,
+    Py_ssize_t n_groups,
+    Py_ssize_t periods,
+    shift_t[::1] out,
+    uint8_t[::1] gap,
+):
+    """For each row, ``out[i]`` is the
+    value ``periods`` rows before row ``i`` in its group (after it for a
+    negative ``periods``) and ``gap[i]`` is 1 where there is none (or the
+    row is in no group, or the value is NaN; ``out`` is then 0). The ring
+    holds the last ``|periods|`` values of each group."""
+    cdef:
+        Py_ssize_t i, k, n = codes.shape[0], p = periods if periods > 0 else -periods
+        uint64_t m = <uint64_t>n_groups
+        int64_t c, slot
+        shift_t v
+        shift_t* ring
+        int64_t* seen
+        bint bad = False
+    if values.shape[0] < n or out.shape[0] < n or gap.shape[0] < n:
+        raise ValueError("arrays do not fit")
+    if p == 0:
+        with nogil:
+            for i in range(n):
+                v = values[i]
+                if codes[i] < 0 or (
+                    (shift_t is double or shift_t is float) and v != v
+                ):
+                    out[i] = 0
+                    gap[i] = 1
+                else:
+                    out[i] = v
+                    gap[i] = 0
+        return
+    ring = <shift_t*>malloc(m * p * sizeof(shift_t) + 8)
+    seen = <int64_t*>calloc(m + 1, sizeof(int64_t))
+    if ring == NULL or seen == NULL:
+        free(ring)
+        free(seen)
+        raise MemoryError
+    with nogil:
+        for k in range(n):
+            i = k if periods > 0 else n - 1 - k
+            c = codes[i]
+            if c < 0:
+                out[i] = 0
+                gap[i] = 1
+                continue
+            if <uint64_t>c >= m:
+                bad = True
+                break
+            slot = c * p + seen[c] % p
+            if seen[c] >= p:
+                v = ring[slot]
+                if (shift_t is double or shift_t is float) and v != v:
+                    out[i] = 0
+                    gap[i] = 1
+                else:
+                    out[i] = v
+                    gap[i] = 0
+            else:
+                out[i] = 0
+                gap[i] = 1
+            ring[slot] = values[i]
+            seen[c] += 1
+    free(ring)
+    free(seen)
+    if bad:
+        raise IndexError("code outside the groups")
