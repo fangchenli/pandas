@@ -213,7 +213,7 @@ estimates; the last step is hashed rows written once and equal scans run once:
   for q21 from 8.3 to 2.5 GB.
 - Planning again costs about 0.3 s over the 22 queries at SF-1, measured before
   the last step. Stages wait for each other, and no wrong guess is expensive.
-- q21 is still the slowest. It hashes 105 million rows of `lineitem`, which the
+- q21 is still the slowest. It hashes 98 million rows of `lineitem`, which the
   engine does not have to move at all.
 - A worker reads its whole part of a file at once, so more partitions need less
   memory. Each partition builds its own lookup for a broadcast table, so more
