@@ -15,6 +15,7 @@ catches the error, and the real function then runs in eager pandas.
 
 from __future__ import annotations
 
+import functools
 import sys
 from typing import (
     TYPE_CHECKING,
@@ -30,6 +31,11 @@ from pandas import (
 )
 
 from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.windows import (
+    ROLLED,
+    Window,
+    ddof_of,
+)
 from pandas.lazy.expr import col
 
 if TYPE_CHECKING:
@@ -52,7 +58,12 @@ _REDUCED = frozenset(
 # methods that give a value for every row, reading only that row
 _BY_ROW = frozenset({"abs", "isna", "notna", "fillna", "between", "astype", "isin"})
 # methods that read the other rows of the group, for ``transform`` alone
-_WITHIN = frozenset({"cumsum", "cumprod", "cummin", "cummax", "shift", "diff", "rank"})
+_WITHIN = frozenset(
+    {
+        *("cumsum", "cumprod", "cummin", "cummax", "shift", "diff", "rank"),
+        *("ffill", "bfill"),
+    }
+)
 # what eager's groupby takes for a function of a Series
 _CALLED: dict[object, str] = {
     np.sum: "sum",
@@ -288,7 +299,38 @@ class Column(_Stand):
                 return self._new(out)
 
             return by_row
+        if name == "rolling" and self._window:
+            return functools.partial(Rolling, self)
         return super().__getattr__(name)
+
+
+class Rolling(_Stand):
+    """``rolling`` of a column of a group."""
+
+    def __init__(self, column: Column, *args: object, **kwargs: object) -> None:
+        self._trace = column._trace
+        self._column = column
+        try:
+            self._window = Window.of(*args, **kwargs)
+        except Exception as err:
+            self._trace.fail(str(err))
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in ROLLED:
+            return super().__getattr__(name)
+
+        def rolled(*args: object, **kwargs: object) -> Column:
+            column = self._column
+            try:
+                ddof = ddof_of(name, args, kwargs)
+                out = self._trace.within(
+                    column._series, "rolling", self._window, name, ddof
+                )
+            except Exception as err:
+                self._trace.fail(str(err))
+            return column._new(out)
+
+        return rolled
 
 
 class Rows(_Stand):

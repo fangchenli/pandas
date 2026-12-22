@@ -317,6 +317,8 @@ class Rows:
         # the rows these were filtered from, and the filter: enough to count them
         self._filtered: tuple[LazyDataFrame, Expr] | None = None
         self._numbered: LazyDataFrame | None = None
+        # rows that have all of these labels, each at least as often
+        self._from: Rows | None = None
         # the same rows unsorted, if they are groups in the order of their keys
         self.groups = groups
         # those and the sort, if these rows are groups sorted by something else
@@ -557,9 +559,25 @@ class Rows:
 
         if by_label or (self.index.kind == "columns" and self._one_plan):
             one = with_labels()
-            return Rows(one, one, index), new
-        plain = self._with_flags(self.plain, exprs)
-        return Rows(op(plain).select(*exprs), with_labels, index), new
+            rows = Rows(one, one, index)
+        else:
+            plain = self._with_flags(self.plain, exprs)
+            rows = Rows(op(plain).select(*exprs), with_labels, index)
+        rows._from = self
+        return rows, new
+
+    @property
+    def n_levels(self) -> int:
+        return 1 if self.index.kind == "range" else len(self.index.columns)
+
+    @property
+    def has_unique_labels(self) -> bool:
+        """Whether no two rows have the same label, as far as that is known."""
+        if self.index.kind == "range":
+            return True
+        if self._index is not None:
+            return self._index.is_unique
+        return self._from is not None and self._from.has_unique_labels
 
     def _by_row(self, exprs: Iterable[Expr]) -> bool:
         """Whether ``exprs`` read one row at a time, and no ``member`` flag."""

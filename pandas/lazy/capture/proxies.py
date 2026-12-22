@@ -71,6 +71,10 @@ from pandas.lazy.capture.rows import (
     as_output,
     stored_names,
 )
+from pandas.lazy.capture.windows import (
+    CaptureRolling,
+    Window,
+)
 from pandas.lazy.expr import (
     Expr,
     col,
@@ -396,6 +400,35 @@ def _names(value: object) -> list[Hashable]:
     if not items or not all(_is_label(item) for item in items):
         raise Unsupported("labels that are not strings or integers")
     return cast("list[Hashable]", items)
+
+
+def _beside(value: Any, rows: Rows) -> Expr | None:
+    """``value`` as a column of ``rows``, if it has the same rows in another
+    order and the labels say which value belongs to which row."""
+    if not isinstance(value, CaptureSeries) or value._home is None:
+        return None
+    before, home, expr = value._home
+    if before or value._expr is None or home is not rows or not rows.has_unique_labels:
+        return None
+    return expr()
+
+
+def _levels(rows: Rows, level: Any) -> list[int]:
+    """The positions of the levels of the index that ``level`` names."""
+    names: list[Hashable] = [None]
+    if rows.index.kind == "columns":
+        names = [*rows.index.names]
+    if level is None:
+        return [*range(len(names))]
+    found = set()
+    for item in level if isinstance(level, (list, tuple)) else [level]:
+        if type(item) is int and item not in names and -len(names) <= item < len(names):
+            found.add(item % len(names))
+        elif isinstance(item, str) and names.count(item) == 1:
+            found.add(names.index(item))
+        else:
+            raise Unsupported("a level that is not in the index")
+    return sorted(found)
 
 
 def _is_label(value: object) -> bool:
@@ -1126,6 +1159,8 @@ class CaptureFrame(_Proxy):
                 expr = value._plan()[1]
             elif _is_scalar(value):
                 expr = _literal(value)
+            elif (moved := _beside(value, rows)) is not None:
+                expr = moved
             else:
                 expr = self._attached(key, value)
             if not isinstance(expr._ir, FieldRef):
@@ -1656,31 +1691,47 @@ class CaptureFrame(_Proxy):
     # --- index ---
 
     @captured
-    def reset_index(self, *, drop: bool = False) -> Any:
+    def reset_index(self, level: Any = None, *, drop: bool = False) -> Any:
         rows, columns = self._plan()
-        if drop:
+        levels = _levels(rows, level)
+        kept = [i for i in range(rows.n_levels) if i not in levels]
+        # the labels of groups are their keys, which stay among the columns
+        groups = rows.groups if rows.index.kind == "columns" and not kept else None
+        if drop and not kept:
             return CaptureFrame(
                 self._session, Rows.unlabelled(rows.plain, rows.groups), dict(columns)
             )
         labelled, index = rows.with_labels()
         labels: dict[Hashable, Expr] = {}
-        for i, (name, stored) in enumerate(
-            zip(index.names, index.columns, strict=True)
-        ):
+        for i in [] if drop else levels:
+            name, stored = index.names[i], index.columns[i]
             if name is None:
                 name = "index" if len(index.names) == 1 else f"level_{i}"
                 if name in columns:
                     name = "level_0"
+            if name in labels or name in columns:
+                raise Unsupported("an index name that is taken")
+            if not _is_label(name):
+                raise Unsupported("an index name that is not a label")
             labels[name] = col(stored)
-        if len(labels) != len(index.names) or labels.keys() & columns.keys():
-            raise Unsupported("an index name that is taken")
-        if not all(_is_label(label) for label in labels):
-            raise Unsupported("an index name that is not a label")
-        # the labels of groups are their keys, so they are among the columns
-        groups = rows.groups if rows.index.kind == "columns" else None
-        return CaptureFrame(
-            self._session, Rows.unlabelled(labelled, groups), {**labels, **columns}
-        )
+        if not kept:
+            out = Rows.unlabelled(labelled, groups)
+        else:
+            names, stored_as = zip(
+                *((index.names[i], index.columns[i]) for i in kept), strict=True
+            )
+            out = Rows(labelled, labelled, RowIndex("columns", names, stored_as))
+        return CaptureFrame(self._session, out, {**labels, **columns})
+
+    @captured
+    def droplevel(self, level: Any) -> Any:
+        if len(_levels(self._plan()[0], level)) == self._plan()[0].n_levels:
+            raise Unsupported("no level left")
+        return self.reset_index(level, drop=True)
+
+    @captured
+    def rolling(self, window: Any, min_periods: Any = None, **kwargs: Any) -> Any:
+        return CaptureRolling(self, Window.of(window, min_periods, **kwargs))
 
     @captured
     def join(self, other: Any, on: Any = None, how: JoinHow = "left") -> Any:
@@ -2309,6 +2360,9 @@ class CaptureSeries(_Proxy):
 
     _kind = "Series"
     _own_rows = False  # made for this Series, which came without a plan
+    # For rows sorted by group: the levels before the labels of the rows they
+    # were, those rows, and the values as a column of them.
+    _home: tuple[int, Rows, Callable[[], Expr]] | None = None
     pipe = _pipe
 
     def __init__(
@@ -2846,16 +2900,33 @@ class CaptureSeries(_Proxy):
         return CaptureFrame(self._session, rows, {label: expr})
 
     @captured
-    def reset_index(self, *, drop: bool = False, name: Any = None) -> Any:
+    def reset_index(
+        self, level: Any = None, *, drop: bool = False, name: Any = None
+    ) -> Any:
         label = self.name if name is None else name
         rows, expr = self._plan()
         if drop:
             frame = CaptureFrame(self._session, rows, {"value": expr})
-            out = frame.reset_index(drop=True)
-            return CaptureSeries(self._session, self.name, *_only(out))
+            out = frame.reset_index(level, drop=True)
+            series = CaptureSeries(self._session, self.name, *_only(out))
+            if self._home is not None and self._home[0]:
+                before, home, moved = self._home
+                if _levels(rows, level) == [*range(before)]:
+                    series._home = 0, home, moved
+            return series
         if not _is_label(label):
             raise Unsupported("a Series without a name")
-        return CaptureFrame(self._session, rows, {label: expr}).reset_index()
+        return CaptureFrame(self._session, rows, {label: expr}).reset_index(level)
+
+    @captured
+    def droplevel(self, level: Any) -> Any:
+        if len(_levels(self._plan()[0], level)) == self._plan()[0].n_levels:
+            raise Unsupported("no level left")
+        return self.reset_index(level, drop=True)
+
+    @captured
+    def rolling(self, window: Any, min_periods: Any = None, **kwargs: Any) -> Any:
+        return CaptureRolling(self, Window.of(window, min_periods, **kwargs))
 
     @captured
     def head(self, n: int = 5) -> Any:
@@ -3399,6 +3470,14 @@ _GIVES_ROWS = frozenset(
 )
 
 
+_WITHIN_GROUPS = frozenset(
+    {
+        *("cumsum", "cumprod", "cummin", "cummax", "shift", "diff", "rank"),
+        *("ffill", "bfill"),
+    }
+)
+
+
 class CaptureGroupBy:
     """Stands in for ``DataFrameGroupBy`` / ``SeriesGroupBy``."""
 
@@ -3725,6 +3804,10 @@ class CaptureGroupBy:
                 sort=self._sort,
                 dropna=self._dropna,
             )
+            if name == "rolling":  # (the window, the function, its ddof)
+                window, func, ddof = args
+                expr = grouped._rolled(window, rows, column._plan()[1], func, ddof)
+                return column._with(expr, column.name)
             out = _planned(CaptureGroupBy, name)(grouped, *args, **kw)
             return out._with(out._plan()[1], column.name)
 
@@ -3874,7 +3957,7 @@ class CaptureGroupBy:
 
     @captured
     def transform(self, func: Any = None) -> Any:
-        if func in ("cumsum", "cumprod", "cummin", "cummax", "shift", "diff", "rank"):
+        if isinstance(func, str) and func in _WITHIN_GROUPS:
             return _planned(CaptureGroupBy, func)(self)
         if callable(func):
             return self._transform_by(func)
@@ -3978,6 +4061,51 @@ class CaptureGroupBy:
     @captured
     def resample(self, rule: Any, *, on: Any = None, **kwargs: Any) -> Any:
         return bins.resample_groups(self, rule, {"on": on, **kwargs})
+
+    @captured
+    def rolling(self, window: Any, min_periods: Any = None, **kwargs: Any) -> Any:
+        return CaptureRolling(self, Window.of(window, min_periods, **kwargs))
+
+    def _rolled(
+        self, window: Window, rows: Rows, expr: Expr, func: str, ddof: int = 1
+    ) -> Expr:
+        """Windows within the groups, each beside the row that it ends at."""
+        keys = self._window_keys(rows)
+        out = window.over(rows, expr, func, keys, ddof)
+        return self._in_a_group(rows, out)
+
+    def _in_a_group(self, rows: Rows, expr: Expr) -> Expr:
+        """``expr``, missing for the rows that ``dropna`` leaves out."""
+        tests = [
+            key.is_not_null()
+            for key in self._keys.values()
+            if self._dropna and _may_miss(_dtype(rows, key))
+        ]
+        if not tests:
+            return expr
+        column = CaptureSeries(self._frame._session, None, rows, expr)
+        return _missing_unless(tests, column)._plan()[1]
+
+    @captured
+    def ffill(self, limit: int | None = None) -> Any:
+        return self._filled("ffill", limit)
+
+    @captured
+    def bfill(self, limit: int | None = None) -> Any:
+        return self._filled("bfill", limit)
+
+    def _filled(self, name: str, limit: object) -> Any:
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise Unsupported("a limit that is not a positive integer")
+        rows, _ = self._plan()
+
+        def window(dtype: LazyDtype, expr: Expr, keys: list[str | Expr]) -> Expr:
+            _refuse_objects(dtype)
+            if _may_miss(dtype):
+                expr = getattr(expr, name)(limit=limit).over(keys)
+            return self._in_a_group(rows, expr)
+
+        return self._windows(window)
 
     @captured
     def head(self, n: int = 5) -> Any:

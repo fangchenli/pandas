@@ -1386,6 +1386,82 @@ def test_key_changed_after_grouping_by_time():
     tm.assert_series_equal(capture(program)(df), program(df.copy()))
 
 
+# --- windows of a number of rows ---
+
+
+def _back_beside(df):
+    df["r"] = df.groupby("g")["v"].rolling(3).mean().reset_index(level=0, drop=True)
+    df["n"] += 1
+    return df
+
+
+ROLLED = {
+    "a series": lambda df: df["v"].rolling(3).mean(),
+    "a frame": lambda df: df[["n", "v"]].rolling(3, min_periods=1).std(ddof=0),
+    "several functions": lambda df: df["n"].rolling(4).agg(["sum", "median"]),
+    "groups": lambda df: df.groupby("g")["v"].rolling(3).mean(),
+    "groups by two keys": lambda df: (
+        df.groupby(["g", "k"])[["n", "v"]].rolling(3, min_periods=1).max()
+    ),
+    "groups, missing keys too": lambda df: (
+        df.groupby("g", dropna=False)["v"].rolling(2, min_periods=1).count()
+    ),
+    "groups by column": lambda df: (
+        df.groupby("k").rolling(3).agg({"n": "min", "v": "var"})
+    ),
+    "filtered groups": lambda df: df[df["n"] > 20].groupby("k")["n"].rolling(2).sum(),
+    "a function": lambda df: df.groupby("g")["v"].transform(
+        lambda s: s - s.rolling(5, min_periods=1).mean()
+    ),
+    "beside the rows": _back_beside,
+    "beside sorted rows": lambda df: _back_beside(
+        df.sort_values(["g", "n"], kind="stable")
+    ),
+    "one level": lambda df: (
+        df.groupby("k")["v"].rolling(2).sum().reset_index(level="k")
+    ),
+    "forward": lambda df: df.groupby("g")["v"].ffill(),
+    "backward": lambda df: df.groupby("k")[["v", "n"]].bfill(limit=1),
+    "forward by name": lambda df: df.groupby("g")["v"].transform("ffill"),
+}
+
+
+@pytest.mark.parametrize("kind", ["plain", "missing", "masked"])
+@pytest.mark.parametrize("name", ROLLED)
+def test_rolling(kind, name):
+    df = _timed(kind).drop(columns="t")
+    session = Capture()
+    got = unwrap(ROLLED[name](session.frame(df)))
+    tm.assert_equal(got, ROLLED[name](df.copy()))
+    assert not session.fallbacks
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        lambda df: df.groupby("k", sort=False)["v"].rolling(2).sum(),
+        lambda df: df.groupby("k", as_index=False)["v"].rolling(2).sum(),
+        lambda df: df.groupby("k")["v"].rolling(3, center=True).sum(),
+        lambda df: df.set_index("t").sort_index(kind="stable")["v"].rolling("2D").sum(),
+        lambda df: df["v"].rolling(3).apply(np.max, raw=True),
+        lambda df: df.astype({"g": "category"}).groupby("g")["v"].rolling(2).sum(),
+        lambda df: df.set_index("k").groupby("k")["v"].rolling(2).sum(),
+        lambda df: pd.Series([len(part) for part in df["v"].rolling(3)]),
+    ],
+)
+def test_rolling_by_eager(program):
+    df = _timed("plain")
+    session = Capture()
+    tm.assert_equal(unwrap(program(session.frame(df))), program(df))
+    assert _left_the_plan(session)
+
+
+def test_windows_beside_rows_with_repeated_labels():
+    df = _timed("plain").set_index("k", drop=False).rename_axis(None)
+    with pytest.raises(ValueError, match="duplicate labels"):
+        unwrap(_back_beside(Capture().frame(df)))
+
+
 # --- the report ---
 
 
@@ -1439,7 +1515,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(48)
+            step = rng.integers(52)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -1576,6 +1652,27 @@ def _random_program(seed):
                 elif isinstance(df["t"].dtype, np.dtype):  # eager raises for Arrow's
                     binned = df.set_index("t")[["k", "w"]].groupby("k").resample(freq)
                     results.append(binned["w"].agg(func))
+            elif step in (48, 49, 50):
+                window, least = 1 + abs(bound) % 5, [None, 1][bound % 2]
+                func = ["sum", "mean", "min", "max", "std", "median"][abs(bound) % 6]
+                grouped = df.groupby("k")["w"]
+                if step == 48:
+                    results.append(grouped.rolling(window, least).agg(func))
+                    results.append(df["w"].rolling(window, least).agg(func))
+                elif step == 49 and df.index.is_unique:
+                    rolled = grouped.rolling(window, least).agg(func)
+                    df = df.assign(x=rolled.droplevel(0))
+                elif step == 50:
+                    df = df.assign(
+                        x=grouped.transform(
+                            lambda s: s - getattr(s.rolling(window, least), func)()
+                        )
+                    )
+            elif step == 51:
+                name = ["ffill", "bfill"][bound % 2]
+                limit = [None, 1, 2][abs(bound) % 3]
+                gaps = df.assign(x=df["w"].where(df["w"] > 0))
+                df = df.assign(x=getattr(gaps.groupby("k")["x"], name)(limit=limit))
             elif step == 15 and "label" not in df.columns:
                 table = other.rename(columns={"name": "label"}).set_index("k")
                 # eager names the labels "k" where an inner join has no rows
