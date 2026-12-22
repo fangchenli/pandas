@@ -300,6 +300,64 @@ PLANNED = {
     "join default labels": lambda df, other: df.reset_index(drop=True).join(
         other[["name"]]
     ),
+    "agg function": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.max()),
+    "agg range": lambda df, other: df.groupby("k")["v"].agg(
+        lambda s: s.max() - s.min()
+    ),
+    "agg functions": lambda df, other: df.groupby("k").agg(
+        total=("w", "sum"),
+        spread=("v", lambda s: (s.max() - s.min()) / 2),
+        above=("w", lambda s: (s > 0).sum()),
+    ),
+    "agg function of a frame": lambda df, other: df.groupby("g")[["v", "w"]].agg(
+        lambda s: 1 - s.mean()
+    ),
+    "agg NumPy function": lambda df, other: df.groupby("k")["w"].agg(np.sum),
+    "agg around the mean": lambda df, other: df.groupby("k")["v"].agg(
+        lambda s: ((s - s.mean()) ** 2).sum()
+    ),
+    "agg root": lambda df, other: df.groupby("k")["v"].agg(
+        lambda s: np.sqrt((s**2).mean())
+    ),
+    "apply weighted mean": lambda df, other: df.groupby("k").apply(
+        lambda g: (g["v"] * g.w).sum() / g["w"].abs().sum()
+    ),
+    "apply a row": lambda df, other: df.groupby(["k", "g"]).apply(
+        lambda g: pd.Series({"a": g["v"].sum(), "b": g["w"].max() * 2.0})
+    ),
+    "apply a name": lambda df, other: df.groupby("k")["w"].apply("sum"),
+    "transform function": lambda df, other: df.groupby("k")["v"].transform(
+        lambda s: (s - s.mean()) / s.std()
+    ),
+    "transform fill": lambda df, other: df.groupby("g")["v"].transform(
+        lambda s: s.fillna(s.mean())
+    ),
+    "transform to one value": lambda df, other: df.groupby("g")["v"].transform(
+        lambda s: s.max() - s.min()
+    ),
+    "transform running": lambda df, other: df.groupby("k")[["v", "w"]].transform(
+        lambda s: s.cumsum() - s
+    ),
+    "group by array": lambda df, other: df.groupby(np.arange(len(df)) % 3)["w"].sum(),
+    "group by array and column": lambda df, other: df[df["w"] > 0].pipe(
+        lambda d: d.groupby(["k", np.arange(len(d)) % 2]).w.max()
+    ),
+    "group by function": lambda df, other: df.groupby(lambda i: i % 4)["v"].mean(),
+    "group by dict": lambda df, other: df.groupby({0: "a", 1: "b", 2: "a"}).w.sum(),
+    "group by list": lambda df, other: (
+        df.groupby([i % 2 for i in range(len(df))]).w.max() if len(df) else df["w"]
+    ),
+    "group by array, windows": lambda df, other: df.groupby(np.arange(len(df)) // 9)[
+        "w"
+    ].cumsum(),
+    "group by computed column": lambda df, other: (
+        df[["k", "w"]].groupby(df["k"] % 2).sum()
+    ),
+    "group series by array": lambda df, other: (
+        df["w"].groupby(np.arange(len(df)) % 5).max()
+    ),
+    "pipe": lambda df, other: df.pipe(lambda d: d[d["w"] > 0])["v"],
+    "fill from a column": lambda df, other: df["v"].fillna(df["v"].shift(1)),
     "overwritten column": _overwritten,
     "mask made before a column": _mask_made_before_a_column,
     "caller keeps its frame": _caller_keeps_its_frame,
@@ -393,7 +451,8 @@ MIXED = {
     "iloc": lambda df, other: df.iloc[[2, 1]] if len(df) else df.iloc[-1:],
     "ufunc": lambda df, other: np.sqrt(df["w"].abs()),
     "inplace": lambda df, other: _inplace(df),
-    "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.max()),
+    "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.iloc[-1]),
+    "apply rows": lambda df, other: df.groupby("k").apply(lambda g: g.head(2)),
     "group missing keys": lambda df, other: df.groupby("g", dropna=False)["w"].sum(),
     "transpose": lambda df, other: df[["k", "w"]].T,
     "describe": lambda df, other: df[["w"]].describe(),
@@ -427,6 +486,15 @@ ONLY_NUMPY = {
 }
 
 
+# eager makes a NumPy column of the values that functions return
+STORED_AS_THE_COLUMN = {"apply a row", "apply weighted mean", "transform to one value"}
+# eager has no group to call the function with
+NEED_A_GROUP = {
+    *("agg function of a frame", "apply a row", "apply weighted mean"),
+    "transform running",
+}
+
+
 def _as_lazy(expected, name, kind):
     """What eager answers, where its type or name depends on the values."""
     if kind == "empty" and name in ("group shift", "group diff"):
@@ -435,6 +503,8 @@ def _as_lazy(expected, name, kind):
         return expected.rename_axis(None)
     if kind == "arrow" and name == "group rank of times":
         return expected.astype("double[pyarrow]")
+    if kind in ("masked", "arrow") and name in STORED_AS_THE_COLUMN:
+        return expected.astype("Float64" if kind == "masked" else "double[pyarrow]")
     return expected
 
 
@@ -447,6 +517,8 @@ def _run(program, df, other):
 @pytest.mark.parametrize("name", PLANNED)
 def test_planned(request, frames, name):
     df, other = frames
+    if df.empty and name in NEED_A_GROUP:
+        pytest.skip("eager answers without calling the function")
     may_fall_back = name in ONLY_NUMPY and not isinstance(df["k"].dtype, np.dtype)
     try:
         expected = PLANNED[name](df.copy(), other.copy())
@@ -776,7 +848,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(17)
+            step = rng.integers(20)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -811,6 +883,14 @@ def _random_program(seed):
                 df = df.assign(x=df.groupby("k")["w"].shift(bound % 3 - 1))
             elif step == 14:
                 df = df.assign(x=df.groupby("k")["w"].cumsum())
+            elif step == 16:
+                spread = df.groupby("k")[c].agg(lambda s: (s.max() - s.min()) * 2)
+                results.append(spread)
+            elif step == 17:
+                x = df.groupby("k")[c].transform(lambda s: s - s.mean())
+                df = df.assign(x=x)
+            elif step == 18:
+                results.append(df.groupby(np.arange(len(df)) % 3)[c].max())
             elif step == 15 and "label" not in df.columns:
                 table = other.rename(columns={"name": "label"}).set_index("k")
                 # eager names the labels "k" where an inner join has no rows
@@ -1209,4 +1289,155 @@ def test_quantile(frames, q):
     session, cap = _captured(df)
     tm.assert_almost_equal(cap["v"].quantile(q), df["v"].quantile(q))
     tm.assert_almost_equal(cap["w"].quantile(q), df["w"].quantile(q))
+    assert session.fallbacks == []
+
+
+# --- functions of a group: what must still run as written ---
+
+
+def _swallows(s):
+    try:
+        return len(s) + 0.0
+    except Exception:
+        return -1.0
+
+
+def _branches(s):
+    return s.sum() if s.mean() > 0 else s.min()
+
+
+def _asks_type(s):
+    return s.sum() if isinstance(s.sum(), (int, float, np.number)) else s.min()
+
+
+def _asks_missing(s):
+    return 0 if pd.isna(s.max()) else s.max()
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        _swallows,
+        _branches,
+        _asks_type,
+        _asks_missing,
+        lambda s: s.iloc[0],
+        lambda s: s.values.sum(),
+        lambda s: s[s > 0].sum(),
+        lambda s: sum(s),
+        lambda s: max(s.max(), 3),
+        lambda s: round(s.mean(), 1),
+        lambda s: s.sum(skipna=False),
+        lambda s: s.std(ddof=0),
+        lambda s: np.std(s),
+        lambda s: float(s.sum()),
+        lambda s: 7,
+    ],
+)
+def test_functions_that_run_in_eager(func):
+    df = _frame("plain")
+    session, cap = _captured(df)
+    got = cap.groupby("k")["w"].agg(func).to_pandas()
+    tm.assert_series_equal(got, df.groupby("k")["w"].agg(func))
+    assert session.fallbacks != []
+
+
+def test_a_group_passes_for_a_series_or_a_frame():
+    df = _frame("plain")
+    session, cap = _captured(df)
+
+    def column(s):
+        return s.sum() if isinstance(s, pd.Series) else None
+
+    def rows(g):
+        return g["w"].sum() if isinstance(g, pd.DataFrame) else None
+
+    expected = df.groupby("k")["w"].sum()
+    tm.assert_series_equal(cap.groupby("k")["w"].agg(column).to_pandas(), expected)
+    got = cap.groupby("k").apply(rows).to_pandas()
+    tm.assert_series_equal(got, expected.rename(None))
+    assert session.fallbacks == []
+
+
+def test_transform_of_a_frame_may_ask_what_it_got():
+    df = _frame("plain")[["k", "v", "w"]]
+
+    def func(x):
+        return x - (x.min() if isinstance(x, pd.DataFrame) else 0)
+
+    session, cap = _captured(df)
+    got = cap.groupby("k").transform(func).to_pandas()
+    tm.assert_frame_equal(got, df.groupby("k").transform(func))
+    assert session.fallbacks != []
+
+
+def test_a_key_that_is_a_column_is_left_out():
+    df = _frame("plain")[["k", "v", "w"]]
+    for by in (lambda d: d["k"], lambda d: [d["k"], np.arange(60) % 2]):
+        session, cap = _captured(df)
+        got = cap.groupby(by(cap)).sum().to_pandas()
+        tm.assert_frame_equal(got, df.groupby(by(df)).sum())
+        got = session.frame(df).groupby(by(df)).sum().to_pandas()
+        tm.assert_frame_equal(got, df.groupby(by(df)).sum())
+        assert session.fallbacks == []
+
+
+def test_grouping_by_columns_runs_nothing(monkeypatch):
+    _, cap = _captured(_frame("plain"))
+    part = cap[cap["w"] > 0]
+    queries = _count_queries(monkeypatch)
+    grouped = part.groupby(["k", "g"])["w"].sum()
+    assert len(queries) == 0
+    grouped.to_pandas()
+    assert len(queries) == 1
+
+
+def test_a_traced_function_is_called_once():
+    calls = []
+
+    def func(s):
+        calls.append(1)
+        return s.max() - s.min()
+
+    df = _frame("plain")
+    session, cap = _captured(df)
+    cap.groupby("k")["w"].agg(func).to_pandas()
+    assert calls == [1]
+    assert session.fallbacks == []
+
+
+def test_a_column_assigned_after_grouping_by_an_array():
+    df = pd.DataFrame({"v": [1, 2, 3]})
+    by = np.array(["a", "b", "a"])
+
+    def program(df):
+        grouped = df.groupby(by)
+        df["v"] = df["v"] * 10
+        df["u"] = 1
+        return grouped["v"].sum(), grouped["u"].sum()
+
+    for a, b in zip(capture(program)(df), program(df.copy()), strict=True):
+        tm.assert_series_equal(a, b)
+
+
+def test_group_by_a_series_with_other_labels():
+    df = pd.DataFrame({"v": [1, 2, 3]})
+    by = pd.Series(["a", "b", "b"], index=[2, 1, 0], name="by")
+    got = capture(lambda df: df.groupby(by)["v"].sum())(df)
+    tm.assert_series_equal(got, df.groupby(by)["v"].sum())
+
+
+@pytest.mark.parametrize("missing", [np.nan, None])
+def test_keys_from_outside_with_missing_values(missing):
+    df = pd.DataFrame({"v": [1.0, 2.0, 3.0, 4.0]})
+    by = pd.Series(["b", missing, "a", "b"], name="by")
+    session, cap = _captured(df)
+    tm.assert_series_equal(
+        cap.groupby(by)["v"].sum().to_pandas(), df.groupby(by)["v"].sum()
+    )
+    func = lambda s: s.fillna(0) * 2
+    tm.assert_series_equal(
+        cap.groupby(by)["v"].transform(func).to_pandas(),
+        df.groupby(by)["v"].transform(func),
+    )
     assert session.fallbacks == []

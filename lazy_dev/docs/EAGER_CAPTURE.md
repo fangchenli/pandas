@@ -79,11 +79,11 @@ Known limits:
 - Functions called through the real `pandas` module (`pd.concat`, `pd.merge`)
   raise on a captured frame; use `cap.pandas`. `isinstance(df, pd.DataFrame)`
   is False.
-- Not planned yet, so they fall back: `apply`, `transform` with a function or
-  with `first`, `last`, `median` and `nunique`, a rank by order of appearance
-  or that ranks missing values, several quantiles at once, `dropna=False` when
-  keys may be missing, joins on several index levels, arrays and functions as
-  group keys,
+- Not planned yet, so they fall back: functions of a group that do more than
+  reduce and compute (below), `transform` with `first`, `last`, `median` and
+  `nunique`, a rank by order of appearance or that ranks missing values, several
+  quantiles at once, `dropna=False` when keys may be missing, joins on several
+  index levels, `Grouper` and tuples as group keys,
   list aggregates of several columns, a group for every category
   (`observed=False`), tuples or dates as column labels, `reindex`, `replace`.
 - An eager DataFrame's own methods do not accept a captured frame
@@ -180,6 +180,40 @@ Two eager answers are not copied: `value_counts` per group orders equal counts
 by an unstable sort (capture: by order of appearance), and an inner join names
 the index only when the left frame is empty (upstream record P26 and P27).
 
+### Functions of a group, and keys from outside the frame
+
+`agg`, `apply` and `transform` take Python functions, which eager calls once per
+group. Capture calls the function **once**, with a stand-in for the rows of a
+group (`capture/udf.py`). Its reductions become aggregates of the plan, and the
+arithmetic on them is computed after the group-by:
+
+    groupby(k)["v"].agg(lambda s: s.max() - s.min())
+    groupby(k).apply(lambda g: (g.v * g.w).sum() / g.w.sum())
+    groupby(k).apply(lambda g: pd.Series({"a": g.v.sum(), "b": g.w.mean()}))
+    groupby(k)["v"].transform(lambda s: (s - s.mean()) / s.std())
+
+| 2M rows, 1,000 groups, best of 3 | Eager | Captured |
+|---|---:|---:|
+| `agg(max - min)` | 129 ms | 47 ms |
+| `apply(weighted mean)` | 291 ms | 63 ms |
+| `apply` giving a Series of two values | 279 ms | 52 ms |
+| `transform(z-score)` | 343 ms | 92 ms |
+
+Whatever would read a value (a branch, `len`, `float`, `round`, `isinstance` of a
+result, a NumPy function other than `sum`, `mean`, `min`, `max`, `sqrt`) and
+any method not listed marks the trace as failed, also when the function catches
+the error; eager then runs it as written. `isinstance(s, Series)` is true of the
+stand-in. Two things differ from eager: a function with side effects has them
+once, and with no groups at all the result has the shape it would have with
+some (eager gives back the columns of the frame).
+
+Group keys may be arrays, a Series, a function or dict of the labels, or a list
+of one value per row. They are stored beside the frame's columns as a new
+source, so a filtered frame is computed first. That alone is no faster than
+eager (22 against 23 ms, and 26 against 16 for a mean).
+
+`pipe` hands the stand-in to the function, so the steps inside are captured.
+
 ### pandas' own tests through capture
 
 `lazy_dev/capture/shadow.py` is a pytest plugin. Each DataFrame, Series and
@@ -189,18 +223,17 @@ indexing and method tests, 117,000 calls:
 
 | | First run | Now |
 |---|---:|---:|
-| Planned, same answer | 30,539 | 43,894 |
-| Planned, lazy's type | 1,083 | 141 |
+| Planned, same answer | 30,539 | 44,694 |
+| Planned, lazy's type | 1,083 | 175 |
 | Planned, ties in another order | in the row below | 9 |
-| Planned, another answer | 625 | 78 |
-| Planned, raises | 268 | 13 |
-| Handed to eager pandas | 86,915 | 71,941 |
+| Planned, another answer | 625 | 70 |
+| Planned, raises | 268 | 24 |
+| Handed to eager pandas | 86,915 | 61,653 |
 
-Of the 78, 72 run under a non-default missing-value option that capture does not
-read, three are lazy's type for a bool column with missing
-values, two are grouped float sums
-rounded another way, and one is a DataFrame subclass. Of the 13, 12 come from the
-plugin (a column added after the group-by was made) and one from that option.
+Of the 70, 64 run under a non-default missing-value option that capture does not
+read, three are lazy's type for a bool column with missing values, two are
+grouped float sums rounded another way, and one is a DataFrame subclass. The 24
+come from the plugin (a column added after the group-by was made).
 
 The counts say what pandas tests, not what users write: half or more of the
 fallbacks are group-by calls, many over arrays, functions or `observed=False`. About 230 tests fail
