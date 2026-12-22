@@ -1,0 +1,328 @@
+# Compiling eager pandas into lazy plans
+
+Question (2026-12-21): can existing eager pandas code be compiled, effectively,
+into the logical plan that `pandas.lazy` builds?
+
+**Short answer: yes for the common shape of pandas code (method chains and
+straight-line scripts over a few frames), with three conditions.** The plan
+layer already has what capture needs (index carried as columns, a "stable"
+order contract, schema resolved at every step, a physical engine that beats
+eager 1.5-4.7x on the captured programs below). What decides whether it is *effective* is
+not the plan: it is (1) which answer capture promises when lazy and eager
+disagree, (2) eager's index, and (3) how often user code forces a result.
+The first prototype was about 460 lines of proxies, with no engine changes.
+
+This revisits "Direction 1" of [ADOPTION.md](ADOPTION.md) with the engine as
+it is now and a running prototype; the design there still holds, the findings
+below sharpen it.
+
+> **Status, 2026-12-21: first version built** in `pandas/lazy/capture/`, with
+> contract 2 of section 3.1. Section 0 says what it does. Sections 1 to 6 are
+> the study that led to it; their numbers are the throwaway prototype's.
+
+## 0. The first version
+
+```python
+from pandas.lazy.capture import capture, Capture
+
+@capture                      # DataFrame arguments in, ordinary results out
+def report(orders, customers): ...
+
+cap = Capture()               # or by hand
+df = cap.frame(orders)        # looks like a DataFrame
+pd = cap.pandas               # pandas module functions that take captured frames
+print(cap.report())           # every plan run, every eager fallback and why
+```
+
+Layout: `rows.py` (plans, the index, reuse), `proxies.py` (DataFrame, Series,
+group-by), `session.py` (entry points). It uses the lazy API and plan nodes;
+nothing in the engine imports it.
+
+How it works:
+
+- **Fails closed.** A method plans only the arguments it declares. Any other
+  argument, type or refusal by the planner runs real pandas and is reported.
+- **Rows and columns are separate.** Frames and columns made from the same
+  `Rows` are aligned, so they combine. Assigning a column never overwrites the
+  stored one, so a mask or column taken earlier keeps its values.
+- **The index is never the engine's.** Labels are ordinary columns, a source's
+  too, so an index of any type keeps it, and index levels serve as group keys.
+  Queries that do not return labels run on a plan without them, so numbering
+  rows after a merge does not block filter pushdown. The plan with labels is
+  made only when asked for.
+- **Views share statistics.** Capture hands the engine Copy-on-Write views, and
+  the engine samples columns once per DataFrame object, so views are registered
+  with the samples of the user's frame.
+- **Reuse.** The first result over some rows runs as one plan. The second one
+  computes those rows once, only the columns it reads, and keeps them while a
+  proxy can still use them. This needed no engine change.
+
+Best of three, 5M orders and 250k customers, 4 cores:
+
+| Program (`lazy_dev/capture/run_capture.py`) | Eager | Captured |
+|---|---:|---:|
+| `revenue_by_status` | 245 ms | 136 ms |
+| `top_segments` | 766 ms | 116 ms |
+| `projection_heavy` (ties in another order) | 164 ms | 39 ms |
+| `with_scalar_branch` | 198 ms | 63 ms |
+| `uses_unsupported` (pivot in eager) | 328 ms | 316 ms |
+| `filter_after_groupby` | 166 ms | 78 ms |
+| `several_results` | 773 ms | 493 ms |
+
+Small frames are slower: at 100k rows 2 of the 7 are no slower captured, and at
+1,000 rows a program costs a few milliseconds more (up to 20 ms). There is **no
+size cutoff**: running small frames in eager would make a result's type depend
+on the number of rows, which contract 2 rules out.
+
+Known limits:
+
+- Functions called through the real `pandas` module (`pd.concat`, `pd.merge`)
+  raise on a captured frame; use `cap.pandas`. `isinstance(df, pd.DataFrame)`
+  is False.
+- Not planned yet, so they fall back: `apply`, `rank`, `value_counts` and
+  `transform` of most kinds on a group-by, `dropna=False` when keys may be
+  missing, joins on the index, `quantile`, arrays and functions as group keys,
+  list aggregates of several columns, a group for every category
+  (`observed=False`), tuples or dates as column labels, `reindex`, `replace`.
+- An eager DataFrame's own methods do not accept a captured frame
+  (`eager.merge(captured)` raises). Results of a fallback are captured again.
+- Kept rows use memory that eager would have used for its intermediates.
+
+Tests: `pandas/tests/lazy/test_capture.py` runs programs on 7 kinds of frame
+(NumPy, missing values, masked, Arrow, own labels, duplicate labels, empty), and
+random programs (`CAPTURE_SEEDS=600` for a long run).
+
+### TPC-H and ClickBench written in eager pandas
+
+`lazy_dev/capture/queries_tpch.py` and `queries_clickbench.py` hold the 22 and
+43 queries as ordinary pandas code, not written for capture.
+`run_benchmarks.py` runs each one eager, captured, and as the lazy query written
+by hand for `lazy_dev/benchmarks`. All 65 captured answers equal eager's (7
+ClickBench ones up to the choice or order of ties), and eager's equal the
+hand-written ones. In memory, 4 cores, best of 3:
+
+| | Eager | Captured | By hand |
+|---|---:|---:|---:|
+| TPC-H SF-1, total | 9,170 ms | 709 ms | 459 ms |
+| TPC-H SF-1, geometric mean | 203 ms | 28 ms | 19 ms |
+| ClickBench 2M rows, total | 10,156 ms | 2,697 ms | 1,862 ms |
+| ClickBench 2M rows, geometric mean | 81 ms | 33 ms | 23 ms |
+
+One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
+results). What is left between captured and by hand:
+
+- **Scalars are one query each.** `df["x"].sum()` returns a number, so its query
+  runs before Python reaches the next line. A stand-in that waits would let
+  several run as one, but it is not a number: `pd.DataFrame({"s": [total]})`
+  would store the stand-in. Values already computed over the same rows are kept
+  instead, and `sum(x + c)` of int64 comes from `sum(x)` and `count(x)` (q30,
+  90 sums: 522 to 13 ms). Different totals are still a query each.
+- About 3 ms a query of fixed cost, which shows on the ones eager answers in
+  under 5 ms.
+
+TPC-H q10 is 3 times the hand-written time, q9 1.8 times. q9 joins
+in the order it is written, and q10 labels 20 rows of 38,000 groups. The others were gaps in the
+engine, now closed: a selection of columns between joins hid the chain of joins
+(`optimize/project_lift.py`; q3 69 to 36 ms, q7 60 to 24), and a semi join
+hashed all of a large right side (`optimize/semijoin.py`; q4 50 to 26). The
+last needs the values of `isin` to keep their column's name.
+
+`between` is planned as two comparisons, as eager computes it, which
+the engine's filters run fast (q6 30 to 10 ms, q7 100 to 66).
+
+**Top rows of a group-by.** Eager's `groupby` sorts by its keys, and the row
+labels after `reset_index` are positions in that order. So a top 10 by count
+used to sort every group for the labels of ten rows (q35 677 ms, q40 616). Now
+`Rows.groups` keeps the unsorted groups. No two have the same keys, so sorting
+by count and then the keys gives eager's rows, ties included, and the label of
+a row is the number of groups whose keys come before its own, which is a count
+per row kept (q35 202 ms, q40 around 240). It applies from 20,000 groups and up
+to 64 rows, with integer, text and time keys; others
+sort as before unless the keys ahead of them tell the kept groups apart.
+
+`isin` with another column's values is planned as a semi or anti join when it
+filters, and as a flag from a left join elsewhere. Missing values match each
+other in eager and in no join, so a query first checks for them where both
+sides may have some.
+
+### pandas' own tests through capture
+
+`lazy_dev/capture/shadow.py` is a pytest plugin. Each DataFrame, Series and
+group-by call that a test makes runs as always, then once more through capture,
+and the answers are compared (usage in its docstring). Over the group-by, merge,
+indexing and method tests, 116,000 calls:
+
+| | First run | Now |
+|---|---:|---:|
+| Planned, same answer | 30,539 | 41,746 |
+| Planned, lazy's type | 1,083 | 125 |
+| Planned, ties in another order | in the row below | 9 |
+| Planned, another answer | 625 | 69 |
+| Planned, raises | 268 | 12 |
+| Handed to eager pandas | 86,915 | 74,115 |
+
+Of the 69, 64 run under a non-default missing-value option that capture does not
+read, two are lazy's type for a shifted bool column, two are grouped float sums
+rounded another way, and one is a DataFrame subclass. The 12 come from the
+plugin (a column added after the group-by was made).
+
+The counts say what pandas tests, not what users write: half or more of the
+fallbacks are group-by calls, many over arrays, functions or `observed=False`. About 230 tests fail
+under the plugin itself; without it all pass.
+
+## 1. Prototype result
+
+The prototype had `CFrame` / `CSeries` / `CGroupBy` proxies.
+A supported call appends to a `LazyDataFrame`; anything else materializes
+(physical engine, index preserved), runs real pandas, and wraps the result.
+Every break is recorded. `run_capture.py` runs six unchanged eager functions
+on plain DataFrames and on proxies (4 cores, 5M-row orders, 250k customers):
+
+| Program | Eager | Captured | Same answer | Plan breaks |
+|---|---:|---:|---|---|
+| filter, new column, `groupby()[col].sum()` | 366 ms | 246 ms | yes | 1 (result) |
+| merge, `str.contains`, two-key `groupby().agg(dict)` | 863 ms | 182 ms | yes | 1 |
+| `assign(lambda)`, `&` filter, column list, `sort_values().head()` | 227 ms | 66 ms | values yes, **tie order no** | 1 |
+| scalar `mean()`, `if len(df) > ...` branch | 278 ms | 288 ms | yes | 4 |
+| filter then `pivot_table` (not captured) | 451 ms | 332 ms | yes | 1 fallback |
+| `groupby(as_index=False)`, filter, left merge | 291 ms | 137 ms | yes | 1 |
+
+At 1,000 rows capture is slower (first program 3 ms eager, 25 ms captured):
+planning and proxy costs are fixed per call.
+
+What it shows:
+
+- The mapping is shallow. Every captured call became one or two existing
+  plan nodes; nothing needed a new node.
+- Eager's index can live as ordinary columns in the plan and become the index
+  only at materialization. `groupby` keys, `as_index=False`, `merge`'s fresh
+  RangeIndex and the source's own index (`preserve_index=True`) all round-trip.
+- Data-dependent Python (the scalar/`len` branch) costs nothing in
+  correctness, but each forced result re-runs its plan from the sources, so
+  that program gains nothing.
+- A partial fallback still wins: filtering lazily then handing a smaller frame
+  to `pivot_table` beat eager by 27%.
+
+## 2. The approaches
+
+| Approach | How | Fit here |
+|---|---|---|
+| **A. Deferred proxies** (FireDucks, Bodo DataFrames, pandas on Snowflake, LaFP's runtime half, Dask) | Objects with the pandas API that record instead of run; execution at observation | **Core.** Works on any code, notebooks included; the prototype is this. |
+| **B. Tracing** (`jax.jit`, `torch.fx`) | Run a function once with symbolic inputs, keep the graph, re-run with guards | Little gain. Its graph breaks are A's materialization points; its extra value (reusing a traced graph across calls) matters for hot loops, which pandas scripts rarely are. |
+| **C. Static analysis of source or bytecode** (LaFP's `pd.analyze()`, FireDucks' liveness, Dias) | Read the program before running it: which variables and columns are used later | **Useful add-on for scripts**, not notebooks (future cells are unknown). Gives three things A cannot: dead intermediates need no materialization or cache, live-column sets push projections into `read_parquet`/`read_csv`, and `print` can be deferred (LaFP's "lazy print"). |
+| **D. Deferral inside pandas** (lazy BlockManager) | Make `DataFrame` itself lazy | No. Touches every code path, and every internal call that inspects values becomes a materialization. |
+
+Recommendation: **A, scoped (`with pd.lazy.capture():` or an explicit
+`df.lazy_eager()` entry), plus a narrow C later** for whole-script runs.
+Import interception (cudf.pandas style) only after scoped capture proves out.
+
+## 3. What decides "effective"
+
+### 3.1 Which answer capture promises
+
+Capture is only useful if users can trust that it returns eager's answer.
+Lazy now differs from eager on purpose in 13 places
+([EAGER_DIFFERENCES.md](EAGER_DIFFERENCES.md)) and the prototype found a
+fourteenth kind:
+
+- **Unstable sort ties.** `sort_values` defaults to `kind="quicksort"`
+  (not stable). Lazy sorts stably. On 5M rows the top 10 by a rounded price
+  had two tied rows in the other order. Eager's order there is an accident of
+  NumPy's introsort; copying it is neither possible in a parallel sort nor
+  desirable.
+- **Value-dependent types.** A left merge in eager keeps `int64` when every
+  row matched and gives `float64` when one did not; an object column's group
+  keys are typed from the values. A plan's types are fixed before it runs, so
+  these can only be copied by resolving the type after execution.
+
+Three possible contracts:
+
+1. *Eager's exact answer*: every difference gets an eager-compat switch, and
+   value-dependent types are fixed up after execution. Most faithful; drags
+   eager's gaps back into lazy, against the 2026-12-21 rule.
+2. *Same values, lazy's types and tie order* (recommended): values, row
+   order and index match eager wherever eager defines them; types follow lazy's
+   rules, listed in one table; ties follow a stable sort. The table of
+   differences becomes the capture contract and the existing differential
+   tests check it.
+3. *Lazy semantics*: whatever lazy returns. Simple, but then capture is a
+   new API in disguise, not compilation of existing code.
+
+### 3.2 The index
+
+Same-lineage operations (a column of `df` with a mask built from `df`) need no
+alignment and map directly, which covers most real code. The hard cases:
+
+- **Cross-frame Series arithmetic or assignment** (`df["x"] = other["y"]`)
+  aligns on labels: an outer join on `__index__` with eager's union ordering,
+  and a cartesian blow-up on duplicate labels. Expressible as a plan, but
+  it is the first thing to leave on fallback.
+- **Label lookups** (`loc` with labels, `at`, `reindex`, `stack`/`unstack`,
+  MultiIndex columns) have no plan node. Fallback.
+- **Metadata the source cannot hold**: wrapping a fallback's result as a lazy
+  source lost `columns.names`. The prototype keeps the eager object while it
+  is untouched; anything carried onward needs the plan to keep column-axis
+  metadata or stay on fallback.
+
+### 3.3 How often code forces a result
+
+Every `len`, scalar reduction, `if`, `print`, loop over rows, `apply` with a
+Python function, plotting call or `to_numpy` is a materialization. In
+notebooks `repr` after every cell is one too. Three mechanisms keep this cheap:
+
+- **Result reuse across collects** (missing today). The engine shares a
+  subplan within one query (`CachedSubplan`), but each collect starts from the
+  sources. A per-session cache keyed by plan node, kept for nodes a live proxy
+  still refers to, turns the scalar/`len` program from "same as eager" into a
+  win. FireDucks and LaFP both do this, driven by liveness.
+- **Cheap observations**: `repr` through `head`/`tail` early termination,
+  `len` from row counts, `shape`/`columns`/`dtypes` from the schema without
+  running anything (already resolved at each step).
+- **Size gate**: below some row count run eager (pandas on Snowflake's
+  hybrid mode uses about 100k rows). Small frames are slower captured.
+
+## 4. Things in our favour
+
+- **Copy-on-Write (pandas 3 default)** removes the hardest problem the older
+  projects had: no view can change a captured object behind the proxy. A
+  `__setitem__` or `inplace=True` call only rebinds that proxy's plan.
+- **Errors at the right line.** `LazyDataFrame` resolves the schema on every
+  call, so a missing column raises a `KeyError` where the user wrote it, not
+  at collect (FireDucks documents the opposite as a trap for `try`/`except`).
+  The prototype does not check `df["col"]` yet; the real thing should.
+- **Explain and fallback reporting** exist; capture adds a per-session
+  report of every break and its cause.
+
+## 5. Engine bugs the prototype hit (fixed)
+
+Two lazy engine bugs, both only with `preserve_index=True`, were found here and
+fixed on lazy-pandas at 0587ee3b4a: `group_by().agg().set_index(key)` in the
+default evaluator, and `group_by().agg().sort(key).set_index(key).select(...)`
+in the physical engine (the sort key was pruned). An aggregate now keeps its
+keys as columns while anything above it reads them.
+
+## 6. Suggested next steps, if pursued
+
+1. `pandas/lazy/capture.py` built from the prototype: scoped entry, schema
+   checks at call time, per-session report, contract 2.
+2. Result reuse across collects plus `len`/`shape`/`repr` fast paths.
+3. A captured-vs-eager differential test over the existing query corpus and
+   pandas' own groupby/merge/indexing tests run through proxies (counts the
+   fallback rate honestly).
+4. Then the narrow static pass (liveness, live columns into scans).
+
+## Sources
+
+- FireDucks execution model and liveness analysis:
+  https://fireducks-dev.github.io/docs/user-guide/02-exec-model,
+  https://fireducks-dev.github.io/posts/20241217_liveness_analysis
+- LaFP (Lazy Fat Pandas): https://arxiv.org/abs/2501.08207
+- Bodo DataFrames (lazy plan, DuckDB optimizer, fallback to pandas):
+  https://www.bodo.ai/blog/rethinking-dataframes-easy-as-pandas-fast-as-a-data-warehouse
+- pandas on Snowflake (lazy query graph, hybrid execution):
+  https://docs.snowflake.com/developer-guide/snowpark/python/pandas-on-snowflake
+- Dask query optimizer: https://docs.dask.org/en/latest/dataframe-optimizer.html
+- Modin (eager, compact algebra): https://arxiv.org/abs/2001.00888
+- Dias: https://arxiv.org/abs/2303.16146
+- TorchDynamo graph breaks and guards:
+  https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.dynamo_core_concepts.html

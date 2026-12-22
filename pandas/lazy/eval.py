@@ -822,9 +822,12 @@ def _call_rolling_argmax(ev: Evaluator, node: Call, args: list[Any]) -> pd.Serie
     min_periods = node.kwargs.get("min_periods")
 
     def rolling_argmax_func(x: pd.Series) -> Any:
-        if len(x.dropna()) < (min_periods or window):
+        # counted from the window's start, missing values skipped
+        n_valid = x.count()
+        least = window if min_periods is None else min_periods
+        if n_valid == 0 or n_valid < least:
             return np.nan
-        return x.values.argmax()
+        return np.nanargmax(x.to_numpy(dtype=np.float64, na_value=np.nan))
 
     result = (
         args[0]
@@ -839,9 +842,12 @@ def _call_rolling_argmin(ev: Evaluator, node: Call, args: list[Any]) -> Any:
     min_periods = node.kwargs.get("min_periods")
 
     def rolling_argmin_func(x: Any) -> Any:
-        if len(x.dropna()) < (min_periods or window):
+        # counted from the window's start, missing values skipped
+        n_valid = x.count()
+        least = window if min_periods is None else min_periods
+        if n_valid == 0 or n_valid < least:
             return np.nan
-        return x.values.argmin()
+        return np.nanargmin(x.to_numpy(dtype=np.float64, na_value=np.nan))
 
     result = (
         args[0]

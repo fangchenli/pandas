@@ -1,0 +1,1034 @@
+"""Code written for eager pandas gives eager's answer when it is captured.
+
+Every program runs twice, on DataFrames and on captured frames. ``PLANNED``
+programs must also run without a single eager fallback, so a change that
+quietly stops planning a call fails here.
+"""
+
+import functools
+import os
+import warnings
+
+import numpy as np
+import pytest
+
+from pandas.errors import Pandas4Warning
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy.capture import (
+    Capture,
+    capture,
+)
+from pandas.lazy.plan import Join
+
+
+def _frame(kind):
+    n = 0 if kind == "empty" else 60
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame(
+        {
+            "k": rng.integers(0, 6, n),
+            "g": rng.choice(["x", "y", "z"], n).astype(object),
+            "v": rng.normal(size=n).round(3),
+            "w": rng.integers(-50, 50, n),
+            "t": pd.Timestamp("2024-01-01") + pd.to_timedelta(np.arange(n), unit="D"),
+        }
+    ).astype({"g": "str"})
+    if kind == "missing":
+        df.loc[::7, "v"] = np.nan
+        df.loc[::9, "g"] = np.nan
+        df.loc[::11, "t"] = pd.NaT
+    if kind in ("masked", "arrow"):
+        df.loc[::7, "v"] = np.nan
+        backend = "numpy_nullable" if kind == "masked" else "pyarrow"
+        df = df.convert_dtypes(dtype_backend=backend)
+    if kind == "labels":
+        df.index = pd.Index(rng.permutation(n) + 100, name="id")
+    if kind == "duplicate labels":
+        df.index = np.arange(n) % 7
+    return df
+
+
+KINDS = [
+    "plain",
+    "missing",
+    "masked",
+    "arrow",
+    "labels",
+    "duplicate labels",
+    "empty",
+]
+
+
+@pytest.fixture(params=KINDS)
+def frames(request):
+    other = pd.DataFrame({"k": [0, 1, 2, 3, 3], "name": list("abcde")})
+    df = _frame(request.param)
+    if request.param in ("masked", "arrow"):
+        backend = "numpy_nullable" if request.param == "masked" else "pyarrow"
+        other = other.convert_dtypes(dtype_backend=backend)
+    return df, other
+
+
+def _overwritten(df, other):
+    v = df["v"]
+    df["v"] = df["w"] * 2
+    df["old"] = v
+    df["v"] = df["v"] + df["old"]
+    return df
+
+
+def _mask_made_before_a_column(df, other):
+    mask = df["w"] > 0
+    df["w"] = df["w"] * 10
+    df["new"] = 1
+    return df[mask]
+
+
+def _caller_keeps_its_frame(df, other):
+    part = df[df["w"] > 0]
+    part["w"] = 0
+    part["w2"] = part["w"] + 1
+    return df[["k", "w"]]
+
+
+def _group_then_change(df, other):
+    grouped = df.groupby("k")
+    df["w"] = 0
+    return grouped["w"].sum()
+
+
+def _labels_after_merge(df, other):
+    out = df.merge(other, on="k")
+    out = out[out["w"] > 0]
+    return out.sort_values(["w", "t"])
+
+
+def _numbered_after_merge(df, other):
+    out = df.merge(other, on="k")
+    return out[out["w"] > 0].reset_index()
+
+
+def _column_labels(df, other):
+    df = df[["k", "w"]]
+    df.columns = ["a", "b"]
+    return df[df["b"] > 0]
+
+
+def _branch(df, other):
+    df = df[df["w"] > df["w"].sum() / 1000]
+    if len(df) > 10:
+        df = df[df["k"] < 3]
+    total = df["w"].sum()
+    return df.assign(share=lambda d: d["w"] / (total + 0.5))
+
+
+def _filter_indexed(df, other):
+    df = df.set_index("t")
+    return df[df["w"] > 0]
+
+
+def _having(df, other):
+    out = df.groupby("k", as_index=False).agg({"w": "sum"})
+    return out[out["w"] > 0]
+
+
+# name -> program; each must run on plans alone
+def _membership_columns(df, other):
+    known = df["k"].isin(other["k"])
+    df["known"] = known
+    df["twice"] = known & (df["w"] > 0)
+    kept = df[~known]
+    return kept.assign(n=kept["k"].isin(kept["k"].head(3)))
+
+
+def _integer_labels(df):
+    df.columns = [0, 1, 2, 3, 4]
+    return df[df[0] > 1].groupby(0)[3].max().reset_index()
+
+
+PLANNED = {
+    "filter": lambda df, other: df[df["w"] > 3],
+    "filter twice": lambda df, other: df[df["w"] > 3][["k", "v"]].head(4),
+    "filter and": lambda df, other: df[(df["w"] > 3) & ~(df["k"] == 2)],
+    "filter or": lambda df, other: df[(df["v"] > 1) | df["v"].isna()],
+    "filter window": lambda df, other: df[df["w"] > df["w"].shift(1)],
+    "loc mask": lambda df, other: df.loc[df["w"] > 3, ["w", "g"]],
+    "loc mask column": lambda df, other: df.loc[df["w"] > 3, "w"],
+    "column": lambda df, other: df["v"],
+    "attribute": lambda df, other: df.v * df.w,
+    "arithmetic": lambda df, other: (1 - df["v"]) * df["w"] / 4 - df["k"] ** 2,
+    "integer division": lambda df, other: df["w"] // 7 + df["w"] % 7,
+    "same name": lambda df, other: df["w"] + df["w"],
+    "isin": lambda df, other: df[df["g"].isin(["x", "z"])],
+    "between": lambda df, other: df[df["w"].between(-10, 10)],
+    "fillna": lambda df, other: df.assign(v=df["v"].fillna(0.5)),
+    "clip": lambda df, other: df["w"].clip(-5, 5),
+    "cumsum": lambda df, other: df["w"].cumsum(),
+    "diff": lambda df, other: df["w"].diff(),
+    "text": lambda df, other: df.assign(n=df["g"].str.len(), u=df["g"].str.upper()),
+    "text filter": lambda df, other: df[df["g"].str.contains("x|y").fillna(False)],
+    "date parts": lambda df, other: df.assign(m=df["t"].dt.month, y=df["t"].dt.year),
+    "date filter": lambda df, other: df[df["t"] >= pd.Timestamp("2024-02-01")],
+    "assign": lambda df, other: df.assign(a=1, b=lambda d: d["a"] + d["w"]),
+    "drop": lambda df, other: df.drop(columns=["v", "g"]),
+    "rename": lambda df, other: df.rename(columns={"w": "v", "v": "w"}),
+    "sort": lambda df, other: df.sort_values(["w", "t"], ascending=[False, True]),
+    "sort missing": lambda df, other: df.sort_values(["v", "t"]),
+    "sort down": lambda df, other: df.sort_values(["v", "t"], ascending=False),
+    "sort new labels": lambda df, other: df.sort_values(["w", "t"], ignore_index=True),
+    "head": lambda df, other: df.head(7),
+    "head none": lambda df, other: df.head(0),
+    "tail": lambda df, other: df[df["w"] > 0].tail(7),
+    "nlargest": lambda df, other: df.nlargest(5, "v"),
+    "nsmallest": lambda df, other: df["v"].nsmallest(5),
+    "distinct": lambda df, other: df.drop_duplicates(subset=["k", "g"]),
+    "distinct column": lambda df, other: df[["k"]].drop_duplicates(),
+    "dropna": lambda df, other: df.dropna(subset=["v"]),
+    "dropna all": lambda df, other: df.dropna(),
+    "reset index": lambda df, other: df[df["w"] > 0].reset_index(drop=True),
+    "set index": lambda df, other: df.set_index("k")["w"],
+    "set index filter": _filter_indexed,
+    "group sum": lambda df, other: df.groupby("g")["w"].sum(),
+    "group mean": lambda df, other: df.groupby("k")["v"].mean(),
+    "group frame": lambda df, other: df.groupby("k")[["v", "w"]].max(),
+    "group two": lambda df, other: df.groupby(["g", "k"]).agg({"v": "min", "w": "sum"}),
+    "group named": lambda df, other: df.groupby("k").agg(
+        total=("w", "sum"), n=("v", "count"), kinds=("g", "nunique")
+    ),
+    "group columns": lambda df, other: df.groupby(["k", "g"], as_index=False)[
+        ["w"]
+    ].sum(),
+    "group reset": lambda df, other: df.groupby(["k", "g"])["w"].sum().reset_index(),
+    "group unsorted": lambda df, other: df.groupby("g", sort=False)["w"].sum(),
+    "group size": lambda df, other: df.groupby("g").size(),
+    "group computed key": lambda df, other: df.groupby(df["t"].dt.month)["w"].sum(),
+    "group series": lambda df, other: df["w"].groupby(df["k"]).std(),
+    "group then filter": _having,
+    "group transform": lambda df, other: (
+        df["w"] - df.groupby("k")["w"].transform("sum")
+    ),
+    "value counts": lambda df, other: df["k"].value_counts(),
+    "merge": lambda df, other: df.merge(other, on="k"),
+    "merge left": lambda df, other: df.merge(other, on="k", how="left"),
+    "merge names": lambda df, other: df.merge(
+        other.rename(columns={"k": "key"}), left_on="k", right_on="key"
+    ),
+    "merge suffixes": lambda df, other: df.merge(
+        other.assign(w=1), on="k", suffixes=("", "_right")
+    ),
+    "merge then group": lambda df, other: (
+        df.merge(other, on="k").groupby("name")["w"].sum()
+    ),
+    "overwritten column": _overwritten,
+    "mask made before a column": _mask_made_before_a_column,
+    "caller keeps its frame": _caller_keeps_its_frame,
+    "group then change": _group_then_change,
+    "isin column": lambda df, other: df[df["k"].isin(other["k"])],
+    "not in column": lambda df, other: df[~df["k"].isin(other["k"])],
+    "isin and more": lambda df, other: (
+        df[(df["v"] > 0) & ~df["k"].isin(other["k"]) & (df["w"] > -30)]
+        .sort_values(["w", "t"])
+        .reset_index(drop=True)
+    ),
+    "isin or more": lambda df, other: df[(df["w"] > 20) | df["k"].isin(other["k"])],
+    "isin filtered values": lambda df, other: df.loc[
+        df["k"].isin(df.loc[df["w"] > 30, "k"]), ["w", "k"]
+    ],
+    "isin twice": lambda df, other: df[
+        df["k"].isin(other["k"]) & df["k"].isin(df["k"].head(9))
+    ]["v"],
+    "isin computed": lambda df, other: df[(df["k"] + 1).isin(other["k"])],
+    "isin as a column": lambda df, other: _membership_columns(df, other),
+    "isin as a key": lambda df, other: (
+        df.assign(m=df["k"].isin(other["k"])).groupby("m")["w"].sum()
+    ),
+    "group of filtered isin": lambda df, other: (
+        df[df["k"].isin(other["k"])].groupby("k")["v"].mean()
+    ),
+    "row slice": lambda df, other: df[df["w"] > 0].iloc[2:5],
+    "first rows": lambda df, other: df.iloc[:4]["w"],
+    "rows from": lambda df, other: df["w"].iloc[3:],
+    "empty slice": lambda df, other: df.iloc[5:2],
+    "slice of top": lambda df, other: df.sort_values(["w", "t"], ascending=False).iloc[
+        2:6
+    ],
+    "floor": lambda df, other: df["t"].dt.floor("2D"),
+    "group by floor": lambda df, other: (
+        df.groupby(df["t"].dt.floor("7D").rename("week")).size().reset_index(name="n")
+    ),
+    "text slice": lambda df, other: df["g"].str[:1],
+    "count table": lambda df, other: (
+        df["k"]
+        .value_counts()
+        .rename_axis("key")
+        .reset_index(name="n")
+        .sort_values(["n", "key"])
+    ),
+    # lazy's types: a column that could get missing values is float
+    "merge outer": lambda df, other: df[["k", "v"]].merge(other, how="outer"),
+    "merge right": lambda df, other: df[["k", "v"]].merge(other, on="k", how="right"),
+    "group list": lambda df, other: df.groupby("k")["w"].agg(["min", "max"]),
+    "group first and last": lambda df, other: df.groupby("k").agg(
+        a=("v", "first"), b=("g", "last")
+    ),
+    "group any": lambda df, other: df.assign(a=df["k"] > 2).groupby("k")["a"].any(),
+    "group by level": lambda df, other: (
+        df.set_index("k").groupby(level="k", observed=False)["v"].mean()
+    ),
+    "group by level name": lambda df, other: df.set_index("k").groupby("k").size(),
+    "group present keys": lambda df, other: (
+        df[["k", "v"]].groupby("k", dropna=False)["v"].sum()
+    ),
+    "size of a column": lambda df, other: df.groupby("k")["w"].size(),
+    "sort by index": lambda df, other: df[df["w"] > 0].sort_index(kind="stable"),
+    "sort by index down": lambda df, other: df.set_index("k").sort_index(
+        ascending=False, kind="stable"
+    ),
+    "sort column by index": lambda df, other: df["w"].sort_index(kind="stable"),
+    "loc assignment": lambda df, other: _loc_assignment(df),
+    "frame arithmetic": lambda df, other: df[["k", "v"]] * 2 - 1,
+    "frame comparison": lambda df, other: df[["k", "v"]] > df[["k", "v"]] / 2,
+    "frame maps": lambda df, other: df[["k", "v"]].abs().fillna(1).isna(),
+    "frame astype": lambda df, other: df.astype({"v": "float32"}),
+    "where": lambda df, other: df["k"].where(df["k"] > 2, 0),
+    "mask": lambda df, other: df["k"].mask(df["k"] > 2, -1),
+    "distinct values": lambda df, other: df["k"].drop_duplicates(),
+    "integer labels": lambda df, other: _integer_labels(df),
+    "labels to columns": lambda df, other: df.reset_index(),
+    "labels after merge": _labels_after_merge,
+    "numbered after merge": _numbered_after_merge,
+    "column labels": _column_labels,
+    "branch": _branch,
+}
+
+# programs with a step that has no plan
+MIXED = {
+    "pivot": lambda df, other: df[df["w"] > 0].pivot_table(
+        index="k", columns="g", values="w", aggfunc="sum"
+    ),
+    "apply": lambda df, other: df.assign(a=df["w"].apply(lambda x: x + 1)),
+    "other rows": lambda df, other: df.assign(z=other["k"]),
+    "array column": lambda df, other: df.assign(z=np.arange(len(df)))[["z", "k"]],
+    "iloc": lambda df, other: df.iloc[[2, 1]] if len(df) else df.iloc[-1:],
+    "ufunc": lambda df, other: np.sqrt(df["w"].abs()),
+    "inplace": lambda df, other: _inplace(df),
+    "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.max()),
+    "group missing keys": lambda df, other: df.groupby("g", dropna=False)["w"].sum(),
+    "transpose": lambda df, other: df[["k", "w"]].T,
+    "describe": lambda df, other: df[["w"]].describe(),
+}
+
+
+def _loc_assignment(df):
+    df.loc[df["w"] > 0, "w"] = 0
+    return df[df["w"] == 0]
+
+
+def _inplace(df):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Pandas4Warning)
+        df.sort_values(["w", "t"], inplace=True)
+        df.reset_index(drop=True, inplace=True)
+    return df[df["w"] > 0]
+
+
+def _assert_same(got, expected):
+    assert type(got) is type(expected)
+    if isinstance(expected, pd.DataFrame):
+        tm.assert_frame_equal(got, expected)
+    else:
+        tm.assert_series_equal(got, expected)
+
+
+# need eager where a condition or a key may be missing
+ONLY_NUMPY = {
+    *("where", "mask", "loc assignment", "group present keys", "frame astype"),
+}
+
+
+def _run(program, df, other):
+    captured = capture(program)
+    got = captured(df, other)
+    return got, captured.last_capture
+
+
+@pytest.mark.parametrize("name", PLANNED)
+def test_planned(frames, name):
+    df, other = frames
+    may_fall_back = name in ONLY_NUMPY and not isinstance(df["k"].dtype, np.dtype)
+    try:
+        expected = PLANNED[name](df.copy(), other.copy())
+    except NotImplementedError:
+        pytest.skip("eager has no answer")
+    got, session = _run(PLANNED[name], df, other)
+    _assert_same(got, expected)
+    assert bool(session.fallbacks) == may_fall_back, session.report()
+
+
+@pytest.mark.parametrize("name", MIXED)
+def test_mixed(frames, name):
+    df, other = frames
+    try:
+        expected = MIXED[name](df.copy(), other.copy())
+    except Exception as err:
+        with pytest.raises(type(err)):
+            _run(MIXED[name], df, other)
+        return
+    got, session = _run(MIXED[name], df, other)
+    _assert_same(got, expected)
+    # the engine has no group of missing keys, and needs none without them
+    if name != "group missing keys" or df["g"].isna().any():
+        assert session.fallbacks != []
+
+
+@pytest.mark.parametrize("name", [*PLANNED, *MIXED])
+def test_inputs_are_not_changed(name):
+    df, other = _frame("missing"), pd.DataFrame({"k": [0, 1], "name": ["a", "b"]})
+    before = df.copy(), other.copy()
+    _run({**PLANNED, **MIXED}[name], df, other)
+    tm.assert_frame_equal(df, before[0])
+    tm.assert_frame_equal(other, before[1])
+
+
+# --- results, errors and reuse ---
+
+
+def _captured(df):
+    session = Capture()
+    return session, session.frame(df)
+
+
+@pytest.mark.parametrize(
+    "func", ["sum", "mean", "min", "max", "count", "std", "var", "median", "nunique"]
+)
+def test_reductions(frames, func):
+    df, _ = frames
+    session, cap = _captured(df)
+    expected = getattr(df["v"] * 2, func)()
+    got = getattr(cap["v"] * 2, func)()
+    if pd.isna(expected):
+        assert pd.isna(got)
+    else:
+        tm.assert_almost_equal(got, expected)
+    assert session.fallbacks == []
+
+
+@pytest.mark.parametrize("dtype", ["float64", "Float64", "double[pyarrow]", "str"])
+@pytest.mark.parametrize("values", [[1.0, 3.0, 3.0], [None, 1.0], [None], []])
+def test_isin_with_missing_values(dtype, values):
+    a = pd.Series([1.0, None, 2.0, 1.0, 3.0]).astype(dtype)
+    df = pd.DataFrame({"a": a, "b": range(5)})
+    other = pd.DataFrame({"a": pd.Series(values, dtype="float64").astype(dtype)})
+
+    def program(df, other):
+        known = df["a"].isin(other["a"])
+        return df[known], df[~known], df[known | (df["b"] == 0)], known, known.sum()
+
+    got, session = _run(program, df, other)
+    *expected, count = program(df, other)
+    for x, y in zip(got[:-1], expected, strict=True):
+        _assert_same(x, y)
+    assert got[-1] == count
+    # missing values match each other in eager, except in masked columns
+    assert bool(session.fallbacks) == (None in values and dtype != "Float64")
+
+
+def test_isin_with_an_array():
+    df = _frame("plain")
+
+    def program(df, _):
+        return df[df["k"].isin(df.loc[df["w"] > 40, "k"].unique())]
+
+    got, session = _run(program, df, None)
+    tm.assert_frame_equal(got, program(df, None))
+    assert session.fallbacks == ["Series.unique"]
+
+
+def test_a_membership_test_leaves_the_plan_of_its_frame_alone():
+    session, cap = _captured(_frame("plain"))
+    cap["k"].isin(cap["k"].head(3))
+    assert "Join" not in cap._rows.plain.explain()
+
+
+def test_tables_in_a_dict_are_captured():
+    tables = {"a": _frame("plain"), "b": [_frame("missing")]}
+
+    def program(t):
+        return t["a"].merge(t["b"][0], on="k")["w_x"].sum()
+
+    captured = capture(program)
+    assert captured(tables) == program(tables)
+    assert captured.last_capture.fallbacks == []
+
+
+@pytest.mark.parametrize("sort", [True, False])
+@pytest.mark.parametrize("observed", [True, False])
+def test_group_by_category(sort, observed):
+    df = _frame("missing")
+    df["g"] = df["g"].astype(pd.CategoricalDtype(["z", "unused", "x", "y"]))
+
+    def program(df, _):
+        return df.groupby(["g"], sort=sort, observed=observed)["w"].max()
+
+    got, session = _run(program, df, None)
+    tm.assert_series_equal(got, program(df, None))
+    # the plan has no groups for categories without a row
+    assert bool(session.fallbacks) == (not observed)
+
+
+def test_results_of_an_eager_group_by_combine_with_captured_frames(frames):
+    df, _ = frames
+
+    def program(df, other):
+        first = df.groupby("k", group_keys=False)["v"].max().reset_index()
+        out = first.merge(df[["k", "w"]], on="k")
+        rolled = df["k"].rolling(2).sum()
+        parts = [part[part["w"] > 0] for _, part in df.groupby("k")]
+        return [out, df.assign(r=rolled), *parts]
+
+    got, session = _run(program, df, None)
+    for a, b in zip(got, program(df, None), strict=True):
+        tm.assert_frame_equal(a, b)
+    assert session.fallbacks != []
+
+
+def test_shifted_names_and_periods_of_other_kinds():
+    df = _frame("plain")
+    session, cap = _captured(df)
+    tm.assert_frame_equal(
+        cap["v"].to_frame(name=None).to_pandas(), df["v"].to_frame(name=None)
+    )
+    tm.assert_frame_equal(cap["v"].shift([1, 2]).to_pandas(), df["v"].shift([1, 2]))
+    assert len(session.fallbacks) == 2
+
+
+def test_a_missing_column_raises_where_it_is_named():
+    session, cap = _captured(_frame("plain"))
+    out = cap[cap["w"] > 0]
+    with pytest.raises(KeyError, match="nope"):
+        out["nope"]
+    with pytest.raises(KeyError, match="nope"):
+        out[["w", "nope"]]
+    with pytest.raises(AttributeError, match="nope"):
+        out.nope
+    assert not session.events
+
+
+def test_shape_columns_and_dtypes(frames):
+    df, _ = frames
+    session, cap = _captured(df)
+    out = cap[cap["w"] > 0].assign(z=lambda d: d["w"] + 1)
+    expected = df[df["w"] > 0].assign(z=lambda d: d["w"] + 1)
+    tm.assert_index_equal(out.columns, expected.columns)
+    tm.assert_series_equal(out.dtypes, expected.dtypes)
+    assert not session.events
+    assert out.shape == expected.shape
+    assert len(out["z"]) == len(expected)
+    assert out.empty == expected.empty
+
+
+@pytest.mark.parametrize("op", ["merge", "distinct", "tail"])
+def test_len_after_other_steps(frames, op):
+    def program(df, other):
+        if op == "merge":
+            return len(df.merge(other, on="k"))
+        if op == "distinct":
+            return len(df.drop_duplicates(subset=["g"]))
+        return len(df[df["w"] > 0].tail(3))
+
+    assert capture(program)(*frames) == program(*frames)
+
+
+def test_repr(frames):
+    df, _ = frames
+    _, cap = _captured(df)
+    assert repr(cap[cap["w"] > 0]) == repr(df[df["w"] > 0])
+
+
+def _joins(plan):
+    return isinstance(plan, Join) + sum(_joins(child) for child in plan.children())
+
+
+def test_rows_are_computed_once_for_later_results(monkeypatch):
+    from pandas.lazy.frame import LazyDataFrame
+
+    ran = []
+    collect = LazyDataFrame.collect
+
+    def spy(self, **kwargs):
+        ran.append(_joins(self._plan))
+        return collect(self, **kwargs)
+
+    monkeypatch.setattr(LazyDataFrame, "collect", spy)
+    other = pd.DataFrame({"k": [0, 1, 2], "name": list("abc")})
+    df = _frame("missing")
+    _, cap = _captured(df)
+    joined = cap.merge(other, on="k")
+    expected = df.merge(other, on="k")
+
+    assert joined["w"].sum() == expected["w"].sum()
+    assert ran == [1]
+    # the second result keeps the joined column it reads
+    assert joined["w"].max() == expected["w"].max()
+    assert joined["w"].min() == expected["w"].min()
+    assert sum(ran) == 2
+    # a column not kept so far is added
+    assert joined["name"].max() == expected["name"].max()
+    tm.assert_frame_equal(joined[["name", "w"]].to_pandas(), expected[["name", "w"]])
+    assert sum(ran) == 3
+
+
+def test_kept_rows_have_their_labels():
+    # first two results without the index, then one with it
+    df = _frame("labels")
+    _, cap = _captured(df)
+    part, expected = cap[cap["w"] > 0], df[df["w"] > 0]
+    assert part["w"].sum() == part["w"].sum()
+    tm.assert_frame_equal(part.to_pandas(), expected)
+
+    df = _frame("plain")
+    other = pd.DataFrame({"k": [0, 1, 2], "name": list("abc")})
+    _, cap = _captured(df)
+    part, expected = cap.merge(other, on="k"), df.merge(other, on="k")
+    part, expected = part[part["w"] > 0], expected[expected["w"] > 0]
+    assert part["w"].sum() == part["w"].sum()
+    tm.assert_frame_equal(part.to_pandas(), expected)
+    by = ["w", "t"]
+    tm.assert_frame_equal(part.sort_values(by).to_pandas(), expected.sort_values(by))
+
+
+def test_the_source_may_change_after_capture():
+    df = _frame("plain")
+    expected = df[df["w"] > 0]
+    _, cap = _captured(df)
+    out = cap[cap["w"] > 0]
+    df["w"] = 0
+    df.loc[0, "k"] = 99
+    tm.assert_frame_equal(out.to_pandas(), expected)
+
+
+def test_a_returned_result_is_the_callers():
+    df = _frame("plain")
+    _, cap = _captured(df)
+    out = cap[cap["w"] > 0]
+    result = out.to_pandas()
+    result["w"] = 0
+    result.loc[result.index[0], "k"] = 99
+    tm.assert_frame_equal(out.to_pandas(), df[df["w"] > 0])
+    assert out["w"].sum() == df.loc[df["w"] > 0, "w"].sum()
+
+
+def test_group_keys_and_row_labels_do_not_share_a_name():
+    df = pd.DataFrame({"k": [30, 10, 20, 10], "w": [1, 2, -9, 4]})
+
+    def program(df):
+        out = df.groupby("k", as_index=False)["w"].sum()
+        return out[out["w"] > 0]
+
+    tm.assert_frame_equal(capture(program)(df), program(df))
+
+
+def test_pandas_namespace(tmp_path):
+    left = pd.DataFrame({"k": [1, 2, 3], "v": [1.0, 2.0, 3.0]})
+    path = tmp_path / "left.csv"
+    left.to_csv(path, index=False)
+
+    def program(pd):
+        df = pd.read_csv(path)
+        both = pd.concat([df, df], ignore_index=True)
+        right = pd.DataFrame({"k": [1, 3], "name": ["a", "b"]})
+        return pd.merge(both, right, on="k").groupby("name")["v"].sum()
+
+    session = Capture()
+    tm.assert_series_equal(program(session.pandas).to_pandas(), program(pd))
+    assert session.fallbacks == []
+
+
+def test_tied_rows_keep_their_order():
+    # eager's default sort is not stable; captured code sorts stably
+    df = pd.DataFrame({"a": np.arange(5000) % 3, "b": np.arange(5000)})
+    got = capture(lambda df: df.sort_values("a"))(df)
+    tm.assert_frame_equal(got, df.sort_values("a", kind="stable"))
+
+
+def test_types_of_a_left_join_do_not_depend_on_the_rows():
+    left = pd.DataFrame({"k": [1, 2]})
+    right = pd.DataFrame({"k": [1, 2], "n": [5, 6]})
+    got = capture(lambda a, b: a.merge(b, on="k", how="left"))(left, right)
+    assert got["n"].dtype == "float64"
+    tm.assert_frame_equal(got, left.merge(right, on="k", how="left"), check_dtype=False)
+
+
+def test_filter_on_a_constant_column():
+    df = pd.DataFrame({"k": [1, 2]})
+
+    def program(df):
+        df["one"] = 1
+        return df[df["one"] > 5]
+
+    tm.assert_frame_equal(capture(program)(df), program(df.copy()))
+
+
+# --- random programs ---
+
+
+def _random_program(seed):
+    """A program of random steps with results taken along the way."""
+
+    def program(df, other):
+        rng = np.random.default_rng(seed)
+        results = []
+        frames = [df]
+        for _ in range(rng.integers(3, 9)):
+            df = frames[rng.integers(len(frames))]
+            numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
+            c = numbers[rng.integers(len(numbers))]
+            bound = int(rng.integers(-30, 30))
+            step = rng.integers(13)
+            if step <= 2:
+                df = df[df[c] > bound]
+            elif step == 3:
+                mask = df[c] <= bound
+                df = df.assign(x=df[c] * 2 + bound)
+                df = df[mask]
+            elif step == 4:
+                df = df.copy()
+                df[c] = df[c] - df["k"]
+            elif step == 5:
+                by = [c, *(name for name in ("k", "t", "n") if name in df.columns)]
+                df = df.sort_values(list(dict.fromkeys(by)), ascending=bound > 0)
+            elif step == 6:
+                df = df.head(abs(bound))
+            elif step == 7:
+                df = df.drop_duplicates(subset=["k", c][: 1 + (c != "k")])
+            elif step == 8 and "name" not in df.columns:
+                df = df.merge(other, on="k", how=["inner", "left"][bound % 2])
+            elif step == 9:
+                df = df.groupby("k", as_index=False).agg({c: "max", "k": "first"})
+                df = df if c == "w" else df.assign(w=df["k"] * 5)
+            elif step == 10:
+                df = df.reset_index(drop=True)
+            elif step == 11:
+                results.append(df[c].sum())
+                results.append(len(df))
+            else:
+                results.append(df.groupby("k")[c].agg("sum" if c != "k" else "count"))
+            frames.append(df)
+        return [*results, *frames[1:]]
+
+    return program
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("seed", range(int(os.environ.get("CAPTURE_SEEDS", "25"))))
+def test_random_programs(monkeypatch, kind, seed):
+    if seed % 2:  # small frames too find the labels of top rows by counting
+        monkeypatch.setattr("pandas.lazy.capture.rows._MIN_GROUPS_TO_RANK", 0)
+    # results are compared after the whole program, so later steps may not
+    # change what an earlier one gives
+    df = _frame(kind)
+    other = pd.DataFrame({"k": [0, 1, 2, 3, 3], "name": list("abcde")})
+    if kind in ("masked", "arrow"):
+        backend = "numpy_nullable" if kind == "masked" else "pyarrow"
+        other = other.convert_dtypes(dtype_backend=backend)
+    program = _random_program(seed)
+    expected = program(df, other)
+    got = capture(program)(df, other)
+    for a, b in zip(got, expected, strict=True):
+        if isinstance(b, pd.DataFrame):
+            tm.assert_frame_equal(a, b, check_dtype=False)
+        elif isinstance(b, pd.Series):
+            tm.assert_series_equal(a, b, check_dtype=False)
+        else:
+            tm.assert_almost_equal(a, b)
+
+
+# --- the top rows of a group-by, labelled without sorting the groups ---
+
+
+def _groups_frame(rng, storage):
+    n = 400
+    df = pd.DataFrame(
+        {
+            "i": rng.integers(-9, 9, n) * 10**17,
+            "s": rng.choice(["", "a", "B", "ab", "é", "z\x00", "日本", "~"], n),
+            "t": pd.Timestamp("2020-01-01")
+            + pd.to_timedelta(rng.integers(0, 9, n), "h"),
+            "f": rng.integers(-3, 3, n) / 2,
+            "v": rng.integers(0, 3, n),
+            "w": np.where(rng.random(n) < 0.8, np.nan, rng.integers(0, 3, n)),
+        }
+    )
+    df["z"] = df["t"].dt.tz_localize("Asia/Tokyo")
+    df["c"] = df["s"].astype(pd.CategoricalDtype(sorted(set(df["s"]))[::-1]))
+    if storage == "numpy":
+        return df
+    return df.convert_dtypes(dtype_backend=storage)
+
+
+_TOPS = {
+    "head": lambda g: g.sort_values("n", ascending=False, kind="stable").head(7),
+    "ascending": lambda g: g.sort_values("n", kind="stable").head(12),
+    "offset": lambda g: g.sort_values("n", kind="stable").iloc[5:9],
+    "past the end": lambda g: g.sort_values("n", kind="stable").iloc[100000:100009],
+    "none": lambda g: g.sort_values("n", kind="stable").head(0),
+    "two columns": lambda g: g.sort_values(
+        ["n", "m"], ascending=[False, True], kind="stable"
+    ).head(9),
+    "missing values": lambda g: g.sort_values("d", kind="stable").head(60),
+    "nlargest": lambda g: g.nlargest(6, "n"),
+    "columns after": lambda g: (
+        g.sort_values("n", kind="stable").head(9).assign(x=lambda d: d["n"] * 2)
+    ),
+    "columns before": lambda g: (
+        g.assign(x=g["n"] > 4).sort_values(["x", "m"], kind="stable").head(9)[["x"]]
+    ),
+    "running total before": lambda g: (
+        g.assign(x=g["n"].cumsum()).sort_values("m", kind="stable").head(9)
+    ),
+    "running total between": lambda g: (
+        g.sort_values("m", kind="stable").assign(x=lambda d: d["n"].cumsum()).head(9)
+    ),
+    "filter before": lambda g: g[g["n"] > 2].sort_values("m", kind="stable").head(9),
+    "labels to a column": lambda g: (
+        g.sort_values("n", kind="stable").head(9).reset_index()
+    ),
+    "used twice": lambda g: _top_used_twice(g),
+}
+
+
+def _top_used_twice(g):
+    top = g.sort_values("n", ascending=False, kind="stable").head(9)
+    return pd.DataFrame({"sum": [top["n"].sum(), len(top), len(top[top["m"] > 1])]})
+
+
+@pytest.mark.parametrize("keys", ["i", "s", "t", "z", "f", "c", "is", "sti", "fsi"])
+@pytest.mark.parametrize("storage", ["numpy", "numpy_nullable", "pyarrow"])
+@pytest.mark.parametrize("top", _TOPS)
+@pytest.mark.parametrize("few", [0, 10_000])
+def test_top_of_groups(monkeypatch, keys, storage, top, few):
+    from pandas.lazy.capture import rows
+
+    monkeypatch.setattr(rows, "_MIN_GROUPS_TO_RANK", 0)
+    monkeypatch.setattr(rows, "_FEW_ROWS", few)
+    placed = []
+    original = rows._Resorted.top
+
+    def spy(self, *args):
+        out = original(self, *args)
+        placed.append(out is not None)
+        return out
+
+    monkeypatch.setattr(rows._Resorted, "top", spy)
+    df = _groups_frame(np.random.default_rng(len(keys)), storage)
+
+    def program(df, _, as_index=False):
+        groups = df.groupby(list(keys), as_index=as_index).agg(
+            n=("v", "sum"), m=("v", "max"), d=("w", "max")
+        )
+        return _TOPS[top](groups)
+
+    got, session = _run(program, df, None)
+    tm.assert_frame_equal(got, program(df, None), check_dtype=False)
+    if top in ("head", "offset", "nlargest", "two columns", "columns after"):
+        # floats, categories and pandas' own time zone type have to come after
+        # keys that tell the groups apart, or else the sort is kept
+        kept_sorted = "fc" if storage == "pyarrow" else "fcz"
+        assert placed == [not set(keys) & set(kept_sorted)]
+    if top.startswith("running total"):
+        assert True not in placed
+
+    # keys as labels: no numbers to find, one sort all the same
+    got, session = _run(lambda *args: program(*args, as_index=True), df, None)
+    tm.assert_frame_equal(got, program(df, None, as_index=True), check_dtype=False)
+
+
+# --- values computed over the same rows more than once ---
+
+
+def _count_queries(monkeypatch):
+    from pandas.lazy.capture import rows
+
+    queries = []
+    original = rows._collect
+    monkeypatch.setattr(rows, "_collect", lambda q: queries.append(q) or original(q))
+    return queries
+
+
+@pytest.mark.parametrize("dtype", ["int64", "int8", "uint64", "float64", "Int64"])
+@pytest.mark.parametrize("extreme", [False, True])
+def test_shifted_sums(monkeypatch, dtype, extreme):
+    values = [100, 120, 3, 27]
+    if extreme and dtype in ("int64", "Int64"):
+        values = [2**63 - 1, 2**62, -5, 2**63 - 9]
+    x = pd.Series(values, dtype=dtype)
+    if dtype == "Int64":
+        x[2] = pd.NA
+    df = pd.DataFrame({"x": x, "k": [1, 0, 1, 1]})
+    queries = _count_queries(monkeypatch)
+    cap = Capture()
+    frame = cap.frame(df)
+    shifts = [0, 1, 7, 120, -3] if dtype != "uint64" else [0, 1, 7]
+
+    def program(d):
+        kept = d[d["k"] == 1]["x"]
+        with np.errstate(all="ignore"):
+            return [
+                *((kept + i).sum() for i in shifts),
+                *((3 + kept).sum(), (kept - 2).sum(), kept.sum()),
+                *((kept + 1.5).sum(), (kept + 1).mean(), (kept + 1).sum()),
+            ]
+
+    got = program(frame)
+    expected = program(df)
+    assert [type(v) for v in got] == [type(v) for v in expected]
+    assert got == expected
+    assert not cap.fallbacks
+    if dtype == "int64":
+        assert len(queries) <= 4  # both parts, with + 1.5, mean, rows kept
+
+
+def test_values_are_kept_by_what_they_compute(monkeypatch):
+    df = pd.DataFrame({"x": [1.0, -0.0, np.nan], "b": [True, False, True]})
+    queries = _count_queries(monkeypatch)
+    frame = Capture().frame(df)
+    for _ in range(3):
+        assert frame["x"].sum() == 1.0
+        assert frame["x"].count() == 2
+        assert frame["x"].max() == 1.0
+    assert len(queries) == 3
+    # equal in Python, different here
+    assert (frame["x"] + 1).sum() == 3.0
+    assert (frame["x"] * 0.0).min() == 0.0
+    assert np.isinf((1 / (frame["b"] * 0.0)).max())
+    assert np.isinf((1 / (frame["b"] * -0.0)).min())
+    assert (1 / (frame["b"] * -0.0)).min() < 0
+    # the column of that name holds something else now
+    frame["x"] = frame["x"] * 2
+    assert frame["x"].sum() == 2.0
+    assert frame[frame["b"]]["x"].sum() == 2.0
+    assert frame[~frame["b"]]["x"].sum() == 0.0
+
+
+def test_values_of_a_changed_source():
+    df = pd.DataFrame({"x": [1, 2]})
+    frame = Capture().frame(df)
+    assert frame["x"].sum() == 3
+    df.loc[0, "x"] = 10
+    assert frame["x"].sum() == 3
+    frame.loc[frame["x"] == 1, "x"] = 5
+    assert frame["x"].sum() == 7
+
+
+def test_membership_values_are_not_confused():
+    df = pd.DataFrame({"x": np.arange(3000)})
+    frame = Capture().frame(df)
+    one, two = list(range(2000)), [*range(1000), -1, *range(1001, 2000)]
+    assert frame["x"].isin(one).sum() == 2000
+    assert frame["x"].isin(two).sum() == 1999
+
+
+@pytest.mark.parametrize("unique", [True, False])
+@pytest.mark.parametrize("by", ["f", "v"])
+def test_top_of_groups_told_apart_by_the_first_key(monkeypatch, unique, by):
+    from pandas.lazy.capture import rows
+
+    monkeypatch.setattr(rows, "_MIN_GROUPS_TO_RANK", 0)
+    rng = np.random.default_rng(0)
+    n = 500
+    df = pd.DataFrame(
+        {
+            "a": rng.permutation(n) if unique else rng.integers(0, 9, n),
+            "b": rng.permutation(n) / 7,
+            "c": pd.Categorical(rng.choice(list("xyz"), n)),
+            "v": rng.integers(0, 4, n),
+            "f": np.where(rng.random(n) < 0.99, np.nan, rng.random(n)),
+        }
+    )
+    placed = []
+    original = rows._Resorted.top
+    monkeypatch.setattr(
+        rows._Resorted,
+        "top",
+        lambda *args: placed.append(original(*args)) or placed[-1],
+    )
+
+    def program(df, _, n):
+        out = df.groupby(["a", "b", "c"], as_index=False, observed=True)
+        return out.agg(t=(by, "max")).sort_values("t", kind="stable").head(n)
+
+    for n in (1, 3, 4, 5, 6, 7, 20, 60):
+        got, session = _run(functools.partial(program, n=n), df, None)
+        tm.assert_frame_equal(got, program(df, None, n), check_dtype=False)
+        assert not session.fallbacks
+        assert (placed.pop() is not None) == unique
+
+
+def test_groups_too_few_to_rank_are_computed_once(monkeypatch):
+    df = pd.DataFrame({"a": [3, 1, 3, 2], "v": [1, 2, 3, 4]})
+    queries = _count_queries(monkeypatch)
+
+    def program(d):
+        sizes = d.groupby("a").size().reset_index(name="n")
+        return sizes.sort_values("n", ascending=False, kind="stable").head(2)
+
+    got = program(Capture().frame(df)).to_pandas()
+    tm.assert_frame_equal(got, program(df))
+    grouped = [q for q in queries if "Aggregate" in q.explain()]
+    assert len(grouped) == 1
+
+
+@pytest.mark.parametrize("inclusive", ["both", "neither", "left", "right"])
+@pytest.mark.parametrize("dtype", ["int64", "float64", "Int64", "int64[pyarrow]"])
+def test_between(inclusive, dtype):
+    x = pd.Series([1, 2, 3, 4, 5], dtype=dtype)
+    if dtype != "int64":
+        x[3] = pd.NA if dtype != "float64" else np.nan
+    df = pd.DataFrame({"x": x})
+    cap = Capture()
+    got = cap.frame(df)["x"].between(2, 4, inclusive=inclusive)
+    expected = df["x"].between(2, 4, inclusive=inclusive)
+    assert not cap.fallbacks
+    tm.assert_series_equal(got.to_pandas(), expected)
+    with pytest.raises(ValueError, match="Inclusive has to be"):
+        cap.frame(df)["x"].between(2, 4, inclusive="no")
+
+
+def test_merges_select_plain_columns():
+    # the optimizer lifts these above the next join, but not aliases
+    from pandas.lazy.ir import FieldRef
+    from pandas.lazy.plan import Project
+
+    cap = Capture()
+    a = cap.frame(pd.DataFrame({"k": [1, 2], "s": [1, 2]}))
+    b = cap.frame(pd.DataFrame({"k": [1, 2], "o": [1, 2]}))
+    c = cap.frame(pd.DataFrame({"o": [1, 2], "p": [1.0, 2.0]}))
+    out = a.merge(b, on="k")[["o", "s"]].merge(c, on="o")
+    selection = out._rows.plain._plan.left
+    assert isinstance(selection, Project)
+    assert all(isinstance(expr._ir, FieldRef) for expr in selection.exprs)
+    expected = pd.DataFrame({"o": [1, 2], "s": [1, 2], "p": [1.0, 2.0]})
+    tm.assert_frame_equal(out.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("inverted", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_isin_a_column_of_the_same_name(inverted, missing):
+    a = pd.DataFrame({"k": [1.0, 2.0, 3.0, 2.0], "v": [1, 2, 3, 4]})
+    b = pd.DataFrame({"k": [2.0, np.nan if missing else 5.0, 2.0], "v": [9, 8, 7]})
+
+    def program(a, b):
+        test = a["k"].isin(b["k"])
+        kept = a[~test if inverted else test]
+        own = a[a["v"].isin(a[a["k"] == 2.0]["v"])]
+        flagged = a.assign(flag=test, v=a["v"] + 1)
+        return kept, own, flagged
+
+    cap = Capture()
+    got = program(cap.frame(a), cap.frame(b))
+    for left, right in zip(got, program(a, b), strict=True):
+        tm.assert_frame_equal(left.to_pandas(), right)
+    # missing floats match each other in eager and in no join
+    assert bool(cap.fallbacks) == missing

@@ -56,6 +56,9 @@ def _get_rolling_valid_counts(arr: np.ndarray, window: int) -> np.ndarray:
     return counts
 
 
+_QUIET_REDUCE = {np.nanmin: np.fmin.reduce, np.nanmax: np.fmax.reduce}
+
+
 def _rolling_apply_vectorized(
     arr: np.ndarray,
     window: int,
@@ -75,26 +78,40 @@ def _rolling_apply_vectorized(
     if n == 0 or window <= 0:
         return result
 
+    # A window with no value answers NaN. NumPy's nan-functions warn on
+    # one (nanargmin raises), so min and max reduce with fmin / fmax,
+    # which skip NaN quietly, and the others see only windows with a value.
+    reduce = _QUIET_REDUCE.get(agg_func)
+
     # Compute valid counts using O(n) cumsum method
-    if handle_nan:
-        valid_counts = _get_rolling_valid_counts(arr, window)
+    valid_counts = _get_rolling_valid_counts(arr, window)
 
     # For the "ramp-up" period (first window-1 elements), we need special handling
     for i in range(min(window - 1, n)):
         window_data = arr[: i + 1]
         if handle_nan:
-            if valid_counts[i] >= min_periods:
+            if valid_counts[i] >= max(min_periods, 1):
                 result[i] = agg_func(window_data)
-        elif len(window_data) >= min_periods:
+        elif len(window_data) >= min_periods and valid_counts[i]:
             result[i] = agg_func(window_data)
 
     # For the main portion, use sliding_window_view
     if n >= window:
         windows = sliding_window_view(arr, window)
-        agg_values = agg_func(windows, axis=1)
+        counts = valid_counts[window - 1 :]
+        if reduce is not None:
+            agg_values = reduce(windows, axis=1)
+        else:
+            some = counts > 0
+            if some.all():
+                agg_values = agg_func(windows, axis=1)
+            else:
+                agg_values = np.full(len(counts), np.nan)
+                if some.any():
+                    agg_values[some] = agg_func(windows[some], axis=1)
 
         if handle_nan:
-            mask = valid_counts[window - 1 :] >= min_periods
+            mask = counts >= min_periods
             result[window - 1 :] = np.where(mask, agg_values, np.nan)
         else:
             result[window - 1 :] = agg_values
@@ -357,7 +374,8 @@ def numpy_rolling_argmin(
     """
     Calculate rolling argmin - index of minimum value in each window.
 
-    Uses Bottleneck's move_argmin when available.
+    The index counts from the window's start; missing values are skipped,
+    and a window with no value gives NaN.
 
     Parameters
     ----------
@@ -376,15 +394,11 @@ def numpy_rolling_argmin(
     if min_periods is None:
         min_periods = window
 
-    # Try Bottleneck fast path
-    if use_bottleneck() and arr.dtype != object:
-        try:
-            arr_float = arr.astype(np.float64, copy=False)
-            return bn.move_argmin(arr_float, window, min_count=min_periods)
-        except (TypeError, ValueError):
-            pass  # Fall through to NumPy implementation
-
-    # NumPy fallback
+    # Not Bottleneck's move_argmin: it counts from the window's end and
+    # takes the last of equal values; this counts from the window's start
+    # and takes the first, as the pandas evaluator does.
+    # ±inf is missing, as to every rolling statistic of the pandas evaluator
+    arr = _infinite_as_missing(arr)
     return _rolling_apply_vectorized(arr, window, min_periods, np.nanargmin)
 
 
@@ -395,7 +409,8 @@ def numpy_rolling_argmax(
     """
     Calculate rolling argmax - index of maximum value in each window.
 
-    Uses Bottleneck's move_argmax when available.
+    The index counts from the window's start; missing values are skipped,
+    and a window with no value gives NaN.
 
     Parameters
     ----------
@@ -414,15 +429,11 @@ def numpy_rolling_argmax(
     if min_periods is None:
         min_periods = window
 
-    # Try Bottleneck fast path
-    if use_bottleneck() and arr.dtype != object:
-        try:
-            arr_float = arr.astype(np.float64, copy=False)
-            return bn.move_argmax(arr_float, window, min_count=min_periods)
-        except (TypeError, ValueError):
-            pass  # Fall through to NumPy implementation
-
-    # NumPy fallback
+    # Not Bottleneck's move_argmax: it counts from the window's end and
+    # takes the last of equal values; this counts from the window's start
+    # and takes the first, as the pandas evaluator does.
+    # ±inf is missing, as to every rolling statistic of the pandas evaluator
+    arr = _infinite_as_missing(arr)
     return _rolling_apply_vectorized(arr, window, min_periods, np.nanargmax)
 
 

@@ -67,4 +67,7 @@ decision.
   on every storage: `rolling_max(2)` of `[inf, 1.0]` is missing at the
   second row, not `inf`. Sums, means and deviations use pandas' own
   rolling kernels on NumPy columns, so a window after an `inf` or a very
-  large value is not spoiled by a running total.
+  large value is not spoiled by a running total. `rolling_argmin` and
+  `rolling_argmax` (no eager counterpart) follow the same rule, count from
+  the window's start and take the first of equal values in every
+  evaluator, with or without Bottleneck.

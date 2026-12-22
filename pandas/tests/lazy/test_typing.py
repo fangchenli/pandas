@@ -5,6 +5,9 @@ mypy nothing. The ones that remain are values of any scalar type (a
 literal, a fill value, the other operand of an operator) and results that
 are a scalar or a column depending on the call. New code should not add
 more: lower ``CEILING`` when the count drops.
+
+``capture`` is left out: its methods take what the pandas methods of the same
+name take, and give a captured or an ordinary object.
 """
 
 import ast
@@ -33,6 +36,8 @@ def _holds_any(annotation):
 def _untyped_signature_slots(untyped=_bare_any):
     found = []
     for path in sorted(ROOT.rglob("*.py")):
+        if path.is_relative_to(ROOT / "capture"):
+            continue
         for node in ast.walk(ast.parse(path.read_text())):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
