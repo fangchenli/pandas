@@ -1624,6 +1624,14 @@ def _mark_deferred_selections(plan: PhysicalPlan) -> None:
             if isinstance(fused, PhysicalFusedPipeline):
                 if _can_defer_selection(fused):
                     fused.defer_selection = True
+                    fused.selection_reads = frozenset(
+                        {extract_output_name(k) for k in node.group_by}
+                        | {
+                            c
+                            for e in (*node.group_by, *node.agg_exprs)
+                            for c in get_referenced_columns(e)
+                        }
+                    )
                     # a whole-input count of rows that may not be missing
                     # counts the mask: no gather, no row numbers
                     fused.defer_sparse_selection = not node.group_by or (

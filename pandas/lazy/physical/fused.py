@@ -198,6 +198,11 @@ _CONJUNCT_MIN_ROWS = 100_000
 # of 6M rows: 19.5 ms to gather vs 7.7 ms to compare all).
 _CONJUNCT_GATHER_BELOW = 0.03
 _CONJUNCT_GATHER_COLUMNS_BELOW = 0.08
+# Once the cheap tests run together keep less than this share of rows, the
+# tests left run on those rows (ClickBench q41: a hash equality keeps a few
+# hundred of 2M rows; a date range and an ``isin`` over every row after it
+# cost more than the rest of the query).
+_CONJUNCT_SPARSE_BELOW = 1 / 64
 # A range keeping less than this (sampled) opens a filter in row positions.
 _CONJUNCT_ROWS_BELOW = 0.2
 
@@ -528,6 +533,8 @@ def _conjunctive_mask(
             if found is not None:
                 mask = found
                 order = [i for i in order if i not in together]
+                if order and np.count_nonzero(mask) < _CONJUNCT_SPARSE_BELOW * n:
+                    idx = nonzero_rows(mask)
     for i in order:
         part = parts[i]
         if idx is None and mask is not None and costs[i] == 2:
@@ -648,6 +655,11 @@ class PhysicalFusedPipeline(PhysicalPlan):
     # on unbuilt (``BlankedText``: the text in place and ``cond`` over every
     # row); the aggregate hashes it where it lies (ClickBench q40).
     blanked_text: frozenset[str] = frozenset()
+    # With ``defer_selection``: the columns the aggregate reads. A mask not
+    # handed on gathers only these: the columns only the filters read, and
+    # the index a group-by drops, are left behind (q42 gathered nine
+    # columns for two).
+    selection_reads: frozenset[str] | None = None
     # Set by the planner on a filter (plus a projection of plain columns)
     # that feeds a join chain directly: ``execute`` then returns the columns
     # in place with the kept rows (``SelectedArrays``) and the chain gathers
@@ -994,6 +1006,12 @@ class PhysicalFusedPipeline(PhysicalPlan):
         pending mask when it is dense, otherwise all True over the kept
         rows. Every batch carries the column, so materialized batches
         concat."""
+        reads = self.selection_reads
+        if reads is not None:
+            # every batch alike (morsel results are concatenated)
+            kept = {k: v for k, v in dict.items(arrays) if k in reads}
+            if kept:
+                arrays = kept
         if mask is not None and self._hands_on(mask):
             return {**arrays, SELECTION_COL: mask}
         if mask is not None:

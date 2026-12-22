@@ -135,6 +135,7 @@ def _low_gates(mp):
     """Run the large-input physical paths on test-sized data."""
     import pandas.lazy.backends.arrow.core as acore
     import pandas.lazy.backends.numpy.core as ncore
+    import pandas.lazy.backends.numpy.datetime as ndatetime
     import pandas.lazy.backends.numpy.join as njoin
     import pandas.lazy.physical.groupby as gb
     import pandas.lazy.physical.join as pjoin
@@ -150,6 +151,7 @@ def _low_gates(mp):
     mp.setattr(gb, "_PARALLEL_GROUPBY_MIN_RATIO", 0.0)
     mp.setattr(gb, "_GLOBAL_AGGREGATES_PARALLEL_ROWS", 0)
     mp.setattr(gb, "_TEXT_DISTINCT_MIN_ROWS", 0)
+    mp.setattr(gb, "_BALANCED_BUCKETS_MIN_ROWS", 0)
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)
     mp.setattr(pjoin, "PARALLEL_TAKE_MIN_ROWS", 0)
     mp.setattr(ncore, "PARALLEL_SORT_MIN_ROWS", 0)
@@ -226,6 +228,7 @@ def _low_gates(mp):
         (acore, ("_PARALLEL_ELEMENTWISE_MIN_ROWS",)),
         (fused, ("_PARALLEL_NONZERO_MIN_ROWS", "_CHAIN_PENDING_MIN_ROWS")),
         (ncore, ("_ISIN_TABLE_MIN_ROWS", "_SLICED_REDUCE_MIN_ROWS")),
+        (ndatetime, ("_PARALLEL_FLOOR_MIN_ROWS",)),
     ):
         for name in names:
             mp.setattr(mod, name, 1)

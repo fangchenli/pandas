@@ -7,6 +7,11 @@ This module contains datetime extraction and manipulation operations.
 import numpy as np
 
 from pandas.lazy.backends import register_kernel
+from pandas.lazy.threads import (
+    elementwise_pool,
+    on_engine_thread,
+    thread_count,
+)
 
 # Datetime Extraction Functions
 # =============================================================================
@@ -350,9 +355,61 @@ def numpy_dt_floor(arr: np.ndarray, unit: str) -> np.ndarray:
     np.ndarray
         Floored datetime array.
     """
+    step = _fixed_step(arr, unit)
+    if step is not None:
+        # ``(t // step) * step`` on the ticks, as pandas floors, NaT kept;
+        # by row slices on the pool when long (an int64 remainder is slow)
+        ticks = arr.view(np.int64)
+        out = np.empty_like(ticks)
+
+        def floor(lo: int, hi: int) -> None:
+            part = ticks[lo:hi]
+            np.remainder(part, step, out=out[lo:hi])
+            np.subtract(part, out[lo:hi], out=out[lo:hi])
+            nat = part == np.iinfo(np.int64).min
+            if nat.any():
+                out[lo:hi][nat] = part[nat]
+
+        n = len(ticks)
+        if (
+            n >= _PARALLEL_FLOOR_MIN_ROWS
+            and thread_count() > 1
+            and not on_engine_thread()
+        ):
+            pool = elementwise_pool()
+            size = -(-n // pool._max_workers)
+            list(pool.map(lambda lo: floor(lo, min(n, lo + size)), range(0, n, size)))
+        else:
+            floor(0, n)
+        return out.view(arr.dtype)
     import pandas as pd
 
     return pd.DatetimeIndex(arr).floor(unit).to_numpy()
+
+
+# Past this many rows a fixed-step floor runs by row slices on the pool.
+_PARALLEL_FLOOR_MIN_ROWS = 200_000
+
+
+def _fixed_step(arr: np.ndarray, unit: str) -> int | None:
+    """``unit`` (a fixed frequency: "min", "h", "5s") in ticks of the
+    tz-naive datetime64 ``arr``; None when it is not a whole number of
+    them or not fixed (calendar frequencies)."""
+    if arr.dtype.kind != "M" or arr.ndim != 1:
+        return None
+    from pandas._libs.tslibs import Timedelta
+    from pandas.tseries.frequencies import to_offset
+
+    try:
+        offset = to_offset(unit)
+        nanos = Timedelta(offset).value  # a Tick; calendar offsets raise
+    except (ValueError, TypeError):
+        return None
+    tick, _ = np.datetime_data(arr.dtype)
+    per_tick = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}.get(tick)
+    if per_tick is None or nanos <= 0 or nanos % per_tick:
+        return None
+    return nanos // per_tick
 
 
 @register_kernel("dt_ceil", "numpy")
