@@ -1069,9 +1069,7 @@ class ArrayEvaluator:
             # NaN or inf to an integer: pandas refuses (IntCastingNaNError),
             # NumPy would make up a number
             plain = arr.dtype != object and not (
-                kind in "iu"
-                and arr.dtype.kind == "f"
-                and not np.isfinite(arr).all()
+                kind in "iu" and arr.dtype.kind == "f" and not np.isfinite(arr).all()
             )
         if dtype is None or plain:
             resolved = target_dtype if dtype is None else dtype

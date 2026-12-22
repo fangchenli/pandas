@@ -1617,7 +1617,35 @@ def _mark_deferred_selections(plan: PhysicalPlan) -> None:
             if isinstance(fused, PhysicalFusedPipeline):
                 if _can_defer_selection(fused):
                     fused.defer_selection = True
+                    fused.defer_sparse_selection = _groups_text_in_place(fused, node)
         stack.extend(node.children())
+        if isinstance(node, PhysicalFusedFilterAgg):
+            # the plan it runs when its single pass does not apply
+            stack.append(node.fallback)
+
+
+def _groups_text_in_place(
+    fused: PhysicalFusedPipeline, aggregate: PhysicalHashAggregate
+) -> bool:
+    """Whether a deferred filter may hand on a sparse mask too: the
+    aggregate groups by a text column and everything after the first filter
+    is a filter or plain columns, so the unselected rows cost the pipeline
+    nothing (the aggregate hashes the kept strings in place)."""
+    filtered = False
+    for op in fused.operations:
+        if op.op_type == "filter":
+            filtered = True
+        elif filtered and op.op_type == "project":
+            if not all(isinstance(e._ir, FieldRef) for e in op.exprs or ()):
+                return False
+    schema = fused.schema
+    if schema is None:
+        return False
+    for key in aggregate.group_by:
+        dtype = schema.fields.get(extract_output_name(key))
+        if dtype is not None and dtype.is_string():
+            return True
+    return False
 
 
 def _mark_rows_dropped_above(plan: PhysicalPlan) -> None:
