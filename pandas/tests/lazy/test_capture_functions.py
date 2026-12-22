@@ -186,6 +186,7 @@ def test_map_planned(df, column, func):
         ("i", lambda x: f"{x}"),
         ("i", lambda x: type(x) is int),
         ("i", lambda x: [x]),
+        ("i", lambda x: (x > 0, x, -x)),
         ("f", lambda x: x is np.nan),
         ("f", np.log),
         ("text", lambda x: x.split("@")[0]),

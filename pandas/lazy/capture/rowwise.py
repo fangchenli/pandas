@@ -32,6 +32,7 @@ import types
 from typing import (
     TYPE_CHECKING,
     Any,
+    NamedTuple,
     NoReturn,
 )
 
@@ -62,11 +63,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.expr import Expr
 
-    # A value for some rows, or a test with what follows if it holds and if not.
-    # ``_ERROR`` where the function raises.
-    type Tree = object | tuple[Expr, Tree, Tree]
-
-_ERROR = object()
+_ERROR = object()  # what a way through a function gives that raises
 _MAX_WAYS = 64
 # entries of a dict or a set outside of the function that are compared one by one
 _MAX_LISTED = 32
@@ -122,6 +119,17 @@ def _is_constant(value: object) -> bool:
     if type(value) is dict:
         return all(map(_is_constant, value)) and all(map(_is_constant, value.values()))
     return False
+
+
+class _Branch(NamedTuple):
+    """What a function gives where ``test`` holds, and where not.
+
+    Each side is a value for the rows, or another branch.
+    """
+
+    test: Expr
+    first: object
+    second: object
 
 
 class _Module:
@@ -405,13 +413,13 @@ class _Trace:
             raise Unsupported("a function that raises an error")
         self.troubles.append(test)
 
-    def grow(self, call: Callable[[], object], ahead: list[bool]) -> Tree:
+    def grow(self, call: Callable[[], object], ahead: list[bool]) -> object:
         self._runs += 1
         if self._runs > _MAX_WAYS:
             raise Unsupported("a function with too many branches")
         self._ahead, self._taken = ahead, []
         try:
-            out: Tree = call()
+            out = call()
         except Exception:  # code of the caller, which may raise anything
             out = _ERROR
             if self.failed is None:
@@ -427,7 +435,7 @@ class _Trace:
             if out is _ERROR or other is _ERROR:
                 out = other if out is _ERROR else out
             else:
-                out = (taken[at][0], out, other)
+                out = _Branch(taken[at][0], out, other)
         return out
 
 
@@ -770,13 +778,13 @@ def _cell(trace: _Trace, expr: Expr, dtype: Any, python: bool) -> Cell | None:
     return None
 
 
-def _leaves(tree: Tree) -> list[Any]:
-    if type(tree) is tuple:
-        return [*_leaves(tree[1]), *_leaves(tree[2])]
+def _leaves(tree: object) -> list[Any]:
+    if isinstance(tree, _Branch):
+        return [*_leaves(tree.first), *_leaves(tree.second)]
     return [tree]
 
 
-def _joined(trace: _Trace, tree: Tree) -> Expr:
+def _joined(trace: _Trace, tree: object) -> Expr:
     """The ways through a function as one expression."""
     kinds: set[str] = set()
     for leaf in _leaves(tree):
@@ -802,10 +810,10 @@ def _joined(trace: _Trace, tree: Tree) -> Expr:
     else:
         raise Unsupported("a function that gives values of two types")
 
-    def build(tree: Tree) -> Expr:
-        if type(tree) is tuple:
-            test, first, second = tree
-            chosen = when(test).then(build(first)).otherwise(build(second))
+    def build(tree: object) -> Expr:
+        if isinstance(tree, _Branch):
+            first, second = build(tree.first), build(tree.second)
+            chosen = when(tree.test).then(first).otherwise(second)
             return chosen.cast(dtype)
         if type(tree) is Cell:
             return tree.expr.cast(dtype)
