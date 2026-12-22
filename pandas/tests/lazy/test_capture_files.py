@@ -81,6 +81,11 @@ def _two_results(df):
     return big.groupby("k")["x"].sum() / big["x"].sum()
 
 
+def _rolled(df):
+    df["r"] = df.groupby("k")["x"].rolling(3).mean().droplevel(0)
+    return df
+
+
 def _join(df):
     sizes = df.groupby("k").size().reset_index(name="n")
     return df.merge(sizes, on="k").sort_values(["n", "x"]).head(20)
@@ -96,6 +101,10 @@ PROGRAMS = {
     "groups": lambda df: df.groupby(["t", "k"])[["x", "s"]].max(),
     "median": lambda df: df.groupby("k")["x"].median(),
     "running": lambda df: df.groupby("k")["x"].cumsum(),
+    "rolling": lambda df: df.groupby("k")[["x", "s"]].rolling(3).mean(),
+    "rolling_beside": _rolled,
+    "forward": lambda df: df.groupby("k")["x"].ffill(limit=1),
+    "bins": lambda df: df.resample("D", on="d")["x"].mean(),
     "length": len,
     "total": lambda df: df["s"].sum(),
     "distinct": lambda df: df.drop_duplicates(["k", "t"]),

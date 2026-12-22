@@ -396,7 +396,7 @@ So these scripts take a quarter longer at 300K rows (44% before) and 8% less at
 one column (`to_datetime`, text to numbers) that both sides make. What is left on
 capture's side, at 2M rows: `nunique` of eight columns 890 ms against 520, sorts
 by a time and another key (the engine factorizes times), and `rolling`, `ffill`
-and `resample` within groups, which stay eager.
+and `resample` within groups, which stayed eager (they have plans now, see below).
 
 With the engine thread's fixes of the same day (window keys renamed past a sort,
 aggregates of several columns side by side) the ratio at 300K rows is 1.18.
@@ -442,6 +442,31 @@ index keeps its `freq` where some times are missing, which eager's loses.
 
 2M rows, eager and captured ms: hourly mean 188 and 74, daily sum 149 and 65,
 hourly mean in 10 groups 300 and 143, an hourly Grouper beside a key 417 and 150.
+
+### Windows of a number of rows (2026-12-22)
+
+`rolling(n, min_periods)` of a column, a frame or a group-by, then `sum`,
+`mean`, `min`, `max`, `std`, `var`, `median`, `count` or a list of them
+(`windows.py`); also inside a function given to `transform`. `ffill` and `bfill`
+within groups. Eager lays a grouped window out group after group, under the key
+and the row's label, so the plan sorts by the keys. Code usually drops the key
+again and assigns the result to the frame:
+
+    df["r"] = df.groupby("k")["v"].rolling(24).mean().reset_index(level=0, drop=True)
+
+Capture remembers which rows the windows came from. If their labels are unique,
+this is the window beside its row: nothing is sorted or aligned.
+`reset_index(level=...)` and `droplevel` have plans too.
+
+Left to eager: windows of a duration (`"7D"`), centered or weighted ones,
+`apply`, `sort=False` or `as_index=False` on the group-by, categorical keys.
+
+2M rows, eager and captured ms, for 10 and for 20,000 groups: the statement above
+616 and 140, 822 and 155; rolling in a lambda 140 and 137, 2,696 and 133; the
+rolling mean alone 350 and 420, 658 and 319; `ffill` 42 and 46, 23 and 26.
+
+The 19 typical scripts after this: 1,951 and 2,141 ms at 300K rows (10% slower),
+14,573 and 11,282 ms at 2M rows (23% faster). All answers are eager's.
 
 ## 1. Prototype result
 
