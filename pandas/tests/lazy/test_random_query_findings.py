@@ -1010,3 +1010,68 @@ def test_text_literal_column_is_arrow_from_the_start(make):
     assert isinstance(
         broadcast_scalar("q1", 3, planned["x"]), (pa.Array, pa.ChunkedArray)
     )
+
+
+def test_text_values_judged_from_rows_spread_over_the_column(monkeypatch):
+    # the first rows alone (all blank here) made a column of many values
+    # look like one of few
+    from pandas.lazy.physical import groupby_keys as gb_keys
+
+    monkeypatch.setattr(gb_keys, "_SLICED_ENCODE_MIN_ROWS", 0)
+    n = 40_000
+    many = np.array([""] * n, dtype=object)
+    many[n // 2 :] = [f"phrase {i}" for i in range(n - n // 2)]
+    few = np.array(["a", "b", None, ""], dtype=object)[np.arange(n) % 4]
+    for values, is_few in [(many, False), (few, True)]:
+        arr = pa.array(values, pa.large_string())
+        assert gb_keys.few_text_values(arr) is is_few
+        df = pd.DataFrame({"s": pd.array(values, dtype="str")})
+        query = df.lazy().select(col("s").n_unique().alias("u"))
+        result = query.collect()
+        assert result["u"].iloc[0] == df["s"].nunique()
+        tm.assert_frame_equal(result, query.collect(use_physical_planner=False))
+
+
+@pytest.mark.parametrize("function", ["std", "var"])
+@pytest.mark.parametrize("column", ["v", "i", "b", "u8"])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_grouped_spread_on_group_codes(function, column, filtered):
+    # grouped std / var went to eager pandas (4x a grouped mean); they run
+    # on the group codes with pandas' own kernel now, eager's values exactly
+    from pandas.lazy.physical import groupby_coded
+
+    rng = np.random.default_rng(3)
+    n = 20_000
+    k = rng.integers(0, 1500, n).astype(float)
+    k[rng.random(n) < 0.01] = np.nan
+    v = rng.normal(size=n) * 1e6
+    v[rng.random(n) < 0.05] = np.nan
+    df = pd.DataFrame(
+        {
+            "k": k,
+            "v": v,
+            "i": rng.integers(-5, 5, n),
+            "b": rng.random(n) < 0.3,
+            "u8": rng.integers(0, 200, n).astype("uint8"),
+        }
+    )
+    query = df.lazy()
+    if filtered:
+        query = query.filter(col("i") > 0)
+    query = query.group_by("k").agg(getattr(col(column), function)().alias("x"))
+    calls = []
+    original = groupby_coded._grouped_spread
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            groupby_coded,
+            "_grouped_spread",
+            lambda *a: calls.append(1) or original(*a),
+        )
+        result = query.collect()
+    assert calls
+    source = df[df["i"] > 0] if filtered else df
+    expected = getattr(source.groupby("k", sort=False)[column], function)()
+    tm.assert_series_equal(
+        result.set_index("k")["x"], expected, check_names=False, check_exact=True
+    )
+    tm.assert_frame_equal(result, query.collect(use_physical_planner=False))

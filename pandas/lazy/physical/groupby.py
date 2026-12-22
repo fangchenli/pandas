@@ -76,6 +76,7 @@ from pandas.lazy.physical.groupby_keys import (
     _first_appearance_key_codes,
     _partition_key_arrays,
     _string_hash_grouped_table,
+    few_text_distinct_count,
     groupby_pool,
 )
 from pandas.lazy.physical.groupby_reduce import (
@@ -755,6 +756,9 @@ class PhysicalHashAggregate(PhysicalPlan):
                 # the group-by's text key codes (parallel hashing) count the
                 # distinct values; Arrow's count_distinct of a nearly unique
                 # column is slow (300K dates as text: 73 ms, these 12)
+                few = few_text_distinct_count(arr)
+                if few is not None:
+                    return self._one_arrow_row(output_name, few)
                 coded = _first_appearance_key_codes(arr, False)
                 if coded is not None:
                     return self._one_arrow_row(output_name, coded[1])
