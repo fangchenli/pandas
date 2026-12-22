@@ -39,6 +39,7 @@ from pandas import (
     Grouper,
     Index,
     MultiIndex,
+    RangeIndex,
     Series,
     StringDtype,
     Timedelta,
@@ -63,6 +64,7 @@ from pandas.lazy.capture import (
     ahead,
     bins,
     parse,
+    rowwise,
     query as text,
     udf,
 )
@@ -468,6 +470,12 @@ def _may_miss(dtype: LazyDtype) -> bool:
     """Whether a column may have missing values: a plan does not say for all."""
     kind = getattr(dtype.numpy_dtype, "kind", "O")
     return dtype.nullable or (kind in "mMO" and not dtype.is_string())
+
+
+def _is_whole(dtype: LazyDtype) -> bool:
+    """Whether values are NumPy integers, which cannot be missing."""
+    stored = dtype.to_pandas_dtype()
+    return isinstance(stored, np.dtype) and stored.kind in "iu"
 
 
 def _is_a_name(value: object) -> bool:
@@ -1536,6 +1544,71 @@ class CaptureFrame(_Proxy):
         return self._each("clip", lower, upper)
 
     @captured
+    def apply(
+        self,
+        func: Any,
+        axis: Any = 0,
+        raw: bool = False,
+        result_type: Any = None,
+        args: tuple[Any, ...] = (),
+        **kwargs: Any,
+    ) -> Any:
+        if (
+            not callable(func)
+            or isinstance(func, np.ufunc)
+            or raw is not False
+            or result_type is not None
+            or {"by_row", "engine", "engine_kwargs"} & kwargs.keys()
+        ):
+            raise Unsupported("a function by name, or options")
+        rows, columns = self._plan()
+        if not columns:
+            raise Unsupported("a frame without columns")
+        if axis in (0, "index"):
+            return _Now(lambda: self._each_column(func, args, kwargs))
+        dtypes = {
+            name: (expr, _dtype(rows, expr).to_pandas_dtype())
+            for name, expr in columns.items()
+        }
+        expr, trouble = rowwise.of_rows(func, dtypes, *args, **kwargs)
+        result = CaptureSeries(self._session, None, rows)._with(expr, None)
+        if not rows.has_count():
+            rows.compute()
+        if rows.count() == 0:
+            raise Unsupported("a function of no rows")
+        _check_rows(rows, trouble)
+        return result
+
+    def _each_column(self, func: Any, args: Any, kwargs: Any) -> Any:
+        """``func`` of the captured columns, as the caller would call it."""
+        rows, columns = self._plan()
+        session = self._session
+        found = [
+            func(CaptureSeries(session, name, rows, expr), *args, **kwargs)
+            for name, expr in columns.items()
+        ]
+        if all(
+            type(value) is CaptureSeries
+            and value._rows is rows
+            and value._expr is not None
+            for value in found
+        ):
+            return CaptureFrame(
+                session,
+                rows,
+                {name: value._expr for name, value in zip(columns, found, strict=True)},
+            )
+        values = [unwrap(value) for value in found]
+        if all(_is_scalar(value) for value in values):
+            out = Series(dict(enumerate(values)))
+            out.index = Index(list(columns))
+            return wrap(session, out, [self])
+        # pandas puts them together; it asks for them column by column
+        given = iter(values)
+        out = self.to_pandas().apply(lambda _: next(given))
+        return wrap(session, out, [self])
+
+    @captured
     def where(self, cond: Any, other: Any = None) -> Any:
         return self._choose(cond, other, keep=True)
 
@@ -2397,6 +2470,19 @@ _NUMBERS_ONLY = {"std", "var", "median", "prod"}
 _NUMBERS_OR_BOOLEANS = {"sum", "mean", "any", "all"}
 
 
+def _check_rows(rows: Rows, trouble: Expr | None) -> None:
+    """Leave it to eager pandas if ``trouble`` holds for a row."""
+    if trouble is not None and _any_row(rows, trouble):
+        raise Unsupported("a row for which Python's answer is another one")
+
+
+def _any_row(rows: Rows, test: Expr) -> bool:
+    """Whether ``test`` holds for a row, which has to be known at once."""
+    if not rows.has_value(test.any()):
+        rows.compute()  # this and what comes next both read them
+    return bool(rows.aggregate([test.any()])[0])
+
+
 def _total(rows: Rows, reduced: Expr | None) -> Any:
     """One value over ``rows`` (None: how many there are).
 
@@ -2607,10 +2693,14 @@ class CaptureSeries(_Proxy):
     def _expressions(self) -> Iterable[Expr]:
         return () if self._expr is None else (self._expr,)
 
+    def _ready(self) -> builtins.str:
+        """Get the values; the kind of event it is to go on from them."""
+        self._compute_rows()
+        return "run" if self._eager is None else "direct"
+
     def _parsed(self, what: builtins.str, read: Callable[[Series], Any]) -> Any:
         """What ``read`` makes of the values, beside them; None if it cannot."""
-        self._compute_rows()
-        kind = "run" if self._eager is None else "direct"
+        kind = self._ready()
         out = read(self.to_pandas())
         if out is not None:
             self._session._record(kind, what, "text that may not be readable")
@@ -3277,8 +3367,14 @@ class CaptureSeries(_Proxy):
         )
 
     @captured
-    def map(self, func: Any) -> Any:
-        """``func`` as a table of a few values; a function runs in eager pandas."""
+    def map(self, func: Any = None, na_action: Any = None) -> Any:
+        """``func`` as a table of a few values, or traced (see ``rowwise``)."""
+        if callable(func) and not isinstance(func, (CaptureSeries, Series)):
+            if na_action not in (None, "ignore"):
+                raise Unsupported("na_action")
+            return self._each_value(func, (), {}, skip=na_action is not None)
+        if na_action is not None:
+            raise Unsupported("na_action with a table")
         stored = self._dtype().to_pandas_dtype()
         if isinstance(func, (CaptureSeries, Series)) and len(func) <= _MAX_MAPPED:
             table = unwrap(func)
@@ -3322,6 +3418,22 @@ class CaptureSeries(_Proxy):
         return self._with(
             chosen.otherwise(lit(np.nan)).cast(np.dtype("float64")), self.name
         )
+
+    @captured
+    def apply(self, func: Any, args: tuple[Any, ...] = (), **kwargs: Any) -> Any:
+        if not callable(func) or isinstance(func, np.ufunc) or "by_row" in kwargs:
+            raise Unsupported("a function of the whole column")
+        return self._each_value(func, args, kwargs)
+
+    def _each_value(
+        self, func: Any, args: Any, kwargs: Any, *, skip: bool = False
+    ) -> CaptureSeries:
+        rows, expr = self._plan()
+        dtype = self._dtype().to_pandas_dtype()
+        out, trouble = rowwise.of_values(func, expr, dtype, *args, skip=skip, **kwargs)
+        result = self._with(out, self.name)
+        _check_rows(rows, trouble)
+        return result
 
     @captured
     def resample(self, rule: Any, **kwargs: Any) -> Any:
@@ -3500,6 +3612,8 @@ class _Accessor:
                     return series._with(parts, series.name)
             if name in ("strftime", "day_name", "month_name") and dtype.is_datetime():
                 return functools.partial(self._as_text, name)
+            if self._kind == "str" and name in ("split", "extract", "cat"):
+                return functools.partial(getattr(self, f"_{name}"), series)
             methods = _StrMethods if self._kind == "str" else _DtMethods
             method = getattr(methods, name, None)
             if method is not None and (
@@ -3530,6 +3644,75 @@ class _Accessor:
         )
         return self._eager(name)(*args, **kwargs) if out is None else out
 
+    def _split(
+        self,
+        series: CaptureSeries,
+        pat: Any = None,
+        *,
+        n: Any = -1,
+        expand: Any = False,
+        regex: Any = None,
+    ) -> Any:
+        kind = series._ready()
+        pieces = parse.Pieces.of(series.to_pandas(), pat, n=n, regex=regex)
+        given = {"n": n, "expand": expand, "regex": regex}
+        if pieces is not None and expand is False:
+            series._session._record(kind, "Series.str.split", "parts of text")
+            return _SplitText(series, pieces, pat, given)
+        out = pieces.frame() if pieces is not None and expand is True else None
+        if out is None:
+            return self._eager("split")(pat, **given)
+        series._session._record(kind, "Series.str.split", "parts of text")
+        return _columns_beside(series, out)
+
+    def _extract(
+        self, series: CaptureSeries, pat: Any, flags: Any = 0, expand: Any = True
+    ) -> Any:
+        kind = series._ready()
+        values = series.to_pandas()
+        found = parse.groups_of(values, pat, flags)
+        if found is None or expand not in (True, False):
+            return self._eager("extract")(pat, flags=flags, expand=expand)
+        series._session._record(kind, "Series.str.extract", "parts of text")
+        like = values.iloc[:1].str.extract(pat, flags=flags, expand=expand)
+        if isinstance(like, Series):
+            return wrap(series._session, found[0].rename(like.name), [series])
+        out = DataFrame(dict(enumerate(found)), copy=False)
+        out.columns = like.columns
+        return _columns_beside(series, out)
+
+    def _cat(
+        self,
+        series: CaptureSeries,
+        others: Any = None,
+        sep: Any = None,
+        na_rep: Any = None,
+        join: Any = "left",
+    ) -> Any:
+        items = others if type(others) is list else [others]
+        rows, expr = series._plan()
+        with contextlib.suppress(Unsupported):
+            stored = series._dtype().to_pandas_dtype()
+            if not all(
+                isinstance(item, CaptureSeries)
+                and item._plan()[0] is rows
+                and item._dtype().to_pandas_dtype() == stored
+                for item in items
+            ) or not (sep is None or type(sep) is str):
+                raise Unsupported("text of other rows")
+            if na_rep is not None and type(na_rep) is not str:
+                raise Unsupported("na_rep")
+            parts = [expr, *(item._plan()[1] for item in items)]
+            if na_rep is not None:
+                parts = [part.fill_null(na_rep) for part in parts]
+            out = parts[0]
+            for part in parts[1:]:
+                out = out + lit(sep) + part if sep else out + part
+            result = series._with(out, series.name)
+            result._is_new_text = True
+            return result
+        return self._eager("cat")(others, sep=sep, na_rep=na_rep, join=join)
+
     def _eager(self, name: str) -> Any:
         series = self._series
         what = f"Series.{self._kind}.{name}"
@@ -3546,6 +3729,84 @@ class _Accessor:
         if isinstance(key, slice) and key.step is None and self._kind == "str":
             return self.slice(key.start, key.stop)
         return self._eager("__getitem__")(key)
+
+
+def _columns_beside(series: CaptureSeries, out: DataFrame) -> CaptureFrame:
+    """Columns made of the values of ``series``, as columns of its rows."""
+    frame = CaptureFrame(series._session, eager=out)
+    rows = series._rows
+    if rows is not None and type(out.columns) in (Index, RangeIndex):
+        with contextlib.suppress(Unsupported):
+            _check_stored(out)
+            columns = {
+                name: rows.attach(f"part{at}", out.iloc[:, at])
+                for at, name in enumerate(out.columns)
+            }
+            if len(columns) == len(out.columns):
+                frame._columns = columns
+                frame._rows = rows
+    return frame
+
+
+class _SplitText(CaptureSeries):
+    """``text.str.split(...)``: lists only if something asks for them.
+
+    Most code goes on with ``.str[0]``, which takes no list.
+    """
+
+    def __init__(
+        self,
+        text: CaptureSeries,
+        pieces: parse.Pieces,
+        pat: object,
+        given: dict[str, Any],
+    ) -> None:
+        self._text = text.to_pandas()
+        self._pieces = pieces
+        self._how = pat, given
+        self._lists: Series | None = None
+        super().__init__(text._session, text.name)
+        self._made_from = [text]
+
+    @property
+    def _eager(self) -> Series:
+        if self._lists is None:
+            pat, given = self._how
+            self._session._record("fallback", "Series.str.split", "lists needed")
+            self._lists = self._text.str.split(pat, **given)
+            self._lists.name = self.name
+        return self._lists
+
+    @_eager.setter
+    def _eager(self, eager: Series | None) -> None:
+        self._lists = eager
+
+    @property
+    def str(self) -> _Accessor:
+        return _Accessor(self, "str") if self._lists is not None else _OfPieces(self)
+
+
+class _OfPieces(_Accessor):
+    """``.str`` of text that was split."""
+
+    def __init__(self, series: _SplitText) -> None:
+        super().__init__(series, "str")
+        self._split_text = series
+
+    def __getattr__(self, name: str) -> Any:
+        return self._get if name == "get" else super().__getattr__(name)
+
+    def _get(self, i: Any) -> Any:
+        if type(i) is not int:
+            return _Accessor(self._series, "str")._eager("get")(i)
+        split = self._split_text
+        out = split._pieces.get(i).rename(split.name)
+        return wrap(split._session, out, split._made_from)
+
+    def __getitem__(self, key: Any) -> Any:
+        if type(key) is int:
+            return self._get(key)
+        return super().__getitem__(key)
 
 
 _LENGTHS_OF_TIME = ("days", "total_seconds")
@@ -3718,6 +3979,7 @@ def _join_missing(
 
 # a flag for a missing key has the name of the key after this
 _MISSING = "no "
+_FLOAT64 = np.dtype("float64")
 # entries of a dict given to ``Series.map`` that become one expression
 _MAX_MAPPED = 32
 # values given to ``Series.isin`` that are compared, not joined
@@ -4259,6 +4521,20 @@ class CaptureGroupBy:
             )
             for name in self._values()
         }
+        if any(_is_whole(series._dtype()) for series in out.values()):
+            outside = [
+                key.is_null()
+                for key in self._keys.values()
+                if self._dropna and _may_miss(_dtype(rows, key))
+            ]
+            if outside and _any_row(rows, functools.reduce(operator.or_, outside)):
+                # the plan says integers, but rows without a group are NaN
+                out = {
+                    name: series._with(series._plan()[1].cast(_FLOAT64), name)
+                    if _is_whole(series._dtype())
+                    else series
+                    for name, series in out.items()
+                }
         if self._one_column():
             return out[self._selection]
         if not out:

@@ -626,7 +626,7 @@ PLANNED = {
 # programs with a step that has no plan
 MIXED = {
     "reindex": lambda df, other: _reindexed(df),
-    "apply": lambda df, other: df.assign(a=df["w"].apply(lambda x: x + 1)),
+    "apply": lambda df, other: df.assign(a=df["w"].apply(lambda x: f"{x}")),
     "other rows": lambda df, other: df.assign(z=other["k"]),
     "array column": lambda df, other: df.assign(z=np.arange(len(df)))[["z", "k"]],
     "iloc": lambda df, other: df.iloc[[2, 1]] if len(df) else df.iloc[-1:],
@@ -970,7 +970,7 @@ def test_map_with_a_dict(kind):
     "table",
     [
         *({"x": 1, "y": None}, {"x": True}, {1: 2}, {"x": 2**60 + 1, "y": 1}, {}),
-        *(str.upper, collections.defaultdict(int, x=3)),
+        *(str.swapcase, collections.defaultdict(int, x=3)),
         pd.Series({"x": True}),
     ],
 )
@@ -1849,7 +1849,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(61)
+            step = rng.integers(64)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -2044,6 +2044,36 @@ def _random_program(seed):
                 middle = [df["x"].mean(), df["x"].quantile(0.4)][bound % 2]
                 results.append(df[df["x"] > middle]["w"].sum())
                 df = df[df["x"] <= middle]
+            elif step == 61 and isinstance(df[c].dtype, np.dtype):
+                funcs = [
+                    lambda x: x * 2 if x > bound else -x,
+                    lambda x: 0 if pd.isna(x) else x / 4,
+                    lambda x: "low" if x < bound else "high" if x > 0 else None,
+                    lambda x: max(x, bound, 1) % 7,
+                    lambda x: round(x / 3, 2) if x != bound else x,
+                    lambda x: bound < x <= bound + 9,
+                    lambda x: 10 // x if x else bound,
+                ]
+                made = df[c].map(funcs[abs(bound) % len(funcs)])
+                if len(df):  # of no value it has the type of the column
+                    results.append(made)
+                    if made.dtype.kind in "if" and isinstance(made.dtype, np.dtype):
+                        df = df.assign(x=made)
+            elif step == 62 and len(df) and isinstance(df["w"].dtype, np.dtype):
+                rows = df[numbers]
+                funcs = [
+                    lambda row: row[c] * 2 if row["k"] > 2 else row["w"],
+                    lambda row: row["w"] - row["k"] / 2,
+                    lambda row: min(row["w"], row["k"]) > bound,
+                ]
+                results.append(rows.apply(funcs[bound % len(funcs)], axis=1))
+                results.append(rows.apply(lambda column: column.max() - column.min()))
+            elif step == 63 and "g" in df.columns and df["g"].notna().any():
+                text = df["g"].str.cat(df["g"], sep="-", na_rep="?")
+                results.append(text.str.split("-", expand=True))
+                results.append(text.str.extract(r"(\w)-(?P<last>\w)$"))
+                results.append(df["g"].map(lambda x: x.upper() + "!", "ignore"))
+                df = df.assign(g=text.str.split("-", expand=True)[bound % 2])
             elif step == 51:
                 name = ["ffill", "bfill"][bound % 2]
                 limit = [None, 1, 2][abs(bound) % 3]
@@ -2940,3 +2970,17 @@ class TestObjectsLikePandas:
         kept = frame[frame["a"] > 0]
         kept.loc["w", "a"] = 6
         assert session.fallbacks == ["DataFrame.loc[] ="]
+
+
+@pytest.mark.parametrize("func", ["sum", "count", "max"])
+def test_window_of_integers_for_rows_without_a_group(func):
+    # planned as integers, which was taken for "no missing values" by duplicated
+    df = _frame("missing")
+    days = pd.Grouper(key="t", freq="D")
+
+    def program(df):
+        df = df.assign(x=df.groupby([days, "k"])["w"].transform(func))
+        return df[~df.duplicated(["k", "x"], keep="last")]
+
+    result = program(Capture().frame(df)).to_pandas()
+    tm.assert_frame_equal(result, program(df))
