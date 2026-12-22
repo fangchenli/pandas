@@ -14,7 +14,10 @@ from pandas.lazy import cost
 from pandas.lazy.capture import Capture
 from pandas.lazy.capture.proxies import unwrap
 from pandas.lazy.distributed import LocalWorkers
-from pandas.lazy.distributed.simulate import simulate
+from pandas.lazy.distributed.simulate import (
+    simulate,
+    simulate_keep,
+)
 
 
 class Simulated:
@@ -30,6 +33,10 @@ class Simulated:
     def run(self, plan):
         self.plans.append(plan)
         return simulate(plan, self.n)
+
+    def keep(self, plan):
+        self.plans.append(plan)
+        return simulate_keep(plan, self.n)
 
 
 @pytest.fixture(scope="module")

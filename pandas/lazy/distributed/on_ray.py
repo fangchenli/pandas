@@ -29,6 +29,10 @@ from pandas.compat._optional import import_optional_dependency
 
 import pandas as pd
 from pandas import DataFrame
+from pandas.lazy.distributed.kept import (
+    Kept,
+    kept_names,
+)
 from pandas.lazy.distributed.run import Run
 from pandas.lazy.distributed.tasks import (
     StageRun,
@@ -45,11 +49,16 @@ if TYPE_CHECKING:
 
     import ray
 
-    from pandas.lazy.distributed.plan import DistributedPlan
+    from pandas.lazy.distributed.plan import (
+        DistributedPlan,
+        Placement,
+    )
     from pandas.lazy.distributed.tasks import (
         Store,
+        Stored,
         Value,
     )
+    from pandas.lazy.types import Schema
 
     Ref: TypeAlias = ray.ObjectRef
     # the query, the version of its plan, and the plan with the frames in it
@@ -122,13 +131,26 @@ class RayWorkers:
         adapt : bool, default True
             Plan again after each stage, with the number of its rows.
         """
+        return self._run(plan, n_partitions, lambda run: run.result(adapt))
+
+    def keep(self, plan: DistributedPlan) -> DataFrame | Kept:
+        """The result of ``plan``, in the store of Ray if it is on several
+        machines. Later queries read it there."""
+        return self._run(plan, None, Run.kept)
+
+    def _run[T](
+        self,
+        plan: DistributedPlan,
+        n_partitions: int | None,
+        finish: Callable[[Run], T],
+    ) -> T:
         places = self._places()
         n = self.n_partitions if n_partitions is None else n_partitions
         if n is None:
             n = len(places)
         with LazyPool(thread_name_prefix="distributed") as threads:
             run = Run(plan, n, _OnRay(places, self.threads, threads))
-            result = run.result(adapt)
+            result = finish(run)
         self.stage_runs = run.stage_runs
         self.last_plan = run.plan
         return result
@@ -209,6 +231,29 @@ class _OnRay:
 
     def beside(self, work: Callable[[], int]) -> Future[int]:
         return self._threads.submit(work)
+
+    def bring(self, kept: Kept) -> None:
+        self._refs.add(cast("dict[str, Ref]", kept.held))
+
+    def keep(
+        self, names: list[str], placement: Placement, schema: Schema, n: int
+    ) -> Kept:
+        new = kept_names(len(names))
+        refs = _Refs()
+        refs.add({k: self._refs.ref(old) for k, old in zip(new, names, strict=True)})
+
+        def get(name: str) -> Stored:
+            return cast("Stored", refs.get(name))
+
+        return Kept(
+            new,
+            placement,
+            schema,
+            n,
+            held={name: refs.ref(name) for name in new},
+            get=get,
+            runtime=type(self),
+        )
 
 
 class _Refs:

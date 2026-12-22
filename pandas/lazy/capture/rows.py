@@ -60,7 +60,16 @@ from pandas.lazy.capture.reads import (
     reads,
     workers_of,
 )
-from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.distributed.kept import KeptSource
+from pandas.lazy.distributed.run import keep_on
+from pandas.lazy.expr_props import (
+    ROW_WISE_FUNCTIONS,
+    child_nodes,
+    is_row_wise,
+)
+
+from pandas.core.dtypes.common import is_integer_dtype
+
 from pandas.core.arrays import (
     ArrowExtensionArray,
     BaseMaskedArray,
@@ -80,6 +89,7 @@ from pandas.lazy.ir import (
     FieldRef,
     Literal as Constant,
 )
+from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize import (
     Optimizer,
     ProjectionPruning,
@@ -88,10 +98,12 @@ from pandas.lazy.optimize.shifted_sums import _shifted as shifted
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.plan import (
     _FRAME_STATS,
+    Aggregate,
     DataFrameSource,
     Filter,
     LogicalPlan,
     Project,
+    TimeRolling,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
 
@@ -103,6 +115,8 @@ if TYPE_CHECKING:
         Iterator,
     )
 
+    from pandas.lazy.capture.reads import Read
+    from pandas.lazy.distributed.kept import Kept
     from pandas.lazy.distributed.run import Workers
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.ir import IRNode
@@ -213,16 +227,19 @@ class _Slot:
 
     runs: int = 0
     columns: set[str] = field(default_factory=set)  # those of ``kept``
-    _kept: DataFrame | Callable[[], DataFrame] | None = None
+    _kept: DataFrame | Kept | Callable[[], DataFrame] | None = None
 
     @property
-    def kept(self) -> DataFrame | None:
+    def kept(self) -> DataFrame | Kept | None:
+        """The rows, or where workers keep them."""
         if callable(self._kept):
             self._kept = self._kept()
         return self._kept
 
     def keep(
-        self, columns: Iterable[str], rows: DataFrame | Callable[[], DataFrame]
+        self,
+        columns: Iterable[str],
+        rows: DataFrame | Kept | Callable[[], DataFrame],
     ) -> None:
         self.columns, self._kept = set(columns), rows
 
@@ -881,6 +898,7 @@ class _Resorted:
         ):
             return None
         kept = _keep_columns(groups._plan, read)
+        assert isinstance(kept, DataFrame)
         plan = DataFrameSource(kept)
         source = LazyDataFrame(plan, plan.resolve_schema())
         places = [f"{INDEX_PREFIX}key_{i}" for i in range(len(first_keys))]
@@ -1119,12 +1137,20 @@ def run(query: LazyDataFrame) -> DataFrame:
     The first query over some rows runs as one plan, so that nothing is
     computed that it does not need. When a second one arrives over the same
     rows they are computed once (only the columns read) and kept.
+
+    Workers compute the rows again, which costs less than to bring them here.
+    Only what may come out differently the second time is kept, and it stays
+    with the workers (see ``_rounds``).
     """
-    workers = workers_of(query._plan)
-    plan = _reuse(query._plan, only_kept=workers is not None)
+    found = tuple(reads(query._plan))
+    workers = next((read.workers for read in found if read.workers), None)
+    if workers is None:
+        plan = _reuse(query._plan)
+    else:
+        plan = _on_kept_rows(query._plan, _kept_or_rounds, workers, found)
     if plan is not query._plan:
         query = type(query)(plan, plan.resolve_schema())
-    return _collect(query, workers)
+    return _collect(query, workers, found)
 
 
 def _picked(plan: LogicalPlan) -> DataFrame | None:
@@ -1150,8 +1176,16 @@ def _picked(plan: LogicalPlan) -> DataFrame | None:
     return plan.df[list(names.values())].set_axis(list(names), axis=1)
 
 
-def _collect(query: LazyDataFrame, workers: Workers | None = None) -> DataFrame:
-    """The result of ``query``, by ``workers`` or by those of a file it reads."""
+def _collect(
+    query: LazyDataFrame,
+    workers: Workers | None = None,
+    asked: tuple[Read, ...] = (),
+) -> DataFrame:
+    """The result of ``query``, by ``workers`` or by those of a file it reads.
+
+    ``asked`` has the reads below rows that are kept, which the query does not
+    show. They are told if the workers refuse it.
+    """
     picked = _picked(query._plan)
     if picked is not None:
         return picked
@@ -1171,7 +1205,7 @@ def _collect(query: LazyDataFrame, workers: Workers | None = None) -> DataFrame:
             )
         elif workers is not None and "cannot run on workers" in str(warning.message):
             # which engine runs a step is not told, as eager would not
-            for read in found:
+            for read in found or asked:
                 read.refused(str(warning.message))
     return result  # type: ignore[return-value]
 
@@ -1186,24 +1220,121 @@ def _slot(plan: LogicalPlan) -> _Slot | None:
     return plan.__dict__.get(_SLOT)
 
 
-def _reuse(root: LogicalPlan, *, only_kept: bool = False) -> LogicalPlan:
-    """``root`` reading kept rows where an earlier query needed the same.
+def _reuse(root: LogicalPlan) -> LogicalPlan:
+    """``root`` reading kept rows where an earlier query needed the same."""
 
-    ``only_kept``: do not compute rows to keep them. With workers that would
-    bring all of them to this process, so they compute the rows again.
-    """
-
-    def seen_before(slot: _Slot) -> bool:
-        if only_kept:
-            return bool(slot.columns)
+    def seen_before(slot: _Slot, _: LogicalPlan) -> bool:
         slot.runs += 1
         return slot.runs > 1 or bool(slot.columns)
 
     return _on_kept_rows(root, seen_before)
 
 
-def _on_kept_rows(root: LogicalPlan, wanted: Callable[[_Slot], bool]) -> LogicalPlan:
-    """``root`` with the topmost nodes that are ``wanted`` computed and kept."""
+def _is_kept(slot: _Slot, _: LogicalPlan) -> bool:
+    return bool(slot.columns)
+
+
+def _kept_or_rounds(slot: _Slot, node: LogicalPlan) -> bool:
+    return bool(slot.columns) or bool(_rounded(node))
+
+
+# Functions of several rows whose result is one of their values, or counts
+# them. Any other that returns a float may add floats, and the last digits of
+# a sum depend on how the workers divided the rows.
+_EXACT = frozenset(
+    {
+        "all",
+        "any",
+        "bfill",
+        "count",
+        "cum_count",
+        "cum_max",
+        "cum_min",
+        "dense_rank",
+        "diff",
+        "ffill",
+        "first",
+        "lag",
+        "last",
+        "lead",
+        "max",
+        "median",
+        "min",
+        "n_unique",
+        "pct_change",
+        "quantile",
+        "rank",
+        "rolling_argmax",
+        "rolling_argmin",
+        "rolling_count",
+        "rolling_max",
+        "rolling_median",
+        "rolling_min",
+        "rolling_quantile",
+        "rolling_rank",
+        "row_index",
+        "row_number",
+        "shift",
+    }
+)
+
+
+def _rounded(node: LogicalPlan) -> set[str]:
+    """The columns of ``node`` that may not have the same digits when workers
+    compute them again: those it computes itself, or that nodes below without
+    a slot of their own do. All columns when it is not known which."""
+    names = set(node.resolve_schema().names)
+    if isinstance(node, DataFrameSource) or not node.children():
+        return set()
+    if isinstance(node, Beside):
+        return set()
+    found: set[str] = set()
+    schemas = [child.resolve_schema() for child in node.children()]
+    if isinstance(node, (Project, Aggregate)):
+        exprs = node.exprs if isinstance(node, Project) else node.agg_exprs
+        for expr in exprs:
+            if _may_round(expr._ir, schemas[0]):
+                found.add(extract_output_name(expr))
+    elif isinstance(node, TimeRolling) or any(
+        _may_round(expr._ir, schemas[0]) for expr in _expressions(node)
+    ):
+        return names
+    for child in node.children():
+        if _slot(child) is None and _rounded(child):
+            return names
+    return found
+
+
+def _expressions(node: LogicalPlan) -> Iterator[Expr]:
+    for f in fields(node):  # type: ignore[arg-type]
+        value = getattr(node, f.name)
+        if isinstance(value, Expr):
+            yield value
+        elif isinstance(value, tuple):
+            yield from (item for item in value if isinstance(item, Expr))
+
+
+def _may_round(ir: IRNode, schema: Schema) -> bool:
+    if is_row_wise(ir):
+        return False
+    below = child_nodes(ir)
+    if below is None:
+        return True
+    if isinstance(ir, Call) and ir.function not in ROW_WISE_FUNCTIONS | _EXACT:
+        dtype = infer_expr_dtype(ir, schema).to_pandas_dtype()
+        if not is_integer_dtype(dtype):
+            return True
+    return any(_may_round(child, schema) for child in below)
+
+
+def _on_kept_rows(
+    root: LogicalPlan,
+    wanted: Callable[[_Slot, LogicalPlan], bool],
+    workers: Workers | None = None,
+    asked: tuple[Read, ...] = (),
+) -> LogicalPlan:
+    """``root`` with the topmost nodes that are ``wanted`` computed and kept,
+    by ``workers`` and there if they are given."""
     # Stand-ins without rows take the nodes' place, so that column pruning
     # tells which columns the query reads of each.
     nodes: dict[int, LogicalPlan] = {}  # id of the stand-in's frame -> node
@@ -1212,7 +1343,7 @@ def _on_kept_rows(root: LogicalPlan, wanted: Callable[[_Slot], bool]) -> Logical
     def visit(node: LogicalPlan) -> LogicalPlan:
         if id(node) not in seen:
             slot = _slot(node)
-            if slot is not None and wanted(slot):
+            if slot is not None and wanted(slot, node):
                 stand_in = _without_rows(node)
                 nodes[id(stand_in.df)] = node
                 seen[id(node)] = stand_in
@@ -1228,11 +1359,16 @@ def _on_kept_rows(root: LogicalPlan, wanted: Callable[[_Slot], bool]) -> Logical
     for source, columns in _sources(plan, None):
         if id(source.df) in read:
             read[id(source.df)] |= columns
-    kept = {key: _keep_columns(node, read[key]) for key, node in nodes.items()}
+    kept = {
+        key: _keep_columns(node, read[key], workers, asked)
+        for key, node in nodes.items()
+    }
 
     def fill(node: LogicalPlan) -> LogicalPlan:
         if isinstance(node, DataFrameSource) and id(node.df) in kept:
             df = kept[id(node.df)]
+            if not isinstance(df, DataFrame):
+                return KeptSource(df, node.columns)
             if node.columns is not None:
                 df = df[list(node.columns)]
             return DataFrameSource(df)
@@ -1241,7 +1377,12 @@ def _on_kept_rows(root: LogicalPlan, wanted: Callable[[_Slot], bool]) -> Logical
     return fill(plan)
 
 
-def _keep_columns(node: LogicalPlan, read: set[str]) -> DataFrame:
+def _keep_columns(
+    node: LogicalPlan,
+    read: set[str],
+    workers: Workers | None = None,
+    asked: tuple[Read, ...] = (),
+) -> DataFrame | Kept:
     """The rows of ``node``, computed unless they are kept; at least ``read``."""
     from pandas.lazy.frame import LazyDataFrame
 
@@ -1253,16 +1394,42 @@ def _keep_columns(node: LogicalPlan, read: set[str]) -> DataFrame:
         # A row count reads no column, but needs one to count. Columns already
         # kept are not computed again: a plan gives its rows in one order.
         wanted = [name for name in names if name in read - have] or names[:1]
+        if workers is not None and not have:
+            # The others could not be computed later in the same places. The
+            # rows of a group-by are few enough to have all of them.
+            more = names if isinstance(node, Aggregate) else _rounded(node)
+            wanted = [name for name in names if name in {*wanted, *more}]
         below = node.input if isinstance(node, Beside) else _unslotted(node)
         query = LazyDataFrame(below, below.resolve_schema()).select(*wanted)
-        plan = _on_kept_rows(query._plan, lambda below: bool(below.columns))
+        reusable = _is_kept if workers is None else _kept_or_rounds
+        plan = _on_kept_rows(query._plan, reusable, workers, asked)
         query = LazyDataFrame(plan, plan.resolve_schema())
-        new = _collect(query)
-        if slot.kept is not None:
-            new = concat([slot.kept, new], axis=1)
-        slot.keep(new.columns, new)
+        old = slot.kept
+        if workers is not None and old is None:
+            slot.keep(wanted, _keep(query, workers, asked))
+        else:
+            new = _collect(query, workers, asked)
+            if old is not None:
+                here = old if isinstance(old, DataFrame) else old.frame()
+                new = concat([here, new], axis=1)
+            slot.keep(new.columns, new)
     assert slot.kept is not None
     return slot.kept
+
+
+def _keep(
+    query: LazyDataFrame, workers: Workers, asked: tuple[Read, ...]
+) -> DataFrame | Kept:
+    """The result of ``query``, which stays with the workers if it is large."""
+    for read in reads(query._plan):
+        read.check()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # as in ``_collect``
+        try:
+            kept = keep_on(workers, query._get_optimized_plan())
+        except NotImplementedError:
+            kept = None  # tried once more, to tell why
+    return _collect(query, workers, asked) if kept is None else kept
 
 
 def _without_rows(node: LogicalPlan) -> DataFrameSource:

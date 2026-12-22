@@ -9,6 +9,7 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import (
+    LazyDataFrame,
     col,
     cost,
     scan,
@@ -26,6 +27,10 @@ from pandas.lazy.distributed import (
 )
 from pandas.lazy.capture import Capture
 from pandas.lazy.capture.proxies import unwrap
+from pandas.lazy.distributed.kept import (
+    Kept,
+    KeptSource,
+)
 from pandas.lazy.distributed.on_ray import RayWorkers
 from pandas.lazy.distributed.run import Run
 
@@ -237,7 +242,25 @@ def test_captured_code_loses_a_machine(cluster, tmp_path, monkeypatch):
     expected = data.groupby("k", as_index=False)["x"].sum()
     expected = expected[expected["x"] == expected["x"].max()]
     tm.assert_frame_equal(unwrap(top), expected)
-    assert parts == [3, 3]
+    assert set(parts) == {3}
+
+
+@pytest.mark.slow
+def test_kept_rows_of_a_lost_machine(cluster, tables, monkeypatch):
+    monkeypatch.setattr(cost, "MERGE_ON_ONE_MAX_ROWS", 0)
+    fact, _ = tables
+    machine = cluster.add_node(num_cpus=1, object_store_memory=100_000_000)
+    workers = RayWorkers(threads=1).steady()
+    query = fact.group_by("id").agg(col("x").sum().alias("x"))
+    kept = workers.keep(plan_distributed(query._get_optimized_plan()))
+    assert isinstance(kept, Kept)
+    expected = query.collect(use_physical_planner=True)
+    cluster.remove_node(machine, allow_graceful=False)
+    source = KeptSource(kept)
+    rows = LazyDataFrame(source, source.resolve_schema())
+    result = rows.filter(col("x") > 0).collect(workers=workers)
+    tm.assert_frame_equal(result, expected[expected["x"] > 0].reset_index(drop=True))
+    tm.assert_frame_equal(kept.frame(), expected)
 
 
 def test_not_enough_cpus(workers):

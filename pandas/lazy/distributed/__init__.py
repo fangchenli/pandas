@@ -17,6 +17,7 @@ check that plans give the right rows.
 - ``split``: a node as a first half per partition and a second that merges.
 - ``tasks``: what a worker does for a stage or an exchange, in any runtime.
 - ``run``: the order of the stages, planning again when one has finished.
+- ``kept``: results that stay on the workers for later queries.
 - ``simulate``, ``local``, ``on_ray``: the runtimes.
 
 ``collect(workers=...)`` runs a query on ``LocalWorkers`` or ``RayWorkers``.

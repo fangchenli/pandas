@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from pandas.lazy import cost
 from pandas.lazy.distributed.csv_files import with_csv_pieces
+from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.plan import (
     ONE_WORKER,
     ROW_POSITION,
@@ -223,6 +224,8 @@ class Planner:
                 isinstance(node, CSVSource) and node.n_rows is not None
             )
             return self._whole(node, (), Placement(split))
+        if isinstance(node, KeptSource):
+            return self._whole(node, (), node.kept.placement)
         inputs = [self.step(child) for child in node.children()]
         if not any(step.placement.split for step in inputs):
             return self._whole(node, tuple(inputs), ONE_WORKER)

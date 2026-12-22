@@ -1665,6 +1665,9 @@ class LazyDataFrame:
             )
             if result is not None:
                 return result
+            from pandas.lazy.distributed.kept import with_rows_here
+
+            self = with_rows_here(self)
 
         if use_physical_planner:
             return self._collect_physical(

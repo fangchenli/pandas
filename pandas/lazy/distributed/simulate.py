@@ -13,20 +13,30 @@ from __future__ import annotations
 from concurrent.futures import Future
 from typing import (
     TYPE_CHECKING,
+    cast,
 )
 
+from pandas.lazy.distributed.kept import (
+    Kept,
+    kept_names,
+)
 from pandas.lazy.distributed.run import Run
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pandas import DataFrame
-    from pandas.lazy.distributed.plan import DistributedPlan
+    from pandas.lazy.distributed.plan import (
+        DistributedPlan,
+        Placement,
+    )
     from pandas.lazy.distributed.tasks import (
         Store,
+        Stored,
         Tasks,
         Value,
     )
+    from pandas.lazy.types import Schema
 
 
 def simulate(plan: DistributedPlan, n_partitions: int, adapt: bool = True) -> DataFrame:
@@ -47,6 +57,11 @@ def simulate(plan: DistributedPlan, n_partitions: int, adapt: bool = True) -> Da
     return Run(plan, n_partitions, _InTurn()).result(adapt)
 
 
+def simulate_keep(plan: DistributedPlan, n_partitions: int) -> DataFrame | Kept:
+    """The same, with rows on several workers kept for another query."""
+    return Run(plan, n_partitions, _InTurn()).kept()
+
+
 class _InTurn:
     """Every task in this process, when it is asked for."""
 
@@ -65,6 +80,19 @@ class _InTurn:
         done: Future[int] = Future()
         done.set_result(work())
         return done
+
+    def bring(self, kept: Kept) -> None:
+        for name, value in cast("dict[str, Value]", kept.held).items():
+            self.store.put(name, value)
+
+    def keep(
+        self, names: list[str], placement: Placement, schema: Schema, n: int
+    ) -> Kept:
+        new = kept_names(len(names))
+        values = [cast("Stored", self.store.get(name)) for name in names]
+        held = dict(zip(new, values, strict=True))
+        get = held.__getitem__
+        return Kept(new, placement, schema, n, held=held, get=get, runtime=type(self))
 
 
 class _Memory:

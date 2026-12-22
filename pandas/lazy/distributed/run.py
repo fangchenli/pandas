@@ -29,6 +29,7 @@ from typing import (
 )
 
 from pandas.lazy.csv_pieces import ColumnHasNulls
+from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.plan import (
     Exchange,
     Step,
@@ -48,10 +49,13 @@ if TYPE_CHECKING:
     from pandas import DataFrame
     from pandas.lazy.distributed.plan import (
         DistributedPlan,
+        Placement,
         Stage,
     )
+    from pandas.lazy.distributed.kept import Kept
     from pandas.lazy.distributed.tasks import Report
     from pandas.lazy.plan import LogicalPlan
+    from pandas.lazy.types import Schema
 
 # of a query over CSV files with missing values that show late
 _MOST_STARTS = 5
@@ -73,11 +77,22 @@ class Runtime(Protocol):
     def beside(self, work: Callable[[], int]) -> Future[int]:
         """Do ``work``, which mostly waits for ``on_all``, beside other work."""
 
+    def bring(self, kept: Kept) -> None:
+        """Make the rows of ``kept`` readable for the tasks of this query."""
+
+    def keep(
+        self, names: list[str], placement: Placement, schema: Schema, n: int
+    ) -> Kept:
+        """The ``n`` rows stored as ``names``, for after this query."""
+
 
 class Workers(Protocol):
     """What ``collect`` can run a query on."""
 
     def run(self, plan: DistributedPlan) -> DataFrame: ...
+
+    def keep(self, plan: DistributedPlan) -> DataFrame | Kept:
+        """The result of ``plan``, left on the workers if it is on several."""
 
     def steady(self) -> Workers:
         """These workers, dividing every query into the same number of parts.
@@ -91,7 +106,22 @@ class Workers(Protocol):
 def collect_on(
     workers: Workers, plan: LogicalPlan, ordered: bool, strict: bool
 ) -> DataFrame | None:
-    """The result of ``plan``, or None when nothing in it can be divided.
+    """The result of ``plan``, or None when nothing in it can be divided."""
+    return _on(workers.run, plan, ordered, strict)
+
+
+def keep_on(workers: Workers, plan: LogicalPlan) -> DataFrame | Kept | None:
+    """The same, with a large result left on the workers."""
+    return _on(workers.keep, plan, ordered=True, strict=False)
+
+
+def _on[T](
+    run: Callable[[DistributedPlan], T],
+    plan: LogicalPlan,
+    ordered: bool,
+    strict: bool,
+) -> T | None:
+    """``run`` of the staged ``plan``.
 
     Starts again when a CSV file has a missing value that the types it was
     planned with do not allow, now with the right types.
@@ -104,7 +134,7 @@ def collect_on(
         if not any(stage.split for stage in staged.stages):
             return None
         try:
-            return workers.run(staged)
+            return run(staged)
         except ColumnHasNulls as error:
             nulls[error.path] = nulls.get(error.path, frozenset()) | error.columns
             reason = error
@@ -121,9 +151,32 @@ class Run:
         self.n = n
         self.runtime = runtime
         self.stage_runs: list[StageRun] = []
+        for step in plan.steps:
+            if isinstance(step.node, KeptSource):
+                kept = step.node.kept
+                if kept.runtime is not type(runtime) or len(kept.names) != n:
+                    raise NotImplementedError("rows that other workers kept")
+                runtime.bring(kept)
 
     def result(self, adapt: bool = True) -> DataFrame:
         """Run the query. Without ``adapt`` as it was planned."""
+        return self._finished(adapt).result()
+
+    def kept(self, adapt: bool = True) -> DataFrame | Kept:
+        """Run the query and leave the rows where they are if they are on
+        several workers."""
+        tasks = self._finished(adapt)
+        root = self.plan.root
+        stage = tasks.stage_of(root)
+        if not stage.split:
+            return tasks.result()
+        n_rows = sum(run.rows for run in self.stage_runs if run.stage == stage.number)
+        return self.runtime.keep(
+            tasks.stored_as(stage), root.placement, root.node.resolve_schema(), n_rows
+        )
+
+    def _finished(self, adapt: bool) -> Tasks:
+        """The tasks of the last plan, once every stage has run."""
         planner = None
         if adapt and self.plan.planner is not None:
             planner = self.plan.planner.again(self.n)
@@ -151,7 +204,7 @@ class Run:
                 known = None if planner is None else finished
                 running[self._start(tasks, stage, known)] = stage
             if not running:
-                return tasks.result()
+                return tasks
             done, _ = wait(running, return_when=FIRST_COMPLETED)
             future = min(done, key=lambda future: running[future].number)
             stage = running.pop(future)
