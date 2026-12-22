@@ -274,7 +274,7 @@ class PhysicalScan(PhysicalPlan):
             context.index_names = list(self.df.index.names)
             for i in range(self.df.index.nlevels):
                 col_name = index_col_name(i)
-                arrays[col_name] = extract_array(self.df.index.get_level_values(i))
+                arrays[col_name] = extract_array(self.df.index._get_level_values(i))
         else:
             context.index_is_multi = False
             context.index_names = [self.df.index.name]  # type: ignore[list-item]

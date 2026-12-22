@@ -470,8 +470,8 @@ class Evaluator:
         else:
             rolled = getattr(rolling, method)()
         out = np.full(n, np.nan)
-        out[rolled.index.get_level_values(-1).to_numpy()] = rolled.to_numpy(
-            dtype=np.float64, na_value=np.nan
+        out[rolled.index._get_level_values(rolled.index.nlevels - 1).to_numpy()] = (
+            rolled.to_numpy(dtype=np.float64, na_value=np.nan)
         )
         target = _storage_dtype(col_series.dtype, "", "Float64", "double[pyarrow]")
         result = Series(out, index=self._df.index)

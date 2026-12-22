@@ -1072,7 +1072,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         result: ArrayDict = {}
         index = grouped.index
         for i, col in enumerate(group_cols):
-            level = index.get_level_values(i) if len(group_cols) > 1 else index
+            level = index._get_level_values(i) if len(group_cols) > 1 else index
             result[col] = extract_array(level)
         for output_name, _, _ in agg_specs:
             values = extract_array(grouped[output_name])
