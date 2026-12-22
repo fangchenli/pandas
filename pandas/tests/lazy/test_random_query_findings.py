@@ -226,3 +226,21 @@ def test_concat_of_parts_with_no_chunks_keeps_their_type():
     assert concat_parts([pa.chunked_array([], type=pa.int64()), one]).type == (
         pa.int64()
     )
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda lf: lf.select(col("x").cast("int64").alias("y")),
+        lambda lf: lf.select((col("x").cast("int64") + 1).alias("y")),
+        lambda lf: lf.filter(col("x").cast("int64") < 0),
+    ],
+)
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_cast_of_a_missing_float_to_int_raises(build, bad):
+    # the physical engine made NaN -9223372036854775808 (and kept the row
+    # for ``< 0``); eager and the default evaluator raise
+    df = pd.DataFrame({"x": [1.0, bad, 3.0]})
+    for mode in MODES:
+        with pytest.raises((ValueError, OverflowError)):
+            build(df.lazy()).collect(**mode)

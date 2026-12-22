@@ -17,7 +17,13 @@ the real regex.
 
 cimport cython
 from cython cimport Py_ssize_t
+from cpython.mem cimport (
+    PyMem_RawFree,
+    PyMem_RawMalloc,
+)
 from libc.stdint cimport (
+    int8_t,
+    int32_t,
     int64_t,
     uint8_t,
     uint64_t,
@@ -313,3 +319,383 @@ def utf8_char_lengths(
             lo = offsets[i]
             hi = offsets[i + 1]
             out[i] = (hi - lo) - _continuation_bytes(base + lo, hi - lo)
+
+
+# ---------------------------------------------------------------------------
+# A small backtracking matcher for the head of an anchored regex
+# (``regex_tail.compile_head``): literal bytes, byte-class tests on one code
+# point, any code point but a newline, prefer-first splits, jumps and group
+# marks. Each row is matched at its start only. A row holding a newline,
+# or one that takes more than ``budget`` steps, is left undecided for the
+# caller to answer with the regex engine.
+
+cdef enum:
+    OP_MATCH = 0
+    OP_CHAR = 1
+    OP_SET = 2
+    OP_ANY = 3
+    OP_SPLIT = 4
+    OP_JMP = 5
+    OP_SAVE = 6
+    OP_SETREP = 7
+
+
+cdef inline Py_ssize_t _utf8_width(uint8_t b) noexcept nogil:
+    if b < 0x80:
+        return 1
+    if b < 0xE0:
+        return 2
+    if b < 0xF0:
+        return 3
+    return 4
+
+
+cdef int _run_program(
+    const uint8_t* s,
+    Py_ssize_t n,
+    const int32_t* prog,
+    const uint8_t* sets,
+    int64_t* caps,
+    Py_ssize_t n_caps,
+    int64_t* stack,
+    Py_ssize_t stack_cap,
+    int64_t budget,
+) noexcept nogil:
+    """1 when the program matches ``s`` from its start (``caps`` holds the
+    group marks), 0 when it does not, 2 when undecided (budget or stack
+    spent). Stack entries are four numbers: (0, pc, position) to resume
+    at; (1, slot, old value) to restore a group mark; (2, pc, position,
+    lowest position) to give back one character of a greedy run of a
+    class (``OP_SETREP``) and resume."""
+    cdef:
+        Py_ssize_t pc = 0, sp = 0, top = 0, k, e, lowest
+        int32_t op
+        int64_t steps = 0, kind
+        const uint8_t* table
+    for k in range(n_caps):
+        caps[k] = -1
+    while True:
+        steps += 1
+        if steps > budget:
+            return 2
+        op = prog[3 * pc]
+        if op == OP_MATCH:
+            return 1
+        elif op == OP_CHAR:
+            if sp < n and s[sp] == prog[3 * pc + 1]:
+                sp += 1
+                pc += 1
+                continue
+        elif op == OP_SET:
+            if sp < n and sets[256 * prog[3 * pc + 1] + s[sp]]:
+                sp += _utf8_width(s[sp])
+                pc += 1
+                continue
+        elif op == OP_ANY:
+            if sp < n and s[sp] != 10:
+                sp += _utf8_width(s[sp])
+                pc += 1
+                continue
+        elif op == OP_SETREP:
+            # the longest run of the class, then shorter ones on failure
+            table = sets + 256 * prog[3 * pc + 1]
+            lowest = sp
+            e = sp
+            while e < n and table[s[e]]:
+                e += _utf8_width(s[e])
+            if e > n:
+                e = n
+            steps += (e - sp) >> 4
+            if e > lowest:
+                if top + 4 > stack_cap:
+                    return 2
+                stack[top] = 2
+                stack[top + 1] = pc + 1
+                stack[top + 2] = e
+                stack[top + 3] = lowest
+                top += 4
+            sp = e
+            pc += 1
+            continue
+        elif op == OP_SPLIT:
+            if top + 4 > stack_cap:
+                return 2
+            stack[top] = 0
+            stack[top + 1] = prog[3 * pc + 2]
+            stack[top + 2] = sp
+            top += 4
+            pc = prog[3 * pc + 1]
+            continue
+        elif op == OP_JMP:
+            pc = prog[3 * pc + 1]
+            continue
+        elif op == OP_SAVE:
+            if top + 4 > stack_cap:
+                return 2
+            k = prog[3 * pc + 1]
+            stack[top] = 1
+            stack[top + 1] = k
+            stack[top + 2] = caps[k]
+            top += 4
+            caps[k] = sp
+            pc += 1
+            continue
+        # failed here: back to the newest choice, undoing group marks
+        while True:
+            if top == 0:
+                return 0
+            kind = stack[top - 4]
+            if kind == 1:
+                caps[stack[top - 3]] = stack[top - 2]
+                top -= 4
+            elif kind == 0:
+                pc = stack[top - 3]
+                sp = stack[top - 2]
+                top -= 4
+                break
+            else:
+                # give back the run's last character (skip its
+                # continuation bytes back to where it starts)
+                e = stack[top - 2] - 1
+                while e > stack[top - 1] and (s[e] & 0xC0) == 0x80:
+                    e -= 1
+                pc = stack[top - 3]
+                sp = e
+                if e > stack[top - 1]:
+                    stack[top - 2] = e
+                else:
+                    top -= 4
+                break
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def head_program_match(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    const int32_t[::1] prog,
+    const uint8_t[::1] sets,
+    int64_t[:, ::1] caps,
+    int8_t[::1] state,
+    int64_t budget,
+) -> None:
+    """For rows ``start:stop`` of a UTF-8 string column, run ``prog`` from
+    each row's start: ``state`` 1 (``caps`` holds the row's group marks,
+    as offsets into the row), 0 (no match) or 2 (undecided: a newline in
+    the row, or the budget spent). Without the GIL."""
+    cdef:
+        Py_ssize_t i, n_caps = caps.shape[1], stack_cap = 4096
+        const uint8_t* base = &data[0] if data.shape[0] else NULL
+        const uint8_t* row
+        int64_t lo, hi
+        int64_t* stack
+        int64_t* marks
+        int found
+    if stop <= start:
+        return
+    if (
+        start < 0
+        or stop > state.shape[0]
+        or stop > caps.shape[0]
+        or stop >= offsets.shape[0]
+        or prog.shape[0] % 3
+    ):
+        raise ValueError("rows do not fit the column")
+    stack = <int64_t*>PyMem_RawMalloc(stack_cap * sizeof(int64_t))
+    marks = <int64_t*>PyMem_RawMalloc((n_caps + 1) * sizeof(int64_t))
+    if stack == NULL or marks == NULL:
+        PyMem_RawFree(stack)
+        PyMem_RawFree(marks)
+        raise MemoryError()
+    try:
+        with nogil:
+            for i in range(start, stop):
+                lo = offsets[i]
+                hi = offsets[i + 1]
+                row = base + lo
+                if hi > lo and memchr(row, 10, hi - lo) != NULL:
+                    state[i] = 2
+                    continue
+                found = _run_program(
+                    row, hi - lo, &prog[0], &sets[0] if sets.shape[0] else NULL,
+                    marks, n_caps, stack, stack_cap, budget,
+                )
+                state[i] = found
+                if found == 1:
+                    memcpy(&caps[i, 0], marks, n_caps * sizeof(int64_t))
+    finally:
+        PyMem_RawFree(stack)
+        PyMem_RawFree(marks)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def head_program_fill(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    const int8_t[::1] state,
+    const int64_t[:, ::1] caps,
+    const int32_t[::1] pieces,
+    const uint8_t[::1] literals,
+    const int64_t[::1] literal_offsets,
+    const int64_t[::1] out_offsets,
+    uint8_t[::1] out,
+) -> None:
+    """Write rows ``start:stop`` of the replaced column: a matched row
+    (``state`` 1) as ``pieces`` (a group number from 1, or ``-1 - k`` for
+    literal ``k``) filled from its group marks, an undecided one (2) not
+    at all, any other row as it is.
+    ``out_offsets`` are the result's offsets. Without the GIL."""
+    cdef:
+        Py_ssize_t i, p, g, k
+        const uint8_t* base = &data[0] if data.shape[0] else NULL
+        uint8_t* dst
+        int64_t lo, a, b
+        Py_ssize_t n_pieces = pieces.shape[0]
+    if stop <= start:
+        return
+    if (
+        start < 0
+        or stop >= offsets.shape[0]
+        or stop >= out_offsets.shape[0]
+        or stop > state.shape[0]
+        or out_offsets[stop] > out.shape[0]
+    ):
+        raise ValueError("rows do not fit the column")
+    with nogil:
+        for i in range(start, stop):
+            lo = offsets[i]
+            dst = &out[0] + out_offsets[i] if out.shape[0] else NULL
+            if state[i] == 2:
+                continue  # undecided: the caller writes it
+            if state[i] != 1:
+                if offsets[i + 1] > lo:
+                    memcpy(dst, base + lo, offsets[i + 1] - lo)
+                continue
+            for p in range(n_pieces):
+                g = pieces[p]
+                if g >= 0:
+                    a = caps[i, 2 * g - 2]
+                    b = caps[i, 2 * g - 1]
+                    if a >= 0 and b > a:
+                        memcpy(dst, base + lo + a, b - a)
+                        dst += b - a
+                else:
+                    k = -1 - g
+                    a = literal_offsets[k]
+                    b = literal_offsets[k + 1]
+                    if b > a:
+                        memcpy(dst, &literals[0] + a, b - a)
+                        dst += b - a
+
+
+cdef inline int _bytes_cmp(
+    const uint8_t* a, int64_t na, const uint8_t* b, int64_t nb
+) noexcept nogil:
+    cdef int64_t m = na if na < nb else nb
+    cdef int c = memcmp(a, b, m) if m > 0 else 0
+    if c != 0:
+        return c
+    return (na > nb) - (na < nb)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def grouped_text_extreme(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    const uint8_t[::1] valid,
+    const int64_t[::1] codes,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    int64_t row_base,
+    int64_t[::1] best,
+    uint64_t[::1] best_ptr,
+    int64_t[::1] best_len,
+    bint want_max,
+) -> None:
+    """Fold rows ``start:stop`` of one chunk of a UTF-8 string column into
+    each group's smallest (``want_max``: largest) value by byte order, the
+    first such row on a tie. A row's group is ``codes[i]``; one out of
+    ``0..len(best)-1`` is dropped. ``best`` holds row numbers from
+    ``row_base`` (-1: none yet), ``best_ptr`` / ``best_len`` their bytes.
+    ``valid`` is one byte a row, or empty when every row is valid. Without
+    the GIL."""
+    cdef:
+        Py_ssize_t i
+        int64_t g, n_groups = best.shape[0], lo, hi, c
+        const uint8_t* base = &data[0] if data.shape[0] else NULL
+        bint check = valid.shape[0] != 0
+    if stop <= start:
+        return
+    if (
+        start < 0
+        or offsets.shape[0] < stop + 1
+        or codes.shape[0] < stop
+        or (check and valid.shape[0] < stop)
+    ):
+        raise ValueError("rows do not fit the column")
+    if best_ptr.shape[0] != n_groups or best_len.shape[0] != n_groups:
+        raise ValueError("group arrays differ in length")
+    with nogil:
+        for i in range(start, stop):
+            g = codes[i]
+            if g < 0 or g >= n_groups:
+                continue
+            if check and not valid[i]:
+                continue
+            lo = offsets[i]
+            hi = offsets[i + 1]
+            if best[g] >= 0:
+                c = _bytes_cmp(
+                    base + lo, hi - lo,
+                    <const uint8_t*>best_ptr[g], best_len[g],
+                )
+                if (c <= 0) if want_max else (c >= 0):
+                    continue
+            best[g] = row_base + i
+            best_ptr[g] = <uint64_t>(base + lo)
+            best_len[g] = hi - lo
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def merge_text_extremes(
+    int64_t[:, ::1] best,
+    const uint64_t[:, ::1] best_ptr,
+    const int64_t[:, ::1] best_len,
+    bint want_max,
+) -> None:
+    """Merge the per-part results of ``grouped_text_extreme`` into
+    ``best[0]``: the smallest (largest) value of each group over the
+    parts, the lowest row number on a tie. Without the GIL."""
+    cdef:
+        Py_ssize_t p, g, n_parts = best.shape[0], n_groups = best.shape[1]
+        int64_t c
+        const uint8_t* keep_ptr
+        int64_t keep_len, keep_row
+    with nogil:
+        for g in range(n_groups):
+            keep_row = best[0, g]
+            keep_ptr = <const uint8_t*>best_ptr[0, g]
+            keep_len = best_len[0, g]
+            for p in range(1, n_parts):
+                if best[p, g] < 0:
+                    continue
+                if keep_row >= 0:
+                    c = _bytes_cmp(
+                        <const uint8_t*>best_ptr[p, g], best_len[p, g],
+                        keep_ptr, keep_len,
+                    )
+                    if want_max:
+                        c = -c
+                    if c > 0 or (c == 0 and best[p, g] > keep_row):
+                        continue
+                keep_row = best[p, g]
+                keep_ptr = <const uint8_t*>best_ptr[p, g]
+                keep_len = best_len[p, g]
+            best[0, g] = keep_row

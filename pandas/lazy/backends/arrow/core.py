@@ -219,6 +219,70 @@ def _string_chunks(arr: PyArrowArray) -> list[pa.Array] | None:
     return chunks
 
 
+def grouped_text_extremes(
+    arr: PyArrowArray, codes: np.ndarray, n_groups: int, want_max: bool
+) -> PyArrowArray | None:
+    """Each group's smallest (``want_max``: largest) value of a string
+    column, by byte order (code point order, as Arrow and Python compare
+    text), missing for a group with no value: the row of group ``codes[i]``
+    (out of ``0..n_groups-1``: dropped). Threads take a share of each
+    chunk's rows and the shares are merged. None for a column of another
+    type."""
+    from pandas._libs.lazy_string import (
+        grouped_text_extreme,
+        merge_text_extremes,
+    )
+
+    chunks = _string_chunks(arr)
+    if chunks is None or len(codes) != len(arr):
+        return None
+    codes = np.ascontiguousarray(codes, dtype=np.int64)
+    pieces = []
+    base = 0
+    for ch in chunks:
+        offsets, data = _string_buffers(ch)
+        valid = (
+            ch.is_valid().to_numpy(zero_copy_only=False).view(np.uint8)
+            if ch.null_count
+            else np.zeros(0, dtype=np.uint8)
+        )
+        pieces.append((offsets, data, valid, codes[base : base + len(ch)], base))
+        base += len(ch)
+    n_parts = thread_count()
+    if n_parts < 2 or len(codes) < 2 * _CHAIN_MIN_ROWS or on_elementwise_thread():
+        n_parts = 1
+    best = np.full((n_parts, n_groups), -1, dtype=np.int64)
+    best_ptr = np.zeros((n_parts, n_groups), dtype=np.uint64)
+    best_len = np.zeros((n_parts, n_groups), dtype=np.int64)
+
+    def run(part: int) -> None:
+        for offsets, data, valid, chunk_codes, row_base in pieces:
+            n = len(chunk_codes)
+            step = -(-n // n_parts)
+            grouped_text_extreme(
+                offsets,
+                data,
+                valid,
+                chunk_codes,
+                min(part * step, n),
+                min((part + 1) * step, n),
+                row_base,
+                best[part],
+                best_ptr[part],
+                best_len[part],
+                want_max,
+            )
+
+    if n_parts > 1:
+        list(elementwise_pool().map(run, range(n_parts)))
+        merge_text_extremes(best, best_ptr, best_len, want_max)
+    else:
+        run(0)
+    found = best[0]
+    taken = arr.take(pa.array(found, mask=found < 0))
+    return in_one_piece(taken) if isinstance(taken, pa.ChunkedArray) else taken
+
+
 def _run_rows(kernel: Callable[..., Any], n: int) -> None:
     """``kernel(lo, hi)`` over row ranges of ``0..n``, on the elementwise
     pool when large (not from inside the pool: waiting on it there can

@@ -1066,7 +1066,13 @@ class ArrayEvaluator:
                 or (arr.null_count and kind in "iub")
             )
         else:
-            plain = arr.dtype != object
+            # NaN or inf to an integer: pandas refuses (IntCastingNaNError),
+            # NumPy would make up a number
+            plain = arr.dtype != object and not (
+                kind in "iu"
+                and arr.dtype.kind == "f"
+                and not np.isfinite(arr).all()
+            )
         if dtype is None or plain:
             resolved = target_dtype if dtype is None else dtype
             if is_arrow_backed(arr):
