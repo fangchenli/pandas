@@ -244,3 +244,22 @@ def test_cast_of_a_missing_float_to_int_raises(build, bad):
     for mode in MODES:
         with pytest.raises((ValueError, OverflowError)):
             build(df.lazy()).collect(**mode)
+
+
+@pytest.mark.parametrize("keys", [["k"], ["s"], ["k", "s"]])
+@pytest.mark.parametrize("function", ["sum", "min", "first", "count"])
+def test_group_by_over_no_rows_is_not_a_fallback(keys, function):
+    # an empty input (a filter, or a distributed partition, leaving
+    # nothing) went to eager pandas as a recorded fallback, so strict mode
+    # raised depending on the data
+    df = pd.DataFrame(
+        {"k": np.arange(10), "s": list("abcdefghij"), "v": np.arange(10.0)}
+    )
+    q = (
+        df.lazy()
+        .filter(col("v") >= 10)
+        .group_by(*keys)
+        .agg(getattr(col("v"), function)().alias("x"))
+    )
+    got = q.collect(use_physical_planner=True, strict=True)
+    tm.assert_frame_equal(got, q.collect())

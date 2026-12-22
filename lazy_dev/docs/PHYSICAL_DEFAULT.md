@@ -60,7 +60,12 @@ Only `with_columns` at 1,000 rows was slower (0.08 ms).
    start warning. Under the switch the suite logged 25,853 fallbacks. Common
    ones in ordinary use (checked at 300,000 rows too):
    - window functions over partitions other than rank: `cum_sum().over()`,
-     `shift().over()`, `count().over()` (1,758 in the suite)
+     `shift().over()`, `count().over()` (1,758 in the suite). Since
+     2026-12-22 row_number, count, sum, mean, min, max, cum_sum / cum_min /
+     cum_max and lag / lead of int64, float64 and bool columns over plain
+     key columns run in the engine (backends/numpy/grouped_window.py);
+     other value types, std / var, cum_prod and lag with a default still
+     fall back
    - grouped `median` and `quantile` on every storage, grouped `std` of a
      NumPy column
    - `diff` and rolling statistics of masked and Arrow columns

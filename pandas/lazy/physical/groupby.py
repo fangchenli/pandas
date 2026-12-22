@@ -32,6 +32,9 @@ from pandas.lazy.backends.grouped import (
     grouped_in_pandas,
     quantile_arguments,
 )
+from pandas.lazy.backends.numpy.grouped_window import (
+    register_key_coding as _register_window_key_coding,
+)
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     AggSpec,
@@ -3552,11 +3555,15 @@ class PhysicalHashAggregate(PhysicalPlan):
             }
         )
         aggs = ",".join(sorted({f for _, _, f in agg_specs}))
-        record_fallback(
-            "groupby",
-            f"no {storage} group-by kernel for {aggs}",
-            "coercion" if storage == "mixed" else "coverage",
-        )
+        if needed and len(input_arrays[needed[0]]):
+            # (no rows: pandas only shapes the empty result in the planned
+            # types, so a partition or filter that leaves nothing does not
+            # count as a fallback, and strict mode does not depend on it)
+            record_fallback(
+                "groupby",
+                f"no {storage} group-by kernel for {aggs}",
+                "coercion" if storage == "mixed" else "coverage",
+            )
         fields = self.input.output_schema.fields
         df = pd.DataFrame(
             {c: array_to_pandas(input_arrays[c], fields.get(c)) for c in needed},
@@ -4297,3 +4304,8 @@ class PhysicalHashAggregate(PhysicalPlan):
     def is_pipeline_breaker(self) -> bool:
         """Aggregate requires all rows per group before emitting results."""
         return True
+
+
+# windows over partitions (backends/numpy/grouped_window.py) code their keys
+# as the group-by does
+_register_window_key_coding(_first_appearance_key_codes, _combine_key_codes)
