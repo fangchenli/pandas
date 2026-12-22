@@ -74,6 +74,7 @@ from pandas.lazy.expr import (
     lit,
 )
 from pandas.lazy.ir import (
+    Alias,
     Call,
     Cast,
     FieldRef,
@@ -88,6 +89,7 @@ from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.plan import (
     _FRAME_STATS,
     DataFrameSource,
+    Filter,
     LogicalPlan,
     Project,
 )
@@ -104,7 +106,10 @@ if TYPE_CHECKING:
     from pandas.lazy.distributed.run import Workers
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.ir import IRNode
-    from pandas.lazy.types import LazyDtype
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 INDEX_PREFIX = "__capture_index_"
 _MEMBER_PREFIX = "__capture_member_"
@@ -222,6 +227,39 @@ class _Slot:
         self.columns, self._kept = set(columns), rows
 
 
+@dataclass
+class Beside(LogicalPlan):
+    """The rows of ``input`` with a column that eager pandas computed.
+
+    Its slot keeps the column from the start, so a query always reads kept rows
+    here (see ``_reuse``) and the engine never meets this node.
+    """
+
+    input: LogicalPlan
+    schema: Schema  # of the column alone
+
+    def __post_init__(self) -> None:
+        self._cached_schema = None
+
+    def _resolve_schema_impl(self) -> Schema:
+        below = self.input.resolve_schema()
+        return type(below)({**below.fields, **self.schema.fields}, below.index_fields)
+
+    def children(self) -> list[LogicalPlan]:
+        return [self.input]
+
+    @classmethod
+    def of(cls, ldf: LazyDataFrame, column: DataFrame) -> LazyDataFrame:
+        source = DataFrameSource(column)
+        node = cls(ldf._plan, source.resolve_schema())
+        out = type(ldf)(node, node.resolve_schema())
+        _mark(out)
+        slot = _slot(node)
+        assert slot is not None
+        slot.keep(column.columns, source.df)
+        return out
+
+
 @dataclass(frozen=True)
 class Groups:
     """The rows of a group-by before eager's sort by key.
@@ -270,10 +308,11 @@ class Rows:
         self.index = index
         # the index itself, while the rows are those of a source DataFrame
         self.given = given
+        self._index: Index | None = given  # the same, or once it was computed
         self._source = source
         self._count = None if given is None else len(given)
         # columns added to the plans, in order
-        self._added: list[Expr] = []
+        self._added: list[Expr | DataFrame] = []
         self._stored: dict[tuple[object, ...], str] = {}  # what ``as_column`` added
         # the rows these were filtered from, and the filter: enough to count them
         self._filtered: tuple[LazyDataFrame, Expr] | None = None
@@ -304,8 +343,11 @@ class Rows:
         return self._labelled is self.plain
 
     def _with_added(self, ldf: LazyDataFrame) -> LazyDataFrame:
-        for expr in self._added:
-            ldf = self._with_flags(ldf, [expr]).with_columns(expr)
+        for added in self._added:
+            if isinstance(added, DataFrame):
+                ldf = Beside.of(ldf, added)
+            else:
+                ldf = self._with_flags(ldf, [added]).with_columns(added)
         _mark(ldf)
         return ldf
 
@@ -353,12 +395,7 @@ class Rows:
         Columns are only ever added, so an expression built earlier over these
         rows still reads the values it was built from.
         """
-        taken = {*self.plain.columns, *self.index.columns}
-        stored = name
-        n = 0
-        while stored in taken or stored.startswith("__"):
-            n += 1
-            stored = f"{name.strip('_')}__v{n}"
+        stored = self._free_name(name)
         shared = self._one_plan
         added = expr.alias(stored)
         self.plain = self._with_flags(self.plain, [added]).with_columns(added)
@@ -376,6 +413,29 @@ class Rows:
             )
         self._numbered = None
         return stored
+
+    def _free_name(self, name: str) -> str:
+        taken = {*self.plain.columns, *self.index.columns}
+        stored = name
+        n = 0
+        while stored in taken or stored.startswith("__"):
+            n += 1
+            stored = f"{name.strip('_')}__v{n}"
+        return stored
+
+    def attach(self, name: str, values: Series) -> Expr:
+        """Add a column of values, given in the order of the rows."""
+        stored = self._free_name(name)
+        column = values.to_frame(stored).set_axis(RangeIndex(len(values)), axis=0)
+        shared = self._one_plan
+        self.plain = Beside.of(self.plain, column)
+        if shared:
+            self._labelled = self.plain
+        elif not callable(self._labelled):
+            self._labelled = Beside.of(self._labelled, column)
+        self._added.append(column)
+        self.groups = self._numbered = None
+        return col(stored)
 
     def as_column(self, name: str, expr: Expr) -> Expr:
         """``expr`` as a plain column, added once; the engine has faster windows
@@ -605,7 +665,7 @@ class Rows:
 
     def collect(self, columns: dict[Hashable, Expr]) -> DataFrame:
         """The rows as a DataFrame of ``columns``, with eager's index."""
-        labels = [] if self.given is not None else list(self.index.columns)
+        labels = [] if self._index is not None else list(self.index.columns)
         names = [f"out{i}" for i in range(len(columns))]
         exprs = [
             as_output(expr, name)
@@ -615,22 +675,40 @@ class Rows:
         query = query.select(*(col(name) for name in labels), *exprs)
         out = run(query)
         self._keep(dict(zip(names, columns.values(), strict=True)), labels, out)
-        if self.given is not None:
-            out = out.set_axis(self.given, axis=0)
-        elif labels:
+        if labels:
             out = self.index.build(out)
+        elif self._index is not None:
+            out = out.set_axis(self._index, axis=0)
+        self._index = out.index
         self._count = len(out)
         return out.set_axis(Index(list(columns)), axis=1)
 
     def labels(self) -> Index:
         """The index alone."""
-        if self.given is not None:
-            return self.given
-        if self.index.kind == "range":
-            return RangeIndex(self.count())
-        labels = (col(name) for name in self.index.columns)
-        out = run(self._labelled_to_run().select(*labels))
-        return self.index.build(out).index
+        if self._index is None:
+            if self.index.kind == "range":
+                return RangeIndex(self.count())
+            labels = (col(name) for name in self.index.columns)
+            out = run(self._labelled_to_run().select(*labels))
+            self._index = self.index.build(out).index
+        return self._index
+
+    @property
+    def is_ready(self) -> bool:
+        """Whether the labels are known, so that values can be put beside them."""
+        return self._index is not None
+
+    def compute(self) -> None:
+        """Compute every column at once and keep them.
+
+        For a caller that runs a step in eager pandas and is likely to go on
+        with these rows. Asked one column at a time, the plan would run twice.
+        """
+        labels = self.index.columns
+        names = [name for name in self.plain.columns if name not in labels]
+        plan = self.plain._plan
+        if _is_worth_keeping(plan, {*names}) and workers_of(plan) is None:
+            self.collect({name: col(name) for name in names})
 
     def _keep(
         self, columns: dict[str, Expr], labels: list[str], out: DataFrame
@@ -1031,8 +1109,34 @@ def run(query: LazyDataFrame) -> DataFrame:
     return _collect(query, workers)
 
 
+def _picked(plan: LogicalPlan) -> DataFrame | None:
+    """The result of a plan that only picks columns of a DataFrame, uncopied."""
+    names: dict[str, str] | None = None  # output column -> column of ``plan``
+    while isinstance(plan, Project):
+        picked = {}
+        for expr in plan.exprs:
+            node, name = expr._ir, ""
+            if isinstance(node, Alias):
+                name, node = node.name, node.arg
+            if not isinstance(node, FieldRef):
+                return None
+            picked[name or node.name] = node.name
+        names = (
+            picked
+            if names is None
+            else {name: picked[below] for name, below in names.items()}
+        )
+        plan = plan.input
+    if names is None or not isinstance(plan, DataFrameSource):
+        return None
+    return plan.df[list(names.values())].set_axis(list(names), axis=1)
+
+
 def _collect(query: LazyDataFrame, workers: Workers | None = None) -> DataFrame:
     """The result of ``query``, by ``workers`` or by those of a file it reads."""
+    picked = _picked(query._plan)
+    if picked is not None:
+        return picked
     found = reads(query._plan)
     for read in found:
         read.check()
@@ -1131,7 +1235,8 @@ def _keep_columns(node: LogicalPlan, read: set[str]) -> DataFrame:
         # A row count reads no column, but needs one to count. Columns already
         # kept are not computed again: a plan gives its rows in one order.
         wanted = [name for name in names if name in read - have] or names[:1]
-        query = LazyDataFrame(_unslotted(node), node.resolve_schema()).select(*wanted)
+        below = node.input if isinstance(node, Beside) else _unslotted(node)
+        query = LazyDataFrame(below, below.resolve_schema()).select(*wanted)
         plan = _on_kept_rows(query._plan, lambda below: bool(below.columns))
         query = LazyDataFrame(plan, plan.resolve_schema())
         new = _collect(query)
@@ -1165,6 +1270,20 @@ def _sources(
             yield plan, set(plan.resolve_schema().names)
     for child in plan.children():
         yield from _sources(child, plan)
+
+
+def _is_worth_keeping(node: LogicalPlan, names: set[str]) -> bool:
+    """Whether computing one column after the other repeats much work.
+
+    Not for rows that are kept already, or only read from a source and
+    filtered: then a column that nobody asks for would cost more.
+    """
+    slot = _slot(node)
+    if slot is not None and names and slot.columns >= names:
+        return False
+    if isinstance(node, (Project, Filter, Beside)):
+        return _is_worth_keeping(node.children()[0], set())
+    return bool(node.children())
 
 
 def _unslotted(node: LogicalPlan) -> LogicalPlan:

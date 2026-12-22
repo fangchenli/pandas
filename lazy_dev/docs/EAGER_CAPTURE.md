@@ -354,6 +354,54 @@ Still without a plan, in statements out of 4,083 (one can count twice):
 | `resample`, `Grouper` | 39 | 8 |
 | `rolling` and the like | 37 | 3 |
 
+### Typical scripts, and going on after a fallback (2026-12-22)
+
+`lazy_dev/capture/typical_scripts.py` has 19 short scripts written as people
+write pandas: cleaning, monthly reports, time series, features for a model. It
+compares the answers, times both sides and lists the lines that left the plan.
+
+All 19 answers were equal at once, but captured code was slower on every script
+(300K rows, total ms: eager 1,813, captured 2,604). The usual pattern is
+`df["d"] = pd.to_datetime(df["d"])` on a planned frame. The plan ran for the one
+column, the result was "a column of other rows", so the plan ran again for the
+whole frame, and all that followed started from a DataFrame.
+
+Now the plan goes on:
+
+- **`Rows.attach`** puts a column that eager pandas computed beside planned
+  rows, as a plan node (`Beside`) whose slot keeps the column. The other columns
+  are still computed only when a query reads them. It serves `df[x] = ...` with
+  anything eager takes (eager aligns it with the labels), operators on a Series
+  with the same labels, and keys of `Series.groupby`.
+- **`Rows.compute`** computes all columns before a step in eager pandas, when the
+  plan has a sort, join or group-by to repeat. Not over a file or a filter,
+  where a column that nobody reads would cost more, and not on workers.
+- A query that only picks columns of kept rows no longer goes to the engine,
+  which copied them.
+
+And planned: `pivot_table` with one named aggregate (the engine computes the
+cells, eager lays them out), `head` of a group-by, `numeric_only=True`, a frame
+minus or divided by its own totals, several quantiles, `diff` of times and
+`cumsum` of true and false within groups, `map` with a small Series, `str.title`,
+`capitalize`, `lstrip` and `rstrip`. Up to 32 values given to `isin` are compared
+rather than joined.
+
+| rows | eager ms | captured ms | captured / eager | before |
+|---|---|---|---|---|
+| 300K | 2,097 | 2,656 | 1.27 | 1.44 |
+| 2M | 15,519 | 14,253 | 0.92 | not measured |
+
+So these scripts take a quarter longer at 300K rows (44% before) and 8% less at
+2M. They have little for an optimizer to do: most of the time is one pass over
+one column (`to_datetime`, text to numbers) that both sides make. What is left on
+capture's side, at 2M rows: `nunique` of eight columns 890 ms against 520, sorts
+by a time and another key (the engine factorizes times), and `rolling`, `ffill`
+and `resample` within groups, which stay eager.
+
+Checks: 2,800 random programs with 9 new kinds of step; pandas' own tests: same
+52,974 (52,763 before), wrong 126 (138), one of them since fixed; user guide: 3,343
+of 4,083 statements without a fallback. TPC-H 920 ms and ClickBench 2,657 ms
+captured, as before within the noise.
 
 ## 1. Prototype result
 
