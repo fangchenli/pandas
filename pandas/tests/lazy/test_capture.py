@@ -1537,17 +1537,24 @@ def test_totals_without_source():
 
 
 def test_looking_ahead_records_no_fallback():
-    def func(df):
-        a = df["w"].sum()
-        try:
-            return a, (df["g"] - 1).count()
-        except TypeError:
-            return a, None
-
-    df = _frame("plain")
-    session, cap = _captured(df)
-    part = cap[cap["w"] > 0]
-    a, b = part["w"].sum(), (part["g"].dt).day if len(part) == 0 else 0
-    assert (a, b) == (df.loc[df["w"] > 0, "w"].sum(), 0)
+    # a total that is never asked for must leave no trace, unsupported or not
+    session, cap = _captured(_frame("plain"))
+    with pytest.raises(ZeroDivisionError):
+        a = cap["w"].sum()
+        a = a / a - 1 / 0
+        cap["g"].mean()
     assert session.fallbacks == []
-    assert func(cap) == func(df)
+
+
+@pytest.mark.parametrize("storage", ["datetime64[us, UTC]", "timestamp[us, UTC]"])
+def test_places_among_times_with_a_zone(storage):
+    from pandas.lazy.capture.rows import _integers
+
+    if storage.startswith("timestamp"):
+        pa = pytest.importorskip("pyarrow")
+        dtype = pd.ArrowDtype(pa.timestamp("us", "UTC"))
+    else:
+        dtype = storage
+    times = pd.Series(pd.to_datetime(["1970-01-01", "1970-01-02"], utc=True))
+    out = _integers(times.astype(dtype))
+    tm.assert_numpy_array_equal(out, np.array([0, 86_400_000_000]))

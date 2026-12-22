@@ -105,10 +105,10 @@ hand-written ones. In memory, 4 cores, best of 3:
 
 | | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, total | 10,389 ms | 840 ms | 574 ms |
-| TPC-H SF-1, geometric mean | 240 ms | 34 ms | 23 ms |
-| ClickBench 2M rows, total | 11,697 ms | 3,132 ms | 2,247 ms |
-| ClickBench 2M rows, geometric mean | 91 ms | 37 ms | 27 ms |
+| TPC-H SF-1, total | 10,670 ms | 851 ms | 615 ms |
+| TPC-H SF-1, geometric mean | 257 ms | 34 ms | 25 ms |
+| ClickBench 2M rows, total | 12,606 ms | 3,233 ms | 2,491 ms |
+| ClickBench 2M rows, geometric mean | 105 ms | 42 ms | 32 ms |
 
 The machine was slower than for the times quoted below (by hand 459 and 1,862
 ms then), so compare across a row.
@@ -116,14 +116,24 @@ ms then), so compare across a row.
 One query, TPC-H q20, still calls eager (`.iloc[0]` and `.unique()` on small
 results). What is left between captured and by hand:
 
-- **Scalars are one query each.** `df["x"].sum()` returns a number, so its query
-  runs before Python reaches the next line. A stand-in that waits would let
-  several run as one, but it is not a number: `pd.DataFrame({"s": [total]})`
-  would store the stand-in. Values already computed over the same rows are kept
-  instead, and `sum(x + c)` of int64 comes from `sum(x)` and `count(x)` (q30,
-  90 sums: 522 to 13 ms). Different totals are still a query each.
-- About 3 ms a query of fixed cost, which shows on the ones eager answers in
-  under 5 ms.
+- **A scalar has to be computed at once.** `df["x"].sum()` returns a number, so
+  its query runs before Python reaches the next line. A stand-in that waits is
+  not a number: `pd.DataFrame({"s": [total]})` would store the stand-in. So the
+  first total looks ahead instead (`ahead.py`): it reads the caller's source
+  from the call on, as far as the code runs straight, and computes the totals it
+  finds there over the same rows in the same query. The later calls find their
+  values kept. The source is only a hint about what to compute: without it, or
+  when it misleads, the answers are the same and a query more or less runs. A
+  join with four totals over it takes 56 ms instead of 163 (eager 230).
+  `sum(x + c)` of int64 also comes from `sum(x)` and `count(x)` (q30, 90 sums:
+  522 to 13 ms). Totals in different branches, loops or functions are still a
+  query each.
+- **Row labels of top rows**, see below: up to 60 ms on ClickBench q40, which
+  counts rows ahead of ten long texts, 10 to 30 ms on q15, q33 and q35.
+- **Plans written in another order.** TPC-H q9, q16 and q20 join in an order the
+  optimizer keeps and that costs 25 to 35 ms each. ClickBench q29 counts a text
+  column, which the engine does 100 ms slower than an integer one.
+- 1 to 5 ms a query for building the plan, and about 1 ms for each small query.
 
 TPC-H q9 and q10 are 1.7 times the hand-written time. q9 joins in the order it
 is written. q10 was 3 times: it labels 20 rows of 38,000 groups, and finding the
@@ -145,7 +155,8 @@ by count and then the keys gives eager's rows, ties included, and the label of
 a row is the number of groups whose keys come before its own, which is a count
 per row kept (q35 202 ms, q40 around 240). It applies from 20,000 groups and up
 to 64 rows, with integer, text and time keys; others
-sort as before unless the keys ahead of them tell the kept groups apart.
+sort as before unless the keys ahead of them tell the kept groups apart. The
+places are counted on the groups in memory, for all kept rows in one pass a key.
 
 `isin` with another column's values is planned as a semi or anti join when it
 filters, and as a flag from a left join elsewhere. Missing values match each
