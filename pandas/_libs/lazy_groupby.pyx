@@ -22,6 +22,7 @@ is Knuth §6.4.
 cimport cython
 from cython cimport Py_ssize_t
 from libc.stdint cimport (
+    int8_t,
     int16_t,
     int32_t,
     int64_t,
@@ -34,6 +35,7 @@ from libc.stdlib cimport (
     free,
     malloc,
     qsort,
+    realloc,
 )
 from libc.string cimport (
     memcpy,
@@ -443,6 +445,143 @@ def first_appearance_codes(const dense_code_t[::1] raw, Py_ssize_t space):
     return out_arr, nxt
 
 
+ctypedef fused int_key_t:
+    int64_t
+    int32_t
+    int16_t
+    int8_t
+    uint32_t
+    uint16_t
+    uint8_t
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def nondecreasing(const int_key_t[:] a):
+    """Whether ``a`` never steps down. Stops at the first step down, so an
+    unsorted column costs a few rows, not a pass and a row-sized
+    temporary."""
+    cdef:
+        Py_ssize_t i, n = a.shape[0]
+        bint ok = n > 1
+    with nogil:
+        for i in range(1, n):
+            if a[i] < a[i - 1]:
+                ok = False
+                break
+    return ok
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def first_appearance_offset_codes(
+    const int_key_t[::1] keys, int64_t kmin, Py_ssize_t space
+):
+    """Number int keys in ``kmin .. kmin + space - 1`` in order of first
+    appearance, in one pass through a ``space``-sized table (no shifted
+    int64 copy of the keys first). Returns ``(int64 codes, number of
+    distinct keys)``."""
+    cdef:
+        Py_ssize_t i, n = keys.shape[0]
+        int64_t c, nxt = 0
+        int32_t[::1] table = np.full(max(space, 1), -1, dtype=np.int32)
+        cnp.ndarray[int64_t, ndim=1] out_arr = np.empty(n, dtype=np.int64)
+        int64_t[::1] out = out_arr
+    if space >= 2**31 - 1:
+        raise ValueError("code space too large")
+    with nogil:
+        for i in range(n):
+            c = <int64_t>keys[i] - kmin
+            if table[c] < 0:
+                table[c] = <int32_t>nxt
+                nxt += 1
+            out[i] = table[c]
+    return out_arr, nxt
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def first_rows_in_order(const int64_t[::1] codes, int64_t[::1] out):
+    """Each group's first row for codes numbered in order of first
+    appearance (-1: a dropped row): code ``k`` first shows up after codes
+    ``0..k-1``, so one scan that stops once every group is seen fills
+    ``out``. Returns the groups found, or -1 when a code arrives out of
+    that order."""
+    cdef:
+        Py_ssize_t i, n = codes.shape[0], n_groups = out.shape[0]
+        int64_t c, nxt = 0
+    if n_groups == 0:
+        return 0
+    with nogil:
+        for i in range(n):
+            c = codes[i]
+            if c == nxt:
+                out[nxt] = i
+                nxt += 1
+                if nxt == n_groups:
+                    break
+            elif c > nxt:
+                nxt = -1
+                break
+    return nxt
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def grouped_int_sum(
+    const int64_t[::1] codes,
+    const int_key_t[::1] values,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t[::1] out,
+):
+    """Add ``values[lo:hi]`` into ``out`` at their rows' codes, in int64
+    (exact; the caller rules out overflow). Codes must lie in
+    ``0..len(out)-1``. Without the GIL, so row ranges run side by side,
+    each into its own ``out``."""
+    cdef:
+        Py_ssize_t i
+        uint64_t m = <uint64_t>out.shape[0]
+        int64_t c
+        bint bad = False
+    if lo < 0 or hi > codes.shape[0] or hi > values.shape[0]:
+        raise ValueError("rows do not fit the columns")
+    with nogil:
+        for i in range(lo, hi):
+            c = codes[i]
+            if <uint64_t>c >= m:
+                bad = True
+                break
+            out[c] += <int64_t>values[i]
+    if bad:
+        raise ValueError("a code outside the output")
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def grouped_row_count(
+    const int64_t[::1] codes, Py_ssize_t lo, Py_ssize_t hi, int64_t[::1] out
+):
+    """Count rows ``lo:hi`` into ``out`` at their codes (``grouped_int_sum``
+    of ones)."""
+    cdef:
+        Py_ssize_t i
+        uint64_t m = <uint64_t>out.shape[0]
+        int64_t c
+        bint bad = False
+    if lo < 0 or hi > codes.shape[0]:
+        raise ValueError("rows do not fit the codes")
+    with nogil:
+        for i in range(lo, hi):
+            c = codes[i]
+            if <uint64_t>c >= m:
+                bad = True
+                break
+            out[c] += 1
+    if bad:
+        raise ValueError("a code outside the output")
+
+
 # ---------------------------------------------------------------------------
 # Distinct count per run of a sorted key (q21's n_unique(l_suppkey) by the
 # sorted l_orderkey). Runs are short in practice (lineitem: 1-7 rows per
@@ -663,6 +802,40 @@ def runs_nunique_rows_i8(
         raise MemoryError
 
 
+cdef int64_t* _grow_rows(int64_t* rows, int64_t new_cap) noexcept nogil:
+    """``realloc`` of an int64 buffer to ``new_cap`` entries; NULL (and the
+    old buffer freed) when out of memory."""
+    cdef int64_t* grown = <int64_t*>realloc(rows, new_cap * sizeof(int64_t))
+    if grown == NULL:
+        free(rows)
+    return grown
+
+
+cdef int64_t* _grow_key_table(int64_t* table, uint64_t cap, int shift) noexcept nogil:
+    """Move the (key, rank) slots of a ``cap``-slot table of
+    ``factorize_part_i8`` into one twice as large; frees the old one. NULL
+    (and the old table freed) when out of memory."""
+    cdef uint64_t j, slot, new_cap = cap << 1, new_mask = new_cap - 1
+    cdef int new_shift = shift - 1
+    cdef int64_t key
+    cdef int64_t* grown = <int64_t*>malloc(2 * new_cap * sizeof(int64_t))
+    if grown == NULL:
+        free(table)
+        return NULL
+    memset(grown, 0xFF, 2 * new_cap * sizeof(int64_t))
+    for j in range(cap):
+        if table[2 * j + 1] == -1:
+            continue
+        key = table[2 * j]
+        slot = (<uint64_t>key * GOLDEN2) >> new_shift
+        while grown[2 * slot + 1] != -1:
+            slot = (slot + 1) & new_mask
+        grown[2 * slot] = key
+        grown[2 * slot + 1] = table[2 * j + 1]
+    free(table)
+    return grown
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def factorize_part_i8(
@@ -678,11 +851,11 @@ def factorize_part_i8(
     first appearance; returns the row where each of those keys first
     appears (increasing). ``remap_part_i8`` then turns the ranks into
     codes over all the parts."""
-    cdef Py_ssize_t i, n = keys.shape[0], owned = 0
+    cdef Py_ssize_t i, n = keys.shape[0]
     cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
-    cdef uint64_t h, slot, cap = 16, mask
-    cdef int shift = 60
-    cdef int64_t key, n_unique = 0
+    cdef uint64_t h, slot, cap = 4096, mask
+    cdef int shift = 52  # 64 - log2(cap)
+    cdef int64_t key, n_unique = 0, firsts_cap = 4096
     cdef int64_t* table = NULL
     cdef int64_t* firsts = NULL
     cdef bint oom = False
@@ -692,20 +865,16 @@ def factorize_part_i8(
     if n_parts < 1 or part < 0 or part >= n_parts:
         raise ValueError("part outside the parts")
     with nogil:
-        for i in range(n):
-            h = ((<uint64_t>keys[i] * GOLDEN) >> 32) * parts >> 32
-            owned += <Py_ssize_t>(h == want)
-        while cap < 2 * <uint64_t>owned:
-            cap <<= 1
-            shift -= 1
-        mask = cap - 1
+        # the table grows with the part's distinct keys (at most half
+        # full), not with its rows, so few distinct keys stay in cache.
         # slot j: table[2j] the key, table[2j + 1] its rank (-1 = empty)
         table = <int64_t*>malloc(2 * cap * sizeof(int64_t))
-        firsts = <int64_t*>malloc((owned + 1) * sizeof(int64_t))
+        firsts = <int64_t*>malloc(firsts_cap * sizeof(int64_t))
         if table == NULL or firsts == NULL:
             oom = True
         else:
             memset(table, 0xFF, 2 * cap * sizeof(int64_t))
+            mask = cap - 1
             for i in range(n):
                 key = keys[i]
                 h = ((<uint64_t>key * GOLDEN) >> 32) * parts >> 32
@@ -718,9 +887,25 @@ def factorize_part_i8(
                 if table[2 * slot + 1] == -1:
                     table[2 * slot] = key
                     table[2 * slot + 1] = n_unique
+                    if n_unique == firsts_cap:
+                        firsts_cap *= 2
+                        firsts = _grow_rows(firsts, firsts_cap)
+                        if firsts == NULL:
+                            oom = True
+                            break
                     firsts[n_unique] = i
+                    codes[i] = n_unique
                     n_unique += 1
-                codes[i] = table[2 * slot + 1]
+                    if <uint64_t>(2 * n_unique) > cap:
+                        table = _grow_key_table(table, cap, shift)
+                        if table == NULL:
+                            oom = True
+                            break
+                        cap <<= 1
+                        shift -= 1
+                        mask = cap - 1
+                else:
+                    codes[i] = table[2 * slot + 1]
     if oom:
         free(table)
         free(firsts)
@@ -866,6 +1051,33 @@ def pairs_nunique_part(
         raise IndexError("group or value code out of range")
 
 
+cdef int64_t* _grow_pair_set(int64_t* table, uint64_t cap, int shift) noexcept nogil:
+    """Move the (group, value) pairs of a ``cap``-slot set into one twice as
+    large (slots by the same hash as ``pairs_nunique_raw_part``); frees the
+    old set. NULL (and the old set freed) when out of memory."""
+    cdef uint64_t j, h, slot, new_cap = cap << 1, new_mask = new_cap - 1
+    cdef int new_shift = shift - 1
+    cdef int64_t g, v
+    cdef int64_t* grown = <int64_t*>malloc(2 * new_cap * sizeof(int64_t))
+    if grown == NULL:
+        free(table)
+        return NULL
+    memset(grown, 0xFF, 2 * new_cap * sizeof(int64_t))
+    for j in range(cap):
+        g = table[2 * j]
+        if g == -1:
+            continue
+        v = table[2 * j + 1]
+        h = ((<uint64_t>g * GOLDEN) ^ (<uint64_t>v * GOLDEN2)) * GOLDEN
+        slot = (h * GOLDEN2) >> new_shift
+        while grown[2 * slot] != -1:
+            slot = (slot + 1) & new_mask
+        grown[2 * slot] = g
+        grown[2 * slot + 1] = v
+    free(table)
+    return grown
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def pairs_nunique_raw_part(
@@ -884,11 +1096,11 @@ def pairs_nunique_raw_part(
     None) masks rows out. No value codes are needed: the part's pairs go
     into an open-addressing set of both words, a slot free while its group
     word is -1."""
-    cdef Py_ssize_t i, n = gid.shape[0], owned = 0
+    cdef Py_ssize_t i, n = gid.shape[0]
     cdef bint masked = keep is not None
     cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
-    cdef uint64_t h, slot, cap = 16, mask
-    cdef int shift = 60
+    cdef uint64_t h, slot, cap = 4096, mask, filled = 0
+    cdef int shift = 52  # 64 - log2(cap)
     cdef int64_t g, v
     cdef int64_t* table = NULL
     cdef bint oom = False, bad = False
@@ -898,18 +1110,14 @@ def pairs_nunique_raw_part(
     if n_parts < 1 or part < 0 or part >= n_parts:
         raise ValueError("part outside the parts")
     with nogil:
-        for i in range(n):
-            h = ((<uint64_t>gid[i] * GOLDEN) ^ (<uint64_t>vals[i] * GOLDEN2)) * GOLDEN
-            owned += <Py_ssize_t>(((h >> 32) * parts >> 32) == want)
-        while cap < 2 * <uint64_t>owned:
-            cap <<= 1
-            shift -= 1
-        mask = cap - 1
+        # the set grows with the distinct pairs it holds (kept at most half
+        # full), not with the rows: few distinct pairs stay in cache
         table = <int64_t*>malloc(2 * cap * sizeof(int64_t))
         if table == NULL:
             oom = True
         else:
             memset(table, 0xFF, 2 * cap * sizeof(int64_t))  # groups -1: free
+            mask = cap - 1
             for i in range(n):
                 g = gid[i]
                 v = vals[i]
@@ -929,6 +1137,15 @@ def pairs_nunique_raw_part(
                     table[2 * slot] = g
                     table[2 * slot + 1] = v
                     out[g] += 1
+                    filled += 1
+                    if 2 * filled > cap:
+                        table = _grow_pair_set(table, cap, shift)
+                        if table == NULL:
+                            oom = True
+                            break
+                        cap <<= 1
+                        shift -= 1
+                        mask = cap - 1
             free(table)
     if oom:
         raise MemoryError
