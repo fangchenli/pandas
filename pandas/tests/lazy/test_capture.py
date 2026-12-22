@@ -1441,3 +1441,120 @@ def test_keys_from_outside_with_missing_values(missing):
         df.groupby(by)["v"].transform(func),
     )
     assert session.fallbacks == []
+
+
+# --- totals that follow each other, computed together ---
+
+
+def _totals_in_one_statement(df):
+    return [df["w"].sum(), df["v"].mean(), df["w"].max(), len(df)]
+
+
+def _totals_in_lines(df):
+    a = df["w"].sum()
+    b = (df["v"] * 2 - 1).max()
+    share = (df["w"] > 0).mean()
+    return a, b, share, len(df), df.k.nunique()
+
+
+def _length_first(df):
+    n = len(df)
+    return n, df["w"].min(), 100 * df["w"].sum()
+
+
+def _totals_of_columns(df):
+    w, v = df["w"], df["v"]
+    factor = 3
+    result = {"w": w.sum(), "v": (factor * v).sum()}
+    result["max"] = v.max()
+    return list(result.values())
+
+
+@pytest.mark.parametrize(
+    "func",
+    [_totals_in_one_statement, _totals_in_lines, _length_first, _totals_of_columns],
+)
+@pytest.mark.parametrize("filtered", [True, False])
+def test_totals_run_as_one_query(monkeypatch, frames, func, filtered):
+    df, _ = frames
+    expected = func(df[df["w"] > -20] if filtered else df)
+    session, cap = _captured(df)
+    part = cap[cap["w"] > -20] if filtered else cap
+    queries = _count_queries(monkeypatch)
+    got = func(part)
+    assert len(queries) == 1
+    assert session.fallbacks == []
+    for a, b in zip(got, expected, strict=True):
+        assert type(a).__module__ != "pandas.lazy.capture.proxies"
+        if pd.isna(b):
+            assert pd.isna(a)
+        else:
+            tm.assert_almost_equal(a, b)
+
+
+def _name_assigned_in_between(df):
+    a = df["w"].sum()
+    df = df[df["w"] > 0]
+    return a, df["w"].max()
+
+
+def _branch_in_between(df):
+    a = df["w"].sum()
+    if a != a + 1:
+        return a, 0
+    return a, df["v"].max()
+
+
+def _total_that_fails(df):
+    a = df["w"].sum()
+    try:
+        df["g"].mean()
+    except TypeError:
+        return a, 1
+    return a, 2
+
+
+def _own_len(df):
+    len = lambda x: 7
+    return df["w"].sum(), len(df)
+
+
+@pytest.mark.parametrize(
+    "func",
+    [_name_assigned_in_between, _branch_in_between, _total_that_fails, _own_len],
+)
+def test_code_that_looks_like_more_totals(func):
+    df = _frame("plain")
+    assert func(_captured(df)[1]) == func(df)
+
+
+def test_totals_without_source():
+    code = "def func(df):\n    return df['w'].sum(), df['v'].max()"
+    names = {}
+    exec(code, names)  # noqa: S102
+    df = _frame("plain")
+    assert names["func"](_captured(df)[1]) == names["func"](df)
+
+
+def test_looking_ahead_records_no_fallback():
+    # a total that is never asked for must leave no trace, unsupported or not
+    session, cap = _captured(_frame("plain"))
+    with pytest.raises(ZeroDivisionError):
+        a = cap["w"].sum()
+        a = a / a - 1 / 0
+        cap["g"].mean()
+    assert session.fallbacks == []
+
+
+@pytest.mark.parametrize("storage", ["datetime64[us, UTC]", "timestamp[us, UTC]"])
+def test_places_among_times_with_a_zone(storage):
+    from pandas.lazy.capture.rows import _integers
+
+    if storage.startswith("timestamp"):
+        pa = pytest.importorskip("pyarrow")
+        dtype = pd.ArrowDtype(pa.timestamp("us", "UTC"))
+    else:
+        dtype = storage
+    times = pd.Series(pd.to_datetime(["1970-01-01", "1970-01-02"], utc=True))
+    out = _integers(times.astype(dtype))
+    tm.assert_numpy_array_equal(out, np.array([0, 86_400_000_000]))

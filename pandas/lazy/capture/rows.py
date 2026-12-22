@@ -27,6 +27,7 @@ import bisect
 import copy
 from dataclasses import (
     dataclass,
+    field,
     fields,
 )
 import functools
@@ -56,6 +57,13 @@ from pandas import (
 
 from pandas.lazy.backends.convert import LazyFallbackWarning
 from pandas.lazy.expr_props import is_row_wise
+from pandas.core.arrays import (
+    ArrowExtensionArray,
+    BaseMaskedArray,
+    DatetimeArray,
+    TimedeltaArray,
+)
+
 from pandas.lazy.expr import (
     Expr,
     col,
@@ -194,7 +202,19 @@ class _Slot:
     """
 
     runs: int = 0
-    kept: DataFrame | None = None
+    columns: set[str] = field(default_factory=set)  # those of ``kept``
+    _kept: DataFrame | Callable[[], DataFrame] | None = None
+
+    @property
+    def kept(self) -> DataFrame | None:
+        if callable(self._kept):
+            self._kept = self._kept()
+        return self._kept
+
+    def keep(
+        self, columns: Iterable[str], rows: DataFrame | Callable[[], DataFrame]
+    ) -> None:
+        self.columns, self._kept = set(columns), rows
 
 
 @dataclass(frozen=True)
@@ -287,7 +307,11 @@ class Rows:
     def of_frame(cls, df: DataFrame) -> tuple[Rows, dict[Hashable, Expr]]:
         """The rows of a DataFrame, and its columns as expressions."""
         columns = stored_names(df.columns)
-        data = df.set_axis(list(columns.values()), axis=1)
+        names = list(columns.values())
+        if names == list(df.columns):
+            data = df.copy(deep=False)
+        else:
+            data = df.set_axis(names, axis=1)
         given = df.index
         index = RANGE
         # the same labels as a default index, which needs no column
@@ -593,7 +617,10 @@ class Rows:
     def _keep(
         self, columns: dict[str, Expr], labels: list[str], out: DataFrame
     ) -> None:
-        """Let later queries over the rows start from a returned result."""
+        """Let later queries over the rows start from a returned result.
+
+        Most results are not read again, so the frame is made when one asks.
+        """
         stored = {
             expr._ir.name: name
             for name, expr in columns.items()
@@ -601,17 +628,28 @@ class Rows:
         }
         if not stored:
             return
-        data = out[list(stored.values())].set_axis(list(stored), axis=1)
-        with_labels = concat([out[labels], data], axis=1) if labels else data
-        for ldf, rows in ((self.labelled, with_labels), (self.plain, data)):
-            slot = _slot(ldf._plan)
-            if slot is not None and (
-                slot.kept is None or set(slot.kept.columns) < set(rows.columns)
-            ):
-                slot.kept = rows
 
-    def aggregate(self, exprs: list[Expr]) -> list[object]:
+        def make(labels: list[str]) -> DataFrame:
+            data = out[[*labels, *stored.values()]]
+            return data.set_axis([*labels, *stored], axis=1)
+
+        for ldf, index in ((self.labelled, labels), (self.plain, [])):
+            slot = _slot(ldf._plan)
+            names = {*index, *stored}
+            if slot is not None and slot.columns < names:
+                slot.keep(names, functools.partial(make, index))
+
+    def has_value(self, expr: Expr) -> bool:
+        """Whether ``aggregate`` knows the value already."""
+        return _key(expr._ir) in self._computed
+
+    def has_count(self) -> bool:
+        return self._count is not None
+
+    def aggregate(self, exprs: list[Expr], *, with_count: bool = False) -> list[object]:
         """One value per expression, computed over the rows.
+
+        ``with_count``: find out the number of rows with them.
 
         A value asked for before is not computed again, nor is ``sum(x + c)``
         once ``sum(x)`` and ``count(x)`` are known.
@@ -631,7 +669,14 @@ class Rows:
         known = self._computed
         if missing:
             outputs = [part.alias(f"out{i}") for i, part in enumerate(missing.values())]
-            out = run(self.reading(list(missing.values())).agg(*outputs))
+            plan = self.reading(list(missing.values()))
+            if with_count and self._count is None:
+                one = f"{INDEX_PREFIX}one"
+                outputs.append(col(one).count().alias("count"))
+                plan = plan.with_columns(lit(1).alias(one))
+            out = run(plan.agg(*outputs))
+            if "count" in out.columns:
+                self._count = int(out.pop("count").iloc[0])
             new = [out[name].iloc[0] for name in out.columns]
             known = {**known, **dict(zip(missing, new, strict=True))}
             self._computed.update(
@@ -733,13 +778,8 @@ class _Resorted:
             )
             .select(*(col(p) for p in places), *exprs)
         )
-        rows = list(zip(*(out[p].tolist() for p in places), strict=True))
         positions = _places(
-            source.select(*first_keys),
-            first_keys,
-            rows,
-            total=len(kept),
-            unique=len(first_keys) == len(keys),
+            kept, first_keys, out[places], unique=len(first_keys) == len(keys)
         )
         if positions is None:
             return None
@@ -797,9 +837,14 @@ def _first_rows(
         return _collect(rows.filter(inside).sort(*by, descending=descending))
     better = first > last if down else first < last
     certain = _collect(rows.filter(better).sort(*by, descending=descending))
-    tied = _first_rows(
-        rows.filter(first == last), by[1:], descending[1:], n - len(certain)
-    )
+    # computed once: every further column would filter all rows again
+    table = _collect(rows.filter(first == last))
+    equal = table.lazy()  # type: ignore[no-untyped-call]
+    left, by, descending = n - len(certain), by[1:], descending[1:]
+    if len(table) < _FEW_ROWS:
+        tied = _collect(equal.sort(*by, descending=descending).head(left))
+    else:
+        tied = _first_rows(equal, by, descending, left)
     return concat([certain, tied], ignore_index=True)
 
 
@@ -812,72 +857,141 @@ def _has_simple_order(dtype: LazyDtype) -> bool:
 
 
 def _places(
-    source: LazyDataFrame,
-    keys: tuple[str, ...],
-    rows: list[tuple[object, ...]],
-    *,
-    total: int | None,
-    unique: bool,
+    table: DataFrame, keys: tuple[str, ...], rows: DataFrame, *, unique: bool
 ) -> list[int] | None:
-    """For each of ``rows``, how many of ``source`` come before it by ``keys``.
+    """For each of ``rows``, how many rows of ``table`` come before it by ``keys``.
 
-    By the first key, and then the others among the rows that share it. None
-    if ``keys`` are not ``unique`` and one of ``rows`` turns out not to be
-    alone. ``total`` is the number of rows of ``source``, if that is known.
+    ``rows`` has a column for each key. By the first key, and then the others
+    among the rows that share it. None if ``keys`` are not ``unique`` and one
+    of ``rows`` turns out not to be alone.
     """
-    if not rows:
-        return []
-    values = list(dict.fromkeys(row[0] for row in rows))
-    key, rest = col(keys[0]), keys[1:]
-    counts = [(key < value).sum().alias(f"n{i}") for i, value in enumerate(values)]
-    # for one value: whether all rows share it; at the end: whether it is alone
-    if (rest and len(values) == 1) or not (rest or unique):
-        counts += [(key == v).sum().alias(f"same{i}") for i, v in enumerate(values)]
-    found = [int(n) for n in _collect(source.agg(*counts)).iloc[0]]
-    equal = found[len(values) :]
-    if not rest and any(count != 1 for count in equal):
-        return None
-    before = dict(zip(values, found, strict=False))
-    if not rest:
-        return [before[row[0]] for row in rows]
-    alike = len(values) == 1 and equal[0] == total
-    if len(values) > 1:
-        # one pass for the rows of all values, which are often few
-        shared = _collect(source.filter(key.isin(values)))
-        plan = DataFrameSource(shared)
-        source = type(source)(plan, plan.resolve_schema())
-        if len(shared) < _FEW_ROWS:
+    integers = {key: _integers(table[key]) for key in keys}
+
+    def take(key: str, at: np.ndarray | None) -> list[Any]:
+        numbers = integers[key]
+        if numbers is not None:
+            return (numbers if at is None else numbers[at]).tolist()
+        text = table[key]
+        return (text if at is None else text.take(at)).tolist()
+
+    def place(
+        at: np.ndarray | None, level: int, wanted: list[tuple[Any, ...]]
+    ) -> list[int] | None:
+        """The places by ``keys[level:]`` among the rows ``at`` (None: all)."""
+        if (len(table) if at is None else len(at)) < _FEW_ROWS:
             near: list[tuple[Any, ...]] = sorted(
-                zip(*(shared[k].tolist() for k in keys), strict=True)
+                zip(*(take(key, at) for key in keys[level:]), strict=True)
             )
+            first = [bisect.bisect_left(near, row) for row in wanted]
             if not unique and any(
-                bisect.bisect_right(near, row) - bisect.bisect_left(near, row) != 1
-                for row in rows
+                bisect.bisect_right(near, row) - n != 1
+                for row, n in zip(wanted, first, strict=True)
             ):
                 return None
-            # those of lower first keys among them are counted in ``before``
-            first = [row[0] for row in near]
-            return [
-                before[row[0]]
-                + bisect.bisect_left(near, row)
-                - bisect.bisect_left(first, cast("Any", row[0]))
-                for row in rows
-            ]
-    positions = [0] * len(rows)
-    for value in values:
-        at = [i for i, row in enumerate(rows) if row[0] == value]
-        inner = _places(
-            (source if alike else source.filter(key == value)).select(*rest),
-            rest,
-            [rows[i][1:] for i in at],
-            total=equal[0] if equal else None,
-            unique=unique,
-        )
-        if inner is None:
-            return None
-        for i, n in zip(at, inner, strict=True):
-            positions[i] = before[value] + n
-    return positions
+            return first
+        key, last = keys[level], level == len(keys) - 1
+        values = list(dict.fromkeys(row[0] for row in wanted))
+        numbers = integers[key]
+        before: dict[Any, int]
+        equal: dict[Any, np.ndarray]
+        if numbers is not None:
+            before, equal = _split_integers(
+                numbers if at is None else numbers[at], values
+            )
+        else:
+            text = table[key]
+            before, equal = _split_text(
+                text if at is None else text.take(at),
+                values,
+                find=not (last and unique),
+            )
+        if last:
+            if not unique and any(len(found) != 1 for found in equal.values()):
+                return None
+            return [before[row[0]] for row in wanted]
+        places = [0] * len(wanted)
+        for value in values:
+            of_value = [i for i, row in enumerate(wanted) if row[0] == value]
+            found = equal[value]
+            if at is not None:
+                found = at[found]
+            inner = place(
+                None if len(found) == len(table) else found,
+                level + 1,
+                [wanted[i][1:] for i in of_value],
+            )
+            if inner is None:
+                return None
+            for i, n in zip(of_value, inner, strict=True):
+                places[i] = before[value] + n
+        return places
+
+    columns = []
+    for name in rows.columns:
+        numbers = _integers(rows[name])
+        columns.append((rows[name] if numbers is None else numbers).tolist())
+    return place(None, 0, list(zip(*columns, strict=True))) if len(rows) else []
+
+
+def _integers(values: Series) -> np.ndarray | None:
+    """Integers in the order of ``values``, which has none missing.
+
+    None for text, the other type that ``_has_simple_order`` lets through.
+    """
+    if getattr(values.dtype, "kind", "O") not in "iumM":
+        return None
+    array: Any = values.array
+    if isinstance(array, BaseMaskedArray):
+        array = array._data
+    elif isinstance(array, (DatetimeArray, TimedeltaArray)):
+        array = array.asi8
+    else:
+        if isinstance(array, ArrowExtensionArray) and array.dtype.kind in "mM":
+            array = array.astype("int64[pyarrow]")
+        array = array.to_numpy()
+    return array
+
+
+# values compared while they are in the processor's cache
+_CHUNK = 1 << 16
+
+
+def _split_integers(
+    numbers: np.ndarray, values: list[int]
+) -> tuple[dict[int, int], dict[int, np.ndarray]]:
+    """For each value, how many ``numbers`` are below it and where it is."""
+    below = dict.fromkeys(values, 0)
+    equal: dict[int, list[np.ndarray]] = {value: [] for value in values}
+    for start in range(0, len(numbers), _CHUNK):
+        part = numbers[start : start + _CHUNK]
+        for value in values:
+            below[value] += int(np.count_nonzero(part < value))
+            same = part == value
+            if same.any():
+                equal[value].append(np.flatnonzero(same) + start)
+    empty = np.empty(0, dtype=np.intp)
+    return below, {
+        value: np.concatenate(found) if found else empty
+        for value, found in equal.items()
+    }
+
+
+def _split_text(
+    text: Series, values: list[str], *, find: bool
+) -> tuple[dict[str, int], dict[str, np.ndarray]]:
+    """As ``_split_integers``; without the positions unless ``find``."""
+    source = text.to_frame("text").reset_index(drop=True)
+    counts = [(col("text") < v).sum().alias(f"n{i}") for i, v in enumerate(values)]
+    found = _collect(source.lazy().agg(*counts)).iloc[0]  # type: ignore[no-untyped-call]
+    below = {value: int(n) for value, n in zip(values, found, strict=True)}
+    if not find:
+        return below, {}
+    at = np.flatnonzero(source["text"].isin(values).to_numpy(dtype=bool))
+    there = source["text"].take(at).tolist()
+    return below, {
+        value: at[[i for i, other in enumerate(there) if other == value]]
+        for value in values
+    }
 
 
 # --- running a query, with results reused across queries ---
@@ -921,7 +1035,7 @@ def _reuse(root: LogicalPlan) -> LogicalPlan:
 
     def seen_before(slot: _Slot) -> bool:
         slot.runs += 1
-        return slot.runs > 1 or slot.kept is not None
+        return slot.runs > 1 or bool(slot.columns)
 
     return _on_kept_rows(root, seen_before)
 
@@ -972,18 +1086,18 @@ def _keep_columns(node: LogicalPlan, read: set[str]) -> DataFrame:
     slot = _slot(node)
     assert slot is not None
     names = node.resolve_schema().names
-    have = set() if slot.kept is None else set(slot.kept.columns)
-    if slot.kept is None or not read <= have:
+    have = slot.columns
+    if not have or not read <= have:
         # A row count reads no column, but needs one to count. Columns already
         # kept are not computed again: a plan gives its rows in one order.
         wanted = [name for name in names if name in read - have] or names[:1]
         query = LazyDataFrame(_unslotted(node), node.resolve_schema()).select(*wanted)
-        plan = _on_kept_rows(query._plan, lambda below: below.kept is not None)
+        plan = _on_kept_rows(query._plan, lambda below: bool(below.columns))
         query = LazyDataFrame(plan, plan.resolve_schema())
         new = _collect(query)
         if slot.kept is not None:
             new = concat([slot.kept, new], axis=1)
-        slot.kept = new
+        slot.keep(new.columns, new)
     assert slot.kept is not None
     return slot.kept
 
@@ -991,8 +1105,9 @@ def _keep_columns(node: LogicalPlan, read: set[str]) -> DataFrame:
 def _without_rows(node: LogicalPlan) -> DataFrameSource:
     schema = node.resolve_schema()
     dtypes = {name: schema[name].to_pandas_dtype() for name in schema.names}
+    empty = {dtype: Series([], dtype=dtype) for dtype in set(dtypes.values())}
     return DataFrameSource(
-        DataFrame({name: Series([], dtype=dtype) for name, dtype in dtypes.items()})
+        DataFrame({name: empty[dtype] for name, dtype in dtypes.items()})
     )
 
 

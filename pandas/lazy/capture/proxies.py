@@ -9,6 +9,7 @@ be right about what it accepts.
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Hashable
 import datetime
 import functools
@@ -46,7 +47,10 @@ from pandas.core.dtypes.dtypes import BaseMaskedDtype
 from pandas.core.groupby.groupby import BaseGroupBy
 from pandas.core.window.rolling import BaseWindow
 
-from pandas.lazy.capture import udf
+from pandas.lazy.capture import (
+    ahead,
+    udf,
+)
 from pandas.lazy.capture.rows import (
     RANGE,
     Groups,
@@ -505,7 +509,7 @@ class CaptureFrame(_Proxy):
         assert self._rows is not None
         if self._rows._count is None:
             self._session._record("run", "len", "result needed")
-        return self._rows.count()
+        return _total(self._rows, None)
 
     @property
     def columns(self) -> Index:
@@ -1223,6 +1227,93 @@ _NUMBERS_ONLY = {"std", "var", "median", "prod"}
 _NUMBERS_OR_BOOLEANS = {"sum", "mean", "any", "all"}
 
 
+def _total(rows: Rows, reduced: Expr | None) -> Any:
+    """One value over ``rows`` (None: how many there are).
+
+    Totals of the same rows that the calling code asks for next are computed
+    in the same query (see ``ahead``).
+    """
+    known = rows.has_count() if reduced is None else rows.has_value(reduced)
+    if not known:
+        exprs, count = [] if reduced is None else [reduced], reduced is None
+        for value, func in ahead.totals(_LOOKED_FOR, _read_ahead):
+            if value._rows is not rows:
+                continue
+            if func == "len":
+                count = True
+            elif isinstance(value, CaptureSeries):
+                try:
+                    exprs.append(_reduce(rows, value._plan()[1], func))
+                except Unsupported:
+                    continue
+        if len(exprs) + count > 1:
+            try:
+                rows.aggregate(exprs, with_count=count)
+            except Exception:
+                pass  # the one asked for alone, or its own error
+    return rows.count() if reduced is None else rows.aggregate([reduced])[0]
+
+
+_LOOKED_FOR = frozenset(_REDUCTIONS)
+
+
+def _read_ahead(node: ast.expr, lookup: Callable[[str], Any]) -> Any:
+    """The captured frame or column that an expression would give.
+
+    None for whatever is not made of columns, numbers and operators. Nothing
+    here runs a query, calls the user's code or records a fallback.
+    """
+    if isinstance(node, ast.Name):
+        value = lookup(node.id)
+        return value if isinstance(value, (CaptureFrame, CaptureSeries)) else None
+    if isinstance(node, (ast.Subscript, ast.Attribute)):
+        frame = _read_ahead(node.value, lookup)
+        if isinstance(node, ast.Attribute):
+            label: object = node.attr
+            if hasattr(CaptureFrame, node.attr):
+                return None
+        else:
+            label = getattr(node.slice, "value", None)
+        if not isinstance(frame, CaptureFrame) or not _is_label(label):
+            return None
+        if frame._rows is None or label not in frame._columns:
+            return None
+        return CaptureSeries(frame._session, label, frame._rows, frame._columns[label])
+    if isinstance(node, ast.BinOp):
+        left, op, right = node.left, node.op, node.right
+    elif isinstance(node, ast.Compare) and len(node.ops) == 1:
+        left, right = node.left, node.comparators[0]
+        op = node.ops[0]  # type: ignore[assignment]
+    else:
+        return None
+    name = ahead.OPERATORS.get(type(op))
+    if name is None:
+        return None
+    sides = [_operand_ahead(side, lookup) for side in (left, right)]
+    if any(side is None for side in sides):
+        return None
+    if not isinstance(sides[0], CaptureSeries):
+        if isinstance(node, ast.Compare):
+            return None
+        name, sides = f"r{name}", sides[::-1]
+    if not isinstance(sides[0], CaptureSeries):
+        return None
+    try:
+        return _planned(CaptureSeries, f"__{name}__")(*sides)
+    except Exception:
+        return None
+
+
+def _operand_ahead(node: ast.expr, lookup: Callable[[str], Any]) -> Any:
+    number = ahead.constant(node)
+    if number is not None:
+        return number
+    if isinstance(node, ast.Name) and ahead.is_number(value := lookup(node.id)):
+        return value
+    value = _read_ahead(node, lookup)
+    return value if isinstance(value, CaptureSeries) else None
+
+
 _WINDOWED = {"sum", "mean", "min", "max", "count", "std", "var"}
 
 
@@ -1349,7 +1440,7 @@ class CaptureSeries(_Proxy):
         rows, _ = self._plan()
         if rows._count is None:
             self._session._record("run", "len", "result needed")
-        return rows.count()
+        return _total(rows, None)
 
     @property
     def shape(self) -> tuple[int]:
@@ -1635,7 +1726,7 @@ class CaptureSeries(_Proxy):
         reduced = _reduce(rows, expr, func)
         name = "quantile" if isinstance(func, float) else func
         self._session._record("run", f"Series.{name}", "result needed")
-        return _Now(lambda: rows.aggregate([reduced])[0])
+        return _Now(lambda: _total(rows, reduced))
 
     def to_frame(self, name: Any = no_default) -> Any:
         label = self.name if name is no_default else name
