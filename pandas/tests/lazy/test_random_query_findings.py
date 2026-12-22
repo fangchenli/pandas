@@ -466,3 +466,33 @@ def test_whole_column_text_aggregate_beside_rows(dtype, func):
     tm.assert_frame_equal(
         q.collect(use_physical_planner=True), q.collect(use_physical_planner=False)
     )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pd.to_datetime(["2020-01-01 00:00:00", "2020-01-01 00:00:03"]).as_unit("s"),
+        pd.to_datetime(np.random.default_rng(0).integers(0, 10**18, 1001)).as_unit(
+            "ns"
+        ),
+        pd.to_timedelta([None, 5, -7, 10**12], unit="us"),
+        pd.to_datetime([None, None]).as_unit("s"),
+        pd.to_datetime(["2020-01-01"]).as_unit("ms")[:0],
+    ],
+    ids=["seconds", "nanoseconds", "timedelta", "all_nat", "empty"],
+)
+@pytest.mark.parametrize("q", [0.1, 0.5, 0.8, 2 / 3])
+@pytest.mark.parametrize("interpolation", ["linear", "lower", "nearest", "midpoint"])
+def test_whole_frame_temporal_quantile_is_eagers(values, q, interpolation):
+    # the physical agg took NumPy's quantile of datetimes, which rounds
+    # (00:00:02 for 00:00:01) and fails on no rows; eager is exact on ticks
+    df = pd.DataFrame({"d": values})
+    expected = df["d"].quantile(q, interpolation=interpolation)
+    expr = col("d").quantile(q, interpolation=interpolation).alias("q")
+    for query in (df.lazy().agg(expr), df.lazy().select(expr)):
+        for physical in (False, True):
+            got = query.collect(use_physical_planner=physical)["q"]
+            assert got.dtype == df["d"].dtype
+            if len(got):
+                value = got.iloc[0]
+                assert (pd.isna(value) and pd.isna(expected)) or value == expected

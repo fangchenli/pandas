@@ -619,7 +619,22 @@ def numpy_quantile(
     scalar
         Quantile value.
     """
+    if arr.dtype.kind in "mM":
+        return _temporal_quantile(arr, q, interpolation)
     return np.nanquantile(arr, q, method=interpolation)  # type: ignore[call-overload]
+
+
+def _temporal_quantile(arr: np.ndarray, q: float, interpolation: str) -> np.generic:
+    """The quantile of a datetime / timedelta column by eager's own code
+    (exact on the ticks; NumPy's quantile of datetimes rounds through
+    float64); NaT, in the column's unit, when no value is there."""
+    from pandas.core.array_algos.quantile import quantile_with_mask
+
+    nat = np.array(["NaT"], dtype=arr.dtype)[0]  # (in the column's unit)
+    found = quantile_with_mask(
+        arr, np.isnat(arr), nat, np.array([q], dtype=np.float64), interpolation
+    )
+    return found[0]
 
 
 @register_kernel("product", "numpy")
