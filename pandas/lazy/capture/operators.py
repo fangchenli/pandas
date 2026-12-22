@@ -1,0 +1,189 @@
+"""The operators and totals of the stand-ins, which are all of one pattern."""
+
+from __future__ import annotations
+
+import operator
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from pandas import Series
+from pandas.api.types import is_number
+from pandas.lazy.capture.base import (
+    captured,
+    unwrap,
+)
+from pandas.lazy.capture.frame import CaptureFrame
+from pandas.lazy.capture.reductions import REDUCTIONS
+from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.series import CaptureSeries
+from pandas.lazy.capture.values import (
+    dtype_of,
+    is_scalar,
+    literal,
+    numbers_of,
+)
+from pandas.lazy.expr import lit
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
+
+    from pandas.lazy.capture.base import Proxy
+    from pandas.lazy.expr import Expr
+
+
+def _frame_operator(name: str) -> Callable[..., Any]:
+    def method(self: CaptureFrame, other: Any) -> Any:
+        rows, columns = self._plan()
+        if isinstance(other, CaptureFrame):
+            if other._rows is not rows or list(other._columns) != list(columns):
+                raise Unsupported("a frame of other rows or columns")
+            others = list(other._columns.values())
+        elif isinstance(other, (CaptureSeries, Series)):
+            values = unwrap(other)
+            if values.dtype != np.float64 or list(values.index) != list(columns):
+                raise Unsupported("a Series that has not a number for each column")
+            # the mean of no rows is not a number, which is a value here
+            others = [lit(value) for value in values.tolist()]
+            columns = numbers_of(rows, columns)
+        else:
+            dtypes = [dtype_of(rows, expr) for expr in columns.values()]
+            # int columns take any number: they give floats where eager does
+            if not all(
+                dtype.is_numeric() and is_scalar(other) and is_number(other)
+                for dtype in dtypes
+            ):
+                raise Unsupported("columns or a value that are not numbers")
+            others = [literal(other)] * len(columns)
+        out = {}
+        for (label, expr), rhs in zip(columns.items(), others, strict=True):
+            left = CaptureSeries(self._session, label, rows, expr)
+            right = CaptureSeries(self._session, label, rows, rhs)
+            out[label] = _apply(name, left, right)
+        return CaptureFrame(self._session, rows, out)
+
+    method.__name__ = name
+    return captured(method)
+
+
+def _apply(name: str, left: CaptureSeries, right: CaptureSeries) -> Expr:
+    result = getattr(CaptureSeries, name).__wrapped__(left, right)
+    return result._plan()[1]
+
+
+def _binary(name: str) -> Callable[..., Any]:
+    op = getattr(operator, name.replace("__r", "__") if name in _REFLECTED else name)
+
+    def method(self: CaptureSeries, other: Any) -> Any:
+        if isinstance(other, Series):
+            other = CaptureSeries(self._session, other.name, eager=other)
+        if isinstance(other, CaptureSeries) and other._plan()[0] is not self._plan()[0]:
+            self, other = self._beside(other)
+        rhs, label = self._operand(other)
+        lhs = self._plan()[1]
+        if name in _LOGICAL and not (
+            self._dtype().is_boolean() and dtype_of(self._plan()[0], rhs).is_boolean()
+        ):
+            raise Unsupported("a logical operator on values that are not boolean")
+        expr = op(rhs, lhs) if name in _REFLECTED else op(lhs, rhs)
+        return self._with(expr, label)
+
+    method.__name__ = name
+    return captured(method)
+
+
+_REFLECTED = {
+    f"__r{name}__"
+    for name in ("add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "and", "or")
+}
+
+
+_LOGICAL = {"__and__", "__or__", "__rand__", "__ror__"}
+
+
+_ARITHMETIC = (
+    *("__add__", "__sub__", "__mul__", "__truediv__", "__floordiv__"),
+    *("__mod__", "__pow__"),
+)
+
+
+_COMPARISONS = ("__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__")
+
+
+for _name in [
+    *_ARITHMETIC,
+    *_COMPARISONS,
+    *("__and__", "__or__"),
+    *sorted(_REFLECTED),
+]:
+    setattr(CaptureSeries, _name, _binary(_name))
+
+
+CaptureSeries.__hash__ = None  # type: ignore[assignment]
+
+
+for _name in [*_ARITHMETIC, *_COMPARISONS, *_LOGICAL, *_REFLECTED]:
+    setattr(CaptureFrame, _name, _frame_operator(_name))
+
+
+CaptureFrame.__hash__ = None  # type: ignore[assignment]
+
+
+def _unplanned(name: str) -> Callable[..., Any]:
+    def method(self: Proxy, *args: Any, **kwargs: Any) -> Any:
+        return self._fallback(name, "not captured", args, kwargs)
+
+    method.__name__ = name
+    return method
+
+
+def _in_place(name: str) -> Callable[..., Any]:
+    """``a += b`` changes the object, which other names may stand for too."""
+
+    def method(self: Any, other: Any) -> Any:
+        out = getattr(self, name.replace("__i", "__"))(other)
+        if type(out) is not type(self):
+            return out
+        self._rows, self._eager = out._rows, out._eager
+        if isinstance(self, CaptureFrame):
+            self._columns = out._columns
+        else:
+            self._expr = out._expr
+        return self
+
+    method.__name__ = name
+    return method
+
+
+for _cls in (CaptureFrame, CaptureSeries):
+    for _name in (
+        *("__xor__", "__rxor__", "__divmod__", "__rdivmod__", "__matmul__"),
+        *("__rmatmul__", "__pos__", "__round__", "__delitem__"),
+    ):
+        if _name not in vars(_cls):
+            setattr(_cls, _name, _unplanned(_name))
+    for _name in (*_ARITHMETIC, "__and__", "__or__", "__xor__"):
+        _name = _name.replace("__", "__i", 1)
+        setattr(_cls, _name, _in_place(_name))
+
+
+def _reduction(name: str) -> Callable[..., Any]:
+    def method(self: CaptureSeries) -> Any:
+        return self._value(name)
+
+    method.__name__ = name
+    return captured(method)
+
+
+def _frame_total(name: str) -> Callable[..., Any]:
+    def method(self: CaptureFrame, *, axis: Any = 0, numeric_only: bool = False) -> Any:
+        return self._total(name, axis, numeric_only)
+
+    method.__name__ = name
+    return captured(method)
+
+
+for _name in REDUCTIONS:
+    setattr(CaptureSeries, _name, _reduction(_name))
+    setattr(CaptureFrame, _name, _frame_total(_name))

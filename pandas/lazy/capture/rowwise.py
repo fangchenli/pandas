@@ -44,7 +44,6 @@ from pandas import (
     Timedelta,
     Timestamp,
 )
-
 from pandas.lazy.capture.rows import (
     Unsupported,
     _key,

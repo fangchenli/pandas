@@ -43,6 +43,8 @@ import weakref
 
 import numpy as np
 
+from pandas.core.dtypes.common import is_integer_dtype
+
 from pandas import (
     CategoricalDtype,
     DataFrame,
@@ -54,7 +56,12 @@ from pandas import (
     isna,
     option_context,
 )
-
+from pandas.core.arrays import (
+    ArrowExtensionArray,
+    BaseMaskedArray,
+    DatetimeArray,
+    TimedeltaArray,
+)
 from pandas.lazy.backends.convert import LazyFallbackWarning
 from pandas.lazy.capture.reads import (
     reads,
@@ -62,25 +69,15 @@ from pandas.lazy.capture.reads import (
 )
 from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.run import keep_on
-from pandas.lazy.expr_props import (
-    ROW_WISE_FUNCTIONS,
-    child_nodes,
-    is_row_wise,
-)
-
-from pandas.core.dtypes.common import is_integer_dtype
-
-from pandas.core.arrays import (
-    ArrowExtensionArray,
-    BaseMaskedArray,
-    DatetimeArray,
-    TimedeltaArray,
-)
-
 from pandas.lazy.expr import (
     Expr,
     col,
     lit,
+)
+from pandas.lazy.expr_props import (
+    ROW_WISE_FUNCTIONS,
+    child_nodes,
+    is_row_wise,
 )
 from pandas.lazy.ir import (
     Alias,

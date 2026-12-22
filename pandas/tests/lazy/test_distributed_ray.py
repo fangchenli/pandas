@@ -26,7 +26,7 @@ from pandas.lazy.distributed import (
     plan_distributed,
 )
 from pandas.lazy.capture import Capture
-from pandas.lazy.capture.proxies import unwrap
+from pandas.lazy.capture.base import unwrap
 from pandas.lazy.distributed.kept import (
     Kept,
     KeptSource,

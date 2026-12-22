@@ -9,6 +9,9 @@ from typing import (
 
 import numpy as np
 
+from pandas.core.dtypes.cast import find_common_type
+from pandas.core.dtypes.dtypes import BaseMaskedDtype
+
 from pandas import (
     ArrowDtype,
     DataFrame,
@@ -16,17 +19,11 @@ from pandas import (
     StringDtype,
 )
 from pandas.api.types import pandas_dtype
-from pandas.core.dtypes.cast import find_common_type
-from pandas.core.dtypes.dtypes import BaseMaskedDtype
-
-from pandas.lazy.capture.proxies import (
+from pandas.lazy.capture.base import (
     Naming,
-    CaptureFrame,
-    CaptureSeries,
-    _dtype,
-    _is_label,
     wrap,
 )
+from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.rows import (
     RANGE,
     RowIndex,
@@ -34,6 +31,11 @@ from pandas.lazy.capture.rows import (
     Unsupported,
     as_output,
     stored_names,
+)
+from pandas.lazy.capture.series import CaptureSeries
+from pandas.lazy.capture.values import (
+    dtype_of,
+    is_label,
 )
 from pandas.lazy.expr import (
     col,
@@ -116,7 +118,7 @@ def _side_by_side(session: Capture, items: list[Any]) -> CaptureFrame:
     frames = []
     for item in items:
         if isinstance(item, CaptureSeries):
-            if not _is_label(item.name):
+            if not is_label(item.name):
                 raise Unsupported("a column without a name")
             item = item.to_frame()
         frames.append(item)
@@ -158,7 +160,7 @@ def _above_each_other(
     types = {}
     for label in labels:
         found = [
-            _dtype(rows, columns[label]).to_pandas_dtype()
+            dtype_of(rows, columns[label]).to_pandas_dtype()
             for rows, columns in plans
             if label in columns
         ]
@@ -176,7 +178,7 @@ def _above_each_other(
                 expr = lit(None).cast(types[label])
             else:
                 expr = columns[label]
-                if _dtype(rows, expr).to_pandas_dtype() != types[label]:
+                if dtype_of(rows, expr).to_pandas_dtype() != types[label]:
                     expr = expr.cast(types[label])
             part.append(as_output(expr, stored[label]))
         exprs.append(part)

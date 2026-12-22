@@ -12,7 +12,7 @@ pa = pytest.importorskip("pyarrow")
 
 from pandas.lazy import cost
 from pandas.lazy.capture import Capture
-from pandas.lazy.capture.proxies import unwrap
+from pandas.lazy.capture.base import unwrap
 from pandas.lazy.distributed import LocalWorkers
 from pandas.lazy.distributed.simulate import (
     simulate,

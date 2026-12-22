@@ -9,16 +9,25 @@ from dataclasses import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    cast,
 )
 
 import numpy as np
 
 from pandas import CategoricalDtype
-
+from pandas.lazy.capture import kinds
+from pandas.lazy.capture.base import (
+    call_eager,
+    wrap,
+)
 from pandas.lazy.capture.rows import (
     RowIndex,
     Rows,
     Unsupported,
+)
+from pandas.lazy.capture.values import (
+    dtype_of,
+    may_miss,
 )
 from pandas.lazy.expr import (
     Expr,
@@ -32,11 +41,9 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from pandas.lazy.capture.proxies import (
-        CaptureFrame,
-        CaptureGroupBy,
-        CaptureSeries,
-    )
+    from pandas.lazy.capture.frame import CaptureFrame
+    from pandas.lazy.capture.groupby import CaptureGroupBy
+    from pandas.lazy.capture.series import CaptureSeries
     from pandas.lazy.capture.session import Capture
 
 ROLLED = frozenset({"sum", "mean", "min", "max", "std", "var", "median", "count"})
@@ -72,9 +79,7 @@ class Window:
         ddof: int = 1,
     ) -> Expr:
         """``func`` of the window that ends at each row."""
-        from pandas.lazy.capture.proxies import _dtype
-
-        dtype = _dtype(rows, expr)
+        dtype = dtype_of(rows, expr)
         if not (dtype.is_numeric() or dtype.is_boolean()):
             raise Unsupported("windows of a column that is not numbers")
         if dtype.to_pandas_dtype() != np.dtype("float64"):
@@ -108,9 +113,7 @@ class CaptureRolling:
 
     @property
     def _grouped(self) -> CaptureGroupBy | None:
-        from pandas.lazy.capture.proxies import CaptureGroupBy
-
-        return self.source if isinstance(self.source, CaptureGroupBy) else None
+        return self.source if isinstance(self.source, kinds.groupby) else None
 
     @property
     def _session(self) -> Capture:
@@ -118,13 +121,11 @@ class CaptureRolling:
 
     def _columns(self) -> tuple[Rows, dict[Hashable, Expr], bool]:
         """The rows, the values, and whether they are one column."""
-        from pandas.lazy.capture.proxies import CaptureSeries
-
         source = self.source
-        if isinstance(source, CaptureSeries):
+        if isinstance(source, kinds.series):
             rows, expr = source._plan()
             return rows, {source.name: expr}, True
-        rows, columns = source._plan()
+        rows, columns = cast("CaptureFrame | CaptureGroupBy", source)._plan()
         grouped = self._grouped
         if grouped is None:
             names, one = [*columns], False
@@ -138,10 +139,8 @@ class CaptureRolling:
         return rows, {name: columns[name] for name in names}, one
 
     def __getitem__(self, key: Any) -> Any:
-        from pandas.lazy.capture.proxies import CaptureSeries
-
         source = self.source
-        taken = self.selection is not None or isinstance(source, CaptureSeries)
+        taken = self.selection is not None or isinstance(source, kinds.series)
         if taken or (self._grouped is not None and self._grouped._selection):
             raise IndexError("Column(s) already selected")
         for name in key if isinstance(key, list) else [key]:
@@ -150,8 +149,6 @@ class CaptureRolling:
         return replace(self, selection=key)
 
     def _fallback(self, name: str, why: str, args: Any, kwargs: Any) -> Any:
-        from pandas.lazy.capture.proxies import call_eager
-
         self._session._record("fallback", f"Rolling.{name}", why)
         with self._session._lines:
             grouped = self._grouped
@@ -189,20 +186,15 @@ class CaptureRolling:
         return _in_groups(grouped, self.window, columns, funcs, labels, ddof)
 
     def _reduce(self, func: str, args: Any, kwargs: Any) -> Any:
-        from pandas.lazy.capture.proxies import (
-            CaptureFrame,
-            CaptureSeries,
-        )
-
         def plan() -> Any:
             ddof = ddof_of(func, args, kwargs)
             rows, columns, one = self._columns()
             home = rows
             out, values = self._rolled({name: (name, func) for name in columns}, ddof)
             if not one:
-                return CaptureFrame(self._session, out, values)
+                return kinds.frame(self._session, out, values)
             ((name, value),) = values.items()
-            series = CaptureSeries(self._session, name, out, value)
+            series = kinds.series(self._session, name, out, value)
             grouped = self._grouped
             if grouped is not None:
                 ((_, expr),) = columns.items()
@@ -216,8 +208,6 @@ class CaptureRolling:
         return self._try(func, args, kwargs, plan)
 
     def agg(self, func: Any = None, *args: Any, **kwargs: Any) -> Any:
-        from pandas.lazy.capture.proxies import CaptureFrame
-
         if isinstance(func, str) and not args and not kwargs:
             return getattr(self, func)()
 
@@ -236,7 +226,7 @@ class CaptureRolling:
             if not all(isinstance(f, str) and f in ROLLED for _, f in funcs.values()):
                 raise Unsupported("a function that has no plan")
             out, values = self._rolled(funcs, 1)
-            return CaptureFrame(self._session, out, values)
+            return kinds.frame(self._session, out, values)
 
         return self._try("agg", () if func is None else (func, *args), kwargs, plan)
 
@@ -257,8 +247,6 @@ class CaptureRolling:
         )
 
     def __iter__(self) -> Iterator[Any]:
-        from pandas.lazy.capture.proxies import wrap
-
         for part in self._fallback("__iter__", "not captured", (), {}):
             yield wrap(self._session, part)
 
@@ -272,17 +260,12 @@ def _in_groups(
     ddof: int,
 ) -> tuple[Rows, dict[Hashable, Expr]]:
     """The windows, group after group, under the key and the label of the row."""
-    from pandas.lazy.capture.proxies import (
-        _dtype,
-        _may_miss,
-    )
-
     rows, _ = grouped._plan()
     keys = [*grouped._keys.values()]
     if not (grouped._as_index and grouped._sort) or grouped._planned is not None:
         raise Unsupported("keys that are not columns, or options of the group-by")
     if any(
-        isinstance(_dtype(rows, key).to_pandas_dtype(), CategoricalDtype)
+        isinstance(dtype_of(rows, key).to_pandas_dtype(), CategoricalDtype)
         for key in keys
     ):
         raise Unsupported("a categorical")
@@ -297,7 +280,7 @@ def _in_groups(
     index = RowIndex.of([*grouped._keys, *before.names], rows.plain.columns)
     read |= dict(zip(index.columns[: len(keys)], keys, strict=True))
     order = [rows.as_column(f"key{i}", key)._ir.name for i, key in enumerate(keys)]  # type: ignore[attr-defined]
-    dropped = [key.is_not_null() for key in keys if _may_miss(_dtype(rows, key))]
+    dropped = [key.is_not_null() for key in keys if may_miss(dtype_of(rows, key))]
     if grouped._dropna and dropped:
         # after the windows, which keep the rows of missing keys apart
         for i, (name, expr) in enumerate(read.items()):

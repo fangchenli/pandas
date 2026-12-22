@@ -29,7 +29,6 @@ from pandas import (
     DataFrame,
     Series,
 )
-
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.windows import (
     ROLLED,
@@ -45,7 +44,7 @@ if TYPE_CHECKING:
         Mapping,
     )
 
-    from pandas.lazy.capture.proxies import CaptureSeries
+    from pandas.lazy.capture.series import CaptureSeries
     from pandas.lazy.expr import Expr
 
 # methods of a group's column that give one value

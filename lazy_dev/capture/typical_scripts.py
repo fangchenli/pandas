@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import Capture
-from pandas.lazy.capture.proxies import unwrap
+from pandas.lazy.capture.base import unwrap
 
 # --- data ---
 

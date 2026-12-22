@@ -1,0 +1,408 @@
+"""What captured code may hold: labels, plain values and column types."""
+
+from __future__ import annotations
+
+import datetime
+from typing import (
+    TYPE_CHECKING,
+    cast,
+)
+
+import numpy as np
+import pyarrow as pa
+
+from pandas._libs.lib import no_default
+
+from pandas.core.dtypes.dtypes import BaseMaskedDtype
+
+from pandas import (
+    NA,
+    ArrowDtype,
+    CategoricalDtype,
+    DataFrame,
+    DatetimeTZDtype,
+    Int64Dtype,
+    Series,
+    StringDtype,
+    Timedelta,
+    Timestamp,
+    isna,
+)
+from pandas.api.types import (
+    is_number,
+    pandas_dtype,
+)
+from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.expr import (
+    col,
+    lit,
+    when,
+)
+from pandas.lazy.types import Schema
+
+if TYPE_CHECKING:
+    from collections.abc import Hashable
+    from typing import Any
+
+    from pandas import Index
+    from pandas.lazy.capture.rows import Rows
+    from pandas.lazy.expr import Expr
+    from pandas.lazy.frame import LazyDataFrame
+    from pandas.lazy.types import LazyDtype
+
+
+_SCALARS = (
+    bool,
+    int,
+    float,
+    str,
+    np.generic,
+    datetime.datetime,
+    datetime.timedelta,
+)
+
+
+class MissingColumn(KeyError):
+    """A column that does not exist, raised on the line that names it."""
+
+
+def is_scalar(value: object) -> bool:
+    return isinstance(value, _SCALARS) and not isna(value)
+
+
+def literal(value: object) -> Expr:
+    if not is_scalar(value):
+        raise Unsupported(f"value of type {type(value).__name__}")
+    return lit(value)
+
+
+def count_dtype(dtype: Any) -> Any:
+    """How eager stores a count of rows of a column of type ``dtype``."""
+    if isinstance(dtype, ArrowDtype):
+        return ArrowDtype(pa.int64())
+    if isinstance(dtype, BaseMaskedDtype) or (
+        isinstance(dtype, StringDtype) and dtype.na_value is NA
+    ):
+        return Int64Dtype()
+    return np.dtype("int64")
+
+
+def share_dtype(count: Any) -> Any:
+    """How a share of the rows is stored where a count is stored as ``count``."""
+    if isinstance(count, ArrowDtype):
+        return ArrowDtype(pa.float64())
+    return pandas_dtype("float64" if isinstance(count, np.dtype) else "Float64")
+
+
+def check_sort_kind(kind: object) -> None:
+    """Every sort is stable here, whichever algorithm eager would use."""
+    if kind not in ("quicksort", "mergesort", "heapsort", "stable"):
+        raise Unsupported("an unknown kind of sort")
+
+
+def may_miss(dtype: LazyDtype) -> bool:
+    """Whether a column may have missing values: a plan does not say for all."""
+    kind = getattr(dtype.numpy_dtype, "kind", "O")
+    return dtype.nullable or (kind in "mMO" and not dtype.is_string())
+
+
+def is_whole(dtype: LazyDtype) -> bool:
+    """Whether values are NumPy integers, which cannot be missing."""
+    stored = dtype.to_pandas_dtype()
+    return isinstance(stored, np.dtype) and stored.kind in "iu"
+
+
+def is_a_name(value: object) -> bool:
+    """Whether a plan's frame can keep ``value`` as the name of its columns."""
+    return value is None or is_label(value)
+
+
+def name_of(columns: Index) -> Hashable:
+    """The name of the columns; those of several levels have no plan anyway."""
+    return columns.name if columns.nlevels == 1 else None
+
+
+def check_number(dtype: LazyDtype, value: object) -> None:
+    if not dtype.is_numeric() or not (is_scalar(value) and is_number(value)):
+        raise Unsupported("something that is not a number")
+
+
+def dtype_of(rows: Rows, expr: Expr) -> LazyDtype:
+    plan = rows.reading([expr])
+    schema = Schema.from_exprs((expr.alias("value"),), plan.schema)
+    return schema["value"]
+
+
+def as_names(value: object) -> list[Hashable]:
+    """``by=`` style arguments: a label or a list of labels."""
+    items = value if isinstance(value, list) else [value]
+    if not items or not all(is_label(item) for item in items):
+        raise Unsupported("labels that are not strings or integers")
+    return cast("list[Hashable]", items)
+
+
+def level_numbers(rows: Rows, level: Any) -> list[int]:
+    """The positions of the levels of the index that ``level`` names."""
+    names: list[Hashable] = [None]
+    if rows.index.kind == "columns":
+        names = [*rows.index.names]
+    if level is None:
+        return [*range(len(names))]
+    found = set()
+    for item in level if isinstance(level, (list, tuple)) else [level]:
+        if type(item) is int and item not in names and -len(names) <= item < len(names):
+            found.add(item % len(names))
+        elif isinstance(item, str) and names.count(item) == 1:
+            found.add(names.index(item))
+        else:
+            raise Unsupported("a level that is not in the index")
+    return sorted(found)
+
+
+def is_label(value: object) -> bool:
+    return isinstance(value, (str, int, np.integer)) and not isinstance(value, bool)
+
+
+def fits(dtype: LazyDtype, value: object) -> bool:
+    """Whether a column of this type holds ``value`` as it is."""
+    if not is_scalar(value):
+        return False
+    if isinstance(value, (bool, np.bool_)):
+        return dtype.is_boolean()
+    if isinstance(value, str):
+        return dtype.is_string()
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        return False
+    kind = getattr(dtype.numpy_dtype, "kind", None)
+    if kind == "f":
+        return isinstance(value, (float, np.floating)) or abs(int(value)) < 2**53
+    return dtype.is_numeric() and (
+        isinstance(value, (int, np.integer)) and abs(int(value)) < 2**31
+    )
+
+
+def is_missing(value: object) -> bool:
+    return value is None or value is NA or (isinstance(value, float) and value != value)
+
+
+def missing_value(stored: Any) -> Expr:
+    """No value; NaN keeps the engine in its fast code for NumPy floats."""
+    return lit(np.nan) if getattr(stored, "kind", "") == "f" else lit(None)
+
+
+def may_equal(dtype: LazyDtype, value: object) -> bool:
+    """Whether a value may be in a column of numbers or text.
+
+    Raises if a plan would not compare them as eager does.
+    """
+    if fits(dtype, value):
+        return True
+    if isinstance(value, str) or (
+        dtype.is_string() and is_scalar(value) and is_number(value)
+    ):
+        return False
+    raise Unsupported("a value of another type than the column")
+
+
+def replacements(old: Any, new: Any) -> list[tuple[object, object]]:
+    """The arguments of ``replace`` as pairs."""
+    if type(old) is dict and new is no_default:
+        pairs = list(old.items())
+    elif new is no_default:
+        raise Unsupported("no value to put in")
+    elif isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+        pairs = list(zip(old, new, strict=True))
+    else:
+        pairs = [(item, new) for item in (old if isinstance(old, list) else [old])]
+    if not pairs or not all(
+        is_missing(item) or is_scalar(item) for pair in pairs for item in pair
+    ):
+        raise Unsupported("something other than single values")
+    if any(isinstance(item, (bool, np.bool_)) for pair in pairs for item in pair):
+        raise Unsupported("true or false, which equal 1 and 0")
+    return pairs
+
+
+def sample_frame(dtypes: dict[Hashable, LazyDtype]) -> DataFrame:
+    """Two rows of columns of these types: eager says what totals of them are."""
+    if not all(
+        dtype.is_numeric()
+        or dtype.is_boolean()
+        or (dtype.is_datetime() and len(dtypes) == 1)
+        for dtype in dtypes.values()
+    ):
+        raise Unsupported("columns that are not numbers")
+    return DataFrame(
+        {
+            label: Series([1, 0]).astype(dtype.to_pandas_dtype())
+            for label, dtype in dtypes.items()
+        }
+    )
+
+
+DESCRIBED = ["count", "mean", "std", "min", "25%", "50%", "75%", "max"]
+
+
+QUANTILES = {"25%": 0.25, "50%": 0.5, "75%": 0.75}
+
+
+_PLAIN_KINDS = "biufMmO"
+
+
+def check_stored(df: DataFrame) -> None:
+    """Refuse column types the engine is not known to read right."""
+    for dtype in df.dtypes:
+        if isinstance(dtype, np.dtype):
+            if dtype.kind not in _PLAIN_KINDS or not dtype.isnative:
+                raise Unsupported(f"a column of type {dtype.str}")
+            if dtype.kind == "f" and dtype.itemsize not in (4, 8):
+                raise Unsupported(f"a column of type {dtype}")
+        elif isinstance(dtype, CategoricalDtype) and not (
+            isinstance(dtype.categories.dtype, StringDtype)
+            or dtype.categories.dtype in (np.int64, np.float64, np.object_, np.bool_)
+        ):
+            raise Unsupported("a categorical of another type of categories")
+        elif not isinstance(
+            dtype,
+            (
+                *(StringDtype, BaseMaskedDtype, ArrowDtype),
+                *(CategoricalDtype, DatetimeTZDtype),
+            ),
+        ):
+            raise Unsupported(f"a column of type {dtype}")
+
+
+def first_and_length(key: slice, owner: Any) -> tuple[int, int | None]:
+    """The rows of a slice by position."""
+    start, stop = 0 if key.start is None else key.start, key.stop
+    if key.step not in (None, 1) or not all(
+        type(bound) is int for bound in (start, 0 if stop is None else stop)
+    ):
+        raise Unsupported("a slice of labels, or with a step")
+    if start < 0 or (stop is not None and stop < 0):
+        start, stop, _ = key.indices(len(owner))
+    return start, None if stop is None else max(stop - start, 0)
+
+
+def labels_of(value: Any) -> list[Hashable]:
+    """The labels that an argument of ``pivot_table`` names."""
+    if value is None:
+        return []
+    labels = value if type(value) is list else [value]
+    if not all(is_label(label) for label in labels):
+        raise Unsupported("something that is not a label")
+    return labels
+
+
+def numbers_of(rows: Rows, columns: dict[Hashable, Expr]) -> dict[Hashable, Expr]:
+    """``columns`` as numbers, with true and false as 1 and 0."""
+    out = {}
+    for label, expr in columns.items():
+        dtype = dtype_of(rows, expr)
+        if dtype.to_pandas_dtype() == np.bool_:
+            expr = expr.cast(np.dtype("float64"))
+        elif not dtype.is_numeric():
+            raise Unsupported("a column that is not numbers")
+        out[label] = expr
+    return out
+
+
+def correlations(values: np.ndarray) -> np.ndarray:
+    """What eager gives for columns without a missing value."""
+    if len(values) == 0:
+        raise Unsupported("no rows")
+    with np.errstate(all="ignore"):
+        # a column of one value has no correlation, whatever its mean rounds to
+        one_value = values.max(axis=0) == values.min(axis=0)
+        around = values - values.mean(axis=0)
+        products = around.T @ around
+        size = np.sqrt(np.diag(products))
+        spread = size / np.sqrt(len(values))
+        exact = spread > 1e-6 * np.abs(values).max(axis=0)
+        size[one_value] = np.nan
+        out = products / size / size[:, None]
+    # missing or infinite values, squares too small or large for a float, or
+    # values so close that the rounded mean matters
+    exact &= size > 1e-100
+    if not (np.isfinite(products).all() and exact[~one_value].all()):
+        raise Unsupported("values that are missing, or very small, large or close")
+    return np.clip(out, -1.0, 1.0)
+
+
+def as_list(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, list) else [value]
+
+
+def masked_dtype(dtype: np.dtype) -> Any:
+    """The type with a mask that holds the same integers or booleans."""
+    return pandas_dtype(
+        "boolean"
+        if dtype.kind == "b"
+        else str(dtype).replace("i", "I", 1)
+        if dtype.kind == "i"
+        else str(dtype).replace("ui", "UI", 1)
+    )
+
+
+def split_missing(rows: Rows, keys: dict[str, Expr]) -> dict[str, Expr]:
+    """``keys`` with those that may be missing as a flag and a filled value."""
+    out: dict[str, Expr] = {}
+    for name, expr in keys.items():
+        lazy = dtype_of(rows, expr)
+        dtype = lazy.to_pandas_dtype()
+        if not may_miss(lazy):
+            out[name] = expr
+            continue
+        kind = getattr(dtype, "kind", "O")
+        filler: Any
+        if lazy.is_string() and dtype != object:
+            filler = ""
+        elif kind == "M":
+            filler = Timestamp(0, tz=getattr(dtype, "tz", None))
+        elif kind == "m":
+            filler = Timedelta(0)
+        elif kind == "b":
+            filler = False
+        elif kind in "iu" or (kind == "f" and not isinstance(dtype, ArrowDtype)):
+            filler = 0
+        else:
+            # Arrow's floats have both NaN and missing values
+            raise Unsupported("dropna=False with keys that may be missing")
+        out[f"{_MISSING}{name}"] = expr.is_null()
+        out[name] = expr.fill_null(filler)
+    return out
+
+
+def join_missing(
+    ldf: LazyDataFrame, keys: dict[str, Expr], rows: Rows, stored: dict[str, Expr]
+) -> LazyDataFrame:
+    """Undo ``_split_missing`` on the columns of a result."""
+    out = []
+    for name in ldf.columns:
+        if name.startswith(_MISSING):
+            continue
+        expr = col(name)
+        if f"{_MISSING}{name}" in keys:
+            dtype = dtype_of(rows, stored[name]).to_pandas_dtype()
+            missing = np.nan if getattr(dtype, "kind", "O") == "f" else None
+            if not isinstance(dtype, np.dtype):
+                missing = None
+            chosen = when(col(f"{_MISSING}{name}")).then(lit(missing)).otherwise(expr)
+            expr = chosen.cast(dtype).alias(name)
+        out.append(expr)
+    return ldf.select(*out)
+
+
+# a flag for a missing key has the name of the key after this
+_MISSING = "no "
+
+
+FLOAT64 = np.dtype("float64")
+
+
+# entries of a dict given to ``Series.map`` that become one expression
+MAX_MAPPED = 32
+
+
+# values given to ``Series.isin`` that are compared, not joined
+MAX_LISTED = 32

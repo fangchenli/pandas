@@ -24,7 +24,7 @@ from pandas.lazy.capture import (
     Capture,
     capture,
 )
-from pandas.lazy.capture.proxies import unwrap
+from pandas.lazy.capture.base import unwrap
 from pandas.lazy.capture.rows import _slot
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.plan import Join
@@ -2679,7 +2679,7 @@ def test_totals_run_as_one_query(monkeypatch, frames, func, filtered):
     assert len(queries) == 1
     assert session.fallbacks == []
     for a, b in zip(got, expected, strict=True):
-        assert type(a).__module__ != "pandas.lazy.capture.proxies"
+        assert not type(a).__module__.startswith("pandas.lazy.capture")
         if pd.isna(b):
             assert pd.isna(a)
         else:
