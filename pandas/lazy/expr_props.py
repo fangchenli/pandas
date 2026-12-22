@@ -277,11 +277,16 @@ def _with_kwarg_nodes(value: object, visit: Callable[[IRNode], IRNode]) -> objec
     return value
 
 
+def split_operands(ir: IRNode, function: str) -> list[IRNode]:
+    """The operands of a tree of ``function`` calls (``and_``, ``or_``)."""
+    if isinstance(ir, Call) and ir.function == function and not ir.kwargs:
+        return [c for a in ir.args for c in split_operands(a, function)]
+    return [ir]
+
+
 def split_conjuncts(ir: IRNode) -> list[IRNode]:
     """The conditions that ``ir`` joins with ``&``."""
-    if isinstance(ir, Call) and ir.function == "and_" and not ir.kwargs:
-        return [c for a in ir.args for c in split_conjuncts(a)]
-    return [ir]
+    return split_operands(ir, "and_")
 
 
 def is_row_wise(ir: IRNode) -> bool:

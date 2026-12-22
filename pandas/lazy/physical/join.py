@@ -2083,7 +2083,7 @@ class PhysicalJoinChain(PhysicalPlan):
 
     def _run_morsels(
         self, base_arrays: list[ArrayDict], restore: bool
-    ) -> tuple[Any, bool, Any] | None:
+    ) -> tuple[CompositeJoin, bool, tuple[object, ...] | None] | None:
         """The chain run as morsel pipelines (``jointree.run_chain``)."""
         names = None
         if self.outputs is not None:

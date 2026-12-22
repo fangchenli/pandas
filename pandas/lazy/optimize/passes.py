@@ -28,7 +28,11 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.expr import Expr
-from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.expr_props import (
+    is_row_wise,
+    split_conjuncts,
+    split_operands,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -486,16 +490,6 @@ class PredicatePushdown(PlanVisitor):
         # Try to push the filter down
         return self._push_filter(new_input, plan.predicate)
 
-    @staticmethod
-    def _flatten_ir(ir: IRNode, function: str) -> list[IRNode]:
-        """Flatten a binary and_/or_ tree into its operand list."""
-        if isinstance(ir, Call) and ir.function == function:
-            out = []
-            for arg in ir.args:
-                out.extend(PredicatePushdown._flatten_ir(arg, function))
-            return out
-        return [ir]
-
     def _derive_or_predicate(
         self, predicate: Expr, side_columns: dict[str, str]
     ) -> Expr | None:
@@ -509,7 +503,7 @@ class PredicatePushdown(PlanVisitor):
         predicate would not be implied). Column names are mapped back to the
         side's input names via ``side_columns`` (output -> input).
         """
-        disjuncts = self._flatten_ir(predicate._ir, "or_")
+        disjuncts = split_operands(predicate._ir, "or_")
         if len(disjuncts) < 2:
             return None
         available = set(side_columns)
@@ -517,7 +511,7 @@ class PredicatePushdown(PlanVisitor):
         for d in disjuncts:
             side_only = [
                 c
-                for c in self._flatten_ir(d, "and_")
+                for c in split_conjuncts(d)
                 if get_referenced_columns(Expr(c)) <= available
             ]
             if not side_only:
@@ -707,7 +701,7 @@ class PredicatePushdown(PlanVisitor):
         changes which rows match, which outer joins observe via
         null-extension.
         """
-        conjuncts = self._flatten_ir(predicate._ir, "and_")
+        conjuncts = split_conjuncts(predicate._ir)
         left_avail = set(join_mapping.left_columns)
         right_avail = set(join_mapping.right_columns)
         new_left = input_plan.left

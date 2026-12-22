@@ -37,6 +37,11 @@ if TYPE_CHECKING:
     )
 
 
+# the key of the run lengths among the per-run results ("size" is no
+# reduction's name)
+_RUN_SIZES = ("", "size")
+
+
 def _sorted_key_columns(
     input_arrays: SelectedArrays | ArrayDict,
     agg_specs: list[AggSpec],
@@ -157,27 +162,29 @@ def _merge_run_reductions(
 def _sorted_key_outputs(
     input_arrays: SelectedArrays | ArrayDict,
     agg_specs: list[AggSpec],
-    merged: dict[Any, Any],
+    merged: dict[tuple[str, str], np.ndarray],
     reduce_cols: set[tuple[str, str]],
 ) -> ArrayDict:
     """The output column of every aggregate, from the merged per-run
     results."""
-    sizes = merged.get("__size__")  # only made for count / mean
+    sizes = merged.get(_RUN_SIZES)  # only made for count / mean
     out: ArrayDict = {}
     for out_name, in_col, func in agg_specs:
+        arr: np.ndarray
         if func in _CODED_DISTINCT_AGGS:
             arr = merged[(in_col, "nunique")].astype(np.int64, copy=False)
         elif func == "count":
-            arr = (
-                merged[(in_col, "count_valid")]
-                if (in_col, "count_valid") in reduce_cols
-                else sizes
-            )
+            if (in_col, "count_valid") in reduce_cols:
+                arr = merged[(in_col, "count_valid")]
+            else:
+                assert sizes is not None
+                arr = sizes
         elif func == "sum":
             arr = _sum_in_eager_dtype(
                 merged[(in_col, "sum")], input_arrays[in_col].dtype
             )
         elif func == "mean":
+            assert sizes is not None
             arr = merged[(in_col, "sum")] / sizes
         else:
             arr = merged[(in_col, func)]
@@ -299,7 +306,7 @@ class _SortedPieces:
         at: int,
         end: int,
         reps: np.ndarray,
-        merged: dict[Any, np.ndarray],
+        merged: dict[tuple[str, str], np.ndarray],
     ) -> dict[tuple[str, str], np.ndarray] | None:
         """Write piece ``j``'s group rows, sizes and distinct counts into
         ``[at, end)`` of the outputs; return its other reductions (None
@@ -315,8 +322,8 @@ class _SortedPieces:
             np.add(starts, lo, out=reps[at:end])
         else:
             np.take(rows[lo:hi], starts, out=reps[at:end], mode="clip")
-        if "__size__" in merged and end > at:
-            sizes = merged["__size__"][at:end]
+        if _RUN_SIZES in merged and end > at:
+            sizes = merged[_RUN_SIZES][at:end]
             np.subtract(starts[1:], starts[:-1], out=sizes[:-1])
             sizes[-1] = hi - lo - starts[-1]
         starts64 = starts.astype(np.int64, copy=False)
@@ -419,11 +426,11 @@ def _sorted_key_aggs(
     )
     total = int(offsets[-1])
     reps = np.empty(total, dtype=np.int64 if rows is None else rows.dtype)
-    merged: dict[Any, np.ndarray] = {
+    merged: dict[tuple[str, str], np.ndarray] = {
         (c, "nunique"): np.empty(total, dtype=np.int64) for c in spans
     }
     if any(func in ("count", "mean") for _, _, func in agg_specs):
-        merged["__size__"] = np.empty(total, dtype=np.int64)
+        merged[_RUN_SIZES] = np.empty(total, dtype=np.int64)
 
     def piece(j: int) -> dict[tuple[str, str], np.ndarray] | None:
         at, end = int(offsets[j]), int(offsets[j + 1])
