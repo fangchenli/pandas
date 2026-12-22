@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P25) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P27) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
