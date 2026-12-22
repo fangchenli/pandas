@@ -295,10 +295,132 @@ def word_counts(pd, t):
     return text.where(text.isin(common), "other").value_counts(normalize=True)
 
 
+# --- other ways to write it ---
+
+
+def by_category(pd, t):
+    df = t["people"].copy()
+    df["job"] = df["job"].astype("category")
+    df["band"] = pd.cut(
+        df["age"], [0, 30, 45, 60, 120], labels=["young", "mid", "senior", "old"]
+    )
+    out = df.groupby(["job", "band"], observed=True)["income"].agg(["mean", "size"])
+    return out.reset_index().sort_values(["job", "band"])
+
+
+def row_by_row(pd, t):
+    df = t["people"].head(20_000).copy()
+    df["score"] = df.apply(
+        lambda row: row["income"] * 2 if row["children"] > 2 else row["income"], axis=1
+    )
+    return df.groupby("job")["score"].sum()
+
+
+def segments(pd, t):
+    df = t["people"].copy()
+    df["segment"] = np.select(
+        [df["income"] > 60_000, df["income"] > 20_000], ["high", "middle"], "low"
+    )
+    df["log"] = np.log(df["income"])
+    df["quarter"] = pd.qcut(df["income"], 4, labels=False)
+    out = df.groupby(["segment", "quarter"])["log"].mean()
+    return out.round(3).reset_index()
+
+
+def split_names(pd, t):
+    df = t["orders"][["City", "ordered", "status"]].copy()
+    parts = df["ordered"].str.split("-", expand=True)
+    df["year"] = parts[0].astype(int)
+    df["day"] = df["ordered"].str.extract(r"-(\d\d)T")[0]
+    df["key"] = df["status"].str.cat(df["day"], sep="/")
+    return df.groupby(["year", "key"]).size().nlargest(20)
+
+
+def rfm(pd, t):
+    df = t["orders"].dropna(subset=["quantity"])
+    df["ordered"] = pd.to_datetime(df["ordered"])
+    now = df["ordered"].max()
+    out = df.groupby("customer_id").agg(
+        recency=("ordered", lambda s: (now - s.max()).days),
+        frequency=("order_id", "nunique"),
+        volume=("quantity", "sum"),
+    )
+    for name in ("recency", "frequency", "volume"):
+        out[name] = out[name].rank(pct=True)
+    out["score"] = out.mean(axis=1)
+    return out.sort_values("score", ascending=False).head(50)
+
+
+def best_rows(pd, t):
+    df = t["people"]
+    best = df.loc[df.groupby(["job", "city"])["income"].idxmax()]
+    rest = df.drop(best.index)
+    above = rest[rest["income"] > rest.groupby("job")["income"].transform("median")]
+    return best[["job", "city", "income"]], above.groupby("city")["age"].mean()
+
+
+def long_form(pd, t):
+    df = t["sensors"][["time", "sensor", "temp", "load"]]
+    long = df.melt(id_vars=["time", "sensor"], var_name="kind", value_name="value")
+    long = long.dropna()
+    out = long.groupby(["sensor", "kind"])["value"].describe()
+    return out[["count", "mean", "max"]].stack()
+
+
+def cross(pd, t):
+    df = t["people"]
+    counts = pd.crosstab(df["job"], df["city"])
+    return counts.div(counts.sum(axis=1), axis=0).round(3)
+
+
+def nearest(pd, t):
+    left = t["clicks"].sort_values("time")
+    right = t["sensors"][t["sensors"]["sensor"] == "s0"][["time", "temp"]]
+    out = pd.merge_asof(left, right, on="time", direction="backward")
+    return out.groupby("page")["temp"].mean()
+
+
+def gaps(pd, t):
+    df = t["sensors"].copy()
+    df["temp"] = df.groupby("sensor")["temp"].transform(lambda s: s.interpolate())
+    df = df.set_index("time")
+    day = df.groupby("sensor")["temp"].rolling("2h").mean()
+    return day.groupby("sensor").max()
+
+
+def last_state(pd, t):
+    df = t["clicks"]
+    last = df.sort_values("time").groupby("user").tail(1)
+    first = df.sort_values("time").groupby("user").nth(0)
+    both = last.merge(first, on="user", suffixes=("_last", "_first"))
+    both["same"] = both["page_last"] == both["page_first"]
+    return both["same"].mean(), both.groupby("page_last")["same"].mean()
+
+
+def zscore(pd, t):
+    df = t["sensors"].copy()
+    grouped = df.groupby("sensor")["temp"]
+    df["z"] = (df["temp"] - grouped.transform("mean")) / grouped.transform("std")
+    df["odd"] = df["z"].abs() > 3
+    df["time"] = df["time"].dt.floor("h")
+    out = df.groupby(["sensor", "time"])["odd"].any().groupby("sensor").sum()
+    return out.reset_index(name="hours")
+
+
+def codes(pd, t):
+    df = t["orders"][["status", "product_id", "quantity"]].copy()
+    df["status"] = df["status"].map({"paid": 1, "open": 0, "void": -1})
+    df["quantity"] = df["quantity"].fillna(0).astype("int32")
+    df = df[df["product_id"].isin(range(0, 500, 7)) & (df["status"] >= 0)]
+    return df.groupby("product_id", as_index=False).sum().nlargest(10, "quantity")
+
+
 SCRIPTS = [
     *(clean_orders, monthly_sales, sales_pivot, quality_report, outliers, customers),
     *(hourly, daily_total, by_grouper, smooth, by_hour, year_over_year, sessions),
     *(features, target_encoding, lags, funnel, top_products, word_counts),
+    *(by_category, row_by_row, segments, split_names, rfm, best_rows, long_form),
+    *(cross, nearest, gaps, last_state, zscore, codes),
 ]
 
 
@@ -344,6 +466,12 @@ def line_times(func, *args):
 
 
 def compare(got, expected):
+    if isinstance(expected, tuple):
+        each = [compare(one, other) for one, other in zip(got, expected, strict=True)]
+        return next((found for found in each if found != "same"), "same")
+    if not isinstance(expected, (pd.DataFrame, pd.Series)):
+        close = got == expected or abs(got - expected) <= 1e-9 * abs(expected)
+        return "same" if close else f"WRONG {got} {expected}"
     try:
         if isinstance(expected, pd.DataFrame):
             tm.assert_frame_equal(got, expected, check_freq=False)
