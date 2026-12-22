@@ -760,6 +760,8 @@ def test_a_group_for_every_category(name, kind, ordered):
     check = tm.assert_series_equal
     if isinstance(expected, pd.DataFrame):
         check = tm.assert_frame_equal
+    if name == "infinite":  # eager makes the NaN of inf - inf a missing value
+        got, expected = got.astype("float64"), expected.astype("float64")
     # lazy's types: the nullable ones of masked and Arrow columns
     check(got, expected, check_dtype=kind == "missing")
     assert session.fallbacks == []

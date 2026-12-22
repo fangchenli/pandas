@@ -885,14 +885,12 @@ class CaptureFrame(_Proxy):
         named = {f"key{i}": columns[name] for i, name in enumerate(names)}
         filled = list(_split_missing(rows, named).values())
         keys: list[str | Expr] = [*filled]
-        place = filled[-1].row_number().over(keys)
-        count = filled[-1].count().over(keys)
-        if keep == "first":
-            repeats = place > 1
-        elif keep == "last":
-            repeats = place < count
-        elif keep is False:
-            repeats = count > 1
+        if keep is False:
+            repeats = filled[-1].count().over(keys) > 1
+        elif keep in ("first", "last"):
+            place = col(rows.add("row", filled[-1].row_number()))
+            kept = place.min() if keep == "first" else place.max()
+            repeats = place != kept.over(keys)
         else:
             raise Unsupported("an unknown row to keep")
         return repeats.cast(np.dtype("bool"))
@@ -2476,7 +2474,7 @@ class CaptureGroupBy:
             occur = occur.filter(functools.reduce(operator.and_, known)).distinct()
             levels.insert(0, occur)
         grid = functools.reduce(lambda a, b: a.join(b, how="cross"), levels)
-        found = values.group_by(*keys).agg(*reduced, lit(1).count().alias("found"))
+        found = values.group_by(*keys).agg(*reduced)
         types = {}
         # The join gives groups without rows a missing value, for which NumPy's
         # integers would become floats.
@@ -2493,7 +2491,7 @@ class CaptureGroupBy:
             else col(f"out{i}")
             for i in range(len(funcs))
         ]
-        found = found.select(*map(col, keys), col("found"), *held)
+        found = found.select(*map(col, keys), lit(1).alias("found"), *held)
         joined = grid.join(found, on=list(keys), how="left").sort(*keys)
         out = []
         for i, func in enumerate(funcs):

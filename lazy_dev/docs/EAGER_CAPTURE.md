@@ -247,10 +247,13 @@ On 2M rows, one call at a time:
 | `groupby([int, category], observed=False).agg([sum, max])` | 79 ms | 134 ms |
 | `groupby(float, dropna=False).sum()` | 110 ms | 140 ms |
 | `groupby(int)[text].value_counts(normalize=True)` | 105 ms | 72 ms |
-| `drop_duplicates([a, b], keep="last")` | 105 ms | 320 ms |
+| `drop_duplicates([a, b], keep="last")` | 101 ms | 151 ms |
 | `map` of 20 texts to integers | 461 ms | 123 ms |
 
-So most of these are slower than eager as a single call. What they add is that a
+So most of these are slower than eager as a single call: the engine groups by a
+category, and computes windows, with eager's own code. `drop_duplicates([a, b])`
+of two integer columns takes 1.8 s against 0.1, as the engine's `distinct` sorts
+the rows as bytes. What planning these calls adds is that a
 longer plan is no longer cut in two by them.
 
 `pipe` hands the stand-in to the function, so the steps inside are captured.
