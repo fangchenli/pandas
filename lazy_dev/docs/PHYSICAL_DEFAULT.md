@@ -28,9 +28,11 @@ What the switch took (the rest of this file is the investigation before it):
    physical engine.
 
 Still handed to eager pandas (correct, recorded, quiet): grouped std / var /
-median / quantile / any / all on the engine's key codes, datetime min / max
-by group, whole-column median / quantile, casts to masked / Arrow / `str`,
+median / quantile / any / all on the engine's key codes, whole-column
+median / quantile, casts to masked / Arrow / `str`,
 windows over groups of other value types, `str + str` of `str` columns.
+(Grouped min / max of datetimes and durations runs in the engine since
+2026-12-22: pandas' own kernel on the int64 view, NaT skipped.)
 Neither evaluator has `shift` / `diff` / `first` / `last` / `median` /
 `n_unique` / `pct_change` over partitions yet.
 

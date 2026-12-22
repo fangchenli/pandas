@@ -614,3 +614,87 @@ def test_frame_changed_between_queries_is_read_again():
     got = again.collect()
     assert got["d"].isna().tolist() == [True, False, False]
     tm.assert_frame_equal(got, again.collect(use_physical_planner=False))
+
+
+@pytest.mark.parametrize("keys", [["k"], ["s"], ["k", "s"], ["sorted"]])
+def test_grouped_temporal_extremes_run_in_the_engine(keys):
+    # min / max of datetimes and durations by group: NaT skipped, a group of
+    # only NaT gives NaT, the unit kept; no hand-off to eager (strict)
+    rng = np.random.default_rng(5)
+    n = 400
+    t = pd.to_datetime(rng.integers(0, 10**6, n), unit="s").to_numpy().copy()
+    t = t.astype("M8[ms]")
+    t[::6] = np.array("NaT", dtype=t.dtype)
+    k = rng.integers(0, 12, n)
+    t[k == 3] = np.array("NaT", dtype=t.dtype)  # a group of only NaT
+    df = pd.DataFrame(
+        {
+            "k": k,
+            "s": pd.array(rng.choice(["x", "y", "z"], n), dtype="str"),
+            "sorted": np.sort(rng.integers(0, 7, n)),
+            "t": t,
+            "d": t - np.datetime64("1970-01-01", "ms"),
+            "f": rng.random(n),
+        }
+    )
+    q = (
+        df.lazy()
+        .group_by(*keys)
+        .agg(
+            col("t").min().alias("t_min"),
+            col("t").max().alias("t_max"),
+            col("d").min().alias("d_min"),
+            col("d").max().alias("d_max"),
+            col("f").sum().alias("f"),
+        )
+    )
+    got = q.collect(strict=True)
+    tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
+    assert got["t_min"].dtype == "M8[ms]"
+    assert got["d_max"].dtype == "m8[ms]"
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_sliced_text_key_codes(monkeypatch, threads):
+    # a text key of few values coded by row slices: the slices' dictionaries
+    # merged give first-appearance codes over all rows, nulls -1
+    from pandas.lazy.physical import groupby as gb
+
+    monkeypatch.setattr(gb, "_SLICED_ENCODE_MIN_ROWS", 1)
+    rng = np.random.default_rng(6)
+    n = 1001
+    words = np.array(["x", "yy", "", "zzz", "w"], dtype=object)[rng.integers(0, 5, n)]
+    words[::13] = None
+    s = pd.Series(words, dtype="str")
+    chunked = pa.chunked_array([pa.array(words[:400]), pa.array(words[400:])])
+    df = pd.DataFrame({"k": s, "v": rng.random(n)})
+    with pd.option_context("compute.lazy.threads", threads):
+        for arr in (s.array._pa_array, chunked):
+            got = gb._first_appearance_key_codes(arr, True)
+            codes, uniques = pd.factorize(pd.Series(arr.to_pylist()), sort=False)
+            tm.assert_numpy_array_equal(got[0], codes.astype(np.int64))
+            assert got[1] == len(uniques)
+        q = (
+            df.lazy()
+            .group_by("k")
+            .agg(col("v").sum().alias("s"), col("v").count().alias("n"))
+        )
+        tm.assert_frame_equal(q.collect(), q.collect(use_physical_planner=False))
+
+
+def test_text_n_unique_skips_the_null():
+    df = pd.DataFrame(
+        {
+            "s": pd.array(["a", None, "b", "a", None], dtype="str"),
+            "t": pd.array([None] * 5, dtype="str"),
+            "c": pd.Series(["a", "b", None, "a", "b"], dtype="category"),
+        }
+    )
+    q = df.lazy().agg(
+        col("s").n_unique().alias("s"),
+        col("t").n_unique().alias("t"),
+        col("c").n_unique().alias("c"),
+    )
+    got = q.collect()
+    assert got.iloc[0].tolist() == [2, 0, 2]
+    tm.assert_frame_equal(got, q.collect(use_physical_planner=False))

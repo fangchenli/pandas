@@ -770,24 +770,29 @@ _CODED_AGGS = (
 def _grouped_min_max(
     gid: np.ndarray, v: np.ndarray, n_groups: int, func: str
 ) -> np.ndarray | None:
-    """Grouped min/max of a NumPy int/uint/float column on group codes
-    (``-1`` = dropped null key), with pandas' own Cython kernel so NaN
-    skipping and all-NaN groups match eager exactly. None to fall back."""
+    """Grouped min/max of a NumPy int/uint/float/datetime/timedelta column
+    on group codes (``-1`` = dropped null key), with pandas' own Cython
+    kernel so NaN / NaT skipping and all-missing groups match eager exactly.
+    None to fall back."""
     from pandas._libs import groupby as libgroupby
 
     kernel = libgroupby.group_max if func == "max" else libgroupby.group_min
-    out = np.empty((n_groups, 1), dtype=v.dtype)
+    temporal = v.dtype.kind in "mM"
+    values = v.view(np.int64) if temporal else v
+    out = np.empty((n_groups, 1), dtype=values.dtype)
     counts = np.zeros(n_groups, dtype=np.int64)
     try:
         kernel(
             out,
             counts,
-            np.ascontiguousarray(v).reshape(-1, 1),
+            np.ascontiguousarray(values).reshape(-1, 1),
             gid.astype(np.intp, copy=False),
+            # NaT is skipped, and a group of only NaT is NaT
+            is_datetimelike=temporal,
         )
     except (TypeError, ValueError):  # a dtype the kernel has no fused type for
         return None
-    return out[:, 0]
+    return out[:, 0].view(v.dtype) if temporal else out[:, 0]
 
 
 _PARALLEL_NUNIQUE_MIN_ROWS = 200_000
@@ -1232,6 +1237,65 @@ def _hashed_string_key_codes(
     return codes, len(reps)
 
 
+# Arrow's dictionary encode is one thread (~16 ns a short string). A text
+# key of few distinct values is encoded by row slices in parallel past this
+# many rows, the slices' small dictionaries merged after; a sample of the
+# first rows tells few from many (for many, the merge costs more than it
+# saves)
+_SLICED_ENCODE_MIN_ROWS = 300_000
+_SLICED_ENCODE_SAMPLE = 4096
+_SLICED_ENCODE_MAX_SAMPLED = 512
+
+
+def _sliced_dictionary_codes(
+    arr: pa.Array | pa.ChunkedArray,
+) -> tuple[np.ndarray, int] | None:
+    """First-appearance codes (-1 for null) of a text key with few distinct
+    values, from a dictionary encode of each row slice on the pool; None
+    when the key is short, looks to have many values or threads are busy.
+
+    The slices' dictionaries are each in first-appearance order, so
+    encoding them one after another numbers the values in first-appearance
+    order over all rows."""
+    n = len(arr)
+    if n < _SLICED_ENCODE_MIN_ROWS or thread_count() <= 1 or on_engine_thread():
+        return None
+    sample = pc.dictionary_encode(arr.slice(0, _SLICED_ENCODE_SAMPLE))
+    sampled = sum(len(c.dictionary) for c in _chunks_of(sample))
+    if sampled > _SLICED_ENCODE_MAX_SAMPLED:
+        return None
+    if isinstance(arr, pa.ChunkedArray):
+        arr = in_one_piece(arr)
+    pool = groupby_pool()
+    step = -(-n // pool._max_workers)
+
+    def encode(lo: int) -> pa.DictionaryArray:
+        return pc.dictionary_encode(arr.slice(lo, step))
+
+    parts = list(pool.map(encode, range(0, n, step)))
+    merged = pc.dictionary_encode(pa.concat_arrays([p.dictionary for p in parts]))
+    to_global = selection_to_numpy(merged.indices).astype(np.int64)
+    codes = np.empty(n, dtype=np.int64)
+    at = start = 0
+    for part in parts:
+        k = len(part.dictionary)
+        lookup = np.empty(k + 1, dtype=np.int64)
+        lookup[:k] = to_global[at : at + k]
+        lookup[k] = -1  # a null index, filled as -1 below
+        indices = part.indices
+        if indices.null_count:
+            indices = indices.fill_null(-1)
+        rows = selection_to_numpy(indices)
+        np.take(lookup, rows, out=codes[start : start + len(rows)])
+        at += k
+        start += len(rows)
+    return codes, len(merged.dictionary)
+
+
+def _chunks_of(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
+    return list(arr.chunks) if isinstance(arr, pa.ChunkedArray) else [arr]
+
+
 def _hashed_key_tuple_codes(
     keys: list[ArrayLike], n: int
 ) -> tuple[np.ndarray, int] | None:
@@ -1436,6 +1500,9 @@ def _first_appearance_key_codes(
         hashed = _hashed_string_key_codes(arr, ordered)
         if hashed is not None:
             return hashed
+        sliced = _sliced_dictionary_codes(arr)
+        if sliced is not None:
+            return sliced
     encoded = pc.dictionary_encode(arr)  # nulls -> null indices
     chunks = encoded.chunks if isinstance(encoded, pa.ChunkedArray) else [encoded]
     if not chunks:
@@ -2682,7 +2749,7 @@ def _coded_grouped_arrays(
         if not isinstance(v, np.ndarray):
             return None
         if func in _CODED_MINMAX_AGGS:
-            if v.dtype.kind not in "iuf":
+            if v.dtype.kind not in "iufmM":
                 return None
             extremes[in_col] = v
         elif func in _CODED_POSITION_AGGS:

@@ -181,7 +181,14 @@ def _low_gates(mp):
     from pandas.lazy.physical import sort_limit
 
     for mod, names in (
-        (gb, ("_PARALLEL_NUNIQUE_MIN_ROWS", "_PARALLEL_FACTORIZE_MIN_ROWS")),
+        (
+            gb,
+            (
+                "_PARALLEL_NUNIQUE_MIN_ROWS",
+                "_PARALLEL_FACTORIZE_MIN_ROWS",
+                "_SLICED_ENCODE_MIN_ROWS",
+            ),
+        ),
         (
             jointree,
             (
