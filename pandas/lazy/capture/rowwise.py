@@ -32,7 +32,6 @@ import types
 from typing import (
     TYPE_CHECKING,
     Any,
-    NamedTuple,
     NoReturn,
 )
 
@@ -45,9 +44,13 @@ from pandas import (
     Timedelta,
     Timestamp,
 )
-from pandas.lazy.capture.rows import (
-    Unsupported,
-    key_of,
+from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.ways import (
+    Branch,
+    Ways,
+    beyond,
+    leaves,
+    nearest,
 )
 from pandas.lazy.expr import (
     lit,
@@ -63,8 +66,6 @@ if TYPE_CHECKING:
 
     from pandas.lazy.expr import Expr
 
-_ERROR = object()  # what a way through a function gives that raises
-_MAX_WAYS = 64
 # entries of a dict or a set outside of the function that are compared one by one
 _MAX_LISTED = 32
 _INT64 = np.dtype("int64")
@@ -121,17 +122,6 @@ def _is_constant(value: object) -> bool:
     return False
 
 
-class _Branch(NamedTuple):
-    """What a function gives where ``test`` holds, and where not.
-
-    Each side is a value for the rows, or another branch.
-    """
-
-    test: Expr
-    first: object
-    second: object
-
-
 class _Module:
     """What a function may use of pandas, NumPy or ``math``."""
 
@@ -168,20 +158,12 @@ def _module_name(value: object) -> str | None:
     return name if name in ("pandas", "numpy", "math") else None
 
 
-class _Trace:
-    """One way through a function at a time, and the ways not yet taken."""
+class _Trace(Ways):
+    """The ways through a function of a row."""
 
     def __init__(self, columns: Mapping[Hashable, Cell]) -> None:
+        super().__init__()
         self._columns = columns
-        self.failed: str | None = None
-        self._runs = 0
-        self._ahead: list[bool] = []  # the way to take, as far as it is known
-        self._taken: list[tuple[Expr, bool]] = []
-        self.troubles: list[Expr] = []  # true for a row the plan cannot answer for
-
-    def fail(self, why: str) -> NoReturn:
-        self.failed = self.failed or why
-        raise Unsupported(why)
 
     # --- what the function may call ---
 
@@ -285,12 +267,12 @@ class _Trace:
         if value.kind != "f" or not (digits is None or type(digits) is int):
             self.fail("round of a value that is not a number")
         if digits is None:
-            return self._int(value.new(_nearest(value.expr), "f"))
+            return self._int(value.new(nearest(value.expr), "f"))
         if not 0 <= digits <= 15:
             self.fail("round to that many digits")
         scale = lit(10.0**digits)
         scaled = value.expr * scale
-        self.trouble(_beyond(scaled, 2.0**50))
+        self.trouble(beyond(scaled, 2.0**50))
         if value.python and digits:
             # NumPy rounds the product, Python the number itself: they differ
             # only for a product next to a half
@@ -298,7 +280,7 @@ class _Trace:
             error = when(scaled < lit(0.0)).then(-scaled).otherwise(scaled)
             error = error * lit(1e-15)
             self.trouble((past <= error) & (past >= -error))
-        return value.new(_nearest(scaled) / scale, "f")
+        return value.new(nearest(scaled) / scale, "f")
 
     # --- reading the code ---
 
@@ -383,61 +365,6 @@ class _Trace:
             if isinstance(part, types.CodeType):
                 self._read(part, outside, names, inside)
 
-    # --- the ways through ---
-
-    def decide(self, test: Expr) -> bool:
-        key = key_of(test._ir)
-        for other, answer in self._taken:
-            if other is test or (key is not None and key_of(other._ir) == key):
-                return answer
-        at = len(self._taken)
-        if at >= _MAX_WAYS:
-            self.fail("a function with too many branches")
-        answer = self._ahead[at] if at < len(self._ahead) else True
-        self._taken.append((test, answer))
-        return answer
-
-    def error_if(self, test: Expr, error: type[Exception]) -> None:
-        """What Python does with a row for which ``test`` holds."""
-        if self.decide(test):
-            raise error("a value of a row")
-
-    def trouble(self, test: Expr | None = None) -> None:
-        """Rows on this way for which ``test`` holds are for eager pandas."""
-        if test is not None and len(self._taken) < len(self._ahead):
-            return  # noted when this way was taken before
-        for other, answer in reversed(self._taken):
-            step = other if answer else ~other
-            test = step if test is None else step & test
-        if test is None:
-            raise Unsupported("a function that raises an error")
-        self.troubles.append(test)
-
-    def grow(self, call: Callable[[], object], ahead: list[bool]) -> object:
-        self._runs += 1
-        if self._runs > _MAX_WAYS:
-            raise Unsupported("a function with too many branches")
-        self._ahead, self._taken = ahead, []
-        try:
-            out = call()
-        except Exception:  # code of the caller, which may raise anything
-            out = _ERROR
-            if self.failed is None:
-                self.trouble()
-        if self.failed is not None:
-            raise Unsupported(self.failed)
-        taken = self._taken
-        if len(taken) < len(ahead):
-            raise Unsupported("a function that is not the same each time")
-        for at in range(len(taken) - 1, len(ahead) - 1, -1):
-            way = [answer for _, answer in taken[:at]]
-            other = self.grow(call, [*way, False])
-            if out is _ERROR or other is _ERROR:
-                out = other if out is _ERROR else out
-            else:
-                out = _Branch(taken[at][0], out, other)
-        return out
-
 
 class _Table:
     """A dict or a set from outside of the function."""
@@ -499,14 +426,6 @@ def _listed_sets(code: types.CodeType) -> types.CodeType:
         for part in code.co_consts
     )
     return code.replace(co_consts=consts)
-
-
-def _nearest(value: Expr) -> Expr:
-    """The nearest whole number, the even one of two."""
-    below = value // lit(1.0)
-    past = value - below
-    up = (past > lit(0.5)) | ((past == lit(0.5)) & (below % lit(2.0) == lit(1.0)))
-    return when(up).then(below + lit(1.0)).otherwise(below)
 
 
 def _refuse(self: Any, *args: object, **kwargs: object) -> NoReturn:
@@ -699,7 +618,7 @@ class Cell(_Stand):
                 b = when(b == lit(0)).then(one).otherwise(b)
             if name == "__truediv__" and kind == "i" and python:
                 for side in (first, second):
-                    trace.trouble(_beyond(side.expr.cast(_FLOAT64), 2.0**53))
+                    trace.trouble(beyond(side.expr.cast(_FLOAT64), 2.0**53))
             if name == "__truediv__":
                 kind = "f"
             return self.new(op(a, b), kind, python)
@@ -711,12 +630,8 @@ class Cell(_Stand):
         """``out``, with integers that need more than 64 bits as trouble."""
         if kind == "i":
             size = getattr(operator, name)(a.cast(_FLOAT64), b.cast(_FLOAT64))
-            self._trace.trouble(_beyond(size, 2.0**62))
+            self._trace.trouble(beyond(size, 2.0**62))
         return self.new(out, kind, python)
-
-
-def _beyond(value: Expr, bound: float) -> Expr:
-    return (value >= lit(bound)) | (value <= lit(-bound))
 
 
 def _operator(name: str, kind: str, **how: bool) -> Any:
@@ -778,16 +693,10 @@ def _cell(trace: _Trace, expr: Expr, dtype: Any, python: bool) -> Cell | None:
     return None
 
 
-def _leaves(tree: object) -> list[Any]:
-    if isinstance(tree, _Branch):
-        return [*_leaves(tree.first), *_leaves(tree.second)]
-    return [tree]
-
-
 def _joined(trace: _Trace, tree: object) -> Expr:
     """The ways through a function as one expression."""
     kinds: set[str] = set()
-    for leaf in _leaves(tree):
+    for leaf in leaves(tree):
         if type(leaf) is Cell:
             kinds.add(leaf.kind)
         elif leaf is None or (isinstance(leaf, float) and leaf != leaf):
@@ -811,7 +720,7 @@ def _joined(trace: _Trace, tree: object) -> Expr:
         raise Unsupported("a function that gives values of two types")
 
     def build(tree: object) -> Expr:
-        if isinstance(tree, _Branch):
+        if isinstance(tree, Branch):
             first, second = build(tree.first), build(tree.second)
             chosen = when(tree.test).then(first).otherwise(second)
             return chosen.cast(dtype)

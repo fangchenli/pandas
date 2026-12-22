@@ -42,6 +42,7 @@ from pandas.lazy.capture.reductions import (
     WITHOUT_ROWS,
     aggregated,
     any_row,
+    check_rows,
     quantile_of,
     ranks_over,
     reduce_by,
@@ -79,9 +80,11 @@ from pandas.lazy.capture.values import (
     share_dtype,
     split_missing,
 )
+from pandas.lazy.capture.ways import leaves
 from pandas.lazy.capture.windows import (
     CaptureRolling,
     Window,
+    group_after_group,
 )
 from pandas.lazy.expr import (
     Expr,
@@ -393,6 +396,8 @@ class CaptureGroupBy:
         try:
             if args:
                 raise Unsupported("arguments of the aggregate")
+            if func == "size" and not kwargs:
+                return self.size()  # also of a frame, for which it is one count
             if func is None and self._selection is None:
                 return self._summarize({out: (c, f) for out, (c, f) in kwargs.items()})
             if kwargs:
@@ -400,11 +405,10 @@ class CaptureGroupBy:
             if isinstance(func, dict) and not self._one_column():
                 return self._summarize({c: (c, f) for c, f in func.items()})
             if isinstance(func, list) and self._one_column() and self._as_index:
-                if not all(isinstance(f, str) for f in func):
-                    raise Unsupported("aggregates that are not names")
-                if len(set(func)) != len(func):
-                    raise Unsupported("an aggregate named twice")
-                return self._aggregate({f: (self._selection, f) for f in func})
+                names = _names_of(func)
+                return self._summarize(
+                    {n: (self._selection, f) for n, f in zip(names, func, strict=True)}
+                )
             return self._run("agg", func)
         except REFUSALS as err:
             why = reason(err)
@@ -415,76 +419,72 @@ class CaptureGroupBy:
 
     # --- functions, traced (see ``udf``) ---
 
-    def _trace(self) -> udf.Trace:
+    def _trace(self, *, window: bool = False) -> udf.Trace:
         rows, _ = self._plan()
-        keys = self._window_keys(rows)
-
-        def over(column: CaptureSeries, func: str) -> CaptureSeries:
-            if func not in WINDOWED:
-                raise Unsupported("a function without a window form")
-            expr = reduce_by(rows, column._plan()[1], func).over(keys)
-            return column._with(expr, column.name)
 
         def within(column: CaptureSeries, name: str, *args: Any, **kw: Any) -> Any:
             grouped = self._of_values(rows, column._plan()[1])
             if name == "rolling":  # (the window, the function, its ddof)
-                window, func, ddof = args
-                expr = grouped._rolled(window, rows, column._plan()[1], func, ddof)
+                size, func, ddof = args
+                expr = grouped._rolled(size, rows, column._plan()[1], func, ddof)
                 return column._with(expr, column.name)
             out = planned_method(CaptureGroupBy, name)(grouped, *args, **kw)
             return out._with(out._plan()[1], column.name)
 
-        return udf.Trace(
-            lambda column, func: reduce_by(rows, column._plan()[1], func), over, within
-        )
+        keys, tests = self._window_keys(rows), self._key_tests(rows)
+        return udf.Trace(rows, keys, within, tests, window=window)
 
-    def _group_column(
-        self, trace: udf.Trace, name: Hashable, *, window: bool = False
-    ) -> udf.Column:
+    def _group_column(self, trace: udf.Trace, name: Hashable) -> udf.Column:
         rows, columns = self._plan()
         series = CaptureSeries(self._session, name, rows, columns[name])
-        return udf.Column(
-            trace, series, window=window, of_frame=window and not self._one_column()
-        )
+        of_frame = trace.window and not self._one_column()
+        return udf.Column(trace, series, of_frame=of_frame)
 
     def _summarize(
         self, outputs: dict[Hashable, tuple[Hashable, object]]
     ) -> CaptureFrame:
         """``_aggregate`` where an aggregate may also be a function."""
-        if not any(callable(func) for _, func in outputs.values()):
+        if not any(callable(func) or func == "size" for _, func in outputs.values()):
             return self._aggregate(dict(outputs))
         trace = self._trace()
-        values: dict[Hashable, udf.Value] = {}
+        values: dict[Hashable, Expr] = {}
         for name, (column, func) in outputs.items():
             group = self._group_column(trace, column)
             if callable(func):
-                value = trace.run(func, group)
+                values[name] = trace.joined(trace.run(func, group))
             else:
-                value = trace.reduce(group._series, cast("str", func))
-            if type(value) is not udf.Value:
-                raise Unsupported("a function that does not give a value per group")
-            values[name] = value
+                value = trace.by_name(group._series, cast("str", func))
+                values[name] = value._expr
+                if func == "size":
+                    stored = count_dtype(group._series._dtype().to_pandas_dtype())
+                    values[name] = value._expr.cast(stored)
         return self._traced(trace, values)
 
-    def _traced(
-        self, trace: udf.Trace, values: dict[Hashable, udf.Value]
-    ) -> CaptureFrame:
+    def _traced(self, trace: udf.Trace, values: dict[Hashable, Expr]) -> CaptureFrame:
         out = self._aggregate(
-            {
-                f"out{i}": (column._plan()[1], func)
-                for i, (column, func) in enumerate(trace.aggregates)
-            }
+            {f"out{i}": aggregate for i, aggregate in enumerate(trace.aggregates)}
         )
         assert out._rows is not None
+        if trace.troubles:
+            check_rows(out._rows, functools.reduce(operator.or_, trace.troubles))
         keys: dict[Hashable, Expr] = {}
         if not self._as_index:
             keys = {name: out._columns[name] for name in self._keys}
         if keys.keys() & values.keys():
             raise Unsupported("an aggregate named like a key")
-        columns = {**keys, **{name: value._expr for name, value in values.items()}}
+        columns = {**keys, **values}
         for expr in columns.values():
             dtype_of(out._rows, expr)  # an expression the plan refuses fails here
         return CaptureFrame(self._session, out._rows, columns)
+
+    def _traced_beside_rows(self, trace: udf.Trace, value: Expr) -> Expr:
+        """``value``, unless it is another one in eager pandas for some rows."""
+        if trace.troubles:
+            trouble = functools.reduce(operator.or_, trace.troubles)
+            tests = [trace.beside_rows(trouble), *self._key_tests(trace.rows)]
+            check_rows(trace.rows, functools.reduce(operator.and_, tests))
+        dtype_of(trace.rows, value)
+        return value
 
     @captured
     def apply(self, func: Any) -> Any:
@@ -500,11 +500,11 @@ class CaptureGroupBy:
         group = columns[self._selection] if one else udf.Rows(trace, columns)
         value = trace.run(func, group)
         session = self._session
-        if type(value) is udf.Value:
-            out = self._traced(trace, {"value": value})
+        if type(value) is not Series:
+            out = self._traced(trace, {"value": trace.joined(value)})
             name = self._selection if one else None
             return CaptureSeries(session, name, out._rows, out._columns["value"])
-        if one or type(value) is not Series or value.name is not None:
+        if one or value.name is not None:
             raise Unsupported("a function that does not give a value per group")
         values = dict(value.items())
         if (
@@ -515,7 +515,7 @@ class CaptureGroupBy:
             or not all(type(item) is udf.Value for item in values.values())
         ):
             raise Unsupported("a function that does not give a row of values")
-        out = self._traced(trace, values)
+        out = self._traced(trace, {n: item._expr for n, item in values.items()})
         rows, exprs = out._plan()
         # each row was one Series, which has one type for its numbers
         types = [dtype_of(rows, expr) for expr in exprs.values()]
@@ -580,9 +580,14 @@ class CaptureGroupBy:
             return planned_method(CaptureGroupBy, func)(self)
         if callable(func):
             return self._transform_by(func)
+        rows, _ = self._plan()
+        if func == "size" and self._one_column():
+            size = CaptureSeries(
+                self._session, self._selection, rows, self._count(rows)
+            )
+            return missing_unless(self._key_tests(rows), size)
         if func not in WINDOWED:
             raise Unsupported("a function without a window form")
-        rows, _ = self._plan()
         return self._windows(
             lambda _, expr, keys: reduce_by(rows, expr, func).over(keys)
         )
@@ -605,14 +610,10 @@ class CaptureGroupBy:
         rows, _ = self._plan()
         out: dict[Hashable, CaptureSeries] = {}
         for name in self._values():
-            trace = self._trace()
-            value = trace.run(func, self._group_column(trace, name, window=True))
-            if type(value) is udf.Value:
-                series = value.beside_rows()
-            elif type(value) is udf.Column:
-                series = value._series
-            else:
-                raise Unsupported("a function that does not give a value per row")
+            trace = self._trace(window=True)
+            tree = trace.run(func, self._group_column(trace, name))
+            expr = self._traced_beside_rows(trace, trace.joined_beside_rows(tree))
+            series = CaptureSeries(self._session, name, rows, expr)
             # rows without a group have no value, whatever the function gives
             out[name] = missing_unless(self._key_tests(rows), series)
         if self._one_column():
@@ -715,19 +716,91 @@ class CaptureGroupBy:
 
         return self._windows(window)
 
-    @captured
-    def head(self, n: int = 5) -> Any:
-        rows, columns = self._plan()
-        if type(n) is not int or n < 0 or self._planned is not None:
-            raise Unsupported("rows from the end, or keys that are not columns")
-        keys = self._window_keys(rows)
-        place = next(iter(self._keys.values())).row_number().over(keys)
-        first = rows.as_column("place", place) <= n
-        first = functools.reduce(operator.and_, [first, *self._key_tests(rows)])
+    def _filtered(self, rows: Rows, test: Expr) -> Any:
+        """The rows for which ``test`` holds, of those that are in a group."""
+        _, columns = self._plan()
+        if self._planned is not None:
+            raise Unsupported("keys that are not columns")
+        test = functools.reduce(operator.and_, [test, *self._key_tests(rows)])
         if self._selection is not None:
             columns = {name: columns[name] for name in as_names(self._selection)}
-        out = CaptureFrame(self._session, *rows.filter(columns, first))
+        out = CaptureFrame(self._session, *rows.filter(columns, test))
         return out[self._selection] if self._one_column() else out
+
+    def _number(self, rows: Rows) -> Expr:
+        """The number of each row within its group, from one."""
+        keys = self._window_keys(rows)
+        return next(iter(self._keys.values())).row_number().over(keys)
+
+    def _count(self, rows: Rows) -> Expr:
+        """The number of rows in the group of each row."""
+        key = next(iter(self._keys.values()))
+        one = key.is_null().cast(np.dtype("int64"))  # of a column, for a window
+        return one.count().over(self._window_keys(rows))
+
+    @captured
+    def head(self, n: int = 5) -> Any:
+        rows, _ = self._plan()
+        if type(n) is not int or n < 0:
+            raise Unsupported("all rows but some")
+        return self._filtered(rows, rows.as_column("place", self._number(rows)) <= n)
+
+    @captured
+    def tail(self, n: int = 5) -> Any:
+        rows, _ = self._plan()
+        if type(n) is not int or n < 0:
+            raise Unsupported("all rows but some")
+        return self._filtered(rows, self._count(rows) - self._number(rows) < n)
+
+    @captured
+    def nth(self, n: Any) -> Any:
+        rows, _ = self._plan()
+        if type(n) is not int:
+            raise Unsupported("several places")
+        place = lit(n + 1) if n >= 0 else self._count(rows) + lit(n + 1)
+        return self._filtered(rows, self._number(rows) == place)
+
+    @captured
+    def filter(self, func: Any) -> Any:
+        rows, columns = self._plan()
+        trace = self._trace()
+        trace.window = True
+        one = self._one_column()
+        names = [self._selection] if one else as_names(self._selection or [*columns])
+        group: Any = {name: self._group_column(trace, name) for name in names}
+        for column in group.values():
+            column._of_frame, column._like = False, Series
+        tree = trace.run(
+            func, group[self._selection] if one else udf.Rows(trace, group)
+        )
+        if any(type(leaf) is udf.Column for leaf in leaves(tree)):
+            raise Unsupported("a function that does not give one answer")
+        test = self._traced_beside_rows(trace, trace.joined_beside_rows(tree))
+        if not dtype_of(rows, test).is_boolean():
+            raise Unsupported("a filter that is not true or false")
+        return self._filtered(rows, test)
+
+    @captured
+    def nlargest(self, n: int = 5, keep: str = "first") -> Any:
+        return self._ends(n, keep, descending=True)
+
+    @captured
+    def nsmallest(self, n: int = 5, keep: str = "first") -> Any:
+        return self._ends(n, keep, descending=False)
+
+    def _ends(self, n: int, keep: str, *, descending: bool) -> Any:
+        rows, columns = self._plan()
+        if not self._one_column() or type(n) is not int or n < 0 or keep != "first":
+            raise Unsupported("the largest rows, or a count from the other end")
+        value = columns[self._selection]
+        refuse_unranked(dtype_of(rows, value))
+        out, named = group_after_group(self, {"value": value}, descending)
+        keys = [col(name) for name in out.index.columns[: len(self._keys)]]
+        if not self._dropna:
+            keys = [*self._split_missing(out, dict(enumerate(keys))).values()]  # type: ignore[arg-type]
+        place = keys[0].row_number().over(list(keys))
+        out, named = out.filter(named, out.as_column("place", place) <= n)
+        return CaptureSeries(self._session, self._selection, out, named["value"])
 
     def _of_numbers(self) -> CaptureGroupBy:
         """This without the columns that ``numeric_only=True`` leaves out."""
@@ -738,18 +811,45 @@ class CaptureGroupBy:
         return self[[*numbers_only(rows, values)]]
 
     @captured
-    def cumcount(self) -> Any:
+    def cumcount(self, ascending: bool = True) -> Any:
         rows, _ = self._plan()
-        keys = self._window_keys(rows)
-        key = next(iter(self._keys.values()))
-        rows_so_far = key.row_number().over(keys) - 1
-        return CaptureSeries(self._session, None, rows, rows_so_far)
+        number = self._number(rows)
+        others = number - 1 if ascending else self._count(rows) - number
+        return CaptureSeries(self._session, None, rows, others)
 
     # --- one row for each group, or for each of its values ---
 
     @captured
     def quantile(self, q: Any = 0.5, interpolation: str = "linear") -> Any:
         return self._run("quantile", quantile_of(q, interpolation))
+
+    @captured
+    def sem(self) -> Any:
+        spread = self._run("sem", "std")
+        return spread / self._run("sem", "count") ** 0.5
+
+    @captured
+    def describe(self) -> Any:
+        rows, columns = self._plan()
+        if not self._one_column() or not self._as_index:
+            raise Unsupported("a table of several columns")
+        dtype = dtype_of(rows, columns[self._selection])
+        if dtype.to_pandas_dtype() not in (np.float64, np.int64):
+            raise Unsupported("a column that is not plain numbers")
+        funcs = {
+            "count": "count",
+            "mean": "mean",
+            "std": "std",
+            "min": "min",
+            "25%": 0.25,
+            "50%": 0.5,
+            "75%": 0.75,
+            "max": "max",
+        }
+        out = self._aggregate({n: (self._selection, f) for n, f in funcs.items()})
+        rows, columns = out._plan()
+        floats = {name: expr.cast(FLOAT64) for name, expr in columns.items()}
+        return CaptureFrame(self._session, rows, floats)
 
     @captured
     def value_counts(
@@ -844,6 +944,21 @@ class CaptureGroupBy:
         session = self._session
         session._record("fallback", "GroupBy.__iter__", "not captured")
         return iter(EagerGroups(session, self._eager_grouped()))
+
+
+def _names_of(funcs: list[object]) -> list[str]:
+    """What eager calls the results of several aggregates of a column."""
+    names = [
+        func if isinstance(func, str) else getattr(func, "__name__", None)
+        for func in funcs
+    ]
+    unnamed = "<lambda>"
+    if names.count(unnamed) > 1:
+        places = iter(range(len(names)))
+        names = [f"<lambda_{next(places)}>" if n == unnamed else n for n in names]
+    if len(set(names)) < len(names) or None in names:
+        raise Unsupported("an aggregate named twice, or without a name")
+    return cast("list[str]", names)
 
 
 def _grid(rows: Rows, keys: dict[str, Expr]) -> LazyDataFrame:

@@ -55,6 +55,7 @@ raised.
 | `frame.py`, `series.py`, `groupby.py` | the stand-ins; `accessors.py` (`.str`, `.dt`), `indexing.py` (`loc` ...), `operators.py` |
 | `joins.py`, `concat.py`, `group_keys.py`, `windows.py`, `bins.py`, `query.py` | one subject each: `merge` and `join`, `concat`, what `by=` says, `rolling`, `resample`, `query` and `eval` |
 | `udf.py`, `rowwise.py` | functions of a group, and of a value or a row, traced |
+| `ways.py`, `user_code.py` | the branches of a function, and what its code may use |
 | `reductions.py`, `totals.py`, `ahead.py` | aggregates, and totals computed together |
 | `values.py`, `parse.py` | types, labels and literals; text to dates, numbers and parts |
 | `rows.py` | `Rows`: a set of rows, their index and their plans |
@@ -110,11 +111,25 @@ reason, and so does `reindex` of rows, which takes the index.
 
 ### Functions
 
-`agg`, `apply` and `transform` of a group-by call the function **once**, with a
-stand-in for the rows of a group (`udf.py`). Its reductions become aggregates and
-arithmetic on them comes after the group-by. Whatever would read a value (a
-branch, `len`, `isinstance` of a result) or is not listed ends the trace, also
-when the function catches the error.
+`agg`, `apply`, `transform` and `filter` of a group-by call the function with a
+stand-in for the rows of a group (`udf.py`), once for each way through its
+branches (`ways.py`). Its reductions become aggregates, and arithmetic on them
+comes after the group-by:
+
+- Some of the rows, `g[g["w"] > 0]["v"]` or `s.dropna()`, become a value that is
+  missing, or changes nothing, for the other rows.
+- One row, `s.iloc[-1]`, `g.sort_values("t")["v"].iloc[0]`, `g.loc[g["v"].idxmax(),
+  "w"]`, `s.mode()[0]` or `s.value_counts().index[0]`, is found with a window over
+  the keys and then aggregated.
+- `len`, `float`, `int`, `round`, times (`(now - s.max()).days`), `s.quantile`,
+  `s.corr` and NumPy's `median`, `percentile`, `average` and `std` work. NumPy's
+  functions of an array give NaN if one value is, and so does the plan.
+- The code is read first (`user_code.py`): a function that changes something, or
+  uses something unknown from outside or random numbers, runs in eager pandas.
+  So does one that iterates over the values (`",".join(s)`).
+- Groups for which eager raises an error (a division of Python's numbers by zero,
+  the first row of none) or a mean next to a half that is rounded are looked for,
+  and eager then runs the function.
 
 `map`, `Series.apply` and `DataFrame.apply(axis=1)` call it once for each way
 through its branches, and `when / then` joins the results (`rowwise.py`):
@@ -128,8 +143,9 @@ through its branches, and `when / then` joins the results (`rowwise.py`):
 - Python's integers past 64 bits, `round` next to a half, and text with letters
   that Arrow changes in another way are looked for as well and left to eager.
 
-Two differences: a function of a group with side effects has them once, and for no
-groups or rows at all the result has the type it would have with some.
+Two differences: for no groups or rows at all the result has the type it would have
+with some, and a function that gives integers for some groups and floats for others
+gives floats.
 
 ### Text that is read
 
@@ -165,7 +181,8 @@ or aligned if their labels are unique.
 
 ## Not planned
 
-- Of group-bys: functions that do more than reduce and compute, `transform` with
+- Of group-bys: functions that build or read whole columns of a group, or that
+  take some of the rows of a masked or Arrow column; `idxmax`; `transform` with
   `first`, `last`, `median` and `nunique`, a rank by order of appearance, lists of
   aggregates of several columns, unsorted groups for every category,
   `dropna=False` with categorical, object or Arrow float keys that may be missing.
@@ -184,6 +201,7 @@ own methods do not take them either (`eager.merge(captured)` raises).
 | What | How |
 |---|---|
 | Programs on seven kinds of frame, and a file per subject | `pandas/tests/lazy/test_capture*.py` |
+| Random functions of a group | `test_capture_group_functions.py`, `CAPTURE_SEEDS` too |
 | Random programs, 64 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
 | pandas' own tests, each call run twice and compared | `lazy_dev/capture/shadow.py` |
 | Every example of the user guide | `lazy_dev/capture/doc_examples.py` |
@@ -191,8 +209,8 @@ own methods do not take them either (`eager.merge(captured)` raises).
 | 33 scripts as people write them | `lazy_dev/capture/typical_scripts.py` |
 
 `shadow.py` over pandas' group-by, merge, indexing and method tests: of 99,000 calls,
-53,441 are planned with eager's answer, 192 with lazy's type and 9 with ties in
-another order; 45,291 go to eager. Of 125 other answers most are from missing-value
+53,738 are planned with eager's answer, 204 with lazy's type and 9 with ties in
+another order; 44,982 go to eager. Of 125 other answers most are from missing-value
 options that capture does not read, index types of keys that are all missing, and
 the order of equal shares. It counts what pandas tests, not what users write, and
 about 230 tests fail under the plugin itself.
@@ -208,10 +226,10 @@ over a day, so compare within a row.
 
 | 2026-12-22 | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, 22 queries | 10,075 | 855 | 609 |
-| ClickBench 2M rows, 43 queries | 11,325 | 2,252 | 1,484 |
+| TPC-H SF-1, 22 queries | 9,930 | 812 | 585 |
+| ClickBench 2M rows, 43 queries | 11,163 | 2,155 | 1,407 |
 | Typical scripts, 20K rows | 509 | 722 | |
-| Typical scripts, 300K rows | 3,555 | 2,705 | |
+| Typical scripts, 300K rows | 3,663 | 2,165 | |
 | Typical scripts, 2M rows | 26,652 | 13,738 | |
 
 | Single steps | Rows | Eager | Captured |
@@ -221,6 +239,9 @@ over a day, so compare within a row.
 | `to_datetime` of ISO dates | 2M | 309 | 15 |
 | `df["r"] =` a rolling mean in 20,000 groups | 2M | 822 | 155 |
 | `groupby.apply` of a weighted mean, 1,000 groups | 2M | 291 | 63 |
+| `apply` of a mean of some rows, `g[g.w > 0]["v"]`, 5,000 groups | 500K | 1,632 | 26 |
+| `agg` of a quantile range, 5,000 groups | 500K | 2,020 | 48 |
+| `groupby.describe`, 5,000 groups | 500K | 2,875 | 90 |
 | `drop_duplicates` of two columns, `keep="last"` | 2M | 138 | 84 |
 | `groupby.ffill` | 2M | 42 | 46 |
 

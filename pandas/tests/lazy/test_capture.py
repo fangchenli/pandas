@@ -568,7 +568,7 @@ MIXED = {
     "iloc": lambda df, other: df.iloc[[2, 1]] if len(df) else df.iloc[-1:],
     "ufunc": lambda df, other: np.sqrt(df["w"].abs()),
     "inplace": lambda df, other: _inplace(df),
-    "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: s.iloc[-1]),
+    "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: sum(s)),
     "apply rows": lambda df, other: df.groupby("k").apply(lambda g: g.head(2)),
     "transpose": lambda df, other: df[["k", "w"]].T,
 }

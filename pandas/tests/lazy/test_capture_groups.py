@@ -414,13 +414,9 @@ def test_quantile(frames, q):
 
 def _swallows(s):
     try:
-        return len(s) + 0.0
+        return s.values.sum() + 0.0
     except Exception:
         return -1.0
-
-
-def _branches(s):
-    return s.sum() if s.mean() > 0 else s.min()
 
 
 def _asks_type(s):
@@ -435,19 +431,14 @@ def _asks_missing(s):
     "func",
     [
         _swallows,
-        _branches,
         _asks_type,
         _asks_missing,
-        lambda s: s.iloc[0],
         lambda s: s.values.sum(),
-        lambda s: s[s > 0].sum(),
         lambda s: sum(s),
-        lambda s: max(s.max(), 3),
-        lambda s: round(s.mean(), 1),
+        lambda s: round(s.mean(), -1),
+        lambda s: ",".join(map(str, s)),
+        lambda s: s.iloc[:3].sum(),
         lambda s: s.sum(skipna=False),
-        lambda s: s.std(ddof=0),
-        lambda s: np.std(s),
-        lambda s: float(s.sum()),
         lambda s: 7,
     ],
 )
@@ -507,20 +498,6 @@ def test_grouping_by_columns_runs_nothing(monkeypatch):
     assert len(queries) == 0
     grouped.to_pandas()
     assert len(queries) == 1
-
-
-def test_a_traced_function_is_called_once():
-    calls = []
-
-    def func(s):
-        calls.append(1)
-        return s.max() - s.min()
-
-    df = example("plain")
-    session, cap = captured_frame(df)
-    cap.groupby("k")["w"].agg(func).to_pandas()
-    assert calls == [1]
-    assert session.fallbacks == []
 
 
 def test_a_column_assigned_after_grouping_by_an_array():

@@ -70,14 +70,18 @@ def any_row(rows: Rows, test: Expr) -> bool:
     return bool(rows.aggregate([test.any()])[0])
 
 
+# the name of an aggregate, one with its ``ddof``, or a quantile
+Reduction = str | float | tuple[str, int]
+
+
 WINDOWED = {"sum", "mean", "min", "max", "count", "std", "var"}
 
 
 def reduce_by(rows: Rows, expr: Expr, func: object) -> Expr:
-    """``expr`` reduced by the pandas aggregate called ``func``.
-
-    A float is that quantile.
-    """
+    """``expr`` reduced by the pandas aggregate ``func`` (see ``Reduction``)."""
+    if isinstance(func, tuple):
+        reduce_by(rows, expr, func[0])  # the same rules
+        return aggregated(expr, func)
     if not isinstance(func, float) and (
         not isinstance(func, str) or func not in AGGREGATES
     ):
@@ -94,7 +98,10 @@ def reduce_by(rows: Rows, expr: Expr, func: object) -> Expr:
     return aggregated(expr, func)
 
 
-def aggregated(expr: Expr, func: str | float) -> Expr:
+def aggregated(expr: Expr, func: Reduction) -> Expr:
+    if isinstance(func, tuple):
+        name, ddof = func
+        return getattr(expr, name)(ddof=ddof)
     if isinstance(func, float):
         return expr.quantile(func)
     return getattr(expr, AGGREGATES[func])()
