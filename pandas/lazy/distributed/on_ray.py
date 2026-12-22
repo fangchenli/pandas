@@ -63,18 +63,24 @@ class RayWorkers:
     threads : int, default 1
         Threads of the engine in each task, and the CPUs that Ray reserves for
         it. A machine runs as many tasks at a time as it has CPUs for.
+    n_partitions : int, optional
+        Into how many parts the rows of a query are divided, by default as
+        many as tasks can run at a time. More of them need less memory at a
+        time.
 
     Examples
     --------
     >>> ray.init()  # doctest: +SKIP
-    >>> result = RayWorkers(threads=4).run(plan_distributed(plan))  # doctest: +SKIP
+    >>> workers = RayWorkers(threads=4)  # doctest: +SKIP
+    >>> result = scan("data/*.parquet").collect(workers=workers)  # doctest: +SKIP
     """
 
-    def __init__(self, threads: int = 1) -> None:
+    def __init__(self, threads: int = 1, n_partitions: int | None = None) -> None:
         if threads < 1:
             raise ValueError("threads must be at least 1")
         self._ray = import_optional_dependency("ray")
         self.threads = threads
+        self.n_partitions = n_partitions
         # of the last query
         self.stage_runs: list[StageRun] = []
         self.last_plan: DistributedPlan | None = None
@@ -91,8 +97,7 @@ class RayWorkers:
         ----------
         plan : DistributedPlan
         n_partitions : int, optional
-            By default as many as tasks can run at a time. More of them need
-            less memory at a time.
+            By default ``n_partitions`` of the workers.
         adapt : bool, default True
             Plan again after each stage, with the number of its rows.
         """
@@ -105,7 +110,9 @@ class RayWorkers:
         places = [name for name, fit in machines for _ in range(fit)]
         if not places:
             raise ValueError(f"no machine has {self.threads} CPUs")
-        n = len(places) if n_partitions is None else n_partitions
+        n = self.n_partitions if n_partitions is None else n_partitions
+        if n is None:
+            n = len(places)
         with LazyPool(thread_name_prefix="distributed") as threads:
             run = Run(plan, n, _OnRay(places, self.threads, threads))
             result = run.result(adapt)

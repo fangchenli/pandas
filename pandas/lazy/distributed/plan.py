@@ -171,6 +171,8 @@ class DistributedPlan:
     apart: frozenset[Step] = frozenset()
     # makes this plan again when the sizes of finished stages are known
     planner: Planner | None = None
+    # ``strict`` of ``collect``, for each stage
+    strict: bool = False
     stages: list[Stage] = field(init=False)
     exchanges: list[Exchange] = field(init=False)
     _next: int = field(init=False)

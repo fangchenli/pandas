@@ -70,11 +70,16 @@ class LocalWorkers:
     directory : str or Path, optional
         Where the rows that move between workers are written, by default the
         system's directory for temporary files.
+    n_partitions : int, optional
+        Into how many parts the rows of a query are divided, by default one
+        for each worker. More of them need less memory at a time.
 
     Examples
     --------
     >>> with LocalWorkers(4) as workers:  # doctest: +SKIP
-    ...     result = workers.run(plan_distributed(plan))
+    ...     result = (
+    ...         scan("data/*.parquet").group_by("k").agg(...).collect(workers=workers)
+    ...     )
     """
 
     def __init__(
@@ -82,12 +87,14 @@ class LocalWorkers:
         n_workers: int,
         threads: int | None = None,
         directory: str | Path | None = None,
+        n_partitions: int | None = None,
     ) -> None:
         if n_workers < 1:
             raise ValueError("n_workers must be at least 1")
         self.n_workers = n_workers
         self.threads = threads or max(thread_count() // n_workers, 1)
         self.directory = directory
+        self.n_partitions = n_workers if n_partitions is None else n_partitions
         # of the last query
         self.stage_runs: list[StageRun] = []
         self.bytes_written = 0
@@ -120,12 +127,11 @@ class LocalWorkers:
         ----------
         plan : DistributedPlan
         n_partitions : int, optional
-            By default one for each worker. More of them need less memory at a
-            time.
+            By default ``n_partitions`` of the workers.
         adapt : bool, default True
             Plan again after each stage, with the number of its rows.
         """
-        n = self.n_workers if n_partitions is None else n_partitions
+        n = self.n_partitions if n_partitions is None else n_partitions
         with (
             tempfile.TemporaryDirectory(prefix="pandas-lazy-", dir=self.directory) as d,
             # these threads mostly wait for the workers
