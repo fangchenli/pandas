@@ -3,6 +3,10 @@ the HAVING filter on their results."""
 
 from __future__ import annotations
 
+from dataclasses import (
+    dataclass,
+    field,
+)
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -219,6 +223,126 @@ def _sorted_key_aggs_selected(
     return _sorted_key_aggs(arrays, group_cols, agg_specs, rows=rows)
 
 
+@dataclass
+class _SortedPieces:
+    """The pieces of a sorted key cut at ``cuts`` (positions in ``rows``
+    when a filter kept only some rows, else in the columns): each piece's
+    run starts, then its share of every per-run result."""
+
+    input_arrays: ArrayDict
+    key_name: str
+    rows: np.ndarray | None
+    cuts: list[int]
+    spans: dict[str, None]
+    reduce_cols: set[tuple[str, str]]
+    key: np.ndarray = field(init=False)
+    key64: bool = field(init=False)
+    through_rows: bool = field(init=False)
+
+    def __post_init__(self) -> None:
+        key = self.input_arrays[self.key_name]
+        rows = self.rows
+        self.key = key
+        # (a gathered key is contiguous)
+        self.key64 = bool(
+            key.dtype == np.int64 and (rows is not None or key.flags.c_contiguous)
+        )
+        self.through_rows = bool(
+            rows is not None
+            and key.dtype == np.int64
+            and key.flags.c_contiguous
+            and rows.dtype == np.intp
+            and rows.flags.c_contiguous
+        )
+
+    def column(self, name: str, lo: int, hi: int) -> np.ndarray:
+        col = self.input_arrays[name]
+        if self.rows is None:
+            return col[lo:hi]
+        return np.take(col, self.rows[lo:hi], mode="clip")
+
+    def run_starts(self, j: int) -> np.ndarray | None:
+        """Where each key run of piece ``j`` begins; None if the key steps
+        down inside the piece or at its first row."""
+        from pandas._libs.lazy_groupby import (
+            sorted_run_starts_i8,
+            sorted_run_starts_rows_i8,
+        )
+
+        lo, hi = self.cuts[j], self.cuts[j + 1]
+        key, rows = self.key, self.rows
+        if lo:
+            before, first = (lo - 1, lo) if rows is None else (rows[lo - 1], rows[lo])
+            if key[before] >= key[first]:
+                return None
+        if self.through_rows:
+            # the piece's keys and distinct-count values are read through
+            # ``rows``: gathering them first wrote two arrays of the
+            # piece's length (q21 at SF-10: 600 MB a run, page faults)
+            assert rows is not None
+            starts = np.empty(hi - lo, dtype=np.int64)
+            m = sorted_run_starts_rows_i8(key, rows, lo, hi, starts)
+            return None if m < 0 else starts[:m]
+        k = self.column(self.key_name, lo, hi)
+        if self.key64:
+            starts = np.empty(hi - lo, dtype=np.int64)
+            m = sorted_run_starts_i8(k, starts)
+            return None if m < 0 else starts[:m]
+        if not (k[1:] >= k[:-1]).all():
+            return None
+        return np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
+
+    def fill(
+        self,
+        j: int,
+        starts: np.ndarray,
+        at: int,
+        end: int,
+        reps: np.ndarray,
+        merged: dict[Any, np.ndarray],
+    ) -> dict[tuple[str, str], np.ndarray] | None:
+        """Write piece ``j``'s group rows, sizes and distinct counts into
+        ``[at, end)`` of the outputs; return its other reductions (None
+        when one does not apply)."""
+        from pandas._libs.lazy_groupby import (
+            runs_nunique_i8,
+            runs_nunique_rows_i8,
+        )
+
+        lo, hi = self.cuts[j], self.cuts[j + 1]
+        rows = self.rows
+        if rows is None:
+            np.add(starts, lo, out=reps[at:end])
+        else:
+            np.take(rows[lo:hi], starts, out=reps[at:end], mode="clip")
+        if "__size__" in merged and end > at:
+            sizes = merged["__size__"][at:end]
+            np.subtract(starts[1:], starts[:-1], out=sizes[:-1])
+            sizes[-1] = hi - lo - starts[-1]
+        starts64 = starts.astype(np.int64, copy=False)
+        for c in self.spans:
+            # distinct values per run, pairwise within short runs (Cython)
+            counts = merged[(c, "nunique")][at:end]
+            source = self.input_arrays[c]
+            if (
+                self.through_rows
+                and source.dtype == np.int64
+                and source.flags.c_contiguous
+            ):
+                assert rows is not None
+                runs_nunique_rows_i8(source, rows, lo, hi, starts64, counts)
+            else:
+                vals = np.ascontiguousarray(self.column(c, lo, hi), dtype=np.int64)
+                runs_nunique_i8(vals, starts64, counts)
+        res: dict[tuple[str, str], np.ndarray] = {}
+        for c, func in self.reduce_cols:
+            reduced = _run_reduction(self.column(c, lo, hi), func, starts)
+            if reduced is None:
+                return None
+            res[(c, reduced[0])] = reduced[1]
+        return res
+
+
 def _sorted_key_aggs(
     input_arrays: ArrayDict,
     group_cols: list[str],
@@ -269,63 +393,20 @@ def _sorted_key_aggs(
     if columns is None:
         return None
     spans, reduce_cols = columns
-
-    from pandas._libs.lazy_groupby import (
-        runs_nunique_i8,
-        runs_nunique_rows_i8,
-        sorted_run_starts_i8,
-        sorted_run_starts_rows_i8,
+    pieces = _SortedPieces(
+        input_arrays,
+        group_cols[0],
+        rows,
+        _sorted_key_cuts(key, rows, n, nt),
+        spans,
+        reduce_cols,
     )
-
-    # (a gathered key is contiguous)
-    key64 = key.dtype == np.int64 and (rows is not None or key.flags.c_contiguous)
-    through_rows = (
-        rows is not None
-        and key.dtype == np.int64
-        and key.flags.c_contiguous
-        and rows.dtype == np.intp
-        and rows.flags.c_contiguous
-    )
-    cuts = _sorted_key_cuts(key, rows, n, nt)
-
-    def column(name: str, lo: int, hi: int) -> np.ndarray:
-        col = input_arrays[name]
-        if rows is None:
-            return col[lo:hi]
-        return np.take(col, rows[lo:hi], mode="clip")
-
-    def run_starts(lo: int, hi: int) -> np.ndarray | None:
-        """Where each key run of the piece begins; None if not sorted."""
-        if through_rows:
-            # the piece's keys and distinct-count values are read through
-            # ``rows``: gathering them first wrote two arrays of the
-            # piece's length (q21 at SF-10: 600 MB a run, page faults)
-            assert rows is not None
-            starts = np.empty(hi - lo, dtype=np.int64)
-            m = sorted_run_starts_rows_i8(key, rows, lo, hi, starts)
-            return None if m < 0 else starts[:m]
-        k = column(group_cols[0], lo, hi)
-        if key64:
-            starts = np.empty(hi - lo, dtype=np.int64)
-            m = sorted_run_starts_i8(k, starts)
-            return None if m < 0 else starts[:m]
-        if not (k[1:] >= k[:-1]).all():
-            return None
-        return np.flatnonzero(np.concatenate(([True], k[1:] != k[:-1])))
-
-    def piece_starts(j: int) -> np.ndarray | None:
-        lo, hi = cuts[j], cuts[j + 1]
-        if rows is None:
-            if lo and key[lo - 1] >= key[lo]:
-                return None
-        elif lo and key[rows[lo - 1]] >= key[rows[lo]]:
-            return None
-        return run_starts(lo, hi)
-
     pool = groupby_pool()
-    pieces = range(len(cuts) - 1)
-    all_starts = [st for st in pool.map(piece_starts, pieces) if st is not None]
-    if len(all_starts) != len(pieces):
+    n_pieces = len(pieces.cuts) - 1
+    all_starts = [
+        st for st in pool.map(pieces.run_starts, range(n_pieces)) if st is not None
+    ]
+    if len(all_starts) != n_pieces:
         return None
     # The runs of every piece are known: each piece writes its group rows,
     # sizes and distinct counts straight into its range of the outputs.
@@ -345,38 +426,11 @@ def _sorted_key_aggs(
         merged["__size__"] = np.empty(total, dtype=np.int64)
 
     def piece(j: int) -> dict[tuple[str, str], np.ndarray] | None:
-        lo, hi = cuts[j], cuts[j + 1]
         at, end = int(offsets[j]), int(offsets[j + 1])
-        starts = all_starts[j]
-        if rows is None:
-            np.add(starts, lo, out=reps[at:end])
-        else:
-            np.take(rows[lo:hi], starts, out=reps[at:end], mode="clip")
-        if "__size__" in merged and end > at:
-            sizes = merged["__size__"][at:end]
-            np.subtract(starts[1:], starts[:-1], out=sizes[:-1])
-            sizes[-1] = hi - lo - starts[-1]
-        starts64 = starts.astype(np.int64, copy=False)
-        for c in spans:
-            # distinct values per run, pairwise within short runs (Cython)
-            counts = merged[(c, "nunique")][at:end]
-            source = input_arrays[c]
-            if through_rows and source.dtype == np.int64 and source.flags.c_contiguous:
-                assert rows is not None
-                runs_nunique_rows_i8(source, rows, lo, hi, starts64, counts)
-            else:
-                vals = np.ascontiguousarray(column(c, lo, hi), dtype=np.int64)
-                runs_nunique_i8(vals, starts64, counts)
-        res: dict[tuple[str, str], np.ndarray] = {}
-        for c, func in reduce_cols:
-            reduced = _run_reduction(column(c, lo, hi), func, starts)
-            if reduced is None:
-                return None
-            res[(c, reduced[0])] = reduced[1]
-        return res
+        return pieces.fill(j, all_starts[j], at, end, reps, merged)
 
-    parts = [p for p in pool.map(piece, pieces) if p is not None]
-    if len(parts) != len(pieces):
+    parts = [p for p in pool.map(piece, range(n_pieces)) if p is not None]
+    if len(parts) != n_pieces:
         return None
     merged.update(_merge_run_reductions(parts, offsets))
     return _sorted_key_outputs(input_arrays, agg_specs, merged, reduce_cols), reps

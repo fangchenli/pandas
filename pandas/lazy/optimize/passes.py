@@ -43,6 +43,7 @@ from pandas.lazy.optimize.utils import (
     build_project_lineage,
     can_push_predicate_through_join,
     can_push_predicate_through_project,
+    counted_column,
     extract_output_name,
     get_referenced_columns,
     get_source_column_name,
@@ -107,20 +108,6 @@ def _never_missing(schema: Schema, name: str) -> bool:
     )
 
 
-def _counted_column(ir: IRNode) -> str | None:
-    """The column of ``count(col)`` (aliased or not)."""
-    inner = ir.arg if isinstance(ir, Alias) else ir
-    if (
-        isinstance(inner, Call)
-        and inner.function == "count"
-        and not inner.kwargs
-        and len(inner.args) == 1
-        and isinstance(inner.args[0], FieldRef)
-    ):
-        return inner.args[0].name
-    return None
-
-
 def _joins_below(plan: LogicalPlan) -> bool:
     """Whether a join or a concat feeds ``plan``."""
     stack = [plan]
@@ -143,7 +130,7 @@ def _counts_on_read_columns(
     counted = {
         i: name
         for i, e in enumerate(agg_exprs)
-        if (name := _counted_column(e._ir)) is not None
+        if (name := counted_column(e._ir)) is not None
     }
     if not counted:
         return None

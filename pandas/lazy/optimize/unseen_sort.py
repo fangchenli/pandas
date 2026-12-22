@@ -14,10 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pandas.lazy.ir import (
-    Alias,
-    FieldRef,
-)
+from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.plan import (
     Aggregate,
@@ -32,22 +29,13 @@ if TYPE_CHECKING:
     from pandas.lazy.plan import LogicalPlan
 
 
-def _plain_name(expr_ir: object) -> tuple[str, str] | None:
-    """(output name, input name) of a plain or renamed column reference."""
-    if isinstance(expr_ir, FieldRef):
-        return expr_ir.name, expr_ir.name
-    if isinstance(expr_ir, Alias) and isinstance(expr_ir.arg, FieldRef):
-        return expr_ir.name, expr_ir.arg.name
-    return None
-
-
 def unique_on(plan: LogicalPlan, keys: frozenset[str]) -> bool:
     """Whether ``plan`` is known to have at most one row per value of
     ``keys`` (False when not known)."""
     if isinstance(plan, Aggregate):
         names = []
         for expr in plan.group_by:
-            plain = _plain_name(expr._ir)
+            plain = renamed_column(expr)
             if plain is None:
                 return False
             names.append(plain[0])
@@ -62,7 +50,7 @@ def unique_on(plan: LogicalPlan, keys: frozenset[str]) -> bool:
     if isinstance(plan, Project):
         renamed: dict[str, str] = {}
         for expr in plan.exprs:
-            plain = _plain_name(expr._ir)
+            plain = renamed_column(expr)
             if plain is not None:
                 renamed[plain[0]] = plain[1]
         if not keys <= renamed.keys():

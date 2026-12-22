@@ -30,8 +30,12 @@ from pandas.lazy.ir import (
 from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
+from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.fd import dependent_group_keys
-from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.optimize.utils import (
+    counted_column,
+    get_referenced_columns,
+)
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalMaterialize,
@@ -107,7 +111,6 @@ if TYPE_CHECKING:
     import pandas as pd
     from pandas import DataFrame
     from pandas.lazy.backends.spill import SpillConfig
-    from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.fused import FusedAggSpec
 
 
@@ -1640,11 +1643,6 @@ def _mark_deferred_selections(plan: PhysicalPlan) -> None:
             stack.append(node.fallback)
 
 
-def _plain_column(ir: IRNode) -> bool:
-    """A column as it is, renamed or not."""
-    return isinstance(ir.arg if isinstance(ir, Alias) else ir, FieldRef)
-
-
 def _blanked_text_keys(
     fused: PhysicalFusedPipeline, aggregate: PhysicalHashAggregate
 ) -> frozenset[str]:
@@ -1674,18 +1672,9 @@ def _blanked_text_keys(
 
 def _only_counts(aggregate: PhysicalHashAggregate) -> bool:
     """Whether every output of ``aggregate`` is ``count`` of a column."""
-    for expr in aggregate.agg_exprs:
-        ir = expr._ir
-        if isinstance(ir, Alias):
-            ir = ir.arg
-        if not (
-            isinstance(ir, Call)
-            and ir.function == "count"
-            and len(ir.args) == 1
-            and isinstance(ir.args[0], FieldRef)
-        ):
-            return False
-    return bool(aggregate.agg_exprs)
+    return bool(aggregate.agg_exprs) and all(
+        counted_column(expr._ir) is not None for expr in aggregate.agg_exprs
+    )
 
 
 def _groups_text_in_place(
@@ -1705,7 +1694,7 @@ def _groups_text_in_place(
             filtered = True
         elif filtered and op.op_type == "project":
             for e in op.exprs or ():
-                if _plain_column(e._ir):
+                if renamed_column(e) is not None:
                     continue
                 if i == last and extract_output_name(e) in blankable:
                     continue
