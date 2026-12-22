@@ -22,11 +22,10 @@ if TYPE_CHECKING:
 
     from pandas import DataFrame
     from pandas.lazy.distributed.plan import DistributedPlan
-    from pandas.lazy.distributed.summary import Received
     from pandas.lazy.distributed.tasks import (
         Store,
-        Stored,
         Tasks,
+        Value,
     )
 
 
@@ -72,10 +71,10 @@ class _Memory:
     """The rows of all partitions, in this process."""
 
     def __init__(self) -> None:
-        self._values: dict[str, Stored | Received] = {}
+        self._values: dict[str, Value] = {}
 
-    def put(self, name: str, value: Stored | Received) -> None:
+    def put(self, name: str, value: Value) -> None:
         self._values[name] = value
 
-    def get(self, name: str) -> Stored | Received:
+    def get(self, name: str) -> Value:
         return self._values[name]

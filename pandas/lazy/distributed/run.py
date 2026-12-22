@@ -104,7 +104,8 @@ class Run:
                 started.add(stage.number)
                 if planner is not None:
                     planner.start(stage)
-                running[self._start(tasks, stage)] = stage
+                known = None if planner is None else finished
+                running[self._start(tasks, stage, known)] = stage
             if not running:
                 return tasks.result()
             done, _ = wait(running, return_when=FIRST_COMPLETED)
@@ -123,22 +124,26 @@ class Run:
         self.runtime.planned(tasks)
         return tasks
 
-    def _start(self, tasks: Tasks, stage: Stage) -> Future[int]:
-        return self.runtime.beside(lambda: self._run_stage(tasks, stage))
+    def _start(
+        self, tasks: Tasks, stage: Stage, finished: set[int] | None
+    ) -> Future[int]:
+        cut_for = tasks.cut_at_once(stage, finished)
+        return self.runtime.beside(lambda: self._run_stage(tasks, stage, cut_for))
 
-    def _run_stage(self, tasks: Tasks, stage: Stage) -> int:
+    def _run_stage(self, tasks: Tasks, stage: Stage, cut_for: int | None) -> int:
         """Get the exchanges ready that ``stage`` reads, and run it. Returns
         the number of its rows."""
         for exchange in tasks.exchanges_into(stage):
             self._prepare(tasks, exchange)
         partitions = tasks.partitions(stage)
-        runs = self.runtime.on_all(tasks, "run_stage", (stage.number,), partitions)
+        work = (stage.number, cut_for)
+        runs = self.runtime.on_all(tasks, "run_stage", work, partitions)
         done = cast("list[StageRun]", runs)
         self.stage_runs += done
         return sum(run.rows for run in done)
 
     def _prepare(self, tasks: Tasks, exchange: Exchange) -> None:
-        if exchange.kind in ("gather", "broadcast"):
+        if exchange.kind in ("gather", "broadcast") or tasks.is_cut(exchange):
             return
         number = tasks.number(exchange)
         senders = tasks.partitions(tasks.sender(exchange))
@@ -162,8 +167,9 @@ def _better_later(tasks: Tasks, finished: set[int]) -> set[int]:
         ]
         if len(moved) == 2:
             small, large = sorted(moved, key=_expected_rows)
-            if tasks.sender(small).number not in finished:
-                later.add(tasks.sender(large).number)
+            first, second = tasks.sender(small), tasks.sender(large)
+            if first is not second and first.number not in finished:
+                later.add(second.number)
         elif len(moved) == 1 and len(step.inputs) == 2:
             (stays,) = (item for item in step.inputs if item is not moved[0])
             if (

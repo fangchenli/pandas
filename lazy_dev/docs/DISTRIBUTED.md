@@ -155,8 +155,8 @@ steps over small files.
 
 An estimate decides nothing that a finished stage can decide (`run.py`):
 
-- A stage stores its rows as they are. They are cut or sent to every worker only
-  when the stage that reads them starts.
+- How rows move is decided when the stage that reads them starts. Until then
+  they are stored as they are, with the exception below.
 - After every stage the rest of the query is planned again, with the real
   number of rows. Stages that have started are kept.
 - When a join would move both inputs, the one expected to be smaller runs first.
@@ -167,6 +167,17 @@ An estimate decides nothing that a finished stage can decide (`run.py`):
   also broadcast up to ten times that many, when a copy for every partition is
   no more rows than the other input has. The second rule needs the number of
   partitions, so `explain` does not use it.
+
+Hashed rows are written once. A stage whose rows are expected to be hashed stores
+them apart for each receiver at once, with one byte a row that puts them back in
+their order if a later plan moves them otherwise. It does not do so when the
+other input of a join is unfinished and could still be broadcast, because then
+its own rows are likely to stay (q10).
+
+Equal file scans in a query are one step, so rows that several exchanges move
+are read and stored once (q21). A stage that uses such a scan in place still
+reads the file itself and does not wait. Equal steps above a scan are not
+recognized.
 
 `sizes.py` estimates the rows of what has not run. An inner join has the rows of
 its larger input times the share its smaller one kept. The engine takes the
@@ -181,28 +192,29 @@ query in processes of its own. Every result was equal to the engine's.
 
 | | Engine | 4 workers |
 |---|---|---|
-| SF-1, 22 queries, 4 partitions | 3.5 to 3.7 s | 5.2 to 5.6 s (1.5x) |
-| SF-10, 22 queries, 8 partitions | 31.8 s | 48.1 s (1.51x) |
-| the same without q5 and q21 | 27.7 s | 33.5 s (1.21x) |
+| SF-1, 22 queries, 4 partitions | 3.4 to 3.6 s | 5.2 to 5.4 s (1.5x) |
+| SF-10, 22 queries, 8 partitions | 30.9 s | 42.7 s (1.38x) |
+| the same without q5 and q21 | 26.7 s | 33.2 s (1.24x) |
 
 The workers share the cores that the engine has to itself, so the difference is
 overhead.
 
-What planning again changed at SF-10:
+Seconds at SF-10. "Planned once" is before planning again and the better
+estimates; the last step is hashed rows written once and equal scans run once:
 
-| | Planned once, old estimates | Now | Engine |
-|---|---|---|---|
-| q9 | out of memory | 4.0 s | 2.3 s |
-| q5 | 4.8 s | 3.5 s | 1.5 s |
-| q18 | 3.6 s | 3.2 s | 1.9 s |
-| q21 | 10.1 s | 11.1 s | 2.6 s |
+| | Planned once | Planned again | Now | Engine |
+|---|---|---|---|---|
+| q5 | 4.8 | 3.5 | 3.0 | 1.3 |
+| q9 | out of memory | 4.0 | 3.8 | 2.0 |
+| q18 | 3.6 | 3.2 | 3.1 | 1.7 |
+| q21 | 10.1 | 11.1 | 6.5 | 2.8 |
 
-- At SF-1 it costs time: 5.2 to 5.6 s, against 4.9 to 5.1 s when the same query is
-  planned once. Stages wait for each other, and no wrong guess is expensive.
-- **q21 is the slowest left.** It hashes `lineitem` three times, twice from the
-  same filtered scan, and moves 8.3 GB. Hashed rows are written twice, once by
-  the stage and once cut. Cutting them in the stage when no size can change the
-  plan, and running equal stages once, would each save a good part of that.
+- The last step cut the bytes written over all queries from 18.5 to 10.8 GB, and
+  for q21 from 8.3 to 2.5 GB.
+- Planning again costs about 0.3 s over the 22 queries at SF-1, measured before
+  the last step. Stages wait for each other, and no wrong guess is expensive.
+- q21 is still the slowest. It hashes 98 million rows of `lineitem`, which the
+  engine does not have to move at all.
 - A worker reads its whole part of a file at once, so more partitions need less
   memory. Each partition builds its own lookup for a broadcast table, so more
   partitions cost more there.

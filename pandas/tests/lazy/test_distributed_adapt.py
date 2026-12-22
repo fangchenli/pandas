@@ -14,6 +14,7 @@ from pandas.lazy import (
 pytest.importorskip("pyarrow")
 
 from pandas.lazy.distributed import (
+    DistributedPlan,
     Exchange,
     plan_distributed,
 )
@@ -28,6 +29,7 @@ from pandas.lazy.distributed.tasks import Tasks
 from pandas.lazy.plan import (
     Aggregate,
     Join,
+    ParquetSource,
 )
 
 
@@ -188,3 +190,131 @@ def test_aggregate_nodes_keep_their_first_half(tables, small_limits):
     # run once on each partition
     runs = [(r.stage, r.partition) for r in execution.stage_runs]
     assert len(runs) == len(set(runs))
+
+
+# -- rows stored once --------------------------------------------------------
+
+
+def test_equal_scans_run_once(tables, small_limits):
+    fact, _ = tables
+
+    def late():
+        return scan(fact._plan.path).filter(col("x") > 100).select("k", "x")
+
+    totals = late().group_by("k").agg(col("x").median().alias("m"))
+    query = late().join(totals, on="k")
+    plan = plan_distributed(query._get_optimized_plan())
+    scans = [s for s in plan.steps if isinstance(s.node, ParquetSource)]
+    assert len(scans) == 1
+    run(query)
+
+
+def test_scans_that_differ_stay_apart(tables):
+    fact, _ = tables
+    for one, other in [
+        (fact.filter(col("x") > 1), fact.filter(col("x") > 2)),
+        (fact.filter(col("x") == 1), fact.filter(col("x") == 1.0)),
+        (fact.select("k", "x"), fact.select("k", "j")),
+    ]:
+        query = one.join(other, on="k")._get_optimized_plan()
+        steps = plan_distributed(query).steps
+        assert sum(isinstance(s.node, ParquetSource) for s in steps) == 2
+
+
+def test_hashed_rows_are_stored_once(tables, small_limits):
+    fact, dim = tables
+    query = fact.join(dim, on="k")
+    plan = plan_distributed(query._get_optimized_plan())
+    runtime = _InTurn()
+    result = Run(plan, 16, runtime).result()
+    tm.assert_frame_equal(result, query.collect(use_physical_planner=True))
+    assert {name.split("-")[0] for name in runtime.store._values} == {"stage"}
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+def test_stage_cut_for_a_hash_can_be_moved_otherwise(tables, ordered):
+    fact, _ = tables
+    query = fact.filter(col("x") > 7)
+    if not ordered:
+        query = query.select("k", "x").sort("x")
+    planner = Planner(query._get_optimized_plan(), n_partitions=3)
+    (scanned, *_) = planner.plan().steps
+    store = _InTurn().store
+    hashed = planner.move(scanned, "hash", ("k",), ordered=ordered)
+    first = Tasks(DistributedPlan(scanned, hashed), 3, store)
+    (stage,) = first.plan.stages
+    number = first.cut_at_once(stage)
+    for i in range(3):
+        first.run_stage(stage.number, number, i)
+    assert first.is_cut(hashed)
+
+    expected = query.collect()
+    gathered = planner.move(scanned, "gather", ordered=True)
+    second = DistributedPlan(scanned, gathered, {scanned: stage.number})
+    result = Tasks(second, 3, store, 1, first).result()
+    tm.assert_frame_equal(result, expected)
+
+    # by other keys, from the rows as they were
+    other = planner.move(scanned, "hash", ("x",), ordered=True)
+    third = Tasks(DistributedPlan(scanned, other), 3, store, 2, first)
+    assert not third.is_cut(other)
+    for i in range(3):
+        third.cut(0, None, i)
+    parts = [third.received(other, i) for i in range(3)]
+    assert all(part.frame["x"].is_monotonic_increasing for part in parts)
+    rows = pd.concat([part.frame[expected.columns] for part in parts])
+    rows = rows.sort_values("x", ignore_index=True)
+    tm.assert_frame_equal(rows, expected)
+
+
+def test_shared_cut_with_and_without_positions(tables):
+    fact, _ = tables
+    planner = Planner(fact._get_optimized_plan(), n_partitions=3)
+    (scanned,) = planner.plan().steps
+    tasks = Tasks(DistributedPlan(scanned, None), 3, _InTurn().store)
+    plain = planner.move(scanned, "hash", ("k",), ordered=False)
+    numbered = planner.move(scanned, "hash", ("k",), ordered=True)
+    tasks.plan.exchanges += [plain, numbered]
+    tasks._numbers = {id(plain): 0, id(numbered): 1}
+    (stage,) = tasks.plan.stages
+    number = tasks.cut_at_once(stage)
+    assert number == 1
+    for i in range(3):
+        tasks.run_stage(stage.number, number, i)
+    assert tasks.is_cut(plain) and tasks.is_cut(numbered)
+    for i in range(3):
+        one, other = tasks.received(plain, i), tasks.received(numbered, i)
+        assert not one.positions and len(other.positions) == 1
+        tm.assert_frame_equal(one.frame, other.frame[one.frame.columns])
+
+
+def test_scan_that_moves_and_is_read_in_place(tables, small_limits):
+    # the groups come from the scan where it is, the join hashes its rows
+    fact, dim = tables
+    query = fact.join(dim, on="k").join(
+        fact.group_by("j").agg(col("x").max().alias("m")), on="j"
+    )
+    groups = fact.select("k", "x").group_by("k").agg(col("x").max().alias("m"))
+    other = fact.select("k", "x").join(groups, on="k")
+    monotone = fact.join(fact.distinct("j"), on="j", how="semi")
+    for each in (query, other, monotone):
+        for n in (1, 16):
+            run(each, n)
+            run(each, n, adapt=False)
+
+
+def test_rows_are_not_cut_when_they_may_stay(tables, small_limits):
+    fact, dim = tables
+    # expected to be fewer than 500 rows, which is ten times the limit
+    few = fact.filter(col("k") + col("j") > 440)
+    plan = plan_distributed(dim.join(few, on="k")._get_optimized_plan())
+    tasks = Tasks(plan, 16, _InTurn().store)
+    moved = [e for e in plan.exchanges if e.kind == "hash"]
+    assert len(moved) == 2
+    left, right = (tasks.sender(exchange) for exchange in moved)
+    for one, other in ((left, right), (right, left)):
+        small = other.root.rows <= 500
+        assert (tasks.cut_at_once(one, set()) is None) == small
+        assert tasks.cut_at_once(one, {other.number}) is not None
+        assert tasks.cut_at_once(one) is not None
+    assert any(stage.root.rows <= 500 for stage in (left, right))

@@ -38,17 +38,32 @@ def in_order(frames: list[DataFrame], positions: tuple[str, ...]) -> DataFrame:
     return whole.take(order).reset_index(drop=True)
 
 
-def by_hash(frame: DataFrame, keys: tuple[str, ...], n: int) -> list[DataFrame]:
-    """The rows for each of ``n`` workers, in their order. Keys that a join
-    or a group-by takes as equal go to the same one, whatever their types."""
+def by_hash(
+    frame: DataFrame, keys: tuple[str, ...], n: int
+) -> tuple[list[DataFrame], np.ndarray]:
+    """The rows for each of ``n`` workers, in their order, and the worker that
+    each row of ``frame`` goes to. Keys that a join or a group-by takes as
+    equal go to the same one, whatever their types."""
     combined = np.zeros(len(frame), dtype=np.uint64)
     for key in keys:
         values = canonical_hash_input(extract_array(frame[key]))
         if values is None:
             values = frame[key].astype(object).to_numpy()
         combined = combined * np.uint64(1_000_003) + hash_array(values)
-    worker = combined % np.uint64(n)
-    return [frame[worker == i] for i in range(n)]
+    worker = (combined % np.uint64(n)).astype(np.min_scalar_type(n - 1))
+    # stable, and linear in the number of rows for so small a type
+    order = np.argsort(worker, kind="stable")
+    ends = np.bincount(worker, minlength=n).cumsum()
+    shares = np.split(order, ends[:-1])
+    return [frame.take(share).reset_index(drop=True) for share in shares], worker
+
+
+def before_hash(shares: list[DataFrame], worker: np.ndarray) -> DataFrame:
+    """The frame that ``by_hash`` made ``shares`` and ``worker`` from."""
+    order = np.argsort(worker, kind="stable")
+    place = np.empty_like(order)
+    place[order] = np.arange(len(order))
+    return together(shares).take(place).reset_index(drop=True)
 
 
 # -- ranges ------------------------------------------------------------------
