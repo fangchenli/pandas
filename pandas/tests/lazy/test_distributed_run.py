@@ -413,6 +413,23 @@ def test_positions_that_are_refused(fact, dim, monkeypatch):
         simulate(staged(clash.join(dim, on="k")), 3)
 
 
+@pytest.mark.parametrize("n", [1, 3])
+def test_missing_values_in_a_column_planned_as_integers(tmp_path, n):
+    # a row with a missing key is in no group, and its total is missing
+    frame = pd.DataFrame({"k": range(12), "x": [1.0, np.nan, 2.0] * 4})
+    frame.to_parquet(tmp_path / "t.parquet", row_group_size=2)
+    total = col("k").cum_sum().over("x").alias("total")
+    query = scan(tmp_path / "t.parquet").with_columns(total)
+    for last in (col("k").shift(1), col("total").cum_sum(), col("total").min()):
+        whole = query.with_columns(last.alias("last"))
+        expected = whole.collect(use_physical_planner=True)
+        try:
+            result = simulate(staged(whole), n)
+        except NotImplementedError:
+            continue
+        tm.assert_frame_equal(result, expected)
+
+
 def test_what_it_cannot_run_raises(tables, fact):
     small = pd.DataFrame({"id": [1], "k": [2]})
     cases = {

@@ -243,15 +243,20 @@ On 2M rows, one call at a time:
 
 | | Eager | Captured |
 |---|---:|---:|
-| `groupby(category, observed=False).sum()` | 9 ms | 51 ms |
-| `groupby([int, category], observed=False).agg([sum, max])` | 79 ms | 134 ms |
-| `groupby(float, dropna=False).sum()` | 110 ms | 140 ms |
-| `groupby(int)[text].value_counts(normalize=True)` | 105 ms | 72 ms |
-| `drop_duplicates([a, b], keep="last")` | 105 ms | 320 ms |
-| `map` of 20 texts to integers | 461 ms | 123 ms |
+| `drop_duplicates([a, b])` | 106 ms | 82 ms |
+| `drop_duplicates([a, b], keep="last")` | 110 ms | 141 ms |
+| `duplicated(a, keep="last")` | 13 ms | 76 ms |
+| `groupby(category, observed=False).sum()` | 13 ms | 32 ms |
+| `groupby([int, category], observed=False).agg([sum, max])` | 88 ms | 86 ms |
+| `groupby(float, dropna=False).sum()` | 83 ms | 116 ms |
+| `groupby(float, dropna=False).cumsum()` | 100 ms | 143 ms |
+| `groupby(int)[text].value_counts(normalize=True)` | 113 ms | 77 ms |
+| `value_counts(normalize=True)` of a text | 29 ms | 55 ms |
+| `map` of 20 texts to integers | 392 ms | 130 ms |
 
-So most of these are slower than eager as a single call. What they add is that a
-longer plan is no longer cut in two by them.
+Some are still slower than eager as a single call, mostly windows, which the
+engine computes with eager's code. Planning them keeps a longer plan in one
+piece.
 
 `pipe` hands the stand-in to the function, so the steps inside are captured.
 

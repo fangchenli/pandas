@@ -350,6 +350,8 @@ class Tasks:
         if exchange.kind == "summary":
             summary = summary_of(self._reader(exchange).node)
             assert summary is not None
+            if len(sent.frame):
+                summary.check_types(sent.rows().plan.resolve_schema())
             plans = summary.summaries(sent.rows().plan)
             return {name: self._run(plan) for name, plan in plans.items()}
         if exchange.keys == (ROW_POSITION,):

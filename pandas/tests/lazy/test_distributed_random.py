@@ -42,6 +42,8 @@ STEPS = {
     "neighbours": 1,
     "whole_column": 1,
 }
+# those that do not need a column of numbers
+FOR_ANY_COLUMNS = {"join", "semi_join", "distinct", "sort", "slice", "tail"}
 
 
 @pytest.fixture(scope="module", params=["parquet", "csv"])
@@ -74,6 +76,8 @@ class _RandomQuery:
         self.frame = self.sources[0]
         for _ in range(self.rng.randint(1, 5)):
             (step,) = self.rng.choices(list(STEPS), STEPS.values())
+            if step not in FOR_ANY_COLUMNS and not self.numbers(self.frame):
+                continue
             self.steps.append(step)
             self.frame = getattr(self, step)(self.frame)
 
@@ -81,9 +85,11 @@ class _RandomQuery:
         self.n_names += 1
         return f"new{self.n_names}"
 
+    def numbers(self, frame):
+        return [n for n in frame.columns if frame.schema[n].is_numeric()]
+
     def number(self, frame):
-        names = [n for n in frame.columns if frame.schema[n].is_numeric()]
-        return self.rng.choice(names)
+        return self.rng.choice(self.numbers(frame))
 
     def key(self, frame):
         names = [n for n in frame.columns if n in ("k", "j")]
