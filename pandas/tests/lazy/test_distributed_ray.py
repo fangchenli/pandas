@@ -1,6 +1,7 @@
 """Distributed plans on a Ray cluster of two machines, both of them here."""
 
 from collections import Counter
+import time
 
 import numpy as np
 import pytest
@@ -23,7 +24,10 @@ from pandas.lazy.distributed import (
     on_ray,
     plan_distributed,
 )
+from pandas.lazy.capture import Capture
+from pandas.lazy.capture.proxies import unwrap
 from pandas.lazy.distributed.on_ray import RayWorkers
+from pandas.lazy.distributed.run import Run
 
 pytestmark = pytest.mark.single_cpu
 
@@ -201,6 +205,39 @@ def test_lost_machine(cluster, tables, name, monkeypatch, tmp_path):
     # what was there was computed again
     ran = Counter(runs.read_text().splitlines())
     assert max(ran.values()) > 1
+
+
+@pytest.mark.slow
+def test_captured_code_loses_a_machine(cluster, tmp_path, monkeypatch):
+    # The totals are computed for the maximum and again to be compared with
+    # it. Divided otherwise, sums of these come out otherwise.
+    rng = np.random.default_rng(0)
+    n = 4000
+    data = pd.DataFrame({"k": rng.integers(0, 5, n), "x": rng.random(n) / 3})
+    path = tmp_path / "data.parquet"
+    data.to_parquet(path, row_group_size=100)
+    machine = cluster.add_node(num_cpus=1, object_store_memory=100_000_000)
+    session = Capture(workers=RayWorkers(threads=1))
+    parts = []
+    run = Run.__init__
+
+    def spy(self, plan, n, runtime):
+        parts.append(n)
+        run(self, plan, n, runtime)
+
+    monkeypatch.setattr(Run, "__init__", spy)
+    totals = session.pandas.read_parquet(path).groupby("k", as_index=False)["x"].sum()
+    largest = totals["x"].max()
+    cluster.remove_node(machine, allow_graceful=False)
+    deadline = time.monotonic() + 30
+    while sum(node["Alive"] for node in ray.nodes()) > 2:
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+    top = totals[totals["x"] == largest]
+    expected = data.groupby("k", as_index=False)["x"].sum()
+    expected = expected[expected["x"] == expected["x"].max()]
+    tm.assert_frame_equal(unwrap(top), expected)
+    assert parts == [3, 3]
 
 
 def test_not_enough_cpus(workers):

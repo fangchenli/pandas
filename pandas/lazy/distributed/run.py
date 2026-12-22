@@ -79,6 +79,14 @@ class Workers(Protocol):
 
     def run(self, plan: DistributedPlan) -> DataFrame: ...
 
+    def steady(self) -> Workers:
+        """These workers, dividing every query into the same number of parts.
+
+        A sum of floats depends in its last digits on how the rows were
+        divided. Code that compares the results of two queries needs both
+        divided alike, also when a machine is lost between them.
+        """
+
 
 def collect_on(
     workers: Workers, plan: LogicalPlan, ordered: bool, strict: bool
