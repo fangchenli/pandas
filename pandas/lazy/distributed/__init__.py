@@ -17,9 +17,13 @@ check that plans give the right rows.
 - ``split``: a node as a first half per partition and a second that merges.
 - ``tasks``: what a worker does for a stage or an exchange, in any runtime.
 - ``run``: the order of the stages, planning again when one has finished.
-- ``simulate``, ``local``, ``on_ray``: the runtimes (not imported here).
+- ``simulate``, ``local``, ``on_ray``: the runtimes.
+
+``collect(workers=...)`` runs a query on ``LocalWorkers`` or ``RayWorkers``.
 """
 
+from pandas.lazy.distributed.local import LocalWorkers
+from pandas.lazy.distributed.on_ray import RayWorkers
 from pandas.lazy.distributed.plan import (
     DistributedPlan,
     Exchange,
@@ -32,7 +36,9 @@ from pandas.lazy.distributed.planner import plan_distributed
 __all__ = [
     "DistributedPlan",
     "Exchange",
+    "LocalWorkers",
     "Placement",
+    "RayWorkers",
     "Stage",
     "Step",
     "plan_distributed",

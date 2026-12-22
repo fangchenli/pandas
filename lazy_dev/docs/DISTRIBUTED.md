@@ -7,7 +7,37 @@ several processes of one machine, and one on a Ray cluster**.
 to check the results, `distributed.local.LocalWorkers` runs them on worker
 processes, and `distributed.on_ray.RayWorkers` on the machines of a Ray cluster.
 Ray has only been tried with several of its nodes on one machine, not over a
-real network. There is no public way to collect a query with any of them.
+real network. `collect(workers=...)` runs a query on either of the last two.
+
+## Running a query
+
+```python
+from pandas.lazy import col, scan
+from pandas.lazy.distributed import LocalWorkers, RayWorkers
+
+query = scan("data/*.parquet").group_by("k").agg(col("x").sum().alias("s"))
+
+with LocalWorkers(4) as workers:  # processes of this machine
+    query.collect(workers=workers)
+
+ray.init()  # or the address of a cluster
+query.collect(workers=RayWorkers(threads=4))
+```
+
+- The workers are an object because starting processes takes seconds; it runs
+  any number of queries. It also has the number of partitions: more of them need
+  less memory at a time.
+- Only the reading of Parquet files is divided. A query over DataFrames in
+  memory alone runs in the calling process.
+- A query that cannot be distributed runs in the calling process too, with a
+  `LazyFallbackWarning`, or raises `StrictModeError` with `strict=True`. That
+  can happen after some stages have run. A query with a lambda in it is one,
+  because it cannot be pickled.
+- `strict` also applies in the workers. There it refuses more than the engine
+  alone does: groups that keep the row order get a `first` of their positions,
+  which has no kernel yet (at SF-1: q2, q3, q5, q10, q17, q18 and q20).
+- With `order="relaxed"` no row carries positions for the order of the result.
+- `engine`, `streaming`, `preserve_index` and `spill_config` are refused.
 
 ## Shape
 
@@ -67,8 +97,8 @@ workers, and the partitions are not runs of consecutive rows.
 - A sort ends them: its output is in runs again.
 - **Cost:** 8 bytes a row for each input of a chain of joins, for as long as the
   order is seen. How much that costs on a real network is not measured. A query
-  that ends in a sort without ties, or that is collected with
-  `order="relaxed"`, would not need them; the planner does not use either yet.
+  that ends in a sort without ties would not need them; the planner does not
+  use that yet.
 
 ## Parts of a file
 

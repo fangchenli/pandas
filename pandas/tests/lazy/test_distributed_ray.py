@@ -13,6 +13,8 @@ from pandas.lazy import (
     scan,
 )
 
+from pandas.lazy.backends.convert import LazyFallbackWarning
+
 pytest.importorskip("pyarrow")
 ray = pytest.importorskip("ray")
 cluster_utils = pytest.importorskip("ray.cluster_utils")
@@ -204,3 +206,17 @@ def test_lost_machine(cluster, tables, name, monkeypatch, tmp_path):
 def test_not_enough_cpus(workers):
     with pytest.raises(ValueError, match="no machine has 1000 CPUs"):
         RayWorkers(threads=1000).run(None)
+
+
+def test_collect(workers, tables):
+    fact, _ = tables
+    query = fact.group_by("k").agg(col("id").sum().alias("s"))
+    result = query.collect(workers=workers)
+    tm.assert_frame_equal(result, query.collect())
+    assert workers.stage_runs
+    # a function without a name cannot be sent to the machines
+    largest = col("x").rolling_apply(3, lambda values: values.max())
+    query = fact.select("id", largest.alias("m"))
+    with tm.assert_produces_warning(LazyFallbackWarning, match="cannot be sent"):
+        result = query.collect(workers=workers)
+    tm.assert_frame_equal(result, query.collect())

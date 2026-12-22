@@ -230,11 +230,12 @@ def row_identity(node: LogicalPlan) -> frozenset[str] | None:
     return None
 
 
-def order_observed(root: LogicalPlan) -> dict[int, bool]:
+def order_observed(root: LogicalPlan, ordered: bool = True) -> dict[int, bool]:
     """For each node (by ``id``): does anything see its output's row order?
 
-    The result itself does, because ``collect`` returns eager's order. A
-    node shared by several consumers is observed when any of them sees it.
+    The result itself does unless ``ordered`` is False, because ``collect``
+    returns eager's order. A node shared by several consumers is observed when
+    any of them sees it.
     """
     observed: dict[int, bool] = {}
 
@@ -246,7 +247,7 @@ def order_observed(root: LogicalPlan) -> dict[int, bool]:
         for child, child_seen in _input_order_observed(node, seen):
             visit(child, child_seen)
 
-    visit(root, True)
+    visit(root, ordered)
     return observed
 
 

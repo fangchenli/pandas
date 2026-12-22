@@ -81,13 +81,19 @@ _LEFT_CAN_BROADCAST = frozenset({"inner", "right", "cross"})
 
 
 def plan_distributed(
-    plan: LogicalPlan, rows: Mapping[int, int] | None = None
+    plan: LogicalPlan,
+    rows: Mapping[int, int] | None = None,
+    *,
+    ordered: bool = True,
+    strict: bool = False,
 ) -> DistributedPlan:
     """Cut a logical plan (best an optimized one) into stages.
 
     ``rows`` has the numbers of rows that are known, by the id of the node.
+    ``ordered`` and ``strict`` are ``order="stable"`` and ``strict`` of
+    ``collect``.
     """
-    return Planner(plan, rows).plan()
+    return Planner(plan, rows, ordered=ordered, strict=strict).plan()
 
 
 class Planner:
@@ -103,11 +109,16 @@ class Planner:
         root: LogicalPlan,
         rows: Mapping[int, int] | None = None,
         n_partitions: int | None = None,
+        *,
+        ordered: bool = True,
+        strict: bool = False,
     ) -> None:
         self._root = root
+        self._ordered = ordered
+        self._strict = strict
         self._n = n_partitions
         self._given = dict(rows or {})
-        self._observed = order_observed(root)
+        self._observed = order_observed(root, ordered)
         # scans that read the same rows, by the id of each to all of them
         self._alike = _equal_scans(root)
         for scans in self._alike.values():
@@ -130,15 +141,23 @@ class Planner:
 
     def again(self, n_partitions: int) -> Planner:
         """A planner of the same query that has not started."""
-        return Planner(self._root, self._given, n_partitions)
+        return Planner(
+            self._root,
+            self._given,
+            n_partitions,
+            ordered=self._ordered,
+            strict=self._strict,
+        )
 
     def plan(self) -> DistributedPlan:
         root = self.step(self._root)
         result = None
         if root.placement.split:
-            result = self.move(root, "gather", why="result", ordered=True)
+            result = self.move(root, "gather", why="result", ordered=self._ordered)
         apart = frozenset(self._apart)
-        return DistributedPlan(root, result, dict(self._started), apart, self)
+        return DistributedPlan(
+            root, result, dict(self._started), apart, self, self._strict
+        )
 
     def start(self, stage: Stage) -> None:
         """Keep ``stage`` in the plans from now on."""
