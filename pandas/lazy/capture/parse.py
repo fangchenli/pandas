@@ -1,4 +1,5 @@
-"""Text to dates and numbers, and times to text, by faster ways than eager's.
+"""Text to dates, numbers and parts of it, and times to text, by faster ways
+than eager's.
 
 Each function gives what eager pandas gives, or None where it is not sure to:
 then eager does it, and raises its own error if there is one. They run when
@@ -7,6 +8,7 @@ they are called, because a text that cannot be read raises there.
 
 from __future__ import annotations
 
+import re
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -16,8 +18,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-
 from pandas import (
+    DataFrame,
     DatetimeIndex,
     PeriodIndex,
     Series,
@@ -26,6 +28,8 @@ from pandas import (
     to_datetime,
 )
 
+from pandas.core.arrays._arrow_string_mixins import ArrowStringArrayMixin
+from pandas.lazy.backends.arrow.regex_compat import python_rows
 from pandas.lazy.threads import (
     elementwise_pool,
     on_engine_thread,
@@ -204,3 +208,152 @@ def _of_each(
     codes, found = factorize(numbers)
     out = func(np.asarray(found)).array.take(codes)
     return Series(out, index=values.index, name=values.name, copy=False)
+
+
+class Pieces:
+    """Text split at a separator."""
+
+    def __init__(self, values: Series, lists: list[pa.Array]) -> None:
+        self._values = values
+        self._lists = lists
+
+    @classmethod
+    def of(
+        cls, values: Series, pat: Any = None, *, n: Any = -1, regex: Any = None
+    ) -> Pieces | None:
+        """``values.str.split(pat, n=n)`` for a separator that is plain text."""
+        text = _text_of(values)
+        if (
+            text is None
+            or not isinstance(pat, str)
+            or not pat
+            or type(n) is not int
+            # one character is taken as it is unless it is said to be a pattern
+            or (
+                (regex is True or (regex is None and len(pat) > 1))
+                and any(letter in _SPECIAL for letter in pat)
+            )
+        ):
+            return None
+        most = n if n > 0 else None
+        return cls(
+            values,
+            _in_parts(text, lambda part: pc.split_pattern(part, pat, max_splits=most)),
+        )
+
+    def _column(self, make: Callable[[pa.Array], pa.Array], name: Any) -> Series:
+        parts = list(elementwise_pool().map(make, self._lists))
+        return _as_stored(pa.chunked_array(parts), self._values, name)
+
+    def get(self, at: int) -> Series:
+        def make(lists: pa.Array) -> pa.Array:
+            offsets = lists.offsets.to_numpy()
+            lengths = np.diff(offsets)
+            place = offsets[:-1] + (at if at >= 0 else lengths + at)
+            outside = lengths <= at if at >= 0 else lengths < -at
+            if lists.null_count:
+                outside |= np.asarray(lists.is_null())
+            return lists.values.take(pa.array(place, mask=outside))
+
+        return self._column(make, self._values.name)
+
+    def frame(self) -> DataFrame | None:
+        """``expand=True``."""
+        width = max(
+            int(np.diff(lists.offsets.to_numpy()).max(initial=0))
+            for lists in self._lists
+        )
+        if not 0 < width <= _MAX_PIECES:
+            return None
+        return DataFrame({at: self.get(at) for at in range(width)}, copy=False)
+
+
+_SPECIAL = frozenset(".^$*+?{}[]\\|()")
+# more columns than this are for eager pandas
+_MAX_PIECES = 64
+
+
+def _as_stored(text: pa.ChunkedArray, like: Series, name: Any) -> Series:
+    """Text as a column stored as ``like`` is."""
+    array: Any = like.array
+    out = type(array)(text.cast(pa.large_string()), dtype=like.dtype)
+    return Series(out, index=like.index, name=name, copy=False)
+
+
+def groups_of(values: Series, pat: Any, flags: Any = 0) -> list[Series] | None:
+    """The columns of ``values.str.extract(pat)``, named by their place."""
+    text = _text_of(values)
+    if text is None or not isinstance(pat, str) or flags != 0:
+        return None
+    named = _with_named_groups(pat)
+    if named is None:
+        return None
+    pattern, names = named
+    differ = python_rows(pat)
+    if differ.whole:
+        return None
+    others = differ.mask(text) if differ.any_rows() else None  # for Python's re
+    if others is not None and others.mean() > 0.5:
+        return None
+    try:
+        parts = _in_parts(text, lambda part: pc.extract_regex(part, pattern))
+    except pa.ArrowInvalid:
+        return None
+    fixed = None if others is None else values[others].str.extract(pat)
+    out = []
+    for at, name in enumerate(names):
+        # a row without a match is missing, and so are its fields then
+        column = _as_stored(
+            pa.chunked_array([pc.struct_field(part, name) for part in parts]),
+            values,
+            at,
+        )
+        if fixed is not None:
+            array: Any = column.array
+            array[others] = fixed.iloc[:, at].array
+        out.append(column)
+    return out
+
+
+def _with_named_groups(pat: str) -> tuple[str, list[str]] | None:
+    """The pattern with a name for each group, as Arrow wants it.
+
+    None if a group may take no part in a match: Arrow gives "" for it.
+    """
+    try:
+        count = re.compile(pat).groups
+        nodes = list(ArrowStringArrayMixin._re_parser().parse(pat))
+    except re.error:
+        return None
+    always = 0  # groups that every match has
+    while nodes:
+        op, node = nodes.pop()
+        if str(op) == "SUBPATTERN":
+            always += node[0] is not None
+            nodes.extend(node[-1])
+    if not count or always != count:
+        return None
+    out: list[str] = []
+    names: list[str] = []
+    at, in_class = 0, False
+    while at < len(pat):
+        letter = pat[at]
+        if letter == "\\":
+            out.append(pat[at : at + 2])
+            at += 2
+            continue
+        if in_class:
+            in_class = letter != "]" or pat[at - 1] == "["
+        elif letter == "[":
+            in_class = True
+        elif letter == "(" and not pat.startswith("(?:", at):
+            names.append(f"g{len(names)}")
+            name = re.match(r"\(\?P<\w+>", pat[at:])
+            if name is None and pat.startswith("(?", at):
+                return None
+            out.append(f"(?P<{names[-1]}>")
+            at += 1 if name is None else name.end()
+            continue
+        out.append(letter)
+        at += 1
+    return ("".join(out), names) if len(names) == count else None

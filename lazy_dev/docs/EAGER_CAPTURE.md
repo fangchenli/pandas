@@ -561,6 +561,47 @@ but around them. Three causes are gone:
 What is left is about as much for the queries as for capture. There is still no
 size below which a script runs in eager pandas.
 
+### Functions given to `map` and `apply`, and parts of text (2026-12-22)
+
+`Series.map(func)`, `Series.apply(func)` and `DataFrame.apply(func, axis=1)`
+call Python once a row, which is what makes many scripts slow. `rowwise.py`
+calls the function once for each way through its branches instead, with
+stand-ins for the values of a row, and joins the results with `when / then`.
+
+- **The code is read first** (`dis`). A function that stores something, uses a
+  name that is not known to be free of side effects (`random`, `print`,
+  `list.append`) or asks for the very object (`type(x)`, `x is np.nan`) runs in
+  eager pandas, as often as it would there.
+- **An error is a branch.** `1 / x` raises where `x` is 0, so
+  `except ZeroDivisionError` works. Rows that end in an error nobody catches
+  are looked for at the call; if there is one, eager pandas runs the function
+  and raises it.
+- **Python's numbers, not NumPy's**, where eager hands over Python's: integers
+  past 64 bits, `round` next to a half and text with letters that Arrow changes
+  in another way are looked for as well and left to eager.
+- `DataFrame.apply(func)` calls the function with the captured columns.
+
+`str.split(sep)` with `expand=True` or followed by `.str[i]`, `str.extract` with
+groups that every match has, and `str.cat` run on Arrow's kernels, on all cores.
+Rows where Python's `re` and Arrow's differ are answered by Python alone.
+
+| | rows | eager | captured |
+|---|---|---|---|
+| `apply(lambda row: row.i * 2 if row.j > 2 else row.f, axis=1)` | 300K | 2,240 ms | 13 ms |
+| `map` of a function with three ways | 300K | 39 ms | 22 ms |
+| `str.split("-").str[0]` | 1M | 1,223 ms | 83 ms |
+| `str.split("-", expand=True)` | 1M | 1,922 ms | 68 ms |
+| `str.extract` of two groups | 1M | 461 ms | 128 ms |
+| `str.cat` | 1M | 429 ms | 49 ms |
+
+Differences from eager: a function of no rows gives the type of the function,
+not of the column, and `.str.split(sep).str[i]` gives text, where eager gives
+objects (P36).
+
+The random programs also found an older bug: a window of integers over keys
+with missing values was planned as integers although such rows are NaN, and
+`duplicated` then took the column for one without missing values.
+
 ## 1. Prototype result
 
 The prototype had `CFrame` / `CSeries` / `CGroupBy` proxies.
