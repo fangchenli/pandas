@@ -69,7 +69,8 @@ class Capture:
     """
 
     def __init__(self, workers: Workers | None = None) -> None:
-        self.workers = workers
+        # results of two queries are compared with each other in captured code
+        self.workers = None if workers is None else workers.steady()
         self.events: Counter[tuple[str, str, str]] = Counter()
         self._lines = Lines()
 

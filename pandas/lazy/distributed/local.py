@@ -115,6 +115,10 @@ class LocalWorkers:
     def close(self) -> None:
         self._pool.shutdown(cancel_futures=True)
 
+    def steady(self) -> LocalWorkers:
+        """These workers: they always divide a query into as many parts."""
+        return self
+
     def run(
         self,
         plan: DistributedPlan,

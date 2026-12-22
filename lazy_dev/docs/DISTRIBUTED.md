@@ -66,10 +66,20 @@ print(session.report())
   So does looking up single rows (`df.loc[label]`, `df.iloc[n]`) a second time
   in the same frame, which brings the whole frame there.
 - `report()` lists queries that the workers could not run as `local`.
+- A session divides all its queries into the same number of parts, also when a
+  Ray machine is lost or joins. Two queries over the same rows compute them
+  twice, and a sum of floats depends in its last digits on how the rows were
+  divided: TPC-H q15 compares totals with their maximum and found no row when a
+  machine was lost between the two. The digits can still differ if one of the
+  queries is refused by the workers and runs in the calling process, or if its
+  filter leaves out row groups that the other one reads.
 
 The eager versions of all 22 TPC-H queries (SF-1) and all 43 ClickBench queries
 (2M rows) in `lazy_dev/capture/` give eager's answers on four workers, up to
 the choice among ties, and no query over a file ran in the calling process.
+They also do on four Ray nodes of one CPU each, all on one machine (TPC-H 24.8 s,
+ClickBench 32.0 s; eager 18.6 s and 21.5 s without reading the files), and when
+one of four nodes is lost after the first stage of each script.
 
 ## Shape
 
