@@ -1742,6 +1742,53 @@ def test_windows_are_computed_once_for_a_total_and_the_rows():
     assert slot is not None and {"x", "y"} <= slot.columns
 
 
+# --- what takes no query, or a smaller one ---
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("empty", [False, True])
+def test_shares_of_missing_values(kind, empty):
+    df = _frame(kind)
+    df = df[:0] if empty else df
+    session, cap = _captured(df)
+
+    def program(df):
+        part = df[df["k"] > 1]
+        return [
+            *(df.isna().sum(), df.isna().mean(), df.notna().sum(), df.notna().mean()),
+            *(part["w"].isna().mean(), part["w"].isna().sum(), part.notna().sum()),
+        ]
+
+    for got, expected in zip(program(cap), program(df), strict=True):
+        if isinstance(expected, pd.Series):
+            tm.assert_series_equal(got.to_pandas(), expected)
+        else:
+            assert isinstance(got, float) == isinstance(expected, float)
+            assert got == expected or (np.isnan(got) and np.isnan(expected))
+    assert session.fallbacks == []
+
+
+@pytest.mark.parametrize("kind", ["plain", "missing", "labels", "masked", "arrow"])
+def test_columns_that_are_there_take_no_query(monkeypatch, kind):
+    df = _frame(kind)
+    _, cap = _captured(df)
+    planned = cap[cap["k"] > 0].assign(x=cap["w"] * 2)
+    first = planned.to_pandas()
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a query")
+
+    monkeypatch.setattr("pandas.lazy.capture.rows._collect", refuse)
+    expected = df[df["k"] > 0].assign(x=df["w"] * 2)
+    got = planned[["x", "k"]].rename(columns={"x": "y"}).to_pandas()
+    tm.assert_frame_equal(got, expected[["x", "k"]].rename(columns={"x": "y"}))
+    # writing to one result changes neither the other nor what is kept
+    got.iloc[0, 0] = 77
+    first.iloc[1, 0] = first.iloc[0, 0]
+    tm.assert_series_equal(planned["x"].to_pandas(), expected["x"])
+    tm.assert_frame_equal(planned[["x", "k"]].to_pandas(), expected[["x", "k"]])
+
+
 # --- the report ---
 
 

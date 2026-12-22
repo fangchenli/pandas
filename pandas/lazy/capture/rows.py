@@ -37,7 +37,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
-    cast,
 )
 import warnings
 import weakref
@@ -169,16 +168,33 @@ class RowIndex:
         Not ``set_index``, which turns evenly spaced integers of any width
         into an int64 RangeIndex: a type would depend on the values.
         """
-        labels = out[list(self.columns)]
         index = (
-            Index(labels.iloc[:, 0]).rename(self.names[0])
+            Index(out[self.columns[0]]).rename(self.names[0])
             if len(self.columns) == 1
-            else MultiIndex.from_frame(labels, names=self.names)
+            else MultiIndex.from_frame(select(out, self.columns), names=self.names)
         )
-        return out.drop(columns=labels.columns).set_axis(index, axis=0)
+        rest = [name for name in out.columns if name not in self.columns]
+        out = select(out, rest)
+        out.index = index
+        return out
 
 
 RANGE = RowIndex("range")
+
+
+def select(
+    df: DataFrame, names: Iterable[str], labels: Iterable[Hashable] | None = None
+) -> DataFrame:
+    """The columns ``names`` of ``df``, called ``labels`` if given.
+
+    Not ``df[names]``, which copies the values and takes longer to find a few
+    names than a small query takes to run.
+    """
+    names = list(names)
+    columns = {i: df[name] for i, name in enumerate(names)}
+    out = DataFrame(columns, index=None if columns else df.index, copy=False)
+    out.columns = Index(names if labels is None else list(labels))
+    return out
 
 
 def _conjuncts(ir: IRNode) -> list[IRNode]:
@@ -232,6 +248,7 @@ class _Slot:
     # the rows this is the plan of, to see whether the caller still has them
     owners: list[weakref.ref[Rows]] = field(default_factory=list)
     _kept: DataFrame | Kept | Callable[[], DataFrame] | None = None
+    _source: DataFrameSource | None = None  # made of it
 
     def in_use(self, node: LogicalPlan) -> set[str]:
         """The columns that the caller still has, if this is of ``node``."""
@@ -248,6 +265,20 @@ class _Slot:
         if callable(self._kept):
             self._kept = self._kept()
         return self._kept
+
+    def as_source(self, node: LogicalPlan) -> DataFrameSource | None:
+        """The kept rows of ``node``, if every column of it is kept here."""
+        names = node.resolve_schema().names
+        if not self.columns or not self.columns.issuperset(names):
+            return None
+        kept = self.kept
+        if not isinstance(kept, DataFrame):
+            return None
+        if self._source is None or self._source.df is not kept:
+            self._source = DataFrameSource(kept)
+        if list(self._source.resolve_schema().names) == list(names):
+            return self._source
+        return DataFrameSource(select(kept, names))
 
     def keep(
         self,
@@ -744,6 +775,10 @@ class Rows:
     def collect(self, columns: dict[Hashable, Expr]) -> DataFrame:
         """The rows as a DataFrame of ``columns``, with eager's index."""
         labels = [] if self._index is not None else list(self.index.columns)
+        if not labels:
+            ready = self._put_together(columns)
+            if ready is not None:
+                return ready
         names = [f"out{i}" for i in range(len(columns))]
         exprs = [
             as_output(expr, name)
@@ -755,11 +790,38 @@ class Rows:
         self._keep(dict(zip(names, columns.values(), strict=True)), labels, out)
         if labels:
             out = self.index.build(out)
-        elif self._index is not None:
-            out = out.set_axis(self._index, axis=0)
+        else:
+            out = out.copy(deep=False)  # what is kept has its own labels
+            if self._index is not None:
+                out.index = self._index
         self._index = out.index
         self._count = len(out)
-        return out.set_axis(Index(list(columns)), axis=1)
+        out.columns = Index(list(columns))
+        return out
+
+    def _put_together(self, columns: dict[Hashable, Expr]) -> DataFrame | None:
+        """``collect`` without a query, if every column was computed before."""
+        found = {}
+        for i, expr in enumerate(columns.values()):
+            node = expr._ir
+            column = (
+                _stored_column(self.plain._plan, node.name)
+                if isinstance(node, FieldRef)
+                else None
+            )
+            if column is None:
+                return None
+            found[i] = column
+        if not found:
+            return None
+        out = DataFrame(found, copy=False)
+        assert self._index is None or len(self._index) == len(out)
+        if self._index is None:
+            self._index = out.index
+        self._count = len(out)
+        out.index = self._index
+        out.columns = Index(list(columns))
+        return out
 
     def labels(self) -> Index:
         """The index alone."""
@@ -786,6 +848,8 @@ class Rows:
         plan = self.plain._plan
         in_use = self.in_use(plan) - {*labels}
         names = [name for name in self.plain.columns if name in in_use]
+        if self._index is not None:
+            names = [name for name in names if _stored_column(plan, name) is None]
         if not names:
             return
         if _is_worth_keeping(plan, {*names}) and workers_of(plan) is None:
@@ -807,8 +871,7 @@ class Rows:
             return
 
         def make(labels: list[str]) -> DataFrame:
-            data = out[[*labels, *stored.values()]]
-            return data.set_axis([*labels, *stored], axis=1)
+            return select(out, [*labels, *stored.values()], [*labels, *stored])
 
         for ldf, index in ((self.labelled, labels), (self.plain, [])):
             slot = _slot(ldf._plan)
@@ -828,14 +891,15 @@ class Rows:
 
         ``with_count``: find out the number of rows with them.
 
-        A value asked for before is not computed again, nor is ``sum(x + c)``
-        once ``sum(x)`` and ``count(x)`` are known.
+        A value asked for before is not computed again, nor is one that follows
+        from known ones (see ``_FromOthers``).
         """
-        shifts = [self._shifted_sum(expr) for expr in exprs]
+        others = [_share_missing(expr) or self._shifted_sum(expr) for expr in exprs]
         parts = [
-            [expr] if shift is None else list(shift[:2])
-            for expr, shift in zip(exprs, shifts, strict=True)
+            [expr] if other is None else other.parts
+            for expr, other in zip(exprs, others, strict=True)
         ]
+        with_count |= any(other is not None and other.takes_count for other in others)
         keys = [[_key(part._ir) or object() for part in group] for group in parts]
         missing = {
             key: part
@@ -864,17 +928,14 @@ class Rows:
                 (key, value) for key, value in known.items() if type(key) is tuple
             )
         values = []
-        for names, shift in zip(keys, shifts, strict=True):
+        for names, other in zip(keys, others, strict=True):
             value = known[names[0]]
-            if shift is not None:
-                count = int(cast("int", known[names[1]]))
-                total = int(cast("int", value)) + shift[2] * count
-                # an int64 sum that overflows wraps around
-                value = np.int64((total + 2**63) % 2**64 - 2**63)
+            if other is not None:
+                value = other.combine([known[name] for name in names], self._count)
             values.append(value)
         return values
 
-    def _shifted_sum(self, expr: Expr) -> tuple[Expr, Expr, int] | None:
+    def _shifted_sum(self, expr: Expr) -> _FromOthers | None:
         """``sum(x), count(x), c`` for ``sum(x + c)`` of NumPy int64 values."""
         node = expr._ir
         if not isinstance(node, Call) or node.function != "sum" or node.kwargs:
@@ -886,7 +947,14 @@ class Rows:
         schema = self.reading([base]).schema
         if infer_expr_dtype(found[0], schema).to_pandas_dtype() != np.dtype("int64"):
             return None  # narrower types wrap in the addition
-        return base.sum(), base.count(), found[1]
+        constant = found[1]
+
+        def combine(known: list[Any], _: int | None) -> object:
+            total = int(known[0]) + constant * int(known[1])
+            # an int64 sum that overflows wraps around
+            return np.int64((total + 2**63) % 2**64 - 2**63)
+
+        return _FromOthers([base.sum(), base.count()], combine)
 
     def count(self) -> int:
         if self._count is None:
@@ -909,6 +977,40 @@ class Rows:
             # the sum of a nullable mask without a valid value is missing
             self._count = 0 if isna(count) else int(count)
         return self._count
+
+
+@dataclass(frozen=True)
+class _FromOthers:
+    """A total that follows from other ones, and maybe the number of rows."""
+
+    parts: list[Expr]
+    combine: Callable[[list[Any], int | None], object]
+    takes_count: bool = False
+
+
+def _share_missing(expr: Expr) -> _FromOthers | None:
+    """``isna().sum()`` and ``isna().mean()`` from the count of the values,
+    which takes no column of flags, and for Arrow's arrays not even a look."""
+    node = expr._ir
+    if not isinstance(node, Call) or node.function not in ("sum", "mean"):
+        return None
+    flags = node.args[0]
+    if (
+        node.kwargs
+        or not isinstance(flags, Call)
+        or flags.function not in ("is_null", "is_not_null")
+    ):
+        return None
+    of_missing, share = flags.function == "is_null", node.function == "mean"
+
+    def combine(known: list[Any], n_rows: int | None) -> object:
+        assert n_rows is not None
+        found = n_rows - int(known[0]) if of_missing else int(known[0])
+        if not share:
+            return np.int64(found)
+        return np.float64(found / n_rows if n_rows else np.nan)
+
+    return _FromOthers([Expr(flags.args[0]).count()], combine, takes_count=True)
 
 
 @dataclass(frozen=True)
@@ -1246,13 +1348,13 @@ def _collect(
     if picked is not None:
         # columns of the source as they are, which the engine would copy
         source, names = picked
-        out = source[list(names.values())].set_axis(list(names), axis=1)
+        out = select(source, names.values(), names)
         rest = [name for name in query.columns if name not in names]
         if not rest:
             return out
         new = _computed(query.select(*rest), workers, asked)
         new = concat([out, new.set_axis(out.index, axis=0)], axis=1)
-        return new[query.columns]
+        return select(new, query.columns)
     return _computed(query, workers, asked)
 
 
@@ -1288,6 +1390,31 @@ def _mark(ldf: LazyDataFrame) -> None:
     """Let a plan's result be kept for later queries over the same rows."""
     if not isinstance(ldf._plan, DataFrameSource):
         ldf._plan.__dict__.setdefault(_SLOT, _Slot())
+
+
+def _stored_column(plan: LogicalPlan, name: str) -> Series | None:
+    """A column of ``plan`` that is there already: kept, or one of a source.
+
+    Goes down only through nodes that leave the rows as they are.
+    """
+    while True:
+        slot = _slot(plan)
+        if slot is not None and name in slot.columns:
+            kept = slot.kept
+            return kept[name] if isinstance(kept, DataFrame) else None
+        if isinstance(plan, DataFrameSource):
+            return plan.df[name]
+        if isinstance(plan, Project):
+            expr = next((e for e in plan.exprs if extract_output_name(e) == name), None)
+            node = None if expr is None else expr._ir
+            if isinstance(node, Alias):
+                node = node.arg
+            if not isinstance(node, FieldRef):
+                return None
+            name = node.name
+        elif not isinstance(plan, Beside):
+            return None
+        plan = plan.children()[0]
 
 
 def _slot(plan: LogicalPlan) -> _Slot | None:
@@ -1477,6 +1604,10 @@ def _on_kept_rows(
         if id(node) not in seen:
             slot = _slot(node)
             if slot is not None and wanted(slot, node, whole):
+                ready = slot.as_source(node)
+                if ready is not None:
+                    seen[id(node)] = ready
+                    return ready
                 stand_in = _without_rows(node)
                 nodes[id(stand_in.df)] = node
                 seen[id(node)] = stand_in
@@ -1487,7 +1618,7 @@ def _on_kept_rows(
 
     plan = visit(root, True)
     if not nodes:
-        return root
+        return plan
     plan = Optimizer([ProjectionPruning()]).optimize(plan)
     read: dict[int, set[str]] = {key: set() for key in nodes}
     for source, columns in _sources(plan, None):
@@ -1504,7 +1635,7 @@ def _on_kept_rows(
             if not isinstance(df, DataFrame):
                 return KeptSource(df, node.columns)
             if node.columns is not None:
-                df = df[list(node.columns)]
+                df = select(df, node.columns)
             return DataFrameSource(df)
         return _with_children(node, fill)
 
