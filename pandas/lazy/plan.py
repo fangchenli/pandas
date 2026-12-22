@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 import glob
 import math
 import os
+import zlib
 
 import pyarrow as pa
 from pyarrow import csv
@@ -134,6 +135,19 @@ def _unify_concat_dtypes(dtypes: list[LazyDtype]) -> LazyDtype:
 
     common = find_common_type([d.to_pandas_dtype() for d in dtypes])
     return LazyDtype.from_pandas_dtype(common, has_nulls=nullable)
+
+
+# What reading a file's metadata or a sample of it for a size estimate may
+# raise (a missing or unreadable file, a malformed footer or gzip stream,
+# statistics of mixed types): the estimate is then unknown, never an error of the query.
+_ESTIMATE_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    EOFError,
+    zlib.error,
+    pa.ArrowException,
+)
 
 
 class LogicalPlan:
@@ -559,14 +573,8 @@ class ParquetSource(LogicalPlan):
     def _estimate_row_count_impl(self) -> int | None:
         """Estimate row count from Parquet metadata."""
         try:
-            import os
-
-            import pyarrow.parquet as pq
-
             path = self.path
             if self.pieces is None and "*" in path:
-                import glob
-
                 files = glob.glob(path)
                 if not files:
                     return None
@@ -581,8 +589,6 @@ class ParquetSource(LogicalPlan):
                 row_count = self.pieces.num_rows
             elif os.path.isdir(path):
                 # Directory: ParquetFile rejects it; count via the Dataset API.
-                import pyarrow.dataset as ds
-
                 row_count = ds.dataset(path, format="parquet").count_rows()
             else:
                 pf = pq.ParquetFile(path)
@@ -598,7 +604,7 @@ class ParquetSource(LogicalPlan):
                 row_count = max(1, int(row_count * sel))
 
             return row_count
-        except Exception:
+        except _ESTIMATE_ERRORS:
             return None
 
     def column_statistics(self, name: str) -> ColumnStats | None:
@@ -655,7 +661,7 @@ class ParquetSource(LogicalPlan):
                             a["nulls"] += st.null_count
                         else:
                             a["has_nulls"] = False
-        except Exception:
+        except _ESTIMATE_ERRORS:
             return {}
 
         result: dict[str, ColumnStats] = {}
@@ -817,8 +823,6 @@ class CSVSource(LogicalPlan):
         try:
             path = self.path
             if "*" in path:
-                import glob
-
                 files = glob.glob(path)
                 if not files:
                     return None
@@ -831,7 +835,7 @@ class CSVSource(LogicalPlan):
                 return total if total > 0 else None
 
             return self._estimate_single_file_rows(path)
-        except Exception:
+        except _ESTIMATE_ERRORS:
             return None
 
     def _estimate_single_file_rows(self, path: str) -> int | None:
@@ -883,7 +887,7 @@ class CSVSource(LogicalPlan):
                 estimated_rows = int(estimated_rows * 0.3)
 
             return max(1, estimated_rows)
-        except Exception:
+        except _ESTIMATE_ERRORS:
             return None
 
     def __repr__(self) -> str:

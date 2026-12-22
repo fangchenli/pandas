@@ -3,6 +3,10 @@ group ids of ``groupby_keys``, in place of Arrow's hash aggregate."""
 
 from __future__ import annotations
 
+from dataclasses import (
+    dataclass,
+    field,
+)
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -255,6 +259,169 @@ def _grouped_at_position(
     return out
 
 
+@dataclass
+class _ValueColumns:
+    """The value columns of a coded group-by, sorted by how each is
+    aggregated (``_value_columns``)."""
+
+    values: dict[str, np.ndarray] = field(default_factory=dict)  # sum/count/mean
+    distinct: dict[str, np.ndarray] = field(default_factory=dict)  # n_unique
+    extremes: dict[str, np.ndarray] = field(default_factory=dict)  # min / max
+    placed: dict[str, np.ndarray] = field(default_factory=dict)  # first / last
+    # aggregated by Arrow over the codes (``_arrow_by_codes``)
+    in_arrow: dict[str, pa.Array | pa.ChunkedArray] = field(default_factory=dict)
+    arrow_specs: list[AggSpec] = field(default_factory=list)
+    text_extremes: dict[tuple[str, str], pa.Array | pa.ChunkedArray] = field(
+        default_factory=dict
+    )
+    # Arrow columns summed in NumPy, handed back in their Arrow type
+    arrow_typed: dict[str, pa.DataType] = field(default_factory=dict)
+
+    def rows(self) -> int:
+        """The rows of the columns (all have as many)."""
+        for group in (
+            self.values,
+            self.distinct,
+            self.extremes,
+            self.placed,
+            self.in_arrow,
+        ):
+            for v in group.values():
+                return len(v)
+        for v in self.text_extremes.values():
+            return len(v)
+        return 0
+
+
+def _value_columns(
+    input_arrays: ArrayDict, agg_specs: list[AggSpec]
+) -> _ValueColumns | None:
+    """Each aggregated column by how it is aggregated; None when a column's
+    type is not one the coded group-by takes."""
+    cols = _ValueColumns()
+    for spec in agg_specs:
+        _, in_col, func = spec
+        v = input_arrays.get(in_col)
+        if isinstance(v, (pa.Array, pa.ChunkedArray)):
+            if func in _CODED_MINMAX_AGGS and _is_text(v):
+                cols.text_extremes[(in_col, func)] = v
+                continue
+            plain = (
+                _arrow_number_for_sum(v)
+                if func == "sum" or (func == "mean" and pa.types.is_floating(v.type))
+                else _arrow_number_as_numpy(v)
+                if func in ("mean", "count")
+                else None
+            )
+            if plain is not None:
+                if func in ("sum", "mean"):
+                    # summed in NumPy, handed back in Arrow (the plan's
+                    # storage: a NumPy column would turn a later
+                    # ``otherwise(None)`` into object)
+                    cols.arrow_typed[in_col] = v.type
+                v = plain
+            elif func == "count":
+                # only whether a row has a value counts
+                if in_col not in cols.values:
+                    cols.values[in_col] = _validity_as_float(v)
+                continue
+        if _aggregates_in_arrow(v, func):
+            cols.in_arrow[in_col] = v
+            cols.arrow_specs.append(spec)
+            continue
+        if not isinstance(v, np.ndarray):
+            return None
+        if func in _CODED_MINMAX_AGGS:
+            if v.dtype.kind not in "iufmM":
+                return None
+            cols.extremes[in_col] = v
+        elif func in _CODED_POSITION_AGGS:
+            if v.dtype.kind not in "iubfmM":
+                return None
+            cols.placed[in_col] = v
+        elif func in _CODED_DISTINCT_AGGS:
+            if v.dtype.kind not in "iubfOUSMm":
+                return None
+            cols.distinct[in_col] = v
+        else:
+            if v.dtype.kind not in "iubf":
+                return None
+            cols.values[in_col] = v
+    return cols
+
+
+def _coded_group_ids(
+    input_arrays: ArrayDict,
+    group_cols: list[str],
+    n: int,
+    selection: np.ndarray | None,
+) -> tuple[np.ndarray, int, np.ndarray | None] | None:
+    """(group id of every row, -1 where dropped; the number of groups; each
+    group's first row when already known), ids in order of first
+    appearance over the selected rows. None when the keys cannot be coded,
+    or no group is left."""
+    in_place = None
+    if selection is not None:
+        in_place = _selected_text_key_codes(
+            [input_arrays[k] for k in group_cols], selection
+        )
+        if in_place is None and not _mostly_selected(selection):
+            # a sparse mask handed on for text keys that turned out short
+            # (``defer_sparse_selection``): coding every row costs more
+            # than gathering the kept ones (the caller does)
+            return None
+    if in_place is not None:
+        # the kept rows are already numbered; dropped rows are -1
+        return in_place if in_place[1] else None
+    combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
+    if combined is None:
+        code_list, n_list = [], []
+        for k in group_cols:
+            res = _first_appearance_key_codes(input_arrays[k], len(group_cols) == 1)
+            if res is None:
+                return None
+            code_list.append(res[0])
+            n_list.append(res[1])
+        combined = _combine_key_codes(code_list, n_list, n)
+        if combined is None:
+            return None
+    gid, n_groups = combined
+    known_reps: np.ndarray | None = None
+    if selection is not None:
+        masked = np.where(selection, gid, -1)
+        reordered = (
+            _reorder_selected_in_order(gid, masked, n_groups)
+            if _is_sorted(gid)
+            else _reorder_selected(masked, n_groups)
+        )
+        if reordered is None:
+            # many groups: renumber over the selected rows with the general
+            # first-appearance remap (reps follow below)
+            gid, n_groups = _first_appearance_remap(masked, n_groups)
+        else:
+            gid, n_groups, known_reps = reordered
+    return (gid, n_groups, known_reps) if n_groups else None
+
+
+def _group_first_rows(
+    gid: np.ndarray, valid: np.ndarray, all_valid: bool, n_groups: int
+) -> tuple[np.ndarray, bool]:
+    """Each group's first row, and whether every row is its own group in
+    row order (a unique key such as an id: each group's aggregate is its
+    one row's value, no counting needed)."""
+    n = len(gid)
+    if all_valid and n_groups == n and _is_sorted(gid):
+        return np.arange(n, dtype=np.int64), True
+    if all_valid and (n_groups == 1 or _is_sorted(gid)):
+        # codes in row order (run codes of a sorted key): each group's first
+        # row is where its run starts
+        reps = np.empty(n_groups, dtype=np.int64)
+        reps[0] = 0
+        reps[1:] = np.flatnonzero(gid[1:] != gid[:-1]) + 1
+        return reps, False
+    return _first_rows_of_ordered_codes(gid, valid, all_valid, n_groups), False
+
+
 def _coded_grouped_arrays(
     input_arrays: ArrayDict,
     group_cols: list[str],
@@ -276,145 +443,58 @@ def _coded_grouped_arrays(
         fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
         if fast is not None:
             return fast
-    values = {}  # columns summed / counted / averaged
-    distinct = {}  # columns counted distinct
-    extremes = {}  # columns whose min / max is taken
-    placed = {}  # columns whose first / last value is taken
-    in_arrow: dict[str, pa.Array | pa.ChunkedArray] = {}  # see _arrow_by_codes
-    arrow_specs: list[AggSpec] = []
-    text_extremes: dict[tuple[str, str], pa.Array | pa.ChunkedArray] = {}
-    arrow_typed: dict[str, pa.DataType] = {}  # Arrow columns summed in NumPy
-    for spec in agg_specs:
-        _, in_col, func = spec
-        v = input_arrays.get(in_col)
-        if isinstance(v, (pa.Array, pa.ChunkedArray)):
-            if func in _CODED_MINMAX_AGGS and _is_text(v):
-                text_extremes[(in_col, func)] = v
-                continue
-            plain = (
-                _arrow_number_for_sum(v)
-                if func == "sum" or (func == "mean" and pa.types.is_floating(v.type))
-                else _arrow_number_as_numpy(v)
-                if func in ("mean", "count")
-                else None
-            )
-            if plain is not None:
-                if func in ("sum", "mean"):
-                    # summed in NumPy, handed back in Arrow (the plan's
-                    # storage: a NumPy column would turn a later
-                    # ``otherwise(None)`` into object)
-                    arrow_typed[in_col] = v.type
-                v = plain
-            elif func == "count":
-                # only whether a row has a value counts
-                if in_col not in values:
-                    values[in_col] = _validity_as_float(v)
-                continue
-        if _aggregates_in_arrow(v, func):
-            in_arrow[in_col] = v
-            arrow_specs.append(spec)
-            continue
-        if not isinstance(v, np.ndarray):
-            return None
-        if func in _CODED_MINMAX_AGGS:
-            if v.dtype.kind not in "iufmM":
-                return None
-            extremes[in_col] = v
-        elif func in _CODED_POSITION_AGGS:
-            if v.dtype.kind not in "iubfmM":
-                return None
-            placed[in_col] = v
-        elif func in _CODED_DISTINCT_AGGS:
-            if v.dtype.kind not in "iubfOUSMm":
-                return None
-            distinct[in_col] = v
-        else:
-            if v.dtype.kind not in "iubf":
-                return None
-            values[in_col] = v
-    n = len(
-        next(
-            iter(
-                {
-                    **values,
-                    **distinct,
-                    **extremes,
-                    **placed,
-                    **in_arrow,
-                    **{c: v for (c, _), v in text_extremes.items()},
-                }.values()
-            )
-        )
-    )
+    cols = _value_columns(input_arrays, agg_specs)
+    if cols is None:
+        return None
+    n = cols.rows()
     if n == 0:
         return None
-
-    in_place = None
-    if selection is not None:
-        in_place = _selected_text_key_codes(
-            [input_arrays[k] for k in group_cols], selection
-        )
-        if in_place is None and not _mostly_selected(selection):
-            # a sparse mask handed on for text keys that turned out short
-            # (``defer_sparse_selection``): coding every row costs more
-            # than gathering the kept ones (the caller does)
-            return None
-    combined: tuple[np.ndarray, int] | None
-    if in_place is not None:
-        # the kept rows are already numbered; dropped rows are -1
-        combined = (in_place[0], in_place[1])
-    else:
-        combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
-    if combined is None:
-        code_list, n_list = [], []
-        for k in group_cols:
-            res = _first_appearance_key_codes(input_arrays[k], len(group_cols) == 1)
-            if res is None:
-                return None
-            code_list.append(res[0])
-            n_list.append(res[1])
-        combined = _combine_key_codes(code_list, n_list, n)
-        if combined is None:
-            return None
-    gid, n_groups = combined
-    known_reps = None
-    if in_place is not None:
-        known_reps = in_place[2]
-    elif selection is not None:
-        masked = np.where(selection, gid, -1)
-        reordered = (
-            _reorder_selected_in_order(gid, masked, n_groups)
-            if _is_sorted(gid)
-            else _reorder_selected(masked, n_groups)
-        )
-        if reordered is None:
-            # many groups: renumber over the selected rows with the general
-            # first-appearance remap (reps follow below)
-            gid, n_groups = _first_appearance_remap(masked, n_groups)
-        else:
-            gid, n_groups, known_reps = reordered
-    if n_groups == 0:
+    coded = _coded_group_ids(input_arrays, group_cols, n, selection)
+    if coded is None:
         return None
+    gid, n_groups, known_reps = coded
     valid = gid >= 0
     all_valid = bool(valid.all())
-
-    # every row its own group, in row order (a unique key such as an id):
-    # each group's aggregate is its one row's value, no counting needed
     one_row_groups = False
     if known_reps is not None:
         reps = known_reps
-    elif all_valid and n_groups == n and _is_sorted(gid):
-        one_row_groups = True
-        reps = np.arange(n, dtype=np.int64)
-    elif all_valid and (n_groups == 1 or _is_sorted(gid)):
-        # codes in row order (run codes of a sorted key): each group's first
-        # row is where its run starts
-        reps = np.empty(n_groups, dtype=np.int64)
-        reps[0] = 0
-        reps[1:] = np.flatnonzero(gid[1:] != gid[:-1]) + 1
     else:
-        reps = _first_rows_of_ordered_codes(gid, valid, all_valid, n_groups)
+        reps, one_row_groups = _group_first_rows(gid, valid, all_valid, n_groups)
+    results = _coded_results(
+        cols, agg_specs, gid, valid, all_valid, n_groups, reps, one_row_groups
+    )
+    if results is None:
+        return None
+    return _coded_outputs(cols, agg_specs, results), reps
 
+
+@dataclass
+class _CodedResults:
+    """Per-group results of a coded group-by, by kind (``_coded_results``)."""
+
+    counts: dict[str, np.ndarray]
+    sums: dict[str, np.ndarray]
+    wide_sums: dict[str, np.ndarray]
+    float_sums: dict[str, np.ndarray]
+    nuniques: dict[str, np.ndarray]
+    minmax: dict[tuple[str, str], np.ndarray]
+    at_rows: dict[tuple[str, str], np.ndarray]
+    from_arrow: ArrayDict
+    texts: dict[tuple[str, str], Any]
+
+
+def _coded_results(
+    cols: _ValueColumns,
+    agg_specs: list[AggSpec],
+    gid: np.ndarray,
+    valid: np.ndarray,
+    all_valid: bool,
+    n_groups: int,
+    reps: np.ndarray,
+    one_row_groups: bool,
+) -> _CodedResults | None:
+    """Every aggregate's per-group values; None when one has no kernel for
+    its column after all."""
     # Dropped rows (null key / deselected) go to an extra trash bucket
     # (index n_groups) rather than being compressed out of every column.
     trash = n_groups
@@ -424,16 +504,16 @@ def _coded_grouped_arrays(
     summed = {c for _, c, f in agg_specs if f in ("sum", "mean")}
     exact = {c for _, c, f in agg_specs if f == "sum"}
     if one_row_groups:
-        totals = _one_row_totals(values, summed, exact)
+        totals = _one_row_totals(cols.values, summed, exact)
     else:
-        found = _bincount_totals(values, g_all, trash, n_groups, summed, exact)
+        found = _bincount_totals(cols.values, g_all, trash, n_groups, summed, exact)
         if found is None:
             return None
         totals = found
     counts, sums, wide_sums, float_sums = totals
 
     nuniques: dict[str, np.ndarray] = {}
-    for col, v in distinct.items():
+    for col, v in cols.distinct.items():
         counted = _grouped_nunique_wide(gid, valid, v, n_groups)
         if counted is None:
             vcodes, n_values = _dense_value_codes(v)
@@ -445,10 +525,10 @@ def _coded_grouped_arrays(
     minmax: dict[tuple[str, str], np.ndarray] = {}
     for spec in agg_specs:
         _, in_col, func = spec
-        if spec in arrow_specs or (in_col, func) in text_extremes:
+        if spec in cols.arrow_specs or (in_col, func) in cols.text_extremes:
             continue
         if func in _CODED_MINMAX_AGGS and (in_col, func) not in minmax:
-            extreme = _grouped_min_max(gid, extremes[in_col], n_groups, func)
+            extreme = _grouped_min_max(gid, cols.extremes[in_col], n_groups, func)
             if extreme is None:
                 return None
             minmax[(in_col, func)] = extreme
@@ -457,53 +537,69 @@ def _coded_grouped_arrays(
     for _, in_col, func in agg_specs:
         if func in _CODED_POSITION_AGGS and (in_col, func) not in at_rows:
             at_rows[(in_col, func)] = _grouped_at_position(
-                gid, valid, all_valid, placed[in_col], n_groups, reps, func
+                gid, valid, all_valid, cols.placed[in_col], n_groups, reps, func
             )
 
     from_arrow = _arrow_by_codes(
-        g_all, n_groups, in_arrow, arrow_specs, dropped=not all_valid
+        g_all, n_groups, cols.in_arrow, cols.arrow_specs, dropped=not all_valid
     )
     if from_arrow is None:
         return None
     texts = {}
-    for (in_col, func), v in text_extremes.items():
+    for (in_col, func), v in cols.text_extremes.items():
         found_text = grouped_text_extremes(v, g_all, n_groups, func == "max")
         if found_text is None:
             return None
         texts[(in_col, func)] = found_text
+    return _CodedResults(
+        counts,
+        sums,
+        wide_sums,
+        float_sums,
+        nuniques,
+        minmax,
+        at_rows,
+        from_arrow,
+        texts,
+    )
 
+
+def _coded_outputs(
+    cols: _ValueColumns, agg_specs: list[AggSpec], res: _CodedResults
+) -> ArrayDict:
+    """The output column of every aggregate, in the order asked."""
     out: ArrayDict = {}
     used: set[int] = set()
     for spec in agg_specs:
         out_name, in_col, func = spec
-        if spec in arrow_specs:
-            out[out_name] = from_arrow[out_name]
+        if spec in cols.arrow_specs:
+            out[out_name] = res.from_arrow[out_name]
             continue
-        if (in_col, func) in texts:
-            out[out_name] = texts[(in_col, func)]
+        if (in_col, func) in res.texts:
+            out[out_name] = res.texts[(in_col, func)]
             continue
         if func in _CODED_MINMAX_AGGS:
-            arr = minmax[(in_col, func)]
+            arr = res.minmax[(in_col, func)]
         elif func in _CODED_POSITION_AGGS:
-            arr = at_rows[(in_col, func)]
+            arr = res.at_rows[(in_col, func)]
         elif func in _CODED_DISTINCT_AGGS:
-            arr = nuniques[in_col]
+            arr = res.nuniques[in_col]
         elif func == "count":
-            arr = counts[in_col]
+            arr = res.counts[in_col]
         elif func == "sum":
-            arr = sums[in_col]
+            arr = res.sums[in_col]
         else:  # mean
             with np.errstate(invalid="ignore", divide="ignore"):
-                if in_col in float_sums:
-                    arr = float_sums[in_col] / counts[in_col]
-                elif in_col in wide_sums:
-                    arr = (wide_sums[in_col] / counts[in_col]).astype(
-                        sums[in_col].dtype, copy=False
+                if in_col in res.float_sums:
+                    arr = res.float_sums[in_col] / res.counts[in_col]
+                elif in_col in res.wide_sums:
+                    arr = (res.wide_sums[in_col] / res.counts[in_col]).astype(
+                        res.sums[in_col].dtype, copy=False
                     )
                 else:
-                    arr = sums[in_col] / counts[in_col]
-        if func in ("sum", "mean") and in_col in arrow_typed:
-            out[out_name] = _summed_as_arrow(arr, arrow_typed[in_col], func)
+                    arr = res.sums[in_col] / res.counts[in_col]
+        if func in ("sum", "mean") and in_col in cols.arrow_typed:
+            out[out_name] = _summed_as_arrow(arr, cols.arrow_typed[in_col], func)
             continue
         # shared buffers (NaN-free counts, a column summed twice) must not
         # become aliased output columns
@@ -511,7 +607,7 @@ def _coded_grouped_arrays(
             arr = arr.copy()
         used.add(id(arr))
         out[out_name] = arr
-    return out, reps
+    return out
 
 
 def _summed_as_arrow(arr: np.ndarray, value_type: pa.DataType, func: str) -> pa.Array:

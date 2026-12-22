@@ -503,7 +503,7 @@ def _as_eager_error(err: Exception) -> Exception:
         _EAGER_ERROR_CLASSES[cls] = marked
     try:
         new = marked(*err.args)
-    except Exception:
+    except Exception:  # any class's constructor: the error as it was
         return err
     return new
 
@@ -1023,10 +1023,6 @@ class ArrayEvaluator:
         """``node`` as a ``PredicateTree``, None when any part of it is not
         a comparison of a plain NumPy column (number, bool, datetime) with
         a literal or another such column."""
-        from pandas.lazy.ir import (
-            Alias,
-            Call,
-        )
 
         while isinstance(node, Alias):
             node = node.arg
@@ -1087,7 +1083,6 @@ class ArrayEvaluator:
         """``isin`` of an integer or bool column with a few literals, as
         equality tests joined by OR (no NaN: an ``isin`` NaN matches NaN,
         an equality does not)."""
-        from pandas.lazy.ir import Call
 
         assert isinstance(node, Call)
         column = self._predicate_side(node.args[0])

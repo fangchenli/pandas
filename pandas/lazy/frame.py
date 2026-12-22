@@ -1996,7 +1996,6 @@ class LazyDataFrame:
         staged = plan_distributed(plan)
         if format == "text":
             return staged.to_text()
-        import json
 
         return json.dumps(staged.to_dict(), indent=2, default=str)
 

@@ -43,7 +43,6 @@ from pandas.lazy.physical.footer_agg import (
     footer_specs,
 )
 from pandas.lazy.physical.fused import (
-    FUSE_JOIN_AGG,
     FusedOperation,
     PhysicalFusedFilterAgg,
     PhysicalFusedJoinAgg,
@@ -442,12 +441,10 @@ class PhysicalPlanner:
         # Fused by default only where the plain plan loses: a semi/anti join
         # in between (it would gather every column twice), or a string
         # group key, which the fused node carries through the join as codes
-        targeted = reducer is not None or self._has_string_group_key(plan, node)
-        if not (FUSE_JOIN_AGG or targeted):
+        if reducer is None and not self._has_string_group_key(plan, node):
             return plan
 
         return PhysicalFusedJoinAgg(
-            targeted=targeted,
             left=node.left,
             right=node.right,
             join=node,
@@ -1559,7 +1556,7 @@ def _mark_chain_selections(plan: PhysicalPlan) -> None:
                     _can_select_for_chain(base)
                 ):
                     base.chain_selection = True
-        elif isinstance(node, PhysicalFusedJoinAgg) and node.targeted:
+        elif isinstance(node, PhysicalFusedJoinAgg):
             # The fused join-aggregate takes selections too. Its fallback
             # plan shares these inputs and cannot, so the node gets copies
             # of its own to mark.
