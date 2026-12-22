@@ -172,6 +172,23 @@ class Summary:
             raise _NotSummedUpError
         return halves
 
+    def check_types(self, source: Schema) -> None:
+        """Raise when the rows do not have the types planned for them.
+
+        The planned type of a window over missing keys is an integer, and its
+        values are floats. The casts here would change its missing values."""
+        read = set(self.schema.names)
+        if isinstance(self.node, Project):
+            read = set().union(*map(get_referenced_columns, self.node.exprs))
+        for name in self.schema.names:
+            if name not in read:
+                continue
+            planned = self.schema[name].to_pandas_dtype()
+            if (found := source[name].to_pandas_dtype()) != planned:
+                raise NotImplementedError(
+                    f"{name!r} is {found} where {planned} was planned"
+                )
+
     def _aggregate_over(self, source: LogicalPlan) -> Aggregate:
         return Aggregate(self._arguments_of(source), (), _aliased(self.aggregates))
 
