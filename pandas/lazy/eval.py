@@ -49,6 +49,18 @@ if TYPE_CHECKING:
     )
 
 
+def _exact_shift_input(series: Series, node: Call) -> Series:
+    """A NumPy 64-bit int column as its masked type before a lag / lead
+    with no default: pandas shifts it through float64, rounding values
+    past 2**53 (the physical engine shifts the ints themselves)."""
+    dtype = series.dtype
+    if node.kwargs.get("default") is not None:
+        return series
+    if isinstance(dtype, np.dtype) and dtype.kind in "iu" and dtype.itemsize == 8:
+        return series.astype("Int64" if dtype.kind == "i" else "UInt64")
+    return series
+
+
 def _convert_series_to_nullable(
     series: Series, original_dtype: DtypeObj | None = None
 ) -> ExtensionArray | pd.Series:
@@ -75,6 +87,9 @@ def _convert_series_to_nullable(
     import pandas as pd
 
     if not series.isna().any():
+        if isinstance(original_dtype, np.dtype) and series.dtype != original_dtype:
+            # (shifted as masked by ``_exact_shift_input``: nothing missing)
+            return series.astype(original_dtype)
         return series
     if isinstance(original_dtype, pd.ArrowDtype) and original_dtype.kind == "f":
         # an Arrow float holds its own nulls
@@ -350,7 +365,9 @@ class Evaluator:
         if func_name in ("lag", "lead"):
             n = inner_node.kwargs.get("n", 1)
             original_dtype = col_series.dtype
-            shifted: Any = col_series.shift(n if func_name == "lag" else -n)
+            shifted: Any = _exact_shift_input(col_series, inner_node).shift(
+                n if func_name == "lag" else -n
+            )
             return self._shifted(shifted, inner_node, original_dtype)
         if func_name in _WINDOW_CUMULATIVE:
             # the same rule as the function without ``over()``
@@ -413,7 +430,16 @@ class Evaluator:
         if func_name in ("lag", "lead"):
             n = inner_node.kwargs.get("n", 1)
             original_dtype = col_series.dtype
-            shifted = column_groups().shift(n if func_name == "lag" else -n)
+            exact = _exact_shift_input(col_series, inner_node)
+            groups = (
+                column_groups()
+                if exact is col_series
+                else exact.groupby(
+                    [self._df[c] if isinstance(c, str) else c for c in partition_cols],
+                    sort=False,
+                )
+            )
+            shifted = groups.shift(n if func_name == "lag" else -n)
             return self._shifted(shifted, inner_node, original_dtype)
         if func_name in _WINDOW_CUMULATIVE:
             return getattr(column_groups(), _WINDOW_CUMULATIVE[func_name])()
@@ -693,7 +719,7 @@ def _call_lag(ev: Evaluator, node: Call, args: list[Any]) -> ExtensionArray | pd
     n = node.kwargs.get("n", 1)
     default_node = node.kwargs.get("default")
     original_dtype = args[0].dtype
-    result = args[0].shift(n)
+    result = _exact_shift_input(args[0], node).shift(n)
     if default_node is not None:
         default_val = ev.evaluate(default_node)
         result = result.fillna(default_val)
@@ -709,7 +735,7 @@ def _call_lead(
     n = node.kwargs.get("n", 1)
     default_node = node.kwargs.get("default")
     original_dtype = args[0].dtype
-    result = args[0].shift(-n)
+    result = _exact_shift_input(args[0], node).shift(-n)
     if default_node is not None:
         default_val = ev.evaluate(default_node)
         result = result.fillna(default_val)
