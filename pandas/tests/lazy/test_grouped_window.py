@@ -271,3 +271,23 @@ def test_rolling_window_eager_refuses_falls_back():
         )
         is None
     )
+
+
+@pytest.mark.parametrize("ddof", [0, 1, 2])
+@pytest.mark.parametrize("function", ["std", "var"])
+@pytest.mark.parametrize("use_physical_planner", [None, False])
+def test_std_var_over_keep_ddof(function, ddof, use_physical_planner):
+    # ``ddof`` was dropped: the windows gave ddof=1 whatever was asked
+    df = pd.DataFrame({"k": [1, 1, 1, 2, 2], "v": [1.0, 2, 5, 3, 4]})
+    stat = getattr(col("v"), function)(ddof=ddof)
+    result = (
+        df.lazy()
+        .select(stat.over("k").alias("by_key"), stat.over().alias("whole"))
+        .collect(use_physical_planner=use_physical_planner)
+    )
+    by_key = df.groupby("k")["v"].transform(function, ddof=ddof)
+    whole = getattr(df["v"], function)(ddof=ddof)
+    tm.assert_series_equal(result["by_key"], by_key, check_names=False)
+    tm.assert_series_equal(
+        result["whole"], pd.Series([whole] * len(df)), check_names=False
+    )
