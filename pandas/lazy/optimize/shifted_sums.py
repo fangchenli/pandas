@@ -121,12 +121,19 @@ def _replace_fields(node: IRNode, replacements: dict[str, IRNode]) -> IRNode:
         return Cast(_replace_fields(node.arg, replacements), node.target_dtype)
     if isinstance(node, Call):
         args = tuple(_replace_fields(a, replacements) for a in node.args)
-        kwargs = {
-            k: _replace_fields(v, replacements) if isinstance(v, IRNode) else v
-            for k, v in node.kwargs.items()
-        }
+        kwargs = {k: _replace_in(v, replacements) for k, v in node.kwargs.items()}
         return Call(node.function, args, kwargs, node.is_aggregate)
     return node
+
+
+def _replace_in(value: object, replacements: dict[str, IRNode]) -> object:
+    """``_replace_fields`` of a keyword value: a node, or a tuple / list of
+    them (a window's partition keys, case_when pairs)."""
+    if isinstance(value, IRNode):
+        return _replace_fields(value, replacements)
+    if isinstance(value, (tuple, list)):
+        return type(value)(_replace_in(item, replacements) for item in value)
+    return value
 
 
 def _fresh(prefix: str, taken: set[str]) -> str:
