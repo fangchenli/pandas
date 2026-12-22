@@ -545,6 +545,22 @@ Left to eager on purpose, because the rows are computed once either way:
   the engine rounds some to the next tick;
 - `drop` of rows by label, and `round`.
 
+### What capture itself costs (2026-12-22)
+
+At 20,000 rows more than half of a script's time is not in the engine's queries
+but around them. Three causes are gone:
+
+- `isna().sum()` and `isna().mean()` follow from `count()` and the number of
+  rows, which takes no column of flags (`_share_missing`);
+- columns that were computed before are put together without a query
+  (`Rows._put_together`), and rows of which every column is kept take their place
+  in a plan without a pass over it (`_Slot.as_source`);
+- `df[names]` copies the values, and finds a few names slowly; `select` shares
+  them, under Copy-on-Write.
+
+What is left is about as much for the queries as for capture. There is still no
+size below which a script runs in eager pandas.
+
 ## 1. Prototype result
 
 The prototype had `CFrame` / `CSeries` / `CGroupBy` proxies.
