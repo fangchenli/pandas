@@ -40,12 +40,14 @@ from pandas.lazy.physical.groupby_reduce import (
     _CODED_DISTINCT_AGGS,
     _CODED_MINMAX_AGGS,
     _CODED_POSITION_AGGS,
+    _CODED_SPREAD_AGGS,
     _arrow_number_as_numpy,
     _arrow_sum_in_eager_type,
     _bincount_totals,
     _grouped_min_max,
     _grouped_nunique,
     _grouped_nunique_wide,
+    _grouped_spread,
     _one_row_totals,
     _reorder_selected,
     _reorder_selected_in_order,
@@ -266,7 +268,8 @@ class _ValueColumns:
 
     values: dict[str, np.ndarray] = field(default_factory=dict)  # sum/count/mean
     distinct: dict[str, np.ndarray] = field(default_factory=dict)  # n_unique
-    extremes: dict[str, np.ndarray] = field(default_factory=dict)  # min / max
+    # min / max / std / var
+    extremes: dict[str, np.ndarray] = field(default_factory=dict)
     placed: dict[str, np.ndarray] = field(default_factory=dict)  # first / last
     # aggregated by Arrow over the codes (``_arrow_by_codes``)
     in_arrow: dict[str, pa.Array | pa.ChunkedArray] = field(default_factory=dict)
@@ -339,6 +342,11 @@ def _value_columns(
             if v.dtype.kind not in "iubfmM":
                 return None
             cols.placed[in_col] = v
+        elif func in _CODED_SPREAD_AGGS:
+            # (float32: eager's type rules for it differ between std and var)
+            if v.dtype.kind not in "iub" and v.dtype != np.float64:
+                return None
+            cols.extremes[in_col] = v
         elif func in _CODED_DISTINCT_AGGS:
             if v.dtype.kind not in "iubfOUSMm":
                 return None
@@ -532,6 +540,10 @@ def _coded_results(
             if extreme is None:
                 return None
             minmax[(in_col, func)] = extreme
+        elif func in _CODED_SPREAD_AGGS and (in_col, func) not in minmax:
+            minmax[(in_col, func)] = _grouped_spread(
+                gid, cols.extremes[in_col], n_groups, func
+            )
 
     at_rows: dict[tuple[str, str], np.ndarray] = {}
     for _, in_col, func in agg_specs:
@@ -578,7 +590,7 @@ def _coded_outputs(
         if (in_col, func) in res.texts:
             out[out_name] = res.texts[(in_col, func)]
             continue
-        if func in _CODED_MINMAX_AGGS:
+        if func in _CODED_MINMAX_AGGS or func in _CODED_SPREAD_AGGS:
             arr = res.minmax[(in_col, func)]
         elif func in _CODED_POSITION_AGGS:
             arr = res.at_rows[(in_col, func)]

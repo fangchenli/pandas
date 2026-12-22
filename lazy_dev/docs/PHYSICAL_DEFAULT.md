@@ -27,8 +27,11 @@ What the switch took (the rest of this file is the investigation before it):
    pairs as before; files that never named an evaluator now run the
    physical engine.
 
-Still handed to eager pandas (correct, recorded, quiet): grouped std / var /
-median / quantile / any / all on the engine's key codes, whole-column
+Still handed to eager pandas (correct, recorded, quiet): grouped median /
+quantile / any / all on the engine's key codes, grouped std / var of masked,
+Arrow or float32 columns or with a ddof other than 1 (NumPy int / bool /
+float64 columns run on the key codes with pandas' own kernel since
+2026-12-22), whole-column
 median / quantile, casts to masked / Arrow / `str`,
 windows over groups of other value types, `str + str` of `str` columns.
 (Grouped min / max of datetimes and durations runs in the engine since

@@ -305,11 +305,13 @@ _CODED_MOMENT_AGGS = frozenset({"sum", "count", "mean"})
 _CODED_DISTINCT_AGGS = frozenset({"nunique", "n_unique", "count_distinct"})
 _CODED_MINMAX_AGGS = frozenset({"min", "max"})
 _CODED_POSITION_AGGS = frozenset({"first", "last"})
+_CODED_SPREAD_AGGS = frozenset({"std", "var"})
 _CODED_AGGS = (
     _CODED_MOMENT_AGGS
     | _CODED_DISTINCT_AGGS
     | _CODED_MINMAX_AGGS
     | _CODED_POSITION_AGGS
+    | _CODED_SPREAD_AGGS
 )
 
 
@@ -339,6 +341,27 @@ def _grouped_min_max(
     except (TypeError, ValueError):  # a dtype the kernel has no fused type for
         return None
     return out[:, 0].view(v.dtype) if temporal else out[:, 0]
+
+
+def _grouped_spread(
+    gid: np.ndarray, v: np.ndarray, n_groups: int, func: str
+) -> np.ndarray:
+    """Grouped std / var (ddof 1) of a NumPy int / uint / bool / float64
+    column on group codes (``-1`` = dropped row), with pandas' own Welford
+    kernel on float64, as eager computes it (NaN skipped; a group of fewer
+    than two values is NaN)."""
+    from pandas._libs import groupby as libgroupby
+
+    out = np.empty((n_groups, 1), dtype=np.float64)
+    counts = np.zeros(n_groups, dtype=np.int64)
+    libgroupby.group_var(
+        out,
+        counts,
+        np.ascontiguousarray(v, dtype=np.float64).reshape(-1, 1),
+        gid.astype(np.intp, copy=False),
+        name=func,
+    )
+    return out[:, 0]
 
 
 _PARALLEL_NUNIQUE_MIN_ROWS = 200_000

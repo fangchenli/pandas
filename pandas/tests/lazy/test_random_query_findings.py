@@ -1030,3 +1030,48 @@ def test_text_values_judged_from_rows_spread_over_the_column(monkeypatch):
         result = query.collect()
         assert result["u"].iloc[0] == df["s"].nunique()
         tm.assert_frame_equal(result, query.collect(use_physical_planner=False))
+
+
+@pytest.mark.parametrize("function", ["std", "var"])
+@pytest.mark.parametrize("column", ["v", "i", "b", "u8"])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_grouped_spread_on_group_codes(function, column, filtered):
+    # grouped std / var went to eager pandas (4x a grouped mean); they run
+    # on the group codes with pandas' own kernel now, eager's values exactly
+    from pandas.lazy.physical import groupby_coded
+
+    rng = np.random.default_rng(3)
+    n = 20_000
+    k = rng.integers(0, 1500, n).astype(float)
+    k[rng.random(n) < 0.01] = np.nan
+    v = rng.normal(size=n) * 1e6
+    v[rng.random(n) < 0.05] = np.nan
+    df = pd.DataFrame(
+        {
+            "k": k,
+            "v": v,
+            "i": rng.integers(-5, 5, n),
+            "b": rng.random(n) < 0.3,
+            "u8": rng.integers(0, 200, n).astype("uint8"),
+        }
+    )
+    query = df.lazy()
+    if filtered:
+        query = query.filter(col("i") > 0)
+    query = query.group_by("k").agg(getattr(col(column), function)().alias("x"))
+    calls = []
+    original = groupby_coded._grouped_spread
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            groupby_coded,
+            "_grouped_spread",
+            lambda *a: calls.append(1) or original(*a),
+        )
+        result = query.collect()
+    assert calls
+    source = df[df["i"] > 0] if filtered else df
+    expected = getattr(source.groupby("k", sort=False)[column], function)()
+    tm.assert_series_equal(
+        result.set_index("k")["x"], expected, check_names=False, check_exact=True
+    )
+    tm.assert_frame_equal(result, query.collect(use_physical_planner=False))
