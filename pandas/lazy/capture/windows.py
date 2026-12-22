@@ -273,6 +273,26 @@ def _in_groups(
 ) -> tuple[Rows, dict[Hashable, Expr]]:
     """The windows, group after group, under the key and the label of the row."""
     rows, _ = grouped._plan()
+    over = grouped._window_keys(rows)
+    return group_after_group(
+        grouped,
+        {
+            label: window.over(rows, columns[name], func, over, ddof)
+            for label, (name, func) in funcs.items()
+        },
+    )
+
+
+def group_after_group(
+    grouped: CaptureGroupBy,
+    values: dict[Hashable, Expr],
+    descending: bool | None = None,
+) -> tuple[Rows, dict[Hashable, Expr]]:
+    """``values`` of the rows, under the key and the label of the row.
+
+    ``descending``: how to sort by the first of them within a group.
+    """
+    rows, _ = grouped._plan()
     keys = [*grouped._keys.values()]
     if not (grouped._as_index and grouped._sort) or grouped._planned is not None:
         raise Unsupported("keys that are not columns, or options of the group-by")
@@ -283,25 +303,28 @@ def _in_groups(
         raise Unsupported("a categorical")
     if not grouped._keys.keys().isdisjoint(rows.index.names):
         raise Unsupported("a key named like the index")
-    over = grouped._window_keys(rows)
     read: dict[Hashable, Expr] = {
-        f"value{i}": window.over(rows, columns[name], func, over, ddof)
-        for i, (name, func) in enumerate(funcs.values())
+        f"value{i}": value for i, value in enumerate(values.values())
     }
     before = rows._labels_index()
     index = RowIndex.of([*grouped._keys, *before.names], rows.plain.columns)
     read |= dict(zip(index.columns[: len(keys)], keys, strict=True))
-    order = [rows.as_column(f"key{i}", key)._ir.name for i, key in enumerate(keys)]  # type: ignore[attr-defined]
+    by = [*index.columns[: len(keys)]]
+    downwards = [False] * len(keys)
+    if descending is not None:
+        by.append("value0")
+        downwards.append(descending)
+    order = [rows.as_column("order", read[name])._ir.name for name in by]  # type: ignore[attr-defined]
     tests = grouped._key_tests(rows)
     if tests:
         # after the windows, which keep the rows of missing keys apart
         for i, (name, expr) in enumerate(read.items()):
             read[name] = rows.as_column(f"rolled{i}", expr)
         rows, read = rows.filter(read, functools.reduce(operator.and_, tests))
-        order = [read[name]._ir.name for name in index.columns[: len(keys)]]  # type: ignore[attr-defined]
-    rows, read = rows.sort(read, order, [False] * len(order))
+        order = [read[name]._ir.name for name in by]  # type: ignore[attr-defined]
+    rows, read = rows.sort(read, order, downwards)
     ldf, before = rows.with_labels()
-    names = [f"value{i}" for i in range(len(funcs))]
+    names = [f"value{i}" for i in range(len(values))]
     ldf = ldf.select(
         *(read[c].alias(c) for c in index.columns[: len(keys)]),
         *(
@@ -311,5 +334,5 @@ def _in_groups(
         *(read[name].alias(name) for name in names),
     )
     return Rows(ldf, ldf, index), {
-        label: col(name) for label, name in zip(funcs, names, strict=True)
+        label: col(name) for label, name in zip(values, names, strict=True)
     }
