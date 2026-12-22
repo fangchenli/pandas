@@ -34,3 +34,46 @@ def utf8_char_lengths(
     stop: int,
     out: np.ndarray,  # int64_t[::1]
 ) -> None: ...
+def head_program_match(
+    offsets: np.ndarray,  # const int64_t[::1]
+    data: np.ndarray,  # const uint8_t[::1]
+    start: int,
+    stop: int,
+    prog: np.ndarray,  # const int32_t[::1]
+    sets: np.ndarray,  # const uint8_t[::1]
+    caps: np.ndarray,  # int64_t[:, ::1]
+    state: np.ndarray,  # int8_t[::1]
+    budget: int,
+) -> None: ...
+def head_program_fill(
+    offsets: np.ndarray,  # const int64_t[::1]
+    data: np.ndarray,  # const uint8_t[::1]
+    start: int,
+    stop: int,
+    state: np.ndarray,  # const int8_t[::1]
+    caps: np.ndarray,  # const int64_t[:, ::1]
+    pieces: np.ndarray,  # const int32_t[::1]
+    literals: np.ndarray,  # const uint8_t[::1]
+    literal_offsets: np.ndarray,  # const int64_t[::1]
+    out_offsets: np.ndarray,  # const int64_t[::1]
+    out: np.ndarray,  # uint8_t[::1]
+) -> None: ...
+def grouped_text_extreme(
+    offsets: np.ndarray,  # const int64_t[::1]
+    data: np.ndarray,  # const uint8_t[::1]
+    valid: np.ndarray,  # const uint8_t[::1]
+    codes: np.ndarray,  # const int64_t[::1]
+    start: int,
+    stop: int,
+    row_base: int,
+    best: np.ndarray,  # int64_t[::1]
+    best_ptr: np.ndarray,  # uint64_t[::1]
+    best_len: np.ndarray,  # int64_t[::1]
+    want_max: bool,
+) -> None: ...
+def merge_text_extremes(
+    best: np.ndarray,  # int64_t[:, ::1]
+    best_ptr: np.ndarray,  # const uint64_t[:, ::1]
+    best_len: np.ndarray,  # const int64_t[:, ::1]
+    want_max: bool,
+) -> None: ...

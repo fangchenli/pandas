@@ -14,6 +14,7 @@ import pyarrow.compute as pc
 from pandas.lazy.backends import (
     dispatch_kernel,
 )
+from pandas.lazy.backends.arrow.core import grouped_text_extremes
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     extract_array,
@@ -2190,6 +2191,32 @@ def _aggregates_in_arrow(v: object, func: str) -> bool:
     return func == "mean" and pa.types.is_integer(t)
 
 
+def _is_text(v: pa.Array | pa.ChunkedArray) -> bool:
+    return pa.types.is_string(v.type) or pa.types.is_large_string(v.type)
+
+
+def _arrow_number_as_numpy(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
+    """An Arrow integer or float column with no missing value as NumPy (a
+    view of a single chunk), for the bincount paths; None otherwise."""
+    t = v.type
+    if v.null_count or not (pa.types.is_integer(t) or pa.types.is_floating(t)):
+        return None
+    if isinstance(v, pa.ChunkedArray):
+        if v.num_chunks == 0:
+            return None
+        if v.num_chunks > 1:
+            return np.concatenate([c.to_numpy() for c in v.chunks])
+        v = v.chunk(0)
+    return v.to_numpy()
+
+
+def _validity_as_float(v: pa.Array | pa.ChunkedArray) -> np.ndarray:
+    """0.0 for a row with a value, NaN for a missing one: counted like a
+    float column."""
+    missing = v.is_null().to_numpy(zero_copy_only=False)
+    return np.where(missing, np.nan, 0.0)
+
+
 def _arrow_by_codes(
     codes: np.ndarray,
     n_groups: int,
@@ -2315,10 +2342,26 @@ def _coded_grouped_arrays(
     extremes = {}  # columns whose min / max is taken
     placed = {}  # columns whose first / last value is taken
     in_arrow: dict[str, pa.Array | pa.ChunkedArray] = {}  # see _arrow_by_codes
-    for _, in_col, func in agg_specs:
+    arrow_specs: list[AggSpec] = []
+    text_extremes: dict[tuple[str, str], pa.Array | pa.ChunkedArray] = {}
+    for spec in agg_specs:
+        _, in_col, func = spec
         v = input_arrays.get(in_col)
+        if isinstance(v, (pa.Array, pa.ChunkedArray)):
+            if func in _CODED_MINMAX_AGGS and _is_text(v):
+                text_extremes[(in_col, func)] = v
+                continue
+            plain = _arrow_number_as_numpy(v) if func in ("mean", "count") else None
+            if plain is not None:
+                v = plain
+            elif func == "count":
+                # only whether a row has a value counts
+                if in_col not in values:
+                    values[in_col] = _validity_as_float(v)
+                continue
         if _aggregates_in_arrow(v, func):
             in_arrow[in_col] = v
+            arrow_specs.append(spec)
             continue
         if not isinstance(v, np.ndarray):
             return None
@@ -2339,7 +2382,18 @@ def _coded_grouped_arrays(
                 return None
             values[in_col] = v
     n = len(
-        next(iter({**values, **distinct, **extremes, **placed, **in_arrow}.values()))
+        next(
+            iter(
+                {
+                    **values,
+                    **distinct,
+                    **extremes,
+                    **placed,
+                    **in_arrow,
+                    **{c: v for (c, _), v in text_extremes.items()},
+                }.values()
+            )
+        )
     )
     if n == 0:
         return None
@@ -2425,8 +2479,9 @@ def _coded_grouped_arrays(
         nuniques[col] = counted
 
     minmax: dict[tuple[str, str], np.ndarray] = {}
-    for _, in_col, func in agg_specs:
-        if in_col in in_arrow:
+    for spec in agg_specs:
+        _, in_col, func = spec
+        if spec in arrow_specs or (in_col, func) in text_extremes:
             continue
         if func in _CODED_MINMAX_AGGS and (in_col, func) not in minmax:
             extreme = _grouped_min_max(gid, extremes[in_col], n_groups, func)
@@ -2442,20 +2497,26 @@ def _coded_grouped_arrays(
             )
 
     from_arrow = _arrow_by_codes(
-        g_all,
-        n_groups,
-        in_arrow,
-        [spec for spec in agg_specs if spec[1] in in_arrow],
-        dropped=not all_valid,
+        g_all, n_groups, in_arrow, arrow_specs, dropped=not all_valid
     )
     if from_arrow is None:
         return None
+    texts = {}
+    for (in_col, func), v in text_extremes.items():
+        found_text = grouped_text_extremes(v, g_all, n_groups, func == "max")
+        if found_text is None:
+            return None
+        texts[(in_col, func)] = found_text
 
     out: ArrayDict = {}
     used: set[int] = set()
-    for out_name, in_col, func in agg_specs:
-        if in_col in in_arrow:
+    for spec in agg_specs:
+        out_name, in_col, func = spec
+        if spec in arrow_specs:
             out[out_name] = from_arrow[out_name]
+            continue
+        if (in_col, func) in texts:
+            out[out_name] = texts[(in_col, func)]
             continue
         if func in _CODED_MINMAX_AGGS:
             arr = minmax[(in_col, func)]
