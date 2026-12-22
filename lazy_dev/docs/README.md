@@ -50,6 +50,8 @@ lazy frame supports: **manipulation verbs** `rename`, `drop`, `drop_nulls`,
 | [ENGINE_DESIGN.md](ENGINE_DESIGN.md) | **The engine** (all milestones landed/gated, June 2026): morsel-driven pipeline architecture — principles, decision layer, parallel sinks, measured gates and the disproven-hypothesis trail |
 | [STORAGE_DECIDES.md](STORAGE_DECIDES.md) | **Execution rule**: each column runs on the kernels of its storage, no NumPy↔Arrow casting; conversion ledger, eager fallbacks, per-operator behaviour |
 | [EAGER_DIFFERENCES.md](EAGER_DIFFERENCES.md) | **Type rules**: every place lazy deliberately gives another type or error than eager pandas, and the eager quirks it still copies |
+| [PHYSICAL_DEFAULT.md](PHYSICAL_DEFAULT.md) | What `collect()` runs by default (the physical engine) and what it still hands to eager pandas |
+| [EAGER_CAPTURE.md](EAGER_CAPTURE.md) | Running ordinary eager pandas code through the lazy engine by tracing it |
 | [OPTIMIZER.md](OPTIMIZER.md) | Query optimizer: passes, ordering rationale, safety rules |
 | [KERNELS.md](KERNELS.md) | Kernel reference: which operations run on which backend (Arrow/NumPy/Bottleneck) and how they perform |
 | [ROADMAP.md](ROADMAP.md) | Known gaps, open questions, and future work |
@@ -68,10 +70,12 @@ pandas/lazy/
 ├── plan.py           # Logical plan nodes (Project, Filter, Join, ...)
 ├── types.py          # LazyDtype / Schema (dual NumPy+Arrow dtype tracking)
 ├── frame.py          # LazyDataFrame: collect(), explain(), plan caching
-├── eval.py           # Pandas-based evaluator (fallback path)
+├── eval.py           # Pandas-based evaluator (the reference the engine
+│                     # is tested against: collect(use_physical_planner=False))
 ├── scan.py           # Lazy file scanning (Parquet, CSV)
 ├── physical/         # Physical planner and operators (package: base, scans,
-│                     # project_filter, groupby, join, reshape, fused,
+│                     # project_filter, groupby + groupby_keys / _reduce /
+│                     # _sorted / _coded / _gates, join, reshape, fused,
 │                     # sort_limit, planner)
 ├── cost.py           # Engine cost model: decision constants + provenance
 ├── engine/           # Pipeline engine: graph compiler, executor,
@@ -82,3 +86,13 @@ pandas/lazy/
 ├── benchmarks/       # Standalone benchmark suite
 └── docs/             # This documentation
 ```
+
+## Removed notes
+
+Notes of finished experiments, memos and earlier strategy rounds were removed
+on 2026-12-22. Other documents may still name them; read one with
+`git show 56a44beb36:lazy_dev/docs/<NAME>.md`:
+STRATEGY_ROADMAP_2026-10, REVISIT_2026-10, ENGINE_GONOGO_MEMO,
+PERF_CAMPAIGN_SUMMARY, GPU_DEVICE_RESIDENT_PROBE, JAX_CUSTOM_KERNEL_PROBE,
+JOIN_GAP_INVESTIGATION_LOG, JOIN_KERNEL_PROFILE, JOIN_LEVERS_SCOPE,
+FUSION_GAP_DESIGN_SEED, STRING_STORAGE_SCOPING.

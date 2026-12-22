@@ -1643,7 +1643,7 @@ def dataframe_to_arrays(df: pd.DataFrame) -> tuple[ArrayDict, list[str | None], 
         index_names = list(df.index.names)
         for i in range(df.index.nlevels):
             col_name = index_col_name(i)
-            arrays[col_name] = df.index.get_level_values(i).to_numpy()
+            arrays[col_name] = df.index._get_level_values(i).to_numpy()
     else:
         index_is_multi = False
         index_names = [df.index.name]

@@ -637,7 +637,7 @@ def _evaluate_join(
         )
         left_df = left_df.copy()
         for i, tmp_name in enumerate(index_cols):
-            left_df[tmp_name] = left_df.index.get_level_values(i)
+            left_df[tmp_name] = left_df.index._get_level_values(i)
 
     if plan.how == "semi" or plan.how == "anti":  # noqa: PLR1714 (narrows the type)
         # the left rows with (semi) / without (anti) a match, left columns

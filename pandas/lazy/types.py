@@ -394,7 +394,7 @@ def _index_fields_from_index(index: Index) -> dict[str, LazyDtype]:
         for level, name in enumerate(index.names):
             col = name if name is not None else f"level_{level}"
             fields[str(col)] = LazyDtype.from_pandas_dtype(
-                index.get_level_values(level).dtype, False
+                index._get_level_values(level).dtype, False
             )
     else:
         name = index.name if index.name is not None else "index"

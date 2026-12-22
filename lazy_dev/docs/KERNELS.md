@@ -12,7 +12,7 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 | `PhysicalParquetScan` | PyArrow Parquet | N/A | Lazy Parquet with pushdown |
 | `PhysicalFilter` | Arrow/NumPy kernel | pandas DataFrame | Uses `filter` kernel |
 | `PhysicalProject` | Arrow/NumPy kernel | pandas Evaluator | Expression evaluation |
-| `PhysicalHashAggregate` | Cython group-by kernels / Arrow `group_by` | pandas groupby | See `physical/groupby.py`; the Arrow path uses the `group_by` kernel |
+| `PhysicalHashAggregate` | Cython group-by kernels / Arrow `group_by` | pandas groupby | See `physical/groupby.py` and its `groupby_*` modules; the Arrow path uses the `group_by` kernel |
 | `PhysicalSort` | Cython radix argsort / radix lexsort | `np.lexsort` | Numeric keys via `pandas._libs.lazy_radix` (single-key parallel radix, multi-key + factorized-string lexsort); Arrow/`np.lexsort` fallback |
 | `PhysicalTopK` | Arrow/NumPy kernel | Full sort | Uses `select_k_unstable` kernel |
 | `PhysicalLimit` | Direct slicing | N/A | No kernel needed |
@@ -99,7 +99,9 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 ### GroupBy Aggregations
 
 Grouped aggregation has no per-function kernels: `PhysicalHashAggregate`
-(`physical/groupby.py`) picks a coded, direct-address, sorted-key or fused
+(`physical/groupby.py`, with key coding in `groupby_keys.py`, reductions in
+`groupby_reduce.py`, sorted keys in `groupby_sorted.py` and the coded group-by
+in `groupby_coded.py`) picks a coded, direct-address, sorted-key or fused
 Cython path, or the Arrow `group_by` kernel. The `groupby_*` and
 `hash_aggregate` kernels of earlier versions were unreachable and are gone.
 

@@ -17,6 +17,9 @@ from pandas.lazy.backends.convert import (
     in_one_piece,
     selection_to_numpy,
 )
+from pandas.lazy.backends.numpy.grouped_window import (
+    register_key_coding as _register_window_key_coding,
+)
 from pandas.lazy.naming import (
     fresh_name,
 )
@@ -1068,3 +1071,7 @@ def _first_rows_of_ordered_codes(
     r_valid = rows if all_valid else rows[valid]
     reps[g_valid[::-1]] = r_valid[::-1]  # first row of each group
     return reps
+
+
+# the window kernels code their partition keys as the group-by does
+_register_window_key_coding(_first_appearance_key_codes, _combine_key_codes)

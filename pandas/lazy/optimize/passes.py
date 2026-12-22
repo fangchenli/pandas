@@ -63,6 +63,7 @@ from pandas.lazy.plan import (
     Project,
     Sort,
     TopK,
+    with_inputs,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
 
@@ -787,6 +788,32 @@ def _columns_to_read(
     return tuple(c for c in plan.resolve_schema().names if c in needed)
 
 
+def _input_needs(
+    plan: Filter | Aggregate | Sort | TopK | Limit | Distinct, needed: set[str]
+) -> set[str]:
+    """The columns of its input a one-input node reads, when ``needed`` of
+    its own output are read above it."""
+    if isinstance(plan, Filter):
+        return needed | get_referenced_columns(plan.predicate)
+    if isinstance(plan, Aggregate):
+        # an aggregate's output is its own: it reads what it groups and sums
+        read: set[str] = set()
+        for expr in (*plan.group_by, *plan.agg_exprs):
+            read |= get_referenced_columns(expr)
+        return read
+    if isinstance(plan, (Sort, TopK)):
+        read = set(needed)
+        for expr in plan.by:
+            read |= get_referenced_columns(expr)
+        return read
+    if isinstance(plan, Distinct):
+        if plan.subset:
+            return needed | set(plan.subset)
+        # without a subset every column decides what is distinct
+        return set(plan.input.resolve_schema().names)
+    return needed  # Limit
+
+
 class ProjectionPruning(PlanVisitor):
     """
     Remove unnecessary columns from projections.
@@ -946,55 +973,9 @@ class ProjectionPruning(PlanVisitor):
                 return Project(new_input, tuple(new_exprs))
             return plan
 
-        elif isinstance(plan, Filter):
-            pred_cols = get_referenced_columns(plan.predicate)
-            child_needed = needed | pred_cols
-            new_input = self._prune(plan.input, child_needed)
-            if new_input is not plan.input:
-                return Filter(new_input, plan.predicate)
-            return plan
-
-        elif isinstance(plan, Aggregate):
-            # Aggregates define their own column requirements
-            child_needed = set()
-            for expr in plan.group_by:
-                child_needed |= get_referenced_columns(expr)
-            for expr in plan.agg_exprs:
-                child_needed |= get_referenced_columns(expr)
-
-            new_input = self._prune(plan.input, child_needed)
-            if new_input is not plan.input:
-                return Aggregate(new_input, plan.group_by, plan.agg_exprs)
-            return plan
-
-        elif isinstance(plan, Sort):
-            sort_cols: set[str] = set()
-            for expr in plan.by:
-                sort_cols |= get_referenced_columns(expr)
-            child_needed = needed | sort_cols
-
-            new_input = self._prune(plan.input, child_needed)
-            if new_input is not plan.input:
-                return Sort(new_input, plan.by, plan.descending)
-            return plan
-
-        elif isinstance(plan, Limit):
-            new_input = self._prune(plan.input, needed)
-            if new_input is not plan.input:
-                return Limit(new_input, plan.n, plan.offset)
-            return plan
-
-        elif isinstance(plan, Distinct):
-            if plan.subset:
-                child_needed = needed | set(plan.subset)
-            else:
-                # Without subset, all columns matter for uniqueness
-                child_needed = set(plan.input.resolve_schema().names)
-
-            new_input = self._prune(plan.input, child_needed)
-            if new_input is not plan.input:
-                return Distinct(new_input, plan.subset)
-            return plan
+        elif isinstance(plan, (Filter, Aggregate, Sort, TopK, Limit, Distinct)):
+            child_needed = _input_needs(plan, needed)
+            return with_inputs(plan, lambda child: self._prune(child, child_needed))
 
         elif isinstance(plan, Join):
             left_needed, right_needed = self._compute_join_required(plan, needed)
@@ -1012,17 +993,6 @@ class ProjectionPruning(PlanVisitor):
                     plan.how,
                     plan.suffix,
                 )
-            return plan
-
-        elif isinstance(plan, TopK):
-            sort_cols = set()
-            for expr in plan.by:
-                sort_cols |= get_referenced_columns(expr)
-            child_needed = needed | sort_cols
-
-            new_input = self._prune(plan.input, child_needed)
-            if new_input is not plan.input:
-                return TopK(new_input, plan.k, plan.by, plan.descending)
             return plan
 
         elif isinstance(plan, Concat):

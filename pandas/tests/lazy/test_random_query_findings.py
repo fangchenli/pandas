@@ -968,3 +968,21 @@ def test_narrow_ints_beside_a_whole_column_count_take_the_planned_type(dtype):
         tm.assert_frame_equal(q.collect(), expected)
     got = df.lazy().select((j + j.n_unique()).alias("v")).collect()["v"]
     assert got.tolist() == [int(info.max) + 2, 7]
+
+
+@pytest.mark.parametrize("names", [[1, "b"], [0, 1], ["b", 0]])
+def test_index_levels_named_like_positions(names):
+    # a level named 1 is not the level at position 1 (get_level_values
+    # takes a name first): the levels come back by position
+    df = (
+        pd.DataFrame({"k": [1, 2, 1], "g": list("xyy"), "w": [1, 2, 3]})
+        .set_index(["k", "g"])
+        .rename_axis(names)
+    )
+    q = df.lazy().filter(col("w") > 1)
+    expected = df[df["w"] > 1].reset_index(drop=True)
+    for physical in (True, False):
+        got = q.collect(preserve_index=True, use_physical_planner=physical)
+        assert got.index.tolist() == [(2, "y"), (1, "y")]
+        assert list(got.index.names) == names
+    tm.assert_frame_equal(q.collect(), expected)

@@ -52,7 +52,7 @@ _VALUE_DTYPES = frozenset(np.dtype(t) for t in (np.int64, np.float64, np.bool_))
 
 
 # The group-by's key coding (``_first_appearance_key_codes``,
-# ``_combine_key_codes``) lives in physical/groupby.py, a layer above this
+# ``_combine_key_codes``) lives in physical/groupby_keys.py, a layer above this
 # one; that module hands it over when it loads. Without it every window
 # runs in eager pandas.
 if TYPE_CHECKING:
