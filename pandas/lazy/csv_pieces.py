@@ -7,7 +7,8 @@ gives them, and that it does not start inside a quoted value:
 
 - ``CSVPieces.split`` cuts files after a line break, by size.
 - A part of a file is read with the types that the engine infers from the
-  first block of that file, as when it reads the whole file.
+  first block of that file. A later value that is not of its type, for which
+  the engine would find another one, raises ``NotImplementedError``.
 - A NumPy integer or bool column with a missing value anywhere is another
   type everywhere. The first block shows most of them; for the others the
   reader raises ``ColumnHasNulls``, and the source has to be planned again.
@@ -25,7 +26,10 @@ from dataclasses import (
 import glob
 import itertools
 import os
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    TypeAlias,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -36,8 +40,14 @@ from pandas.lazy.backends.convert import csv_convert_options
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    # those of a query, or all
+    Columns: TypeAlias = tuple[str, ...] | None
+    Rows: TypeAlias = pa.RecordBatch | pa.Table
+
 # smaller files are read in one go
 MIN_BYTES_TO_CUT = 1 << 20
+# larger parts are read block by block, which uses less memory and one core
+MAX_BYTES_AT_ONCE = 1 << 30
 # what pyarrow decompresses, by the end of the name
 _COMPRESSED = (".gz", ".bz2", ".lz4", ".zst")
 _CHUNK = 1 << 24
@@ -66,53 +76,55 @@ class CSVFormat:
     # the engine infers types from the first block
     block_size: int
 
-    def open(self, file: str) -> csv.CSVStreamingReader:
-        """A reader of a whole file."""
-        return csv.open_csv(
-            file,
-            read_options=self._read_options(),
-            parse_options=self._parse_options(),
-            convert_options=csv_convert_options(),
-        )
+    def read(self, file: str, columns: Columns) -> Iterator[Rows]:
+        """The rows of a whole file."""
+        if os.path.getsize(file) > MAX_BYTES_AT_ONCE:
+            yield from csv.open_csv(file, *self._options(columns, self.block_size))
+        else:
+            yield csv.read_csv(file, *self._options(columns))
 
-    def first_block(self, file: str) -> pa.Table:
-        """The rows that ``open`` infers the types from, with those types.
-        ``open`` itself would read ahead."""
+    def first_block(self, file: str, columns: Columns = None) -> pa.Table:
+        """The rows of the first block, with the types they give the file."""
         with pa.input_stream(file) as stream:
             block = stream.read(self.block_size)
         if len(block) == self.block_size:
             block = block[: block.rfind(b"\n") + 1] or block
-        return csv.read_csv(
-            pa.BufferReader(block),
-            read_options=self._read_options(),
-            parse_options=self._parse_options(),
-            convert_options=csv_convert_options(),
-        )
+        return csv.read_csv(pa.BufferReader(block), *self._options(columns))
 
-    def open_part(
-        self, file: str, start: int, stop: int, schema: pa.Schema
-    ) -> csv.CSVStreamingReader:
-        """A reader of the lines between two offsets. The first line of the
-        file with values is not before ``start``."""
-        options = csv.ReadOptions(column_names=schema.names, block_size=self.block_size)
-        convert = csv_convert_options()
+    def read_part(
+        self, part: FilePart, columns: Columns, schema: pa.Schema
+    ) -> Iterator[Rows]:
+        """The lines between two offsets. The first line of the file with
+        values is not before them."""
+        assert part.start is not None and part.stop is not None
+        line_breaks = _check_quotes(part.file, part.start, part.stop, self.sep)
+        at_once = part.size <= MAX_BYTES_AT_ONCE
+        read, parse, convert = self._options(
+            columns, None if at_once else self.block_size
+        )
+        read.column_names = schema.names
+        read.skip_rows = 0
+        read.autogenerate_column_names = False
+        parse.newlines_in_values = line_breaks
         convert.column_types = schema
-        return csv.open_csv(
-            pa.OSFile(file).get_stream(start, stop - start),
-            read_options=options,
-            parse_options=self._parse_options(),
-            convert_options=convert,
-        )
+        stream = pa.OSFile(part.file).get_stream(part.start, part.size)
+        if at_once:
+            yield csv.read_csv(stream, read, parse, convert)
+        else:
+            yield from csv.open_csv(stream, read, parse, convert)
 
-    def _read_options(self) -> csv.ReadOptions:
-        return csv.ReadOptions(
+    def _options(
+        self, columns: Columns, block_size: int | None = None
+    ) -> tuple[csv.ReadOptions, csv.ParseOptions, csv.ConvertOptions]:
+        read = csv.ReadOptions(
             skip_rows=self.skip_rows,
             autogenerate_column_names=not self.header,
-            block_size=self.block_size,
+            block_size=block_size,
         )
-
-    def _parse_options(self) -> csv.ParseOptions:
-        return csv.ParseOptions(delimiter=self.sep)
+        convert = csv_convert_options()
+        if columns:
+            convert.include_columns = list(columns)
+        return read, csv.ParseOptions(delimiter=self.sep), convert
 
     def first_values(self, file: str) -> int:
         """The offset of the first line after the header."""
@@ -197,27 +209,27 @@ class CSVPieces:
             if start < stop:
                 yield i, start, stop
 
-    def batches(self) -> Iterator[tuple[str, pa.RecordBatch]]:
+    def batches(self, columns: Columns = None) -> Iterator[tuple[str, Rows]]:
         """The rows, and the file they are from."""
         for part in self.parts:
-            if part.start is None or part.stop is None:
-                for batch in self.format.open(part.file):
-                    yield part.file, batch
-                continue
-            schema = self.first
-            if part.file != self.first_file:
-                schema = self.format.first_block(part.file).schema
-            _check_quotes(part.file, part.start, part.stop, self.format.sep)
             try:
-                reader = self.format.open_part(part.file, part.start, part.stop, schema)
-                for batch in reader:
-                    yield part.file, batch
+                for rows in self._read(part, columns):
+                    yield part.file, rows
             except pa.ArrowInvalid as error:
-                # an error in the file, or a cut inside a quoted value that
-                # the reader of another part will find
+                # an error in the file, or a value that is not of the type
+                # that the first block has, or a cut inside a quoted value
+                # that the reader of another part will find
                 raise NotImplementedError(
                     f"a part of {part.file} that cannot be read: {error}"
                 ) from error
+
+    def _read(self, part: FilePart, columns: Columns) -> Iterator[Rows]:
+        if part.start is None:
+            return self.format.read(part.file, columns)
+        schema = self.first
+        if part.file != self.first_file:
+            schema = self.format.first_block(part.file).schema
+        return self.format.read_part(part, columns, schema)
 
 
 def find_csv_pieces(
@@ -228,7 +240,11 @@ def find_csv_pieces(
     files = sorted(glob.glob(path)) if "*" in path else [path]
     if not files or not all(map(os.path.isfile, files)):
         return None
-    block = format.first_block(files[0])
+    try:
+        block = format.first_block(files[0])
+    except pa.ArrowInvalid:
+        # the engine says what is wrong with it
+        return None
     names = block.schema.names
     if len(set(names)) < len(names) or any("\n" in name for name in names):
         return None
@@ -237,7 +253,7 @@ def find_csv_pieces(
     return CSVPieces(parts, format, block.schema, files[0], null_columns)
 
 
-def columns_with_nulls(rows: pa.RecordBatch | pa.Table) -> frozenset[str]:
+def columns_with_nulls(rows: Rows) -> frozenset[str]:
     return frozenset(
         name
         for name, column in zip(rows.schema.names, rows.columns, strict=True)
@@ -245,8 +261,9 @@ def columns_with_nulls(rows: pa.RecordBatch | pa.Table) -> frozenset[str]:
     )
 
 
-def _check_quotes(file: str, start: int, stop: int, sep: str) -> None:
+def _check_quotes(file: str, start: int, stop: int, sep: str) -> bool:
     """Raise unless a quoted value that begins between two offsets ends there.
+    Returns whether one has a line break in it.
 
     In lines that start outside of one, quotes alternate between opening and
     closing a value (an escaped quote closes and opens it) as long as those
@@ -256,6 +273,7 @@ def _check_quotes(file: str, start: int, stop: int, sep: str) -> None:
     starts_value = np.zeros(256, dtype=bool)
     starts_value[[ord(sep), ord("\n"), ord("\r"), ord('"')]] = True
     n_quotes = 0
+    line_breaks = False
     last = b"\n"
     with open(file, "rb") as lines:
         lines.seek(start)
@@ -269,9 +287,16 @@ def _check_quotes(file: str, start: int, stop: int, sep: str) -> None:
                     raise NotImplementedError(
                         f"a quote inside of a value in {file}, which is read in parts"
                     )
+                breaks = np.flatnonzero(data[1:] == ord("\n"))
+                before = np.searchsorted(quotes, breaks) + n_quotes
+                line_breaks |= bool((before % 2).any())
                 n_quotes += len(quotes)
+            else:
+                # a value may go on for more than a chunk
+                line_breaks |= bool(n_quotes % 2) and b"\n" in chunk
             last = chunk[-1:]
     if n_quotes % 2:
         raise NotImplementedError(
             f"a line break inside of a value in {file} where it would be cut"
         )
+    return line_breaks

@@ -33,9 +33,7 @@ query.collect(workers=RayWorkers(threads=4))
   `LazyFallbackWarning`, or raises `StrictModeError` with `strict=True`. That
   can happen after some stages have run. A query with a lambda in it is one,
   because it cannot be pickled.
-- `strict` also applies in the workers. There it refuses more than the engine
-  alone does: groups that keep the row order get a `first` of their positions,
-  which has no kernel yet (at SF-1: q2, q3, q5, q10, q17, q18 and q20).
+- `strict` also applies in the workers. All 22 TPC-H queries pass with it at SF-1.
 - With `order="relaxed"` no row carries positions for the order of the result.
 - `engine`, `streaming`, `preserve_index` and `spill_config` are refused.
 
@@ -114,8 +112,9 @@ on whether any file has a null in it.
 bytes that end at a line break. A CSV file does not say what a reader needs to
 know when it starts in the middle:
 
-- **Types.** The engine infers them from the first 64 MB of a file. The
-  coordinator does the same once, and every part is read with those types.
+- **Types.** The coordinator infers them once from the first 64 MB of a file,
+  and every part is read with those types. The engine infers them from the whole
+  file, so a later value that does not fit (a 1.5 among integers) is refused.
 - **Missing values.** One missing value makes a whole integer or bool column
   another type. The first 64 MB show most of them. When a later part finds one
   in a column that had none, the query starts again with the right type, up to
@@ -134,11 +133,9 @@ workers with one thread each, best of 3 in seconds:
 
 | Query | Engine | Workers |
 |---|---|---|
-| Filter and group by two text columns | 3.9 | 1.1 |
-| Group by an integer column | 3.8 | 1.1 |
-| Sort by a computed key | 3.3 | 1.4 |
-
-The workers are faster because the engine reads CSV as one stream.
+| Filter and group by two text columns | 0.45 | 0.76 |
+| Group by an integer column | 0.33 | 0.68 |
+| Sort by a computed key | 0.43 | 0.92 |
 
 ## Aggregates in two halves
 

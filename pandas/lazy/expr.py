@@ -907,8 +907,7 @@ class Expr:
         """
         if method not in ("min", "max", "average", "dense"):
             raise ValueError(
-                "rank method must be min, max, average or dense, "
-                f"got {method!r}"
+                f"rank method must be min, max, average or dense, got {method!r}"
             )
         kwargs: dict[str, object] = {}
         if method != "min":
