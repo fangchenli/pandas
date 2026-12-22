@@ -66,6 +66,15 @@ decision.
 - `fill_null` of an Arrow timestamp or duration column with a value of a
   finer unit (`timestamp[s]` filled with half a second) truncates the value,
   as eager does; a NumPy column widens its unit to hold it (record P24).
+- A window function of a NumPy int column over a key that holds a missing
+  value (`col("i").cum_sum().over("x")`, `x` float with NaN): rows with a
+  missing key are in no partition, so their value is NaN and the column is
+  `float64`; with no missing key in the rows it is `int64`. The plan says
+  `int64` either way, and a distributed run, where each worker sees other
+  rows, can come back `float64` where the whole run is `int64`. Open: the
+  plan should say `float64` whenever the key may be missing, but a NumPy
+  float key is always planned as possibly missing, so that changes the type
+  of every window over a float key.
 - An integer divided by zero (`//`, `%`) follows each storage's eager
   answer: a NumPy column becomes `float64` with `inf` / `NaN` (a type that
   depends on the values: the plan says `int64`), a masked column gives

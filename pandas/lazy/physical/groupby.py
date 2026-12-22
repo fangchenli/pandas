@@ -1247,6 +1247,29 @@ def _hashed_key_tuple_codes(
     return _first_appearance_remap(codes, len(reps))
 
 
+def _dictionary_key_codes(
+    arr: PyArrowArray, ordered: bool
+) -> tuple[np.ndarray, int] | None:
+    """Key codes of a dictionary (categorical) column: its indices into the
+    unified dictionary, -1 for a null. Only the categories present become
+    groups, as eager's ``observed=True``. None for a dictionary of floats
+    (NaN) or one holding a null."""
+    chunked = arr if isinstance(arr, pa.ChunkedArray) else pa.chunked_array([arr])
+    if chunked.num_chunks == 0:
+        return None
+    combined = chunked.unify_dictionaries().combine_chunks()
+    dictionary = combined.dictionary
+    if dictionary.null_count or pa.types.is_floating(dictionary.type):
+        return None
+    raw = selection_to_numpy(combined.indices.fill_null(-1)).astype(
+        np.int64, copy=False
+    )
+    space = len(dictionary)
+    if ordered:
+        return _first_appearance_remap(raw, space)
+    return raw, space
+
+
 def _first_appearance_key_codes(
     arr: ArrayLike, ordered: bool = True
 ) -> tuple[np.ndarray, int] | None:
@@ -1283,9 +1306,10 @@ def _first_appearance_key_codes(
     if not isinstance(arr, (pa.Array, pa.ChunkedArray)):
         return None
     t = arr.type
-    # dictionary keys keep pandas' Categorical semantics on the pandas path;
+    if pa.types.is_dictionary(t):
+        return _dictionary_key_codes(arr, ordered)
     # Arrow float NaN is a value, not missing, unlike pandas' NaN grouping
-    if pa.types.is_dictionary(t) or pa.types.is_floating(t) or pa.types.is_null(t):
+    if pa.types.is_floating(t) or pa.types.is_null(t):
         return None
     if pa.types.is_string(t) or pa.types.is_large_string(t):
         flags = single_byte_string_codes(arr)
