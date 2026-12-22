@@ -431,6 +431,9 @@ def _distinct_codes(arr: ArrayLike) -> np.ndarray:
         # indices): unify the chunks, and code null as its own value
         codes, k = _dictionary_codes(arr)
         return np.where(codes < 0, k, codes)
+    if pa.types.is_floating(arr.type):
+        # Arrow hashes floats by bits: -0.0 + 0.0 is 0.0, one value
+        arr = pc.add(arr, 0.0)
     encoded = pc.dictionary_encode(arr, null_encoding="encode")
     if isinstance(encoded, pa.ChunkedArray):
         # chunk dictionaries extend one memo table, so indices are global
