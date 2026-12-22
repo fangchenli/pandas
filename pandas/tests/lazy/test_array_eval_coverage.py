@@ -843,7 +843,7 @@ class TestArrayEvaluatorCumulativeNaN:
         q = df.lazy(getattr(col("v"), name)().alias("r"))
         # Physical must match eager (pandas), which for both backends skips the
         # missing value in the running accumulation but keeps it at that row.
-        eager = q.collect().reset_index(drop=True)
+        eager = q.collect(use_physical_planner=False).reset_index(drop=True)
         phys = q.collect(use_physical_planner=True).reset_index(drop=True)
         tm.assert_frame_equal(eager, phys, check_dtype=False)
         # The missing value at the null row is preserved (not the running total).

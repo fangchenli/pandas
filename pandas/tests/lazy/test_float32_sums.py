@@ -19,7 +19,7 @@ pytest.importorskip("pyarrow")
 
 STORAGES = {"numpy": "float32", "masked": "Float32", "arrow": "float[pyarrow]"}
 MODES = {
-    "default": {},
+    "default": {"use_physical_planner": False},
     "physical": {"use_physical_planner": True},
     "physical unoptimized": {"use_physical_planner": True, "optimize": False},
 }

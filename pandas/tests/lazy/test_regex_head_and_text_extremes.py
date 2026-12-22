@@ -174,4 +174,4 @@ class TestGroupedTextExtremes:
             )
         )
         physical = query.collect(use_physical_planner=True)
-        tm.assert_frame_equal(physical, query.collect())
+        tm.assert_frame_equal(physical, query.collect(use_physical_planner=False))

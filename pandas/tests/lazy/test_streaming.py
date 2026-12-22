@@ -322,7 +322,7 @@ class TestStreamingCollectAPI:
         ldf = LazyDataFrame(source, source.resolve_schema())
 
         with pytest.raises(
-            ValueError, match="streaming=True requires use_physical_planner=True"
+            ValueError, match="streaming=True needs the physical planner"
         ):
             ldf.collect(streaming=True, use_physical_planner=False)
 

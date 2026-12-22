@@ -28,8 +28,8 @@ from pandas.lazy.backends.numpy.core import (
 from pandas.lazy.backends.numpy.misc import numpy_diff
 
 MODES = [
-    {},
-    {"optimize": False},
+    {"use_physical_planner": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True},
     {"use_physical_planner": True, "optimize": False},
 ]
@@ -235,7 +235,7 @@ def test_other_byte_order(swapped, mode):
 
 
 def test_other_byte_order_does_not_change_the_frame(swapped):
-    swapped.lazy().filter(col("a") > 1).collect()
+    swapped.lazy().filter(col("a") > 1).collect(use_physical_planner=False)
     assert swapped["a"].dtype == np.dtype(">i8")
 
 
@@ -249,7 +249,9 @@ def test_cumulative_over_the_whole_frame(dtype, function, mode):
     df = pd.DataFrame({"b": pd.array(values, dtype=dtype)})
     plain = df.lazy().select(getattr(col("b"), function)().alias("o"))
     over = df.lazy().select(getattr(col("b"), function)().over().alias("o"))
-    tm.assert_frame_equal(over.collect(**mode), plain.collect(optimize=False))
+    tm.assert_frame_equal(
+        over.collect(**mode), plain.collect(optimize=False, use_physical_planner=False)
+    )
 
 
 @pytest.mark.parametrize("storage", ["float64", "Float64", "double[pyarrow]"])
@@ -497,7 +499,7 @@ def test_rolling_over_windows_without_values(
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         result = query.collect(**mode)["r"]
-    expected = query.collect(optimize=False)["r"]
+    expected = query.collect(optimize=False, use_physical_planner=False)["r"]
     tm.assert_series_equal(result, expected)
     if func.endswith(("argmin", "argmax")):
         # [5, 4, 4], [4, 4, 1] and [4, 1, 1]: the first of equal values,

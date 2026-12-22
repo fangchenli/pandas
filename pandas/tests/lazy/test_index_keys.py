@@ -11,8 +11,8 @@ from pandas.lazy.index_keys import group_keys_placed
 from pandas.lazy.plan import SetIndex
 
 MODES = [
-    {},
-    {"optimize": False},
+    {"use_physical_planner": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True},
     {"use_physical_planner": True, "optimize": False},
 ]
@@ -88,7 +88,7 @@ def test_preserved_index_matches_eager(case, frame, mode):
 def test_without_preserved_index_keys_stay_columns(case, frame, mode):
     lazy_op, _ = CASES[case]
     query = lazy_op(_agg(frame))
-    default = query.collect()
+    default = query.collect(use_physical_planner=False)
     tm.assert_frame_equal(query.collect(**mode), default)
 
 

@@ -691,7 +691,9 @@ class TestEagerVsPhysicalIndexContract:
         src = _index_contract_source()
         right = _index_contract_right()
 
-        eager = build(src, right).collect(preserve_index=preserve_index)
+        eager = build(src, right).collect(
+            preserve_index=preserve_index, use_physical_planner=False
+        )
         physical = build(src, right).collect(
             use_physical_planner=True, preserve_index=preserve_index
         )
@@ -727,7 +729,7 @@ class TestNaNAggregationSemantics:
         expr = getattr(col("v"), agg)().alias("v")
         ldf = df.lazy().group_by("g").agg(expr)
 
-        eager = ldf.collect()
+        eager = ldf.collect(use_physical_planner=False)
         physical = ldf.collect(use_physical_planner=True)
 
         assert float(eager["v"].iloc[0]) == expected
@@ -760,8 +762,16 @@ class TestOptimizerRewriteSafety:
     silently discarded (optimize=True must match optimize=False)."""
 
     def _both(self, ldf, sort_cols):
-        on = ldf.collect(optimize=True).sort_values(sort_cols).reset_index(drop=True)
-        off = ldf.collect(optimize=False).sort_values(sort_cols).reset_index(drop=True)
+        on = (
+            ldf.collect(optimize=True, use_physical_planner=False)
+            .sort_values(sort_cols)
+            .reset_index(drop=True)
+        )
+        off = (
+            ldf.collect(optimize=False, use_physical_planner=False)
+            .sort_values(sort_cols)
+            .reset_index(drop=True)
+        )
         return on, off
 
     def test_filter_not_pushed_below_subset_distinct(self):
@@ -772,16 +782,24 @@ class TestOptimizerRewriteSafety:
     def test_multiply_by_zero_preserves_nan_inf(self):
         df = pd.DataFrame({"x": [1.0, np.nan, np.inf, -np.inf, 5.0]})
         ldf = df.lazy().filter((col("x") * 0) == 0)
-        on = ldf.collect(optimize=True).reset_index(drop=True)
-        off = ldf.collect(optimize=False).reset_index(drop=True)
+        on = ldf.collect(optimize=True, use_physical_planner=False).reset_index(
+            drop=True
+        )
+        off = ldf.collect(optimize=False, use_physical_planner=False).reset_index(
+            drop=True
+        )
         tm.assert_frame_equal(on, off)
         assert len(on) == 2  # only the two finite values
 
     def test_clip_kwargs_not_treated_as_equal(self):
         df = pd.DataFrame({"a": [1, 4, 6, 8, 20]})
         ldf = df.lazy().filter(col("a").clip(lower=5) != col("a").clip(lower=8))
-        on = ldf.collect(optimize=True).reset_index(drop=True)
-        off = ldf.collect(optimize=False).reset_index(drop=True)
+        on = ldf.collect(optimize=True, use_physical_planner=False).reset_index(
+            drop=True
+        )
+        off = ldf.collect(optimize=False, use_physical_planner=False).reset_index(
+            drop=True
+        )
         tm.assert_frame_equal(on, off)
         assert len(on) == 3
 
@@ -792,7 +810,7 @@ class TestOptimizerRewriteSafety:
             (col("a") + col("b")).alias("x"),
             (col("a") + col("b")).alias("y"),
         )
-        on = ldf.collect(optimize=True)
+        on = ldf.collect(optimize=True, use_physical_planner=False)
         assert on["x"].tolist() == [5, 7, 9]
         assert on["y"].tolist() == [5, 7, 9]
         assert on["__cse_0"].tolist() == [100, 200, 300]
@@ -808,7 +826,7 @@ class TestOptimizerRewriteSafety:
             pd.DataFrame({"z": [1, 2, 3], "a": [4, 5, 6], "m": [7, 8, 9]}).to_parquet(
                 path
             )
-            out = scan(path).collect(optimize=True)
+            out = scan(path).collect(optimize=True, use_physical_planner=False)
             assert list(out.columns) == ["z", "a", "m"]
 
     def test_constant_fold_is_applied_not_discarded(self):
@@ -830,8 +848,12 @@ class TestOptimizerRewriteSafety:
             .join(right.lazy(), on="k", how="left")
             .select((col("w") - col("w")).alias("d"))
         )
-        on = ldf.collect(optimize=True).reset_index(drop=True)
-        off = ldf.collect(optimize=False).reset_index(drop=True)
+        on = ldf.collect(optimize=True, use_physical_planner=False).reset_index(
+            drop=True
+        )
+        off = ldf.collect(optimize=False, use_physical_planner=False).reset_index(
+            drop=True
+        )
         tm.assert_frame_equal(on, off)
         assert on["d"].isna().sum() == 1  # the unmatched row stays NaN
 
@@ -844,8 +866,12 @@ class TestOptimizerRewriteSafety:
         a = pd.DataFrame({"x": pd.array([1], dtype="int64")}).lazy()
         b = pd.DataFrame({"x": pd.array([np.nan], dtype="float64")}).lazy()
         ldf = concat([a, b]).select((col("x") - col("x")).alias("d"))
-        on = ldf.collect(optimize=True).reset_index(drop=True)
-        off = ldf.collect(optimize=False).reset_index(drop=True)
+        on = ldf.collect(optimize=True, use_physical_planner=False).reset_index(
+            drop=True
+        )
+        off = ldf.collect(optimize=False, use_physical_planner=False).reset_index(
+            drop=True
+        )
         tm.assert_frame_equal(on, off)
         assert on["d"].isna().sum() == 1
 
@@ -866,8 +892,12 @@ class TestOptimizerRewriteSafety:
         ldf = df.lazy(col("v").shift(1).alias("sh")).select(
             (col("sh") - col("sh")).alias("d")
         )
-        on = ldf.collect(optimize=True).reset_index(drop=True)
-        off = ldf.collect(optimize=False).reset_index(drop=True)
+        on = ldf.collect(optimize=True, use_physical_planner=False).reset_index(
+            drop=True
+        )
+        off = ldf.collect(optimize=False, use_physical_planner=False).reset_index(
+            drop=True
+        )
         tm.assert_frame_equal(on, off)
         assert on["d"].isna().sum() == 1
 
@@ -878,8 +908,12 @@ class TestOptimizerRewriteSafety:
         df = pd.DataFrame({"v": pd.array([1, 2, 3], dtype="int64")})
         ldf = df.lazy((col("v") - col("v")).alias("d"))
         df.loc[0, "v"] = np.nan  # column becomes float64 with a NaN
-        on = ldf.collect(optimize=True).reset_index(drop=True)
-        off = ldf.collect(optimize=False).reset_index(drop=True)
+        on = ldf.collect(optimize=True, use_physical_planner=False).reset_index(
+            drop=True
+        )
+        off = ldf.collect(optimize=False, use_physical_planner=False).reset_index(
+            drop=True
+        )
         tm.assert_frame_equal(on, off)
         assert on["d"].isna().sum() == 1
 
@@ -888,7 +922,11 @@ class TestOptimizerRewriteSafety:
         # ``v - v`` still simplifies and matches the unoptimized result.
         df = pd.DataFrame({"v": pd.array([1, 2, 3], dtype="int64")})
         ldf = df.lazy((col("v") - col("v")).alias("d"))
-        on = ldf.collect(optimize=True).reset_index(drop=True)
-        off = ldf.collect(optimize=False).reset_index(drop=True)
+        on = ldf.collect(optimize=True, use_physical_planner=False).reset_index(
+            drop=True
+        )
+        off = ldf.collect(optimize=False, use_physical_planner=False).reset_index(
+            drop=True
+        )
         tm.assert_frame_equal(on, off)
         assert on["d"].tolist() == [0, 0, 0]

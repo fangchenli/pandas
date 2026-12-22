@@ -60,7 +60,7 @@ def _frame(n=3_000, seed=0):
 def _check(df, expr):
     query = df.lazy().select(expr.alias("r"))
     got = query.collect(use_physical_planner=True)["r"]
-    expected = query.collect()["r"]
+    expected = query.collect(use_physical_planner=False)["r"]
     tm.assert_series_equal(got, expected, check_exact=True)
 
 

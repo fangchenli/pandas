@@ -18,7 +18,7 @@ pytestmark = pytest.mark.filterwarnings(
 )
 
 MODES = {
-    "default": {},
+    "default": {"use_physical_planner": False},
     "physical": {"use_physical_planner": True},
     "physical unoptimized": {"use_physical_planner": True, "optimize": False},
 }

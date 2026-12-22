@@ -13,8 +13,8 @@ from pandas.lazy import col
 from pandas.lazy.backends.numpy.grouped_rank import grouped_rank
 
 MODES = [
-    {},
-    {"optimize": False},
+    {"use_physical_planner": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True},
     {"use_physical_planner": True, "optimize": False},
 ]

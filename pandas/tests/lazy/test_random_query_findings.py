@@ -16,8 +16,8 @@ from pandas.lazy import (
 pa = pytest.importorskip("pyarrow")
 
 MODES = [
-    {},
-    {"optimize": False},
+    {"use_physical_planner": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True},
     {"use_physical_planner": True, "optimize": False},
 ]
@@ -264,7 +264,7 @@ def test_group_by_over_no_rows_is_not_a_fallback(keys, function):
         .agg(getattr(col("v"), function)().alias("x"))
     )
     got = q.collect(use_physical_planner=True, strict=True)
-    tm.assert_frame_equal(got, q.collect())
+    tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
 
 
 @pytest.mark.parametrize(
@@ -309,9 +309,14 @@ def test_several_quantiles_of_a_column_at_once(interpolation):
         ),
         col("f").mean().alias("m"),
     )
-    tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
+    tm.assert_frame_equal(
+        q.collect(use_physical_planner=True), q.collect(use_physical_planner=False)
+    )
     empty = df.iloc[:0].lazy().agg(*(col("f").quantile(x).alias(f"f{x}") for x in qs))
-    tm.assert_frame_equal(empty.collect(use_physical_planner=True), empty.collect())
+    tm.assert_frame_equal(
+        empty.collect(use_physical_planner=True),
+        empty.collect(use_physical_planner=False),
+    )
 
 
 def test_concat_result_does_not_share_its_inputs():
@@ -342,7 +347,9 @@ def test_window_keys_follow_a_rename_moved_past_a_sort():
     for physical in (False, True):
         tm.assert_frame_equal(q.collect(use_physical_planner=physical), expected)
     q = renamed.filter(when(col("c") == "a").then(col("p")).otherwise(col("v")) > 3)
-    tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
+    tm.assert_frame_equal(
+        q.collect(use_physical_planner=True), q.collect(use_physical_planner=False)
+    )
 
 
 @pytest.mark.filterwarnings("ignore::pandas.lazy.backends.convert.LazyFallbackWarning")
@@ -370,7 +377,9 @@ def test_whole_column_aggregates_side_by_side():
         col("i").std().alias("si"),
         col("s").count().alias("cs"),
     )
-    tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
+    tm.assert_frame_equal(
+        q.collect(use_physical_planner=True), q.collect(use_physical_planner=False)
+    )
 
 
 @pytest.mark.parametrize(
@@ -392,7 +401,7 @@ def test_n_unique_of_a_large_text_column(monkeypatch, dtype, kind):
     df = pd.DataFrame({"s": pd.array(values, dtype=dtype)})
     q = df.lazy().agg(col("s").n_unique().alias("n"))
     got = q.collect(use_physical_planner=True)
-    tm.assert_frame_equal(got, q.collect())
+    tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
     assert got["n"].iloc[0] == df["s"].nunique()
 
 
@@ -409,7 +418,7 @@ def test_text_values_of_when_keep_their_width():
     )
     q = df.lazy().select(expr.alias("r"))
     got = q.collect(use_physical_planner=True)
-    tm.assert_frame_equal(got, q.collect())
+    tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
     assert got["r"].tolist() == ["positive", "negative", "positive", "negative", "zero"]
 
 
@@ -431,7 +440,7 @@ def test_floor_division_of_durations_is_a_number(values):
         q = df.lazy().select(expr.alias("r"))
         assert q.schema["r"].category == "numeric"
         got = q.collect(use_physical_planner=True)
-        tm.assert_frame_equal(got, q.collect())
+        tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
         if values.dtype == "timedelta64[us]" and not values.isna().any():
             assert got["r"].dtype == q.schema["r"].numpy_dtype
 
@@ -454,4 +463,6 @@ def test_whole_column_text_aggregate_beside_rows(dtype, func):
     values = ["b", None, "a", "c"] if dtype is not object else ["b", "d", "a", "c"]
     df = pd.DataFrame({"s": pd.array(values, dtype=dtype), "f": [1.0, 2, 3, 4]})
     q = df.lazy().select(getattr(col("s"), func)().alias("r"), col("f"))
-    tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
+    tm.assert_frame_equal(
+        q.collect(use_physical_planner=True), q.collect(use_physical_planner=False)
+    )

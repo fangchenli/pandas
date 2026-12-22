@@ -15,8 +15,8 @@ from pandas.lazy.backends.grouped import ints_as_64_bits
 from pandas.lazy.physical import groupby as physical_groupby
 
 MODES = [
-    {},
-    {"optimize": False},
+    {"use_physical_planner": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True},
     {"use_physical_planner": True, "optimize": False},
 ]
@@ -362,7 +362,9 @@ class TestTextAggregatesAmongNumbers:
             )
         )
         result = _sorted(query.collect(**mode), keys)
-        expected = _sorted(query.collect(optimize=False), keys)
+        expected = _sorted(
+            query.collect(optimize=False, use_physical_planner=False), keys
+        )
         tm.assert_frame_equal(result, expected)
 
     def test_stays_in_the_engine(self, threads):

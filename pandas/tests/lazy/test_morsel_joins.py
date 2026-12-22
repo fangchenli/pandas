@@ -512,7 +512,10 @@ class TestCompiledTests:
         tests = jointree.compile_tests(arrays, [pred()._ir], None)
         assert tests is not None
         want = np.flatnonzero(
-            df.lazy().with_columns(pred().alias("keep")).collect()["keep"].to_numpy()
+            df.lazy()
+            .with_columns(pred().alias("keep"))
+            .collect(use_physical_planner=False)["keep"]
+            .to_numpy()
         )
         for sel, lo, count in _sels(rng, len(df)):
             live = _live(sel, lo, count)

@@ -53,7 +53,11 @@ def _mixed_frame(n=12):
 def _collect_both(q):
     with conversion_ledger() as ledger:
         physical = q.collect(use_physical_planner=True)
-    return physical.reset_index(drop=True), q.collect().reset_index(drop=True), ledger
+    return (
+        physical.reset_index(drop=True),
+        q.collect(use_physical_planner=False).reset_index(drop=True),
+        ledger,
+    )
 
 
 class TestLedger:
@@ -195,7 +199,7 @@ class TestScanDtypes:
                 use_physical_planner=True
             )
         assert ledger.data == []
-        expected = query(eager.lazy()).collect()
+        expected = query(eager.lazy()).collect(use_physical_planner=False)
         tm.assert_frame_equal(
             got.reset_index(drop=True), expected.reset_index(drop=True)
         )
@@ -428,7 +432,9 @@ class TestAuditRegressions:
             {"dt": dt, "adt": pd.array(dt, dtype=pd.ArrowDtype(pa.timestamp("ns")))}
         )
         q = df.lazy().select(expr().alias("x"))
-        tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())
+        tm.assert_frame_equal(
+            q.collect(use_physical_planner=True), q.collect(use_physical_planner=False)
+        )
 
     def test_arrow_pct_change(self):
         # SA-22: the Arrow kernel was removed and eager lacked pct_change
@@ -808,6 +814,15 @@ class TestStrictMode:
         with pytest.raises(StrictModeError, match="evaluated by eager pandas"):
             q.collect(use_physical_planner=True, strict=True)
 
+    def test_collect_runs_the_physical_engine_by_default(self, df):
+        # strict raises only on the physical engine; the eager evaluator is
+        # eager pandas throughout
+        q = df.lazy().select(col("v").cum_prod().over("g").alias("r"))
+        with pytest.raises(StrictModeError, match="evaluated by eager pandas"):
+            q.collect(strict=True)
+        got = q.collect(use_physical_planner=False, strict=True)
+        assert got["r"].tolist() == [1.0, 2.0, 3.0]
+
     def test_fallback_warns_under_the_option(self, df):
         q = df.lazy().select(col("v").cum_prod().over("g").alias("r"))
         with (
@@ -850,7 +865,7 @@ class TestScanTail:
         expected = expected.tail(n).reset_index(drop=True)
         lf = scan(path).tail(n)
         tm.assert_frame_equal(lf.collect(use_physical_planner=True), expected)
-        tm.assert_frame_equal(lf.collect(), expected)
+        tm.assert_frame_equal(lf.collect(use_physical_planner=False), expected)
 
     def test_head_then_tail(self, path):
         got = scan(path).head(5).tail(2).collect(use_physical_planner=True)
@@ -959,7 +974,7 @@ class TestConcatCommonDtype:
         # parts with no common Arrow type are concatenated by eager pandas
         got = lf.collect(use_physical_planner=True)
         tm.assert_frame_equal(got, expected)
-        assert lf.collect().dtypes.equals(expected.dtypes)
+        assert lf.collect(use_physical_planner=False).dtypes.equals(expected.dtypes)
 
 
 class TestScanPushdownNaN:
@@ -1224,7 +1239,10 @@ class TestFusedScalarAggRows:
             .filter((col("d") >= 0) & (col("d") <= 10))
             .select(col("q").sum().alias("sq"))
         )
-        tm.assert_frame_equal(lf.collect(use_physical_planner=True), lf.collect())
+        tm.assert_frame_equal(
+            lf.collect(use_physical_planner=True),
+            lf.collect(use_physical_planner=False),
+        )
 
     def test_frame_sum_is_one_row(self):
         df = pd.DataFrame({"q": [1.0, 2.0, 3.0, 4.0], "d": [1, 2, 3, 50]})

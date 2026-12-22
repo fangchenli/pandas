@@ -13,8 +13,8 @@ from pandas.tests.lazy.test_evaluators_agree import room_for_missing
 pytest.importorskip("pyarrow")
 
 MODES = {
-    "default": {},
-    "default unoptimized": {"optimize": False},
+    "default": {"use_physical_planner": False},
+    "default unoptimized": {"use_physical_planner": False, "optimize": False},
     "physical": {"use_physical_planner": True},
     "physical unoptimized": {"use_physical_planner": True, "optimize": False},
 }

@@ -297,7 +297,7 @@ class TestGroupKeysUnderTopK:
             .head(7)
             .reset_index(drop=True)
         )
-        tm.assert_frame_equal(query.collect(), expected)
+        tm.assert_frame_equal(query.collect(use_physical_planner=False), expected)
         counted["gathered"] = counted["rows"] = 0
         result = query.collect(use_physical_planner=True)
         tm.assert_frame_equal(result, expected)

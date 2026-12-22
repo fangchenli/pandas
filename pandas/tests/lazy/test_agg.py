@@ -242,7 +242,7 @@ class TestGroupByAggregation:
             sample_df.lazy()
             .group_by("category")
             .agg(col("value").sum().alias("total"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = pd.DataFrame(
             {
@@ -257,7 +257,7 @@ class TestGroupByAggregation:
             sample_df.lazy()
             .group_by("category")
             .agg(col("value").mean().alias("avg"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = pd.DataFrame(
             {
@@ -275,7 +275,7 @@ class TestGroupByAggregation:
                 col("value").min().alias("min_val"),
                 col("value").max().alias("max_val"),
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = pd.DataFrame(
             {
@@ -291,7 +291,7 @@ class TestGroupByAggregation:
             sample_df.lazy()
             .group_by("category")
             .agg(col("value").count().alias("n"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = pd.DataFrame(
             {
@@ -313,7 +313,7 @@ class TestGroupByAggregation:
             df.lazy()
             .group_by("a", "b")
             .agg(col("value").sum().alias("total"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = pd.DataFrame(
             {
@@ -333,7 +333,7 @@ class TestGroupByAggregation:
                 col("value").mean().alias("mean"),
                 col("value").count().alias("count"),
             )
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = pd.DataFrame(
             {
@@ -365,7 +365,7 @@ class TestGroupByWithFilterSelect:
             .filter(col("flag") == True)  # noqa: E712
             .group_by("category")
             .agg(col("value").sum().alias("total"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         # After filter: A(10, 50), B(20, 40)
         expected = pd.DataFrame(
@@ -385,7 +385,7 @@ class TestGroupByWithFilterSelect:
                 col("value").count().alias("n"),
             )
             .select("category", "total")
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = pd.DataFrame(
             {
@@ -602,7 +602,7 @@ class TestGroupByHead:
         # The default collect() is eager; group_by().head() must not raise
         # NotImplementedError there.
         df = pd.DataFrame({"g": [1, 1, 1, 2, 2], "v": [10, 20, 30, 40, 50]})
-        out = df.lazy().group_by("g").head(2).collect()
+        out = df.lazy().group_by("g").head(2).collect(use_physical_planner=False)
         assert out["v"].tolist() == [10, 20, 40, 50]
 
     def test_head_computed_key_both_engines(self):
@@ -610,7 +610,11 @@ class TestGroupByHead:
         # an unmaterialized column name.
         df = pd.DataFrame({"g": [1, 1, 2, 2], "v": [10, 20, 30, 40]})
         ldf = df.lazy().group_by((col("g") * 10).alias("gk")).head(1)
-        eager = ldf.collect().sort_values("gk").reset_index(drop=True)
+        eager = (
+            ldf.collect(use_physical_planner=False)
+            .sort_values("gk")
+            .reset_index(drop=True)
+        )
         phys = (
             ldf.collect(use_physical_planner=True)
             .sort_values("gk")
@@ -684,7 +688,11 @@ class TestComputedGroupKeys:
             .group_by((col("a") % 2).alias("p"))
             .agg((col("x").sum() - col("y").sum()).alias("d"))
         )
-        out = q.collect().sort_values("p").reset_index(drop=True)
+        out = (
+            q.collect(use_physical_planner=False)
+            .sort_values("p")
+            .reset_index(drop=True)
+        )
         exp = (
             df.assign(p=df["a"] % 2)
             .groupby("p")

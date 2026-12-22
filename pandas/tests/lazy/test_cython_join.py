@@ -978,7 +978,7 @@ class TestSharedPayloadNames:
             unoptimized = query.collect(use_physical_planner=True, optimize=False)
         tm.assert_frame_equal(result, expected)
         tm.assert_frame_equal(unoptimized, expected)
-        tm.assert_frame_equal(query.collect(), expected)
+        tm.assert_frame_equal(query.collect(use_physical_planner=False), expected)
 
     @staticmethod
     def _as_merge(left, right, **kw):

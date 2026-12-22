@@ -18,7 +18,7 @@ from pandas.lazy import (
 pytest.importorskip("pyarrow")
 
 COLLECT = {
-    "default": {},
+    "default": {"use_physical_planner": False},
     "physical": {"use_physical_planner": True},
     "unoptimized": {"use_physical_planner": True, "optimize": False},
 }

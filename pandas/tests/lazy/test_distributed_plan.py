@@ -376,7 +376,11 @@ def test_join_placement_holds(how, keys, moved):
         theirs = right if moved == "right" else right[right_part == i]
         joined = mine.lazy().join(theirs.lazy(), how=how, **_as_lists(keys))
         parts.append(joined.collect(use_physical_planner=True))
-    whole = left.lazy().join(right.lazy(), how=how, **_as_lists(keys)).collect()
+    whole = (
+        left.lazy()
+        .join(right.lazy(), how=how, **_as_lists(keys))
+        .collect(use_physical_planner=False)
+    )
 
     # the partitions together have the rows of the whole join
     together = pd.concat([part.astype("float64") for part in parts])
@@ -417,8 +421,12 @@ def test_broadcast_join_keeps_runs_of_rows(how, moved):
         if moved == "right":
             sides = (stays.iloc[rows], right)
         joined = sides[0].lazy().join(sides[1].lazy(), on="a", how=how)
-        parts.append(joined.collect().astype("float64"))
-    whole = left.lazy().join(right.lazy(), on="a", how=how).collect()
+        parts.append(joined.collect(use_physical_planner=False).astype("float64"))
+    whole = (
+        left.lazy()
+        .join(right.lazy(), on="a", how=how)
+        .collect(use_physical_planner=False)
+    )
     same = pd.concat(parts, ignore_index=True).equals(whole.astype("float64"))
     assert same is placement.in_order
 

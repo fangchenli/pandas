@@ -150,7 +150,7 @@ class TestGroupedNunique:
             df.lazy()
             .group_by("g")
             .agg(pd.lazy.col("v").n_unique().alias("n"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         want = df.groupby("g", as_index=False).agg(n=("v", "nunique"))
         tm.assert_frame_equal(
@@ -309,7 +309,7 @@ class TestCompareKeepRows:
         got = (
             df.lazy()
             .filter((c("day") >= 10) & (c("day") < 40) & (c("a") < c("b")))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         want = df[(df.day >= 10) & (df.day < 40) & (df.a < df.b)]
         tm.assert_frame_equal(got.reset_index(drop=True), want.reset_index(drop=True))

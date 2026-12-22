@@ -14,8 +14,8 @@ from pandas.lazy.physical import scans
 from pandas.lazy.scan import scan
 
 MODES = [
-    {},
-    {"optimize": False},
+    {"use_physical_planner": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True},
     {"use_physical_planner": True, "optimize": False},
 ]

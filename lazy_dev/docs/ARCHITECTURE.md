@@ -18,7 +18,7 @@ Optimizer (optimize/)             12 rule-based passes, cached per LazyDataFrame
     │
     ▼
 Physical Planner (physical/)      logical → physical operators, operator fusion
-    │                             (only when use_physical_planner=True)
+    │                             (unless use_physical_planner=False)
     ▼
 Execution                         array-based (ArrayDict) or pandas fallback
     │
@@ -28,13 +28,14 @@ pd.DataFrame                      constructed once, at collect()
 
 Two execution paths exist:
 
-1. **Pandas evaluator** (`eval.py`) — operates on DataFrames/Series. Default
-   path and the fallback when a kernel is unavailable.
-2. **Physical planner** (`physical/` package) — operates on raw arrays via
-   backend kernels. Enabled with `collect(use_physical_planner=True)`. Supports
+1. **Physical planner** (`physical/` package) — operates on raw arrays via
+   backend kernels. The default of `collect()` since 2026-12-22. Supports
    streaming, spilling, and parallel execution. Split by operator family:
    `base`, `scans`, `project_filter`, `groupby`, `join`, `reshape`, `fused`,
    `sort_limit`, and `planner` (the `PhysicalPlanner` + `execute_physical_plan`).
+2. **Pandas evaluator** (`eval.py`, `eval_plan.py`) — operates on
+   DataFrames/Series with eager pandas calls. `collect(use_physical_planner=False)`;
+   the reference the engine is tested against.
 
 ## Layers and imports
 

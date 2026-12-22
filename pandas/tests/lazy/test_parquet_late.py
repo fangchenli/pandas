@@ -139,7 +139,7 @@ QUERIES = {
 
 def _eager(frame, name, pred):
     data = frame.lazy()
-    return QUERIES[name](data, PREDICATES[pred]()).collect()
+    return QUERIES[name](data, PREDICATES[pred]()).collect(use_physical_planner=False)
 
 
 @pytest.mark.parametrize("mode", PHYSICAL, ids=["opt", "no_opt"])

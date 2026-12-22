@@ -231,7 +231,7 @@ class Gen:
 
 MODES = [
     {"use_physical_planner": True},
-    {"optimize": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True, "optimize": False},
 ]
 
@@ -245,7 +245,7 @@ def run(seed, storage):
     except (TypeError, ValueError):  # a query the planner refuses
         return None
     try:
-        base = lf.collect()
+        base = lf.collect(use_physical_planner=False)
     except Exception as e:
         base = e
     problems = []

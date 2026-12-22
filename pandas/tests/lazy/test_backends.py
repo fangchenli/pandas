@@ -1941,7 +1941,7 @@ class TestMaskedIntPrecision:
 
         big = 9007199254740995  # > 2**53, not representable exactly in float64
         df = pd.DataFrame({"a": pd.array([big, 3, None], dtype="Int64")})
-        eager = df.lazy(col("a")).collect()
+        eager = df.lazy(col("a")).collect(use_physical_planner=False)
         phys = df.lazy(col("a")).collect(use_physical_planner=True)
         tm.assert_frame_equal(eager, phys)
         assert phys["a"].iloc[0] == big

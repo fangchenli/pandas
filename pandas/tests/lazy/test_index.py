@@ -87,14 +87,14 @@ class TestWithRowIndex:
     def test_with_row_index_default_name(self):
         """with_row_index() adds 'index' column by default."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.lazy().with_row_index().collect()
+        result = df.lazy().with_row_index().collect(use_physical_planner=False)
         assert "index" in result.columns
         assert list(result["index"]) == [0, 1, 2]
 
     def test_with_row_index_custom_name(self):
         """with_row_index() respects custom column name."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.lazy().with_row_index("row_num").collect()
+        result = df.lazy().with_row_index("row_num").collect(use_physical_planner=False)
         assert "row_num" in result.columns
         assert "index" not in result.columns
         assert list(result["row_num"]) == [0, 1, 2]
@@ -102,19 +102,21 @@ class TestWithRowIndex:
     def test_with_row_index_offset(self):
         """with_row_index() respects offset parameter."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.lazy().with_row_index(offset=100).collect()
+        result = (
+            df.lazy().with_row_index(offset=100).collect(use_physical_planner=False)
+        )
         assert list(result["index"]) == [100, 101, 102]
 
     def test_with_row_index_offset_negative(self):
         """with_row_index() works with negative offset."""
         df = pd.DataFrame({"a": [1, 2, 3]})
-        result = df.lazy().with_row_index(offset=-1).collect()
+        result = df.lazy().with_row_index(offset=-1).collect(use_physical_planner=False)
         assert list(result["index"]) == [-1, 0, 1]
 
     def test_with_row_index_preserves_columns(self):
         """with_row_index() preserves existing columns."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        result = df.lazy().with_row_index().collect()
+        result = df.lazy().with_row_index().collect(use_physical_planner=False)
         assert list(result.columns) == ["a", "b", "index"]
         assert list(result["a"]) == [1, 2, 3]
         assert list(result["b"]) == [4, 5, 6]
@@ -122,7 +124,12 @@ class TestWithRowIndex:
     def test_with_row_index_after_filter(self):
         """with_row_index() after filter gives correct row numbers."""
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        result = df.lazy().filter(col("a") > 2).with_row_index().collect()
+        result = (
+            df.lazy()
+            .filter(col("a") > 2)
+            .with_row_index()
+            .collect(use_physical_planner=False)
+        )
         # After filter, row numbers should be 0, 1, 2 (not 2, 3, 4)
         assert list(result["index"]) == [0, 1, 2]
         assert list(result["a"]) == [3, 4, 5]
@@ -136,14 +143,17 @@ class TestWithRowIndex:
         """
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
         q = df.lazy().with_row_index().filter(col("a") > 2)
-        for result in (q.collect(), q.collect(use_physical_planner=True)):
+        for result in (
+            q.collect(use_physical_planner=False),
+            q.collect(use_physical_planner=True),
+        ):
             assert list(result["index"]) == [2, 3, 4]
             assert list(result["a"]) == [3, 4, 5]
 
     def test_with_row_index_empty_dataframe(self):
         """with_row_index() works with empty DataFrame."""
         df = pd.DataFrame({"a": []})
-        result = df.lazy().with_row_index().collect()
+        result = df.lazy().with_row_index().collect(use_physical_planner=False)
         assert "index" in result.columns
         assert len(result) == 0
 
@@ -254,7 +264,7 @@ class TestSetIndex:
     def test_set_index_single_column(self):
         """set_index() sets column as index."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        result = df.lazy().set_index("a").collect()
+        result = df.lazy().set_index("a").collect(use_physical_planner=False)
         assert result.index.name == "a"
         assert list(result.index) == [1, 2, 3]
         assert "a" not in result.columns
@@ -263,7 +273,9 @@ class TestSetIndex:
     def test_set_index_drop_false(self):
         """set_index(drop=False) keeps column."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        result = df.lazy().set_index("a", drop=False).collect()
+        result = (
+            df.lazy().set_index("a", drop=False).collect(use_physical_planner=False)
+        )
         assert result.index.name == "a"
         assert list(result.index) == [1, 2, 3]
         assert "a" in result.columns
@@ -272,7 +284,7 @@ class TestSetIndex:
     def test_set_index_multiple_columns(self):
         """set_index() with multiple columns creates MultiIndex."""
         df = pd.DataFrame({"a": [1, 1, 2], "b": ["x", "y", "x"], "c": [10, 20, 30]})
-        result = df.lazy().set_index(["a", "b"]).collect()
+        result = df.lazy().set_index(["a", "b"]).collect(use_physical_planner=False)
         assert isinstance(result.index, pd.MultiIndex)
         assert result.index.names == ["a", "b"]
         assert "a" not in result.columns
@@ -294,7 +306,12 @@ class TestSetIndex:
     def test_set_index_after_filter(self):
         """set_index() after filter works correctly."""
         df = pd.DataFrame({"a": [1, 2, 3, 4], "b": [10, 20, 30, 40]})
-        result = df.lazy().filter(col("b") > 15).set_index("a").collect()
+        result = (
+            df.lazy()
+            .filter(col("b") > 15)
+            .set_index("a")
+            .collect(use_physical_planner=False)
+        )
         assert result.index.name == "a"
         assert list(result.index) == [2, 3, 4]
         assert list(result["b"]) == [20, 30, 40]
@@ -302,7 +319,7 @@ class TestSetIndex:
     def test_set_index_string_column(self):
         """set_index() works with string column."""
         df = pd.DataFrame({"key": ["x", "y", "z"], "val": [1, 2, 3]})
-        result = df.lazy().set_index("key").collect()
+        result = df.lazy().set_index("key").collect(use_physical_planner=False)
         assert result.index.name == "key"
         assert list(result.index) == ["x", "y", "z"]
 
@@ -313,7 +330,7 @@ class TestResetIndex:
     def test_reset_index_to_column(self):
         """reset_index() converts index to column."""
         df = pd.DataFrame({"a": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="idx"))
-        result = df.lazy().reset_index().collect()
+        result = df.lazy().reset_index().collect(use_physical_planner=False)
         assert "idx" in result.columns
         assert isinstance(result.index, pd.RangeIndex)
         assert list(result["idx"]) == [10, 20, 30]
@@ -322,7 +339,7 @@ class TestResetIndex:
     def test_reset_index_drop(self):
         """reset_index(drop=True) discards index."""
         df = pd.DataFrame({"a": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="idx"))
-        result = df.lazy().reset_index(drop=True).collect()
+        result = df.lazy().reset_index(drop=True).collect(use_physical_planner=False)
         assert "idx" not in result.columns
         assert isinstance(result.index, pd.RangeIndex)
         assert list(result["a"]) == [1, 2, 3]
@@ -330,7 +347,7 @@ class TestResetIndex:
     def test_reset_index_unnamed(self):
         """reset_index() with unnamed index creates 'index' column."""
         df = pd.DataFrame({"a": [1, 2, 3]}, index=pd.Index([10, 20, 30]))
-        result = df.lazy().reset_index().collect()
+        result = df.lazy().reset_index().collect(use_physical_planner=False)
         assert "index" in result.columns
         assert list(result["index"]) == [10, 20, 30]
 
@@ -344,7 +361,9 @@ class TestResetIndex:
     def test_reset_index_after_set_index(self):
         """reset_index() after set_index() round-trips correctly."""
         df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
-        result = df.lazy().set_index("a").reset_index().collect()
+        result = (
+            df.lazy().set_index("a").reset_index().collect(use_physical_planner=False)
+        )
         # Should have both columns back
         assert "a" in result.columns
         assert "b" in result.columns
@@ -357,7 +376,7 @@ class TestResetIndex:
             [(1, "a"), (1, "b"), (2, "a")], names=["num", "letter"]
         )
         df = pd.DataFrame({"val": [10, 20, 30]}, index=idx)
-        result = df.lazy().reset_index().collect()
+        result = df.lazy().reset_index().collect(use_physical_planner=False)
         assert "num" in result.columns
         assert "letter" in result.columns
         assert list(result["num"]) == [1, 1, 2]
@@ -492,43 +511,62 @@ class TestEagerIndexContract:
 
     def test_projection_default_rangeindex(self):
         df = pd.DataFrame({"a": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="idx"))
-        result = df.lazy().collect()
+        result = df.lazy().collect(use_physical_planner=False)
         assert isinstance(result.index, pd.RangeIndex)
 
     def test_projection_preserve_index(self):
         idx = pd.Index([10, 20, 30], name="idx")
         df = pd.DataFrame({"a": [1, 2, 3]}, index=idx)
-        result = df.lazy().collect(preserve_index=True)
+        result = df.lazy().collect(preserve_index=True, use_physical_planner=False)
         tm.assert_index_equal(result.index, idx)
 
     def test_filter_preserve_index(self):
         df = pd.DataFrame({"a": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="idx"))
-        result = df.lazy().filter(col("a") > 1).collect(preserve_index=True)
+        result = (
+            df.lazy()
+            .filter(col("a") > 1)
+            .collect(preserve_index=True, use_physical_planner=False)
+        )
         tm.assert_index_equal(result.index, pd.Index([20, 30], name="idx"))
 
     def test_filter_default_rangeindex(self):
         df = pd.DataFrame({"a": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="idx"))
-        result = df.lazy().filter(col("a") > 1).collect()
+        result = df.lazy().filter(col("a") > 1).collect(use_physical_planner=False)
         assert isinstance(result.index, pd.RangeIndex)
 
     def test_sort_preserve_index(self):
         df = pd.DataFrame({"a": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="idx"))
-        result = df.lazy().sort("a", descending=True).collect(preserve_index=True)
+        result = (
+            df.lazy()
+            .sort("a", descending=True)
+            .collect(preserve_index=True, use_physical_planner=False)
+        )
         tm.assert_index_equal(result.index, pd.Index([30, 20, 10], name="idx"))
 
     def test_head_preserve_index(self):
         df = pd.DataFrame({"a": [1, 2, 3]}, index=pd.Index([10, 20, 30], name="idx"))
-        result = df.lazy().head(2).collect(preserve_index=True)
+        result = (
+            df.lazy().head(2).collect(preserve_index=True, use_physical_planner=False)
+        )
         tm.assert_index_equal(result.index, pd.Index([10, 20], name="idx"))
 
     def test_distinct_preserve_index(self):
         df = pd.DataFrame({"a": [1, 1, 2]}, index=pd.Index([10, 20, 30], name="idx"))
-        result = df.lazy().distinct().collect(preserve_index=True)
+        result = (
+            df.lazy()
+            .distinct()
+            .collect(preserve_index=True, use_physical_planner=False)
+        )
         tm.assert_index_equal(result.index, pd.Index([10, 30], name="idx"))
 
     def test_groupby_default_keys_as_columns(self):
         df = pd.DataFrame({"g": ["A", "A", "B"], "v": [1, 2, 3]})
-        result = df.lazy().group_by("g").agg(col("v").sum().alias("v")).collect()
+        result = (
+            df.lazy()
+            .group_by("g")
+            .agg(col("v").sum().alias("v"))
+            .collect(use_physical_planner=False)
+        )
         assert isinstance(result.index, pd.RangeIndex)
         assert "g" in result.columns
 
@@ -538,7 +576,7 @@ class TestEagerIndexContract:
             df.lazy()
             .group_by("g")
             .agg(col("v").sum().alias("v"))
-            .collect(preserve_index=True)
+            .collect(preserve_index=True, use_physical_planner=False)
         )
         assert result.index.name == "g"
         assert "g" not in result.columns
@@ -551,7 +589,11 @@ class TestEagerIndexContract:
             index=pd.Index([100, 200, 300], name="left_idx"),
         )
         right = pd.DataFrame({"id": [2, 3, 4], "other": ["a", "b", "c"]})
-        result = left.lazy().join(right.lazy(), on="id").collect(preserve_index=True)
+        result = (
+            left.lazy()
+            .join(right.lazy(), on="id")
+            .collect(preserve_index=True, use_physical_planner=False)
+        )
         tm.assert_index_equal(result.index, pd.Index([200, 300], name="left_idx"))
 
     def test_join_default_rangeindex(self):
@@ -560,12 +602,14 @@ class TestEagerIndexContract:
             index=pd.Index([100, 200], name="left_idx"),
         )
         right = pd.DataFrame({"id": [1, 2], "other": ["a", "b"]})
-        result = left.lazy().join(right.lazy(), on="id").collect()
+        result = (
+            left.lazy().join(right.lazy(), on="id").collect(use_physical_planner=False)
+        )
         assert isinstance(result.index, pd.RangeIndex)
 
     def test_set_index_kept_without_preserve_index(self):
         df = pd.DataFrame({"g": ["A", "B"], "v": [1, 2]})
-        result = df.lazy().set_index("g").collect()
+        result = df.lazy().set_index("g").collect(use_physical_planner=False)
         assert result.index.name == "g"
         assert list(result.index) == ["A", "B"]
 
@@ -573,7 +617,7 @@ class TestEagerIndexContract:
         # Regression: row_index used to misalign against non-RangeIndex
         # inputs, doubling rows with NaNs.
         df = pd.DataFrame({"a": [1, 2, 3]}, index=[10, 20, 30])
-        result = df.lazy().with_row_index("row").collect()
+        result = df.lazy().with_row_index("row").collect(use_physical_planner=False)
         assert len(result) == 3
         assert list(result["row"]) == [0, 1, 2]
         assert list(result["a"]) == [1, 2, 3]
@@ -586,7 +630,7 @@ class TestFreshRangeIndexResetIndex:
 
     def _cols(self, ldf):
         logical = list(ldf.schema.names)
-        eager = list(ldf.collect().columns)
+        eager = list(ldf.collect(use_physical_planner=False).columns)
         phys = list(ldf.collect(use_physical_planner=True).columns)
         return logical, eager, phys
 
@@ -600,7 +644,11 @@ class TestFreshRangeIndexResetIndex:
         ldf = df.lazy().group_by("g").agg(col("v").sum().alias("v")).reset_index()
         logical, eager, phys = self._cols(ldf)
         assert logical == eager == phys == ["index", "g", "v"]
-        e = ldf.collect().sort_values("g").reset_index(drop=True)
+        e = (
+            ldf.collect(use_physical_planner=False)
+            .sort_values("g")
+            .reset_index(drop=True)
+        )
         p = (
             ldf.collect(use_physical_planner=True)
             .sort_values("g")

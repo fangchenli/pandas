@@ -18,8 +18,8 @@ from pandas.lazy.physical.footer_agg import PhysicalFooterAggregate
 from pandas.lazy.physical.planner import PhysicalPlanner
 
 MODES = [
-    {},
-    {"optimize": False},
+    {"use_physical_planner": False},
+    {"use_physical_planner": False, "optimize": False},
     {"use_physical_planner": True},
     {"use_physical_planner": True, "optimize": False},
 ]

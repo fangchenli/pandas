@@ -47,7 +47,7 @@ class TestFillNullEvaluation:
         result = (
             sample_df.lazy()
             .with_columns(col("a").fill_null(0).alias("filled"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["filled"] = [1.0, 0.0, 3.0, 0.0, 5.0]
@@ -57,7 +57,7 @@ class TestFillNullEvaluation:
         result = (
             sample_df.lazy()
             .with_columns(col("a").fill_null(col("b")).alias("filled"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["filled"] = [1.0, 20.0, 3.0, 40.0, 5.0]
@@ -65,7 +65,11 @@ class TestFillNullEvaluation:
 
     def test_fill_null_no_nulls(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
-        result = df.lazy().with_columns(col("a").fill_null(0).alias("filled")).collect()
+        result = (
+            df.lazy()
+            .with_columns(col("a").fill_null(0).alias("filled"))
+            .collect(use_physical_planner=False)
+        )
         expected = df.copy()
         expected["filled"] = [1, 2, 3, 4, 5]
         tm.assert_frame_equal(result, expected)
@@ -74,7 +78,9 @@ class TestFillNullEvaluation:
         # Float dtype with NaN
         df = pd.DataFrame({"a": np.array([np.nan, np.nan, np.nan])})
         result = (
-            df.lazy().with_columns(col("a").fill_null(-1).alias("filled")).collect()
+            df.lazy()
+            .with_columns(col("a").fill_null(-1).alias("filled"))
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["filled"] = [-1.0, -1.0, -1.0]
@@ -84,7 +90,9 @@ class TestFillNullEvaluation:
         # Object dtype with Python None - fillna preserves object dtype
         df = pd.DataFrame({"a": [None, None, None]})
         result = (
-            df.lazy().with_columns(col("a").fill_null(-1).alias("filled")).collect()
+            df.lazy()
+            .with_columns(col("a").fill_null(-1).alias("filled"))
+            .collect(use_physical_planner=False)
         )
         # With object dtype, fillna(-1) keeps object dtype with integer values
         assert list(result["filled"]) == [-1, -1, -1]
@@ -132,7 +140,7 @@ class TestCoalesceEvaluation:
         result = (
             sample_df.lazy()
             .with_columns(coalesce(col("a"), col("b")).alias("result"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["result"] = [1.0, 2.0, None, None, 5.0]
@@ -142,7 +150,7 @@ class TestCoalesceEvaluation:
         result = (
             sample_df.lazy()
             .with_columns(coalesce(col("a"), col("b"), col("c")).alias("result"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["result"] = [1.0, 2.0, 3.0, None, 5.0]
@@ -152,7 +160,7 @@ class TestCoalesceEvaluation:
         result = (
             sample_df.lazy()
             .with_columns(coalesce(col("a"), col("b"), col("c"), -1).alias("result"))
-            .collect()
+            .collect(use_physical_planner=False)
         )
         expected = sample_df.copy()
         expected["result"] = [1.0, 2.0, 3.0, -1.0, 5.0]
@@ -160,7 +168,11 @@ class TestCoalesceEvaluation:
 
     def test_coalesce_single_column(self):
         df = pd.DataFrame({"a": [1, None, 3]})
-        result = df.lazy().with_columns(coalesce(col("a")).alias("result")).collect()
+        result = (
+            df.lazy()
+            .with_columns(coalesce(col("a")).alias("result"))
+            .collect(use_physical_planner=False)
+        )
         expected = df.copy()
         expected["result"] = df["a"]
         tm.assert_frame_equal(result, expected)
@@ -191,7 +203,9 @@ class TestCastEvaluation:
     def test_cast_int_to_float(self):
         df = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
         result = (
-            df.lazy().with_columns(col("a").cast("float64").alias("a_float")).collect()
+            df.lazy()
+            .with_columns(col("a").cast("float64").alias("a_float"))
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["a_float"] = df["a"].astype("float64")
@@ -199,7 +213,11 @@ class TestCastEvaluation:
 
     def test_cast_float_to_int(self):
         df = pd.DataFrame({"a": [1.0, 2.5, 3.9, 4.1, 5.0]})
-        result = df.lazy().with_columns(col("a").cast("int64").alias("a_int")).collect()
+        result = (
+            df.lazy()
+            .with_columns(col("a").cast("int64").alias("a_int"))
+            .collect(use_physical_planner=False)
+        )
         expected = df.copy()
         expected["a_int"] = df["a"].astype("int64")
         tm.assert_frame_equal(result, expected)
@@ -207,7 +225,9 @@ class TestCastEvaluation:
     def test_cast_int_to_string(self):
         df = pd.DataFrame({"a": [1, 2, 3]})
         result = (
-            df.lazy().with_columns(col("a").cast("string").alias("a_str")).collect()
+            df.lazy()
+            .with_columns(col("a").cast("string").alias("a_str"))
+            .collect(use_physical_planner=False)
         )
         expected = df.copy()
         expected["a_str"] = df["a"].astype("string")
@@ -215,14 +235,22 @@ class TestCastEvaluation:
 
     def test_cast_string_to_int(self):
         df = pd.DataFrame({"a": ["1", "2", "3"]})
-        result = df.lazy().with_columns(col("a").cast("int64").alias("a_int")).collect()
+        result = (
+            df.lazy()
+            .with_columns(col("a").cast("int64").alias("a_int"))
+            .collect(use_physical_planner=False)
+        )
         expected = df.copy()
         expected["a_int"] = pd.to_numeric(df["a"]).astype("int64")
         tm.assert_frame_equal(result, expected)
 
     def test_cast_to_bool(self):
         df = pd.DataFrame({"a": [0, 1, 2, 0, 1]})
-        result = df.lazy().with_columns(col("a").cast("bool").alias("a_bool")).collect()
+        result = (
+            df.lazy()
+            .with_columns(col("a").cast("bool").alias("a_bool"))
+            .collect(use_physical_planner=False)
+        )
         expected = df.copy()
         expected["a_bool"] = df["a"].astype("bool")
         tm.assert_frame_equal(result, expected)
