@@ -14,7 +14,10 @@ from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     reduce_by,
 )
-from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.rows import (
+    REFUSALS,
+    Unsupported,
+)
 from pandas.lazy.capture.values import is_label
 
 if TYPE_CHECKING:
@@ -47,7 +50,7 @@ def total_of(rows: Rows, reduced: Expr | None) -> Any:
         if len(exprs) + count > 1:
             try:
                 rows.aggregate(exprs, with_count=count)
-            except Exception:
+            except REFUSALS:
                 pass  # the one asked for alone, or its own error
     return rows.count() if reduced is None else rows.aggregate([reduced])[0]
 
@@ -98,7 +101,7 @@ def _read_ahead(node: ast.expr, lookup: Callable[[str], Any]) -> Any:
         return None
     try:
         return planned_method(kinds.series, f"__{name}__")(*sides)
-    except Exception:
+    except REFUSALS:
         return None
 
 

@@ -13,10 +13,8 @@ from typing import (
 import pandas as pd
 
 # These two are not called from here, but the stand-ins need them.
-from pandas.lazy.capture import (
-    groupby,  # noqa: F401
-    operators,  # noqa: F401
-)
+from pandas.lazy.capture import groupby  # noqa: F401
+from pandas.lazy.capture import operators  # noqa: F401
 from pandas.lazy.capture.base import (
     CapturedClass,
     call_eager,
@@ -33,9 +31,11 @@ from pandas.lazy.capture.parse import (
     dates,
 )
 from pandas.lazy.capture.rows import (
+    REFUSALS,
     Rows,
     Unsupported,
     _without_rows,
+    reason,
 )
 from pandas.lazy.capture.series import CaptureSeries
 from pandas.lazy.capture.values import check_stored
@@ -170,9 +170,9 @@ class CapturedPandas(_CapturedModule):
                 Rows.unlabelled(rows),
                 {name: col(name) for name in rows.columns},
             )
-        except Exception as err:
+        except (*REFUSALS, OSError) as err:
             # an error of the call itself is eager's to raise
-            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+            why = reason(err)
             session._record("fallback", "read_parquet", why)
             with session._lines:
                 return wrap(session, pd.read_parquet(path, *args, **kwargs))
@@ -224,8 +224,8 @@ class CapturedPandas(_CapturedModule):
             objs = list(objs)  # it can be read once
         try:
             return stack_rows(self._session, objs, *args, **kwargs)
-        except Exception as err:
-            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+        except REFUSALS as err:
+            why = reason(err)
             self._session._record("fallback", "concat", why)
             with self._session._lines:
                 return wrap(self._session, pd.concat(unwrap(objs), *args, **kwargs))

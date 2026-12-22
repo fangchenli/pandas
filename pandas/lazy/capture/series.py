@@ -53,10 +53,12 @@ from pandas.lazy.capture.reductions import (
     refuse_unranked,
 )
 from pandas.lazy.capture.rows import (
+    REFUSALS,
     RowIndex,
     Rows,
     Unsupported,
     as_output,
+    reason,
 )
 from pandas.lazy.capture.totals import total_of
 from pandas.lazy.capture.values import (
@@ -929,8 +931,8 @@ class CaptureSeries(Proxy):
             rows, expr = mine._plan()
             frame = kinds.frame(self._session, rows, {self.name: expr})
             grouped = planned_method(kinds.frame, "groupby")(frame, by, **kwargs)
-        except Exception as err:
-            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+        except REFUSALS as err:
+            why = reason(err)
             return self._fallback("groupby", why, (by,), kwargs)
         return grouped[self.name]
 

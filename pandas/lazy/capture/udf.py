@@ -29,7 +29,11 @@ from pandas import (
     DataFrame,
     Series,
 )
-from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.rows import (
+    REFUSALS,
+    Unsupported,
+    reason,
+)
 from pandas.lazy.capture.windows import (
     ROLLED,
     Window,
@@ -112,8 +116,8 @@ class Trace:
             return getattr(group, name)()
         try:
             out = func(group)
-        except Exception as err:
-            raise Unsupported(self.failed or type(err).__name__) from err
+        except Exception as err:  # code of the caller, which may raise anything
+            raise Unsupported(self.failed or reason(err)) from err
         if self.failed is not None:
             raise Unsupported(self.failed)
         return out
@@ -182,7 +186,7 @@ class Value(_Stand):
         try:
             return self._wide()
         except Unsupported as err:
-            self._trace.fail(str(err))
+            self._trace.fail(reason(err))
 
     def _with(self, name: str, other: object) -> Any:
         trace = self._trace
@@ -222,8 +226,8 @@ def _call(trace: Trace, series: CaptureSeries, name: str, *args: Any, **kw: Any)
     method = getattr(type(series), name)
     try:
         return method.__wrapped__(series, *args, **kw)
-    except Exception as err:
-        trace.fail(str(err) if isinstance(err, Unsupported) else type(err).__name__)
+    except REFUSALS as err:
+        trace.fail(reason(err))
 
 
 class Column(_Stand):
@@ -293,8 +297,8 @@ class Column(_Stand):
                 else:
                     try:
                         out = self._trace.within(self._series, name, *given, **kwargs)
-                    except Exception as err:
-                        self._trace.fail(type(err).__name__)
+                    except REFUSALS as err:
+                        self._trace.fail(reason(err))
                 return self._new(out)
 
             return by_row
@@ -311,8 +315,8 @@ class Rolling(_Stand):
         self._column = column
         try:
             self._window = Window.of(*args, **kwargs)
-        except Exception as err:
-            self._trace.fail(str(err))
+        except REFUSALS as err:
+            self._trace.fail(reason(err))
 
     def __getattr__(self, name: str) -> Any:
         if name not in ROLLED:
@@ -325,8 +329,8 @@ class Rolling(_Stand):
                 out = self._trace.within(
                     column._series, "rolling", self._window, name, ddof
                 )
-            except Exception as err:
-                self._trace.fail(str(err))
+            except REFUSALS as err:
+                self._trace.fail(reason(err))
             return column._new(out)
 
         return rolled

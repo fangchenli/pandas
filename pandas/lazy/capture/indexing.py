@@ -19,7 +19,10 @@ from pandas.lazy.capture.base import (
     unwrap,
     wrap,
 )
-from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.rows import (
+    REFUSALS,
+    Unsupported,
+)
 from pandas.lazy.capture.values import (
     dtype_of,
     first_and_length,
@@ -91,7 +94,7 @@ class Indexer:
                 return planned_method(kind, "__getitem__")(owner, key)
             if self._name == "iloc" and type(key) is slice:
                 return owner._slice(*first_and_length(key, owner))
-        except Exception:
+        except REFUSALS:
             # no plan for it: eager does it, or raises
             owner, key = self._owner, key if owner is self._owner else None
             if key is None:
@@ -189,7 +192,7 @@ class Indexer:
                 with Naming.of("loc", owner):
                     self._assign_where(owner, key, value)
                 return
-            except Exception:
+            except REFUSALS:
                 pass  # no plan for it: eager does it, or raises
         owner._direct(f"{owner._kind}.{self._name}[] =")
         eager = owner.to_pandas()

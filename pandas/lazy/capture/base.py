@@ -27,7 +27,10 @@ from pandas.core.groupby.groupby import BaseGroupBy
 from pandas.core.window.rolling import BaseWindow
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.reductions import REDUCTIONS
-from pandas.lazy.capture.rows import Unsupported
+from pandas.lazy.capture.rows import (
+    REFUSALS,
+    reason,
+)
 from pandas.lazy.capture.values import (
     MissingColumn,
     is_a_name,
@@ -156,11 +159,9 @@ def captured[F: Callable[..., object]](func: F) -> F:
                 result = func(self, *args, **kwargs)
         except MissingColumn:
             raise
-        except Unsupported as err:
-            return self._fallback(name, str(err), args, kwargs)
-        except Exception as err:
-            # the plan refused it: eager gives its answer, or its own error
-            return self._fallback(name, type(err).__name__, args, kwargs)
+        except REFUSALS as err:
+            # eager gives its answer, or its own error
+            return self._fallback(name, reason(err), args, kwargs)
         return naming.named(result.run() if isinstance(result, Now) else result)
 
     return cast("F", method)

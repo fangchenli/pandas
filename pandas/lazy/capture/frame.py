@@ -54,10 +54,12 @@ from pandas.lazy.capture.reductions import (
     reduce_by,
 )
 from pandas.lazy.capture.rows import (
+    REFUSALS,
     RowIndex,
     Rows,
     Unsupported,
     as_output,
+    reason,
     share_statistics,
     stored_names,
 )
@@ -416,8 +418,8 @@ class CaptureFrame(Proxy):
                     expr = self._attached(key, value)
                 if not isinstance(expr._ir, FieldRef):
                     expr = col(rows.add(str(key), expr))
-        except Exception as err:
-            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+        except REFUSALS as err:
+            why = reason(err)
             if self._eager is None:
                 self._session._record("fallback", "DataFrame[] =", why)
             else:

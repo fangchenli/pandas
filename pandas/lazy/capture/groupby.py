@@ -49,11 +49,13 @@ from pandas.lazy.capture.reductions import (
 )
 from pandas.lazy.capture.rows import (
     RANGE,
+    REFUSALS,
     Groups,
     RowIndex,
     Rows,
     Unsupported,
     as_output,
+    reason,
 )
 from pandas.lazy.capture.series import (
     CaptureSeries,
@@ -411,8 +413,8 @@ class CaptureGroupBy:
                     raise Unsupported("an aggregate named twice")
                 return self._aggregate({f: (self._selection, f) for f in func})
             return self._run("agg", func)
-        except Exception as err:
-            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+        except REFUSALS as err:
+            why = reason(err)
             given = () if func is None else (func, *args)
             return self._fallback("agg", why, given, kwargs)
 
@@ -568,8 +570,8 @@ class CaptureGroupBy:
             )
             name = self._selection if self._one_column() else None
             return CaptureSeries(self._frame._session, name, out._rows, col(stored))
-        except Exception as err:
-            why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+        except REFUSALS as err:
+            why = reason(err)
             return self._fallback("size", why, (), {})
 
     # --- as many rows as before ---
@@ -888,10 +890,8 @@ class CaptureGroupBy:
                             raise Unsupported("arguments")
                         return self._of_numbers()._run(name, name)
                     return self._run(name, name)
-                except Exception as err:
-                    why = (
-                        str(err) if isinstance(err, Unsupported) else type(err).__name__
-                    )
+                except REFUSALS as err:
+                    why = reason(err)
                     return self._fallback(name, why, args, kwargs)
 
             return reduce

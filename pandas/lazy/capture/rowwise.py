@@ -412,7 +412,7 @@ class _Trace:
         self._ahead, self._taken = ahead, []
         try:
             out: Tree = call()
-        except Exception:
+        except Exception:  # code of the caller, which may raise anything
             out = _ERROR
             if self.failed is None:
                 self.trouble()

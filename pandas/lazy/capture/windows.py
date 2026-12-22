@@ -21,9 +21,11 @@ from pandas.lazy.capture.base import (
     wrap,
 )
 from pandas.lazy.capture.rows import (
+    REFUSALS,
     RowIndex,
     Rows,
     Unsupported,
+    reason,
 )
 from pandas.lazy.capture.values import (
     dtype_of,
@@ -168,8 +170,8 @@ class CaptureRolling:
         with self._session._lines:
             try:
                 return plan()
-            except Exception as err:
-                why = str(err) if isinstance(err, Unsupported) else type(err).__name__
+            except REFUSALS as err:
+                why = reason(err)
             return self._fallback(name, why, args, kwargs)
 
     def _rolled(self, funcs: dict[Hashable, tuple[Hashable, str]], ddof: int) -> Any:
