@@ -1228,7 +1228,14 @@ class ArrayEvaluator:
                     # a fraction taken into an int column makes it float
                     # (full_like would cut 1.5 to 1)
                     try:
-                        common = np.result_type(result, value)
+                        # a text value by its own width (NumPy takes a
+                        # Python str as weak: "positive" into <U4 is "posi")
+                        common = np.result_type(
+                            result,
+                            np.asarray(value)
+                            if isinstance(value, (str, bytes))
+                            else value,
+                        )
                     except TypeError:
                         common = result.dtype
                     value = np.full(len(result), value, dtype=common)

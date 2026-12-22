@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P31) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P32) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
@@ -66,6 +66,7 @@ NumPy 2.5.3.
 | P29 | `df.groupby(k).resample(f).sum()` raises `TypeError: Setting a MultiIndex dtype ...` when the index holds Arrow timestamps; `df.resample(f)` works | bug | 2 | not searched |
 | P30 | `resample` and a single `pd.Grouper(freq=...)` give an index without `freq` when any time is missing, although the bins are regular and the rows of missing times are left out | inconsistency | 1 | not searched |
 | P31 | `DataFrame.corr` goes over the rows once for each pair of columns; without missing values one matrix product gives it (16 columns, 300K rows: 162 and 30 ms, equal to 2e-16) | speed | 1 | not searched |
+| P32 | A `NaT` scalar broadcast into a column is nanoseconds whatever the unit: `DataFrame({"r": np.datetime64("NaT", "s")}, index=range(2))` is `datetime64[ns]`, while `np.datetime64("2020-01-01", "s")` gives `datetime64[s]`; so `Series(['NaT','NaT'], dtype='M8[s]').quantile(.5)` assigned back changes the unit | type | 1 | not searched (found 2026-12-22 by the capture thread) |
 
 ### Output
 
@@ -305,5 +306,6 @@ The rules the engine follows where it does not mirror eager are in
 | P29 | Mirrors eager (capture): the call falls back and raises |
 | P30 | Does **not** mirror (capture): the index has its `freq` |
 | P31 | Capture uses the matrix product; missing values go to eager |
+| P32 | Does **not** mirror: the default evaluator broadcasts a datetime / timedelta scalar as an array of its own unit (`eval_plan._project`) |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

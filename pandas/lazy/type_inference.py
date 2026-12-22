@@ -319,6 +319,14 @@ def _temporal_arith_dtype(func: str, dtypes: list[LazyDtype]) -> LazyDtype | Non
     else:
         kind = "m"
     temporal = [d for d, k in zip(dtypes, kinds, strict=True) if k]
+    if func == "floor_divide" and kinds == ["m", "m"]:
+        # how many times one duration fits in the other: a number (int64,
+        # float64 where a NaT may be; Arrow: double), as eager gives it
+        if any(d.arrow_type is not None for d in dtypes):
+            return LazyDtype("numeric", None, pa.float64(), True)
+        if any(d.nullable for d in dtypes):
+            return _NULLABLE_FLOAT
+        return LazyDtype("numeric", np.dtype("int64"), None, False)
     unit = max((_temporal_unit(d) for d in temporal), key=_UNIT_RANK.__getitem__)
     arrow = any(d.arrow_type is not None for d in dtypes)
     nullable = any(d.nullable for d in dtypes) or arrow

@@ -868,8 +868,17 @@ def _call_clip(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
 
 
 def _call_diff(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
-    result = args[0].diff(node.kwargs.get("periods", 1))
+    periods = node.kwargs.get("periods", 1)
     source = getattr(args[0], "dtype", None)
+    if isinstance(source, np.dtype) and source.kind in "iu":
+        # exact where pandas' int64 difference wraps (2**62 - -2**62)
+        from pandas import Series
+
+        from pandas.lazy.backends.numpy.misc import numpy_diff
+
+        values = args[0].to_numpy()
+        return Series(numpy_diff(values, periods), index=args[0].index)
+    result = args[0].diff(periods)
     if source in (np.dtype("int8"), np.dtype("int16")):
         # float64, as for every other integer width (eager: float32)
         return result.astype(np.float64)

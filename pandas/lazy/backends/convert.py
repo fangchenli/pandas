@@ -32,6 +32,7 @@ import pyarrow.compute as pc
 from pyarrow import csv
 
 from pandas._libs.missing import NA
+from pandas._libs.tslibs import NaT
 from pandas.errors import PerformanceWarning
 from pandas.lazy.backends.types import INDEX_COL_NAME, index_col_name, is_index_col
 
@@ -516,15 +517,14 @@ def planned_numpy_scalar(value: object, dtype: LazyDtype | None) -> object:
     integer that the planned type cannot hold, or a float for an integer
     plan, is left as it is.
     """
-    if (
-        dtype is None
-        or dtype.arrow_type is not None
-        or dtype.numpy_dtype is None
-        or isinstance(value, (bool, np.generic))
-        or not isinstance(value, (int, float))
-    ):
+    if dtype is None or dtype.arrow_type is not None or dtype.numpy_dtype is None:
         return value
     target = np.dtype(dtype.numpy_dtype)
+    if target.kind in "mM" and value is NaT:
+        # (no unit of its own: it would broadcast as nanoseconds)
+        return np.array("NaT", dtype=target)[()]
+    if isinstance(value, (bool, np.generic)) or not isinstance(value, (int, float)):
+        return value
     if target.kind not in "iuf":
         return value
     if target.kind == "f":
@@ -568,6 +568,18 @@ def broadcast_scalar(
             return pa.repeat(pa.scalar(value, type=dtype.arrow_type), length)
         except (TypeError, ValueError, OverflowError, pa.ArrowInvalid):
             pass
+    if (
+        dtype is not None
+        and dtype.arrow_type is not None
+        and (
+            pa.types.is_string(dtype.arrow_type)
+            or pa.types.is_large_string(dtype.arrow_type)
+        )
+        and (value is None or isinstance(value, str))
+    ):
+        # text (``str`` too, Arrow underneath): a NumPy column of it would
+        # be parsed back into Arrow string by string
+        return pa.repeat(pa.scalar(value, type=dtype.arrow_type), length)
     if dtype is not None and dtype.arrow_type is not None:
         # an Arrow kernel's datetime/duration scalar is a Python object;
         # eager broadcasts a Timestamp/Timedelta into a datetime64 column

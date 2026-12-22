@@ -1101,14 +1101,34 @@ def numpy_diff(arr: np.ndarray, periods: int = 1) -> np.ndarray:
     if arr.dtype.kind not in "iu":
         arr = arr.astype(float)
     n = len(arr)
-    result = np.full(n, np.nan)
+    result = np.empty(n)
+    if arr.dtype.kind == "i" and 0 < abs(periods) < n and _int64_differences_fit(arr):
+        # the integer loop, cast as it is written out: exact, one pass
+        if periods > 0:
+            result[:periods] = np.nan
+            np.subtract(arr[periods:], arr[:-periods], out=result[periods:])
+        else:
+            result[periods:] = np.nan
+            np.subtract(arr[:periods], arr[-periods:], out=result[:periods])
+        return result
+    result[:] = np.nan
 
-    if periods > 0 and periods < n:
+    if periods == 0:
+        result = _difference(arr, arr)  # 0, missing where the value is
+    elif periods > 0 and periods < n:
         result[periods:] = _difference(arr[periods:], arr[:-periods])
     elif periods < 0 and -periods < n:
         result[:periods] = _difference(arr[:periods], arr[-periods:])
 
     return result
+
+
+def _int64_differences_fit(arr: np.ndarray) -> bool:
+    """Whether every difference of two values of a signed integer array
+    fits in int64 (always for a narrower type)."""
+    if arr.dtype.itemsize < 8:
+        return True
+    return int(arr.max()) - int(arr.min()) < 2**63
 
 
 def _difference(x: np.ndarray, y: np.ndarray) -> np.ndarray:

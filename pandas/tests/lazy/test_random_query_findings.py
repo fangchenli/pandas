@@ -394,3 +394,64 @@ def test_n_unique_of_a_large_text_column(monkeypatch, dtype, kind):
     got = q.collect(use_physical_planner=True)
     tm.assert_frame_equal(got, q.collect())
     assert got["n"].iloc[0] == df["s"].nunique()
+
+
+def test_text_values_of_when_keep_their_width():
+    # NumPy took the text literal as weak: "positive" into the <U4 of "zero"
+    # came back "posi" from the physical engine
+    df = pd.DataFrame({"a": [1, -1, 2, -2, 0]})
+    expr = (
+        when(col("a") > 0)
+        .then("positive")
+        .when(col("a") < 0)
+        .then(lit("negative"))
+        .otherwise("zero")
+    )
+    q = df.lazy().select(expr.alias("r"))
+    got = q.collect(use_physical_planner=True)
+    tm.assert_frame_equal(got, q.collect())
+    assert got["r"].tolist() == ["positive", "negative", "positive", "negative", "zero"]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pd.Series(pd.to_timedelta([1, 2, 30], unit="h")),
+        pd.Series(pd.to_timedelta([1, None, 30], unit="h")),
+        pd.Series(pd.to_timedelta([1, 2], unit="D")).astype("duration[us][pyarrow]"),
+        pd.Series(pd.to_timedelta([1, None], unit="D")).astype("duration[us][pyarrow]"),
+    ],
+    ids=["numpy", "numpy_nat", "arrow", "arrow_null"],
+)
+def test_floor_division_of_durations_is_a_number(values):
+    # planned as a duration before: how many times one fits in the other is
+    # int64 (float64 with a NaT, double for Arrow), as eager gives it
+    df = pd.DataFrame({"d": values})
+    for expr in (col("d") // lit(pd.Timedelta(hours=2)), col("d") // col("d")):
+        q = df.lazy().select(expr.alias("r"))
+        assert q.schema["r"].category == "numeric"
+        got = q.collect(use_physical_planner=True)
+        tm.assert_frame_equal(got, q.collect())
+        if values.dtype == "timedelta64[us]" and not values.isna().any():
+            assert got["r"].dtype == q.schema["r"].numpy_dtype
+
+
+@pytest.mark.parametrize("dtype", ["M8[s]", "m8[ms]"])
+@pytest.mark.parametrize("make", [lambda c: c.quantile(0.5), lambda c: c.min()])
+def test_whole_column_nat_keeps_its_unit(dtype, make):
+    # the default evaluator broadcast an all-NaT result in nanoseconds
+    df = pd.DataFrame({"t": np.array(["NaT", "NaT"], dtype=dtype)})
+    q = df.lazy().select(make(col("t")).alias("r"))
+    for physical in (False, True):
+        with tm.assert_produces_warning(None, raise_on_extra_warnings=False):
+            got = q.collect(use_physical_planner=physical)
+        assert got["r"].dtype == np.dtype(dtype)
+
+
+@pytest.mark.parametrize("dtype", ["str", "string", "string[pyarrow]", object])
+@pytest.mark.parametrize("func", ["min", "max", "first", "last"])
+def test_whole_column_text_aggregate_beside_rows(dtype, func):
+    values = ["b", None, "a", "c"] if dtype is not object else ["b", "d", "a", "c"]
+    df = pd.DataFrame({"s": pd.array(values, dtype=dtype), "f": [1.0, 2, 3, 4]})
+    q = df.lazy().select(getattr(col("s"), func)().alias("r"), col("f"))
+    tm.assert_frame_equal(q.collect(use_physical_planner=True), q.collect())

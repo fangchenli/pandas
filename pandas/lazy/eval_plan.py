@@ -167,6 +167,10 @@ class _PlanInterpreter:
                 value = value if column is None else column
                 if column is None:
                     value = planned_numpy_scalar(value, planned)
+                if isinstance(value, (np.datetime64, np.timedelta64)):
+                    # pandas broadcasts a NaT scalar in nanoseconds,
+                    # whatever its unit
+                    value = np.full(len(input_df), value)
             result[name] = value
         # Pass the input index explicitly so all-scalar projections
         # broadcast to the input length instead of raising.
