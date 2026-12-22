@@ -505,3 +505,47 @@ def test_rolling_over_windows_without_values(
         assert result.iloc[8] == (1 if func.endswith("argmin") else 0)
         assert result.iloc[9] == (2 if func.endswith("argmin") else 0)
         assert result.iloc[10] == (1 if func.endswith("argmin") else 0)
+
+
+# A whole-frame quantile kept the median in the physical engine (its q and
+# interpolation were not handed to the kernel).
+@pytest.mark.parametrize("dtype", ["float64", "Int64", "Float64", "double[pyarrow]"])
+@pytest.mark.parametrize("q", [0.0, 0.1, 0.5, 0.9, 1.0])
+@pytest.mark.parametrize("interpolation", ["linear", "lower", "higher", "nearest"])
+def test_whole_frame_quantile(mode, dtype, q, interpolation):
+    df = pd.DataFrame({"v": [0.0, -0.0, 1.0, 5.0, 7.0, 2.0]}).astype(dtype)
+    out = (
+        df.lazy()
+        .agg(col("v").quantile(q, interpolation=interpolation).alias("x"))
+        .collect(**mode)
+    )
+    expected = df["v"].astype("float64").quantile(q, interpolation=interpolation)
+    assert float(out["x"].iloc[0]) == expected
+
+
+# -0.0 and 0.0 are one value to group_by, over() and distinct() on every
+# float storage (Arrow hashes by bits; eager groups double[pyarrow] so).
+@pytest.mark.parametrize("dtype", ["float64", "Float64", "double[pyarrow]"])
+@pytest.mark.parametrize(
+    "values",
+    [[0.0, -0.0, 1.0, 5.0, None], [-0.0, 0.0, 2.0, -0.0]],
+    ids=["zero_first", "negative_zero_first"],
+)
+def test_signed_zero_is_one_key(mode, dtype, values):
+    df = pd.DataFrame({"v": values, "w": range(len(values))}).astype({"v": dtype})
+    zeros = [i for i, v in enumerate(values) if v == 0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        grouped = (
+            df.lazy()
+            .group_by("v")
+            .agg(col("w").sum().alias("s"))
+            .sort("v")
+            .collect(**mode)
+        )
+        over = df.lazy().select(col("w").sum().over(["v"]).alias("x")).collect(**mode)
+        distinct = df.lazy().select("v").distinct().collect(**mode)
+    assert grouped["s"].iloc[0] == sum(zeros)
+    assert len(grouped) == len({v for v in values if v is not None})
+    assert [over["x"].iloc[i] for i in zeros] == [sum(zeros)] * len(zeros)
+    assert len(distinct) == len({0.0 if v == 0 else v for v in values})

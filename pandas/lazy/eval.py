@@ -20,6 +20,7 @@ from pandas.lazy.backends.grouped import (
     ELEMENT_INTERPOLATIONS,
     bools_as_integers,
     float32_as_float64,
+    one_zero,
 )
 from pandas.lazy.ir import (
     Alias,
@@ -311,10 +312,12 @@ class Evaluator:
         """A window function within each partition: group, then transform."""
 
         func_name = inner_node.function
-        partition_cols: list[str] = []
+        partition_cols: list[Any] = []
         for p in partition_by:
             if isinstance(p, FieldRef):
-                partition_cols.append(p.name)
+                # -0.0 and 0.0 are one partition on every storage
+                key = one_zero(self._df[p.name])
+                partition_cols.append(p.name if key is self._df[p.name] else key)
             else:
                 # Evaluate the expression
                 partition_cols.append(self.evaluate(p))
