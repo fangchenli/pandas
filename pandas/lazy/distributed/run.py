@@ -21,6 +21,7 @@ from concurrent.futures import (
     Future,
     wait,
 )
+import pickle
 from typing import (
     TYPE_CHECKING,
     Protocol,
@@ -65,6 +66,12 @@ class Runtime(Protocol):
 
     def beside(self, work: Callable[[], int]) -> Future[int]:
         """Do ``work``, which mostly waits for ``on_all``, beside other work."""
+
+
+class Workers(Protocol):
+    """What ``collect`` can run a query on."""
+
+    def run(self, plan: DistributedPlan) -> DataFrame: ...
 
 
 class Run:
@@ -121,7 +128,11 @@ class Run:
     def _planned(self, before: Tasks | None) -> Tasks:
         version = 0 if before is None else before.version + 1
         tasks = Tasks(self.plan, self.n, self.runtime.store, version, before)
-        self.runtime.planned(tasks)
+        try:
+            self.runtime.planned(tasks)
+        except (pickle.PicklingError, AttributeError, TypeError) as error:
+            # such as a lambda in ``rolling_apply``
+            raise NotImplementedError(f"cannot be sent to them: {error}") from error
         return tasks
 
     def _start(

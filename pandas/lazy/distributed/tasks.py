@@ -325,7 +325,7 @@ class Tasks:
         self._ready.update(cut_before)
         stage = self._by_number[number]
         rows = self._fragment(stage, stage.root, partition)
-        result = Stored(run_plan(rows.plan), rows.positions)
+        result = Stored(self._run(rows.plan), rows.positions)
         n_rows = len(result.frame)
         name = f"stage-{number}-{partition}"
         if cut_for is None:
@@ -343,7 +343,7 @@ class Tasks:
             summary = summary_of(self._reader(exchange).node)
             assert summary is not None
             plans = summary.summaries(sent.rows().plan)
-            return {name: run_plan(plan) for name, plan in plans.items()}
+            return {name: self._run(plan) for name, plan in plans.items()}
         if exchange.keys == (ROW_POSITION,):
             sent = _numbered(sent, partition)
             return {"sample": sample(sent.frame, list(sent.positions))}
@@ -361,7 +361,7 @@ class Tasks:
         assert summary is not None
         aggregates = None
         if summary.aggregates:
-            aggregates = run_plan(summary.merged_aggregates(reports))
+            aggregates = self._run(summary.merged_aggregates(reports))
         for i, received in enumerate(summary.received(reports, aggregates)):
             self.store.put(self._name(exchange, i), received)
         return None
@@ -410,6 +410,15 @@ class Tasks:
             return self.received(self.plan.result, 0).frame
         stage = self._stages[id(self.plan.root)]
         return self._stage_rows(stage, 0).frame
+
+    def _run(self, plan: LogicalPlan) -> DataFrame:
+        frame = LazyDataFrame(plan, plan.resolve_schema())
+        # the plan was optimized before it was cut
+        result = frame.collect(
+            use_physical_planner=True, optimize=False, strict=self.plan.strict
+        )
+        assert isinstance(result, pd.DataFrame)
+        return result
 
     # -- rows sent ---------------------------------------------------------
 
@@ -554,11 +563,3 @@ def _numbered(sent: Stored, partition: int) -> Stored:
     (name,) = names = position_names(1)
     numbers = first_position(partition) + np.arange(len(sent.frame))
     return Stored(sent.frame.assign(**{name: numbers}), names)
-
-
-def run_plan(plan: LogicalPlan) -> DataFrame:
-    frame = LazyDataFrame(plan, plan.resolve_schema())
-    # the plan was optimized before it was cut
-    result = frame.collect(use_physical_planner=True, optimize=False)
-    assert isinstance(result, pd.DataFrame)
-    return result

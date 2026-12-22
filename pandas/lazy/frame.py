@@ -13,6 +13,9 @@ from typing import (
     Any,
     Literal,
 )
+import warnings
+
+from pandas.util._exceptions import find_stack_level
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -26,6 +29,7 @@ if TYPE_CHECKING:
     )
     from pandas.lazy.backends.spill import SpillConfig
     from pandas.lazy.backends.types import AggSpec
+    from pandas.lazy.distributed.run import Workers
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import PhysicalPlan
     from pandas.lazy.types import Schema
@@ -42,6 +46,7 @@ from pandas.lazy.backends.asof import (
     AsofStrategy,
 )
 from pandas.lazy.backends.convert import (
+    LazyFallbackWarning,
     StrictModeError,
     arrays_to_dataframe,
     conversion_ledger,
@@ -1477,6 +1482,7 @@ class LazyDataFrame:
         preserve_index: bool = False,
         order: Literal["stable", "relaxed"] = "stable",
         spill_config: SpillConfig | None = None,
+        workers: Workers | None = None,
     ) -> DataFrame | Iterator[DataFrame]:
         """
         Execute the query and return a pandas DataFrame.
@@ -1551,6 +1557,18 @@ class LazyDataFrame:
                     spill_config=config,
                 )
 
+        workers : LocalWorkers or RayWorkers, optional
+            Run the query on several processes of this machine, or on a Ray
+            cluster (both in ``pandas.lazy.distributed``). The result is the
+            same. Only the reading of Parquet files is divided among workers,
+            so a query over DataFrames in memory alone runs in this process,
+            and so does one that cannot be distributed, with a
+            ``LazyFallbackWarning`` (``StrictModeError`` if strict=True).
+            ``explain(distributed=True)`` shows which steps need every row on
+            one worker. Always uses the physical planner. Cannot be combined
+            with ``engine``, ``streaming``, ``preserve_index`` or
+            ``spill_config``.
+
         Returns
         -------
         DataFrame or Iterator[DataFrame]
@@ -1566,6 +1584,7 @@ class LazyDataFrame:
         ValueError
             If streaming=True but use_physical_planner=False.
             If spill_config is provided but use_physical_planner=False.
+            If workers is combined with an option it does not support.
 
         Examples
         --------
@@ -1587,7 +1606,23 @@ class LazyDataFrame:
         >>> from pandas.lazy.backends.spill import SpillConfig
         >>> config = SpillConfig(enabled=True, threshold_mb=2048)
         >>> result = ldf.collect(use_physical_planner=True, spill_config=config)
+
+        >>> # On four processes, which can run any number of queries
+        >>> from pandas.lazy.distributed import LocalWorkers
+        >>> with LocalWorkers(4) as workers:
+        ...     result = ldf.collect(workers=workers)
         """
+        if workers is not None:
+            refused = {
+                "engine": engine != "auto",
+                "streaming": streaming,
+                "preserve_index": preserve_index,
+                "spill_config": spill_config is not None,
+            }
+            if names := [name for name, given in refused.items() if given]:
+                raise ValueError(f"workers cannot be combined with {', '.join(names)}")
+            use_physical_planner = True
+
         # Validate spill_config requires physical planner
         if spill_config is not None and not use_physical_planner:
             raise ValueError("spill_config requires use_physical_planner=True")
@@ -1624,6 +1659,13 @@ class LazyDataFrame:
         if not use_physical_planner and _plan_has_file_source(self._plan):
             use_physical_planner = True
 
+        if workers is not None:
+            result = self._collect_on(
+                workers, optimize=optimize, strict=strict, ordered=order == "stable"
+            )
+            if result is not None:
+                return result
+
         if use_physical_planner:
             return self._collect_physical(
                 optimize=optimize,
@@ -1635,6 +1677,29 @@ class LazyDataFrame:
             )
         else:
             return self._collect_eager(optimize=optimize, preserve_index=preserve_index)
+
+    def _collect_on(
+        self, workers: Workers, optimize: bool, strict: bool, ordered: bool
+    ) -> DataFrame | None:
+        """The result computed by ``workers``, None if this process has to."""
+        from pandas.lazy.distributed import plan_distributed
+
+        plan = self._get_optimized_plan() if optimize else self._plan
+        staged = plan_distributed(plan, ordered=ordered, strict=strict)
+        if not any(stage.split for stage in staged.stages):
+            return None
+        try:
+            return workers.run(staged)
+        except NotImplementedError as error:
+            message = f"lazy: the query cannot run on workers ({error})"
+            if strict:
+                raise StrictModeError(message) from error
+            warnings.warn(
+                f"{message}, so it runs in this process",
+                LazyFallbackWarning,
+                stacklevel=find_stack_level(),
+            )
+            return None
 
     def _try_trivial_slice(self, preserve_index: bool) -> DataFrame | None:
         """
@@ -1870,8 +1935,9 @@ class LazyDataFrame:
             backend choices, and algorithm selection.
         distributed : bool, default False
             Show the plan cut into stages for several workers: what runs on
-            every worker, and which rows move between the stages. Such a
-            plan cannot be executed yet.
+            every worker, and which rows move between the stages.
+            ``collect(workers=...)`` runs it, and changes the plan when the
+            real sizes of its stages are known.
         format : {"text", "tree", "json"}, default "text"
             Output format. A distributed plan has "text" and "json".
 
