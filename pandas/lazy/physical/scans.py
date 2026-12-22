@@ -156,6 +156,14 @@ def _scanned_arrays(
     return arrays
 
 
+def _in_one_piece(arrays: ArrayDict) -> ArrayDict:
+    """``arrays`` without chunks."""
+    for name, arr in arrays.items():
+        if isinstance(arr, pa.ChunkedArray):
+            arrays[name] = arr.chunk(0) if arr.num_chunks == 1 else arr.combine_chunks()
+    return arrays
+
+
 def _concat_scanned(batches: list[ArrayDict]) -> ArrayDict:
     """Concatenate scanned batches column by column, each in its own format."""
     result: ArrayDict = {}
@@ -1077,12 +1085,7 @@ class PhysicalCSVScan(PhysicalPlan):
             columns=list(self.columns) if self.columns else None,
             schema=self.schema,
         )
-        for name, arr in arrays.items():
-            if isinstance(arr, pa.ChunkedArray):
-                arrays[name] = (
-                    arr.chunk(0) if arr.num_chunks == 1 else arr.combine_chunks()
-                )
-        return arrays
+        return _in_one_piece(arrays)
 
     def _piece_batches(
         self, pieces: CSVPieces, context: ExecutionContext
@@ -1097,7 +1100,7 @@ class PhysicalCSVScan(PhysicalPlan):
             and np.dtype(dtype).kind in "iub"
         )
         row_offset = 0
-        for file, batch in pieces.batches():
+        for file, batch in pieces.batches(self.columns):
             if missing := columns_with_nulls(batch) & without:
                 raise ColumnHasNulls(
                     f"missing values in {sorted(missing)} of {file}, "
@@ -1106,13 +1109,14 @@ class PhysicalCSVScan(PhysicalPlan):
                     missing,
                 )
             if batch.num_rows:
-                yield _scanned_arrays(
+                arrays = _scanned_arrays(
                     eager_csv_nulls(batch, self.dtype_backend),
                     self.dtype_backend,
                     row_offset,
                     columns=list(self.columns) if self.columns else None,
                     schema=self.schema,
                 )
+                yield _in_one_piece(arrays)
                 context.index_is_multi = False
                 context.index_names = [None]
                 row_offset += batch.num_rows

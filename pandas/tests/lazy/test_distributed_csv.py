@@ -16,6 +16,7 @@ from pandas.lazy import (
 )
 
 pytest.importorskip("pyarrow")
+from pyarrow import csv
 
 from pandas.lazy.csv_pieces import (
     ColumnHasNulls,
@@ -28,6 +29,7 @@ from pandas.lazy.distributed import (
 )
 from pandas.lazy.distributed.run import collect_on
 from pandas.lazy.distributed.simulate import simulate
+from pandas.lazy.physical.base import ExecutionContext
 
 
 @pytest.fixture(autouse=True)
@@ -146,7 +148,25 @@ def test_types_are_those_of_the_first_block(tmp_path, block_size, suffix):
     frame["a"] = frame["a"].astype(object)
     frame.to_csv(path, index=False)
     whole = pieces(path, block_size=block_size)
-    assert whole.first == whole.format.open(str(path)).schema
+    options = csv.ReadOptions(block_size=block_size)
+    assert whole.first == csv.open_csv(path, options).schema
+
+
+@pytest.mark.parametrize("n", [1, 3])
+def test_a_later_value_of_another_type(tmp_path, n, monkeypatch):
+    lines = ["i,x,text", *(f"{i},{i},t" for i in range(200)), "200,1.5,t", ""]
+    (tmp_path / "t.csv").write_text("\n".join(lines))
+    monkeypatch.setattr(ExecutionContext, "batch_size", 1)
+    query = scan(tmp_path / "t.csv")
+    if n == 1:
+        # not cut, so read as the engine does
+        monkeypatch.setattr(csv_pieces, "MIN_BYTES_TO_CUT", 1 << 20)
+        check(query, n)
+        return
+    with pytest.raises(NotImplementedError, match="cannot be read"):
+        check(query, n)
+    # a column that is not read does not matter
+    check(query.select("i", "text"), n)
 
 
 # ---------------------------------------------------------------------------
