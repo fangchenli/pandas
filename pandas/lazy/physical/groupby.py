@@ -32,9 +32,6 @@ from pandas.lazy.backends.grouped import (
     quantile_arguments,
 )
 from pandas.lazy.backends.numpy.core import sliced_reduce
-from pandas.lazy.backends.numpy.grouped_window import (
-    register_key_coding as _register_window_key_coding,
-)
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     AggSpec,
@@ -1784,4 +1781,3 @@ class PhysicalHashAggregate(PhysicalPlan):
 
 # windows over partitions (backends/numpy/grouped_window.py) code their keys
 # as the group-by does
-_register_window_key_coding(_first_appearance_key_codes, _combine_key_codes)

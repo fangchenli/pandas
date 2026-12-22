@@ -75,7 +75,7 @@ landed). Dated performance reports live in `../benchmarks/`.
 > real but **do not move the TPC-H geo-mean** — it is gated by the
 > join/aggregate-heavy queries (q20 0.16x, q21 0.27x, q10 0.30x, q3 0.38x).
 > Closing those is the next campaign (#1), framed in
-> [FUSION_GAP_DESIGN_SEED.md](FUSION_GAP_DESIGN_SEED.md): locate and close
+> FUSION_GAP_DESIGN_SEED.md (removed, see README): locate and close
 > the residual gap in the *already* morsel-driven engine (M1–M6), not a
 > rewrite. Disproven this session (don't repeat): Acero general routing and
 > arrow-across-join (both materialization-boundary losses).
