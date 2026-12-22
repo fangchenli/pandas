@@ -60,19 +60,24 @@ print(session.report())
   `read_csv`, because the engine's CSV scan infers other types than eager's.
 - The file is read when a result is needed. If it has changed by then, that is a
   `RuntimeError`.
-- Rows are not kept between queries, as they are without workers: that would
-  bring them to the calling process. A result that is there already is reused.
+- Results that may be rounded otherwise a second time are computed once. A sum of
+  floats depends in its last digits on how the rows were divided, and captured
+  code compares results: TPC-H q15 takes the totals that equal their maximum. So
+  float sums, means, running totals and the like stay on the workers when they
+  are first needed (`workers.keep`, `distributed/kept.py`), in files or in Ray's
+  store, and later queries read them there (`KeptSource`). They are freed with
+  the last captured object that uses them. A query that the workers refuse
+  fetches them instead of computing them again. If only some columns were kept
+  and others are needed later, all of them come to the calling process.
+- Other rows are not kept, as they are without workers: they come out the same
+  each time, and keeping them would bring them to the calling process. A result
+  that is there already is reused.
 - A call without a plan needs its input in the calling process, like in eager.
   So does looking up single rows (`df.loc[label]`, `df.iloc[n]`) a second time
   in the same frame, which brings the whole frame there.
 - `report()` lists queries that the workers could not run as `local`.
 - A session divides all its queries into the same number of parts, also when a
-  Ray machine is lost or joins. Two queries over the same rows compute them
-  twice, and a sum of floats depends in its last digits on how the rows were
-  divided: TPC-H q15 compares totals with their maximum and found no row when a
-  machine was lost between the two. The digits can still differ if one of the
-  queries is refused by the workers and runs in the calling process, or if its
-  filter leaves out row groups that the other one reads.
+  Ray machine is lost or joins, because kept rows are in that many parts.
 
 The eager versions of all 22 TPC-H queries (SF-1) and all 43 ClickBench queries
 (2M rows) in `lazy_dev/capture/` give eager's answers on four workers, up to

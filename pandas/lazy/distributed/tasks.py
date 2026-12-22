@@ -44,6 +44,7 @@ from pandas.lazy.distributed.exchange import (
     range_ends,
     sample,
 )
+from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.plan import (
     ROW_POSITION,
     Exchange,
@@ -77,6 +78,7 @@ from pandas.lazy.plan import (
 if TYPE_CHECKING:
     from pandas import DataFrame
     from pandas.lazy.csv_pieces import CSVPieces
+    from pandas.lazy.distributed.kept import Kept
     from pandas.lazy.distributed.plan import DistributedPlan
     from pandas.lazy.parquet_pieces import ParquetPieces
     from pandas.lazy.plan import LogicalPlan
@@ -222,7 +224,26 @@ class Tasks:
         visit(stage.root)
         return exchanges, in_place
 
+    def _kept(self, stage: Stage) -> list[Kept]:
+        """The rows kept by earlier queries that ``stage`` reads."""
+        kept: list[Kept] = []
+
+        def visit(step: Step) -> None:
+            if isinstance(step.node, KeptSource):
+                kept.append(step.node.kept)
+            for item in step.inputs:
+                if isinstance(item, Step) and self._read_in_place(stage, item) is None:
+                    visit(item)
+
+        visit(stage.root)
+        return kept
+
     # -- names -------------------------------------------------------------
+
+    def stored_as(self, stage: Stage) -> list[str]:
+        """What the rows of the last stage are stored as, by partition."""
+        assert stage.number not in self._cut_for
+        return [f"stage-{stage.number}-{i}" for i in self.partitions(stage)]
 
     def reads(self, task: str, args: tuple[object, ...], partition: int) -> list[str]:
         """What the method ``task`` may get from the store, for a store that
@@ -230,8 +251,9 @@ class Tasks:
         if task != "run_stage":
             exchange = self.plan.exchanges[cast("int", args[0])]
             return self._stage_names(self.sender(exchange), partition)
-        exchanges, in_place = self._inputs(self._by_number[cast("int", args[0])])
-        names = []
+        stage = self._by_number[cast("int", args[0])]
+        exchanges, in_place = self._inputs(stage)
+        names = [kept.names[partition] for kept in self._kept(stage)]
         for exchange in exchanges:
             sender = self.sender(exchange)
             if exchange.kind == "summary":
@@ -527,6 +549,12 @@ class Tasks:
             return Rows(node.part(self._csv_parts(node)[partition]))
         if isinstance(node, (DataFrameSource, CSVSource)):
             return Rows(node)
+        if isinstance(node, KeptSource):
+            stored = self._stored(node.kept.names[partition])
+            if node.columns is None:
+                return stored.rows()
+            names = [*node.columns, *stored.positions]
+            return Stored(stored.frame[names], stored.positions).rows()
         if isinstance(node, (SetIndex, ResetIndex)):
             raise NotImplementedError("an index carried between workers")
         (item, *others) = step.inputs

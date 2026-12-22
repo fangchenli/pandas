@@ -23,14 +23,20 @@ import multiprocessing
 import os
 from pathlib import Path
 import pickle
+import shutil
 import tempfile
 import threading
 from typing import (
     TYPE_CHECKING,
     cast,
 )
+import weakref
 
 from pandas import DataFrame
+from pandas.lazy.distributed.kept import (
+    Kept,
+    kept_names,
+)
 from pandas.lazy.distributed.run import Run
 from pandas.lazy.distributed.tasks import (
     StageRun,
@@ -49,11 +55,16 @@ if TYPE_CHECKING:
     from multiprocessing.context import BaseContext
     from typing import Self
 
-    from pandas.lazy.distributed.plan import DistributedPlan
+    from pandas.lazy.distributed.plan import (
+        DistributedPlan,
+        Placement,
+    )
     from pandas.lazy.distributed.tasks import (
         Store,
+        Stored,
         Value,
     )
+    from pandas.lazy.types import Schema
 
 _ALIGNMENT = 64
 
@@ -135,6 +146,19 @@ class LocalWorkers:
         adapt : bool, default True
             Plan again after each stage, with the number of its rows.
         """
+        return self._run(plan, n_partitions, lambda run: run.result(adapt))
+
+    def keep(self, plan: DistributedPlan) -> DataFrame | Kept:
+        """The result of ``plan``, in files if it is on several workers. Later
+        queries read them, and they are removed when nothing refers to it."""
+        return self._run(plan, None, Run.kept)
+
+    def _run[T](
+        self,
+        plan: DistributedPlan,
+        n_partitions: int | None,
+        finish: Callable[[Run], T],
+    ) -> T:
         n = self.n_partitions if n_partitions is None else n_partitions
         with (
             tempfile.TemporaryDirectory(prefix="pandas-lazy-", dir=self.directory) as d,
@@ -143,7 +167,7 @@ class LocalWorkers:
         ):
             directory = Path(d)
             run = Run(plan, n, _OnWorkers(directory, self._pool, threads))
-            result = run.result(adapt)
+            result = finish(run)
             self.stage_runs = run.stage_runs
             self.last_plan = run.plan
             self.bytes_written = sum(f.stat().st_size for f in directory.iterdir())
@@ -176,6 +200,24 @@ class _OnWorkers:
 
     def beside(self, work: Callable[[], int]) -> Future[int]:
         return self._threads.submit(work)
+
+    def bring(self, kept: Kept) -> None:
+        pass  # their names are paths
+
+    def keep(
+        self, names: list[str], placement: Placement, schema: Schema, n: int
+    ) -> Kept:
+        directory = Path(
+            tempfile.mkdtemp(prefix="pandas-lazy-kept-", dir=self._directory.parent)
+        )
+        paths = [str(directory / name) for name in kept_names(len(names))]
+        for name, path in zip(names, paths, strict=True):
+            (self._directory / name).rename(path)
+        kept = Kept(
+            paths, placement, schema, n, held=None, get=_read_rows, runtime=type(self)
+        )
+        weakref.finalize(kept, shutil.rmtree, directory, ignore_errors=True)
+        return kept
 
 
 def _process_context() -> BaseContext:
@@ -314,6 +356,10 @@ def _write(path: Path, value: object, frames: dict[int, str] | None = None) -> N
         for part in parts:
             file.write(bytes(-file.tell() % _ALIGNMENT))
             file.write(part)
+
+
+def _read_rows(path: str) -> Stored:
+    return cast("Stored", _read(Path(path)))
 
 
 def _read(path: Path) -> object:
