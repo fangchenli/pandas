@@ -2015,10 +2015,53 @@ class PhysicalJoinChain(PhysicalPlan):
         return True
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
+        base_arrays = self._execute_bases(context)
+        compose_ok = (
+            not context.spill_enabled
+            and not context.preserve_index
+            and not context.user_set_index
+        )
+        restore = self.restore_order and not self.order_free
+        if (
+            compose_ok
+            and (self.order_free or restore)
+            and self.steps
+            and _morsel_pipelines()
+        ):
+            ran = self._run_morsels(base_arrays, restore)
+            if ran is not None:
+                ran_comp, prefiltered, projected = ran
+                if projected is None:
+                    return self._finish(context, ran_comp, prefiltered=prefiltered)
+                return self._finish_projected(context, ran_comp, prefiltered, projected)
+        if not compose_ok:
+            joined = materialized(base_arrays[0])
+            for step, right in zip(self.steps, base_arrays[1:], strict=True):
+                joined = step._join_arrays(context, joined, materialized(right))
+            return self._with_deferred_out(context, joined)
+        self._reduce_first_base(base_arrays)
+        comp: CompositeJoin | None = CompositeJoin.from_arrays(base_arrays[0])
+        acc: ArrayDict | None = None
+        for step, right in zip(self.steps, base_arrays[1:], strict=True):
+            if comp is not None:
+                extended = self._compose_step(step, comp, right)
+                if extended is not None:
+                    comp = extended
+                    continue
+                # Runtime-ineligible step: materialize and continue eagerly.
+                acc = comp.gather()
+                comp = None
+            assert acc is not None
+            acc = step._join_arrays(context, acc, materialized(right))
+        if comp is not None:
+            return self._finish(context, comp)
+        assert acc is not None
+        return self._with_deferred_out(context, acc)
 
-        # Materialize all base relations (in parallel — they are independent;
-        # mirrors _execute_sides_parallel, left-most context wins for index
-        # metadata like nested joins did).
+    def _execute_bases(self, context: ExecutionContext) -> list[ArrayDict]:
+        """Every base relation's arrays, run side by side (they are
+        independent; the left-most context's index metadata wins, as nested
+        joins had it)."""
         contexts = [context.clone_for_subplan() for _ in self.bases]
         if all(base.result_is_ready for base in self.bases):
             # already run by the pipeline engine (0.45 ms of thread starts)
@@ -2036,95 +2079,70 @@ class PhysicalJoinChain(PhysicalPlan):
                 )
         context.index_names = contexts[0].index_names
         context.index_is_multi = contexts[0].index_is_multi
+        return base_arrays
 
-        compose_ok = (
-            not context.spill_enabled
-            and not context.preserve_index
-            and not context.user_set_index
+    def _run_morsels(
+        self, base_arrays: list[ArrayDict], restore: bool
+    ) -> tuple[Any, bool, Any] | None:
+        """The chain run as morsel pipelines (``jointree.run_chain``)."""
+        names = None
+        if self.outputs is not None:
+            names = set(self.outputs) | set(self.deferred) | set(self.coded)
+        return engine_entry.run_chain(
+            self.steps,
+            base_arrays,
+            names=names,
+            prefilter=None if self.prefilter is None else self.prefilter._ir,
+            schema=self.schema,
+            projection=self.projection,
+            late=set(self.deferred) | set(self.coded),
+            partial=self.partial,
+            coded=self.coded,
+            encode=string_codes,
+            restore=restore,
         )
-        acc: ArrayDict | None = None
+
+    def _reduce_first_base(self, base_arrays: list[ArrayDict]) -> None:
+        """When the left-most base's filter is still pending, test only the
+        rows whose key the first step's (small) right side has."""
         first = base_arrays[0]
-        comp: CompositeJoin | None = None
-        restore = self.restore_order and not self.order_free
-        if (
-            compose_ok
-            and (self.order_free or restore)
-            and self.steps
-            and _morsel_pipelines()
+        if not (isinstance(first, SelectedArrays) and first.pending and self.steps):
+            return
+        pair = self.steps[0]._single_key_pair()
+        right = base_arrays[1]
+        if pair is not None and (
+            len(right.get(pair[1], ())) * _MEMBER_RATIO <= len(first.get(pair[0], ()))
         ):
-            names = None
-            if self.outputs is not None:
-                names = set(self.outputs) | set(self.deferred) | set(self.coded)
-            ran = engine_entry.run_chain(
-                self.steps,
-                base_arrays,
-                names=names,
-                prefilter=None if self.prefilter is None else self.prefilter._ir,
-                schema=self.schema,
-                projection=self.projection,
-                late=set(self.deferred) | set(self.coded),
-                partial=self.partial,
-                coded=self.coded,
-                encode=string_codes,
-                restore=restore,
-            )
-            if ran is not None:
-                comp, prefiltered, projected = ran
-                if projected is None:
-                    return self._finish(context, comp, prefiltered=prefiltered)
-                return self._finish_projected(context, comp, prefiltered, projected)
-        if (
-            compose_ok
-            and isinstance(first, SelectedArrays)
-            and first.pending
-            and self.steps
-        ):
-            # the left-most base's filter is still pending: test only the
-            # rows whose key the first step's (small) right side has
-            pair = self.steps[0]._single_key_pair()
-            right = base_arrays[1]
+            present = right.get(pair[1])
+            rows = selected_rows(right)  # runs a small side's own filter
+            if rows is not None and isinstance(present, np.ndarray):
+                present = parallel_index(present, rows)
+            _reduce_pending(first, pair[0], present)
+
+    def _compose_step(
+        self, step: PhysicalHashJoin, comp: CompositeJoin, right: ArrayDict
+    ) -> CompositeJoin | None:
+        """``comp`` joined to ``right`` without gathering; None when the
+        step cannot."""
+        if isinstance(right, SelectedArrays) and right.pending:
+            pair = step._single_key_pair()
             if pair is not None and (
-                len(right.get(pair[1], ())) * _MEMBER_RATIO
-                <= len(first.get(pair[0], ()))
+                comp.n_rows() * _MEMBER_RATIO <= len(right.get(pair[1], ()))
             ):
-                present = right.get(pair[1])
-                rows = selected_rows(right)  # runs a small side's own filter
-                if rows is not None and isinstance(present, np.ndarray):
-                    present = parallel_index(present, rows)
-                _reduce_pending(first, pair[0], present)
-        comp = CompositeJoin.from_arrays(base_arrays[0]) if compose_ok else None
-        if not compose_ok:
-            acc = materialized(base_arrays[0])
+                _reduce_pending(right, pair[1], comp.column(pair[0]))
+        right_data = with_late(
+            {n: a for n, a in raw_items(right) if not is_index_col(n)}
+        )
+        return step._compose_step(
+            comp,
+            right_data,
+            preserve_order=not self.order_free,
+            right_rows=selected_rows(right),
+        )
 
-        for step, right in zip(self.steps, base_arrays[1:], strict=True):
-            if comp is not None:
-                if isinstance(right, SelectedArrays) and right.pending:
-                    pair = step._single_key_pair()
-                    if pair is not None and (
-                        comp.n_rows() * _MEMBER_RATIO <= len(right.get(pair[1], ()))
-                    ):
-                        _reduce_pending(right, pair[1], comp.column(pair[0]))
-                right_data = with_late(
-                    {n: a for n, a in raw_items(right) if not is_index_col(n)}
-                )
-                extended = step._compose_step(
-                    comp,
-                    right_data,
-                    preserve_order=not self.order_free,
-                    right_rows=selected_rows(right),
-                )
-                if extended is not None:
-                    comp = extended
-                    continue
-                # Runtime-ineligible step: materialize and continue eagerly.
-                acc = comp.gather()
-                comp = None
-            assert acc is not None
-            acc = step._join_arrays(context, acc, materialized(right))
-
-        if comp is not None:
-            return self._finish(context, comp)
-        assert acc is not None
+    def _with_deferred_out(
+        self, context: ExecutionContext, acc: ArrayDict
+    ) -> ArrayDict:
         for d in self.deferred:
             if d in acc:
                 context.deferred_columns[d] = (acc.pop(d), None)
