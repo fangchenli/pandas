@@ -917,8 +917,17 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     # numeric values are promoted together (int and float give float,
     # ArrowDtype if any value is Arrow); otherwise the first value's type
     result_dtype = _unified_value_dtype(value_types) or value_types[0]
-    # Mark as nullable since conditions might not all match
-    return result_dtype.with_nullable(True)
+    # missing where no condition holds and there is no otherwise, or where
+    # the value taken may be missing
+    values = [v for _, v in cases]
+    if otherwise_node:
+        values.append(otherwise_node)
+    nullable = (
+        not otherwise_node
+        or any(d.nullable for d in value_types)
+        or any(isinstance(v, Literal) and v.value is None for v in values)
+    )
+    return result_dtype.with_nullable(nullable)
 
 
 def _in_storage(

@@ -232,10 +232,13 @@ class TestWhenThenOtherwiseTypeInference:
         )
 
         schema = Schema({"a": LazyDtype("numeric", None, None, False)})
+        # a value for every row: not nullable (the physical engine made a
+        # nullable int64 plan masked Int64 where eager gives int64)
         expr = when(col("a") > 0).then(1).otherwise(0)
-        dtype = infer_expr_dtype(expr._ir, schema)
-        # Conditionals are marked nullable
-        assert dtype.nullable is True
+        assert infer_expr_dtype(expr._ir, schema).nullable is False
+        # no otherwise, or a missing value taken: nullable
+        expr = when(col("a") > 0).then(1).otherwise(None)
+        assert infer_expr_dtype(expr._ir, schema).nullable is True
 
 
 class TestWhenThenOtherwiseEdgeCases:
