@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import (
-    fields,
-    replace,
-)
 from typing import TypeAlias
 
 from pandas.lazy.csv_pieces import (
@@ -17,6 +13,7 @@ from pandas.lazy.physical.base import ExecutionContext
 from pandas.lazy.plan import (
     CSVSource,
     LogicalPlan,
+    with_inputs,
 )
 
 # by the path of a source, columns that turned out to have missing values
@@ -33,22 +30,9 @@ def with_csv_pieces(root: LogicalPlan, nulls: NullColumns) -> dict[int, LogicalP
             new[id(node)] = (
                 _divisible(node)
                 if isinstance(node, CSVSource)
-                else (_with_inputs(node))
+                else with_inputs(node, visit)
             )
         return new[id(node)]
-
-    def _with_inputs(node: LogicalPlan) -> LogicalPlan:
-        changed: dict[str, object] = {}
-        for field in fields(node):  # type: ignore[arg-type]
-            value = getattr(node, field.name)
-            if isinstance(value, LogicalPlan):
-                if (one := visit(value)) is not value:
-                    changed[field.name] = one
-            elif field.name == "inputs":
-                several = tuple(map(visit, value))
-                if any(a is not b for a, b in zip(several, value, strict=True)):
-                    changed[field.name] = several
-        return replace(node, **changed) if changed else node  # type: ignore[type-var]
 
     def _divisible(source: CSVSource) -> CSVSource:
         if source.pieces is not None or source.n_rows is not None:

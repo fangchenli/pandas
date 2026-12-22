@@ -32,6 +32,9 @@ from typing import (
 )
 import weakref
 
+import pyarrow as pa
+
+import pandas as pd
 from pandas import DataFrame
 from pandas.lazy.distributed.kept import (
     Kept,
@@ -55,11 +58,9 @@ if TYPE_CHECKING:
     from multiprocessing.context import BaseContext
     from typing import Self
 
-    from pandas.lazy.distributed.plan import (
-        DistributedPlan,
-        Placement,
-    )
-    from pandas.lazy.distributed.tasks import (
+    from pandas.lazy.distributed.placement import Placement
+    from pandas.lazy.distributed.plan import DistributedPlan
+    from pandas.lazy.distributed.stored import (
         Store,
         Stored,
         Value,
@@ -252,10 +253,6 @@ _current: tuple[Path, Tasks] | None = None
 
 
 def _start_worker(threads: int) -> None:
-    import pyarrow as pa
-
-    import pandas as pd
-
     threading.Thread(target=_end_with_the_caller, daemon=True).start()
     pd.set_option("compute.lazy.threads", threads)
     pa.set_cpu_count(threads)

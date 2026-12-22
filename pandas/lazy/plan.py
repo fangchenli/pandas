@@ -7,11 +7,11 @@ and physical planning.
 
 from __future__ import annotations
 
-import copy
-import weakref
 from contextlib import nullcontext
+import copy
 from dataclasses import (
     dataclass,
+    fields,
     replace,
 )
 from typing import (
@@ -20,11 +20,15 @@ from typing import (
     Literal,
     TypeAlias,
 )
+import weakref
 
 import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import (
+        Callable,
+        Iterable,
+    )
 
     from pandas import DataFrame
     from pandas.lazy.backends.asof import AsofSpec
@@ -33,15 +37,14 @@ if TYPE_CHECKING:
     from pandas.lazy.optimize.cardinality import ColumnStats
     from pandas.lazy.parquet_pieces import ParquetPieces
 
-
 import glob
 import math
 import os
 
 import pyarrow as pa
+from pyarrow import csv
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
-from pyarrow import csv
 
 from pandas.lazy.backends.convert import (
     csv_convert_options,
@@ -1686,3 +1689,23 @@ class Concat(LogicalPlan):
 
     def __repr__(self) -> str:
         return f"Concat(inputs={len(self.inputs)})"
+
+
+def with_inputs(
+    node: LogicalPlan, visit: Callable[[LogicalPlan], LogicalPlan]
+) -> LogicalPlan:
+    """``node`` over the result of ``visit`` for each of its inputs; ``node``
+    itself when none changed."""
+    changed: dict[str, Any] = {}
+    for field_ in fields(node):  # type: ignore[arg-type]
+        value = getattr(node, field_.name)
+        if isinstance(value, LogicalPlan):
+            if (new := visit(value)) is not value:
+                changed[field_.name] = new
+        elif isinstance(value, tuple) and any(
+            isinstance(item, LogicalPlan) for item in value
+        ):
+            items = tuple(map(visit, value))
+            if any(a is not b for a, b in zip(items, value, strict=True)):
+                changed[field_.name] = items
+    return replace(node, **changed) if changed else node  # type: ignore[type-var]

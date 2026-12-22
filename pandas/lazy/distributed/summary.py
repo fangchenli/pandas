@@ -36,10 +36,10 @@ from pandas.lazy.expr import (
     lit,
     when,
 )
+from pandas.lazy.expr_props import with_child_nodes
 from pandas.lazy.ir import (
     Alias,
     Call,
-    Cast,
     FieldRef,
     Literal,
 )
@@ -128,32 +128,15 @@ class Summary:
     def _rewritten(self, ir: IRNode) -> IRNode:
         """``ir`` with columns and named values in place of what needs other
         rows."""
-        if isinstance(ir, Alias):
-            return Alias(self._rewritten(ir.arg), ir.name)
-        if isinstance(ir, Cast):
-            return Cast(self._rewritten(ir.arg), ir.target_dtype)
         if not isinstance(ir, Call):
-            return ir
+            return with_child_nodes(ir, self._rewritten)
         if ir.function == "window" and not ir.kwargs.get("partition_by"):
             return self._rewritten(ir.args[0])
         if ir.is_aggregate:
             return self._aggregate(ir)
         if ir.function in _FUNCTIONS or ir.function.startswith("rolling_"):
             return self._carry(ir)._ir
-        return replace(
-            ir,
-            args=tuple(map(self._rewritten, ir.args)),
-            kwargs={key: self._rewritten_kwarg(v) for key, v in ir.kwargs.items()},
-        )
-
-    def _rewritten_kwarg(self, value: object) -> object:
-        if isinstance(value, (tuple, list)):
-            return type(value)(map(self._rewritten_kwarg, value))
-        if isinstance(value, dict):
-            return {key: self._rewritten_kwarg(v) for key, v in value.items()}
-        if isinstance(value, (FieldRef, Literal, Alias, Cast, Call)):
-            return self._rewritten(value)
-        return value
+        return with_child_nodes(ir, self._rewritten)
 
     def _aggregate(self, ir: Call) -> FieldRef:
         args = []
@@ -449,24 +432,4 @@ def _with_literals(ir: IRNode, values: dict[str, object]) -> IRNode:
             return ir
         value = values[ir.name]
         return Literal(None if value is pd.NA or value is pd.NaT else value)
-    if isinstance(ir, Alias):
-        return Alias(_with_literals(ir.arg, values), ir.name)
-    if isinstance(ir, Cast):
-        return Cast(_with_literals(ir.arg, values), ir.target_dtype)
-    if isinstance(ir, Call):
-        return replace(
-            ir,
-            args=tuple(_with_literals(arg, values) for arg in ir.args),
-            kwargs={k: _literals_in_kwarg(v, values) for k, v in ir.kwargs.items()},
-        )
-    return ir
-
-
-def _literals_in_kwarg(value: object, values: dict[str, object]) -> object:
-    if isinstance(value, (tuple, list)):
-        return type(value)(_literals_in_kwarg(v, values) for v in value)
-    if isinstance(value, dict):
-        return {key: _literals_in_kwarg(v, values) for key, v in value.items()}
-    if isinstance(value, (FieldRef, Alias, Cast, Call)):
-        return _with_literals(value, values)
-    return value
+    return with_child_nodes(ir, lambda child: _with_literals(child, values))

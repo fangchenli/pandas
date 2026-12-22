@@ -12,9 +12,11 @@ check that plans give the right rows.
 - ``properties``: what an expression or a plan node needs from the way rows
   are split (all rows of a key together, the preceding rows, ...).
 - ``plan``: the result, steps and exchanges, and its cut into stages.
+- ``placement``: where the rows of a step are, and which rows share a worker.
 - ``planner``: the strategy of each logical node.
 - ``sizes``: how many rows a node returns, from estimates and known sizes.
 - ``split``: a node as a first half per partition and a second that merges.
+- ``stored``: the rows that tasks leave for each other.
 - ``tasks``: what a worker does for a stage or an exchange, in any runtime.
 - ``run``: the order of the stages, planning again when one has finished.
 - ``kept``: results that stay on the workers for later queries.
@@ -25,10 +27,10 @@ check that plans give the right rows.
 
 from pandas.lazy.distributed.local import LocalWorkers
 from pandas.lazy.distributed.on_ray import RayWorkers
+from pandas.lazy.distributed.placement import Placement
 from pandas.lazy.distributed.plan import (
     DistributedPlan,
     Exchange,
-    Placement,
     Stage,
     Step,
 )
