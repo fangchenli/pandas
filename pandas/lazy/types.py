@@ -379,6 +379,46 @@ class LazyDtype:
         return f"LazyDtype({', '.join(parts)})"
 
 
+# LazyDtype by dtype object and nulls, across frames: a query reads its
+# frames' schemas several times, and a frame repeats a few dtypes
+# (ClickBench's 105 columns: 8). Keyed by the dtype's id, with the dtype kept
+# alive in the entry (hashing an extension dtype is slow).
+_LAZY_DTYPES: dict[tuple[int, bool], tuple[object, LazyDtype]] = {}
+# the column names of a frame's columns Index, as text
+_COLUMN_NAMES: dict[int, tuple[object, list[str]]] = {}
+_CACHE_MAX = 1024
+
+
+def _lazy_dtype_of(dtype: DtypeObj, nulls: bool) -> LazyDtype:
+    """``LazyDtype.from_pandas_dtype(dtype, nulls)``, remembered."""
+    key = (id(dtype), nulls)
+    found = _LAZY_DTYPES.get(key)
+    if found is not None and found[0] is dtype:
+        return found[1]
+    lazy = LazyDtype.from_pandas_dtype(dtype, nulls)
+    if getattr(dtype, "categories", None) is not None:
+        # (not kept: its categories can be large)
+        return lazy
+    if len(_LAZY_DTYPES) >= _CACHE_MAX:
+        _LAZY_DTYPES.clear()
+    _LAZY_DTYPES[key] = (dtype, lazy)
+    return lazy
+
+
+def _column_names(columns: Index) -> list[str]:
+    """The labels of ``columns`` as text, remembered for the Index object
+    (an Index is immutable; text labels of Arrow storage cost a
+    conversion each time)."""
+    found = _COLUMN_NAMES.get(id(columns))
+    if found is not None and found[0] is columns:
+        return found[1]
+    names = [str(name) for name in columns.tolist()]
+    if len(_COLUMN_NAMES) >= _CACHE_MAX:
+        _COLUMN_NAMES.clear()
+    _COLUMN_NAMES[id(columns)] = (columns, names)
+    return names
+
+
 def _categories_in_arrow(dtype: CategoricalDtype) -> bool:
     """Whether Arrow can hold the categories of ``dtype`` as a dictionary:
     text, or NumPy values of one kind."""
@@ -485,17 +525,10 @@ class Schema:
             # a few dtypes (ClickBench's 105 columns: 105 -> 8 conversions)
             # (keyed by the dtype object: hashing an extension dtype is slow,
             # and the objects are alive for the whole loop)
-            seen: dict[tuple[int, bool], LazyDtype] = {}
             for col, arr in zip(
-                columns.tolist(), df._iter_column_arrays(), strict=True
+                _column_names(columns), df._iter_column_arrays(), strict=True
             ):
-                dtype = arr.dtype
-                nulls = _cheap_has_nulls(arr)
-                found = seen.get((id(dtype), nulls))
-                if found is None:
-                    found = LazyDtype.from_pandas_dtype(dtype, nulls)
-                    seen[id(dtype), nulls] = found
-                fields[str(col)] = found
+                fields[col] = _lazy_dtype_of(arr.dtype, _cheap_has_nulls(arr))
             return cls(fields, index_fields=_index_fields_from_index(df.index))
         for col in columns:
             ser = df[col]

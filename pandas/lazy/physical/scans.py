@@ -12,6 +12,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     TypeVar,
+    cast,
 )
 
 import numpy as np
@@ -23,6 +24,7 @@ from pyarrow import csv
 
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
+    column_array,
     concat_parts,
     csv_convert_options,
     eager_csv_nulls,
@@ -258,9 +260,17 @@ class PhysicalScan(PhysicalPlan):
 
         arrays: ArrayDict = {}
 
-        # Extract data columns
-        for col in self.df.columns if self.columns is None else self.columns:
-            arrays[col] = extract_array(self.df[col])
+        # Extract data columns, from their blocks (no Series a column)
+        df = self.df
+        if self.columns is None:
+            for i, col in enumerate(df.columns):
+                arrays[col] = column_array(df._get_column_array(i))
+        else:
+            get_loc = df.columns.get_loc
+            for col in self.columns:
+                # (one position: the source's labels are unique)
+                at = cast("int", get_loc(col))
+                arrays[col] = column_array(df._get_column_array(at))
 
         # Always extract source index as special column(s)
         # This is needed for:

@@ -37,7 +37,10 @@ from pandas.errors import PerformanceWarning
 from pandas.lazy.backends.types import INDEX_COL_NAME, index_col_name, is_index_col
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Hashable,
+        Iterator,
+    )
 
     import pandas as pd
     from pandas import CategoricalDtype
@@ -794,6 +797,51 @@ def with_room_for_missing(arr: ArrayLike, dtype: LazyDtype | None) -> ArrayLike:
     return extract_array(Series(arr, copy=False).astype("boolean"))
 
 
+def column_array(arr: np.ndarray | ExtensionArray) -> ArrayLike:
+    """The engine's array of a column's values as pandas stores them (a
+    Series' ``.array``, or ``DataFrame._get_column_array``)."""
+    # Arrow-backed arrays use _pa_array (ChunkedArray)
+    if hasattr(arr, "_pa_array"):
+        return arr._pa_array
+    # Categorical -> Arrow dictionary, zero-copy on the codes.
+    # Without this branch categoricals fell through to np.asarray,
+    # materializing an object array of values on EVERY query
+    # (322 ms for a 10M groupby key); acero hash-aggregates
+    # dictionary keys at ~13 ms - faster than grouping raw strings.
+    import pandas as pd
+
+    if isinstance(arr, pd.Categorical):
+        codes = arr.codes
+        mask = codes == -1
+        indices = pa.array(codes, mask=mask if mask.any() else None)
+        dictionary = pa.array(arr.categories)
+        return pa.DictionaryArray.from_arrays(indices, dictionary, ordered=arr.ordered)
+    # ArrowExtensionArray may store data in _ndarray (ChunkedArray)
+    if hasattr(arr, "_ndarray") and isinstance(
+        arr._ndarray, (pa.Array, pa.ChunkedArray)
+    ):
+        return arr._ndarray
+    # Other ExtensionArrays - try to get underlying
+    # Do NOT extract _data from masked arrays (IntegerArray, etc.): it is
+    # the raw backing array without the null mask (handled below).
+    if (
+        hasattr(arr, "_data")
+        and isinstance(arr._data, (np.ndarray, pa.Array, pa.ChunkedArray))
+        and not hasattr(arr, "_mask")  # Skip masked arrays
+    ):
+        return arr._data
+    # Masked arrays are stored in Arrow: the values buffer is shared and
+    # the mask becomes the validity bitmap. Arrow kernels then have
+    # eager's NA semantics (a NumPy float with NaN compares two-valued:
+    # ``NaN != 1`` is True, ``NA != 1`` is NA), the integers stay exact
+    # (np.asarray widens int64 with nulls to float64), and the storage
+    # is decided by the dtype, not by whether a chunk has nulls.
+    if getattr(arr, "_mask", None) is not None:
+        return pa.array(arr)
+    # NumPy-backed - convert to ndarray
+    return np.asarray(arr)
+
+
 def extract_array(obj: Any) -> ArrayLike:
     """
     Extract underlying array from pandas object.
@@ -816,49 +864,7 @@ def extract_array(obj: Any) -> ArrayLike:
     """
     # pandas Series
     if hasattr(obj, "array"):
-        arr = obj.array
-        # Arrow-backed arrays use _pa_array (ChunkedArray)
-        if hasattr(arr, "_pa_array"):
-            return arr._pa_array
-        # Categorical -> Arrow dictionary, zero-copy on the codes.
-        # Without this branch categoricals fell through to np.asarray,
-        # materializing an object array of values on EVERY query
-        # (322 ms for a 10M groupby key); acero hash-aggregates
-        # dictionary keys at ~13 ms - faster than grouping raw strings.
-        import pandas as pd
-
-        if isinstance(arr, pd.Categorical):
-            codes = arr.codes
-            mask = codes == -1
-            indices = pa.array(codes, mask=mask if mask.any() else None)
-            dictionary = pa.array(arr.categories)
-            return pa.DictionaryArray.from_arrays(
-                indices, dictionary, ordered=arr.ordered
-            )
-        # ArrowExtensionArray may store data in _ndarray (ChunkedArray)
-        if hasattr(arr, "_ndarray") and isinstance(
-            arr._ndarray, (pa.Array, pa.ChunkedArray)
-        ):
-            return arr._ndarray
-        # Other ExtensionArrays - try to get underlying
-        # Do NOT extract _data from masked arrays (IntegerArray, etc.): it is
-        # the raw backing array without the null mask (handled below).
-        if (
-            hasattr(arr, "_data")
-            and isinstance(arr._data, (np.ndarray, pa.Array, pa.ChunkedArray))
-            and not hasattr(arr, "_mask")  # Skip masked arrays
-        ):
-            return arr._data
-        # Masked arrays are stored in Arrow: the values buffer is shared and
-        # the mask becomes the validity bitmap. Arrow kernels then have
-        # eager's NA semantics (a NumPy float with NaN compares two-valued:
-        # ``NaN != 1`` is True, ``NA != 1`` is NA), the integers stay exact
-        # (np.asarray widens int64 with nulls to float64), and the storage
-        # is decided by the dtype, not by whether a chunk has nulls.
-        if getattr(arr, "_mask", None) is not None:
-            return pa.array(arr)
-        # NumPy-backed - convert to ndarray
-        return np.asarray(arr)
+        return column_array(obj.array)
 
     # ArrowExtensionArray directly
     if hasattr(obj, "_pa_array"):
@@ -877,9 +883,7 @@ def extract_array(obj: Any) -> ArrayLike:
     from pandas.api.extensions import ExtensionArray
 
     if isinstance(obj, ExtensionArray):
-        import pandas as pd
-
-        return extract_array(pd.Series(obj, copy=False))
+        return column_array(obj)
 
     # Try numpy conversion as last resort
     return np.asarray(obj)
@@ -1611,7 +1615,7 @@ def arrays_to_dataframe(
         for name, values in pandas_data.items():
             if not isinstance(values, ArrowExtensionArray):
                 pandas_data[name] = values.copy()
-    df = pd.DataFrame(pandas_data, copy=False)
+    df = _frame_of_columns(pandas_data)
 
     if preserve_index and index_cols:
         # the caller sets preserve_index when the user asked for it in
@@ -1622,6 +1626,66 @@ def arrays_to_dataframe(
         df.index = pd.RangeIndex(len(df))
 
     return df
+
+
+# The column Index of each result's names (an Index's values are
+# immutable, so results with the same names share them): inferring the
+# dtype of a few names costs as much as building the rest of a small result.
+_COLUMN_INDEXES: dict[tuple[tuple[Hashable, ...], bool], pd.Index] = {}
+_COLUMN_INDEXES_MAX = 512
+
+
+def _column_index(names: tuple[Hashable, ...]) -> pd.Index:
+    """``DataFrame(dict)``'s column Index of ``names``."""
+    import pandas as pd
+    from pandas._config import using_string_dtype
+    from pandas.core.indexes.base import maybe_sequence_to_range
+
+    key = (names, using_string_dtype())
+    found = _COLUMN_INDEXES.get(key)
+    if found is None:
+        found = pd.Index(maybe_sequence_to_range(list(names)))
+        if len(_COLUMN_INDEXES) >= _COLUMN_INDEXES_MAX:
+            _COLUMN_INDEXES.clear()
+        _COLUMN_INDEXES[key] = found
+    # a view of its own: a result's ``columns.name`` is set on its Index
+    return found._view()
+
+
+def _frame_of_columns(
+    columns: dict[str, np.ndarray | ExtensionArray | pd.Series],
+) -> pd.DataFrame:
+    """``pd.DataFrame(columns, copy=False)`` with a RangeIndex, built from its
+    blocks when every column is already a 1-D array of a block's kind and of
+    one length: no Series a column and no re-checking (2,000 rows by five
+    columns: 115 -> 25 us)."""
+    import pandas as pd
+    from pandas.core.construction import extract_array as as_block_array
+    from pandas.api.extensions import ExtensionArray
+    from pandas.core.internals.construction import arrays_to_mgr
+
+    arrays = [as_block_array(v, extract_numpy=True) for v in columns.values()]
+    n = len(arrays[0])
+    if not all(
+        (
+            isinstance(arr, ExtensionArray)
+            or (isinstance(arr, np.ndarray) and arr.dtype.kind in "biufcmM")
+        )
+        and arr.ndim == 1
+        and len(arr) == n
+        for arr in arrays
+    ):
+        frame = pd.DataFrame(columns, copy=False)
+        frame.index = pd.RangeIndex(len(frame))
+        return frame
+    mgr = arrays_to_mgr(
+        arrays,
+        _column_index(tuple(columns)),
+        pd.RangeIndex(n),
+        verify_integrity=False,
+        consolidate=False,
+    )
+    return pd.DataFrame._from_mgr(mgr, axes=mgr.axes)
 
 
 def dataframe_to_arrays(df: pd.DataFrame) -> tuple[ArrayDict, list[str | None], bool]:
