@@ -692,7 +692,9 @@ def _evaluate_join(
         )
 
         if len(index_cols) == 1:
-            result.index = Index(result[index_cols[0]], name=index_names[0])
+            # (the values, not the Series: a name of None would take the
+            # Series' temporary name)
+            result.index = Index(result[index_cols[0]].array, name=index_names[0])
         else:
             result.index = MultiIndex.from_arrays(
                 [result[c] for c in index_cols], names=index_names

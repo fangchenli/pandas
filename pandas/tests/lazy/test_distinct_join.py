@@ -607,99 +607,44 @@ class TestBuildProbeOptimization:
         assert physical.left_rows_estimate == 100
         assert physical.right_rows_estimate == 1000
 
-    def test_build_probe_swap_when_left_is_smaller(self):
-        """Build/probe should swap to build on smaller side for inner join."""
+    @pytest.mark.parametrize("chunked", [False, True])
+    def test_left_order_when_left_is_smaller(self, chunked):
+        # with the index kept: an inner join with the smaller side on the
+        # left gave the right's order (sides swapped to build on the
+        # smaller), and Arrow columns in several chunks (read from Parquet)
+        # came out in any order of their chunks (Arrow's threaded join)
         import numpy as np
 
-        # Create data where LEFT is SMALLER than right
-        # The implementation should swap to put smaller side in right position
-        left_data = {"id": np.array([2, 3]), "val": np.array(["b", "c"])}
-        right_data = {
-            "id": np.array([1, 2, 3, 4, 5]),
-            "other": np.array([10, 20, 30, 40, 50]),
-        }
-
-        from pandas.lazy.physical import PhysicalHashJoin
-        from pandas.lazy.types import (
-            LazyDtype,
-            Schema,
+        pa = pytest.importorskip("pyarrow")
+        rng = np.random.default_rng(3)
+        n = 40
+        k = rng.integers(0, 6, n)
+        v = np.arange(n)
+        if chunked:
+            k, v = (
+                pd.arrays.ArrowExtensionArray(
+                    pa.chunked_array([pa.array(a[i : i + 7]) for i in range(0, n, 7)])
+                )
+                for a in (k, v)
+            )
+        left = pd.DataFrame({"k": k, "v": v}).iloc[::3]
+        right = pd.DataFrame(
+            {"k": rng.permutation(np.repeat(np.arange(6), 20)), "w": np.arange(120)}
         )
+        if chunked:
+            right = right.convert_dtypes(dtype_backend="pyarrow")
+        expected = left.reset_index().merge(right, on="k").set_index("index")
+        expected.index.name = None
+        for _ in range(3):
+            got = left.lazy().join(right.lazy(), on="k").collect(preserve_index=True)
+            tm.assert_frame_equal(got, expected, check_dtype=False)
 
-        # Create schema using LazyDtype.from_pandas_dtype
-        schema = Schema(
-            {
-                "id": LazyDtype.from_pandas_dtype(np.dtype("int64")),
-                "val": LazyDtype.from_pandas_dtype(np.dtype("O")),
-                "other": LazyDtype.from_pandas_dtype(np.dtype("int64")),
-            }
-        )
-
-        # Create a mock plan with left SMALLER than right
-        join = PhysicalHashJoin(
-            left=None,  # Not used for _maybe_swap_for_build_probe
-            right=None,
-            on=("id",),
-            left_on=None,
-            right_on=None,
-            how="inner",
-            suffix=("", "_right"),
-            schema=schema,
-            left_rows_estimate=2,  # Left is smaller
-            right_rows_estimate=5,
-        )
-
-        # Should swap for inner join to put smaller side in build (right) position
-        swapped_left, swapped_right = join._maybe_swap_for_build_probe(
-            left_data, right_data
-        )
-
-        # Left (smaller) should now be swapped to right position for building hash table
-        assert len(swapped_right["id"]) == 2  # Was left, now right (build side)
-        assert len(swapped_left["id"]) == 5  # Was right, now left (probe side)
-
-    def test_build_probe_no_swap_when_right_already_smaller(self):
-        """Build/probe should not swap when right is already smaller."""
-        import numpy as np
-
-        # Create data where right is already smaller
-        left_data = {
-            "id": np.array([1, 2, 3, 4, 5]),
-            "val": np.array(["a", "b", "c", "d", "e"]),
-        }
-        right_data = {"id": np.array([2, 3]), "other": np.array([10, 20])}
-
-        from pandas.lazy.physical import PhysicalHashJoin
-        from pandas.lazy.types import (
-            LazyDtype,
-            Schema,
-        )
-
-        schema = Schema(
-            {
-                "id": LazyDtype.from_pandas_dtype(np.dtype("int64")),
-                "val": LazyDtype.from_pandas_dtype(np.dtype("O")),
-                "other": LazyDtype.from_pandas_dtype(np.dtype("int64")),
-            }
-        )
-
-        join = PhysicalHashJoin(
-            left=None,
-            right=None,
-            on=("id",),
-            left_on=None,
-            right_on=None,
-            how="inner",
-            suffix=("", "_right"),
-            schema=schema,
-            left_rows_estimate=5,  # Left is larger
-            right_rows_estimate=2,  # Right is already smaller - no swap needed
-        )
-
-        # Should NOT swap since right is already smaller (optimal for build)
-        swapped_left, swapped_right = join._maybe_swap_for_build_probe(
-            left_data, right_data
-        )
-
-        # No swap - left stays left, right stays right
-        assert len(swapped_left["id"]) == 5  # Left unchanged
-        assert len(swapped_right["id"]) == 2  # Right unchanged (already build side)
+    def test_reference_keeps_no_name_of_its_own(self):
+        # the reference evaluator named the kept index after its temporary
+        # column when the index had no name
+        left = pd.DataFrame({"k": [1, 2, 1], "x": [1.0, 2.0, 3.0]})
+        right = pd.DataFrame({"k": [1, 2], "w": [5, 6]})
+        q = left.lazy().join(right.lazy(), on="k")
+        got = q.collect(preserve_index=True, use_physical_planner=False)
+        assert got.index.name is None
+        tm.assert_frame_equal(got, q.collect(preserve_index=True))

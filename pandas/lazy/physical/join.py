@@ -27,6 +27,7 @@ from pandas.lazy.backends.arrow.codes import column_codes
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     dataframe_to_arrays,
+    extract_array,
     get_array_backend,
     record_fallback,
     selection_to_arrow,
@@ -525,6 +526,11 @@ def _is_arrow(arr: ArrayLike) -> bool:
     return isinstance(arr, (pa.Array, pa.ChunkedArray))
 
 
+def _index_columns(arrays: ArrayDict) -> ArrayDict:
+    """The row-index columns among ``arrays`` (``preserve_index``)."""
+    return {n: a for n, a in arrays.items() if is_index_col(n)}
+
+
 def _data_storage(*sides: ArrayDict) -> str:
     """'arrow' / 'numpy' / 'mixed' over the data (non-index) columns."""
     kinds = {
@@ -918,10 +924,6 @@ class PhysicalHashJoin(PhysicalPlan):
         # This allows index preservation when preserve_index=True is used
         left_data_with_index = {**left_data, **left_index_cols}
 
-        # Storage over every data column of both sides: the Arrow kernel
-        # builds tables, so it only runs when nothing is NumPy.
-        backend = _data_storage(left_data, right_data)
-
         # Cross join requires special handling (no kernel, use DataFrame)
         if self.how == "cross":
             return self._execute_cross_join(left_data_with_index, right_data)
@@ -930,44 +932,22 @@ class PhysicalHashJoin(PhysicalPlan):
         if self.how in ("semi", "anti"):
             return self._execute_semi_anti_join(left_data_with_index, right_data)
 
-        # For inner joins, apply build/probe optimization
-        # Build hash table on smaller side for better performance
-        # Note: For inner joins, we don't include index columns in the swap
-        # because when sides are swapped, the "left" becomes the original right
-        # We'll add left index columns back after getting the result
-        swapped = False
-        if self.how == "inner":
-            orig_left_data = left_data
-            left_data, right_data = self._maybe_swap_for_build_probe(
-                left_data, right_data
+        # An inner or left join keeps the left's order: the left's index
+        # rides along as one of its columns
+        if self.how in ("inner", "left") and equi:
+            return self._execute_pandas_merge(
+                left_arrays, right_arrays, keep_left_index=True
             )
-            swapped = left_data is not orig_left_data
-
-        # Prepare data for join - include index for non-swapped cases
-        if self.how == "inner" and swapped:
-            # When swapped, we need to track which rows from original left are kept
-            # Don't include left index cols in the join data - we'll add them back
-            join_left_data = left_data
-            join_right_data = {**right_data, **left_index_cols}
-        else:
-            # Normal case - include left index in left data
-            join_left_data = left_data_with_index
-            join_right_data = right_data
-
-        # Try Arrow kernel for Arrow backend
-        if backend == "arrow" and has_kernel("hash_join", "arrow"):
-            result = self._execute_arrow_join(
-                join_left_data, join_right_data, swapped=swapped
-            )
-            return self._reorder_columns(result)
 
         # The indexer kernel factorizes keys through pandas and gathers every
-        # payload column in its own storage, so it serves NumPy and mixed.
+        # payload column in its own storage, so it serves every storage, in
+        # the left's row order. (Not Arrow's join: its threads hand back the
+        # chunks of a chunked input in any order, so rows read from Parquet
+        # came out shuffled. Nor with the sides swapped to build on the
+        # smaller: the rows came in the right's order.)
         if has_kernel("hash_join", "numpy"):
             try:
-                result = self._execute_numpy_join(
-                    join_left_data, join_right_data, swapped=swapped
-                )
+                result = self._execute_numpy_join(left_data_with_index, right_data)
             except KernelUnavailable as err:
                 record_fallback("join", f"indexer kernel: {err}")
             else:
@@ -990,47 +970,6 @@ class PhysicalHashJoin(PhysicalPlan):
             if col not in ordered:
                 ordered[col] = raw(result, col)
         return with_late(ordered)
-
-    def _maybe_swap_for_build_probe(
-        self,
-        left_data: ArrayDict,
-        right_data: ArrayDict,
-    ) -> tuple[ArrayDict, ArrayDict]:
-        """
-        Swap left and right if right is smaller (build/probe optimization).
-
-        For inner joins, it's more efficient to build the hash table on
-        the smaller side and probe with the larger side.
-
-        Returns
-        -------
-        tuple[ArrayDict, ArrayDict]
-            (left_data, right_data) potentially swapped
-        """
-        # Get row counts
-        left_rows = len(next(iter(left_data.values()))) if left_data else 0
-        right_rows = len(next(iter(right_data.values()))) if right_data else 0
-
-        # Use estimates if available (more accurate for pre-filtered data)
-        if self.left_rows_estimate is not None:
-            left_rows = self.left_rows_estimate
-        if self.right_rows_estimate is not None:
-            right_rows = self.right_rows_estimate
-
-        # Swap if right is smaller (for inner join, order doesn't matter)
-        # This makes right the build side (smaller = better for hash table)
-        if right_rows < left_rows:
-            # No swap needed - right is already smaller
-            return left_data, right_data
-        # Swap so build side (right) is smaller
-        # For inner joins with same keys, this is semantically equivalent
-        # but we need to handle left_on/right_on swap if different
-        elif self.on is not None or (self.left_on == self.right_on):
-            # Same keys - can swap freely
-            return right_data, left_data
-        else:
-            # Different keys - don't swap to preserve semantics
-            return left_data, right_data
 
     def _execute_semi_anti_join(
         self,
@@ -1441,6 +1380,7 @@ class PhysicalHashJoin(PhysicalPlan):
         raw_update(out, take_all_columns(left_cols, left_idx))
         right_gather = {n: a for n, a in right_cols.items() if n not in shared}
         raw_update(out, take_all_columns(right_gather, right_idx))
+        raw_update(out, take_all_columns(_index_columns(left_arrays), left_idx))
         return with_late(out)
 
     def _try_cython_left_join(
@@ -1508,8 +1448,10 @@ class PhysicalHashJoin(PhysicalPlan):
 
         out: ArrayDict = {}
         raw_update(out, take_all_columns(left_cols, left_idx))
+        left_index = take_all_columns(_index_columns(left_arrays), left_idx)
         if not any_missing:
             raw_update(out, take_all_columns(right_gather, right_idx))
+            raw_update(out, left_index)
             return with_late(out)
         missing = right_idx < 0
         safe_idx = np.where(missing, 0, right_idx)
@@ -1525,17 +1467,20 @@ class PhysicalHashJoin(PhysicalPlan):
             return name, vals
 
         out.update(map(gather, right_gather.items()))
+        raw_update(out, left_index)
         return with_late(out)
 
     def _execute_pandas_merge(
         self,
         left_arrays: ArrayDict,
         right_arrays: ArrayDict,
+        keep_left_index: bool = False,
     ) -> ArrayDict:
         """Equi-join through ``pd.merge`` - the eager semantics, fastest path.
 
         Index columns are dropped (the merged row order is itself the eager
-        order; the default RangeIndex regenerates at output). Arrow-backed
+        order; the default RangeIndex regenerates at output), but the left's
+        with ``keep_left_index`` (an inner or left join). Arrow-backed
         columns ride through as ArrowExtensionArray so string keys/payload
         stay columnar.
         """
@@ -1549,10 +1494,10 @@ class PhysicalHashJoin(PhysicalPlan):
         if fast is not None:
             return self._reorder_columns(fast)
 
-        def to_frame(arrays: ArrayDict) -> DataFrame:
+        def to_frame(arrays: ArrayDict, keep_index: bool = False) -> DataFrame:
             cols: dict[str, np.ndarray | ExtensionArray] = {}
             for name, arr in arrays.items():
-                if is_index_col(name):
+                if is_index_col(name) and not keep_index:
                     continue
                 if _is_arrow(arr):
                     ca = (
@@ -1579,7 +1524,7 @@ class PhysicalHashJoin(PhysicalPlan):
                     cols[name] = arr
             return DataFrame(cols, copy=False)
 
-        left_df = to_frame(left_arrays)
+        left_df = to_frame(left_arrays, keep_left_index)
         right_df = to_frame(right_arrays)
         if self.on is not None:
             merged = pd.merge(
@@ -1599,88 +1544,17 @@ class PhysicalHashJoin(PhysicalPlan):
                 suffixes=self.suffix,
             )
         out, _, _ = dataframe_to_arrays(merged)
+        if keep_left_index:
+            # (the merged frame's own index was put under the same names)
+            for name in left_arrays:
+                if is_index_col(name):
+                    out[name] = extract_array(merged[name])
         return self._reorder_columns(out)
-
-    def _execute_arrow_join(
-        self,
-        left_data: ArrayDict,
-        right_data: ArrayDict,
-        swapped: bool = False,
-    ) -> ArrayDict:
-        """Execute join using Arrow's native join."""
-
-        # Build Arrow tables. Storage is decided over the data columns, so the
-        # only NumPy columns here are the int64 row-index columns that
-        # preserve_index adds: those cross as selection data, both ways.
-        index_cols = {
-            name
-            for data in (left_data, right_data)
-            for name, arr in data.items()
-            if isinstance(arr, np.ndarray)
-        }
-
-        def _as_table(data: ArrayDict) -> pa.Table:
-            return pa.table(
-                {
-                    name: selection_to_arrow(arr) if name in index_cols else arr
-                    for name, arr in data.items()
-                }
-            )
-
-        left_table = _as_table(left_data)
-        right_table = _as_table(right_data)
-
-        # Determine keys
-        if self.on is not None:
-            keys = list(self.on)
-            left_keys = None
-            right_keys = None
-        else:
-            keys = None
-            left_keys = list(self.left_on) if self.left_on else None
-            right_keys = list(self.right_on) if self.right_on else None
-
-        # When sides are swapped for build/probe optimization, we need to swap
-        # the suffixes too so that the original left side still gets _x suffix
-        # and original right side still gets _y suffix
-        if swapped:
-            left_suffix = self.suffix[1]  # Original right -> now left, use _y
-            right_suffix = self.suffix[0]  # Original left -> now right, use _x
-        else:
-            left_suffix = self.suffix[0]
-            right_suffix = self.suffix[1]
-
-        # Execute join
-        result_table = dispatch_kernel(
-            "hash_join",
-            "arrow",
-            left_table,
-            right_table,
-            keys=keys,
-            left_keys=left_keys,
-            right_keys=right_keys,
-            join_type=self.how,
-            left_suffix=left_suffix,
-            right_suffix=right_suffix,
-        )
-
-        # Convert result table to ArrayDict
-        result: ArrayDict = {}
-        for col_name in result_table.column_names:
-            column = result_table.column(col_name)
-            if col_name in index_cols and not column.null_count:
-                # an outer join's unmatched rows leave a null index, which
-                # stays Arrow for the index rebuild
-                column = selection_to_numpy(column)
-            result[col_name] = column
-
-        return result
 
     def _execute_numpy_join(
         self,
         left_data: ArrayDict,
         right_data: ArrayDict,
-        swapped: bool = False,
     ) -> ArrayDict:
         """Execute join using the indexer-based hash join kernel."""
 
@@ -1702,15 +1576,7 @@ class PhysicalHashJoin(PhysicalPlan):
             left_keys = list(self.left_on) if self.left_on else None
             right_keys = list(self.right_on) if self.right_on else None
 
-        # When sides are swapped for build/probe optimization, we need to swap
-        # the suffixes too so that the original left side still gets _x suffix
-        # and original right side still gets _y suffix
-        if swapped:
-            left_suffix = self.suffix[1]  # Original right -> now left, use _y
-            right_suffix = self.suffix[0]  # Original left -> now right, use _x
-        else:
-            left_suffix = self.suffix[0]
-            right_suffix = self.suffix[1]
+        left_suffix, right_suffix = self.suffix
 
         # Execute join
         result = dispatch_kernel(
