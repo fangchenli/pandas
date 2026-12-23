@@ -3,6 +3,7 @@ group ids (first-appearance order), for every key storage the engine takes."""
 
 from __future__ import annotations
 
+import threading
 import weakref
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +37,8 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Hashable
+
     from pandas.lazy.backends.types import (
         AggSpec,
         ArrayDict,
@@ -598,6 +601,20 @@ def _first_appearance_remap(raw: np.ndarray, space: int) -> tuple[np.ndarray, in
 # Arrow buffers are immutable, so whether a chunk is all one-byte strings is
 # cached by its buffers (the entry holds them, so an address cannot be
 # reused while cached). Repeated queries on one frame skip the offsets scan.
+# (queries collected on several threads at once share these small caches:
+# an eviction must not pop what another thread popped first)
+_CACHES_LOCK = threading.Lock()
+
+
+def _keep(cache: dict[Any, Any], key: Hashable, value: object, size: int) -> None:
+    """Put ``key`` in ``cache``, first dropping its oldest entry when it
+    holds ``size``."""
+    with _CACHES_LOCK:
+        if len(cache) >= size:
+            cache.pop(next(iter(cache)), None)
+        cache[key] = value
+
+
 _BYTE_CODES_CACHE: dict[Any, Any] = {}
 _BYTE_CODES_CACHE_SIZE = 32
 
@@ -622,9 +639,7 @@ def single_byte_string_codes(arr: PyArrowArray) -> np.ndarray | None:
             parts.append(hit[1])
             continue
         part = _chunk_byte_codes(ch, bufs)
-        if len(_BYTE_CODES_CACHE) >= _BYTE_CODES_CACHE_SIZE:
-            _BYTE_CODES_CACHE.pop(next(iter(_BYTE_CODES_CACHE)))
-        _BYTE_CODES_CACHE[key] = (bufs, part)
+        _keep(_BYTE_CODES_CACHE, key, (bufs, part), _BYTE_CODES_CACHE_SIZE)
         if part is None:
             return None
         parts.append(part)
@@ -646,9 +661,9 @@ def present_bytes(codes: np.ndarray) -> np.ndarray:
     present = np.flatnonzero(byte_histogram(np.ascontiguousarray(codes))).astype(
         np.uint8
     )
-    if len(_PRESENT_BYTES) >= _BYTE_CODES_CACHE_SIZE:
-        _PRESENT_BYTES.pop(next(iter(_PRESENT_BYTES)))
-    _PRESENT_BYTES[id(codes)] = (weakref.ref(codes), present)
+    _keep(
+        _PRESENT_BYTES, id(codes), (weakref.ref(codes), present), _BYTE_CODES_CACHE_SIZE
+    )
     return present
 
 
@@ -751,9 +766,9 @@ def _remember_groups(
     relies on it); they are made read-only, so a later -1 makes a new
     array."""
     codes.flags.writeable = False
-    if len(_KNOWN_GROUPS) >= _KNOWN_GROUPS_SIZE:
-        _KNOWN_GROUPS.pop(next(iter(_KNOWN_GROUPS)))
-    _KNOWN_GROUPS[id(codes)] = (weakref.ref(codes), reps, sizes)
+    _keep(
+        _KNOWN_GROUPS, id(codes), (weakref.ref(codes), reps, sizes), _KNOWN_GROUPS_SIZE
+    )
 
 
 def _known_groups(
@@ -1127,6 +1142,14 @@ def _selected_text_key_codes(
     return codes, n_groups, first, rows
 
 
+def dictionary_codes(indices: pa.Array) -> np.ndarray:
+    """A dictionary column's indices as int64 codes, -1 where missing
+    (indices may be unsigned, which cannot hold the -1)."""
+    if pa.types.is_unsigned_integer(indices.type):
+        indices = indices.cast(pa.int64())
+    return selection_to_numpy(indices.fill_null(-1)).astype(np.int64, copy=False)
+
+
 def _dictionary_key_codes(
     arr: PyArrowArray, ordered: bool
 ) -> tuple[np.ndarray, int] | None:
@@ -1141,9 +1164,7 @@ def _dictionary_key_codes(
     dictionary = combined.dictionary
     if dictionary.null_count or pa.types.is_floating(dictionary.type):
         return None
-    raw = selection_to_numpy(combined.indices.fill_null(-1)).astype(
-        np.int64, copy=False
-    )
+    raw = dictionary_codes(combined.indices)
     space = len(dictionary)
     if ordered:
         return _first_appearance_remap(raw, space)
@@ -1233,9 +1254,7 @@ def _first_appearance_key_codes(
     if not chunks:
         return np.empty(0, dtype=np.int64), 0
     # chunk dictionaries extend one memo table: indices are global codes
-    codes = np.concatenate(
-        [selection_to_numpy(c.indices.fill_null(-1)) for c in chunks]
-    ).astype(np.int64, copy=False)
+    codes = np.concatenate([dictionary_codes(c.indices) for c in chunks])
     return codes, len(chunks[-1].dictionary)
 
 

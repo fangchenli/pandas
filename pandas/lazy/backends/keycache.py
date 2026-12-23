@@ -22,6 +22,7 @@ hit the fast path from the second query on.
 from __future__ import annotations
 
 from collections import OrderedDict
+import threading
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -39,20 +40,28 @@ MAX_ENTRIES = 32
 # pa.Table.column() returns a fresh Python wrapper per call around the
 # same immutable C++ buffers, so id() differs across queries while the
 # data is provably identical. A buffer address cannot be recycled while
-# an entry pins its source array, so (length, first-buffer-address) is
-# collision-free for live entries.
-_cache: OrderedDict[tuple[int, int], tuple[object, object]] = OrderedDict()
-_seen: OrderedDict[tuple[int, int], object] = OrderedDict()
+# an entry pins its source array. Every chunk's offset, length and buffer
+# addresses are in the key: two slices of one array share their buffers,
+# and two chunked arrays can share their first chunk.
+_Key = tuple[tuple[int, ...], ...]
+_cache: OrderedDict[_Key, tuple[object, object]] = OrderedDict()
+_seen: OrderedDict[_Key, object] = OrderedDict()
+# (queries collected on several threads at once share the cache)
+_lock = threading.Lock()
 
 
-def _identity_key(arr: PyArrowArray) -> tuple[int, int] | None:
-    first = arr.chunk(0) if isinstance(arr, pa.ChunkedArray) else arr
-    if len(first) == 0:
+def _identity_key(arr: PyArrowArray) -> _Key | None:
+    chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+    if not len(arr):
         return None
-    addr = next((b.address for b in first.buffers() if b is not None), None)
-    if addr is None:
-        return None
-    return (len(arr), addr)
+    return tuple(
+        (
+            chunk.offset,
+            len(chunk),
+            *(0 if b is None else b.address for b in chunk.buffers()),
+        )
+        for chunk in chunks
+    )
 
 
 def maybe_dictionary_encode(arr: PyArrowArray) -> pa.ChunkedArray:
@@ -74,33 +83,36 @@ def maybe_dictionary_encode(arr: PyArrowArray) -> pa.ChunkedArray:
     if key is None:
         return arr
 
-    hit = _cache.get(key)
-    if hit is not None:
-        _cache.move_to_end(key)
-        return hit[1]
-
-    if key not in _seen:
-        # First occurrence: register the candidate, pinning the source
-        # so the buffer address stays valid for the identity check.
-        _seen[key] = arr
-        while len(_seen) > MAX_ENTRIES:
-            _seen.popitem(last=False)
-        return arr
+    with _lock:
+        hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
+            return hit[1]
+        if key not in _seen:
+            # First occurrence: register the candidate, pinning the source
+            # so the buffer addresses stay valid for the identity check.
+            _seen[key] = arr
+            while len(_seen) > MAX_ENTRIES:
+                _seen.popitem(last=False)
+            return arr
 
     # Second occurrence: encode and cache.
     encoded = pc.dictionary_encode(arr)
-    source = _seen.pop(key)
-    _cache[key] = (source, encoded)
-    while len(_cache) > MAX_ENTRIES:
-        _cache.popitem(last=False)
+    with _lock:
+        source = _seen.pop(key, arr)
+        _cache[key] = (source, encoded)
+        while len(_cache) > MAX_ENTRIES:
+            _cache.popitem(last=False)
     return encoded
 
 
 def cache_stats() -> dict[str, int]:
     """Introspection for tests and diagnostics."""
-    return {"encoded": len(_cache), "candidates": len(_seen)}
+    with _lock:
+        return {"encoded": len(_cache), "candidates": len(_seen)}
 
 
 def clear_cache() -> None:
-    _cache.clear()
-    _seen.clear()
+    with _lock:
+        _cache.clear()
+        _seen.clear()

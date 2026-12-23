@@ -16,9 +16,6 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas.lazy.backends.convert import (
-    selection_to_numpy,
-)
 from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.naming import (
     fresh_name,
@@ -29,6 +26,7 @@ from pandas.lazy.physical.groupby_keys import (
     _SMALL_SPACE,
     _SMALL_SPACE_MAX_GROUPS,
     _is_sorted,
+    dictionary_codes,
     groupby_pool,
     known_group_sizes,
     min_max,
@@ -613,15 +611,12 @@ def _arrow_value_codes(arr: PyArrowArray) -> tuple[np.ndarray, int] | None:
             combined.dictionary.type
         ):
             return None
-        codes = selection_to_numpy(combined.indices.fill_null(-1))
-        return codes.astype(np.int64, copy=False), len(combined.dictionary)
+        return dictionary_codes(combined.indices), len(combined.dictionary)
     encoded = pc.dictionary_encode(chunked)
     if not encoded.num_chunks:
         return np.empty(0, dtype=np.int64), 0
     # chunk dictionaries extend one memo table: indices are global codes
-    codes = np.concatenate(
-        [selection_to_numpy(c.indices.fill_null(-1)) for c in encoded.chunks]
-    ).astype(np.int64, copy=False)
+    codes = np.concatenate([dictionary_codes(c.indices) for c in encoded.chunks])
     return codes, len(encoded.chunk(encoded.num_chunks - 1).dictionary)
 
 

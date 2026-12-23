@@ -1063,6 +1063,7 @@ class ArrayEvaluator:
         the result is taken back without conversion.
         """
         import pandas as pd
+        from pandas.api.extensions import ExtensionArray
         from pandas.lazy.ir import (
             Literal as IRLiteral,
         )
@@ -1071,10 +1072,14 @@ class ArrayEvaluator:
         columns = {}
         new_args: list[IRNode] = []
         for i, arg in enumerate(args):
-            if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray)):
+            if isinstance(arg, (np.ndarray, pa.Array, pa.ChunkedArray, ExtensionArray)):
                 name = f"__eager_arg_{i}__"
                 dtype = self._node_dtype(node.args[i]) if i < len(node.args) else None
-                wrapped: Any = array_to_pandas(arg, dtype)
+                wrapped: Any = (
+                    arg
+                    if isinstance(arg, ExtensionArray)  # (a window's result)
+                    else array_to_pandas(arg, dtype)
+                )
                 if isinstance(wrapped, np.ndarray) and wrapped.dtype == object:
                     # stays an object column (a frame would infer ``str``)
                     wrapped = pd.Series(wrapped, dtype=object, copy=False)

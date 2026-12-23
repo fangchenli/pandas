@@ -1641,6 +1641,9 @@ def _column_index(names: tuple[Hashable, ...]) -> pd.Index:
     from pandas._config import using_string_dtype
     from pandas.core.indexes.base import maybe_sequence_to_range
 
+    if not all(type(name) is str for name in names):
+        # (1, 1.0 and True are one key of a dict, not one Index)
+        return pd.Index(maybe_sequence_to_range(list(names)))
     key = (names, using_string_dtype())
     found = _COLUMN_INDEXES.get(key)
     if found is None:

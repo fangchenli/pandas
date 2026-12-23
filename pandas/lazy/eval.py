@@ -17,6 +17,8 @@ from typing import Literal as TypingLiteral
 
 import numpy as np
 
+from pandas.core.dtypes.generic import ABCExtensionArray
+
 from pandas.lazy.backends import domain
 from pandas.lazy.backends.grouped import (
     ELEMENT_INTERPOLATIONS,
@@ -280,7 +282,7 @@ class Evaluator:
             return self.evaluate(node.arg)
 
         elif isinstance(node, Call):
-            return self._evaluate_call(node)
+            return self._column_of(self._evaluate_call(node))
 
         elif isinstance(node, Cast):
             result = self.evaluate(node.arg)
@@ -289,10 +291,21 @@ class Evaluator:
                 from pandas import Series
 
                 result = Series(result, index=self._df.index)
-            return result.astype(node.target_dtype)
+            return self._column_of(result.astype(node.target_dtype))
 
         else:
             raise NotImplementedError(f"Unknown IR node type: {type(node)}")
+
+    def _column_of(self, result: object) -> object:
+        """A column result as a Series on the frame's index: windows and
+        casts give arrays, and an outer function (``.over()`` or not) calls
+        Series methods on what it reads."""
+        if isinstance(result, (np.ndarray, ABCExtensionArray)):
+            if result.ndim == 1 and len(result) == len(self._df):
+                from pandas import Series
+
+                return Series(result, index=self._df.index, copy=False)
+        return result
 
     def _evaluate_call(self, node: Call) -> Any:
         """Evaluate a Call node."""
