@@ -326,9 +326,7 @@ def _coded_mask(
     """Selection mask of a test on a dictionary-coded string column (one
     byte per row); None when ``part`` is not such a test."""
 
-    got = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)._coded_test(
-        part
-    )
+    got = ArrayEvaluator(arrays, schema=schema)._coded_test(part)
     if got is None:
         return None
     return selection(got[1], got[0])
@@ -418,9 +416,7 @@ def _coded_rows(
     column = column_codes(arrays.get(name), peek=True)
     if column is None:
         return None
-    got = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)._coded_test(
-        part
-    )
+    got = ArrayEvaluator(arrays, schema=schema)._coded_test(part)
     if got is None:
         return None
     table = selection_table(got[1], got[0])
@@ -449,9 +445,7 @@ def _opening_range_rows(
     with_code = next((i for i in order[1:] if costs[i] == 0 and coded(parts[i])), None)
     table = code_column = None
     if with_code is not None:
-        got = ArrayEvaluator(
-            arrays, preferred_backend="auto", schema=schema
-        )._coded_test(parts[with_code])
+        got = ArrayEvaluator(arrays, schema=schema)._coded_test(parts[with_code])
         if got is not None:
             table = selection_table(got[1], got[0])
             code_column = got[0].codes
@@ -475,7 +469,7 @@ def _cheap_tests_together(
     (``ArrayEvaluator._chunked_predicate``); the rest then reads the rows
     they keep (``rows`` when those are few). ``(None, None, order)`` when
     fewer than two such tests apply."""
-    evaluator = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
+    evaluator = ArrayEvaluator(arrays, schema=schema)
     together = [
         i
         for i in order
@@ -507,7 +501,7 @@ def _conjunct_mask(
     if m is None:
         m = _coded_mask(arrays, part, schema)
     if m is None:
-        value = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
+        value = ArrayEvaluator(arrays, schema=schema)
         m = selection_mask(value.evaluate(part), n)
     return m
 
@@ -525,7 +519,7 @@ def _conjunct_rows(
         cols: set[str] = set()
         collect_columns(part, cols)
         sub = _gather_columns({c: arrays[c] for c in cols if c in arrays}, idx)
-        value = ArrayEvaluator(sub, preferred_backend="auto", schema=schema)
+        value = ArrayEvaluator(sub, schema=schema)
         keep = selection_mask(value.evaluate(part), len(idx))
     return idx[keep]
 
@@ -779,7 +773,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
             return None
         if any(op.op_type != "project" or not op.exprs for op in self.operations):
             return None
-        return tuple((op.exprs or (), "auto") for op in self.operations)
+        return tuple(op.exprs or () for op in self.operations)
 
     @property
     def supports_streaming(self) -> bool:
@@ -836,9 +830,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
                     input_arrays, ir, schema, initial=mask, rows_ok=op is filters[-1]
                 )
                 if new_mask is None:
-                    evaluator = ArrayEvaluator(
-                        input_arrays, preferred_backend="auto", schema=schema
-                    )
+                    evaluator = ArrayEvaluator(input_arrays, schema=schema)
                     new_mask = selection_mask(
                         evaluator.evaluate(ir), _row_count(input_arrays)
                     )
@@ -1018,7 +1010,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 new_mask = np.zeros(n_rows, dtype=bool)
                 new_mask[rows] = True
         if new_mask is None:
-            evaluator = ArrayEvaluator(arrays, preferred_backend="auto", schema=schema)
+            evaluator = ArrayEvaluator(arrays, schema=schema)
             # The mask is selection data (nulls -> False)
             new_mask = selection_mask(
                 evaluator.evaluate(op.filter_ir), _row_count(arrays)
@@ -1065,9 +1057,7 @@ class PhysicalFusedPipeline(PhysicalPlan):
             current_arrays = self._apply_mask(current_arrays, current_mask)
             current_mask = None  # Mask is now applied
 
-        evaluator = ArrayEvaluator(
-            current_arrays, preferred_backend="auto", schema=schema
-        )
+        evaluator = ArrayEvaluator(current_arrays, schema=schema)
         # Keep index columns
         result: ArrayDict = {
             name: arr for name, arr in current_arrays.items() if is_index_col(name)

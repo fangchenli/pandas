@@ -959,7 +959,7 @@ class TestJoinChains:
 
 class TestProjectionPlan:
     def _levels(self, *projections):
-        return tuple((tuple(exprs), "auto") for exprs in projections)
+        return tuple(tuple(exprs) for exprs in projections)
 
     def test_splits_passed_through_and_computed(self):
         from pandas.lazy.engine.morsel.project import plan_projection

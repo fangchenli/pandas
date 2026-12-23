@@ -15,7 +15,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
-    Literal,
     TypeAlias,
 )
 
@@ -86,7 +85,7 @@ def get_ordered_columns(batches: list[ArrayDict]) -> list[str]:
 
 # The projections stacked above a node, innermost first: each level is its
 # expressions and the backend that evaluates them.
-ProjectionLevels: TypeAlias = "tuple[tuple[tuple[Expr, ...], str], ...]"
+ProjectionLevels: TypeAlias = "tuple[tuple[Expr, ...], ...]"
 
 
 @dataclass
@@ -117,7 +116,7 @@ class PhysicalPlan(ABC):
 
     def projection_levels(self) -> ProjectionLevels | None:
         """The projections this node applies, innermost first, as
-        ``((exprs, backend), ...)``; None when it is not a plain projection
+        ``(exprs, ...)``; None when it is not a plain projection
         (or a fused run of projections)."""
         return None
 
@@ -258,9 +257,6 @@ class ExecutionContext:
     and configuration.
     """
 
-    # Preferred backend for operations that support multiple
-    preferred_backend: Literal["auto", "arrow", "numpy"] = "auto"
-
     # Whether to use strict mode (fail on fallbacks)
     strict: bool = False
 
@@ -327,14 +323,13 @@ class ExecutionContext:
         """
         Create an independent context for executing a subplan concurrently.
 
-        Configuration (backend preference, strict mode, parallelism,
+        Configuration (strict mode, parallelism,
         streaming, thresholds, spill settings) is carried over; mutable
         per-execution state (CSE cache, index metadata, user_set_index)
         starts fresh so concurrent subplans cannot race on it. Callers
         decide which subplan's index metadata to propagate back.
         """
         return ExecutionContext(
-            preferred_backend=self.preferred_backend,
             strict=self.strict,
             preserve_index=self.preserve_index,
             order_relaxed=self.order_relaxed,
@@ -412,10 +407,7 @@ class PhysicalMaterialize(PhysicalPlan):
     3. **Operator fusion boundaries**: Fusion can safely combine operators
        within a pipeline but knows not to cross Materialize nodes.
 
-    4. **Backend conversion points**: Backend switches can be pinned to
-       materialization points for efficiency.
-
-    5. **Explain/debug clarity**: Query plans clearly show where data
+    4. **Explain/debug clarity**: Query plans clearly show where data
        is fully buffered.
 
     When Materialize is Inserted
@@ -529,7 +521,7 @@ def same_levels(a: ProjectionLevels | None, b: ProjectionLevels | None) -> bool:
         a is not None
         and b is not None
         and len(a) == len(b)
-        and all(x[0] is y[0] for x, y in zip(a, b, strict=True))
+        and all(x is y for x, y in zip(a, b, strict=True))
     )
 
 

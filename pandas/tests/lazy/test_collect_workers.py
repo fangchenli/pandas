@@ -64,7 +64,6 @@ def test_same_as_here(workers, ldf):
 @pytest.mark.parametrize(
     "option",
     [
-        {"engine": "numpy"},
         {"streaming": True},
         {"preserve_index": True},
         {"spill_config": SpillConfig(enabled=True)},

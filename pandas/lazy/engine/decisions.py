@@ -1,31 +1,17 @@
 """
-The physical decision layer (M2, lazy_dev/docs/ENGINE_DESIGN.md).
+The decision pass over a compiled PipelineGraph (lazy_dev/docs/ENGINE_DESIGN.md).
 
-One pass over the compiled PipelineGraph that owns backend, conversion,
-and algorithm choices — replacing decisions scattered across the logical
-optimizer, runtime thresholds, and per-operator checks (P3: one decision
-layer). M2 lands this incrementally: each decision migrates here with
-its runtime logic kept as fallback, gated on the suite and benchmark
-baselines staying green.
+It decides one thing: which joins may run on acero's parallel hash join,
+because nothing after them can observe their row order
+(``_plan_acero_joins``; ``collect(order="relaxed")`` widens that to joins
+feeding the result). The rest is annotation for
+``explain(physical=True)``: each pipeline's per-column storage (NumPy or
+Arrow) and what its sink will do (a group-by's key and value storage, a
+join's expected build side, a sort's input storage).
 
-Decisions migrated so far:
-- **Groupby backend** (the June routing-bug site): planned from the
-  input schema's per-column storage backends using the same
-  relevant-columns rule the runtime fix established — Arrow if any
-  group key or aggregation value column is Arrow-backed.
-- **Filter backend** (schema-decidable case): when every data column is
-  Arrow-backed by schema, the Arrow filter path is planned; mixed
-  backends remain a runtime threshold decision, where the actual row
-  count is strictly better information ("runtime adapts within planned
-  bounds").
-- **Join build side**: surfaced from the node's existing plan-time row
-  estimates (`left/right_rows_estimate`); the runtime re-check against
-  actual materialized sizes stays authoritative.
-
-The pass also annotates every pipeline with its per-column backends and
-explicit conversion points, surfaced in ``explain(physical=True)`` so a
-plan's data movement is visible before it runs (P2: conversions are
-plan operations, never side effects).
+No backend is chosen here, nor anywhere else: storage decides, so each
+kernel runs on the column as the data stores it and no column is converted
+to reach one (lazy_dev/docs/STORAGE_DECIDES.md).
 """
 
 from __future__ import annotations

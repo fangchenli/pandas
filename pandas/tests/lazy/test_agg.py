@@ -746,7 +746,7 @@ class TestGroupByNaNSemantics:
             df.lazy()
             .group_by("a", "b")
             .agg(getattr(col("v"), agg)().alias("r"))
-            .collect(use_physical_planner=True, engine="numpy")
+            .collect(use_physical_planner=True)
             .sort_values(["a", "b"])["r"]
             .to_numpy()
         )
@@ -758,8 +758,7 @@ class TestGroupBySumAllNaN:
     """Sum of an all-NaN group is 0 (pandas min_count=0), not NaN, on the
     arrow/acero physical path (regression)."""
 
-    @pytest.mark.parametrize("engine", ["auto", "numpy", "arrow"])
-    def test_sum_all_nan_group_is_zero(self, engine):
+    def test_sum_all_nan_group_is_zero(self):
         df = pd.DataFrame(
             {"g": [1, 1, 2, 2, 3], "v": [10.0, np.nan, np.nan, np.nan, 5.0]}
         )
@@ -767,7 +766,7 @@ class TestGroupBySumAllNaN:
             df.lazy()
             .group_by("g")
             .agg(col("v").sum().alias("r"))
-            .collect(use_physical_planner=True, engine=engine)
+            .collect(use_physical_planner=True)
             .sort_values("g")["r"]
         )
         tm.assert_numpy_array_equal(

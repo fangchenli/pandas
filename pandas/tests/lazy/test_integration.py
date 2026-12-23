@@ -425,36 +425,22 @@ class TestBackendSelection:
         """NumPy-backed data should use NumPy kernels."""
         lf = simple_df.lazy().with_columns((col("a") + col("b")).alias("sum"))
 
-        planner = PhysicalPlanner(preferred_backend="auto")
+        planner = PhysicalPlanner()
         # Disable fusion to test individual operator type
         physical = planner.plan(lf._plan, enable_fusion=False)
 
         assert isinstance(physical, PhysicalProject)
-        # Backend selection is "auto" which should work with NumPy data
+        # (storage decides the kernels; the planner picks no backend)
 
     def test_arrow_data_uses_arrow(self, arrow_df):
         """Arrow-backed data should use Arrow kernels."""
         lf = arrow_df.lazy().with_columns((col("a") + col("b")).alias("sum"))
 
-        planner = PhysicalPlanner(preferred_backend="auto")
+        planner = PhysicalPlanner()
         # Disable fusion to test individual operator type
         physical = planner.plan(lf._plan, enable_fusion=False)
 
         assert isinstance(physical, PhysicalProject)
-
-    def test_arrow_preferred_backend(self, simple_df):
-        """Preferred backend should be respected."""
-        lf = simple_df.lazy()
-
-        planner_arrow = PhysicalPlanner(preferred_backend="arrow")
-        planner_numpy = PhysicalPlanner(preferred_backend="numpy")
-
-        physical_arrow = planner_arrow.plan(lf._plan)
-        physical_numpy = planner_numpy.plan(lf._plan)
-
-        # Both should work, just with different backend preferences
-        assert isinstance(physical_arrow, PhysicalProject)
-        assert isinstance(physical_numpy, PhysicalProject)
 
 
 # =============================================================================

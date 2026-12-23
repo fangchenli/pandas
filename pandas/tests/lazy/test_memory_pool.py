@@ -155,9 +155,7 @@ class TestPoolingIntegration:
         )
 
         arrays = {"a": np.array([1.0, 2.0, 3.0] * 10000)}
-        evaluator = ArrayEvaluator(
-            arrays, preferred_backend="numpy", pooling_strategy=PoolingStrategy.SCRATCH
-        )
+        evaluator = ArrayEvaluator(arrays, pooling_strategy=PoolingStrategy.SCRATCH)
 
         # Evaluate a + 10
         node = Call("add", args=(FieldRef("a"), Literal(10)))
@@ -177,9 +175,7 @@ class TestPoolingIntegration:
         )
 
         arrays = {"a": np.array([1.0, 2.0, 3.0] * 10000)}
-        evaluator = ArrayEvaluator(
-            arrays, preferred_backend="numpy", pooling_strategy=PoolingStrategy.NONE
-        )
+        evaluator = ArrayEvaluator(arrays, pooling_strategy=PoolingStrategy.NONE)
 
         node = Call("add", args=(FieldRef("a"), Literal(10)))
         result = evaluator.evaluate(node)

@@ -62,21 +62,17 @@ class ProjectionPlan:
     passthrough: dict[str, str]
     # the input columns the computed outputs read
     inputs: list[str]
-    # per level: (expressions to evaluate as (name, ir), backend, the
-    # level's input schema)
-    steps: list[tuple[list[Any], str, Any]]
+    # per level: (expressions to evaluate as (name, ir), the level's input
+    # schema)
+    steps: list[tuple[list[Any], Any]]
     computed: list[str]
 
     def evaluate(self, local: ArrayDict, n: int) -> ArrayDict:
         """The computed outputs for ``n`` rows whose input columns are
         ``local``."""
 
-        for exprs, backend, schema in self.steps:
-            evaluator = ArrayEvaluator(
-                local,
-                preferred_backend=backend,  # type: ignore[arg-type]
-                schema=schema,
-            )
+        for exprs, schema in self.steps:
+            evaluator = ArrayEvaluator(local, schema=schema)
             out: ArrayDict = {}
             out_schema = None
             for name, expr in exprs:
@@ -101,7 +97,7 @@ def plan_projection(
     when nothing is computed or an expression is not row-wise."""
 
     maps = []
-    for exprs, _ in levels:
+    for exprs in levels:
         by_name = {extract_output_name(e): e for e in exprs}
         if len(by_name) != len(exprs):
             return None
@@ -132,7 +128,7 @@ def plan_projection(
         return None
 
     schemas = [schema]
-    for exprs, _ in levels[:-1]:
+    for exprs in levels[:-1]:
         nxt = None if schemas[-1] is None else projected_schema(exprs, schemas[-1])
         schemas.append(nxt)
 
@@ -145,7 +141,7 @@ def plan_projection(
             if not is_row_wise(e._ir):
                 return None
             refs |= get_referenced_columns(e)
-        steps.append((named, levels[k][1], schemas[k]))
+        steps.append((named, schemas[k]))
         need = sorted(refs)
         if k and not refs <= set(maps[k - 1]):
             return None

@@ -136,7 +136,7 @@ def profile_physical_planner_detailed():
     profiler = cProfile.Profile()
     profiler.enable()
     for _ in range(100):
-        planner = PhysicalPlanner(preferred_backend="auto")
+        planner = PhysicalPlanner()
         plan = planner.plan(optimized)
     profiler.disable()
 
@@ -148,13 +148,13 @@ def profile_physical_planner_detailed():
     # Profile just the execution phase
     print("\n--- Physical Plan Execution (10 iterations) ---")
 
-    planner = PhysicalPlanner(preferred_backend="auto")
+    planner = PhysicalPlanner()
     plan = planner.plan(optimized)
 
     profiler = cProfile.Profile()
     profiler.enable()
     for _ in range(10):
-        execute_physical_plan(plan, preferred_backend="auto", strict=False)
+        execute_physical_plan(plan, strict=False)
     profiler.disable()
 
     s = StringIO()
@@ -271,7 +271,7 @@ def profile_array_eval():
     profiler = cProfile.Profile()
     profiler.enable()
     for _ in range(100):
-        evaluator = ArrayEvaluator(arrays, preferred_backend="auto")
+        evaluator = ArrayEvaluator(arrays)
         evaluator.evaluate(expr)
     profiler.disable()
 

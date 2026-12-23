@@ -491,23 +491,6 @@ class TestArrayEvaluator:
         result = evaluator.evaluate(node)
         assert result.equals(pa.array(["hello", "world"]))
 
-    def test_preferred_backend_does_not_move_storage(self):
-        """Storage decides: a backend preference never converts an input."""
-        from pandas.lazy.backends.array_eval import ArrayEvaluator
-        from pandas.lazy.ir import (
-            Call,
-            FieldRef,
-            Literal,
-        )
-
-        # NumPy array with arrow preference
-        arrays = {"a": np.array([1, 2, 3])}
-        evaluator = ArrayEvaluator(arrays, preferred_backend="arrow")
-
-        node = Call("add", args=(FieldRef("a"), Literal(1)))
-        result = evaluator.evaluate(node)
-        tm.assert_numpy_array_equal(result, np.array([2, 3, 4]))
-
     def test_evaluate_alias(self):
         """Test evaluating an Alias node."""
         from pandas.lazy.backends.array_eval import ArrayEvaluator

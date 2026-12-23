@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Any,
-    Literal,
     TypeGuard,
 )
 
@@ -130,10 +129,12 @@ class PhysicalPlanner:
     """
     Converts optimized logical plans to physical plans.
 
-    The planner makes execution decisions based on:
-    - Data characteristics
-    - Operation requirements
-    - User preferences
+    The planner picks each operator's algorithm (fused pipelines, joins
+    by side and key, group-bys by key kind, top-k, footer and partial
+    aggregates) from the plan and the statistics it knows. It does not pick
+    a backend: storage decides, so each kernel runs on the column as the
+    data stores it (NumPy or Arrow) and no column is converted to reach one
+    (lazy_dev/docs/STORAGE_DECIDES.md).
 
     Pipeline Boundaries
     -------------------
@@ -144,15 +145,12 @@ class PhysicalPlanner:
     - Clear debugging and explain output
     - Centralized spill management
     - Correct fusion boundaries
-    - Backend conversion points
     """
 
     def __init__(
         self,
-        preferred_backend: Literal["auto", "arrow", "numpy"] = "auto",
         keys_as_columns: frozenset[int] = frozenset(),
     ) -> None:
-        self.preferred_backend = preferred_backend
         # ids of the logical Aggregate nodes whose keys stay columns when the
         # index is preserved (pandas/lazy/index_keys.py)
         self.keys_as_columns = keys_as_columns
@@ -658,7 +656,6 @@ class PhysicalPlanner:
                 input=scan,
                 predicate=node.predicate,
                 schema=node.resolve_schema(),
-                backend=self._choose_backend_for_exprs((node.predicate,)),
             )
 
         return scan
@@ -669,7 +666,6 @@ class PhysicalPlanner:
             input=self._plan_recursive(node.input),
             exprs=node.exprs,
             schema=node.resolve_schema(),
-            backend=self._choose_backend_for_exprs(node.exprs),
         )
 
     def _plan_filter(self, node: Filter) -> PhysicalFilter:
@@ -678,7 +674,6 @@ class PhysicalPlanner:
             input=self._plan_recursive(node.input),
             predicate=node.predicate,
             schema=node.resolve_schema(),
-            backend=self._choose_backend_for_exprs((node.predicate,)),
         )
 
     def _plan_aggregate(
@@ -970,18 +965,6 @@ class PhysicalPlanner:
             schema=plan.output_schema,
         )
 
-    def _choose_backend_for_exprs(
-        self, exprs: tuple[Expr, ...]
-    ) -> Literal["auto", "arrow", "numpy"]:
-        """
-        Choose the best backend for a set of expressions.
-
-        For now, returns "auto". Future versions could analyze
-        expressions and choose based on operation requirements.
-        """
-        # TODO: Implement backend selection based on expression analysis
-        return self.preferred_backend
-
 
 def _has_limit(plan: PhysicalPlan) -> bool:
     if isinstance(plan, PhysicalFusedPipeline):
@@ -1002,7 +985,6 @@ def _keep_every_row(operations: list[FusedOperation]) -> bool:
 def execute_physical_plan(
     plan: PhysicalPlan,
     *,
-    preferred_backend: Literal["auto", "arrow", "numpy"] = "auto",
     strict: bool = False,
     preserve_index: bool = False,
     order_relaxed: bool = False,
@@ -1015,8 +997,6 @@ def execute_physical_plan(
     ----------
     plan : PhysicalPlan
         The physical plan to execute.
-    preferred_backend : {"auto", "arrow", "numpy"}
-        Preferred execution backend.
     strict : bool
         If True, fail on backend fallbacks.
     preserve_index : bool, default False
@@ -1035,7 +1015,6 @@ def execute_physical_plan(
     """
 
     context = ExecutionContext(
-        preferred_backend=preferred_backend,
         strict=strict,
         preserve_index=preserve_index,
         order_relaxed=order_relaxed,

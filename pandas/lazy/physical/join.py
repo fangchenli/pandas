@@ -2242,7 +2242,7 @@ class PhysicalJoinChain(PhysicalPlan):
             return
         n = comp.n_rows()
         sub = comp.gather(names)
-        evaluator = ArrayEvaluator(sub, preferred_backend="auto", schema=self.schema)
+        evaluator = ArrayEvaluator(sub, schema=self.schema)
         mask = selection_to_numpy(evaluator.evaluate(self.prefilter._ir))
         if len(mask) != n:
             return
