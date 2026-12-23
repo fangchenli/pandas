@@ -50,6 +50,7 @@ from pandas.lazy.capture.labels import (
     index_of,
     select,
     side_by_side,
+    table,
 )
 from pandas.lazy.capture.numbered import (
     can_be_numbered,
@@ -383,7 +384,7 @@ class Rows:
     def attach(self, name: str, values: Series) -> Expr:
         """Add a column of values, given in the order of the rows."""
         stored = self._free_name(name)
-        column = values.to_frame(stored).set_axis(RangeIndex(len(values)), axis=0)
+        column = table([values], [stored], RangeIndex(len(values)))
         column = numbered(column)
         shared = self._one_plan
         self.plain = Beside.of(self.plain, column)
@@ -655,8 +656,8 @@ class Rows:
 
     def _put_together(self, columns: dict[Hashable, Expr]) -> DataFrame | None:
         """``collect`` without a query, if every column was computed before."""
-        found = {}
-        for i, expr in enumerate(columns.values()):
+        found = []
+        for expr in columns.values():
             node = expr._ir
             column = (
                 stored_column(self.plain._plan, node.name)
@@ -665,17 +666,13 @@ class Rows:
             )
             if column is None:
                 return None
-            found[i] = column
+            found.append(column)
         if not found:
             return None
-        out = DataFrame(found, copy=False)
-        assert self._index is None or len(self._index) == len(out)
         if self._index is None:
-            self._index = out.index
-        self._count = len(out)
-        out.index = self._index
-        out.columns = index_of(columns)
-        return with_categories(out)
+            self._index = found[0].index
+        self._count = len(self._index)
+        return with_categories(table(found, columns, self._index))
 
     def labels(self) -> Index:
         """The index alone."""

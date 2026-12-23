@@ -44,6 +44,7 @@ from pandas.lazy.capture.base import (
     wrap,
 )
 from pandas.lazy.capture.indexing import Indexer
+from pandas.lazy.capture.labels import table
 from pandas.lazy.capture.numbered import (
     holds_numbers,
     real_dtype,
@@ -71,7 +72,7 @@ from pandas.lazy.capture.values import (
     MAX_MAPPED,
     check_number,
     check_sort_kind,
-    check_stored,
+    check_type,
     count_dtype,
     count_rows,
     dtype_of,
@@ -155,7 +156,7 @@ class CaptureSeries(Proxy):
             rows, self._made_of = self._made_of, None
             values = self._eager
             with contextlib.suppress(Unsupported):
-                check_stored(values.to_frame("value"))
+                check_type(values.dtype)
                 self._expr = rows.attach("value", values)
                 self._rows = rows
         return self._held
@@ -198,8 +199,8 @@ class CaptureSeries(Proxy):
                 raise Unsupported("attrs or flags")
             if type(series) is not Series:
                 raise Unsupported("a subclass of Series")
-            df = series.to_frame("value")
-            check_stored(df)
+            check_type(series.dtype)
+            df = table([series], ["value"], series.index)
             self._rows, columns = Rows.of_frame(df)
             self._own_rows = True
             self._expr = columns["value"]
@@ -311,7 +312,7 @@ class CaptureSeries(Proxy):
         values = other.to_pandas()
         if not values.index.equals(rows.labels()):
             raise Unsupported("a Series with other labels")
-        check_stored(values.to_frame("value"))
+        check_type(values.dtype)
         added = rows.attach("beside", values)
         return self, CaptureSeries(self._session, other.name, rows, added)
 

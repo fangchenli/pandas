@@ -12,7 +12,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pandas import Index
+from pandas import (
+    DataFrame,
+    Index,
+)
 from pandas.core.internals.managers import BlockManager
 
 if TYPE_CHECKING:
@@ -24,7 +27,7 @@ if TYPE_CHECKING:
 
     from pandas._typing import DtypeObj
 
-    from pandas import DataFrame
+    from pandas import Series
 
 
 @functools.lru_cache(maxsize=1024)
@@ -67,6 +70,21 @@ def select(
 def types_of(df: DataFrame) -> list[DtypeObj]:
     """``list(df.dtypes)``, which makes a Series of them."""
     return [values.dtype for values in df._iter_column_arrays()]
+
+
+def table(
+    columns: Sequence[Series], labels: Iterable[Hashable], index: Index
+) -> DataFrame:
+    """A DataFrame of ``columns``, which all have as many values as ``index``."""
+    names = index_of(labels)
+    blocks = []
+    for at, column in enumerate(columns):
+        assert len(column) == len(index)
+        (block,) = column._mgr.to_2d_mgr(names).blocks
+        block.mgr_locs = block.mgr_locs.add(at)
+        blocks.append(block)
+    manager = BlockManager(tuple(blocks), [names, index], verify_integrity=False)
+    return DataFrame._from_mgr(manager, axes=manager.axes)
 
 
 def side_by_side(frames: Sequence[DataFrame]) -> DataFrame:
