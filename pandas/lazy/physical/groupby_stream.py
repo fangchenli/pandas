@@ -817,6 +817,8 @@ def execute_streamed(
         return dataclasses.replace(
             node, input=PrecomputedInput(arrays=whole, schema=schema)
         )._execute(context)
+    if plan.first_row is None and group_cols:
+        node.order_dropped.seen = True
     state = _Streamed(node, plan, context)
     offset = 0
     for batch in _chain(first, source):

@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 from pandas.lazy import engine_entry
 from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.naming import extract_output_name
 
 # gates and entry points of ``parallel`` are read through the module, so
 # that a test patching them there is seen here
@@ -128,28 +129,55 @@ def _streamed_aggregate(
     if not (isinstance(sink, NodeSink) and sink.n_slots == 1):
         return None
     node = sink.node
-    if isinstance(node, PhysicalHashAggregate) and takes_batches(node):
-        return node
     if isinstance(node, PhysicalSort) and sink.stream_out:
         return node
-    if isinstance(node, PhysicalDistinct):
-        scan = pipeline.source_node
-        if scan is None:
-            return node
-        budget = ctx.memory_budget
-        if (
-            isinstance(scan, PhysicalParquetScan)
-            and budget is not None
-            and budget.choice(scan, "distinct_streams", lambda: scan.decoded_size())
-            > budget.share(_DISTINCT_STREAM_SHARE)
-        ):
-            return node
+    if not (
+        (isinstance(node, PhysicalHashAggregate) and takes_batches(node))
+        or isinstance(node, PhysicalDistinct)
+    ):
+        return None
+    scan = pipeline.source_node
+    if scan is None:
+        # a join chain's batches
+        return node
+    budget = ctx.memory_budget
+    if budget is None or not isinstance(scan, PhysicalParquetScan):
+        return node if isinstance(node, PhysicalHashAggregate) else None
+    if budget.choice(scan, "scan_size", lambda: scan.decoded_size()) > budget.share(
+        _STREAM_SHARE
+    ):
+        return node
+    if isinstance(node, PhysicalHashAggregate) and budget.choice(
+        node, "few_groups", lambda: _few_groups(scan, node)
+    ):
+        return node
     return None
 
 
-# A distinct takes the batches of a Parquet scan that decodes to more than
-# this share of the budget.
-_DISTINCT_STREAM_SHARE = 0.25
+def _few_groups(scan: PhysicalParquetScan, node: PhysicalHashAggregate) -> bool:
+    """Whether a group-by over a scan has few groups, by those in the
+    file's first row group: then each batch shrinks to a small partial
+    table, and reading and grouping batch by batch, on all cores at once,
+    is faster than reading whole (TPC-H q1: 4 groups, 2.6 s against 4.7).
+    With many groups the batches barely shrink, and the in-memory group-by
+    over the whole input is faster (ClickBench q33: 1.2 s against 2.6).
+    A group-by without keys always has few."""
+    keys = [extract_output_name(e) for e in node.group_by]
+    if not keys:
+        return True
+    share = scan.group_share(keys, _GROUP_SAMPLE_ROWS)
+    if share is None:
+        # keys computed on the way: no sample to go by
+        return False
+    return share <= _FEW_GROUPS
+
+
+# A group-by or distinct takes the batches of a Parquet scan that decodes
+# to more than this share of the budget; a group-by also when its groups
+# are few (``_few_groups``): at most this share of a sample's rows.
+_STREAM_SHARE = 0.25
+_FEW_GROUPS = 0.01
+_GROUP_SAMPLE_ROWS = 1 << 18
 
 
 def _streams_into_chain(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
@@ -993,10 +1021,14 @@ def _keep_orders(plan: PhysicalPlan) -> None:
         if id(node) in seen:
             continue
         seen.add(id(node))
-        if isinstance(node, (PhysicalSort, PhysicalTopK)) and node.check_ties:
+        if isinstance(node, (PhysicalSort, PhysicalTopK)):
             node.check_ties = False
-        elif isinstance(node, (PhysicalJoinChain, PhysicalHashAggregate)):
+            node.tie_aggregates = ()
+        elif isinstance(node, PhysicalJoinChain):
             node.order_free = False
+        elif isinstance(node, PhysicalHashAggregate):
+            node.order_free = False
+            node.order_dropped.seen = False
         stack.extend(node.children())
 
 

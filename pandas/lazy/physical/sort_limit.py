@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import ArrayLike, PyArrowArray
     from pandas.lazy.expr import Expr
+    from pandas.lazy.physical.groupby import PhysicalHashAggregate
     from pandas.lazy.types import Schema
 
 
@@ -508,13 +509,19 @@ class PhysicalSort(PhysicalPlan):
     # Set by the decision layer when the order of the input was not kept
     # (engine/decisions.py): raise ``TiesSeen`` if two rows tie
     check_ties: bool = False
+    # Group-bys below that may drop their group order (set by the decision
+    # layer): ties are checked as with ``check_ties`` if one did
+    # (``PhysicalHashAggregate.order_dropped``).
+    tie_aggregates: tuple[PhysicalHashAggregate, ...] = dataclasses.field(
+        default=(), compare=False
+    )
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         if isinstance(self.input, StreamedBatches):
             out = concat_batches(list(self.execute_batches(context)), self.schema)
         else:
             out = self._execute(context)
-        if self.check_ties and _keys_tie(out, self.by, self.schema):
+        if _checks_ties(self) and _keys_tie(out, self.by, self.schema):
             raise TiesSeen
         return out
 
@@ -782,6 +789,10 @@ class PhysicalTopK(PhysicalPlan):
     # (engine/decisions.py): raise ``TiesSeen`` if two rows tie that decide
     # which rows are kept or their order
     check_ties: bool = False
+    # as ``PhysicalSort.tie_aggregates``
+    tie_aggregates: tuple[PhysicalHashAggregate, ...] = dataclasses.field(
+        default=(), compare=False
+    )
 
     @property
     def supports_streaming(self) -> bool:
@@ -790,12 +801,14 @@ class PhysicalTopK(PhysicalPlan):
         return False
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        if not self.check_ties:
+        if not (self.check_ties or self.tie_aggregates):
             return self._execute(context)
         # one row more: a tie at the cut decides which rows are kept
-        wider = dataclasses.replace(self, k=self.k + 1, check_ties=False)
+        wider = dataclasses.replace(
+            self, k=self.k + 1, check_ties=False, tie_aggregates=()
+        )
         out = wider._execute(context)
-        if _keys_tie(out, self.by, self.schema):
+        if _checks_ties(self) and _keys_tie(out, self.by, self.schema):
             raise TiesSeen
         out = dict(out.items())
         if out and len(next(iter(out.values()))) > self.k:
@@ -1490,6 +1503,13 @@ class PhysicalGroupByHead(PhysicalPlan):
     def is_pipeline_breaker(self) -> bool:
         """Group-wise head needs all rows of each group present."""
         return True
+
+
+def _checks_ties(node: PhysicalSort | PhysicalTopK) -> bool:
+    """Whether a sort has to check its rows for ties: the order of its
+    input was not kept (a join chain decided so), or a group-by below
+    dropped its group order as it ran."""
+    return node.check_ties or any(a.order_dropped.seen for a in node.tie_aggregates)
 
 
 def _keys_tie(arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema) -> bool:

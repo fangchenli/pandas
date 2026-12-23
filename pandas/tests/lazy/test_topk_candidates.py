@@ -246,6 +246,21 @@ class TestDatetimeReductions:
         )[:25]
         tm.assert_numpy_array_equal(np.asarray(result), expected)
 
+    @pytest.mark.parametrize("order", ["ascending", "descending"])
+    @pytest.mark.parametrize("dtype", ["i8", "i4", "u2", "i1"])
+    @pytest.mark.parametrize("k", [1, 3, 10])
+    def test_select_k_of_many_ties(self, order, dtype, k):
+        # (a heap of k: np.partition degenerates on values that nearly
+        # all tie) ties keep the earliest rows, as a stable sort
+        rng = np.random.default_rng(2)
+        arr = np.ones(5000, dtype=dtype)
+        arr[rng.choice(5000, 4, replace=False)] = 2
+        arr[rng.choice(5000, 3, replace=False)] = 0
+        result = numpy_select_k(arr, k, order=order)
+        key = -arr.astype(np.int64) if order == "descending" else arr
+        expected = np.argsort(key, kind="stable")[:k]
+        tm.assert_numpy_array_equal(np.asarray(result), expected)
+
 
 def test_scattered_ids_of_a_large_source_are_not_checked(monkeypatch):
     # hashing a whole source column to prove a key unique costs more than

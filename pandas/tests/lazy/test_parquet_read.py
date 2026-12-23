@@ -1,0 +1,164 @@
+"""Reading a Parquet file whole: chunked columns joined on all cores
+(backends/arrow/chunks.py) and substring filters tested by the engine's
+kernels row group by row group (``PhysicalParquetScan._read_whole``)."""
+
+import numpy as np
+import pytest
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy import (
+    col,
+    scan,
+)
+from pandas.lazy.backends.arrow import chunks
+from pandas.lazy.physical.scans import PhysicalParquetScan
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
+
+
+def _arrays():
+    words = [None if i % 7 == 0 else "ab"[: i % 3] * (i % 5) for i in range(100)]
+    ints = [None if i % 7 == 0 else i for i in range(100)]
+    yield pa.array(words, type=pa.string())
+    yield pa.array(words, type=pa.large_string())
+    yield pa.array([None if w is None else w.encode() for w in words], pa.binary())
+    yield pa.array(ints, type=pa.int64())
+    yield pa.array(ints, type=pa.int16())
+    yield pa.array(ints, type=pa.float32())
+    yield pa.array(ints, type=pa.int64()).cast(pa.timestamp("us"))
+    yield pa.array(ints, type=pa.int32()).view(pa.date32())
+    yield pa.array([None if i % 7 == 0 else i % 2 == 0 for i in range(100)])
+
+
+class TestOneChunk:
+    @pytest.fixture(autouse=True)
+    def _always_parallel(self, monkeypatch):
+        monkeypatch.setattr(chunks, "_PARALLEL_MIN_BYTES", 0)
+
+    @pytest.mark.parametrize("arr", list(_arrays()), ids=lambda a: str(a.type))
+    @pytest.mark.parametrize(
+        "pieces",
+        [
+            [(3, 20), (30, 0), (40, 50), (95, 5)],
+            [(1, 6), (8, 6)],  # no missing value
+            [(0, 0), (0, 0)],
+        ],
+    )
+    def test_same_as_combine_chunks(self, arr, pieces):
+        chunked = pa.chunked_array(
+            [arr.slice(start, n) for start, n in pieces], type=arr.type
+        )
+        got = chunks.one_chunk(chunked)
+        got.validate(full=True)
+        assert got.equals(chunked.combine_chunks())
+        assert got.null_count == chunked.null_count
+
+    def test_single_chunk_is_kept(self):
+        arr = pa.array([1, 2, 3])
+        assert chunks.one_chunk(pa.chunked_array([arr])) is not None
+        assert chunks.one_chunk(arr) is arr
+
+
+@pytest.fixture(scope="module")
+def pages(tmp_path_factory):
+    rng = np.random.default_rng(11)
+    n = 120_000
+    frame = pd.DataFrame(
+        {
+            "url": pd.array(
+                [
+                    f"http://site{i % 97}.example/{'google' if i % 13 == 0 else 'x'}"
+                    for i in range(n)
+                ],
+                dtype="str",
+            ),
+            "phrase": pd.array(rng.choice(["", "cats", "dogs"], n), dtype="str"),
+            "v": rng.integers(0, 1_000, n),
+        }
+    )
+    out = tmp_path_factory.mktemp("pages") / "pages.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(frame, preserve_index=False), out, row_group_size=10_000
+    )
+    return frame, str(out)
+
+
+class TestTextSearch:
+    @pytest.fixture
+    def by_row_groups(self, monkeypatch):
+        calls = []
+        batches = PhysicalParquetScan._row_group_batches
+
+        def spy(self, dataset, rows):
+            calls.append(rows)
+            return batches(self, dataset, rows)
+
+        monkeypatch.setattr(PhysicalParquetScan, "_row_group_batches", spy)
+        return calls
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            lambda lf: lf.filter(col("url").str.contains("google", regex=False)),
+            lambda lf: lf.filter(
+                col("url").str.contains("google", regex=False)
+                & (col("phrase") != "")
+                & (col("v") < 500)
+            ),
+            lambda lf: lf.filter(~col("url").str.contains("site1", regex=False)),
+            lambda lf: lf.filter(col("url").str.contains("nowhere", regex=False)),
+            lambda lf: (
+                lf.filter(col("url").str.contains("google", regex=False))
+                .group_by("phrase")
+                .agg(col("v").sum().alias("s"), col("url").min().alias("u"))
+            ),
+        ],
+    )
+    def test_same_as_in_memory(self, pages, by_row_groups, query):
+        frame, path = pages
+        expected = query(frame.lazy()).collect()
+        got = query(scan(path)).collect()
+        tm.assert_frame_equal(got, expected)
+        # (read whole: a task a row group; the group-by over few groups
+        # takes batches of more)
+        assert len(by_row_groups) == 1
+
+    def test_other_filters_stay_with_arrow(self, pages, by_row_groups):
+        frame, path = pages
+        got = scan(path).filter(col("phrase") == "cats").collect()
+        expected = frame.lazy().filter(col("phrase") == "cats").collect()
+        tm.assert_frame_equal(got, expected)
+        assert by_row_groups == []
+
+
+class TestRowNumbersAfterFilter:
+    # eager reads the file and then filters: the kept rows keep their row
+    # numbers in the file
+    @pytest.mark.parametrize("budget", [None, "1MB"])
+    @pytest.mark.parametrize(
+        "query",
+        [
+            lambda lf: lf.filter(col("v") < 100),
+            lambda lf: lf.filter(col("url").str.contains("google", regex=False)),
+            lambda lf: lf.filter(col("phrase") == "cats").select("v"),
+            lambda lf: lf.filter(col("v") < 100).head(7),
+        ],
+    )
+    def test_same_as_in_memory(self, pages, query, budget):
+        frame, path = pages
+        expected = query(frame.lazy()).reset_index().collect()
+        got = query(scan(path)).reset_index().collect(memory_budget=budget)
+        tm.assert_frame_equal(got, expected)
+
+
+class TestGroupShare:
+    # a group-by over a file it fits whole reads it in pieces only when its
+    # groups are few (engine/pipeline.py ``_few_groups``)
+    def test_share_of_a_sample(self, pages):
+        _, path = pages
+        physical = PhysicalParquetScan(path=path, schema=scan(path)._schema)
+        assert physical.group_share(["phrase"], 10_000) == pytest.approx(3 / 10_000)
+        assert physical.group_share(["v"], 10_000) == pytest.approx(0.1, abs=0.01)
+        assert physical.group_share(["not a column"], 10_000) is None

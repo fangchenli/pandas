@@ -366,7 +366,7 @@ class DecisionLayer:
                         consumer_pipeline, sink, False, keys, ties=tie_sorts
                     ):
                         for sort in tie_sorts:
-                            sort.check_ties = True
+                            sort.tie_aggregates = (*sort.tie_aggregates, sink.node)
                         sink.node.order_free = True
                 continue
             if isinstance(sink.node, PhysicalJoinChain):

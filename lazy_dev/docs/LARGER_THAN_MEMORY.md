@@ -241,6 +241,56 @@ Every query stays well within memory, but from Parquet lazy is 3.2 times
 Polars (in memory it is about 1.3 times): reading and converting the
 columns is the gap, not memory.
 
+### Read speed round
+
+What the time went to, and what changed:
+
+- **Whole queries ran twice.** The tie check of phase 2b made every
+  group-by under a sort `order_free`, and the sort raised `TiesSeen` on
+  ties, rerunning the query, even where the group-by ran in memory and
+  kept its order (q33 6.5 s, q40, q32). The sort now checks only when a
+  group-by below did drop its order as it ran
+  (`PhysicalSort.tie_aggregates`, `PhysicalHashAggregate.order_dropped`,
+  one flag shared by the node's copies).
+- **Pieces or whole.** A group-by over a scan that fits in a quarter of
+  the budget takes batches only when its groups are few: at most 1% of
+  the rows of a sample of the file's first row group
+  (`PhysicalParquetScan.group_share`, `_few_groups`). Few groups shrink
+  each batch to a small partial table and reading and grouping overlap
+  (TPC-H q1: 2.6 s against 4.7 read whole); many groups barely shrink, and
+  the in-memory group-by over the whole input is faster (ClickBench q33,
+  q19, q22: about twice). A distinct takes batches only to save memory.
+- **Substring filters.** Arrow's `match_substring` is about 25 times
+  slower than the engine's kernel (3.5 s against 0.14 for 20M URLs). A
+  whole read whose predicate looks for a substring reads and tests each
+  row group as its own task (`searches_text`); the late read for a top-k
+  tests it on converted columns too.
+- **Joining chunks.** `ChunkedArray.combine_chunks` copies on one thread:
+  1.6 s for the titles and URLs. `backends/arrow/chunks.one_chunk` copies
+  each chunk's values, offsets and validity into place on all cores
+  (0.45 s).
+- **No row numbers nobody reads**: a whole read no longer makes the 20M
+  row index only to drop it (60 ms).
+- **Top k of nearly tied values**: `np.partition` took 1.2 s on 20M
+  counts of 1 with a few 2s; a heap of k takes 0.09 s
+  (`numpy_select_k`).
+
+Found on the way, a wrong result: a Parquet scan whose filter was pushed
+into it numbered the kept rows 0, 1, 2... where eager (read, then filter)
+keeps their place in the file, seen after `reset_index`. With the index
+read, row groups are now read and tested with each row numbered from its
+row group's first (`_numbered_batches`).
+
+| | before | after | Polars |
+| --- | --- | --- | --- |
+| total time | 51.6 s | 33.3 s | 17.7 s |
+| geomean, lazy / Polars | 3.24 | 2.45 | |
+| within 2x of Polars | 7 of 43 | 12 of 43 | |
+| sum of peaks | 57.9 GB | 59.8 GB | 28.5 GB |
+
+TPC-H SF-10 at the default budget: 37.1 s (was 38.3), at a 2 GB budget
+all 22 right, sum of peaks 28.5 GB (was 30.2).
+
 ## Tests
 
 `pandas/tests/lazy/test_memory_budget.py` runs group-bys of a Parquet file

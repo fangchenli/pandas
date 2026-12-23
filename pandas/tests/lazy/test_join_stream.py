@@ -341,6 +341,15 @@ class TestGroupBy:
         assert free == [True, False]
         assert reruns
 
+    def test_ties_not_checked_when_read_whole(self, star, reruns):
+        # under a large budget the file is read whole and the group-by
+        # keeps its group order: ties in the sort cost no second run
+        def tied(fact, da, db, dc):
+            return fact.group_by("a").agg(col("one").sum().alias("n")).sort("n")
+
+        _check(tied, star, budget="1GB")
+        assert not reruns
+
 
 class TestDistinct:
     @pytest.mark.parametrize("budget", ["64KB", "1MB", "1GB"])

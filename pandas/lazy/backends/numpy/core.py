@@ -1374,6 +1374,10 @@ def numpy_dense_rank(arr: np.ndarray) -> np.ndarray:
     return numpy_rank(arr, method="dense")
 
 
+# Largest k selected with a heap rather than np.partition.
+_HEAP_SELECT_MAX_K = 1024
+
+
 @register_kernel("select_k_unstable", "numpy")
 def numpy_select_k(
     arr: np.ndarray,
@@ -1414,6 +1418,22 @@ def numpy_select_k(
     # a datetime without NaT orders as its integer, which NumPy selects on
     # several times faster
     values = arr.view(np.int64) if arr.dtype.kind in "mM" else arr
+    if k <= _HEAP_SELECT_MAX_K and (
+        values.dtype.kind == "i" or (values.dtype.kind == "u" and values.itemsize < 8)
+    ):
+        # one pass with a heap of k: np.partition degenerates on values that
+        # nearly all tie (20M group counts of 1 with a few 2s, the k-th
+        # from the top: 1.2 s against 0.08 for random values)
+        from pandas._libs.lazy_groupby import top_k_positions
+
+        chosen = top_k_positions(
+            np.ascontiguousarray(values, dtype=np.int64),
+            np.arange(len(values), dtype=np.int64),
+            k,
+            descending,
+        )
+        selected = np.sort(chosen.astype(np.intp, copy=False))
+        return selected[_stable_order(arr[selected], descending)]
     boundary = np.partition(values, kth)[kth]
     better = np.flatnonzero(values > boundary if descending else values < boundary)
     ties = np.flatnonzero(values == boundary)[: k - len(better)]

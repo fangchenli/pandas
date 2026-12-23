@@ -25,6 +25,7 @@ import pyarrow.parquet as pq
 from pyarrow import csv
 
 from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import (
     column_array,
     concat_parts,
@@ -46,7 +47,10 @@ from pandas.lazy.csv_pieces import (
     columns_with_nulls,
 )
 from pandas.lazy.expr import Expr
-from pandas.lazy.expr_props import split_conjuncts
+from pandas.lazy.expr_props import (
+    child_nodes,
+    split_conjuncts,
+)
 from pandas.lazy.ir import (
     Call,
     FieldRef,
@@ -120,12 +124,14 @@ def _scanned_arrays(
     row_offset: int,
     columns: list[str] | None = None,
     schema: Schema | None = None,
+    index: bool = True,
 ) -> ArrayDict:
     """One scanned Arrow batch as engine arrays, in eager pandas' dtypes.
 
     The source boundary is where each column's storage is set, exactly as
     ``read_parquet``/``read_csv`` would set it; nothing downstream converts.
-    The row index is a NumPy ``int64`` range, as eager's ``RangeIndex``.
+    The row index is a NumPy ``int64`` range, as eager's ``RangeIndex``
+    (not made with ``index=False`` when a column carries the row count).
     """
     if columns is not None:
         names = [c for c in columns if c in batch.schema.names]
@@ -161,10 +167,44 @@ def _scanned_arrays(
                 arr.dtype.kind == "b" and target.kind == "O"
             ):
                 arrays[name] = arr.astype(target)
-    arrays[INDEX_COL_NAME] = np.arange(
-        row_offset, row_offset + batch.num_rows, dtype=np.int64
-    )
+    if index or not arrays:
+        arrays[INDEX_COL_NAME] = np.arange(
+            row_offset, row_offset + batch.num_rows, dtype=np.int64
+        )
     return arrays
+
+
+def _cut(
+    arrays: ArrayDict, mask: np.ndarray, keep: list[str] | None
+) -> ArrayDict | None:
+    """The columns ``keep`` (all: None) of ``arrays`` at the rows of
+    ``mask`` (a NumPy column by the mask, an Arrow one by Arrow's filter);
+    None when it keeps none."""
+    kept = int(np.count_nonzero(mask))
+    if kept == 0:
+        return None
+    if keep is not None:
+        arrays = {name: arrays[name] for name in keep}
+    if kept == len(mask):
+        return arrays
+    arrow_mask = None
+    for name, arr in arrays.items():
+        if isinstance(arr, np.ndarray):
+            arrays[name] = arr[mask]
+        else:
+            if arrow_mask is None:
+                arrow_mask = pa.array(mask)
+            arrays[name] = arr.filter(arrow_mask)
+    return arrays
+
+
+def searches_text(ir: IRNode) -> bool:
+    """Whether a predicate looks for a substring, which the engine's
+    kernels test much faster than Arrow's filter
+    (``pc.match_substring``)."""
+    if isinstance(ir, Call) and ir.function == "str_contains":
+        return True
+    return any(searches_text(c) for c in child_nodes(ir) or ())
 
 
 def _index_if_read(arrays: ArrayDict, context: ExecutionContext) -> ArrayDict:
@@ -177,10 +217,15 @@ def _index_if_read(arrays: ArrayDict, context: ExecutionContext) -> ArrayDict:
     return arrays
 
 
+# A read of a file's row groups: (file fragment, row group ids, the number
+# in the whole scan of each row group's first row).
+_Task = tuple["ds.ParquetFileFragment", list[int], list[int]]
+
+
 def _read_in_order(
-    tasks: list[tuple[ds.ParquetFileFragment, list[int]]],
+    tasks: list[_Task],
     columns: list[str],
-    convert: Callable[[pa.Table], ArrayDict | None],
+    convert: Callable[[pa.Table, _Task], ArrayDict | None],
 ) -> Iterator[ArrayDict]:
     """``convert`` of the row groups of each (file fragment, row groups)
     task, in order (None results left out); up to a thread per core read
@@ -188,12 +233,12 @@ def _read_in_order(
     from pandas.lazy.threads import LazyPool, thread_count
 
     metadata: dict[str, pq.FileMetaData] = {}
-    for fragment, _ in tasks:
+    for fragment, _, _ in tasks:
         if fragment.path not in metadata:
             metadata[fragment.path] = fragment.metadata
 
-    def read(task: tuple[ds.ParquetFileFragment, list[int]]) -> ArrayDict | None:
-        fragment, groups = task
+    def read(task: _Task) -> ArrayDict | None:
+        fragment, groups, _ = task
         file = pq.ParquetFile(
             fragment.path,
             filesystem=fragment.filesystem,
@@ -201,7 +246,7 @@ def _read_in_order(
             pre_buffer=False,
         )
         table = file.read_row_groups(groups, columns=columns, use_threads=False)
-        return convert(table) if table.num_rows else None
+        return convert(table, task) if table.num_rows else None
 
     width = max(thread_count(), 1)
     with LazyPool(max_workers=width, thread_name_prefix="lazy-scan-read") as pool:
@@ -222,7 +267,7 @@ def _in_one_piece(arrays: ArrayDict) -> ArrayDict:
     """``arrays`` without chunks."""
     for name, arr in arrays.items():
         if isinstance(arr, pa.ChunkedArray):
-            arrays[name] = arr.chunk(0) if arr.num_chunks == 1 else arr.combine_chunks()
+            arrays[name] = one_chunk(arr)
     return arrays
 
 
@@ -238,7 +283,7 @@ def _concat_scanned(batches: list[ArrayDict]) -> ArrayDict:
         # NumPy and Arrow by row group) to eager as a recorded fallback
         merged = concat_parts(parts, "scan_concat")
         if isinstance(merged, pa.ChunkedArray):
-            merged = merged.combine_chunks()
+            merged = one_chunk(merged)
         result[col_name] = merged
     return result
 
@@ -427,6 +472,27 @@ class PhysicalParquetScan(PhysicalPlan):
             )
         return dataset
 
+    def group_share(self, keys: list[str], rows: int) -> float | None:
+        """Groups of ``keys`` per row among the first ``rows`` rows of the
+        file's first row group (1.0 when there is nothing to sample); None
+        when a key is not a column of the file."""
+        dataset = self.dataset()
+        if not set(keys) <= set(dataset.schema.names):
+            return None
+        if self.pieces is not None or not isinstance(dataset, ds.FileSystemDataset):
+            return 1.0
+        fragment = next(iter(dataset.get_fragments()), None)
+        if fragment is None or not fragment.row_groups:
+            return 1.0
+        try:
+            file = pq.ParquetFile(fragment.path, filesystem=fragment.filesystem)
+            table = file.read_row_group(fragment.row_groups[0].id, columns=keys)
+            table = table.slice(0, rows)
+            groups = table.group_by(keys).aggregate([]).num_rows
+        except (pa.ArrowException, OSError):
+            return 1.0
+        return groups / max(table.num_rows, 1)
+
     def _limit_readers(self) -> Iterator[tuple[pq.ParquetFile, list[int] | None]]:
         """The files opened one after the other, each with the row groups to
         read (None: all)."""
@@ -505,6 +571,9 @@ class PhysicalParquetScan(PhysicalPlan):
             Batches of data from the Parquet file(s).
         """
 
+        if context.source_index_read and self.predicate is not None:
+            yield from self._numbered_batches(context)
+            return
         if (
             not context.stop_early
             and not context.streaming_enabled
@@ -588,11 +657,12 @@ class PhysicalParquetScan(PhysicalPlan):
         a single ArrayDict.
         """
 
-        if not context.stop_early and self.reads_whole():
+        if context.source_index_read and self.predicate is not None:
+            batches = list(self._numbered_batches(context))
+        elif not context.stop_early and self.reads_whole():
             return _index_if_read(self._read_whole(context), context)
-
-        # Collect all batches
-        batches = list(self.execute_batches(context))
+        else:
+            batches = list(self.execute_batches(context))
 
         if not batches:
             return _empty_scanned(self.schema)
@@ -637,7 +707,10 @@ class PhysicalParquetScan(PhysicalPlan):
         row_offset = 0
         for arrays in groups:
             n = len(next(iter(arrays.values())))
-            if context.source_index_read or not arrays:
+            if INDEX_COL_NAME in arrays:
+                # numbered by place in the file (``_numbered_batches``)
+                pass
+            elif context.source_index_read or not arrays:
                 arrays[INDEX_COL_NAME] = np.arange(
                     row_offset, row_offset + n, dtype=np.int64
                 )
@@ -646,19 +719,25 @@ class PhysicalParquetScan(PhysicalPlan):
             context.index_names = [None]
             yield arrays
 
-    def _kept_rows(self, table: pa.Table) -> ArrayDict | None:
+    def _kept_rows(
+        self, table: pa.Table, numbers: np.ndarray | None = None
+    ) -> ArrayDict | None:
         """A row-group batch as engine arrays, converted once and then cut
         to the rows the predicate keeps (a NumPy column by a mask, an Arrow
         one by Arrow's filter); None when it keeps none. No row index."""
         keep = list(self.columns) if self.columns else None
-        arrays = _scanned_arrays(table, self.dtype_backend, 0, schema=self.schema)
-        del arrays[INDEX_COL_NAME]
-        n = table.num_rows
+        arrays = _scanned_arrays(
+            table, self.dtype_backend, 0, schema=self.schema, index=False
+        )
+        arrays.pop(INDEX_COL_NAME, None)
+        if numbers is not None:
+            # each row numbered by its place in the file
+            arrays[INDEX_COL_NAME] = numbers
+            if keep is not None:
+                keep = [*keep, INDEX_COL_NAME]
         if self.predicate is not None:
             try:
-                mask = ArrayEvaluator(arrays, schema=self.schema).evaluate(
-                    self.predicate._ir
-                )
+                mask = self._mask(arrays, table.num_rows)
             except TypeError:
                 # a comparison eager refuses on the converted column (a
                 # date32 column read as dates, against a Timestamp) that
@@ -666,43 +745,87 @@ class PhysicalParquetScan(PhysicalPlan):
                 arrow_filter = self._build_arrow_filters(self.predicate)
                 if arrow_filter is None:
                     raise
+                if numbers is not None:
+                    table = table.append_column(INDEX_COL_NAME, pa.array(numbers))
                 return self._kept_rows_filtered(table.filter(arrow_filter))
-            if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
-                mask = selection_mask(mask, n)
-            if isinstance(mask, (pa.Array, pa.ChunkedArray)):
-                mask = selection_to_numpy(pc.fill_null(mask, False))
-            mask = np.asarray(mask, dtype=bool)
-            kept = int(np.count_nonzero(mask))
-            if kept == 0:
-                return None
-            if kept < n:
-                arrow_mask = None
-                for name, arr in arrays.items():
-                    if keep is not None and name not in keep:
-                        continue
-                    if isinstance(arr, np.ndarray):
-                        arrays[name] = arr[mask]
-                    else:
-                        if arrow_mask is None:
-                            arrow_mask = pa.array(mask)
-                        arrays[name] = arr.filter(arrow_mask)
+            return _cut(arrays, mask, keep)
         if keep is not None:
             arrays = {name: arrays[name] for name in keep}
         return arrays
+
+    def _mask(self, arrays: ArrayDict, n: int) -> np.ndarray:
+        """The predicate tested on converted columns, as a NumPy mask."""
+        assert self.predicate is not None
+        mask = ArrayEvaluator(arrays, schema=self.schema).evaluate(self.predicate._ir)
+        if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
+            mask = selection_mask(mask, n)
+        if isinstance(mask, (pa.Array, pa.ChunkedArray)):
+            mask = selection_to_numpy(pc.fill_null(mask, False))
+        return np.asarray(mask, dtype=bool)
+
+    def _numbered_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """The scan's batches with the row index read: eager reads the
+        file and then filters, so each kept row is numbered by its place in
+        the file, not among the kept rows. The row groups are read and
+        tested on all cores, each row numbered from its row group's first;
+        where they cannot be (a limit, a partitioned dataset), the file is
+        read without the predicate, which is then tested on each batch."""
+        assert self.predicate is not None
+        dataset = self.dataset()
+        if self.limit is None:
+            groups = self._row_group_batches(
+                dataset, self.stream_rows or 1, numbered=True
+            )
+            if groups is not None:
+                yield from self._converted_row_groups(groups, context)
+                return
+        keep = list(self.columns) if self.columns else None
+        columns = None
+        if keep is not None:
+            tested = sorted(get_referenced_columns(self.predicate))
+            columns = (*keep, *(c for c in tested if c not in keep))
+        plain = replace(self, predicate=None, limit=None, columns=columns)
+        left = self.limit
+        for arrays in plain.execute_batches(context):
+            if left is not None and left <= 0:
+                return
+            n = len(arrays[INDEX_COL_NAME])
+            cut = _cut(
+                arrays,
+                self._mask(arrays, n),
+                None if keep is None else [*keep, INDEX_COL_NAME],
+            )
+            if cut is None:
+                continue
+            if left is not None:
+                rows = len(cut[INDEX_COL_NAME])
+                if rows > left:
+                    cut = {name: arr[:left] for name, arr in cut.items()}
+                left -= rows
+            yield cut
 
     def _kept_rows_filtered(self, table: pa.Table) -> ArrayDict | None:
         """``_kept_rows`` of a batch Arrow already filtered."""
         if table.num_rows == 0:
             return None
-        arrays = _scanned_arrays(table, self.dtype_backend, 0, schema=self.schema)
-        del arrays[INDEX_COL_NAME]
+        numbers = None
+        if INDEX_COL_NAME in table.column_names:
+            # the rows' numbers in the file (``_numbered_batches``)
+            numbers = table.column(INDEX_COL_NAME).to_numpy()
+            table = table.drop_columns([INDEX_COL_NAME])
+        arrays = _scanned_arrays(
+            table, self.dtype_backend, 0, schema=self.schema, index=False
+        )
+        arrays.pop(INDEX_COL_NAME, None)
         keep = list(self.columns) if self.columns else None
         if keep is not None:
             arrays = {name: arrays[name] for name in keep}
+        if numbers is not None:
+            arrays[INDEX_COL_NAME] = numbers
         return arrays
 
     def _row_group_batches(
-        self, dataset: ds.Dataset, rows: int
+        self, dataset: ds.Dataset, rows: int, numbered: bool = False
     ) -> Iterator[ArrayDict] | None:
         """The rows of the scan as batches of whole row groups of about
         ``rows`` rows, in order, each read and cut to the rows the
@@ -738,7 +861,8 @@ class PhysicalParquetScan(PhysicalPlan):
         fragments = list(dataset.get_fragments())
         if not all(set(needed) <= set(f.physical_schema.names) for f in fragments):
             return None
-        tasks: list[tuple[ds.ParquetFileFragment, list[int]]] = []
+        tasks: list[_Task] = []
+        file_start = 0
         for fragment in fragments:
             groups = (
                 [g.id for g in fragment.row_groups]
@@ -750,17 +874,35 @@ class PhysicalParquetScan(PhysicalPlan):
                 ]
             )
             sizes = {g.id: g.num_rows for g in fragment.row_groups}
+            starts = {}
+            for g in fragment.row_groups:
+                starts[g.id] = file_start
+                file_start += g.num_rows
             chunk: list[int] = []
             n = 0
             for g in groups:
                 chunk.append(g)
                 n += sizes[g]
                 if n >= rows:
-                    tasks.append((fragment, chunk))
+                    tasks.append((fragment, chunk, [starts[i] for i in chunk]))
                     chunk, n = [], 0
             if chunk:
-                tasks.append((fragment, chunk))
-        return _read_in_order(tasks, needed, self._kept_rows)
+                tasks.append((fragment, chunk, [starts[i] for i in chunk]))
+        if not numbered:
+            return _read_in_order(tasks, needed, lambda t, _: self._kept_rows(t))
+
+        def numbered_rows(table: pa.Table, task: _Task) -> ArrayDict | None:
+            fragment, groups, firsts = task
+            sizes = {g.id: g.num_rows for g in fragment.row_groups}
+            numbers = np.concatenate(
+                [
+                    np.arange(f, f + sizes[g], dtype=np.int64)
+                    for g, f in zip(groups, firsts, strict=True)
+                ]
+            )
+            return self._kept_rows(table, numbers)
+
+        return _read_in_order(tasks, needed, numbered_rows)
 
     def _keep_matching(self, rows: _Rows, predicate: IRNode) -> _Rows:
         """The rows of an Arrow batch or table that ``predicate`` keeps."""
@@ -811,18 +953,31 @@ class PhysicalParquetScan(PhysicalPlan):
         first = self._read_filtered_first(dataset)
         if first is not None:
             return first
+        if self.predicate is not None and searches_text(self.predicate._ir):
+            # Arrow's substring search runs ~25x slower than the engine's:
+            # each row group is read and tested on a core of its own
+            groups = self._row_group_batches(dataset, 1)
+            if groups is not None:
+                parts = list(self._converted_row_groups(groups, context))
+                if not parts:
+                    return _empty_scanned(self.schema)
+                return _concat_scanned(parts)
         scanner, left_over = self._dataset_scanner(dataset, context.batch_size)
         table = scanner.to_table()
         if left_over is not None and table.num_rows:
             table = self._keep_matching(table, left_over)
         if table.num_rows == 0:
             return _empty_scanned(self.schema)
-        arrays = _scanned_arrays(table, self.dtype_backend, 0, schema=self.schema)
+        arrays = _scanned_arrays(
+            table,
+            self.dtype_backend,
+            0,
+            schema=self.schema,
+            index=context.source_index_read,
+        )
         for name, arr in arrays.items():
             if isinstance(arr, pa.ChunkedArray):
-                arrays[name] = (
-                    arr.chunk(0) if arr.num_chunks == 1 else arr.combine_chunks()
-                )
+                arrays[name] = one_chunk(arr)
         return arrays
 
     def _read_filtered_first(self, dataset: ds.Dataset) -> ArrayDict | None:
@@ -857,7 +1012,11 @@ class PhysicalParquetScan(PhysicalPlan):
         file_rows = parquet_late.ParquetRows.of(dataset, self._convert_read)
         if table.num_rows != file_rows.num_rows:
             return None
-        filter_expr = self._build_arrow_filters(self.predicate)
+        filter_expr = (
+            None
+            if searches_text(self.predicate._ir)
+            else self._build_arrow_filters(self.predicate)
+        )
         if filter_expr is not None:
             numbered = table.append_column(
                 _ROW_NUMBER, pa.array(np.arange(table.num_rows, dtype=np.int64))
@@ -895,9 +1054,7 @@ class PhysicalParquetScan(PhysicalPlan):
         arrays = _scanned_arrays(table, self.dtype_backend, 0, names, self.schema)
         for name, arr in arrays.items():
             if isinstance(arr, pa.ChunkedArray):
-                arrays[name] = (
-                    arr.chunk(0) if arr.num_chunks == 1 else arr.combine_chunks()
-                )
+                arrays[name] = one_chunk(arr)
         return arrays
 
     def _build_arrow_filters(self, predicate: Expr) -> Any:

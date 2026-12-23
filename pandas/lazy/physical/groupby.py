@@ -289,6 +289,14 @@ def _rebatch_fixed(batches: Any, block_rows: int = 2_000_000) -> Iterator[Any]:
 
 
 @dataclass
+class OrderDropped:
+    """Whether a group-by ran without keeping its group order
+    (``PhysicalHashAggregate.order_dropped``)."""
+
+    seen: bool = False
+
+
+@dataclass
 class PhysicalHashAggregate(PhysicalPlan):
     """
     Hash-based aggregation.
@@ -351,6 +359,13 @@ class PhysicalHashAggregate(PhysicalPlan):
     # layer, engine/decisions.py): a streamed group-by need not keep each
     # group's first row to put them in first-appearance order.
     order_free: bool = False
+    # Set when a streamed run made use of ``order_free`` and the groups came
+    # out in another order: the sorts above then check for ties
+    # (``PhysicalSort.tie_aggregates``). One flag for the node and the
+    # copies made of it to run.
+    order_dropped: OrderDropped = dataclasses.field(
+        default_factory=OrderDropped, compare=False
+    )
 
     def _relevant_columns(
         self, group_cols: list[str], agg_specs: list[AggSpec]
