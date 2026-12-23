@@ -8,6 +8,7 @@ import itertools
 import os
 from dataclasses import (
     dataclass,
+    field,
     replace,
 )
 from typing import (
@@ -172,6 +173,12 @@ def _scanned_arrays(
             row_offset, row_offset + batch.num_rows, dtype=np.int64
         )
     return arrays
+
+
+# Rows of the row groups one task reads and tests when a scan read whole
+# tests its predicate itself: smaller ones cost more to hand out and join
+# than they gain (TPC-H orders at SF-10: 122 groups of 123K rows).
+_TASK_ROWS = 1 << 19
 
 
 def _cut(
@@ -453,6 +460,12 @@ class PhysicalParquetScan(PhysicalPlan):
     # (set by the pipeline engine, physical/groupby_stream.py): such a scan
     # is never read in one piece. None reads context.batch_size rows.
     stream_rows: int | None = None
+    # The dataset once opened (``dataset``), shared by the copies of the
+    # node made in one query: opening one lists the files and reads their
+    # footers, ~5 ms, and a query asked 3 or 4 times.
+    opened: dict[tuple[str, int], ds.Dataset] = field(
+        default_factory=dict, compare=False, repr=False
+    )
 
     @property
     def supports_streaming(self) -> bool:
@@ -460,6 +473,14 @@ class PhysicalParquetScan(PhysicalPlan):
 
     def dataset(self) -> ds.Dataset:
         """What is scanned, as an Arrow dataset."""
+        # (by what it reads: a copy with other pieces opens its own)
+        key = (str(self.path), id(self.pieces))
+        dataset = self.opened.get(key)
+        if dataset is None:
+            dataset = self.opened[key] = self._open()
+        return dataset
+
+    def _open(self) -> ds.Dataset:
         if self.pieces is not None:
             return self.pieces.dataset()
         dataset = ds.dataset(resolve_paths(self.path), format="parquet")
@@ -486,10 +507,18 @@ class PhysicalParquetScan(PhysicalPlan):
             return 1.0
         try:
             file = pq.ParquetFile(fragment.path, filesystem=fragment.filesystem)
-            table = file.read_row_group(fragment.row_groups[0].id, columns=keys)
-            table = table.slice(0, rows)
+            # (the first batch only: its pages, not the whole row group)
+            batch = next(
+                file.iter_batches(
+                    batch_size=rows,
+                    row_groups=[fragment.row_groups[0].id],
+                    columns=keys,
+                    use_threads=False,
+                )
+            )
+            table = pa.Table.from_batches([batch])
             groups = table.group_by(keys).aggregate([]).num_rows
-        except (pa.ArrowException, OSError):
+        except (pa.ArrowException, OSError, StopIteration):
             return 1.0
         return groups / max(table.num_rows, 1)
 
@@ -774,7 +803,7 @@ class PhysicalParquetScan(PhysicalPlan):
         dataset = self.dataset()
         if self.limit is None:
             groups = self._row_group_batches(
-                dataset, self.stream_rows or 1, numbered=True
+                dataset, self.stream_rows or _TASK_ROWS, numbered=True
             )
             if groups is not None:
                 yield from self._converted_row_groups(groups, context)
@@ -955,8 +984,8 @@ class PhysicalParquetScan(PhysicalPlan):
             return first
         if self.predicate is not None and searches_text(self.predicate._ir):
             # Arrow's substring search runs ~25x slower than the engine's:
-            # each row group is read and tested on a core of its own
-            groups = self._row_group_batches(dataset, 1)
+            # the row groups are read and tested on all cores
+            groups = self._row_group_batches(dataset, _TASK_ROWS)
             if groups is not None:
                 parts = list(self._converted_row_groups(groups, context))
                 if not parts:

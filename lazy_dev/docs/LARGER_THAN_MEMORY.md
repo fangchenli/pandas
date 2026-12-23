@@ -291,6 +291,20 @@ row group's first (`_numbered_batches`).
 TPC-H SF-10 at the default budget: 37.1 s (was 38.3), at a 2 GB budget
 all 22 right, sum of peaks 28.5 GB (was 30.2).
 
+Then: the scan opens its dataset once a query (`opened`, ~5 ms a time,
+3 or 4 times a query), the group sample reads the first 64K rows only
+(`iter_batches`), and a whole read that tests its own predicate gives
+each task about 512K rows of row groups (`_TASK_ROWS`; TPC-H orders has
+122 groups of 123K rows). ClickBench from Parquet: 29.9 s, geomean 2.13x
+Polars, 17 of 43 within 2x.
+
+What is left is mostly not the read. Running each query on its columns
+already in memory: lazy's compute at 20M rows is the larger part of the
+gap on the text queries (q23 in memory 2.5 s against Polars 0.44; q34
+1.75 s against 1.27), and Arrow decodes text columns more slowly than
+Polars' reader (Title 1.1 s). In this dev build each fresh process also
+compiles the engine modules it imports first (~20 ms a query).
+
 ## Tests
 
 `pandas/tests/lazy/test_memory_budget.py` runs group-bys of a Parquet file

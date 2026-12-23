@@ -177,7 +177,7 @@ def _few_groups(scan: PhysicalParquetScan, node: PhysicalHashAggregate) -> bool:
 # are few (``_few_groups``): at most this share of a sample's rows.
 _STREAM_SHARE = 0.25
 _FEW_GROUPS = 0.01
-_GROUP_SAMPLE_ROWS = 1 << 18
+_GROUP_SAMPLE_ROWS = 1 << 16
 
 
 def _streams_into_chain(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
