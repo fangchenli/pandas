@@ -22,6 +22,7 @@ WRITTEN = {
     "column": lambda df: _zeros(df, df.groupby("g")["v"]).sum(),
     "columns": lambda df: _zeros(df, df.groupby("g")[["v"]]).sum(),
     "frame": lambda df: _zeros(df, df.groupby("g"))["v"].sum(),
+    "no column": lambda df: _zeros(df, df.groupby("g")[[]]).sum(),
     "function": lambda df: _zeros(df, df.groupby("g")["v"]).agg(lambda s: s.max()),
     "windows": lambda df: _zeros(df, df.groupby("g")["v"]).cumsum(),
     "eager": lambda df: _zeros(df, df.groupby("g")["v"]).sem(),

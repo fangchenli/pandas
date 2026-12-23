@@ -403,15 +403,11 @@ def split_missing(rows: Rows, keys: dict[str, Expr]) -> dict[str, Expr]:
         if not may_miss(lazy):
             out[name] = expr
             continue
-        if isinstance(dtype, CategoricalDtype) and len(dtype.categories):
-            # any category does, and nothing else would
-            filled = when(expr.is_null()).then(lit(dtype.categories[0]))
-            out[f"{_MISSING}{name}"] = expr.is_null()
-            out[name] = filled.otherwise(expr).cast(dtype)
-            continue
         kind = getattr(dtype, "kind", "O")
         filler: Any
-        if lazy.is_string() and dtype != object:
+        if isinstance(dtype, CategoricalDtype) and len(dtype.categories):
+            filler = dtype.categories[0]  # nothing else can be stored
+        elif lazy.is_string() and dtype != object:
             filler = ""
         elif kind == "M":
             filler = Timestamp(0, tz=getattr(dtype, "tz", None))

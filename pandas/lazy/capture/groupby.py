@@ -168,7 +168,7 @@ class CaptureGroupBy:
                 raise MissingColumn(f"Column not found: {name}")
         out = copy.copy(self)
         out._selection = key
-        if key is names[0]:
+        if not isinstance(key, list):
             # as in eager, one column is taken from the frame now
             out._frame = self._frame.copy()
         return out
