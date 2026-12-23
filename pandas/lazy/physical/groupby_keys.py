@@ -410,7 +410,7 @@ def _dense_value_codes(v: np.ndarray) -> tuple[np.ndarray, int]:
     codes for a small-range int column, the parallel factorize for a wide
     one, else ``pd.factorize``."""
     if v.dtype.kind in "iu" and len(v) and v.dtype != np.dtype("uint64"):
-        vmin, vmax = int(v.min()), int(v.max())
+        vmin, vmax = min_max(v)
         if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
             return v.astype(np.int64) - vmin, vmax - vmin + 1
         wide = np.ascontiguousarray(v, dtype=np.int64)
@@ -426,6 +426,24 @@ _EARLY_EXIT_SORT_CHECK = frozenset(
     np.dtype(t)
     for t in (np.int64, np.int32, np.int16, np.int8, np.uint32, np.uint16, np.uint8)
 )
+
+
+def min_max(keys: np.ndarray) -> tuple[int, int]:
+    """Smallest and largest of a non-empty NumPy int column, per row chunk
+    on the pool when long (NumPy's reductions give up the GIL; both of 2M
+    int64 rows take 1.1 ms on one thread)."""
+    n = len(keys)
+    nt = thread_count()
+    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt < 2 or on_engine_thread():
+        return int(keys.min()), int(keys.max())
+    step = -(-n // nt)
+
+    def part(a: int) -> tuple[int, int]:
+        chunk = keys[a : a + step]
+        return int(chunk.min()), int(chunk.max())
+
+    parts = list(groupby_pool().map(part, range(0, n, step)))
+    return min(p[0] for p in parts), max(p[1] for p in parts)
 
 
 def _is_sorted(arr: np.ndarray) -> bool:
@@ -467,13 +485,13 @@ def _stepped_tick_codes(
     if n < 2 or arr.dtype.itemsize != 8:
         return None
     ticks = arr.view(np.int64)
-    least = int(ticks.min())
+    least, most = min_max(ticks)
     if least == np.iinfo(np.int64).min:
         return None  # NaT
     step = int(np.gcd.reduce(ticks[:256] - least))
     if step <= 1:
         return None
-    space = (int(ticks.max()) - least) // step + 1
+    space = (most - least) // step + 1
     if space > max(4 * n, 1 << 16):
         return None
     ticks = np.ascontiguousarray(ticks)
@@ -728,6 +746,10 @@ _KNOWN_GROUPS_SIZE = 8
 def _remember_groups(
     codes: np.ndarray, reps: np.ndarray, sizes: np.ndarray | None
 ) -> None:
+    """Keep the groups' first rows (and sizes) found while coding a key.
+    Only codes of every row, none -1, are remembered (``known_complete``
+    relies on it); they are made read-only, so a later -1 makes a new
+    array."""
     codes.flags.writeable = False
     if len(_KNOWN_GROUPS) >= _KNOWN_GROUPS_SIZE:
         _KNOWN_GROUPS.pop(next(iter(_KNOWN_GROUPS)))
@@ -747,6 +769,12 @@ def known_first_rows(codes: np.ndarray) -> np.ndarray | None:
     """Each group's first row for ``codes`` when their coding found them."""
     hit = _known_groups(codes)
     return None if hit is None else hit[0]
+
+
+def known_complete(codes: np.ndarray) -> bool:
+    """Are ``codes`` known to give every row a group (no -1), from their
+    coding? (Comparing 2M codes with 0 reads 16 MB.)"""
+    return _known_groups(codes) is not None
 
 
 def known_group_sizes(codes: np.ndarray) -> np.ndarray | None:
@@ -1112,7 +1140,7 @@ def _first_appearance_key_codes(
             if arr.dtype.kind != "M" or not np.isnat(arr[0]):
                 return _run_codes(arr)
         if arr.dtype.kind in "iu" and len(arr) and arr.dtype != np.dtype("uint64"):
-            kmin, kmax = int(arr.min()), int(arr.max())
+            kmin, kmax = min_max(arr)
             space = kmax - kmin + 1
             if space <= max(4 * len(arr), 1 << 16):
                 # bounded int key: direct-addressed, no hashing
@@ -1127,7 +1155,12 @@ def _first_appearance_key_codes(
                         first_appearance_offset_codes,
                     )
 
-                    return first_appearance_offset_codes(arr, kmin, space)
+                    codes, n_groups, firsts = first_appearance_offset_codes(
+                        arr, kmin, space
+                    )
+                    # (the group-by then skips its first-row scan)
+                    _remember_groups(codes, firsts, None)
+                    return codes, n_groups
                 raw = arr.astype(np.int64) - kmin
                 return _first_appearance_remap(raw, space) if ordered else (raw, space)
         if arr.dtype.kind in "mM":

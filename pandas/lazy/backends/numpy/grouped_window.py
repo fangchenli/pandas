@@ -121,7 +121,7 @@ def _dense_if_sparse(codes: np.ndarray, space: int) -> tuple[np.ndarray, int]:
 
         missing = codes < 0
         has_missing = bool(missing.any())
-        dense, n_groups = first_appearance_offset_codes(
+        dense, n_groups, _ = first_appearance_offset_codes(
             codes, -1 if has_missing else 0, space + 1
         )
         if has_missing:

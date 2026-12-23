@@ -39,10 +39,14 @@ def test_first_appearance_offset_codes(dtype):
     lo = max(np.iinfo(dtype).min, -1000)
     keys = rng.integers(lo, hi, 5000).astype(dtype)
     kmin = int(keys.min())
-    codes, n = lg.first_appearance_offset_codes(keys, kmin, int(keys.max()) - kmin + 1)
+    codes, n, firsts = lg.first_appearance_offset_codes(
+        keys, kmin, int(keys.max()) - kmin + 1
+    )
     expected, uniques = pd.factorize(keys, sort=False)
     tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
     assert n == len(uniques)
+    _, first_rows = np.unique(expected, return_index=True)
+    tm.assert_numpy_array_equal(firsts, first_rows.astype(np.int64))
 
 
 def test_key_codes_take_offset_path():
@@ -509,3 +513,24 @@ def test_sum_of_arrow_numbers_beside_numpy(dtype, with_missing, beside):
     q = df.lazy().group_by("k").agg(*aggs)
     got = q.collect(use_physical_planner=True, strict=True)
     tm.assert_frame_equal(got, q.collect(use_physical_planner=False))
+
+
+@pytest.mark.parametrize("n_parts", [1, 3, 4])
+def test_values_nunique_raw_part_counts_every_value_once(n_parts):
+    rng = np.random.default_rng(5)
+    lowest = np.iinfo(np.int64).min
+    vals = rng.integers(-(2**62), 2**62, 50_000)
+    vals[rng.integers(0, len(vals), 2000)] = vals[:2000]  # repeats
+    vals[[3, 17]] = lowest  # the table's free mark, counted aside
+    keep = (rng.random(len(vals)) < 0.7).astype(np.uint8)
+    keep[3] = 1
+    got = sum(
+        lg.values_nunique_raw_part(vals, None, p, n_parts) for p in range(n_parts)
+    )
+    assert got == len(np.unique(vals))
+    got = sum(
+        lg.values_nunique_raw_part(vals, keep, p, n_parts) for p in range(n_parts)
+    )
+    assert got == len(np.unique(vals[keep.astype(bool)]))
+    with pytest.raises(ValueError, match="part outside"):
+        lg.values_nunique_raw_part(vals, None, n_parts, n_parts)

@@ -31,6 +31,7 @@ from pandas.lazy.physical.groupby_keys import (
     _is_sorted,
     groupby_pool,
     known_group_sizes,
+    min_max,
 )
 from pandas.lazy.physical.join import (
     take_all_columns,
@@ -123,23 +124,6 @@ def _kernel_selection(selection: ArrayLike | None) -> bool:
 _DENSE_COUNT_CHUNKS_MAX_SLOTS_PER_ROW = 4
 
 
-def _min_max(keys: np.ndarray) -> tuple[int, int]:
-    """Smallest and largest of a non-empty NumPy column, per row chunk on
-    the pool when long (NumPy's reductions give up the GIL)."""
-    n = len(keys)
-    nt = thread_count()
-    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt < 2:
-        return int(keys.min()), int(keys.max())
-    step = -(-n // nt)
-
-    def part(a: Any) -> tuple[Any, ...]:
-        chunk = keys[a : a + step]
-        return chunk.min(), chunk.max()
-
-    parts = list(groupby_pool().map(part, range(0, n, step)))
-    return int(min(p[0] for p in parts)), int(max(p[1] for p in parts))
-
-
 def _dense_count_order_chunks(
     keys: np.ndarray, kmin: int, span: int, sel8: np.ndarray | None
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -212,7 +196,7 @@ def _direct_address_grouped_arrays(
     if keys is None or len(keys) == 0:
         return None
     n = len(keys)
-    kmin, kmax = _min_max(keys)
+    kmin, kmax = min_max(keys)
     span = kmax - kmin + 1
     if span <= 0 or span > gates.DIRECT_ADDRESS_MAX_SPAN or span > 2 * n:
         return None
@@ -663,7 +647,7 @@ def _grouped_nunique_wide(
         or _is_sorted(gid)
     ):
         return None
-    vmin, vmax = int(v.min()), int(v.max())
+    vmin, vmax = min_max(v)
     if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
         return None  # value codes are an offset: _dense_value_codes
     from pandas._libs.lazy_groupby import pairs_nunique_raw_part

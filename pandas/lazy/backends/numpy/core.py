@@ -626,11 +626,42 @@ def numpy_n_unique(arr: np.ndarray) -> int:
     elif arr.dtype.kind in "mM":
         arr = arr[~np.isnat(arr)]
     if len(arr) > 4096:
+        parted = _parted_n_unique(arr)
+        if parted is not None:
+            return parted
         # a hash table, not a sort: several times faster on many rows
         from pandas import unique
 
         return len(unique(arr))
     return distinct_count(arr)
+
+
+_PARTED_N_UNIQUE_MIN_ROWS = 300_000
+
+
+def _parted_n_unique(arr: np.ndarray) -> int | None:
+    """Distinct 64-bit values of a long column on the elementwise pool: each
+    thread reads every row and counts the values that hash to its part
+    (UserID, 2M rows: 23 ms in pandas' serial table, 6.4 ms on 4 threads).
+    None when not taken."""
+    nt = thread_count()
+    if (
+        len(arr) < _PARTED_N_UNIQUE_MIN_ROWS
+        or arr.ndim != 1
+        or arr.dtype.kind not in "iumM"
+        or arr.dtype.itemsize != 8
+        or nt <= 1
+        or on_engine_thread()
+    ):
+        return None
+    from pandas._libs.lazy_groupby import values_nunique_raw_part
+
+    vals = np.ascontiguousarray(arr).view(np.int64)
+    return sum(
+        elementwise_pool().map(
+            lambda part: values_nunique_raw_part(vals, None, part, nt), range(nt)
+        )
+    )
 
 
 @register_kernel("median", "numpy")

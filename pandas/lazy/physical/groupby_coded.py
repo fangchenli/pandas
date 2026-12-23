@@ -39,6 +39,7 @@ from pandas.lazy.physical.groupby_keys import (
     _mostly_selected,
     _selected_text_key_codes,
     groupby_pool,
+    known_complete,
     known_first_rows,
     late_text_key_codes,
 )
@@ -603,8 +604,12 @@ def _coded_grouped_arrays(
             kept = None
         else:
             cols = taken
-    valid = gid >= 0
-    all_valid = bool(valid.all())
+    if known_complete(gid):
+        valid = np.ones(len(gid), dtype=bool)
+        all_valid = True
+    else:
+        valid = gid >= 0
+        all_valid = bool(valid.all())
     one_row_groups = False
     if known_reps is not None:
         reps = known_reps

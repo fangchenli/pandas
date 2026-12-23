@@ -22,6 +22,7 @@ is Knuth §6.4.
 cimport cython
 from cython cimport Py_ssize_t
 from libc.stdint cimport (
+    INT64_MIN,
     int8_t,
     int16_t,
     int32_t,
@@ -538,13 +539,18 @@ def first_appearance_offset_codes(
     """Number int keys in ``kmin .. kmin + space - 1`` in order of first
     appearance, in one pass through a ``space``-sized table (no shifted
     int64 copy of the keys first). Returns ``(int64 codes, number of
-    distinct keys)``."""
+    distinct keys, each code's first row)``: the first rows come free
+    here, where a scan for them afterwards read the codes again."""
     cdef:
         Py_ssize_t i, n = keys.shape[0]
         int64_t c, nxt = 0
         int32_t[::1] table = np.full(max(space, 1), -1, dtype=np.int32)
         cnp.ndarray[int64_t, ndim=1] out_arr = np.empty(n, dtype=np.int64)
+        cnp.ndarray[int64_t, ndim=1] firsts_arr = np.empty(
+            min(max(space, 1), max(n, 1)), dtype=np.int64
+        )
         int64_t[::1] out = out_arr
+        int64_t[::1] firsts = firsts_arr
     if space >= 2**31 - 1:
         raise ValueError("code space too large")
     with nogil:
@@ -552,9 +558,10 @@ def first_appearance_offset_codes(
             c = <int64_t>keys[i] - kmin
             if table[c] < 0:
                 table[c] = <int32_t>nxt
+                firsts[nxt] = i
                 nxt += 1
             out[i] = table[c]
-    return out_arr, nxt
+    return out_arr, nxt, firsts_arr[:nxt]
 
 
 @cython.boundscheck(False)
@@ -1283,6 +1290,97 @@ def pairs_nunique_raw_part(
         raise MemoryError
     if bad:
         raise IndexError("group out of range")
+
+
+cdef int64_t* _grow_value_set(
+    int64_t* table, uint64_t cap, int shift, int64_t free_mark
+) noexcept nogil:
+    """Move the values of a ``cap``-slot set into one twice as large (slots
+    by the same hash as ``values_nunique_raw_part``); frees the old set.
+    NULL (and the old set freed) when out of memory."""
+    cdef uint64_t j, slot, new_cap = cap << 1, new_mask = new_cap - 1
+    cdef int new_shift = shift - 1
+    cdef int64_t v
+    cdef int64_t* grown = <int64_t*>malloc(new_cap * sizeof(int64_t))
+    if grown == NULL:
+        free(table)
+        return NULL
+    for j in range(new_cap):
+        grown[j] = free_mark
+    for j in range(cap):
+        v = table[j]
+        if v == free_mark:
+            continue
+        slot = ((<uint64_t>v * GOLDEN) * GOLDEN2) >> new_shift
+        while grown[slot] != free_mark:
+            slot = (slot + 1) & new_mask
+        grown[slot] = v
+    free(table)
+    return grown
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def values_nunique_raw_part(
+    const int64_t[::1] vals,
+    const uint8_t[::1] keep,
+    Py_ssize_t part,
+    Py_ssize_t n_parts,
+):
+    """Distinct raw 64-bit ``vals`` of one part: a value belongs to part
+    ``hash(value) * n_parts >> 32``, so every value is counted by exactly
+    one of the ``n_parts`` calls and the caller adds their counts (a whole
+    column's ``n_unique`` on as many threads as parts; pandas' hash table
+    is serial). ``keep`` (or None) masks rows out. The part's values go
+    into an open-addressing set that grows with them, kept at most half
+    full; one value stands for a free slot and is counted aside."""
+    cdef Py_ssize_t i, n = vals.shape[0]
+    cdef bint masked = keep is not None
+    cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
+    cdef uint64_t h, slot, cap = 4096, mask, filled = 0
+    cdef int shift = 52  # 64 - log2(cap)
+    cdef int64_t v, free_mark = INT64_MIN
+    cdef int64_t* table = NULL
+    cdef bint oom = False, saw_mark = False
+    if masked and keep.shape[0] != n:
+        raise ValueError("columns must agree in length")
+    if n_parts < 1 or part < 0 or part >= n_parts:
+        raise ValueError("part outside the parts")
+    with nogil:
+        table = <int64_t*>malloc(cap * sizeof(int64_t))
+        if table == NULL:
+            oom = True
+        else:
+            for i in range(<Py_ssize_t>cap):
+                table[i] = free_mark
+            mask = cap - 1
+            for i in range(n):
+                v = vals[i]
+                h = <uint64_t>v * GOLDEN
+                if ((h >> 32) * parts >> 32) != want or (masked and not keep[i]):
+                    continue
+                if v == free_mark:
+                    saw_mark = True
+                    continue
+                # low bits pick the slot (the high ones picked the part)
+                slot = (h * GOLDEN2) >> shift
+                while table[slot] != free_mark and table[slot] != v:
+                    slot = (slot + 1) & mask
+                if table[slot] == free_mark:
+                    table[slot] = v
+                    filled += 1
+                    if 2 * filled > cap:
+                        table = _grow_value_set(table, cap, shift, free_mark)
+                        if table == NULL:
+                            oom = True
+                            break
+                        cap <<= 1
+                        shift -= 1
+                        mask = cap - 1
+            free(table)
+    if oom:
+        raise MemoryError
+    return <int64_t>filled + saw_mark
 
 
 @cython.boundscheck(False)
