@@ -4,12 +4,14 @@
 """
 
 import os
+import warnings
 
 import numpy as np
 import pytest
 
 import pandas as pd
 import pandas._testing as tm
+from pandas.errors import Pandas4Warning
 from pandas.lazy.capture import (
     capture,
 )
@@ -42,7 +44,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(73)
+            step = rng.integers(75)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -330,6 +332,28 @@ def _random_program(seed):
                 if len(df) and "t" in df and isinstance(df["t"].dtype, np.dtype):
                     month = df["t"].dt.to_period("M").astype(str)
                     results.append(df.assign(month=month).groupby("month")["w"].sum())
+            elif step == 73:
+                # windows of a whole frame, and steps that leave some rows
+                pair = df[["w", "k"]]
+                moved = [pair.shift(bound % 3 - 1), pair.diff(), pair.cumsum()]
+                moved = moved[abs(bound) % 3]
+                results.append(moved.dropna())
+                results.append(moved[moved["w"] > bound])
+                results.append(moved.head(abs(bound) % 9)["k"].dropna())
+                results.append(moved["w"].dropna().tail(3))
+                results.append(moved.dropna(how="all").iloc[1:4])
+                results.append(df["w"].diff()[df["k"] > 1].sum())
+            elif step == 74:
+                df = df.copy()
+                df["x"] = df["w"].where(df["w"] > bound)
+                results.append(df.dropna(axis=1))
+                results.append(df.dropna(thresh=len(df.columns) - 1))
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", Pandas4Warning)
+                    how = ["any", "all"][bound % 2]
+                    df.dropna(subset=["x"], how=how, inplace=True)
+                    df.sort_values(["x", "k", "w"], inplace=True, kind="stable")
+                results.append(df.take(np.arange(len(df))[::-2]))
             elif step == 51:
                 name = ["ffill", "bfill"][bound % 2]
                 limit = [None, 1, 2][abs(bound) % 3]

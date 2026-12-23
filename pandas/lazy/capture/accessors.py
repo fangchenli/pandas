@@ -16,7 +16,6 @@ import numpy as np
 from pandas import (
     DataFrame,
     DatetimeTZDtype,
-    Series,
     Timedelta,
 )
 from pandas.lazy.capture import (
@@ -136,7 +135,7 @@ class Accessor:
             return self._eager("extract")(pat, flags=flags, expand=expand)
         series._session._record(kind, "Series.str.extract", "parts of text")
         like = values.iloc[:1].str.extract(pat, flags=flags, expand=expand)
-        if isinstance(like, Series):
+        if kinds.is_real_series(like):
             return wrap(series._session, found[0].rename(like.name), [series])
         out = DataFrame(dict(enumerate(found)), copy=False)
         out.columns = like.columns

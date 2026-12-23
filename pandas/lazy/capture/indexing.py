@@ -118,7 +118,7 @@ class Indexer:
         places = Series(range(len(columns)), index=owner.columns)
         found = getattr(places, self._name)[unwrap(key[1])]
         labels = list(columns)
-        if isinstance(found, Series):
+        if kinds.is_real_series(found):
             names = [labels[place] for place in found]
             if not names or len(set(names)) != len(names):
                 raise Unsupported("no columns, or one taken twice")

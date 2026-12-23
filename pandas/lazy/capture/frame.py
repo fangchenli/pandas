@@ -29,7 +29,10 @@ from pandas.lazy.capture import (
     query as text,
     rowwise,
 )
-from pandas.api.types import is_list_like
+from pandas.api.types import (
+    is_integer,
+    is_list_like,
+)
 from pandas.lazy.capture.base import (
     Naming,
     Now,
@@ -39,6 +42,7 @@ from pandas.lazy.capture.base import (
     column_beside,
     pipe_to,
     planned_method,
+    take_rows,
     timed,
     unwrap,
     wrap,
@@ -101,6 +105,7 @@ from pandas.lazy.capture.windows import (
 from pandas.lazy.expr import (
     col,
     lit,
+    when,
 )
 from pandas.lazy.ir import FieldRef
 
@@ -119,6 +124,11 @@ if TYPE_CHECKING:
     from pandas.lazy.plan import JoinHow
 
 
+# Rows keep each column that was ever added to them, for expressions over it.
+# A frame with as many leaves them and starts a plan from its values.
+_MAX_ADDED = 30
+
+
 class CaptureFrame(Proxy):
     """Stands in for a DataFrame.
 
@@ -128,6 +138,7 @@ class CaptureFrame(Proxy):
 
     _kind = "DataFrame"
     pipe = pipe_to
+    take = take_rows
 
     def __init__(
         self,
@@ -185,6 +196,12 @@ class CaptureFrame(Proxy):
         self._lent = {}
         self._columns_name = name_of(eager.columns)
         self._rows, self._columns, self._eager = None, {}, eager
+
+    def _take_over(self, result: CaptureFrame) -> None:
+        self._lent = {}
+        self._columns_name = result._columns_name
+        self._rows, self._columns = result._rows, dict(result._columns)
+        self._eager = result._eager
 
     def _derived(
         self,
@@ -355,7 +372,7 @@ class CaptureFrame(Proxy):
             raise Unsupported("a mask from other rows")
         df = self._eager
         values = unwrap(mask)
-        if isinstance(values, Series):
+        if kinds.is_real_series(values):
             if not values.index.equals(df.index):
                 raise Unsupported("a mask with other labels")
             values = values.array
@@ -431,6 +448,9 @@ class CaptureFrame(Proxy):
             return
         self._columns = {**columns, key: expr}
         self._eager = None
+        if key in columns and rows.n_added > _MAX_ADDED:
+            # a loop that writes one column again and again
+            self._become(self.to_pandas())
 
     @timed
     def _attached(self, key: Hashable, value: Any) -> Expr:
@@ -1064,14 +1084,39 @@ class CaptureFrame(Proxy):
         return repeats.cast(np.dtype("bool"))
 
     @captured
-    def dropna(self, *, subset: Any = None, ignore_index: bool = False) -> Any:
+    def dropna(
+        self,
+        *,
+        axis: Any = 0,
+        how: Any = None,
+        thresh: Any = None,
+        subset: Any = None,
+        ignore_index: bool = False,
+    ) -> Any:
+        if how not in ("any", "all", None) or (how is not None and thresh is not None):
+            raise Unsupported("arguments")
+        if thresh is not None and not is_integer(thresh):
+            raise Unsupported("arguments")
         _, columns = self._plan()
+        if axis in (1, "columns"):
+            if subset is not None or ignore_index:
+                raise Unsupported("columns dropped by some of the rows")
+            counts = self.count().to_pandas()
+            least = 1 if how == "all" else len(self) if thresh is None else thresh
+            return self[[name for name in columns if counts[name] >= least]]
+        if axis not in (0, "index", "rows"):
+            raise Unsupported("arguments")
         names = as_names(list(columns) if subset is None else subset)
         if not all(name in columns for name in names):
             raise MissingColumn(names)
-        mask = functools.reduce(
-            operator.and_, [columns[name].is_not_null() for name in names]
-        )
+        known = [columns[name].is_not_null() for name in names]
+        if thresh is None:
+            mask = functools.reduce(
+                operator.or_ if how == "all" else operator.and_, known
+            )
+        else:
+            parts = [when(one).then(lit(1)).otherwise(lit(0)) for one in known]
+            mask = functools.reduce(operator.add, parts) >= lit(int(thresh))
         out = self._filtered(mask)
         return out.reset_index(drop=True) if ignore_index else out
 

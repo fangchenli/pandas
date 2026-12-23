@@ -82,6 +82,7 @@ from pandas.lazy.expr import (
 from pandas.lazy.expr_props import (
     is_row_wise,
     split_conjuncts,
+    with_child_nodes,
 )
 from pandas.lazy.ir import (
     Call,
@@ -151,6 +152,9 @@ class RowIndex:
     names: tuple[Hashable, ...] = ()
     # the plan's columns that hold the levels, for ``columns``
     columns: tuple[str, ...] = ()
+    # the labels of the first level in eager's order, where that is not sorted:
+    # ``unstack`` puts its rows and columns in this order
+    outer: tuple[Hashable, ...] = ()
 
     @classmethod
     def of(cls, names: Iterable[Hashable], taken: Iterable[str] = ()) -> RowIndex:
@@ -172,6 +176,15 @@ class RowIndex:
                 with_categories(select(out, self.columns)), names=self.names
             )
         )
+        if self.outer and isinstance(index, MultiIndex):
+            outer = Index(self.outer, dtype=index.levels[0].dtype)
+            place = outer.get_indexer(index.levels[0])
+            index = MultiIndex(
+                levels=[outer, *index.levels[1:]],
+                codes=[place[index.codes[0]], *index.codes[1:]],
+                names=self.names,
+                verify_integrity=False,
+            )
         rest = [name for name in out.columns if name not in self.columns]
         out = select(out, rest)
         out.index = index_with_categories(index)
@@ -492,6 +505,7 @@ class Rows:
         ``keeps_labels``: the result's default index is still ``0 .. n - 1``.
         ``by_label``: ``op`` reads the labels.
         """
+        columns = self._ahead(columns)
         exprs = _outputs(columns)
         new = {label: col(name) for label, name in stored_names(columns).items()}
         if self.index.kind == "range" and keeps_labels:
@@ -512,6 +526,28 @@ class Rows:
             rows = Rows(op(plain).select(*exprs), with_labels, index)
         rows._from = self
         return rows, new
+
+    def _ahead(self, columns: dict[Hashable, Expr]) -> dict[Hashable, Expr]:
+        """``columns``, those that read other rows as columns of these rows.
+
+        They would read the rows that an operation leaves, in its order.
+        """
+        return {
+            label: expr if is_row_wise(expr._ir) else self.as_column("ahead", expr)
+            for label, expr in columns.items()
+        }
+
+    def _with_stored(self, ir: IRNode) -> IRNode:
+        """``ir`` that reads the columns of ``as_column`` for what they hold."""
+        key = None if isinstance(ir, FieldRef) else key_of(ir)
+        if key is not None and key in self._stored:
+            return FieldRef(self._stored[key])
+        return with_child_nodes(ir, self._with_stored)
+
+    @property
+    def n_added(self) -> int:
+        """How many columns were added since these rows were made."""
+        return len(self._added)
 
     @property
     def n_levels(self) -> int:
@@ -589,6 +625,9 @@ class Rows:
     def filter(
         self, columns: dict[Hashable, Expr], mask: Expr
     ) -> tuple[Rows, dict[Hashable, Expr]]:
+        columns = self._ahead(columns)
+        if not is_row_wise(mask._ir):
+            mask = Expr(self._with_stored(mask._ir))
         out, new = self.derive(columns, lambda ldf: self._filtered_by(ldf, mask))
         out._filtered = (self._with_flags(self.plain, [mask]), mask)
         return out, new

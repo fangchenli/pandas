@@ -17,7 +17,9 @@ from typing import (
     TYPE_CHECKING,
     cast,
 )
+import warnings
 
+import numpy as np
 import pyarrow as pa
 
 from pandas import (
@@ -28,6 +30,7 @@ from pandas import (
 )
 from pandas.core.groupby.groupby import BaseGroupBy
 from pandas.core.window.rolling import BaseWindow
+from pandas.errors import Pandas4Warning
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.labels import index_of
 from pandas.lazy.capture.reductions import REDUCTIONS
@@ -42,6 +45,7 @@ from pandas.lazy.capture.values import (
     is_a_name,
     is_scalar,
 )
+from pandas.plotting import PlotAccessor
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -54,8 +58,6 @@ if TYPE_CHECKING:
         Any,
         Self,
     )
-
-    import numpy as np
 
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.indexing import Indexer
@@ -146,6 +148,16 @@ def timed[F: Callable[..., object]](func: F) -> F:
     return cast("F", method)
 
 
+# The methods with an argument ``inplace``, by whether they then give the frame.
+_HAVE_INPLACE = {
+    **dict.fromkeys(["bfill", "clip", "ffill", "fillna", "mask", "replace"], True),
+    **dict.fromkeys(["where"], True),
+    **dict.fromkeys(["drop", "drop_duplicates", "dropna", "eval", "query"], False),
+    **dict.fromkeys(["rename", "rename_axis", "reset_index", "set_index"], False),
+    **dict.fromkeys(["sort_index", "sort_values"], False),
+}
+
+
 def captured[F: Callable[..., object]](func: F) -> F:
     signature = inspect.signature(func)
     name = func.__name__
@@ -155,7 +167,20 @@ def captured[F: Callable[..., object]](func: F) -> F:
         with self._session._lines:
             return tried(self, *args, **kwargs)
 
+    gives_itself = _HAVE_INPLACE.get(name)
+
     def tried(self: Proxy, *args: object, **kwargs: object) -> object:
+        if gives_itself is not None and isinstance(kwargs.get("inplace"), bool):
+            if not gives_itself:
+                warnings.warn(
+                    f"The inplace keyword in {self._kind}.{name} is deprecated and "
+                    "will be removed in a future version (PDEP-8).",
+                    Pandas4Warning,
+                    stacklevel=3,
+                )
+            if kwargs.pop("inplace"):
+                self._take_over(tried(self, *args, **kwargs))
+                return self if gives_itself else None
         try:
             signature.bind(self, *args, **kwargs)
         except TypeError as err:
@@ -179,11 +204,21 @@ def planned_method(kind: type, name: str) -> Callable[..., Any]:
     return getattr(kind, name).__wrapped__
 
 
+_SCALARS = {int, float, str, bool, bytes, complex, type(None), np.float64, np.int64}
+
+
+def _has_only_scalars(values: Iterable[object]) -> bool:
+    """Whether nothing in a list can be a proxy, at the cost of one look."""
+    return _SCALARS.issuperset(map(type, values))
+
+
 def unwrap(value: Any) -> Any:
     """``value`` with every proxy in it replaced by what it stands for."""
     if isinstance(value, (kinds.frame, kinds.series)):
         return value.to_pandas()
     if type(value) in (list, tuple, set):
+        if _has_only_scalars(value):
+            return type(value)(value)
         return type(value)(unwrap(item) for item in value)
     if type(value) is dict:
         return {key: unwrap(item) for key, item in value.items()}
@@ -250,8 +285,10 @@ def _proxies_in(value: object) -> Iterator[Proxy]:
     if isinstance(value, Proxy):
         yield value
     elif type(value) in (list, tuple):
-        for item in cast("list[object]", value):
-            yield from _proxies_in(item)
+        items = cast("list[object]", value)
+        if not _has_only_scalars(items):
+            for item in items:
+                yield from _proxies_in(item)
     elif type(value) is dict:
         yield from _proxies_in([*value.values()])
 
@@ -420,11 +457,28 @@ _LEAVES_PANDAS = frozenset(
 ) - {"to_frame", "to_pandas", "to_period", "to_timestamp"}
 
 
+class _Plot:
+    """``df.plot``, to be called or asked for a kind, such as ``df.plot.bar``."""
+
+    def __init__(self, plot: PlotAccessor) -> None:
+        self._plot = plot
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._plot(*unwrap(args), **unwrap(kwargs))
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self._plot, name)
+        return lambda *args, **kwargs: method(*unwrap(args), **unwrap(kwargs))
+
+
 # the methods that write to the frame or Series they are called on
 _CHANGES_ITSELF = {"__delitem__", "insert", "isetitem", "pop", "update"}
 
 
 class Proxy:
+    # a real frame leaves operators with a stand-in to the stand-in
+    __pandas_priority__ = 5000
+
     _session: Capture
     _kind: str
     _eager: Any
@@ -466,6 +520,10 @@ class Proxy:
         return result
 
     def _become(self, eager: Any) -> None:
+        raise NotImplementedError
+
+    def _take_over(self, result: Any) -> None:
+        """Stand for what a method gave, which had ``inplace=True``."""
         raise NotImplementedError
 
     def _compute_rows(self) -> None:
@@ -537,14 +595,30 @@ class Proxy:
         eager.attrs = value
         self._become(eager)
 
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        """What this stands for, as libraries ask with ``isinstance``."""
+        return {"DataFrame": DataFrame, "Series": Series}[self._kind]
+
+    def __reduce__(self) -> Any:
+        # another process has no plans of this one
+        return self.to_pandas().__reduce_ex__(4)
+
     def __getattr__(self, name: str) -> Any:
         """Everything the proxy does not define runs in eager pandas."""
         cls = {"DataFrame": DataFrame, "Series": Series}[self._kind]
+        if name in ("_mgr", "_flags", "_attrs") or (
+            name[:1] == "_" != name[1:2] and hasattr(cls, name)
+        ):
+            # pandas reads it, of a frame that some library handed to it
+            return getattr(self.to_pandas(), name)
         if name.startswith("_") or not hasattr(cls, name):
             raise AttributeError(f"'{self._kind}' object has no attribute '{name}'")
         if name in _LEAVES_PANDAS:
             self._session._record("run", f"{self._kind}.{name}", "result needed")
             value = getattr(self.to_pandas(), name)
+            if isinstance(value, PlotAccessor):
+                return _Plot(value)
             if not callable(value):
                 return value
             return lambda *args, **kwargs: value(*unwrap(args), **unwrap(kwargs))
@@ -552,8 +626,9 @@ class Proxy:
             return lambda *args, **kwargs: self._fallback(
                 name, "not captured", args, kwargs
             )
+        value = getattr(self.to_pandas(), name)  # none, where ``hasattr`` asks
         self._session._record("fallback", f"{self._kind}.{name}", "not captured")
-        return wrap(self._session, getattr(self.to_pandas(), name))
+        return wrap(self._session, value)
 
     @property
     def loc(self) -> Indexer:
@@ -576,7 +651,7 @@ class Proxy:
 
     def _repr_html_(self) -> str | None:
         eager = self.to_pandas()
-        return eager._repr_html_() if isinstance(eager, DataFrame) else None
+        return eager._repr_html_() if kinds.is_real_frame(eager) else None
 
     def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
         self._compute_rows()
@@ -618,6 +693,13 @@ class Proxy:
         if kind != "fallback" and type(result) is DataFrame:
             return columns_beside(series[0], result)
         return wrap(self._session, result, _proxies_in(inputs))
+
+
+def take_rows(self: Any, indices: Any, axis: Any = 0, **kwargs: Any) -> Any:
+    """``iloc`` with positions."""
+    if axis not in (0, "index", "rows") or kwargs:
+        return self._fallback("take", "arguments", (indices, axis), kwargs)
+    return self.iloc[np.asarray(unwrap(indices), dtype=np.intp)]
 
 
 def pipe_to(self: Any, func: Any, *args: Any, **kwargs: Any) -> Any:

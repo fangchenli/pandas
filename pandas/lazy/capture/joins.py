@@ -8,10 +8,6 @@ from typing import (
     cast,
 )
 
-from pandas import (
-    DataFrame,
-    Series,
-)
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.rows import (
     Rows,
@@ -40,9 +36,9 @@ if TYPE_CHECKING:
 def join(left: CaptureFrame, other: Any, on: Any, how: JoinHow) -> CaptureFrame:
     """``left.join(other, on, how)``: by the labels of ``other``."""
     session = left._session
-    if isinstance(other, Series):
+    if kinds.is_real_series(other):
         other = kinds.series(session, other.name, eager=other)
-    elif isinstance(other, DataFrame):
+    elif kinds.is_real_frame(other):
         other = kinds.frame(session, eager=other)
     if isinstance(other, kinds.series):
         other = other.to_frame()
@@ -105,7 +101,7 @@ def merge(
     suffixes: Any,
 ) -> CaptureFrame:
     """``left.merge(right, ...)``: by columns of both."""
-    if isinstance(right, DataFrame):
+    if kinds.is_real_frame(right):
         right = kinds.frame(left._session, eager=right)
     if not isinstance(right, kinds.frame) or how not in (
         *("inner", "left", "right", "outer"),
