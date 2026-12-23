@@ -22,6 +22,7 @@ from typing import (
 import numpy as np
 
 import pandas as pd
+from datetime import UTC
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -500,13 +501,12 @@ def get_hardware_info() -> dict[str, Any]:
     """
     from datetime import (
         datetime,
-        timezone,
     )
     import platform
     import sys
 
     info: dict[str, Any] = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "platform": platform.system(),
         "platform_release": platform.release(),
         "python_version": sys.version.split()[0],

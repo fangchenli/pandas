@@ -12,6 +12,7 @@ from pandas.tests.lazy.capture_cases import (
     KINDS,
     captured_frame,
     example,
+    run_captured,
 )
 
 NOW = pd.Timestamp("2025-01-01")
@@ -399,3 +400,21 @@ def test_random_functions(seed):
         got = got.to_pandas() if hasattr(got, "to_pandas") else got
         # whole numbers beside floats: the plan does not look which there are
         tm.assert_series_equal(got, expected, check_dtype=False, obj=source)
+
+
+@pytest.mark.parametrize("name", ["v", None])
+def test_function_that_gives_a_group_or_nothing(name):
+    series = pd.Series([1, 2, 3, 4], index=list("abcd"), name=name)
+    keys = np.array([1, 1, 2, 2])
+
+    def program(df, _):
+        return (
+            df["v"]
+            .rename(name)
+            .groupby(keys)
+            .apply(lambda x: None if x.iloc[0] == 3 else x)
+        )
+
+    df = series.to_frame("v")
+    got, _ = run_captured(program, df, None)
+    tm.assert_series_equal(got, program(df, None))

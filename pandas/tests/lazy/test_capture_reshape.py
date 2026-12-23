@@ -213,3 +213,56 @@ def test_random_bins(monkeypatch, seed):
         expected, given_by_eager = pd.qcut(series, parts, retbins=True, **how)
         tm.assert_series_equal(got, expected)
         tm.assert_numpy_array_equal(given, given_by_eager)
+
+
+STACKED = {
+    "all": lambda df: df[["v", "w"]].stack(),
+    "with a label for the values": lambda df: df[["v", "w"]].stack().reset_index(),
+    "after a filter": lambda df: df[df["w"] > 0][["v", "w"]].stack(),
+    "then groups": lambda df: df[["v", "w"]].stack().groupby(level=1).sum(),
+    "then groups of a function": lambda df: (
+        df[["v", "w"]].stack().groupby(level=1).agg(lambda s: s.max() - s.min())
+    ),
+    "and back": lambda df: (
+        df.groupby(["k", "g"])["w"].sum().unstack().stack().unstack()
+    ),
+    "a frame's own unstack": lambda df: (
+        df.groupby(["k", "g"])[["v", "w"]].sum().unstack("g")
+    ),
+    "a frame of one level": lambda df: df[["v", "w"]].unstack(),
+}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("name", STACKED)
+def test_stack(kind, name):
+    _check(lambda _, df: STACKED[name](df), example(kind))
+
+
+UNNAMED = {
+    "sum": lambda s: s.groupby(level=0).sum(),
+    "several": lambda s: s.groupby(level=[0, 1]).agg(["min", "max"]),
+    "by name": lambda s: s.groupby("value0").cumsum(),
+    "size": lambda s: s.groupby(level=1).size(),
+    "function": lambda s: s.groupby(level=1).apply(lambda x: x.max() - x.min()),
+    "rows": lambda s: s.groupby(level=1).head(2),
+    "by itself": lambda s: s.groupby(s > 0.5).mean(),
+    "labels": lambda s: s.reset_index(level=0),
+}
+
+
+@pytest.mark.parametrize("name", UNNAMED)
+def test_groups_of_a_series_without_a_name(name):
+    rng = np.random.default_rng(0)
+    levels = [rng.integers(0, 5, 60), rng.integers(0, 4, 60)]
+    index = pd.MultiIndex.from_arrays(levels, names=["value0", None])
+    df = pd.DataFrame({"v": rng.random(60)}, index=index)
+    _check(lambda _, df: UNNAMED[name](df["v"].rename(None)), df)
+
+
+def test_parts_of_a_series_without_a_name():
+    df = pd.DataFrame({"v": [1, 2, 3], "k": [0, 0, 1]})
+    session = Capture()
+    grouped = session.frame(df)["v"].rename(None).groupby(np.array([0, 0, 1]))
+    assert [part.name for _, part in grouped] == [None, None]
+    assert len(grouped) == 2

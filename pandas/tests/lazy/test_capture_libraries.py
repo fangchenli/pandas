@@ -90,9 +90,10 @@ def test_eval_reads_names_of_the_caller(session, df):
     left = session.frame(df[["a", "b"]])
     right = left * 2  # noqa: F841
     got = pd_.eval("left + right").to_pandas()
-    tm.assert_frame_equal(got, df[["a", "b"]] * 3)
+    # numexpr, if it is installed, gives floats
+    tm.assert_frame_equal(got, df[["a", "b"]] * 3, check_dtype=False)
     got = pd_.eval("x + left", local_dict={"x": left})
-    tm.assert_frame_equal(got.to_pandas(), df[["a", "b"]] * 2)
+    tm.assert_frame_equal(got.to_pandas(), df[["a", "b"]] * 2, check_dtype=False)
 
 
 # --- windows of a whole frame, then other rows ---

@@ -42,6 +42,7 @@ from pandas.lazy.expr import col
 
 if TYPE_CHECKING:
     from pandas.lazy.capture.frame import CaptureFrame
+    from pandas.lazy.capture.session import Capture
     from pandas.lazy.capture.rows import Rows
     from pandas.lazy.expr import Expr
 
@@ -72,7 +73,7 @@ class Keys:
                 keys.planned, by = outside
                 rows, columns = keys.planned
             for item in by if isinstance(by, list) else [by]:
-                name, expr = keys._read(rows, columns, item)
+                name, expr = keys._read(frame._session, rows, columns, item)
                 keys._add(rows, name, expr)
         if not keys.exprs:
             raise Unsupported("no keys")
@@ -87,7 +88,11 @@ class Keys:
         self.exprs[name] = expr
 
     def _read(
-        self, rows: Rows, columns: dict[Hashable, Expr], item: Any
+        self,
+        session: Capture,
+        rows: Rows,
+        columns: dict[Hashable, Expr],
+        item: Any,
     ) -> tuple[Hashable, Expr]:
         """The name of one key and its values."""
         if isinstance(item, kinds.series):
@@ -97,12 +102,11 @@ class Keys:
                 self.of_columns.add(item.name)
             return item.name, item._expr
         if isinstance(item, Grouper):
-            bins.check_grouper(item)
-            if item.key not in columns:
-                raise Unsupported("a Grouper of the index")
-            time = columns[item.key]
-            self.of_columns.add(item.key)
-            return item.key, bins.bin_of(time, dtype_of(rows, time), item.freq)
+            times = bins.check_grouper(item)
+            name, time = bins.times_of(rows, columns, item.key)
+            if item.key is not None:
+                self.of_columns.add(name)
+            return name, bins.bins_of(session, rows, time, name, times).key
         if not isinstance(item, Hashable) or item is None:
             raise Unsupported("a key that is not a label")
         if item in columns:

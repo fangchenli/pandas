@@ -102,6 +102,7 @@ if TYPE_CHECKING:
         Iterator,
     )
 
+    from pandas import DatetimeIndex
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.ir import IRNode
     from pandas.lazy.plan import LogicalPlan
@@ -242,6 +243,8 @@ class Rows:
         # columns added to the plans, in order
         self._added: list[Expr | DataFrame] = []
         self._stored: dict[tuple[object, ...], str] = {}  # what ``as_column`` added
+        # bins of time: what they are of -> the bin of each row, and all labels
+        self.time_bins: dict[Any, tuple[Expr, DatetimeIndex]] = {}
         # the rows these were filtered from, and the filter: enough to count them
         self._filtered: tuple[LazyDataFrame, Expr] | None = None
         self._numbered: LazyDataFrame | None = None

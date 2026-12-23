@@ -213,10 +213,12 @@ is as fast and does it. After a filter or a join the plan reads once.
 
 ### Bins of time and windows
 
-`resample` and `pd.Grouper(freq=)` have a plan where the bins divide a day, start
-and are named on the left, and hold times without a zone. The engine reduces each
-bin to one row, and eager runs the same call on those: it adds the empty bins and
-gives the index.
+`resample` and `pd.Grouper(freq=)` have a plan for every frequency, also with
+`closed`, `label`, `origin`, `offset` and a time zone. Bins that divide a day are
+`dt.floor`. For the others, such as weeks and months, eager is asked for the bins
+between the first and the last time; the label of each row's bin becomes a column of
+the rows, which takes the times at the call. The engine reduces each bin to one row,
+and eager runs the same call on those: it adds the empty bins and gives the index.
 
 `rolling(n, min_periods)` has one on a column, a frame and a group-by. For the
 usual `df["r"] = df.groupby("k")["v"].rolling(24).mean().reset_index(level=0,
@@ -233,6 +235,8 @@ or aligned if their labels are unique.
   occur together, joined to the aggregates.
 - `dropna=False`: the engine leaves out missing keys, so such a key is grouped as
   two columns, whether it is missing and a value without gaps.
+- `stack` and `unstack` take the values, which eager lays out at little cost (45 ms
+  for a million rows of three columns); a plan can start from the result.
 - `unstack` and `pivot_table` name the columns (`df.columns.name`), which a plan
   cannot. The frame keeps the name, and `_CARRY_NAMES` lists the methods that
   pass it on. Eager lays the table out, from cells that the engine computed.
@@ -244,10 +248,11 @@ or aligned if their labels are unique.
   or as one of several aggregates; a rank by order of appearance, lists of
   aggregates of several columns, unsorted groups for every category,
   `dropna=False` with categorical, object or Arrow float keys that may be missing.
-- `rolling` over a duration, centered or weighted; bins of weeks and months, and
-  `first` and `last` of bins; `expanding` and `ewm`.
+- `rolling` over a duration, centered or weighted; `first`, `last`, `ohlc`,
+  `ffill` and `asfreq` of bins, and `groupby(k).resample("7h")`, whose bins begin
+  elsewhere in each group; `expanding` and `ewm`.
 - Joins on several index levels, tuples or dates as column labels.
-- `stack`, `pivot`, margins of a mean, `.T`, `interpolate`, and the rest of `.str`.
+- `pivot`, margins of a mean, `.T`, `interpolate`, and the rest of `.str`.
 - Categories of several types, which run in the reference evaluator, more than
   10,000 categories that are not text or numbers, and aggregates of a categorical
   other than counts, at which the engine is slower than eager.
@@ -271,7 +276,7 @@ is a DataFrame at the other end.
 |---|---|
 | Programs on seven kinds of frame, and a file per subject | `pandas/tests/lazy/test_capture*.py` |
 | Random functions of a group | `test_capture_group_functions.py`, `CAPTURE_SEEDS` too |
-| Random programs, 75 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
+| Random programs, 77 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
 | pandas' own tests, each call run twice and compared | `lazy_dev/capture/shadow.py` |
 | Every example of the user guide | `lazy_dev/capture/doc_examples.py` |
 | Public notebooks (not in the repository) | `lazy_dev/capture/notebooks.py` |
@@ -279,19 +284,20 @@ is a DataFrame at the other end.
 | 32 scripts as people write them | `lazy_dev/capture/typical_scripts.py` |
 
 `shadow.py` over pandas' group-by, merge, indexing and method tests: of 99,000 calls,
-55,575 are planned with eager's answer, 218 with lazy's type and 9 with ties in
-another order; 43,070 go to eager. Of 126 other answers most are from missing-value
+55,927 are planned with eager's answer, 232 with lazy's type and 9 with ties in
+another order; 41,997 go to eager. Of 126 other answers most are from missing-value
 options that capture does not read, index types of keys that are all missing, and
 the order of equal shares. It counts what pandas tests, not what users write, and
-about 230 tests fail under the plugin itself.
+about 230 tests fail under the plugin itself. Over pandas' tests of `resample` (about
+1,000 planned) no answer differs.
 
-User guide: 3,583 of 4,083 statements run without a fallback (2026-12-23). The
+User guide: 3,633 of 4,083 statements run without a fallback (2026-12-23). The
 others are spread thin.
 
 Notebooks: 117 of six tutorials and books (Python Data Science Handbook, Python for
 Data Analysis, pandas cookbook, pandas exercises, Effective Pandas, DAT8), with
-stand-ins for the files that could not be had. Of 6,310 statements 949 fail in this
-pandas too, for old calls and missing files, and 490 need eager for a step or
+stand-ins for the files that could not be had. Of 6,282 statements 928 fail in this
+pandas too, for old calls and missing files, and 460 need eager for a step or
 answer with lazy's type or another order of ties. None raises. Eight more differ because
 they are random, a time, a plot, `is`, or ties seen through `.values`. They found what
 the other checks had not: windows of a whole frame (`df.diff().dropna()`) were
@@ -314,7 +320,7 @@ At 2M rows 27 lines in 19 of the 32 scripts do, and their own work in eager pand
 | `rolling("2h")` in groups | 1 | 208 |
 | `describe` of a frame with times | 1 | 149 |
 | `interpolate` in groups | 1 | 145 |
-| `quantile` of times, `merge_asof`, `stack`, others | 1 each | 32 or less |
+| `quantile` of times, `merge_asof`, others | 1 each | 32 or less |
 
 The engine too hands work to eager: quantiles per group (`groupby.describe`) take
 830 of the 1,000 ms of `long_form`, which is slower than eager's 650.
@@ -347,6 +353,8 @@ over a day, so compare within a row.
 | `crosstab` with margins | 1M | 187 | 57 |
 | `drop_duplicates` of two columns, `keep="last"` | 2M | 138 | 84 |
 | `groupby.ffill` | 2M | 42 | 46 |
+| `resample("ME")` mean, or `"W"` | 2M | 920 | 70 |
+| `groupby(["k", pd.Grouper(freq="ME")])` mean | 2M | 1,278 | 109 |
 
 A loop over a tiny frame is the worst case: 14 rows, three queries and a new column
 a pass take 12 ms and 1.5 in eager.

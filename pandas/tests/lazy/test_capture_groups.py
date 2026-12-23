@@ -175,6 +175,9 @@ def test_group_value_counts_in_order_of_appearance():
 
 BINNED = {
     "grouper": lambda df, f: df.groupby(pd.Grouper(key="t", freq=f))["v"].mean(),
+    "grouper in a list": lambda df, f: df.groupby([pd.Grouper(key="t", freq=f)])[
+        ["n", "v"]
+    ].max(),
     "grouper size": lambda df, f: df.groupby(pd.Grouper(key="t", freq=f)).size(),
     "grouper and key": lambda df, f: df.groupby(["g", pd.Grouper(key="t", freq=f)])[
         ["n", "v"]
@@ -205,25 +208,82 @@ BINNED = {
 
 @pytest.mark.parametrize("kind", ["plain", "missing", "masked"])
 @pytest.mark.parametrize("name", BINNED)
-@pytest.mark.parametrize("freq", ["h", "D", "6h", "7D", "7h", "W"])
+@pytest.mark.parametrize(
+    "freq",
+    ["h", "D", "6h", "7D", "7h", "W", "W-WED", "ME", "MS", "QE-MAR", "BME", "YS"],
+)
 def test_bins_of_time(kind, name, freq):
     df = timed(kind)
     session = Capture()
     got = unwrap(BINNED[name](session.frame(df), freq))
     # eager's index has no freq where some times are missing
     tm.assert_equal(got, BINNED[name](df, freq), check_freq=False)
-    # the others do not divide a day, or end on a certain one
-    assert left_the_plan(session) == (freq not in ("h", "D", "6h"))
+    # eager counts these from the first day of each group
+    by_group = name.startswith("resample groups") and freq in ("7D", "7h")
+    assert left_the_plan(session) == by_group
+
+
+@pytest.mark.filterwarnings("ignore:The '.*' keyword does not take effect")
+@pytest.mark.parametrize("zone", [None, "UTC", "America/New_York"])
+@pytest.mark.parametrize(
+    "freq", ["h", "D", "5h", "3D", "W", "ME", "2MS", "SME", "10YS"]
+)
+@pytest.mark.parametrize(
+    "where",
+    [
+        {},
+        {"closed": "right"},
+        {"closed": "left", "label": "right"},
+        {"origin": "epoch"},
+        {"origin": "end"},
+        {"offset": "2h"},
+    ],
+    ids=str,
+)
+def test_where_bins_are(zone, freq, where):
+    df = timed("plain")
+    df["t"] = df["t"].dt.tz_localize(zone)
+
+    def program(df):
+        times = pd.Grouper(key="t", freq=freq, **where)
+        return [
+            df.resample(freq, on="t", **where)["n"].sum(),
+            df.set_index("t")["v"].resample(freq, **where).apply(np.mean),
+            df.groupby(times)["n"].agg(["max", "count"]),
+            df.groupby(["k", times])["n"].sum(),
+            df.set_index("t").groupby([pd.Grouper(freq=freq, **where), "k"]).size(),
+        ]
+
+    session = Capture()
+    for got, expected in zip(program(session.frame(df)), program(df), strict=True):
+        tm.assert_equal(unwrap(got), expected, check_freq=False)
+    ignored = where.get("origin") == "end" and freq not in ("h", "5h")
+    assert left_the_plan(session) == ignored
+
+
+def test_bins_go_on_with_the_rows():
+    df = timed("plain")
+
+    def program(df):
+        some = df[df["n"] > 0]
+        months = some.resample("ME", on="t")["n"].sum()
+        some = some.assign(n=some["n"] * 2, t=some["t"] + pd.Timedelta(days=40))
+        return months, some.resample("ME", on="t")["n"].sum(), some
+
+    session = Capture()
+    for got, expected in zip(program(session.frame(df)), program(df), strict=True):
+        tm.assert_equal(unwrap(got), expected)
+    assert not left_the_plan(session)
 
 
 @pytest.mark.parametrize(
     "program",
     [
         lambda df: df.resample("D", on="t")["v"].first(),  # by time, not by row
-        lambda df: df.resample("D", on="t", closed="right")["n"].sum(),
+        lambda df: df.resample("D", on="t")["v"].apply(np.median),
+        lambda df: df.groupby("k").resample("ME", on="t", closed="left")["n"].sum(),
         lambda df: df.groupby(pd.Grouper(key="t", freq="D"))["n"].cumsum(),
         lambda df: df.groupby(pd.Grouper(key="t", freq="D"), sort=False)["n"].sum(),
-        lambda df: df.groupby(pd.Grouper(key="t", freq="D", origin="epoch")).size(),
         lambda df: df[:0].resample("D", on="t")["n"].sum(),
         lambda df: len(df.resample("D", on="t")),
     ],

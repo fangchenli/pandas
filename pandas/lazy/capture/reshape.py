@@ -31,6 +31,7 @@ from pandas.lazy.capture.base import (
     planned_method,
     wrap,
 )
+from pandas.lazy.capture.bins import search
 from pandas.lazy.capture.concat import _above_each_other
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.reductions import (
@@ -47,10 +48,6 @@ from pandas.lazy.capture.values import (
     may_miss,
 )
 from pandas.lazy.expr import lit
-from pandas.lazy.threads import (
-    elementwise_pool,
-    thread_count,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -301,18 +298,11 @@ def _in_bins(
 ) -> Series:
     """The bin of each value, stored as in ``like``."""
     ends, numbers = Index(edges), values.to_numpy()
-    size = -(-len(numbers) // thread_count())
-    codes = np.empty(len(numbers), dtype=np.int64)
-
-    def find(start: int) -> None:
-        part = numbers[start : start + size]
-        found = ends.searchsorted(part, side="left" if right else "right")
-        if lowest:
-            found[part == ends[0]] = 1
-        found[(found == len(ends)) | (part != part)] = 0
-        codes[start : start + size] = found - 1
-
-    list(elementwise_pool().map(find, range(0, len(numbers), size)))
+    codes = search(ends, numbers, "left" if right else "right")
+    if lowest:
+        codes[numbers == ends[0]] = 1
+    codes[(codes == len(ends)) | (numbers != numbers)] = 0
+    codes -= 1
     out: Any = codes
     if isinstance(like.dtype, CategoricalDtype):
         out = Categorical.from_codes(codes, dtype=like.dtype, validate=False)
@@ -321,5 +311,20 @@ def _in_bins(
     return Series(out, index=values.index, name=values.name, copy=False)
 
 
+def _laid_out(method: str) -> Any:
+    """``stack`` and ``unstack``: they take the values, which eager moves at
+    little cost, and a plan can start from the result."""
+
+    def lay_out(self: CaptureFrame, *args: Any, **kwargs: Any) -> Any:
+        kind = self._ready()
+        out = getattr(self.to_pandas(), method)(*args, **kwargs)
+        self._session._record(kind, f"DataFrame.{method}", "the rows laid out")
+        return wrap(self._session, out)
+
+    return lay_out
+
+
+setattr(CaptureFrame, "stack", _laid_out("stack"))
+setattr(CaptureFrame, "unstack", _laid_out("unstack"))
 setattr(CaptureFrame, "melt", captured(melt))
 setattr(CaptureFrame, "pivot_table", captured(pivot_table))

@@ -44,7 +44,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(75)
+            step = rng.integers(77)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -354,6 +354,26 @@ def _random_program(seed):
                     df.dropna(subset=["x"], how=how, inplace=True)
                     df.sort_values(["x", "k", "w"], inplace=True, kind="stable")
                 results.append(df.take(np.arange(len(df))[::-2]))
+            elif step == 75 and df.get("t", df["k"]).notna().any():
+                if "t" not in df.columns or df["t"].dtype.kind != "M":
+                    continue
+                if not isinstance(df["t"].dtype, np.dtype):
+                    continue
+                freq = ["W", "ME", "MS", "QE", "7h", "3D", "W-TUE"][abs(bound) % 7]
+                where = [{}, {"closed": "right"}, {"label": "right"}][bound % 3]
+                func = ["sum", "mean", "count", "max"][abs(bound) % 4]
+                times = pd.Grouper(key="t", freq=freq, **where)
+                results.append(df[["t", "w"]].resample(freq, on="t", **where).agg(func))
+                results.append(df.groupby(["k", times])["w"].agg(func))
+                df = df.assign(x=df.groupby([times, "k"])["w"].transform("sum"))
+                results.append(df.groupby(times)["w"].agg(["min", "count"]))
+            elif step == 76:
+                long = df[["w", "k"]].stack()
+                results.append(long.reset_index())
+                results.append(long[long > bound].groupby(level=-1).agg(["sum", "max"]))
+                cells = df.groupby(["k", df["w"] > bound])["w"].sum().unstack()
+                results.append(cells.stack())
+                results.append(cells.unstack())
             elif step == 51:
                 name = ["ffill", "bfill"][bound % 2]
                 limit = [None, 1, 2][abs(bound) % 3]

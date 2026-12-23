@@ -33,6 +33,7 @@ from pandas.lazy.capture import (
 )
 from pandas.lazy.capture.accessors import Accessor
 from pandas.lazy.capture.base import (
+    EagerGroups,
     Now,
     Proxy,
     call_eager,
@@ -65,6 +66,7 @@ from pandas.lazy.capture.rows import (
     Rows,
     Unsupported,
     as_output,
+    free_names,
     reason,
 )
 from pandas.lazy.capture.totals import total_of
@@ -768,6 +770,7 @@ class CaptureSeries(Proxy):
         self, level: Any = None, *, drop: bool = False, name: Any = None
     ) -> Any:
         label = self.name if name is None else name
+        label = 0 if label is None else label  # as eager calls it
         rows, _ = self._plan()
         if drop:
             series = self._of_frame(self._as_frame().reset_index(level, drop=True))
@@ -970,6 +973,14 @@ class CaptureSeries(Proxy):
 
     def groupby(self, by: Any = None, **kwargs: Any) -> Any:
         items = by if isinstance(by, list) else [by]
+        if self.name is None and (by is not None or "level" in kwargs):
+            index = self._eager.index if self._rows is None else self._rows.index
+            taken = {*index.names}
+            for item in items:
+                label = getattr(item, "name", item)
+                taken |= {label} if is_label(label) else set()
+            name = next(free_names("value", taken))
+            return Unnamed(self.rename(name).groupby(by, **kwargs), name)
         if not is_label(self.name) or any(
             is_label(item) and item == self.name for item in items
         ):
@@ -989,6 +1000,36 @@ class CaptureSeries(Proxy):
             why = reason(err)
             return self._fallback("groupby", why, (by,), kwargs)
         return grouped[self.name]
+
+
+class Unnamed:
+    """The groups of a Series without a name, which has one in the plan."""
+
+    def __init__(self, grouped: Any, name: Hashable) -> None:
+        self._grouped = grouped
+        self._name = name
+
+    def _restored(self, out: Any) -> Any:
+        if isinstance(out, CaptureSeries):
+            return out.rename(None) if out.name == self._name else out
+        if isinstance(
+            out, (kinds.groupby, CaptureRolling, bins.CaptureBins, EagerGroups)
+        ):
+            return Unnamed(out, self._name)
+        return out
+
+    def __getattr__(self, attr: builtins.str) -> Any:
+        value = getattr(self._grouped, attr)
+        if attr.startswith("_") or not callable(value):
+            return self._restored(value)
+        return lambda *args, **kwargs: self._restored(value(*args, **kwargs))
+
+    def __iter__(self) -> Iterator[Any]:
+        for label, part in self._grouped:
+            yield label, self._restored(part)
+
+    def __len__(self) -> int:
+        return len(self._grouped)
 
 
 class Strict(CaptureSeries):

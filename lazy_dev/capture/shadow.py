@@ -28,11 +28,13 @@ from pandas.core.groupby import (
     DataFrameGroupBy,
     SeriesGroupBy,
 )
+from pandas.core.resample import Resampler
 from pandas.lazy.capture import Capture
 from pandas.lazy.capture.base import unwrap
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.series import CaptureSeries
 
+GROUPED = (DataFrameGroupBy, SeriesGroupBy, Resampler)
 OUT = pathlib.Path(os.environ.get("SHADOW_OUT", "/tmp/shadow"))
 counts: collections.Counter = collections.Counter()
 examples: dict = {}
@@ -93,7 +95,7 @@ def compare(got, expected):
 
 
 def shadow_of(obj):
-    if isinstance(obj, (DataFrameGroupBy, SeriesGroupBy)):
+    if isinstance(obj, GROUPED):
         raise Fallback("groupby itself is not captured")
     session = ShadowCapture()
     if isinstance(obj, pd.DataFrame):
@@ -145,7 +147,7 @@ def patch(cls, name, label):
                 raise
             if failure is not None:
                 note(label, *failure)
-            elif isinstance(result, (DataFrameGroupBy, SeriesGroupBy)):
+            elif isinstance(result, GROUPED):
                 object.__setattr__(result, "_shadow", shadow)
             else:
                 outcome = compare(shadow, result)
@@ -171,22 +173,26 @@ FRAME = """agg all any apply astype clip corr count cumsum describe diff drop
 drop_duplicates dropna duplicated eval explode fillna filter groupby head
 idxmax idxmin isin isna join mask max mean median melt merge min nlargest
 notna nsmallest nunique pivot pivot_table quantile query rank reindex rename
-replace reset_index rolling round sample select_dtypes set_index shift
+replace resample reset_index rolling round sample select_dtypes set_index shift
 sort_index sort_values stack std sum tail transform transpose unstack
 value_counts var where assign __getitem__ __add__ __sub__ __mul__ __truediv__
 __eq__ __gt__ __lt__""".split()
 SERIES = """abs agg all any apply astype between clip count cummax cummin
 cumprod cumsum diff drop_duplicates dropna duplicated explode fillna groupby
 head idxmax idxmin isin isna map mask max mean median min mode nlargest notna
-nsmallest nunique pct_change quantile rank reindex rename replace reset_index
-round shift sort_index sort_values std sum tail to_frame unique unstack
+nsmallest nunique pct_change quantile rank reindex rename replace resample
+reset_index round shift sort_index sort_values std sum tail to_frame unique unstack
 value_counts var where __getitem__ __add__ __sub__ __mul__ __truediv__
 __floordiv__ __mod__ __pow__ __eq__ __ne__ __gt__ __lt__ __ge__ __le__
 __invert__ __neg__""".split()
 GROUPBY = """agg aggregate all any apply bfill count cumcount cummax cummin
 cumsum cumprod describe diff ffill filter first head idxmax idxmin last max
 mean median min ngroup nlargest nsmallest nth nunique pct_change prod quantile
-rank sem shift size skew std sum tail transform value_counts var
+rank resample sem shift size skew std sum tail transform value_counts var
+__getitem__""".split()
+
+BINS = """agg aggregate apply asfreq bfill count ffill first last max mean median
+min nearest nunique ohlc prod quantile sem size std sum transform var
 __getitem__""".split()
 
 
@@ -196,11 +202,12 @@ def pytest_configure(config):
         (pd.Series, SERIES, "Series"),
         (DataFrameGroupBy, GROUPBY, "GroupBy"),
         (SeriesGroupBy, GROUPBY, "GroupBy"),
+        (Resampler, BINS, "Bins"),
     ):
         for name in names:
             if hasattr(cls, name):
                 patch(cls, name, f"{label}.{name}")
-    for cls in (DataFrameGroupBy, SeriesGroupBy):
+    for cls in GROUPED:
         cls._shadow = None
 
 

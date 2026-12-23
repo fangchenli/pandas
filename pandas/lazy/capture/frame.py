@@ -1232,10 +1232,11 @@ class CaptureFrame(Proxy):
         # group_keys says how eager labels what a function gives for a whole
         # group; the functions planned here give a value for one
         self._plan()
-        if isinstance(by, Grouper):
+        one = by[0] if type(by) is list and len(by) == 1 else by
+        if isinstance(one, Grouper):
             if not (as_index and sort and dropna) or level is not None:
                 raise Unsupported("arguments beside a Grouper")
-            return bins.grouped_by_time(self, by)
+            return bins.grouped_by_time(self, one, by)
         keys = Keys.of(self, by, level)
         if None in keys.exprs and not as_index:
             raise Unsupported("a column of keys without a name")

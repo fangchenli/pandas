@@ -2,13 +2,25 @@
 Per query: best wall and CPU/wall at each thread count; then per-operator
 self wall and cores (serial pipelines) at each thread count."""
 
-import sys, warnings, time, collections, os, pathlib
+import sys
+import warnings
+import time
+import collections
+import os
+import pathlib
 
 warnings.simplefilter("ignore")
 sys.path.insert(0, "lazy_dev/benchmarks")
-import duckdb, bench_tpch
+import duckdb
+import bench_tpch
 import pandas as pd
-import pandas.lazy.physical.join, pandas.lazy.physical.groupby, pandas.lazy.physical.fused, pandas.lazy.physical.scans, pandas.lazy.physical.sort_limit, pandas.lazy.physical.project_filter, pandas.lazy.physical.reshape
+import pandas.lazy.physical.join
+import pandas.lazy.physical.groupby
+import pandas.lazy.physical.fused
+import pandas.lazy.physical.scans
+import pandas.lazy.physical.sort_limit
+import pandas.lazy.physical.project_filter
+import pandas.lazy.physical.reshape
 from pandas.lazy.physical.base import PhysicalPlan
 
 data = pathlib.Path(sys.argv[1])

@@ -113,7 +113,7 @@ _WITHIN = frozenset(
     }
 )
 # what eager's groupby takes for a function of a Series
-_CALLED: dict[object, str] = {
+CALLED: dict[object, str] = {
     np.sum: "sum",
     np.mean: "mean",
     np.max: "max",
@@ -283,7 +283,7 @@ class Trace(Ways):
     def run(self, func: Callable[..., object], group: _Stand) -> object:
         """What ``func`` returns for the stand-in ``group``: what it gives, or
         a ``Branch``."""
-        name = _CALLED.get(func) if _is_hashable(func) else None
+        name = CALLED.get(func) if _is_hashable(func) else None
         if name is not None:
             return self.grow(lambda: getattr(group, name)(), [])
         copied = usable(
@@ -323,7 +323,9 @@ class Trace(Ways):
     def joined(self, tree: object) -> Expr:
         """The ways through a function as one expression over the aggregates."""
         given = leaves(tree)
-        if not isinstance(tree, (Value, Branch)):
+        if not isinstance(tree, (Value, Branch)) or any(
+            type(leaf) is Column for leaf in given
+        ):
             raise Unsupported("a function that does not give a value per group")
         return self._join(tree, given, lambda expr: expr)
 
