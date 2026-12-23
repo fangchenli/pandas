@@ -73,6 +73,7 @@ from pandas.core.dtypes.cast import (
     ensure_dtype_can_hold_na,
 )
 from pandas.core.dtypes.common import (
+    ensure_platform_int,
     is_bool,
     is_bool_dtype,
     is_hashable,
@@ -128,6 +129,7 @@ from pandas.core.indexes.api import (
 )
 from pandas.core.internals.blocks import ensure_block_shape
 from pandas.core.series import Series
+from pandas.core.sorting import compress_group_index
 from pandas.core.util.numba_ import (
     get_jit_arguments,
     maybe_use_numba,
@@ -1798,8 +1800,14 @@ class GroupBy(BaseGroupBy[NDFrameT]):
         (though the default is sort=True) for groupby in general
         """
         ids = self._grouper.ids
+        ngroups = self._grouper.ngroups
+        if ngroups > 50 * len(ids):
+            # Mostly unobserved groups; avoid allocating a counter for each one
+            comp_ids, obs_ids = compress_group_index(ids, sort=False)
+            ids, ngroups = ensure_platform_int(comp_ids), len(obs_ids)
+
         out = np.empty(len(ids), dtype=np.int64)
-        libgroupby.group_cumcount(out, ids, self._grouper.ngroups, ascending)
+        libgroupby.group_cumcount(out, ids, ngroups, ascending)
 
         if self._grouper.has_dropped_na:
             return np.where(ids == -1, np.nan, out)

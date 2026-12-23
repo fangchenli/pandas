@@ -41,6 +41,19 @@ class TestCounting:
         result = gb.cumcount(ascending=ascending)
         tm.assert_series_equal(result, pd.Series(expected))
 
+    @pytest.mark.parametrize(
+        "ascending, expected",
+        [
+            (True, [0.0, np.nan, 0.0, 1.0, 2.0]),
+            (False, [2.0, np.nan, 0.0, 1.0, 0.0]),
+        ],
+    )
+    def test_cumcount_mostly_unobserved(self, ascending, expected):
+        cat = pd.Categorical([900, None, 3, 900, 900], categories=range(1000))
+        gb = pd.DataFrame({"A": cat}).groupby("A", observed=False)
+        result = gb.cumcount(ascending=ascending)
+        tm.assert_series_equal(result, pd.Series(expected))
+
     def test_cumcount_dupe_index(self):
         df = pd.DataFrame(
             [["a"], ["a"], ["a"], ["b"], ["a"]], columns=["A"], index=[0] * 5
