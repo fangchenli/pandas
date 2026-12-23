@@ -1111,3 +1111,82 @@ def range_mask_f8(
         else:
             for i in range(start, end):
                 out[i] = (vals[i] >= lo) & (vals[i] <= hi)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+def floor_ticks(
+    const cnp.int64_t[::1] ticks,
+    cnp.int64_t step,
+    cnp.int64_t[::1] out,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+):
+    """``out[i] = ticks[i] // step * step`` for ``start <= i < stop``, NaT
+    (``INT64_MIN``) kept: ``dt.floor`` of a fixed step. The quotient is
+    estimated in float64 and corrected to the exact floor, which costs a
+    fraction of an int64 division a row."""
+    cdef:
+        Py_ssize_t i
+        cnp.int64_t t, q, r
+        double inv
+    if step < 1 or start < 0 or stop > ticks.shape[0] or stop > out.shape[0]:
+        raise ValueError("step or rows do not fit")
+    inv = 1.0 / <double>step
+    with nogil:
+        for i in range(start, stop):
+            t = ticks[i]
+            if t == INT64_MIN:
+                out[i] = t
+                continue
+            q = <cnp.int64_t>(<double>t * inv)
+            r = t - q * step
+            while r < 0:
+                q -= 1
+                r += step
+            while r >= step:
+                q += 1
+                r -= step
+            out[i] = t - r
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+def stepped_slots(
+    const cnp.int64_t[::1] ticks,
+    cnp.int64_t least,
+    cnp.int64_t step,
+    cnp.int64_t[::1] out,
+):
+    """``out[i] = (ticks[i] - least) // step`` when every value lies on the
+    step from ``least`` (no NaT, none below ``least``): True; False as soon
+    as one does not. The quotient as in ``floor_ticks``."""
+    cdef:
+        Py_ssize_t i, n = ticks.shape[0]
+        cnp.int64_t off, q, r
+        double inv
+        bint ok = True
+    if step < 1 or out.shape[0] < n:
+        raise ValueError("step or rows do not fit")
+    inv = 1.0 / <double>step
+    with nogil:
+        for i in range(n):
+            off = ticks[i] - least
+            if ticks[i] < least:
+                ok = False
+                break
+            q = <cnp.int64_t>(<double>off * inv)
+            r = off - q * step
+            while r < 0:
+                q -= 1
+                r += step
+            while r >= step:
+                q += 1
+                r -= step
+            if r != 0:
+                ok = False
+                break
+            out[i] = q
+    return ok

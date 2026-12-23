@@ -671,3 +671,45 @@ def test_sorted_distinct_is_unique(values):
 
     tm.assert_numpy_array_equal(sorted_distinct(values), np.unique(values))
     assert distinct_count(values) == len(np.unique(values))
+
+
+class TestTickSteps:
+    """``dt.floor`` of a fixed step and the codes of a stepped datetime key
+    divide in float64 and correct to the exact int64 floor."""
+
+    @pytest.mark.parametrize("step", [1, 3, 1000, 60_000_000, 86_400 * 10**9])
+    def test_floor_ticks_is_the_int64_floor(self, step):
+        from pandas._libs.lazy_fused_agg import floor_ticks
+
+        rng = np.random.default_rng(step)
+        ticks = rng.integers(-(2**62), 2**62, 5_000)
+        ticks[:3] = [np.iinfo(np.int64).min, -1, 0]
+        out = np.empty_like(ticks)
+        floor_ticks(ticks, step, out, 0, len(ticks))
+        expected = ticks // step * step
+        expected[0] = ticks[0]  # NaT stays NaT
+        tm.assert_numpy_array_equal(out, expected)
+
+    def test_floor_ticks_refuses_rows_outside(self):
+        from pandas._libs.lazy_fused_agg import floor_ticks
+
+        ticks = np.arange(4, dtype=np.int64)
+        with pytest.raises(ValueError, match="fit"):
+            floor_ticks(ticks, 2, np.empty(3, dtype=np.int64), 0, 4)
+        with pytest.raises(ValueError, match="fit"):
+            floor_ticks(ticks, 0, np.empty(4, dtype=np.int64), 0, 4)
+
+    def test_stepped_slots(self):
+        from pandas._libs.lazy_fused_agg import stepped_slots
+
+        step = 60_000_000
+        ticks = (np.arange(1000) * 7 % 997 * step + 1_373_000_000_000_000).astype(
+            np.int64
+        )
+        least = int(ticks.min())
+        out = np.empty_like(ticks)
+        assert stepped_slots(ticks, least, step, out)
+        tm.assert_numpy_array_equal(out, (ticks - least) // step)
+        ticks[500] += 1  # off the step
+        assert not stepped_slots(ticks, least, step, out)
+        assert not stepped_slots(ticks, least + 1, step, out)  # below the least

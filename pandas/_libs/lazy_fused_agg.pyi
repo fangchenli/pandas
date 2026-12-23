@@ -121,3 +121,16 @@ def compare_rows_i8(
 ) -> int: ...
 def simd_available() -> bool: ...
 def use_simd(enable: bool | None = ...) -> bool: ...
+def floor_ticks(
+    ticks: np.ndarray,
+    step: int,
+    out: np.ndarray,
+    start: int,
+    stop: int,
+) -> None: ...
+def stepped_slots(
+    ticks: np.ndarray,
+    least: int,
+    step: int,
+    out: np.ndarray,
+) -> bool: ...

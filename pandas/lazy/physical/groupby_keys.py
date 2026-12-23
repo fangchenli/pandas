@@ -462,9 +462,10 @@ def _stepped_tick_codes(
     space = (int(ticks.max()) - least) // step + 1
     if space > max(4 * n, 1 << 16):
         return None
-    offsets = ticks - least
-    slots = offsets // step
-    if not np.array_equal(slots * step, offsets):
+    from pandas._libs.lazy_fused_agg import stepped_slots
+
+    slots = np.empty(n, dtype=np.int64)
+    if not stepped_slots(np.ascontiguousarray(ticks), least, step, slots):
         return None  # a value off the sample's step
     if not ordered:
         return slots, space
@@ -974,13 +975,14 @@ def _mostly_selected(selection: np.ndarray) -> bool:
 
 def _selected_text_key_codes(
     keys: list[ArrayLike], selection: np.ndarray
-) -> tuple[np.ndarray, int, np.ndarray] | None:
+) -> tuple[np.ndarray, int, np.ndarray, np.ndarray] | None:
     """Group ids of the rows a deferred filter kept, for keys holding long
     text: the kept strings are hashed where they lie (with the int keys
     at those rows) and factorized, never gathered into new columns (q37:
-    600K URLs, a 54 MB copy). Returns (gid over every row, -1 where
-    dropped, in order of first appearance; the number of groups; each
-    group's first row), or None when the keys do not fit."""
+    600K URLs, a 54 MB copy). Returns (the kept rows' group ids, in order
+    of first appearance; the number of groups; each group's first kept
+    row, a position among them; the kept rows), or None when the keys do
+    not fit."""
     n = len(selection)
     if (
         selection.dtype != bool
@@ -1037,9 +1039,7 @@ def _selected_text_key_codes(
     codes, reps = _factorize_from_classified(int_like, strings, m, rows=rows)
     codes, n_groups = _first_appearance_remap(codes, len(reps))
     first = _first_rows_of_ordered_codes(codes, codes >= 0, True, n_groups)
-    gid = np.full(n, -1, dtype=np.int64)
-    gid[rows] = codes
-    return gid, n_groups, rows[first]
+    return codes, n_groups, first, rows
 
 
 def _dictionary_key_codes(

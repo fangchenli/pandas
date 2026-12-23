@@ -357,18 +357,16 @@ def numpy_dt_floor(arr: np.ndarray, unit: str) -> np.ndarray:
     """
     step = _fixed_step(arr, unit)
     if step is not None:
-        # ``(t // step) * step`` on the ticks, as pandas floors, NaT kept;
-        # by row slices on the pool when long (an int64 remainder is slow)
-        ticks = arr.view(np.int64)
+        # ``(t // step) * step`` on the ticks, as pandas floors, NaT kept
+        # (Cython: an int64 remainder is slow); by row slices on the pool
+        # when long
+        from pandas._libs.lazy_fused_agg import floor_ticks
+
+        ticks = np.ascontiguousarray(arr).view(np.int64)
         out = np.empty_like(ticks)
 
         def floor(lo: int, hi: int) -> None:
-            part = ticks[lo:hi]
-            np.remainder(part, step, out=out[lo:hi])
-            np.subtract(part, out[lo:hi], out=out[lo:hi])
-            nat = part == np.iinfo(np.int64).min
-            if nat.any():
-                out[lo:hi][nat] = part[nat]
+            floor_ticks(ticks, step, out, lo, hi)
 
         n = len(ticks)
         if (

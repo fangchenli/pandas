@@ -6,8 +6,13 @@ from __future__ import annotations
 from dataclasses import (
     dataclass,
     field,
+    replace,
 )
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -447,14 +452,25 @@ def _value_columns(
     return cols
 
 
+class _GroupIds(NamedTuple):
+    """The group ids of a coded group-by (``_coded_group_ids``)."""
+
+    gid: np.ndarray  # a row's group, -1 where dropped
+    n_groups: int
+    known_reps: np.ndarray | None  # each group's first row, when known
+    # the rows ``gid`` numbers when it numbers only the kept rows of a
+    # deferred filter (its value columns are then gathered at them)
+    kept: np.ndarray | None = None
+
+
 def _coded_group_ids(
     input_arrays: ArrayDict,
     group_cols: list[str],
     n: int,
     selection: np.ndarray | None,
-) -> tuple[np.ndarray, int, np.ndarray | None] | None:
-    """(group id of every row, -1 where dropped; the number of groups; each
-    group's first row when already known), ids in order of first
+) -> _GroupIds | None:
+    """The group of every row (-1 where dropped), the number of groups and
+    each group's first row when already known, ids in order of first
     appearance over the selected rows. None when the keys cannot be coded,
     or no group is left."""
     in_place = None
@@ -468,12 +484,12 @@ def _coded_group_ids(
             # than gathering the kept ones (the caller does)
             return None
     if in_place is not None:
-        # the kept rows are already numbered; dropped rows are -1
-        return in_place if in_place[1] else None
+        # the kept rows are already numbered
+        return _GroupIds(*in_place) if in_place[1] else None
     if selection is None and len(group_cols) == 1:
         late = late_text_key_codes(_raw_column(input_arrays, group_cols[0]))
         if late is not None:
-            return late if late[1] else None
+            return _GroupIds(*late) if late[1] else None
     combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
     if combined is None:
         code_list, n_list = [], []
@@ -501,7 +517,7 @@ def _coded_group_ids(
             gid, n_groups = _first_appearance_remap(masked, n_groups)
         else:
             gid, n_groups, known_reps = reordered
-    return (gid, n_groups, known_reps) if n_groups else None
+    return _GroupIds(gid, n_groups, known_reps) if n_groups else None
 
 
 def _group_first_rows(
@@ -567,7 +583,20 @@ def _coded_grouped_arrays(
     coded = _coded_group_ids(input_arrays, group_cols, n, selection)
     if coded is None:
         return None
-    gid, n_groups, known_reps = coded
+    gid, n_groups, known_reps, kept = coded
+    if kept is not None and len(kept) != n:
+        # ids of the kept rows only: their values gathered to match
+        taken = _kept_values(cols, kept)
+        if taken is None:
+            # (values that cannot be gathered here: ids for every row)
+            full = np.full(n, -1, dtype=np.int64)
+            full[kept] = gid
+            gid = full
+            if known_reps is not None:
+                known_reps = kept[known_reps]
+            kept = None
+        else:
+            cols = taken
     valid = gid >= 0
     all_valid = bool(valid.all())
     one_row_groups = False
@@ -585,7 +614,34 @@ def _coded_grouped_arrays(
         results.order_stats = found
     if results is None:
         return None
+    if kept is not None:
+        reps = kept[reps]  # (rows of the input)
     return _coded_outputs(cols, agg_specs, results), reps
+
+
+def _kept_values(cols: _ValueColumns, kept: np.ndarray) -> _ValueColumns | None:
+    """``cols`` at the rows ``kept``, when all are NumPy arrays; else None."""
+    if (
+        cols.in_arrow
+        or cols.text_extremes
+        or cols.categories
+        or cols.category_codes
+        or cols.arrow_specs
+    ):
+        return None
+
+    def take(group: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        return {c: np.take(v, kept) for c, v in group.items()}
+
+    return replace(
+        cols,
+        values=take(cols.values),
+        distinct=take(cols.distinct),
+        extremes=take(cols.extremes),
+        placed=take(cols.placed),
+        ordered=take(cols.ordered),
+        truths=take(cols.truths),
+    )
 
 
 @dataclass

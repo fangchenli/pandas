@@ -269,6 +269,53 @@ def test_sparse_filter_before_text_group_by_matches_eager(keys):
     tm.assert_frame_equal(got.reset_index(drop=True), expected, check_dtype=False)
 
 
+@pytest.mark.parametrize("arrow_value", [False, True])
+def test_sparse_filter_text_key_every_value_kind_matches_eager(arrow_value):
+    # the kept rows' ids number those rows only and NumPy values are
+    # gathered to them; text values (Arrow) take ids for every row
+    df = _text_frame(600_000, 12)
+    rng = np.random.default_rng(12)
+    df["f"] = rng.random(len(df))
+    df.loc[::7, "f"] = np.nan
+    if arrow_value:
+        df["a"] = pd.array(rng.integers(0, 9, len(df)), dtype="int64[pyarrow]")
+        words = np.array(["ant", "bee", "cat", "dog"])
+        df["w"] = pd.array(words[rng.integers(0, 4, len(df))], dtype="str")
+    aggs = [
+        col("v").sum().alias("s"),
+        col("f").mean().alias("m"),
+        col("f").max().alias("hi"),
+        col("v").first().alias("first"),
+        col("v").last().alias("last"),
+        col("t").n_unique().alias("nu"),
+        col("f").count().alias("n"),
+    ]
+    named = {
+        "s": ("v", "sum"),
+        "m": ("f", "mean"),
+        "hi": ("f", "max"),
+        "first": ("v", "first"),
+        "last": ("v", "last"),
+        "nu": ("t", "nunique"),
+        "n": ("f", "count"),
+    }
+    if arrow_value:
+        aggs += [col("a").sum().alias("as"), col("w").min().alias("w")]
+        named["as"] = ("a", "sum")
+        named["w"] = ("w", "min")
+    with pd.option_context("compute.lazy.threads", 4):
+        got = (
+            df.lazy()
+            .filter((col("c") < 3) & (col("u") != ""))
+            .group_by("u")
+            .agg(*aggs)
+            .collect(use_physical_planner=True)
+        )
+    kept = df[(df["c"] < 3) & (df["u"] != "")]
+    expected = kept.groupby("u", sort=False).agg(**named).reset_index()
+    tm.assert_frame_equal(got.reset_index(drop=True), expected, check_dtype=False)
+
+
 def test_sparse_filter_text_key_with_missing_value_matches_eager():
     df = _text_frame(600_000, 9)
     df.loc[5, "u"] = pd.NA
