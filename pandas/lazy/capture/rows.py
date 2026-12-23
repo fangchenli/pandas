@@ -48,7 +48,7 @@ from pandas import (
 )
 from pandas.lazy.capture.reads import workers_of
 from pandas.lazy.capture.numbered import (
-    has_numbers,
+    can_be_numbered,
     index_with_categories,
     needs_numbers,
     numbered,
@@ -328,7 +328,7 @@ class Rows:
             # labels were moved to columns, and the engine carries no index
             data = data.set_axis(RangeIndex(len(data)), axis=0)
             for level in levels.values():
-                if needs_numbers(level.dtype) and not has_numbers(level.dtype):
+                if needs_numbers(level.dtype) and not can_be_numbered(level.dtype):
                     raise Unsupported("an index of no categories, or of many")
         data = numbered(data)
         share_statistics(df, data)

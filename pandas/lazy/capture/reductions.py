@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from pandas import CategoricalDtype
+from pandas.lazy.capture.numbered import holds_numbers
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.values import dtype_of
 from pandas.lazy.expr import lit
@@ -97,14 +98,15 @@ def reduce_by(rows: Rows, expr: Expr, func: object) -> Expr:
         raise Unsupported(f"aggregate {func!r}")
     dtype = dtype_of(rows, expr)
     if (
-        (func in _NUMBERS_ONLY or isinstance(func, float)) and not dtype.is_numeric()
+        (func in _NUMBERS_ONLY or isinstance(func, float)) and not holds_numbers(dtype)
     ) or (
-        func in _NUMBERS_OR_BOOLEANS and not (dtype.is_numeric() or dtype.is_boolean())
+        func in _NUMBERS_OR_BOOLEANS
+        and not (holds_numbers(dtype) or dtype.is_boolean())
     ):
         raise Unsupported(f"{func} of a column that is not a number")
     if isinstance(dtype.to_pandas_dtype(), CategoricalDtype):
         raise Unsupported("an aggregate of a categorical")
-    if func == "any" and dtype.na_semantics == "nan" and dtype.is_numeric():
+    if func == "any" and dtype.na_semantics == "nan" and holds_numbers(dtype):
         # NaN is not zero, but does not count
         return ((expr != lit(0)) & expr.is_not_null()).any()
     return aggregated(expr, func)
@@ -131,7 +133,7 @@ def refuse_objects(dtype: LazyDtype) -> None:
 
 
 def refuse_unranked(dtype: LazyDtype) -> None:
-    if not (dtype.is_numeric() or dtype.is_datetime()):
+    if not (holds_numbers(dtype) or dtype.is_datetime()):
         raise Unsupported("a rank of values that are not numbers or times")
 
 

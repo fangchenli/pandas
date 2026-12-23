@@ -45,7 +45,10 @@ from pandas.lazy.capture.base import (
 )
 from pandas.lazy.capture.group_keys import Keys
 from pandas.lazy.capture.indexing import Indexer
-from pandas.lazy.capture.numbered import real_dtype
+from pandas.lazy.capture.numbered import (
+    holds_numbers,
+    real_dtype,
+)
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,
@@ -1018,7 +1021,7 @@ class CaptureFrame(Proxy):
     def _extreme(self, n: int, columns: object, *, descending: bool) -> CaptureFrame:
         rows, values = self._plan()
         by = [self._stored(name) for name in as_names(columns)]
-        if n < 0 or not all(dtype_of(rows, col(name)).is_numeric() for name in by):
+        if n < 0 or not all(holds_numbers(dtype_of(rows, col(name))) for name in by):
             raise Unsupported("columns that are not numbers")
         rows, values = rows.sort(values, by, [descending] * len(by))
         return CaptureFrame(self._session, *rows.slice(values, 0, n))

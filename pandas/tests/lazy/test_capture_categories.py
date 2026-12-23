@@ -349,6 +349,13 @@ def test_no_arithmetic_with_categories(key, func):
     _check(lambda pd_, df: getattr(df[key], func)(*args), df)
 
 
+@pytest.mark.parametrize("name", ["corr", "sum", "mean"])
+def test_categories_are_no_numbers(name):
+    df = example("plain").astype({"k": "category"})[["k", "v", "w"]]
+    df = df.assign(b=pd.cut(df["w"], 3))
+    _check(lambda pd_, df: getattr(df, name)(numeric_only=True), df)
+
+
 def test_bins_of_no_or_of_many_categories():
     times = pd.Series(pd.date_range("2024", periods=10_001, freq="h"))
     many = pd.DataFrame({"b": times.astype("category"), "w": 1})

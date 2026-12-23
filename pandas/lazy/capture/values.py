@@ -33,7 +33,8 @@ from pandas.api.types import (
     pandas_dtype,
 )
 from pandas.lazy.capture.numbered import (
-    has_numbers,
+    can_be_numbered,
+    holds_numbers,
     is_numbered,
     needs_numbers,
 )
@@ -131,7 +132,7 @@ def name_of(columns: Index) -> Hashable:
 
 
 def check_number(dtype: LazyDtype, value: object) -> None:
-    if not dtype.is_numeric() or not (is_scalar(value) and is_number(value)):
+    if not holds_numbers(dtype) or not (is_scalar(value) and is_number(value)):
         raise Unsupported("something that is not a number")
 
 
@@ -247,14 +248,14 @@ def numbers_only(rows: Rows, columns: dict[Hashable, Expr]) -> dict[Hashable, Ex
     return {
         label: expr
         for label, expr in columns.items()
-        if dtypes[label].is_numeric() or dtypes[label].is_boolean()
+        if holds_numbers(dtypes[label]) or dtypes[label].is_boolean()
     }
 
 
 def sample_frame(dtypes: dict[Hashable, LazyDtype]) -> DataFrame:
     """Two rows of columns of these types: eager says what totals of them are."""
     if not all(
-        dtype.is_numeric()
+        holds_numbers(dtype)
         or dtype.is_boolean()
         or (dtype.is_datetime() and len(dtypes) == 1)
         for dtype in dtypes.values()
@@ -286,7 +287,7 @@ def check_stored(df: DataFrame) -> None:
             if dtype.kind == "f" and dtype.itemsize not in (4, 8):
                 raise Unsupported(f"a column of type {dtype}")
         elif needs_numbers(dtype):
-            if not has_numbers(dtype):
+            if not can_be_numbered(dtype):
                 raise Unsupported("a categorical of no categories, or of many")
         elif not isinstance(
             dtype,
@@ -327,7 +328,7 @@ def numbers_of(rows: Rows, columns: dict[Hashable, Expr]) -> dict[Hashable, Expr
         dtype = dtype_of(rows, expr)
         if dtype.to_pandas_dtype() == np.bool_:
             expr = expr.cast(np.dtype("float64"))
-        elif not dtype.is_numeric():
+        elif not holds_numbers(dtype):
             raise Unsupported("a column that is not numbers")
         out[label] = expr
     return out

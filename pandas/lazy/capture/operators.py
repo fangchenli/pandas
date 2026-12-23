@@ -17,7 +17,10 @@ from pandas.lazy.capture.base import (
     unwrap,
 )
 from pandas.lazy.capture.frame import CaptureFrame
-from pandas.lazy.capture.numbered import is_numbered
+from pandas.lazy.capture.numbered import (
+    holds_numbers,
+    is_numbered,
+)
 from pandas.lazy.capture.reductions import REDUCTIONS
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.series import CaptureSeries
@@ -56,7 +59,7 @@ def _frame_operator(name: str) -> Callable[..., Any]:
             dtypes = [dtype_of(rows, expr) for expr in columns.values()]
             # int columns take any number: they give floats where eager does
             if not all(
-                dtype.is_numeric() and is_scalar(other) and is_number(other)
+                holds_numbers(dtype) and is_scalar(other) and is_number(other)
                 for dtype in dtypes
             ):
                 raise Unsupported("columns or a value that are not numbers")
@@ -166,7 +169,7 @@ def _named_operator(name: str, operator_name: str) -> Callable[..., Any]:
         out = {}
         for label, expr in columns.items():
             column = CaptureSeries(self._session, label, rows, expr)
-            if not (column._dtype().is_numeric() and other._dtype().is_numeric()):
+            if not (holds_numbers(column._dtype()) and holds_numbers(other._dtype())):
                 raise Unsupported("columns or a value that are not numbers")
             out[label] = _apply(operator_name, column, other)
         return CaptureFrame(self._session, rows, out)

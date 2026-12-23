@@ -44,7 +44,10 @@ from pandas.lazy.capture.base import (
     wrap,
 )
 from pandas.lazy.capture.indexing import Indexer
-from pandas.lazy.capture.numbered import real_dtype
+from pandas.lazy.capture.numbered import (
+    holds_numbers,
+    real_dtype,
+)
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,
@@ -372,7 +375,7 @@ class CaptureSeries(Proxy):
 
     @captured
     def __neg__(self) -> Any:
-        if not self._dtype().is_numeric():
+        if not holds_numbers(self._dtype()):
             raise Unsupported("- of a column that is not a number")
         return self._with(-self._plan()[1], self.name)
 
@@ -639,7 +642,7 @@ class CaptureSeries(Proxy):
 
     @captured
     def cumsum(self) -> Any:
-        if not self._dtype().is_numeric():
+        if not holds_numbers(self._dtype()):
             raise Unsupported("cumsum of a column that is not a number")
         return self._with(self._plan()[1].cum_sum(), self.name)
 

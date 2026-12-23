@@ -27,6 +27,7 @@ from pandas import (
 
 if TYPE_CHECKING:
     from pandas import DataFrame
+    from pandas.lazy.types import LazyDtype
 
 _FIRST = -(2**62)
 # numbers for one set of categories, and so the most that it may have
@@ -36,6 +37,11 @@ _MAX_CATEGORIES = 10_000
 
 _numbers: dict[tuple[Any, ...], int] = {}
 _categories: list[Index] = []
+
+
+def holds_numbers(dtype: LazyDtype) -> bool:
+    """Whether a column has numbers to compute with, which categories are not."""
+    return dtype.is_numeric() and dtype.categorical is None
 
 
 def is_numbered(dtype: object) -> TypeGuard[CategoricalDtype]:
@@ -59,7 +65,7 @@ def needs_numbers(dtype: object) -> TypeGuard[CategoricalDtype]:
     )
 
 
-def has_numbers(dtype: CategoricalDtype) -> bool:
+def can_be_numbered(dtype: CategoricalDtype) -> bool:
     """Whether there are numbers for the categories of ``dtype``.
 
     No number would tell which type a set of no categories has.

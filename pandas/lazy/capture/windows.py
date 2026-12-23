@@ -22,6 +22,7 @@ from pandas.lazy.capture.base import (
     call_eager,
     wrap,
 )
+from pandas.lazy.capture.numbered import holds_numbers
 from pandas.lazy.capture.rows import (
     REFUSALS,
     RowIndex,
@@ -83,7 +84,7 @@ class Window:
     ) -> Expr:
         """``func`` of the window that ends at each row."""
         dtype = dtype_of(rows, expr)
-        if not (dtype.is_numeric() or dtype.is_boolean()):
+        if not (holds_numbers(dtype) or dtype.is_boolean()):
             raise Unsupported("windows of a column that is not numbers")
         if dtype.to_pandas_dtype() != np.dtype("float64"):
             # what eager computes in
