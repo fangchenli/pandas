@@ -202,6 +202,27 @@ def test_transform_with_a_part_or_a_branch(kind, func):
     _check(lambda df: df.groupby("k")["w"].transform(func), example(kind), planned=True)
 
 
+@pytest.mark.parametrize(
+    "func",
+    [
+        lambda s: s.shift(1).rolling(2, min_periods=1).mean(),
+        lambda s: s - s.shift(1).sum(),
+        lambda s: s.cumsum().rank(),
+        lambda s: s.diff().shift(1).cumsum(),
+    ],
+)
+@pytest.mark.parametrize("kind", KINDS)
+def test_transform_with_windows_of_windows(kind, func):
+    _check(lambda df: df.groupby("k")["w"].transform(func), example(kind), planned=True)
+
+
+@pytest.mark.parametrize("func", ["min", "max"])
+def test_time_zone_with_missing_times_from_an_end(func):
+    df = example("missing")
+    df["t"] = df["t"].dt.tz_localize("Europe/Berlin")
+    _check(lambda df: df["t"] - getattr(df["t"], func)(), df, planned=True)
+
+
 METHODS = {
     "agg size": lambda df: df.groupby("k").agg(n=("v", "size"), m=("v", "mean")),
     "one size": lambda df: df.groupby("k")["v"].agg("size"),
