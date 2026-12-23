@@ -2,18 +2,11 @@
 Samples which threads are on a CPU; reports wall share by number of running
 threads and where the code is when at most LOW threads run."""
 
-import sys
-import warnings
-import time
-import collections
-import os
-import pathlib
-import threading
+import sys, warnings, time, collections, os, pathlib, threading
 
 warnings.simplefilter("ignore")
 sys.path.insert(0, "lazy_dev/benchmarks")
-import bench_tpch
-import pandas as pd
+import bench_tpch, pandas as pd
 
 data = sys.argv[1]
 th = int(sys.argv[2])

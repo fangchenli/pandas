@@ -68,7 +68,7 @@ def read_parquet(
 
 
 def _check_index(schema: pa.Schema) -> None:
-    """Refuse a file that eager gives another index than a default one."""
+    """Refuse a file that eager gives other labels than the default ones."""
     stored = schema.pandas_metadata
     if stored is None:
         return
@@ -76,6 +76,9 @@ def _check_index(schema: pa.Schema) -> None:
         raise Unsupported("attrs in the file")
     if any(level.get("name") is not None for level in stored["column_indexes"]):
         raise Unsupported("columns.name in the file")
+    text = ("unicode", "string", "empty")
+    if any(level.get("pandas_type") not in text for level in stored["column_indexes"]):
+        raise Unsupported("column labels that are not text")
     for level in stored["index_columns"]:
         if not isinstance(level, dict) or level["name"] is not None:
             raise Unsupported("an index in the file")

@@ -178,6 +178,7 @@ def test_directory(data, tmp_path):
         lambda df: df[5:],
         lambda df: df.astype({"t": "category"}),
         lambda df: df.rename_axis("name", axis=1),
+        lambda df: df.set_axis(range(5), axis=1),
     ],
 )
 def test_files_that_eager_reads(data, tmp_path, change):
