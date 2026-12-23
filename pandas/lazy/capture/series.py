@@ -26,6 +26,7 @@ from pandas import (
 from pandas.api.types import is_number
 from pandas.lazy.capture import (
     bins,
+    categories,
     kinds,
     parse,
     rowwise,
@@ -83,6 +84,7 @@ from pandas.lazy.capture.values import (
     replacements,
     share_dtype,
     split_missing,
+    with_every_category,
 )
 from pandas.lazy.capture.windows import (
     CaptureRolling,
@@ -122,6 +124,8 @@ class CaptureSeries(Proxy):
     # For rows sorted by group: the levels before the labels of the rows they
     # were, those rows, and the values as a column of them.
     _home: tuple[int, Rows, Callable[[], Expr]] | None = None
+    # For labels that pick rows: those rows, and what gives columns of them picked.
+    _picks: tuple[Rows, Callable[[dict[Hashable, Expr]], Any]] | None = None
     pipe = pipe_to
 
     def __init__(
@@ -207,6 +211,7 @@ class CaptureSeries(Proxy):
     def _become(self, eager: Series) -> None:
         self._lent = {}
         self._rows, self._expr, self._eager = None, None, eager
+        self._picks = None
         self.name = eager.name
 
     def _as_frame(self, name: Hashable = "value") -> CaptureFrame:
@@ -643,7 +648,19 @@ class CaptureSeries(Proxy):
             if out is None:
                 raise Unsupported("periods to another type")
             return out
+        if dtype == "category" or isinstance(dtype, CategoricalDtype):
+            return self._parsed(
+                "Series.astype",
+                lambda values: categories.of_values(values, dtype),
+                "the categories of the values",
+            )
         have = self._dtype()
+        if isinstance(self.dtype, CategoricalDtype) and (
+            dtype is str or dtype == "str"
+        ):
+            out = self._parsed("Series.astype", categories.as_text)
+            if out is not None:
+                return out
         want = (
             np.dtype(dtype)
             if dtype in (int, float) or isinstance(dtype, (str, np.dtype))
@@ -674,6 +691,12 @@ class CaptureSeries(Proxy):
     @property
     def dt(self) -> Accessor:
         return Accessor(self, "dt")
+
+    @property
+    def cat(self) -> categories.CategoryAccessor:
+        if not isinstance(self.dtype, CategoricalDtype):
+            return self.to_pandas().cat  # which raises
+        return categories.CategoryAccessor(self)
 
     @captured
     def rank(
@@ -816,14 +839,24 @@ class CaptureSeries(Proxy):
         dropna: bool = True,
     ) -> Any:
         rows, expr = self._plan()
-        if isinstance(self.dtype, CategoricalDtype):
-            raise Unsupported("a categorical")
         index = RowIndex.of([self.name])
+        of_all = isinstance(self.dtype, CategoricalDtype)
+        if of_all and rows.has_ready(expr):
+            # one count of small numbers, which no plan does for less
+            self._session._record("direct", "Series.value_counts", "a categorical")
+            eager = self.to_pandas().value_counts(
+                normalize=normalize, sort=sort, ascending=ascending, dropna=dropna
+            )
+            return wrap(self._session, eager)
+        if of_all and not dropna and may_miss(self._dtype()):
+            raise Unsupported("missing values beside every category")
         stored = {index.columns[0]: expr}
         by = stored if dropna else split_missing(rows, stored)
         counts = count_rows(rows, by)
         if dropna and may_miss(dtype_of(rows, expr)):
             counts = counts.filter(col(index.columns[0]).is_not_null())
+        if of_all:
+            counts = with_every_category(counts, index.columns[0], self.dtype)
         name, count = "count", col("count").cast(count_dtype(self.dtype))
         if normalize:
             name, count = "proportion", col("count") / col("count").sum()

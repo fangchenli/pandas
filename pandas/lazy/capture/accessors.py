@@ -125,7 +125,7 @@ class Accessor:
         if out is None:
             return self._eager("split")(pat, **given)
         series._session._record(kind, "Series.str.split", "parts of text")
-        return _columns_beside(series, out)
+        return columns_beside(series, out)
 
     def _extract(
         self, series: CaptureSeries, pat: Any, flags: Any = 0, expand: Any = True
@@ -141,7 +141,7 @@ class Accessor:
             return wrap(series._session, found[0].rename(like.name), [series])
         out = DataFrame(dict(enumerate(found)), copy=False)
         out.columns = like.columns
-        return _columns_beside(series, out)
+        return columns_beside(series, out)
 
     def _cat(
         self,
@@ -193,11 +193,16 @@ class Accessor:
         return self._eager("__getitem__")(key)
 
 
-def _columns_beside(series: CaptureSeries, out: DataFrame) -> CaptureFrame:
+def columns_beside(series: CaptureSeries, out: DataFrame) -> CaptureFrame:
     """Columns made of the values of ``series``, as columns of its rows."""
     frame = kinds.frame(series._session, eager=out)
     rows = series._rows
-    if rows is not None and type(out.columns) in (Index, RangeIndex):
+    names = out.columns
+    if (
+        rows is not None
+        and type(names) in (Index, RangeIndex)
+        and Index(list(names)).dtype == names.dtype  # which a plan gives them
+    ):
         with contextlib.suppress(Unsupported):
             check_stored(out)
             columns = {

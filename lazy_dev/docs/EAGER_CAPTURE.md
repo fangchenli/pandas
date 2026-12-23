@@ -56,6 +56,7 @@ raised.
 | `joins.py`, `concat.py`, `group_keys.py`, `windows.py`, `bins.py`, `query.py` | one subject each: `merge` and `join`, `concat`, what `by=` says, `rolling`, `resample`, `query` and `eval` |
 | `udf.py`, `rowwise.py` | functions of a group, and of a value or a row, traced |
 | `reshape.py` | `melt`, `pivot_table`, `crosstab`, `cut` and `qcut` |
+| `categories.py` | `.cat`, text made into categories, `get_dummies` |
 | `ways.py`, `user_code.py` | the branches of a function, and what its code may use |
 | `reductions.py`, `totals.py`, `ahead.py` | aggregates, and totals computed together |
 | `values.py`, `parse.py` | types, labels and literals; text to dates, numbers and parts |
@@ -168,6 +169,25 @@ run at the call, on all cores, as their categories depend on the values and
 their errors belong to that line; the bins become a column of the same rows, so
 the plan goes on.
 
+`get_dummies` runs at the call too, because its columns are the values. Text is
+coded on all cores first, eager pandas names and types the columns from a frame
+without a row, and each of them is a comparison of the codes. The other columns
+of the frame stay in the plan. More than 100 columns are left to eager.
+
+### Categories
+
+`astype("category")` or to a given `CategoricalDtype`, `pd.Categorical` and the
+methods of `.cat` run at the call, and the result is a column of the same rows.
+Text takes 8 ms at 1M rows, against eager's 14, or 90 for given categories. A
+text that is no category goes to eager, which warns of it. `value_counts` counts
+the codes of rows that are ready, and is planned for others.
+
+### The rows that `idxmax` finds
+
+`df.loc[df.groupby("k")["v"].idxmax()]` is a filter and a sort: the labels know
+the rows they came from and what picks them. On rows that are ready eager pandas
+is as fast and does it. After a filter or a join the plan reads once.
+
 ### Bins of time and windows
 
 `resample` and `pd.Grouper(freq=)` have a plan where the bins divide a day, start
@@ -182,6 +202,10 @@ or aligned if their labels are unique.
 
 ### Categories, missing keys, and columns with a name
 
+- `transform("median")`, `"first"`, `"last"` and `"nunique"` are as fast in eager
+  pandas, so they have a plan only where the rows are not ready, and within
+  functions, which gain most: `s - s.median()` for 2,000 groups takes 13 ms
+  instead of 363.
 - `observed=False`: all categories, crossed with the values of the other keys that
   occur together, joined to the aggregates.
 - `dropna=False`: the engine leaves out missing keys, so such a key is grouped as
@@ -193,15 +217,17 @@ or aligned if their labels are unique.
 ## Not planned
 
 - Of group-bys: functions that build or read whole columns of a group, or that
-  take some of the rows of a masked or Arrow column; `idxmax`; `transform` with
-  `first`, `last`, `median` and `nunique`, a rank by order of appearance, lists of
+  take some of the rows of a masked or Arrow column; `idxmax` of several columns
+  or as one of several aggregates; a rank by order of appearance, lists of
   aggregates of several columns, unsorted groups for every category,
   `dropna=False` with categorical, object or Arrow float keys that may be missing.
 - `rolling` over a duration, centered or weighted; bins of weeks and months, and
   `first` and `last` of bins; `expanding` and `ewm`.
 - Joins on several index levels, tuples or dates as column labels.
-- `stack`, `pivot`, `get_dummies`, margins of a mean, `.T`, `interpolate`, methods
-  of categories, and the rest of `.str`.
+- `stack`, `pivot`, margins of a mean, `.T`, `interpolate`, and the rest of `.str`.
+- Categories that are intervals (what `cut` gives without labels) or of several
+  types, and aggregates of a categorical other than counts: the engine has no plan
+  for the first two and is slower than eager at the third.
 
 A function imported straight from pandas does not know the stand-ins: use
 `cap.pandas`, where `isinstance(df, pd.DataFrame)` is true too. An eager frame's

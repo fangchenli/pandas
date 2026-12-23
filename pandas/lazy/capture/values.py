@@ -399,6 +399,16 @@ def count_rows(rows: Rows, by: dict[str, Expr]) -> LazyDataFrame:
     return keys.group_by(*by).agg(col("one").count().alias("count"))
 
 
+def with_every_category(
+    counts: LazyDataFrame, name: str, dtype: CategoricalDtype
+) -> LazyDataFrame:
+    """The counts of each category in the order of the type, also of none."""
+    level = DataFrame({name: Series(dtype.categories, dtype=dtype)})
+    out = level.lazy().join(counts, on=name, how="left").sort(name)  # type: ignore[no-untyped-call]
+    count = col("count").fill_null(0).cast(np.dtype("int64"))
+    return out.select(col(name), count.alias("count"))
+
+
 def join_missing(
     ldf: LazyDataFrame, keys: dict[str, Expr], rows: Rows, stored: dict[str, Expr]
 ) -> LazyDataFrame:

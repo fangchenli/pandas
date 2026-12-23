@@ -23,6 +23,10 @@ from pandas.lazy.capture.base import (
     unwrap,
     wrap,
 )
+from pandas.lazy.capture.categories import (
+    CapturedCategorical,
+    get_dummies,
+)
 from pandas.lazy.capture.concat import stack_rows
 from pandas.lazy.capture.files import read_parquet
 from pandas.lazy.capture.frame import CaptureFrame
@@ -216,6 +220,23 @@ class CapturedPandas(_CapturedModule):
         with self._session._lines:
             out = x._parsed(f"pandas.{name}", read, "the bins of the values")
         return (out, edges) if with_edges else out
+
+    @property
+    def Categorical(self) -> CapturedCategorical:
+        return CapturedCategorical(self._session, pd.Categorical)
+
+    def get_dummies(self, data: Any, *args: Any, **kwargs: Any) -> Any:
+        if not isinstance(data, (CaptureFrame, CaptureSeries)):
+            return super().__getattr__("get_dummies")(data, *args, **kwargs)
+        session = self._session
+        with session._lines:
+            try:
+                return get_dummies(session, data, *unwrap(args), **unwrap(kwargs))
+            except (*REFUSALS, TypeError) as err:
+                session._record("fallback", "get_dummies", reason(err))
+                return wrap(
+                    session, call_eager(session, pd.get_dummies, (data, *args), kwargs)
+                )
 
     def melt(self, frame: Any, *args: Any, **kwargs: Any) -> Any:
         return self._of_frame("melt", frame, args, kwargs)

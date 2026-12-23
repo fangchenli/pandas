@@ -53,7 +53,9 @@ MELTED = {
     "then groups": lambda pd, df: (
         df.melt("k", ["v", "w"]).groupby(["k", "variable"])["value"].sum()
     ),
-    "then a part": lambda pd, df: df.melt(["k", "g"], ["v", "w"]).query("value > 1"),
+    "then a part": lambda pd, df: df.melt(["k", "g"], ["v", "w"]).loc[
+        lambda d: d["value"] > 1
+    ],
     "after a filter": lambda pd, df: df[df["w"] > 0].melt("k", ["v", "w"]),
     "after a group-by": lambda pd, df: (
         df.groupby("k", as_index=False)[["v", "w"]].sum().melt("k")

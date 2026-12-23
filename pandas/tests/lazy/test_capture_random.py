@@ -42,7 +42,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(67)
+            step = rng.integers(70)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -284,6 +284,28 @@ def _random_program(seed):
                 how = {"margins": bound > 0, "normalize": [False, "index"][bound % 2]}
                 results.append(pd_.crosstab(df["k"], df["g"], **how))
                 results.append(pd_.crosstab(df["g"], df["k"] > 2))
+            elif step == 67 and "g" in df.columns:
+                how = {"drop_first": bound > 0, "dtype": [None, int][bound % 2]}
+                wide = pd_.get_dummies(df[["k", "g", "w"]], columns=["g"], **how)
+                results.append(wide)
+                results.append(wide[wide["w"] > bound].groupby("k").sum())
+                results.append(pd_.get_dummies(df["g"], prefix="is", dummy_na=True))
+            elif step == 68 and "g" in df.columns and df["g"].dtype == "str":
+                order = pd.CategoricalDtype(["z", "x", "y", "a-b"], ordered=True)
+                q = df["g"].astype([order, "category"][bound % 2])
+                results.append(q.cat.rename_categories(str.upper))
+                results.append(q[df["w"] > bound].value_counts(normalize=bound > 0))
+                results.append(q.cat.remove_unused_categories().astype(str))
+                results.append(df.assign(q=q).groupby("q", observed=True)["w"].sum())
+                df = df.assign(x=q.cat.codes, q=q).sort_values("q", kind="stable")
+                df = df.drop(columns="q")
+            elif step == 69 and df.index.is_unique and df["w"].notna().all():
+                some = df[df["w"] > bound]
+                grouped = some.groupby(["k", "g"][bound % 2 and "g" in df.columns])
+                at = [grouped["w"].idxmax, grouped["w"].idxmin][bound % 3 > 0]()
+                results.append(at)
+                results.append(some.loc[at])
+                results.append(some.loc[at, ["w", "k"]].reset_index(drop=True))
             elif step == 51:
                 name = ["ffill", "bfill"][bound % 2]
                 limit = [None, 1, 2][abs(bound) % 3]

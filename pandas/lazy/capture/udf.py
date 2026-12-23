@@ -43,7 +43,7 @@ from pandas import (
 )
 from pandas.core import nanops
 from pandas.lazy.capture.reductions import (
-    WINDOWED,
+    has_window,
     reduce_by,
 )
 from pandas.lazy.capture.rows import (
@@ -215,7 +215,7 @@ class Trace(Ways):
         return self.reduce(expr, func, _reduced_kind(kind, func))
 
     def _over(self, expr: Expr, func: Reduction) -> Expr:
-        if (func[0] if isinstance(func, tuple) else func) not in WINDOWED:
+        if not has_window(func):
             self.fail("a function without a window form")
         out = reduce_by(self.rows, self._a_column(expr), func).over(self._keys)
         dtype = dtype_of(self.rows, out)
