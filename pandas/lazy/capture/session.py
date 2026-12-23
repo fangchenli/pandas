@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import functools
+import inspect
 import types
 from typing import (
     TYPE_CHECKING,
@@ -16,11 +17,14 @@ import pandas as pd
 
 # These two are not called from here, but the stand-ins need them.
 from pandas.lazy.capture import groupby  # noqa: F401
-from pandas.lazy.capture import kinds
+from pandas.lazy.capture import (
+    kinds,
+    reshape,
+)
 from pandas.lazy.capture import operators  # noqa: F401
-from pandas.lazy.capture import reshape
 from pandas.lazy.capture.base import (
     CapturedClass,
+    Now,
     call_eager,
     note_eager,
     unwrap,
@@ -240,15 +244,8 @@ class CapturedPandas(_CapturedModule):
     def get_dummies(self, data: Any, *args: Any, **kwargs: Any) -> Any:
         if not isinstance(data, (CaptureFrame, CaptureSeries)):
             return super().__getattr__("get_dummies")(data, *args, **kwargs)
-        session = self._session
-        with session._lines:
-            try:
-                return get_dummies(session, data, *unwrap(args), **unwrap(kwargs))
-            except (*REFUSALS, TypeError) as err:
-                session._record("fallback", "get_dummies", reason(err))
-                return wrap(
-                    session, call_eager(session, pd.get_dummies, (data, *args), kwargs)
-                )
+        given = (data, *unwrap(args))
+        return self._planned("get_dummies", get_dummies, given, unwrap(kwargs))
 
     def melt(self, frame: Any, *args: Any, **kwargs: Any) -> Any:
         return self._of_frame("melt", frame, args, kwargs)
@@ -263,14 +260,31 @@ class CapturedPandas(_CapturedModule):
         return super().__getattr__(name)(frame, *args, **kwargs)
 
     def crosstab(self, *args: Any, **kwargs: Any) -> Any:
+        return self._planned("crosstab", reshape.crosstab, args, kwargs)
+
+    def _planned(
+        self,
+        name: str,
+        plan: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        """What ``plan`` gives for the arguments, or else pandas' own function."""
         session = self._session
         with session._lines:
             try:
-                out = reshape.crosstab(session, *args, **kwargs)
-            except REFUSALS as err:
-                session._record("fallback", "crosstab", reason(err))
-                return wrap(session, pd.crosstab(*unwrap(args), **unwrap(kwargs)))
-            return out.run()
+                inspect.signature(plan).bind(session, *args, **kwargs)
+            except TypeError as err:
+                why = f"arguments: {err}"
+            else:
+                try:
+                    out = plan(session, *args, **kwargs)
+                except REFUSALS as err:
+                    why = reason(err)
+                else:
+                    return out.run() if isinstance(out, Now) else out
+            session._record("fallback", name, why)
+            return call_eager(session, getattr(pd, name), args, kwargs)
 
     def _read(
         self,
@@ -301,13 +315,7 @@ class CapturedPandas(_CapturedModule):
     def concat(self, objs: Any, *args: Any, **kwargs: Any) -> Any:
         if not isinstance(objs, (list, tuple, dict)):
             objs = list(objs)  # it can be read once
-        try:
-            return stack_rows(self._session, objs, *args, **kwargs)
-        except REFUSALS as err:
-            why = reason(err)
-            self._session._record("fallback", "concat", why)
-            with self._session._lines:
-                return wrap(self._session, pd.concat(unwrap(objs), *args, **kwargs))
+        return self._planned("concat", stack_rows, (objs, *args), kwargs)
 
 
 def _reads(kwargs: dict[str, Any], *names: str) -> bool:

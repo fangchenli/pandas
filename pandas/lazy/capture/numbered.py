@@ -24,7 +24,6 @@ from pandas import (
     Series,
     StringDtype,
 )
-
 from pandas.lazy.capture.labels import types_of
 
 if TYPE_CHECKING:

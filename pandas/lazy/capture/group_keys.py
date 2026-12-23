@@ -24,8 +24,8 @@ from pandas import (
 )
 from pandas.api.extensions import ExtensionArray
 from pandas.lazy.capture import (
-    bins,
     kinds,
+    time_bins,
 )
 from pandas.lazy.capture.base import unwrap
 from pandas.lazy.capture.rows import (
@@ -42,8 +42,8 @@ from pandas.lazy.expr import col
 
 if TYPE_CHECKING:
     from pandas.lazy.capture.frame import CaptureFrame
-    from pandas.lazy.capture.session import Capture
     from pandas.lazy.capture.rows import Rows
+    from pandas.lazy.capture.session import Capture
     from pandas.lazy.expr import Expr
 
 
@@ -102,11 +102,11 @@ class Keys:
                 self.of_columns.add(item.name)
             return item.name, item._expr
         if isinstance(item, Grouper):
-            times = bins.check_grouper(item)
-            name, time = bins.times_of(rows, columns, item.key)
+            times = time_bins.check_grouper(item)
+            name, time = time_bins.times_of(rows, columns, item.key)
             if item.key is not None:
                 self.of_columns.add(name)
-            return name, bins.TimeBins(session, rows, time, name, times).key
+            return name, time_bins.TimeBins(session, rows, time, name, times).key
         if not isinstance(item, Hashable) or item is None:
             raise Unsupported("a key that is not a label")
         if item in columns:

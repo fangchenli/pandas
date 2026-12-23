@@ -9,9 +9,10 @@ import warnings
 import numpy as np
 import pytest
 
+from pandas.errors import Pandas4Warning
+
 import pandas as pd
 import pandas._testing as tm
-from pandas.errors import Pandas4Warning
 from pandas.lazy.capture import (
     capture,
 )

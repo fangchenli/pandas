@@ -22,6 +22,8 @@ import warnings
 import numpy as np
 import pyarrow as pa
 
+from pandas.errors import Pandas4Warning
+
 from pandas import (
     DataFrame,
     Index,
@@ -30,7 +32,6 @@ from pandas import (
 )
 from pandas.core.groupby.groupby import BaseGroupBy
 from pandas.core.window.rolling import BaseWindow
-from pandas.errors import Pandas4Warning
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.labels import index_of
 from pandas.lazy.capture.query import with_names
@@ -46,6 +47,7 @@ from pandas.lazy.capture.values import (
     is_a_name,
     is_scalar,
 )
+
 from pandas.plotting import PlotAccessor
 
 if TYPE_CHECKING:

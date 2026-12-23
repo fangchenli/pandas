@@ -53,8 +53,9 @@ raised.
 | `session.py` | `capture`, `Capture`, the captured `pandas` module |
 | `base.py` | what stand-ins share: `captured`, the way to eager pandas and back, names of columns |
 | `frame.py`, `series.py`, `groupby.py` | the stand-ins; `accessors.py` (`.str`, `.dt`), `indexing.py` (`loc` ...), `operators.py` |
-| `joins.py`, `concat.py`, `group_keys.py`, `windows.py`, `bins.py`, `query.py` | one subject each: `merge` and `join`, `concat`, what `by=` says, `rolling`, `resample`, `query` and `eval` |
-| `udf.py`, `rowwise.py` | functions of a group, and of a value or a row, traced |
+| `joins.py`, `concat.py`, `group_keys.py`, `windows.py`, `bins.py`, `time_bins.py`, `query.py` | one subject each: `merge` and `join`, `concat`, what `by=` says, `rolling`, `resample`, `query` and `eval` |
+| `udf.py`, `group_columns.py`, `group_values.py`, `group_functions.py` | functions of a group, traced: the call, the stand-ins for its rows and for one value, and the plan that comes of it |
+| `rowwise.py` | functions of a value or a row, traced |
 | `reshape.py` | `melt`, `pivot_table`, `crosstab`, `cut` and `qcut` |
 | `categories.py` | `.cat`, text made into categories, `get_dummies` |
 | `labels.py` | column labels, and columns picked and put together, at little cost |
@@ -226,6 +227,10 @@ and eager runs the same call on those: it adds the empty bins and gives the inde
   slice then, and 2M rows take 20 to 30 ms, less than a plan.
 - `ffill`, `bfill`, `nearest` and `asfreq` put rows at the labels of bins. Eager does
   that at the call, at little cost, and a plan can start from the result.
+- Bins are of the rows as they were at `resample`, also where the frame is written to
+  later. Eager keeps them only if the times were in no order (P40). A column taken
+  from a group-by is as it was then too, and a group-by without one sees what is
+  written, both as in eager.
 
 `rolling(n, min_periods)` has one on a column, a frame and a group-by. For the
 usual `df["r"] = df.groupby("k")["v"].rolling(24).mean().reset_index(level=0,

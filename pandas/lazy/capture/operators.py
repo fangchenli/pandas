@@ -38,8 +38,8 @@ if TYPE_CHECKING:
     from typing import Any
 
     from pandas.lazy.capture.base import Proxy
-    from pandas.lazy.types import LazyDtype
     from pandas.lazy.expr import Expr
+    from pandas.lazy.types import LazyDtype
 
 
 def _frame_operator(name: str) -> Callable[..., Any]:

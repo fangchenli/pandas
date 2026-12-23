@@ -19,19 +19,18 @@ from pandas import (
     Series,
 )
 from pandas.api.types import is_integer
+from pandas.core.reshape import tile
 from pandas.core.reshape.pivot import (
     _build_names_mapper,
     _get_names,
     _normalize,
 )
-from pandas.core.reshape import tile
 from pandas.lazy.capture.base import (
     Now,
     captured,
     planned_method,
     wrap,
 )
-from pandas.lazy.capture.bins import search
 from pandas.lazy.capture.concat import _above_each_other
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.reductions import (
@@ -40,6 +39,7 @@ from pandas.lazy.capture.reductions import (
 )
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.series import CaptureSeries
+from pandas.lazy.capture.time_bins import search
 from pandas.lazy.capture.values import (
     as_names,
     dtype_of,

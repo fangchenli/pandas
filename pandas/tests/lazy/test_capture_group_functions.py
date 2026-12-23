@@ -1,4 +1,4 @@
-"""Functions of a group (``pandas/lazy/capture/udf.py``) against eager pandas."""
+"""Functions of a group (``pandas/lazy/capture/udf.py`` and ``group_*.py``) against eager."""
 
 import os
 

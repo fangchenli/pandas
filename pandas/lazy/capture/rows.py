@@ -45,7 +45,6 @@ from pandas import (
     Series,
     isna,
 )
-from pandas.lazy.capture.reads import workers_of
 from pandas.lazy.capture.labels import (
     index_of,
     select,
@@ -59,6 +58,7 @@ from pandas.lazy.capture.numbered import (
     numbered,
     with_categories,
 )
+from pandas.lazy.capture.reads import workers_of
 from pandas.lazy.capture.running import (
     Beside,
     has_windows,

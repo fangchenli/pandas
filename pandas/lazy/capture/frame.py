@@ -22,16 +22,16 @@ from pandas import (
     Series,
     StringDtype,
 )
+from pandas.api.types import (
+    is_integer,
+    is_list_like,
+)
 from pandas.lazy.capture import (
     bins,
     joins,
     kinds,
     query as text,
     rowwise,
-)
-from pandas.api.types import (
-    is_integer,
-    is_list_like,
 )
 from pandas.lazy.capture.base import (
     Naming,
