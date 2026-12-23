@@ -158,20 +158,22 @@ size_t pandas_lazy_compare_rows_i64(const int64_t *a, const int64_t *b,
                           room);
 }
 
-void pandas_lazy_utf8_char_lengths(const int64_t *offsets, const uint8_t *data,
-                                   size_t size, size_t start, size_t stop,
-                                   int64_t *out) {
+int pandas_lazy_utf8_char_lengths(const int64_t *offsets, const uint8_t *data,
+                                  size_t size, size_t start, size_t stop,
+                                  int64_t *out) {
 #ifdef PANDAS_LAZY_SELECT_X86
   if (level != 0) {
     // AVX-512 too: xsimd's AVX-512F has no byte compare
-    pandas_lazy_avx2_utf8_char_lengths(offsets, data, size, start, stop, out);
-    return;
+    return pandas_lazy_avx2_utf8_char_lengths(offsets, data, size, start, stop,
+                                              out);
   }
   // the baseline, SSE2: sixteen bytes a step
-  lazy_utf8::char_lengths(offsets, data, size, start, stop, out,
-                          lazy_utf8::continuation_mask<xsimd::default_arch>);
+  return lazy_utf8::char_lengths(
+      offsets, data, size, start, stop, out,
+      lazy_utf8::continuation_mask<xsimd::default_arch>);
 #else
-  pandas_lazy_neon_utf8_char_lengths(offsets, data, size, start, stop, out);
+  return pandas_lazy_neon_utf8_char_lengths(offsets, data, size, start, stop,
+                                            out);
 #endif
 }
 
@@ -223,11 +225,11 @@ size_t pandas_lazy_compare_rows_i64(const int64_t *, const int64_t *, size_t,
   return 0;
 }
 
-void pandas_lazy_utf8_char_lengths(const int64_t *offsets, const uint8_t *data,
-                                   size_t size, size_t start, size_t stop,
-                                   int64_t *out) {
-  lazy_utf8::char_lengths(offsets, data, size, start, stop, out,
-                          lazy_utf8::continuation_mask_bytes);
+int pandas_lazy_utf8_char_lengths(const int64_t *offsets, const uint8_t *data,
+                                  size_t size, size_t start, size_t stop,
+                                  int64_t *out) {
+  return lazy_utf8::char_lengths(offsets, data, size, start, stop, out,
+                                 lazy_utf8::continuation_mask_bytes);
 }
 
 #endif

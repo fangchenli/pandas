@@ -551,16 +551,22 @@ def first_appearance_offset_codes(
         )
         int64_t[::1] out = out_arr
         int64_t[::1] firsts = firsts_arr
+        bint ok = True
     if space >= 2**31 - 1:
         raise ValueError("code space too large")
     with nogil:
         for i in range(n):
             c = <int64_t>keys[i] - kmin
+            if c < 0 or c >= space:
+                ok = False
+                break
             if table[c] < 0:
                 table[c] = <int32_t>nxt
                 firsts[nxt] = i
                 nxt += 1
             out[i] = table[c]
+    if not ok:
+        raise ValueError("a key outside kmin .. kmin + space - 1")
     return out_arr, nxt, firsts_arr[:nxt]
 
 
@@ -590,8 +596,15 @@ def first_appearance_stepped_codes(
     inv = 1.0 / <double>step
     with nogil:
         for i in range(n):
+            if ticks[i] < least:
+                ok = False
+                break
             off = ticks[i] - least
-            q = <int64_t>(<double>off * inv)
+            if off < 0:
+                # (past INT64_MAX: no slot)
+                ok = False
+                break
+            q = off if step == 1 else <int64_t>(<double>off * inv)
             r = off - q * step
             while r < 0:
                 q -= 1
@@ -1043,6 +1056,18 @@ def factorize_part_i8(
     return out, out_sizes
 
 
+cdef bint _bounds_fit(const int64_t[::1] bounds, Py_ssize_t limit):
+    """Do ``bounds`` start at 0 or later, never step down and end by
+    ``limit``? (Kernels index by them without further checks.)"""
+    cdef Py_ssize_t p, m = bounds.shape[0]
+    if m < 1 or bounds[0] < 0 or bounds[m - 1] > limit:
+        return False
+    for p in range(1, m):
+        if bounds[p] < bounds[p - 1]:
+            return False
+    return True
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def merge_ranks_of_run(
@@ -1062,7 +1087,7 @@ def merge_ranks_of_run(
         run < 0
         or run >= n_runs
         or ranks.shape[0] < rows.shape[0]
-        or bounds[n_runs] > rows.shape[0]
+        or not _bounds_fit(bounds, rows.shape[0])
     ):
         raise ValueError("bounds do not fit the rows")
     lo = bounds[run]
@@ -1110,7 +1135,7 @@ def remap_rows_i8(
         or start < 0
         or stop > n
         or n_parts < 1
-        or bounds[n_parts] > ranks.shape[0]
+        or not _bounds_fit(bounds, ranks.shape[0])
     ):
         raise ValueError("rows, codes, ranks and bounds do not fit")
     with nogil:
@@ -1310,9 +1335,10 @@ def pairs_nunique_run(
 ):
     """Add to ``out[g]`` the distinct values of group ``g`` among the pairs
     ``start:stop`` of ``pairs`` (group and value side by side; one bucket
-    of ``pair_bucket_scatter``, where equal pairs fall in the same bucket). An open-addressing set of both words that grows
-    with the pairs, kept at most half full; a slot is free while its group
-    word is -1."""
+    of ``pair_bucket_scatter``, where equal pairs fall in the same
+    bucket). An open-addressing set of both words that grows with the
+    pairs, kept at most half full; a slot is free while its group word is
+    -1."""
     cdef Py_ssize_t i, n = pairs.shape[0] // 2, n_groups = out.shape[0]
     cdef uint64_t h, slot, cap = 1024, mask, filled = 0
     cdef int shift = 54  # 64 - log2(cap)

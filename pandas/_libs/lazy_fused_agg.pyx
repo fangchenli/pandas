@@ -1144,7 +1144,9 @@ def floor_ticks(
             if t == INT64_MIN:
                 out[i] = t
                 continue
-            q = <cnp.int64_t>(<double>t * inv)
+            # (a step of 1 floors nothing; and its quotient, the tick
+            # itself, may not survive the round trip through a double)
+            q = t if step == 1 else <cnp.int64_t>(<double>t * inv)
             r = t - q * step
             while r < 0:
                 q -= 1
@@ -1178,10 +1180,11 @@ def stepped_slots(
     with nogil:
         for i in range(n):
             off = ticks[i] - least
-            if ticks[i] < least:
+            if ticks[i] < least or off < 0:
+                # (below the least, or past INT64_MAX from it)
                 ok = False
                 break
-            q = <cnp.int64_t>(<double>off * inv)
+            q = off if step == 1 else <cnp.int64_t>(<double>off * inv)
             r = off - q * step
             while r < 0:
                 q -= 1

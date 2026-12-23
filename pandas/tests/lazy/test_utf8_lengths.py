@@ -86,3 +86,10 @@ def test_rows_outside_the_buffer_are_refused():
         lazy_string.utf8_char_lengths(offsets, np.zeros(5, np.uint8), 0, 2, out)
     with pytest.raises(ValueError, match="rows do not fit"):
         lazy_string.utf8_char_lengths(offsets, np.zeros(9, np.uint8), 0, 3, out)
+
+
+def test_offsets_that_step_down_are_refused(level):
+    offsets = np.array([0, 3, 2, 5], np.int64)
+    out = np.empty(3, np.int64)
+    with pytest.raises(ValueError, match="step down"):
+        lazy_string.utf8_char_lengths(offsets, np.zeros(5, np.uint8), 0, 3, out)

@@ -48,6 +48,8 @@ def test_first_appearance_offset_codes(dtype):
     assert n == len(uniques)
     _, first_rows = np.unique(expected, return_index=True)
     tm.assert_numpy_array_equal(firsts, first_rows.astype(np.int64))
+    with pytest.raises(ValueError, match="outside"):
+        lg.first_appearance_offset_codes(keys, kmin + 1, int(keys.max()) - kmin)
 
 
 def test_key_codes_take_offset_path():
