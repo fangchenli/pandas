@@ -191,11 +191,15 @@ class TestParallelFactorize:
     def test_part_kernel_reports_first_rows(self, rng):
         keys = rng.integers(0, 50, 1000).astype(np.int64)
         codes = np.full(1000, -9, dtype=np.int64)
-        firsts = [lg.factorize_part_i8(keys, p, 3, codes) for p in range(3)]
+        found = [lg.factorize_part_i8(keys, p, 3, codes) for p in range(3)]
         assert (codes >= 0).all()
-        rows = np.sort(np.concatenate(firsts))
-        _, first_seen = np.unique(keys, return_index=True)
-        tm.assert_numpy_array_equal(rows, np.sort(first_seen))
+        rows = np.concatenate([f for f, _ in found])
+        sizes = np.concatenate([s for _, s in found])
+        order = np.argsort(rows)
+        _, first_seen, counts = np.unique(keys, return_index=True, return_counts=True)
+        by_first = np.argsort(first_seen)
+        tm.assert_numpy_array_equal(rows[order], first_seen[by_first])
+        tm.assert_numpy_array_equal(sizes[order], counts[by_first])
 
 
 class TestMemberTableAcrossWorkers:
@@ -584,13 +588,25 @@ class TestKernelInputChecks:
         with pytest.raises(ValueError, match="part"):
             factorize_part_i8(keys, 2, 2, np.empty(10, dtype=np.int64))
 
-    def test_remap_part_refuses_a_rank_outside_the_table(self):
-        from pandas._libs.lazy_groupby import remap_part_i8
+    def test_remap_rows_refuses_a_rank_outside_the_table(self):
+        from pandas._libs.lazy_groupby import remap_rows_i8
 
         keys = np.arange(4, dtype=np.int64)
         codes = np.array([0, 1, 5, 0], dtype=np.int64)
+        ranks = np.arange(2, dtype=np.int64)
+        bounds = np.array([0, 2], dtype=np.int64)
         with pytest.raises(IndexError, match="rank"):
-            remap_part_i8(keys, 0, 1, codes, np.arange(2, dtype=np.int64))
+            remap_rows_i8(keys, 0, 4, codes, ranks, bounds)
+        with pytest.raises(ValueError, match="fit"):
+            remap_rows_i8(keys, 0, 5, codes, ranks, bounds)
+
+    def test_merge_ranks_of_run_refuses_a_run_outside_the_bounds(self):
+        from pandas._libs.lazy_groupby import merge_ranks_of_run
+
+        rows = np.arange(3, dtype=np.int64)
+        bounds = np.array([0, 3], dtype=np.int64)
+        with pytest.raises(ValueError, match="fit"):
+            merge_ranks_of_run(rows, bounds, np.empty(3, dtype=np.int64), 1)
 
     @pytest.mark.parametrize(
         "gid, vals", [([0, 3], [0, 0]), ([0, -1], [0, 0]), ([0, 1], [0, -1])]

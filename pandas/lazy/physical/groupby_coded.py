@@ -34,6 +34,7 @@ from pandas.lazy.physical.groupby_keys import (
     _mostly_selected,
     _selected_text_key_codes,
     groupby_pool,
+    known_first_rows,
 )
 from pandas.lazy.physical.groupby_reduce import (
     _CODED_AGGS,
@@ -513,6 +514,9 @@ def _group_first_rows(
         reps[0] = 0
         reps[1:] = np.flatnonzero(gid[1:] != gid[:-1]) + 1
         return reps, False
+    known = known_first_rows(gid)
+    if known is not None and len(known) == n_groups:
+        return known, False
     return _first_rows_of_ordered_codes(gid, valid, all_valid, n_groups), False
 
 

@@ -634,31 +634,76 @@ def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
     of first appearances before its own."""
     from pandas._libs.lazy_groupby import (
         factorize_part_i8,
-        merge_ranks,
-        remap_part_i8,
+        merge_ranks_of_run,
+        remap_rows_i8,
     )
 
     n = len(keys)
     nt = thread_count()
     codes = np.empty(n, dtype=np.int64)
     pool = groupby_pool()
-    firsts = list(pool.map(lambda p: factorize_part_i8(keys, p, nt, codes), range(nt)))
-    # a part's ranks over all parts: merge the parts' first rows (each in
+    found = list(pool.map(lambda p: factorize_part_i8(keys, p, nt, codes), range(nt)))
+    firsts = [f for f, _ in found]
+    # a part's ranks over all parts: from the parts' first rows (each in
     # increasing order) instead of a cumulative sum over every row
     bounds = np.zeros(nt + 1, dtype=np.int64)
     np.cumsum([len(f) for f in firsts], out=bounds[1:])
     merged = np.concatenate(firsts).astype(np.int64, copy=False)
     ranks = np.empty(len(merged), dtype=np.int64)
-    merge_ranks(merged, bounds, ranks)
+    # each thread ranks its own part's first rows against the other parts'
+    list(pool.map(lambda p: merge_ranks_of_run(merged, bounds, ranks, p), range(nt)))
+    # each thread turns its share of the rows' ranks into codes
+    cuts = np.linspace(0, n, nt + 1).astype(np.int64)
     list(
         pool.map(
-            lambda p: remap_part_i8(
-                keys, p, nt, codes, ranks[bounds[p] : bounds[p + 1]]
+            lambda p: remap_rows_i8(
+                keys, int(cuts[p]), int(cuts[p + 1]), codes, ranks, bounds
             ),
             range(nt),
         )
     )
+    # each group's first row and size are known here: kept for the group-by
+    reps = np.empty(len(merged), dtype=np.int64)
+    reps[ranks] = merged
+    sizes = np.empty(len(merged), dtype=np.int64)
+    sizes[ranks] = np.concatenate([s for _, s in found])
+    _remember_groups(codes, reps, sizes)
     return codes, len(merged)
+
+
+# Each group's first row and row count for code arrays whose coding found
+# them on the way (``_parallel_factorize``), by the array's id: a scan for
+# the first rows and a bincount of 280K groups cost 3 ms each on 2M rows.
+# Weakly held, so an entry dies with its code array, which is made read-only
+# so that what is kept cannot go stale.
+_KNOWN_GROUPS: dict[int, tuple[weakref.ref[np.ndarray], np.ndarray, np.ndarray]] = {}
+_KNOWN_GROUPS_SIZE = 8
+
+
+def _remember_groups(codes: np.ndarray, reps: np.ndarray, sizes: np.ndarray) -> None:
+    codes.flags.writeable = False
+    if len(_KNOWN_GROUPS) >= _KNOWN_GROUPS_SIZE:
+        _KNOWN_GROUPS.pop(next(iter(_KNOWN_GROUPS)))
+    _KNOWN_GROUPS[id(codes)] = (weakref.ref(codes), reps, sizes)
+
+
+def _known_groups(codes: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    hit = _KNOWN_GROUPS.get(id(codes))
+    if hit is not None and hit[0]() is codes:
+        return hit[1], hit[2]
+    return None
+
+
+def known_first_rows(codes: np.ndarray) -> np.ndarray | None:
+    """Each group's first row for ``codes`` when their coding found them."""
+    hit = _known_groups(codes)
+    return None if hit is None else hit[0]
+
+
+def known_group_sizes(codes: np.ndarray) -> np.ndarray | None:
+    """Each group's row count for ``codes`` when their coding found them."""
+    hit = _known_groups(codes)
+    return None if hit is None else hit[1]
 
 
 # Arrow's dictionary encode is one thread; long text keys (URLs, titles) are

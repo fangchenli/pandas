@@ -907,8 +907,9 @@ def factorize_part_i8(
     and never write the same element of ``codes``. Each of the part's rows
     gets the rank of its key among the part's distinct keys, in order of
     first appearance; returns the row where each of those keys first
-    appears (increasing). ``remap_part_i8`` then turns the ranks into
-    codes over all the parts."""
+    appears (increasing) and how many rows hold it. ``merge_ranks_of_run``
+    and ``remap_rows_i8`` then turn the ranks into codes over all the
+    parts."""
     cdef Py_ssize_t i, n = keys.shape[0]
     cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
     cdef uint64_t h, slot, cap = 4096, mask
@@ -916,8 +917,9 @@ def factorize_part_i8(
     cdef int64_t key, n_unique = 0, firsts_cap = 4096
     cdef int64_t* table = NULL
     cdef int64_t* firsts = NULL
+    cdef int64_t* sizes = NULL
     cdef bint oom = False
-    cdef cnp.ndarray[int64_t, ndim=1] out
+    cdef cnp.ndarray[int64_t, ndim=1] out, out_sizes
     if codes.shape[0] < n:
         raise ValueError("codes is shorter than keys")
     if n_parts < 1 or part < 0 or part >= n_parts:
@@ -928,7 +930,8 @@ def factorize_part_i8(
         # slot j: table[2j] the key, table[2j + 1] its rank (-1 = empty)
         table = <int64_t*>malloc(2 * cap * sizeof(int64_t))
         firsts = <int64_t*>malloc(firsts_cap * sizeof(int64_t))
-        if table == NULL or firsts == NULL:
+        sizes = <int64_t*>malloc(firsts_cap * sizeof(int64_t))
+        if table == NULL or firsts == NULL or sizes == NULL:
             oom = True
         else:
             memset(table, 0xFF, 2 * cap * sizeof(int64_t))
@@ -948,10 +951,12 @@ def factorize_part_i8(
                     if n_unique == firsts_cap:
                         firsts_cap *= 2
                         firsts = _grow_rows(firsts, firsts_cap)
-                        if firsts == NULL:
+                        sizes = _grow_rows(sizes, firsts_cap)
+                        if firsts == NULL or sizes == NULL:
                             oom = True
                             break
                     firsts[n_unique] = i
+                    sizes[n_unique] = 1
                     codes[i] = n_unique
                     n_unique += 1
                     if <uint64_t>(2 * n_unique) > cap:
@@ -964,82 +969,101 @@ def factorize_part_i8(
                         mask = cap - 1
                 else:
                     codes[i] = table[2 * slot + 1]
+                    sizes[codes[i]] += 1
     if oom:
         free(table)
         free(firsts)
+        free(sizes)
         raise MemoryError
     out = np.empty(n_unique, dtype=np.int64)
+    out_sizes = np.empty(n_unique, dtype=np.int64)
     for i in range(n_unique):
         out[i] = firsts[i]
+        out_sizes[i] = sizes[i]
     free(table)
     free(firsts)
-    return out
+    free(sizes)
+    return out, out_sizes
 
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def merge_ranks(
+def merge_ranks_of_run(
     const int64_t[::1] rows,
     const int64_t[::1] bounds,
     int64_t[::1] ranks,
+    Py_ssize_t run,
 ):
-    """Rank every entry of several increasing runs of distinct rows among
-    all of them: run ``p`` is ``rows[bounds[p]:bounds[p + 1]]``, and
-    ``ranks[j]`` becomes the number of entries of all runs smaller than
-    ``rows[j]``. One merge pass over the runs (a few, one per thread)."""
+    """``merge_ranks`` for the entries of run ``run`` alone, so that each
+    thread ranks its own run: an entry's rank is its place in its run plus,
+    for every other run, how many of that run's entries are smaller (a walk
+    along that run, as the entries increase)."""
     cdef:
-        Py_ssize_t n_runs = bounds.shape[0] - 1, p, best, total, r
-        int64_t value, best_value
-        int64_t* at
-    if n_runs < 1 or ranks.shape[0] < rows.shape[0]:
+        Py_ssize_t n_runs = bounds.shape[0] - 1, q, j, at, stop, smaller
+        int64_t lo, hi
+    if (
+        run < 0
+        or run >= n_runs
+        or ranks.shape[0] < rows.shape[0]
+        or bounds[n_runs] > rows.shape[0]
+    ):
         raise ValueError("bounds do not fit the rows")
-    total = bounds[n_runs]
-    at = <int64_t*>malloc(n_runs * sizeof(int64_t))
-    if at == NULL:
-        raise MemoryError
+    lo = bounds[run]
+    hi = bounds[run + 1]
     with nogil:
-        for p in range(n_runs):
-            at[p] = bounds[p]
-        for r in range(total):
-            best = -1
-            best_value = 0
-            for p in range(n_runs):
-                if at[p] < bounds[p + 1]:
-                    value = rows[at[p]]
-                    if best < 0 or value < best_value:
-                        best = p
-                        best_value = value
-            ranks[at[best]] = r
-            at[best] += 1
-    free(at)
+        for j in range(lo, hi):
+            ranks[j] = j - lo
+        for q in range(n_runs):
+            if q == run:
+                continue
+            at = bounds[q]
+            stop = bounds[q + 1]
+            j = lo
+            # a branch-free merge walk (the two runs interleave at random):
+            # an entry takes the count when the walk moves past it
+            while j < hi and at < stop:
+                smaller = rows[at] < rows[j]
+                ranks[j] += (1 - smaller) * (at - bounds[q])
+                at += smaller
+                j += 1 - smaller
+            for j in range(j, hi):
+                ranks[j] += stop - bounds[q]
 
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def remap_part_i8(
+def remap_rows_i8(
     const int64_t[::1] keys,
-    Py_ssize_t part,
-    Py_ssize_t n_parts,
+    Py_ssize_t start,
+    Py_ssize_t stop,
     int64_t[::1] codes,
-    const int64_t[::1] new_codes,
+    const int64_t[::1] ranks,
+    const int64_t[::1] bounds,
 ):
-    """``codes[i] = new_codes[codes[i]]`` for the rows of one part (see
-    ``factorize_part_i8``)."""
-    cdef Py_ssize_t i, n = keys.shape[0]
-    cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
-    cdef uint64_t h
-    cdef Py_ssize_t n_new = new_codes.shape[0]
+    """``remap_part_i8`` for the rows ``start:stop`` of every part at once:
+    a row of part ``p`` (its key's hash, as in ``factorize_part_i8``) takes
+    ``ranks[bounds[p] + codes[i]]``. Threads split the rows rather than the
+    parts, so each reads its share of the keys only."""
+    cdef Py_ssize_t i, n = keys.shape[0], n_parts = bounds.shape[0] - 1
+    cdef uint64_t parts = <uint64_t>n_parts, h
+    cdef int64_t at
     cdef bint bad = False
-    if codes.shape[0] < n:
-        raise ValueError("codes is shorter than keys")
+    if (
+        codes.shape[0] < n
+        or start < 0
+        or stop > n
+        or n_parts < 1
+        or bounds[n_parts] > ranks.shape[0]
+    ):
+        raise ValueError("rows, codes, ranks and bounds do not fit")
     with nogil:
-        for i in range(n):
+        for i in range(start, stop):
             h = ((<uint64_t>keys[i] * GOLDEN) >> 32) * parts >> 32
-            if h == want:
-                if <uint64_t>codes[i] >= <uint64_t>n_new:
-                    bad = True
-                    break
-                codes[i] = new_codes[codes[i]]
+            at = bounds[h] + codes[i]
+            if codes[i] < 0 or at >= bounds[h + 1]:
+                bad = True
+                break
+            codes[i] = ranks[at]
     if bad:
         raise IndexError("rank outside the part's distinct keys")
 

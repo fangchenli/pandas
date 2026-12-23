@@ -30,6 +30,7 @@ from pandas.lazy.physical.groupby_keys import (
     _SMALL_SPACE_MAX_GROUPS,
     _is_sorted,
     groupby_pool,
+    known_group_sizes,
 )
 from pandas.lazy.physical.join import (
     take_all_columns,
@@ -725,7 +726,14 @@ def _bincount_totals(
         if col in summed:
             sum_job[col] = len(jobs)
             jobs.append((g, w if int_sum else w.astype(np.float64, copy=False)))
-    results = [r[:n_groups] for r in _bincount_many(jobs, n_groups + 1)]
+    known = None if sizes_job is None else known_group_sizes(g_all)
+    if sizes_job is not None and known is not None and len(known) == n_groups:
+        # the key's coding counted the groups' rows already
+        rest = jobs[:sizes_job] + jobs[sizes_job + 1 :]
+        results = [r[:n_groups] for r in _bincount_many(rest, n_groups + 1)]
+        results.insert(sizes_job, known)
+    else:
+        results = [r[:n_groups] for r in _bincount_many(jobs, n_groups + 1)]
     as_counts = {j: results[j].astype(np.int64) for j in set(count_job.values())}
 
     sums: dict[str, np.ndarray] = {}

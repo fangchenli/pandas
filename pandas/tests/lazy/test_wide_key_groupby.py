@@ -652,15 +652,43 @@ class TestFactorizeRanks:
         tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
         assert n_keys == len(uniques)
 
-    def test_merge_ranks(self):
-        from pandas._libs.lazy_groupby import merge_ranks
+    @pytest.mark.parametrize(
+        "runs",
+        [
+            [[0, 4, 9], [], [1, 2, 10], [3]],
+            [[5], [0, 1, 2, 3, 4]],
+            [[], []],
+            [[2, 7, 8, 30], [0, 31], [9, 10, 11]],
+        ],
+    )
+    def test_merge_ranks_of_run(self, runs):
+        from pandas._libs.lazy_groupby import merge_ranks_of_run
 
-        runs = [[0, 4, 9], [], [1, 2, 10], [3]]
         rows = np.array([r for run in runs for r in run], dtype=np.int64)
         bounds = np.cumsum([0] + [len(r) for r in runs]).astype(np.int64)
         ranks = np.empty(len(rows), dtype=np.int64)
-        merge_ranks(rows, bounds, ranks)
+        for run in range(len(runs)):
+            merge_ranks_of_run(rows, bounds, ranks, run)
         tm.assert_numpy_array_equal(ranks, np.argsort(np.argsort(rows)))
+
+    def test_parallel_factorize_keeps_first_rows_and_sizes(self, monkeypatch):
+        monkeypatch.setattr(physical_groupby_keys, "thread_count", lambda: 3)
+        rng = np.random.default_rng(5)
+        keys = rng.integers(0, 10**12, 3_000) % 997 * 10**9
+        codes, n_keys = physical_groupby_keys._parallel_factorize(keys)
+        rows = np.arange(len(keys))
+        first = np.full(n_keys, len(keys))
+        np.minimum.at(first, codes, rows)
+        tm.assert_numpy_array_equal(
+            physical_groupby_keys.known_first_rows(codes), first
+        )
+        tm.assert_numpy_array_equal(
+            physical_groupby_keys.known_group_sizes(codes),
+            np.bincount(codes, minlength=n_keys),
+        )
+        # kept facts cannot go stale: the codes are read-only
+        assert not codes.flags.writeable
+        assert physical_groupby_keys.known_group_sizes(codes.copy()) is None
 
 
 class TestSortedKeyAfterFilter:

@@ -93,18 +93,20 @@ def factorize_part_i8(
     part: int,
     n_parts: int,
     codes: np.ndarray,
-) -> np.ndarray: ...
-def remap_part_i8(
+) -> tuple[np.ndarray, np.ndarray]: ...
+def remap_rows_i8(
     keys: np.ndarray,
-    part: int,
-    n_parts: int,
+    start: int,
+    stop: int,
     codes: np.ndarray,
-    new_codes: np.ndarray,
+    ranks: np.ndarray,
+    bounds: np.ndarray,
 ) -> None: ...
-def merge_ranks(
+def merge_ranks_of_run(
     rows: np.ndarray,
     bounds: np.ndarray,
     ranks: np.ndarray,
+    run: int,
 ) -> None: ...
 def pairs_nunique_raw_part(
     gid: np.ndarray,
