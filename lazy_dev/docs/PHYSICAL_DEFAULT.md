@@ -28,7 +28,11 @@ What the switch took (the rest of this file is the investigation before it):
    physical engine.
 
 Still handed to eager pandas (correct, recorded, quiet): grouped median /
-quantile / any / all on the engine's key codes, grouped std / var of masked,
+quantile of masked, Arrow or float32 columns (NumPy int / float64 columns
+run on the key codes with pandas' own `group_quantile` since 2026-12-23, a
+column's quantiles in one pass; integer quantiles that stay integers go to
+pandas), grouped any / all of masked or Arrow columns (NumPy bool / int /
+float on the key codes since 2026-12-23), grouped std / var of masked,
 Arrow or float32 columns or with a ddof other than 1 (NumPy int / bool /
 float64 columns run on the key codes with pandas' own kernel since
 2026-12-22), whole-column

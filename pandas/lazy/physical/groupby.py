@@ -840,7 +840,15 @@ class PhysicalHashAggregate(PhysicalPlan):
         as regular data columns, mimicking pandas groupby behavior.
         """
 
-        if self._agg_arguments() or self._quantiles():
+        quantiles = self._quantiles()
+        if quantiles and not self._agg_arguments():
+            # quantiles on the group codes, with pandas' own kernel
+            coded = _coded_grouped_arrays(
+                input_arrays, group_cols, agg_specs, selection, quantiles
+            )
+            if coded is not None:
+                return self._coded_result(input_arrays, group_cols, coded, context)
+        if self._agg_arguments() or quantiles:
             # an argument the kernels do not take (``std(ddof=0)``): pandas
             # groups, with the argument
             if selection is not None:
