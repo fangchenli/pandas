@@ -245,19 +245,33 @@ def nonzero_rows(mask: np.ndarray) -> np.ndarray:
     if (
         n < _PARALLEL_NONZERO_MIN_ROWS
         or mask.dtype != np.bool_
+        or mask.ndim != 1
+        or not mask.flags.c_contiguous
         or on_elementwise_thread()
     ):
         return np.flatnonzero(mask)
 
+    from pandas._libs.lazy_fused_agg import mask_rows
+
     pool = elementwise_pool()
     step = -(-n // pool._max_workers)
-
-    def run(lo: Any) -> np.ndarray:
-        part = np.flatnonzero(mask[lo : lo + step])
-        part += lo
-        return part
-
-    return np.concatenate(list(pool.map(run, range(0, n, step))))
+    starts = range(0, n, step)
+    counts = list(
+        pool.map(lambda lo: int(np.count_nonzero(mask[lo : lo + step])), starts)
+    )
+    ats = np.concatenate(([0], np.cumsum(counts)))
+    out = np.empty(int(ats[-1]), dtype=np.intp)
+    bytes_ = mask.view(np.uint8)
+    # each slice writes its rows straight into its share of the output
+    list(
+        pool.map(
+            lambda j: mask_rows(
+                bytes_, starts[j], min(starts[j] + step, n), out, int(ats[j])
+            ),
+            range(len(starts)),
+        )
+    )
+    return out
 
 
 def blanked_text_parts(ir: IRNode) -> tuple[IRNode, str] | None:

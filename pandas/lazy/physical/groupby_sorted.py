@@ -23,6 +23,7 @@ from pandas.lazy.physical.groupby_reduce import (
     _sum_in_eager_dtype,
 )
 from pandas.lazy.threads import (
+    on_engine_thread,
     thread_count,
 )
 
@@ -77,7 +78,7 @@ def _sorted_key_columns(
             elif v.dtype.kind not in "iu" or v.dtype == np.dtype("uint64"):
                 return None
             elif func in ("sum", "mean"):
-                vmax = max(abs(int(v.min())), abs(int(v.max())))
+                vmax = _largest_magnitude(v)
                 if vmax and vmax * n >= 2**63:
                     return None
             if func != "count":
@@ -85,6 +86,22 @@ def _sorted_key_columns(
         else:
             return None
     return spans, reduce_cols
+
+
+def _largest_magnitude(v: np.ndarray) -> int:
+    """The largest ``abs`` of an integer column's values, a slice a thread
+    for long columns (min and max of 2M int64 rows: 1.1 ms serial)."""
+    n = len(v)
+    nt = thread_count()
+    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt == 1 or on_engine_thread():
+        return max(abs(int(v.min())), abs(int(v.max())))
+    cuts = [i * n // nt for i in range(nt + 1)]
+
+    def part(j: int) -> int:
+        piece = v[cuts[j] : cuts[j + 1]]
+        return max(abs(int(piece.min())), abs(int(piece.max())))
+
+    return max(groupby_pool().map(part, range(nt)))
 
 
 def _sorted_key_cuts(
@@ -224,7 +241,9 @@ def _sorted_key_aggs_selected(
         if not isinstance(v, np.ndarray):
             return None
         arrays[in_col] = v
-    rows = np.flatnonzero(selection)
+    from pandas.lazy.physical.fused import nonzero_rows
+
+    rows = nonzero_rows(selection)
     if len(rows) == 0:
         return None
     return _sorted_key_aggs(arrays, group_cols, agg_specs, rows=rows)

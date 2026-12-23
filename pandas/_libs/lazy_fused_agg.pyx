@@ -84,12 +84,16 @@ def simd_level(most=None):
     global _simd, _simd_compare
     cdef int before = pandas_lazy_select_simd()
     if most is not None:
-        from pandas._libs import lazy_morsel
+        from pandas._libs import (
+            lazy_morsel,
+            lazy_string,
+        )
 
         pandas_lazy_select_limit(most)
         _simd = pandas_lazy_select_simd() != 0
         _simd_compare = pandas_lazy_select_compares() != 0
         lazy_morsel._limit_simd(most)
+        lazy_string._limit_simd(most)
     return before
 
 
@@ -1433,3 +1437,40 @@ def conjunction_mask(
                         _cmp_into(<const cnp.float64_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
                 lo += m
     free(ptrs)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def mask_rows(
+    const cnp.uint8_t[::1] mask,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    cnp.intp_t[::1] out,
+    Py_ssize_t at,
+) -> int:
+    """Write the rows ``i`` in ``start:stop`` where ``mask[i]`` (a bool
+    mask viewed as bytes, each 0 or 1) to ``out[at:]`` in order, and return
+    how many. ``out`` must have room for them; nothing past the last one is
+    written, so threads can fill adjacent ranges of one output
+    (``np.flatnonzero`` by slices wrote each slice's rows twice: once to
+    its own array, then into the whole)."""
+    cdef:
+        Py_ssize_t i, k = 0, last = stop - 1, room = out.shape[0] - at
+        bint full = False
+    if start < 0 or stop > mask.shape[0] or at < 0:
+        raise ValueError("rows do not fit the mask")
+    with nogil:
+        # (a branch per kept row costs a miss where dropped rows are mixed
+        # in: every row is written, and kept by moving on, up to the last
+        # kept row)
+        while last >= start and mask[last] == 0:
+            last -= 1
+        for i in range(start, last + 1):
+            if k >= room:
+                full = True
+                break
+            out[at + k] = i
+            k += mask[i] != 0
+    if full:
+        raise ValueError("out has no room for the rows")
+    return k

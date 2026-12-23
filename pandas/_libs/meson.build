@@ -114,7 +114,7 @@ libs_sources = {
     'lazy_radix': {'sources': ['lazy_radix.pyx']},
     'lazy_string': {
         'sources': ['lazy_string.pyx'],
-        'deps': [lazy_strfind_dep],
+        'deps': [lazy_strfind_dep, lazy_select_dep],
     },
     'lib': {
         'sources': ['lib.pyx'],
