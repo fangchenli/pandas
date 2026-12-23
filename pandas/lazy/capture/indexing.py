@@ -128,7 +128,9 @@ class Indexer:
             out = kinds.series(owner._session, name, rows, columns[name])
         if owner._eager is not None:
             # as ready as the frame is
-            out._eager = getattr(owner._eager, self._name)[:, unwrap(key[1])]
+            # (``at`` and ``iat`` take no slice)
+            whole = {"at": "loc", "iat": "iloc"}.get(self._name, self._name)
+            out._eager = getattr(owner._eager, whole)[:, unwrap(key[1])]
         return out, key[0]
 
     @timed
