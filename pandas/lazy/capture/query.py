@@ -57,7 +57,7 @@ def _source(text: str) -> str:
     return tokenize.untokenize(tokens)
 
 
-def caller() -> Mapping[str, Any]:
+def caller() -> dict[str, Any]:
     """The names that the code calling into capture sees."""
     frame = sys._getframe(1)
     while frame.f_back is not None and frame.f_globals["__name__"].startswith(

@@ -170,7 +170,16 @@ def _integer_labels(df):
     return df[df[0] > 1].groupby(0)[3].max().reset_index()
 
 
+def _inplace(df):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Pandas4Warning)
+        df.sort_values(["w", "t"], inplace=True)
+        df.reset_index(drop=True, inplace=True)
+    return df[df["w"] > 0]
+
+
 PLANNED = {
+    "inplace": lambda df, other: _inplace(df),
     "pivot": lambda df, other: df[df["w"] > 0].pivot_table(
         index="k", columns="g", values="w", aggfunc="sum"
     ),
@@ -567,7 +576,6 @@ MIXED = {
     "array column": lambda df, other: df.assign(z=np.arange(len(df)))[["z", "k"]],
     "iloc": lambda df, other: df.iloc[[2, 1]] if len(df) else df.iloc[-1:],
     "ufunc": lambda df, other: np.sqrt(df["w"].abs(), dtype="float64"),
-    "inplace": lambda df, other: _inplace(df),
     "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: sum(s)),
     "apply rows": lambda df, other: df.groupby("k").apply(lambda g: g.head(2)),
     "transpose": lambda df, other: df[["k", "w"]].T,
@@ -577,14 +585,6 @@ MIXED = {
 def _loc_assignment(df):
     df.loc[df["w"] > 0, "w"] = 0
     return df[df["w"] == 0]
-
-
-def _inplace(df):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", Pandas4Warning)
-        df.sort_values(["w", "t"], inplace=True)
-        df.reset_index(drop=True, inplace=True)
-    return df[df["w"] > 0]
 
 
 # need eager where a condition or a key may be missing

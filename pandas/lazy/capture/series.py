@@ -39,6 +39,7 @@ from pandas.lazy.capture.base import (
     captured,
     pipe_to,
     planned_method,
+    take_rows,
     timed,
     unwrap,
     wrap,
@@ -133,6 +134,7 @@ class CaptureSeries(Proxy):
     # For labels that pick rows: those rows, and what gives columns of them picked.
     _picks: tuple[Rows, Callable[[dict[Hashable, Expr]], Any]] | None = None
     pipe = pipe_to
+    take = take_rows
 
     def __init__(
         self,
@@ -214,6 +216,12 @@ class CaptureSeries(Proxy):
         self._rows, self._expr, self._eager = None, None, eager
         self._picks = None
         self.name = eager.name
+
+    def _take_over(self, result: CaptureSeries) -> None:
+        self._lent = {}
+        self._rows, self._expr = result._rows, result._expr
+        self._eager, self._picks = result._eager, result._picks
+        self.name = result.name
 
     def _as_frame(self, name: Hashable = "value") -> CaptureFrame:
         """The plan of a frame of this one column."""
@@ -820,8 +828,11 @@ class CaptureSeries(Proxy):
         return self._through("sort_values", "value", ascending=ascending)
 
     @captured
-    def dropna(self) -> Any:
-        return self._through("dropna")
+    def dropna(self, *, axis: Any = 0, how: Any = None, **kwargs: Any) -> Any:
+        known = axis in (0, "index") and how in (None, "any", "all")
+        if not known or not kwargs.keys() <= {"ignore_index"}:
+            raise Unsupported("arguments")
+        return self._through("dropna", **kwargs)
 
     @captured
     def nlargest(self, n: int = 5) -> Any:

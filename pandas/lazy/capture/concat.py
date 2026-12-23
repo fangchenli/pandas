@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -276,7 +277,9 @@ def _labels(
         names = [*names, *inner]
     if len(names) != len(inner) + 1:
         raise Unsupported("names of other levels")
-    return RowIndex.of(names, taken), keys
+    index = RowIndex.of(names, taken)
+    outer = () if keys == sorted(keys) else tuple(keys)
+    return dataclasses.replace(index, outer=outer), keys
 
 
 def _common(types: list[Any], *, missing: bool) -> Any:

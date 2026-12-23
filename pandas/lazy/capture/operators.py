@@ -12,6 +12,7 @@ from pandas import (
     Series,
 )
 from pandas.api.types import is_number
+from pandas.lazy.capture import kinds
 from pandas.lazy.capture.base import (
     captured,
     unwrap,
@@ -100,7 +101,7 @@ def _binary(name: str) -> Callable[..., Any]:
     op = getattr(operator, name.replace("__r", "__") if name in _REFLECTED else name)
 
     def method(self: CaptureSeries, other: Any) -> Any:
-        if isinstance(other, Series):
+        if kinds.is_real_series(other):
             other = CaptureSeries(self._session, other.name, eager=other)
         if isinstance(other, CaptureSeries) and other._plan()[0] is not self._plan()[0]:
             self, other = self._beside(other)

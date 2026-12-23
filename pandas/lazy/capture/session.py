@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from collections import Counter
 import functools
+import re
 import types
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
+import numpy as np
+
 import pandas as pd
 
 # These two are not called from here, but the stand-ins need them.
 from pandas.lazy.capture import groupby  # noqa: F401
+from pandas.lazy.capture import kinds
 from pandas.lazy.capture import operators  # noqa: F401
 from pandas.lazy.capture import reshape
 from pandas.lazy.capture.base import (
@@ -35,6 +39,7 @@ from pandas.lazy.capture.parse import (
     any_numbers,
     dates,
 )
+from pandas.lazy.capture.query import caller
 from pandas.lazy.capture.rows import (
     REFUSALS,
     Rows,
@@ -109,12 +114,12 @@ class Capture:
         """
         if not self.events:
             return "nothing was run"
-        kinds: Counter[str] = Counter()
+        counts: Counter[str] = Counter()
         for (kind, _, _), count in self.events.items():
-            kinds[kind] += count
+            counts[kind] += count
         total = sum(self._lines.seconds.values())
-        counts = ", ".join(f"{kind} {count}" for kind, count in kinds.items())
-        return f"{total * 1e3:8.1f} ms  in all: {counts}\n{self._lines.report()}"
+        listed = ", ".join(f"{kind} {count}" for kind, count in counts.items())
+        return f"{total * 1e3:8.1f} ms  in all: {listed}\n{self._lines.report()}"
 
     def frame(self, df: pd.DataFrame) -> CaptureFrame:
         """A frame that stands for ``df`` as it is now."""
@@ -184,6 +189,8 @@ class CapturedPandas(_CapturedModule):
 
     def to_datetime(self, arg: Any, *args: Any, **kwargs: Any) -> Any:
         def read(values: pd.Series) -> pd.Series | None:
+            if isinstance(values.dtype, np.dtype) and values.dtype.kind in "iuf":
+                return pd.to_datetime(values, *args, **kwargs)
             if args or not _reads(kwargs, "format"):
                 return None
             return dates(values, kwargs.get("format"))
@@ -224,6 +231,16 @@ class CapturedPandas(_CapturedModule):
     @property
     def Categorical(self) -> CapturedCategorical:
         return CapturedCategorical(self._session, pd.Categorical)
+
+    def eval(self, expr: Any, *args: Any, **kwargs: Any) -> Any:
+        """Names in the text are those of the caller, which capture looks up."""
+        names = caller()
+        for given in ("local_dict", "global_dict"):
+            names.update(kwargs.pop(given, None) or {})
+        used = set(re.findall(r"[^\W\d]\w*", expr)) if isinstance(expr, str) else set()
+        kwargs["local_dict"] = {name: names[name] for name in used & names.keys()}
+        self._session._record("fallback", "pandas.eval", "not captured")
+        return call_eager(self._session, pd.eval, (expr, *args), kwargs)
 
     def get_dummies(self, data: Any, *args: Any, **kwargs: Any) -> Any:
         if not isinstance(data, (CaptureFrame, CaptureSeries)):
@@ -282,7 +299,7 @@ class CapturedPandas(_CapturedModule):
         return super().__getattr__(name)(arg, *args, **kwargs)
 
     def merge(self, left: Any, right: Any, *args: Any, **kwargs: Any) -> Any:
-        if isinstance(left, pd.DataFrame):
+        if kinds.is_real_frame(left):
             left = self._session.frame(left)
         return left.merge(right, *args, **kwargs)
 

@@ -190,7 +190,7 @@ def _values_of(item: Any, df: DataFrame) -> tuple[Hashable, Series]:
         name = item.name
     if isinstance(item, MultiIndex) or getattr(item, "ndim", 1) != 1:
         raise Unsupported("keys of several levels")
-    if isinstance(item, Series):
+    if kinds.is_real_series(item):
         if not item.index.equals(df.index):
             raise Unsupported("keys with other labels")
         item = item.array

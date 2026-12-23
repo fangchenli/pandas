@@ -252,9 +252,18 @@ or aligned if their labels are unique.
   10,000 categories that are not text or numbers, and aggregates of a categorical
   other than counts, at which the engine is slower than eager.
 
-A function imported straight from pandas does not know the stand-ins: use
-`cap.pandas`, where `isinstance(df, pd.DataFrame)` is true too. An eager frame's
-own methods do not take them either (`eager.merge(captured)` raises).
+- The order of the inner labels in an `unstack` after `concat(keys=...)`: they are
+  sorted here, and in order of appearance in eager if all parts have the same index.
+- `a.index is b.index`: labels are made anew.
+
+## Code that is not captured
+
+A library gets stand-ins too, such as seaborn or scikit-learn. A stand-in says that
+it is an instance of `pd.DataFrame` or `pd.Series` (`__class__`), and gives pandas
+the private attributes that it reads. Capture itself asks `kinds.is_real_frame`.
+What pandas makes of one there is a real DataFrame, so tracing ends: use
+`cap.pandas` in place of functions imported straight from pandas. A pickled stand-in
+is a DataFrame at the other end.
 
 ## How it is checked
 
@@ -262,21 +271,32 @@ own methods do not take them either (`eager.merge(captured)` raises).
 |---|---|
 | Programs on seven kinds of frame, and a file per subject | `pandas/tests/lazy/test_capture*.py` |
 | Random functions of a group | `test_capture_group_functions.py`, `CAPTURE_SEEDS` too |
-| Random programs, 70 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
+| Random programs, 75 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
 | pandas' own tests, each call run twice and compared | `lazy_dev/capture/shadow.py` |
 | Every example of the user guide | `lazy_dev/capture/doc_examples.py` |
+| Public notebooks (not in the repository) | `lazy_dev/capture/notebooks.py` |
 | TPC-H and ClickBench as eager pandas code | `lazy_dev/capture/run_benchmarks.py` |
 | 32 scripts as people write them | `lazy_dev/capture/typical_scripts.py` |
 
 `shadow.py` over pandas' group-by, merge, indexing and method tests: of 99,000 calls,
-53,738 are planned with eager's answer, 204 with lazy's type and 9 with ties in
-another order; 44,982 go to eager. Of 125 other answers most are from missing-value
+55,575 are planned with eager's answer, 218 with lazy's type and 9 with ties in
+another order; 43,070 go to eager. Of 126 other answers most are from missing-value
 options that capture does not read, index types of keys that are all missing, and
 the order of equal shares. It counts what pandas tests, not what users write, and
 about 230 tests fail under the plugin itself.
 
-User guide: 3,444 of 4,083 statements run without a fallback (2026-12-23). The
-others are spread thin: the most common call, `interpolate`, is in 23 of them.
+User guide: 3,583 of 4,083 statements run without a fallback (2026-12-23). The
+others are spread thin.
+
+Notebooks: 117 of six tutorials and books (Python Data Science Handbook, Python for
+Data Analysis, pandas cookbook, pandas exercises, Effective Pandas, DAT8), with
+stand-ins for the files that could not be had. Of 6,310 statements 949 fail in this
+pandas too, for old calls and missing files, and 490 need eager for a step or
+answer with lazy's type or another order of ties. None raises. Eight more differ because
+they are random, a time, a plot, `is`, or ties seen through `.values`. They found what
+the other checks had not: windows of a whole frame (`df.diff().dropna()`) were
+computed after the filter, libraries refused the stand-ins, and a column written
+again and again in a loop made each pass slower.
 
 ### What still goes to eager in the typical scripts
 
@@ -327,6 +347,9 @@ over a day, so compare within a row.
 | `crosstab` with margins | 1M | 187 | 57 |
 | `drop_duplicates` of two columns, `keep="last"` | 2M | 138 | 84 |
 | `groupby.ffill` | 2M | 42 | 46 |
+
+A loop over a tiny frame is the worst case: 14 rows, three queries and a new column
+a pass take 12 ms and 1.5 in eager.
 
 Small frames are slower, up to about 20K rows: queries and capture itself cost a
 few milliseconds a script, about half each. `labels.py` has what made the most
