@@ -592,6 +592,31 @@ class TestTakeKernels:
         result = dispatch_kernel("take", "arrow", arr, indices)
         assert result.to_pylist() == [10, 30, 50]
 
+    @pytest.mark.parametrize(
+        "indices",
+        [[], [0], [3, 4, 9], [9, 3, 0, 4, 4], [1, 1, 8, 2]],
+    )
+    @pytest.mark.parametrize("as_arrow", [True, False])
+    def test_arrow_take_chunked(self, indices, as_arrow):
+        # chunk by chunk (Arrow's joins the chunks first), in the order asked
+        from pandas.lazy.backends import dispatch_kernel
+
+        chunked = pa.chunked_array(
+            [["a", None, "c"], [], ["d", "e"], ["f", "g", "h", None, "j"]],
+            type=pa.large_string(),
+        )
+        idx = pa.array(indices, pa.int64()) if as_arrow else np.array(indices, "i8")
+        result = dispatch_kernel("take", "arrow", chunked, idx)
+        expected = chunked.combine_chunks().take(pa.array(indices, pa.int64()))
+        assert result.to_pylist() == expected.to_pylist()
+
+    def test_arrow_take_chunked_out_of_range(self):
+        from pandas.lazy.backends import dispatch_kernel
+
+        chunked = pa.chunked_array([[1, 2], [3]])
+        with pytest.raises(IndexError, match="out of bounds"):
+            dispatch_kernel("take", "arrow", chunked, np.array([3]))
+
     def test_numpy_take(self):
         """Test NumPy take kernel."""
         from pandas.lazy.backends import dispatch_kernel

@@ -1243,7 +1243,51 @@ def arrow_take(
     PyArrowArray
         Elements at the specified indices.
     """
+    if isinstance(arr, pa.ChunkedArray) and arr.num_chunks > 1:
+        taken = _take_chunked(arr, indices)
+        if taken is not None:
+            return taken
     return pc.take(arr, indices)
+
+
+def _take_chunked(
+    arr: pa.ChunkedArray, indices: PyArrowArray | np.ndarray
+) -> pa.ChunkedArray | None:
+    """``pc.take`` of a chunked array chunk by chunk: Arrow's joins the
+    chunks into one array first, copying every value (1.5 s for 9,000 rows
+    of 20M titles read from Parquet, or an offset overflow). None for
+    indices it does not take (missing ones, out of range)."""
+    if isinstance(indices, (pa.Array, pa.ChunkedArray)):
+        if indices.null_count:
+            return None
+        indices = indices.to_numpy()
+    idx = np.asarray(indices)
+    if idx.dtype.kind not in "iu" or idx.ndim != 1:
+        return None
+    n = len(arr)
+    if len(idx) and (idx.min() < 0 or idx.max() >= n):
+        return None
+    idx = idx.astype(np.int64, copy=False)
+    lengths = np.fromiter((len(c) for c in arr.chunks), np.int64, arr.num_chunks)
+    starts = np.concatenate([[0], np.cumsum(lengths)[:-1]])
+    owner = np.searchsorted(starts, idx, side="right") - 1
+    ordered = len(idx) < 2 or bool((owner[1:] >= owner[:-1]).all())
+    order = None if ordered else np.argsort(owner, kind="stable")
+    by_chunk = owner if order is None else owner[order]
+    rows = idx if order is None else idx[order]
+    bounds = np.searchsorted(by_chunk, np.arange(arr.num_chunks + 1), side="left")
+    parts = []
+    for i in range(arr.num_chunks):
+        lo, hi = bounds[i], bounds[i + 1]
+        if hi > lo:
+            parts.append(pc.take(arr.chunk(i), pa.array(rows[lo:hi] - starts[i])))
+    out = pa.chunked_array(parts, type=arr.type)
+    if order is None:
+        return out
+    # back to the order asked: the result is as long as the indices
+    back = np.empty_like(order)
+    back[order] = np.arange(len(order))
+    return pa.chunked_array([pc.take(out.combine_chunks(), pa.array(back))])
 
 
 # =============================================================================
