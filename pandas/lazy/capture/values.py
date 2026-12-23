@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import functools
 from typing import (
     TYPE_CHECKING,
     cast,
@@ -22,6 +23,7 @@ from pandas import (
     DataFrame,
     DatetimeTZDtype,
     Int64Dtype,
+    RangeIndex,
     Series,
     StringDtype,
     Timedelta,
@@ -31,6 +33,10 @@ from pandas import (
 from pandas.api.types import (
     is_number,
     pandas_dtype,
+)
+from pandas.lazy.capture.labels import (
+    table,
+    types_of,
 )
 from pandas.lazy.capture.numbered import (
     can_be_numbered,
@@ -47,11 +53,14 @@ from pandas.lazy.expr import (
     lit,
     when,
 )
-from pandas.lazy.types import Schema
+from pandas.lazy.ir import FieldRef
+from pandas.lazy.type_inference import infer_expr_dtype
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
     from typing import Any
+
+    from pandas._typing import DtypeObj
 
     from pandas import Index
     from pandas.lazy.capture.rows import Rows
@@ -137,9 +146,10 @@ def check_number(dtype: LazyDtype, value: object) -> None:
 
 
 def dtype_of(rows: Rows, expr: Expr) -> LazyDtype:
-    plan = rows.reading([expr])
-    schema = Schema.from_exprs((expr.alias("value"),), plan.schema)
-    return schema["value"]
+    schema = rows.reading([expr]).schema
+    if isinstance(expr._ir, FieldRef):
+        return schema[expr._ir.name]
+    return infer_expr_dtype(expr._ir, schema)
 
 
 def as_names(value: object) -> list[Hashable]:
@@ -261,12 +271,13 @@ def sample_frame(dtypes: dict[Hashable, LazyDtype]) -> DataFrame:
         for dtype in dtypes.values()
     ):
         raise Unsupported("columns that are not numbers")
-    return DataFrame(
-        {
-            label: Series([1, 0]).astype(dtype.to_pandas_dtype())
-            for label, dtype in dtypes.items()
-        }
-    )
+    columns = [_sample(dtype.to_pandas_dtype()) for dtype in dtypes.values()]
+    return table(columns, dtypes, RangeIndex(2))
+
+
+@functools.lru_cache(maxsize=64)
+def _sample(dtype: DtypeObj) -> Series:
+    return Series([1, 0]).astype(dtype)
 
 
 DESCRIBED = ["count", "mean", "std", "min", "25%", "50%", "75%", "max"]
@@ -280,23 +291,27 @@ _PLAIN_KINDS = "biufMmO"
 
 def check_stored(df: DataFrame) -> None:
     """Refuse column types the engine is not known to read right."""
-    for dtype in df.dtypes:
-        if isinstance(dtype, np.dtype):
-            if dtype.kind not in _PLAIN_KINDS or not dtype.isnative:
-                raise Unsupported(f"a column of type {dtype.str}")
-            if dtype.kind == "f" and dtype.itemsize not in (4, 8):
-                raise Unsupported(f"a column of type {dtype}")
-        elif needs_numbers(dtype):
-            if not can_be_numbered(dtype):
-                raise Unsupported("a categorical of no categories, or of many")
-        elif not isinstance(
-            dtype,
-            (
-                *(StringDtype, BaseMaskedDtype, ArrowDtype),
-                *(CategoricalDtype, DatetimeTZDtype),
-            ),
-        ):
+    for dtype in types_of(df):
+        check_type(dtype)
+
+
+def check_type(dtype: DtypeObj) -> None:
+    if isinstance(dtype, np.dtype):
+        if dtype.kind not in _PLAIN_KINDS or not dtype.isnative:
+            raise Unsupported(f"a column of type {dtype.str}")
+        if dtype.kind == "f" and dtype.itemsize not in (4, 8):
             raise Unsupported(f"a column of type {dtype}")
+    elif needs_numbers(dtype):
+        if not can_be_numbered(dtype):
+            raise Unsupported("a categorical of no categories, or of many")
+    elif not isinstance(
+        dtype,
+        (
+            *(StringDtype, BaseMaskedDtype, ArrowDtype),
+            *(CategoricalDtype, DatetimeTZDtype),
+        ),
+    ):
+        raise Unsupported(f"a column of type {dtype}")
 
 
 def first_and_length(key: slice, owner: Any) -> tuple[int, int | None]:

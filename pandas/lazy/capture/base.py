@@ -29,6 +29,7 @@ from pandas import (
 from pandas.core.groupby.groupby import BaseGroupBy
 from pandas.core.window.rolling import BaseWindow
 from pandas.lazy.capture import kinds
+from pandas.lazy.capture.labels import index_of
 from pandas.lazy.capture.reductions import REDUCTIONS
 from pandas.lazy.capture.rows import (
     REFUSALS,
@@ -353,7 +354,7 @@ def columns_beside(proxy: Proxy, out: DataFrame) -> CaptureFrame:
     if (
         rows is not None
         and type(names) in (Index, RangeIndex)
-        and Index(list(names)).dtype == names.dtype  # which a plan gives them
+        and index_of(names.tolist()).dtype == names.dtype  # which a plan gives them
     ):
         with contextlib.suppress(Unsupported):
             check_stored(out)
