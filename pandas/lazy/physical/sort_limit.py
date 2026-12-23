@@ -597,6 +597,7 @@ class PhysicalSort(PhysicalPlan):
             name="sort",
             run_size_mb=spill_config.operator_budget_mb,
             descending=tuple(self.descending),
+            order=multikey_sort_indices,
         )
 
         # Process input in batches

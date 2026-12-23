@@ -1025,6 +1025,7 @@ def execute_physical_plan(
     context = ExecutionContext(
         strict=strict,
         preserve_index=preserve_index,
+        source_index_read=preserve_index or _resets_index(plan),
         order_relaxed=order_relaxed,
         _spill_config=spill_config,
     )
@@ -1063,6 +1064,24 @@ def execute_physical_plan(
         schema=plan.output_schema,
         materialized_output=materialized_output,
     )
+
+
+def _resets_index(plan: PhysicalPlan) -> bool:
+    """Whether a reset_index in ``plan`` (shared subplans included) turns
+    an index into a column."""
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, PhysicalResetIndex):
+            return True
+        if isinstance(node, PhysicalCachedSubplan):
+            stack.append(node.inner)
+        stack.extend(node.children())
+    return False
 
 
 def _mark_chain_prefilters(plan: PhysicalPlan) -> None:

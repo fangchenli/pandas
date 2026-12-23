@@ -1200,7 +1200,12 @@ class TestSpillSortOrder:
             )
         config = SpillConfig(enabled=True, spill_dir=tmp_path)
         with SpillManager(config) as manager:
-            sorter = ExternalSorter(manager, run_size_mb=0.001, descending=descending)
+            sorter = ExternalSorter(
+                manager,
+                run_size_mb=0.001,
+                descending=descending,
+                order=multikey_sort_indices,
+            )
             for batch in batches:
                 sorter.add_batch(batch, sort_keys=["key", "f"])
             assert len(manager.get_sorted_runs(sorter.name)) > 1

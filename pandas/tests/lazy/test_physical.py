@@ -14,7 +14,10 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
+from pandas.lazy import (
+    col,
+    lit,
+)
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalDistinct,
@@ -2299,3 +2302,45 @@ class TestDependentGroupKeys:
         plan = df.lazy().group_by("a", "b").agg(col("v").sum().alias("s"))
         logical = plan._get_optimized_plan()
         assert dependent_group_keys(logical.children()[0], ["a", "b"]) is None
+
+
+class TestSourceIndexRead:
+    """A frame scan builds the frame's index only when something reads it:
+    the result keeps it, or a reset_index makes it a column."""
+
+    def test_scan_leaves_unread_index_out(self):
+        from pandas.lazy.backends.types import INDEX_COL_NAME
+        from pandas.lazy.physical.base import ExecutionContext
+        from pandas.lazy.physical.scans import PhysicalScan
+        from pandas.lazy.types import Schema
+
+        df = pd.DataFrame({"a": [1, 2, 3]}, index=[10, 20, 30])
+        scan = PhysicalScan(df=df, schema=Schema.from_dataframe(df))
+        assert INDEX_COL_NAME in scan.execute(ExecutionContext())
+        unread = scan.execute(ExecutionContext(source_index_read=False))
+        assert set(unread) == {"a"}
+        # with no data column the index carries the row count
+        empty = PhysicalScan(df=df, schema=Schema.from_dataframe(df), columns=())
+        assert INDEX_COL_NAME in empty.execute(
+            ExecutionContext(source_index_read=False)
+        )
+
+    @pytest.mark.parametrize(
+        "index",
+        [
+            pd.Index([10, 20, 30, 40]),
+            pd.MultiIndex.from_arrays([[1, 1, 2, 2], list("abab")], names=["x", "y"]),
+        ],
+    )
+    def test_results_keep_reading_the_index(self, index):
+        df = pd.DataFrame({"a": [1, 2, 3, 4], "b": [4.0, 3.0, 2.0, 1.0]}, index=index)
+        lf = df.lazy().filter(col("a") > 1)
+        kept = lf.collect(preserve_index=True)
+        tm.assert_frame_equal(kept, df[df["a"] > 1])
+        plain = lf.collect()
+        tm.assert_frame_equal(plain, df[df["a"] > 1].reset_index(drop=True))
+        reset = lf.reset_index().collect()
+        tm.assert_frame_equal(reset, df[df["a"] > 1].reset_index(), check_dtype=False)
+        # a count of no column still counts the rows
+        assert lf.select(col("a").count().alias("n")).collect().iloc[0, 0] == 3
+        assert df.lazy().select(lit(1).alias("one")).collect().shape == (4, 1)

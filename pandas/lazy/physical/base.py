@@ -279,6 +279,12 @@ class ExecutionContext:
     # Whether user explicitly set an index via set_index()
     # When True, index is always reconstructed regardless of preserve_index
     user_set_index: bool = False
+    # Whether anything reads a source frame's own index: the result keeps
+    # it (preserve_index) or a reset_index turns it into a column. When not,
+    # a frame scan leaves it out (a RangeIndex would be built as an int64
+    # array of every row: 46 MB for TPC-H's lineitem at SF-1). Set by
+    # ``execute_physical_plan``; True (keep it) elsewhere.
+    source_index_read: bool = True
 
     # Relaxed output ordering (collect(order="relaxed")). When True, the
     # final result's row order is unspecified, which lets the decision
@@ -332,6 +338,7 @@ class ExecutionContext:
         return ExecutionContext(
             strict=self.strict,
             preserve_index=self.preserve_index,
+            source_index_read=self.source_index_read,
             order_relaxed=self.order_relaxed,
             n_workers=self.n_workers,
             parallel_threshold=self.parallel_threshold,

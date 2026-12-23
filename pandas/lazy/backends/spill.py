@@ -89,7 +89,10 @@ from pandas.lazy.backends.convert import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas.lazy.backends.types import ArrayDict, ArrayLike
 
@@ -1088,12 +1091,16 @@ class ExternalSorter:
         run_size_mb: float = 256,
         name: str = "external_sort",
         descending: tuple[bool, ...] | None = None,
+        order: Callable[[list[ArrayLike], tuple[bool, ...]], ArrayLike] | None = None,
     ) -> None:
         self.spill_manager = spill_manager
         self.run_size_bytes = run_size_mb * 1024 * 1024
         self.name = name
         # each key's direction (all ascending when None)
         self.descending = descending
+        # the stable sort permutation of the key arrays in those directions
+        # (the physical sort's); without it only ascending NumPy keys sort
+        self.order = order
 
         self._current_batch: dict[str, Any] = {}
         self._current_size: int = 0
@@ -1156,12 +1163,18 @@ class ExternalSorter:
         order and runs merge to the order an in-memory sort gives."""
         from pandas.lazy.backends import dispatch_kernel
         from pandas.lazy.backends.convert import get_array_backend
-        from pandas.lazy.physical.sort_limit import multikey_sort_indices
 
         descending = self.descending or (False,) * len(sort_keys)
         if len(descending) != len(sort_keys):
             raise ValueError("one direction a sort key")
-        indices = multikey_sort_indices([arrays[k] for k in sort_keys], descending)
+        keys = [arrays[k] for k in sort_keys]
+        if self.order is not None:
+            indices = self.order(keys, descending)
+        elif any(descending) or not all(isinstance(k, np.ndarray) for k in keys):
+            raise ValueError("sorting these keys needs an order function")
+        else:
+            # (stable; np.lexsort sorts by its last key first)
+            indices = np.lexsort(keys[::-1])
         return {
             k: dispatch_kernel("take", get_array_backend(v), v, indices)
             for k, v in arrays.items()

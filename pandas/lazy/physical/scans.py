@@ -282,12 +282,18 @@ class PhysicalScan(PhysicalPlan):
         if isinstance(self.df.index, pd.MultiIndex):
             context.index_is_multi = True
             context.index_names = list(self.df.index.names)
+            if arrays and not context.source_index_read:
+                return arrays
             for i in range(self.df.index.nlevels):
                 col_name = index_col_name(i)
                 arrays[col_name] = extract_array(self.df.index._get_level_values(i))
         else:
             context.index_is_multi = False
             context.index_names = [self.df.index.name]  # type: ignore[list-item]
+            if arrays and not context.source_index_read:
+                # nothing reads the index (and a data column carries the
+                # row count): it is not built
+                return arrays
             arrays[index_col_name()] = extract_array(self.df.index)
 
         return arrays
