@@ -37,6 +37,7 @@ from pandas.core.dtypes.missing import isna
 
 from pandas.core.arrays._arrow_string_mixins import ArrowStringArrayMixin
 from pandas.core.arrays.arrow import ArrowExtensionArray
+from pandas.core.arrays.arrow._kernels import count_regex
 from pandas.core.arrays.boolean import BooleanDtype
 from pandas.core.arrays.floating import Float64Dtype
 from pandas.core.arrays.integer import Int64Dtype
@@ -600,7 +601,7 @@ class ArrowStringArray(ObjectStringArrayMixin, ArrowExtensionArray, BaseStringAr
             return super()._str_count(pat, flags)
 
         pat, case, _ = self._preprocess_re_pattern(pat, True, 0)
-        result = pc.count_substring_regex(self._pa_array, pat, ignore_case=not case)
+        result = count_regex(self._pa_array, pat, ignore_case=not case)
         return self._convert_int_result(result)
 
     def _str_partition(self, sep: str, expand: bool):

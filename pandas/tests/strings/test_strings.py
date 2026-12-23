@@ -178,6 +178,26 @@ def test_count_unicode_regex_classes(any_string_dtype, pat, expected_data):
     tm.assert_series_equal(result, expected)
 
 
+@pytest.mark.parametrize(
+    "pat, expected_data",
+    [
+        ("aa", [1, 2, 0, 0, np.nan]),
+        ("é b", [0, 0, 1, 0, np.nan]),
+        ("-", [0, 0, 1, 0, np.nan]),
+        ("a|b", [3, 4, 2, 0, np.nan]),
+        (".", [3, 4, 6, 0, np.nan]),
+    ],
+)
+def test_count_plain_and_special_patterns(any_string_dtype, pat, expected_data):
+    expected_dtype = (
+        "float64" if is_object_or_nan_string_dtype(any_string_dtype) else "Int64"
+    )
+    ser = pd.Series(["aaa", "aaaa", "aé b-c", "", None], dtype=any_string_dtype)
+    result = ser.str.count(pat)
+    expected = pd.Series(expected_data, dtype=expected_dtype)
+    tm.assert_series_equal(result, expected)
+
+
 def test_repeat(any_string_dtype):
     ser = pd.Series(["a", "b", np.nan, "c", np.nan, "d"], dtype=any_string_dtype)
 

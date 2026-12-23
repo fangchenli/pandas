@@ -103,6 +103,7 @@ from pandas.core.arrays._utils import (
     to_numpy_dtype_inference,
     warn_unitless_to_numpy_dtype,
 )
+from pandas.core.arrays.arrow._kernels import count_regex
 from pandas.core.arrays.arrow.util import _arrow_dtype_mapping
 from pandas.core.arrays.base import (
     ExtensionArray,
@@ -4471,7 +4472,7 @@ class ArrowExtensionArray(
             )
             return self._convert_int_result(self._apply_re_fallback(func, pa_type))
 
-        result = pc.count_substring_regex(self._pa_array, pat, ignore_case=not case)
+        result = count_regex(self._pa_array, pat, ignore_case=not case)
         return self._convert_int_result(result)
 
     def _str_replace(
