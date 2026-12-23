@@ -149,6 +149,18 @@ class LazyDtype:
 
             cat_dtype = dtype.categories.dtype
             ordered = bool(dtype.ordered)
+            if not _categories_in_arrow(dtype):
+                # categories Arrow has no type for (the intervals of
+                # ``pd.cut``, periods, text mixed with numbers): kept as a
+                # pandas Categorical, see ``categories_outside_arrow``
+                return cls(
+                    "object",
+                    np.dtype("object"),
+                    None,
+                    True,
+                    pandas_dtype=dtype,
+                    categorical=dtype,
+                )
             if cat_dtype == np.dtype("object") or str(cat_dtype) in ("str", "string"):
                 return cls(
                     "string",
@@ -232,6 +244,14 @@ class LazyDtype:
             return cls("datetime", None, arrow_type, True, "arrow")
         else:
             return cls("object", np.dtype("object"), arrow_type, True, "arrow")
+
+    @property
+    def categories_outside_arrow(self) -> bool:
+        """A categorical whose categories have no Arrow type (intervals,
+        periods, text mixed with numbers). The physical engine stores
+        categoricals as Arrow dictionaries, so a plan that reads one runs
+        in the reference evaluator."""
+        return self.categorical is not None and self.arrow_type is None
 
     def to_pandas_dtype(self) -> DtypeObj:
         """The eager pandas dtype this stands for, as far as the model can tell.
@@ -357,6 +377,27 @@ class LazyDtype:
         if self.na_semantics != self._default_na_semantics():
             parts.append(f"na={self.na_semantics}")
         return f"LazyDtype({', '.join(parts)})"
+
+
+def _categories_in_arrow(dtype: CategoricalDtype) -> bool:
+    """Whether Arrow can hold the categories of ``dtype`` as a dictionary:
+    text, or NumPy values of one kind."""
+    import pyarrow as pa
+
+    from pandas.api.types import infer_dtype
+
+    cat_dtype = dtype.categories.dtype
+    if str(cat_dtype) in ("str", "string"):
+        return True
+    if cat_dtype == np.dtype("object"):
+        return infer_dtype(dtype.categories, skipna=True) in ("string", "empty")
+    if not isinstance(cat_dtype, np.dtype):
+        return False
+    try:
+        pa.from_numpy_dtype(cat_dtype)
+    except (TypeError, ValueError, NotImplementedError):
+        return False
+    return True
 
 
 def _cheap_has_nulls(ser: Any) -> bool:

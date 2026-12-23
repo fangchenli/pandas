@@ -634,3 +634,24 @@ class TestKernelInputChecks:
             runs_nunique_keep_i8(
                 keys, keys, rows, 0, 3, 3, 1, np.empty(3, dtype=np.int64), None
             )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        np.array([], dtype=np.int64),
+        np.array([3], dtype=np.int32),
+        np.random.default_rng(0).integers(-50, 50, 1000),
+        np.random.default_rng(1).integers(0, 2, 100).astype(bool),
+        np.random.default_rng(2).integers(0, 9, 100).astype(np.uint8),
+        np.array([1.0, np.nan, 1.0, np.nan]),
+    ],
+)
+def test_sorted_distinct_is_unique(values):
+    from pandas.lazy.backends.numpy.distinct import (
+        distinct_count,
+        sorted_distinct,
+    )
+
+    tm.assert_numpy_array_equal(sorted_distinct(values), np.unique(values))
+    assert distinct_count(values) == len(np.unique(values))

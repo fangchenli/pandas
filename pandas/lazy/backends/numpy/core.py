@@ -29,6 +29,7 @@ from pandas.lazy.backends._bottleneck import (
     bn,
     use_bottleneck,
 )
+from pandas.lazy.backends.numpy.distinct import distinct_count, sorted_distinct
 from pandas.lazy.threads import (
     LazyPool,
     elementwise_pool,
@@ -629,7 +630,7 @@ def numpy_n_unique(arr: np.ndarray) -> int:
         from pandas import unique
 
         return len(unique(arr))
-    return len(np.unique(arr))
+    return distinct_count(arr)
 
 
 @register_kernel("median", "numpy")
@@ -1215,7 +1216,7 @@ def numpy_unique(arr: np.ndarray) -> np.ndarray:
     np.ndarray
         Unique values (sorted).
     """
-    return np.unique(arr)
+    return sorted_distinct(arr)
 
 
 @register_kernel("unique_indices", "numpy")

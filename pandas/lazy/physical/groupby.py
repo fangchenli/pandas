@@ -32,6 +32,7 @@ from pandas.lazy.backends.grouped import (
     quantile_arguments,
 )
 from pandas.lazy.backends.numpy.core import sliced_reduce
+from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     AggSpec,
@@ -1192,7 +1193,7 @@ class PhysicalHashAggregate(PhysicalPlan):
             return single()
         step = max(1, n // 8192)
         samp = _combine_partition_keys([a[::step] for a in key_arrays])
-        if len(np.unique(samp)) / len(samp) < gates.PARALLEL_GROUPBY_MIN_RATIO:
+        if distinct_count(samp) / len(samp) < gates.PARALLEL_GROUPBY_MIN_RATIO:
             return single()
 
         try:

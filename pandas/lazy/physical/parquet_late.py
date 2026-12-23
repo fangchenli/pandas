@@ -28,6 +28,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.numpy.distinct import sorted_distinct
 from pandas.lazy.backends.types import INDEX_COL_NAME
 from pandas.lazy.physical.late import (
     LateColumn,
@@ -110,7 +111,7 @@ class ParquetRows:
         allowed), converted as the scan converts."""
         wanted, inverse = np.unique(rows, return_inverse=True)
         group_of = np.searchsorted(self.starts, wanted, side="right") - 1
-        used = np.unique(group_of)
+        used = sorted_distinct(group_of)
         # the read groups' rows in order, and where each wanted row lands
         sizes = self.starts[used + 1] - self.starts[used]
         offset = np.zeros(len(used), dtype=np.int64)

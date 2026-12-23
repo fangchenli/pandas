@@ -12,6 +12,7 @@ import pyarrow.compute as pc
 from pandas.lazy.backends.convert import (
     selection_to_numpy,
 )
+from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.naming import (
     fresh_name,
 )
@@ -214,7 +215,7 @@ def _direct_address_grouped_arrays(
     if span > _SMALL_SPACE:
         step = max(1, n // 8192)
         samp = keys[::step]
-        if len(np.unique(samp)) / len(samp) < gates.PARALLEL_GROUPBY_MIN_RATIO:
+        if distinct_count(samp) / len(samp) < gates.PARALLEL_GROUPBY_MIN_RATIO:
             return None
 
     fvals: dict[str, np.ndarray] = {}

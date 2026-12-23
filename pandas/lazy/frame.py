@@ -52,6 +52,7 @@ from pandas.lazy.backends.convert import (
     active_ledgers,
     arrays_to_dataframe,
     conversion_ledger,
+    record_fallback,
     fallback_warnings,
 )
 from pandas.lazy.backends.rolling_time import (
@@ -1666,6 +1667,13 @@ class LazyDataFrame:
         # ``scan(...).collect()`` works instead of raising NotImplementedError.
         if not use_physical_planner and _plan_has_file_source(self._plan):
             use_physical_planner = True
+        elif use_physical_planner and _plan_reads_pandas_categories(self._plan):
+            # the physical engine stores categoricals as Arrow dictionaries
+            with _strict_scope(strict):
+                record_fallback(
+                    "collect", "categories Arrow cannot hold", kind="coercion"
+                )
+            use_physical_planner = False
 
         if workers is not None:
             result = self._collect_on(
@@ -2302,6 +2310,17 @@ def _plan_has_file_source(plan: LogicalPlan) -> bool:
     if isinstance(plan, (ParquetSource, CSVSource)):
         return True
     return any(_plan_has_file_source(child) for child in plan.children())
+
+
+def _plan_reads_pandas_categories(plan: LogicalPlan) -> bool:
+    """True if a frame source of the plan has a categorical whose categories
+    Arrow cannot hold (see ``LazyDtype.categories_outside_arrow``)."""
+    if isinstance(plan, DataFrameSource):
+        return any(
+            dtype.categories_outside_arrow
+            for dtype in plan.resolve_schema().fields.values()
+        )
+    return any(_plan_reads_pandas_categories(child) for child in plan.children())
 
 
 def _is_trivial_agg(ir: IRNode) -> bool:

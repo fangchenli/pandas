@@ -17,6 +17,7 @@ from pandas.lazy.backends.convert import (
     in_one_piece,
     selection_to_numpy,
 )
+from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.numpy.grouped_window import (
     register_key_coding as _register_window_key_coding,
 )
@@ -364,7 +365,7 @@ def _string_hash_grouped_table(
     if not s_str:
         return None
     sacc, _ = _combined_key_hash(s_int, s_str, len(idx), parallel=False)
-    if len(np.unique(sacc)) / len(sacc) < gates.PARALLEL_GROUPBY_MIN_RATIO:
+    if distinct_count(sacc) / len(sacc) < gates.PARALLEL_GROUPBY_MIN_RATIO:
         return None
 
     # Gate passed: classify the full columns once and factorize.

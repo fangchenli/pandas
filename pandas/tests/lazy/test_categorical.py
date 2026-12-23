@@ -9,6 +9,7 @@ import pandas as pd
 import pandas._testing as tm
 import pandas.lazy as pl
 from pandas.lazy import col
+from pandas.lazy.backends.convert import LazyFallbackWarning
 
 pytest.importorskip("pyarrow")
 
@@ -22,7 +23,7 @@ MODES = {
     "physical": {"use_physical_planner": True},
     "physical unoptimized": {"use_physical_planner": True, "optimize": False},
 }
-COLUMNS = ["text", "ordered", "number"]
+COLUMNS = ["text", "ordered", "number", "bins", "mixed"]
 
 
 def _frame(missing):
@@ -38,6 +39,13 @@ def _frame(missing):
                 rng.choice(list("abc"), rows), categories=list("cba"), ordered=True
             ),
             "number": pd.Categorical(rng.integers(0, 4, rows)),
+            # categories Arrow has no type for: intervals (what ``pd.cut``
+            # gives) and text mixed with numbers
+            "bins": pd.cut(rng.normal(size=rows), 3),
+            "mixed": pd.Categorical(
+                rng.choice(np.array([1, "a", 2.5], dtype=object), rows),
+                categories=["a", 2.5, 1],
+            ),
         }
     )
     if missing:
@@ -183,3 +191,53 @@ def test_concat_of_the_same_categories():
     b = pd.DataFrame({"c": pd.Categorical(["b"], dtype=dtype)})
     got = _check(pl.concat([a.lazy(), b.lazy()]), dtype, "c")
     assert got["c"].tolist() == ["a", "b", "b"]
+
+
+def test_bins_of_cut_are_planned():
+    # the categories are intervals, which Arrow has no type for: the plan
+    # names the categorical and the reference evaluator runs it
+    values = pd.Series(np.random.default_rng(1).normal(size=200))
+    frame = pd.DataFrame({"bin": pd.cut(values, 4), "x": values})
+    query = frame.lazy().group_by("bin").agg(col("x").sum().alias("x"))
+    assert query.schema.fields["bin"].to_pandas_dtype() == frame["bin"].dtype
+    with tm.assert_produces_warning(LazyFallbackWarning, match="categories"):
+        with pd.option_context("compute.lazy.fallback_warnings", True):
+            got = query.collect()
+    expected = frame.groupby("bin", observed=True).sum().reset_index()
+    tm.assert_frame_equal(got.sort_values("bin", ignore_index=True), expected)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("column", ["text", "ordered", "number"])
+@pytest.mark.parametrize("func", ["eq", "ne"])
+def test_comparison_with_a_value_on_the_codes(missing, column, func):
+    frame = _frame(missing)
+    for value in [*frame[column].cat.categories, "absent", 99]:
+        query = frame.lazy().select(
+            getattr(col(column), f"__{func}__")(value).alias("hit")
+        )
+        expected = getattr(frame[column], f"__{func}__")(value).to_numpy()
+        for mode, kwargs in MODES.items():
+            got = query.collect(**kwargs)["hit"].to_numpy()
+            tm.assert_numpy_array_equal(got, expected, err_msg=mode)
+
+
+def test_comparison_on_the_codes_of_two_dictionaries():
+    # a concat of different categories: one dictionary a piece
+    first = pd.DataFrame({"c": pd.Categorical(["a", "b", None])})
+    second = pd.DataFrame({"c": pd.Categorical(["b", "c", "b"])})
+    query = pl.concat([first.lazy(), second.lazy()]).filter(col("c") == "b")
+    got = query.collect()
+    assert list(got["c"].astype(object)) == ["b", "b", "b"]
+
+
+def test_statistics_of_a_categorical_from_its_codes():
+    from pandas.lazy.optimize.cardinality import compute_column_stats
+
+    codes = np.random.default_rng(0).integers(-1, 40, 200_000)
+    column = pd.Series(pd.Categorical.from_codes(codes, [f"k{i}" for i in range(50)]))
+    stats = compute_column_stats(column)
+    assert stats.ndv == 40
+    assert stats.null_count == pytest.approx((codes == -1).sum(), rel=0.1)
+    small = compute_column_stats(column.head(100))
+    assert small.ndv == column.head(100).nunique()

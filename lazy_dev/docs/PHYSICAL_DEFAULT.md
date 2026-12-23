@@ -41,6 +41,10 @@ windows over groups of other value types, `str + str` of `str` columns.
 eager's `groupby(keys).transform` values and types; the physical engine
 hands them to it. Neither evaluator has `shift` / `diff` / `pct_change`
 over partitions yet, nor a `quantile` of booleans (eager has none either).
+A plan whose frame has a categorical with categories Arrow cannot hold
+(intervals from `pd.cut`, periods, text mixed with numbers) runs whole in
+the default evaluator (recorded as a `collect` hand-off): the engine stores
+categoricals as Arrow dictionaries. Since 2026-12-22.
 
 ## Before the switch
 

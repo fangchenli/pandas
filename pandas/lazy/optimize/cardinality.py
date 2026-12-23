@@ -32,6 +32,10 @@ if TYPE_CHECKING:
 
 import numpy as np
 
+from pandas.lazy.backends.numpy.distinct import (
+    distinct_count,
+    sorted_distinct,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -242,6 +246,38 @@ def estimate_selectivity(ir: IRNode, stats: StatsLookup | None = None) -> float:
     return SEL_DEFAULT
 
 
+def _sorted_quantiles(ordered: np.ndarray, count: int) -> np.ndarray:
+    """``np.quantile(values, np.linspace(0, 1, count))`` of the sorted
+    ``ordered`` (one sort; ``np.quantile`` partitions once per quantile,
+    7x slower for 65 of them)."""
+    pos = np.linspace(0.0, len(ordered) - 1, count)
+    low = np.floor(pos).astype(np.intp)
+    high = np.minimum(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (pos - low)
+
+
+def _categorical_stats(
+    codes: np.ndarray, categories: int, rows: np.ndarray | None
+) -> ColumnStats:
+    """``ColumnStats`` of a categorical from its codes: no values are built,
+    and the number of categories bounds the number of distinct values."""
+    n = len(codes)
+    sample = codes if rows is None else codes[rows]
+    seen = distinct_count(sample)
+    missing = sample == -1
+    has_missing = bool(missing.any())
+    ndv = seen - has_missing
+    if rows is not None and ndv >= (len(sample) - has_missing) * 0.95:
+        ndv = int(ndv * n / len(sample))
+    ndv = min(ndv, categories)
+    return ColumnStats(
+        row_count=n,
+        ndv=max(1, ndv),
+        null_count=int(missing.sum() / len(sample) * n),
+        approximate=rows is not None,
+    )
+
+
 def compute_column_stats(
     series: Series, sample_size: int = STATS_SAMPLE_SIZE
 ) -> ColumnStats:
@@ -265,17 +301,23 @@ def compute_column_stats(
     # the extrapolation below relies on. A fixed seed keeps planning
     # deterministic. Only the sample is materialized — a full ``to_numpy`` on a
     # 10M-row column is ~5 ms and dominated planning when sizing joins.
-    if n <= sample_size:
+    rows = None
+    if n > sample_size:
+        rows = sorted_distinct(np.random.default_rng(0).integers(0, n, sample_size))
+    dtype = getattr(series, "dtype", None)
+    if isinstance(dtype, pd.CategoricalDtype):
+        codes = series.cat.codes.to_numpy()
+        return _categorical_stats(codes, len(dtype.categories), rows)
+    if rows is None:
         sample = (
             series.to_numpy() if hasattr(series, "to_numpy") else np.asarray(series)
         )
         approximate = False
     else:
-        idx = np.unique(np.random.default_rng(0).integers(0, n, sample_size))
         if hasattr(series, "iloc"):
-            sample = series.iloc[idx].to_numpy()
+            sample = series.iloc[rows].to_numpy()
         else:
-            sample = np.asarray(series)[idx]
+            sample = np.asarray(series)[rows]
         approximate = True
     sample_n = len(sample)
 
@@ -309,7 +351,7 @@ def compute_column_stats(
             clean = sample.astype(np.float64)
             clean = clean[~np.isnan(clean)]
             if clean.size >= HIST_BUCKETS and clean.min() < clean.max():
-                histogram = np.quantile(clean, np.linspace(0.0, 1.0, HIST_BUCKETS + 1))
+                histogram = _sorted_quantiles(np.sort(clean), HIST_BUCKETS + 1)
         except (ValueError, TypeError):
             histogram = None
 
