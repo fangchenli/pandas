@@ -1714,6 +1714,11 @@ class ArrayEvaluator:
                     f"Datetime component not implemented: {component}"
                 )
         else:
+            from pandas.lazy.backends.numpy.datetime import clock_field
+
+            fast = clock_field(arr, component)
+            if fast is not None:
+                return fast
             # NumPy datetime - convert to pandas for accessor
             import pandas as pd
 

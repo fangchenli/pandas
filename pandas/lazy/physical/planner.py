@@ -54,6 +54,7 @@ from pandas.lazy.physical.fused import (
 )
 from pandas.lazy.physical.fused_translate import translate
 from pandas.lazy.physical.groupby import PhysicalHashAggregate
+from pandas.lazy.physical.groupby_coded import TopGroups
 from pandas.lazy.physical.groupby_reduce import _CODED_DISTINCT_AGGS
 from pandas.lazy.physical.groupby_sorted import _HAVING_OPS
 from pandas.lazy.physical.join import (
@@ -733,6 +734,10 @@ class PhysicalPlanner:
         """Plan a TopK."""
         planned = self._plan_recursive(node.input)
         _mark_rows_dropped_above(planned)
+        if len(node.by) == 1 and isinstance(node.by[0]._ir, FieldRef):
+            _hand_top_to_aggregate(
+                planned, node.by[0]._ir.name, node.descending[0], node.k
+            )
         return PhysicalTopK(
             input=planned,
             k=node.k,
@@ -743,8 +748,11 @@ class PhysicalPlanner:
 
     def _plan_limit(self, node: Limit) -> PhysicalLimit:
         """Plan a Limit."""
+        planned = self._plan_recursive(node.input)
+        if node.n is not None and node.n >= 0 and (node.offset or 0) >= 0:
+            _hand_top_to_aggregate(planned, None, False, (node.offset or 0) + node.n)
         return PhysicalLimit(
-            input=self._plan_recursive(node.input),
+            input=planned,
             n=node.n,
             offset=node.offset,
             schema=node.resolve_schema(),
@@ -1686,6 +1694,20 @@ def _groups_text_in_place(
         if dtype is not None and dtype.is_string():
             return True
     return False
+
+
+def _hand_top_to_aggregate(
+    plan: PhysicalPlan, by: str | None, descending: bool, k: int
+) -> None:
+    """Tell a group-by right under a top-k by one of its aggregates (or
+    under a limit: ``by`` None) which groups survive it
+    (``PhysicalHashAggregate.top_groups``). Not through a filter of the
+    groups (``having``) or onto a group key."""
+    if not isinstance(plan, PhysicalHashAggregate) or plan.having is not None:
+        return
+    if by is not None and by not in {extract_output_name(e) for e in plan.agg_exprs}:
+        return
+    plan.top_groups = TopGroups(by, descending, k)
 
 
 def _mark_rows_dropped_above(plan: PhysicalPlan) -> None:

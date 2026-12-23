@@ -627,6 +627,129 @@ def first_appearance_stepped_codes(
     return out_arr, nxt, firsts_arr[:nxt]
 
 
+cdef inline bint _before(int64_t a, int64_t b, bint largest) noexcept nogil:
+    """Does ``a`` come before ``b`` in the order kept (largest first, or
+    smallest first)?"""
+    return a > b if largest else a < b
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def top_k_threshold(const int64_t[::1] values, Py_ssize_t k, bint largest):
+    """The ``k``-th value of ``values`` in the order kept (``largest``
+    first, or smallest first), counting ties: one pass with a heap of
+    ``k`` (most values are turned away by one comparison). ``np.partition``
+    of 2M counts that are mostly ties took 53 ms; this takes ~2."""
+    cdef:
+        Py_ssize_t n = values.shape[0], i, size = 0, j, child, parent
+        int64_t v, tmp
+        int64_t *heap
+    if k < 1 or k > n:
+        raise ValueError("k outside 1 .. len(values)")
+    heap = <int64_t *>malloc(k * sizeof(int64_t))
+    if heap is NULL:
+        raise MemoryError()
+    try:
+        with nogil:
+            # heap[0]: the value the kept k would drop first
+            for i in range(n):
+                v = values[i]
+                if size < k:
+                    j = size
+                    size += 1
+                    heap[j] = v
+                    while j > 0:
+                        parent = (j - 1) >> 1
+                        if _before(heap[parent], heap[j], largest):
+                            tmp = heap[parent]
+                            heap[parent] = heap[j]
+                            heap[j] = tmp
+                            j = parent
+                        else:
+                            break
+                elif _before(v, heap[0], largest):
+                    heap[0] = v
+                    j = 0
+                    while True:
+                        child = 2 * j + 1
+                        if child >= k:
+                            break
+                        if child + 1 < k and _before(
+                            heap[child], heap[child + 1], largest
+                        ):
+                            child += 1
+                        if _before(heap[j], heap[child], largest):
+                            tmp = heap[j]
+                            heap[j] = heap[child]
+                            heap[child] = tmp
+                            j = child
+                        else:
+                            break
+            v = heap[0]
+    finally:
+        free(heap)
+    return v
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def earliest_ties(
+    const int64_t[::1] values,
+    int64_t value,
+    const int64_t[::1] firsts,
+    Py_ssize_t need,
+):
+    """Positions of the ``need`` entries equal to ``value`` with the
+    smallest ``firsts`` (distinct first rows), in no order: one pass with a
+    heap of ``need``."""
+    cdef:
+        Py_ssize_t n = values.shape[0], i, size = 0, j, child, parent
+        int64_t tmp
+        cnp.ndarray[int64_t, ndim=1] out_arr
+        int64_t[::1] out
+    if need < 0 or firsts.shape[0] != n:
+        raise ValueError("need or firsts do not fit")
+    out_arr = np.empty(need, dtype=np.int64)
+    out = out_arr
+    if need == 0:
+        return out_arr
+    with nogil:
+        # a max-heap of positions by first row: out[0] has the latest
+        for i in range(n):
+            if values[i] != value:
+                continue
+            if size < need:
+                j = size
+                size += 1
+                out[j] = i
+                while j > 0:
+                    parent = (j - 1) >> 1
+                    if firsts[out[parent]] < firsts[out[j]]:
+                        tmp = out[parent]
+                        out[parent] = out[j]
+                        out[j] = tmp
+                        j = parent
+                    else:
+                        break
+            elif firsts[i] < firsts[out[0]]:
+                out[0] = i
+                j = 0
+                while True:
+                    child = 2 * j + 1
+                    if child >= need:
+                        break
+                    if child + 1 < need and firsts[out[child]] < firsts[out[child + 1]]:
+                        child += 1
+                    if firsts[out[j]] < firsts[out[child]]:
+                        tmp = out[j]
+                        out[j] = out[child]
+                        out[child] = tmp
+                        j = child
+                    else:
+                        break
+    return out_arr[:size]
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def first_rows_in_order(const int64_t[::1] codes, int64_t[::1] out):

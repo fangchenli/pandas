@@ -128,6 +128,14 @@ def floor_ticks(
     start: int,
     stop: int,
 ) -> None: ...
+def clock_field(
+    ticks: np.ndarray,
+    step: int,
+    modulus: int,
+    out: np.ndarray,
+    start: int,
+    stop: int,
+) -> int: ...
 def stepped_slots(
     ticks: np.ndarray,
     least: int,

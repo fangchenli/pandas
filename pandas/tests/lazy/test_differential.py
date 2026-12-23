@@ -574,7 +574,29 @@ def global_aggregate(f, d):
     )
 
 
-ORDERED = {"sort_head", "window_after_filter", "rolling_and_string"}
+@query
+def group_top(f, d):
+    # the top-k hands its groups to the group-by (ties by first row)
+    return (
+        f.group_by("k", "s")
+        .agg(col("x").count().alias("n"), col("x").sum().alias("sx"))
+        .sort("n", descending=True)
+        .head(7)
+    )
+
+
+@query
+def group_limit(f, d):
+    return f.group_by("g", "s").agg(col("x").count().alias("n")).head(5)
+
+
+ORDERED = {
+    "sort_head",
+    "window_after_filter",
+    "rolling_and_string",
+    "group_top",
+    "group_limit",
+}
 
 
 @pytest.mark.parametrize("config", list(CONFIGS))

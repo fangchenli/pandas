@@ -17,6 +17,55 @@ from pandas.lazy.threads import (
 # =============================================================================
 
 
+# An hour, minute or second as (ticks // nanoseconds of it) % its modulus
+_CLOCK_FIELDS = {
+    "hour": (3_600 * 10**9, 24),
+    "minute": (60 * 10**9, 60),
+    "second": (10**9, 60),
+}
+
+
+def clock_field(arr: object, field: str) -> np.ndarray | None:
+    """The hour, minute or second of a tz-naive datetime64 array read off
+    its ticks, as pandas gives them (int32; float64 with NaN at a NaT), by
+    row slices on the pool when long; None for other input. (pandas builds
+    a date for every row: 2M minutes in 29 ms, against 2 on four threads.)"""
+    if (
+        not isinstance(arr, np.ndarray)
+        or arr.dtype.kind != "M"
+        or arr.ndim != 1
+        or field not in _CLOCK_FIELDS
+    ):
+        return None
+    tick, count = np.datetime_data(arr.dtype)
+    per_tick = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}.get(tick)
+    nanos, modulus = _CLOCK_FIELDS[field]
+    if per_tick is None or count != 1:
+        return None
+    from pandas._libs.lazy_fused_agg import clock_field as read_field
+
+    ticks = np.ascontiguousarray(arr).view(np.int64)
+    out = np.empty(len(ticks), dtype=np.int32)
+    step = nanos // per_tick
+    n = len(ticks)
+    if n >= _PARALLEL_FLOOR_MIN_ROWS and thread_count() > 1 and not on_engine_thread():
+        pool = elementwise_pool()
+        size = -(-n // pool._max_workers)
+        nat = sum(
+            pool.map(
+                lambda lo: read_field(ticks, step, modulus, out, lo, min(n, lo + size)),
+                range(0, n, size),
+            )
+        )
+    else:
+        nat = read_field(ticks, step, modulus, out, 0, n)
+    if not nat:
+        return out
+    found = out.astype(np.float64)
+    found[ticks == np.iinfo(np.int64).min] = np.nan
+    return found
+
+
 @register_kernel("dt_year", "numpy")
 def numpy_dt_year(arr: np.ndarray) -> np.ndarray:
     """
@@ -96,6 +145,9 @@ def numpy_dt_hour(arr: np.ndarray) -> np.ndarray:
     np.ndarray
         Array of hours (0-23).
     """
+    fast = clock_field(arr, "hour")
+    if fast is not None:
+        return fast
     import pandas as pd
 
     return pd.DatetimeIndex(arr).hour.to_numpy()
@@ -116,6 +168,9 @@ def numpy_dt_minute(arr: np.ndarray) -> np.ndarray:
     np.ndarray
         Array of minutes (0-59).
     """
+    fast = clock_field(arr, "minute")
+    if fast is not None:
+        return fast
     import pandas as pd
 
     return pd.DatetimeIndex(arr).minute.to_numpy()
@@ -136,6 +191,9 @@ def numpy_dt_second(arr: np.ndarray) -> np.ndarray:
     np.ndarray
         Array of seconds (0-59).
     """
+    fast = clock_field(arr, "second")
+    if fast is not None:
+        return fast
     import pandas as pd
 
     return pd.DatetimeIndex(arr).second.to_numpy()

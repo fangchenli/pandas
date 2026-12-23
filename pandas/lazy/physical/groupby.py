@@ -64,6 +64,7 @@ from pandas.lazy.physical.base import (
     empty_schema_arrays,
 )
 from pandas.lazy.physical.groupby_coded import (
+    TopGroups,
     _coded_beats_acero,
     _coded_grouped_arrays,
     _is_text,
@@ -340,6 +341,10 @@ class PhysicalHashAggregate(PhysicalPlan):
     # the planner, which then lists only the keys in ``schema``), so the
     # result has the group keys only.
     keys_only: bool = False
+    # The groups the top-k or limit right above keeps (set by the planner):
+    # the coded path returns only those, in that order, and need not number
+    # the groups by first appearance. The top-k or limit still runs above.
+    top_groups: TopGroups | None = None
 
     def _relevant_columns(
         self, group_cols: list[str], agg_specs: list[AggSpec]
@@ -894,7 +899,9 @@ class PhysicalHashAggregate(PhysicalPlan):
             da = _direct_address_grouped_arrays(input_arrays, group_cols, agg_specs)
             if da is not None:
                 return self._place_group_keys(da, group_cols, context)
-        coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
+        coded = _coded_grouped_arrays(
+            input_arrays, group_cols, agg_specs, top=self.top_groups
+        )
         if coded is not None:
             return self._coded_result(input_arrays, group_cols, coded, context)
         # NumPy or mixed storage: pandas' Cython groupby over a zero-copy
@@ -931,7 +938,11 @@ class PhysicalHashAggregate(PhysicalPlan):
         ):
             return None
         coded = _coded_grouped_arrays(
-            input_arrays, group_cols, agg_specs, selection=selection
+            input_arrays,
+            group_cols,
+            agg_specs,
+            selection=selection,
+            top=self.top_groups,
         )
         if coded is None:
             return None
@@ -947,7 +958,9 @@ class PhysicalHashAggregate(PhysicalPlan):
         """Grouped aggregation of Arrow columns: on group codes when that
         beats acero, else acero (Table.group_by), else pandas."""
         if _coded_beats_acero(input_arrays, group_cols, agg_specs):
-            coded = _coded_grouped_arrays(input_arrays, group_cols, agg_specs)
+            coded = _coded_grouped_arrays(
+                input_arrays, group_cols, agg_specs, top=self.top_groups
+            )
             if coded is not None:
                 return self._coded_result(input_arrays, group_cols, coded, context)
         if self._can_use_arrow_groupby(agg_specs):

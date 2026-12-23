@@ -1011,11 +1011,13 @@ def _chunks_of(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
 
 
 def _hashed_key_tuple_codes(
-    keys: list[ArrayLike], n: int
+    keys: list[ArrayLike], n: int, ordered: bool = True
 ) -> tuple[np.ndarray, int] | None:
     """First-appearance group ids of several keys from ONE parallel hash
     factorize of the key tuple, in place of coding each key and combining
-    the codes (one hash table a key, then one more for the tuple).
+    the codes (one hash table a key, then one more for the tuple). Not
+    ``ordered``: the ids as the hash buckets number them, their groups'
+    first rows remembered (``known_first_rows``).
 
     Taken when a key is wide (an int range too large to address directly, or
     text longer than a byte), where the per-key codes each cost a hash table.
@@ -1055,6 +1057,11 @@ def _hashed_key_tuple_codes(
     if not wide:
         return None
     codes, reps = _factorize_from_classified(int_like, strings, n)
+    if not ordered:
+        # (a bucket's rows are in row order: its first row of a group is
+        # the group's first row)
+        _remember_groups(codes, reps, None)
+        return codes, len(reps)
     return _first_appearance_remap(codes, len(reps))
 
 
@@ -1220,7 +1227,7 @@ def _first_appearance_key_codes(
         if arr.dtype.kind in "iu" and arr.dtype != np.dtype("uint64"):
             wide = np.ascontiguousarray(arr, dtype=np.int64)
             if _parallel_factorize_fits(wide):
-                return _parallel_factorize(wide)
+                return _parallel_factorize(wide, ordered)
         import pandas as pd
 
         codes, uniques = pd.factorize(arr, sort=False)  # NaN/None/NaT -> -1

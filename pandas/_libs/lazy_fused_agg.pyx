@@ -1160,6 +1160,62 @@ def floor_ticks(
 @cython.boundscheck(False)
 @cython.wraparound(False)
 @cython.cdivision(True)
+def clock_field(
+    const cnp.int64_t[::1] ticks,
+    cnp.int64_t step,
+    cnp.int64_t modulus,
+    cnp.int32_t[::1] out,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+):
+    """``out[i] = ticks[i] // step % modulus`` (floor division and floor
+    remainder, as pandas reads an hour, minute or second off the ticks) for
+    ``start <= i < stop``; a NaT (``INT64_MIN``) writes 0. Both quotients
+    are estimated in float64 and corrected to the exact floor (an int64
+    division a row costs several times more). Returns the NaTs seen."""
+    cdef:
+        Py_ssize_t i, nat = 0
+        cnp.int64_t t, q, r, m
+        double inv_step, inv_mod
+    if (
+        step < 1
+        or modulus < 1
+        or modulus > 2147483647
+        or start < 0
+        or stop > ticks.shape[0]
+        or stop > out.shape[0]
+    ):
+        raise ValueError("step, modulus or rows do not fit")
+    inv_step = 1.0 / <double>step
+    inv_mod = 1.0 / <double>modulus
+    with nogil:
+        for i in range(start, stop):
+            t = ticks[i]
+            if t == INT64_MIN:
+                out[i] = 0
+                nat += 1
+                continue
+            q = t if step == 1 else <cnp.int64_t>(<double>t * inv_step)
+            r = t - q * step
+            while r < 0:
+                q -= 1
+                r += step
+            while r >= step:
+                q += 1
+                r -= step
+            # q fits a double well enough for an estimate; fixed up below
+            m = q - <cnp.int64_t>(<double>q * inv_mod) * modulus
+            while m < 0:
+                m += modulus
+            while m >= modulus:
+                m -= modulus
+            out[i] = <cnp.int32_t>m
+    return nat
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
 def stepped_slots(
     const cnp.int64_t[::1] ticks,
     cnp.int64_t least,

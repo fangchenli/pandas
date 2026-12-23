@@ -311,8 +311,8 @@ class TestCodedGroupBy:
         served = []
         original = gb._coded_grouped_arrays
 
-        def spy(*args):
-            out = original(*args)
+        def spy(*args, **kwargs):
+            out = original(*args, **kwargs)
             served.append(out is not None)
             return out
 

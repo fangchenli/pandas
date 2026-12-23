@@ -67,6 +67,7 @@ from pandas.lazy.physical.groupby_reduce import (
     grouped_codes,
     grouped_quantiles,
 )
+from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.groupby_sorted import (
     _sorted_key_aggs,
 )
@@ -457,6 +458,58 @@ def _value_columns(
     return cols
 
 
+class TopGroups(NamedTuple):
+    """The groups a top-k or limit right above a group-by keeps
+    (``PhysicalHashAggregate.top_groups``): the ``k`` first by the aggregate
+    output ``by`` (``descending`` or not), ties by first appearance; or with
+    ``by`` None the ``k`` groups that appear first."""
+
+    by: str | None
+    descending: bool
+    k: int
+
+
+def _top_group_rows(values: ArrayDict, reps: np.ndarray, top: TopGroups) -> np.ndarray:
+    """Positions of the groups ``top`` keeps, in its order: by the
+    aggregate's values, ties by first row (the order a stable sort gives
+    groups numbered by first appearance), in O(groups). Every group in
+    first-row order when the values are not plain NumPy numbers."""
+    n_groups = len(reps)
+    k = min(top.k, n_groups)
+    v = None if top.by is None else values.get(top.by)
+    if top.by is not None and not (
+        isinstance(v, np.ndarray)
+        and (v.dtype.kind == "i" or (v.dtype.kind == "u" and v.dtype.itemsize < 8))
+    ):
+        return np.argsort(reps, kind="stable")
+    if v is None:
+        if k == n_groups:
+            return np.argsort(reps, kind="stable")
+        first = np.argpartition(reps, k - 1)[:k] if k else np.empty(0, np.intp)
+        return first[np.argsort(reps[first], kind="stable")]
+    if k == 0:
+        return np.empty(0, dtype=np.intp)
+    from pandas._libs.lazy_groupby import (
+        earliest_ties,
+        top_k_threshold,
+    )
+
+    # the k-th value in the order kept, those before it, and the ties at it
+    # with the earliest first rows (a partition of mostly tied counts is
+    # slow: 53 ms for 2M)
+    v = np.ascontiguousarray(v, dtype=np.int64)
+    kth = top_k_threshold(v, k, top.descending)
+    before = np.flatnonzero(v > kth if top.descending else v < kth)
+    tied = earliest_ties(
+        v, kth, np.ascontiguousarray(reps, dtype=np.int64), k - len(before)
+    )
+    chosen = np.concatenate([before, tied])
+    # (ranks of the values: a negated int64 may overflow)
+    ranks = np.unique(v[chosen], return_inverse=True)[1]
+    order = np.lexsort((reps[chosen], -ranks if top.descending else ranks))
+    return chosen[order]
+
+
 class _GroupIds(NamedTuple):
     """The group ids of a coded group-by (``_coded_group_ids``)."""
 
@@ -473,11 +526,14 @@ def _coded_group_ids(
     group_cols: list[str],
     n: int,
     selection: np.ndarray | None,
+    ordered: bool = True,
 ) -> _GroupIds | None:
     """The group of every row (-1 where dropped), the number of groups and
     each group's first row when already known, ids in order of first
     appearance over the selected rows. None when the keys cannot be coded,
-    or no group is left."""
+    or no group is left. Not ``ordered`` (no selection): ids in any order
+    when their groups' first rows are known (``known_first_rows``)."""
+    ordered = ordered or selection is not None
     in_place = None
     if selection is not None:
         in_place = _selected_text_key_codes(
@@ -495,11 +551,15 @@ def _coded_group_ids(
         late = late_text_key_codes(_raw_column(input_arrays, group_cols[0]))
         if late is not None:
             return _GroupIds(*late) if late[1] else None
-    combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
+    combined = _hashed_key_tuple_codes(
+        [input_arrays[k] for k in group_cols], n, ordered
+    )
     if combined is None:
         code_list, n_list = [], []
         for k in group_cols:
-            res = _first_appearance_key_codes(input_arrays[k], len(group_cols) == 1)
+            res = _first_appearance_key_codes(
+                input_arrays[k], len(group_cols) == 1 and ordered
+            )
             if res is None:
                 return None
             code_list.append(res[0])
@@ -508,6 +568,12 @@ def _coded_group_ids(
         if combined is None:
             return None
     gid, n_groups = combined
+    if not ordered:
+        known = known_first_rows(gid)
+        if known is None or len(known) != n_groups:
+            # (a coding that does not number by first appearance itself:
+            # its ids may leave gaps)
+            gid, n_groups = _first_appearance_remap(gid, n_groups)
     known_reps: np.ndarray | None = None
     if selection is not None:
         masked = np.where(selection, gid, -1)
@@ -558,6 +624,7 @@ def _coded_grouped_arrays(
     agg_specs: list[AggSpec],
     selection: np.ndarray | None = None,
     quantiles: Mapping[str, tuple[float, str]] | None = None,
+    top: TopGroups | None = None,
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """Grouped sum/count/mean/min/max/nunique for NumPy value columns on
     first-appearance group codes (eager ``groupby(keys, sort=False)``
@@ -567,7 +634,11 @@ def _coded_grouped_arrays(
     path.
 
     ``selection`` is a boolean row mask from a deferred filter: unselected rows
-    are dropped like null keys, without gathering the selected rows."""
+    are dropped like null keys, without gathering the selected rows.
+
+    With ``top`` only the groups it keeps come back, in its order; the
+    groups need no numbering by first appearance then (their first rows
+    break the ties)."""
     funcs = {f for _, _, f in agg_specs}
     if not agg_specs or not funcs <= _CODED_AGGS:
         return None
@@ -585,7 +656,9 @@ def _coded_grouped_arrays(
     n = cols.rows()
     if n == 0:
         return None
-    coded = _coded_group_ids(input_arrays, group_cols, n, selection)
+    coded = _coded_group_ids(
+        input_arrays, group_cols, n, selection, ordered=top is None
+    )
     if coded is None:
         return None
     gid, n_groups, known_reps, kept = coded
@@ -625,7 +698,12 @@ def _coded_grouped_arrays(
         return None
     if kept is not None:
         reps = kept[reps]  # (rows of the input)
-    return _coded_outputs(cols, agg_specs, results), reps
+    out = _coded_outputs(cols, agg_specs, results)
+    if top is not None:
+        rows = _top_group_rows(out, reps, top)
+        out = take_all_columns(out, rows, late=False)
+        reps = reps[rows]
+    return out, reps
 
 
 def _kept_values(cols: _ValueColumns, kept: np.ndarray) -> _ValueColumns | None:

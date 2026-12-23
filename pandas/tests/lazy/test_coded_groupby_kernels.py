@@ -563,3 +563,72 @@ def test_text_distinct_count_from_row_hashes(monkeypatch):
     # a missing value is left to the other paths
     with_null = pa.array(["a", None] * 10, type=pa.large_string())
     assert G_keys.hashed_text_distinct_count(with_null) is None
+
+
+@pytest.mark.parametrize("largest", [True, False])
+def test_top_k_threshold(largest):
+    rng = np.random.default_rng(11)
+    for _ in range(200):
+        values = rng.integers(-4, 5, int(rng.integers(1, 80))).astype(np.int64)
+        k = int(rng.integers(1, len(values) + 1))
+        ordered = np.sort(values)[::-1] if largest else np.sort(values)
+        assert lg.top_k_threshold(values, k, largest) == ordered[k - 1]
+    with pytest.raises(ValueError, match="k outside"):
+        lg.top_k_threshold(np.arange(3, dtype=np.int64), 4, True)
+
+
+def test_earliest_ties():
+    rng = np.random.default_rng(12)
+    for _ in range(200):
+        n = int(rng.integers(1, 80))
+        values = rng.integers(0, 3, n).astype(np.int64)
+        firsts = rng.permutation(1000)[:n].astype(np.int64)
+        need = int(rng.integers(0, n + 1))
+        got = lg.earliest_ties(values, 1, firsts, need)
+        tied = np.flatnonzero(values == 1)
+        expected = tied[np.argsort(firsts[tied])][:need]
+        assert sorted(got.tolist()) == sorted(expected.tolist())
+
+
+@pytest.mark.parametrize("wide", [True, False])
+def test_top_groups_of_unnumbered_groups(monkeypatch, wide):
+    # a top-k or limit right above the group-by: groups as the hash buckets
+    # number them, ties broken by first row, as the reference evaluator
+    monkeypatch.setattr(G_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 0)
+    monkeypatch.setattr(G_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
+    rng = np.random.default_rng(13)
+    n = 4_000
+    keys = rng.integers(0, 600, n)
+    frame = pd.DataFrame(
+        {
+            # a wide int range: hashed, not addressed directly
+            "a": keys * (10**12 if wide else 1),
+            "b": pd.array([f"text {v % 7}" * 3 for v in keys], dtype="str"),
+            "x": rng.integers(0, 9, n),
+        }
+    )
+    unnumbered = []
+    real = G_coded._top_group_rows
+    monkeypatch.setattr(
+        G_coded,
+        "_top_group_rows",
+        lambda *a: unnumbered.append(1) or real(*a),
+    )
+    lf = frame.lazy()
+    queries = {
+        "desc": lambda g: g.sort("n", descending=True).head(25),
+        "asc": lambda g: g.sort("n").head(25),
+        "limit": lambda g: g.head(30),
+        "all": lambda g: g.sort("n", descending=True).head(10_000),
+    }
+    for by in (["a"], ["a", "b"]):
+        grouped = lf.group_by(*by).agg(
+            col("x").count().alias("n"), col("x").sum().alias("s")
+        )
+        for name, shape in queries.items():
+            query = shape(grouped)
+            with pd.option_context("compute.lazy.threads", 4):
+                got = query.collect()
+            expected = query.collect(use_physical_planner=False)
+            tm.assert_frame_equal(got, expected, check_dtype=False, obj=name)
+    assert unnumbered

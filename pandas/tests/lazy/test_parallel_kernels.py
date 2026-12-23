@@ -866,3 +866,26 @@ def test_rank_kernels_refuse_bounds_that_do_not_fit(bounds):
         lg.remap_rows_i8(
             rows, 0, 3, np.zeros(3, dtype=np.int64), np.zeros(3, dtype=np.int64), bounds
         )
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("field", ["hour", "minute", "second"])
+def test_clock_fields_off_the_ticks(unit, field, monkeypatch):
+    # floor division and floor remainder, as pandas reads them; NaT gives a
+    # float64 column with NaN, as in pandas; by row slices when long
+    from pandas.lazy.backends.numpy import datetime as ndt
+
+    monkeypatch.setattr(ndt, "_PARALLEL_FLOOR_MIN_ROWS", 0)
+    rng = np.random.default_rng(14)
+    info = np.iinfo(np.int64)
+    ticks = np.concatenate(
+        [rng.integers(-(10**17), 10**17, 5_000), [info.max, info.min + 1, -1, 0, 1]]
+    )
+    for with_nat in (False, True):
+        values = np.append(ticks, info.min) if with_nat else ticks
+        times = values.view(f"M8[{unit}]")
+        expected = getattr(pd.Series(times).dt, field).to_numpy()
+        with pd.option_context("compute.lazy.threads", 4):
+            got = ndt.clock_field(times, field)
+        tm.assert_numpy_array_equal(got, expected)
+    assert ndt.clock_field(np.arange(3).view("M8[D]"), field) is None
