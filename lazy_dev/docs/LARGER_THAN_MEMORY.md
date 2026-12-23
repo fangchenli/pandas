@@ -189,6 +189,33 @@ most of the rest Arrow gathers of the text columns.
 (`release_unused`): q2 at 2 GB went from 1.26 to 0.93 GB at the same
 time.
 
+## Phase 4: TPC-H SF-50 on a 16 GB machine
+
+SF-50 from Parquet (17 GB of files, about 50 GB as frames; lineitem 300M
+rows), the default budget (60% of the free memory, about 9 GB), each
+query in a fresh process, answers checked against DuckDB's:
+
+| | lazy | Polars |
+| --- | --- | --- |
+| right answers | 22 of 22 | 22 of 22 |
+| total time | 266 s | 139 s |
+| sum of the 22 peaks | 104 GB | 58 GB |
+| largest peak | 12.5 GB (q9) | 11.8 GB (q21) |
+
+Two fixes made every query finish:
+
+- q21 was killed for lack of memory. The heap is now trimmed under the
+  default budget too, whenever the process holds more than half the
+  budget (`MemoryBudget.trim`; reading the resident size costs 7 us), not
+  only under a budget the user set. q21: 33 s, 10.9 GB.
+- A streamed chain batch is sized to 15% of the budget (was 25%): the
+  joins of each batch make several copies of it. q9 at SF-50 13.6 ->
+  12.5 GB; at SF-10 under 2 GB, 2.05 -> 1.75 GB for about 5% more time.
+
+Where lazy is far behind Polars in time is the scan-heavy queries (q6,
+q12, q14, q15, q19: 3 to 7 times): under the default budget they read
+lineitem whole, which is what they did before this work.
+
 ## Tests
 
 `pandas/tests/lazy/test_memory_budget.py` runs group-bys of a Parquet file

@@ -159,6 +159,13 @@ class MemoryBudget:
         with self._lock:
             self._used = max(self._used - nbytes, 0)
 
+    def trim(self) -> None:
+        """Give freed heap memory back to the system (``trim_heap``) when
+        the process holds much: always under a budget the user set, else
+        past half the budget (a small query does not pay for it)."""
+        if self.explicit or _resident_bytes() > self.limit // 2:
+            trim_heap()
+
     def choice(self, node: object, what: str, make: Callable[[], T]) -> T:
         """``make()``, made once a query for ``node`` (pipelines that each
         need the same choice about a plan node ask for it here)."""
@@ -223,6 +230,15 @@ def _malloc_trim() -> Callable[[int], int] | None:
         return libc.malloc_trim
     except (OSError, AttributeError):
         return None
+
+
+def _resident_bytes() -> int:
+    """The process's resident memory (0 where it cannot be read)."""
+    try:
+        with open("/proc/self/statm", "rb") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return 0
 
 
 def trim_heap() -> None:

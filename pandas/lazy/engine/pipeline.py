@@ -40,7 +40,6 @@ from dataclasses import (
 from typing import TYPE_CHECKING, Any
 
 from pandas.lazy import engine_entry
-from pandas.lazy.backends.budget import trim_heap
 from pandas.lazy.expr_props import is_row_wise
 
 # gates and entry points of ``parallel`` are read through the module, so
@@ -739,10 +738,10 @@ class PipelineExecutor:
     def _run_pipeline(self, pipeline: Pipeline, context: ExecutionContext) -> None:
         self._run_one(pipeline, context)
         budget = context.memory_budget
-        if budget is not None and budget.explicit:
+        if budget is not None:
             # what the pipeline freed goes back to the system, for the
             # pipelines after it
-            trim_heap()
+            budget.trim()
 
     def _run_one(self, pipeline: Pipeline, context: ExecutionContext) -> None:
         # Pipelines feeding a multi-input sink run in an isolated

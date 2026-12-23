@@ -25,7 +25,6 @@ from typing import (
 )
 
 from pandas.lazy import engine_entry
-from pandas.lazy.backends.budget import trim_heap
 from pandas.lazy.physical.base import (
     PhysicalMaterialize,
     Projected,
@@ -65,7 +64,7 @@ if TYPE_CHECKING:
 STREAM_SHARE = 0.25
 # The batches of a streamed base: their bytes, with the read ahead and the
 # joined rows a batch gives, stay within this share of the budget.
-_BATCH_SHARE = 0.25
+_BATCH_SHARE = 0.15
 _BATCHES_HELD = 4
 _MIN_BATCH_ROWS = 1 << 16
 _MAX_BATCH_ROWS = 1 << 23
@@ -163,7 +162,6 @@ def chain_batches(
     )
     arrays = list(base_arrays)
     budget = context.memory_budget
-    trim = budget is not None and budget.explicit
     given = False
     try:
         for part in streamed.execute_batches(context):
@@ -172,10 +170,10 @@ def chain_batches(
             arrays[slot] = part
             given = True
             yield node.execute_arrays(context, cast("list[ArrayDict]", arrays), batch)
-            if trim:
+            if budget is not None:
                 # the batch's joins freed about a batch's worth in many
                 # small arrays, which glibc would otherwise keep
-                trim_heap()
+                budget.trim()
         if not given:
             arrays[slot] = (
                 {} if streamed.schema is None else empty_schema_arrays(streamed.schema)
