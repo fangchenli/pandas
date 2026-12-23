@@ -25,6 +25,8 @@ from pandas import (
     StringDtype,
 )
 
+from pandas.lazy.capture.labels import types_of
+
 if TYPE_CHECKING:
     from pandas import DataFrame
     from pandas.lazy.types import LazyDtype
@@ -102,7 +104,7 @@ def numbered(df: DataFrame) -> DataFrame:
     """``df`` as a plan reads it."""
     changed = {
         at: in_numbers(dtype)
-        for at, dtype in enumerate(df.dtypes)
+        for at, dtype in enumerate(types_of(df))
         if needs_numbers(dtype)
     }
     return _with_types(df, changed)
@@ -112,7 +114,7 @@ def with_categories(df: DataFrame) -> DataFrame:
     """A result of a plan with the categories that its numbers stand for."""
     changed = {
         at: real_dtype(dtype)
-        for at, dtype in enumerate(df.dtypes)
+        for at, dtype in enumerate(types_of(df))
         if is_numbered(dtype)
     }
     return _with_types(df, changed)

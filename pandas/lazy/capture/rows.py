@@ -43,10 +43,14 @@ from pandas import (
     MultiIndex,
     RangeIndex,
     Series,
-    concat,
     isna,
 )
 from pandas.lazy.capture.reads import workers_of
+from pandas.lazy.capture.labels import (
+    index_of,
+    select,
+    side_by_side,
+)
 from pandas.lazy.capture.numbered import (
     can_be_numbered,
     index_with_categories,
@@ -60,7 +64,6 @@ from pandas.lazy.capture.running import (
     is_worth_keeping,
     mark,
     run,
-    select,
     share_statistics,
     slot_of,
     stored_column,
@@ -324,7 +327,7 @@ class Rows:
                 name: Series(given._get_level_values(i), index=given)
                 for i, name in enumerate(index.columns)
             }
-            data = concat([data, DataFrame(levels, index=given)], axis=1)
+            data = side_by_side([data, DataFrame(levels, index=given)])
             # labels were moved to columns, and the engine carries no index
             data = data.set_axis(RangeIndex(len(data)), axis=0)
             for level in levels.values():
@@ -647,7 +650,7 @@ class Rows:
                 out.index = self._index
         self._index = out.index
         self._count = len(out)
-        out.columns = Index(list(columns))
+        out.columns = index_of(columns)
         return with_categories(out)
 
     def _put_together(self, columns: dict[Hashable, Expr]) -> DataFrame | None:
@@ -671,7 +674,7 @@ class Rows:
             self._index = out.index
         self._count = len(out)
         out.index = self._index
-        out.columns = Index(list(columns))
+        out.columns = index_of(columns)
         return with_categories(out)
 
     def labels(self) -> Index:

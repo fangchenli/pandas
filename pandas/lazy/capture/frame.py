@@ -45,6 +45,7 @@ from pandas.lazy.capture.base import (
 )
 from pandas.lazy.capture.group_keys import Keys
 from pandas.lazy.capture.indexing import Indexer
+from pandas.lazy.capture.labels import index_of
 from pandas.lazy.capture.numbered import (
     holds_numbers,
     real_dtype,
@@ -162,7 +163,7 @@ class CaptureFrame(Proxy):
                 raise Unsupported("column labels that are not strings or integers")
             if len(labels) == 0 or not labels.is_unique:
                 raise Unsupported("no columns, or one label twice")
-            if labels.dtype != Index(list(labels)).dtype:
+            if labels.dtype != index_of(labels.tolist()).dtype:
                 # as ``unstack`` makes them of categories, or of Arrow text
                 raise Unsupported("column labels of a type of their own")
             if df.attrs:
@@ -238,9 +239,7 @@ class CaptureFrame(Proxy):
         if self._rows is None:
             assert self._eager is not None
             return self._lend("columns", self._eager.columns.view())
-        return self._lend(
-            "columns", Index(list(self._columns), name=self._columns_name)
-        )
+        return self._lend("columns", index_of(self._columns, self._columns_name))
 
     @columns.setter
     def columns(self, labels: Any) -> None:
@@ -743,7 +742,7 @@ class CaptureFrame(Proxy):
         values = [unwrap(value) for value in found]
         if all(is_scalar(value) for value in values):
             out = Series(dict(enumerate(values)))
-            out.index = Index(list(columns))
+            out.index = index_of(columns)
             return wrap(session, out, [self])
         # pandas puts them together; it asks for them column by column
         given = iter(values)
@@ -837,7 +836,7 @@ class CaptureFrame(Proxy):
                 for label, expr in columns.items()
             }
         (values,) = self._totals([name], columns)
-        index = Index([*columns], name=self._columns_name)
+        index = index_of(columns, self._columns_name)
         return CaptureSeries(
             self._session, None, eager=Series(values, index=index, dtype=stored)
         )
@@ -890,7 +889,7 @@ class CaptureFrame(Proxy):
         }
         self._session._record("run", "DataFrame.corr", "result needed")
         values = rows.collect(numbers).to_numpy(np.float64, na_value=np.nan)
-        labels = Index([*columns], name=self._columns_name)
+        labels = index_of(columns, self._columns_name)
         out = DataFrame(correlations(values), index=labels, columns=labels)
         return CaptureFrame(self._session, eager=out)
 

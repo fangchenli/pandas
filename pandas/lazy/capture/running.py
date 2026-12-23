@@ -23,12 +23,14 @@ import weakref
 
 from pandas import (
     DataFrame,
-    Index,
     Series,
-    concat,
     option_context,
 )
 from pandas.lazy.backends.convert import LazyFallbackWarning
+from pandas.lazy.capture.labels import (
+    select,
+    side_by_side,
+)
 from pandas.lazy.capture.reads import (
     reads,
 )
@@ -65,7 +67,6 @@ from pandas.lazy.plan import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Hashable,
         Iterable,
         Iterator,
     )
@@ -78,21 +79,6 @@ if TYPE_CHECKING:
     from pandas.lazy.types import Schema
 
 _SLOT = "_capture_slot"
-
-
-def select(
-    df: DataFrame, names: Iterable[str], labels: Iterable[Hashable] | None = None
-) -> DataFrame:
-    """The columns ``names`` of ``df``, called ``labels`` if given.
-
-    Not ``df[names]``, which copies the values and takes longer to find a few
-    names than a small query takes to run.
-    """
-    names = list(names)
-    columns = {i: df[name] for i, name in enumerate(names)}
-    out = DataFrame(columns, index=None if columns else df.index, copy=False)
-    out.columns = Index(names if labels is None else list(labels))
-    return out
 
 
 def share_statistics(original: DataFrame, view: DataFrame) -> None:
@@ -271,7 +257,7 @@ def collect(
         if not rest:
             return out
         new = _computed(query.select(*rest), workers, asked)
-        new = concat([out, new.set_axis(out.index, axis=0)], axis=1)
+        new = side_by_side([out, new])
         return select(new, query.columns)
     return _computed(query, workers, asked)
 
@@ -541,7 +527,7 @@ def keep_columns(
             new = collect(query, workers, asked)
             if old is not None:
                 here = old if isinstance(old, DataFrame) else old.frame()
-                new = concat([here, new], axis=1)
+                new = side_by_side([here, new])
             slot.keep(new.columns, new)
     assert slot.kept is not None
     return slot.kept
@@ -565,17 +551,20 @@ def _keep(
 def without_rows(node: LogicalPlan) -> DataFrameSource:
     schema = node.resolve_schema()
     names = tuple(schema.names)
-    empty = _empty_frame(names, tuple(schema[name].to_pandas_dtype() for name in names))
+    empty = _empty(names, tuple(schema[name].to_pandas_dtype() for name in names))
+    source = copy.copy(empty)
     # an object of its own: nodes are told apart by it
-    return DataFrameSource(empty.copy(deep=False))
+    source.df = empty.df._constructor_from_mgr(empty.df._mgr, axes=empty.df.axes)
+    source._frame_schema = [schema]
+    source._cached_schema = None
+    return source
 
 
 @functools.lru_cache(maxsize=256)
-def _empty_frame(names: tuple[str, ...], dtypes: tuple[Any, ...]) -> DataFrame:
+def _empty(names: tuple[str, ...], dtypes: tuple[Any, ...]) -> DataFrameSource:
     empty = {dtype: Series([], dtype=dtype) for dtype in set(dtypes)}
-    return DataFrame(
-        {name: empty[dtype] for name, dtype in zip(names, dtypes, strict=True)}
-    )
+    columns = {name: empty[dtype] for name, dtype in zip(names, dtypes, strict=True)}
+    return DataFrameSource(DataFrame(columns))
 
 
 def _sources(

@@ -32,6 +32,7 @@ from pandas.api.types import (
     is_number,
     pandas_dtype,
 )
+from pandas.lazy.capture.labels import types_of
 from pandas.lazy.capture.numbered import (
     can_be_numbered,
     holds_numbers,
@@ -280,7 +281,7 @@ _PLAIN_KINDS = "biufMmO"
 
 def check_stored(df: DataFrame) -> None:
     """Refuse column types the engine is not known to read right."""
-    for dtype in df.dtypes:
+    for dtype in types_of(df):
         if isinstance(dtype, np.dtype):
             if dtype.kind not in _PLAIN_KINDS or not dtype.isnative:
                 raise Unsupported(f"a column of type {dtype.str}")
