@@ -239,11 +239,11 @@ own methods do not take them either (`eager.merge(captured)` raises).
 |---|---|
 | Programs on seven kinds of frame, and a file per subject | `pandas/tests/lazy/test_capture*.py` |
 | Random functions of a group | `test_capture_group_functions.py`, `CAPTURE_SEEDS` too |
-| Random programs, 67 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
+| Random programs, 70 kinds of step | `test_capture_random.py`, `CAPTURE_SEEDS=600` for a long run |
 | pandas' own tests, each call run twice and compared | `lazy_dev/capture/shadow.py` |
 | Every example of the user guide | `lazy_dev/capture/doc_examples.py` |
 | TPC-H and ClickBench as eager pandas code | `lazy_dev/capture/run_benchmarks.py` |
-| 33 scripts as people write them | `lazy_dev/capture/typical_scripts.py` |
+| 32 scripts as people write them | `lazy_dev/capture/typical_scripts.py` |
 
 `shadow.py` over pandas' group-by, merge, indexing and method tests: of 99,000 calls,
 53,738 are planned with eager's answer, 204 with lazy's type and 9 with ties in
@@ -252,22 +252,42 @@ options that capture does not read, index types of keys that are all missing, an
 the order of equal shares. It counts what pandas tests, not what users write, and
 about 230 tests fail under the plugin itself.
 
-User guide: 3,335 of 4,083 statements run without a fallback (2026-12-22). The
-other examples need mostly the rest of group-by, categories, functions, `.str`
-and reshaping.
+User guide: 3,444 of 4,083 statements run without a fallback (2026-12-23). The
+others are spread thin: the most common call, `interpolate`, is in 23 of them.
+
+### What still goes to eager in the typical scripts
+
+At 2M rows 27 lines in 19 of the 32 scripts do, and their own work in eager pandas is
+1,350 of 9,600 ms (300K rows: 245 of 2,280). By how many scripts have them:
+
+| Call | Scripts | Eager's own time, 2M rows |
+|---|---:|---:|
+| `round` | 5 | 60 |
+| `fillna(..).astype(int)` | 3 | 37 |
+| `sum` or `mean` with `axis=1` | 3 | 6 |
+| `np.log`, `np.log1p` | 2 | 9 |
+| `drop` of rows by label | 2 | 139 |
+| `dt.to_period("M").astype(str)` | 1 | 372 |
+| `rolling("2h")` in groups | 1 | 208 |
+| `describe` of a frame with times | 1 | 149 |
+| `interpolate` in groups | 1 | 145 |
+| `quantile` of times, `merge_asof`, `stack`, others | 1 each | 32 or less |
+
+The engine too hands work to eager: quantiles per group (`groupby.describe`) take
+830 of the 1,000 ms of `long_form`, which is slower than eager's 650.
 
 ## How fast it is
 
 4 cores, in memory, eager's and captured time in ms. The machine drifts by a third
 over a day, so compare within a row.
 
-| 2026-12-22 | Eager | Captured | By hand |
+| 2026-12-23 | Eager | Captured | By hand |
 |---|---:|---:|---:|
-| TPC-H SF-1, 22 queries | 9,930 | 812 | 585 |
-| ClickBench 2M rows, 43 queries | 11,163 | 2,155 | 1,407 |
-| Typical scripts, 20K rows | 509 | 722 | |
-| Typical scripts, 300K rows | 3,663 | 2,165 | |
-| Typical scripts, 2M rows | 26,652 | 13,738 | |
+| TPC-H SF-1, 22 queries | 9,454 | 799 | 560 |
+| ClickBench 2M rows, 43 queries | 11,163 | 2,208 | 1,470 |
+| Typical scripts, 20K rows | 518 | 709 | |
+| Typical scripts, 300K rows | 3,888 | 2,273 | |
+| Typical scripts, 2M rows | 27,724 | 9,982 | |
 
 | Single steps | Rows | Eager | Captured |
 |---|---:|---:|---:|

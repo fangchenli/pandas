@@ -235,3 +235,17 @@ class TestObjectsLikePandas:
         kept = frame[frame["a"] > 0]
         kept.loc["w", "a"] = 6
         assert session.fallbacks == ["DataFrame.loc[] ="]
+
+
+@pytest.mark.parametrize("planned", [False, True])
+@pytest.mark.parametrize(
+    "labels", [pd.date_range("2013", periods=4), range(4), list("wxyz")]
+)
+def test_one_value_of_a_frame(labels, planned):
+    df = pd.DataFrame({"a": range(4), "b": [0.5, 1, 2, 3]}, index=labels)
+    frame = Capture().frame(df)
+    frame = frame * 1 if planned else frame
+    assert frame.at[df.index[1], "b"] == 1
+    assert frame.iat[2, 1] == 2
+    assert frame.loc[df.index[3], "a"] == 3
+    assert frame["a"].at[df.index[3]] == 3
