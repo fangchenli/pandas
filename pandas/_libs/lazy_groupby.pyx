@@ -315,55 +315,97 @@ def bucket_factorize(
     """
     cdef:
         Py_ssize_t m = hi - lo
-        Py_ssize_t i, row, cap, mask, slot, ng, g
+        Py_ssize_t i, j, row, cap, mask, slot, ng = 0, g, rows_cap
         uint64_t a, b
-        cnp.ndarray[int64_t, ndim=1] rep_arr
-        int64_t[::1] rep
-        cnp.ndarray[int64_t, ndim=1] slot_grp
-        int64_t[::1] sg
-        cnp.ndarray[int64_t, ndim=1] size_arr
-        int64_t[::1] sizes
+        int32_t* sg = NULL
+        int32_t* grown = NULL
+        int64_t* rep = NULL
+        int64_t* sizes = NULL
+        bint oom = False
+        cnp.ndarray[int64_t, ndim=1] rep_arr, size_arr
 
     if m <= 0:
         return (0, np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+    if m >= 2**31:
+        # (a local group id is held in an int32 slot)
+        raise ValueError("bucket of 2**31 rows or more")
 
-    # capacity = next power of two >= 2*m (load factor 0.5)
-    cap = 1
-    while cap < 2 * m:
+    # The groups' first rows and sizes grow with the groups, not with the
+    # rows (a bucket of 125K rows and 100 groups: kilobytes, not 2 MB).
+    # The table (slot -> local group id, -1 empty) starts at twice the
+    # rows up to 256K slots (1 MB) and grows fourfold when half full:
+    # placing the groups again reads each one's hash at its first row, a
+    # cache miss, so few growths (q33's 125K groups a bucket: none).
+    cap = 1024
+    while cap < 2 * m and cap < 1 << 18:
         cap <<= 1
-    mask = cap - 1
-
-    rep_arr = np.empty(m, dtype=np.int64)
-    size_arr = np.empty(m, dtype=np.int64)
-    slot_grp = np.full(cap, -1, dtype=np.int64)  # slot -> local group id (or -1)
-    rep = rep_arr
-    sizes = size_arr
-    sg = slot_grp
-    ng = 0
-
+    rows_cap = 1024
     with nogil:
-        for i in range(lo, hi):
-            row = perm[i]
-            a = h1[row]
-            b = h2[row]
-            slot = <Py_ssize_t>(a & <uint64_t>mask)
-            while sg[slot] != -1:
-                g = sg[slot]
-                if h1[rep[g]] == a and h2[rep[g]] == b:
-                    break
-                slot = (slot + 1) & mask
-            if sg[slot] == -1:
-                sg[slot] = ng
+        sg = <int32_t*>malloc(cap * sizeof(int32_t))
+        rep = <int64_t*>malloc(rows_cap * sizeof(int64_t))
+        sizes = <int64_t*>malloc(rows_cap * sizeof(int64_t))
+        if sg == NULL or rep == NULL or sizes == NULL:
+            oom = True
+        else:
+            memset(sg, 0xFF, cap * sizeof(int32_t))
+            mask = cap - 1
+            for i in range(lo, hi):
+                row = perm[i]
+                a = h1[row]
+                b = h2[row]
+                slot = <Py_ssize_t>(a & <uint64_t>mask)
+                while sg[slot] != -1:
+                    g = sg[slot]
+                    if h1[rep[g]] == a and h2[rep[g]] == b:
+                        break
+                    slot = (slot + 1) & mask
+                if sg[slot] != -1:
+                    g = sg[slot]
+                    codes[row] = g
+                    sizes[g] += 1
+                    continue
+                sg[slot] = <int32_t>ng
                 rep[ng] = row
                 sizes[ng] = 1
                 codes[row] = ng
                 ng += 1
-            else:
-                g = sg[slot]
-                codes[row] = g
-                sizes[g] += 1
-
-    return (ng, rep_arr[:ng], size_arr[:ng])
+                if 2 * ng > cap:
+                    # four times the slots, the groups placed again by hash
+                    cap <<= 2
+                    mask = cap - 1
+                    grown = <int32_t*>malloc(cap * sizeof(int32_t))
+                    if grown == NULL:
+                        oom = True
+                        break
+                    memset(grown, 0xFF, cap * sizeof(int32_t))
+                    for j in range(ng):
+                        slot = <Py_ssize_t>(h1[rep[j]] & <uint64_t>mask)
+                        while grown[slot] != -1:
+                            slot = (slot + 1) & mask
+                        grown[slot] = <int32_t>j
+                    free(sg)
+                    sg = grown
+                    grown = NULL
+                if ng == rows_cap:
+                    rows_cap <<= 1
+                    rep = _grow_rows(rep, rows_cap)
+                    sizes = _grow_rows(sizes, rows_cap)
+                    if rep == NULL or sizes == NULL:
+                        oom = True
+                        break
+    free(sg)
+    if oom:
+        free(rep)
+        free(sizes)
+        raise MemoryError()
+    rep_arr = np.empty(ng, dtype=np.int64)
+    size_arr = np.empty(ng, dtype=np.int64)
+    if ng:
+        memcpy(&rep_arr[0], rep, ng * sizeof(int64_t))
+        memcpy(&size_arr[0], sizes, ng * sizeof(int64_t))
+    free(rep)
+    free(sizes)
+    return (ng, rep_arr, size_arr)
 
 
 @cython.boundscheck(False)

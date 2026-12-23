@@ -639,3 +639,28 @@ def test_top_groups_of_unnumbered_groups(monkeypatch, wide):
             tm.assert_frame_equal(got, expected, check_dtype=False, obj=name)
     assert unnumbered
     assert any(r is not None for r in kept_first)
+
+
+@pytest.mark.parametrize("n_keys", [1, 700, 5_000, 300_000])
+def test_bucket_factorize_tables_grow(n_keys):
+    # the group table and the first rows / sizes grow with the groups:
+    # few, a growth or two, and more groups than the first table holds
+    rng = np.random.default_rng(n_keys)
+    n = 400_000
+    keys = rng.integers(0, n_keys, n).astype(np.uint64)
+    h1 = keys * np.uint64(0x9E3779B97F4A7C15)
+    h2 = keys ^ np.uint64(0x5555)
+    perm = rng.permutation(n).astype(np.int64)
+    lo, hi = 1_000, n - 1_000
+    codes = np.full(n, -1, dtype=np.int64)
+    ng, reps, sizes = lg.bucket_factorize(perm, lo, hi, h1, h2, codes)
+    rows = perm[lo:hi]
+    got = codes[rows]
+    expected, uniques = pd.factorize(keys[rows])
+    assert ng == len(uniques)
+    # local codes number the groups in order of first appearance in the
+    # bucket, as factorize does
+    tm.assert_numpy_array_equal(got, expected.astype(np.int64))
+    tm.assert_numpy_array_equal(keys[reps], uniques)
+    tm.assert_numpy_array_equal(sizes, np.bincount(got, minlength=ng))
+    assert (codes[perm[:lo]] == -1).all()
