@@ -18,6 +18,7 @@ from pandas.lazy.engine.pipeline import (
     Sink,
     execute_as_pipelines,
     render_pipelines,
+    write_as_pipelines,
 )
 
 __all__ = [
@@ -31,4 +32,5 @@ __all__ = [
     "Sink",
     "execute_as_pipelines",
     "render_pipelines",
+    "write_as_pipelines",
 ]

@@ -15,7 +15,10 @@ import pyarrow as pa
 
 from pandas.lazy.backends.budget import MemoryBudget
 from pandas.lazy.backends.convert import arrays_to_dataframe
-from pandas.lazy.engine import execute_as_pipelines
+from pandas.lazy.engine import (
+    execute_as_pipelines,
+    write_as_pipelines,
+)
 from pandas.lazy.engine.morsel.project import partial_sums, projection_levels
 from pandas.lazy.expr import (
     Expr,
@@ -40,6 +43,7 @@ from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalMaterialize,
     PhysicalPlan,
+    empty_schema_arrays,
 )
 from pandas.lazy.physical.children import with_rewritten_children
 from pandas.lazy.physical.footer_agg import (
@@ -109,8 +113,11 @@ from pandas.lazy.plan import (
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pandas as pd
     from pandas import DataFrame
+    from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.backends.spill import SpillConfig
     from pandas.lazy.physical.fused import FusedAggSpec
 
@@ -1039,6 +1046,49 @@ def execute_physical_plan(
     )
     try:
         return _execute_in(plan, context, preserve_index)
+    finally:
+        if budget is not None and budget is not memory_budget:
+            budget.close()
+
+
+def write_physical_plan(
+    plan: PhysicalPlan,
+    write: Callable[[DataFrame], None],
+    *,
+    strict: bool = False,
+    memory_budget: int | str | MemoryBudget | None = None,
+) -> None:
+    """Run a physical plan and hand its result to ``write`` as frames, a
+    batch at a time, without the row index (``LazyFrame.sink_parquet``)."""
+    budget = MemoryBudget.from_setting(memory_budget)
+    context = ExecutionContext(
+        strict=strict,
+        source_index_read=_resets_index(plan),
+        memory_budget=budget,
+    )
+    schema = plan.output_schema
+
+    def frame(arrays: ArrayDict) -> None:
+        write(
+            arrays_to_dataframe(
+                arrays,
+                index_names=context.index_names,
+                index_is_multi=context.index_is_multi,
+                schema=schema,
+            )
+        )
+
+    written = []
+
+    def counted(arrays: ArrayDict) -> None:
+        written.append(True)
+        frame(arrays)
+
+    try:
+        write_as_pipelines(plan, context, counted)
+        if not written:
+            # no rows: the columns still have their types
+            frame(empty_schema_arrays(schema))
     finally:
         if budget is not None and budget is not memory_budget:
             budget.close()

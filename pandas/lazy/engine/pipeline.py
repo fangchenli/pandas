@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 from pandas.lazy import engine_entry
 from pandas.lazy.backends.budget import trim_heap
+from pandas.lazy.expr_props import is_row_wise
 
 # gates and entry points of ``parallel`` are read through the module, so
 # that a test patching them there is seen here
@@ -85,7 +86,10 @@ from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.engine.decisions import PipelineDecisions
@@ -126,6 +130,8 @@ def _streamed_aggregate(
         return None
     node = sink.node
     if isinstance(node, PhysicalHashAggregate) and takes_batches(node):
+        return node
+    if isinstance(node, PhysicalSort) and sink.stream_out:
         return node
     if isinstance(node, PhysicalDistinct):
         scan = pipeline.source_node
@@ -289,6 +295,52 @@ class CollectSink(Sink):
         return self._arrays
 
 
+class BatchSink(CollectSink):
+    """Terminal sink that hands the result on batch by batch
+    (``LazyFrame.sink_parquet``): ``write`` is called for each, and
+    nothing is kept. The last pipeline streams into it where it can: from
+    a file scan, a join chain that streams, or a sort that merges spilled
+    runs."""
+
+    def __init__(self, write: Callable[[ArrayDict], None]) -> None:
+        super().__init__()
+        self._write = write
+
+    def consume(self, morsel: Morsel, slot: int, context: ExecutionContext) -> None:
+        if morsel.stream is not None:
+            for batch in morsel.stream:
+                self._write(batch)
+        elif morsel.batches is not None:
+            for batch in morsel.batches:
+                self._write(batch)
+        else:
+            self._write(morsel.arrays)
+
+    def finalize(self, context: ExecutionContext) -> ArrayDict:
+        return {}
+
+
+def _streams_out(pipeline: Pipeline) -> bool:
+    """Whether the last pipeline of a ``BatchSink`` graph is row-wise
+    operators only, so it can take its source batch by batch."""
+    return isinstance(pipeline.sink, BatchSink) and all(
+        _row_wise(op) for op in pipeline.operators
+    )
+
+
+def _row_wise(op: PhysicalPlan) -> bool:
+    """Whether ``op`` gives the same rows run on each batch as on all."""
+    if isinstance(op, PhysicalMaterialize):
+        return True
+    if isinstance(op, PhysicalProject):
+        return all(is_row_wise(e._ir) for e in op.exprs)
+    if isinstance(op, PhysicalFilter):
+        return is_row_wise(op.predicate._ir)
+    if isinstance(op, PhysicalFusedPipeline):
+        return all(f.op_type != "limit" and f.is_row_wise for f in op.operations)
+    return False
+
+
 class NodeSink(Sink):
     """A pipeline breaker, wrapping the node's existing execution logic.
 
@@ -303,6 +355,8 @@ class NodeSink(Sink):
         self.n_slots = n_slots
         self._slots: list[Morsel | None] = [None] * n_slots
         self._result: ArrayDict | None = None
+        # a sort read batch by batch by the last pipeline (``BatchSink``)
+        self.stream_out = False
 
     def consume(self, morsel: Morsel, slot: int, context: ExecutionContext) -> None:
         self._slots[slot] = morsel
@@ -722,11 +776,15 @@ class PipelineExecutor:
             and isinstance(pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan))
             and (
                 _streamed_aggregate(pipeline, ctx) is not None
+                or _streams_out(pipeline)
                 or not _scan_reads_whole(pipeline)
             )
         ):
             node: PhysicalPlan = pipeline.source_node
-            streamed = _streamed_aggregate(pipeline, ctx)
+            streamed: PhysicalPlan | None = _streamed_aggregate(pipeline, ctx)
+            if streamed is None and _streams_out(pipeline):
+                # the result written as the scan reads it
+                streamed = pipeline.source_node
             if streamed is not None and isinstance(node, PhysicalParquetScan):
                 node = dataclasses.replace(
                     node,
@@ -763,6 +821,18 @@ class PipelineExecutor:
             else:
                 source = pipeline.source_sink
                 assert source is not None
+                if (
+                    isinstance(source, NodeSink)
+                    and _streams_out(pipeline)
+                    and (source.streams or source.stream_out)
+                ):
+                    # the result written as the chain or the sort gives it
+                    parts = source.bound().execute_batches(ctx)
+                    stream = _through(pipeline.operators, parts, ctx)
+                    pipeline.sink.consume(
+                        Morsel({}, stream=stream), pipeline.sink_slot, ctx
+                    )
+                    return
                 if (
                     isinstance(source, NodeSink)
                     and source.streams
@@ -859,6 +929,34 @@ def _concurrent_pipelines_enabled(
         and context._spill_config is None
         and context._spill_manager is None
     )
+
+
+def write_as_pipelines(
+    plan: PhysicalPlan, context: ExecutionContext, write: Callable[[ArrayDict], None]
+) -> None:
+    """Run ``plan`` and hand its result to ``write`` batch by batch
+    (``BatchSink``). No sort checks for ties: rows already written could
+    not be taken back."""
+    from pandas.lazy.engine.decisions import annotate_decisions
+
+    graph = annotate_decisions(
+        PipelineCompiler().compile(plan), order_relaxed=context.order_relaxed
+    )
+    out = BatchSink(write)
+    collect = graph.collect_sink
+    for pipeline in graph.pipelines:
+        if pipeline.sink is not collect:
+            continue
+        pipeline.sink = out
+        source = pipeline.source_sink
+        if (
+            isinstance(source, NodeSink)
+            and isinstance(source.node, PhysicalSort)
+            and _streams_out(pipeline)
+        ):
+            source.stream_out = True
+    graph.collect_sink = out
+    PipelineExecutor().execute(graph, context)
 
 
 def execute_as_pipelines(plan: PhysicalPlan, context: ExecutionContext) -> ArrayDict:

@@ -233,6 +233,10 @@ def trim_heap() -> None:
     trim = _malloc_trim()
     if trim is not None:
         trim(0)
+    import pyarrow as pa
+
+    # Arrow's own allocator keeps freed blocks too
+    pa.default_memory_pool().release_unused()
 
 
 def arrays_nbytes(arrays: ArrayDict) -> int:

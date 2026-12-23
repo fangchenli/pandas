@@ -510,10 +510,43 @@ class PhysicalSort(PhysicalPlan):
     check_ties: bool = False
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        out = self._execute(context)
+        if isinstance(self.input, StreamedBatches):
+            out = concat_batches(list(self.execute_batches(context)), self.schema)
+        else:
+            out = self._execute(context)
         if self.check_ties and _keys_tie(out, self.by, self.schema):
             raise TiesSeen
         return out
+
+    def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """The sorted rows in batches: a file scan's batches (a
+        ``StreamedBatches`` input) are sorted in runs that spill past the
+        budget and merged as a stream (physical/sort_stream.py)."""
+        budget = context.memory_budget
+        if not isinstance(self.input, StreamedBatches) or budget is None:
+            yield self.execute(context)
+            return
+        from pandas.lazy.physical.sort_stream import sorted_stream
+
+        yield from sorted_stream(
+            self.input.execute_batches(context),
+            self._order,
+            budget,
+            self.input.output_schema,
+        )
+
+    def _order(self, arrays: ArrayDict) -> np.ndarray:
+        """The stable permutation that sorts ``arrays``."""
+        evaluator = ArrayEvaluator(arrays, schema=self.input.output_schema)
+        keys = []
+        for expr in self.by:
+            ir = expr._ir
+            if isinstance(ir, Alias):
+                ir = ir.arg
+            keys.append(
+                arrays[ir.name] if isinstance(ir, FieldRef) else evaluator.evaluate(ir)
+            )
+        return np.asarray(multikey_sort_indices(keys, self.descending))
 
     def _execute(self, context: ExecutionContext) -> ArrayDict:
         # Check if we should use external sort (spill-enabled out-of-core sorting)

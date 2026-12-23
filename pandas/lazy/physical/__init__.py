@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from pandas.lazy.physical.planner import (
         PhysicalPlanner,
         execute_physical_plan,
+        write_physical_plan,
     )
 
 
@@ -84,7 +85,7 @@ def __getattr__(name: str) -> Any:
     # The planner sits above the pipeline engine, which sits above the
     # operators of this package: importing it here would make every
     # operator module depend on the engine.
-    if name in ("PhysicalPlanner", "execute_physical_plan"):
+    if name in ("PhysicalPlanner", "execute_physical_plan", "write_physical_plan"):
         from pandas.lazy.physical import planner
 
         return getattr(planner, name)
@@ -122,4 +123,5 @@ __all__ = [
     "PhysicalTopK",
     "execute_physical_plan",
     "relevant_storage",
+    "write_physical_plan",
 ]

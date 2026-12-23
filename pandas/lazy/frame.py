@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         Callable,
         Iterator,
     )
+    import os
 
     from pandas import (
         DataFrame,
@@ -38,6 +39,8 @@ if TYPE_CHECKING:
 
 import glob
 import json
+import queue
+import threading
 from itertools import count
 
 import pyarrow.parquet as pq
@@ -83,6 +86,7 @@ from pandas.lazy.physical import (
     PhysicalMaterialize,
     PhysicalPlanner,
     execute_physical_plan,
+    write_physical_plan,
 )
 from pandas.lazy.plan import (
     Aggregate,
@@ -1863,6 +1867,115 @@ class LazyDataFrame:
                 spill_config=spill_config,
                 memory_budget=memory_budget,
             )
+
+    def sink_parquet(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        compression: str | None = "snappy",
+        row_group_size: int = 1 << 20,
+        memory_budget: int | str | MemoryBudget | None = None,
+        optimize: bool = True,
+        strict: bool = False,
+    ) -> None:
+        """
+        Run the query and write its result to a Parquet file, batch by batch.
+
+        The result need not fit in memory: rows from a file scan, a join
+        chain whose largest table streams, or a sort that merged spilled
+        runs are written as they come. The row index is not written.
+
+        Parameters
+        ----------
+        path : str or path-like
+            The file to write.
+        compression : str or None, default "snappy"
+            Parquet compression codec (as ``pyarrow.parquet.ParquetWriter``).
+        row_group_size : int, default 1,048,576
+            Most rows in one row group.
+        memory_budget : int, str, MemoryBudget or None, default None
+            The bytes the query's operators may hold (see ``collect``).
+        optimize : bool, default True
+            If True, apply query optimization passes before execution.
+        strict : bool, default False
+            If True, fail on backend fallbacks.
+
+        See Also
+        --------
+        LazyFrame.collect : Run the query and return a DataFrame.
+
+        Examples
+        --------
+        >>> import tempfile, os
+        >>> from pandas.lazy import scan, col
+        >>> folder = tempfile.mkdtemp()
+        >>> source = os.path.join(folder, "in.parquet")
+        >>> pd.DataFrame({"a": [3, 1, 2]}).to_parquet(source)
+        >>> target = os.path.join(folder, "out.parquet")
+        >>> scan(source).sort("a").sink_parquet(target)
+        >>> pd.read_parquet(target)
+           a
+        0  1
+        1  2
+        2  3
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        if row_group_size < 1:
+            raise ValueError("row_group_size must be positive")
+        plan = self._get_optimized_plan() if optimize else self._plan
+        physical_plan = PhysicalPlanner().plan(plan)
+        # Parquet encoding runs on its own thread (it lets go of the GIL)
+        # while the query makes the next batch; two tables wait at most
+        tables: queue.Queue[pa.Table | None] = queue.Queue(maxsize=2)
+        failed: list[BaseException] = []
+
+        def encode() -> None:
+            writer: pq.ParquetWriter | None = None
+            try:
+                while (table := tables.get()) is not None:
+                    if writer is None:
+                        writer = pq.ParquetWriter(
+                            path, table.schema, compression=compression
+                        )
+                    elif table.schema != writer.schema:
+                        table = table.replace_schema_metadata(
+                            writer.schema.metadata
+                        ).cast(writer.schema)
+                    writer.write_table(table, row_group_size=row_group_size)
+                    del table
+            except BaseException as exc:  # re-raised on the caller's thread
+                failed.append(exc)
+                while tables.get() is not None:
+                    pass
+            finally:
+                if writer is not None:
+                    writer.close()
+
+        def write(frame: DataFrame) -> None:
+            if failed:
+                raise failed[0]
+            for start in range(0, max(len(frame), 1), row_group_size):
+                tables.put(
+                    pa.Table.from_pandas(
+                        frame.iloc[start : start + row_group_size],
+                        preserve_index=False,
+                    )
+                )
+
+        thread = threading.Thread(target=encode, name="lazy-sink-parquet")
+        thread.start()
+        try:
+            with _strict_scope(strict):
+                write_physical_plan(
+                    physical_plan, write, strict=strict, memory_budget=memory_budget
+                )
+        finally:
+            tables.put(None)
+            thread.join()
+        if failed:
+            raise failed[0]
 
     def _collect_streaming(
         self,

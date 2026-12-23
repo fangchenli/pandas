@@ -151,6 +151,44 @@ Then, for the three still above 2.5 GB:
 Every query is now within the budget plus 25%. The build sides of joins
 are still whole; a join whose built tables pass the budget is next.
 
+## Phase 3: sink_parquet and the external sort
+
+**`LazyFrame.sink_parquet(path, memory_budget=..., row_group_size=...)`**
+runs the plan with a `BatchSink` in place of the collect sink
+(`engine/pipeline.write_as_pipelines`, `planner.write_physical_plan`).
+The last pipeline hands it batches where it can: a file scan through
+row-wise operators (Parquet read in row-group tasks), a join chain whose
+largest table streams, a sort that merges spilled runs. Anything else
+gives its result whole, written in row groups. Batches become frames
+(`arrays_to_dataframe`, as collect makes them), then Arrow tables, and a
+writer thread encodes them (two tables wait at most) while the query
+makes the next. No sort checks for ties in this mode: rows already
+written cannot be taken back, so join chains keep their order where a
+sort could see it. The row index is not written.
+
+**External sort** (`physical/sort_stream.py`). A sort read batch by batch
+(the last pipeline of a sink) holds batches to 15% of the budget, sorts
+them stably and writes them as an IPC file of 64K-row blocks: a run. One
+run is the result. More are merged block by block: every unfinished run
+holds a block; the blocks, in run order, are sorted together stably; the
+rows up to the first place where some run's block ends are final (later
+rows of every run sort at or after them, ties included, since ties keep
+run order); what is left of each run is the end of its block, a slice;
+the run that ran out reads more. Blocks hold 12.5% of the budget
+together. Run files are removed as the sort ends.
+
+| SF-10 lineitem (60M rows, 16 columns) sorted to Parquet | time | peak |
+| --- | --- | --- |
+| lazy, `memory_budget="2GB"` (10 GB spilled) | 50 s | 2.4 GB |
+| Polars `sink_parquet` | 34 s | 10.9 GB |
+
+Of the 50 s, about 30 s are Parquet encoding (on its own thread) and
+most of the rest Arrow gathers of the text columns.
+
+`trim_heap` also asks Arrow's allocator to give back unused memory
+(`release_unused`): q2 at 2 GB went from 1.26 to 0.93 GB at the same
+time.
+
 ## Tests
 
 `pandas/tests/lazy/test_memory_budget.py` runs group-bys of a Parquet file
@@ -166,3 +204,10 @@ of the streamed table, filters that pass nothing, chains whose order is
 seen; the tie check with and without ties (and at a top-k cut, and for a
 group-by's order); constant group keys; part compaction in the group-by;
 the distinct of a large scan; and scans that build no row index.
+
+`pandas/tests/lazy/test_sink_parquet.py` writes scans, sorts (ties, text
+descending, NaN, computed keys, rows after the sort), group-bys and empty
+results at budgets of 256 KB to 1 GB and reads them back against
+`collect()`; checks run files are removed, row group sizes, in-memory
+frames, write errors; and merges runs of 7-row blocks against a stable
+argsort.
