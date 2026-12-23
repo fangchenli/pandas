@@ -1383,6 +1383,94 @@ def values_nunique_raw_part(
     return <int64_t>filled + saw_mark
 
 
+cdef uint64_t* _grow_hash_pair_set(
+    uint64_t* table, uint64_t cap, int shift
+) noexcept nogil:
+    """Move the pairs of a ``cap``-slot set of ``hash_pairs_distinct_part``
+    into one twice as large; frees the old set. NULL (and the old set
+    freed) when out of memory."""
+    cdef uint64_t j, slot, a, b, new_cap = cap << 1, new_mask = new_cap - 1
+    cdef int new_shift = shift - 1
+    cdef uint64_t* grown = <uint64_t*>malloc(2 * new_cap * sizeof(uint64_t))
+    if grown == NULL:
+        free(table)
+        return NULL
+    memset(grown, 0, 2 * new_cap * sizeof(uint64_t))
+    for j in range(cap):
+        a = table[2 * j]
+        if a == 0:
+            continue
+        b = table[2 * j + 1]
+        slot = ((a ^ b) * GOLDEN) >> new_shift
+        while grown[2 * slot] != 0:
+            slot = (slot + 1) & new_mask
+        grown[2 * slot] = a
+        grown[2 * slot + 1] = b
+    free(table)
+    return grown
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def hash_pairs_distinct_part(
+    const uint64_t[::1] acc,
+    const uint64_t[::1] acc2,
+    Py_ssize_t part,
+    Py_ssize_t n_parts,
+):
+    """Distinct 128-bit row hashes ``(acc, acc2)`` (``_combined_key_hash``,
+    which the group-by takes as exact) of one part: a hash belongs to part
+    ``acc * n_parts >> 64`` (its top bits), so every hash is counted by
+    exactly one of the ``n_parts`` calls and the caller adds the counts.
+    The set marks a free slot by a first word of 0; a hash whose first
+    word is 0 is stored as 1 (the hash is then taken as 127 bits)."""
+    cdef Py_ssize_t i, n = acc.shape[0]
+    cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
+    cdef uint64_t a, b, slot, cap = 4096, mask, filled = 0
+    cdef int shift = 52  # 64 - log2(cap)
+    cdef uint64_t* table = NULL
+    cdef bint oom = False
+    if acc2.shape[0] != n:
+        raise ValueError("columns must agree in length")
+    if n_parts < 1 or part < 0 or part >= n_parts:
+        raise ValueError("part outside the parts")
+    with nogil:
+        table = <uint64_t*>malloc(2 * cap * sizeof(uint64_t))
+        if table == NULL:
+            oom = True
+        else:
+            memset(table, 0, 2 * cap * sizeof(uint64_t))
+            mask = cap - 1
+            for i in range(n):
+                a = acc[i]
+                if ((a >> 32) * parts >> 32) != want:
+                    continue
+                if a == 0:
+                    a = 1
+                b = acc2[i]
+                slot = ((a ^ b) * GOLDEN) >> shift
+                while table[2 * slot] != 0 and (
+                    table[2 * slot] != a or table[2 * slot + 1] != b
+                ):
+                    slot = (slot + 1) & mask
+                if table[2 * slot] == 0:
+                    table[2 * slot] = a
+                    table[2 * slot + 1] = b
+                    filled += 1
+                    if 2 * filled > cap:
+                        table = _grow_hash_pair_set(table, cap, shift)
+                        if table == NULL:
+                            oom = True
+                            break
+                        cap <<= 1
+                        shift -= 1
+                        mask = cap - 1
+            free(table)
+    if oom:
+        raise MemoryError
+    return <int64_t>filled
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def runs_nunique_keep_i8(

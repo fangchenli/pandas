@@ -534,3 +534,30 @@ def test_values_nunique_raw_part_counts_every_value_once(n_parts):
     assert got == len(np.unique(vals[keep.astype(bool)]))
     with pytest.raises(ValueError, match="part outside"):
         lg.values_nunique_raw_part(vals, None, n_parts, n_parts)
+
+
+@pytest.mark.parametrize("n_parts", [1, 4])
+def test_hash_pairs_distinct_part_counts_every_pair_once(n_parts):
+    rng = np.random.default_rng(6)
+    acc = rng.integers(0, 2**63, 20_000, dtype=np.uint64) * np.uint64(2)
+    acc2 = rng.integers(0, 2**63, 20_000, dtype=np.uint64)
+    acc[:500], acc2[:500] = acc[500:1000], acc2[500:1000]  # repeated pairs
+    acc2[1000:1100] = acc2[1100:1200]  # same second word, other first
+    acc[2000:2003] = 0  # stored as 1 (free mark)
+    got = sum(
+        lg.hash_pairs_distinct_part(acc, acc2, p, n_parts) for p in range(n_parts)
+    )
+    assert got == len(set(zip(acc.tolist(), acc2.tolist(), strict=True)))
+
+
+def test_text_distinct_count_from_row_hashes(monkeypatch):
+    monkeypatch.setattr(G_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 10)
+    rng = np.random.default_rng(7)
+    words = np.array(["", "a", "ab", "é", "日本語", "x" * 40, "b"])
+    text = pa.array(rng.choice(words, 5000).tolist(), type=pa.large_string())
+    assert G_keys.hashed_text_distinct_count(text) == len(set(text.to_pylist()))
+    chunked = pa.chunked_array([text[:2000], text[2000:]])
+    assert G_keys.hashed_text_distinct_count(chunked) == len(set(text.to_pylist()))
+    # a missing value is left to the other paths
+    with_null = pa.array(["a", None] * 10, type=pa.large_string())
+    assert G_keys.hashed_text_distinct_count(with_null) is None

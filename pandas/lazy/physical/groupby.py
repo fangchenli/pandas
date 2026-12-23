@@ -78,6 +78,7 @@ from pandas.lazy.physical.groupby_keys import (
     _partition_key_arrays,
     _string_hash_grouped_table,
     few_text_distinct_count,
+    hashed_text_distinct_count,
     groupby_pool,
 )
 from pandas.lazy.physical.groupby_reduce import (
@@ -770,6 +771,9 @@ class PhysicalHashAggregate(PhysicalPlan):
                 few = few_text_distinct_count(arr)
                 if few is not None:
                     return self._one_arrow_row(output_name, few)
+                counted = hashed_text_distinct_count(arr)
+                if counted is not None:
+                    return self._one_arrow_row(output_name, counted)
                 coded = _first_appearance_key_codes(arr, False)
                 if coded is not None:
                     return self._one_arrow_row(output_name, coded[1])

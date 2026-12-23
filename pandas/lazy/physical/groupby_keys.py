@@ -816,6 +816,35 @@ def _hashed_string_key_codes(
     return codes, len(reps)
 
 
+def hashed_text_distinct_count(arr: pa.Array | pa.ChunkedArray) -> int | None:
+    """Distinct values of a null-free text column from its 128-bit row
+    hashes (exact, as for the group-by's codes), counted on threads by
+    hash: no codes, no partition of the rows (SearchPhrase, 2M rows: the
+    codes cost three passes and a scatter). None when not taken."""
+    n = len(arr)
+    nt = thread_count()
+    if (
+        n < gates.PARALLEL_FACTORIZE_MIN_ROWS
+        or arr.null_count
+        or nt <= 1
+        or on_engine_thread()
+    ):
+        return None
+    if isinstance(arr, pa.ChunkedArray):
+        arr = in_one_piece(arr)
+    buffers = _hash_str_buffers(arr)
+    if buffers is None:
+        return None
+    from pandas._libs.lazy_groupby import hash_pairs_distinct_part
+
+    acc, acc2 = _combined_key_hash([], [("key", buffers)], n, parallel=True)
+    return sum(
+        groupby_pool().map(
+            lambda part: hash_pairs_distinct_part(acc, acc2, part, nt), range(nt)
+        )
+    )
+
+
 # Rows of a late text key sampled to judge its length
 _LATE_KEY_SAMPLE = 1024
 

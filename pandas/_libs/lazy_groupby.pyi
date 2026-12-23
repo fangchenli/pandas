@@ -116,6 +116,12 @@ def pairs_nunique_raw_part(
     n_parts: int,
     out: np.ndarray,
 ) -> None: ...
+def hash_pairs_distinct_part(
+    acc: np.ndarray,
+    acc2: np.ndarray,
+    part: int,
+    n_parts: int,
+) -> int: ...
 def values_nunique_raw_part(
     vals: np.ndarray,
     keep: np.ndarray | None,
