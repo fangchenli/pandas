@@ -584,7 +584,9 @@ class _Streamed:
         if self.budget is None:
             return True
         assert self.cap is not None
-        if self.held + size > self.cap or not self.budget.reserve(size):
+        # the cap is for the state of every group-by of the query together
+        # (two can stream side by side)
+        if self.budget.used + size > self.cap or not self.budget.reserve(size):
             return False
         self.held += size
         return True

@@ -20,6 +20,7 @@ from pandas.lazy.backends import (
     has_kernel,
 )
 from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     concat_parts,
@@ -43,7 +44,9 @@ from pandas.lazy.optimize.utils import collect_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
+    StreamedBatches,
     TiesSeen,
+    concat_batches,
     empty_schema_arrays,
     get_ordered_columns,
 )
@@ -1305,6 +1308,11 @@ def _first_rows_of_combinations(codes: list[np.ndarray]) -> np.ndarray:
     return dense_first_rows(keys, 0, len(uniques))
 
 
+# A distinct that takes a scan's batches makes them distinct when they
+# pass this share of the budget.
+_DISTINCT_SHARE = 0.25
+
+
 @dataclass
 class PhysicalDistinct(PhysicalPlan):
     """
@@ -1316,8 +1324,36 @@ class PhysicalDistinct(PhysicalPlan):
     schema: Schema
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        input_arrays = self.input.execute(context)
+        if isinstance(self.input, StreamedBatches):
+            return self._execute_streamed(context, self.input)
+        return self._distinct(self.input.execute(context))
 
+    def _execute_streamed(
+        self, context: ExecutionContext, streamed: StreamedBatches
+    ) -> ArrayDict:
+        """A file scan's batches, held until they pass a quarter of the
+        budget, then made distinct and kept as one part. Keeping the
+        first of each row is decomposable: the distinct rows of a prefix,
+        followed by the rest, give the same rows in the same order."""
+        budget = context.memory_budget
+        cap = budget.share(_DISTINCT_SHARE) if budget is not None else None
+        held: list[ArrayDict] = []
+        size = 0
+        for part in streamed.execute_batches(context):
+            if not part or not len(next(iter(dict.values(part)))):
+                continue
+            held.append(part)
+            size += arrays_nbytes(part)
+            if cap is not None and size > cap and len(held) > 1:
+                kept = self._distinct(concat_batches(held, streamed.schema))
+                held = [kept]
+                # what stays distinct is not compacted again until as
+                # much comes after it
+                size = arrays_nbytes(kept)
+                cap = max(cap, 2 * size)
+        return self._distinct(concat_batches(held, streamed.schema))
+
+    def _distinct(self, input_arrays: ArrayDict) -> ArrayDict:
         # Get columns to check for distinctness
         if self.subset:
             check_cols = list(self.subset)

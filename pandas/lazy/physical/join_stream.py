@@ -25,6 +25,7 @@ from typing import (
 )
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.budget import trim_heap
 from pandas.lazy.physical.base import (
     PhysicalMaterialize,
     Projected,
@@ -161,6 +162,8 @@ def chain_batches(
         root=slot, kept=engine_entry.kept_tables(), encode=_shared_codes()
     )
     arrays = list(base_arrays)
+    budget = context.memory_budget
+    trim = budget is not None and budget.explicit
     given = False
     try:
         for part in streamed.execute_batches(context):
@@ -169,6 +172,10 @@ def chain_batches(
             arrays[slot] = part
             given = True
             yield node.execute_arrays(context, cast("list[ArrayDict]", arrays), batch)
+            if trim:
+                # the batch's joins freed about a batch's worth in many
+                # small arrays, which glibc would otherwise keep
+                trim_heap()
         if not given:
             arrays[slot] = (
                 {} if streamed.schema is None else empty_schema_arrays(streamed.schema)

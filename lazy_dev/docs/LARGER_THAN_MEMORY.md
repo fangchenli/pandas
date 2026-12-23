@@ -116,9 +116,40 @@ TPC-H SF-10 at `memory_budget="2GB"`, all 22 answers match DuckDB's:
 | q9 / q10 / q17 peak | 4.9 / 4.4 / 5.5 GB | 2.4 / 1.9 / 1.9 GB |
 | q21 time / peak | 5.1 s / 4.6 GB | 6.2 s / 2.6 GB |
 
-Still above 2.5 GB: q4 (a semi-join, 3.3 GB), q18 (2.7) and q21 (2.6).
-Their build sides are whole; spilling joins are next. At the default
-budget the times are even with before.
+Then, for the three still above 2.5 GB:
+
+- **Distinct of a large scan** (q4): a distinct whose Parquet scan decodes
+  to more than a quarter of the budget takes its batches, holds them to a
+  quarter of the budget, makes them distinct and goes on
+  (`PhysicalDistinct._execute_streamed`). Keeping the first row of each
+  is decomposable, so the rows and their order are the same. Under a
+  larger budget it reads whole as before (streaming gains memory, not
+  time).
+- **Group order checked by ties** (q18): a group-by whose group order shows
+  only through a sort that could tie runs `order_free`, as a join chain
+  does, and the sort checks for ties.
+- **The streamed group-bys share one cap**: half the budget for all of
+  them together (q21 runs two side by side).
+- **Finished inputs are let go**: a sink's result is handed to the one
+  pipeline that reads it and not kept (`NodeSink.take`), and its inputs
+  are dropped once it has run.
+- **The C heap is trimmed**: under a budget the user set, `malloc_trim`
+  runs after each pipeline and after each streamed chain batch
+  (`budget.trim_heap`). glibc kept about 1 GB of freed arrays in its
+  arenas at the start of q21's last pipeline.
+- **No row numbers for nothing**: a Parquet or CSV scan read whole no
+  longer builds its row index when nothing reads it
+  (`ExecutionContext.source_index_read`), as the in-memory scan already
+  did (184 MB in q9's chain inputs).
+
+| `memory_budget="2GB"` | phase 1 | phase 2 |
+| --- | --- | --- |
+| sum of the 22 peaks | 62.1 GB | 31.8 GB |
+| largest peak | 9.9 GB (q1) | 2.25 GB (q9) |
+| q4 / q18 / q21 peak | 3.3 / 4.0 / 4.6 GB | 1.5 / 2.1 / 2.1 GB |
+
+Every query is now within the budget plus 25%. The build sides of joins
+are still whole; a join whose built tables pass the budget is next.
 
 ## Tests
 
@@ -132,5 +163,6 @@ gone after.
 `pandas/tests/lazy/test_join_stream.py` runs a star schema from Parquet at
 a 4 MB budget: chains that stream into group-bys, computed columns, text
 of the streamed table, filters that pass nothing, chains whose order is
-seen; the tie check with and without ties (and at a top-k cut); constant
-group keys; and part compaction in the group-by.
+seen; the tie check with and without ties (and at a top-k cut, and for a
+group-by's order); constant group keys; part compaction in the group-by;
+the distinct of a large scan; and scans that build no row index.

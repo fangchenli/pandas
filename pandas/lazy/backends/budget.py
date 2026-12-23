@@ -15,9 +15,11 @@ process may peak somewhat above the budget.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -207,6 +209,30 @@ def _option_budget() -> int | float | str | None:
         return pd.get_option("compute.lazy.memory_budget")
     except (ImportError, KeyError, OSError):
         return None
+
+
+@functools.cache
+def _malloc_trim() -> Callable[[int], int] | None:
+    """glibc's ``malloc_trim``, where the C library has one."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        return libc.malloc_trim
+    except (OSError, AttributeError):
+        return None
+
+
+def trim_heap() -> None:
+    """Give the C heap's free pages back to the system. glibc keeps what
+    freed arrays leave in its per-thread arenas: on TPC-H SF-10 q21 under
+    a 2 GB budget, about 1 GB at the start of the last pipeline, of which
+    nothing was in use."""
+    trim = _malloc_trim()
+    if trim is not None:
+        trim(0)
 
 
 def arrays_nbytes(arrays: ArrayDict) -> int:

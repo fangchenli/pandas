@@ -167,6 +167,16 @@ def _scanned_arrays(
     return arrays
 
 
+def _index_if_read(arrays: ArrayDict, context: ExecutionContext) -> ArrayDict:
+    """A file scan's (fresh) arrays without their row index when nothing
+    reads it (``ExecutionContext.source_index_read``) and a data column
+    carries the row count."""
+    if not context.source_index_read and INDEX_COL_NAME in arrays and len(arrays) > 1:
+        # (in place: a dict of late columns would gather them if copied)
+        del arrays[INDEX_COL_NAME]
+    return arrays
+
+
 def _read_in_order(
     tasks: list[tuple[ds.ParquetFileFragment, list[int]]],
     columns: list[str],
@@ -501,7 +511,7 @@ class PhysicalParquetScan(PhysicalPlan):
             and self.stream_rows is None
             and self.reads_whole()
         ):
-            yield self._read_whole(context)
+            yield _index_if_read(self._read_whole(context), context)
             return
 
         # Handles a single file, a list of files or a directory
@@ -579,7 +589,7 @@ class PhysicalParquetScan(PhysicalPlan):
         """
 
         if not context.stop_early and self.reads_whole():
-            return self._read_whole(context)
+            return _index_if_read(self._read_whole(context), context)
 
         # Collect all batches
         batches = list(self.execute_batches(context))
@@ -588,9 +598,9 @@ class PhysicalParquetScan(PhysicalPlan):
             return _empty_scanned(self.schema)
 
         if len(batches) == 1:
-            return batches[0]
+            return _index_if_read(batches[0], context)
 
-        return _concat_scanned(batches)
+        return _index_if_read(_concat_scanned(batches), context)
 
     def _dataset_scanner(
         self, dataset: ds.Dataset, batch_size: int
@@ -627,9 +637,10 @@ class PhysicalParquetScan(PhysicalPlan):
         row_offset = 0
         for arrays in groups:
             n = len(next(iter(arrays.values())))
-            arrays[INDEX_COL_NAME] = np.arange(
-                row_offset, row_offset + n, dtype=np.int64
-            )
+            if context.source_index_read or not arrays:
+                arrays[INDEX_COL_NAME] = np.arange(
+                    row_offset, row_offset + n, dtype=np.int64
+                )
             row_offset += n
             context.index_is_multi = False
             context.index_names = [None]
@@ -1176,7 +1187,7 @@ class PhysicalCSVScan(PhysicalPlan):
             and not context.streaming_enabled
             and self.reads_whole()
         ):
-            yield self._read_whole(context)
+            yield _index_if_read(self._read_whole(context), context)
             return
 
         # Resolve file paths

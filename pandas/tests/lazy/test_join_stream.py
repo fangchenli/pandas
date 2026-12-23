@@ -313,3 +313,76 @@ class TestGroupBy:
             )
 
         _check(query, star, budget=budget)
+
+    def test_group_order_checked_by_ties(self, star, reruns, monkeypatch):
+        # a group-by straight from the file whose groups are sorted by a
+        # count: the sort checks for ties, the group-by drops its order
+        free = []
+        streamed = groupby_stream._Streamed.__init__
+
+        def spy(self, node, plan, context):
+            free.append(node.order_free)
+            streamed(self, node, plan, context)
+
+        monkeypatch.setattr(groupby_stream._Streamed, "__init__", spy)
+
+        def query(fact, da, db, dc):
+            return fact.group_by("a").agg(col("v").sum().alias("vs")).sort("vs")
+
+        _check(query, star, budget="1MB")
+        assert free == [True]
+        assert not reruns
+
+        def tied(fact, da, db, dc):
+            return fact.group_by("a").agg(col("one").sum().alias("n")).sort("n")
+
+        free.clear()
+        _check(tied, star, budget="1MB")
+        assert free == [True, False]
+        assert reruns
+
+
+class TestDistinct:
+    @pytest.mark.parametrize("budget", ["64KB", "1MB", "1GB"])
+    def test_distinct_of_a_large_scan(self, star, budget, monkeypatch):
+        held = []
+        distinct = pipeline.PhysicalDistinct._execute_streamed
+
+        def spy(self, context, streamed):
+            held.append(True)
+            return distinct(self, context, streamed)
+
+        monkeypatch.setattr(pipeline.PhysicalDistinct, "_execute_streamed", spy)
+
+        def query(fact, da, db, dc):
+            return fact.filter(col("q") < 25).select("a", "b").distinct()
+
+        _check(query, star, budget=budget)
+        # the file decodes to ~19 MB: it streams under the small budgets
+        assert held == ([] if budget == "1GB" else [True])
+
+    def test_distinct_feeding_a_semi_join(self, star):
+        def query(fact, da, db, dc):
+            keys = fact.filter(col("q") < 3).select("a").distinct()
+            return da.join(keys, on="a", how="semi").sort("a")
+
+        _check(query, star, budget="64KB")
+
+
+class TestScanIndex:
+    def test_row_numbers_not_built_when_not_read(self, star, monkeypatch):
+        from pandas.lazy.engine.pipeline import NodeSink
+
+        seen = []
+        consume = NodeSink.consume
+
+        def spy(self, morsel, slot, context):
+            if morsel.arrays is not None:
+                seen.append(sorted(dict.keys(morsel.arrays)))
+            consume(self, morsel, slot, context)
+
+        monkeypatch.setattr(NodeSink, "consume", spy)
+        frames, paths = star
+        got = scan(paths["da"]).join(scan(paths["db"]), how="cross").collect()
+        assert len(got) == len(frames["da"]) * len(frames["db"])
+        assert not any("__index__" in names for names in seen)

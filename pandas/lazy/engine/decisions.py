@@ -358,6 +358,16 @@ class DecisionLayer:
                     order_relaxed
                     and output_order_unobservable(consumer_pipeline, sink, True, keys)
                 )
+                if not sink.node.order_free and check_ties:
+                    # the group order shows only through sorts that
+                    # check for ties (the query reruns in order if any)
+                    tie_sorts: list[PhysicalSort | PhysicalTopK] = []
+                    if output_order_unobservable(
+                        consumer_pipeline, sink, False, keys, ties=tie_sorts
+                    ):
+                        for sort in tie_sorts:
+                            sort.check_ties = True
+                        sink.node.order_free = True
                 continue
             if isinstance(sink.node, PhysicalJoinChain):
                 strict = output_order_unobservable(consumer_pipeline, sink, False)

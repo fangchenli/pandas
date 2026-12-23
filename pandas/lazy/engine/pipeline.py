@@ -40,6 +40,7 @@ from dataclasses import (
 from typing import TYPE_CHECKING, Any
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.budget import trim_heap
 
 # gates and entry points of ``parallel`` are read through the module, so
 # that a test patching them there is seen here
@@ -50,6 +51,7 @@ from pandas.lazy.engine.parallel import (
 from pandas.lazy.physical import (
     ExecutionContext,
     PhysicalCSVScan,
+    PhysicalDistinct,
     PhysicalFilter,
     PhysicalFusedPipeline,
     PhysicalHashAggregate,
@@ -111,16 +113,38 @@ def _scan_reads_whole(pipeline: Pipeline) -> bool:
     )
 
 
-def _streamed_aggregate(pipeline: Pipeline) -> PhysicalHashAggregate | None:
-    """The group-by a file-scan pipeline ends in, when it takes the scan's
-    batches as they are read (physical/groupby_stream.py)."""
+def _streamed_aggregate(
+    pipeline: Pipeline, ctx: ExecutionContext
+) -> PhysicalPlan | None:
+    """The group-by or distinct a pipeline ends in, when it takes the
+    batches of the scan or join chain below as they come
+    (physical/groupby_stream.py, ``PhysicalDistinct._execute_streamed``).
+    A distinct takes a scan's batches only when the scan would not fit in
+    a quarter of the budget: it gains memory, not time."""
     sink = pipeline.sink
     if not (isinstance(sink, NodeSink) and sink.n_slots == 1):
         return None
     node = sink.node
     if isinstance(node, PhysicalHashAggregate) and takes_batches(node):
         return node
+    if isinstance(node, PhysicalDistinct):
+        scan = pipeline.source_node
+        if scan is None:
+            return node
+        budget = ctx.memory_budget
+        if (
+            isinstance(scan, PhysicalParquetScan)
+            and budget is not None
+            and budget.choice(scan, "distinct_streams", lambda: scan.decoded_size())
+            > budget.share(_DISTINCT_STREAM_SHARE)
+        ):
+            return node
     return None
+
+
+# A distinct takes the batches of a Parquet scan that decodes to more than
+# this share of the budget.
+_DISTINCT_STREAM_SHARE = 0.25
 
 
 def _streams_into_chain(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
@@ -292,7 +316,17 @@ class NodeSink(Sink):
     def finalize(self, context: ExecutionContext) -> ArrayDict:
         if self._result is None:
             self._result = self.bound().execute(context)
+            # the inputs are not needed again
+            self._slots = [None] * self.n_slots
         return self._result
+
+    def take(self, context: ExecutionContext) -> ArrayDict:
+        """The result, for the one pipeline that reads it: the sink keeps
+        nothing after (a finished input of a later operator would stay
+        held until the query ends)."""
+        result = self.finalize(context)
+        self._result = None
+        return result
 
     def bound(self) -> PhysicalPlan:
         """The node over its inputs as they came."""
@@ -649,6 +683,14 @@ class PipelineExecutor:
                 self._run_pipeline(p, context)
 
     def _run_pipeline(self, pipeline: Pipeline, context: ExecutionContext) -> None:
+        self._run_one(pipeline, context)
+        budget = context.memory_budget
+        if budget is not None and budget.explicit:
+            # what the pipeline freed goes back to the system, for the
+            # pipelines after it
+            trim_heap()
+
+    def _run_one(self, pipeline: Pipeline, context: ExecutionContext) -> None:
         # Pipelines feeding a multi-input sink run in an isolated
         # sub-context, mirroring how join/concat executed each side
         # in a clone before; their metadata is captured on the
@@ -679,12 +721,12 @@ class PipelineExecutor:
             pipeline.source_node is not None
             and isinstance(pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan))
             and (
-                _streamed_aggregate(pipeline) is not None
+                _streamed_aggregate(pipeline, ctx) is not None
                 or not _scan_reads_whole(pipeline)
             )
         ):
             node: PhysicalPlan = pipeline.source_node
-            streamed = _streamed_aggregate(pipeline)
+            streamed = _streamed_aggregate(pipeline, ctx)
             if streamed is not None and isinstance(node, PhysicalParquetScan):
                 node = dataclasses.replace(
                     node,
@@ -724,7 +766,7 @@ class PipelineExecutor:
                 if (
                     isinstance(source, NodeSink)
                     and source.streams
-                    and _streamed_aggregate(pipeline) is not None
+                    and _streamed_aggregate(pipeline, ctx) is not None
                 ):
                     # a join chain streaming a scan through: the group-by
                     # takes its result batch by batch
@@ -734,7 +776,11 @@ class PipelineExecutor:
                         Morsel({}, stream=stream), pipeline.sink_slot, ctx
                     )
                     return
-                arrays = source.finalize(ctx)
+                arrays = (
+                    source.take(ctx)
+                    if isinstance(source, NodeSink)
+                    else source.finalize(ctx)
+                )
 
             # M3: stateless pipelines over in-memory sources run their
             # operator chain morsel-parallel (engine/parallel.py); the
@@ -840,8 +886,9 @@ def execute_as_pipelines(plan: PhysicalPlan, context: ExecutionContext) -> Array
 
 
 def _keep_orders(plan: PhysicalPlan) -> None:
-    """Undo the decisions that let a join chain drop its order for a sort
-    that checks for ties (the decision layer then makes the others)."""
+    """Undo the decisions that let a join chain or a group-by drop its
+    order for a sort that checks for ties (the decision layer then makes
+    the others)."""
     stack = [plan]
     seen: set[int] = set()
     while stack:
@@ -851,7 +898,7 @@ def _keep_orders(plan: PhysicalPlan) -> None:
         seen.add(id(node))
         if isinstance(node, (PhysicalSort, PhysicalTopK)) and node.check_ties:
             node.check_ties = False
-        elif isinstance(node, PhysicalJoinChain):
+        elif isinstance(node, (PhysicalJoinChain, PhysicalHashAggregate)):
             node.order_free = False
         stack.extend(node.children())
 
