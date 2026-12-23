@@ -23,10 +23,8 @@ from pandas.lazy.expr_props import (
 from pandas.lazy.ir import (
     Alias,
     Call,
-    Cast,
     FieldRef,
     IRNode,
-    Literal,
 )
 from pandas.lazy.naming import extract_output_name
 
@@ -301,76 +299,42 @@ def rewrite_predicate_through_project(
     # Count the complexity (number of nodes)
     complexity = [0]  # Use list for mutable counter in nested function
 
-    def rewrite_node(node: IRNode) -> IRNode | None:
+    class _Declined(Exception):
+        pass
+
+    def rewrite_node(node: IRNode) -> IRNode:
         complexity[0] += 1
         if complexity[0] > max_complexity:
-            return None
-
-        if isinstance(node, Literal):
-            return node
-
-        elif isinstance(node, FieldRef):
+            raise _Declined
+        if isinstance(node, FieldRef):
             # This is the key substitution
             if node.name in lineage:
                 source_expr = lineage[node.name]
                 # Don't substitute aggregates or complex functions
                 if _contains_aggregate(source_expr):
-                    return None
+                    raise _Declined
                 # Recursively rewrite the source expression
                 return rewrite_node(source_expr)
             # Column not in lineage - must come from input directly
             return node
-
-        elif isinstance(node, Alias):
-            new_arg = rewrite_node(node.arg)
-            if new_arg is None:
-                return None
-            if new_arg is not node.arg:
-                return Alias(new_arg, node.name)
-            return node
-
-        elif isinstance(node, Cast):
-            new_arg = rewrite_node(node.arg)
-            if new_arg is None:
-                return None
-            if new_arg is not node.arg:
-                return Cast(new_arg, node.target_dtype)
-            return node
-
-        elif isinstance(node, Call):
+        if isinstance(node, Call) and node.is_aggregate:
             # Don't rewrite through aggregates
-            if node.is_aggregate:
-                return None
+            raise _Declined
+        # every operand, keyword ones too (a case_when's cases and
+        # otherwise, a window's keys)
+        return with_child_nodes(node, rewrite_node)
 
-            new_args = []
-            for arg in node.args:
-                new_arg = rewrite_node(arg)
-                if new_arg is None:
-                    return None
-                new_args.append(new_arg)
-
-            if tuple(new_args) != node.args:
-                return Call(
-                    node.function, tuple(new_args), node.kwargs, node.is_aggregate
-                )
-            return node
-
-        return node
-
-    return rewrite_node(predicate_ir)
+    try:
+        return rewrite_node(predicate_ir)
+    except _Declined:
+        return None
 
 
 def _contains_aggregate(node: IRNode) -> bool:
     """Check if an IR node contains any aggregate functions."""
-    if isinstance(node, Call):
-        if node.is_aggregate:
-            return True
-        return any(_contains_aggregate(arg) for arg in node.args)
-    elif isinstance(node, Alias):
-        return _contains_aggregate(node.arg)
-    elif isinstance(node, Cast):
-        return _contains_aggregate(node.arg)
-    return False
+    if isinstance(node, Call) and node.is_aggregate:
+        return True
+    return any(_contains_aggregate(child) for child in child_nodes(node) or ())
 
 
 # =============================================================================

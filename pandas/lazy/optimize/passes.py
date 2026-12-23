@@ -29,6 +29,7 @@ import pyarrow as pa
 
 from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import (
+    child_nodes,
     is_row_wise,
     split_conjuncts,
     split_operands,
@@ -1210,18 +1211,10 @@ def _is_volatile(ir: IRNode) -> bool:
     Volatile functions should never be CSE'd because they may return different
     values each time they're called.
     """
-    if isinstance(ir, Call):
-        if ir.function in VOLATILE_FUNCTIONS:
-            return True
-        # Check arguments recursively
-        for arg in ir.args:
-            if _is_volatile(arg):
-                return True
-    elif isinstance(ir, Alias):
-        return _is_volatile(ir.arg)
-    elif isinstance(ir, Cast):
-        return _is_volatile(ir.arg)
-    return False
+    if isinstance(ir, Call) and ir.function in VOLATILE_FUNCTIONS:
+        return True
+    # every operand, keyword ones too (a case_when's branches)
+    return any(_is_volatile(child) for child in child_nodes(ir) or ())
 
 
 class CommonSubexpressionElimination(PlanVisitor):

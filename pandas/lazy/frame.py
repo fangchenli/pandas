@@ -52,8 +52,8 @@ from pandas.lazy.backends.convert import (
     active_ledgers,
     arrays_to_dataframe,
     conversion_ledger,
-    record_fallback,
     fallback_warnings,
+    record_fallback,
 )
 from pandas.lazy.backends.rolling_time import (
     ROLLING_FUNCTIONS,
@@ -73,7 +73,6 @@ from pandas.lazy.index_keys import group_keys_placed
 from pandas.lazy.ir import (
     Alias,
     Call,
-    Cast,
     FieldRef,
 )
 from pandas.lazy.naming import renamed_column
@@ -2340,14 +2339,13 @@ def _is_trivial_agg(ir: IRNode) -> bool:
 
 
 def _expr_contains_aggregate(ir: IRNode) -> bool:
-    """True if any aggregate call appears anywhere in the expression tree."""
-    if isinstance(ir, Call):
-        if ir.is_aggregate:
-            return True
-        return any(_expr_contains_aggregate(a) for a in ir.args)
-    if isinstance(ir, (Alias, Cast)):
-        return _expr_contains_aggregate(ir.arg)
-    return False
+    """True if any aggregate call appears anywhere in the expression tree
+    (keyword operands too: a case_when's branches)."""
+    from pandas.lazy.expr_props import child_nodes
+
+    if isinstance(ir, Call) and ir.is_aggregate:
+        return True
+    return any(_expr_contains_aggregate(a) for a in child_nodes(ir) or ())
 
 
 def _extract_agg_leaves(
@@ -2377,13 +2375,12 @@ def _extract_agg_leaves(
             out_name = f"__agg_{next(counter)}__"
             leaves.append((out_name, agg_call))
             return FieldRef(out_name)
-        new_args = tuple(_extract_agg_leaves(a, counter, leaves, pre) for a in ir.args)
-        return Call(ir.function, new_args, ir.kwargs, ir.is_aggregate)
-    if isinstance(ir, Cast):
-        return Cast(_extract_agg_leaves(ir.arg, counter, leaves, pre), ir.target_dtype)
-    if isinstance(ir, Alias):
-        return Alias(_extract_agg_leaves(ir.arg, counter, leaves, pre), ir.name)
-    return ir
+    from pandas.lazy.expr_props import with_child_nodes
+
+    # every operand, keyword ones too (a case_when's branches)
+    return with_child_nodes(
+        ir, lambda child: _extract_agg_leaves(child, counter, leaves, pre)
+    )
 
 
 class LazyRolling:

@@ -1139,3 +1139,37 @@ def test_any_all_of_only_missing_values_is_eagers(dtype, function):
                 .sort_index()
             )
             assert got.tolist() == expected.sort_index().tolist(), mode
+
+
+@pytest.mark.parametrize("otherwise", ["text", "z"])
+def test_filter_through_a_case_when_of_a_computed_column(otherwise):
+    # the filter moves below the projections; a column read in a
+    # case_when's branches (keyword operands) is rewritten too (capture's
+    # notebooks: KeyError 'text')
+    df = pd.DataFrame(
+        {
+            "z": ["11432-1", None, "02134", "99999-12", None, "7", "00000"],
+            "n": range(7),
+        }
+    )
+    value = when(col("text") == lit("00000")).then(lit(None)).otherwise(col(otherwise))
+    query = (
+        df.lazy()
+        .with_columns(col("z").str.slice(0, 5).alias("text"))
+        .select(value.alias("v"), col("n"))
+        .filter(col("v").str.startswith("0"))
+    )
+    text = df["z"].str.slice(0, 5)
+    v = df[otherwise if otherwise == "z" else "z"].copy()
+    if otherwise == "text":
+        v = text.copy()
+    v[text == "00000"] = None
+    expected = pd.DataFrame({"v": v, "n": df["n"]})
+    expected = expected[expected["v"].str.startswith("0").fillna(False).astype(bool)]
+    for physical in (True, False):
+        got = query.collect(use_physical_planner=physical)
+        tm.assert_frame_equal(
+            got.reset_index(drop=True),
+            expected.reset_index(drop=True),
+            check_dtype=False,
+        )
