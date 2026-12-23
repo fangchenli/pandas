@@ -20,6 +20,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -253,6 +255,10 @@ def grouped_window(
         if aggregate is None or values is None:
             return None
         return aggregate(function, values, keys, options or {})
+    if isinstance(values, (pa.Array, pa.ChunkedArray)):
+        if function not in _CUMULATIVE and function not in _SHIFTS:
+            return None
+        return _arrow_window(function, values, keys, n)
     if function != "row_number":
         if not isinstance(values, np.ndarray) or values.ndim != 1:
             return None
@@ -266,7 +272,7 @@ def grouped_window(
             if values.dtype.kind not in "iubfM":
                 return None
         elif function in _SHIFTS:
-            if values.dtype.kind not in "iubf":
+            if values.dtype.kind not in "iubfmM":
                 return None
         elif values.dtype not in _VALUE_DTYPES:
             return None
@@ -440,6 +446,14 @@ def _shift(
     import pandas as pd
     from pandas._libs.lazy_groupby import window_shift_values
 
+    if values.dtype.kind in "mM":
+        # the ticks moved, a gap (or a NaT moved) NaT, as eager's shift
+        ticks = np.ascontiguousarray(values).view(np.int64)
+        moved = np.empty(len(ticks), dtype=np.int64)
+        gap = np.empty(len(ticks), dtype=np.uint8)
+        window_shift_values(labels.view(np.int64), ticks, n_groups, periods, moved, gap)
+        moved[gap.view(np.bool_)] = np.iinfo(np.int64).min
+        return moved.view(values.dtype)
     kernel_values = np.ascontiguousarray(
         values.view(np.uint8) if values.dtype == np.bool_ else values
     )
@@ -458,6 +472,82 @@ def _shift(
     if values.dtype.kind == "f":
         return pd.arrays.FloatingArray(data, mask)
     return pd.arrays.IntegerArray(data, mask)
+
+
+def _arrow_window(
+    function: str,
+    values: pa.Array | pa.ChunkedArray,
+    keys: list[np.ndarray | PyArrowArray],
+    n: int,
+) -> PyArrowArray | None:
+    """A running sum / min / max or a lag / lead of an Arrow (or masked)
+    64-bit integer, float64, timestamp or duration column within each
+    partition, on its values in NumPy, back in its own Arrow type: a
+    missing value is skipped by a running statistic and stays missing,
+    as eager's; a row whose key is missing is missing. None for any other
+    type (a float column holding NaN included: eager keeps NaN apart from
+    a missing value)."""
+    t = values.type
+    timed = pa.types.is_timestamp(t) or pa.types.is_duration(t)
+    if function in _CUMULATIVE and timed:
+        return None
+    if not (
+        timed
+        or (pa.types.is_signed_integer(t) and t.bit_width == 64)
+        or pa.types.is_float64(t)
+    ):
+        return None
+    coded = partition_codes(keys)
+    if coded is None:
+        return None
+    labels, n_groups = coded
+    codes = labels.view(np.int64)
+    if isinstance(values, pa.ChunkedArray):
+        values = values.combine_chunks()
+    absent = (
+        values.is_null().to_numpy(zero_copy_only=False)
+        if values.null_count
+        else np.zeros(len(values), dtype=bool)
+    )
+    storage = values.cast(pa.int64()) if timed else values
+    if pa.types.is_float64(t):
+        data = storage.to_numpy(zero_copy_only=False)
+        if int(np.isnan(data).sum()) != values.null_count:
+            return None
+    else:
+        filler: int = 0
+        if function == "cum_min":
+            filler = np.iinfo(t.to_pandas_dtype()).max
+        elif function == "cum_max":
+            filler = np.iinfo(t.to_pandas_dtype()).min
+        data = pc.fill_null(storage, filler).to_numpy(zero_copy_only=False)
+    data = np.ascontiguousarray(data)
+    out = np.empty(len(data), dtype=data.dtype)
+    if function in _SHIFTS:
+        from pandas._libs.lazy_groupby import window_shift_values
+
+        gap = np.empty(len(data), dtype=np.uint8)
+        periods = n if function == "lag" else -n
+        window_shift_values(codes, data, n_groups, periods, out, gap)
+        moved = np.empty(len(data), dtype=np.uint8)
+        window_shift_values(
+            codes, absent.view(np.uint8), n_groups, periods, moved, np.empty_like(gap)
+        )
+        absent = gap.view(np.bool_) | moved.view(np.bool_)
+    else:
+        from pandas._libs.lazy_groupby import window_running
+
+        kind = {"cum_sum": 0, "cum_min": 1, "cum_max": 2}[function]
+        window_running(codes, data, out, n_groups, kind)
+        absent = absent | (labels < 0)
+    if pa.types.is_float64(t):
+        out[absent] = 0.0
+        if np.isnan(out).any():
+            # a running sum of inf and -inf: eager makes it missing for an
+            # Arrow column and keeps NaN for a masked one
+            return None
+    result = pa.array(out, mask=absent if absent.any() else None)
+    return result.cast(t) if timed else result
 
 
 def _group_order(

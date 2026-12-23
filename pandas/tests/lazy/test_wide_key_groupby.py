@@ -629,6 +629,28 @@ class TestDistinctCountOfWideValues:
         )
         tm.assert_frame_equal(result, expected, check_dtype=False)
 
+    @pytest.mark.parametrize("seed", range(3))
+    def test_floats_by_their_bits(self, seed, threads, low, mode):
+        # a float column counts -0.0 and 0.0 once and skips NaN (it took a
+        # value factorize: 2M rows 330 ms)
+        rng = np.random.default_rng(seed)
+        n = 3000
+        values = rng.choice(
+            np.r_[rng.normal(size=400), [0.0, -0.0, np.nan, np.inf, -np.inf]], n
+        )
+        frame = pd.DataFrame({"g": rng.integers(0, 30, n), "v": values})
+        frame.loc[frame["g"] == 3, "v"] = np.nan  # a group with no value
+        result = (
+            frame.lazy()
+            .group_by("g")
+            .agg(col("v").n_unique().alias("u"))
+            .collect(**mode)
+        )
+        expected = frame.groupby("g", as_index=False, sort=False).agg(
+            u=("v", "nunique")
+        )
+        tm.assert_frame_equal(result, expected, check_dtype=False)
+
     def test_rows_masked_out(self, threads):
         gid = np.array([0, 1, 0, 1, 0, -1, 2], dtype=np.int64)
         vals = np.array([5, 5, 5, 6, 2**62, 9, 1], dtype=np.int64)

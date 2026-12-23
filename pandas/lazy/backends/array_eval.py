@@ -772,6 +772,78 @@ def _reject_number_with_temporal(node: Call, args: list[Any]) -> None:
             )
 
 
+def _arrow_cast_target(dtype: object) -> pa.DataType | None:
+    """The Arrow type the engine holds a cast's target in when it is a
+    masked number or boolean type (held in Arrow), an Arrow number, boolean
+    or time type, or pandas' Arrow text (``str``, ``string``); None for
+    any other target."""
+    import pandas as pd
+    from pandas.core.arrays.masked import BaseMaskedDtype
+
+    if isinstance(dtype, BaseMaskedDtype):
+        return pa.from_numpy_dtype(dtype.numpy_dtype)
+    if isinstance(dtype, pd.ArrowDtype):
+        t = dtype.pyarrow_dtype
+        if (
+            pa.types.is_integer(t)
+            or pa.types.is_floating(t)
+            or pa.types.is_boolean(t)
+            or pa.types.is_timestamp(t)
+            or pa.types.is_duration(t)
+        ):
+            return t
+        return None
+    if isinstance(dtype, pd.StringDtype) and dtype.storage == "pyarrow":
+        return pa.large_string()
+    return None
+
+
+def _arrow_cast(arr: ArrayLike, dtype: object) -> PyArrowArray | None:
+    """A cast to a type the engine holds in Arrow (``_arrow_cast_target``)
+    done by Arrow's checked cast: of NumPy numbers or booleans (NaN
+    missing, as eager's ``astype`` to a nullable type makes it), of Arrow
+    numbers, booleans or times, of Arrow text to text and of integers to
+    text (the digits eager writes). None where
+    eager decides (text to anything else, objects, a value the checked
+    cast refuses: eager then raises or rounds as it does)."""
+    target = _arrow_cast_target(dtype)
+    if target is None:
+        return None
+    text_target = pa.types.is_large_string(target)
+    if isinstance(arr, np.ndarray):
+        if arr.dtype.kind not in ("iu" if text_target else "iufb"):
+            return None  # (a float or boolean as text is eager's to write)
+        source: PyArrowArray = pa.array(arr, from_pandas=True)
+    elif isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        source = arr
+        t = arr.type
+        if pa.types.is_string(t) or pa.types.is_large_string(t):
+            if not text_target:
+                return None
+        elif text_target:
+            if not pa.types.is_integer(t):
+                return None
+        elif not (
+            pa.types.is_integer(t)
+            or pa.types.is_floating(t)
+            or pa.types.is_boolean(t)
+            or pa.types.is_timestamp(t)
+            or pa.types.is_duration(t)
+        ):
+            return None
+    else:
+        return None
+    timed = pa.types.is_timestamp(source.type) or pa.types.is_duration(source.type)
+    if timed != (pa.types.is_timestamp(target) or pa.types.is_duration(target)):
+        return None  # (eager refuses times to numbers and back)
+    if source.type == target:
+        return source
+    try:
+        return source.cast(target)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+        return None
+
+
 class ArrayEvaluator:
     """
     Evaluates IR expressions directly on arrays.
@@ -1645,6 +1717,9 @@ class ArrayEvaluator:
             if is_arrow_backed(arr):
                 return arr.cast(self._dtype_to_arrow(resolved))
             return arr.astype(resolved)
+        to_arrow = _arrow_cast(arr, dtype)
+        if to_arrow is not None:
+            return to_arrow
         import pandas as pd
 
         record_fallback("cast", f"no kernel for a cast to {dtype}", "coverage")

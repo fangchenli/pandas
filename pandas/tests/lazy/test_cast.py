@@ -108,3 +108,81 @@ def test_cast_of_one_value_is_a_column(value, dtype, mode):
         one = 6 if dtype == "Int64" else "z"
     result = df.lazy().select("a", value.cast(dtype).alias("o")).collect(**MODES[mode])
     tm.assert_series_equal(result["o"], pd.Series([one] * 3, name="o").astype(dtype))
+
+
+def _nullable_sources():
+    import numpy as np
+
+    return pd.DataFrame(
+        {
+            "i": [1, -2, 3, 2**40],
+            "big": [2**62 + 1, 1, 2, 3],
+            "f": [1.0, float("nan"), -0.0, 3.0],
+            "frac": [1.5, float("nan"), 2.0, 3.0],
+            "b": [True, False, True, False],
+            "m": pd.array([1, None, 3, -4], dtype="Int64"),
+            "mf": pd.array([1.5, None, 3.0, 4.0], dtype="Float64"),
+            "mb": pd.array([True, None, False, True], dtype="boolean"),
+            "ai": pd.array([1, None, 3, 4], dtype="int64[pyarrow]"),
+            "af": pd.array([1.0, None, np.nan, 4.0], dtype="double[pyarrow]"),
+            "at": pd.array(
+                pd.date_range("2020", periods=4, freq="D"),
+                dtype="timestamp[us][pyarrow]",
+            ),
+            "s": pd.array(["p", None, "q", "r"], dtype="str"),
+            "sa": pd.array(["p", None, "q", "r"], dtype="string[pyarrow]"),
+            "sn": pd.array(["p", None, "q", "r"], dtype="string"),
+        }
+    )
+
+
+# (ArrowNotImplementedError is a NotImplementedError, ArrowInvalid a
+# ValueError)
+REFUSED = (TypeError, ValueError, OverflowError, NotImplementedError)
+
+NULLABLE_TARGETS = [
+    "Int64",
+    "Int32",
+    "UInt8",
+    "Float64",
+    "Float32",
+    "boolean",
+    "int64[pyarrow]",
+    "double[pyarrow]",
+    "float[pyarrow]",
+    "bool[pyarrow]",
+    "timestamp[ms][pyarrow]",
+    "str",
+    "string",
+    "string[pyarrow]",
+]
+
+
+@pytest.mark.parametrize("target", NULLABLE_TARGETS)
+@pytest.mark.parametrize("column", list(_nullable_sources().columns))
+def test_casts_to_types_held_in_arrow(column, target):
+    # a cast to a nullable, Arrow or text type was handed to eager pandas;
+    # Arrow's checked cast now does it where eager would give the same
+    from pandas.lazy.backends.convert import conversion_ledger
+
+    frame = _nullable_sources()
+    query = frame.lazy().select(col(column).cast(target).alias("z"))
+    try:
+        expected = frame[column].astype(target).rename("z").to_frame()
+    except REFUSED:
+        with pytest.raises(REFUSED):
+            query.collect()
+        return
+    with conversion_ledger() as ledger:
+        got = query.collect()
+    tm.assert_frame_equal(got, expected)
+    exact_numbers = ["Int64", "Float64", "boolean", "int64[pyarrow]"]
+    exact_numbers += ["double[pyarrow]", "bool[pyarrow]"]
+    covered = (
+        column in ("i", "f", "b", "m", "mb", "ai") and target in exact_numbers
+    ) or (
+        column in ("s", "sa", "sn", "i", "big", "m", "ai")
+        and target in ("str", "string[pyarrow]")
+    )
+    if covered:
+        assert ledger.fallbacks == [], ledger.fallbacks

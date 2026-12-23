@@ -421,3 +421,67 @@ def test_windows_of_expressions(make):
     got, fallbacks = _fallbacks(query)
     tm.assert_frame_equal(got, query.collect(use_physical_planner=False))
     assert fallbacks == []
+
+
+def _running_frame(n=2_000, seed=13):
+    rng = np.random.default_rng(seed)
+    missing = rng.random(n) < 0.15
+    ints = rng.integers(-1_000, 1_000, n)
+    floats = rng.normal(size=n)
+    key = rng.integers(0, 25, n).astype(float)
+    key[rng.random(n) < 0.05] = np.nan
+    times = pd.Series(pd.date_range("2020", periods=n, freq="min"))
+    times[rng.random(n) < 0.05] = pd.NaT
+    return pd.DataFrame(
+        {
+            "k": key,
+            "k_text": pd.array(rng.choice(["a", "b", "c"], n), dtype="string[pyarrow]"),
+            "m": pd.array(ints, dtype="Int64"),
+            "ai": pd.array(np.where(missing, None, ints), dtype="int64[pyarrow]"),
+            "af": pd.array(np.where(missing, None, floats), dtype="double[pyarrow]"),
+            "at": pd.array(
+                pd.date_range("2021", periods=n, freq="h"),
+                dtype="timestamp[us][pyarrow]",
+            ),
+            "t": times,
+            "td": pd.to_timedelta(rng.integers(0, 10**6, n), unit="s"),
+        }
+    ).assign(m=lambda d: d["m"].mask(missing))
+
+
+RUNNING = {
+    "cum_sum": lambda c: c.cum_sum(),
+    "cum_min": lambda c: c.cum_min(),
+    "cum_max": lambda c: c.cum_max(),
+    "lag": lambda c: c.lag(1),
+    "lead2": lambda c: c.lead(2),
+}
+
+
+@pytest.mark.parametrize("function", list(RUNNING))
+@pytest.mark.parametrize("value", ["m", "ai", "af", "at", "t", "td"])
+@pytest.mark.parametrize("keys", [["k"], ["k_text"]])
+def test_running_and_shifts_of_other_columns(function, value, keys):
+    # running statistics and lag / lead of nullable, Arrow and time columns
+    # went to eager pandas
+    if value in ("at", "t", "td") and function.startswith("cum"):
+        pytest.skip("eager has no running sum of times; min / max stay eager")
+    df = _running_frame()
+    query = df.lazy().select(RUNNING[function](col(value)).over(keys).alias("r"))
+    got, fallbacks = _fallbacks(query)
+    tm.assert_frame_equal(got, query.collect(use_physical_planner=False))
+    assert fallbacks == []
+
+
+def test_arrow_float_with_nan_stays_with_eager():
+    # NaN apart from a missing value: eager keeps both
+    df = pd.DataFrame(
+        {
+            "k": [1, 1, 2, 2, 1],
+            "v": pd.array([1.0, None, np.nan, 2.0, 3.0], dtype="double[pyarrow]"),
+        }
+    )
+    for make in (lambda c: c.cum_sum(), lambda c: c.lag(1)):
+        query = df.lazy().select(make(col("v")).over("k").alias("r"))
+        got, _ = _fallbacks(query)
+        tm.assert_frame_equal(got, query.collect(use_physical_planner=False))

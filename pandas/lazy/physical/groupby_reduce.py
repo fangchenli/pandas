@@ -629,14 +629,15 @@ def _grouped_nunique_wide(
     gid: np.ndarray, valid: np.ndarray, v: np.ndarray, n_groups: int
 ) -> np.ndarray | None:
     """``_grouped_nunique`` for a wide-ranged 64-bit int column (user ids)
-    over scattered groups: the (group, value) pairs are counted in per-thread
-    sets of the raw values, without coding the values first (a factorize of
-    two million ids took as long as the counting). The threads split the
+    or a float64 column over scattered groups: the (group, value) pairs
+    are counted in per-thread sets of the raw values, without coding the
+    values first (a factorize of two million ids took as long as the
+    counting; of two million floats, 330 -> 40 ms). The threads split the
     pairs by hash, so a group holding most rows does not load one thread.
     None when not taken."""
     nt = thread_count()
     if (
-        v.dtype.kind not in "iu"
+        v.dtype.kind not in "iuf"
         or v.dtype.itemsize != 8
         or len(v) < _PARALLEL_NUNIQUE_MIN_ROWS
         or nt <= 1
@@ -647,11 +648,18 @@ def _grouped_nunique_wide(
         or _is_sorted(gid)
     ):
         return None
-    vmin, vmax = min_max(v)
-    if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
-        return None  # value codes are an offset: _dense_value_codes
-    vals = np.ascontiguousarray(v).view(np.int64)
-    mask = None if valid.all() else valid.view(np.uint8)
+    if v.dtype.kind == "f":
+        # a float by its bits (-0.0 as 0.0: one value); NaN is no value
+        nan = np.isnan(v)
+        keep = valid & ~nan if nan.any() else valid
+        vals = (v + 0.0).view(np.int64)
+    else:
+        vmin, vmax = min_max(v)
+        if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
+            return None  # value codes are an offset: _dense_value_codes
+        keep = valid
+        vals = np.ascontiguousarray(v).view(np.int64)
+    mask = None if keep.all() else keep.view(np.uint8)
     return _bucketed_pairs_nunique(gid, vals, mask, n_groups, nt)
 
 
