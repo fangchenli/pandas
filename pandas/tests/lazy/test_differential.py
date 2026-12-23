@@ -144,8 +144,10 @@ def _low_gates(mp):
     from pandas.lazy.physical import groupby_gates as gb_gates
     from pandas.lazy.physical import groupby_keys as gb_keys
     from pandas.lazy.physical import groupby_reduce as gb_reduce
+    from pandas.lazy.physical import project_filter
 
     mp.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
+    mp.setattr(project_filter, "_PARALLEL_PROJECT_MIN_ROWS", 0)
     mp.setattr(fused, "_CONJUNCT_GATHER_BELOW", 0.5)
     mp.setattr(fused, "_CONJUNCT_GATHER_COLUMNS_BELOW", 0.5)
     mp.setattr(codes, "_MIN_ROWS", 0)

@@ -283,11 +283,12 @@ def _factorize_from_classified(
     strings: list[tuple[str, tuple[np.ndarray, ...]]],
     n: int,
     rows: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Factorize a classified mixed key into dense int64 codes in parallel.
 
-    Returns (codes int64[n], reps int64[n_groups]). ``reps[c]`` is a row whose
-    key equals group ``c`` (to recover the real key values). Groups are exact
+    Returns (codes int64[n], reps int64[n_groups], sizes int64[n_groups]).
+    ``reps[c]`` is a row whose key equals group ``c`` (to recover the real
+    key values), ``sizes[c]`` its number of rows. Groups are exact
     (128-bit key hash; see lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md).
     With ``rows`` the ``n`` keys are those at ``rows`` (``_combined_key_hash``)
     and ``reps`` are positions in ``rows``.
@@ -313,20 +314,22 @@ def _factorize_from_classified(
     perm, off = _partition_by_key(np.ascontiguousarray(acc), nb)
     codes = np.empty(n, dtype=np.int64)
 
-    def fac(b: Any) -> tuple[int, np.ndarray]:
+    def fac(b: Any) -> tuple[int, np.ndarray, np.ndarray]:
         return bucket_factorize(perm, int(off[b]), int(off[b + 1]), acc, acc2, codes)
 
     parts = list(groupby_pool().map(fac, range(nb)))
     # offset each bucket's local codes by its global base; concat reps in order
     base = 0
     reps_list = []
+    sizes_list = []
     shifts = []
     for b in range(nb):
-        ng, rep = parts[b]
+        ng, rep, size = parts[b]
         if ng:
             if base:
                 shifts.append((int(off[b]), int(off[b + 1]), base))
             reps_list.append(rep)
+            sizes_list.append(size)
             base += ng
     if shifts:
         list(
@@ -334,8 +337,9 @@ def _factorize_from_classified(
                 lambda s: add_code_base(perm, s[0], s[1], codes, s[2]), shifts
             )
         )
-    reps = np.concatenate(reps_list) if reps_list else np.empty(0, dtype=np.int64)
-    return codes, reps
+    if not reps_list:
+        return codes, np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    return codes, np.concatenate(reps_list), np.concatenate(sizes_list)
 
 
 def _string_hash_grouped_table(
@@ -385,7 +389,7 @@ def _string_hash_grouped_table(
     int_like, strings = cls
     if not strings:
         return None
-    codes, reps = _factorize_from_classified(int_like, strings, n)
+    codes, reps, _ = _factorize_from_classified(int_like, strings, n)
 
     value_cols = list(dict.fromkeys(in_col for _, in_col, _ in agg_specs))
     code_name = fresh_name(
@@ -825,7 +829,7 @@ def _hashed_string_key_codes(
     buffers = _hash_str_buffers(arr)
     if buffers is None:
         return None
-    codes, reps = _factorize_from_classified([], [("key", buffers)], n)
+    codes, reps, _ = _factorize_from_classified([], [("key", buffers)], n)
     if ordered:
         return _first_appearance_remap(codes, len(reps))
     return codes, len(reps)
@@ -894,7 +898,7 @@ def late_text_key_codes(
     if sampled_bytes < _HASHED_STRING_KEY_MIN_BYTES * len(sample):
         return None  # short keys: Arrow's dictionary encode of the gathered rows
     at = rows.astype(np.int64, copy=False)
-    codes, reps = _factorize_from_classified([], [("key", buffers)], n, rows=at)
+    codes, reps, _ = _factorize_from_classified([], [("key", buffers)], n, rows=at)
     n_groups = len(reps)
     if not ordered:
         return codes, n_groups, reps
@@ -1056,11 +1060,11 @@ def _hashed_key_tuple_codes(
         strings.append((name, buffers))
     if not wide:
         return None
-    codes, reps = _factorize_from_classified(int_like, strings, n)
+    codes, reps, sizes = _factorize_from_classified(int_like, strings, n)
     if not ordered:
         # (a bucket's rows are in row order: its first row of a group is
         # the group's first row)
-        _remember_groups(codes, reps, None)
+        _remember_groups(codes, reps, sizes)
         return codes, len(reps)
     return _first_appearance_remap(codes, len(reps))
 
@@ -1143,7 +1147,7 @@ def _selected_text_key_codes(
         (f"i{i}", np.take(key, rows).astype(np.int64, copy=False))
         for i, key in enumerate(ints)
     ]
-    codes, reps = _factorize_from_classified(int_like, strings, m, rows=rows)
+    codes, reps, _ = _factorize_from_classified(int_like, strings, m, rows=rows)
     codes, n_groups = _first_appearance_remap(codes, len(reps))
     first = _first_rows_of_ordered_codes(codes, codes >= 0, True, n_groups)
     return codes, n_groups, first, rows

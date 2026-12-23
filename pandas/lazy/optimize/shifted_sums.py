@@ -154,15 +154,22 @@ class ShiftedSumRewrite(PlanVisitor):
         new_aggregate, replacements = _one_sum_and_count(aggregate, computed, groups)
         try:
             new_schema = new_aggregate.resolve_schema()
+            # the arithmetic must give the type the sum had; its type
+            # depends on the shift's sign only through being an int
+            # literal, so one check a form (q30: 90 shifts, one form)
+            checked: dict[tuple[str, ...], LazyDtype] = {}
             for name, replacement in replacements.items():
-                # the arithmetic must give the type the sum had
-                if infer_expr_dtype(replacement, new_schema) != old_schema[name]:
+                form = _form(replacement)
+                if form not in checked:
+                    checked[form] = infer_expr_dtype(replacement, new_schema)
+                if checked[form] != old_schema[name]:
                     return None
         except (KeyError, TypeError, ValueError):
             return None
         new_exprs = tuple(Expr(_replace_fields(e._ir, replacements)) for e in top.exprs)
         if not all(
-            _same_output(Schema.from_exprs((new,), new_schema), old, old_schema)
+            _passes_through(old, replacements)
+            or _same_output(Schema.from_exprs((new,), new_schema), old, old_schema)
             for new, old in zip(new_exprs, top.exprs, strict=True)
         ):
             return None
@@ -272,6 +279,23 @@ def _one_sum_and_count(
     ]
     new_below = Project(below.input, tuple(pre_exprs))
     return Aggregate(new_below, aggregate.group_by, tuple(agg_exprs)), replacements
+
+
+def _form(replacement: IRNode) -> tuple[str, ...]:
+    """What the type of a replacement depends on: its columns, and whether
+    a shift is added (``total`` or ``total + count * shift``)."""
+    if isinstance(replacement, FieldRef):
+        return (replacement.name,)
+    return tuple(sorted(get_referenced_columns(Expr(replacement))))
+
+
+def _passes_through(old: Expr, replacements: dict[str, IRNode]) -> bool:
+    """Whether ``old`` only renames or reads a replaced sum, whose
+    replacement was checked to keep the sum's type."""
+    ir = old._ir
+    if isinstance(ir, Alias):
+        ir = ir.arg
+    return isinstance(ir, FieldRef) and ir.name in replacements
 
 
 def _same_output(new: Schema, old: Expr, old_schema: Schema) -> bool:

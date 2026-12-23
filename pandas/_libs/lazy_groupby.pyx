@@ -306,10 +306,12 @@ def bucket_factorize(
 
     Writes a LOCAL dense code (0..ng-1) into ``codes[row]`` for each row in the
     bucket; the caller offsets these by the bucket's global base. Returns
-    (ng, rep_rows int64[ng]) where ``rep_rows[c]`` is the first row seen for
-    local code ``c`` (the caller gathers the real key columns there). Buckets
-    are disjoint by key, so concatenating per-bucket results yields a global
-    factorization with no merge.
+    (ng, rep_rows int64[ng], sizes int64[ng]) where ``rep_rows[c]`` is the
+    first row seen for local code ``c`` (the caller gathers the real key
+    columns there) and ``sizes[c]`` its number of rows (counted in the
+    bucket's small table: a grouped count of every row needs no pass).
+    Buckets are disjoint by key, so concatenating per-bucket results yields
+    a global factorization with no merge.
     """
     cdef:
         Py_ssize_t m = hi - lo
@@ -319,9 +321,11 @@ def bucket_factorize(
         int64_t[::1] rep
         cnp.ndarray[int64_t, ndim=1] slot_grp
         int64_t[::1] sg
+        cnp.ndarray[int64_t, ndim=1] size_arr
+        int64_t[::1] sizes
 
     if m <= 0:
-        return (0, np.empty(0, dtype=np.int64))
+        return (0, np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
 
     # capacity = next power of two >= 2*m (load factor 0.5)
     cap = 1
@@ -330,8 +334,10 @@ def bucket_factorize(
     mask = cap - 1
 
     rep_arr = np.empty(m, dtype=np.int64)
+    size_arr = np.empty(m, dtype=np.int64)
     slot_grp = np.full(cap, -1, dtype=np.int64)  # slot -> local group id (or -1)
     rep = rep_arr
+    sizes = size_arr
     sg = slot_grp
     ng = 0
 
@@ -349,12 +355,15 @@ def bucket_factorize(
             if sg[slot] == -1:
                 sg[slot] = ng
                 rep[ng] = row
+                sizes[ng] = 1
                 codes[row] = ng
                 ng += 1
             else:
-                codes[row] = sg[slot]
+                g = sg[slot]
+                codes[row] = g
+                sizes[g] += 1
 
-    return (ng, rep_arr[:ng])
+    return (ng, rep_arr[:ng], size_arr[:ng])
 
 
 @cython.boundscheck(False)
@@ -627,127 +636,85 @@ def first_appearance_stepped_codes(
     return out_arr, nxt, firsts_arr[:nxt]
 
 
-cdef inline bint _before(int64_t a, int64_t b, bint largest) noexcept nogil:
-    """Does ``a`` come before ``b`` in the order kept (largest first, or
-    smallest first)?"""
-    return a > b if largest else a < b
+cdef inline bint _ahead(
+    int64_t va, int64_t fa, int64_t vb, int64_t fb, bint largest
+) noexcept nogil:
+    """Does the entry (value ``va``, first row ``fa``) come before (``vb``,
+    ``fb``) in the order kept: by value (largest first, or smallest
+    first), ties by first row?"""
+    if va != vb:
+        return va > vb if largest else va < vb
+    return fa < fb
 
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def top_k_threshold(const int64_t[::1] values, Py_ssize_t k, bint largest):
-    """The ``k``-th value of ``values`` in the order kept (``largest``
-    first, or smallest first), counting ties: one pass with a heap of
-    ``k`` (most values are turned away by one comparison). ``np.partition``
-    of 2M counts that are mostly ties took 53 ms; this takes ~2."""
-    cdef:
-        Py_ssize_t n = values.shape[0], i, size = 0, j, child, parent
-        int64_t v, tmp
-        int64_t *heap
-    if k < 1 or k > n:
-        raise ValueError("k outside 1 .. len(values)")
-    heap = <int64_t *>malloc(k * sizeof(int64_t))
-    if heap is NULL:
-        raise MemoryError()
-    try:
-        with nogil:
-            # heap[0]: the value the kept k would drop first
-            for i in range(n):
-                v = values[i]
-                if size < k:
-                    j = size
-                    size += 1
-                    heap[j] = v
-                    while j > 0:
-                        parent = (j - 1) >> 1
-                        if _before(heap[parent], heap[j], largest):
-                            tmp = heap[parent]
-                            heap[parent] = heap[j]
-                            heap[j] = tmp
-                            j = parent
-                        else:
-                            break
-                elif _before(v, heap[0], largest):
-                    heap[0] = v
-                    j = 0
-                    while True:
-                        child = 2 * j + 1
-                        if child >= k:
-                            break
-                        if child + 1 < k and _before(
-                            heap[child], heap[child + 1], largest
-                        ):
-                            child += 1
-                        if _before(heap[j], heap[child], largest):
-                            tmp = heap[j]
-                            heap[j] = heap[child]
-                            heap[child] = tmp
-                            j = child
-                        else:
-                            break
-            v = heap[0]
-    finally:
-        free(heap)
-    return v
-
-
-@cython.boundscheck(False)
-@cython.wraparound(False)
-def earliest_ties(
+def top_k_positions(
     const int64_t[::1] values,
-    int64_t value,
     const int64_t[::1] firsts,
-    Py_ssize_t need,
+    Py_ssize_t k,
+    bint largest,
 ):
-    """Positions of the ``need`` entries equal to ``value`` with the
-    smallest ``firsts`` (distinct first rows), in no order: one pass with a
-    heap of ``need``."""
+    """Positions of the ``k`` entries first in the order kept: by
+    ``values`` (``largest`` first, or smallest first), ties by ``firsts``
+    (distinct first rows), in no order. One pass with a heap of ``k``
+    whose root is the entry the kept ones would drop first, so most
+    entries are turned away by one comparison (``np.partition`` of 2M
+    mostly tied counts took 53 ms; a threshold, then its ties, ~6)."""
     cdef:
         Py_ssize_t n = values.shape[0], i, size = 0, j, child, parent
         int64_t tmp
         cnp.ndarray[int64_t, ndim=1] out_arr
         int64_t[::1] out
-    if need < 0 or firsts.shape[0] != n:
-        raise ValueError("need or firsts do not fit")
-    out_arr = np.empty(need, dtype=np.int64)
+    if k < 0 or k > n or firsts.shape[0] != n:
+        raise ValueError("k or firsts do not fit")
+    out_arr = np.empty(k, dtype=np.int64)
     out = out_arr
-    if need == 0:
+    if k == 0:
         return out_arr
     with nogil:
-        # a max-heap of positions by first row: out[0] has the latest
         for i in range(n):
-            if values[i] != value:
-                continue
-            if size < need:
+            if size < k:
                 j = size
                 size += 1
                 out[j] = i
                 while j > 0:
                     parent = (j - 1) >> 1
-                    if firsts[out[parent]] < firsts[out[j]]:
+                    if _ahead(
+                        values[out[parent]], firsts[out[parent]],
+                        values[out[j]], firsts[out[j]], largest,
+                    ):
                         tmp = out[parent]
                         out[parent] = out[j]
                         out[j] = tmp
                         j = parent
                     else:
                         break
-            elif firsts[i] < firsts[out[0]]:
+            elif _ahead(
+                values[i], firsts[i], values[out[0]], firsts[out[0]], largest
+            ):
                 out[0] = i
                 j = 0
                 while True:
                     child = 2 * j + 1
-                    if child >= need:
+                    if child >= k:
                         break
-                    if child + 1 < need and firsts[out[child]] < firsts[out[child + 1]]:
+                    if child + 1 < k and _ahead(
+                        values[out[child]], firsts[out[child]],
+                        values[out[child + 1]], firsts[out[child + 1]], largest,
+                    ):
                         child += 1
-                    if firsts[out[j]] < firsts[out[child]]:
+                    if _ahead(
+                        values[out[j]], firsts[out[j]],
+                        values[out[child]], firsts[out[child]], largest,
+                    ):
                         tmp = out[j]
                         out[j] = out[child]
                         out[child] = tmp
                         j = child
                     else:
                         break
-    return out_arr[:size]
+    return out_arr
 
 
 @cython.boundscheck(False)

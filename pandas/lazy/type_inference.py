@@ -11,6 +11,8 @@ instead of inside ``types`` — so there is no ``types`` <-> ``ir`` import cycle
 
 from __future__ import annotations
 
+import functools
+
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -147,6 +149,19 @@ def _cast_target(target: LazyDtype | Dtype) -> LazyDtype:
     ``astype`` takes for one (``"string"``, ``int``, ``"int64[pyarrow]"``)."""
     if isinstance(target, LazyDtype):
         return target
+    if isinstance(target, str):
+        # a name always resolves alike; pandas_dtype of one costs ~10 us, and a plan of many casts
+        # is inferred many times (ClickBench q30: 90 casts, ~700 a plan)
+        return _named_cast_target(target)
+    return _resolve_cast_target(target)
+
+
+@functools.lru_cache(maxsize=256)
+def _named_cast_target(target: str) -> LazyDtype:
+    return _resolve_cast_target(target)
+
+
+def _resolve_cast_target(target: Dtype) -> LazyDtype:
     from pandas import CategoricalDtype
     from pandas.core.dtypes.common import pandas_dtype
 

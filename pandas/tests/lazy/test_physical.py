@@ -1693,9 +1693,11 @@ class TestStringHashGroupBy:
         codes = np.empty(n, np.int64)
         base = 0
         for b in range(8):
-            ng, _ = bucket_factorize(
+            ng, _, sizes = bucket_factorize(
                 perm, int(off[b]), int(off[b + 1]), acc, acc2, codes
             )
+            local = codes[perm[off[b] : off[b + 1]]]
+            tm.assert_numpy_array_equal(sizes, np.bincount(local, minlength=ng))
             if ng and base:
                 codes[perm[off[b] : off[b + 1]]] += base
             base += ng

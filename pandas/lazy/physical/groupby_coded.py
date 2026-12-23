@@ -489,21 +489,13 @@ def _top_group_rows(values: ArrayDict, reps: np.ndarray, top: TopGroups) -> np.n
         return first[np.argsort(reps[first], kind="stable")]
     if k == 0:
         return np.empty(0, dtype=np.intp)
-    from pandas._libs.lazy_groupby import (
-        earliest_ties,
-        top_k_threshold,
-    )
+    from pandas._libs.lazy_groupby import top_k_positions
 
-    # the k-th value in the order kept, those before it, and the ties at it
-    # with the earliest first rows (a partition of mostly tied counts is
-    # slow: 53 ms for 2M)
+    # one pass with a heap of k (a partition of mostly tied counts is slow:
+    # 53 ms for 2M)
     v = np.ascontiguousarray(v, dtype=np.int64)
-    kth = top_k_threshold(v, k, top.descending)
-    before = np.flatnonzero(v > kth if top.descending else v < kth)
-    tied = earliest_ties(
-        v, kth, np.ascontiguousarray(reps, dtype=np.int64), k - len(before)
-    )
-    chosen = np.concatenate([before, tied])
+    firsts = np.ascontiguousarray(reps, dtype=np.int64)
+    chosen = top_k_positions(v, firsts, k, top.descending)
     # (ranks of the values: a negated int64 may overflow)
     ranks = np.unique(v[chosen], return_inverse=True)[1]
     order = np.lexsort((reps[chosen], -ranks if top.descending else ranks))
@@ -686,6 +678,13 @@ def _coded_grouped_arrays(
         reps = known_reps
     else:
         reps, one_row_groups = _group_first_rows(gid, valid, all_valid, n_groups)
+    if top is not None and not cols.ordered:
+        rows_of = reps if kept is None else kept[reps]
+        picked = _top_groups_first(
+            cols, agg_specs, gid, valid, all_valid, reps, rows_of, one_row_groups, top
+        )
+        if picked is not None:
+            return picked
     results = _coded_results(
         cols, agg_specs, gid, valid, all_valid, n_groups, reps, one_row_groups
     )
@@ -704,6 +703,67 @@ def _coded_grouped_arrays(
         out = take_all_columns(out, rows, late=False)
         reps = reps[rows]
     return out, reps
+
+
+def _top_groups_first(
+    cols: _ValueColumns,
+    agg_specs: list[AggSpec],
+    gid: np.ndarray,
+    valid: np.ndarray,
+    all_valid: bool,
+    reps: np.ndarray,
+    rows_of: np.ndarray,
+    one_row_groups: bool,
+    top: TopGroups,
+) -> tuple[ArrayDict, np.ndarray] | None:
+    """The groups ``top`` keeps, found before the other aggregates are
+    computed: the aggregate it orders by over every group, then the rest
+    over the rows of the kept groups only (ClickBench q33: a sum and a
+    mean of 2M groups for the top 10). ``reps`` are the groups' first rows
+    in ``cols``, ``rows_of`` in the input. None when that saves nothing
+    or the values cannot be gathered."""
+    n_groups = len(reps)
+    by_specs = [s for s in agg_specs if s[0] == top.by]
+    if (top.by is not None and len(by_specs) != 1) or len(by_specs) == len(agg_specs):
+        return None
+    by_values: ArrayDict = {}
+    if by_specs:
+        first = _coded_results(
+            cols, by_specs, gid, valid, all_valid, n_groups, reps, one_row_groups
+        )
+        if first is None:
+            return None
+        by_values = _coded_outputs(cols, by_specs, first)
+    chosen = _top_group_rows(by_values, rows_of, top)
+    k = len(chosen)
+    if k * 2 > n_groups:
+        return None
+    # the rows of the kept groups (a dropped row's id -1 reads the extra
+    # slot), numbered 0 .. k-1 in the order kept
+    marked = np.zeros(n_groups + 1, dtype=bool)
+    marked[chosen] = True
+    rows = np.flatnonzero(marked[gid])
+    taken = _kept_values(cols, rows)
+    if taken is None:
+        return None
+    renumber = np.empty(n_groups, dtype=np.int64)
+    renumber[chosen] = np.arange(k, dtype=np.int64)
+    sub_gid = renumber[gid[rows]]
+    # (each kept group's first row among ``rows``: rows ascend)
+    sub_reps = np.searchsorted(rows, reps[chosen])
+    results = _coded_results(
+        taken,
+        agg_specs,
+        sub_gid,
+        np.ones(len(rows), dtype=bool),
+        True,
+        k,
+        sub_reps,
+        False,
+    )
+    if results is None:
+        return None
+    return _coded_outputs(taken, agg_specs, results), rows_of[chosen]
 
 
 def _kept_values(cols: _ValueColumns, kept: np.ndarray) -> _ValueColumns | None:

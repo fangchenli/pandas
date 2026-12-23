@@ -566,28 +566,21 @@ def test_text_distinct_count_from_row_hashes(monkeypatch):
 
 
 @pytest.mark.parametrize("largest", [True, False])
-def test_top_k_threshold(largest):
+def test_top_k_positions(largest):
     rng = np.random.default_rng(11)
-    for _ in range(200):
-        values = rng.integers(-4, 5, int(rng.integers(1, 80))).astype(np.int64)
-        k = int(rng.integers(1, len(values) + 1))
-        ordered = np.sort(values)[::-1] if largest else np.sort(values)
-        assert lg.top_k_threshold(values, k, largest) == ordered[k - 1]
-    with pytest.raises(ValueError, match="k outside"):
-        lg.top_k_threshold(np.arange(3, dtype=np.int64), 4, True)
-
-
-def test_earliest_ties():
-    rng = np.random.default_rng(12)
-    for _ in range(200):
+    for _ in range(300):
         n = int(rng.integers(1, 80))
-        values = rng.integers(0, 3, n).astype(np.int64)
+        values = rng.integers(-3, 4, n).astype(np.int64)
         firsts = rng.permutation(1000)[:n].astype(np.int64)
-        need = int(rng.integers(0, n + 1))
-        got = lg.earliest_ties(values, 1, firsts, need)
-        tied = np.flatnonzero(values == 1)
-        expected = tied[np.argsort(firsts[tied])][:need]
-        assert sorted(got.tolist()) == sorted(expected.tolist())
+        k = int(rng.integers(0, n + 1))
+        got = lg.top_k_positions(values, firsts, k, largest)
+        # by value, ties by first row
+        order = np.lexsort((firsts, -values if largest else values))
+        assert sorted(got.tolist()) == sorted(order[:k].tolist())
+    with pytest.raises(ValueError, match="do not fit"):
+        lg.top_k_positions(np.arange(3, dtype=np.int64), np.arange(3), 4, True)
+    with pytest.raises(ValueError, match="do not fit"):
+        lg.top_k_positions(np.arange(3, dtype=np.int64), np.arange(2), 1, True)
 
 
 @pytest.mark.parametrize("wide", [True, False])
@@ -605,6 +598,7 @@ def test_top_groups_of_unnumbered_groups(monkeypatch, wide):
             "a": keys * (10**12 if wide else 1),
             "b": pd.array([f"text {v % 7}" * 3 for v in keys], dtype="str"),
             "x": rng.integers(0, 9, n),
+            "y": np.where(rng.random(n) < 0.2, np.nan, rng.random(n)),
         }
     )
     unnumbered = []
@@ -613,6 +607,13 @@ def test_top_groups_of_unnumbered_groups(monkeypatch, wide):
         G_coded,
         "_top_group_rows",
         lambda *a: unnumbered.append(1) or real(*a),
+    )
+    kept_first = []
+    real_first = G_coded._top_groups_first
+    monkeypatch.setattr(
+        G_coded,
+        "_top_groups_first",
+        lambda *a: kept_first.append(r := real_first(*a)) or r,
     )
     lf = frame.lazy()
     queries = {
@@ -623,7 +624,12 @@ def test_top_groups_of_unnumbered_groups(monkeypatch, wide):
     }
     for by in (["a"], ["a", "b"]):
         grouped = lf.group_by(*by).agg(
-            col("x").count().alias("n"), col("x").sum().alias("s")
+            col("x").count().alias("n"),
+            col("x").sum().alias("s"),
+            # (the other aggregates over the kept groups' rows only)
+            col("y").mean().alias("m"),
+            col("y").count().alias("c"),
+            col("x").max().alias("hi"),
         )
         for name, shape in queries.items():
             query = shape(grouped)
@@ -632,3 +638,4 @@ def test_top_groups_of_unnumbered_groups(monkeypatch, wide):
             expected = query.collect(use_physical_planner=False)
             tm.assert_frame_equal(got, expected, check_dtype=False, obj=name)
     assert unnumbered
+    assert any(r is not None for r in kept_first)

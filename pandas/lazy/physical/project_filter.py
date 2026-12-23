@@ -54,6 +54,13 @@ if TYPE_CHECKING:
 # =============================================================================
 
 
+# Below this many rows a projection's expressions are evaluated one after
+# another: a task per expression on the pool costs more than a short array
+# (ClickBench q30 projects 90 sums of a one-row aggregate: 15 ms on the
+# pool, 1 ms in turn).
+_PARALLEL_PROJECT_MIN_ROWS = 10_000
+
+
 def passed_late(
     exprs: tuple[Expr, ...], input_arrays: LateColumns
 ) -> dict[int, tuple[str, LateColumn]]:
@@ -157,7 +164,11 @@ class PhysicalProject(PhysicalPlan):
 
         # Determine if we should parallelize
         n_exprs = len(self.exprs)
-        use_parallel = n_exprs >= context.parallel_threshold
+        n_rows = len(next(iter(dict.values(input_arrays)))) if input_arrays else 0
+        use_parallel = (
+            n_exprs >= context.parallel_threshold
+            and n_rows >= _PARALLEL_PROJECT_MIN_ROWS
+        )
 
         if use_parallel:
             result.update(self._evaluate_parallel(input_arrays, context, np, pa))
