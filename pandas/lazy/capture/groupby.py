@@ -39,6 +39,7 @@ from pandas.lazy.capture.reductions import (
     AGGREGATES,
     ANY_TYPE,
     WINDOWED,
+    WINDOWED_BY_EAGER,
     WITHOUT_ROWS,
     aggregated,
     any_row,
@@ -587,7 +588,9 @@ class CaptureGroupBy:
                 self._session, self._selection, rows, self._count(rows)
             )
             return missing_unless(self._key_tests(rows), size)
-        if func not in WINDOWED:
+        if func not in WINDOWED and (
+            func not in WINDOWED_BY_EAGER or rows.is_ready  # nothing to save
+        ):
             raise Unsupported("a function without a window form")
         return self._windows(
             lambda _, expr, keys: reduce_by(rows, expr, func).over(keys)

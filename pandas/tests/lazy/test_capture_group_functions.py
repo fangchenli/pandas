@@ -222,6 +222,16 @@ METHODS = {
     "nsmallest by text": lambda df: df.groupby("g")["v"].nsmallest(2),
     "count down": lambda df: df.groupby("k").cumcount(ascending=False),
     "transform size": lambda df: df.groupby("k")["w"].transform("size"),
+    "from the median": lambda df: df.groupby("k")["v"].transform(
+        lambda s: (s - s.median()) / (s.quantile(0.75) - s.quantile(0.25))
+    ),
+    "median of a part": lambda df: (
+        df[df["w"] > 0].groupby("k")["v"].transform("median")
+    ),
+    "different ones of a part": lambda df: (
+        df[df["w"] > 0].groupby("k")[["g", "w"]].transform("nunique")
+    ),
+    "last of a part": lambda df: df[df["w"] > 0].groupby("k").transform("last"),
     "sem": lambda df: df.groupby("k")["v"].sem(),
 }
 

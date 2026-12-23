@@ -74,7 +74,15 @@ def any_row(rows: Rows, test: Expr) -> bool:
 Reduction = str | float | tuple[str, int]
 
 
+# those with a window form that is faster than eager's ``transform``, and those
+# for which the engine does what eager does
 WINDOWED = {"sum", "mean", "min", "max", "count", "std", "var"}
+WINDOWED_BY_EAGER = {"median", "first", "last", "nunique"}
+
+
+def has_window(func: Reduction) -> bool:
+    name = func[0] if isinstance(func, tuple) else func
+    return isinstance(name, float) or name in WINDOWED | WINDOWED_BY_EAGER
 
 
 def reduce_by(rows: Rows, expr: Expr, func: object) -> Expr:
