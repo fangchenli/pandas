@@ -73,6 +73,16 @@ def sorted_run_starts_i8(
     keys: np.ndarray,
     out: np.ndarray,
 ) -> int: ...
+def masked_run_sums(
+    keys: np.ndarray,
+    mask: np.ndarray,
+    values: np.ndarray,
+    lo: int,
+    hi: int,
+    reps: np.ndarray,
+    sizes: np.ndarray,
+    sums: np.ndarray,
+) -> int: ...
 def sorted_run_starts_rows_i8(
     keys: np.ndarray,
     rows: np.ndarray,

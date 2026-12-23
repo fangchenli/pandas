@@ -226,12 +226,96 @@ def _sorted_key_aggs_selected(
         if not isinstance(v, np.ndarray):
             return None
         arrays[in_col] = v
+    masked = _masked_run_sums(arrays, group_cols[0], agg_specs, selection)
+    if masked is not None:
+        return masked
     from pandas.lazy.physical.fused import nonzero_rows
 
     rows = nonzero_rows(selection)
     if len(rows) == 0:
         return None
     return _sorted_key_aggs(arrays, group_cols, agg_specs, rows=rows)
+
+
+def _masked_run_sums(
+    arrays: ArrayDict,
+    key_name: str,
+    agg_specs: list[AggSpec],
+    selection: np.ndarray,
+) -> tuple[ArrayDict, np.ndarray] | None:
+    """Counts, and sums or means of at most one int64 column, by a sorted
+    key under a filter's mask, read in place: one pass a piece over the
+    source rows (``lazy_groupby.masked_run_sums``) in place of the kept
+    rows' positions, their gathered keys and values, the run starts and
+    the reductions at them (q28). None when the shape does not apply."""
+    from pandas._libs.lazy_groupby import masked_run_sums
+
+    key = arrays[key_name]
+    summed = {c for _, c, f in agg_specs if f in ("sum", "mean")}
+    if not (
+        key.flags.c_contiguous
+        and key.dtype != np.dtype("uint64")
+        and all(f in ("count", "sum", "mean") for _, _, f in agg_specs)
+        and len(summed) <= 1
+    ):
+        return None
+    for _, in_col, func in agg_specs:
+        v = arrays[in_col]
+        if func == "count" and v.dtype.kind not in "iub":
+            return None  # (a NaN is not counted)
+    n = len(key)
+    # (no column summed: empty values, only the runs' sizes)
+    values = np.empty(0, dtype=np.int64)
+    if summed:
+        values = arrays[next(iter(summed))]
+        if not (
+            values.dtype == np.int64 and values.flags.c_contiguous and len(values) == n
+        ):
+            return None
+        lo_v, hi_v = min_max(values)
+        if max(abs(lo_v), abs(hi_v)) * n >= 2**63:
+            return None
+    try:
+        key = key.astype(_RUN_KEY_DTYPES[key.dtype.str[1:]], copy=False)
+    except KeyError:
+        return None
+    mask = selection.view(np.uint8)
+    cuts = _sorted_key_cuts(key, None, n, thread_count())
+    n_pieces = len(cuts) - 1
+
+    def piece(j: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        lo, hi = cuts[j], cuts[j + 1]
+        # a run a key value at most
+        room = min(hi - lo, int(key[hi - 1]) - int(key[lo]) + 1)
+        if room <= 0:
+            return None
+        reps = np.empty(room, dtype=np.int64)
+        sizes = np.empty(room, dtype=np.int64)
+        sums = np.empty(room, dtype=np.int64)
+        m = masked_run_sums(key, mask, values, lo, hi, reps, sizes, sums)
+        if m < 0:
+            return None
+        return reps[:m], sizes[:m], sums[:m]
+
+    parts = list(groupby_pool().map(piece, range(n_pieces)))
+    if any(p is None for p in parts):
+        return None
+    found = [p for p in parts if p is not None and len(p[0])]
+    if not found:
+        return None
+    reps = np.concatenate([p[0] for p in found])
+    merged: dict[tuple[str, str], np.ndarray] = {
+        _RUN_SIZES: np.concatenate([p[1] for p in found])
+    }
+    reduce_cols: set[tuple[str, str]] = set()
+    for c in summed:
+        merged[(c, "sum")] = np.concatenate([p[2] for p in found])
+        reduce_cols.add((c, "sum"))
+    return _sorted_key_outputs(arrays, agg_specs, merged, reduce_cols), reps
+
+
+# key dtypes ``masked_run_sums`` reads, by NumPy dtype string
+_RUN_KEY_DTYPES = {s: np.dtype(s) for s in ("i8", "i4", "i2", "i1", "u4", "u2", "u1")}
 
 
 @dataclass

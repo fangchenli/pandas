@@ -194,6 +194,70 @@ class TestSortedKeyRows:
         )
 
 
+class TestMaskedRunSums:
+    """Counts and int sums / means by a sorted key under a filter's mask,
+    read in place (``_masked_run_sums``), equal the gathered rows' path."""
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            [("c", "v", "count")],
+            [("c", "v", "count"), ("m", "v", "mean")],
+            [("s", "v", "sum"), ("c", "k", "count")],
+        ],
+    )
+    @pytest.mark.parametrize("kept", [0.02, 0.6, 1.0])
+    @pytest.mark.parametrize("key_dtype", ["int64", "int32", "uint8"])
+    def test_matches_gathered_rows(self, spec, kept, key_dtype, rng, small):
+        from pandas.lazy.physical import groupby_sorted as gs
+
+        n = 6_000
+        key = np.sort(rng.integers(0, 200, n)).astype(key_dtype)
+        arrays = {"k": key, "v": rng.integers(-5, 40, n).astype(np.int64)}
+        mask = rng.random(n) < kept
+        got = gs._masked_run_sums(arrays, "k", spec, mask)
+        rows = np.flatnonzero(mask)
+        expected = gb._sorted_key_aggs(arrays, ["k"], spec, rows=rows)
+        assert got is not None and expected is not None
+        for name in got[0]:
+            tm.assert_numpy_array_equal(got[0][name], expected[0][name])
+        tm.assert_numpy_array_equal(got[1], expected[1].astype(np.int64))
+
+    def test_declines(self, rng, small):
+        from pandas.lazy.physical import groupby_sorted as gs
+
+        n = 2_000
+        key = np.sort(rng.integers(0, 50, n))
+        mask = rng.random(n) < 0.5
+        floats = {"k": key, "v": rng.random(n)}
+        # a float column: its NaN would not be counted
+        assert gs._masked_run_sums(floats, "k", [("c", "v", "count")], mask) is None
+        ints = {"k": key, "v": np.arange(n), "w": np.arange(n)}
+        two_sums = [("a", "v", "sum"), ("b", "w", "sum")]
+        assert gs._masked_run_sums(ints, "k", two_sums, mask) is None
+        # the key steps down at a kept row
+        unsorted = {"k": key[::-1].copy(), "v": np.arange(n)}
+        assert gs._masked_run_sums(unsorted, "k", [("s", "v", "sum")], mask) is None
+        # nothing kept
+        none = np.zeros(n, dtype=bool)
+        assert gs._masked_run_sums(ints, "k", [("s", "v", "sum")], none) is None
+
+    def test_kernel_bounds(self):
+        from pandas._libs.lazy_groupby import masked_run_sums
+
+        key = np.array([1, 1, 2, 3], dtype=np.int64)
+        mask = np.array([1, 0, 1, 1], dtype=np.uint8)
+        values = np.array([5, 6, 7, 8], dtype=np.int64)
+        out = [np.empty(3, dtype=np.int64) for _ in range(3)]
+        assert masked_run_sums(key, mask, values, 0, 4, *out) == 3
+        assert [o.tolist() for o in out] == [[0, 2, 3], [1, 1, 1], [5, 7, 8]]
+        # more runs than room
+        small_out = [np.empty(2, dtype=np.int64) for _ in range(3)]
+        assert masked_run_sums(key, mask, values, 0, 4, *small_out) == -1
+        with pytest.raises(ValueError, match="outside"):
+            masked_run_sums(key, mask[:2], values, 0, 4, *out)
+
+
 def _frames(rng, n=5_000):
     line = pd.DataFrame(
         {

@@ -960,6 +960,57 @@ def sorted_run_starts_i8(const int64_t[::1] keys, int64_t[::1] out):
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def masked_run_sums(
+    const int_key_t[::1] keys,
+    const uint8_t[::1] mask,
+    const int64_t[::1] values,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t[::1] reps,
+    int64_t[::1] sizes,
+    int64_t[::1] sums,
+):
+    """The runs of a sorted key over the rows ``lo .. hi`` that ``mask``
+    keeps, in one pass and without gathering them: each run's first kept
+    row (``reps``), its kept rows (``sizes``) and the sum of ``values``
+    there (``sums``; empty ``values``: no sums). Returns the number of
+    runs, or -1 when the key steps down at a kept row or the runs outgrow
+    the outputs."""
+    cdef Py_ssize_t i, m = 0, room = reps.shape[0]
+    cdef bint started = False, bad = False, summed = values.shape[0] > 0
+    cdef int_key_t k, prev = 0
+    if (
+        lo < 0
+        or hi > keys.shape[0]
+        or hi > mask.shape[0]
+        or (summed and hi > values.shape[0])
+        or sizes.shape[0] < room
+        or sums.shape[0] < room
+    ):
+        raise ValueError("rows outside the columns or outputs of unequal size")
+    with nogil:
+        for i in range(lo, hi):
+            if not mask[i]:
+                continue
+            k = keys[i]
+            if not started or k != prev:
+                if (started and k < prev) or m == room:
+                    bad = True
+                    break
+                reps[m] = i
+                sizes[m] = 0
+                sums[m] = 0
+                m += 1
+                prev = k
+                started = True
+            sizes[m - 1] += 1
+            if summed:
+                sums[m - 1] += values[i]
+    return -1 if bad else m
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def sorted_run_starts_rows_i8(
     const int64_t[::1] keys,
     const Py_ssize_t[::1] rows,
