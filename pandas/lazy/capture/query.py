@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import io
 import operator
+import re
 import sys
 import tokenize
 from typing import (
@@ -60,11 +61,24 @@ def _source(text: str) -> str:
 def caller() -> dict[str, Any]:
     """The names that the code calling into capture sees."""
     frame = sys._getframe(1)
-    while frame.f_back is not None and frame.f_globals["__name__"].startswith(
+    while frame.f_back is not None and str(frame.f_globals.get("__name__")).startswith(
         "pandas.lazy.capture"
     ):
         frame = frame.f_back
     return {**frame.f_globals, **frame.f_locals}
+
+
+def with_names(text: object, options: dict[str, Any]) -> dict[str, Any]:
+    """``options`` for eager pandas, with the names of the caller in ``text``.
+
+    It would look for them in the code that calls it, which is capture's.
+    """
+    names = caller()
+    for given in ("global_dict", "local_dict"):
+        names.update(options.get(given) or {})
+    used = set(re.findall(r"[^\W\d]\w*", text)) if isinstance(text, str) else set()
+    rest = {key: value for key, value in options.items() if key != "global_dict"}
+    return {**rest, "local_dict": {name: names[name] for name in used & names.keys()}}
 
 
 def parse(text: object) -> ast.expr:

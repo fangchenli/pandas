@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import Counter
 import functools
-import re
 import types
 from typing import (
     TYPE_CHECKING,
@@ -39,7 +38,7 @@ from pandas.lazy.capture.parse import (
     any_numbers,
     dates,
 )
-from pandas.lazy.capture.query import caller
+from pandas.lazy.capture.query import with_names
 from pandas.lazy.capture.rows import (
     REFUSALS,
     Rows,
@@ -234,11 +233,7 @@ class CapturedPandas(_CapturedModule):
 
     def eval(self, expr: Any, *args: Any, **kwargs: Any) -> Any:
         """Names in the text are those of the caller, which capture looks up."""
-        names = caller()
-        for given in ("local_dict", "global_dict"):
-            names.update(kwargs.pop(given, None) or {})
-        used = set(re.findall(r"[^\W\d]\w*", expr)) if isinstance(expr, str) else set()
-        kwargs["local_dict"] = {name: names[name] for name in used & names.keys()}
+        kwargs = with_names(expr, kwargs)
         self._session._record("fallback", "pandas.eval", "not captured")
         return call_eager(self._session, pd.eval, (expr, *args), kwargs)
 

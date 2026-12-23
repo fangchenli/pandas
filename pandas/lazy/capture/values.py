@@ -202,6 +202,14 @@ def fits(dtype: LazyDtype, value: object) -> bool:
     )
 
 
+def can_store(dtype: LazyDtype, value: object) -> bool:
+    """``fits``, for a value to write: a categorical takes its categories only."""
+    stored = dtype.to_pandas_dtype()
+    if isinstance(stored, CategoricalDtype) and value not in stored.categories:
+        return False
+    return fits(dtype, value)
+
+
 def refuse_numbered(dtype: LazyDtype) -> None:
     if is_numbered(dtype.to_pandas_dtype()):
         raise Unsupported("a value beside categories of another type")
@@ -394,6 +402,12 @@ def split_missing(rows: Rows, keys: dict[str, Expr]) -> dict[str, Expr]:
         dtype = lazy.to_pandas_dtype()
         if not may_miss(lazy):
             out[name] = expr
+            continue
+        if isinstance(dtype, CategoricalDtype) and len(dtype.categories):
+            # any category does, and nothing else would
+            filled = when(expr.is_null()).then(lit(dtype.categories[0]))
+            out[f"{_MISSING}{name}"] = expr.is_null()
+            out[name] = filled.otherwise(expr).cast(dtype)
             continue
         kind = getattr(dtype, "kind", "O")
         filler: Any

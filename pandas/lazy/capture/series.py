@@ -73,6 +73,7 @@ from pandas.lazy.capture.totals import total_of
 from pandas.lazy.capture.values import (
     MAX_LISTED,
     MAX_MAPPED,
+    can_store,
     check_number,
     check_sort_kind,
     check_type,
@@ -503,7 +504,7 @@ class CaptureSeries(Proxy):
                 ):
                     raise Unsupported("a missing value of another type")
                 then = missing_value(stored)
-            elif fits(dtype, new):
+            elif can_store(dtype, new):
                 then = lit(new)
             else:
                 raise Unsupported("a replacement of another type")
@@ -552,7 +553,7 @@ class CaptureSeries(Proxy):
             ):
                 raise Unsupported("values of another type")
             return self._with(expr.fill_null(other), self.name)
-        if not fits(self._dtype(), value):
+        if not can_store(self._dtype(), value):
             raise Unsupported("a value of another type")
         return self._with(expr.fill_null(value), self.name)
 
@@ -595,7 +596,7 @@ class CaptureSeries(Proxy):
             if not (dtype.is_string() or getattr(stored, "kind", "") == "f"):
                 raise Unsupported("a type without missing values")
             value = missing_value(stored)
-        elif fits(dtype, other):
+        elif can_store(dtype, other):
             value = lit(other)
         else:
             raise Unsupported("a replacement of another type")

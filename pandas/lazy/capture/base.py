@@ -33,6 +33,7 @@ from pandas.core.window.rolling import BaseWindow
 from pandas.errors import Pandas4Warning
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.labels import index_of
+from pandas.lazy.capture.query import with_names
 from pandas.lazy.capture.reductions import REDUCTIONS
 from pandas.lazy.capture.rows import (
     REFUSALS,
@@ -514,6 +515,8 @@ class Proxy:
         self._compute_rows()
         eager = self.to_pandas()
         method = getattr(eager, name)
+        if name in ("eval", "query"):
+            kwargs = with_names(args[0] if args else kwargs.get("expr"), kwargs)
         result = call_eager(self._session, method, args, kwargs, self)
         if name in _CHANGES_ITSELF or kwargs.get("inplace") is True:
             self._become(eager)

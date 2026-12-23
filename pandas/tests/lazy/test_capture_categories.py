@@ -8,6 +8,7 @@ from pandas.errors import Pandas4Warning
 import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import Capture
+from pandas.lazy.capture.base import unwrap
 from pandas.tests.lazy.capture_cases import (
     KINDS,
     assert_same,
@@ -363,3 +364,43 @@ def test_bins_of_no_or_of_many_categories():
     for df in (many, none):
         _check(lambda pd_, df: df[df["w"] > 0], df, planned=False)
         _check(lambda pd_, df: df.set_index("b").reset_index(), df, planned=False)
+
+
+@pytest.mark.parametrize("dtype", ["category", ORDER])
+@pytest.mark.parametrize("keys", ["c", ["k", "c"]])
+@pytest.mark.parametrize("func", ["sum", lambda s: s.max() - s.min()])
+def test_a_missing_category_is_a_group(dtype, keys, func):
+    df = _categorical(example("missing"), dtype)
+
+    def program(df):
+        return df.groupby(keys, dropna=False, observed=True)["w"].agg(func)
+
+    assert_same(unwrap(program(Capture().frame(df))), program(df))
+
+
+WRITES = {
+    "fillna": lambda c, w, new: c.fillna(new),
+    "where": lambda c, w, new: c.where(w > 0, new),
+    "mask": lambda c, w, new: c.mask(w > 0, new),
+    "replace": lambda c, w, new: c.replace("x", new),
+}
+
+
+@pytest.mark.parametrize("name", WRITES)
+@pytest.mark.parametrize("new", ["y", "none"])
+def test_only_categories_are_written(name, new):
+    df = _categorical(example("missing"))
+    captured = Capture().frame(df)
+    if new == "none":
+        with pytest.raises(TypeError, match="new category"):
+            unwrap(WRITES[name](captured["c"], captured["w"], new))
+    else:
+        got = unwrap(WRITES[name](captured["c"], captured["w"], new))
+        assert_same(got, WRITES[name](df["c"], df["w"], new))
+
+
+@pytest.mark.parametrize("method", ["upper", "len"])
+def test_text_methods_of_categories(method):
+    df = _categorical(example("missing"))
+    got = unwrap(getattr(Capture().frame(df)["c"].str, method)())
+    tm.assert_series_equal(got, getattr(df["c"].str, method)())

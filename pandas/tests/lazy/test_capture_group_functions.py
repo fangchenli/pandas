@@ -8,8 +8,11 @@ import pytest
 import pandas as pd
 import pandas._testing as tm
 from pandas.core import nanops
+from pandas.lazy.capture import Capture
+from pandas.lazy.capture.base import unwrap
 from pandas.tests.lazy.capture_cases import (
     KINDS,
+    assert_same,
     captured_frame,
     example,
     run_captured,
@@ -418,3 +421,45 @@ def test_function_that_gives_a_group_or_nothing(name):
     df = series.to_frame("v")
     got, _ = run_captured(program, df, None)
     tm.assert_series_equal(got, program(df, None))
+
+
+def _spread(s):
+    return s.max() - s.min()
+
+
+@pytest.mark.parametrize(
+    "funcs",
+    [[np.mean, lambda s: s.max()], [lambda s: s.min()], ["sum", _spread]],
+    ids=["one of two", "alone", "named"],
+)
+def test_names_of_several_functions(funcs):
+    df = example("plain")
+    got = unwrap(Capture().frame(df).groupby("g")["v"].agg(funcs))
+    assert_same(got, df.groupby("g")["v"].agg(funcs))
+
+
+@pytest.mark.parametrize("dtype", ["bool", "boolean", "bool[pyarrow]"])
+@pytest.mark.parametrize(
+    "func",
+    [
+        lambda s: (s > s.mean()).sum(),
+        lambda s: s.mean() * 100,
+        lambda s: s.sum() / len(s),
+        lambda s: s[s].count(),
+        lambda s: s.any(),
+    ],
+)
+def test_functions_of_booleans(dtype, func):
+    df = example("plain")
+    df["b"] = (df["w"] > 0).astype(dtype)
+
+    def program(df):
+        return df.groupby("k")["b"].agg(func)
+
+    try:
+        expected = program(df)
+    except TypeError:
+        with pytest.raises(TypeError):
+            unwrap(program(Capture().frame(df)))
+        return
+    assert_same(unwrap(program(Capture().frame(df))), expected)

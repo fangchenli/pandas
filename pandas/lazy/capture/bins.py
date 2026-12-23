@@ -48,6 +48,7 @@ from pandas.lazy.capture.rows import (
     reason,
 )
 from pandas.lazy.capture.udf import CALLED
+from pandas.lazy.capture.reductions import refuse_objects
 from pandas.lazy.capture.values import dtype_of
 from pandas.lazy.expr import col
 from pandas.lazy.threads import (
@@ -353,6 +354,10 @@ class CaptureBins:
             raise Unsupported("an aggregate that is not a name, or needs an order")
         if any(self._is_key(name) for name, _ in outputs.values()):
             raise Unsupported("an aggregate of a key")
+        rows, columns = self.frame._plan()
+        for name, func in outputs.values():
+            if func in ("min", "max") and name in columns:
+                refuse_objects(dtype_of(rows, columns[name]))  # bins have no such
         names = [f"__cell{i}" for i in range(len(outputs))]
         in_order = _ORDERED.isdisjoint(funcs) or not self.sorted
         grouped = self._grouped() if in_order else self._by_time()
@@ -492,6 +497,7 @@ def resample(
 ) -> CaptureBins:
     """``source.resample(rule, **options)``; ``frame`` has the same rows."""
     on, given = _options(options)
+    source, frame = _as_now(source, frame)
     rows, columns = frame._plan()
     name, time = times_of(rows, columns, on)
     bins = TimeBins(frame._session, rows, time, name, TimeGrouper(freq=rule, **given))
@@ -509,9 +515,20 @@ def resample(
     )
 
 
+def _as_now(source: Any, frame: CaptureFrame) -> tuple[Any, CaptureFrame]:
+    """Both without what is written to them later, which bins do not see.
+
+    Eager takes the rows in the order of time then, so keeps them as they were. (It
+    sees some changes of a frame that was in that order.)
+    """
+    now = frame.copy()
+    return (now if source is frame else source.copy()), now
+
+
 def grouped_by_time(frame: CaptureFrame, grouper: Any, by: Any) -> CaptureBins:
     """``frame.groupby(by)``, which is ``grouper`` or a list of it."""
     check_grouper(grouper)
+    _, frame = _as_now(frame, frame)
     rows, columns = frame._plan()
     name, time = times_of(rows, columns, grouper.key)
     bins = TimeBins(frame._session, rows, time, name, grouper)
@@ -544,6 +561,7 @@ def resample_groups(
         raise Unsupported("keys that are not columns, or options of the group-by")
     if grouped._selection is not None:
         raise Unsupported("a column selected before resampling")
+    _, frame = _as_now(frame, frame)
     rows, columns = frame._plan()
     name, time = times_of(rows, columns, on)
     bins = TimeBins(frame._session, rows, time, name, TimeGrouper(freq=rule, **given))

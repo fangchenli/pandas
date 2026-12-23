@@ -679,3 +679,13 @@ def test_group_by_levels(level):
     )
     tm.assert_series_equal(got, df.groupby(level=level)["w"].sum())
     assert session.fallbacks == []
+
+
+def test_largest_objects_of_bins():
+    df = example("missing").astype({"g": object}).sample(frac=1, random_state=0)
+    df = df.dropna(subset=["g", "t"])
+
+    def program(df):
+        return df.resample("W", on="t")["g"].max()
+
+    assert_same(unwrap(program(Capture().frame(df))), program(df))

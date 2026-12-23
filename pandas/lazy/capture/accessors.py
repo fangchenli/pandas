@@ -14,6 +14,7 @@ from typing import (
 import numpy as np
 
 from pandas import (
+    CategoricalDtype,
     DataFrame,
     DatetimeTZDtype,
     Timedelta,
@@ -78,6 +79,7 @@ class Accessor:
             method = getattr(methods, name, None)
             if method is not None and (
                 dtype.is_string()
+                and not isinstance(dtype.to_pandas_dtype(), CategoricalDtype)
                 if self._kind == "str"
                 else dtype.is_datetime()
                 and not isinstance(dtype.to_pandas_dtype(), DatetimeTZDtype)

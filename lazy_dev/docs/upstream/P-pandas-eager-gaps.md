@@ -72,6 +72,9 @@ NumPy 2.5.3.
 | P35 | A `NaT` scalar broadcast into a column is nanoseconds whatever the unit: `DataFrame({"r": np.datetime64("NaT", "s")}, index=range(2))` is `datetime64[ns]`, while `np.datetime64("2020-01-01", "s")` gives `datetime64[s]`; so `Series(['NaT','NaT'], dtype='M8[s]').quantile(.5)` assigned back changes the unit | type | 1 | not searched (found 2026-12-22 by the capture thread) |
 | P36 | `Series.str.split(sep).str[i]` (and `.str.get`) gives an object column, or float64 if every value is missing, where `str.split(sep, expand=True)[i]` and every other text method of a `str` column give `str`: `pd.Series(["a-b", None]).str.split("-").str[0].dtype` | inconsistent type | 1 | not checked for an open issue |
 | P37 | `groupby(level=[...])` with several levels reads a level by its position with `get_level_values(i)`, which takes `i` for a name if a level has that name: `df.set_index(["k", "g"]).rename_axis([1, "b"]).groupby(level=["b", 0]).sum()` gives the values of `k` for both | wrong value | 1 | not searched (found 2026-12-22 by the capture thread) |
+| P38 | `df.groupby(k).resample(freq, on="t")` takes the labels of the rows for their positions: with an index of other integers it raises `IndexError: indices are out-of-bounds` or gives the bins of other rows (a repeated label counts one row several times), and with text labels it raises `ValueError` | wrong value | 1 | not searched (found 2026-12-23 by the capture thread) |
+| P39 | `groupby(k).sum(numeric_only=True)` and `df.sum(numeric_only=True)` leave out a `bool[pyarrow]` column and keep `bool` and `boolean` ones | inconsistency | 1 | not searched |
+| P40 | `r = df.resample(f, on="t"); df["w"] = 1; r["w"].sum()` gives the old values if the times were in no order, and the new ones if they were sorted (`Grouper(freq=f)` too) | inconsistency | 1 | not searched |
 
 ### Output
 

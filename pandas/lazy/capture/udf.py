@@ -41,6 +41,7 @@ from pandas import (
     Timedelta,
     Timestamp,
 )
+from pandas.api.types import is_bool_dtype
 from pandas.core import nanops
 from pandas.lazy.capture.reductions import (
     has_window,
@@ -143,6 +144,8 @@ _NEUTRAL = {"sum": 0, "prod": 1, "any": 0, "all": 1}
 _TIME_PARTS = frozenset(
     {"year", "month", "day", "hour", "minute", "second", "quarter", "dayofweek"}
 )
+# aggregates that give a boolean for booleans
+_KEEP_BOOLEANS = {"min", "max", "first", "last", "any", "all"}
 _INT64 = np.dtype("int64")
 _FLOAT64 = np.dtype("float64")
 _TEXT = StringDtype(na_value=np.nan)
@@ -150,10 +153,12 @@ _LARGEST = {"min": np.iinfo("int64").max, "max": np.iinfo("int64").min}
 
 
 def _kind_of(dtype: Any) -> str:
-    """``i``, ``f``, ``b``, ``M``, ``m`` or ``s``; ``?`` for a storage whose
-    values have rules of their own."""
+    """``i``, ``f``, ``b``, ``M``, ``m`` or ``s``; ``?`` for numbers of a storage
+    with rules of its own, and ``x`` for its booleans, to do nothing with."""
     if dtype == _TEXT:
         return "s"
+    if not isinstance(dtype, np.dtype) and is_bool_dtype(dtype):
+        return "x"
     if not isinstance(dtype, np.dtype) or dtype == np.dtype("float32"):
         return "?"
     return dtype.kind if dtype.kind in "ifbMm" else "?"
@@ -413,8 +418,10 @@ def _reduced_kind(kind: str, func: Reduction) -> str:
     """The kind of an aggregate of a column of ``kind``."""
     if func in ("count", "nunique"):
         return "i"
-    if kind == "?":
+    if kind == "?" or (kind == "x" and func in _KEEP_BOOLEANS):
         return kind
+    if kind == "x":
+        return "?"
     if func in ("min", "max", "first", "last"):
         return kind
     if func in ("any", "all"):
@@ -773,6 +780,8 @@ class Column(_Stand):
                 other = other.item()
             elif type(other) not in (int, float):
                 self._trace.fail("arithmetic with something that is not a plain number")
+        elif type(other) is Value and self._kind == "x":
+            self._trace.fail("booleans of a storage with rules of its own")
         given = self._given(other)
         return self._new(_call(self._trace, self._series, name, given))
 
@@ -835,7 +844,7 @@ class Column(_Stand):
         where = self._where
         if where is None:
             return trace.reduce(expr, func, _reduced_kind(kind, func))
-        if kind == "?":
+        if kind in "?x":
             trace.fail("some of the rows of a column of this type")
         out = _reduced_kind(kind, func)
         if name == "count":
@@ -941,7 +950,7 @@ class Column(_Stand):
     # --- everything else ---
 
     def __array_ufunc__(self, ufunc: Any, method: str, *args: Any, **kw: Any) -> Any:
-        if method == "__call__" and not kw and self._kind != "?":
+        if method == "__call__" and not kw and self._kind not in "?x":
             if ufunc in _BINARY and args[1] is self:
                 return getattr(self, _BINARY[ufunc])(args[0])
             if ufunc is np.absolute:

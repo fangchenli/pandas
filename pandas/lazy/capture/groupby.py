@@ -171,6 +171,9 @@ class CaptureGroupBy:
                 raise MissingColumn(f"Column not found: {name}")
         out = copy.copy(self)
         out._selection = key
+        if key is names[0]:
+            # as in eager, one column is taken from the frame now
+            out._frame = self._frame.copy()
         return out
 
     def _of_values(self, rows: Rows, value: Expr) -> CaptureGroupBy:
@@ -1029,7 +1032,7 @@ def _names_of(funcs: list[object]) -> list[str]:
         for func in funcs
     ]
     unnamed = "<lambda>"
-    if names.count(unnamed) > 1:
+    if len(names) > 1:
         places = iter(range(len(names)))
         names = [f"<lambda_{next(places)}>" if n == unnamed else n for n in names]
     if len(set(names)) < len(names) or None in names:

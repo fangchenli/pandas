@@ -626,7 +626,7 @@ class CaptureFrame(Proxy):
         out = self._evaluated(text.parse(expr))
         if not isinstance(out, CaptureSeries):
             raise Unsupported("a text that is not about columns")
-        return out.rename(None)
+        return out
 
     def _evaluated(self, node: ast.expr) -> Any:
         """What an expression of ``query`` gives, all of it planned."""
