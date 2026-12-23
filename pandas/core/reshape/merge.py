@@ -2870,6 +2870,13 @@ def _left_join_on_index(
     return left_ax, None, right_indexer
 
 
+# Widest range of unique right integer keys, per key, that is joined through a
+# table indexed by the key value (4 bytes a slot). Keys further apart are hashed:
+# the size of a hash table follows the number of keys, not their span, so for a few
+# keys it stays in the CPU cache.
+_COMPACT_SPAN_PER_KEY = 8
+
+
 def _factorize_keys(
     lk: ArrayLike,
     rk: ArrayLike,
@@ -3014,6 +3021,23 @@ def _factorize_keys(
 
     klass, lk, rk = _convert_arrays_and_get_rizer_klass(lk, rk)
 
+    hash_join_available = (
+        how in ("inner", "left") and not sort and lk.dtype.kind in "iufb"
+    )
+    if (
+        hash_join_available
+        and isinstance(lk, np.ndarray)
+        and isinstance(rk, np.ndarray)
+        and lk.dtype.kind in "iu"
+    ):
+        # A table indexed by the key value is cheaper than a hash table when the
+        # right keys are unique and close together.
+        ridx = libjoin.compact_unique_lookup(
+            lk, rk, max_span=_COMPACT_SPAN_PER_KEY * len(rk)
+        )
+        if ridx is not None:
+            return _indexers_from_unique_lookup(ridx, how)
+
     uses_mask = isinstance(rk, (BaseMaskedArray, ArrowExtensionArray))
     rizer = klass(max(len(lk), len(rk)), uses_mask=uses_mask)
 
@@ -3035,9 +3059,6 @@ def _factorize_keys(
         lk_data, rk_data = lk, rk  # type: ignore[assignment]
         lk_mask, rk_mask = None, None
 
-    hash_join_available = (
-        how in ("inner", "left") and not sort and lk.dtype.kind in "iufb"
-    )
     if hash_join_available:
         rlab = rizer.factorize(rk_data, mask=rk_mask)
         if rizer.get_count() == len(rlab):
@@ -3045,14 +3066,7 @@ def _factorize_keys(
             # keys. lookup pre-allocates the result array and fills directly,
             # avoiding dynamic vector resizing and scatter.
             ridx = rizer.table.lookup(lk_data, lk_mask)  # type: ignore[attr-defined]
-            if how == "inner":
-                mask = ridx != -1
-                lidx = mask.nonzero()[0].astype(np.intp, copy=False)
-                ridx = ridx[mask].astype(np.intp, copy=False)
-                return lidx, ridx, -1
-            # left-outer hash join with unique right side.
-            # One output row per left row, ridx=-1 for unmatched rows.
-            return np.arange(len(lk_data), dtype=np.intp), ridx, -1
+            return _indexers_from_unique_lookup(ridx, how)
         else:
             llab = rizer.factorize(lk_data, mask=lk_mask)
     else:
@@ -3097,6 +3111,22 @@ def _factorize_keys(
         count += 1
 
     return llab, rlab, count
+
+
+def _indexers_from_unique_lookup(
+    ridx: npt.NDArray[np.intp], how: str | None
+) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]:
+    """
+    The result of ``_factorize_keys`` for a hash-join with unique right keys, from
+    the right position of each left row (-1 for unmatched rows).
+    """
+    if how == "inner":
+        mask = ridx != -1
+        lidx = mask.nonzero()[0].astype(np.intp, copy=False)
+        ridx = ridx[mask].astype(np.intp, copy=False)
+        return lidx, ridx, -1
+    # left-outer hash join: one output row per left row
+    return np.arange(len(ridx), dtype=np.intp), ridx, -1
 
 
 def _convert_arrays_and_get_rizer_klass(

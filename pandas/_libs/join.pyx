@@ -2,11 +2,20 @@ cimport cython
 from cython cimport Py_ssize_t
 import numpy as np
 
+from libc.stdint cimport INT32_MAX
+
 cimport numpy as cnp
 from numpy cimport (
+    int8_t,
+    int16_t,
+    int32_t,
     int64_t,
     intp_t,
     ndarray,
+    uint8_t,
+    uint16_t,
+    uint32_t,
+    uint64_t,
 )
 
 cnp.import_array()
@@ -17,6 +26,86 @@ from pandas._libs.dtypes cimport (
     numeric_object_t,
     numeric_t,
 )
+
+ctypedef fused integer_t:
+    int8_t
+    int16_t
+    int32_t
+    int64_t
+
+    uint8_t
+    uint16_t
+    uint32_t
+    uint64_t
+
+
+@cython.wraparound(False)
+@cython.boundscheck(False)
+def compact_unique_lookup(
+    const integer_t[:] left, const integer_t[:] right, uint64_t max_span
+):
+    """
+    Find each left key in ``right`` through a table indexed by key value.
+
+    Parameters
+    ----------
+    left : ndarray[integer]
+    right : ndarray[integer]
+    max_span : int
+        The largest ``right.max() - right.min() + 1`` to build a table for.
+
+    Returns
+    -------
+    np.ndarray[np.intp] or None
+        For each left key its position in right, -1 if it is not there. None if
+        the right keys are empty, repeated or span more than ``max_span``.
+    """
+    cdef:
+        Py_ssize_t i, stop, nleft = len(left), nright = len(right)
+        integer_t val, kmin, kmax
+        uint64_t slot, span
+        int32_t[::1] table
+        ndarray[intp_t] indexer
+        bint unique = True
+
+    # the table holds int32 positions
+    if nright == 0 or nright > INT32_MAX:
+        return None
+
+    kmin = kmax = right[0]
+    i = 0
+    while i < nright:
+        # check the span between blocks, so that spread-out keys stop early
+        stop = min(i + 1024, nright)
+        while i < stop:
+            val = right[i]
+            kmin = min(kmin, val)
+            kmax = max(kmax, val)
+            i += 1
+        # unsigned, as the difference of two int64 can overflow
+        if <uint64_t>kmax - <uint64_t>kmin >= max_span:
+            return None
+    span = <uint64_t>kmax - <uint64_t>kmin + 1
+
+    # position + 1, so that 0 marks an absent key
+    table = np.zeros(span, dtype=np.int32)
+    with nogil:
+        for i in range(nright):
+            slot = <uint64_t>right[i] - <uint64_t>kmin
+            if table[slot] != 0:
+                unique = False
+                break
+            table[slot] = <int32_t>(i + 1)
+    if not unique:
+        return None
+
+    indexer = np.empty(nleft, dtype=np.intp)
+    with nogil:
+        for i in range(nleft):
+            # a key below kmin wraps around to a slot past the table
+            slot = <uint64_t>left[i] - <uint64_t>kmin
+            indexer[i] = table[slot] - 1 if slot < span else -1
+    return indexer
 
 
 @cython.wraparound(False)

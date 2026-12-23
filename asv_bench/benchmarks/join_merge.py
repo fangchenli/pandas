@@ -365,6 +365,24 @@ class UniqueMerge:
         merge(self.left, self.right, how="inner")
 
 
+class MergeUniqueRightIntKeys:
+    # unique, unsorted right keys, one in every ``spread`` values: close together
+    # they are looked up by value, further apart they are hashed
+    params = [["inner", "left"], [10_000, 1_000_000], [2, 8, 100]]
+    param_names = ["how", "n", "spread"]
+
+    def setup(self, how, n, spread):
+        rng = np.random.default_rng(0)
+        n_right = n // 10
+        span = spread * n_right
+        self.left = DataFrame({"k": rng.integers(0, span, n), "v": 1})
+        right_keys = rng.permutation(span)[:n_right]
+        self.right = DataFrame({"k": right_keys, "w": 1})
+
+    def time_merge(self, how, n, spread):
+        self.left.merge(self.right, on="k", how=how)
+
+
 class MergeDatetime:
     params = [
         [

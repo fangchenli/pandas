@@ -3583,3 +3583,33 @@ def test_merge_sort_false_range_like_span_exceeds_int64_max(how):
     else:
         expected = pd.DataFrame({"k": other_k, "v": [2.0, np.nan, 1.0], "w": [0, 1, 2]})
     tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", tm.ALL_INT_NUMPY_DTYPES)
+@pytest.mark.parametrize("how", ["inner", "left"])
+def test_merge_compact_unique_right_int_keys(how, dtype):
+    # unique right keys close together are looked up by value, not hashed
+    left = pd.DataFrame(
+        {"k": np.array([7, 1, 5, 7, 100, 3], dtype=dtype), "v": range(6)}
+    )
+    right = pd.DataFrame({"k": np.array([5, 9, 3, 7], dtype=dtype), "w": range(4)})
+
+    result = left.merge(right, on="k", how=how)
+
+    expected = left.assign(w=[3, np.nan, 0, 3, np.nan, 2])
+    if how == "inner":
+        expected = expected.dropna(ignore_index=True).astype({"w": "int64"})
+    tm.assert_frame_equal(result, expected)
+
+
+def test_merge_compact_unique_right_categorical_with_na():
+    # the categories' codes are compact integer keys, with -1 for NA
+    left = pd.DataFrame({"k": pd.Categorical(["b", None, "a", "b"]), "v": range(4)})
+    right = pd.DataFrame(
+        {"k": pd.Categorical([None, "b"], categories=["a", "b"]), "w": range(2)}
+    )
+
+    result = left.merge(right, on="k", how="left")
+
+    expected = left.assign(w=[1, 0, np.nan, 1])
+    tm.assert_frame_equal(result, expected)

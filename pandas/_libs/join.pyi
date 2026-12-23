@@ -2,6 +2,11 @@ import numpy as np
 
 from pandas._typing import npt
 
+def compact_unique_lookup(
+    left: np.ndarray,  # const integer_t[:]
+    right: np.ndarray,  # const integer_t[:]
+    max_span: int,
+) -> npt.NDArray[np.intp] | None: ...
 def inner_join(
     left: np.ndarray,  # const intp_t[:]
     right: np.ndarray,  # const intp_t[:]

@@ -386,3 +386,39 @@ def test_inner_join_indexer2():
 
     exp_ridx = np.array([0, 1, 2, 3], dtype=np.intp)
     tm.assert_almost_equal(ridx, exp_ridx)
+
+
+class TestCompactUniqueLookup:
+    @pytest.mark.parametrize("dtype", tm.ALL_INT_NUMPY_DTYPES)
+    def test_lookup(self, dtype):
+        info = np.iinfo(dtype)
+        left = np.array([info.max, info.min, info.max - 3, 5], dtype=dtype)
+        right = np.array([info.max - 3, info.max], dtype=dtype)
+
+        result = libjoin.compact_unique_lookup(left, right, max_span=4)
+
+        expected = np.array([1, -1, 0, -1], dtype=np.intp)
+        tm.assert_numpy_array_equal(result, expected)
+
+    @pytest.mark.parametrize(
+        "right",
+        [
+            np.array([], dtype=np.int64),
+            np.array([1, 2, 1], dtype=np.int64),
+            np.array([1, 5], dtype=np.int64),
+            # the difference of the extremes overflows int64
+            np.array([-(2**63), 2**63 - 1], dtype=np.int64),
+            np.array([0, 2**64 - 1], dtype=np.uint64),
+        ],
+        ids=["empty", "repeated", "wide", "int64", "uint64"],
+    )
+    def test_not_applicable(self, right):
+        left = np.array([1, 2], dtype=right.dtype)
+        assert libjoin.compact_unique_lookup(left, right, max_span=4) is None
+
+    def test_span_exceeded_by_last_key(self):
+        # the span is checked after every block of keys
+        right = np.append(np.arange(3000), 4000)
+        assert libjoin.compact_unique_lookup(right, right, max_span=4000) is None
+        result = libjoin.compact_unique_lookup(right, right, max_span=4001)
+        tm.assert_numpy_array_equal(result, np.arange(3001, dtype=np.intp))
