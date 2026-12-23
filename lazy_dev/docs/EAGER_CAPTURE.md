@@ -193,6 +193,17 @@ compared with them: `==` with an interval, `isin`, `fillna` and `map` go to eage
 At 1M rows a filter that keeps all columns takes 90 ms, against 244 by way of the
 reference evaluator and 110 in eager.
 
+### Steps of each row alone
+
+`round`, a cast to `int`, functions of NumPy such as `np.log`, totals of rows
+(`axis=1`) and `dt.to_period` run in eager pandas at the call: 2M values take 2 to
+6 ms, a cast can fail, which has to be at its line, and the values are eager's to
+the last bit. The result is a column of the same rows, so the plan goes on from it.
+Where the rows are not ready they are computed first, once.
+
+`df.drop(labels)` is a filter, if the labels are there and each has one row. At 2M
+rows it takes 41 ms, against 61. `df.div(totals, axis=0)` and the like are planned.
+
 ### The rows that `idxmax` finds
 
 `df.loc[df.groupby("k")["v"].idxmax()]` is a filter and a sort: the labels know

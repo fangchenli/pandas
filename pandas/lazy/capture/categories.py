@@ -31,9 +31,9 @@ from pandas.lazy.capture import (
     kinds,
     parse,
 )
-from pandas.lazy.capture.accessors import columns_beside
 from pandas.lazy.capture.base import (
     CapturedClass,
+    columns_beside,
     unwrap,
 )
 from pandas.lazy.capture.rows import Unsupported

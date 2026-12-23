@@ -42,7 +42,7 @@ def _random_program(seed):
             numbers = [c for c in ("w", "v", "x", "w_x", "k") if c in df.columns]
             c = numbers[rng.integers(len(numbers))]
             bound = int(rng.integers(-30, 30))
-            step = rng.integers(70)
+            step = rng.integers(73)
             if step <= 2:
                 df = df[df[c] > bound]
             elif step == 3:
@@ -311,6 +311,25 @@ def _random_program(seed):
                 results.append(at)
                 results.append(some.loc[at])
                 results.append(some.loc[at, ["w", "k"]].reset_index(drop=True))
+            elif step == 70 and df[c].dtype.kind in "if":
+                results.append(df[[c, "k"]].round(-1))
+                df = df.assign(x=(df[c] / 3).round(2))
+                results.append(df[df["w"] > bound].groupby("k")["x"].max().round(1))
+                whole = df[c].fillna(bound).astype("int64")
+                df = df.assign(x=np.maximum(whole, bound) + np.sign(whole))
+            elif step == 71 and isinstance(df[c].dtype, np.dtype):
+                pair = df[["w", "k"]]
+                results.append(pair.div(pair.sum(axis=1), axis=0))
+                df = df.assign(x=pair.mean(axis=1), least=pair.min(axis=1))
+                results.append(df[df["least"] > bound]["x"].sum())
+                df = df.drop(columns="least")
+            elif step == 72 and df.index.is_unique:
+                gone = df[df[c] > bound].index
+                df = df.drop(gone)
+                results.append(df["w"].count())
+                if len(df) and "t" in df and isinstance(df["t"].dtype, np.dtype):
+                    month = df["t"].dt.to_period("M").astype(str)
+                    results.append(df.assign(month=month).groupby("month")["w"].sum())
             elif step == 51:
                 name = ["ffill", "bfill"][bound % 2]
                 limit = [None, 1, 2][abs(bound) % 3]

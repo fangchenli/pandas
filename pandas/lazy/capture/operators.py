@@ -152,6 +152,36 @@ for _name in [*_ARITHMETIC, *_COMPARISONS, *_LOGICAL, *_REFLECTED]:
 CaptureFrame.__hash__ = None  # type: ignore[assignment]
 
 
+def _named_operator(name: str, operator_name: str) -> Callable[..., Any]:
+    """``df.div(totals, axis=0)``: each column with the value of its row."""
+
+    def method(self: CaptureFrame, other: Any, axis: Any = "columns") -> Any:
+        rows, columns = self._plan()
+        if not isinstance(other, CaptureSeries) or axis in (1, "columns"):
+            if not isinstance(other, CaptureSeries) and not is_scalar(other):
+                raise Unsupported("something other than a Series or a value")
+            return getattr(CaptureFrame, operator_name).__wrapped__(self, other)
+        if axis not in (0, "index") or other._plan()[0] is not rows:
+            raise Unsupported("a Series of other rows")
+        out = {}
+        for label, expr in columns.items():
+            column = CaptureSeries(self._session, label, rows, expr)
+            if not (column._dtype().is_numeric() and other._dtype().is_numeric()):
+                raise Unsupported("columns or a value that are not numbers")
+            out[label] = _apply(operator_name, column, other)
+        return CaptureFrame(self._session, rows, out)
+
+    method.__name__ = name
+    return captured(method)
+
+
+_NAMED = {"div": "truediv", **{name: name for name in ("add", "sub", "mul", "truediv")}}
+
+
+for _name, _operator in _NAMED.items():
+    setattr(CaptureFrame, _name, _named_operator(_name, f"__{_operator}__"))
+
+
 def _unplanned(name: str) -> Callable[..., Any]:
     def method(self: Proxy, *args: Any, **kwargs: Any) -> Any:
         return self._fallback(name, "not captured", args, kwargs)

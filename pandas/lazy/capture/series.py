@@ -167,11 +167,6 @@ class CaptureSeries(Proxy):
     def _expressions(self) -> Iterable[Expr]:
         return () if self._expr is None else (self._expr,)
 
-    def _ready(self) -> builtins.str:
-        """Get the values; the kind of event it is to go on from them."""
-        self._compute_rows()
-        return "run" if self._eager is None else "direct"
-
     def _parsed(
         self,
         what: builtins.str,
@@ -380,6 +375,10 @@ class CaptureSeries(Proxy):
         if not self._dtype().is_numeric():
             raise Unsupported("- of a column that is not a number")
         return self._with(-self._plan()[1], self.name)
+
+    @captured
+    def round(self, decimals: int = 0) -> Any:
+        return self._row_by_row("round", decimals)
 
     @captured
     def abs(self) -> Any:
@@ -681,7 +680,8 @@ class CaptureSeries(Proxy):
         if not isinstance(old, np.dtype) or old.kind not in "biuf":
             raise Unsupported(f"astype from {old}")
         if want.kind == "i" and (old.kind == "f" or old.itemsize > want.itemsize):
-            raise Unsupported("a cast that can fail or wrap")
+            # which can fail, and then has to at this line
+            return self._row_by_row("astype", want)
         return self._with(self._plan()[1].cast(want), self.name)
 
     def rename(self, index: Any = None, **kwargs: Any) -> Any:

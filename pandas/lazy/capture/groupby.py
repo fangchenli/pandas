@@ -289,6 +289,10 @@ class CaptureGroupBy:
         if len(keys) > len(stored):
             ldf = join_missing(ldf, keys, rows, stored)
         named = {name: col(f"out{i}") for i, name in enumerate(outputs)}
+        for (i, func), name in zip(enumerate(funcs), outputs, strict=True):
+            if func in ("any", "all") and may_miss(ldf.schema[f"out{i}"]):
+                # the engine has none for a group with nothing to test
+                named[name] = named[name].fill_null(func == "all")
         session = self._session
         if self._as_index:
             return CaptureFrame(session, Rows(ldf, ldf, index, groups=groups), named)

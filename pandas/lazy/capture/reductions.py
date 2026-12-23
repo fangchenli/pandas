@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from pandas import CategoricalDtype
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.values import dtype_of
+from pandas.lazy.expr import lit
 
 if TYPE_CHECKING:
     from pandas.lazy.capture.rows import Rows
@@ -103,6 +104,9 @@ def reduce_by(rows: Rows, expr: Expr, func: object) -> Expr:
         raise Unsupported(f"{func} of a column that is not a number")
     if isinstance(dtype.to_pandas_dtype(), CategoricalDtype):
         raise Unsupported("an aggregate of a categorical")
+    if func == "any" and dtype.na_semantics == "nan" and dtype.is_numeric():
+        # NaN is not zero, but does not count
+        return ((expr != lit(0)) & expr.is_not_null()).any()
     return aggregated(expr, func)
 
 
