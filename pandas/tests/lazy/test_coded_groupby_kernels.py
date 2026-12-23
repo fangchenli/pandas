@@ -664,3 +664,102 @@ def test_bucket_factorize_tables_grow(n_keys):
     tm.assert_numpy_array_equal(keys[reps], uniques)
     tm.assert_numpy_array_equal(sizes, np.bincount(got, minlength=ng))
     assert (codes[perm[:lo]] == -1).all()
+
+
+def _nullable_frame(n=3_000, seed=21):
+    rng = np.random.default_rng(seed)
+    missing = rng.random(n) < 0.1
+    ints = rng.integers(-500, 500, n)
+    floats = rng.normal(size=n)
+    return pd.DataFrame(
+        {
+            "k": rng.integers(0, 40, n),
+            "ka": pd.array(rng.integers(0, 40, n), dtype="int64[pyarrow]"),
+            "m": pd.array(ints, dtype="Int64").copy(),
+            "ai": pd.array(np.where(missing, None, ints), dtype="int64[pyarrow]"),
+            "af": pd.array(np.where(missing, None, floats), dtype="double[pyarrow]"),
+            "full": pd.array(ints, dtype="int64[pyarrow]"),
+            "a32": pd.array(floats.astype(np.float32), dtype="float[pyarrow]"),
+            "at": pd.array(
+                np.where(missing, None, rng.choice(["x", "yy", "zzz"], n)),
+                dtype="string[pyarrow]",
+            ),
+        }
+    ).assign(m=lambda d: d["m"].mask(missing))
+
+
+NULLABLE_AGGREGATES = {
+    "min": lambda c: c.min(),
+    "max": lambda c: c.max(),
+    "first": lambda c: c.first(),
+    "last": lambda c: c.last(),
+    "n_unique": lambda c: c.n_unique(),
+    "std": lambda c: c.std(),
+    "std0": lambda c: c.std(ddof=0),
+    "var2": lambda c: c.var(ddof=2),
+    "median": lambda c: c.median(),
+    "quantile": lambda c: c.quantile(0.3),
+}
+
+
+@pytest.mark.parametrize("agg", list(NULLABLE_AGGREGATES))
+@pytest.mark.parametrize("value", ["m", "ai", "af", "full", "a32", "at"])
+@pytest.mark.parametrize("key", ["k", "ka"])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_aggregates_of_nullable_and_arrow_columns(agg, value, key, filtered):
+    # min / max / first / last / statistics of a masked or Arrow column
+    # (and a std's ddof) were the whole group-by handed to eager pandas
+    from pandas.lazy.backends.convert import conversion_ledger
+
+    if value == "at" and agg not in ("min", "max", "first", "last", "n_unique"):
+        pytest.skip("no statistic of text")
+    df = _nullable_frame()
+    query = df.lazy()
+    if filtered:
+        query = query.filter(col("k") % 3 != 0)
+    query = query.group_by(key).agg(NULLABLE_AGGREGATES[agg](col(value)).alias("r"))
+    with conversion_ledger() as ledger:
+        got = query.collect()
+    expected = query.collect(use_physical_planner=False)
+    tm.assert_frame_equal(got, expected, check_exact=False, rtol=1e-12)
+    if not (value == "a32" and agg not in ("min", "max", "first", "last")):
+        assert ledger.fallbacks == []
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        # integers past 2**53 beside a missing value
+        pd.array([2**60 + 1, None, 3, 2**60 + 3, 5, None], dtype="int64[pyarrow]"),
+        # NaN beside a missing value
+        pd.array([1.5, None, np.nan, 2.5, 0.0, 1.0], dtype="double[pyarrow]"),
+        # every value missing
+        pd.array([None] * 6, dtype="int64[pyarrow]"),
+    ],
+    ids=["big", "nan", "none"],
+)
+@pytest.mark.parametrize("agg", ["min", "max", "first", "last", "median", "std"])
+def test_aggregates_of_arrow_columns_numpy_cannot_hold(values, agg):
+    # values float64 cannot hold exactly: another path, same values
+    df = pd.DataFrame({"k": [1, 2, 1, 2, 1, 2], "v": values})
+    query = df.lazy().group_by("k").agg(NULLABLE_AGGREGATES[agg](col("v")).alias("r"))
+    tm.assert_frame_equal(query.collect(), query.collect(use_physical_planner=False))
+
+
+def test_two_ddofs_of_one_column():
+    df = _nullable_frame(n=200)
+    query = (
+        df.lazy()
+        .group_by("k")
+        .agg(
+            col("af").std().alias("s1"),
+            col("af").std(ddof=0).alias("s0"),
+            col("m").var(ddof=0).alias("v0"),
+        )
+    )
+    tm.assert_frame_equal(
+        query.collect(),
+        query.collect(use_physical_planner=False),
+        check_exact=False,
+        rtol=1e-12,
+    )

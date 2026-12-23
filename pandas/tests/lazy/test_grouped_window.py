@@ -333,3 +333,91 @@ def test_partition_summaries(function, values):
     tm.assert_series_equal(result["all"], expected_all, check_names=False)
     planned = query._plan.resolve_schema()
     assert result["by_key"].dtype == planned["by_key"].to_pandas_dtype()
+
+
+GROUP_AGGREGATES = {
+    "std": lambda c: c.std(),
+    "var": lambda c: c.var(),
+    "median": lambda c: c.median(),
+    "quantile": lambda c: c.quantile(0.3),
+    "n_unique": lambda c: c.n_unique(),
+    "first": lambda c: c.first(),
+    "last": lambda c: c.last(),
+    "sum": lambda c: c.sum(),
+    "mean": lambda c: c.mean(),
+    "min": lambda c: c.min(),
+    "max": lambda c: c.max(),
+    "count": lambda c: c.count(),
+}
+
+
+def _other_storage(df):
+    """``_frame`` with nullable and Arrow value columns."""
+    missing = df["f64"].isna()
+    df = df.assign(
+        m64=df["i64"].astype("Int64").mask(missing),
+        a64=pd.array(df["i64"].mask(missing), dtype="int64[pyarrow]"),
+        af=pd.array(df["f64"], dtype="double[pyarrow]"),
+        at=pd.array(df["k_text"].mask(missing), dtype="string[pyarrow]"),
+    )
+    return df
+
+
+def _fallbacks(query):
+    from pandas.lazy.backends.convert import conversion_ledger
+
+    with conversion_ledger() as ledger:
+        got = query.collect()
+    return got, ledger.fallbacks
+
+
+@pytest.mark.parametrize("function", list(GROUP_AGGREGATES))
+@pytest.mark.parametrize("value", ["f64", "i64", "m64", "a64", "af", "at"])
+@pytest.mark.parametrize(
+    "keys", [["k_int"], ["k_whole"], ["k_int", "k_bool"], ["k_text"]]
+)
+def test_partition_aggregates_on_group_kernels(function, value, keys):
+    # a window the NumPy window kernels do not take (a summary, a nullable
+    # or Arrow column) is the group-by's aggregate of each partition, put
+    # at its rows
+    if value == "at" and function in (
+        "std",
+        "var",
+        "median",
+        "quantile",
+        "sum",
+        "mean",
+    ):
+        pytest.skip("no such aggregate of text")
+    df = _other_storage(_frame(n=2_000, seed=11))
+    query = df.lazy().select(
+        GROUP_AGGREGATES[function](col(value)).over(keys).alias("r")
+    )
+    got, fallbacks = _fallbacks(query)
+    expected = query.collect(use_physical_planner=False)
+    tm.assert_frame_equal(got, expected, check_exact=False, rtol=1e-12)
+    assert fallbacks == []
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: (col("f64") > 0).sum().over("k_int"),
+        lambda: (
+            col("k_whole").is_null().cast("int64").count().over(["k_int", "k_bool"])
+        ),
+        lambda: (col("i64") * 2 + 1).cum_sum().over("k_int"),
+        lambda: (col("f64") - col("i64")).mean().over("k_text"),
+        lambda: (col("i64") * 3).lag(1).over("k_int"),
+        lambda: col("f64").row_number().over((col("k_int") % 4).alias("p")),
+        lambda: col("f64").sum().over([col("k_int") % 4, "k_bool"]),
+        lambda: (col("f64") * col("f64")).std().over("k_int"),
+    ],
+)
+def test_windows_of_expressions(make):
+    # a computed value or partition key was handed to eager pandas whole
+    df = _frame(n=2_000, seed=12)
+    query = df.lazy().select(make().alias("r"))
+    got, fallbacks = _fallbacks(query)
+    tm.assert_frame_equal(got, query.collect(use_physical_planner=False))
+    assert fallbacks == []

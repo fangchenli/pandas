@@ -401,8 +401,8 @@ class TestAuditRegressions:
 
     def test_pandas_groupby_is_a_recorded_fallback(self):
         # SA-32: the eager group-by path recorded no fallback
-        df = _mixed_frame()
-        q = df.lazy().group_by("a").agg(col("f").std(ddof=0).alias("m"))
+        df = _mixed_frame().assign(b=lambda d: d["f"] > 3)
+        q = df.lazy().group_by("a").agg(col("b").median().alias("m"))
         with conversion_ledger() as ledger:
             q.collect(use_physical_planner=True)
         assert [op for op, _ in ledger.fallbacks] == ["groupby"]

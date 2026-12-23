@@ -1834,9 +1834,7 @@ class ArrayEvaluator:
             isinstance(inner, Call)
             and inner.function in WINDOW_FUNCTIONS
             and len(inner.args) == 1
-            and isinstance(inner.args[0], FieldRef)
             and partition_by
-            and all(isinstance(p, FieldRef) for p in partition_by)
         ):
             return None
         if inner.function in ("lag", "lead") and (
@@ -1844,16 +1842,31 @@ class ArrayEvaluator:
             or not isinstance(inner.kwargs.get("n", 1), int)
         ):
             return None
-        names = [inner.args[0].name, *(p.name for p in partition_by)]
-        if not all(name in self._arrays for name in names):
+        # (a row number reads only the keys)
+        values = None if inner.function == "row_number" else self._column(inner.args[0])
+        keys = [self._column(p) for p in partition_by]
+        if any(key is None for key in keys) or (
+            values is None and inner.function != "row_number"
+        ):
             return None
         return grouped_window(
             inner.function,
-            self._arrays[names[0]],
-            [self._arrays[name] for name in names[1:]],
+            values,
+            keys,
             n=inner.kwargs.get("n", 1),
             options=inner.kwargs,
         )
+
+    def _column(self, node: IRNode) -> ArrayLike | None:
+        """A window's column or partition key: a column as it is stored, an
+        expression evaluated to a NumPy or Arrow one; None otherwise."""
+        if isinstance(node, FieldRef):
+            return self._arrays.get(node.name)
+        found = self.evaluate(node)
+        n = len(next(iter(self._arrays.values()), ()))
+        if isinstance(found, (np.ndarray, pa.Array, pa.ChunkedArray)):
+            return found if len(found) == n else None
+        return None
 
     def _partitioned_rank(self, node: Call) -> ArrayLike | None:
         """``col(v).rank(...).over(keys)`` of plain columns, as eager's

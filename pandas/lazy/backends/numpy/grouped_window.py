@@ -42,8 +42,22 @@ _ROLLING = frozenset(
     }
 )
 _FILLS = frozenset({"ffill", "bfill"})
+# summaries of a partition broadcast to its rows: the group-by's own
+# aggregate (``register_partition_aggregate``), as are the aggregates above
+# of a column the kernels here do not take (Arrow, masked)
+_SUMMARIES = frozenset(
+    {"std", "var", "median", "quantile", "n_unique", "first", "last"}
+)
 WINDOW_FUNCTIONS = frozenset(
-    {"row_number", *_AGGREGATES, *_CUMULATIVE, *_SHIFTS, *_ROLLING, *_FILLS}
+    {
+        "row_number",
+        *_AGGREGATES,
+        *_SUMMARIES,
+        *_CUMULATIVE,
+        *_SHIFTS,
+        *_ROLLING,
+        *_FILLS,
+    }
 )
 
 # value dtypes the sum / mean / min / max / cumulative kernels take as they
@@ -62,17 +76,35 @@ if TYPE_CHECKING:
     CodeCombiner = Callable[
         [list[np.ndarray], list[int], int], tuple[np.ndarray, int] | None
     ]
+    PartitionAggregate = Callable[
+        [
+            str,
+            ArrayLike | PyArrowArray,
+            list[np.ndarray | PyArrowArray],
+            Mapping[str, object],
+        ],
+        ArrayLike | PyArrowArray | None,
+    ]
 
 
 class _KeyCoding:
     first_appearance: KeyCoder | None = None
     combine: CodeCombiner | None = None
+    aggregate: PartitionAggregate | None = None
 
 
 def register_key_coding(first_appearance: KeyCoder, combine: CodeCombiner) -> None:
     """Called by physical/groupby.py at import."""
     _KeyCoding.first_appearance = first_appearance
     _KeyCoding.combine = combine
+
+
+def register_partition_aggregate(aggregate: PartitionAggregate) -> None:
+    """Called by physical/groupby_coded.py at import: ``aggregate(function,
+    values, keys, options)`` is each partition's aggregate at each of its
+    rows (missing where a key is missing), None where the group-by has no
+    kernel for it."""
+    _KeyCoding.aggregate = aggregate
 
 
 def partition_codes(
@@ -190,9 +222,19 @@ def _composite_codes(
     return _dense_if_sparse(comp, max(space, 1))
 
 
+def _kernels_take(function: str, values: object) -> bool:
+    """Whether the aggregate kernels here take ``values`` (a sum / mean /
+    min / max / count)."""
+    if not isinstance(values, np.ndarray) or values.ndim != 1:
+        return False
+    if function == "count":
+        return values.dtype.kind in "iubfM"
+    return values.dtype in _VALUE_DTYPES
+
+
 def grouped_window(
     function: str,
-    values: np.ndarray | None,
+    values: ArrayLike | PyArrowArray | None,
     keys: list[np.ndarray | PyArrowArray],
     n: int = 1,
     options: Mapping[str, object] | None = None,
@@ -204,6 +246,13 @@ def grouped_window(
     ``ddof`` and a fill's ``limit``."""
     if function not in WINDOW_FUNCTIONS or not keys or len(keys[0]) == 0:
         return None
+    if function in _SUMMARIES or (
+        function in _AGGREGATES and not _kernels_take(function, values)
+    ):
+        aggregate = _KeyCoding.aggregate
+        if aggregate is None or values is None:
+            return None
+        return aggregate(function, values, keys, options or {})
     if function != "row_number":
         if not isinstance(values, np.ndarray) or values.ndim != 1:
             return None
@@ -230,7 +279,7 @@ def grouped_window(
 
     if function == "row_number":
         return _with_missing(_running_count(labels), missing, has_missing)
-    assert values is not None
+    assert isinstance(values, np.ndarray)
     if function == "count":
         return _count(values, labels, n_groups, missing, has_missing)
     if function in _SHIFTS:

@@ -678,7 +678,14 @@ class PhysicalHashAggregate(PhysicalPlan):
             c not in input_arrays and c not in deferred for c in group_cols
         ):
             return None
-        coded = _coded_grouped_arrays(input_arrays, reduced, agg_specs, selection)
+        coded = _coded_grouped_arrays(
+            input_arrays,
+            reduced,
+            agg_specs,
+            selection,
+            self._quantiles(),
+            arguments=self._agg_arguments(),
+        )
         if coded is None:
             return None
         values, reps = coded
@@ -860,16 +867,22 @@ class PhysicalHashAggregate(PhysicalPlan):
         """
 
         quantiles = self._quantiles()
-        if quantiles and not self._agg_arguments():
-            # quantiles on the group codes, with pandas' own kernel
+        arguments = self._agg_arguments()
+        if quantiles or arguments:
+            # quantiles and a std's ddof on the group codes, with pandas'
+            # own kernels
             coded = _coded_grouped_arrays(
-                input_arrays, group_cols, agg_specs, selection, quantiles
+                input_arrays,
+                group_cols,
+                agg_specs,
+                selection,
+                quantiles,
+                arguments=arguments,
             )
             if coded is not None:
                 return self._coded_result(input_arrays, group_cols, coded, context)
-        if self._agg_arguments() or quantiles:
-            # an argument the kernels do not take (``std(ddof=0)``): pandas
-            # groups, with the argument
+            # keys or columns the codes do not take: pandas groups, with
+            # the arguments
             if selection is not None:
                 input_arrays = _apply_selection(input_arrays, selection)
             return self._execute_pandas_groupby(
@@ -978,8 +991,13 @@ class PhysicalHashAggregate(PhysicalPlan):
                 # no acero kernel for this column type (the sum of a
                 # duration, any() of an integer): pandas groups it
                 pass
-        # An aggregation acero lacks (e.g. median): pandas groups the
-        # Arrow columns itself.
+        # An aggregation acero lacks (e.g. median): on the group codes,
+        # else pandas groups the Arrow columns itself.
+        coded = _coded_grouped_arrays(
+            input_arrays, group_cols, agg_specs, top=self.top_groups
+        )
+        if coded is not None:
+            return self._coded_result(input_arrays, group_cols, coded, context)
         return self._execute_pandas_groupby(
             input_arrays, group_cols, agg_specs, context
         )

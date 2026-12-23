@@ -462,12 +462,12 @@ def grouped_quantiles(
 
 
 def _grouped_spread(
-    gid: np.ndarray, v: np.ndarray, n_groups: int, func: str
+    gid: np.ndarray, v: np.ndarray, n_groups: int, func: str, ddof: int = 1
 ) -> np.ndarray:
-    """Grouped std / var (ddof 1) of a NumPy int / uint / bool / float64
-    column on group codes (``-1`` = dropped row), with pandas' own Welford
-    kernel on float64, as eager computes it (NaN skipped; a group of fewer
-    than two values is NaN)."""
+    """Grouped std / var of a NumPy int / uint / bool / float64 column on
+    group codes (``-1`` = dropped row), with pandas' own Welford kernel on
+    float64, as eager computes it (NaN skipped; a group of ``ddof`` values
+    or fewer is NaN)."""
     from pandas._libs import groupby as libgroupby
 
     out = np.empty((n_groups, 1), dtype=np.float64)
@@ -477,6 +477,7 @@ def _grouped_spread(
         counts,
         np.ascontiguousarray(v, dtype=np.float64).reshape(-1, 1),
         gid.astype(np.intp, copy=False),
+        ddof=ddof,
         name=func,
     )
     return out[:, 0]

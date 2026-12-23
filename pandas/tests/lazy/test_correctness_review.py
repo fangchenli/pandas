@@ -579,9 +579,10 @@ def test_fresh_name():
 
 def _strict_frames():
     df = pd.DataFrame({"g": [1, 1, 2] * 1000, "v": np.arange(3000.0)})
-    # a grouped std with ddof 0 has no kernel: handed to eager pandas,
+    df["b"] = df["v"] % 3 == 0
+    # a grouped median of booleans has no kernel: handed to eager pandas,
     # which strict refuses
-    falls_back = df.lazy().group_by("g").agg(col("v").std(ddof=0).alias("p"))
+    falls_back = df.lazy().group_by("g").agg(col("b").median().alias("p"))
     native = df.lazy().group_by("g").agg(col("v").sum().alias("p"))
     return falls_back, native
 

@@ -19,6 +19,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.core import grouped_text_extremes
+from pandas.lazy.backends.numpy.grouped_window import (
+    _with_missing,
+    register_partition_aggregate,
+)
 from pandas.lazy.backends.convert import (
     in_one_piece,
     selection_to_numpy,
@@ -85,6 +89,8 @@ if TYPE_CHECKING:
     from collections.abc import (
         Mapping,
     )
+
+    from pandas._typing import ArrayLike
 
     from pandas.lazy.backends.types import (
         AggSpec,
@@ -298,6 +304,15 @@ class _ValueColumns:
     )
     # Arrow columns summed in NumPy, handed back in their Arrow type
     arrow_typed: dict[str, pa.DataType] = field(default_factory=dict)
+    # Arrow number columns whose min / max / first / last / std / var /
+    # median / quantile run on NumPy values (``_arrow_numbers``), handed
+    # back in Arrow
+    arrow_numbers: dict[str, pa.DataType] = field(default_factory=dict)
+    # Arrow columns whose first / last are taken at the rows found from
+    # their row numbers in ``placed`` (NaN where a value is missing)
+    arrow_placed: dict[str, pa.Array | pa.ChunkedArray] = field(default_factory=dict)
+    # the ``ddof`` of a (column, std / var) other than 1
+    ddof: dict[tuple[str, str], int] = field(default_factory=dict)
     # categoricals aggregated on their codes (``_category_codes``): the
     # dictionary type and dictionary the per-group codes are read back with
     categories: dict[str, tuple[pa.DictionaryType, pa.Array]] = field(
@@ -369,13 +384,24 @@ def _codes_as_categories(
 
 
 def _value_columns(
-    input_arrays: ArrayDict, agg_specs: list[AggSpec]
+    input_arrays: ArrayDict,
+    agg_specs: list[AggSpec],
+    arguments: Mapping[str, Mapping[str, int]] | None = None,
 ) -> _ValueColumns | None:
     """Each aggregated column by how it is aggregated; None when a column's
-    type is not one the coded group-by takes."""
+    type is not one the coded group-by takes. ``arguments`` are an
+    output's aggregate arguments other than the defaults (a std's
+    ``ddof``)."""
     cols = _ValueColumns()
+    ddofs: dict[tuple[str, str], int] = {}
     for spec in agg_specs:
-        _, in_col, func = spec
+        out_name, in_col, func = spec
+        if func in _CODED_SPREAD_AGGS:
+            ddof = (arguments or {}).get(out_name, {}).get("ddof", 1)
+            if ddofs.setdefault((in_col, func), ddof) != ddof:
+                return None  # (one column's std with two ddofs)
+            if ddof != 1:
+                cols.ddof[(in_col, func)] = ddof
         v = input_arrays.get(in_col)
         if isinstance(v, (pa.Array, pa.ChunkedArray)) and _category_on_codes(v, func):
             if in_col not in cols.categories:
@@ -414,6 +440,16 @@ def _value_columns(
                 if in_col not in cols.values:
                     cols.values[in_col] = _validity_as_float(v)
                 continue
+            elif func in _ARROW_NUMBER_AGGS:
+                numbers = _arrow_numbers(v, func)
+                if numbers is not None:
+                    if func not in _CODED_DISTINCT_AGGS:
+                        cols.arrow_numbers[in_col] = v.type
+                    v = numbers
+                elif func in _CODED_POSITION_AGGS and in_col not in cols.placed:
+                    cols.arrow_placed[in_col] = v
+                    cols.placed[in_col] = _row_numbers(v)
+                    continue
         if _aggregates_in_arrow(v, func):
             cols.in_arrow[in_col] = v
             cols.arrow_specs.append(spec)
@@ -617,6 +653,7 @@ def _coded_grouped_arrays(
     selection: np.ndarray | None = None,
     quantiles: Mapping[str, tuple[float, str]] | None = None,
     top: TopGroups | None = None,
+    arguments: Mapping[str, Mapping[str, int]] | None = None,
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """Grouped sum/count/mean/min/max/nunique for NumPy value columns on
     first-appearance group codes (eager ``groupby(keys, sort=False)``
@@ -636,13 +673,17 @@ def _coded_grouped_arrays(
         return None
     if "quantile" in funcs and quantiles is None:
         return None
-    if selection is None and not any(
-        isinstance(_raw_column(input_arrays, k), LateColumn) for k in group_cols
+    if (
+        selection is None
+        and not arguments
+        and not any(
+            isinstance(_raw_column(input_arrays, k), LateColumn) for k in group_cols
+        )
     ):
         fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
         if fast is not None:
             return fast
-    cols = _value_columns(input_arrays, agg_specs)
+    cols = _value_columns(input_arrays, agg_specs, arguments)
     if cols is None:
         return None
     n = cols.rows()
@@ -685,24 +726,154 @@ def _coded_grouped_arrays(
         )
         if picked is not None:
             return picked
-    results = _coded_results(
-        cols, agg_specs, gid, valid, all_valid, n_groups, reps, one_row_groups
+    out = _aggregates_on_ids(
+        cols,
+        agg_specs,
+        gid,
+        valid,
+        all_valid,
+        n_groups,
+        reps,
+        one_row_groups,
+        quantiles,
     )
-    if results is not None and cols.ordered:
-        found = _order_statistics(cols, agg_specs, gid, n_groups, quantiles or {})
-        if found is None:
-            return None
-        results.order_stats = found
-    if results is None:
+    if out is None:
         return None
     if kept is not None:
         reps = kept[reps]  # (rows of the input)
-    out = _coded_outputs(cols, agg_specs, results)
     if top is not None:
         rows = _top_group_rows(out, reps, top)
         out = take_all_columns(out, rows, late=False)
         reps = reps[rows]
     return out, reps
+
+
+def _aggregates_on_ids(
+    cols: _ValueColumns,
+    agg_specs: list[AggSpec],
+    gid: np.ndarray,
+    valid: np.ndarray,
+    all_valid: bool,
+    n_groups: int,
+    reps: np.ndarray,
+    one_row_groups: bool,
+    quantiles: Mapping[str, tuple[float, str]] | None,
+) -> ArrayDict | None:
+    """Every aggregate's output column on the group ids ``gid``; None when
+    one has no kernel for its column after all."""
+    results = _coded_results(
+        cols, agg_specs, gid, valid, all_valid, n_groups, reps, one_row_groups
+    )
+    if results is None:
+        return None
+    if cols.ordered:
+        found = _order_statistics(cols, agg_specs, gid, n_groups, quantiles or {})
+        if found is None:
+            return None
+        results.order_stats = found
+    return _coded_outputs(cols, agg_specs, results)
+
+
+# window functions that are the group-by's aggregate of each partition
+_PARTITION_AGGREGATES = frozenset(
+    {
+        *("sum", "mean", "min", "max", "count", "std", "var"),
+        *("median", "quantile", "n_unique", "first", "last"),
+    }
+)
+
+
+def partition_aggregate(
+    function: str,
+    values: ArrayLike | pa.Array | pa.ChunkedArray,
+    keys: list[np.ndarray | pa.Array | pa.ChunkedArray],
+    options: Mapping[str, object],
+) -> ArrayLike | pa.Array | pa.ChunkedArray | None:
+    """``function`` of ``values`` over the partitions of ``keys`` (eager's
+    ``groupby(keys, sort=False)[v].transform``): each partition's grouped
+    aggregate, as the group-by computes it, at each of its rows; missing
+    where a key is missing. None where the group-by has no kernel for it
+    (the window then runs in eager pandas)."""
+    func = function
+    if func not in _PARTITION_AGGREGATES or not isinstance(
+        values, (np.ndarray, pa.Array, pa.ChunkedArray)
+    ):
+        return None
+    if func in _CODED_SPREAD_AGGS and options.get("ddof", 1) != 1:
+        return None
+    if (
+        isinstance(values, np.ndarray)
+        and values.dtype.kind in "iuf"
+        and (values.dtype.itemsize != 8 or values.dtype.kind == "u")
+    ):
+        return None  # (eager's transform keeps a narrow type the group-by widens)
+    quantiles = None
+    if func == "quantile":
+        q = options.get("q", 0.5)
+        if not isinstance(q, (int, float)):
+            return None
+        quantiles = {"out": (float(q), str(options.get("interpolation", "linear")))}
+    names = [f"k{i}" for i in range(len(keys))]
+    arrays: ArrayDict = {**dict(zip(names, keys, strict=True)), "v": values}
+    specs: list[AggSpec] = [("out", "v", func)]
+    cols = _value_columns(arrays, specs)
+    n = len(values)
+    if cols is None or n == 0:
+        return None
+    coded = _coded_group_ids(arrays, names, n, None)
+    if coded is None:
+        return None
+    gid, n_groups = coded.gid, coded.n_groups
+    if known_complete(gid):
+        valid = np.ones(n, dtype=bool)
+        all_valid = True
+    else:
+        valid = gid >= 0
+        all_valid = bool(valid.all())
+    if coded.known_reps is not None:
+        reps, one_row_groups = coded.known_reps, False
+    else:
+        reps, one_row_groups = _group_first_rows(gid, valid, all_valid, n_groups)
+    out = _aggregates_on_ids(
+        cols, specs, gid, valid, all_valid, n_groups, reps, one_row_groups, quantiles
+    )
+    if out is None:
+        return None
+    per_group = out["out"]
+    if (
+        isinstance(values, (pa.Array, pa.ChunkedArray))
+        and isinstance(per_group, np.ndarray)
+        and not all_valid
+    ):
+        # (a count of an Arrow column: a row with no group is missing in
+        # the column's storage, as eager reindexes it)
+        per_group = pa.array(per_group, from_pandas=True)
+    return _at_group_rows(per_group, gid, valid, all_valid)
+
+
+def _at_group_rows(
+    per_group: ArrayLike | pa.Array | pa.ChunkedArray,
+    gid: np.ndarray,
+    valid: np.ndarray,
+    all_valid: bool,
+) -> ArrayLike | pa.Array | pa.ChunkedArray | None:
+    """Each row's group's value; missing where a row has no group (NumPy
+    integers and booleans become float64 then, as eager's transform
+    reindexes them; None for a NumPy type with no missing value)."""
+    if isinstance(per_group, (pa.Array, pa.ChunkedArray)):
+        if all_valid:
+            return per_group.take(pa.array(gid))
+        return per_group.take(pa.array(np.where(valid, gid, 0), mask=~valid))
+    if not isinstance(per_group, np.ndarray):
+        return None
+    if all_valid:
+        return per_group[gid]
+    if per_group.dtype.kind not in "iufmM":
+        return None  # (eager: object)
+    return _with_missing(per_group[np.where(valid, gid, 0)], ~valid, True)
+
+
+register_partition_aggregate(partition_aggregate)
 
 
 def _top_groups_first(
@@ -867,7 +1038,11 @@ def _coded_results(
             minmax[(in_col, func)] = extreme
         elif func in _CODED_SPREAD_AGGS and (in_col, func) not in minmax:
             minmax[(in_col, func)] = _grouped_spread(
-                gid, cols.extremes[in_col], n_groups, func
+                gid,
+                cols.extremes[in_col],
+                n_groups,
+                func,
+                cols.ddof.get((in_col, func), 1),
             )
 
     for _, in_col, func in agg_specs:
@@ -924,7 +1099,11 @@ def _order_statistics(
             (0.5, "midpoint") if func == "median" else quantiles[out_name]
         )
         v = cols.ordered[in_col]
-        if v.dtype.kind in "iu" and interpolation not in ("linear", "midpoint"):
+        integers = v.dtype.kind in "iu" or (
+            in_col in cols.arrow_numbers
+            and pa.types.is_integer(cols.arrow_numbers[in_col])
+        )
+        if integers and interpolation not in ("linear", "midpoint"):
             return None
         jobs.setdefault((in_col, interpolation), []).append((out_name, q))
     runs = GroupRuns.of(gid, n_groups)
@@ -977,6 +1156,12 @@ def _coded_outputs(
         if func in ("sum", "mean") and in_col in cols.arrow_typed:
             out[out_name] = _summed_as_arrow(arr, cols.arrow_typed[in_col], func)
             continue
+        if in_col in cols.arrow_placed and func in _CODED_POSITION_AGGS:
+            out[out_name] = _taken_at_rows(cols.arrow_placed[in_col], arr)
+            continue
+        if in_col in cols.arrow_numbers and func in _ARROW_NUMBER_AGGS:
+            out[out_name] = _numbers_as_arrow(arr, cols.arrow_numbers[in_col], func)
+            continue
         if (in_col, func) in cols.on_codes:
             out[out_name] = _codes_as_categories(arr, *cols.categories[in_col])
             continue
@@ -987,6 +1172,84 @@ def _coded_outputs(
         used.add(id(arr))
         out[out_name] = arr
     return out
+
+
+# aggregates of an Arrow number column computed on its values in NumPy
+_ARROW_NUMBER_AGGS = (
+    _CODED_MINMAX_AGGS
+    | _CODED_POSITION_AGGS
+    | _CODED_SPREAD_AGGS
+    | _CODED_ORDER_AGGS
+    | _CODED_DISTINCT_AGGS
+)
+
+
+def _arrow_numbers(v: pa.Array | pa.ChunkedArray, func: str) -> np.ndarray | None:
+    """An Arrow integer or float column's values for ``func`` in NumPy,
+    which skips a missing value as the aggregates skip NaN: as they are
+    with none missing (a view of one chunk), else as float64 with NaN for
+    a missing value when that is exact (integers within 2**53, floats with
+    no NaN of their own). None otherwise (the column is aggregated
+    elsewhere)."""
+    t = v.type
+    if not (pa.types.is_integer(t) or pa.types.is_floating(t)) or (
+        pa.types.is_float16(t)
+    ):
+        return None
+    if pa.types.is_float32(t) and func not in (
+        _CODED_MINMAX_AGGS | _CODED_POSITION_AGGS
+    ):
+        return None  # (eager's type rules for float32 statistics differ)
+    if not v.null_count:
+        return _arrow_number_as_numpy(v)
+    if pa.types.is_integer(t):
+        lo, hi = (x.as_py() for x in pc.min_max(v).values())
+        if lo is not None and max(abs(lo), abs(hi)) >= 2**53:
+            return None
+    values = (
+        np.concatenate(
+            [c.to_numpy(zero_copy_only=False) for c in v.chunks]
+            or [np.empty(0, dtype=np.float64)]
+        )
+        if isinstance(v, pa.ChunkedArray)
+        else v.to_numpy(zero_copy_only=False)
+    )
+    values = values.astype(np.float64, copy=False)
+    if pa.types.is_floating(t) and int(np.isnan(values).sum()) != v.null_count:
+        return None  # (NaN beside missing values)
+    return values
+
+
+def _row_numbers(v: pa.Array | pa.ChunkedArray) -> np.ndarray:
+    """Each row's number as float64, NaN where ``v`` is missing: a first /
+    last of them is the row to take ``v`` at."""
+    rows = np.arange(len(v), dtype=np.float64)
+    if v.null_count:
+        rows[selection_to_numpy(v.is_null())] = np.nan
+    return rows
+
+
+def _taken_at_rows(
+    v: pa.Array | pa.ChunkedArray, rows: np.ndarray
+) -> pa.Array | pa.ChunkedArray:
+    """``v`` at each group's row (``_row_numbers``), missing where a group
+    has none."""
+    missing = np.isnan(rows)
+    at = np.where(missing, 0, rows).astype(np.int64)
+    return v.take(pa.array(at, mask=missing) if missing.any() else pa.array(at))
+
+
+def _numbers_as_arrow(arr: np.ndarray, value_type: pa.DataType, func: str) -> pa.Array:
+    """A per-group aggregate of an Arrow number column computed in NumPy
+    (``_arrow_numbers``), in Arrow: a min / max / first / last in the
+    column's own type, a statistic as float64; NaN (a group with no value)
+    missing."""
+    if func in _CODED_DISTINCT_AGGS:
+        return arr
+    found = pa.array(arr, from_pandas=True)
+    if func in _CODED_SPREAD_AGGS or func in _CODED_ORDER_AGGS:
+        return found if found.type == pa.float64() else pc.cast(found, pa.float64())
+    return found if found.type == value_type else pc.cast(found, value_type)
 
 
 def _summed_as_arrow(arr: np.ndarray, value_type: pa.DataType, func: str) -> pa.Array:
