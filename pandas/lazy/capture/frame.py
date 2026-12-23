@@ -44,6 +44,7 @@ from pandas.lazy.capture.base import (
 )
 from pandas.lazy.capture.group_keys import Keys
 from pandas.lazy.capture.indexing import Indexer
+from pandas.lazy.capture.numbered import real_dtype
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,
@@ -294,7 +295,7 @@ class CaptureFrame(Proxy):
             return self._eager.dtypes
         assert self._rows is not None
         types = {
-            name: dtype_of(self._rows, expr).to_pandas_dtype()
+            name: real_dtype(dtype_of(self._rows, expr).to_pandas_dtype())
             for name, expr in self._columns.items()
         }
         return Series(types, dtype=object).rename_axis(self._columns_name)

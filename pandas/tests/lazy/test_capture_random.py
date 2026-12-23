@@ -280,6 +280,11 @@ def _random_program(seed):
                 df = df.assign(x=pd_.cut(df[c], edges, labels=False)).drop(
                     columns="bin"
                 )
+                df = df.assign(q=pd_.cut(df[c], edges))
+                results.append(df[df["w"] > bound]["q"].value_counts())
+                results.append(df.groupby(["q", "k"], observed=bound > 0)["w"].sum())
+                least = df.groupby("q", observed=True)["w"].min().reset_index(name="m")
+                results.append(df.merge(least, on="q"))
             elif step == 66 and len(df) and "g" in df.columns and df["g"].notna().any():
                 how = {"margins": bound > 0, "normalize": [False, "index"][bound % 2]}
                 results.append(pd_.crosstab(df["k"], df["g"], **how))

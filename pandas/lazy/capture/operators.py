@@ -7,13 +7,17 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pandas import Series
+from pandas import (
+    CategoricalDtype,
+    Series,
+)
 from pandas.api.types import is_number
 from pandas.lazy.capture.base import (
     captured,
     unwrap,
 )
 from pandas.lazy.capture.frame import CaptureFrame
+from pandas.lazy.capture.numbered import is_numbered
 from pandas.lazy.capture.reductions import REDUCTIONS
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.series import CaptureSeries
@@ -30,6 +34,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from pandas.lazy.capture.base import Proxy
+    from pandas.lazy.types import LazyDtype
     from pandas.lazy.expr import Expr
 
 
@@ -72,6 +77,22 @@ def _apply(name: str, left: CaptureSeries, right: CaptureSeries) -> Expr:
     return result._plan()[1]
 
 
+def _refuse_categories(name: str, left: LazyDtype, right: LazyDtype) -> None:
+    """Raise for what eager does not do, or by other rules, with categoricals."""
+    stored = [dtype.to_pandas_dtype() for dtype in (left, right)]
+    categorical = [dtype for dtype in stored if isinstance(dtype, CategoricalDtype)]
+    if categorical and name not in _COMPARISONS:
+        raise Unsupported("arithmetic with a categorical")
+    if len(categorical) == 2:
+        first, second = categorical
+        if first.ordered != second.ordered or not first.categories.identical(
+            second.categories
+        ):
+            raise Unsupported("categoricals of different categories")
+    elif any(is_numbered(dtype) for dtype in categorical):
+        raise Unsupported("a value beside categories of another type")
+
+
 def _binary(name: str) -> Callable[..., Any]:
     op = getattr(operator, name.replace("__r", "__") if name in _REFLECTED else name)
 
@@ -86,6 +107,7 @@ def _binary(name: str) -> Callable[..., Any]:
             self._dtype().is_boolean() and dtype_of(self._plan()[0], rhs).is_boolean()
         ):
             raise Unsupported("a logical operator on values that are not boolean")
+        _refuse_categories(name, self._dtype(), dtype_of(self._plan()[0], rhs))
         expr = op(rhs, lhs) if name in _REFLECTED else op(lhs, rhs)
         return self._with(expr, label)
 

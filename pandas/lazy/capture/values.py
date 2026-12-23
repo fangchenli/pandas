@@ -32,6 +32,11 @@ from pandas.api.types import (
     is_number,
     pandas_dtype,
 )
+from pandas.lazy.capture.numbered import (
+    has_numbers,
+    is_numbered,
+    needs_numbers,
+)
 from pandas.lazy.capture.rows import (
     Unsupported,
     as_output,
@@ -170,7 +175,7 @@ def is_label(value: object) -> bool:
 
 def fits(dtype: LazyDtype, value: object) -> bool:
     """Whether a column of this type holds ``value`` as it is."""
-    if not is_scalar(value):
+    if not is_scalar(value) or is_numbered(dtype.to_pandas_dtype()):
         return False
     if isinstance(value, (bool, np.bool_)):
         return dtype.is_boolean()
@@ -184,6 +189,11 @@ def fits(dtype: LazyDtype, value: object) -> bool:
     return dtype.is_numeric() and (
         isinstance(value, (int, np.integer)) and abs(int(value)) < 2**31
     )
+
+
+def refuse_numbered(dtype: LazyDtype) -> None:
+    if is_numbered(dtype.to_pandas_dtype()):
+        raise Unsupported("a value beside categories of another type")
 
 
 def is_missing(value: object) -> bool:
@@ -202,6 +212,7 @@ def may_equal(dtype: LazyDtype, value: object) -> bool:
 
     Raises if a plan would not compare them as eager does.
     """
+    refuse_numbered(dtype)
     if fits(dtype, value):
         return True
     if isinstance(value, str) or (
@@ -274,11 +285,9 @@ def check_stored(df: DataFrame) -> None:
                 raise Unsupported(f"a column of type {dtype.str}")
             if dtype.kind == "f" and dtype.itemsize not in (4, 8):
                 raise Unsupported(f"a column of type {dtype}")
-        elif isinstance(dtype, CategoricalDtype) and not (
-            isinstance(dtype.categories.dtype, StringDtype)
-            or dtype.categories.dtype in (np.int64, np.float64, np.object_, np.bool_)
-        ):
-            raise Unsupported("a categorical of another type of categories")
+        elif needs_numbers(dtype):
+            if not has_numbers(dtype):
+                raise Unsupported("a categorical of no categories, or of many")
         elif not isinstance(
             dtype,
             (
