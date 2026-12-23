@@ -305,3 +305,32 @@ def test_budget_option_reaches_collect(frame, path):
         got = scan(path).group_by("k").agg(col("v").sum().alias("vs")).collect()
     expected = frame.lazy().group_by("k").agg(col("v").sum().alias("vs")).collect()
     tm.assert_frame_equal(got, expected, check_exact=False, rtol=1e-9)
+
+
+class TestFoundOnClickBench:
+    def test_mean_of_large_int64(self, tmp_path):
+        # partial sums of int64 would wrap; the mean sums in float64
+        values = np.full(40_000, 2**62, dtype=np.int64)
+        path = tmp_path / "big.parquet"
+        pq.write_table(pa.table({"u": values}), path, row_group_size=5_000)
+        got = scan(str(path)).agg(col("u").mean().alias("m")).collect()
+        assert got["m"].iloc[0] == pytest.approx(float(2**62))
+
+    def test_date_column_against_a_timestamp(self, tmp_path):
+        # read in row groups, a date32 column is compared as Arrow does
+        dates = pa.array(np.arange(20_000) % 60, type=pa.int32()).cast(pa.date32())
+        path = tmp_path / "dates.parquet"
+        pq.write_table(
+            pa.table({"d": dates, "k": np.arange(20_000) % 7}),
+            path,
+            row_group_size=2_000,
+        )
+        query = (
+            scan(str(path))
+            .filter(col("d") >= pd.Timestamp("1970-01-31"))
+            .group_by("k")
+            .agg(col("k").count().alias("n"))
+            .sort("k")
+        )
+        got = query.collect(memory_budget="1MB")
+        assert got["n"].sum() == int((np.arange(20_000) % 60 >= 30).sum())

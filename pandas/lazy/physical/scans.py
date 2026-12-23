@@ -655,9 +655,18 @@ class PhysicalParquetScan(PhysicalPlan):
         del arrays[INDEX_COL_NAME]
         n = table.num_rows
         if self.predicate is not None:
-            mask = ArrayEvaluator(arrays, schema=self.schema).evaluate(
-                self.predicate._ir
-            )
+            try:
+                mask = ArrayEvaluator(arrays, schema=self.schema).evaluate(
+                    self.predicate._ir
+                )
+            except TypeError:
+                # a comparison eager refuses on the converted column (a
+                # date32 column read as dates, against a Timestamp) that
+                # Arrow's filter takes, as the dataset scanner applied it
+                arrow_filter = self._build_arrow_filters(self.predicate)
+                if arrow_filter is None:
+                    raise
+                return self._kept_rows_filtered(table.filter(arrow_filter))
             if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
                 mask = selection_mask(mask, n)
             if isinstance(mask, (pa.Array, pa.ChunkedArray)):
@@ -677,6 +686,17 @@ class PhysicalParquetScan(PhysicalPlan):
                         if arrow_mask is None:
                             arrow_mask = pa.array(mask)
                         arrays[name] = arr.filter(arrow_mask)
+        if keep is not None:
+            arrays = {name: arrays[name] for name in keep}
+        return arrays
+
+    def _kept_rows_filtered(self, table: pa.Table) -> ArrayDict | None:
+        """``_kept_rows`` of a batch Arrow already filtered."""
+        if table.num_rows == 0:
+            return None
+        arrays = _scanned_arrays(table, self.dtype_backend, 0, schema=self.schema)
+        del arrays[INDEX_COL_NAME]
+        keep = list(self.columns) if self.columns else None
         if keep is not None:
             arrays = {name: arrays[name] for name in keep}
         return arrays

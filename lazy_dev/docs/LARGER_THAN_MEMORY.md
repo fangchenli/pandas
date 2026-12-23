@@ -216,6 +216,31 @@ Where lazy is far behind Polars in time is the scan-heavy queries (q6,
 q12, q14, q15, q19: 3 to 7 times): under the default budget they read
 lineitem whole, which is what they did before this work.
 
+## Phase 4: ClickBench from Parquet
+
+The first 20 ClickBench files (20M rows, 2.4 GB as one normalized
+Parquet file; about 15 GB as a pandas frame), each query in a fresh
+process at the default budget, against DuckDB's answers. Two wrong
+results from phase 1 were found and fixed:
+
+- the mean of a 64-bit integer column (q4, UserID) was a partial sum per
+  batch, which wrapped; such means now keep their rows (`_plan`);
+- a `date32` column compared with a `Timestamp` (q37 to q43) failed when
+  the predicate was tested on the converted batch (eager refuses that
+  comparison); such a batch is now filtered by Arrow, as the dataset
+  scanner did (`_kept_rows`).
+
+| | lazy | Polars |
+| --- | --- | --- |
+| right answers | 43 of 43 | 43 of 43 |
+| total time | 51.6 s | 17.7 s |
+| geomean, lazy / Polars | 3.2 | |
+| largest peak | 4.9 GB (q29) | 2.8 GB |
+
+Every query stays well within memory, but from Parquet lazy is 3.2 times
+Polars (in memory it is about 1.3 times): reading and converting the
+columns is the gap, not memory.
+
 ## Tests
 
 `pandas/tests/lazy/test_memory_budget.py` runs group-bys of a Parquet file

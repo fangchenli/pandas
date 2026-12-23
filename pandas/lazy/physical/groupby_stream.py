@@ -212,8 +212,12 @@ def _plan(
     for _, col, func in specs:
         arr = batch[col]
         if func == "mean":
+            # a partial sum of 64-bit integers can wrap where the mean
+            # (summed in float64) does not: ClickBench's mean of UserID
             ok = isinstance(arr, np.ndarray) and (
-                arr.dtype.kind in "iub" or arr.dtype == np.float64
+                arr.dtype.kind == "b"
+                or (arr.dtype.kind in "iu" and arr.dtype.itemsize < 8)
+                or arr.dtype == np.float64
             )
         elif func in _MERGES:
             ok = func not in _ADDS or _number(arr)
