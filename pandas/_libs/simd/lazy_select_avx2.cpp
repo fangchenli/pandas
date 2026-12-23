@@ -17,10 +17,10 @@ The full license is in the LICENSE file, distributed with this software.
 
 // (Only here and in the NEON / baseline builds: xsimd's AVX-512F has no byte
 // compare, so the AVX-512 level uses this one.)
-void pandas_lazy_avx2_utf8_char_lengths(const int64_t *offsets,
-                                        const uint8_t *data, size_t size,
-                                        size_t start, size_t stop,
-                                        int64_t *out) {
-  lazy_utf8::char_lengths(offsets, data, size, start, stop, out,
-                          lazy_utf8::continuation_mask<xsimd::avx2>);
+int pandas_lazy_avx2_utf8_char_lengths(const int64_t *offsets,
+                                       const uint8_t *data, size_t size,
+                                       size_t start, size_t stop,
+                                       int64_t *out) {
+  return lazy_utf8::char_lengths(offsets, data, size, start, stop, out,
+                                 lazy_utf8::continuation_mask<xsimd::avx2>);
 }

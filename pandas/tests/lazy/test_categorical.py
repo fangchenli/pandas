@@ -274,6 +274,50 @@ def test_grouped_categorical_on_codes(ordered):
         tm.assert_series_equal(got[f], expected, check_names=False)
 
 
+@pytest.mark.parametrize("physical", [True, False])
+def test_dictionary_of_unsigned_indices(physical):
+    # Arrow allows unsigned indices, which cannot hold the -1 of a missing row
+    import pyarrow as pa
+
+    indices = pa.array([0, 1, None, 1, 0, 2], pa.uint8())
+    column = pa.DictionaryArray.from_arrays(indices, pa.array(["x", "y", "z"]))
+    frame = pd.DataFrame(
+        {"g": [1, 1, 2, 2, 3, 3], "c": pd.arrays.ArrowExtensionArray(column)}
+    )
+    funcs = ["first", "last", "n_unique", "count"]
+    got = (
+        frame.lazy()
+        .group_by("g")
+        .agg(*(getattr(col("c"), f)().alias(f) for f in funcs))
+        .sort("g")
+        .collect(use_physical_planner=physical)
+    )
+    assert got["first"].tolist() == ["x", "y", "x"]
+    assert got["last"].tolist() == ["y", "y", "z"]
+    assert got["n_unique"].tolist() == [2, 1, 2]
+    assert got["count"].tolist() == [2, 1, 2]
+    by_value = frame.lazy().group_by("c").agg(col("g").sum().alias("s")).collect()
+    assert by_value.set_index("c")["s"].to_dict() == {"x": 4, "y": 3, "z": 3}
+
+
+@pytest.mark.parametrize("physical", [True, False])
+def test_filled_categorical_sorts_by_its_categories(physical):
+    # Arrow's fill_null of a dictionary orders it by appearance
+    frame = pd.DataFrame(
+        {"g": pd.Categorical(["z", None, "w", "x", "z"], list("wxyz")), "v": range(5)}
+    )
+    filled = frame.lazy().select(col("g").fill_null("w").alias("g"), col("v"))
+    got = filled.sort("g").collect(use_physical_planner=physical)
+    assert got["g"].tolist() == ["w", "w", "x", "z", "z"]
+    summed = (
+        filled.group_by("g")
+        .agg(col("v").sum().alias("s"))
+        .sort("g")
+        .collect(use_physical_planner=physical)
+    )
+    assert summed["g"].tolist() == ["w", "x", "z"]
+
+
 @pytest.mark.parametrize("ordered", [False, True])
 def test_join_on_numbers_in_key_order(ordered):
     # both sides in key order go to pandas' merge, which could not build its

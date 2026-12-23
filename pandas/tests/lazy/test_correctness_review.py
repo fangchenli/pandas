@@ -783,3 +783,19 @@ def test_group_by_over_join_with_small_left(n_right, optimize, sort):
         expected = expected.sort_values(sort, kind="stable", ignore_index=True)
     result = query.collect(use_physical_planner=True, optimize=optimize)
     tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("physical", [True, False])
+def test_extremes_of_times_with_a_time_zone(physical):
+    # an object column of Timestamps with a NaT (np.nanmin stands +inf in)
+    times = pd.Series(pd.to_datetime(["2024-01-02", None, "2024-01-01"]))
+    for column in (times, pd.Series(pd.to_datetime([None, None]))):
+        frame = pd.DataFrame({"t": column.dt.tz_localize("Europe/Berlin")})
+        got = (
+            frame.lazy()
+            .agg(col("t").min().alias("lo"), col("t").max().alias("hi"))
+            .collect(use_physical_planner=physical)
+        )
+        for name, expected in {"lo": frame["t"].min(), "hi": frame["t"].max()}.items():
+            value = got[name].iloc[0]
+            assert value is pd.NaT if expected is pd.NaT else value == expected

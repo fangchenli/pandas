@@ -82,9 +82,10 @@ void pandas_lazy_sort_key_pos(int64_t *pairs, size_t n);
 /// `data` of `size` bytes), write the length in characters (code points)
 /// to `out[row]`: the row's bytes less its continuation bytes. Any build
 /// and level (AVX2 or NEON where the level has them, else the baseline).
-void pandas_lazy_utf8_char_lengths(const int64_t *offsets, const uint8_t *data,
-                                   size_t size, size_t start, size_t stop,
-                                   int64_t *out);
+/// 0 where the offsets step down (rows after that are left unwritten).
+int pandas_lazy_utf8_char_lengths(const int64_t *offsets, const uint8_t *data,
+                                  size_t size, size_t start, size_t stop,
+                                  int64_t *out);
 
 #ifdef __cplusplus
 }

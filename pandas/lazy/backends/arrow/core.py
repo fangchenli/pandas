@@ -485,7 +485,37 @@ def arrow_is_not_null(arr: PyArrowArray) -> PyArrowArray:
 @register_kernel("fill_null", "arrow")
 def arrow_fill_null(arr: PyArrowArray, fill_value: Any) -> PyArrowArray:
     """Fill null values with a scalar or array."""
+    if pa.types.is_dictionary(arr.type) and not isinstance(
+        fill_value, (pa.Array, pa.ChunkedArray)
+    ):
+        if isinstance(arr, pa.ChunkedArray):
+            return pa.chunked_array(
+                [_fill_dictionary_nulls(c, fill_value) for c in arr.chunks],
+                type=arr.type,
+            )
+        return _fill_dictionary_nulls(arr, fill_value)
     return pc.fill_null(arr, fill_value)
+
+
+def _fill_dictionary_nulls(arr: pa.DictionaryArray, value: Any) -> pa.Array:
+    """A categorical's missing rows as ``value``, its dictionary kept in its
+    order (a category's place is its sort order; Arrow's ``fill_null``
+    builds the dictionary anew in order of appearance). A value that is not
+    a category is left to Arrow."""
+    if not arr.null_count:
+        return arr
+    if isinstance(value, pa.Scalar):
+        value = value.as_py()
+    try:
+        found = pc.index(arr.dictionary, pa.scalar(value, arr.dictionary.type))
+    except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError):
+        found = None
+    if found is None or found.as_py() < 0:
+        return pc.fill_null(arr, value)
+    filled = pc.fill_null(arr.indices.cast(pa.int64()), found.as_py())
+    return pa.DictionaryArray.from_arrays(
+        filled.cast(arr.type.index_type), arr.dictionary, ordered=arr.type.ordered
+    )
 
 
 @register_kernel("coalesce", "arrow")

@@ -1848,6 +1848,33 @@ class TestKeyEncodingCache:
             keycache.MIN_ENCODE_ROWS = orig
             keycache.clear_cache()
 
+    def test_slices_and_shared_chunks_do_not_collide(self):
+        # two slices of one array share its buffers, and two chunked arrays
+        # can share their first chunk: neither is the other's encoding
+        from pandas.lazy.backends import keycache
+
+        keycache.clear_cache()
+        orig = keycache.MIN_ENCODE_ROWS
+        keycache.MIN_ENCODE_ROWS = 100
+        try:
+            base = pa.array([f"s{i % 7}" for i in range(1_001)])
+            first, second = base.slice(0, 1_000), base.slice(1, 1_000)
+            keycache.maybe_dictionary_encode(first)
+            keycache.maybe_dictionary_encode(first)
+            got = keycache.maybe_dictionary_encode(second)
+            assert got.to_pylist() == second.to_pylist()
+
+            head = pa.array(["x"] * 600)
+            one = pa.chunked_array([head, pa.array(["y"] * 400)])
+            other = pa.chunked_array([head, pa.array(["z"] * 400)])
+            keycache.maybe_dictionary_encode(one)
+            keycache.maybe_dictionary_encode(one)
+            got = keycache.maybe_dictionary_encode(other)
+            assert got.to_pylist() == other.to_pylist()
+        finally:
+            keycache.MIN_ENCODE_ROWS = orig
+            keycache.clear_cache()
+
     def test_below_threshold_never_encodes(self):
         import numpy as np
 

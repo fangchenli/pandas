@@ -43,7 +43,7 @@ cnp.import_array()
 
 cdef extern from "pandas/lazy_select.h":
     int pandas_lazy_select_limit(int most) noexcept nogil
-    void pandas_lazy_utf8_char_lengths(
+    int pandas_lazy_utf8_char_lengths(
         const int64_t* offsets, const uint8_t* data, size_t size,
         size_t start, size_t stop, int64_t* out,
     ) noexcept nogil
@@ -301,10 +301,13 @@ def utf8_char_lengths(
         raise ValueError("rows do not fit the column")
     if not 0 <= offsets[start] <= offsets[stop] <= data.shape[0]:
         raise ValueError("rows do not fit the column")
+    cdef int ok
     with nogil:
-        pandas_lazy_utf8_char_lengths(
+        ok = pandas_lazy_utf8_char_lengths(
             &offsets[0], base, data.shape[0], start, stop, &out[0]
         )
+    if not ok:
+        raise ValueError("offsets step down")
 
 
 # ---------------------------------------------------------------------------

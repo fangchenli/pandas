@@ -499,3 +499,42 @@ class TestRollingMatchesEager:
         if target:
             expected = expected.astype(target)
         tm.assert_series_equal(result["r"], expected)
+
+
+@pytest.mark.parametrize("physical", [True, False])
+@pytest.mark.parametrize("cast", [False, True])
+def test_window_of_a_window(physical, cast):
+    # a window (or a whole-column function) over a lag in partitions: the
+    # lag comes back as an array, read as a column of the frame
+    df = pd.DataFrame({"g": list("aabb"), "v": [1.0, 2.0, 3.0, 4.0]})
+    lag = col("v").lag(1).over("g")
+    if cast:
+        lag = lag.cast(np.dtype("float64"))
+    exprs = {
+        "sum": lag.sum().over("g"),
+        "rolling": lag.rolling_mean(2, min_periods=1).over("g"),
+        "rank": lag.rank().over("g"),
+        "cum_sum": lag.cum_sum().over("g"),
+        "lag": lag.lag(1).over("g"),
+        "whole": lag.cum_sum(),
+    }
+    got = (
+        df.lazy()
+        .select(*(e.alias(k) for k, e in exprs.items()))
+        .collect(use_physical_planner=physical)
+    )
+    shifted = df.groupby("g")["v"].shift(1)
+    expected = {
+        "sum": [1.0, 1.0, 3.0, 3.0],
+        "rolling": [np.nan, 1.0, np.nan, 3.0],
+        "rank": [np.nan, 1.0, np.nan, 1.0],
+        "cum_sum": [np.nan, 1.0, np.nan, 3.0],
+        "lag": [np.nan] * 4,
+        "whole": shifted.cumsum().tolist(),
+    }
+    for name, values in expected.items():
+        tm.assert_numpy_array_equal(
+            got[name].to_numpy(dtype="float64", na_value=np.nan),
+            np.array(values),
+            err_msg=name,
+        )

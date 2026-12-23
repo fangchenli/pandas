@@ -74,13 +74,14 @@ inline std::uint64_t continuation_mask(const std::uint8_t *p) {
 /// buffer), not row by row: a stretch of blocks at a time, each block's
 /// mask is kept with the count of continuation bytes before it; then those
 /// before a row's end are its block's count plus the mask's bits below the
-/// end, with no loop over the row's bytes.
+/// end, with no loop over the row's bytes. False (and the rows after
+/// left unwritten) where the offsets step down.
 template <class Mask>
-void char_lengths(const std::int64_t *offsets, const std::uint8_t *data,
+bool char_lengths(const std::int64_t *offsets, const std::uint8_t *data,
                   std::size_t size, std::size_t start, std::size_t stop,
                   std::int64_t *out, Mask mask) {
   if (stop <= start) {
-    return;
+    return true;
   }
   constexpr std::int64_t stretch = 1024;
   std::uint64_t masks[stretch];
@@ -115,6 +116,9 @@ void char_lengths(const std::int64_t *offsets, const std::uint8_t *data,
     const std::int64_t reach = from + 64 * blocks;
     for (; row < stop && offsets[row + 1] < reach; row++) {
       const std::int64_t end = offsets[row + 1];
+      if (end < offsets[row]) {
+        return false; // (its block would lie before the stretch)
+      }
       const std::int64_t b = (end - from) >> 6;
       const std::int64_t count =
           before[b] +
@@ -125,9 +129,13 @@ void char_lengths(const std::int64_t *offsets, const std::uint8_t *data,
   }
   // rows that end where the last block does (or empty rows at `first`)
   for (; row < stop; row++) {
+    if (offsets[row + 1] < offsets[row]) {
+      return false;
+    }
     out[row] = (offsets[row + 1] - offsets[row]) - (seen - at_end);
     at_end = seen;
   }
+  return true;
 }
 
 } // namespace lazy_utf8

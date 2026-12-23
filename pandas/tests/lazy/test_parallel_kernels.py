@@ -677,6 +677,20 @@ class TestTickSteps:
     """``dt.floor`` of a fixed step and the codes of a stepped datetime key
     divide in float64 and correct to the exact int64 floor."""
 
+    def test_extreme_ticks_at_a_step_of_one(self):
+        # the quotient of a tick near INT64_MAX does not survive a double
+        big = np.iinfo(np.int64).max
+        ticks = np.array([big, big - 1, -big, 0], dtype=np.int64)
+        out = np.empty(4, dtype=np.int64)
+        lf.floor_ticks(ticks, 1, out, 0, 4)
+        tm.assert_numpy_array_equal(out, ticks)
+        # a value past INT64_MAX from the least has no slot
+        assert not lf.stepped_slots(ticks, -big, 1, np.empty(4, dtype=np.int64))
+        assert lg.first_appearance_stepped_codes(ticks, -big, 1, 10) is None
+        slots = np.empty(2, dtype=np.int64)
+        assert lf.stepped_slots(ticks[:2], big - 1, 1, slots)
+        tm.assert_numpy_array_equal(slots, np.array([1, 0]))
+
     @pytest.mark.parametrize("step", [1, 3, 1000, 60_000_000, 86_400 * 10**9])
     def test_floor_ticks_is_the_int64_floor(self, step):
         from pandas._libs.lazy_fused_agg import floor_ticks
@@ -838,3 +852,17 @@ class TestConjunctionMask:
             conjunction_mask(
                 [np.arange(10, dtype=np.int32)], *args, np.empty(10, np.uint8), 0, 10
             )
+
+
+@pytest.mark.parametrize(
+    "bounds", [[0, 5, 2], [-1, 1, 2], [0, 1, 99]], ids=["down", "negative", "past"]
+)
+def test_rank_kernels_refuse_bounds_that_do_not_fit(bounds):
+    bounds = np.array(bounds, dtype=np.int64)
+    rows = np.arange(3, dtype=np.int64)
+    with pytest.raises(ValueError, match="do not fit"):
+        lg.merge_ranks_of_run(rows, bounds, np.empty(3, dtype=np.int64), 0)
+    with pytest.raises(ValueError, match="do not fit"):
+        lg.remap_rows_i8(
+            rows, 0, 3, np.zeros(3, dtype=np.int64), np.zeros(3, dtype=np.int64), bounds
+        )

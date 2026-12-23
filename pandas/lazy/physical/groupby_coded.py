@@ -38,6 +38,7 @@ from pandas.lazy.physical.groupby_keys import (
     _is_sorted,
     _mostly_selected,
     _selected_text_key_codes,
+    dictionary_codes,
     groupby_pool,
     known_complete,
     known_first_rows,
@@ -348,10 +349,7 @@ def _category_codes(
         not chunk.dictionary.equals(dictionary) for chunk in chunks[1:]
     ):
         return None
-    codes = [
-        np.asarray(pc.fill_null(chunk.indices, -1)).astype(np.int64, copy=False)
-        for chunk in chunks
-    ]
+    codes = [dictionary_codes(chunk.indices) for chunk in chunks]
     return (codes[0] if len(codes) == 1 else np.concatenate(codes)), dictionary
 
 

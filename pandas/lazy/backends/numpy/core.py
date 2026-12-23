@@ -488,6 +488,20 @@ def _no_value(arr: np.ndarray) -> object:
     return _missing_extreme(arr) if arr.dtype.kind in "iufmM" else None
 
 
+def _object_extreme(arr: np.ndarray, reduce: np.ufunc) -> object:
+    """The minimum / maximum of an object column (times with a time zone)
+    skipping missing values as eager does (``np.nanmin`` stands +inf in
+    for a NaT, which a Timestamp cannot compare with)."""
+    from pandas._libs import missing as libmissing
+
+    kept = arr[~libmissing.isnaobj(arr)]
+    if len(kept):
+        return reduce.reduce(kept)
+    from pandas import NaT
+
+    return NaT if any(v is NaT for v in arr) else np.nan
+
+
 @register_kernel("min", "numpy")
 def numpy_min(arr: np.ndarray) -> Any:
     """Minimum of array elements (ignoring NaN)."""
@@ -503,6 +517,8 @@ def numpy_min(arr: np.ndarray) -> Any:
         # ``np.nanmin`` without its warning for a column of only NaN, whose
         # minimum is NaN in eager pandas too
         return np.fmin.reduce(arr)
+    if arr.dtype == object:
+        return _object_extreme(arr, np.minimum)
     return np.nanmin(arr)
 
 
@@ -518,6 +534,8 @@ def numpy_max(arr: np.ndarray) -> Any:
             return np.array(most).view(arr.dtype)[()]
     if arr.dtype.kind in "fmM":
         return np.fmax.reduce(arr)
+    if arr.dtype == object:
+        return _object_extreme(arr, np.maximum)
     return np.nanmax(arr)
 
 
