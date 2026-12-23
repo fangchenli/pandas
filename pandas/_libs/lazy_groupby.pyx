@@ -1192,8 +1192,8 @@ def pairs_nunique_part(
 
 cdef int64_t* _grow_pair_set(int64_t* table, uint64_t cap, int shift) noexcept nogil:
     """Move the (group, value) pairs of a ``cap``-slot set into one twice as
-    large (slots by the same hash as ``pairs_nunique_raw_part``); frees the
-    old set. NULL (and the old set freed) when out of memory."""
+    large (slots by the same hash as ``pairs_nunique_run``); frees the old
+    set. NULL (and the old set freed) when out of memory."""
     cdef uint64_t j, h, slot, new_cap = cap << 1, new_mask = new_cap - 1
     cdef int new_shift = shift - 1
     cdef int64_t g, v
@@ -1217,56 +1217,131 @@ cdef int64_t* _grow_pair_set(int64_t* table, uint64_t cap, int shift) noexcept n
     return grown
 
 
+cdef inline uint64_t _pair_hash(int64_t g, int64_t v) noexcept nogil:
+    return ((<uint64_t>g * GOLDEN) ^ (<uint64_t>v * GOLDEN2)) * GOLDEN
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def pairs_nunique_raw_part(
+def pair_bucket_counts(
     const int64_t[::1] gid,
     const int64_t[::1] vals,
     const uint8_t[::1] keep,
-    Py_ssize_t part,
-    Py_ssize_t n_parts,
-    int64_t[::1] out,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    int shift,
+    int64_t[::1] counts,
 ):
-    """Distinct raw 64-bit ``vals`` per group, for the (group, value) pairs
-    of one part: a pair belongs to part ``hash(pair) * n_parts >> 32``, so
-    every pair is counted by exactly one of the ``n_parts`` calls, and the
-    parts stay even however the rows spread over the groups. Each call adds
-    to its own ``out`` (zeros on entry); the caller sums them. ``keep`` (or
-    None) masks rows out. No value codes are needed: the part's pairs go
-    into an open-addressing set of both words, a slot free while its group
-    word is -1."""
+    """Add to ``counts[b]`` the (group, value) pairs of rows ``start:stop``
+    whose hash's top bits (``hash >> shift``) are ``b``; ``keep`` (or None)
+    masks rows out. Threads take row ranges, each with its own ``counts``
+    (see ``pair_bucket_scatter``)."""
     cdef Py_ssize_t i, n = gid.shape[0]
     cdef bint masked = keep is not None
-    cdef uint64_t parts = <uint64_t>n_parts, want = <uint64_t>part
-    cdef uint64_t h, slot, cap = 4096, mask, filled = 0
-    cdef int shift = 52  # 64 - log2(cap)
+    cdef uint64_t b, n_buckets = <uint64_t>counts.shape[0]
+    if vals.shape[0] != n or (masked and keep.shape[0] != n):
+        raise ValueError("columns must agree in length")
+    if start < 0 or stop > n or shift < 1 or shift > 63:
+        raise ValueError("rows or buckets out of range")
+    if (<uint64_t>1 << (64 - shift)) > n_buckets:
+        raise ValueError("counts has fewer slots than buckets")
+    with nogil:
+        for i in range(start, stop):
+            if masked and not keep[i]:
+                continue
+            b = _pair_hash(gid[i], vals[i]) >> shift
+            counts[b] += 1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def pair_bucket_scatter(
+    const int64_t[::1] gid,
+    const int64_t[::1] vals,
+    const uint8_t[::1] keep,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    int shift,
+    int64_t[::1] at,
+    int64_t[::1] pairs,
+):
+    """Write the (group, value) pairs of rows ``start:stop`` into their
+    hash bucket's stretch of ``pairs`` (group and value side by side): the
+    next pair of bucket ``b`` goes to pair slot ``at[b]``, which moves on
+    (a thread's own starts, from every range's ``pair_bucket_counts``). A
+    bucket's pairs then lie together for one thread to count, in a set
+    small enough for the cache, where each thread read every row and kept
+    its share. False (and the rest not written) at a pair past the end."""
+    cdef Py_ssize_t i, n = gid.shape[0], room = pairs.shape[0] // 2
+    cdef bint masked = keep is not None
+    cdef uint64_t b
+    cdef int64_t k, g, v
+    cdef bint ok = True
+    if vals.shape[0] != n or (masked and keep.shape[0] != n):
+        raise ValueError("columns must agree in length")
+    if start < 0 or stop > n or shift < 1 or shift > 63:
+        raise ValueError("rows or buckets out of range")
+    if (<uint64_t>1 << (64 - shift)) > <uint64_t>at.shape[0]:
+        raise ValueError("at has fewer slots than buckets")
+    with nogil:
+        for i in range(start, stop):
+            if masked and not keep[i]:
+                continue
+            g = gid[i]
+            v = vals[i]
+            b = _pair_hash(g, v) >> shift
+            k = at[b]
+            if k < 0 or k >= room:
+                ok = False
+                break
+            pairs[2 * k] = g
+            pairs[2 * k + 1] = v
+            at[b] = k + 1
+    return ok
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def pairs_nunique_run(
+    const int64_t[::1] pairs,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    int64_t[::1] out,
+):
+    """Add to ``out[g]`` the distinct values of group ``g`` among the pairs
+    ``start:stop`` of ``pairs`` (group and value side by side; one bucket
+    of ``pair_bucket_scatter``, where equal pairs fall in the same bucket). An open-addressing set of both words that grows
+    with the pairs, kept at most half full; a slot is free while its group
+    word is -1."""
+    cdef Py_ssize_t i, n = pairs.shape[0] // 2, n_groups = out.shape[0]
+    cdef uint64_t h, slot, cap = 1024, mask, filled = 0
+    cdef int shift = 54  # 64 - log2(cap)
     cdef int64_t g, v
     cdef int64_t* table = NULL
     cdef bint oom = False, bad = False
-    cdef Py_ssize_t n_groups = out.shape[0]
-    if vals.shape[0] != n or (masked and keep.shape[0] != n):
-        raise ValueError("columns must agree in length")
-    if n_parts < 1 or part < 0 or part >= n_parts:
-        raise ValueError("part outside the parts")
+    if start < 0 or stop > n:
+        raise ValueError("pairs out of range")
+    if stop <= start:
+        return
     with nogil:
-        # the set grows with the distinct pairs it holds (kept at most half
-        # full), not with the rows: few distinct pairs stay in cache
+        while 2 * <uint64_t>(stop - start) > cap * 8 and shift > 20:
+            # start near the size it will need (a set at most half full
+            # of at most the bucket's pairs; distinct ones are fewer)
+            cap <<= 1
+            shift -= 1
         table = <int64_t*>malloc(2 * cap * sizeof(int64_t))
         if table == NULL:
             oom = True
         else:
-            memset(table, 0xFF, 2 * cap * sizeof(int64_t))  # groups -1: free
+            memset(table, 0xFF, 2 * cap * sizeof(int64_t))
             mask = cap - 1
-            for i in range(n):
-                g = gid[i]
-                v = vals[i]
-                h = ((<uint64_t>g * GOLDEN) ^ (<uint64_t>v * GOLDEN2)) * GOLDEN
-                if ((h >> 32) * parts >> 32) != want or (masked and not keep[i]):
-                    continue
+            for i in range(start, stop):
+                g = pairs[2 * i]
+                v = pairs[2 * i + 1]
                 if <uint64_t>g >= <uint64_t>n_groups:
                     bad = True
                     break
-                # low bits pick the slot (the high ones picked the part)
+                h = _pair_hash(g, v)
                 slot = (h * GOLDEN2) >> shift
                 while table[2 * slot] != -1 and (
                     table[2 * slot] != g or table[2 * slot + 1] != v

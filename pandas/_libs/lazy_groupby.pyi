@@ -108,12 +108,29 @@ def merge_ranks_of_run(
     ranks: np.ndarray,
     run: int,
 ) -> None: ...
-def pairs_nunique_raw_part(
+def pair_bucket_counts(
     gid: np.ndarray,
     vals: np.ndarray,
     keep: np.ndarray | None,
-    part: int,
-    n_parts: int,
+    start: int,
+    stop: int,
+    shift: int,
+    counts: np.ndarray,
+) -> None: ...
+def pair_bucket_scatter(
+    gid: np.ndarray,
+    vals: np.ndarray,
+    keep: np.ndarray | None,
+    start: int,
+    stop: int,
+    shift: int,
+    at: np.ndarray,
+    pairs: np.ndarray,
+) -> bool: ...
+def pairs_nunique_run(
+    pairs: np.ndarray,
+    start: int,
+    stop: int,
     out: np.ndarray,
 ) -> None: ...
 def hash_pairs_distinct_part(

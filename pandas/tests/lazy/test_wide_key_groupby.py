@@ -630,17 +630,13 @@ class TestDistinctCountOfWideValues:
         tm.assert_frame_equal(result, expected, check_dtype=False)
 
     def test_rows_masked_out(self, threads):
-        from pandas._libs.lazy_groupby import pairs_nunique_raw_part
-
         gid = np.array([0, 1, 0, 1, 0, -1, 2], dtype=np.int64)
         vals = np.array([5, 5, 5, 6, 2**62, 9, 1], dtype=np.int64)
         keep = (gid >= 0).view(np.uint8)
-        outs = np.zeros((3, 3), dtype=np.int64)
-        for part in range(3):
-            pairs_nunique_raw_part(gid, vals, keep, part, 3, outs[part])
-        tm.assert_numpy_array_equal(outs.sum(axis=0), np.array([2, 2, 1]))
+        got = physical_groupby_reduce._bucketed_pairs_nunique(gid, vals, keep, 3, 3)
+        tm.assert_numpy_array_equal(got, np.array([2, 2, 1]))
         with pytest.raises(IndexError, match="group out of range"):
-            pairs_nunique_raw_part(gid, vals, None, 0, 1, outs[0])
+            physical_groupby_reduce._bucketed_pairs_nunique(gid, vals, None, 3, 2)
 
 
 class TestFactorizeRanks:

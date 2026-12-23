@@ -15,6 +15,7 @@ from pandas.lazy.physical import groupby as G
 from pandas.lazy.physical import groupby_coded as G_coded
 from pandas.lazy.physical import groupby_gates as G_gates
 from pandas.lazy.physical import groupby_keys as G_keys
+from pandas.lazy.physical import groupby_reduce as G_reduce
 
 INT_DTYPES = ["int64", "int32", "int16", "int8", "uint32", "uint16", "uint8"]
 
@@ -118,19 +119,18 @@ def test_parallel_factorize_tables_grow(n_distinct):
     assert n == len(uniques)
 
 
+@pytest.mark.parametrize("bits", [1, 6])
 @pytest.mark.parametrize("n_distinct", [10, 50_000])
-def test_pairs_nunique_sets_grow(n_distinct):
+def test_pairs_nunique_sets_grow(n_distinct, bits, monkeypatch):
+    # (one bucket bit: two buckets of many pairs, whose sets grow)
+    monkeypatch.setattr(G_reduce, "_PAIR_BUCKET_BITS", bits)
     rng = np.random.default_rng(5)
     gid = rng.integers(0, 50, 300_000).astype(np.int64)
     vals = rng.integers(-(2**62), 2**62, n_distinct)[
         rng.integers(0, n_distinct, 300_000)
     ]
     keep = rng.random(300_000) < 0.8
-    total = np.zeros(50, dtype=np.int64)
-    for part in range(3):
-        out = np.zeros(50, dtype=np.int64)
-        lg.pairs_nunique_raw_part(gid, vals, keep.view(np.uint8), part, 3, out)
-        total += out
+    total = G_reduce._bucketed_pairs_nunique(gid, vals, keep.view(np.uint8), 50, 3)
     expected = (
         pd.DataFrame({"g": gid[keep], "v": vals[keep]})
         .groupby("g")["v"]

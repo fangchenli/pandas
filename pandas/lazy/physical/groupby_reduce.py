@@ -625,6 +625,10 @@ def _arrow_value_codes(arr: PyArrowArray) -> tuple[np.ndarray, int] | None:
     return codes, len(encoded.chunk(encoded.num_chunks - 1).dictionary)
 
 
+# Hash buckets of (group, value) pairs in ``_grouped_nunique_wide``
+_PAIR_BUCKET_BITS = 6
+
+
 def _grouped_nunique_wide(
     gid: np.ndarray, valid: np.ndarray, v: np.ndarray, n_groups: int
 ) -> np.ndarray | None:
@@ -650,18 +654,68 @@ def _grouped_nunique_wide(
     vmin, vmax = min_max(v)
     if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
         return None  # value codes are an offset: _dense_value_codes
-    from pandas._libs.lazy_groupby import pairs_nunique_raw_part
-
     vals = np.ascontiguousarray(v).view(np.int64)
     mask = None if valid.all() else valid.view(np.uint8)
-    # one count array a part: the parts split the pairs, not the groups
-    outs = np.zeros((nt, n_groups), dtype=np.int64)
+    return _bucketed_pairs_nunique(gid, vals, mask, n_groups, nt)
+
+
+def _bucketed_pairs_nunique(
+    gid: np.ndarray,
+    vals: np.ndarray,
+    mask: np.ndarray | None,
+    n_groups: int,
+    nt: int,
+) -> np.ndarray | None:
+    """Distinct ``vals`` (raw int64) per group ``gid`` over the rows
+    ``mask`` keeps (None: all), on ``nt`` threads of the group-by pool.
+
+    The pairs go to buckets by hash, a row range a thread, and each bucket
+    is counted by one thread in a set that fits the cache: every pair is
+    read once (when each thread read every row and kept its share, that
+    read was 3.7 of q9's 9 ms), and a bucket's set is a 64th of the
+    distinct pairs. None when a range wrote past its stretch."""
+    from pandas._libs.lazy_groupby import (
+        pair_bucket_counts,
+        pair_bucket_scatter,
+        pairs_nunique_run,
+    )
+
+    n = len(gid)
+    shift = 64 - _PAIR_BUCKET_BITS
+    n_buckets = 1 << _PAIR_BUCKET_BITS
+    cuts = [i * n // nt for i in range(nt + 1)]
+    counts = np.zeros((nt, n_buckets), dtype=np.int64)
+    pool = groupby_pool()
     list(
-        groupby_pool().map(
-            lambda part: pairs_nunique_raw_part(gid, vals, mask, part, nt, outs[part]),
+        pool.map(
+            lambda j: pair_bucket_counts(
+                gid, vals, mask, cuts[j], cuts[j + 1], shift, counts[j]
+            ),
             range(nt),
         )
     )
+    off = np.zeros(n_buckets + 1, dtype=np.int64)
+    np.cumsum(counts.sum(axis=0), out=off[1:])
+    # range j's first slot in bucket b: the bucket's start plus the pairs
+    # of b in the ranges before j
+    starts = off[:-1] + np.cumsum(counts, axis=0) - counts
+    pairs = np.empty(2 * int(off[-1]), dtype=np.int64)  # group, value, ...
+    written = pool.map(
+        lambda j: pair_bucket_scatter(
+            gid, vals, mask, cuts[j], cuts[j + 1], shift, starts[j], pairs
+        ),
+        range(nt),
+    )
+    if not all(written):
+        return None
+    # one count array a thread: the buckets split the pairs, not the groups
+    outs = np.zeros((nt, n_groups), dtype=np.int64)
+
+    def count(j: int) -> None:
+        for b in range(j, n_buckets, nt):
+            pairs_nunique_run(pairs, int(off[b]), int(off[b + 1]), outs[j])
+
+    list(pool.map(count, range(nt)))
     return outs.sum(axis=0)
 
 
