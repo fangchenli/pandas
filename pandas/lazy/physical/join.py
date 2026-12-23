@@ -1540,6 +1540,11 @@ class PhysicalHashJoin(PhysicalPlan):
                         ca = ca.cast(pa.large_string())
                     elif ca.type == pa.binary():
                         ca = ca.cast(pa.large_binary())
+                    elif pa.types.is_dictionary(ca.type):
+                        # a categorical: merge cannot build its join index
+                        # from an Arrow dictionary of numbers
+                        cols[name] = ca.to_pandas().array
+                        continue
                     cols[name] = ArrowExtensionArray(ca)
                 else:
                     cols[name] = arr

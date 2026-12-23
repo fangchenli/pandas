@@ -97,6 +97,9 @@ OPERATIONS = {
     "self join": lambda f, c: f.join(
         f.select(c, col("x").alias("x2")).distinct(c), on=c
     ),
+    "join a group-by": lambda f, c: f.join(
+        f.group_by(c).agg(col("x").min().alias("m")), on=c
+    ),
 }
 
 
@@ -241,3 +244,42 @@ def test_statistics_of_a_categorical_from_its_codes():
     assert stats.null_count == pytest.approx((codes == -1).sum(), rel=0.1)
     small = compute_column_stats(column.head(100))
     assert small.ndv == column.head(100).nunique()
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+def test_grouped_categorical_on_codes(ordered):
+    # groups with a missing value first, groups of only missing values
+    rng = np.random.default_rng(3)
+    rows = 5_000
+    codes = rng.integers(-1, 30, rows)
+    keys = rng.integers(0, 400, rows)
+    codes[keys < 10] = -1
+    categories = [f"c{i:02d}" for i in range(40)][::-1]
+    frame = pd.DataFrame(
+        {
+            "k": keys,
+            "c": pd.Categorical.from_codes(codes, categories, ordered=ordered),
+        }
+    )
+    funcs = ["first", "count", "last", "n_unique"] + (["min", "max"] if ordered else [])
+    query = (
+        frame.lazy()
+        .group_by("k")
+        .agg(*(getattr(col("c"), f)().alias(f) for f in funcs))
+    )
+    got = _check(query).set_index("k").sort_index()
+    grouped = frame.groupby("k", observed=True)["c"]
+    for f in funcs:
+        expected = grouped.agg("nunique" if f == "n_unique" else f)
+        tm.assert_series_equal(got[f], expected, check_names=False)
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_join_on_numbers_in_key_order(ordered):
+    # both sides in key order go to pandas' merge, which could not build its
+    # join index from an Arrow dictionary of numbers
+    keys = pd.Categorical([5, 6, 6, 7], ordered=ordered)
+    frame = pd.DataFrame({"q": keys, "k": [1, 2, 3, 4]})
+    least = frame.lazy().group_by("q").agg(col("k").min().alias("m"))
+    got = _check(frame.lazy().join(least, on="q"))
+    assert got["m"].tolist() == [1, 2, 2, 4]
