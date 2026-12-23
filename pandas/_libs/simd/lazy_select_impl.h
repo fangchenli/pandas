@@ -43,6 +43,15 @@ LAZY_SELECT_DECLARE(LAZY_SELECT_AVX2)
 #define LAZY_SELECT_NEON(fn) pandas_lazy_neon_##fn
 LAZY_SELECT_DECLARE(LAZY_SELECT_NEON)
 
+void pandas_lazy_avx2_utf8_char_lengths(const int64_t *offsets,
+                                        const uint8_t *data, size_t size,
+                                        size_t start, size_t stop,
+                                        int64_t *out);
+void pandas_lazy_neon_utf8_char_lengths(const int64_t *offsets,
+                                        const uint8_t *data, size_t size,
+                                        size_t start, size_t stop,
+                                        int64_t *out);
+
 #ifdef __cplusplus
 }
 #endif

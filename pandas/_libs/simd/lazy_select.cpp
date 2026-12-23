@@ -14,6 +14,11 @@ The full license is in the LICENSE file, distributed with this software.
 
 #include <algorithm>
 
+#if defined(PANDAS_LAZY_SELECT_X86)
+#include "xsimd/xsimd.hpp" // IWYU pragma: keep
+#endif
+#include "pandas/simd/lazy_utf8.hpp"
+
 void pandas_lazy_sort_key_pos(int64_t *pairs, size_t n) {
   struct KeyPos {
     int64_t key;
@@ -153,6 +158,23 @@ size_t pandas_lazy_compare_rows_i64(const int64_t *a, const int64_t *b,
                           room);
 }
 
+void pandas_lazy_utf8_char_lengths(const int64_t *offsets, const uint8_t *data,
+                                   size_t size, size_t start, size_t stop,
+                                   int64_t *out) {
+#ifdef PANDAS_LAZY_SELECT_X86
+  if (level != 0) {
+    // AVX-512 too: xsimd's AVX-512F has no byte compare
+    pandas_lazy_avx2_utf8_char_lengths(offsets, data, size, start, stop, out);
+    return;
+  }
+  // the baseline, SSE2: sixteen bytes a step
+  lazy_utf8::char_lengths(offsets, data, size, start, stop, out,
+                          lazy_utf8::continuation_mask<xsimd::default_arch>);
+#else
+  pandas_lazy_neon_utf8_char_lengths(offsets, data, size, start, stop, out);
+#endif
+}
+
 #else
 
 // No vector implementation in this build: callers ask first and never get
@@ -199,6 +221,13 @@ size_t pandas_lazy_listed_rows_f64(const double *, const intptr_t *, size_t,
 size_t pandas_lazy_compare_rows_i64(const int64_t *, const int64_t *, size_t,
                                     size_t, int, int, intptr_t *, size_t) {
   return 0;
+}
+
+void pandas_lazy_utf8_char_lengths(const int64_t *offsets, const uint8_t *data,
+                                   size_t size, size_t start, size_t stop,
+                                   int64_t *out) {
+  lazy_utf8::char_lengths(offsets, data, size, start, stop, out,
+                          lazy_utf8::continuation_mask_bytes);
 }
 
 #endif

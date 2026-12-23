@@ -438,7 +438,21 @@ def _is_sorted(arr: np.ndarray) -> bool:
     if arr.dtype in _EARLY_EXIT_SORT_CHECK and arr.ndim == 1:
         from pandas._libs.lazy_groupby import nondecreasing
 
-        return bool(nondecreasing(arr))
+        n = len(arr)
+        nt = thread_count()
+        if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt == 1 or on_engine_thread():
+            return bool(nondecreasing(arr))
+        # a slice a thread, and the steps between slices (a sorted
+        # column read whole: 0.6 ms serial at 2M int32 rows, q28)
+        cuts = [i * n // nt for i in range(nt + 1)]
+        if any(arr[c - 1] > arr[c] for c in cuts[1:-1]):
+            return False
+        return all(
+            groupby_pool().map(
+                lambda j: bool(nondecreasing(arr[cuts[j] : cuts[j + 1]])),
+                range(nt),
+            )
+        )
     return len(arr) > 1 and bool((arr[1:] >= arr[:-1]).all())
 
 

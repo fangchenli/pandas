@@ -78,6 +78,14 @@ int pandas_lazy_select_compares(void);
 /// `pairs`, by key and then by position.
 void pandas_lazy_sort_key_pos(int64_t *pairs, size_t n);
 
+/// For rows `start:stop` of a valid UTF-8 string column (`offsets` into
+/// `data` of `size` bytes), write the length in characters (code points)
+/// to `out[row]`: the row's bytes less its continuation bytes. Any build
+/// and level (AVX2 or NEON where the level has them, else the baseline).
+void pandas_lazy_utf8_char_lengths(const int64_t *offsets, const uint8_t *data,
+                                   size_t size, size_t start, size_t stop,
+                                   int64_t *out);
+
 #ifdef __cplusplus
 }
 #endif

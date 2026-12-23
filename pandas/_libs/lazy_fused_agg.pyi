@@ -147,3 +147,10 @@ def conjunction_mask(
     piece: int = ...,
     every: int = ...,
 ) -> None: ...
+def mask_rows(
+    mask: np.ndarray,
+    start: int,
+    stop: int,
+    out: np.ndarray,
+    at: int,
+) -> int: ...
