@@ -6,15 +6,10 @@ from libc.stdint cimport INT32_MAX
 
 cimport numpy as cnp
 from numpy cimport (
-    int8_t,
-    int16_t,
     int32_t,
     int64_t,
     intp_t,
     ndarray,
-    uint8_t,
-    uint16_t,
-    uint32_t,
     uint64_t,
 )
 
@@ -23,20 +18,10 @@ cnp.import_array()
 from pandas._libs.algos import groupsort_indexer
 
 from pandas._libs.dtypes cimport (
+    integer_t,
     numeric_object_t,
     numeric_t,
 )
-
-ctypedef fused integer_t:
-    int8_t
-    int16_t
-    int32_t
-    int64_t
-
-    uint8_t
-    uint16_t
-    uint32_t
-    uint64_t
 
 
 @cython.wraparound(False)

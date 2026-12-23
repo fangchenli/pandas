@@ -17,6 +17,18 @@ from numpy cimport (
     uint64_t,
 )
 
+# All integer types
+ctypedef fused integer_t:
+    int8_t
+    int16_t
+    int32_t
+    int64_t
+
+    uint8_t
+    uint16_t
+    uint32_t
+    uint64_t
+
 # All numeric types except complex
 ctypedef fused numeric_t:
     int8_t
