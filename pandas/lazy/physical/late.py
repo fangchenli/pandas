@@ -244,7 +244,7 @@ def raw_items(arrays: ArrayDict) -> Any:
     return arrays.items()
 
 
-def n_rows(arrays: LateColumns) -> int:
+def n_rows(arrays: ArrayDict) -> int:
     """Row count of an ``ArrayDict`` without gathering anything."""
     for arr in dict.values(arrays):
         return len(arr)

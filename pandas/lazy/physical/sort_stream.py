@@ -39,6 +39,7 @@ from pandas.lazy.backends.spill import (
 )
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.physical.late import n_rows
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -59,10 +60,6 @@ MERGE_SHARE = 0.125
 _MIN_BLOCK_ROWS = 1 << 12
 _RUN_BLOCK_ROWS = 1 << 16
 _RUN_TAG = "__sort_run__"
-
-
-def _rows(arrays: ArrayDict) -> int:
-    return len(next(iter(dict.values(arrays)))) if arrays else 0
 
 
 def _take(arrays: ArrayDict, rows: np.ndarray) -> ArrayDict:
@@ -129,7 +126,7 @@ def sorted_stream(
     runs: list[_Run] = []
     try:
         for part in batches:
-            if not _rows(part):
+            if not n_rows(part):
                 continue
             held.append(part)
             size += arrays_nbytes(part)
@@ -173,7 +170,7 @@ def _merge(
     block = max(budget.share(MERGE_SHARE) // (row_bytes * len(runs)), _MIN_BLOCK_ROWS)
     pending: list[ArrayDict | None] = [run.read(block) for run in runs]
     while True:
-        live = [i for i, p in enumerate(pending) if p is not None and _rows(p)]
+        live = [i for i, p in enumerate(pending) if p is not None and n_rows(p)]
         if not live:
             return
         parts = []
@@ -183,7 +180,7 @@ def _merge(
         for i in live:
             part = pending[i]
             assert part is not None
-            n = _rows(part)
+            n = n_rows(part)
             parts.append({**part, _RUN_TAG: np.full(n, i, dtype=np.int32)})
             spans[i] = (at, at + n)
             at += n
@@ -216,14 +213,14 @@ def _merge(
             left = _slice(joined, lo, hi) if lo < hi else {}
             more = (
                 runs[i].read(block)
-                if not runs[i].done and _rows(left) < block
+                if not runs[i].done and n_rows(left) < block
                 else None
             )
-            if more is not None and _rows(left):
+            if more is not None and n_rows(left):
                 pending[i] = concat_batches([left, more], None)
             elif more is not None:
                 pending[i] = more
-            elif _rows(left):
+            elif n_rows(left):
                 # a copy: a view would keep all of the joined rows
                 pending[i] = _take(joined, np.arange(lo, hi))
             else:

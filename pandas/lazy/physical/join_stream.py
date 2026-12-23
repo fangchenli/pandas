@@ -1,10 +1,10 @@
 """
 A join chain whose largest table streams through it.
 
-When the largest base of a join chain is a Parquet scan that decodes to
-more than a share of the query's memory budget (``STREAM_SHARE``), the
-pipeline engine hands the chain that scan's batches as they are read
-(``StreamedBatches``) instead of the whole table. A chain is all inner
+When the largest base of a join chain is a Parquet scan too big to read
+whole (``MemoryBudget.too_big_to_read_whole``), the pipeline engine hands
+the chain that scan's batches as they are read (``StreamedBatches``)
+instead of the whole table. A chain is all inner
 joins, so its result is the union of each batch's result: the other
 tables are run and their lookups built once, for the first batch
 (``jointree.KeptTables``), and every batch is probed through them. The
@@ -59,9 +59,6 @@ if TYPE_CHECKING:
     from pandas.lazy.physical.join import Encoder
     from pandas.lazy.types import Schema
 
-# A base streams when its columns decode to more than this share of the
-# budget (and it is the chain's largest).
-STREAM_SHARE = 0.25
 # The batches of a streamed base: their bytes, with the read ahead and the
 # joined rows a batch gives, stay within this share of the budget.
 _BATCH_SHARE = 0.15
@@ -103,7 +100,7 @@ def _largest_scan(chain: PhysicalJoinChain, budget: MemoryBudget) -> int | None:
             -1 if scan is None or scan.limit is not None else scan.decoded_size()
         )
     slot = max(range(len(sizes)), key=sizes.__getitem__)
-    if sizes[slot] <= budget.share(STREAM_SHARE):
+    if not budget.too_big_to_read_whole(sizes[slot]):
         return None
     return slot
 

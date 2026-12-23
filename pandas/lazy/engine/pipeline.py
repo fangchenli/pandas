@@ -143,8 +143,8 @@ def _streamed_aggregate(
     budget = ctx.memory_budget
     if budget is None or not isinstance(scan, PhysicalParquetScan):
         return node if isinstance(node, PhysicalHashAggregate) else None
-    if budget.choice(scan, "scan_size", lambda: scan.decoded_size()) > budget.share(
-        _STREAM_SHARE
+    if budget.too_big_to_read_whole(
+        budget.choice(scan, "scan_size", lambda: scan.decoded_size())
     ):
         return node
     if isinstance(node, PhysicalHashAggregate) and budget.choice(
@@ -172,10 +172,9 @@ def _few_groups(scan: PhysicalParquetScan, node: PhysicalHashAggregate) -> bool:
     return share <= _FEW_GROUPS
 
 
-# A group-by or distinct takes the batches of a Parquet scan that decodes
-# to more than this share of the budget; a group-by also when its groups
-# are few (``_few_groups``): at most this share of a sample's rows.
-_STREAM_SHARE = 0.25
+# A group-by or distinct takes the batches of a Parquet scan too big to read
+# whole (``MemoryBudget.too_big_to_read_whole``); a group-by also when its
+# groups are few (``_few_groups``): at most this share of a sample's rows.
 _FEW_GROUPS = 0.01
 _GROUP_SAMPLE_ROWS = 1 << 16
 

@@ -52,6 +52,7 @@ from pandas.lazy.physical.base import (
     concat_batches,
 )
 from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.physical.late import n_rows
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -138,10 +139,6 @@ def takes_batches(node: PhysicalHashAggregate) -> bool:
         ):
             return False
     return all(isinstance(e._ir, FieldRef) for e in node.group_by)
-
-
-def _rows(arrays: ArrayDict) -> int:
-    return len(next(iter(arrays.values()))) if arrays else 0
 
 
 def _storable(arr: ArrayLike, key: bool) -> bool:
@@ -278,7 +275,7 @@ class _Partitions:
 
     def write(self, arrays: ArrayDict) -> int:
         """Append ``arrays``' rows to their parts; the bytes added."""
-        n = _rows(arrays)
+        n = n_rows(arrays)
         if n == 0:
             return 0
         shift = 64 - _PART_BITS * (self.level + 1)
@@ -387,7 +384,7 @@ class _Piece:
         """The arrays with each row's input row as ``name`` (if any)."""
         if self.start is None or name is None:
             return self.arrays
-        n = _rows(self.arrays)
+        n = n_rows(self.arrays)
         at = (
             np.arange(self.start, self.start + n, dtype=np.int64)
             if self.rows is None
@@ -435,7 +432,7 @@ class _Streamed:
             dict.fromkeys([*plan.group_cols, *(c for _, c, _ in plan.specs)])
         )
         arrays: ArrayDict = {c: batch[c] for c in relevant}
-        n = _rows(batch)
+        n = n_rows(batch)
         selection = batch.get(SELECTION_COL)
         rows = None
         if selection is not None:
@@ -453,7 +450,7 @@ class _Streamed:
                 self.n_partials == 0
                 and plan.group_cols
                 and kept >= _MIN_STREAM_ROWS
-                and _rows(piece) * 2 > kept
+                and n_rows(piece) * 2 > kept
             ):
                 # the groups barely repeat within a batch, so partial
                 # tables would be as large as the rows: keep the rows
@@ -571,7 +568,7 @@ class _Streamed:
         compacted.remove(i)
         if old:
             pieces.insert(0, old)
-        pieces = [p for p in pieces if _rows(p)]
+        pieces = [p for p in pieces if n_rows(p)]
         if not pieces:
             return None
         if len(pieces) == 1:
@@ -711,7 +708,7 @@ class _Streamed:
         """Groups in first-appearance order, each mean finished, the
         outputs in the operator's order."""
         plan = self.plan
-        if plan.first_row is not None and plan.first_row in result and _rows(result):
+        if plan.first_row is not None and plan.first_row in result and n_rows(result):
             order = np.argsort(np.asarray(result[plan.first_row]), kind="stable")
             if not (order[1:] > order[:-1]).all():
                 result = dict(take_all_columns(result, order, late=False))
@@ -786,7 +783,7 @@ def gathered(batches: Iterable[ArrayDict], rows: int) -> Iterator[ArrayDict]:
     group: list[ArrayDict] = []
     n = 0
     for b in batches:
-        m = _rows(b)
+        m = n_rows(b)
         if m == 0:
             continue
         group.append(b)
@@ -823,7 +820,7 @@ def execute_streamed(
     offset = 0
     for batch in _chain(first, source):
         state.add(batch, offset)
-        offset += _rows(batch)
+        offset += n_rows(batch)
     return state.finish(context)
 
 
@@ -853,7 +850,7 @@ def key_hashes(arrays: ArrayDict, keys: list[str]) -> np.ndarray:
     """A 64-bit hash of each row's group keys on which keys the group-by
     takes as one group are equal, whatever batch they came in (-0.0 and
     0.0, every NaN, every missing value)."""
-    n = _rows(arrays)
+    n = n_rows(arrays)
     h: np.ndarray | None = None
     for k in keys:
         column = _column_hash(arrays[k], n)

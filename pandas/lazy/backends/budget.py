@@ -37,6 +37,9 @@ T = TypeVar("T")
 
 # share of the memory free when the query starts that the default budget gets
 DEFAULT_SHARE = 0.6
+# A file scan that decodes to more than this share of the budget is read in
+# batches by the group-by, distinct or join chain over it
+STREAM_SHARE = 0.25
 
 _UNITS = {
     "": 1,
@@ -145,6 +148,12 @@ class MemoryBudget:
     def share(self, fraction: float) -> int:
         """``fraction`` of the limit, in bytes."""
         return max(int(self.limit * fraction), 1)
+
+    def too_big_to_read_whole(self, nbytes: int) -> bool:
+        """Whether a file scan whose columns decode to ``nbytes`` is read in
+        batches by the group-by, distinct or join chain it feeds, rather
+        than whole (``STREAM_SHARE`` of the limit)."""
+        return nbytes > self.share(STREAM_SHARE)
 
     def reserve(self, nbytes: int) -> bool:
         """Take ``nbytes`` if they fit; False (nothing taken) if not."""
