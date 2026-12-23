@@ -3,7 +3,14 @@ min / max, distinct counts, and the selection (deferred filter) helpers."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import itertools
+from dataclasses import dataclass
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    cast,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -38,6 +45,7 @@ if TYPE_CHECKING:
     )
 
     import pandas as pd
+    from pandas.lazy.backends.grouped import QuantileInterpolation
     from pandas.lazy.backends.types import (
         AggSpec,
         ArrayDict,
@@ -307,13 +315,20 @@ _CODED_DISTINCT_AGGS = frozenset({"nunique", "n_unique", "count_distinct"})
 _CODED_MINMAX_AGGS = frozenset({"min", "max"})
 _CODED_POSITION_AGGS = frozenset({"first", "last"})
 _CODED_SPREAD_AGGS = frozenset({"std", "var"})
+# order statistics: median, and quantile when its q is known
+_CODED_ORDER_AGGS = frozenset({"median", "quantile"})
+_CODED_TRUTH_AGGS = frozenset({"any", "all"})
 _CODED_AGGS = (
     _CODED_MOMENT_AGGS
     | _CODED_DISTINCT_AGGS
     | _CODED_MINMAX_AGGS
     | _CODED_POSITION_AGGS
     | _CODED_SPREAD_AGGS
+    | _CODED_ORDER_AGGS
+    | _CODED_TRUTH_AGGS
 )
+# rows from which the groups of an order statistic are split over threads
+_ORDER_STATS_PARALLEL_ROWS = 1_000_000
 
 
 def _grouped_min_max(
@@ -368,6 +383,99 @@ def grouped_codes(
     found = out[:, 0].astype(np.float64)
     found[result_mask[:, 0]] = np.nan
     return found
+
+
+def grouped_any_all(
+    gid: np.ndarray, v: np.ndarray, n_groups: int, func: str
+) -> np.ndarray:
+    """Grouped any / all of a NumPy bool / int / float column (NaN
+    skipped), with pandas' own kernel as eager runs it."""
+    from pandas._libs import groupby as libgroupby
+
+    out = np.empty((n_groups, 1), dtype=np.int8)
+    truth = (v.view(np.uint8) if v.dtype.kind == "b" else v != 0).astype(np.int8)
+    missing = np.isnan(v) if v.dtype.kind == "f" else np.zeros(len(v), dtype=bool)
+    libgroupby.group_any_all(
+        out,
+        truth.reshape(-1, 1),
+        gid.astype(np.intp, copy=False),
+        missing.view(np.uint8).reshape(-1, 1),
+        cast("Literal['any', 'all']", func),
+        True,
+        None,
+    )
+    return out[:, 0].astype(bool)
+
+
+@dataclass
+class GroupRuns:
+    """The rows of each group together: group ``i`` is
+    ``order[starts[i]:ends[i]]`` (pandas' layout for ``group_quantile``)."""
+
+    order: np.ndarray
+    starts: np.ndarray
+    ends: np.ndarray
+
+    @classmethod
+    def of(cls, gid: np.ndarray, n_groups: int) -> GroupRuns:
+        """From group codes (``-1`` dropped rows, which go first), with
+        pandas' counting sort (``groupsort_indexer``: 18 ms on 4M rows
+        against 51 for NumPy's stable sort of 16-bit codes)."""
+        from pandas._libs import algos as libalgos
+
+        order, counts = libalgos.groupsort_indexer(
+            gid.astype(np.intp, copy=False), n_groups
+        )
+        # counts[0] counts the dropped rows
+        ends = np.cumsum(counts, dtype=np.int64)[1:]
+        return cls(order.astype(np.intp, copy=False), ends - counts[1:], ends)
+
+
+def grouped_quantiles(
+    v: np.ndarray, runs: GroupRuns, qs: list[float], interpolation: str
+) -> np.ndarray:
+    """Each group's quantiles ``qs`` of the NumPy column ``v`` (NaN skipped,
+    NaN for a group without values), shape ``(groups, len(qs))``: pandas'
+    own ``group_quantile`` (a quickselect a group), which eager runs. With
+    a million rows or more the groups are cut into shares of about equal
+    rows for the threads (the kernel holds no lock)."""
+    from pandas._libs import groupby as libgroupby
+
+    n_groups = len(runs.starts)
+    out = np.empty((n_groups, len(qs)), dtype=np.float64)
+    wanted = np.asarray(qs, dtype=np.float64)
+    values = np.ascontiguousarray(v)
+
+    def run(bounds: tuple[int, int]) -> None:
+        a, b = bounds
+        libgroupby.group_quantile(
+            out[a:b],
+            values,
+            runs.order,
+            None,
+            wanted,
+            runs.starts[a:b],
+            runs.ends[a:b],
+            cast("QuantileInterpolation", interpolation),
+            None,
+            False,
+        )
+
+    nt = thread_count()
+    if (
+        len(values) < _ORDER_STATS_PARALLEL_ROWS
+        or nt == 1
+        or n_groups < 2
+        or on_engine_thread()
+    ):
+        run((0, n_groups))
+        return out
+    # cut where the running row count passes each thread's share
+    cuts = np.searchsorted(runs.ends, np.linspace(0, runs.ends[-1], nt + 1)[1:-1])
+    edges = np.unique(np.concatenate([[0], cuts, [n_groups]]))
+    shares = [(int(a), int(b)) for a, b in itertools.pairwise(edges) if b > a]
+    list(groupby_pool().map(run, shares))
+    return out
 
 
 def _grouped_spread(

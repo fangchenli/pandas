@@ -161,3 +161,44 @@ def test_quantile_of_text_is_refused():
     frame = pd.DataFrame({"k": [1, 1, 2], "s": ["a", "b", "c"]})
     with pytest.raises(TypeError):
         frame.lazy().group_by("k").agg(col("s").quantile(0.5).alias("x")).collect()
+
+
+@pytest.mark.parametrize("interpolation", ["linear", "lower", "higher", "midpoint"])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_grouped_quantiles_on_the_group_codes(interpolation, filtered):
+    # NaN skipped, a group of only NaN, missing keys dropped, a describe's
+    # quantiles of one column together, a median beside them
+    rng = np.random.default_rng(11)
+    n = 3_000
+    keys = rng.integers(0, 40, n).astype(float)
+    keys[rng.random(n) < 0.05] = np.nan
+    values = rng.normal(size=n)
+    values[rng.random(n) < 0.1] = np.nan
+    values[keys == 3] = np.nan
+    frame = pd.DataFrame({"k": keys, "f": values, "i": rng.integers(-9, 9, n)})
+    lazy = frame.lazy()
+    if filtered:
+        lazy = lazy.filter(col("i") != 0)
+        frame = frame[frame["i"] != 0]
+    query = lazy.group_by("k").agg(
+        col("f").quantile(0.25, interpolation).alias("q1"),
+        col("f").quantile(0.5, interpolation).alias("q2"),
+        col("f").quantile(0.75, interpolation).alias("q3"),
+        col("f").median().alias("median"),
+        col("i").median().alias("i_median"),
+        col("i").quantile(0.3, interpolation).alias("i_q"),
+    )
+    grouped = frame.groupby("k", sort=False)
+    expected = pd.DataFrame(
+        {
+            "q1": grouped["f"].quantile(0.25, interpolation),
+            "q2": grouped["f"].quantile(0.5, interpolation),
+            "q3": grouped["f"].quantile(0.75, interpolation),
+            "median": grouped["f"].median(),
+            "i_median": grouped["i"].median(),
+            "i_q": grouped["i"].quantile(0.3, interpolation),
+        }
+    ).reset_index()
+    if interpolation in ELEMENT:
+        expected["i_q"] = expected["i_q"].astype("int64")
+    check(query, expected)

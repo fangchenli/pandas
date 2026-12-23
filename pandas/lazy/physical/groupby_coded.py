@@ -39,8 +39,11 @@ from pandas.lazy.physical.groupby_reduce import (
     _CODED_AGGS,
     _CODED_DISTINCT_AGGS,
     _CODED_MINMAX_AGGS,
+    _CODED_ORDER_AGGS,
     _CODED_POSITION_AGGS,
     _CODED_SPREAD_AGGS,
+    _CODED_TRUTH_AGGS,
+    GroupRuns,
     _arrow_number_as_numpy,
     _arrow_sum_in_eager_type,
     _bincount_totals,
@@ -49,9 +52,11 @@ from pandas.lazy.physical.groupby_reduce import (
     _grouped_nunique_wide,
     _grouped_spread,
     _one_row_totals,
-    grouped_codes,
     _reorder_selected,
     _reorder_selected_in_order,
+    grouped_any_all,
+    grouped_codes,
+    grouped_quantiles,
 )
 from pandas.lazy.physical.groupby_sorted import (
     _sorted_key_aggs,
@@ -272,6 +277,8 @@ class _ValueColumns:
     # min / max / std / var
     extremes: dict[str, np.ndarray] = field(default_factory=dict)
     placed: dict[str, np.ndarray] = field(default_factory=dict)  # first / last
+    ordered: dict[str, np.ndarray] = field(default_factory=dict)  # median / quantile
+    truths: dict[str, np.ndarray] = field(default_factory=dict)  # any / all
     # aggregated by Arrow over the codes (``_arrow_by_codes``)
     in_arrow: dict[str, pa.Array | pa.ChunkedArray] = field(default_factory=dict)
     arrow_specs: list[AggSpec] = field(default_factory=list)
@@ -298,6 +305,8 @@ class _ValueColumns:
             self.placed,
             self.in_arrow,
             self.category_codes,
+            self.ordered,
+            self.truths,
         ):
             for v in group.values():
                 return len(v)
@@ -411,6 +420,14 @@ def _value_columns(
             if v.dtype.kind not in "iubfmM":
                 return None
             cols.placed[in_col] = v
+        elif func in _CODED_ORDER_AGGS:
+            if v.dtype.kind not in "iu" and v.dtype != np.float64:
+                return None
+            cols.ordered[in_col] = v
+        elif func in _CODED_TRUTH_AGGS:
+            if v.dtype.kind not in "biuf":
+                return None
+            cols.truths[in_col] = v
         elif func in _CODED_SPREAD_AGGS:
             # (float32: eager's type rules for it differ between std and var)
             if v.dtype.kind not in "iub" and v.dtype != np.float64:
@@ -504,6 +521,7 @@ def _coded_grouped_arrays(
     group_cols: list[str],
     agg_specs: list[AggSpec],
     selection: np.ndarray | None = None,
+    quantiles: Mapping[str, tuple[float, str]] | None = None,
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """Grouped sum/count/mean/min/max/nunique for NumPy value columns on
     first-appearance group codes (eager ``groupby(keys, sort=False)``
@@ -514,7 +532,10 @@ def _coded_grouped_arrays(
 
     ``selection`` is a boolean row mask from a deferred filter: unselected rows
     are dropped like null keys, without gathering the selected rows."""
-    if not agg_specs or not {f for _, _, f in agg_specs} <= _CODED_AGGS:
+    funcs = {f for _, _, f in agg_specs}
+    if not agg_specs or not funcs <= _CODED_AGGS:
+        return None
+    if "quantile" in funcs and quantiles is None:
         return None
     if selection is None:
         fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
@@ -540,6 +561,11 @@ def _coded_grouped_arrays(
     results = _coded_results(
         cols, agg_specs, gid, valid, all_valid, n_groups, reps, one_row_groups
     )
+    if results is not None and cols.ordered:
+        found = _order_statistics(cols, agg_specs, gid, n_groups, quantiles or {})
+        if found is None:
+            return None
+        results.order_stats = found
     if results is None:
         return None
     return _coded_outputs(cols, agg_specs, results), reps
@@ -558,6 +584,8 @@ class _CodedResults:
     at_rows: dict[tuple[str, str], np.ndarray]
     from_arrow: ArrayDict
     texts: dict[tuple[str, str], Any]
+    # median / quantile by output name (``_order_statistics``)
+    order_stats: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 def _coded_results(
@@ -623,6 +651,10 @@ def _coded_results(
             )
 
     for _, in_col, func in agg_specs:
+        if func in _CODED_TRUTH_AGGS and (in_col, func) not in at_rows:
+            at_rows[(in_col, func)] = grouped_any_all(
+                gid, cols.truths[in_col], n_groups, func
+            )
         if func in _CODED_POSITION_AGGS and (in_col, func) not in at_rows:
             at_rows[(in_col, func)] = _grouped_at_position(
                 gid, valid, all_valid, cols.placed[in_col], n_groups, reps, func
@@ -652,6 +684,40 @@ def _coded_results(
     )
 
 
+def _order_statistics(
+    cols: _ValueColumns,
+    agg_specs: list[AggSpec],
+    gid: np.ndarray,
+    n_groups: int,
+    quantiles: Mapping[str, tuple[float, str]],
+) -> dict[str, np.ndarray] | None:
+    """Each median / quantile output's per-group values: the quantiles of
+    one column and interpolation in one pass of pandas' kernel (a
+    ``describe``), a median as the midpoint quantile 0.5 (the same two
+    order statistics, added and halved, as eager's median). None for a
+    quantile of integers whose interpolation keeps them integers."""
+    jobs: dict[tuple[str, str], list[tuple[str, float]]] = {}
+    for out_name, in_col, func in agg_specs:
+        if func not in _CODED_ORDER_AGGS:
+            continue
+        q, interpolation = (
+            (0.5, "midpoint") if func == "median" else quantiles[out_name]
+        )
+        v = cols.ordered[in_col]
+        if v.dtype.kind in "iu" and interpolation not in ("linear", "midpoint"):
+            return None
+        jobs.setdefault((in_col, interpolation), []).append((out_name, q))
+    runs = GroupRuns.of(gid, n_groups)
+    found: dict[str, np.ndarray] = {}
+    for (in_col, interpolation), wanted in jobs.items():
+        values = grouped_quantiles(
+            cols.ordered[in_col], runs, [q for _, q in wanted], interpolation
+        )
+        for i, (out_name, _) in enumerate(wanted):
+            found[out_name] = values[:, i].copy()
+    return found
+
+
 def _coded_outputs(
     cols: _ValueColumns, agg_specs: list[AggSpec], res: _CodedResults
 ) -> ArrayDict:
@@ -668,10 +734,12 @@ def _coded_outputs(
             continue
         if func in _CODED_MINMAX_AGGS or func in _CODED_SPREAD_AGGS:
             arr = res.minmax[(in_col, func)]
-        elif func in _CODED_POSITION_AGGS:
+        elif func in _CODED_POSITION_AGGS or func in _CODED_TRUTH_AGGS:
             arr = res.at_rows[(in_col, func)]
         elif func in _CODED_DISTINCT_AGGS:
             arr = res.nuniques[in_col]
+        elif func in _CODED_ORDER_AGGS:
+            arr = res.order_stats[out_name]
         elif func == "count":
             arr = res.counts[in_col]
         elif func == "sum":
