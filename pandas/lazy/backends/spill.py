@@ -1085,12 +1085,15 @@ class ExternalSorter:
     def __init__(
         self,
         spill_manager: SpillManager,
-        run_size_mb: int = 256,
+        run_size_mb: float = 256,
         name: str = "external_sort",
+        descending: tuple[bool, ...] | None = None,
     ) -> None:
         self.spill_manager = spill_manager
         self.run_size_bytes = run_size_mb * 1024 * 1024
         self.name = name
+        # each key's direction (all ascending when None)
+        self.descending = descending
 
         self._current_batch: dict[str, Any] = {}
         self._current_size: int = 0
@@ -1129,13 +1132,11 @@ class ExternalSorter:
         if not self._current_batch:
             return
 
-        # Concatenate accumulated batches
-        combined = {}
-        for k, arrays_list in self._current_batch.items():
-            if len(arrays_list) == 1:
-                combined[k] = arrays_list[0]
-            else:
-                combined[k] = np.concatenate(arrays_list)
+        # Concatenate accumulated batches (each column in its storage)
+        combined = {
+            k: arrays_list[0] if len(arrays_list) == 1 else _concat(arrays_list)
+            for k, arrays_list in self._current_batch.items()
+        }
 
         # Sort
         sorted_arrays = self._sort_arrays(combined, sort_keys)
@@ -1149,13 +1150,22 @@ class ExternalSorter:
         self._current_size = 0
 
     def _sort_arrays(self, arrays: ArrayDict, sort_keys: list[str]) -> ArrayDict:
-        """Sort arrays by keys."""
-        # Get sort indices using lexsort (sorts by last key first)
-        keys_for_sort = [arrays[k] for k in reversed(sort_keys)]
-        indices = np.lexsort(keys_for_sort)
+        """Sort arrays by keys: the in-memory sort's stable order (each
+        key's direction, missing values last, each key read in its own
+        storage: Arrow, dictionary, masked), so ties keep their input
+        order and runs merge to the order an in-memory sort gives."""
+        from pandas.lazy.backends import dispatch_kernel
+        from pandas.lazy.backends.convert import get_array_backend
+        from pandas.lazy.physical.sort_limit import multikey_sort_indices
 
-        # Apply sort order to all columns
-        return {k: v[indices] for k, v in arrays.items()}
+        descending = self.descending or (False,) * len(sort_keys)
+        if len(descending) != len(sort_keys):
+            raise ValueError("one direction a sort key")
+        indices = multikey_sort_indices([arrays[k] for k in sort_keys], descending)
+        return {
+            k: dispatch_kernel("take", get_array_backend(v), v, indices)
+            for k, v in arrays.items()
+        }
 
     def finish(self, sort_keys: list[str]) -> ArrayDict:
         """
@@ -1187,13 +1197,19 @@ class ExternalSorter:
         if not all_arrays:
             return {}
 
-        # Concatenate all runs
-        combined = {}
-        for k in all_arrays[0].keys():
-            combined[k] = np.concatenate([a[k] for a in all_arrays])
+        # Concatenate all runs (in run order: a stable sort keeps ties in
+        # input order)
+        combined = {k: _concat([a[k] for a in all_arrays]) for k in all_arrays[0]}
 
         # Final sort
         return self._sort_arrays(combined, sort_keys)
+
+
+def _concat(parts: list[Any]) -> Any:
+    """One column's parts concatenated in their storage."""
+    from pandas.lazy.backends.convert import concat_parts
+
+    return concat_parts(parts)
 
 
 # =============================================================================

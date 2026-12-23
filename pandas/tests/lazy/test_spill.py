@@ -6,6 +6,7 @@ during physical plan execution.
 """
 
 import tempfile
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -1099,6 +1100,124 @@ class TestSpillSort:
         out = df.lazy().sort("a").collect(use_physical_planner=True, spill_config=cfg)
         exp = df.sort_values("a").reset_index(drop=True)
         assert np.allclose(out["a"].to_numpy(), exp["a"].to_numpy())
+
+
+class TestSpillSortOrder:
+    """A spilled sort gives the in-memory sort's rows: each key's direction,
+    ties in input order, missing values last, keys of any storage. (It
+    sorted every key ascending and reversed an all-descending sort, so
+    ties and NaN came out reversed and mixed directions ascending; Arrow,
+    categorical and masked columns failed.)"""
+
+    @pytest.fixture
+    def frame(self):
+        rng = np.random.default_rng(0)
+        n = 120_000
+        return pd.DataFrame(
+            {
+                "a": rng.integers(0, 5, n),
+                "b": rng.integers(0, 5, n),
+                "f": np.where(
+                    rng.random(n) < 0.1, np.nan, rng.integers(0, 4, n).astype(float)
+                ),
+                "s": pd.array(
+                    [f"t{v}" for v in rng.integers(0, 6, n)], dtype="string[pyarrow]"
+                ),
+                "c": pd.Categorical(
+                    rng.choice(["z", "y", "x"], n),
+                    categories=["z", "y", "x"],
+                    ordered=True,
+                ),
+                "m": pd.array(
+                    np.where(rng.random(n) < 0.1, None, rng.integers(0, 4, n)),
+                    dtype="Int64",
+                ),
+                "row": np.arange(n),
+            }
+        )
+
+    @pytest.mark.parametrize(
+        "by, descending",
+        [
+            (["a", "b"], [False, False]),
+            (["a", "b"], [True, True]),
+            (["a", "b"], [False, True]),
+            (["a", "b"], [True, False]),
+            (["f"], [False]),
+            (["f"], [True]),
+            (["s", "a"], [False, True]),
+            (["c", "a"], [True, False]),
+            (["m"], [False]),
+            (["m", "f"], [True, True]),
+        ],
+    )
+    def test_matches_in_memory_sort(self, frame, monkeypatch, by, descending):
+        from pandas.lazy.backends.spill import (
+            SpillConfig,
+            SpillManager,
+        )
+
+        runs = []
+        real = SpillManager.spill_sorted_run
+        monkeypatch.setattr(
+            SpillManager,
+            "spill_sorted_run",
+            lambda self, *a, **k: runs.append(1) or real(self, *a, **k),
+        )
+        lf = frame.lazy()
+        query = lf.sort(*by, descending=descending)
+        config = SpillConfig(enabled=True, operator_budget_mb=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            got = query.collect(spill_config=config)
+        assert runs  # sorted by the external sorter
+        expected = query.collect()
+        tm.assert_frame_equal(got, expected)
+
+    @pytest.mark.parametrize("descending", [(False, True), (True, True), (True, False)])
+    def test_runs_merge_in_order(self, tmp_path, descending):
+        # batches of every storage, several runs: the merged rows are the
+        # stable sort of all rows
+        from pandas.lazy.backends.spill import (
+            ExternalSorter,
+            SpillConfig,
+            SpillManager,
+        )
+        from pandas.lazy.physical.sort_limit import multikey_sort_indices
+
+        rng = np.random.default_rng(1)
+        batches = []
+        for i in range(5):
+            n = 400
+            batches.append(
+                {
+                    "key": pa.chunked_array(
+                        [pa.array(rng.choice(["x", "y", None], n), pa.string())]
+                    ),
+                    "f": np.where(rng.random(n) < 0.2, np.nan, rng.integers(0, 3, n)),
+                    "row": np.arange(i * n, (i + 1) * n),
+                }
+            )
+        config = SpillConfig(enabled=True, spill_dir=tmp_path)
+        with SpillManager(config) as manager:
+            sorter = ExternalSorter(manager, run_size_mb=0.001, descending=descending)
+            for batch in batches:
+                sorter.add_batch(batch, sort_keys=["key", "f"])
+            assert len(manager.get_sorted_runs(sorter.name)) > 1
+            got = sorter.finish(sort_keys=["key", "f"])
+        rows = np.concatenate([b["row"] for b in batches])
+        keys = [
+            pa.chunked_array([c for b in batches for c in b["key"].chunks]),
+            np.concatenate([b["f"] for b in batches]),
+        ]
+        order = np.asarray(multikey_sort_indices(keys, descending))
+        got_rows = got["row"]
+        got_rows = (
+            got_rows.to_numpy()
+            if isinstance(got_rows, (pa.Array, pa.ChunkedArray))
+            else np.asarray(got_rows)
+        )
+        tm.assert_numpy_array_equal(got_rows, rows[order])
 
 
 class TestGraceJoinSpillHow:

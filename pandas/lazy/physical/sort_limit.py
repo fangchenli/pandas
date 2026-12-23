@@ -24,7 +24,6 @@ from pandas.lazy.backends.convert import (
     concat_parts,
     get_array_backend,
     in_one_piece,
-    selection_to_arrow,
     selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.core import radix_lexsort
@@ -597,21 +596,15 @@ class PhysicalSort(PhysicalPlan):
             spill_manager=spill_manager,
             name="sort",
             run_size_mb=spill_config.operator_budget_mb,
+            descending=tuple(self.descending),
         )
 
         # Process input in batches
         for batch in self.input.execute_batches(context):
             sorter.add_batch(batch, sort_keys=sort_keys)
 
-        # Finish sorting and get merged result
-        result = sorter.finish(sort_keys=sort_keys)
-
-        # Handle descending sort by reversing
-        # Note: ExternalSorter sorts ascending; we reverse for descending
-        if any(self.descending):
-            result = self._maybe_reverse(result, sort_keys)
-
-        return result
+        # Finish sorting and get merged result (in each key's direction)
+        return sorter.finish(sort_keys=sort_keys)
 
     def _sort_in_memory(
         self, input_arrays: ArrayDict, context: ExecutionContext
@@ -659,28 +652,6 @@ class PhysicalSort(PhysicalPlan):
         sort_indices = multikey_sort_indices(sort_key_arrays, self.descending)
 
         return _take_rows(input_arrays, sort_indices)
-
-    def _maybe_reverse(self, arrays: ArrayDict, sort_keys: list[str]) -> ArrayDict:
-        """Reverse arrays if descending sort is needed."""
-
-        # Check if all sort keys are descending
-        all_descending = all(self.descending)
-        if not all_descending:
-            # Mixed ascending/descending - can't simply reverse
-            # This case is handled by negating keys during external sort
-            # For now, return as-is (ascending)
-            return arrays
-
-        # Reverse all arrays
-        result: ArrayDict = {}
-        for name, arr in arrays.items():
-            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                reverse = np.arange(len(arr) - 1, -1, -1, dtype=np.int64)
-                result[name] = arr.take(selection_to_arrow(reverse))
-            else:
-                result[name] = arr[::-1].copy()
-
-        return result
 
     def children(self) -> list[PhysicalPlan]:
         return [self.input]
