@@ -4551,12 +4551,15 @@ class ArrowExtensionArray(
         )
 
     def _str_encode(self, encoding: str, errors: str = "strict") -> Self:
-        predicate = lambda val: val.encode(encoding, errors)
-        result = self._apply_elementwise(predicate)
         if pa.types.is_large_string(self._pa_array.type):
             pa_type = pa.large_binary()
         else:
             pa_type = pa.binary()
+        if encoding in ("utf-8", "utf8", "UTF-8", "UTF8"):
+            # Arrow strings are stored as UTF-8, so `errors` cannot come into play
+            return self._from_pyarrow_array(self._pa_array.cast(pa_type))
+        predicate = lambda val: val.encode(encoding, errors)
+        result = self._apply_elementwise(predicate)
         return self._from_pyarrow_array(pa.chunked_array(result, type=pa_type))
 
     def _str_extract(

@@ -613,6 +613,23 @@ def test_str_encode(errors, encoding, exp):
     tm.assert_series_equal(result, expected)
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf8", "UTF-8", "UTF8", "utf-16-le"])
+@pytest.mark.parametrize(
+    "pa_type, expected_type",
+    [(pa.string(), pa.binary()), (pa.large_string(), pa.large_binary())],
+)
+def test_str_encode_storage_type(pa_type, expected_type, encoding):
+    values = ["a", "é", "", None, "東\x00京"]
+    ser = pd.Series(["dropped", *values], dtype=ArrowDtype(pa_type))[1:]
+    result = ser.str.encode(encoding)
+    expected = pd.Series(
+        [None if val is None else val.encode(encoding) for val in values],
+        index=ser.index,
+        dtype=ArrowDtype(expected_type),
+    )
+    tm.assert_series_equal(result, expected)
+
+
 @pytest.mark.parametrize("flags", [0, 2])
 def test_str_findall(flags):
     ser = pd.Series(["abc", "efg", None], dtype=ArrowDtype(pa.string()))
@@ -773,7 +790,7 @@ _ELEMENTWISE_STR_FALLBACKS = [
     ("join", ("-",), {}, lambda pa_type: pa_type),
     (
         "encode",
-        ("utf-8",),
+        ("utf-16-le",),
         {},
         lambda pa_type: (
             pa.large_binary() if pa.types.is_large_string(pa_type) else pa.binary()
