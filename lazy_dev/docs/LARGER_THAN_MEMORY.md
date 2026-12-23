@@ -305,6 +305,28 @@ gap on the text queries (q23 in memory 2.5 s against Polars 0.44; q34
 Polars' reader (Title 1.1 s). In this dev build each fresh process also
 compiles the engine modules it imports first (~20 ms a query).
 
+### Join lookups at SF-50
+
+q9 at SF-50 peaked at 12.5 GB at the default budget (9.8 GB here): the
+streamed chain keeps the other tables' lookups, and orders' (75M keys)
+was a 4.3 GB hash table, partsupp's (40M two-part keys) 2.1 GB. A lookup
+now addresses its keys directly while the int32 positions take less memory
+than the hash table would (`_dense_limit`: orders 1.2 GB), and a hash
+table of 16M keys or more takes one and a half slots a key instead of two
+(`_LEAN_HASH_MIN_KEYS`: partsupp 1.1 GB). q9: 7.2 GB (Polars 6.9), 19.7 s
+to 13.0 s.
+
+| TPC-H SF-50, default budget | before | after | Polars |
+| --- | --- | --- | --- |
+| right answers | 22 | 22 | 22 |
+| total time | 266 s | 206 s | 139 s |
+| sum of peaks | 104 GB | 98 GB | 58 GB |
+| largest peak | 12.5 GB (q9) | 8.2 GB (q21) | 11.8 GB (q21) |
+
+Every query now stays under the budget. The kept lookups are still held
+whole: a budget smaller than them (q9 keeps about 4.4 GB) is exceeded,
+which would take partitioning the chain by key (a grace join).
+
 ## Tests
 
 `pandas/tests/lazy/test_memory_budget.py` runs group-bys of a Parquet file

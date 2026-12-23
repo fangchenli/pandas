@@ -321,6 +321,8 @@ def _sparse_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
 
 # Hash tables of this many keys are built by several threads.
 _PARALLEL_HASH_BUILD_MIN_KEYS = 100_000
+# Keys from which a hash table takes one and a half slots a key, not two.
+_LEAN_HASH_MIN_KEYS = 1 << 24
 # The slot array is cut into regions of about this many slots (their keys
 # and slots stay in a core's cache while it fills them), at least
 # _HASH_REGIONS_PER_THREAD per thread.
@@ -345,9 +347,13 @@ def _hash_regions(n: int, n_threads: int) -> tuple[int, int]:
     """``(slots, regions)`` of a parallel hash build over ``n`` keys: a
     power of two at least twice ``n``, cut into a power of two of regions
     (at least _HASH_REGIONS_PER_THREAD a thread, about _HASH_REGION_SLOTS
-    slots each)."""
+    slots each). A table of many keys takes at least one and a half
+    slots a key instead (_LEAN_HASH_MIN_KEYS): far beyond the caches
+    either way, and TPC-H partsupp at SF-50 (40M keys) takes 1.1 GB
+    rather than 2.1."""
     m = 8
-    while m < 2 * n:
+    wanted = 2 * n if n < _LEAN_HASH_MIN_KEYS else n + n // 2
+    while m < wanted:
         m <<= 1
     regions = 1
     while regions < _HASH_MAX_REGIONS and (
@@ -407,6 +413,22 @@ def _region_spans(firsts: np.ndarray, share: int) -> list[tuple[int, int]]:
             cuts.append(r)
     cuts.append(regions)
     return list(itertools.pairwise(cuts))
+
+
+def _dense_limit(n: int) -> int:
+    """The widest key span a lookup of ``n`` keys addresses directly: the
+    usual cap, or more while its int32 positions still take less memory
+    than the hash table would (16 bytes a slot, ``_hash_regions``).
+    TPC-H orders at SF-50: 75M keys over a 300M span, 1.2 GB of positions
+    against a 2.1 GB hash table (4.3 GB at two slots a key)."""
+    from pandas.lazy.backends.numpy import join as nj
+
+    limit = min(
+        nj._DENSE_JOIN_MAX_SLOTS,
+        max(_DENSE_MIN_SLOTS, nj._DENSE_JOIN_SLOTS_PER_ROW * n),
+    )
+    m, _ = _hash_regions(n, 1)
+    return max(limit, min(2**31 - 1, 4 * m))
 
 
 def hash_build(
@@ -609,10 +631,7 @@ class Lookup:
             kmin, kmax = int(keys.min()), int(keys.max())
         kmin = int(kmin)
         span = int(kmax) - kmin + 1
-        limit = min(
-            nj._DENSE_JOIN_MAX_SLOTS,
-            max(_DENSE_MIN_SLOTS, nj._DENSE_JOIN_SLOTS_PER_ROW * n),
-        )
+        limit = _dense_limit(n)
         if member and _MEMBER_LOOKUPS and span <= limit:
             # one call: a byte per slot is a millisecond for 6M slots and
             # 1.3M keys, less than handing slot ranges to the workers costs

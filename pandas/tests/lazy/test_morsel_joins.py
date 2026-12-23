@@ -267,6 +267,12 @@ class TestKernels:
             ok = (a >= 0) & (a < 8) & (b >= 0) & (b < 7)
             tm.assert_numpy_array_equal(out[:count], np.where(ok, a * 7 + b, -1))
 
+    def test_dense_while_smaller_than_hash(self):
+        # 75M keys (TPC-H orders at SF-50) over a 300M span: the int32
+        # positions (1.2 GB) beat the hash table's 2^27 slots (2.1 GB)
+        assert jointree._hash_regions(75_000_000, 1)[0] == 2**27
+        assert jointree._dense_limit(75_000_000) == 2**29
+
     @pytest.mark.parametrize("kind", ["dense", "unique", "multi", "empty"])
     @pytest.mark.parametrize("wide", [False, True])
     def test_lookup_probe(self, rng, kind, wide, monkeypatch):
@@ -283,6 +289,7 @@ class TestKernels:
             from pandas.lazy.backends.numpy import join as nj
 
             monkeypatch.setattr(nj, "_DENSE_JOIN_SLOTS_PER_ROW", 0)
+            monkeypatch.setattr(jointree, "_dense_limit", lambda n: 0)
         lookup = jointree.Lookup(np.ascontiguousarray(build, dtype=np.int64))
         try:
             # few keys in a wide span: the position array is not cleared

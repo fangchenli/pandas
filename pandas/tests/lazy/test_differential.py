@@ -169,6 +169,7 @@ def _low_gates(mp):
     mp.setattr(jointree, "_PARALLEL_COLLECT_MIN_ROWS", 0)
     mp.setattr(jointree, "_PARALLEL_SPARSE_MIN_KEYS", 0)
     mp.setattr(jointree, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)
+    mp.setattr(jointree, "_LEAN_HASH_MIN_KEYS", 0)
     mp.setattr(jointree, "_HASH_REGION_SLOTS", 16)
     mp.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
     mp.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
