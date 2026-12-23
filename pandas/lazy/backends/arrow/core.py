@@ -1040,15 +1040,17 @@ def arrow_median(arr: PyArrowArray) -> float:
 
 @register_kernel("any", "arrow")
 def arrow_any(arr: PyArrowArray) -> bool:
-    """Check if any element is True/truthy."""
-    result = pc.any(arr)
+    """Check if any element is True/truthy, nulls skipped: False with no
+    value (eager's answer; Arrow's default ``min_count`` gives null)."""
+    result = pc.any(arr, min_count=0)
     return result.as_py()
 
 
 @register_kernel("all", "arrow")
 def arrow_all(arr: PyArrowArray) -> bool:
-    """Check if all elements are True/truthy."""
-    result = pc.all(arr)
+    """Check if all elements are True/truthy, nulls skipped: True with no
+    value, as in eager."""
+    result = pc.all(arr, min_count=0)
     return result.as_py()
 
 

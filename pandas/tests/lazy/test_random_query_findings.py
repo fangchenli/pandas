@@ -1075,3 +1075,37 @@ def test_grouped_spread_on_group_codes(function, column, filtered):
         result.set_index("k")["x"], expected, check_names=False, check_exact=True
     )
     tm.assert_frame_equal(result, query.collect(use_physical_planner=False))
+
+
+@pytest.mark.parametrize("dtype", ["boolean", "bool[pyarrow]", "float64"])
+@pytest.mark.parametrize("function", ["any", "all"])
+def test_any_all_of_only_missing_values_is_eagers(dtype, function):
+    # (found by the capture thread) the physical engine gave NA for masked
+    # and Arrow booleans with no value left (Arrow's min_count of 1), and
+    # any() of only NaN floats was True (np.any counts NaN true)
+    k = np.tile([1, 2, 3], 4)
+    if dtype == "float64":
+        x = pd.array(np.where(k == 2, np.nan, (k == 1).astype(float)))
+    else:
+        x = pd.array([None if v == 2 else bool(v == 1) for v in k], dtype=dtype)
+    df = pd.DataFrame({"k": k, "x": x, "s": pd.array(["a", "b", "c"] * 4, "str")})
+    whole = getattr(col("x"), function)().alias("r")
+    # only missing values left, and no row left
+    for keep, rows in ((col("k") == 2, df["k"] == 2), (col("k") > 5, df["k"] > 5)):
+        expected = getattr(df[rows]["x"], function)()
+        query = df.lazy().filter(keep).agg(whole)
+        for mode in MODES:
+            got = query.collect(**mode)["r"].iloc[0]
+            assert got is not pd.NA and bool(got) == bool(expected), mode
+    for key in ("k", "s"):
+        expected = getattr(df.groupby(key)["x"], function)()
+        for mode in MODES:
+            got = (
+                df.lazy()
+                .group_by(key)
+                .agg(whole)
+                .collect(**mode)
+                .set_index(key)["r"]
+                .sort_index()
+            )
+            assert got.tolist() == expected.sort_index().tolist(), mode

@@ -643,7 +643,10 @@ def numpy_median(arr: np.ndarray) -> Any:
 
 @register_kernel("any", "numpy")
 def numpy_any(arr: np.ndarray) -> bool:
-    """Check if any element is True/truthy."""
+    """Check if any element is True/truthy; NaN is skipped, as in eager
+    (``np.any`` counts it true)."""
+    if arr.dtype.kind == "f":
+        return bool(np.any((arr != 0) & ~np.isnan(arr)))
     return bool(np.any(arr))
 
 

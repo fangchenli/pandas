@@ -193,6 +193,12 @@ def arrow_group_by(
             # the sample statistic, as pandas (ddof=1); acero defaults to
             # ddof=0 and ignores an options object of another class
             agg_specs.append((input_col, pa_func, pc.VarianceOptions(ddof=1)))
+        elif agg_func in ("any", "all"):
+            # a group of only nulls is False / True, as in eager (acero's
+            # default min_count of 1 makes it null)
+            agg_specs.append(
+                (input_col, pa_func, pc.ScalarAggregateOptions(min_count=0))
+            )
         else:
             agg_specs.append((input_col, pa_func, pc.ScalarAggregateOptions()))
 
