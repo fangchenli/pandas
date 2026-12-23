@@ -67,6 +67,12 @@ from pandas.lazy.physical.base import (
     take_finished,
 )
 from pandas.lazy.physical.children import with_inputs
+from pandas.lazy.physical.groupby_stream import (
+    StreamedBatches,
+    read_ahead,
+    stream_rows,
+    takes_batches,
+)
 from pandas.lazy.physical.join import PhysicalJoinChain
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 from pandas.lazy.threads import shared_pool
@@ -100,6 +106,18 @@ def _scan_reads_whole(pipeline: Pipeline) -> bool:
     )
 
 
+def _streamed_aggregate(pipeline: Pipeline) -> PhysicalHashAggregate | None:
+    """The group-by a file-scan pipeline ends in, when it takes the scan's
+    batches as they are read (physical/groupby_stream.py)."""
+    sink = pipeline.sink
+    if not (isinstance(sink, NodeSink) and sink.n_slots == 1):
+        return None
+    node = sink.node
+    if isinstance(node, PhysicalHashAggregate) and takes_batches(node):
+        return node
+    return None
+
+
 # Nodes that stream morsel-by-morsel and therefore chain inside one
 # pipeline. Everything else terminates a pipeline as a sink.
 # PhysicalMaterialize is included: with a PrecomputedInput input its
@@ -129,6 +147,8 @@ class Morsel:
     # G4: when set, the producing pipeline skipped concatenation and the
     # consuming (aggregate) sink streams these batches instead.
     batches: list[Any] | None = None
+    # a file scan's batches, read as the consuming group-by asks for them
+    stream: Iterator[ArrayDict] | None = None
     index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
@@ -227,7 +247,12 @@ class NodeSink(Sink):
             # PrecomputedBatches stands in for a plan without being one
             inputs: list[Any] = [
                 (
-                    PrecomputedBatches(
+                    StreamedBatches(
+                        batches=m.stream,  # type: ignore[union-attr]
+                        schema=child.output_schema,
+                    )
+                    if m.stream is not None  # type: ignore[union-attr]
+                    else PrecomputedBatches(
                         batches=m.batches,  # type: ignore[union-attr]
                         schema=child.output_schema,
                     )
@@ -592,11 +617,30 @@ class PipelineExecutor:
         if (
             pipeline.source_node is not None
             and isinstance(pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan))
-            and not _scan_reads_whole(pipeline)
+            and (
+                _streamed_aggregate(pipeline) is not None
+                or not _scan_reads_whole(pipeline)
+            )
         ):
             node: PhysicalPlan = pipeline.source_node
+            streamed = _streamed_aggregate(pipeline)
+            if streamed is not None and isinstance(node, PhysicalParquetScan):
+                node = dataclasses.replace(
+                    node,
+                    stream_rows=stream_rows(ctx.memory_budget, node.output_schema),
+                )
             for op in pipeline.operators:
+                if streamed is not None and isinstance(op, PhysicalMaterialize):
+                    # the group-by takes the batches unjoined
+                    continue
                 node = with_inputs(op, [node])
+            if streamed is not None:
+                pipeline.sink.consume(
+                    Morsel({}, stream=read_ahead(node.execute_batches(ctx))),
+                    pipeline.sink_slot,
+                    ctx,
+                )
+                return
             batches = list(node.execute_batches(ctx))
 
             if batches:

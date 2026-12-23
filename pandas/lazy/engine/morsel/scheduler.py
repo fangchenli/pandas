@@ -288,14 +288,16 @@ def run_pipelines(root: MorselPipeline, n_threads: int | None = None) -> None:
     run = _Run()
     leaves: list[_Node] = []
 
-    def build(pipeline: MorselPipeline, parent: _Node | None) -> None:
+    # depth first, as a recursion would (a closure that calls itself is a
+    # reference cycle, which would keep the pipelines until the garbage
+    # collector ran)
+    stack: list[tuple[MorselPipeline, _Node | None]] = [(root, None)]
+    while stack:
+        pipeline, parent = stack.pop()
         node = _Node(pipeline, parent)
         if not pipeline.deps:
             leaves.append(node)
-        for dep in pipeline.deps:
-            build(dep, node)
-
-    build(root, None)
+        stack.extend((dep, node) for dep in reversed(pipeline.deps))
     try:
         for leaf in leaves:
             run.activate(leaf)

@@ -13,6 +13,7 @@ from typing import (
 import numpy as np
 import pyarrow as pa
 
+from pandas.lazy.backends.budget import MemoryBudget
 from pandas.lazy.backends.convert import arrays_to_dataframe
 from pandas.lazy.engine import execute_as_pipelines
 from pandas.lazy.engine.morsel.project import partial_sums, projection_levels
@@ -997,6 +998,7 @@ def execute_physical_plan(
     preserve_index: bool = False,
     order_relaxed: bool = False,
     spill_config: SpillConfig | None = None,
+    memory_budget: int | str | MemoryBudget | None = None,
 ) -> DataFrame:
     """
     Execute a physical plan and return the result.
@@ -1015,6 +1017,8 @@ def execute_physical_plan(
     spill_config : SpillConfig or None, default None
         Configuration for disk spilling under memory pressure.
         When enabled, intermediate results can be spilled to disk.
+    memory_budget : int, str, MemoryBudget or None, default None
+        The bytes the query's operators may hold (see ``collect``).
 
     Returns
     -------
@@ -1022,13 +1026,27 @@ def execute_physical_plan(
         The execution result.
     """
 
+    budget = MemoryBudget.from_setting(memory_budget)
+    if budget is not None and spill_config is not None:
+        budget.use_spill_root(spill_config.spill_dir)
     context = ExecutionContext(
         strict=strict,
         preserve_index=preserve_index,
         source_index_read=preserve_index or _resets_index(plan),
         order_relaxed=order_relaxed,
         _spill_config=spill_config,
+        memory_budget=budget,
     )
+    try:
+        return _execute_in(plan, context, preserve_index)
+    finally:
+        if budget is not None and budget is not memory_budget:
+            budget.close()
+
+
+def _execute_in(
+    plan: PhysicalPlan, context: ExecutionContext, preserve_index: bool
+) -> DataFrame:
 
     # Execute through the pipeline engine (lazy_dev/docs/ENGINE_DESIGN.md, M1):
     # the plan compiles to an explicit pipeline graph; every node still

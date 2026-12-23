@@ -169,6 +169,57 @@ def _result_kind(node: Call, kinds: list[str]) -> str | None:
     return None
 
 
+def _fused_kind(n: IRNode, arrays: ArrayDict | None, ops: list[int]) -> str | None:
+    """The kind ("b" boolean, "i" integer, "f" float) of ``n``'s result
+    when numexpr computes it as NumPy does, None otherwise; ``ops[0]``
+    counts the operations seen.
+
+    (A module function, not a closure that calls itself: such a closure is
+    a reference cycle, which kept every batch's ``arrays`` alive until the
+    cyclic garbage collector ran, 2.5 GB of a streamed TPC-H SF-10 scan.)"""
+    if isinstance(n, FieldRef):
+        # Check dtype if arrays provided
+        if arrays is not None and n.name in arrays:
+            arr = arrays[n.name]
+            if isinstance(arr, np.ndarray):
+                if arr.dtype.name not in NUMEXPR_SUPPORTED_DTYPES:
+                    return None
+                return arr.dtype.kind
+            # Not a NumPy array (Arrow) - can't fuse
+            return None
+        return None  # its type is unknown
+
+    elif isinstance(n, Literal):
+        value = n.value
+        if isinstance(value, (bool, np.bool_)):
+            return "b"
+        if isinstance(value, int) and _INT64.min <= value <= _INT64.max:
+            return "i"
+        if isinstance(value, float):
+            return "f"
+        return None
+
+    elif isinstance(n, Alias):
+        return _fused_kind(n.arg, arrays, ops)
+
+    elif isinstance(n, Call):
+        if n.function not in FUSEABLE_OPS:
+            return None
+        if all(isinstance(_unaliased(a), Literal) for a in n.args):
+            # numexpr types a constant expression its own way (an int
+            # literal is int32); constant folding is the place for it
+            return None
+        ops[0] += 1
+        kinds = [_fused_kind(arg, arrays, ops) for arg in n.args]
+        known = [k for k in kinds if k is not None]
+        if len(known) != len(kinds):
+            return None
+        return _result_kind(n, known)
+
+    else:
+        return None
+
+
 def can_fuse_expression(node: IRNode, arrays: ArrayDict | None = None) -> bool:
     """
     Check if an IR expression tree can be fused with NumExpr.
@@ -191,60 +242,12 @@ def can_fuse_expression(node: IRNode, arrays: ArrayDict | None = None) -> bool:
         return False
 
     # Count operations and check if all are fuseable
-    op_count = 0
-
-    def check_node(n: IRNode) -> str | None:
-        """The kind ("b" boolean, "i" integer, "f" float) of ``n``'s result
-        when numexpr computes it as NumPy does, None otherwise."""
-        nonlocal op_count
-
-        if isinstance(n, FieldRef):
-            # Check dtype if arrays provided
-            if arrays is not None and n.name in arrays:
-                arr = arrays[n.name]
-                if isinstance(arr, np.ndarray):
-                    if arr.dtype.name not in NUMEXPR_SUPPORTED_DTYPES:
-                        return None
-                    return arr.dtype.kind
-                # Not a NumPy array (Arrow) - can't fuse
-                return None
-            return None  # its type is unknown
-
-        elif isinstance(n, Literal):
-            value = n.value
-            if isinstance(value, (bool, np.bool_)):
-                return "b"
-            if isinstance(value, int) and _INT64.min <= value <= _INT64.max:
-                return "i"
-            if isinstance(value, float):
-                return "f"
-            return None
-
-        elif isinstance(n, Alias):
-            return check_node(n.arg)
-
-        elif isinstance(n, Call):
-            if n.function not in FUSEABLE_OPS:
-                return None
-            if all(isinstance(_unaliased(a), Literal) for a in n.args):
-                # numexpr types a constant expression its own way (an int
-                # literal is int32); constant folding is the place for it
-                return None
-            op_count += 1
-            kinds = [check_node(arg) for arg in n.args]
-            known = [k for k in kinds if k is not None]
-            if len(known) != len(kinds):
-                return None
-            return _result_kind(n, known)
-
-        else:
-            return None
-
-    if check_node(node) is None:
+    ops = [0]
+    if _fused_kind(node, arrays, ops) is None:
         return False
 
     # Need at least 2 operations to benefit from fusion
-    if op_count < 2:
+    if ops[0] < 2:
         return False
 
     # Check array sizes if arrays provided

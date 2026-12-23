@@ -177,6 +177,26 @@ lazy_fallback_warnings_doc = """
 """
 
 
+lazy_memory_budget_doc = """
+: int, str or None
+    The memory a lazy query's operators may hold at once, in bytes or as a
+    size such as ``"2GB"`` (default None: 60% of the memory free when the
+    query starts). A group-by over a file scan that passes its share writes
+    its groups to temporary files split by key and finishes them one at a
+    time. ``collect(memory_budget=...)`` sets it for one query.
+    Valid values: a positive int, a size string, None
+"""
+
+
+def _is_memory_budget(value: object) -> None:
+    """Validate ``compute.lazy.memory_budget``: None, bytes or a size."""
+    if value is None:
+        return
+    from pandas.lazy.backends.budget import parse_size
+
+    parse_size(value)  # type: ignore[arg-type]
+
+
 def _is_positive_int_or_none(value: object) -> None:
     """Validate that a value is None or a strictly positive integer.
 
@@ -245,6 +265,12 @@ with cf.config_prefix("compute.lazy"):
         True,
         lazy_late_gather_doc,
         validator=is_bool,
+    )
+    cf.register_option(
+        "memory_budget",
+        None,
+        lazy_memory_budget_doc,
+        validator=_is_memory_budget,
     )
 
 #

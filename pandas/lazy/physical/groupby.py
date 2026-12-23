@@ -93,6 +93,10 @@ from pandas.lazy.physical.groupby_reduce import (
     _selected_counts,
     _source_key_unique,
 )
+from pandas.lazy.physical.groupby_stream import (
+    StreamedBatches,
+    execute_streamed,
+)
 from pandas.lazy.physical.groupby_sorted import (
     _HAVING_OPS,
     _GroupsFiltered,
@@ -465,6 +469,10 @@ class PhysicalHashAggregate(PhysicalPlan):
                     col_name = ir.args[0].name
                     agg_func = ir.function
                     agg_specs.append((output_name, col_name, agg_func))
+
+        if isinstance(self.input, StreamedBatches):
+            # a file scan's batches as they are read (groupby_stream.py)
+            return execute_streamed(self, group_cols, agg_specs, context)
 
         # Try streaming aggregation for memory-efficient processing of large inputs
         # (e.g., Concat nodes that scan multiple files).
@@ -1153,7 +1161,9 @@ class PhysicalHashAggregate(PhysicalPlan):
             result[col] = extract_array(level)
         for output_name, _, _ in agg_specs:
             values = extract_array(grouped[output_name])
-            wanted = self.schema[output_name].arrow_type
+            # (a streamed group-by's helper columns are not in the schema)
+            planned_field = self.schema.fields.get(output_name)
+            wanted = None if planned_field is None else planned_field.arrow_type
             if (
                 wanted is not None
                 and isinstance(values, (pa.Array, pa.ChunkedArray))

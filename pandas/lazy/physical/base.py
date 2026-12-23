@@ -30,6 +30,7 @@ from pandas.lazy.backends.spill import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.expr import Expr
     from pandas.lazy.types import Schema
@@ -325,6 +326,11 @@ class ExecutionContext:
     _spill_manager: SpillManager | None = field(default=None, repr=False)
     _spill_config: SpillConfig | None = field(default=None, repr=False)
 
+    # The query's memory budget (backends/budget.py): operators that keep
+    # state reserve from it and spill to disk when it says no. None when
+    # the free memory is not known.
+    memory_budget: MemoryBudget | None = field(default=None, repr=False)
+
     def clone_for_subplan(self) -> ExecutionContext:
         """
         Create an independent context for executing a subplan concurrently.
@@ -346,6 +352,7 @@ class ExecutionContext:
             streaming_enabled=self.streaming_enabled,
             _spill_manager=self._spill_manager,
             _spill_config=self._spill_config,
+            memory_budget=self.memory_budget,
             subplan_cache=self.subplan_cache,
             subplan_lock=self.subplan_lock,
         )

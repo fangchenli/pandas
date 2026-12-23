@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
 import glob as glob_module
+import itertools
 import os
 from dataclasses import (
     dataclass,
@@ -69,7 +71,10 @@ from pandas.lazy.physical.late import with_late
 from pandas.lazy.threads import arrow_use_threads
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas import DataFrame
     from pandas.lazy.backends.types import ArrayLike
@@ -160,6 +165,47 @@ def _scanned_arrays(
         row_offset, row_offset + batch.num_rows, dtype=np.int64
     )
     return arrays
+
+
+def _read_in_order(
+    tasks: list[tuple[ds.ParquetFileFragment, list[int]]],
+    columns: list[str],
+    convert: Callable[[pa.Table], ArrayDict | None],
+) -> Iterator[ArrayDict]:
+    """``convert`` of the row groups of each (file fragment, row groups)
+    task, in order (None results left out); up to a thread per core read
+    and convert side by side, each decoding its own row groups."""
+    from pandas.lazy.threads import LazyPool, thread_count
+
+    metadata: dict[str, pq.FileMetaData] = {}
+    for fragment, _ in tasks:
+        if fragment.path not in metadata:
+            metadata[fragment.path] = fragment.metadata
+
+    def read(task: tuple[ds.ParquetFileFragment, list[int]]) -> ArrayDict | None:
+        fragment, groups = task
+        file = pq.ParquetFile(
+            fragment.path,
+            filesystem=fragment.filesystem,
+            metadata=metadata[fragment.path],
+            pre_buffer=False,
+        )
+        table = file.read_row_groups(groups, columns=columns, use_threads=False)
+        return convert(table) if table.num_rows else None
+
+    width = max(thread_count(), 1)
+    with LazyPool(max_workers=width, thread_name_prefix="lazy-scan-read") as pool:
+        pending: deque[Any] = deque()
+        it = iter(tasks)
+        for task in itertools.islice(it, width):
+            pending.append(pool.submit(read, task))
+        while pending:
+            arrays = pending.popleft().result()
+            nxt = next(it, None)
+            if nxt is not None:
+                pending.append(pool.submit(read, nxt))
+            if arrays is not None:
+                yield arrays
 
 
 def _in_one_piece(arrays: ArrayDict) -> ArrayDict:
@@ -348,6 +394,10 @@ class PhysicalParquetScan(PhysicalPlan):
     top_k_above: bool = False
     # The row groups to read; None reads all of ``path``
     pieces: ParquetPieces | None = None
+    # Rows per batch when a group-by takes the batches as they are read
+    # (set by the pipeline engine, physical/groupby_stream.py): such a scan
+    # is never read in one piece. None reads context.batch_size rows.
+    stream_rows: int | None = None
 
     @property
     def supports_streaming(self) -> bool:
@@ -440,6 +490,7 @@ class PhysicalParquetScan(PhysicalPlan):
         if (
             not context.stop_early
             and not context.streaming_enabled
+            and self.stream_rows is None
             and self.reads_whole()
         ):
             yield self._read_whole(context)
@@ -462,7 +513,14 @@ class PhysicalParquetScan(PhysicalPlan):
             yield from self._execute_small_limit_batches(context)
             return
 
-        scanner, fallback_predicate = self._dataset_scanner(dataset, context.batch_size)
+        scanner, fallback_predicate = self._dataset_scanner(
+            dataset, self.stream_rows or context.batch_size
+        )
+        if self.stream_rows is not None and self.limit is None:
+            groups = self._row_group_batches(dataset, self.stream_rows)
+            if groups is not None:
+                yield from self._converted_row_groups(groups, context)
+                return
 
         rows_yielded = 0
         row_offset = 0  # Track row offset for index generation
@@ -552,6 +610,118 @@ class PhysicalParquetScan(PhysicalPlan):
             else None
         )
         return scanner, left_over
+
+    def _converted_row_groups(
+        self, groups: Iterator[ArrayDict], context: ExecutionContext
+    ) -> Iterator[ArrayDict]:
+        """``_row_group_batches``, each numbered on from the one before
+        (the row index)."""
+        row_offset = 0
+        for arrays in groups:
+            n = len(next(iter(arrays.values())))
+            arrays[INDEX_COL_NAME] = np.arange(
+                row_offset, row_offset + n, dtype=np.int64
+            )
+            row_offset += n
+            context.index_is_multi = False
+            context.index_names = [None]
+            yield arrays
+
+    def _kept_rows(self, table: pa.Table) -> ArrayDict | None:
+        """A row-group batch as engine arrays, converted once and then cut
+        to the rows the predicate keeps (a NumPy column by a mask, an Arrow
+        one by Arrow's filter); None when it keeps none. No row index."""
+        keep = list(self.columns) if self.columns else None
+        arrays = _scanned_arrays(table, self.dtype_backend, 0, schema=self.schema)
+        del arrays[INDEX_COL_NAME]
+        n = table.num_rows
+        if self.predicate is not None:
+            mask = ArrayEvaluator(arrays, schema=self.schema).evaluate(
+                self.predicate._ir
+            )
+            if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
+                mask = selection_mask(mask, n)
+            if isinstance(mask, (pa.Array, pa.ChunkedArray)):
+                mask = selection_to_numpy(pc.fill_null(mask, False))
+            mask = np.asarray(mask, dtype=bool)
+            kept = int(np.count_nonzero(mask))
+            if kept == 0:
+                return None
+            if kept < n:
+                arrow_mask = None
+                for name, arr in arrays.items():
+                    if keep is not None and name not in keep:
+                        continue
+                    if isinstance(arr, np.ndarray):
+                        arrays[name] = arr[mask]
+                    else:
+                        if arrow_mask is None:
+                            arrow_mask = pa.array(mask)
+                        arrays[name] = arr.filter(arrow_mask)
+        if keep is not None:
+            arrays = {name: arrays[name] for name in keep}
+        return arrays
+
+    def _row_group_batches(
+        self, dataset: ds.Dataset, rows: int
+    ) -> Iterator[ArrayDict] | None:
+        """The rows of the scan as batches of whole row groups of about
+        ``rows`` rows, in order, each read and cut to the rows the
+        predicate keeps on one thread, a few side by side; None when the
+        files are not plain Parquet files holding every column read.
+
+        For a group-by that takes the batches as they come. The dataset
+        scanner reads ahead as fast as it decodes, so when the batches are
+        used more slowly than they are read it holds much of the file: on
+        TPC-H SF-10 q1, 4.1 GB at the peak against 1.1 GB this way, which
+        holds the batches being read and two more. Row groups the
+        predicate rules out by their statistics are skipped as the scanner
+        skips them; the batches hold the columns the predicate reads, for
+        the caller to test it on each."""
+        if self.pieces is not None or not isinstance(dataset, ds.FileSystemDataset):
+            return None
+        partitioning = getattr(dataset, "partitioning", None)
+        if has_view_types(dataset.schema) or (
+            partitioning is not None and partitioning.schema.names
+        ):
+            return None
+        filter_expr = (
+            None
+            if self.predicate is None
+            else self._build_arrow_filters(self.predicate)
+        )
+        columns = list(self.columns) if self.columns else list(dataset.schema.names)
+        needed = list(columns)
+        if self.predicate is not None:
+            for name in sorted(get_referenced_columns(self.predicate)):
+                if name not in needed:
+                    needed.append(name)
+        fragments = list(dataset.get_fragments())
+        if not all(set(needed) <= set(f.physical_schema.names) for f in fragments):
+            return None
+        tasks: list[tuple[ds.ParquetFileFragment, list[int]]] = []
+        for fragment in fragments:
+            groups = (
+                [g.id for g in fragment.row_groups]
+                if filter_expr is None
+                else [
+                    g.id
+                    for piece in fragment.split_by_row_group(filter_expr)
+                    for g in piece.row_groups
+                ]
+            )
+            sizes = {g.id: g.num_rows for g in fragment.row_groups}
+            chunk: list[int] = []
+            n = 0
+            for g in groups:
+                chunk.append(g)
+                n += sizes[g]
+                if n >= rows:
+                    tasks.append((fragment, chunk))
+                    chunk, n = [], 0
+            if chunk:
+                tasks.append((fragment, chunk))
+        return _read_in_order(tasks, needed, self._kept_rows)
 
     def _keep_matching(self, rows: _Rows, predicate: IRNode) -> _Rows:
         """The rows of an Arrow batch or table that ``predicate`` keeps."""

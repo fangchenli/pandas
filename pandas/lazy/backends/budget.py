@@ -1,0 +1,194 @@
+"""
+One memory budget per query.
+
+A query gets a ``MemoryBudget`` when it starts (``collect(memory_budget=...)``
+or the option ``compute.lazy.memory_budget``). An operator that keeps state
+(a group-by's running table, a join's build side, a sort's rows) reserves the
+bytes of that state before it grows it and releases them when it is done.
+When a reservation is refused, the operator writes part of its state to disk
+and carries on (``pandas/lazy/physical/groupby_stream.py``).
+
+Bytes are counted from the buffers of NumPy and Arrow arrays, so Python
+objects, allocator retention and short-lived temporaries are not seen: the
+process may peak somewhat above the budget.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import tempfile
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pandas.lazy.backends.types import ArrayDict
+
+# share of the memory free when the query starts that the default budget gets
+DEFAULT_SHARE = 0.6
+
+_UNITS = {
+    "": 1,
+    "b": 1,
+    "kb": 10**3,
+    "mb": 10**6,
+    "gb": 10**9,
+    "tb": 10**12,
+    "kib": 2**10,
+    "mib": 2**20,
+    "gib": 2**30,
+    "tib": 2**40,
+}
+_SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
+
+
+def parse_size(value: int | float | str) -> int:
+    """Bytes from an int or a size such as ``"2GB"``, ``"512 MiB"``."""
+    if isinstance(value, bool):
+        raise TypeError("a memory budget is a number of bytes or a size like '2GB'")
+    if isinstance(value, (int, float)):
+        size = int(value)
+    elif isinstance(value, str):
+        match = _SIZE.match(value)
+        unit = match.group(2).lower() if match else None
+        if match is None or unit not in _UNITS:
+            raise ValueError(
+                f"cannot read {value!r} as a size: use a number of bytes or "
+                "a size like '2GB' or '512MiB'"
+            )
+        size = int(float(match.group(1)) * _UNITS[unit])
+    else:
+        raise TypeError("a memory budget is a number of bytes or a size like '2GB'")
+    if size <= 0:
+        raise ValueError("a memory budget must be positive")
+    return size
+
+
+def available_memory() -> int | None:
+    """Bytes of memory free for new allocations (Linux ``MemAvailable``,
+    else psutil), or None when unknown."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import psutil
+    except ImportError:
+        return None
+    return int(psutil.virtual_memory().available)
+
+
+class MemoryBudget:
+    """The bytes the operators of one query may hold at once.
+
+    ``reserve`` grants bytes while the total stays within ``limit``;
+    ``release`` gives them back. ``explicit`` tells a budget the user set
+    from the default one, which only matters to choices that trade memory
+    for speed (reading a file in one piece).
+    """
+
+    def __init__(self, limit: int, *, explicit: bool = True) -> None:
+        if limit <= 0:
+            raise ValueError("a memory budget must be positive")
+        self.limit = int(limit)
+        self.explicit = explicit
+        self._used = 0
+        self._peak = 0
+        self._lock = threading.Lock()
+        self._spill_root: str | Path | None = None
+        self._spill_dir: Path | None = None
+        self.spilled_bytes = 0
+
+    @classmethod
+    def from_setting(
+        cls, value: int | float | str | MemoryBudget | None
+    ) -> MemoryBudget | None:
+        """The budget for ``value`` (a size, a budget, or None for the
+        option ``compute.lazy.memory_budget``, whose None default is a share
+        of the free memory). None when the free memory is not known."""
+        if isinstance(value, MemoryBudget):
+            return value
+        if value is None:
+            value = _option_budget()
+        if value is not None:
+            return cls(parse_size(value))
+        free = available_memory()
+        if free is None:
+            return None
+        return cls(max(int(free * DEFAULT_SHARE), 1), explicit=False)
+
+    @property
+    def used(self) -> int:
+        return self._used
+
+    @property
+    def peak(self) -> int:
+        """The most bytes held at once so far."""
+        return self._peak
+
+    def share(self, fraction: float) -> int:
+        """``fraction`` of the limit, in bytes."""
+        return max(int(self.limit * fraction), 1)
+
+    def reserve(self, nbytes: int) -> bool:
+        """Take ``nbytes`` if they fit; False (nothing taken) if not."""
+        with self._lock:
+            if self._used + nbytes > self.limit:
+                return False
+            self._used += nbytes
+            self._peak = max(self._peak, self._used)
+            return True
+
+    def release(self, nbytes: int) -> None:
+        with self._lock:
+            self._used = max(self._used - nbytes, 0)
+
+    def use_spill_root(self, root: str | Path | None) -> None:
+        """Put spill files under ``root`` (None: the system's temp folder)."""
+        self._spill_root = root
+
+    def spill_dir(self) -> Path:
+        """This query's spill folder, made on first use; ``close`` removes it."""
+        with self._lock:
+            if self._spill_dir is None:
+                root = self._spill_root
+                if root is not None:
+                    Path(root).mkdir(parents=True, exist_ok=True)
+                self._spill_dir = Path(
+                    tempfile.mkdtemp(
+                        prefix="pandas-lazy-spill-",
+                        dir=None if root is None else os.fspath(root),
+                    )
+                )
+            return self._spill_dir
+
+    def close(self) -> None:
+        """Remove the spill folder and everything in it."""
+        with self._lock:
+            folder, self._spill_dir = self._spill_dir, None
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def __repr__(self) -> str:
+        return f"MemoryBudget(limit={self.limit:,}, used={self._used:,})"
+
+
+def _option_budget() -> int | float | str | None:
+    try:
+        import pandas as pd
+
+        return pd.get_option("compute.lazy.memory_budget")
+    except (ImportError, KeyError, OSError):
+        return None
+
+
+def arrays_nbytes(arrays: ArrayDict) -> int:
+    """Bytes held by the buffers of ``arrays``."""
+    from pandas.lazy.backends.spill import get_array_bytes
+
+    return sum(get_array_bytes(arr) for arr in arrays.values())

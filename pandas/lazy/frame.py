@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         DataFrame,
         Timedelta,
     )
+    from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.spill import SpillConfig
     from pandas.lazy.backends.types import AggSpec
     from pandas.lazy.distributed.run import Workers
@@ -1486,6 +1487,7 @@ class LazyDataFrame:
         order: Literal["stable", "relaxed"] = "stable",
         spill_config: SpillConfig | None = None,
         workers: Workers | None = None,
+        memory_budget: int | str | MemoryBudget | None = None,
     ) -> DataFrame | Iterator[DataFrame]:
         """
         Execute the query and return a pandas DataFrame.
@@ -1569,6 +1571,17 @@ class LazyDataFrame:
             ``explain(distributed=True)`` shows which steps need every row on
             one worker. Always uses the physical planner. Cannot be combined
             with ``streaming``, ``preserve_index`` or ``spill_config``.
+        memory_budget : int, str or None, default None
+            The memory the query's operators may hold at once, in bytes or
+            as a size such as ``"2GB"`` or ``"512MiB"``. A group-by over a
+            file scan takes the file batch by batch and, past its share of
+            the budget, writes its groups to temporary files split by key
+            and finishes them one file at a time, so it can work on more
+            data than fits in memory; the result is the same. None (the
+            default) takes the option ``compute.lazy.memory_budget``, whose
+            default is 60% of the memory free when the query starts. The
+            result itself has to fit in memory. Arrays are counted by their
+            buffers, so the process can peak somewhat above the budget.
 
         Returns
         -------
@@ -1684,6 +1697,7 @@ class LazyDataFrame:
                 preserve_index=preserve_index,
                 order_relaxed=order == "relaxed",
                 spill_config=spill_config,
+                memory_budget=memory_budget,
             )
         else:
             return self._collect_eager(optimize=optimize, preserve_index=preserve_index)
@@ -1798,6 +1812,7 @@ class LazyDataFrame:
         preserve_index: bool = False,
         order_relaxed: bool = False,
         spill_config: SpillConfig | None = None,
+        memory_budget: int | str | MemoryBudget | None = None,
     ) -> DataFrame:
         """
         Execute the query using the physical planner.
@@ -1819,6 +1834,8 @@ class LazyDataFrame:
             order-preserving joins can route to acero (see ``collect``).
         spill_config : SpillConfig or None, default None
             Configuration for disk spilling under memory pressure.
+        memory_budget : int, str, MemoryBudget or None, default None
+            The bytes the query's operators may hold (see ``collect``).
 
         Returns
         -------
@@ -1844,6 +1861,7 @@ class LazyDataFrame:
                 preserve_index=preserve_index,
                 order_relaxed=order_relaxed,
                 spill_config=spill_config,
+                memory_budget=memory_budget,
             )
 
     def _collect_streaming(
