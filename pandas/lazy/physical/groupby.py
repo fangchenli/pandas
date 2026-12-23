@@ -522,7 +522,11 @@ class PhysicalHashAggregate(PhysicalPlan):
                 counted = _selected_counts(input_arrays, agg_specs, selection)
                 if counted is not None:
                     return counted
-            if not group_cols or selection.all():
+            if selection.all():
+                # (a filter that gathered its rows already: every row is
+                # kept, and gathering them again copied every column)
+                selection = None
+            elif not group_cols:
                 input_arrays = _apply_selection(input_arrays, selection)
                 selection = None
 

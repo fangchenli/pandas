@@ -767,6 +767,12 @@ class PhysicalFusedPipeline(PhysicalPlan):
     # (inside a ``PhysicalCachedSubplan``): the filter runs here, once,
     # instead of staying pending for one join chain to narrow.
     shared_selection: bool = False
+    # The last mask ``_hands_on`` judged, and its answer (asked by the
+    # projection and again for the selection column: a count of a 2M-row
+    # mask is 0.4 ms).
+    _dense_seen: tuple[np.ndarray, bool] | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def projection_levels(self) -> ProjectionLevels | None:
         if self.defer_selection or self.chain_selection or not self.operations:
@@ -1095,7 +1101,12 @@ class PhysicalFusedPipeline(PhysicalPlan):
         ``defer_sparse_selection``."""
         if self.defer_sparse_selection:
             return mask.dtype == bool
-        return _is_dense(mask)
+        seen = self._dense_seen
+        if seen is not None and seen[0] is mask:
+            return seen[1]
+        dense = _is_dense(mask)
+        self._dense_seen = (mask, dense)
+        return dense
 
     def _with_selection_column(
         self, arrays: ArrayDict, mask: np.ndarray | None
