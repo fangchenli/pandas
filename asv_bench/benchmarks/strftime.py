@@ -61,6 +61,21 @@ class DatetimeStrftime:
         self.data["dt_tz"].dt.strftime(format="%Y-%m-%d --- %H:%M:%S")
 
 
+class ArrowStrftime:
+    params = [["min", "D"]]
+    param_names = ["freq"]
+
+    def setup(self, freq):
+        dti = pd.date_range("2000-01-01", periods=10_000, freq=freq)
+        self.ser = pd.Series(dti).astype("timestamp[us][pyarrow]")
+
+    def time_date(self, freq):
+        self.ser.dt.strftime("%Y-%m-%d")
+
+    def time_day_name(self, freq):
+        self.ser.dt.day_name()
+
+
 class PeriodStrftime:
     timeout = 1500
     params = ([1000, 10000], ["D", "h"])

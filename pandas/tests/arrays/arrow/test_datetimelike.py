@@ -380,6 +380,36 @@ def test_dt_strftime_matches_numpy(unit, tz, fmt, request):
     tm.assert_series_equal(result, expected)
 
 
+@pytest.mark.parametrize("tz", [None, "America/New_York", "Asia/Kolkata"])
+@pytest.mark.parametrize(
+    "method, args",
+    [
+        ("day_name", ()),
+        ("month_name", ()),
+        ("strftime", ("%Y-%m-%d",)),
+        ("strftime", ("%a %d. %b, week %V",)),
+        ("strftime", ("%F %%H",)),
+        ("strftime", ("%d %H:%M",)),
+    ],
+)
+@pytest.mark.parametrize("repeats", [1, 30])
+def test_dt_names_and_strftime_by_day(tz, method, args, repeats, request):
+    # a year of days, each with times on both sides of midnight in either time zone
+    _require_timezone_database(request)
+    dti = pd.date_range("1969-06-01 03:00", periods=366, freq="D", unit="us")
+    dti = dti.repeat(repeats) + pd.to_timedelta(np.arange(366 * repeats) % 24, unit="h")
+    if tz is not None:
+        dti = dti.tz_localize("UTC").tz_convert(tz)
+    expected = getattr(pd.Series(dti).dt, method)(*args)
+    expected = expected.astype(object).astype(ArrowDtype(pa.string()))
+    expected[5] = None
+
+    ser = pd.Series(dti).astype(ArrowDtype(pa.timestamp("us", tz)))
+    ser[5] = None
+    result = getattr(ser.dt, method)(*args)
+    tm.assert_series_equal(result, expected)
+
+
 @pytest.mark.parametrize("pa_type", [pa.date32(), pa.date64()])
 @pytest.mark.parametrize(
     "fmt, exp",

@@ -103,6 +103,11 @@ from pandas.core.arrays._utils import (
     to_numpy_dtype_inference,
     warn_unitless_to_numpy_dtype,
 )
+from pandas.core.arrays.arrow._kernels import (
+    day_name,
+    month_name,
+    strftime,
+)
 from pandas.core.arrays.arrow.util import _arrow_dtype_mapping
 from pandas.core.arrays.base import (
     ExtensionArray,
@@ -5102,7 +5107,7 @@ class ArrowExtensionArray(
         else:
             # pyarrow's %S includes fractional seconds for sub-second units,
             #  GH#55001
-            result = pc.strftime(arr._dt_as_unit("s")._pa_array, format=format)
+            result = strftime(arr._dt_as_unit("s")._pa_array, format)
         return self._from_pyarrow_array(result)
 
     def _round_temporally(
@@ -5170,13 +5175,13 @@ class ArrowExtensionArray(
     def _dt_day_name(self, locale: str | None = None) -> Self:
         if locale is None:
             locale = "C"
-        result = pc.strftime(self._pa_array, format="%A", locale=locale)
+        result = day_name(self._pa_array, locale)
         return self._from_pyarrow_array(result)
 
     def _dt_month_name(self, locale: str | None = None) -> Self:
         if locale is None:
             locale = "C"
-        result = pc.strftime(self._pa_array, format="%B", locale=locale)
+        result = month_name(self._pa_array, locale)
         return self._from_pyarrow_array(result)
 
     def _dt_to_pydatetime(self) -> Series:
