@@ -103,6 +103,10 @@ from pandas.core.arrays._utils import (
     to_numpy_dtype_inference,
     warn_unitless_to_numpy_dtype,
 )
+from pandas.core.arrays.arrow._kernels import (
+    average_rank,
+    has_repeats,
+)
 from pandas.core.arrays.arrow.util import _arrow_dtype_mapping
 from pandas.core.arrays.base import (
     ExtensionArray,
@@ -3610,18 +3614,20 @@ class ArrowExtensionArray(
             # specifying it per sort key
             rank_kwargs = {"sort_keys": [("", order, null_placement)]}
 
-        result = pc.rank(data, tiebreaker=tiebreaker, **rank_kwargs)
+        if method == "average" and _is_varbinary_type(data.type) and has_repeats(data):
+            result = average_rank(data, order, null_placement)
+        else:
+            result = pc.rank(data, tiebreaker=tiebreaker, **rank_kwargs)
+            if method == "average":
+                result_max = pc.rank(data, tiebreaker="max", **rank_kwargs)
+                result_max = result_max.cast(pa.float64())
+                result_min = result.cast(pa.float64())
+                result = pc.divide(pc.add(result_min, result_max), 2)
 
         if na_option == "keep":
             mask = pc.is_null(self._pa_array)
             null = pa.scalar(None, type=result.type)
             result = pc.if_else(mask, null, result)
-
-        if method == "average":
-            result_max = pc.rank(data, tiebreaker="max", **rank_kwargs)
-            result_max = result_max.cast(pa.float64())
-            result_min = result.cast(pa.float64())
-            result = pc.divide(pc.add(result_min, result_max), 2)
 
         if pct:
             if not pa.types.is_floating(result.type):

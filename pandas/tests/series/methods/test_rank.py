@@ -613,6 +613,25 @@ def test_rank_first_pct(dtype, ser, exp):
     tm.assert_series_equal(result, expected)
 
 
+@pytest.mark.parametrize("na_option", ["keep", "top", "bottom"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("pct", [True, False])
+@pytest.mark.parametrize(
+    "dtype", ["str", "string", "string[pyarrow]", "large_string[pyarrow]"]
+)
+def test_rank_average_text(dtype, na_option, ascending, pct):
+    if "[pyarrow]" in dtype:
+        pytest.importorskip("pyarrow")
+    values = ["b", None, "é", "", "b", "a", None, "b", "a", "B"]
+    ser = pd.concat(
+        [pd.Series(values[:3], dtype=dtype), pd.Series(values[3:], dtype=dtype)]
+    )
+    kwargs = {"na_option": na_option, "ascending": ascending, "pct": pct}
+    result = ser.rank(**kwargs)
+    expected = ser.astype(object).where(ser.notna(), None).rank(**kwargs)
+    tm.assert_series_equal(result.astype("float64"), expected)
+
+
 @pytest.mark.single_cpu
 def test_pct_max_many_rows():
     # GH 18271

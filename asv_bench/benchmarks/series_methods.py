@@ -350,7 +350,7 @@ class NanOps:
 class Rank:
     param_names = ["dtype"]
     params = [
-        ["int", "uint", "float", "object"],
+        ["int", "uint", "float", "object", "string[pyarrow]"],
     ]
 
     def setup(self, dtype):
