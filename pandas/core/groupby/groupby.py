@@ -128,7 +128,6 @@ from pandas.core.indexes.api import (
 )
 from pandas.core.internals.blocks import ensure_block_shape
 from pandas.core.series import Series
-from pandas.core.sorting import get_group_index_sorter
 from pandas.core.util.numba_ import (
     get_jit_arguments,
     maybe_use_numba,
@@ -1799,30 +1798,12 @@ class GroupBy(BaseGroupBy[NDFrameT]):
         (though the default is sort=True) for groupby in general
         """
         ids = self._grouper.ids
-        ngroups = self._grouper.ngroups
-        sorter = get_group_index_sorter(ids, ngroups)
-        ids, count = ids[sorter], len(ids)
-
-        if count == 0:
-            return np.empty(0, dtype=np.int64)
-
-        run = np.r_[True, ids[:-1] != ids[1:]]
-        rep = np.diff(np.r_[np.nonzero(run)[0], count])
-        out = (~run).cumsum()
-
-        if ascending:
-            out -= np.repeat(out[run], rep)
-        else:
-            out = np.repeat(out[np.r_[run[1:], True]], rep) - out
+        out = np.empty(len(ids), dtype=np.int64)
+        libgroupby.group_cumcount(out, ids, self._grouper.ngroups, ascending)
 
         if self._grouper.has_dropped_na:
-            out = np.where(ids == -1, np.nan, out.astype(np.float64, copy=False))
-        else:
-            out = out.astype(np.int64, copy=False)
-
-        rev = np.empty(count, dtype=np.intp)
-        rev[sorter] = np.arange(count, dtype=np.intp)
-        return out[rev]
+            return np.where(ids == -1, np.nan, out)
+        return out
 
     # -----------------------------------------------------------------
 

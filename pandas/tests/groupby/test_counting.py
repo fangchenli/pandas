@@ -29,6 +29,18 @@ class TestCounting:
         tm.assert_series_equal(e, ge.cumcount())
         tm.assert_series_equal(e, se.cumcount())
 
+    @pytest.mark.parametrize(
+        "ascending, expected",
+        [
+            (True, [np.nan, 0.0, 0.0, 1.0, np.nan, 2.0]),
+            (False, [np.nan, 2.0, 0.0, 1.0, np.nan, 0.0]),
+        ],
+    )
+    def test_cumcount_dropped_na(self, ascending, expected):
+        gb = pd.DataFrame({"A": [np.nan, "a", "b", "a", np.nan, "a"]}).groupby("A")
+        result = gb.cumcount(ascending=ascending)
+        tm.assert_series_equal(result, pd.Series(expected))
+
     def test_cumcount_dupe_index(self):
         df = pd.DataFrame(
             [["a"], ["a"], ["a"], ["b"], ["a"]], columns=["A"], index=[0] * 5

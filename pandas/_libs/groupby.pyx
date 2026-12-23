@@ -544,6 +544,45 @@ def group_shift_indexer(
 
 @cython.wraparound(False)
 @cython.boundscheck(False)
+def group_cumcount(
+    int64_t[::1] out,
+    const intp_t[:] labels,
+    Py_ssize_t ngroups,
+    bint ascending,
+) -> None:
+    """
+    Number each row within its group, in place.
+
+    Parameters
+    ----------
+    out : np.ndarray[np.int64]
+        Values into which this method will write its results. Rows with a label
+        of -1 are set to -1.
+    labels : np.ndarray[np.intp]
+        Array containing unique label for each group.
+    ngroups : int
+        Number of groups, larger than all entries of `labels`.
+    ascending : bool
+        If False, count down to 0 at the last row of each group.
+    """
+    cdef:
+        Py_ssize_t i, row, N = len(labels)
+        intp_t lab
+        int64_t[::1] seen = np.zeros(ngroups, dtype=np.int64)
+
+    with nogil:
+        for i in range(N):
+            row = i if ascending else N - 1 - i
+            lab = labels[row]
+            if lab == -1:
+                out[row] = -1
+            else:
+                out[row] = seen[lab]
+                seen[lab] += 1
+
+
+@cython.wraparound(False)
+@cython.boundscheck(False)
 def group_fillna_indexer(
     Py_ssize_t[::1] out,
     const intp_t[::1] labels,

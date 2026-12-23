@@ -41,6 +41,12 @@ def group_shift_indexer(
     ngroups: int,
     periods: int,
 ) -> None: ...
+def group_cumcount(
+    out: np.ndarray,  # int64_t[::1]
+    labels: np.ndarray,  # const intp_t[:]
+    ngroups: int,
+    ascending: bool,
+) -> None: ...
 def group_fillna_indexer(
     out: np.ndarray,  # ndarray[intp_t]
     labels: np.ndarray,  # ndarray[int64_t]
