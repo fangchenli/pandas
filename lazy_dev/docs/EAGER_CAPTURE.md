@@ -290,9 +290,10 @@ others are spread thin.
 
 Notebooks: 117 of six tutorials and books (Python Data Science Handbook, Python for
 Data Analysis, pandas cookbook, pandas exercises, Effective Pandas, DAT8), with
-stand-ins for the files that could not be had. Of 6,282 statements 928 fail in this
-pandas too; about 490 of the other 5,354 need eager for a step. The answers that
-differ are the order of ties, types, and what is random or a time. They found what
+stand-ins for the files that could not be had. Of 6,310 statements 949 fail in this
+pandas too, for old calls and missing files, and 490 need eager for a step or
+answer with lazy's type or another order of ties. None raises. Eight more differ because
+they are random, a time, a plot, `is`, or ties seen through `.values`. They found what
 the other checks had not: windows of a whole frame (`df.diff().dropna()`) were
 computed after the filter, libraries refused the stand-ins, and a column written
 again and again in a loop made each pass slower.
