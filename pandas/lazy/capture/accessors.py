@@ -16,8 +16,6 @@ import numpy as np
 from pandas import (
     DataFrame,
     DatetimeTZDtype,
-    Index,
-    RangeIndex,
     Series,
     Timedelta,
 )
@@ -27,11 +25,11 @@ from pandas.lazy.capture import (
 )
 from pandas.lazy.capture.base import (
     call_eager,
+    columns_beside,
     wrap,
 )
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.values import (
-    check_stored,
     dtype_of,
 )
 from pandas.lazy.expr import lit
@@ -39,7 +37,6 @@ from pandas.lazy.expr import lit
 if TYPE_CHECKING:
     from typing import Any
 
-    from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.series import CaptureSeries
     from pandas.lazy.expr import Expr
     from pandas.lazy.types import LazyDtype
@@ -74,6 +71,8 @@ class Accessor:
                     return series._with(parts, series.name)
             if name in ("strftime", "day_name", "month_name") and dtype.is_datetime():
                 return functools.partial(self._as_text, name)
+            if name == "to_period" and dtype.is_datetime():
+                return functools.partial(self._to_period, series)
             if self._kind == "str" and name in ("split", "extract", "cat"):
                 return functools.partial(getattr(self, f"_{name}"), series)
             methods = _StrMethods if self._kind == "str" else _DtMethods
@@ -175,6 +174,14 @@ class Accessor:
             return result
         return self._eager("cat")(others, sep=sep, na_rep=na_rep, join=join)
 
+    @staticmethod
+    def _to_period(series: CaptureSeries, *args: Any, **kwargs: Any) -> Any:
+        return series._parsed(
+            "Series.dt.to_period",
+            lambda values: values.dt.to_period(*args, **kwargs),
+            "periods, which no plan holds",
+        )
+
     def _eager(self, name: str) -> Any:
         series = self._series
         what = f"Series.{self._kind}.{name}"
@@ -191,28 +198,6 @@ class Accessor:
         if isinstance(key, slice) and key.step is None and self._kind == "str":
             return self.slice(key.start, key.stop)
         return self._eager("__getitem__")(key)
-
-
-def columns_beside(series: CaptureSeries, out: DataFrame) -> CaptureFrame:
-    """Columns made of the values of ``series``, as columns of its rows."""
-    frame = kinds.frame(series._session, eager=out)
-    rows = series._rows
-    names = out.columns
-    if (
-        rows is not None
-        and type(names) in (Index, RangeIndex)
-        and Index(list(names)).dtype == names.dtype  # which a plan gives them
-    ):
-        with contextlib.suppress(Unsupported):
-            check_stored(out)
-            columns = {
-                name: rows.attach(f"part{at}", out.iloc[:, at])
-                for at, name in enumerate(out.columns)
-            }
-            if len(columns) == len(out.columns):
-                frame._columns = columns
-                frame._rows = rows
-    return frame
 
 
 _LENGTHS_OF_TIME = ("days", "total_seconds")

@@ -251,3 +251,115 @@ def test_labels_changed_in_place_pick_other_rows():
     mine = part.groupby("k")["w"].idxmax()
     mine[:] = expected.index[:1][0]
     assert_same(part.loc[mine].to_pandas(), expected.loc[labels])
+
+
+def _with_bins(kind, of):
+    """The example with a categorical ``b`` that the engine does not know."""
+    df = example(kind)
+    if of == "intervals":
+        return df.assign(b=pd.cut(df["w"], [-40, -10, 0, 25, 60]))
+    if of == "intervals of times":
+        return df.assign(b=pd.cut(df["t"], 3))
+    times = df["t"].dt.floor("20D")
+    if of == "periods":
+        times = times.dt.to_period("M")
+    return df.assign(b=times.astype("category"))
+
+
+BINS = {
+    "a filter": lambda pd_, df: df[df["w"] > 0],
+    "missing ones": lambda pd_, df: df[df["b"].isna()],
+    "observed groups": lambda pd_, df: df.groupby("b", observed=True)["w"].sum(),
+    "all groups": lambda pd_, df: (
+        df[df["w"] > 20].groupby("b", observed=False)["w"].agg(["sum", "count"])
+    ),
+    "two keys": lambda pd_, df: df.groupby(["g", "b"], observed=True)["w"].max(),
+    "a table": lambda pd_, df: (
+        df.groupby(["b", "k"], observed=True)["w"].sum().unstack()
+    ),
+    "groups as columns": lambda pd_, df: df.groupby("b", observed=True, as_index=False)[
+        "w"
+    ].sum(),
+    "groups filtered": lambda pd_, df: (
+        df.groupby("b", observed=True)["w"].sum().loc[lambda s: s > 0].reset_index()
+    ),
+    "a window": lambda pd_, df: (
+        df["w"] - df.groupby("b", observed=True)["w"].transform("max")
+    ),
+    "a join": lambda pd_, df: df.merge(
+        df.groupby("b", observed=True)["w"].max().reset_index(name="most"), on="b"
+    ),
+    "sorted": lambda pd_, df: df.sort_values("b", ascending=False, kind="stable"),
+    "first of each": lambda pd_, df: df.drop_duplicates("b"),
+    "counts": lambda pd_, df: df[df["w"] > 0]["b"].value_counts(),
+    "stacked": lambda pd_, df: pd_.concat([df, df[df["w"] > 0]]),
+    "as an index": lambda pd_, df: df[df["w"] > 0].set_index("b")["w"] * 2,
+    "its codes": lambda pd_, df: df["b"].cat.codes,
+    "its types": lambda pd_, df: [df.dtypes["b"], df["b"].dtype],
+    "equal to itself": lambda pd_, df: df["b"] == df["b"],
+}
+
+
+@pytest.mark.parametrize("name", BINS)
+@pytest.mark.parametrize("of", ["intervals", "intervals of times", "times", "periods"])
+@pytest.mark.parametrize("kind", ["plain", "missing", "duplicate labels"])
+def test_bins(kind, of, name):
+    df = _with_bins(kind, of)
+    missing_in_index = name == "two keys" and kind == "missing"
+    _check(BINS[name], df, planned=not missing_in_index)
+
+
+OTHER_BINS = {
+    "a value": lambda pd_, df: df[df["b"] == df["b"].cat.categories[1]],
+    "a number": lambda pd_, df: df["b"] == -(2**62),
+    "less than": lambda pd_, df: df["b"] < df["b"].cat.categories[1],
+    "one of": lambda pd_, df: df["b"].isin(list(df["b"].cat.categories[:2])),
+    "other numbers": lambda pd_, df: df["b"] == df["k"],
+    "reversed": lambda pd_, df: (
+        df["b"] == df["b"].cat.reorder_categories(list(df["b"].cat.categories[::-1]))
+    ),
+    "plus": lambda pd_, df: df["b"] + df["b"],
+    "times": lambda pd_, df: df["b"] * 2,
+    "abs": lambda pd_, df: df["b"].abs(),
+    "filled": lambda pd_, df: df["b"].fillna(df["b"].cat.categories[0]),
+    "replaced": lambda pd_, df: df["b"].where(df["w"] > 0, df["b"].cat.categories[0]),
+    "mapped": lambda pd_, df: df["b"].map(str),
+    "of each row": lambda pd_, df: df.apply(lambda row: str(row["b"]), axis=1),
+    "as text": lambda pd_, df: df["b"].astype(str),
+    "the largest": lambda pd_, df: df["b"].max(),
+    "one row": lambda pd_, df: df["b"].iloc[4],
+    "other categories": lambda pd_, df: pd_.concat(
+        [df["b"], df["b"].cat.remove_categories([df["b"].cat.categories[0]])]
+    ),
+}
+
+
+@pytest.mark.parametrize("name", OTHER_BINS)
+@pytest.mark.parametrize("of", ["intervals", "periods"])
+def test_bins_beside_other_values(of, name):
+    # the numbers that stand for the bins must not be seen
+    _check(OTHER_BINS[name], _with_bins("plain", of), planned=False)
+
+
+@pytest.mark.parametrize("func", ["abs", "__add__", "__mul__"])
+@pytest.mark.parametrize("key", ["g", "k"])
+def test_no_arithmetic_with_categories(key, func):
+    df = example("plain").astype({key: "category"})
+    args = {"abs": (), "__add__": (df[key],), "__mul__": (2,)}[func]
+    _check(lambda pd_, df: getattr(df[key], func)(*args), df)
+
+
+@pytest.mark.parametrize("name", ["corr", "sum", "mean"])
+def test_categories_are_no_numbers(name):
+    df = example("plain").astype({"k": "category"})[["k", "v", "w"]]
+    df = df.assign(b=pd.cut(df["w"], 3))
+    _check(lambda pd_, df: getattr(df, name)(numeric_only=True), df)
+
+
+def test_bins_of_no_or_of_many_categories():
+    times = pd.Series(pd.date_range("2024", periods=10_001, freq="h"))
+    many = pd.DataFrame({"b": times.astype("category"), "w": 1})
+    none = many.iloc[:0].assign(b=lambda df: df["b"].cat.remove_unused_categories())
+    for df in (many, none):
+        _check(lambda pd_, df: df[df["w"] > 0], df, planned=False)
+        _check(lambda pd_, df: df.set_index("b").reset_index(), df, planned=False)

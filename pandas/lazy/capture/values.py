@@ -32,6 +32,12 @@ from pandas.api.types import (
     is_number,
     pandas_dtype,
 )
+from pandas.lazy.capture.numbered import (
+    can_be_numbered,
+    holds_numbers,
+    is_numbered,
+    needs_numbers,
+)
 from pandas.lazy.capture.rows import (
     Unsupported,
     as_output,
@@ -126,7 +132,7 @@ def name_of(columns: Index) -> Hashable:
 
 
 def check_number(dtype: LazyDtype, value: object) -> None:
-    if not dtype.is_numeric() or not (is_scalar(value) and is_number(value)):
+    if not holds_numbers(dtype) or not (is_scalar(value) and is_number(value)):
         raise Unsupported("something that is not a number")
 
 
@@ -170,7 +176,7 @@ def is_label(value: object) -> bool:
 
 def fits(dtype: LazyDtype, value: object) -> bool:
     """Whether a column of this type holds ``value`` as it is."""
-    if not is_scalar(value):
+    if not is_scalar(value) or is_numbered(dtype.to_pandas_dtype()):
         return False
     if isinstance(value, (bool, np.bool_)):
         return dtype.is_boolean()
@@ -184,6 +190,11 @@ def fits(dtype: LazyDtype, value: object) -> bool:
     return dtype.is_numeric() and (
         isinstance(value, (int, np.integer)) and abs(int(value)) < 2**31
     )
+
+
+def refuse_numbered(dtype: LazyDtype) -> None:
+    if is_numbered(dtype.to_pandas_dtype()):
+        raise Unsupported("a value beside categories of another type")
 
 
 def is_missing(value: object) -> bool:
@@ -202,6 +213,7 @@ def may_equal(dtype: LazyDtype, value: object) -> bool:
 
     Raises if a plan would not compare them as eager does.
     """
+    refuse_numbered(dtype)
     if fits(dtype, value):
         return True
     if isinstance(value, str) or (
@@ -236,14 +248,14 @@ def numbers_only(rows: Rows, columns: dict[Hashable, Expr]) -> dict[Hashable, Ex
     return {
         label: expr
         for label, expr in columns.items()
-        if dtypes[label].is_numeric() or dtypes[label].is_boolean()
+        if holds_numbers(dtypes[label]) or dtypes[label].is_boolean()
     }
 
 
 def sample_frame(dtypes: dict[Hashable, LazyDtype]) -> DataFrame:
     """Two rows of columns of these types: eager says what totals of them are."""
     if not all(
-        dtype.is_numeric()
+        holds_numbers(dtype)
         or dtype.is_boolean()
         or (dtype.is_datetime() and len(dtypes) == 1)
         for dtype in dtypes.values()
@@ -274,11 +286,9 @@ def check_stored(df: DataFrame) -> None:
                 raise Unsupported(f"a column of type {dtype.str}")
             if dtype.kind == "f" and dtype.itemsize not in (4, 8):
                 raise Unsupported(f"a column of type {dtype}")
-        elif isinstance(dtype, CategoricalDtype) and not (
-            isinstance(dtype.categories.dtype, StringDtype)
-            or dtype.categories.dtype in (np.int64, np.float64, np.object_, np.bool_)
-        ):
-            raise Unsupported("a categorical of another type of categories")
+        elif needs_numbers(dtype):
+            if not can_be_numbered(dtype):
+                raise Unsupported("a categorical of no categories, or of many")
         elif not isinstance(
             dtype,
             (
@@ -318,7 +328,7 @@ def numbers_of(rows: Rows, columns: dict[Hashable, Expr]) -> dict[Hashable, Expr
         dtype = dtype_of(rows, expr)
         if dtype.to_pandas_dtype() == np.bool_:
             expr = expr.cast(np.dtype("float64"))
-        elif not dtype.is_numeric():
+        elif not holds_numbers(dtype):
             raise Unsupported("a column that is not numbers")
         out[label] = expr
     return out

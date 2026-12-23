@@ -50,6 +50,7 @@ from pandas.lazy.capture.reductions import (
     refuse_objects,
     refuse_unranked,
 )
+from pandas.lazy.capture.numbered import holds_numbers
 from pandas.lazy.capture.rows import (
     RANGE,
     REFUSALS,
@@ -289,6 +290,10 @@ class CaptureGroupBy:
         if len(keys) > len(stored):
             ldf = join_missing(ldf, keys, rows, stored)
         named = {name: col(f"out{i}") for i, name in enumerate(outputs)}
+        for (i, func), name in zip(enumerate(funcs), outputs, strict=True):
+            if func in ("any", "all") and may_miss(ldf.schema[f"out{i}"]):
+                # the engine has none for a group with nothing to test
+                named[name] = named[name].fill_null(func == "all")
         session = self._session
         if self._as_index:
             return CaptureFrame(session, Rows(ldf, ldf, index, groups=groups), named)
@@ -523,7 +528,7 @@ class CaptureGroupBy:
         types = [dtype_of(rows, expr) for expr in exprs.values()]
         stored = {dtype.to_pandas_dtype() for dtype in types}
         if len(stored) > 1:
-            if not all(dtype.is_numeric() for dtype in types):
+            if not all(holds_numbers(dtype) for dtype in types):
                 raise Unsupported("a row of values of several types")
             common = find_common_type(list(stored))
             exprs = {name: expr.cast(common) for name, expr in exprs.items()}
@@ -629,7 +634,7 @@ class CaptureGroupBy:
         def window(dtype: LazyDtype, expr: Expr, keys: list[str | Expr]) -> Expr:
             if name == "cum_sum" and dtype.to_pandas_dtype() == np.bool_:
                 expr = expr.cast(np.dtype("int64"))
-            elif not dtype.is_numeric():
+            elif not holds_numbers(dtype):
                 raise Unsupported(f"{name} of a column that is not a number")
             return getattr(expr, name)().over(keys)
 
@@ -672,7 +677,7 @@ class CaptureGroupBy:
     def diff(self, periods: int = 1) -> Any:
         def window(dtype: LazyDtype, expr: Expr, keys: list[str | Expr]) -> Expr:
             times = getattr(dtype.to_pandas_dtype(), "kind", "") == "M"
-            if not (dtype.is_numeric() or times):
+            if not (holds_numbers(dtype) or times):
                 raise Unsupported("diff of a column that is not numbers or times")
             return expr - self._shifted(dtype, expr, keys, periods)
 

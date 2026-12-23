@@ -9,6 +9,7 @@ only has to be right about what it accepts.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import types
@@ -21,6 +22,8 @@ import pyarrow as pa
 
 from pandas import (
     DataFrame,
+    Index,
+    RangeIndex,
     Series,
 )
 from pandas.core.groupby.groupby import BaseGroupBy
@@ -29,11 +32,14 @@ from pandas.lazy.capture import kinds
 from pandas.lazy.capture.reductions import REDUCTIONS
 from pandas.lazy.capture.rows import (
     REFUSALS,
+    Unsupported,
     reason,
 )
 from pandas.lazy.capture.values import (
     MissingColumn,
+    check_stored,
     is_a_name,
+    is_scalar,
 )
 
 if TYPE_CHECKING:
@@ -50,7 +56,6 @@ if TYPE_CHECKING:
 
     import numpy as np
 
-    from pandas import Index
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.indexing import Indexer
     from pandas.lazy.capture.rows import Rows
@@ -69,6 +74,7 @@ _CARRY_NAMES = frozenset(
     query eval ffill bfill corr describe agg aggregate isin loc reindex
     __add__ __sub__ __mul__ __truediv__ __radd__ __rsub__ __rmul__ __rtruediv__
     __gt__ __ge__ __lt__ __le__ __eq__ __ne__
+    div add sub mul truediv
     """.split()
 )
 
@@ -339,6 +345,28 @@ def wrap(session: Capture, value: Any, given: Iterable[Proxy] = ()) -> Any:
     return value
 
 
+def columns_beside(proxy: Proxy, out: DataFrame) -> CaptureFrame:
+    """Columns made of the values of ``proxy``, as columns of its rows."""
+    frame = kinds.frame(proxy._session, eager=out)
+    rows = proxy._rows
+    names = out.columns
+    if (
+        rows is not None
+        and type(names) in (Index, RangeIndex)
+        and Index(list(names)).dtype == names.dtype  # which a plan gives them
+    ):
+        with contextlib.suppress(Unsupported):
+            check_stored(out)
+            columns = {
+                name: rows.attach(f"part{at}", out.iloc[:, at])
+                for at, name in enumerate(out.columns)
+            }
+            if len(columns) == len(out.columns):
+                frame._columns = columns
+                frame._rows = rows
+    return frame
+
+
 class EagerGroups:
     """A group-by or window that eager pandas computes.
 
@@ -441,6 +469,25 @@ class Proxy:
 
     def _compute_rows(self) -> None:
         """Before a step in eager pandas: see ``Rows.compute``."""
+
+    def _ready(self) -> str:
+        """Get the values; the kind of event it is to go on from them."""
+        self._compute_rows()
+        return "run" if self._eager is None else "direct"
+
+    def _row_by_row(self, name: str, *args: object, **kwargs: object) -> Any:
+        """A method that makes something of each row, called at once.
+
+        It costs little, and its result is a column or columns of the same rows,
+        from which the plan goes on.
+        """
+        kind = self._ready()
+        out = getattr(self.to_pandas(), name)(*unwrap(args), **unwrap(kwargs))
+        what = f"{self._kind}.{name}"
+        self._session._record(kind, what, "of each row alone")
+        if type(out) is DataFrame:
+            return columns_beside(self, out)
+        return wrap(self._session, out, [self])
 
     def _direct(self, what: str) -> None:
         """Record a step on the frame itself, which stops a plan if it has one."""
@@ -550,11 +597,25 @@ class Proxy:
     def __array_ufunc__(
         self, ufunc: np.ufunc, method: str, *inputs: object, **kwargs: object
     ) -> Any:
-        self._session._record("fallback", f"numpy.{ufunc.__name__}", "not captured")
-        for value in inputs:
-            if isinstance(value, Proxy):
-                value._compute_rows()
+        kind, why = "fallback", "not captured"
+        series = [value for value in inputs if isinstance(value, Proxy)]
+        for value in series:
+            value._compute_rows()
+        if (
+            method == "__call__"
+            and not kwargs
+            and (
+                len(series) == 1
+                or all(isinstance(value, kinds.series) for value in series)
+            )
+            and all(value._rows is series[0]._rows for value in series)
+            and all(isinstance(value, Proxy) or is_scalar(value) for value in inputs)
+        ):
+            kind, why = series[0]._ready(), "of each row alone"
+        self._session._record(kind, f"numpy.{ufunc.__name__}", why)
         result = getattr(ufunc, method)(*unwrap(inputs), **unwrap(kwargs))
+        if kind != "fallback" and type(result) is DataFrame:
+            return columns_beside(series[0], result)
         return wrap(self._session, result, _proxies_in(inputs))
 
 

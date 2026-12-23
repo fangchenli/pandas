@@ -29,6 +29,7 @@ from pandas.lazy.capture import (
     query as text,
     rowwise,
 )
+from pandas.api.types import is_list_like
 from pandas.lazy.capture.base import (
     Naming,
     Now,
@@ -44,6 +45,10 @@ from pandas.lazy.capture.base import (
 )
 from pandas.lazy.capture.group_keys import Keys
 from pandas.lazy.capture.indexing import Indexer
+from pandas.lazy.capture.numbered import (
+    holds_numbers,
+    real_dtype,
+)
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,
@@ -294,7 +299,7 @@ class CaptureFrame(Proxy):
             return self._eager.dtypes
         assert self._rows is not None
         types = {
-            name: dtype_of(self._rows, expr).to_pandas_dtype()
+            name: real_dtype(dtype_of(self._rows, expr).to_pandas_dtype())
             for name, expr in self._columns.items()
         }
         return Series(types, dtype=object).rename_axis(self._columns_name)
@@ -488,11 +493,23 @@ class CaptureFrame(Proxy):
         return out
 
     @captured
-    def drop(self, labels: Any = None, *, axis: Any = 0, columns: Any = None) -> Any:
-        if columns is None and axis in (1, "columns"):
-            columns, labels = labels, None
-        if labels is not None or columns is None:
-            raise Unsupported("dropping rows")
+    def drop(
+        self,
+        labels: Any = None,
+        *,
+        axis: Any = 0,
+        index: Any = None,
+        columns: Any = None,
+    ) -> Any:
+        if labels is not None and index is None and columns is None:
+            if axis in (1, "columns"):
+                columns, labels = labels, None
+            elif axis in (0, "index"):
+                index, labels = labels, None
+        if labels is not None or (index is None) == (columns is None):
+            raise Unsupported("dropping rows and columns")
+        if index is not None:
+            return self._without_labels(index)
         gone = as_names(list(columns) if isinstance(columns, Index) else columns)
         rows, mine = self._plan()
         missing = [name for name in gone if name not in mine]
@@ -502,6 +519,23 @@ class CaptureFrame(Proxy):
         if not kept:
             raise Unsupported("no column left")
         return CaptureFrame(self._session, rows, kept)
+
+    def _without_labels(self, labels: Any) -> CaptureFrame:
+        rows, _ = self._plan()
+        kind = self._ready()
+        have = rows.labels()
+        gone = Index(unwrap(labels) if is_list_like(labels) else [labels])
+        if len(gone) == 0:
+            gone = have[:0]
+        if have.nlevels > 1 or gone.dtype != have.dtype or not have.is_unique:
+            raise Unsupported("labels of another type, or that several rows have")
+        at = have.get_indexer(gone)
+        if (at < 0).any():
+            raise Unsupported("a label that no row has")
+        self._session._record(kind, "DataFrame.drop", "the rows of labels")
+        kept = np.ones(len(have), dtype=bool)
+        kept[at] = False
+        return self._filtered(rows.attach("kept", Series(kept)))
 
     @captured
     def rename(self, *, columns: Any) -> Any:
@@ -614,6 +648,10 @@ class CaptureFrame(Proxy):
 
     isnull = isna
     notnull = notna
+
+    @captured
+    def round(self, decimals: Any = 0) -> Any:
+        return self._row_by_row("round", decimals)
 
     @captured
     def abs(self) -> Any:
@@ -772,7 +810,12 @@ class CaptureFrame(Proxy):
 
     def _total(self, name: str, axis: Any, numeric_only: bool) -> Any:
         if axis not in (0, "index"):
-            raise Unsupported("totals of rows")
+            if axis not in (1, "columns"):
+                raise Unsupported("a total of all values")
+            with contextlib.suppress(Unsupported):
+                self._plan()  # for the totals to become a column of these rows
+            only = {"numeric_only": True} if numeric_only else {}
+            return self._row_by_row(name, axis=1, **only)
         rows, columns = self._plan()
         if numeric_only:
             columns = numbers_only(rows, columns)
@@ -978,7 +1021,7 @@ class CaptureFrame(Proxy):
     def _extreme(self, n: int, columns: object, *, descending: bool) -> CaptureFrame:
         rows, values = self._plan()
         by = [self._stored(name) for name in as_names(columns)]
-        if n < 0 or not all(dtype_of(rows, col(name)).is_numeric() for name in by):
+        if n < 0 or not all(holds_numbers(dtype_of(rows, col(name))) for name in by):
             raise Unsupported("columns that are not numbers")
         rows, values = rows.sort(values, by, [descending] * len(by))
         return CaptureFrame(self._session, *rows.slice(values, 0, n))

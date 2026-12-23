@@ -44,6 +44,10 @@ from pandas.lazy.capture.base import (
     wrap,
 )
 from pandas.lazy.capture.indexing import Indexer
+from pandas.lazy.capture.numbered import (
+    holds_numbers,
+    real_dtype,
+)
 from pandas.lazy.capture.reductions import (
     REDUCTIONS,
     check_rows,
@@ -81,6 +85,7 @@ from pandas.lazy.capture.values import (
     may_equal,
     may_miss,
     missing_value,
+    refuse_numbered,
     replacements,
     share_dtype,
     split_missing,
@@ -164,11 +169,6 @@ class CaptureSeries(Proxy):
 
     def _expressions(self) -> Iterable[Expr]:
         return () if self._expr is None else (self._expr,)
-
-    def _ready(self) -> builtins.str:
-        """Get the values; the kind of event it is to go on from them."""
-        self._compute_rows()
-        return "run" if self._eager is None else "direct"
 
     def _parsed(
         self,
@@ -271,7 +271,7 @@ class CaptureSeries(Proxy):
     def dtype(self) -> Any:
         if self._eager is not None:
             return self._eager.dtype
-        return self._dtype().to_pandas_dtype()
+        return real_dtype(self._dtype().to_pandas_dtype())
 
     def __iter__(self) -> Iterator[object]:
         return iter(self.to_pandas())
@@ -329,6 +329,7 @@ class CaptureSeries(Proxy):
             if other._rows is not rows or other._expr is None:
                 raise Unsupported("a Series of other rows")
             return other._expr, self.name if other.name == self.name else None
+        refuse_numbered(self._dtype())
         return literal(other), self.name
 
     @captured
@@ -374,12 +375,18 @@ class CaptureSeries(Proxy):
 
     @captured
     def __neg__(self) -> Any:
-        if not self._dtype().is_numeric():
+        if not holds_numbers(self._dtype()):
             raise Unsupported("- of a column that is not a number")
         return self._with(-self._plan()[1], self.name)
 
     @captured
+    def round(self, decimals: int = 0) -> Any:
+        return self._row_by_row("round", decimals)
+
+    @captured
     def abs(self) -> Any:
+        if isinstance(self._dtype().to_pandas_dtype(), CategoricalDtype):
+            raise Unsupported("abs of a categorical")
         return self._with(abs(self._plan()[1]), self.name)
 
     @captured
@@ -635,7 +642,7 @@ class CaptureSeries(Proxy):
 
     @captured
     def cumsum(self) -> Any:
-        if not self._dtype().is_numeric():
+        if not holds_numbers(self._dtype()):
             raise Unsupported("cumsum of a column that is not a number")
         return self._with(self._plan()[1].cum_sum(), self.name)
 
@@ -676,7 +683,8 @@ class CaptureSeries(Proxy):
         if not isinstance(old, np.dtype) or old.kind not in "biuf":
             raise Unsupported(f"astype from {old}")
         if want.kind == "i" and (old.kind == "f" or old.itemsize > want.itemsize):
-            raise Unsupported("a cast that can fail or wrap")
+            # which can fail, and then has to at this line
+            return self._row_by_row("astype", want)
         return self._with(self._plan()[1].cast(want), self.name)
 
     def rename(self, index: Any = None, **kwargs: Any) -> Any:
@@ -855,8 +863,9 @@ class CaptureSeries(Proxy):
         counts = count_rows(rows, by)
         if dropna and may_miss(dtype_of(rows, expr)):
             counts = counts.filter(col(index.columns[0]).is_not_null())
-        if of_all:
-            counts = with_every_category(counts, index.columns[0], self.dtype)
+        planned = self._dtype().to_pandas_dtype()
+        if isinstance(planned, CategoricalDtype):
+            counts = with_every_category(counts, index.columns[0], planned)
         name, count = "count", col("count").cast(count_dtype(self.dtype))
         if normalize:
             name, count = "proportion", col("count") / col("count").sum()

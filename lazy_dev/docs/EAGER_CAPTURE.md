@@ -57,6 +57,7 @@ raised.
 | `udf.py`, `rowwise.py` | functions of a group, and of a value or a row, traced |
 | `reshape.py` | `melt`, `pivot_table`, `crosstab`, `cut` and `qcut` |
 | `categories.py` | `.cat`, text made into categories, `get_dummies` |
+| `numbered.py` | the numbers that stand for intervals and other categories in a plan |
 | `ways.py`, `user_code.py` | the branches of a function, and what its code may use |
 | `reductions.py`, `totals.py`, `ahead.py` | aggregates, and totals computed together |
 | `values.py`, `parse.py` | types, labels and literals; text to dates, numbers and parts |
@@ -182,6 +183,27 @@ Text takes 8 ms at 1M rows, against eager's 14, or 90 for given categories. A
 text that is no category goes to eager, which warns of it. `value_counts` counts
 the codes of rows that are ready, and is planned for others.
 
+The bins of `cut` and `qcut` are intervals, for which Arrow and so the engine's
+kernels have no type: a plan that reads some runs in the reference evaluator. In
+their place a plan of captured code has categories that are numbers, with the same
+codes, and the results get the intervals back (`numbered.py`). The same goes for
+periods and times. The numbers start at -2^62 and each set of categories has a
+range of its own, so the type tells which one it stands for. No value is ever
+compared with them: `==` with an interval, `isin`, `fillna` and `map` go to eager.
+At 1M rows a filter that keeps all columns takes 90 ms, against 244 by way of the
+reference evaluator and 110 in eager.
+
+### Steps of each row alone
+
+`round`, a cast to `int`, functions of NumPy such as `np.log`, totals of rows
+(`axis=1`) and `dt.to_period` run in eager pandas at the call: 2M values take 2 to
+6 ms, a cast can fail, which has to be at its line, and the values are eager's to
+the last bit. The result is a column of the same rows, so the plan goes on from it.
+Where the rows are not ready they are computed first, once.
+
+`df.drop(labels)` is a filter, if the labels are there and each has one row. At 2M
+rows it takes 41 ms, against 61. `df.div(totals, axis=0)` and the like are planned.
+
 ### The rows that `idxmax` finds
 
 `df.loc[df.groupby("k")["v"].idxmax()]` is a filter and a sort: the labels know
@@ -225,9 +247,9 @@ or aligned if their labels are unique.
   `first` and `last` of bins; `expanding` and `ewm`.
 - Joins on several index levels, tuples or dates as column labels.
 - `stack`, `pivot`, margins of a mean, `.T`, `interpolate`, and the rest of `.str`.
-- Categories that are intervals (what `cut` gives without labels) or of several
-  types, and aggregates of a categorical other than counts: the engine has no plan
-  for the first two and is slower than eager at the third.
+- Categories of several types, which run in the reference evaluator, more than
+  10,000 categories that are not text or numbers, and aggregates of a categorical
+  other than counts, at which the engine is slower than eager.
 
 A function imported straight from pandas does not know the stand-ins: use
 `cap.pandas`, where `isinstance(df, pd.DataFrame)` is true too. An eager frame's

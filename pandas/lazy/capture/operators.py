@@ -7,13 +7,20 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from pandas import Series
+from pandas import (
+    CategoricalDtype,
+    Series,
+)
 from pandas.api.types import is_number
 from pandas.lazy.capture.base import (
     captured,
     unwrap,
 )
 from pandas.lazy.capture.frame import CaptureFrame
+from pandas.lazy.capture.numbered import (
+    holds_numbers,
+    is_numbered,
+)
 from pandas.lazy.capture.reductions import REDUCTIONS
 from pandas.lazy.capture.rows import Unsupported
 from pandas.lazy.capture.series import CaptureSeries
@@ -30,6 +37,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from pandas.lazy.capture.base import Proxy
+    from pandas.lazy.types import LazyDtype
     from pandas.lazy.expr import Expr
 
 
@@ -51,7 +59,7 @@ def _frame_operator(name: str) -> Callable[..., Any]:
             dtypes = [dtype_of(rows, expr) for expr in columns.values()]
             # int columns take any number: they give floats where eager does
             if not all(
-                dtype.is_numeric() and is_scalar(other) and is_number(other)
+                holds_numbers(dtype) and is_scalar(other) and is_number(other)
                 for dtype in dtypes
             ):
                 raise Unsupported("columns or a value that are not numbers")
@@ -72,6 +80,22 @@ def _apply(name: str, left: CaptureSeries, right: CaptureSeries) -> Expr:
     return result._plan()[1]
 
 
+def _refuse_categories(name: str, left: LazyDtype, right: LazyDtype) -> None:
+    """Raise for what eager does not do, or by other rules, with categoricals."""
+    stored = [dtype.to_pandas_dtype() for dtype in (left, right)]
+    categorical = [dtype for dtype in stored if isinstance(dtype, CategoricalDtype)]
+    if categorical and name not in _COMPARISONS:
+        raise Unsupported("arithmetic with a categorical")
+    if len(categorical) == 2:
+        first, second = categorical
+        if first.ordered != second.ordered or not first.categories.identical(
+            second.categories
+        ):
+            raise Unsupported("categoricals of different categories")
+    elif any(is_numbered(dtype) for dtype in categorical):
+        raise Unsupported("a value beside categories of another type")
+
+
 def _binary(name: str) -> Callable[..., Any]:
     op = getattr(operator, name.replace("__r", "__") if name in _REFLECTED else name)
 
@@ -86,6 +110,7 @@ def _binary(name: str) -> Callable[..., Any]:
             self._dtype().is_boolean() and dtype_of(self._plan()[0], rhs).is_boolean()
         ):
             raise Unsupported("a logical operator on values that are not boolean")
+        _refuse_categories(name, self._dtype(), dtype_of(self._plan()[0], rhs))
         expr = op(rhs, lhs) if name in _REFLECTED else op(lhs, rhs)
         return self._with(expr, label)
 
@@ -128,6 +153,36 @@ for _name in [*_ARITHMETIC, *_COMPARISONS, *_LOGICAL, *_REFLECTED]:
 
 
 CaptureFrame.__hash__ = None  # type: ignore[assignment]
+
+
+def _named_operator(name: str, operator_name: str) -> Callable[..., Any]:
+    """``df.div(totals, axis=0)``: each column with the value of its row."""
+
+    def method(self: CaptureFrame, other: Any, axis: Any = "columns") -> Any:
+        rows, columns = self._plan()
+        if not isinstance(other, CaptureSeries) or axis in (1, "columns"):
+            if not isinstance(other, CaptureSeries) and not is_scalar(other):
+                raise Unsupported("something other than a Series or a value")
+            return getattr(CaptureFrame, operator_name).__wrapped__(self, other)
+        if axis not in (0, "index") or other._plan()[0] is not rows:
+            raise Unsupported("a Series of other rows")
+        out = {}
+        for label, expr in columns.items():
+            column = CaptureSeries(self._session, label, rows, expr)
+            if not (holds_numbers(column._dtype()) and holds_numbers(other._dtype())):
+                raise Unsupported("columns or a value that are not numbers")
+            out[label] = _apply(operator_name, column, other)
+        return CaptureFrame(self._session, rows, out)
+
+    method.__name__ = name
+    return captured(method)
+
+
+_NAMED = {"div": "truediv", **{name: name for name in ("add", "sub", "mul", "truediv")}}
+
+
+for _name, _operator in _NAMED.items():
+    setattr(CaptureFrame, _name, _named_operator(_name, f"__{_operator}__"))
 
 
 def _unplanned(name: str) -> Callable[..., Any]:

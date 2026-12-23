@@ -566,7 +566,7 @@ MIXED = {
     "other rows": lambda df, other: df.assign(z=other["k"]),
     "array column": lambda df, other: df.assign(z=np.arange(len(df)))[["z", "k"]],
     "iloc": lambda df, other: df.iloc[[2, 1]] if len(df) else df.iloc[-1:],
-    "ufunc": lambda df, other: np.sqrt(df["w"].abs()),
+    "ufunc": lambda df, other: np.sqrt(df["w"].abs(), dtype="float64"),
     "inplace": lambda df, other: _inplace(df),
     "group lambda": lambda df, other: df.groupby("k")["w"].agg(lambda s: sum(s)),
     "apply rows": lambda df, other: df.groupby("k").apply(lambda g: g.head(2)),
@@ -1234,7 +1234,7 @@ def test_windows_are_computed_once_for_a_total_and_the_rows():
 def test_report_names_the_lines():
     def program(df):
         df = df.sort_values("w", kind="stable")
-        df["root"] = np.sqrt(df["w"].abs())  # leaves the plan
+        df["root"] = np.sqrt(df["w"].abs(), dtype=float)  # leaves the plan
         df["w"] = df["w"] + 1  # stays in it
         return df["w"].map(lambda value: inner(df, value)).sum()
 

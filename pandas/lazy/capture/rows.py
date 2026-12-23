@@ -47,6 +47,13 @@ from pandas import (
     isna,
 )
 from pandas.lazy.capture.reads import workers_of
+from pandas.lazy.capture.numbered import (
+    can_be_numbered,
+    index_with_categories,
+    needs_numbers,
+    numbered,
+    with_categories,
+)
 from pandas.lazy.capture.running import (
     Beside,
     has_windows,
@@ -157,11 +164,13 @@ class RowIndex:
         index = (
             Index(out[self.columns[0]]).rename(self.names[0])
             if len(self.columns) == 1
-            else MultiIndex.from_frame(select(out, self.columns), names=self.names)
+            else MultiIndex.from_frame(
+                with_categories(select(out, self.columns)), names=self.names
+            )
         )
         rest = [name for name in out.columns if name not in self.columns]
         out = select(out, rest)
-        out.index = index
+        out.index = index_with_categories(index)
         return out
 
 
@@ -187,6 +196,15 @@ def stored_names(labels: Iterable[Hashable]) -> dict[Hashable, str]:
                 name += "_"
         names[label] = name
     return names
+
+
+def _any_or_all(expr: Expr, value: object) -> object:
+    """``value`` of ``expr``; the engine has none for ``any`` and ``all`` if there
+    was nothing to test."""
+    node = expr._ir
+    if isinstance(node, Call) and node.function in ("any", "all") and isna(value):
+        return np.bool_(node.function == "all")
+    return value
 
 
 class Rows:
@@ -309,6 +327,10 @@ class Rows:
             data = concat([data, DataFrame(levels, index=given)], axis=1)
             # labels were moved to columns, and the engine carries no index
             data = data.set_axis(RangeIndex(len(data)), axis=0)
+            for level in levels.values():
+                if needs_numbers(level.dtype) and not can_be_numbered(level.dtype):
+                    raise Unsupported("an index of no categories, or of many")
+        data = numbered(data)
         share_statistics(df, data)
         ldf = data.lazy()  # type: ignore[no-untyped-call]
         rows = cls(ldf, ldf, index, given=given, source=data)
@@ -359,6 +381,7 @@ class Rows:
         """Add a column of values, given in the order of the rows."""
         stored = self._free_name(name)
         column = values.to_frame(stored).set_axis(RangeIndex(len(values)), axis=0)
+        column = numbered(column)
         shared = self._one_plan
         self.plain = Beside.of(self.plain, column)
         if shared:
@@ -625,7 +648,7 @@ class Rows:
         self._index = out.index
         self._count = len(out)
         out.columns = Index(list(columns))
-        return out
+        return with_categories(out)
 
     def _put_together(self, columns: dict[Hashable, Expr]) -> DataFrame | None:
         """``collect`` without a query, if every column was computed before."""
@@ -649,7 +672,7 @@ class Rows:
         self._count = len(out)
         out.index = self._index
         out.columns = Index(list(columns))
-        return out
+        return with_categories(out)
 
     def labels(self) -> Index:
         """The index alone."""
@@ -758,7 +781,10 @@ class Rows:
             out = run(plan.agg(*outputs))
             if "count" in out.columns:
                 self._count = int(out.pop("count").iloc[0])
-            new = [out[name].iloc[0] for name in out.columns]
+            new = [
+                _any_or_all(part, out[name].iloc[0])
+                for name, part in zip(out.columns, missing.values(), strict=True)
+            ]
             known = {**known, **dict(zip(missing, new, strict=True))}
             self._computed.update(
                 (key, value) for key, value in known.items() if type(key) is tuple
