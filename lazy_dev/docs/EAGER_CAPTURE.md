@@ -264,7 +264,7 @@ At 2M rows 27 lines in 19 of the 32 scripts do, and their own work in eager pand
 |---|---:|---:|
 | `round` | 5 | 60 |
 | `fillna(..).astype(int)` | 3 | 37 |
-| `sum` or `mean` with `axis=1` | 4 | 6 |
+| `sum` or `mean` with `axis=1` | 3 | 6 |
 | `np.log`, `np.log1p` | 2 | 9 |
 | `drop` of rows by label | 2 | 139 |
 | `dt.to_period("M").astype(str)` | 1 | 372 |
