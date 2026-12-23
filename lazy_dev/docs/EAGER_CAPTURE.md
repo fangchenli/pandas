@@ -57,6 +57,7 @@ raised.
 | `udf.py`, `rowwise.py` | functions of a group, and of a value or a row, traced |
 | `reshape.py` | `melt`, `pivot_table`, `crosstab`, `cut` and `qcut` |
 | `categories.py` | `.cat`, text made into categories, `get_dummies` |
+| `labels.py` | column labels, and columns picked and put together, at little cost |
 | `numbered.py` | the numbers that stand for intervals and other categories in a plan |
 | `ways.py`, `user_code.py` | the branches of a function, and what its code may use |
 | `reductions.py`, `totals.py`, `ahead.py` | aggregates, and totals computed together |
@@ -307,9 +308,10 @@ over a day, so compare within a row.
 |---|---:|---:|---:|
 | TPC-H SF-1, 22 queries | 9,454 | 799 | 560 |
 | ClickBench 2M rows, 43 queries | 11,163 | 2,208 | 1,470 |
-| Typical scripts, 20K rows | 518 | 709 | |
-| Typical scripts, 300K rows | 3,888 | 2,273 | |
-| Typical scripts, 2M rows | 27,724 | 9,982 | |
+| Typical scripts, 2K rows | 227 | 409 | |
+| Typical scripts, 20K rows | 484 | 495 | |
+| Typical scripts, 300K rows | 4,047 | 2,067 | |
+| Typical scripts, 2M rows | 30,946 | 10,470 | |
 
 | Single steps | Rows | Eager | Captured |
 |---|---:|---:|---:|
@@ -326,8 +328,11 @@ over a day, so compare within a row.
 | `drop_duplicates` of two columns, `keep="last"` | 2M | 138 | 84 |
 | `groupby.ffill` | 2M | 42 | 46 |
 
-Small frames are slower: queries and capture itself cost a few milliseconds a
-script, about half each. Code that is one pass over one column after the other
+Small frames are slower, up to about 20K rows: queries and capture itself cost a
+few milliseconds a script, about half each. `labels.py` has what made the most
+difference: an `Index` of names is cached, and columns are picked and put together
+as blocks, not by way of Series. Totals that differ in the last digit put rows of
+nearly equal ones in another order (`customers` and `rfm` in the typical scripts). Code that is one pass over one column after the other
 gains little from a plan; the gain there is from kernels that use all cores.
 Between captured and hand-written queries lie numbers that are needed at once, and
 joins written in an order that the optimizer keeps (TPC-H q9, q16, q20).
