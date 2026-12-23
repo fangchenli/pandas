@@ -49,6 +49,7 @@ from pandas.lazy.physical.groupby_reduce import (
     _grouped_nunique_wide,
     _grouped_spread,
     _one_row_totals,
+    grouped_codes,
     _reorder_selected,
     _reorder_selected_in_order,
 )
@@ -279,6 +280,14 @@ class _ValueColumns:
     )
     # Arrow columns summed in NumPy, handed back in their Arrow type
     arrow_typed: dict[str, pa.DataType] = field(default_factory=dict)
+    # categoricals aggregated on their codes (``_category_codes``): the
+    # dictionary type and dictionary the per-group codes are read back with
+    categories: dict[str, tuple[pa.DictionaryType, pa.Array]] = field(
+        default_factory=dict
+    )
+    category_codes: dict[str, np.ndarray] = field(default_factory=dict)
+    # the (column, min / max / first / last) of those, done on the codes
+    on_codes: set[tuple[str, str]] = field(default_factory=set)
 
     def rows(self) -> int:
         """The rows of the columns (all have as many)."""
@@ -288,12 +297,58 @@ class _ValueColumns:
             self.extremes,
             self.placed,
             self.in_arrow,
+            self.category_codes,
         ):
             for v in group.values():
                 return len(v)
         for v in self.text_extremes.values():
             return len(v)
         return 0
+
+
+def _category_on_codes(v: pa.Array | pa.ChunkedArray, func: str) -> bool:
+    """A categorical's ``first`` / ``last`` / ``n_unique`` (and ``min`` /
+    ``max`` of an ordered one: a category's code is its rank) are those
+    of its codes."""
+    if not pa.types.is_dictionary(v.type):
+        return False
+    if func in _CODED_MINMAX_AGGS:
+        return bool(v.type.ordered)
+    return func in _CODED_POSITION_AGGS or func in _CODED_DISTINCT_AGGS
+
+
+def _category_codes(
+    v: pa.Array | pa.ChunkedArray,
+) -> tuple[np.ndarray, pa.Array] | None:
+    """The codes of a dictionary column as int64, -1 where missing, and its
+    dictionary; None when its pieces have dictionaries of their own."""
+    chunks = v.chunks if isinstance(v, pa.ChunkedArray) else [v]
+    if not chunks:
+        return None
+    dictionary = chunks[0].dictionary
+    if dictionary.null_count or any(
+        not chunk.dictionary.equals(dictionary) for chunk in chunks[1:]
+    ):
+        return None
+    codes = [
+        np.asarray(pc.fill_null(chunk.indices, -1)).astype(np.int64, copy=False)
+        for chunk in chunks
+    ]
+    return (codes[0] if len(codes) == 1 else np.concatenate(codes)), dictionary
+
+
+def _codes_as_categories(
+    arr: np.ndarray, dtype: pa.DictionaryType, dictionary: pa.Array
+) -> pa.DictionaryArray:
+    """Per-group codes (float64, NaN where a group has no value) read back
+    as the column's categories."""
+    missing = np.isnan(arr)
+    indices = pa.array(
+        np.where(missing, 0, arr).astype(dtype.index_type.to_pandas_dtype()),
+        type=dtype.index_type,
+        mask=missing if missing.any() else None,
+    )
+    return pa.DictionaryArray.from_arrays(indices, dictionary, ordered=dtype.ordered)
 
 
 def _value_columns(
@@ -305,6 +360,20 @@ def _value_columns(
     for spec in agg_specs:
         _, in_col, func = spec
         v = input_arrays.get(in_col)
+        if isinstance(v, (pa.Array, pa.ChunkedArray)) and _category_on_codes(v, func):
+            if in_col not in cols.categories:
+                coded = _category_codes(v)
+                if coded is None:
+                    return None
+                codes, dictionary = coded
+                cols.categories[in_col] = (v.type, dictionary)
+                cols.category_codes[in_col] = codes
+            codes = cols.category_codes[in_col]
+            if func in _CODED_DISTINCT_AGGS:
+                cols.distinct[in_col] = np.where(codes < 0, np.nan, codes)
+            else:
+                cols.on_codes.add((in_col, func))
+            continue
         if isinstance(v, (pa.Array, pa.ChunkedArray)):
             if func in _CODED_MINMAX_AGGS and _is_text(v):
                 cols.text_extremes[(in_col, func)] = v
@@ -531,8 +600,16 @@ def _coded_results(
         nuniques[col] = counted
 
     minmax: dict[tuple[str, str], np.ndarray] = {}
+    at_rows: dict[tuple[str, str], np.ndarray] = {}
     for spec in agg_specs:
         _, in_col, func = spec
+        if (in_col, func) in cols.on_codes:
+            into = minmax if func in _CODED_MINMAX_AGGS else at_rows
+            if (in_col, func) not in into:
+                into[(in_col, func)] = grouped_codes(
+                    gid, cols.category_codes[in_col], n_groups, func
+                )
+            continue
         if spec in cols.arrow_specs or (in_col, func) in cols.text_extremes:
             continue
         if func in _CODED_MINMAX_AGGS and (in_col, func) not in minmax:
@@ -545,7 +622,6 @@ def _coded_results(
                 gid, cols.extremes[in_col], n_groups, func
             )
 
-    at_rows: dict[tuple[str, str], np.ndarray] = {}
     for _, in_col, func in agg_specs:
         if func in _CODED_POSITION_AGGS and (in_col, func) not in at_rows:
             at_rows[(in_col, func)] = _grouped_at_position(
@@ -612,6 +688,9 @@ def _coded_outputs(
                     arr = res.sums[in_col] / res.counts[in_col]
         if func in ("sum", "mean") and in_col in cols.arrow_typed:
             out[out_name] = _summed_as_arrow(arr, cols.arrow_typed[in_col], func)
+            continue
+        if (in_col, func) in cols.on_codes:
+            out[out_name] = _codes_as_categories(arr, *cols.categories[in_col])
             continue
         # shared buffers (NaN-free counts, a column summed twice) must not
         # become aliased output columns

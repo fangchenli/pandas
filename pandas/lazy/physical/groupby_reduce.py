@@ -344,6 +344,32 @@ def _grouped_min_max(
     return out[:, 0].view(v.dtype) if temporal else out[:, 0]
 
 
+def grouped_codes(
+    gid: np.ndarray, codes: np.ndarray, n_groups: int, func: str
+) -> np.ndarray:
+    """Grouped min / max / first / last of a categorical's int64 codes (-1
+    missing, skipped), with pandas' own kernels as eager runs them on the
+    codes; float64, NaN where a group has no value."""
+    from pandas._libs import groupby as libgroupby
+
+    out = np.empty((n_groups, 1), dtype=np.int64)
+    counts = np.zeros(n_groups, dtype=np.int64)
+    mask = (codes < 0).reshape(-1, 1)
+    result_mask = np.zeros((n_groups, 1), dtype=bool)
+    values = np.ascontiguousarray(codes).reshape(-1, 1)
+    labels = gid.astype(np.intp, copy=False)
+    if func in ("min", "max"):
+        kernel = libgroupby.group_max if func == "max" else libgroupby.group_min
+        kernel(out, counts, values, labels, mask=mask, result_mask=result_mask)
+    elif func == "first":
+        libgroupby.group_nth(out, counts, values, labels, mask, result_mask, rank=1)
+    else:
+        libgroupby.group_last(out, counts, values, labels, mask, result_mask)
+    found = out[:, 0].astype(np.float64)
+    found[result_mask[:, 0]] = np.nan
+    return found
+
+
 def _grouped_spread(
     gid: np.ndarray, v: np.ndarray, n_groups: int, func: str
 ) -> np.ndarray:
