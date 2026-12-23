@@ -334,3 +334,79 @@ class TestGroupKeysUnderTopK:
         )
         expected = frame.groupby("url", sort=False).agg(c=("x", "count")).reset_index()
         tm.assert_frame_equal(result, expected)
+
+
+class TestFilteredTextKeyHashedInPlace:
+    """A long text group key over the few rows a filter kept is hashed where
+    its strings lie, not copied first (ClickBench q14: 200K of 2M search
+    phrases)."""
+
+    @pytest.fixture
+    def parallel(self, monkeypatch):
+        from pandas.lazy.physical import groupby_gates
+
+        monkeypatch.setattr(groupby_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 16)
+        monkeypatch.setattr(groupby_gates, "PARALLEL_GROUPBY_MIN_ROWS", 16)
+        with pd.option_context("compute.lazy.threads", 4):
+            yield
+
+    @pytest.mark.parametrize("storage", ["str", "string[pyarrow]"])
+    def test_grouped_without_gathering_the_key(
+        self, rng, counted, parallel, monkeypatch, storage
+    ):
+        from pandas.lazy.physical import groupby_coded
+
+        hashed = []
+        real = groupby_coded.late_text_key_codes
+
+        def spy(column, *args):
+            found = real(column, *args)
+            hashed.append(found is not None)
+            return found
+
+        monkeypatch.setattr(groupby_coded, "late_text_key_codes", spy)
+        frame = _pages(rng, n=20_000, storage=storage)
+        frame["user"] = rng.integers(0, 10**12, len(frame)) % 300 * 10**9
+        kept = frame[frame["x"] < 5]
+        query = (
+            frame.lazy()
+            .filter(col("x") < 5)
+            .group_by("url")
+            .agg(
+                col("user").n_unique().alias("u"),
+                col("x").count().alias("c"),
+            )
+            .sort("u", "c", "url", descending=[True, True, False])
+            .head(10)
+        )
+        expected = (
+            kept.groupby("url", sort=False)
+            .agg(u=("user", "nunique"), c=("x", "count"))
+            .reset_index()
+            .sort_values(["u", "c", "url"], ascending=[False, False, True])
+            .head(10)
+            .reset_index(drop=True)
+        )
+        result = query.collect(use_physical_planner=True)
+        tm.assert_frame_equal(result, expected, check_dtype=False)
+        assert hashed == [True]
+        # the kept rows' keys are never copied out: only the groups' keys
+        assert counted["rows"] <= kept["url"].nunique()
+
+    def test_short_keys_are_gathered(self, rng, counted, parallel):
+        frame = pd.DataFrame(
+            {
+                "k": pd.array(rng.choice(["a", "b", "c"], 20_000), dtype="str"),
+                "x": rng.integers(0, 50, 20_000),
+            }
+        )
+        result = (
+            frame.lazy()
+            .filter(col("x") < 5)
+            .group_by("k")
+            .agg(col("x").sum().alias("s"))
+            .collect(use_physical_planner=True)
+        )
+        kept = frame[frame["x"] < 5]
+        expected = kept.groupby("k", sort=False).agg(s=("x", "sum")).reset_index()
+        tm.assert_frame_equal(result, expected, check_dtype=False)

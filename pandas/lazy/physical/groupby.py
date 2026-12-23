@@ -599,7 +599,13 @@ class PhysicalHashAggregate(PhysicalPlan):
             return None
         values, reps = coded
         keys = take_all_columns(
-            {k: dict.get(input_arrays, k) for k in group_cols}, reps
+            {
+                k: dict.get(input_arrays, k)
+                if isinstance(input_arrays, dict)
+                else input_arrays[k]
+                for k in group_cols
+            },
+            reps,
         )
         return self._place_group_keys(
             _keys_beside_values(keys, values), group_cols, context
@@ -978,7 +984,10 @@ class PhysicalHashAggregate(PhysicalPlan):
     ) -> ArrayDict:
         """A coded group-by's values beside the group keys at ``reps``."""
         values, reps = coded
-        keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
+        # (a late key stays late: only the groups' rows are taken)
+        keys = take_all_columns(
+            {k: dict.get(input_arrays, k) for k in group_cols}, reps
+        )
         return self._place_group_keys(
             _keys_beside_values(keys, values), group_cols, context
         )

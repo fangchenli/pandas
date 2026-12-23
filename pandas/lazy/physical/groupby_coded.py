@@ -35,6 +35,7 @@ from pandas.lazy.physical.groupby_keys import (
     _selected_text_key_codes,
     groupby_pool,
     known_first_rows,
+    late_text_key_codes,
 )
 from pandas.lazy.physical.groupby_reduce import (
     _CODED_AGGS,
@@ -63,6 +64,7 @@ from pandas.lazy.physical.groupby_sorted import (
     _sorted_key_aggs,
 )
 from pandas.lazy.physical.late import (
+    LateColumn,
     with_late,
 )
 from pandas.lazy.threads import (
@@ -468,6 +470,10 @@ def _coded_group_ids(
     if in_place is not None:
         # the kept rows are already numbered; dropped rows are -1
         return in_place if in_place[1] else None
+    if selection is None and len(group_cols) == 1:
+        late = late_text_key_codes(_raw_column(input_arrays, group_cols[0]))
+        if late is not None:
+            return late if late[1] else None
     combined = _hashed_key_tuple_codes([input_arrays[k] for k in group_cols], n)
     if combined is None:
         code_list, n_list = [], []
@@ -520,6 +526,11 @@ def _group_first_rows(
     return _first_rows_of_ordered_codes(gid, valid, all_valid, n_groups), False
 
 
+def _raw_column(input_arrays: ArrayDict, name: str) -> object:
+    """A column as stored: a ``LateColumn`` stays ungathered."""
+    return dict.get(input_arrays, name) if isinstance(input_arrays, dict) else None
+
+
 def _coded_grouped_arrays(
     input_arrays: ArrayDict,
     group_cols: list[str],
@@ -541,7 +552,9 @@ def _coded_grouped_arrays(
         return None
     if "quantile" in funcs and quantiles is None:
         return None
-    if selection is None:
+    if selection is None and not any(
+        isinstance(_raw_column(input_arrays, k), LateColumn) for k in group_cols
+    ):
         fast = _sorted_key_aggs(input_arrays, group_cols, agg_specs)
         if fast is not None:
             return fast

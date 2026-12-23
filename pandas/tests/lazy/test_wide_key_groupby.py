@@ -671,6 +671,18 @@ class TestFactorizeRanks:
             merge_ranks_of_run(rows, bounds, ranks, run)
         tm.assert_numpy_array_equal(ranks, np.argsort(np.argsort(rows)))
 
+    def test_unordered_parallel_factorize_is_dense(self, monkeypatch):
+        monkeypatch.setattr(physical_groupby_keys, "thread_count", lambda: 3)
+        rng = np.random.default_rng(6)
+        keys = rng.integers(0, 10**12, 3_000) % 401 * 10**9
+        codes, n_keys = physical_groupby_keys._parallel_factorize(keys, ordered=False)
+        expected, uniques = pd.factorize(keys)
+        assert n_keys == len(uniques)
+        assert sorted(np.unique(codes)) == list(range(n_keys))
+        # one code a key: the same partition of the rows
+        pairs = set(zip(codes.tolist(), expected.tolist(), strict=True))
+        assert len(pairs) == n_keys
+
     def test_parallel_factorize_keeps_first_rows_and_sizes(self, monkeypatch):
         monkeypatch.setattr(physical_groupby_keys, "thread_count", lambda: 3)
         rng = np.random.default_rng(5)

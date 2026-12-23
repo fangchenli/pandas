@@ -27,6 +27,7 @@ from pandas.lazy.naming import (
 from pandas.lazy.physical import groupby_gates as gates
 from pandas.lazy.physical.late import (
     BlankedText,
+    LateColumn,
 )
 from pandas.lazy.threads import (
     on_engine_thread,
@@ -216,7 +217,13 @@ def _combined_key_hash(
                 hash_string_col_rows(off, data, at, acc, acc2, first, lo, hi)
             first = False
 
-    if parallel and n >= gates.PARALLEL_GROUPBY_MIN_ROWS:
+    # text costs by its bytes: 200K search phrases hash in 6 ms on one core
+    min_rows = (
+        gates.PARALLEL_FACTORIZE_MIN_ROWS
+        if strings
+        else gates.PARALLEL_GROUPBY_MIN_ROWS
+    )
+    if parallel and n >= min_rows:
         nt = min(gates.PARALLEL_GROUPBY_BUCKETS, thread_count())
         step = (n + nt - 1) // nt
         spans = [(i * step, min(n, (i + 1) * step)) for i in range(nt) if i * step < n]
@@ -400,11 +407,15 @@ def _string_hash_grouped_table(
 
 def _dense_value_codes(v: np.ndarray) -> tuple[np.ndarray, int]:
     """(int64 codes, -1 for missing; code space) for a NumPy column: offset
-    codes for a small-range int column, else ``pd.factorize``."""
+    codes for a small-range int column, the parallel factorize for a wide
+    one, else ``pd.factorize``."""
     if v.dtype.kind in "iu" and len(v) and v.dtype != np.dtype("uint64"):
         vmin, vmax = int(v.min()), int(v.max())
         if vmax - vmin + 1 <= max(4 * len(v), 1 << 16):
             return v.astype(np.int64) - vmin, vmax - vmin + 1
+        wide = np.ascontiguousarray(v, dtype=np.int64)
+        if _parallel_factorize_fits(wide):
+            return _parallel_factorize(wide, ordered=False)
     import pandas as pd
 
     codes, uniques = pd.factorize(v, sort=False)  # NaN/None/NaT -> -1
@@ -623,7 +634,9 @@ def _parallel_factorize_fits(keys: np.ndarray) -> bool:
     )
 
 
-def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
+def _parallel_factorize(
+    keys: np.ndarray, ordered: bool = True
+) -> tuple[np.ndarray, int]:
     """First-appearance codes of contiguous int64 ``keys`` and the number
     of distinct keys, with each thread hashing the keys of its own part
     (``pd.factorize`` on one core: 14 of TPC-H q3's 100 ms at SF-10, for
@@ -631,7 +644,9 @@ def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
 
     Each part ranks its keys in its own order of first appearance and
     reports the rows where they first appear; a key's code is the number
-    of first appearances before its own."""
+    of first appearances before its own. Without ``ordered`` the codes are
+    dense but in no particular order (the parts one after another), which
+    skips ranking the parts' first rows."""
     from pandas._libs.lazy_groupby import (
         factorize_part_i8,
         merge_ranks_of_run,
@@ -649,9 +664,14 @@ def _parallel_factorize(keys: np.ndarray) -> tuple[np.ndarray, int]:
     bounds = np.zeros(nt + 1, dtype=np.int64)
     np.cumsum([len(f) for f in firsts], out=bounds[1:])
     merged = np.concatenate(firsts).astype(np.int64, copy=False)
-    ranks = np.empty(len(merged), dtype=np.int64)
-    # each thread ranks its own part's first rows against the other parts'
-    list(pool.map(lambda p: merge_ranks_of_run(merged, bounds, ranks, p), range(nt)))
+    if ordered:
+        ranks = np.empty(len(merged), dtype=np.int64)
+        # each thread ranks its own part's first rows against the other parts'
+        list(
+            pool.map(lambda p: merge_ranks_of_run(merged, bounds, ranks, p), range(nt))
+        )
+    else:
+        ranks = np.arange(len(merged), dtype=np.int64)
     # each thread turns its share of the rows' ranks into codes
     cuts = np.linspace(0, n, nt + 1).astype(np.int64)
     list(
@@ -737,6 +757,49 @@ def _hashed_string_key_codes(
     if ordered:
         return _first_appearance_remap(codes, len(reps))
     return codes, len(reps)
+
+
+# Rows of a late text key sampled to judge its length
+_LATE_KEY_SAMPLE = 1024
+
+
+def late_text_key_codes(
+    column: object, ordered: bool = True
+) -> tuple[np.ndarray, int, np.ndarray] | None:
+    """``_hashed_string_key_codes`` of a text key not gathered yet (a
+    ``LateColumn``: the rows a filter kept), hashed where its strings lie
+    (q14: 200K search phrases, 11.7 MB, never copied). Returns (codes,
+    number of groups, each group's first position); None when the key is
+    not plain long text without nulls, or threads are not free."""
+    if type(column) is not LateColumn:
+        return None
+    source, rows = column.source, column.rows
+    n = len(rows)
+    if (
+        n < gates.PARALLEL_FACTORIZE_MIN_ROWS
+        or source.null_count
+        or thread_count() <= 1
+        or on_engine_thread()
+    ):
+        return None
+    if isinstance(source, pa.ChunkedArray):
+        source = in_one_piece(source)
+    buffers = _hash_str_buffers(source)
+    if buffers is None:
+        return None
+    offsets = buffers[0]
+    sample = rows[:: max(n // _LATE_KEY_SAMPLE, 1)]
+    sampled_bytes = int((offsets[sample + 1] - offsets[sample]).sum())
+    if sampled_bytes < _HASHED_STRING_KEY_MIN_BYTES * len(sample):
+        return None  # short keys: Arrow's dictionary encode of the gathered rows
+    at = rows.astype(np.int64, copy=False)
+    codes, reps = _factorize_from_classified([], [("key", buffers)], n, rows=at)
+    n_groups = len(reps)
+    if not ordered:
+        return codes, n_groups, reps
+    codes, n_groups = _first_appearance_remap(codes, n_groups)
+    first = _first_rows_of_ordered_codes(codes, codes >= 0, True, n_groups)
+    return codes, n_groups, first
 
 
 # Arrow's dictionary encode is one thread (~16 ns a short string). A text
