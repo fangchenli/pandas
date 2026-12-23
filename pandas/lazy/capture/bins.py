@@ -16,6 +16,7 @@ from dataclasses import (
     dataclass,
     replace,
 )
+import functools
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -36,6 +37,7 @@ from pandas import (
 from pandas.lazy.capture import kinds
 from pandas.lazy.capture.base import (
     call_eager,
+    planned_method,
     wrap,
 )
 from pandas.lazy.capture.rows import (
@@ -70,8 +72,7 @@ if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
 
 # aggregate -> the one that keeps the value of a cell, and that gives a bin
-# without cells what eager gives one without rows. ``first`` and ``last`` are
-# not here: eager takes the rows of a bin in the order of time.
+# without cells what eager gives one without rows
 _OF_CELLS = {
     "sum": "sum",
     "count": "sum",
@@ -82,54 +83,76 @@ _OF_CELLS = {
     "median": "mean",
     "std": "mean",
     "var": "mean",
+    "first": "first",
+    "last": "last",
 }
+# these depend on the order of the rows in a bin
+_ORDERED = {"first", "last"}
+_OHLC = {"open": "first", "high": "max", "low": "min", "close": "last"}
+# rows put at the labels of the bins, which eager does at little cost
+_PLACED = {"asfreq", "bfill", "ffill", "nearest"}
 
 
 # where the bins are, if eager's rule for a day does not say it
 _DEFAULTS = {"closed": "left", "label": "left", "origin": "start_day", "offset": None}
 
 
-@dataclass(frozen=True)
 class TimeBins:
-    """The bin of each row, as its label, and how eager groups the cells."""
+    """The bins of ``time``, a column of the rows, found when they are needed."""
 
-    key: Expr
-    rule: Any
-    # the labels of all bins, also of those without rows, unless eager finds the
-    # same ones from the cells
-    labels: DatetimeIndex | None = None
-    # whether the bins would be the same for only some of the rows
-    fixed: bool = True
+    def __init__(
+        self,
+        session: Capture,
+        rows: Rows,
+        time: Expr,
+        name: Hashable,
+        grouper: TimeGrouper,
+    ) -> None:
+        self._session, self._rows, self._name = session, rows, name
+        self.time, self._grouper = time, grouper
+        dtype = dtype_of(rows, time)
+        stored = dtype.to_pandas_dtype()
+        zoned = isinstance(stored, DatetimeTZDtype)
+        if not zoned and not dtype.is_datetime():
+            raise Unsupported("bins of a column that is not times")
+        usual = all(getattr(grouper, key) == value for key, value in _DEFAULTS.items())
+        self._floors = usual and not zoned and _divides_a_day(grouper.freq)
+        if self._floors:
+            return
+        if not zoned and not isinstance(stored, np.dtype):
+            raise Unsupported("bins of Arrow times")
+        if grouper.origin in ("end", "end_day") and not isinstance(grouper.freq, Tick):
+            raise Unsupported("bins from the end, which eager ignores for some")
+
+    @functools.cached_property
+    def _found(self) -> tuple[Expr, DatetimeIndex]:
+        return _by_edges(self._session, self._rows, self.time, self._grouper)
+
+    @property
+    def key(self) -> Expr:
+        """The bin of each row, as its label."""
+        if self._floors:
+            return self.time.dt.floor(self._grouper.freq.freqstr)
+        return self._found[0]
+
+    @property
+    def fixed(self) -> bool:
+        """Whether the bins would be the same for only some of the rows."""
+        freq = self._grouper.freq
+        if self._floors or freq.n != 1 or isinstance(freq, (Tick, Day)):
+            return self._floors
+        usual = TimeGrouper(freq=freq)
+        return all(
+            getattr(self._grouper, key) == getattr(usual, key) for key in _DEFAULTS
+        )
 
     def group(self, cells: DataFrame) -> Any:
-        if self.labels is None:
-            return cells.resample(self.rule)
-        ends = cells.index.searchsorted(self.labels, side="right")
-        return cells.groupby(BinGrouper(ends, self.labels))
-
-
-def bins_of(
-    session: Capture, rows: Rows, time: Expr, name: Hashable, grouper: TimeGrouper
-) -> TimeBins:
-    """The bins of ``time``, a column of the rows."""
-    dtype = dtype_of(rows, time)
-    zoned = isinstance(dtype.to_pandas_dtype(), DatetimeTZDtype)
-    if not zoned and not dtype.is_datetime():
-        raise Unsupported("bins of a column that is not times")
-    usual = all(getattr(grouper, key) == value for key, value in _DEFAULTS.items())
-    if usual and not zoned and _divides_a_day(grouper.freq):
-        return TimeBins(time.dt.floor(grouper.freq.freqstr), grouper.freq)
-    if not zoned and not isinstance(dtype.to_pandas_dtype(), np.dtype):
-        raise Unsupported("bins of Arrow times")
-    if grouper.origin in ("end", "end_day") and not isinstance(grouper.freq, Tick):
-        raise Unsupported("bins from the end, which eager ignores for some")
-    key, labels = _by_edges(session, rows, time, grouper)
-    anchored = grouper.freq.n == 1 and not isinstance(grouper.freq, (Tick, Day))
-    standard = TimeGrouper(freq=grouper.freq)
-    fixed = anchored and all(
-        getattr(grouper, key) == getattr(standard, key) for key in _DEFAULTS
-    )
-    return TimeBins(key, grouper.freq, labels.rename(name), fixed)
+        """How eager groups the cells, also into bins without any."""
+        if self._floors:
+            return cells.resample(self._grouper.freq)
+        labels = self._found[1].rename(self._name)
+        ends = cells.index.searchsorted(labels, side="right")
+        return cells.groupby(BinGrouper(ends, labels))
 
 
 def _divides_a_day(offset: Any) -> bool:
@@ -186,8 +209,7 @@ def _labels_of_bins(
     binner, counts, labels = grouper._get_time_bins(ends)
     edges = grouper._adjust_bin_edges(binner, ends.asi8)[1]
     labels = labels[: len(counts)]
-    side: Any = "right" if grouper.closed == "left" else "left"
-    at = search(Index(edges), times.asi8, side) - 1
+    at = _places(times, Index(edges), grouper.closed == "left")
     missing = times.isna()
     at[missing] = 0
     if at.min() < 0 or at.max() >= len(labels):
@@ -198,6 +220,16 @@ def _labels_of_bins(
     if times.tz is not None:
         of_rows = of_rows.tz_localize("UTC").tz_convert(times.tz)
     return labels, of_rows
+
+
+def _places(times: DatetimeIndex, edges: Index, closed_left: bool) -> np.ndarray:
+    """The number of the bin between ``edges`` that has each time."""
+    values = times.asi8
+    if times.is_monotonic_increasing:  # which no missing time is
+        begins = values.searchsorted(edges, side="left" if closed_left else "right")
+        if begins[0] == 0 and begins[-1] == len(values):
+            return np.repeat(np.arange(len(edges) - 1), np.diff(begins))
+    return search(edges, values, "right" if closed_left else "left") - 1
 
 
 def check_grouper(grouper: Any) -> TimeGrouper:
@@ -216,16 +248,18 @@ class CaptureBins:
     # what eager groups, and how
     source: CaptureFrame | CaptureSeries
     group: Callable[[Any], Any]
-    # the same rows, the keys that are columns, the bin and its name
+    # the same rows, the keys that are columns, the bins and the name of the times
     frame: CaptureFrame
     by: tuple[Hashable, ...]
-    key: Expr
+    bins: TimeBins
     name: Hashable
     # how eager groups the cells, which have the bin as their index
     group_cells: Callable[[DataFrame], Any]
     selection: Any = None
     # whether it is a ``Resampler``
     resampled: bool = False
+    # whether eager takes the rows of a bin in the order of time
+    sorted: bool = True
 
     @property
     def _session(self) -> Capture:
@@ -251,16 +285,56 @@ class CaptureBins:
     def _is_key(self, name: Hashable) -> bool:
         return name in self.by or name == self.name
 
-    def _grouped(self) -> CaptureGroupBy:
+    def _grouped(self, key: Expr | None = None) -> CaptureGroupBy:
         rows, columns = self.frame._plan()
         keys = {name: columns[name] for name in self.by}
         if self.name in keys:
             raise Unsupported("a key named like the times")
-        keys[self.name] = self.key
+        keys[self.name] = self.bins.key if key is None else key
         return kinds.groupby(self.frame, {}, keys, None, as_index=True, sort=True)
 
-    def _fallback(self, name: str, why: str, args: Any, kwargs: Any) -> Any:
-        self._session._record("fallback", f"Bins.{name}", why)
+    def _is_sorted(self) -> bool:
+        """Whether the times are known, and in order."""
+        rows, _ = self.frame._plan()
+        if not rows.has_ready(self.bins.time):
+            return False
+        times = kinds.series(self._session, "time", rows, self.bins.time)
+        return times.to_pandas().is_monotonic_increasing
+
+    def _are_slices(self) -> bool:
+        """Whether each bin is a slice of rows that are there already.
+
+        Eager then reads only the values, and is faster than a plan.
+        """
+        rows, columns = self.frame._plan()
+        ready = all(rows.has_ready(columns[name]) for name in self._values())
+        return ready and self.sorted and not self.by and self._is_sorted()
+
+    def _by_time(self) -> CaptureGroupBy:
+        """``_grouped`` with the rows in the order of time; ties keep theirs."""
+        if self._is_sorted():
+            return self._grouped()
+        rows, columns = self.frame._plan()
+        beside: dict[Hashable, Expr] = {
+            "__time": self.bins.time,
+            "__bin": self.bins.key,
+        }
+        if beside.keys() & columns.keys():
+            raise Unsupported("a column name that capture uses")
+        frame = kinds.frame(self._session, rows, {**columns, **beside})
+        ordered = planned_method(kinds.frame, "sort_values")(
+            frame, "__time", kind="stable"
+        )
+        rows, columns = ordered._plan()
+        del columns["__time"]
+        key = columns.pop("__bin")
+        frame = kinds.frame(self._session, rows, columns)
+        return replace(self, frame=frame)._grouped(key)
+
+    def _fallback(
+        self, name: str, why: str, args: Any, kwargs: Any, kind: str = "fallback"
+    ) -> Any:
+        self._session._record(kind, f"Bins.{name}", why)
         with self._session._lines:
             grouped = self.group(self.source.to_pandas())
             if self.selection is not None and self.source is self.frame:
@@ -280,9 +354,9 @@ class CaptureBins:
         if any(self._is_key(name) for name, _ in outputs.values()):
             raise Unsupported("an aggregate of a key")
         names = [f"__cell{i}" for i in range(len(outputs))]
-        plan = self._grouped()._aggregate(
-            dict(zip(names, outputs.values(), strict=True))
-        )
+        in_order = _ORDERED.isdisjoint(funcs) or not self.sorted
+        grouped = self._grouped() if in_order else self._by_time()
+        plan = grouped._aggregate(dict(zip(names, outputs.values(), strict=True)))
         out = self._laid_out(plan, dict(zip(names, funcs, strict=True)))
         return out.set_axis(list(outputs), axis=1)
 
@@ -302,6 +376,9 @@ class CaptureBins:
         self, name: str, args: Any, kwargs: Any, plan: Callable[[], DataFrame]
     ) -> Any:
         with self._session._lines:
+            if self._are_slices():
+                why = "slices of rows that were ready"
+                return self._fallback(name, why, args, kwargs, "direct")
             try:
                 out: Any = plan()
             except REFUSALS as err:
@@ -370,9 +447,25 @@ class CaptureBins:
 
         return self._try("size", (), {}, plan)
 
+    def ohlc(self, *args: Any, **kwargs: Any) -> Any:
+        def plan() -> Any:
+            if args or kwargs or not self._one_column():
+                raise Unsupported("arguments, or ohlc of several columns")
+            return self._cells({n: (self.selection, f) for n, f in _OHLC.items()})
+
+        return self._try("ohlc", args, kwargs, plan)
+
+    def _placed(self, name: str, args: Any, kwargs: Any) -> Any:
+        if self.by or not self.resampled:
+            return self._fallback(name, "not captured", args, kwargs)
+        kind = self.source._ready()
+        return self._fallback(name, "the rows laid out", args, kwargs, kind)
+
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
+        if name in _PLACED:
+            return lambda *args, **kwargs: self._placed(name, args, kwargs)
         if name in _OF_CELLS:
             return lambda *args, **kwargs: self._reduce(name, args, kwargs)
         if self.selection is None and name in self.frame.columns:
@@ -401,7 +494,7 @@ def resample(
     on, given = _options(options)
     rows, columns = frame._plan()
     name, time = times_of(rows, columns, on)
-    bins = bins_of(frame._session, rows, time, name, TimeGrouper(freq=rule, **given))
+    bins = TimeBins(frame._session, rows, time, name, TimeGrouper(freq=rule, **given))
     if on is not None:
         given["on"] = on
     return CaptureBins(
@@ -409,7 +502,7 @@ def resample(
         lambda eager: eager.resample(rule, **given),
         frame,
         (),
-        bins.key,
+        bins,
         name,
         bins.group,
         resampled=True,
@@ -421,15 +514,16 @@ def grouped_by_time(frame: CaptureFrame, grouper: Any, by: Any) -> CaptureBins:
     check_grouper(grouper)
     rows, columns = frame._plan()
     name, time = times_of(rows, columns, grouper.key)
-    bins = bins_of(frame._session, rows, time, name, grouper)
+    bins = TimeBins(frame._session, rows, time, name, grouper)
     return CaptureBins(
         frame,
         lambda eager: eager.groupby(by),
         frame,
         (),
-        bins.key,
+        bins,
         name,
         bins.group,
+        sorted=not isinstance(by, list),
     )
 
 
@@ -452,7 +546,7 @@ def resample_groups(
         raise Unsupported("a column selected before resampling")
     rows, columns = frame._plan()
     name, time = times_of(rows, columns, on)
-    bins = bins_of(frame._session, rows, time, name, TimeGrouper(freq=rule, **given))
+    bins = TimeBins(frame._session, rows, time, name, TimeGrouper(freq=rule, **given))
     if not bins.fixed:
         raise Unsupported("bins that begin elsewhere in each group")
     if on is not None:
@@ -463,7 +557,7 @@ def resample_groups(
         lambda eager: eager.groupby(keys).resample(rule, **given),
         frame,
         by,
-        bins.key,
+        bins,
         name,
         lambda cells: cells.groupby(keys).resample(rule),
     )

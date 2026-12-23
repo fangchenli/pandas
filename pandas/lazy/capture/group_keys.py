@@ -106,7 +106,7 @@ class Keys:
             name, time = bins.times_of(rows, columns, item.key)
             if item.key is not None:
                 self.of_columns.add(name)
-            return name, bins.bins_of(session, rows, time, name, times).key
+            return name, bins.TimeBins(session, rows, time, name, times).key
         if not isinstance(item, Hashable) or item is None:
             raise Unsupported("a key that is not a label")
         if item in columns:
