@@ -202,15 +202,6 @@ def stored_names(labels: Iterable[Hashable]) -> dict[Hashable, str]:
     return names
 
 
-def _any_or_all(expr: Expr, value: object) -> object:
-    """``value`` of ``expr``; the engine has none for ``any`` and ``all`` if there
-    was nothing to test."""
-    node = expr._ir
-    if isinstance(node, Call) and node.function in ("any", "all") and isna(value):
-        return np.bool_(node.function == "all")
-    return value
-
-
 class Rows:
     """One set of rows (see the module docstring)."""
 
@@ -781,10 +772,7 @@ class Rows:
             out = run(plan.agg(*outputs))
             if "count" in out.columns:
                 self._count = int(out.pop("count").iloc[0])
-            new = [
-                _any_or_all(part, out[name].iloc[0])
-                for name, part in zip(out.columns, missing.values(), strict=True)
-            ]
+            new = [out[name].iloc[0] for name in out.columns]
             known = {**known, **dict(zip(missing, new, strict=True))}
             self._computed.update(
                 (key, value) for key, value in known.items() if type(key) is tuple
