@@ -73,6 +73,53 @@ streamed SF-10 scan. It is now a module function. The morsel scheduler's
 All 22 answers match DuckDB's. What is left above 2 GB is joins: their
 build and probe sides are still whole (phase 2).
 
+## Phase 2 (first part): the largest table streams through a join chain
+
+**Which table** (`physical/join_stream.py`). A join chain whose output
+order is not needed (`order_free`) and whose largest base is a Parquet
+scan decoding to more than a quarter of the budget reads that base in
+batches (`stream_slot`; the choice is made once per node and kept on the
+budget). Every other base is built once into its lookup and kept
+(`KeptTables`, reached through `engine_entry.kept_tables`); each batch runs
+the chain with that base forced as the root and the kept lookups as its
+children. The inner-join result is the union of the per-batch results.
+Text columns the chain codes are coded with one dictionary for all
+batches (`_shared_codes`), and columns of the streamed base are not coded.
+
+**Where the batches go.** If a group-by follows, it takes the chain's
+result batch by batch (`StreamedBatches` from `NodeSink.finalize`, the
+same input a streamed scan gives). Otherwise the parts are joined.
+
+**Order seen only through a sort.** A chain was kept in order when a
+sort above it could have equal keys, since the order of tied rows is
+then the join's. Now such a chain runs order-free, and the sort or top-k
+checks its output for two adjacent equal keys (`check_ties`). If it finds
+any it raises `TiesSeen`, and `execute_as_pipelines` runs the query again
+with every chain keeping its order. Top-k checks row k+1 too. TPC-H never
+reruns.
+
+**Group-bys with many groups.** The streamed group-by's 64 parts now live
+in memory as arrays, partitioned by the key hash with `groupsort_indexer`.
+Past the budget each part is first aggregated into a partial table
+(`_compact`, in parallel); only when that saves too little do the parts go
+to disk. When nothing above sees the group order (`order_free`, set by the
+decision layer: a sort on unique keys, another aggregate, a constant
+group key), no first-row column is kept. The key hash moved to Cython
+(`splitmix_i8`, `splitmix_inplace`).
+
+TPC-H SF-10 at `memory_budget="2GB"`, all 22 answers match DuckDB's:
+
+| | phase 1 | phase 2 so far |
+| --- | --- | --- |
+| sum of the 22 peaks | 62.1 GB | 35.7 GB |
+| total time | 46.6 s | 42.2 s |
+| q9 / q10 / q17 peak | 4.9 / 4.4 / 5.5 GB | 2.4 / 1.9 / 1.9 GB |
+| q21 time / peak | 5.1 s / 4.6 GB | 6.2 s / 2.6 GB |
+
+Still above 2.5 GB: q4 (a semi-join, 3.3 GB), q18 (2.7) and q21 (2.6).
+Their build sides are whole; spilling joins are next. At the default
+budget the times are even with before.
+
 ## Tests
 
 `pandas/tests/lazy/test_memory_budget.py` runs group-bys of a Parquet file
@@ -81,3 +128,9 @@ the index kept, a filter on the result, top-k, global aggregates, no rows,
 Arrow storage) against the same query over the frame in memory, and
 checks that spilling happened where it must and that the spill files are
 gone after.
+
+`pandas/tests/lazy/test_join_stream.py` runs a star schema from Parquet at
+a 4 MB budget: chains that stream into group-bys, computed columns, text
+of the streamed table, filters that pass nothing, chains whose order is
+seen; the tie check with and without ties (and at a top-k cut); constant
+group keys; and part compaction in the group-by.

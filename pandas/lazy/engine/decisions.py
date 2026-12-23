@@ -32,6 +32,7 @@ from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
+    Literal,
 )
 from pandas.lazy.naming import (
     extract_output_name,
@@ -102,6 +103,32 @@ def _keys_through_op(
     if isinstance(op, (PhysicalFilter, PhysicalMaterialize)):
         return keys
     return None
+
+
+def _constant_columns(operators: list[PhysicalPlan]) -> frozenset[str]:
+    """Columns the last projection among ``operators`` sets to one value
+    (a literal, or a column an earlier projection set to one)."""
+    constant: frozenset[str] = frozenset()
+    projections: list[tuple[Expr, ...]] = []
+    for op in operators:
+        if isinstance(op, PhysicalProject):
+            projections.append(op.exprs)
+        elif isinstance(op, PhysicalFusedPipeline):
+            projections.extend(
+                fop.projection for fop in op.operations if fop.op_type == "project"
+            )
+    for exprs in projections:
+        made = set()
+        for e in exprs:
+            ir = e._ir
+            if isinstance(ir, Alias):
+                ir = ir.arg
+            if isinstance(ir, Literal) or (
+                isinstance(ir, FieldRef) and ir.name in constant
+            ):
+                made.add(extract_output_name(e))
+        constant = frozenset(made)
+    return constant
 
 
 def _sort_cannot_tie(
@@ -212,9 +239,16 @@ def _plan_groupby_backend(node: PhysicalHashAggregate, input_schema: Schema) -> 
 class DecisionLayer:
     """Annotate a PipelineGraph with planned execution decisions."""
 
-    def annotate(self, graph: PipelineGraph, order_relaxed: bool = False) -> None:
+    def annotate(
+        self,
+        graph: PipelineGraph,
+        order_relaxed: bool = False,
+        check_ties: bool = False,
+    ) -> None:
         self._annotate_pipelines(graph)
-        self._plan_acero_joins(graph, order_relaxed=order_relaxed)
+        self._plan_acero_joins(
+            graph, order_relaxed=order_relaxed, check_ties=check_ties
+        )
 
     def _annotate_pipelines(self, graph: PipelineGraph) -> None:
         for pipeline in graph.pipelines:
@@ -266,7 +300,10 @@ class DecisionLayer:
                 decisions.sink_decision = f"{kind}[{'/'.join(backends)}]"
 
     def _plan_acero_joins(
-        self, graph: PipelineGraph, order_relaxed: bool = False
+        self,
+        graph: PipelineGraph,
+        order_relaxed: bool = False,
+        check_ties: bool = False,
     ) -> None:
         """Route order-free joins to acero's parallel hash join.
 
@@ -287,6 +324,12 @@ class DecisionLayer:
         row-order contract for the final result. Intermediate
         order-dependent operators (shift/cum_*) still block routing —
         relaxed mode relaxes the output order, not computed values.
+
+        With ``check_ties``, a join chain whose order only a sort or top-k
+        further down could see, through ties of its keys, runs order-free
+        too: the sort then checks that no two rows it orders tie
+        (``check_ties`` on the node) and raises ``TiesSeen`` when two do,
+        for the query to run again without (``execute_as_pipelines``).
         """
         # Pipeline whose source is a given sink (downstream walk), and
         # feeder schemas per sink slot.
@@ -307,6 +350,15 @@ class DecisionLayer:
             # Unobservable without relaxing → an order-free downstream
             # consumer (always safe). Only-when-relaxed → the terminal
             # output, gated on collect(order="relaxed").
+            if isinstance(sink.node, PhysicalHashAggregate) and sink.node.group_by:
+                keys = frozenset(extract_output_name(e) for e in sink.node.group_by)
+                sink.node.order_free = output_order_unobservable(
+                    consumer_pipeline, sink, False, keys
+                ) or (
+                    order_relaxed
+                    and output_order_unobservable(consumer_pipeline, sink, True, keys)
+                )
+                continue
             if isinstance(sink.node, PhysicalJoinChain):
                 strict = output_order_unobservable(consumer_pipeline, sink, False)
                 if strict or (
@@ -318,6 +370,18 @@ class DecisionLayer:
                         p.decisions.sink_decision = (
                             p.decisions.sink_decision or "join-chain"
                         ) + " -> order-free composition"
+                    continue
+                sorts: list[PhysicalSort | PhysicalTopK] = []
+                if check_ties and output_order_unobservable(
+                    consumer_pipeline, sink, False, ties=sorts
+                ):
+                    for sort in sorts:
+                        sort.check_ties = True
+                    sink.node.order_free = True
+                    if p.decisions is not None:
+                        p.decisions.sink_decision = (
+                            p.decisions.sink_decision or "join-chain"
+                        ) + " -> order-free composition (ties checked)"
                 else:
                     # the order is seen: the chain may still run in the
                     # join engine's order and put its rows back
@@ -367,17 +431,20 @@ def _aggregate_hides_order(
     sink: NodeSink,
     node: PhysicalHashAggregate,
     relaxed: bool,
+    ties: list[PhysicalSort | PhysicalTopK] | None = None,
+    constant: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether nothing sees the order of the rows ``node`` (``sink``'s
     aggregate) groups. Its values do not depend on it (unless one is
     first/last), but group order is first appearance, so that has to be
-    unobservable downstream too."""
+    unobservable downstream too. ``constant``: columns of its input that
+    hold one value."""
     if not all(_expr_is_order_transparent(e._ir) for e in node.agg_exprs):
         return False
-    if not node.group_by:
-        return True  # one row
     keys = frozenset(extract_output_name(e) for e in node.group_by)
-    return output_order_unobservable(consumer_pipeline, sink, relaxed, keys)
+    if keys <= constant:
+        return True  # one row
+    return output_order_unobservable(consumer_pipeline, sink, relaxed, keys, ties)
 
 
 def output_order_unobservable(
@@ -385,6 +452,7 @@ def output_order_unobservable(
     sink: NodeSink,
     relaxed: bool,
     keys: frozenset[str] | None = None,
+    ties: list[PhysicalSort | PhysicalTopK] | None = None,
 ) -> bool:
     """Walk downstream: is this sink's output row order observable?
 
@@ -399,7 +467,9 @@ def output_order_unobservable(
     ``consumer_pipeline`` maps a sink (by ``id``) to the pipeline that
     reads it. ``keys`` are columns known to identify each row of this sink's
     output (None when unknown): a stable sort hides its input's
-    order only when its keys cover them.
+    order only when its keys cover them. With ``ties`` (a list), a sort
+    whose keys may tie also hides it, provided it checks that none do:
+    such sorts are appended to ``ties``.
     """
     p = consumer_pipeline.get(id(sink))
     if p is None:
@@ -420,11 +490,23 @@ def output_order_unobservable(
             # the output is in first-appearance order and every
             # column together identifies a row.
             names = frozenset(node.output_schema.names)
-            return output_order_unobservable(consumer_pipeline, nxt, relaxed, names)
+            return output_order_unobservable(
+                consumer_pipeline, nxt, relaxed, names, ties
+            )
         if isinstance(node, PhysicalHashAggregate):
-            return _aggregate_hides_order(consumer_pipeline, nxt, node, relaxed)
+            return _aggregate_hides_order(
+                consumer_pipeline,
+                nxt,
+                node,
+                relaxed,
+                ties,
+                _constant_columns(p.operators),
+            )
         if isinstance(node, _ORDER_FREE_SINKS):
             if _sort_cannot_tie(node, keys):
+                return True
+            if ties is not None:
+                ties.append(node)
                 return True
             # Tied rows keep their input order. Relaxed mode gives
             # that up as well when the sort feeds the result
@@ -438,7 +520,7 @@ def output_order_unobservable(
                 and all(_op_is_order_transparent(op) for op in after.operators)
             )
         if isinstance(nxt.node, (PhysicalHashJoin, PhysicalConcat, PhysicalJoinChain)):
-            return output_order_unobservable(consumer_pipeline, nxt, relaxed)
+            return output_order_unobservable(consumer_pipeline, nxt, relaxed, ties=ties)
         return False  # some other order-observing breaker
     # nxt is the terminal collect output. Under the eager
     # row-order contract this order is observable; collect(
@@ -466,8 +548,8 @@ def _acero_keys_safe(schema: Schema, names: list[str]) -> bool:
 
 
 def annotate_decisions(
-    graph: PipelineGraph, order_relaxed: bool = False
+    graph: PipelineGraph, order_relaxed: bool = False, check_ties: bool = False
 ) -> PipelineGraph:
     """Run the decision layer over a compiled graph (idempotent)."""
-    DecisionLayer().annotate(graph, order_relaxed=order_relaxed)
+    DecisionLayer().annotate(graph, order_relaxed=order_relaxed, check_ties=check_ties)
     return graph

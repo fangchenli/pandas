@@ -36,6 +36,12 @@ if TYPE_CHECKING:
     from pandas.lazy.types import Schema
 
 
+class TiesSeen(Exception):
+    """A sort that checks for ties (``check_ties``) found two rows with
+    equal keys: the order of its input decides theirs, and it was not
+    kept. The query runs again keeping it (engine/pipeline.py)."""
+
+
 def empty_schema_arrays(schema: Schema) -> ArrayDict:
     """Zero-row arrays, each in its column's schema storage."""
     arrays: ArrayDict = {}
@@ -547,6 +553,46 @@ def take_finished(node: PhysicalPlan, arrays: ArrayDict) -> ArrayDict | None:
     if not same_levels(arrays.levels, node.projection_levels()):
         raise RuntimeError("a finished projection reached the wrong operator")
     return dict(arrays)
+
+
+def concat_batches(parts: list[ArrayDict], schema: Schema | None) -> ArrayDict:
+    """Batches of one stream as one, skipping empty ones (``schema``'s
+    empty columns when all are)."""
+    parts = [p for p in parts if p and len(next(iter(dict.values(p))))]
+    if not parts:
+        return empty_schema_arrays(schema) if schema is not None else {}
+    if len(parts) == 1:
+        return parts[0]
+    return {
+        name: concat_parts([p[name] for p in parts], "stream")
+        for name in parts[0]
+        if all(name in p for p in parts)
+    }
+
+
+@dataclass
+class StreamedBatches(PhysicalPlan):
+    """Adapter: the batches of a file-scan pipeline, read as they are
+    asked for (once). Stands in for the input of a group-by or a join
+    chain (physical/groupby_stream.py, physical/join_stream.py)."""
+
+    supports_streaming: ClassVar[bool] = True
+
+    batches: Iterator[ArrayDict]
+    schema: Schema | None = None
+
+    def execute(self, context: ExecutionContext) -> ArrayDict:
+        return concat_batches(list(self.batches), self.schema)
+
+    def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        yield from self.batches
+
+    def children(self) -> list[PhysicalPlan]:
+        return []
+
+    @property
+    def output_schema(self) -> Schema:
+        return self.schema  # type: ignore[return-value]
 
 
 @dataclass

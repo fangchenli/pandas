@@ -3,7 +3,7 @@ The engine's entry points, for the layers below it.
 
 The layers are, bottom up: kernels (``backends``), physical operators
 (``physical``), the pipeline engine (``engine``), then the planner and the
-user-facing frame. Imports go downwards only. Three operations go the other
+user-facing frame. Imports go downwards only. Four operations go the other
 way at run time, because a lower layer has work that only the engine can
 schedule:
 
@@ -12,7 +12,9 @@ schedule:
 - ``run_chain``: a join chain runs as morsel pipelines
   (``PhysicalJoinChain``);
 - ``hash_build``: a large join build side is hashed across the engine's
-  threads (``backends.numpy.join``).
+  threads (``backends.numpy.join``);
+- ``kept_tables``: the lookups a join chain keeps from batch to batch of
+  a table that streams through it (``physical.join_stream``).
 
 The engine assigns them when it is imported, which ``import pandas.lazy``
 does (the frame imports the engine), so they are set before any query runs.
@@ -33,3 +35,5 @@ execute_plan: Any = _not_loaded
 run_chain: Any = _not_loaded
 # engine.morsel.jointree.hash_build(keys)
 hash_build: Any = _not_loaded
+# engine.morsel.jointree.KeptTables()
+kept_tables: Any = _not_loaded

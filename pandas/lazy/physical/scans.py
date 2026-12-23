@@ -429,6 +429,14 @@ class PhysicalParquetScan(PhysicalPlan):
         for path in [paths] if isinstance(paths, str) else paths:
             yield pq.ParquetFile(path), None
 
+    def decoded_size(self) -> int:
+        """About the bytes the scanned columns decode to (before the
+        predicate)."""
+        return sum(
+            self._fragment_size(fragment, self.columns)
+            for fragment in self.dataset().get_fragments()
+        )
+
     def _fragment_size(
         self, fragment: ds.ParquetFileFragment, columns: tuple[str, ...] | None
     ) -> int:

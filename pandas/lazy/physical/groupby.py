@@ -61,6 +61,7 @@ from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
     PrecomputedInput,
+    StreamedBatches,
     empty_schema_arrays,
 )
 from pandas.lazy.physical.groupby_coded import (
@@ -93,10 +94,7 @@ from pandas.lazy.physical.groupby_reduce import (
     _selected_counts,
     _source_key_unique,
 )
-from pandas.lazy.physical.groupby_stream import (
-    StreamedBatches,
-    execute_streamed,
-)
+from pandas.lazy.physical.groupby_stream import execute_streamed
 from pandas.lazy.physical.groupby_sorted import (
     _HAVING_OPS,
     _GroupsFiltered,
@@ -349,6 +347,10 @@ class PhysicalHashAggregate(PhysicalPlan):
     # the coded path returns only those, in that order, and need not number
     # the groups by first appearance. The top-k or limit still runs above.
     top_groups: TopGroups | None = None
+    # Nothing downstream sees the order of the groups (set by the decision
+    # layer, engine/decisions.py): a streamed group-by need not keep each
+    # group's first row to put them in first-appearance order.
+    order_free: bool = False
 
     def _relevant_columns(
         self, group_cols: list[str], agg_specs: list[AggSpec]

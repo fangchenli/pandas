@@ -1487,12 +1487,14 @@ def _as_i8(arr: np.ndarray) -> np.ndarray:
 
 
 def plan_chain(
-    steps: tuple[PhysicalHashJoin, ...], base_arrays: list[Any]
+    steps: tuple[PhysicalHashJoin, ...],
+    base_arrays: list[Any],
+    root: int | None = None,
 ) -> tuple[Any, ...] | None:
     """The join tree of a chain as ``(datas, col_map, links, root)``;
     None when a step cannot run here. ``links[i]`` joins base ``i + 1`` to
     an earlier base: ``(earlier base, its key columns, the new base's key
-    columns)``."""
+    columns)``. The root is the largest base unless ``root`` names one."""
 
     datas = [
         with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
@@ -1537,11 +1539,18 @@ def plan_chain(
             if col not in shared:
                 col_map[col] = i
         links.append((owners.pop(), left_keys, right_keys))
-    root = max(range(len(sizes)), key=sizes.__getitem__)
-    if sizes[root] < _MIN_ROWS:
-        return None
+    if root is None:
+        root = max(range(len(sizes)), key=sizes.__getitem__)
+        if sizes[root] < _MIN_ROWS:
+            return None
     return datas, col_map, links, root
 
+
+# A string key of the sums-only aggregate is coded when its table has at
+# most this many rows: coding a column costs about 120 ns a row of its
+# table, and the morsels cannot tell up front how many joined rows will
+# use the codes (TPC-H q10's seven customer columns: 1.3 s at SF-10).
+_PARTIAL_CODE_MAX_ROWS = 1 << 16
 
 # The reduced rows' rank column (not a name a frame's column can have).
 _ROW_RANK = "\0rank"
@@ -1955,7 +1964,11 @@ def _partial_sources(
             b = col_map[source]
             arr = datas[b][source]
             local = source
-            if source in coded and encode is not None:
+            if (
+                source in coded
+                and encode is not None
+                and len(arr) <= _PARTIAL_CODE_MAX_ROWS
+            ):
                 res = encode(arr)
                 if res is not None:
                     arr, dictionaries[source] = res
@@ -1971,19 +1984,32 @@ def _link_pipelines(
     datas: list[ArrayDict],
     links: list[tuple[int, list[np.ndarray], list[np.ndarray]]],
     root: int,
+    kept: KeptTables | None = None,
 ) -> TablePipeline:
     """One pipeline per base table, linked into the tree that probes
-    outward from ``root``; returns the root's pipeline."""
+    outward from ``root``; returns the root's pipeline. With ``kept``
+    holding the other tables' pipelines (built for an earlier batch of the
+    root), only the root's is new: it probes their lookups."""
+    neighbours: dict[int, list[Any]] = {b: [] for b in range(len(datas))}
+    for i, (owner, left_keys, right_keys) in enumerate(links, start=1):
+        neighbours[owner].append((i, left_keys, right_keys))
+        neighbours[i].append((owner, right_keys, left_keys))
+    if kept is not None and kept.pipelines is not None:
+        rows, tests = _source(base_arrays[root])
+        n = len(next(iter(dict.values(datas[root]))))
+        top = TablePipeline(root, datas[root], n, rows, tests)
+        for child, parent_keys, _ in neighbours[root]:
+            top.edges.append(
+                _Edge(kept.pipelines[child], [_as_i8(k) for k in parent_keys])
+            )
+        top.children_done = True
+        return top
+
     pipelines = []
     for b, (arrays, data) in enumerate(zip(base_arrays, datas, strict=True)):
         rows, tests = _source(arrays)
         n = len(next(iter(dict.values(data))))
         pipelines.append(TablePipeline(b, data, n, rows, tests))
-
-    neighbours: dict[int, list[Any]] = {b: [] for b in range(len(datas))}
-    for i, (owner, left_keys, right_keys) in enumerate(links, start=1):
-        neighbours[owner].append((i, left_keys, right_keys))
-        neighbours[i].append((owner, right_keys, left_keys))
 
     seen = {root}
     stack = [root]
@@ -1998,7 +2024,28 @@ def _link_pipelines(
             pipelines[parent].edges.append(
                 _Edge(pipelines[child], [_as_i8(k) for k in parent_keys])
             )
+    if kept is not None:
+        kept.pipelines = pipelines
     return pipelines[root]
+
+
+class KeptTables:
+    """The tables of a chain whose root table streams through it batch by
+    batch (``run_chain(root=..., kept=...)``): every other table's
+    pipeline, run and its lookup built for the first batch, probed by
+    every later one, and released by ``release``."""
+
+    def __init__(self) -> None:
+        self.pipelines: list[TablePipeline] | None = None
+        self.built = False
+        # a table's build was ineligible: every batch runs whole-column
+        self.failed = False
+
+    def release(self) -> None:
+        pipelines, self.pipelines = self.pipelines, None
+        for pipeline in pipelines or ():
+            if pipeline.lookup is not None:
+                pipeline.lookup.release()
 
 
 def run_chain(
@@ -2013,6 +2060,8 @@ def run_chain(
     coded: tuple[str, ...] = (),
     encode: Callable[..., Any] | None = None,
     restore: bool = False,
+    root: int | None = None,
+    kept: KeptTables | None = None,
 ) -> tuple[Any, bool, Any] | None:
     """The chain's result as ``(composite, prefiltered, projected)``; None
     when the chain has to run whole-column. The composite is a
@@ -2037,9 +2086,16 @@ def run_chain(
     each morsel's rows reduced to one per group where that pays, and the
     composite is empty. A string key named in ``coded`` arrives as the
     int codes ``encode`` gives it, its dictionary in ``dictionaries``.
+
+    ``root`` and ``kept``: the chain run for one batch of base ``root``'s
+    rows (the result is that batch's share; the chain is all inner joins).
+    The other tables are built on the first batch's run, into ``kept``,
+    and only probed after; the caller releases ``kept``.
     """
 
-    planned = plan_chain(steps, base_arrays)
+    if kept is not None and kept.failed:
+        return None
+    planned = plan_chain(steps, base_arrays, root=root)
     if planned is None:
         return None
     datas, col_map, links, root = planned
@@ -2087,7 +2143,9 @@ def run_chain(
         if post is not None:
             wanted |= {b for _, _, b in post[2]}
 
-    top = _link_pipelines(base_arrays, datas, links, root)
+    if kept is not None and not kept.built:
+        kept.pipelines = None  # an earlier batch's build did not finish
+    top = _link_pipelines(base_arrays, datas, links, root, kept)
     top.post = post
     names_wanted = wanted
     if restore and wanted is not None and reduce is None:
@@ -2109,7 +2167,7 @@ def run_chain(
             carried = carried | set(rank_bases)
     _mark_carried(top, carried)
     top.wanted = wanted
-    if not _run_tree(top, restore):
+    if not _run_tree(top, restore, kept):
         return None
     if restore:
         _restore_order(top, rank_bases, radices, reduce is not None)
@@ -2130,10 +2188,29 @@ def run_chain(
     return comp, post is not None, projected
 
 
-def _run_tree(top: TablePipeline, restore: bool) -> bool:
+def _run_tree(
+    top: TablePipeline, restore: bool, kept: KeptTables | None = None
+) -> bool:
     """Run the pipelines probing out from ``top``; False when a step is
     ineligible or, keeping the joins' order, the result would be too
-    large to reorder."""
+    large to reorder. With ``kept`` the other tables' lookups stay built
+    (see ``KeptTables``)."""
+    if kept is not None:
+        if not kept.built:
+            try:
+                for edge in top.edges:
+                    run_pipelines(edge.child)
+            except Ineligible:
+                kept.failed = True
+                kept.release()
+                return False
+            kept.built = True
+        top.children_done = True
+        try:
+            run_pipelines(top)
+        except Ineligible:
+            return False
+        return True
     try:
         if restore:
             for edge in top.edges:
@@ -2153,3 +2230,4 @@ def _run_tree(top: TablePipeline, restore: bool) -> bool:
 
 engine_entry.run_chain = run_chain
 engine_entry.hash_build = hash_build
+engine_entry.kept_tables = KeptTables

@@ -274,6 +274,37 @@ def hash_int_col(
                 acc2[i] = acc2[i] * MIX2 + h2
 
 
+cdef inline uint64_t _splitmix(uint64_t h) noexcept nogil:
+    h ^= h >> 30
+    h *= <uint64_t>0xBF58476D1CE4E5B9ULL
+    h ^= h >> 27
+    h *= <uint64_t>0x94D049BB133111EBULL
+    h ^= h >> 31
+    return h
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def splitmix_i8(const int64_t[::1] vals, uint64_t[::1] out):
+    """``out[i]`` = splitmix64's finaliser of ``vals[i]``'s bits."""
+    cdef Py_ssize_t i, n = vals.shape[0]
+    if out.shape[0] < n:
+        raise ValueError("out is shorter than vals")
+    with nogil:
+        for i in range(n):
+            out[i] = _splitmix(<uint64_t>vals[i])
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def splitmix_inplace(uint64_t[::1] h):
+    """splitmix64's finaliser of each value of ``h``, in place."""
+    cdef Py_ssize_t i
+    with nogil:
+        for i in range(h.shape[0]):
+            h[i] = _splitmix(h[i])
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def add_code_base(

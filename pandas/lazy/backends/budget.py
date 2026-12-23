@@ -21,10 +21,17 @@ import shutil
 import tempfile
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import (
+    TYPE_CHECKING,
+    TypeVar,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas.lazy.backends.types import ArrayDict
+
+T = TypeVar("T")
 
 # share of the memory free when the query starts that the default budget gets
 DEFAULT_SHARE = 0.6
@@ -103,6 +110,8 @@ class MemoryBudget:
         self._spill_root: str | Path | None = None
         self._spill_dir: Path | None = None
         self.spilled_bytes = 0
+        # choices made once a query for a plan node: (id, what) -> (node, value)
+        self._choices: dict[tuple[int, str], tuple[object, object]] = {}
 
     @classmethod
     def from_setting(
@@ -147,6 +156,19 @@ class MemoryBudget:
     def release(self, nbytes: int) -> None:
         with self._lock:
             self._used = max(self._used - nbytes, 0)
+
+    def choice(self, node: object, what: str, make: Callable[[], T]) -> T:
+        """``make()``, made once a query for ``node`` (pipelines that each
+        need the same choice about a plan node ask for it here)."""
+        key = (id(node), what)
+        with self._lock:
+            hit = self._choices.get(key)
+        if hit is not None and hit[0] is node:
+            return hit[1]  # type: ignore[return-value]
+        value = make()
+        with self._lock:
+            self._choices[key] = (node, value)
+        return value
 
     def use_spill_root(self, root: str | Path | None) -> None:
         """Put spill files under ``root`` (None: the system's temp folder)."""

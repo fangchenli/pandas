@@ -8,6 +8,8 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
+    TypeAlias,
+    cast,
 )
 
 import numpy as np
@@ -53,6 +55,7 @@ from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
     Projected,
+    StreamedBatches,
 )
 from pandas.lazy.physical.late import (
     LateColumn,
@@ -71,7 +74,10 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas import DataFrame
     from pandas.api.extensions import ExtensionArray
@@ -319,6 +325,29 @@ def _reduce_pending(pending: SelectedArrays, key: str, present: ArrayLike) -> No
     member = key_member_mask(keys, present, min(_MEMBER_MAX_SPAN, 8 * len(keys)))
     if member is not None:
         pending.reduce(member)
+
+
+def streamed_slot(base_arrays: list[ArrayDict | StreamedBatches]) -> int | None:
+    """The place of the base that streams (``StreamedBatches``), if any."""
+    for i, arrays in enumerate(base_arrays):
+        if isinstance(arrays, StreamedBatches):
+            return i
+    return None
+
+
+# A string column's int64 codes and dictionary (``string_codes``), or None
+Encoder: TypeAlias = "Callable[[ArrayLike], tuple[np.ndarray, pa.Array] | None]"
+
+
+@dataclass
+class ChainBatch:
+    """How a join chain runs for one batch of its streamed base (see
+    physical/join_stream.py): the base's place, the other tables' kept
+    lookups and the string coding shared by all batches."""
+
+    root: int
+    kept: Any
+    encode: Encoder
 
 
 def _morsel_pipelines() -> bool:
@@ -2021,6 +2050,38 @@ class PhysicalJoinChain(PhysicalPlan):
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         base_arrays = self._execute_bases(context)
+        slot = streamed_slot(base_arrays)
+        if slot is not None:
+            from pandas.lazy.physical import join_stream
+
+            joined = join_stream.joined(
+                join_stream.chain_batches(self, context, base_arrays, slot)
+            )
+            return self._with_deferred_out(context, joined)
+        return self.execute_arrays(context, cast("list[ArrayDict]", base_arrays))
+
+    def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """The chain's result batch by batch: one per batch of a base that
+        streams (``StreamedBatches``, see physical/join_stream.py), else
+        one."""
+        base_arrays = self._execute_bases(context)
+        slot = streamed_slot(base_arrays)
+        if slot is None:
+            yield self.execute_arrays(context, cast("list[ArrayDict]", base_arrays))
+            return
+        from pandas.lazy.physical import join_stream
+
+        yield from join_stream.chain_batches(self, context, base_arrays, slot)
+
+    def execute_arrays(
+        self,
+        context: ExecutionContext,
+        base_arrays: list[ArrayDict],
+        batch: ChainBatch | None = None,
+    ) -> ArrayDict:
+        """The chain over its bases' arrays. With ``batch``, the arrays of
+        one base are a batch of its rows, streamed through the others'
+        lookups kept from batch to batch (physical/join_stream.py)."""
         compose_ok = (
             not context.spill_enabled
             and not context.preserve_index
@@ -2033,12 +2094,17 @@ class PhysicalJoinChain(PhysicalPlan):
             and self.steps
             and _morsel_pipelines()
         ):
-            ran = self._run_morsels(base_arrays, restore)
+            ran = self._run_morsels(base_arrays, restore, batch)
+            encode = None if batch is None else batch.encode
             if ran is not None:
                 ran_comp, prefiltered, projected = ran
                 if projected is None:
-                    return self._finish(context, ran_comp, prefiltered=prefiltered)
-                return self._finish_projected(context, ran_comp, prefiltered, projected)
+                    return self._finish(
+                        context, ran_comp, prefiltered=prefiltered, encode=encode
+                    )
+                return self._finish_projected(
+                    context, ran_comp, prefiltered, projected, encode
+                )
         if not compose_ok:
             joined = materialized(base_arrays[0])
             for step, right in zip(self.steps, base_arrays[1:], strict=True):
@@ -2059,15 +2125,28 @@ class PhysicalJoinChain(PhysicalPlan):
             assert acc is not None
             acc = step._join_arrays(context, acc, materialized(right))
         if comp is not None:
-            return self._finish(context, comp)
+            return self._finish(
+                context, comp, encode=None if batch is None else batch.encode
+            )
         assert acc is not None
         return self._with_deferred_out(context, acc)
 
-    def _execute_bases(self, context: ExecutionContext) -> list[ArrayDict]:
+    def _execute_bases(
+        self, context: ExecutionContext
+    ) -> list[ArrayDict | StreamedBatches]:
         """Every base relation's arrays, run side by side (they are
         independent; the left-most context's index metadata wins, as nested
         joins had it)."""
         contexts = [context.clone_for_subplan() for _ in self.bases]
+        if any(isinstance(base, StreamedBatches) for base in self.bases):
+            # a streamed base is read batch by batch, by the caller
+            context.index_names = [None]
+            context.index_is_multi = False
+            return [
+                base if isinstance(base, StreamedBatches) else base.execute(ctx)
+                for base, ctx in zip(self.bases, contexts, strict=True)
+            ]
+        base_arrays: list[ArrayDict | StreamedBatches]
         if all(base.result_is_ready for base in self.bases):
             # already run by the pipeline engine (0.45 ms of thread starts)
             base_arrays = [
@@ -2087,7 +2166,10 @@ class PhysicalJoinChain(PhysicalPlan):
         return base_arrays
 
     def _run_morsels(
-        self, base_arrays: list[ArrayDict], restore: bool
+        self,
+        base_arrays: list[ArrayDict],
+        restore: bool,
+        batch: ChainBatch | None = None,
     ) -> tuple[CompositeJoin, bool, tuple[object, ...] | None] | None:
         """The chain run as morsel pipelines (``jointree.run_chain``)."""
         names = None
@@ -2103,8 +2185,10 @@ class PhysicalJoinChain(PhysicalPlan):
             late=set(self.deferred) | set(self.coded),
             partial=self.partial,
             coded=self.coded,
-            encode=string_codes,
+            encode=string_codes if batch is None else batch.encode,
             restore=restore,
+            root=None if batch is None else batch.root,
+            kept=None if batch is None else batch.kept,
         )
 
     def _reduce_first_base(self, base_arrays: list[ArrayDict]) -> None:
@@ -2159,6 +2243,7 @@ class PhysicalJoinChain(PhysicalPlan):
         comp: CompositeJoin,
         prefiltered: bool,
         projected: tuple[Any, ...],
+        encode: Encoder | None = None,
     ) -> ArrayDict:
         """The finished output of the projection above (``self.projection``):
         its computed columns came out of the morsels; the columns it passes
@@ -2176,7 +2261,9 @@ class PhysicalJoinChain(PhysicalPlan):
         late = frozenset(plan.passthrough.values())
         gathered: ArrayDict = {}
         if comp.bases:
-            gathered = self._finish(context, comp, prefiltered, names=late)
+            gathered = self._finish(
+                context, comp, prefiltered, names=late, encode=encode
+            )
         out = Projected(
             (
                 name,
@@ -2195,9 +2282,12 @@ class PhysicalJoinChain(PhysicalPlan):
         comp: CompositeJoin,
         prefiltered: bool = False,
         names: frozenset[str] | None = None,
+        encode: Encoder | None = None,
     ) -> ArrayDict:
         """Gather the chain's output columns (``names``, by default
-        ``outputs``) out of its composite."""
+        ``outputs``) out of its composite. ``encode``: codes every column
+        of ``coded`` (the same codes for the same base column), where by
+        default one is coded when it pays."""
         if self.prefilter is not None and not prefiltered:
             self._apply_prefilter(comp)
         deferred = [d for d in self.deferred if d in comp.col_map]
@@ -2213,9 +2303,9 @@ class PhysicalJoinChain(PhysicalPlan):
             if idx is None:
                 continue
             arr = comp.bases[at][d]
-            if len(idx) < max(_CODE_KEYS_MIN_ROWS, 2 * len(arr)):
+            if encode is None and len(idx) < max(_CODE_KEYS_MIN_ROWS, 2 * len(arr)):
                 continue
-            res = string_codes(arr)
+            res = (encode or string_codes)(arr)
             if res is None:
                 continue
             codes, context.key_dictionaries[d] = res

@@ -98,18 +98,28 @@ def test_sort_after_joins_keeps_tied_rows_in_join_order(kw):
     tm.assert_frame_equal(_collect(q, **kw), expected)
 
 
-def _chain_is_order_free(q) -> list[bool]:
+def _chain_is_order_free(q, check_ties: bool = False) -> list[bool]:
+    """``order_free`` of each join chain as it ran. Without ``check_ties``
+    the decision layer does not let a sort check for ties in place of the
+    chain's order (the strict rule)."""
+    from pandas.lazy.engine import decisions
     from pandas.lazy.physical import join as pjoin
 
     seen = []
     original = pjoin.PhysicalJoinChain.execute
+    annotate = decisions.annotate_decisions
 
     def spy(self, context):
         seen.append(self.order_free)
         return original(self, context)
 
+    def strict(graph, order_relaxed=False, check_ties=False):
+        return annotate(graph, order_relaxed, False)
+
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(pjoin.PhysicalJoinChain, "execute", spy)
+        if not check_ties:
+            mp.setattr(decisions, "annotate_decisions", strict)
         _collect(q, use_physical_planner=True)
     return seen
 
@@ -136,6 +146,13 @@ def test_order_free_join_needs_sort_keys_that_cannot_tie():
         True
     ]
     assert _chain_is_order_free(joined.distinct().sort("k")) == [False]
+    # a sort that checks for ties lets the chain drop its order; when two
+    # rows tie, the query runs again keeping it
+    assert _chain_is_order_free(grouped.sort("s"), check_ties=True)[0]
+    assert _chain_is_order_free(grouped.sort("bucket"), check_ties=True) == [
+        True,
+        False,
+    ]
 
 
 def test_relaxed_order_lets_a_final_sort_place_ties_freely():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import dataclasses
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -42,6 +43,7 @@ from pandas.lazy.optimize.utils import collect_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
+    TiesSeen,
     empty_schema_arrays,
     get_ordered_columns,
 )
@@ -500,8 +502,17 @@ class PhysicalSort(PhysicalPlan):
     descending: tuple[bool, ...]
     schema: Schema
     algorithm: Literal["quicksort", "mergesort", "heapsort", "stable"] = "quicksort"
+    # Set by the decision layer when the order of the input was not kept
+    # (engine/decisions.py): raise ``TiesSeen`` if two rows tie
+    check_ties: bool = False
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
+        out = self._execute(context)
+        if self.check_ties and _keys_tie(out, self.by, self.schema):
+            raise TiesSeen
+        return out
+
+    def _execute(self, context: ExecutionContext) -> ArrayDict:
         # Check if we should use external sort (spill-enabled out-of-core sorting)
         if context.spill_enabled:
             # Try streaming external sort if input supports it
@@ -731,6 +742,10 @@ class PhysicalTopK(PhysicalPlan):
     by: tuple[Expr, ...]
     descending: tuple[bool, ...]
     schema: Schema
+    # Set by the decision layer when the order of the input was not kept
+    # (engine/decisions.py): raise ``TiesSeen`` if two rows tie that decide
+    # which rows are kept or their order
+    check_ties: bool = False
 
     @property
     def supports_streaming(self) -> bool:
@@ -739,6 +754,19 @@ class PhysicalTopK(PhysicalPlan):
         return False
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
+        if not self.check_ties:
+            return self._execute(context)
+        # one row more: a tie at the cut decides which rows are kept
+        wider = dataclasses.replace(self, k=self.k + 1, check_ties=False)
+        out = wider._execute(context)
+        if _keys_tie(out, self.by, self.schema):
+            raise TiesSeen
+        out = dict(out.items())
+        if out and len(next(iter(out.values()))) > self.k:
+            out = {name: arr[: self.k] for name, arr in out.items()}
+        return out
+
+    def _execute(self, context: ExecutionContext) -> ArrayDict:
         # For small k with streaming input, use vectorized streaming approach
         if self.k > 0 and self.k <= 10000 and self.input.supports_streaming:
             return self._execute_streaming_topk(context)
@@ -1393,3 +1421,40 @@ class PhysicalGroupByHead(PhysicalPlan):
     def is_pipeline_breaker(self) -> bool:
         """Group-wise head needs all rows of each group present."""
         return True
+
+
+def _keys_tie(arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema) -> bool:
+    """Whether two neighbouring rows of sorted ``arrays`` have equal sort
+    keys (missing values equal to each other)."""
+    import pandas as pd
+
+    n = len(next(iter(dict.values(arrays)))) if arrays else 0
+    if n < 2:
+        return False
+    evaluator = None
+    same = np.ones(n - 1, dtype=bool)
+    for expr in by:
+        ir = expr._ir
+        if isinstance(ir, Alias):
+            ir = ir.arg
+        if isinstance(ir, FieldRef) and ir.name in arrays:
+            key = arrays[ir.name]
+        else:
+            if evaluator is None:
+                evaluator = ArrayEvaluator(dict(arrays.items()), schema=schema)
+            key = evaluator.evaluate(ir)
+        values = key if isinstance(key, np.ndarray) else array_to_pandas(key)
+        missing = np.asarray(pd.isna(values), dtype=bool)
+        equal = values[1:] == values[:-1]
+        if not (isinstance(equal, np.ndarray) and equal.dtype == bool):
+            # missing values compare as missing
+            equal = np.asarray(
+                pd.array(np.asarray(equal, dtype=object), dtype="boolean").fillna(
+                    False
+                ),
+                dtype=bool,
+            )
+        same &= equal | (missing[1:] & missing[:-1])
+        if not same.any():
+            return False
+    return bool(same.any())

@@ -59,20 +59,25 @@ from pandas.lazy.physical import (
     PhysicalPlan,
     PhysicalProject,
     PhysicalScan,
+    PhysicalSort,
+    PhysicalTopK,
     fused,
 )
 from pandas.lazy.physical.base import (
     PrecomputedInput,
+    StreamedBatches,
+    TiesSeen,
     empty_schema_arrays,
     take_finished,
 )
 from pandas.lazy.physical.children import with_inputs
 from pandas.lazy.physical.groupby_stream import (
-    StreamedBatches,
+    gathered,
     read_ahead,
     stream_rows,
     takes_batches,
 )
+from pandas.lazy.physical import join_stream
 from pandas.lazy.physical.join import PhysicalJoinChain
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 from pandas.lazy.threads import shared_pool
@@ -116,6 +121,43 @@ def _streamed_aggregate(pipeline: Pipeline) -> PhysicalHashAggregate | None:
     if isinstance(node, PhysicalHashAggregate) and takes_batches(node):
         return node
     return None
+
+
+def _streams_into_chain(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
+    """Whether a pipeline that reads a Parquet scan into a join chain hands
+    the chain the scan's batches, to stream through the other tables
+    (physical/join_stream.py)."""
+    sink = pipeline.sink
+    return (
+        isinstance(sink, NodeSink)
+        and isinstance(sink.node, PhysicalJoinChain)
+        and isinstance(pipeline.source_node, PhysicalParquetScan)
+        and all(isinstance(op, PhysicalMaterialize) for op in pipeline.operators)
+        and not (ctx.spill_enabled or ctx.preserve_index or ctx.user_set_index)
+        and join_stream.stream_slot(sink.node, ctx.memory_budget) == pipeline.sink_slot
+    )
+
+
+def _through(
+    operators: list[PhysicalPlan], batches: Iterator[ArrayDict], ctx: ExecutionContext
+) -> Iterator[ArrayDict]:
+    """Each batch run through a pipeline's row-wise operators (a
+    materialize has nothing to join: the consumer takes batches)."""
+    for arrays in batches:
+        ops = operators
+        if ops:
+            finished = take_finished(ops[0], arrays)
+            if finished is not None:
+                arrays = finished
+                ops = ops[1:]
+        for op in ops:
+            if isinstance(op, PhysicalMaterialize):
+                continue
+            child = op.children()[0]
+            arrays = with_inputs(
+                op, [PrecomputedInput(arrays=arrays, schema=child.output_schema)]
+            ).execute(ctx)
+        yield join_stream.materialized_batch(arrays)
 
 
 # Nodes that stream morsel-by-morsel and therefore chain inside one
@@ -241,35 +283,44 @@ class NodeSink(Sink):
     def consume(self, morsel: Morsel, slot: int, context: ExecutionContext) -> None:
         self._slots[slot] = morsel
 
+    @property
+    def streams(self) -> bool:
+        """Whether an input is a file scan's batches, read as they are
+        asked for."""
+        return any(m is not None and m.stream is not None for m in self._slots)
+
     def finalize(self, context: ExecutionContext) -> ArrayDict:
         if self._result is None:
-            children = self.node.children()
-            # PrecomputedBatches stands in for a plan without being one
-            inputs: list[Any] = [
-                (
-                    StreamedBatches(
-                        batches=m.stream,  # type: ignore[union-attr]
-                        schema=child.output_schema,
-                    )
-                    if m.stream is not None  # type: ignore[union-attr]
-                    else PrecomputedBatches(
-                        batches=m.batches,  # type: ignore[union-attr]
-                        schema=child.output_schema,
-                    )
-                    if m.batches is not None  # type: ignore[union-attr]
-                    else PrecomputedInput(
-                        arrays=m.arrays,  # type: ignore[union-attr]
-                        schema=child.output_schema,
-                        index_names=m.index_names,  # type: ignore[union-attr]
-                        index_is_multi=m.index_is_multi,  # type: ignore[union-attr]
-                        user_set_index=m.user_set_index,  # type: ignore[union-attr]
-                    )
-                )
-                for m, child in zip(self._slots, children, strict=True)
-            ]
-            bound = with_inputs(self.node, inputs)
-            self._result = bound.execute(context)
+            self._result = self.bound().execute(context)
         return self._result
+
+    def bound(self) -> PhysicalPlan:
+        """The node over its inputs as they came."""
+        children = self.node.children()
+        # PrecomputedBatches stands in for a plan without being one
+        inputs: list[Any] = [
+            (
+                StreamedBatches(
+                    batches=m.stream,  # type: ignore[union-attr]
+                    schema=child.output_schema,
+                )
+                if m.stream is not None  # type: ignore[union-attr]
+                else PrecomputedBatches(
+                    batches=m.batches,  # type: ignore[union-attr]
+                    schema=child.output_schema,
+                )
+                if m.batches is not None  # type: ignore[union-attr]
+                else PrecomputedInput(
+                    arrays=m.arrays,  # type: ignore[union-attr]
+                    schema=child.output_schema,
+                    index_names=m.index_names,  # type: ignore[union-attr]
+                    index_is_multi=m.index_is_multi,  # type: ignore[union-attr]
+                    user_set_index=m.user_set_index,  # type: ignore[union-attr]
+                )
+            )
+            for m, child in zip(self._slots, children, strict=True)
+        ]
+        return with_inputs(self.node, inputs)
 
 
 @dataclass
@@ -614,6 +665,16 @@ class PipelineExecutor:
         # glob must not read every file). Materializing the scan via
         # execute() before applying the chain — M1's original shape —
         # read 4 files completely for 1000 rows (2,788 ms vs 137 ms).
+        if _streams_into_chain(pipeline, ctx):
+            scan = pipeline.source_node
+            assert isinstance(scan, PhysicalParquetScan)
+            assert ctx.memory_budget is not None
+            rows = join_stream.batch_rows(ctx.memory_budget, scan.output_schema)
+            scan = dataclasses.replace(scan, stream_rows=rows)
+            # batches a filter thinned out are joined back to about ``rows``
+            stream = read_ahead(gathered(scan.execute_batches(ctx), rows))
+            pipeline.sink.consume(Morsel({}, stream=stream), pipeline.sink_slot, ctx)
+            return
         if (
             pipeline.source_node is not None
             and isinstance(pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan))
@@ -658,8 +719,22 @@ class PipelineExecutor:
                 else:
                     arrays = pipeline.source_node.execute(ctx)
             else:
-                assert pipeline.source_sink is not None
-                arrays = pipeline.source_sink.finalize(ctx)
+                source = pipeline.source_sink
+                assert source is not None
+                if (
+                    isinstance(source, NodeSink)
+                    and source.streams
+                    and _streamed_aggregate(pipeline) is not None
+                ):
+                    # a join chain streaming a scan through: the group-by
+                    # takes its result batch by batch
+                    parts = source.bound().execute_batches(ctx)
+                    stream = _through(pipeline.operators, parts, ctx)
+                    pipeline.sink.consume(
+                        Morsel({}, stream=stream), pipeline.sink_slot, ctx
+                    )
+                    return
+                arrays = source.finalize(ctx)
 
             # M3: stateless pipelines over in-memory sources run their
             # operator chain morsel-parallel (engine/parallel.py); the
@@ -745,9 +820,40 @@ def execute_as_pipelines(plan: PhysicalPlan, context: ExecutionContext) -> Array
     from pandas.lazy.engine.decisions import annotate_decisions
 
     graph = annotate_decisions(
+        PipelineCompiler().compile(plan),
+        order_relaxed=context.order_relaxed,
+        check_ties=True,
+    )
+    try:
+        return PipelineExecutor().execute(graph, context)
+    except TiesSeen:
+        pass
+    # a sort found ties among rows whose order a join chain did not keep:
+    # run again keeping it
+    _keep_orders(plan)
+    context.key_dictionaries.clear()
+    context.deferred_columns.clear()
+    graph = annotate_decisions(
         PipelineCompiler().compile(plan), order_relaxed=context.order_relaxed
     )
     return PipelineExecutor().execute(graph, context)
+
+
+def _keep_orders(plan: PhysicalPlan) -> None:
+    """Undo the decisions that let a join chain drop its order for a sort
+    that checks for ties (the decision layer then makes the others)."""
+    stack = [plan]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, (PhysicalSort, PhysicalTopK)) and node.check_ties:
+            node.check_ties = False
+        elif isinstance(node, PhysicalJoinChain):
+            node.order_free = False
+        stack.extend(node.children())
 
 
 def render_pipelines(plan: PhysicalPlan) -> str:
