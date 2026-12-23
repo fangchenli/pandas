@@ -713,3 +713,128 @@ class TestTickSteps:
         ticks[500] += 1  # off the step
         assert not stepped_slots(ticks, least, step, out)
         assert not stepped_slots(ticks, least + 1, step, out)  # below the least
+
+    def test_first_appearance_stepped_codes(self):
+        from pandas._libs.lazy_groupby import first_appearance_stepped_codes
+
+        rng = np.random.default_rng(3)
+        step = 60_000_000
+        slots = np.repeat(rng.integers(0, 40, 300), rng.integers(1, 4, 300))
+        ticks = (slots * step + 1_373_000_000_000_000).astype(np.int64)
+        least = int(ticks.min())
+        space = (int(ticks.max()) - least) // step + 1
+        codes, n_groups, firsts = first_appearance_stepped_codes(
+            ticks, least, step, space
+        )
+        expected, uniques = pd.factorize(ticks)
+        assert n_groups == len(uniques)
+        tm.assert_numpy_array_equal(codes, expected.astype(np.int64))
+        first = np.full(n_groups, len(ticks))
+        np.minimum.at(first, expected, np.arange(len(ticks)))
+        tm.assert_numpy_array_equal(firsts, first)
+        ticks[len(ticks) // 2] += 1  # off the step
+        assert first_appearance_stepped_codes(ticks, least, step, space) is None
+
+
+class TestConjunctionMask:
+    """A filter that ANDs comparisons of plain NumPy columns with number
+    literals runs as one compiled pass: the same booleans as NumPy's."""
+
+    TYPES = [
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.float64,
+        np.bool_,
+    ]
+
+    @pytest.mark.parametrize("seed", range(4))
+    def test_matches_numpy(self, seed):
+        from pandas.lazy.backends.array_eval import _compiled_conjunction
+
+        rng = np.random.default_rng(seed)
+        n = 50_003
+        columns = {}
+        for t in self.TYPES:
+            if t is np.float64:
+                v = rng.random(n) * 10 - 3
+                v[::11] = np.nan
+            elif t is np.bool_:
+                v = rng.random(n) < 0.5
+            else:
+                v = rng.integers(0, 9, n).astype(t)
+            columns[np.dtype(t).name] = v
+        ufuncs = [
+            np.less,
+            np.less_equal,
+            np.greater,
+            np.greater_equal,
+            np.equal,
+            np.not_equal,
+        ]
+        for _ in range(60):
+            leaves = []
+            expected = np.ones(n, dtype=bool)
+            for _ in range(rng.integers(1, 5)):
+                v = columns[rng.choice(list(columns))]
+                ufunc = ufuncs[rng.integers(0, 6)]
+                literal = (
+                    float(rng.random() * 8 - 1)
+                    if rng.random() < 0.3
+                    else int(rng.integers(-2, 10))
+                )
+                if v.dtype == np.bool_:
+                    literal = bool(rng.random() < 0.5)
+                if rng.random() < 0.5:
+                    leaves.append(("cmp", ufunc, v, literal))
+                    expected &= ufunc(v, literal)
+                else:
+                    leaves.append(("cmp", ufunc, literal, v))
+                    expected &= ufunc(literal, v)
+            tree = leaves[0]
+            for leaf in leaves[1:]:
+                tree = ("and_", tree, leaf)
+            compiled = _compiled_conjunction(tree)
+            assert compiled is not None
+            out = np.empty(n, dtype=bool)
+            compiled.mask_parts(out, range(0, n, 3 * 4096), 4096)
+            compiled.mask_parts(out, range(4096, n, 3 * 4096), 4096)
+            compiled.mask_parts(out, range(8192, n, 3 * 4096), 4096)
+            tm.assert_numpy_array_equal(out, expected)
+
+    def test_other_shapes_stay_with_numpy(self):
+        from pandas.lazy.backends.array_eval import _compiled_conjunction
+
+        x = np.arange(10, dtype=np.int64)
+        f32 = np.arange(10, dtype=np.float32)
+        assert (
+            _compiled_conjunction(
+                ("or_", ("cmp", np.less, x, 3), ("cmp", np.less, x, 5))
+            )
+            is None
+        )
+        assert _compiled_conjunction(("cmp", np.less, f32, 3.5)) is None
+        assert _compiled_conjunction(("cmp", np.less, x, x)) is None
+        assert _compiled_conjunction(("cmp", np.less, x, 2**70)) is None
+
+    def test_refuses_columns_that_do_not_fit(self):
+        from pandas._libs.lazy_fused_agg import conjunction_mask
+
+        cols = [np.arange(10, dtype=np.int64)]
+        args = (
+            np.array([3]),
+            np.array([0]),
+            np.array([5]),
+            np.array([0.0]),
+            np.array([0], dtype=np.uint8),
+        )
+        with pytest.raises(ValueError, match="fit"):
+            conjunction_mask(cols, *args, np.empty(11, dtype=np.uint8), 0, 11)
+        with pytest.raises(ValueError, match="fit"):
+            conjunction_mask(
+                [np.arange(10, dtype=np.int32)], *args, np.empty(10, np.uint8), 0, 10
+            )

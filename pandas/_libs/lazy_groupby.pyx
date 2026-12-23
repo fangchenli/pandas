@@ -559,6 +559,56 @@ def first_appearance_offset_codes(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+@cython.cdivision(True)
+def first_appearance_stepped_codes(
+    const int64_t[::1] ticks, int64_t least, int64_t step, Py_ssize_t space
+):
+    """Number the slots ``(ticks - least) // step`` (``0 .. space - 1``) of
+    ticks on a common step in order of first appearance, in one pass (the
+    quotient estimated in float64 and corrected, as ``floor_ticks``).
+    Returns ``(int64 codes, number of groups, each group's first row)``,
+    or None when a tick is off the step or outside the space."""
+    cdef:
+        Py_ssize_t i, n = ticks.shape[0]
+        int64_t off, q, r, c = 0, nxt = 0
+        double inv
+        bint ok = True
+        int32_t[::1] table = np.full(max(space, 1), -1, dtype=np.int32)
+        cnp.ndarray[int64_t, ndim=1] out_arr = np.empty(n, dtype=np.int64)
+        cnp.ndarray[int64_t, ndim=1] firsts_arr = np.empty(max(space, 1), dtype=np.int64)
+        int64_t[::1] out = out_arr
+        int64_t[::1] firsts = firsts_arr
+    if step < 1 or space >= 2**31 - 1:
+        raise ValueError("step or code space do not fit")
+    inv = 1.0 / <double>step
+    with nogil:
+        for i in range(n):
+            off = ticks[i] - least
+            q = <int64_t>(<double>off * inv)
+            r = off - q * step
+            while r < 0:
+                q -= 1
+                r += step
+            while r >= step:
+                q += 1
+                r -= step
+            if r != 0 or q < 0 or q >= space:
+                ok = False
+                break
+            c = table[q]
+            if c < 0:
+                c = nxt
+                table[q] = <int32_t>c
+                firsts[c] = i
+                nxt += 1
+            out[i] = c
+    if not ok:
+        return None
+    return out_arr, nxt, firsts_arr[:nxt]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def first_rows_in_order(const int64_t[::1] codes, int64_t[::1] out):
     """Each group's first row for codes numbered in order of first
     appearance (-1: a dropped row): code ``k`` first shows up after codes

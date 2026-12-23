@@ -134,3 +134,16 @@ def stepped_slots(
     step: int,
     out: np.ndarray,
 ) -> bool: ...
+def conjunction_mask(
+    cols: list[np.ndarray],
+    kinds: np.ndarray,
+    ops: np.ndarray,
+    ilits: np.ndarray,
+    dlits: np.ndarray,
+    as_double: np.ndarray,
+    out: np.ndarray,
+    start: int,
+    stop: int,
+    piece: int = ...,
+    every: int = ...,
+) -> None: ...

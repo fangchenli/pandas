@@ -462,16 +462,23 @@ def _stepped_tick_codes(
     space = (int(ticks.max()) - least) // step + 1
     if space > max(4 * n, 1 << 16):
         return None
-    from pandas._libs.lazy_fused_agg import stepped_slots
-
-    slots = np.empty(n, dtype=np.int64)
-    if not stepped_slots(np.ascontiguousarray(ticks), least, step, slots):
-        return None  # a value off the sample's step
+    ticks = np.ascontiguousarray(ticks)
     if not ordered:
-        return slots, space
-    from pandas._libs.lazy_groupby import first_appearance_offset_codes
+        from pandas._libs.lazy_fused_agg import stepped_slots
 
-    return first_appearance_offset_codes(slots, 0, space)
+        slots = np.empty(n, dtype=np.int64)
+        if not stepped_slots(ticks, least, step, slots):
+            return None  # a value off the sample's step
+        return slots, space
+    from pandas._libs.lazy_groupby import first_appearance_stepped_codes
+
+    found = first_appearance_stepped_codes(ticks, least, step, space)
+    if found is None:
+        return None  # a value off the sample's step
+    codes, n_groups, reps = found
+    # (the group-by then skips its first-row scan)
+    _remember_groups(codes, reps, None)
+    return codes, n_groups
 
 
 def _run_codes(arr: np.ndarray) -> tuple[np.ndarray, int]:
@@ -692,23 +699,30 @@ def _parallel_factorize(
     return codes, len(merged)
 
 
-# Each group's first row and row count for code arrays whose coding found
-# them on the way (``_parallel_factorize``), by the array's id: a scan for
-# the first rows and a bincount of 280K groups cost 3 ms each on 2M rows.
+# Each group's first row (and row count, when known) for code arrays whose
+# coding found them on the way (``_parallel_factorize``,
+# ``_stepped_tick_codes``), by the array's id: a scan for the first rows and
+# a bincount of 280K groups cost 3 ms each on 2M rows.
 # Weakly held, so an entry dies with its code array, which is made read-only
 # so that what is kept cannot go stale.
-_KNOWN_GROUPS: dict[int, tuple[weakref.ref[np.ndarray], np.ndarray, np.ndarray]] = {}
+_KNOWN_GROUPS: dict[
+    int, tuple[weakref.ref[np.ndarray], np.ndarray, np.ndarray | None]
+] = {}
 _KNOWN_GROUPS_SIZE = 8
 
 
-def _remember_groups(codes: np.ndarray, reps: np.ndarray, sizes: np.ndarray) -> None:
+def _remember_groups(
+    codes: np.ndarray, reps: np.ndarray, sizes: np.ndarray | None
+) -> None:
     codes.flags.writeable = False
     if len(_KNOWN_GROUPS) >= _KNOWN_GROUPS_SIZE:
         _KNOWN_GROUPS.pop(next(iter(_KNOWN_GROUPS)))
     _KNOWN_GROUPS[id(codes)] = (weakref.ref(codes), reps, sizes)
 
 
-def _known_groups(codes: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+def _known_groups(
+    codes: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray | None] | None:
     hit = _KNOWN_GROUPS.get(id(codes))
     if hit is not None and hit[0]() is codes:
         return hit[1], hit[2]

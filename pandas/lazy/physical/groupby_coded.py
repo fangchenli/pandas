@@ -446,6 +446,12 @@ def _value_columns(
                 return None
             cols.distinct[in_col] = v
         else:
+            if func == "count" and v.dtype.kind in "mM":
+                # only whether a row has a time counts: its ticks when
+                # none is NaT (an int column is counted, not read)
+                ticks = v.view(np.int64)
+                nat = ticks == np.iinfo(np.int64).min
+                v = np.where(nat, np.nan, 0.0) if nat.any() else ticks
             if v.dtype.kind not in "iubf":
                 return None
             cols.values[in_col] = v

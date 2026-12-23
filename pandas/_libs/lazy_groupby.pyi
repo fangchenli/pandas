@@ -220,3 +220,6 @@ def window_shift_values(
     out: np.ndarray,
     gap: np.ndarray,
 ) -> None: ...
+def first_appearance_stepped_codes(
+    ticks: np.ndarray, least: int, step: int, space: int
+) -> tuple[np.ndarray, int, np.ndarray] | None: ...

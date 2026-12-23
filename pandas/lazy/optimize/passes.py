@@ -112,6 +112,21 @@ def _never_missing(schema: Schema, name: str) -> bool:
     )
 
 
+def _fixed_width_numpy(schema: Schema, name: str) -> bool:
+    """A plain NumPy number, bool, datetime or timedelta column (not a
+    masked one: its count is counted as masked)."""
+    if name not in schema:
+        return False
+    dtype = schema[name]
+    return (
+        dtype.arrow_type is None
+        and dtype.pandas_dtype is None
+        and dtype.na_semantics == "nan"
+        and dtype.numpy_dtype is not None
+        and dtype.numpy_dtype.kind in "iubfmM"
+    )
+
+
 def _joins_below(plan: LogicalPlan) -> bool:
     """Whether a join or a concat feeds ``plan``."""
     stack = [plan]
@@ -151,6 +166,18 @@ def _counts_on_read_columns(
     # (an aggregated column, not a key: a count of a join's one side is
     # pushed below the join, ``eager_agg``)
     stand_in = next((c for c in sorted(aggregated) if _never_missing(schema, c)), None)
+    if stand_in is None:
+        # a group key: a group's rows all hold its (present) key, so the
+        # key's count is the group's size (q43 counts rows by minute)
+        stand_in = next(
+            (
+                e._ir.name
+                for e in group_by
+                if isinstance(e._ir, FieldRef)
+                and _fixed_width_numpy(schema, e._ir.name)
+            ),
+            None,
+        )
     if stand_in is None:
         return None
     new_exprs = list(agg_exprs)

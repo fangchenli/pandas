@@ -14,6 +14,10 @@ Unlike the DataFrame-based Evaluator, this evaluator:
 from __future__ import annotations
 
 import operator
+from dataclasses import (
+    dataclass,
+    field,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -86,6 +90,7 @@ _PARALLEL_UFUNC_MIN_ROWS = 1_000_000
 # slices side by side (``_chunked_predicate``): from this many rows.
 _CHUNKED_PREDICATE_MIN_ROWS = 1_000_000
 _PREDICATE_CHUNK_ROWS = 262_144
+_COMPILED_PREDICATE_CHUNK_ROWS = 32_768
 # An ``isin`` of at most this many values joins a sliced predicate as ORed
 # equality tests.
 _PREDICATE_ISIN_MAX = 8
@@ -294,6 +299,100 @@ def _predicate_rows(tree: PredicateTree) -> int | None:
         return None
     found = {_predicate_rows(sub) for sub in tree[1:]}  # type: ignore[arg-type]
     return found.pop() if len(found) == 1 else None
+
+
+# conjunction_mask's codes of a column's type and of a comparison
+_CONJ_KINDS = {
+    np.dtype(t): k
+    for k, t in enumerate(
+        (np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32)
+    )
+}
+_CONJ_KINDS[np.dtype(np.float64)] = 8
+_CONJ_OPS = {np.less: 0, np.less_equal: 1, np.greater: 2, np.greater_equal: 3}
+_CONJ_OPS.update({np.equal: 4, np.not_equal: 5})
+# a comparison with the literal on the left, as the column's
+_CONJ_FLIPPED = {0: 2, 1: 3, 2: 0, 3: 1, 4: 4, 5: 5}
+
+
+@dataclass
+class _Conjunction:
+    """A predicate tree that is an AND of column-literal comparisons, in
+    the form of ``conjunction_mask``'s arguments."""
+
+    cols: list[np.ndarray] = field(default_factory=list)
+    kinds: list[int] = field(default_factory=list)
+    ops: list[int] = field(default_factory=list)
+    ilits: list[int] = field(default_factory=list)
+    dlits: list[float] = field(default_factory=list)
+    as_double: list[int] = field(default_factory=list)
+
+    def add(self, tree: PredicateTree) -> bool:
+        """Take in ``tree``; False when some part of it does not fit."""
+        if tree[0] == "and_":
+            return self.add(tree[1]) and self.add(tree[2])  # type: ignore[arg-type]
+        if tree[0] != "cmp":
+            return False
+        op = _CONJ_OPS.get(tree[1])  # type: ignore[call-overload]
+        left, right = tree[2], tree[3]
+        if op is None:
+            return False
+        if isinstance(right, np.ndarray) and not isinstance(left, np.ndarray):
+            left, right, op = right, left, _CONJ_FLIPPED[op]
+        if not isinstance(left, np.ndarray) or left.ndim != 1:
+            return False
+        dtype = left.dtype
+        if dtype == np.bool_:
+            left, dtype = left.view(np.uint8), np.dtype(np.uint8)
+        kind = _CONJ_KINDS.get(dtype)
+        if kind is None or not left.flags.c_contiguous:
+            return False
+        if isinstance(right, np.generic):
+            right = right.item()
+        if isinstance(right, bool):
+            right = int(right)
+        if isinstance(right, int) and dtype.kind != "f":
+            if not -(2**63) <= right < 2**63:
+                return False
+            self.ilits.append(right)
+            self.dlits.append(0.0)
+            self.as_double.append(0)
+        elif isinstance(right, (int, float)):
+            self.ilits.append(0)
+            self.dlits.append(float(right))
+            self.as_double.append(1)
+        else:
+            return False
+        self.cols.append(left)
+        self.kinds.append(kind)
+        self.ops.append(op)
+        return True
+
+    def mask_parts(self, out: np.ndarray, starts: range, piece: int) -> None:
+        """The booleans of the rows ``lo:lo + piece`` for ``lo`` in
+        ``starts``."""
+        from pandas._libs.lazy_fused_agg import conjunction_mask
+
+        conjunction_mask(
+            self.cols,
+            np.array(self.kinds, dtype=np.int64),
+            np.array(self.ops, dtype=np.int64),
+            np.array(self.ilits, dtype=np.int64),
+            np.array(self.dlits, dtype=np.float64),
+            np.array(self.as_double, dtype=np.uint8),
+            out.view(np.uint8),
+            starts.start,
+            starts.stop,
+            piece,
+            starts.step,
+        )
+
+
+def _compiled_conjunction(tree: PredicateTree) -> _Conjunction | None:
+    """``tree`` for ``conjunction_mask`` (comparisons of int, bool and
+    float64 columns with number literals under ANDs), else None."""
+    found = _Conjunction()
+    return found if found.add(tree) else None
 
 
 def _predicate_slice(tree: PredicateTree, lo: int, hi: int) -> np.ndarray:
@@ -518,8 +617,8 @@ _EAGER_ERROR_CLASSES: dict[type, type] = {}
 
 def _is_text_dtype(target: Dtype) -> bool:
     """Whether ``target`` is pandas' ``str`` or ``string`` type."""
-    from pandas.core.dtypes.common import pandas_dtype
     from pandas.core.arrays.string_ import StringDtype
+    from pandas.core.dtypes.common import pandas_dtype
 
     try:
         return isinstance(pandas_dtype(target), StringDtype)
@@ -1058,6 +1157,22 @@ class ArrayEvaluator:
         if pool._max_workers <= 1:
             return None
         out = np.empty(n, dtype=bool)
+        compiled = _compiled_conjunction(tree)
+        if compiled is not None:
+            # in Cython, without the GIL; each thread takes every
+            # ``workers``-th slice, so a filter whose rows sit together is
+            # shared out (q43: CounterID 62 is one run of 600K of 2M rows)
+            step = _COMPILED_PREDICATE_CHUNK_ROWS
+            workers = pool._max_workers
+            list(
+                pool.map(
+                    lambda p: compiled.mask_parts(
+                        out, range(p * step, n, workers * step), step
+                    ),
+                    range(workers),
+                )
+            )
+            return out
         step = _PREDICATE_CHUNK_ROWS
 
         def run(lo: int) -> None:

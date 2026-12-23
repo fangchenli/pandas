@@ -949,6 +949,36 @@ def test_filtered_group_by_gathers_only_what_it_reads(monkeypatch):
     taken.clear()
     queries[1].collect()
     assert taken and "f" in taken[0]
+    taken.clear()
+    queries[2].collect()  # nothing else aggregated: the key is counted
+    assert taken and "w" not in taken[0]
+
+
+@pytest.mark.parametrize("key", ["minute", "number", "float"])
+def test_count_of_a_never_missing_column_counts_the_group_key(key):
+    # a group's rows all hold its key, so the key's count is its size;
+    # rows whose key is missing are dropped either way
+    rng = np.random.default_rng(13)
+    n = 3000
+    stamps = pd.Timestamp("2013-07-14") + pd.to_timedelta(
+        rng.integers(0, 10**4, n), unit="s"
+    )
+    keys = {
+        "minute": np.asarray(stamps.floor("min")),
+        "number": rng.integers(0, 40, n),
+        "float": np.where(rng.random(n) < 0.1, np.nan, rng.integers(0, 40, n) / 2),
+    }[key]
+    if key == "minute":
+        keys = keys.copy()
+        keys[::17] = np.datetime64("NaT", "ns")
+    df = pd.DataFrame({"k": keys, "w": rng.integers(0, 10**9, n)})
+    query = df.lazy().group_by("k").agg(col("w").count().alias("c"))
+    plan = repr(query._get_optimized_plan())
+    assert "'w'" not in plan.split("Aggregate", 1)[1]
+    expected = df.groupby("k", sort=False).agg(c=("w", "count")).reset_index()
+    for physical in (True, False):
+        got = query.collect(use_physical_planner=physical)
+        tm.assert_frame_equal(got, expected, check_dtype=False)
 
 
 @pytest.mark.parametrize("dtype", ["int8", "int32", "uint16"])

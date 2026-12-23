@@ -1190,3 +1190,246 @@ def stepped_slots(
                 break
             out[i] = q
     return ok
+
+
+ctypedef fused _cmp_t:
+    cnp.int8_t
+    cnp.int16_t
+    cnp.int32_t
+    cnp.int64_t
+    cnp.uint8_t
+    cnp.uint16_t
+    cnp.uint32_t
+    cnp.float32_t
+    cnp.float64_t
+
+
+cdef inline void _cmp_into(
+    const _cmp_t* col,
+    Py_ssize_t m,
+    int op,
+    cnp.int64_t ilit,
+    double dlit,
+    bint as_double,
+    bint first,
+    cnp.uint8_t* buf,
+) noexcept nogil:
+    # ``buf[i] (&)= col[i] <op> literal``, one plain loop per case so each
+    # compiles without branches; values widen to int64 (or double)
+    cdef Py_ssize_t i
+    if as_double:
+        if first:
+            if op == 0:
+                for i in range(m):
+                    buf[i] = <double>col[i] < dlit
+            elif op == 1:
+                for i in range(m):
+                    buf[i] = <double>col[i] <= dlit
+            elif op == 2:
+                for i in range(m):
+                    buf[i] = <double>col[i] > dlit
+            elif op == 3:
+                for i in range(m):
+                    buf[i] = <double>col[i] >= dlit
+            elif op == 4:
+                for i in range(m):
+                    buf[i] = <double>col[i] == dlit
+            else:
+                for i in range(m):
+                    buf[i] = <double>col[i] != dlit
+        else:
+            if op == 0:
+                for i in range(m):
+                    buf[i] &= <double>col[i] < dlit
+            elif op == 1:
+                for i in range(m):
+                    buf[i] &= <double>col[i] <= dlit
+            elif op == 2:
+                for i in range(m):
+                    buf[i] &= <double>col[i] > dlit
+            elif op == 3:
+                for i in range(m):
+                    buf[i] &= <double>col[i] >= dlit
+            elif op == 4:
+                for i in range(m):
+                    buf[i] &= <double>col[i] == dlit
+            else:
+                for i in range(m):
+                    buf[i] &= <double>col[i] != dlit
+        return
+    if first:
+        if op == 0:
+            for i in range(m):
+                buf[i] = <cnp.int64_t>col[i] < ilit
+        elif op == 1:
+            for i in range(m):
+                buf[i] = <cnp.int64_t>col[i] <= ilit
+        elif op == 2:
+            for i in range(m):
+                buf[i] = <cnp.int64_t>col[i] > ilit
+        elif op == 3:
+            for i in range(m):
+                buf[i] = <cnp.int64_t>col[i] >= ilit
+        elif op == 4:
+            for i in range(m):
+                buf[i] = <cnp.int64_t>col[i] == ilit
+        else:
+            for i in range(m):
+                buf[i] = <cnp.int64_t>col[i] != ilit
+    else:
+        if op == 0:
+            for i in range(m):
+                buf[i] &= <cnp.int64_t>col[i] < ilit
+        elif op == 1:
+            for i in range(m):
+                buf[i] &= <cnp.int64_t>col[i] <= ilit
+        elif op == 2:
+            for i in range(m):
+                buf[i] &= <cnp.int64_t>col[i] > ilit
+        elif op == 3:
+            for i in range(m):
+                buf[i] &= <cnp.int64_t>col[i] >= ilit
+        elif op == 4:
+            for i in range(m):
+                buf[i] &= <cnp.int64_t>col[i] == ilit
+        else:
+            for i in range(m):
+                buf[i] &= <cnp.int64_t>col[i] != ilit
+
+
+cdef inline bint _any_set(const cnp.uint8_t* buf, Py_ssize_t m) noexcept nogil:
+    cdef Py_ssize_t i
+    cdef cnp.uint8_t acc = 0
+    for i in range(m):
+        acc |= buf[i]
+    return acc != 0
+
+
+# The block of rows one conjunction is tested over at a time (in L1)
+DEF _CONJ_BLOCK = 2048
+
+# _cmp_t codes of conjunction_mask's ``kinds``
+DEF K_I1 = 0
+DEF K_I2 = 1
+DEF K_I4 = 2
+DEF K_I8 = 3
+DEF K_U1 = 4
+DEF K_U2 = 5
+DEF K_U4 = 6
+DEF K_F4 = 7
+DEF K_F8 = 8
+
+
+# the column type of each kind code (a column's type must be its code's)
+_CONJ_DTYPES = [
+    np.dtype(t)
+    for t in (
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.float32,
+        np.float64,
+    )
+]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def conjunction_mask(
+    list cols,
+    const cnp.int64_t[::1] kinds,
+    const cnp.int64_t[::1] ops,
+    const cnp.int64_t[::1] ilits,
+    const cnp.float64_t[::1] dlits,
+    const cnp.uint8_t[::1] as_double,
+    cnp.uint8_t[::1] out,
+    Py_ssize_t start,
+    Py_ssize_t stop,
+    Py_ssize_t piece=0,
+    Py_ssize_t every=0,
+):
+    """``out[start:stop]`` = the AND of tests ``cols[k] <ops[k]> literal``
+    (ops 0..5: < <= > >= == !=; the literal ``ilits[k]``, or ``dlits[k]``
+    where ``as_double[k]``), block by block in L1: a block's later tests
+    are skipped once no row of it is left. ``kinds[k]`` names the column's
+    type (int8 .. float64); every column is contiguous and as long as
+    ``out``. Same booleans as the NumPy comparisons (NaN fails all but
+    !=). With ``piece`` and ``every``, only the rows ``lo:lo + piece`` for
+    ``lo`` in ``range(start, stop, every)`` (one thread's share of pieces
+    dealt round the threads)."""
+    cdef:
+        Py_ssize_t n_tests = len(cols), k, lo, m, at, end
+        Py_ssize_t n = out.shape[0]
+        const void** ptrs = NULL
+        cnp.uint8_t* buf
+        cnp.ndarray arr
+    if (
+        n_tests < 1
+        or kinds.shape[0] != n_tests
+        or ops.shape[0] != n_tests
+        or ilits.shape[0] != n_tests
+        or dlits.shape[0] != n_tests
+        or as_double.shape[0] != n_tests
+        or start < 0
+        or stop > n
+        or piece < 0
+        or (piece > 0 and every < piece)
+    ):
+        raise ValueError("tests, rows or columns do not fit")
+    if piece == 0:
+        piece = every = max(stop - start, 1)
+    for k in range(n_tests):
+        arr = cols[k]
+        if (
+            arr.ndim != 1
+            or arr.shape[0] != n
+            or not arr.flags.c_contiguous
+            or kinds[k] < K_I1
+            or kinds[k] > K_F8
+            or arr.dtype != _CONJ_DTYPES[kinds[k]]
+            or ops[k] < 0
+            or ops[k] > 5
+        ):
+            raise ValueError("tests, rows or columns do not fit")
+    ptrs = <const void**>malloc(n_tests * sizeof(void*))
+    if ptrs == NULL:
+        raise MemoryError
+    for k in range(n_tests):
+        arr = cols[k]
+        ptrs[k] = cnp.PyArray_DATA(arr)
+    with nogil:
+        at = start
+        while at < stop:
+            end = min(at + piece, stop)
+            lo = at
+            at += every
+            while lo < end:
+                m = min(_CONJ_BLOCK, end - lo)
+                buf = &out[lo]
+                for k in range(n_tests):
+                    if k > 0 and not _any_set(buf, m):
+                        break
+                    if kinds[k] == K_I1:
+                        _cmp_into(<const cnp.int8_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
+                    elif kinds[k] == K_I2:
+                        _cmp_into(<const cnp.int16_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
+                    elif kinds[k] == K_I4:
+                        _cmp_into(<const cnp.int32_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
+                    elif kinds[k] == K_I8:
+                        _cmp_into(<const cnp.int64_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
+                    elif kinds[k] == K_U1:
+                        _cmp_into(<const cnp.uint8_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
+                    elif kinds[k] == K_U2:
+                        _cmp_into(<const cnp.uint16_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
+                    elif kinds[k] == K_U4:
+                        _cmp_into(<const cnp.uint32_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
+                    elif kinds[k] == K_F4:
+                        _cmp_into(<const cnp.float32_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
+                    else:
+                        _cmp_into(<const cnp.float64_t*>ptrs[k] + lo, m, ops[k], ilits[k], dlits[k], as_double[k], k == 0, buf)
+                lo += m
+    free(ptrs)
