@@ -312,18 +312,20 @@ def _in_bins(
 
 
 def _laid_out(method: str) -> Any:
-    """``stack`` and ``unstack``: they take the values, which eager moves at
+    """``stack``, ``unstack`` and ``asfreq``: they take the values, which eager moves at
     little cost, and a plan can start from the result."""
 
-    def lay_out(self: CaptureFrame, *args: Any, **kwargs: Any) -> Any:
+    def lay_out(self: CaptureFrame | CaptureSeries, *args: Any, **kwargs: Any) -> Any:
         kind = self._ready()
         out = getattr(self.to_pandas(), method)(*args, **kwargs)
-        self._session._record(kind, f"DataFrame.{method}", "the rows laid out")
+        self._session._record(kind, f"{self._kind}.{method}", "the rows laid out")
         return wrap(self._session, out)
 
     return lay_out
 
 
+setattr(CaptureFrame, "asfreq", _laid_out("asfreq"))
+setattr(CaptureSeries, "asfreq", _laid_out("asfreq"))
 setattr(CaptureFrame, "stack", _laid_out("stack"))
 setattr(CaptureFrame, "unstack", _laid_out("unstack"))
 setattr(CaptureFrame, "melt", captured(melt))

@@ -220,6 +220,13 @@ between the first and the last time; the label of each row's bin becomes a colum
 the rows, which takes the times at the call. The engine reduces each bin to one row,
 and eager runs the same call on those: it adds the empty bins and gives the index.
 
+- `first`, `last` and `ohlc` take the rows in the order of time, as eager does, so
+  the plan sorts them. For a list of one `Grouper` eager takes them as they come.
+- Rows that are there already and in the order of time go to eager: each bin is a
+  slice then, and 2M rows take 20 to 30 ms, less than a plan.
+- `ffill`, `bfill`, `nearest` and `asfreq` put rows at the labels of bins. Eager does
+  that at the call, at little cost, and a plan can start from the result.
+
 `rolling(n, min_periods)` has one on a column, a frame and a group-by. For the
 usual `df["r"] = df.groupby("k")["v"].rolling(24).mean().reset_index(level=0,
 drop=True)` capture knows which rows the windows came from, so nothing is sorted
@@ -248,8 +255,8 @@ or aligned if their labels are unique.
   or as one of several aggregates; a rank by order of appearance, lists of
   aggregates of several columns, unsorted groups for every category,
   `dropna=False` with categorical, object or Arrow float keys that may be missing.
-- `rolling` over a duration, centered or weighted; `first`, `last`, `ohlc`,
-  `ffill` and `asfreq` of bins, and `groupby(k).resample("7h")`, whose bins begin
+- `rolling` over a duration, centered or weighted; `ffill` and the like of
+  bins in groups, and `groupby(k).resample("7h")`, whose bins begin
   elsewhere in each group; `expanding` and `ewm`.
 - Joins on several index levels, tuples or dates as column labels.
 - `pivot`, margins of a mean, `.T`, `interpolate`, and the rest of `.str`.
@@ -289,7 +296,7 @@ another order; 41,997 go to eager. Of 126 other answers most are from missing-va
 options that capture does not read, index types of keys that are all missing, and
 the order of equal shares. It counts what pandas tests, not what users write, and
 about 230 tests fail under the plugin itself. Over pandas' tests of `resample` (about
-1,000 planned) no answer differs.
+2,800 calls on bins, planned or run at the call) no answer differs.
 
 User guide: 3,633 of 4,083 statements run without a fallback (2026-12-23). The
 others are spread thin.
@@ -353,7 +360,7 @@ over a day, so compare within a row.
 | `crosstab` with margins | 1M | 187 | 57 |
 | `drop_duplicates` of two columns, `keep="last"` | 2M | 138 | 84 |
 | `groupby.ffill` | 2M | 42 | 46 |
-| `resample("ME")` mean, or `"W"` | 2M | 920 | 70 |
+| `resample("ME")` mean, or `"W"`, times in no order | 2M | 920 | 70 |
 | `groupby(["k", pd.Grouper(freq="ME")])` mean | 2M | 1,278 | 109 |
 
 A loop over a tiny frame is the worst case: 14 rows, three queries and a new column

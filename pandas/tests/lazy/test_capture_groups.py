@@ -178,6 +178,23 @@ BINNED = {
     "grouper in a list": lambda df, f: df.groupby([pd.Grouper(key="t", freq=f)])[
         ["n", "v"]
     ].max(),
+    "grouper first": lambda df, f: df.groupby(pd.Grouper(key="t", freq=f))[
+        ["v", "g"]
+    ].first(),
+    "grouper first in a list": lambda df, f: df.groupby([pd.Grouper(key="t", freq=f)])[
+        "v"
+    ].first(),  # by row, in eager
+    "resample last": lambda df, f: df.set_index("t").resample(f)["v"].last(),
+    "resample first and more": lambda df, f: df.resample(f, on="t").agg(
+        {"n": "first", "v": "sum", "g": "last"}
+    ),
+    "resample sorted": lambda df, f: (
+        df.sort_values("t", kind="stable").resample(f, on="t")["g"].first()
+    ),
+    "resample ohlc": lambda df, f: df.set_index("t")["n"].resample(f).ohlc(),
+    "resample groups first": lambda df, f: (
+        df.set_index("t").groupby("k").resample(f)["v"].first()
+    ),
     "grouper size": lambda df, f: df.groupby(pd.Grouper(key="t", freq=f)).size(),
     "grouper and key": lambda df, f: df.groupby(["g", pd.Grouper(key="t", freq=f)])[
         ["n", "v"]
@@ -261,6 +278,26 @@ def test_where_bins_are(zone, freq, where):
     assert left_the_plan(session) == ignored
 
 
+@pytest.mark.parametrize("name", ["ffill", "bfill", "asfreq", "nearest"])
+@pytest.mark.parametrize("freq", ["h", "D", "W"])
+def test_rows_at_the_labels_of_bins(name, freq):
+    df = timed("plain").drop_duplicates("t").set_index("t").sort_index()
+
+    def program(df):
+        some = df[df["n"] > 0]
+        return [
+            getattr(some.resample(freq), name)(),
+            getattr(some["v"].resample(freq), name)(),
+            some["v"].asfreq(freq),
+            some.asfreq(freq, method="ffill"),
+        ]
+
+    session = Capture()
+    for got, expected in zip(program(session.frame(df)), program(df), strict=True):
+        tm.assert_equal(unwrap(got), expected)
+    assert session.fallbacks == []
+
+
 def test_bins_go_on_with_the_rows():
     df = timed("plain")
 
@@ -279,7 +316,17 @@ def test_bins_go_on_with_the_rows():
 @pytest.mark.parametrize(
     "program",
     [
-        lambda df: df.resample("D", on="t")["v"].first(),  # by time, not by row
+        lambda df: df.resample("D", on="t")["v"].first(min_count=2),
+        lambda df: df.resample("D", on="t")[["v", "n"]].ohlc(),
+        lambda df: df.set_index("t")["v"].resample("D").ohlc(numeric_only=True),
+        lambda df: (
+            df.drop_duplicates("t")
+            .set_index("t")
+            .sort_index()
+            .groupby("k")
+            .resample("D")["v"]
+            .ffill()
+        ),
         lambda df: df.resample("D", on="t")["v"].apply(np.median),
         lambda df: df.groupby("k").resample("ME", on="t", closed="left")["n"].sum(),
         lambda df: df.groupby(pd.Grouper(key="t", freq="D"))["n"].cumsum(),

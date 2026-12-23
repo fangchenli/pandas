@@ -763,7 +763,9 @@ class Rows:
             return
 
         def make(labels: list[str]) -> DataFrame:
-            return select(out, [*labels, *stored.values()], [*labels, *stored])
+            # a column asked for may be one of the labels
+            others = {name: at for name, at in stored.items() if name not in labels}
+            return select(out, [*labels, *others.values()], [*labels, *others])
 
         for ldf, index in ((self.labelled, labels), (self.plain, [])):
             slot = slot_of(ldf._plan)

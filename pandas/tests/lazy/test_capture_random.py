@@ -361,12 +361,12 @@ def _random_program(seed):
                     continue
                 freq = ["W", "ME", "MS", "QE", "7h", "3D", "W-TUE"][abs(bound) % 7]
                 where = [{}, {"closed": "right"}, {"label": "right"}][bound % 3]
-                func = ["sum", "mean", "count", "max"][abs(bound) % 4]
+                func = ["sum", "mean", "count", "first", "last"][abs(bound) % 5]
                 times = pd.Grouper(key="t", freq=freq, **where)
                 results.append(df[["t", "w"]].resample(freq, on="t", **where).agg(func))
                 results.append(df.groupby(["k", times])["w"].agg(func))
                 df = df.assign(x=df.groupby([times, "k"])["w"].transform("sum"))
-                results.append(df.groupby(times)["w"].agg(["min", "count"]))
+                results.append(df.groupby(times)["w"].agg(["min", "count", "last"]))
             elif step == 76:
                 long = df[["w", "k"]].stack()
                 results.append(long.reset_index())
