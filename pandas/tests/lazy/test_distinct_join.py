@@ -600,7 +600,7 @@ class TestBuildProbeOptimization:
         # Optimize and plan
         optimizer = Optimizer()
         optimized = optimizer.optimize(ldf._plan)
-        planner = PhysicalPlanner(preferred_backend="numpy")
+        planner = PhysicalPlanner()
         physical = planner.plan(optimized)
 
         # Check that row estimates are set

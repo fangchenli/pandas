@@ -1479,7 +1479,6 @@ class LazyDataFrame:
         *,
         optimize: bool = True,
         strict: bool = False,
-        engine: Literal["auto", "arrow", "numpy"] = "auto",
         use_physical_planner: bool | None = None,
         streaming: bool = False,
         batch_size: int = 65536,
@@ -1503,9 +1502,6 @@ class LazyDataFrame:
             ``compute.lazy.fallback_warnings`` is on) or a column would
             change between NumPy and Arrow. With use_physical_planner=False
             everything is eager pandas, so nothing raises.
-        engine : {"auto", "arrow", "numpy"}, default "auto"
-            Preferred execution engine. "auto" selects based on data types
-            and operation support.
         use_physical_planner : bool or None, default None
             The physical planner (None or True, the default) converts the
             logical plan to a physical plan with concrete execution
@@ -1572,8 +1568,7 @@ class LazyDataFrame:
             ``StrictModeError`` if strict=True).
             ``explain(distributed=True)`` shows which steps need every row on
             one worker. Always uses the physical planner. Cannot be combined
-            with ``engine``, ``streaming``, ``preserve_index`` or
-            ``spill_config``.
+            with ``streaming``, ``preserve_index`` or ``spill_config``.
 
         Returns
         -------
@@ -1620,7 +1615,6 @@ class LazyDataFrame:
         """
         if workers is not None:
             refused = {
-                "engine": engine != "auto",
                 "streaming": streaming,
                 "preserve_index": preserve_index,
                 "spill_config": spill_config is not None,
@@ -1646,7 +1640,6 @@ class LazyDataFrame:
             return self._collect_streaming(
                 optimize=optimize,
                 strict=strict,
-                engine=engine,
                 batch_size=batch_size,
                 preserve_index=preserve_index,
                 spill_config=spill_config,
@@ -1688,7 +1681,6 @@ class LazyDataFrame:
             return self._collect_physical(
                 optimize=optimize,
                 strict=strict,
-                engine=engine,
                 preserve_index=preserve_index,
                 order_relaxed=order == "relaxed",
                 spill_config=spill_config,
@@ -1803,7 +1795,6 @@ class LazyDataFrame:
         self,
         optimize: bool = True,
         strict: bool = False,
-        engine: Literal["auto", "arrow", "numpy"] = "auto",
         preserve_index: bool = False,
         order_relaxed: bool = False,
         spill_config: SpillConfig | None = None,
@@ -1812,8 +1803,8 @@ class LazyDataFrame:
         Execute the query using the physical planner.
 
         This method converts the logical plan to a physical plan and
-        executes it. The physical planner makes execution decisions
-        based on data characteristics and user preferences.
+        executes it. The physical planner picks each operator's algorithm;
+        storage decides which kernels run (lazy_dev/docs/STORAGE_DECIDES.md).
 
         Parameters
         ----------
@@ -1821,8 +1812,6 @@ class LazyDataFrame:
             If True, apply query optimization passes before execution.
         strict : bool, default False
             If True, fail on backend fallbacks.
-        engine : {"auto", "arrow", "numpy"}, default "auto"
-            Preferred execution backend.
         preserve_index : bool, default False
             If True, preserve the original DataFrame index.
         order_relaxed : bool, default False
@@ -1844,14 +1833,13 @@ class LazyDataFrame:
         if preserve_index:
             plan, keep = group_keys_placed(plan)
         # Convert logical plan to physical plan
-        planner = PhysicalPlanner(preferred_backend=engine, keys_as_columns=keep)
+        planner = PhysicalPlanner(keys_as_columns=keep)
         physical_plan = planner.plan(plan)
 
         # Execute physical plan
         with _strict_scope(strict):
             return execute_physical_plan(
                 physical_plan,
-                preferred_backend=engine,
                 strict=strict,
                 preserve_index=preserve_index,
                 order_relaxed=order_relaxed,
@@ -1862,7 +1850,6 @@ class LazyDataFrame:
         self,
         optimize: bool = True,
         strict: bool = False,
-        engine: Literal["auto", "arrow", "numpy"] = "auto",
         batch_size: int = 65536,
         preserve_index: bool = False,
         spill_config: SpillConfig | None = None,
@@ -1881,8 +1868,6 @@ class LazyDataFrame:
             If True, apply query optimization passes before execution.
         strict : bool, default False
             If True, fail on backend fallbacks.
-        engine : {"auto", "arrow", "numpy"}, default "auto"
-            Preferred execution backend.
         batch_size : int, default 65536
             Number of rows per batch.
         preserve_index : bool, default False
@@ -1903,12 +1888,11 @@ class LazyDataFrame:
         if preserve_index:
             plan, keep = group_keys_placed(plan)
         # Convert logical plan to physical plan
-        planner = PhysicalPlanner(preferred_backend=engine, keys_as_columns=keep)
+        planner = PhysicalPlanner(keys_as_columns=keep)
         physical_plan = planner.plan(plan)
 
         # Create execution context with streaming configuration
         context = ExecutionContext(
-            preferred_backend=engine,
             strict=strict,
             batch_size=batch_size,
             streaming_enabled=True,

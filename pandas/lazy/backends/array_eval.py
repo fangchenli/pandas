@@ -783,7 +783,6 @@ class ArrayEvaluator:
     def __init__(
         self,
         arrays: ArrayDict,
-        preferred_backend: Literal["auto", "arrow", "numpy"] = "auto",
         use_numexpr: bool = True,
         pooling_strategy: PoolingStrategy | str = PoolingStrategy.SCRATCH,
         arrow_pool: ArrowPoolBackend | str = ArrowPoolBackend.DEFAULT,
@@ -796,9 +795,6 @@ class ArrayEvaluator:
         ----------
         arrays : ArrayDict
             Dictionary mapping column names to arrays.
-        preferred_backend : {"auto", "arrow", "numpy"}
-            Accepted for compatibility and ignored: storage decides which
-            kernels run, and no column is converted to reach a kernel.
         use_numexpr : bool, default True
             Whether to use NumExpr for expression fusion when beneficial.
         pooling_strategy : PoolingStrategy or str, default SCRATCH
@@ -827,7 +823,6 @@ class ArrayEvaluator:
         # look for codes again
         self._no_codes = False
         self._dtype_cache: dict[int, LazyDtype | None] = {}
-        self._preferred_backend = preferred_backend
         self._use_numexpr = use_numexpr
 
         # Normalize pooling strategy for NumPy
@@ -1137,9 +1132,7 @@ class ArrayEvaluator:
         coded = column_codes(self._arrays.get(name))
         if coded is None:
             return None
-        sub = ArrayEvaluator(
-            {name: coded.test_values()}, preferred_backend="auto", schema=self._schema
-        )
+        sub = ArrayEvaluator({name: coded.test_values()}, schema=self._schema)
         sub._no_codes = True
         return coded, sub.evaluate(node), name
 

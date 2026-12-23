@@ -199,9 +199,7 @@ def compile_tests(
             continue
         name = coded_test_column(part)
         if name is not None and column_codes(source.get(name)) is not None:
-            got = ArrayEvaluator(
-                source, preferred_backend="auto", schema=schema
-            )._coded_test(part)
+            got = ArrayEvaluator(source, schema=schema)._coded_test(part)
             if got is None:
                 return None
             table = selection_table(got[1], got[0])
@@ -248,9 +246,7 @@ def _run_test(
         local = {c: a[lo : lo + n] for c, a in columns.items()}
     else:
         local = {c: a.take(sel[:n]) for c, a in columns.items()}
-    mask = selection_to_numpy(
-        ArrayEvaluator(local, preferred_backend="auto", schema=schema).evaluate(ir)
-    )
+    mask = selection_to_numpy(ArrayEvaluator(local, schema=schema).evaluate(ir))
     mask = np.ascontiguousarray(mask, dtype=bool).view(np.uint8)
     return lm.mask_sel(mask, sel, lo, n, out)
 
@@ -1216,9 +1212,7 @@ class TablePipeline(MorselPipeline):
         assert self.post is not None
         ir, schema, columns = self.post
         local = self._local_columns(columns, sel, lo, n, refs)
-        mask = selection_to_numpy(
-            ArrayEvaluator(local, preferred_backend="auto", schema=schema).evaluate(ir)
-        )
+        mask = selection_to_numpy(ArrayEvaluator(local, schema=schema).evaluate(ir))
         return np.flatnonzero(mask)
 
     def flush(self, st: _State) -> None:

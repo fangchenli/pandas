@@ -342,17 +342,14 @@ class TestExecutionContext:
     def test_default_context(self):
         """Test default execution context."""
         context = ExecutionContext()
-        assert context.preferred_backend == "auto"
         assert context.strict is False
         assert context.cache == {}
 
     def test_custom_context(self):
         """Test custom execution context."""
         context = ExecutionContext(
-            preferred_backend="arrow",
             strict=True,
         )
-        assert context.preferred_backend == "arrow"
         assert context.strict is True
 
 

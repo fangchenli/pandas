@@ -42,7 +42,8 @@ class LazyDtype:
     """
     Lazy type representation with nullability tracking.
 
-    Simplified type system for backend selection and validation.
+    The planned type of a column: its pandas dtype, its storage (NumPy or
+    Arrow, which decides the kernels) and whether it may hold nulls.
 
     ``na_semantics`` is how eager pandas treats a missing value of this
     column, which the storage alone does not tell (``str``,

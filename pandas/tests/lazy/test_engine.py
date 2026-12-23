@@ -973,7 +973,7 @@ class TestOrderRelaxedCollect:
         )
 
         plan = q._get_optimized_plan()
-        pplan = PhysicalPlanner(preferred_backend="auto").plan(plan)
+        pplan = PhysicalPlanner().plan(plan)
         graph = annotate_decisions(
             PipelineCompiler().compile(pplan), order_relaxed=order_relaxed
         )
@@ -1018,7 +1018,7 @@ class TestOrderRelaxedCollect:
 
         left, right = self._frames()
         q = left.lazy().join(right.lazy(), on="k", how="inner")
-        pplan = PhysicalPlanner(preferred_backend="auto").plan(q._get_optimized_plan())
+        pplan = PhysicalPlanner().plan(q._get_optimized_plan())
         graph = annotate_decisions(
             PipelineCompiler().compile(pplan), order_relaxed=True
         )

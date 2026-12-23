@@ -6,7 +6,6 @@ import dataclasses
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
-    Literal,
 )
 
 import numpy as np
@@ -20,7 +19,6 @@ from pandas.lazy.backends.convert import (
     selection_to_arrow,
     selection_to_numpy,
 )
-from pandas.lazy.backends.memory_pool import PoolingStrategy
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_index_col,
@@ -94,10 +92,9 @@ class PhysicalProject(PhysicalPlan):
     input: PhysicalPlan
     exprs: tuple[Expr, ...]
     schema: Schema
-    backend: Literal["auto", "arrow", "numpy"] = "auto"
 
     def projection_levels(self) -> ProjectionLevels | None:
-        return ((self.exprs, self.backend),)
+        return (self.exprs,)
 
     @property
     def supports_streaming(self) -> bool:
@@ -191,16 +188,7 @@ class PhysicalProject(PhysicalPlan):
     ) -> ArrayDict:
         """Evaluate expressions sequentially."""
 
-        evaluator = ArrayEvaluator(
-            input_arrays,
-            preferred_backend=self.backend,
-            schema=self.input.output_schema,
-            pooling_strategy=(
-                PoolingStrategy.SCRATCH
-                if self.backend != "arrow"
-                else PoolingStrategy.NONE
-            ),
-        )
+        evaluator = ArrayEvaluator(input_arrays, schema=self.input.output_schema)
 
         result: ArrayDict = {}
         arr_len = len(next(iter(dict.values(input_arrays)))) if input_arrays else 0
@@ -229,16 +217,7 @@ class PhysicalProject(PhysicalPlan):
         def evaluate_expr(expr: Expr) -> tuple[str, ArrayLike]:
             """Evaluate a single expression (thread worker function)."""
             # Each thread gets its own evaluator to avoid contention
-            evaluator = ArrayEvaluator(
-                input_arrays,
-                preferred_backend=self.backend,
-                schema=self.input.output_schema,
-                pooling_strategy=(
-                    PoolingStrategy.SCRATCH
-                    if self.backend != "arrow"
-                    else PoolingStrategy.NONE
-                ),
-            )
+            evaluator = ArrayEvaluator(input_arrays, schema=self.input.output_schema)
             name = extract_output_name(expr)
             value = evaluator.evaluate(expr._ir)
             # Ensure result is an array
@@ -298,7 +277,6 @@ class PhysicalFilter(PhysicalPlan):
     input: PhysicalPlan
     predicate: Expr
     schema: Schema
-    backend: Literal["auto", "arrow", "numpy"] = "auto"
 
     @property
     def supports_streaming(self) -> bool:

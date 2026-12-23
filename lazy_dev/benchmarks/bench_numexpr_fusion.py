@@ -146,16 +146,14 @@ def benchmark_fusion_module(n_rows: int = 1_000_000):
     # Direct NumPy evaluation
     from pandas.lazy.backends.array_eval import ArrayEvaluator
 
-    evaluator_no_ne = ArrayEvaluator(
-        arrays, preferred_backend="numpy", use_numexpr=False
-    )
+    evaluator_no_ne = ArrayEvaluator(arrays, use_numexpr=False)
     start = time.perf_counter()
     for _ in range(n_iterations):
         evaluator_no_ne.evaluate(expr)
     no_ne_time = (time.perf_counter() - start) / n_iterations * 1000
 
     # NumExpr fusion
-    evaluator_ne = ArrayEvaluator(arrays, preferred_backend="numpy", use_numexpr=True)
+    evaluator_ne = ArrayEvaluator(arrays, use_numexpr=True)
     start = time.perf_counter()
     for _ in range(n_iterations):
         evaluator_ne.evaluate(expr)
@@ -351,7 +349,7 @@ def benchmark_arrow_cached_functions(n_rows: int = 1_000_000):
             {},
         )
 
-        evaluator = ArrayEvaluator(arrays, preferred_backend="arrow")
+        evaluator = ArrayEvaluator(arrays)
         start = time.perf_counter()
         for _ in range(n_iterations):
             evaluator.evaluate(expr)

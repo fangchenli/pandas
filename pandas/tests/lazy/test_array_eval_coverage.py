@@ -137,9 +137,8 @@ class TestArrayEvaluatorCaseWhen:
             Literal,
         )
 
-        # Use preferred_backend=arrow to ensure arrow path
         arrays = {"x": pa.array([1, 5, 10, 15])}
-        evaluator = ArrayEvaluator(arrays, preferred_backend="arrow")
+        evaluator = ArrayEvaluator(arrays)
 
         node = Call(
             "case_when",
@@ -569,7 +568,7 @@ class TestArrayEvaluatorRowIndex:
         from pandas.lazy.ir import Call
 
         arrays = {"a": np.array([10, 20, 30])}
-        evaluator = ArrayEvaluator(arrays, preferred_backend="numpy")
+        evaluator = ArrayEvaluator(arrays)
 
         node = Call("row_index", args=(), kwargs={"offset": 0})
         result = evaluator.evaluate(node)
@@ -582,7 +581,7 @@ class TestArrayEvaluatorRowIndex:
         from pandas.lazy.ir import Call
 
         arrays = {"a": np.array([10, 20, 30])}
-        evaluator = ArrayEvaluator(arrays, preferred_backend="numpy")
+        evaluator = ArrayEvaluator(arrays)
 
         node = Call("row_index", args=(), kwargs={"offset": 100})
         result = evaluator.evaluate(node)
@@ -594,7 +593,7 @@ class TestArrayEvaluatorRowIndex:
         from pandas.lazy.ir import Call
 
         arrays = {"a": pa.array([10, 20, 30])}
-        evaluator = ArrayEvaluator(arrays, preferred_backend="arrow")
+        evaluator = ArrayEvaluator(arrays)
 
         node = Call("row_index", args=(), kwargs={"offset": 0})
         result = evaluator.evaluate(node)
@@ -616,9 +615,7 @@ class TestArrayEvaluatorPoolingStrategy:
         )
 
         arrays = {"a": np.array([1, 2, 3])}
-        evaluator = ArrayEvaluator(
-            arrays, preferred_backend="numpy", pooling_strategy=PoolingStrategy.SCRATCH
-        )
+        evaluator = ArrayEvaluator(arrays, pooling_strategy=PoolingStrategy.SCRATCH)
 
         node = Call("add", args=(FieldRef("a"), Literal(10)))
         result = evaluator.evaluate(node)
@@ -635,9 +632,7 @@ class TestArrayEvaluatorPoolingStrategy:
         )
 
         arrays = {"a": np.array([1, 2, 3])}
-        evaluator = ArrayEvaluator(
-            arrays, preferred_backend="numpy", pooling_strategy=PoolingStrategy.NONE
-        )
+        evaluator = ArrayEvaluator(arrays, pooling_strategy=PoolingStrategy.NONE)
 
         node = Call("add", args=(FieldRef("a"), Literal(10)))
         result = evaluator.evaluate(node)
@@ -653,9 +648,7 @@ class TestArrayEvaluatorPoolingStrategy:
         )
 
         arrays = {"a": np.array([1, 2, 3])}
-        evaluator = ArrayEvaluator(
-            arrays, preferred_backend="numpy", pooling_strategy="none"
-        )
+        evaluator = ArrayEvaluator(arrays, pooling_strategy="none")
 
         node = Call("add", args=(FieldRef("a"), Literal(10)))
         result = evaluator.evaluate(node)
@@ -766,7 +759,7 @@ class TestArrayEvaluatorAliasingSafety:
             A(A(R("a"), R("b")), A(R("c"), R("d"))),
             A(A(R("e"), R("f")), A(R("g"), R("h"))),
         )
-        got = np.asarray(ArrayEvaluator(d, preferred_backend="numpy").evaluate(tree))
+        got = np.asarray(ArrayEvaluator(d).evaluate(tree))
         want = ((d["a"] + d["b"]) + (d["c"] + d["d"])) + (
             (d["e"] + d["f"]) + (d["g"] + d["h"])
         )
@@ -783,9 +776,7 @@ class TestArrayEvaluatorAliasingSafety:
         A = lambda x, y: Call("add", (x, y))
         d = self._data()
         originals = {c: v.copy() for c, v in d.items()}
-        ArrayEvaluator(d, preferred_backend="numpy").evaluate(
-            A(A(R("a"), R("b")), A(R("c"), R("d")))
-        )
+        ArrayEvaluator(d).evaluate(A(A(R("a"), R("b")), A(R("c"), R("d"))))
         for c, v in originals.items():
             tm.assert_numpy_array_equal(d[c], v)
 
@@ -800,9 +791,7 @@ class TestArrayEvaluatorAliasingSafety:
         A = lambda x, y: Call("add", (x, y))
         d = {"a": np.arange(1, 6, dtype=float)}
         got = np.asarray(
-            ArrayEvaluator(d, preferred_backend="numpy").evaluate(
-                A(A(R("a"), R("a")), A(R("a"), R("a")))
-            )
+            ArrayEvaluator(d).evaluate(A(A(R("a"), R("a")), A(R("a"), R("a"))))
         )
         tm.assert_numpy_array_equal(got, d["a"] * 4)
 
@@ -824,7 +813,7 @@ class TestArrayEvaluatorCastNoStringify:
     def test_unsupported_cast_raises_not_stringify(self):
         from pandas.lazy.backends.array_eval import ArrayEvaluator
 
-        ev = ArrayEvaluator({}, preferred_backend="arrow")
+        ev = ArrayEvaluator({})
         with pytest.raises(NotImplementedError, match="not supported"):
             ev._dtype_to_arrow("interval[int64]")
 

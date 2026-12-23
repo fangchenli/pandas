@@ -540,9 +540,7 @@ class PhysicalSort(PhysicalPlan):
                 return take_all_columns(input_arrays, sort_indices)
 
         # Multi-column or computed expression sort - use evaluator
-        evaluator = ArrayEvaluator(
-            input_arrays, preferred_backend="auto", schema=self.input.output_schema
-        )
+        evaluator = ArrayEvaluator(input_arrays, schema=self.input.output_schema)
 
         # Evaluate sort keys
         sort_key_arrays = []
@@ -646,9 +644,7 @@ class PhysicalSort(PhysicalPlan):
                 return _take_rows(input_arrays, sort_indices)
 
         # Multi-column sort
-        evaluator = ArrayEvaluator(
-            input_arrays, preferred_backend="auto", schema=self.input.output_schema
-        )
+        evaluator = ArrayEvaluator(input_arrays, schema=self.input.output_schema)
 
         sort_key_arrays = []
         for expr in self.by:
@@ -876,9 +872,7 @@ class PhysicalTopK(PhysicalPlan):
                 return _take_rows(arrays, topk_indices)
 
         # Multi-key case: lexsort + take top k
-        evaluator = ArrayEvaluator(
-            arrays, preferred_backend="auto", schema=self.input.output_schema
-        )
+        evaluator = ArrayEvaluator(arrays, schema=self.input.output_schema)
         sort_key_arrays = []
 
         for expr in self.by:
@@ -899,9 +893,7 @@ class PhysicalTopK(PhysicalPlan):
     def _sort_arrays(self, arrays: ArrayDict) -> ArrayDict:
         """Sort arrays by the sort keys (used when k >= array length)."""
 
-        evaluator = ArrayEvaluator(
-            arrays, preferred_backend="auto", schema=self.input.output_schema
-        )
+        evaluator = ArrayEvaluator(arrays, schema=self.input.output_schema)
         sort_key_arrays = []
 
         for expr in self.by:
@@ -975,9 +967,7 @@ class PhysicalTopK(PhysicalPlan):
                     return _take_rows(input_arrays, sort_indices)
 
             # Fall back to multi-key sort for full result
-            evaluator = ArrayEvaluator(
-                input_arrays, preferred_backend="auto", schema=self.input.output_schema
-            )
+            evaluator = ArrayEvaluator(input_arrays, schema=self.input.output_schema)
             sort_key_arrays = []
             for expr in self.by:
                 ir = expr._ir
@@ -1029,9 +1019,7 @@ class PhysicalTopK(PhysicalPlan):
                 return _take_rows(input_arrays, topk_indices)
 
         # Multi-column TopK - evaluate all keys and use argpartition + sort
-        evaluator = ArrayEvaluator(
-            input_arrays, preferred_backend="auto", schema=self.input.output_schema
-        )
+        evaluator = ArrayEvaluator(input_arrays, schema=self.input.output_schema)
 
         sort_key_arrays = []
         for expr in self.by:
