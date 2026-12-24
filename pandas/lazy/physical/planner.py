@@ -39,6 +39,7 @@ from pandas.lazy.optimize.utils import (
     counted_column,
     get_referenced_columns,
 )
+from pandas.lazy.physical import join_memory
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalMaterialize,
@@ -159,10 +160,13 @@ class PhysicalPlanner:
     def __init__(
         self,
         keys_as_columns: frozenset[int] = frozenset(),
+        memory_budget: int | str | MemoryBudget | None = None,
     ) -> None:
         # ids of the logical Aggregate nodes whose keys stay columns when the
         # index is preserved (pandas/lazy/index_keys.py)
         self.keys_as_columns = keys_as_columns
+        # what the query will run under (see ``collect``)
+        self.memory_budget = memory_budget
 
     def _materialize_for_breaker(
         self,
@@ -475,6 +479,8 @@ class PhysicalPlanner:
     def _collapse_join_chains(self, plan: PhysicalPlan) -> PhysicalPlan:
         """Collapse left-deep trees of eligible inner joins into one
         PhysicalJoinChain breaker (late materialization — see that class).
+        A join on its own becomes a chain of one step when its larger table
+        is a file too big to read whole, which a chain can stream.
 
         Statically eligible step: inner, single-key equi. Runtime gates
         (key dtypes, name overlap, spill/index contexts) live in the chain
@@ -495,19 +501,14 @@ class PhysicalPlanner:
             # pack into one int64 at runtime). Non-int composite keys keep
             # the nested joins so the decision layer can still route them
             # to acero (chains have no acero fallback inside).
-            ls = node.left.output_schema
-            rs = node.right.output_schema
-            for ln, rn in pairs:
-                for schema, name in ((ls, ln), (rs, rn)):
-                    dt = schema[name]
-                    np_dt = getattr(dt, "numpy_dtype", None)
-                    if np_dt is None or np_dt.kind not in "iu":
-                        return False
-            return True
+            return join_memory.integer_keys(node)
 
         def rewrite(node: PhysicalPlan) -> PhysicalPlan:
             inner = _unwrap_materialize(node)
-            if is_step(inner) and is_step(_unwrap_materialize(inner.left)):
+            if is_step(inner) and (
+                is_step(_unwrap_materialize(inner.left))
+                or join_memory.streams_alone(inner, self.memory_budget)
+            ):
                 # Collect the maximal left-deep chain bottom-up.
                 steps: list[PhysicalHashJoin] = []
                 cur = inner
@@ -1117,6 +1118,9 @@ def _execute_in(
         # several inputs: every NumPy column is a fresh np.concatenate
         isinstance(plan, PhysicalConcat) and len(plan.inputs) > 1
     )
+    if isinstance(plan, PhysicalJoinChain):
+        # (a table whose rows all match comes out as it went in)
+        materialized_output = _reads_files_once(plan)
     return arrays_to_dataframe(
         arrays,
         index_names=context.index_names,
@@ -1125,6 +1129,14 @@ def _execute_in(
         schema=plan.output_schema,
         materialized_output=materialized_output,
     )
+
+
+def _reads_files_once(plan: PhysicalPlan) -> bool:
+    """Whether every column under ``plan`` is this query's own: read from a
+    file, by one reader."""
+    if isinstance(plan, (PhysicalScan, PhysicalCachedSubplan)):
+        return False
+    return all(_reads_files_once(child) for child in plan.children())
 
 
 def _resets_index(plan: PhysicalPlan) -> bool:

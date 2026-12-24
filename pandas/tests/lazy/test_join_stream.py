@@ -705,3 +705,59 @@ class TestSplitChain:
         [(folder, n_files)] = folders
         assert n_files > 0
         assert not folder.exists()
+
+    @pytest.mark.parametrize("last", [100, 60])
+    @pytest.mark.parametrize("swapped", [False, True])
+    def test_two_tables(self, tmp_path, runs, streamed, last, swapped):
+        def query(fact, orders, **tables):
+            orders = orders.filter(col("day") < last)
+            if swapped:
+                joined = orders.join(fact, left_on="o2", right_on="o")
+            else:
+                joined = fact.join(orders, left_on="o", right_on="o2")
+            return (
+                joined.group_by("note", "k")
+                .agg(col("v").sum().alias("total"), col("day").max().alias("last"))
+                .sort("note", "k")
+            )
+
+        self._check(query, self._star(tmp_path), "150KB")
+        assert runs and runs[0] > 1
+        assert streamed and streamed[0] > 1
+
+    def test_two_tables_that_fit(self, tmp_path, runs, streamed):
+        def query(fact, kind, **tables):
+            joined = fact.join(kind, left_on="k", right_on="k2")
+            return joined.group_by("g").agg(col("v").sum().alias("total")).sort("g")
+
+        self._check(query, self._star(tmp_path), "2MB", on_disk=False)
+        assert streamed and streamed[0] > 1
+        assert not runs
+
+    @pytest.mark.parametrize("preserve_index", [False, True])
+    def test_two_tables_order_seen(self, tmp_path, streamed, preserve_index):
+        # the joined rows are the result: read whole, in the order of a merge
+        frames, paths = self._star(tmp_path)
+        expected = frames["fact"].merge(frames["orders"], left_on="o", right_on="o2")
+        with tm.assert_produces_warning(MemoryBudgetWarning, match="at least"):
+            result = (
+                scan(paths["fact"])
+                .join(scan(paths["orders"]), left_on="o", right_on="o2")
+                .collect(memory_budget="300KB", preserve_index=preserve_index)
+            )
+        tm.assert_frame_equal(result.reset_index(drop=True), expected)
+        assert not streamed
+
+
+def test_joined_frames_not_shared_with_the_result():
+    # every row of the first table matches once: its columns come out of a
+    # chain as they are, and must not be the caller's own
+    fact = pd.DataFrame({"a": np.arange(3000), "b": np.arange(3000) % 7})
+    left = pd.DataFrame({"a": np.arange(3000), "x": np.arange(3000.0)})
+    right = pd.DataFrame({"b": np.arange(7), "y": np.arange(7.0)})
+    joined = fact.lazy().join(left.lazy(), on="a").join(right.lazy(), on="b")
+    result = joined.collect()
+    before = fact.copy(), left.copy()
+    result.iloc[:, :] = -1
+    tm.assert_frame_equal(fact, before[0])
+    tm.assert_frame_equal(left, before[1])

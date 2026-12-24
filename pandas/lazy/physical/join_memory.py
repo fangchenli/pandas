@@ -26,7 +26,10 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy import engine_entry
-from pandas.lazy.backends.budget import MemoryBudgetWarning
+from pandas.lazy.backends.budget import (
+    MemoryBudget,
+    MemoryBudgetWarning,
+)
 from pandas.lazy.physical.base import PhysicalMaterialize
 from pandas.lazy.physical.groupby_stream import (
     PART_BITS,
@@ -45,12 +48,15 @@ if TYPE_CHECKING:
     from collections.abc import (
         Collection,
         Iterable,
+        Sequence,
     )
 
-    from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.physical.base import PhysicalPlan
-    from pandas.lazy.types import Schema
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 # The batches of a streamed base: their bytes, with the read ahead and the
 # joined rows a batch gives, stay within this share of the budget.
@@ -88,18 +94,55 @@ def stream_slot(chain: PhysicalJoinChain, budget: MemoryBudget | None) -> int | 
         or not _morsel_pipelines()
     ):
         return None
-    return budget.choice(chain, "stream_slot", lambda: _largest_scan(chain, budget))
+    return budget.choice(
+        chain, "stream_slot", lambda: _largest_scan(chain.bases, budget)
+    )
 
 
-def _largest_scan(chain: PhysicalJoinChain, budget: MemoryBudget) -> int | None:
-    sizes = []
-    for base in chain.bases:
-        scan = base_scan(base)
-        sizes.append(
-            -1 if scan is None or scan.limit is not None else scan.decoded_size()
-        )
+def integer_keys(join: PhysicalHashJoin) -> bool:
+    """Whether the join's keys are integers in NumPy storage on both sides:
+    what the lookups that a streamed table probes are built from."""
+    pairs = join.key_pairs()
+    if not pairs:
+        return False
+    left, right = join.left.output_schema, join.right.output_schema
+    return all(
+        _is_integer(left.fields[a]) and _is_integer(right.fields[b]) for a, b in pairs
+    )
+
+
+def _is_integer(dtype: LazyDtype) -> bool:
+    kind = None if dtype.numpy_dtype is None else dtype.numpy_dtype.kind
+    return dtype.arrow_type is None and kind is not None and kind in "iu"
+
+
+def streams_alone(
+    join: PhysicalHashJoin, memory_budget: int | str | MemoryBudget | None
+) -> bool:
+    """Whether a join of two tables, a file scan too big to read whole under
+    ``memory_budget`` among them, can run as a chain that streams it."""
+    if join.how != "inner" or not integer_keys(join):
+        return False
+    if all(base_scan(side) is None for side in join.children()):
+        return False
+    budget = MemoryBudget.from_setting(memory_budget)
+    return budget is not None and _largest_scan(join.children(), budget) is not None
+
+
+def _largest_scan(bases: Sequence[PhysicalPlan], budget: MemoryBudget) -> int | None:
+    scans = [base_scan(base) for base in bases]
+    sizes = [
+        -1 if scan is None or scan.limit is not None else scan.decoded_size()
+        for scan in scans
+    ]
     slot = max(range(len(sizes)), key=sizes.__getitem__)
-    if not budget.too_big_to_read_whole(sizes[slot]):
+    scan = scans[slot]
+    if scan is None or sizes[slot] < 0:
+        return None
+    # (dictionary-coded columns can take several times what they decode to)
+    if not budget.too_big_to_read_whole(sizes[slot]) and (
+        scan.held_size(scan.file_rows()) <= budget.share(KEPT_SHARE)
+    ):
         return None
     return slot
 
@@ -189,10 +232,8 @@ def _split_table(
     schema = scan.output_schema
     for table, keys in ((schema, probe.keys), (root, probe.parent_keys)):
         for key in keys:
-            dtype = table.fields[key].numpy_dtype
-            if table.fields[key].arrow_type is not None or dtype is None:
-                return None
-            if dtype.kind not in "iu" or dtype == np.dtype("uint64"):
+            dtype = table.fields[key]
+            if not _is_integer(dtype) or dtype.numpy_dtype == np.dtype("uint64"):
                 return None
     first = scan.key_range(probe.keys[0])
     if first is not None:

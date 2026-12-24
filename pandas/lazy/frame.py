@@ -1860,7 +1860,7 @@ class LazyDataFrame:
         if preserve_index:
             plan, keep = group_keys_placed(plan)
         # Convert logical plan to physical plan
-        planner = PhysicalPlanner(keys_as_columns=keep)
+        planner = PhysicalPlanner(keys_as_columns=keep, memory_budget=memory_budget)
         physical_plan = planner.plan(plan)
 
         # Execute physical plan
@@ -1931,7 +1931,7 @@ class LazyDataFrame:
         if row_group_size < 1:
             raise ValueError("row_group_size must be positive")
         plan = self._get_optimized_plan() if optimize else self._plan
-        physical_plan = PhysicalPlanner().plan(plan)
+        physical_plan = PhysicalPlanner(memory_budget=memory_budget).plan(plan)
         # Parquet encoding runs on its own thread (it lets go of the GIL)
         # while the query makes the next batch; two tables wait at most
         tables: queue.Queue[pa.Table | None] = queue.Queue(maxsize=2)

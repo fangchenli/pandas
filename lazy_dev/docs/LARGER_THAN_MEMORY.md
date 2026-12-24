@@ -370,9 +370,32 @@ Measured (all answers right):
 TPC-H SF-10 at a 500 MB budget: all 22 right, the largest peak 1.5 GB
 (q18).
 
-**Not split:** a join of two tables only (it is not a chain and reads both
-whole), a chain whose row order is seen, tables below another table in the
-join tree, text or nullable keys, and tables in memory.
+**Joins of two tables.** An inner join on integer keys with a file scan too
+big to read whole (`join_memory.streams_alone`) is planned as a chain of one
+step, so it streams and splits in the same way. When its row order is seen it
+runs as the plain join it was. A table streams from a quarter of the budget by
+its decoded size, or half by the size its columns take in memory (dictionary
+coding can hide most of that).
+
+| | before | now |
+| --- | --- | --- |
+| q12 / q14 / q19 peak, SF-10, 500 MB budget | 1.20 / 1.25 / 1.33 GB | 0.41 / 0.51 / 0.48 GB |
+| q14, SF-50, default budget | 10.7 s / 4.8 GB | 5.8 s / 2.2 GB |
+| q19, SF-50, default budget | 17.5 s / 5.5 GB | 12.0 s / 2.7 GB |
+| q12, SF-50, 2 GB budget | | 12.0 s / 1.4 GB |
+
+**Not split:** a join whose row order is seen, left, outer, semi and anti
+joins, tables below another table in the join tree, text or nullable keys,
+and tables in memory.
+
+**Next to Polars 2.2** (its streaming engine, the default since 2.0; TPC-H
+SF-10 from Parquet, 4 cores, fresh process a query, all answers right; its
+budget set with `POLARS_OOC_MEMORY_BUDGET_MB`):
+
+| | lazy pandas | Polars 2.2 |
+| --- | --- | --- |
+| default budget: total time / largest peak | 38.3 s / 7.6 GB | 20.1 s / 3.7 GB |
+| 500 MB budget: total time / largest peak | 62.0 s / 1.5 GB | 37.0 s / 1.3 GB |
 
 ### A warning when a join will not fit
 

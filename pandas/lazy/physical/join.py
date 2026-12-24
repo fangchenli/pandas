@@ -1965,6 +1965,8 @@ class PhysicalJoinChain(PhysicalPlan):
             and not context.preserve_index
             and not context.user_set_index
         )
+        # one join whose row order is seen keeps it at least cost by itself
+        compose_ok = compose_ok and (self.order_free or len(self.steps) > 1)
         restore = self.restore_order and not self.order_free
         if (
             compose_ok
