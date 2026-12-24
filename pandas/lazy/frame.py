@@ -1585,7 +1585,10 @@ class LazyDataFrame:
             default) takes the option ``compute.lazy.memory_budget``, whose
             default is 60% of the memory free when the query starts. The
             result itself has to fit in memory. Arrays are counted by their
-            buffers, so the process can peak somewhat above the budget.
+            buffers, so the process can peak somewhat above the budget. A
+            join holds every table but its largest in memory: when the
+            Parquet footers show that these take more than the budget, a
+            ``MemoryBudgetWarning`` says so before anything is read.
 
         Returns
         -------

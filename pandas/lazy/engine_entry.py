@@ -3,7 +3,7 @@ The engine's entry points, for the layers below it.
 
 The layers are, bottom up: kernels (``backends``), physical operators
 (``physical``), the pipeline engine (``engine``), then the planner and the
-user-facing frame. Imports go downwards only. Four operations go the other
+user-facing frame. Imports go downwards only. Five operations go the other
 way at run time, because a lower layer has work that only the engine can
 schedule:
 
@@ -13,6 +13,8 @@ schedule:
   (``PhysicalJoinChain``);
 - ``hash_build``: a large join build side is hashed across the engine's
   threads (``backends.numpy.join``);
+- ``lookup_bytes``: the size a join's lookup will have, for the check of a
+  query's joins against its memory budget (``physical.join_stream``);
 - ``kept_tables``: the lookups a join chain keeps from batch to batch of
   a table that streams through it (``physical.join_stream``).
 
@@ -35,5 +37,7 @@ execute_plan: Any = _not_loaded
 run_chain: Any = _not_loaded
 # engine.morsel.jointree.hash_build(keys)
 hash_build: Any = _not_loaded
+# engine.morsel.jointree.lookup_bytes(n, span, member) -> int
+lookup_bytes: Any = _not_loaded
 # engine.morsel.jointree.KeptTables()
 kept_tables: Any = _not_loaded

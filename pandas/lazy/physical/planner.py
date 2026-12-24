@@ -484,15 +484,8 @@ class PhysicalPlanner:
         def is_step(node: PhysicalPlan) -> TypeGuard[PhysicalHashJoin]:
             if not (isinstance(node, PhysicalHashJoin) and node.how == "inner"):
                 return False
-            if node.on is not None:
-                pairs = [(k, k) for k in node.on]
-            elif (
-                node.left_on is not None
-                and node.right_on is not None
-                and len(node.left_on) == len(node.right_on)
-            ):
-                pairs = list(zip(node.left_on, node.right_on, strict=True))
-            else:
+            pairs = node.key_pairs()
+            if pairs is None:
                 return False
             if len(pairs) == 1:
                 return True

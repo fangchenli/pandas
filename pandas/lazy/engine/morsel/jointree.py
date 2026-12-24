@@ -431,6 +431,17 @@ def _dense_limit(n: int) -> int:
     return max(limit, min(2**31 - 1, 4 * m))
 
 
+def lookup_bytes(n: int, span: int | None, member: bool = False) -> int:
+    """The bytes a ``Lookup`` of ``n`` distinct keys over a range of ``span``
+    values takes (None: not known, at least that of keys without gaps)."""
+    if span is None:
+        span = n
+    if span <= _dense_limit(n):
+        return span if member and _MEMBER_LOOKUPS else 4 * span
+    slots, _ = _hash_regions(n, 1)
+    return 16 * slots
+
+
 def hash_build(
     keys: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
@@ -1478,20 +1489,6 @@ class TablePipeline(MorselPipeline):
 # ---------------------------------------------------------------------------
 
 
-def _key_pairs(step: PhysicalHashJoin) -> list[tuple[str, str]] | None:
-    if step.how != "inner":
-        return None
-    if step.on is not None:
-        pairs = [(k, k) for k in step.on]
-    elif step.left_on is not None and step.right_on is not None:
-        if len(step.left_on) != len(step.right_on):
-            return None
-        pairs = list(zip(step.left_on, step.right_on, strict=True))
-    else:
-        return None
-    return pairs if len(pairs) in (1, 2) else None
-
-
 def _int_key(arr: ArrayLike) -> bool:
     return (
         isinstance(arr, np.ndarray)
@@ -1530,8 +1527,8 @@ def plan_chain(
     col_map = dict.fromkeys(datas[0], 0)
     links = []
     for i, step in enumerate(steps, start=1):
-        pairs = _key_pairs(step)
-        if pairs is None:
+        pairs = step.key_pairs()
+        if step.how != "inner" or pairs is None or len(pairs) > 2:
             return None
         right = datas[i]
         owners = set()
@@ -2249,4 +2246,5 @@ def _run_tree(
 
 engine_entry.run_chain = run_chain
 engine_entry.hash_build = hash_build
+engine_entry.lookup_bytes = lookup_bytes
 engine_entry.kept_tables = KeptTables

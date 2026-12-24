@@ -63,5 +63,11 @@ def test_layer_imports_nothing_above_it(layer):
 def test_engine_entry_points_are_set():
     from pandas.lazy import engine_entry
 
-    for name in ("execute_plan", "run_chain", "hash_build", "kept_tables"):
+    for name in (
+        "execute_plan",
+        "run_chain",
+        "hash_build",
+        "lookup_bytes",
+        "kept_tables",
+    ):
         assert getattr(engine_entry, name) is not engine_entry._not_loaded

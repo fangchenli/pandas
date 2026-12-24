@@ -556,6 +556,71 @@ class PhysicalParquetScan(PhysicalPlan):
             for fragment in self.dataset().get_fragments()
         )
 
+    def _row_groups(self) -> Iterator[tuple[pq.FileMetaData, list[int]]]:
+        """Each file's footer with the row groups of it that are scanned."""
+        for fragment in self.dataset().get_fragments():
+            yield fragment.metadata, [info.id for info in fragment.row_groups]
+
+    def row_count(self) -> int | None:
+        """The rows the scan gives; None when a predicate or limit makes
+        that unknown before it runs."""
+        if self.predicate is not None or self.limit is not None:
+            return None
+        return sum(
+            metadata.row_group(g).num_rows
+            for metadata, groups in self._row_groups()
+            for g in groups
+        )
+
+    def held_size(self, n_rows: int) -> int:
+        """About the bytes ``n_rows`` rows of the scanned columns take in
+        memory: numbers and times at their type's width, others as
+        ``decoded_size`` (which counts a dictionary-coded column at its
+        codes' width, a tenth of what TPC-H l_quantity takes)."""
+        wide, others = 0, []
+        for field_ in self.dataset().schema:
+            if self.columns is not None and field_.name not in self.columns:
+                continue
+            if pa.types.is_primitive(field_.type):
+                wide += max(field_.type.bit_width // 8, 1)
+            else:
+                others.append(field_.name)
+        size = wide * n_rows
+        if others:
+            size += sum(
+                self._fragment_size(fragment, tuple(others))
+                for fragment in self.dataset().get_fragments()
+            )
+        return size
+
+    def key_span(self, column: str) -> int | None:
+        """The width of an integer column's value range, from the row
+        groups' statistics; None when one has none."""
+        low, high = [], []
+        for metadata, groups in self._row_groups():
+            if not groups:
+                continue
+            first = metadata.row_group(groups[0])
+            index = next(
+                (
+                    i
+                    for i in range(first.num_columns)
+                    if first.column(i).path_in_schema == column
+                ),
+                None,
+            )
+            if index is None:
+                return None
+            for g in groups:
+                stats = metadata.row_group(g).column(index).statistics
+                if stats is None or not stats.has_min_max:
+                    return None
+                low.append(stats.min)
+                high.append(stats.max)
+        if not low or not isinstance(low[0], int):
+            return None
+        return max(high) - min(low) + 1
+
     def _fragment_size(
         self, fragment: ds.ParquetFileFragment, columns: tuple[str, ...] | None
     ) -> int:

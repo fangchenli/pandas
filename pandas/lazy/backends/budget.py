@@ -28,6 +28,8 @@ from typing import (
     TypeVar,
 )
 
+from pandas.errors import PerformanceWarning
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -93,6 +95,16 @@ def available_memory() -> int | None:
     except ImportError:
         return None
     return int(psutil.virtual_memory().available)
+
+
+class MemoryBudgetWarning(PerformanceWarning):
+    """
+    A join has to hold more in memory than the query's memory budget.
+
+    Raised before the query reads any data, from the row counts, key ranges
+    and column sizes in the Parquet footers. The query still runs, and may
+    run out of memory.
+    """
 
 
 class MemoryBudget:

@@ -327,6 +327,35 @@ Every query now stays under the budget. The kept lookups are still held
 whole: a budget smaller than them (q9 keeps about 4.4 GB) is exceeded,
 which would take partitioning the chain by key (a grace join).
 
+### A warning when a join will not fit
+
+What a streamed chain keeps, every table but the streamed one and their
+lookups, has no way to disk: a smaller budget is exceeded. The size is
+known before any data is read, so `join_stream.warn_of_large_joins` works
+it out when a query starts and raises a `MemoryBudgetWarning` when it is
+more than the budget.
+
+- **Table**: the footer's row count times the width of its numbers and
+  times, plus the decoded size of its text columns
+  (`PhysicalParquetScan.held_size`).
+- **Lookup**: from the row count and the keys' min and max in the row
+  groups' statistics (`key_span`), by the rule the lookup itself follows
+  (`jointree.lookup_bytes`: dense positions, a byte a key, or hash slots).
+- **Not counted**: a table with a filter (its rows are not known), the
+  lookup of a table that a filtered one below it reduces first, tables in
+  memory, and subqueries. The message then says "at least", not "about".
+- A join that does not stream (two tables, or its row order is seen) holds
+  all its tables; their sizes are counted, not its lookups.
+
+Against what the chains really kept: q9 4.4 GB estimated and 4.5 GB kept at
+SF-50, 0.94 and 0.95 GB at SF-10; q18 0.53 and 0.54; q10 0.26 and 0.33 (a
+filtered orders is left out). TPC-H does not warn at the default budget. The
+check itself takes under 3 ms a query; opening the files, which the
+query needs anyway, is done earlier.
+
+A key-partitioned (grace) chain would keep such joins inside the budget. It
+is not built.
+
 ### Text queries at 20M rows
 
 - A group-by that takes a scan's batches has the filters and projections

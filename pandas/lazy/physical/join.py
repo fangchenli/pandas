@@ -831,6 +831,17 @@ class PhysicalHashJoin(PhysicalPlan):
     # matches eager pd.merge by construction.
     planned_acero: bool = False
 
+    def key_pairs(self) -> list[tuple[str, str]] | None:
+        """The key columns joined to each other, ``(left, right)``; None
+        for a join without equal lists of them."""
+        if self.on is not None:
+            return [(k, k) for k in self.on]
+        if self.left_on is None or self.right_on is None:
+            return None
+        if len(self.left_on) != len(self.right_on):
+            return None
+        return list(zip(self.left_on, self.right_on, strict=True))
+
     def execute(self, context: ExecutionContext) -> ArrayDict:
         # Execute left and right sides in parallel. Every join path needs both
         # sides materialized (a hash join needs the full build side; this

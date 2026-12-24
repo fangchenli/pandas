@@ -81,7 +81,10 @@ from pandas.lazy.physical.groupby_stream import (
     takes_batches,
 )
 from pandas.lazy.physical import join_stream
-from pandas.lazy.physical.join import PhysicalJoinChain
+from pandas.lazy.physical.join import (
+    PhysicalHashJoin,
+    PhysicalJoinChain,
+)
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 from pandas.lazy.threads import shared_pool
 
@@ -191,6 +194,26 @@ def _streams_into_chain(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
         and all(isinstance(op, PhysicalMaterialize) for op in pipeline.operators)
         and not (ctx.spill_enabled or ctx.preserve_index or ctx.user_set_index)
         and join_stream.stream_slot(sink.node, ctx.memory_budget) == pipeline.sink_slot
+    )
+
+
+def _warn_of_large_joins(graph: PipelineGraph, ctx: ExecutionContext) -> None:
+    """Warn, before anything is read, of joins that will hold more than the
+    memory budget (``join_stream.warn_of_large_joins``)."""
+    if ctx.memory_budget is None:
+        return
+    slots: dict[int, int | None] = {}
+    joins = {}
+    for pipeline in graph.pipelines:
+        sink = pipeline.sink
+        if not isinstance(sink, NodeSink):
+            continue
+        if isinstance(sink.node, (PhysicalJoinChain, PhysicalHashJoin)):
+            joins[id(sink.node)] = sink.node
+            if _streams_into_chain(pipeline, ctx):
+                slots[id(sink.node)] = pipeline.sink_slot
+    join_stream.warn_of_large_joins(
+        ((node, slots.get(key)) for key, node in joins.items()), ctx.memory_budget
     )
 
 
@@ -668,6 +691,7 @@ class PipelineExecutor:
     """
 
     def execute(self, graph: PipelineGraph, context: ExecutionContext) -> ArrayDict:
+        _warn_of_large_joins(graph, context)
         if _concurrent_pipelines_enabled(graph, context):
             self._execute_concurrent(graph, context)
         else:

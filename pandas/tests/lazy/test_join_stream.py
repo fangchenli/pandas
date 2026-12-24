@@ -4,6 +4,8 @@ sorts that check for ties in place of a kept row order, and the group-by
 that makes its held rows into partial tables part by part
 (pandas/lazy/physical/groupby_stream.py)."""
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -16,9 +18,11 @@ from pandas.lazy import (
 )
 from pandas.lazy.backends.budget import (
     MemoryBudget,
+    MemoryBudgetWarning,
     parse_size,
 )
 from pandas.lazy.engine import pipeline
+from pandas.lazy.engine.morsel import jointree
 from pandas.lazy.physical import (
     groupby_stream,
     join_stream,
@@ -395,3 +399,113 @@ class TestScanIndex:
         got = scan(paths["da"]).join(scan(paths["db"]), how="cross").collect()
         assert len(got) == len(frames["da"]) * len(frames["db"])
         assert not any("__index__" in names for names in seen)
+
+
+class TestLargeJoinWarning:
+    """A join that will hold more than the budget says so before it reads."""
+
+    @staticmethod
+    def _tables(folder, n=4_000, step=1, **write):
+        """A fact table, and two tables of ``n`` keys ``step`` apart."""
+        rng = np.random.default_rng(8)
+        a = rng.permutation(n) * step
+        fact = pd.DataFrame({"a": rng.choice(a, 60_000), "v": rng.random(60_000)})
+        frames = {
+            "fact": fact,
+            "da": pd.DataFrame({"a": a, "b": rng.integers(0, 50, n), "x": 1.5}),
+            "db": pd.DataFrame({"b": np.arange(50), "y": np.arange(50) % 3}),
+        }
+        scans = {}
+        for name, frame in frames.items():
+            path = folder / f"{name}.parquet"
+            table = pa.Table.from_pandas(frame, preserve_index=False)
+            pq.write_table(table, path, row_group_size=1_000, **write)
+            scans[name] = scan(str(path))
+        return scans
+
+    @staticmethod
+    def _query(fact, da, db):
+        joined = fact.join(da, on="a").join(db, on="b")
+        return (
+            joined.group_by("y")
+            .agg((col("v") * col("x")).sum().alias("s"), col("v").count().alias("n"))
+            .sort("y")
+        )
+
+    @pytest.mark.parametrize("step", [1, 5, 10**12])
+    def test_size_is_what_the_join_keeps(self, tmp_path, monkeypatch, step):
+        estimates, kept = [], []
+        held_tables = join_stream.held_tables
+        release = jointree.KeptTables.release
+
+        def held(join, slot):
+            estimates.append((slot, *held_tables(join, slot)))
+            return estimates[-1][1:]
+
+        def measured(self):
+            total = 0
+            for table in self.pipelines or ():
+                if table.lookup is not None:
+                    total += sum(c.nbytes for c in dict.values(table.data))
+                    for name in ("table", "pos", "slots"):
+                        total += getattr(table.lookup, name, np.empty(0)).nbytes
+            kept.append(total)
+            release(self)
+
+        monkeypatch.setattr(join_stream, "held_tables", held)
+        monkeypatch.setattr(jointree.KeptTables, "release", measured)
+        self._query(**self._tables(tmp_path, step=step)).collect(memory_budget="1MB")
+        [(slot, sizes, known)] = estimates
+        assert slot is not None and known
+        assert kept == [sum(sizes.values())]
+
+    def test_warns_past_the_budget_only(self, tmp_path):
+        query = self._query(**self._tables(tmp_path))
+        # da: 4,000 rows of 24 bytes and a lookup of 16 KB
+        with tm.assert_produces_warning(
+            MemoryBudgetWarning,
+            match=r"about 0.113 MB in memory \(\S*da.parquet: 0.112 MB\).*0.1 MB",
+        ):
+            small = query.collect(memory_budget="100KB")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", MemoryBudgetWarning)
+            large = query.collect(memory_budget="200KB")
+        tm.assert_frame_equal(small, large)
+
+    def test_filtered_table_not_counted(self, tmp_path):
+        tables = self._tables(tmp_path)
+        tables["da"] = tables["da"].filter(col("x") > 1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", MemoryBudgetWarning)
+            self._query(**tables).collect(memory_budget="100KB")
+
+    def test_filter_below_leaves_the_lookup_out(self, tmp_path):
+        # the rows of da that reach its lookup depend on the filter of db
+        tables = self._tables(tmp_path)
+        tables["db"] = tables["db"].filter(col("y") < 2)
+        with tm.assert_produces_warning(
+            MemoryBudgetWarning, match="at least 0.096 MB in memory"
+        ):
+            self._query(**tables).collect(memory_budget="90KB")
+
+    def test_without_statistics(self, tmp_path):
+        tables = self._tables(tmp_path, write_statistics=False)
+        with tm.assert_produces_warning(MemoryBudgetWarning, match="about 0.113 MB"):
+            self._query(**tables).collect(memory_budget="100KB")
+
+    def test_join_that_reads_both_sides_whole(self, tmp_path):
+        tables = self._tables(tmp_path)
+        with tm.assert_produces_warning(
+            MemoryBudgetWarning, match=r"at least 1.06 MB in memory \(\S*fact.parquet"
+        ):
+            tables["fact"].join(tables["da"], on="a").collect(memory_budget="1MB")
+
+    def test_once_when_ties_run_the_query_again(self, tmp_path, reruns):
+        tables = self._tables(tmp_path)
+        joined = tables["fact"].join(tables["da"], on="a").join(tables["db"], on="b")
+        query = joined.group_by("y").agg(col("x").max().alias("m")).sort("m")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            query.collect(memory_budget="100KB")
+        assert len(reruns) == 1
+        assert [w.category for w in caught] == [MemoryBudgetWarning]
