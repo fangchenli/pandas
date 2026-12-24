@@ -39,6 +39,7 @@ from pandas.lazy.backends.types import (
     is_index_col,
 )
 from pandas.lazy.cost import ARROW_MULTIKEY_SORT_MIN_ROWS
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
     Alias,
     FieldRef,
@@ -489,6 +490,25 @@ def _take_rows(arrays: ArrayDict, indices: ArrayLike) -> ArrayDict:
     }
 
 
+def sorts_in_parts(node: PhysicalSort | PhysicalTopK) -> bool:
+    """Whether parts of the input of ``node`` can be sorted alone. A key that
+    is not row-wise (``x - x.mean()``, a running sum) has another value in a
+    part, and the order of a categorical is that of its categories, which are
+    known once every batch is read."""
+    schema = node.input.output_schema
+    kinds = [
+        schema[name]
+        for expr in node.by
+        for name in get_referenced_columns(expr)
+        if name in schema
+    ]
+    return all(is_row_wise(expr._ir) for expr in node.by) and not any(
+        kind.categorical is not None
+        or (kind.arrow_type is not None and pa.types.is_dictionary(kind.arrow_type))
+        for kind in kinds
+    )
+
+
 @dataclass
 class PhysicalSort(PhysicalPlan):
     """
@@ -843,7 +863,11 @@ class PhysicalTopK(PhysicalPlan):
 
     def _execute(self, context: ExecutionContext) -> ArrayDict:
         # For small k with streaming input, use vectorized streaming approach
-        if self.k > 0 and self.k <= 10000 and self.input.supports_streaming:
+        if (
+            0 < self.k <= 10000
+            and self.input.supports_streaming
+            and sorts_in_parts(self)
+        ):
             return self._execute_streaming_topk(context)
         return self._execute_materialized_topk(context)
 

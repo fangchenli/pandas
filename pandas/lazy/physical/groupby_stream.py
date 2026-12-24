@@ -153,6 +153,8 @@ def _storable(arr: ArrayLike, key: bool) -> bool:
         t = arr.type
         if pa.types.is_dictionary(t) or pa.types.is_nested(t):
             return False
+        if pa.types.is_string_view(t) or pa.types.is_binary_view(t):
+            return False  # (pyarrow takes no rows of these)
         return not (key and pa.types.is_null(t))
     return False
 
@@ -976,7 +978,7 @@ def _column_hash(arr: ArrayLike, n: int) -> np.ndarray:
         if pa.types.is_boolean(t):
             arr = arr.cast(pa.int8())
         elif not pa.types.is_integer(t):
-            arr = arr.view(pa.int64()) if t.bit_width == 64 else arr.cast(pa.int64())
+            arr = arr.view(pa.int64() if t.bit_width == 64 else pa.int32())
         v = arr.fill_null(0).to_numpy(zero_copy_only=False)
         out = _int_hash(v)
     elif pa.types.is_floating(t):

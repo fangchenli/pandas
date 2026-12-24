@@ -582,7 +582,9 @@ class PredicatePushdown(PlanVisitor):
             )
 
         if isinstance(input_plan, Sort):
-            # Filter can pass through Sort
+            # (a key like a running sum reads the rows the filter removes)
+            if not all(is_row_wise(e._ir) for e in input_plan.by):
+                return Filter(input_plan, predicate)
             new_input = self._push_filter(input_plan.input, predicate)
             return Sort(new_input, input_plan.by, input_plan.descending)
 
@@ -1006,6 +1008,10 @@ class ProjectionPruning(PlanVisitor):
 
         elif isinstance(plan, Concat):
             # Push projection requirements to all inputs
+            names = plan.resolve_schema().names
+            if names and needed.isdisjoint(names):
+                # (one column, the same of each, carries the row count)
+                needed = {names[0]}
             new_inputs = tuple(self._prune(inp, needed) for inp in plan.inputs)
             if any(
                 new is not old for new, old in zip(new_inputs, plan.inputs, strict=True)

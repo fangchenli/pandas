@@ -19,6 +19,7 @@ observable.
 from __future__ import annotations
 
 import itertools
+import sys
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -618,7 +619,8 @@ def _collect(
 # between its kernel calls, and the threads take turns for the interpreter
 # lock to run it: with 131K-row morsels TPC-H q7 at SF-10 took 83 ms on 4
 # threads and 119 ms on 8; with 524K-row morsels 88 and 57 ms. A size set
-# through the option is kept.
+# through the option is kept. Without the lock (a free-threaded Python) the
+# small ones are better at 16 threads as well.
 _MORSEL_GROWTH_THREADS = 4
 
 
@@ -626,7 +628,11 @@ def _morsel_rows() -> int:
 
     size = get_morsel_size()
     threads = worker_count()
-    if size == cost.MORSEL_SIZE and threads > _MORSEL_GROWTH_THREADS:
+    if (
+        size == cost.MORSEL_SIZE
+        and threads > _MORSEL_GROWTH_THREADS
+        and getattr(sys, "_is_gil_enabled", lambda: True)()
+    ):
         size = size * threads // 2
     return size
 

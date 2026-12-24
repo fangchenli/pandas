@@ -319,7 +319,8 @@ def _input_order_observed(
         # stable: rows with equal keys keep their input order
         identity = row_identity(node.input)
         by = {column for column, _ in plain_columns(node.by)}
-        return [(node.input, identity is None or not identity <= by)]
+        in_order = all(is_order_transparent(e._ir) for e in node.by)
+        return [(node.input, not in_order or identity is None or not identity <= by)]
     if isinstance(node, Aggregate):
         # groups come in the order of their first rows
         in_order = all(is_order_transparent(e._ir) for e in node.agg_exprs)

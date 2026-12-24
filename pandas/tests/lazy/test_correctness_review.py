@@ -8,6 +8,7 @@ pandas and runs the query through the public lazy API.
 from __future__ import annotations
 
 import itertools
+import sys
 import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -717,7 +718,10 @@ def test_hand_started_thread_carries_the_ledger():
             for t in (carried, bare):
                 t.start()
                 t.join()
-    assert [e.op for e in ledger.fallback_events] == ["carried"]
+    # (a thread of a free-threaded Python starts with the context by itself)
+    inherits = getattr(sys.flags, "thread_inherit_context", False)
+    expected = ["carried", "bare"] if inherits else ["carried"]
+    assert [e.op for e in ledger.fallback_events] == expected
 
 
 def test_strict_fallback_inside_a_worker_fails_only_its_query():

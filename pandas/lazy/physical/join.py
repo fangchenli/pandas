@@ -55,6 +55,7 @@ from pandas.lazy.backends.numpy.join import (
     dense_unique_join,
     inner_join_indexers_i8,
     key_member_mask,
+    members_in_pandas,
 )
 from pandas.lazy.backends.spill import (
     GraceHashJoiner,
@@ -99,7 +100,10 @@ if TYPE_CHECKING:
 
     from pandas import DataFrame
     from pandas.api.extensions import ExtensionArray
-    from pandas.lazy.backends.types import ArrayLike
+    from pandas.lazy.backends.types import (
+        ArrayLike,
+        PyArrowArray,
+    )
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import ProjectionLevels
     from pandas.lazy.types import Schema
@@ -204,6 +208,28 @@ def _take_one(arr: ArrayLike, idx: ArrayLike) -> ArrayLike:
             idx = selection_to_numpy(idx)
         return arr.take(idx)
     return dispatch_kernel("take", get_array_backend(arr), arr, idx)
+
+
+def _without_missing_keys(
+    left: list[PyArrowArray], right: list[PyArrowArray]
+) -> tuple[pa.Table, pa.Table]:
+    """The key columns of two tables such that missing keys match each other,
+    which Arrow's joins never let them do: with a key of both sides that has
+    any goes a column that tells which, and they get some one value."""
+    columns: tuple[ArrayDict, ArrayDict] = ({}, {})
+    for i, keys in enumerate(zip(left, right, strict=True)):
+        filled = keys
+        if all(key.null_count for key in keys):
+            present = [key for key in keys if key.null_count < len(key)]
+            value = pc.drop_null(present[0])[0] if present else None
+            for out, key in zip(columns, keys, strict=True):
+                out[f"missing{i}"] = pc.is_null(key)
+            if value is None:
+                continue
+            filled = tuple(pc.fill_null(key, value) for key in keys)
+        for out, key in zip(columns, filled, strict=True):
+            out[f"key{i}"] = key
+    return pa.table(columns[0]), pa.table(columns[1])
 
 
 def _dense_membership_keep(
@@ -1204,7 +1230,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
         lk = {k: left_data[k] for k in lkeys}
         rk = {k: right_data[k] for k in rkeys}
-        paired = paired_keys([*lk.values()], [*rk.values()], match_missing=False)
+        paired = paired_keys([*lk.values()], [*rk.values()])
         if paired is not None:
             ask, among = paired
             keep = _dense_membership_keep(ask, among, self.how == "semi")
@@ -1229,14 +1255,17 @@ class PhysicalHashJoin(PhysicalPlan):
         if not on:
             on = {"left_keys": lkeys, "right_keys": rkeys}
         if key_storage == "arrow":
-            left_table = pa.table({**lk, pos: selection_to_arrow(positions)})
-            # the kernel joins on shared names: label the right keys with the
-            # left key names (a rename, not a copy)
-            right_table = pa.table(
-                {lname: rk[rname] for lname, rname in zip(lkeys, rkeys, strict=True)}
+            # (the kernel joins on shared names)
+            left_table, right_table = _without_missing_keys(
+                [*lk.values()], [*rk.values()]
             )
+            names = left_table.column_names
             out = dispatch_kernel(
-                kernel_name, "arrow", left_table, right_table, keys=lkeys
+                kernel_name,
+                "arrow",
+                left_table.append_column(pos, selection_to_arrow(positions)),
+                right_table,
+                keys=names,
             )
             keep = np.sort(selection_to_numpy(out.column(pos)))
         elif key_storage == "numpy" and has_kernel(kernel_name, "numpy"):
@@ -1257,16 +1286,10 @@ class PhysicalHashJoin(PhysicalPlan):
                 f"{key_storage} key storage",
                 "coercion" if key_storage == "mixed" else "coverage",
             )
-            import pandas as pd
-
-            lser = [array_to_pandas(lk[k]) for k in lkeys]
-            rser = [array_to_pandas(rk[k]) for k in rkeys]
-            if len(lser) == 1:
-                member = pd.Series(lser[0], copy=False).isin(rser[0]).to_numpy()
-            else:
-                member = pd.MultiIndex.from_arrays(lser).isin(
-                    pd.MultiIndex.from_arrays(rser)
-                )
+            member = members_in_pandas(
+                [array_to_pandas(lk[k]) for k in lkeys],
+                [array_to_pandas(rk[k]) for k in rkeys],
+            )
             keep = np.flatnonzero(member if self.how == "semi" else ~member)
         return take_all_columns(left_data, keep)
 

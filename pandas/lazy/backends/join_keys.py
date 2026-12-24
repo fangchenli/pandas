@@ -12,8 +12,7 @@ the rows of the other:
   number. Where that does not fit an int64 either, the values of a key are
   numbered first.
 
-Missing keys match each other, as in ``pd.merge``, or nothing
-(``match_missing``), which is what semi and anti joins do.
+Missing keys match each other, as in ``pd.merge``.
 """
 
 from __future__ import annotations
@@ -129,9 +128,8 @@ def _missing(arr: PyArrowArray) -> np.ndarray:
 class _Integers:
     """A held integer key column; ``codes`` are its rows' numbers."""
 
-    def __init__(self, arr: ArrayLike, match_missing: bool) -> None:
+    def __init__(self, arr: ArrayLike) -> None:
         self._arr = arr
-        self._match_missing = match_missing
         self._has_missing = is_arrow_i64_key(arr) and arr.null_count > 0
         self._spare: tuple[int, int] | None = None
         fill = self._spares()[0] if self._has_missing else 0
@@ -155,7 +153,7 @@ class _Integers:
         alike = out == missing
         if alike.any():
             out = np.where(alike, nowhere, as_i8(out))
-        if self._match_missing and not isinstance(arr, np.ndarray) and arr.null_count:
+        if not isinstance(arr, np.ndarray) and arr.null_count:
             # (a column with missing values was copied)
             out[_missing(arr)] = missing
         return out
@@ -266,17 +264,9 @@ class JoinKeys:
     """The key columns of a held table as integers, ``cols``: at most two
     columns, which ``key_packing`` can make one, or with ``single`` one."""
 
-    def __init__(
-        self,
-        keys: Sequence[ArrayLike],
-        match_missing: bool = True,
-        single: bool = False,
-    ) -> None:
+    def __init__(self, keys: Sequence[ArrayLike], single: bool = False) -> None:
         self._each: list[TextKeys | _Integers] = [
-            TextKeys(key, match_missing)
-            if is_text(key)
-            else _Integers(key, match_missing)
-            for key in keys
+            TextKeys(key) if is_text(key) else _Integers(key) for key in keys
         ]
         self._pairs: list[_Pair] = []
         cols = [each.codes for each in self._each]
@@ -293,13 +283,11 @@ class JoinKeys:
         self.cols = cols
 
     @classmethod
-    def of(
-        cls, keys: Sequence[ArrayLike], match_missing: bool = True
-    ) -> JoinKeys | None:
+    def of(cls, keys: Sequence[ArrayLike]) -> JoinKeys | None:
         """None when a key is neither integers nor text."""
         if not all(joinable(key, key) for key in keys):
             return None
-        return cls(keys, match_missing)
+        return cls(keys)
 
     def numbered(self, keys: Sequence[ArrayLike]) -> list[np.ndarray] | None:
         """The key columns of the other table, or of a batch of it, as the
@@ -323,7 +311,7 @@ class JoinKeys:
 
 
 def paired_keys(
-    left: Sequence[ArrayLike], right: Sequence[ArrayLike], match_missing: bool = True
+    left: Sequence[ArrayLike], right: Sequence[ArrayLike]
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """The key columns of two tables as one integer column each, equal where
     all the keys are; None when a pair is neither integers nor text."""
@@ -331,7 +319,7 @@ def paired_keys(
         return None
     swap = len(left[0]) < len(right[0])
     held, other = (left, right) if swap else (right, left)
-    keys = JoinKeys(held, match_missing, single=True)
+    keys = JoinKeys(held, single=True)
     found = cast("list[np.ndarray]", keys.numbered(other))
     pair = as_i8(found[0]), as_i8(keys.cols[0])
     return pair[::-1] if swap else pair

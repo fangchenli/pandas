@@ -32,14 +32,12 @@ HOWS = ["inner", "left", "right", "outer", "semi", "anti"]
 I64 = np.iinfo(np.int64)
 
 
-def matches(left, right, match_missing):
+def matches(left, right):
     """Which rows of two tables of keys match, by Python's own rules."""
     left, right = (
         list(zip(*(c.to_pylist() for c in t), strict=True)) for t in (left, right)
     )
-    return np.array(
-        [[a == b and (match_missing or None not in a) for b in right] for a in left]
-    )
+    return np.array([[a == b for b in right] for a in left])
 
 
 def chunked(values, typ=pa.int64()):
@@ -50,7 +48,6 @@ def chunked(values, typ=pa.int64()):
 
 
 class TestJoinKeys:
-    @pytest.mark.parametrize("match", [True, False])
     @pytest.mark.parametrize("swap", [False, True])
     @pytest.mark.parametrize(
         "left, right",
@@ -64,19 +61,18 @@ class TestJoinKeys:
             ([I64.min, None, I64.max, 0, 1, 2], [I64.min, I64.max, None, 1]),
         ],
     )
-    def test_missing_integers(self, left, right, match, swap):
+    def test_missing_integers(self, left, right, swap):
         if swap:
             left, right = right, left
         left, right = chunked(left), chunked(right)
-        a, b = paired_keys([left], [right], match)
-        expected = matches([left], [right], match)
+        a, b = paired_keys([left], [right])
+        expected = matches([left], [right])
         assert ((a[:, None] == b) == expected).all()
-        held = JoinKeys([right], match)
+        held = JoinKeys([right])
         assert ((held.numbered([left])[0][:, None] == held.cols[0]) == expected).all()
 
-    @pytest.mark.parametrize("match", [True, False])
     @pytest.mark.parametrize("step", [1, 10**6, 10**17])
-    def test_three_keys(self, match, step):
+    def test_three_keys(self, step):
         # with steps of 10**17 no two of the keys fit one number
         rng = np.random.default_rng(1)
 
@@ -88,12 +84,12 @@ class TestJoinKeys:
 
         left, right = table(300), table(200)
         numpy = [arr.to_numpy() for arr in (left[0], right[0])]
-        expected = matches(left, right, match)
+        expected = matches(left, right)
         assert expected.any()
         left[0], right[0] = numpy
-        a, b = paired_keys(left, right, match)
+        a, b = paired_keys(left, right)
         assert ((a[:, None] == b) == expected).all()
-        held = JoinKeys(right, match)
+        held = JoinKeys(right)
         [found] = held.numbered(left)
         assert ((found[:, None] == held.cols[0]) == expected).all()
 
@@ -185,7 +181,7 @@ ON = {
 def eager_join(left, right, how, on):
     if how not in ("semi", "anti"):
         return left.merge(right, how=how, on=on)
-    right = right[on].dropna().drop_duplicates()
+    right = right[on].drop_duplicates()
     rows = left.assign(row=np.arange(len(left))).merge(right, on=on)
     hit = np.isin(np.arange(len(left)), rows["row"])
     return left[hit if how == "semi" else ~hit].reset_index(drop=True)
@@ -379,3 +375,62 @@ class TestStreamed:
         )
         collected(lazy.group_by("w").agg(col("v").sum().alias("v")), "1MB")
         assert made == [3]
+
+
+# a missing value, two others, and the type
+KEY_TYPES = {
+    "float64": [None, 1.5, 2.5],
+    "Int64": [None, 1, 2],
+    "Float64": [None, 1.5, 2.5],
+    "boolean": [None, True, False],
+    "str": [None, "a", "b"],
+    "string[python]": [None, "a", "b"],
+    "object": [None, "a", "b"],
+    "category": [None, "a", "b"],
+    "datetime64[us]": [None, "2020-01-01", "2020-01-02"],
+    "datetime64[us, UTC]": [None, "2020-01-01", "2020-01-02"],
+    "timedelta64[us]": [None, 1, 2],
+    "int64[pyarrow]": [None, 1, 2],
+    "double[pyarrow]": [None, 1.5, 2.5],
+    "string[pyarrow]": [None, "a", "b"],
+    "timestamp[us][pyarrow]": [None, "2020-01-01", "2020-01-02"],
+    "bool[pyarrow]": [None, True, False],
+}
+
+
+class TestMissingKeys:
+    """A missing key matches a missing key, in every join and for every type."""
+
+    @pytest.mark.parametrize("dtype", list(KEY_TYPES))
+    @pytest.mark.parametrize("other_missing", [True, False])
+    @pytest.mark.parametrize("n_keys", [1, 2])
+    @pytest.mark.parametrize("route", ["memory", "files", "reference"])
+    def test_semi_and_anti(self, dtype, other_missing, n_keys, route, tmp_path):
+        nothing, a, b = KEY_TYPES[dtype]
+        left = pd.DataFrame({"k": pd.Series([a, nothing, b, nothing], dtype=dtype)})
+        left["j"] = [1, 1, 1, 2]
+        left["row"] = range(4)
+        right = pd.DataFrame({"k": pd.Series([a, nothing], dtype=dtype), "j": 1})
+        if not other_missing:
+            right = right[:1]
+        hit = [0]
+        if other_missing:
+            hit = [0, 1] if n_keys == 2 else [0, 1, 3]
+        lazy = left.lazy(), right.lazy()
+        kwargs = {}
+        if route == "files":
+            for name, frame in (("left", left), ("right", right)):
+                frame.to_parquet(tmp_path / f"{name}.parquet", index=False)
+            lazy = [scan(tmp_path / f"{name}.parquet") for name in ("left", "right")]
+            kwargs = {"memory_budget": 2_000}
+        elif route == "reference":
+            kwargs = {"use_physical_planner": False}
+        on = ["k", "j"][:n_keys]
+        for how, rows in (
+            ("semi", hit),
+            ("anti", [i for i in range(4) if i not in hit]),
+        ):
+            got = lazy[0].join(lazy[1], on=on, how=how).collect(**kwargs)
+            assert got["row"].tolist() == rows
+        inner = lazy[0].join(lazy[1], on=on, how="inner").collect(**kwargs)
+        assert sorted(inner["row"]) == hit

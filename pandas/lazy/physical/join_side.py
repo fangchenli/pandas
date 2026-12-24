@@ -40,6 +40,7 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 
 from pandas.lazy import engine_entry
 from pandas.lazy.backends.join_keys import (
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import (
         ArrayDict,
+        ArrayLike,
     )
     from pandas.lazy.physical.base import (
         ExecutionContext,
@@ -176,7 +178,8 @@ def _marked(
     for batch in right.execute_batches(context):
         keys = batch[key]
         if not isinstance(keys, np.ndarray) and keys.null_count:
-            keys = keys.drop_null()  # (they match nothing)
+            keys = keys.drop_null()
+            members.missing = True
         members.mark(int_values(keys, 0))
     return members
 
@@ -220,7 +223,7 @@ def _through_left(
     empty = empty_schema_arrays(right.output_schema)
     lookup = own = None
     if n_rows(left) and (asks_only(join) or join.pairs_rows(left, empty)):
-        own = JoinKeys.of([left[a] for a, _ in pairs], not asks_only(join))
+        own = JoinKeys.of([left[a] for a, _ in pairs])
         if own is not None:
             lookup = engine_entry.key_lookup(own.cols, distinct=asks_only(join))
     if lookup is None or own is None:
@@ -312,7 +315,7 @@ class HeldSide:
         planned, and each batch then runs the join by itself."""
         only_asks = asks_only(self.join)
         keys = [self.arrays[k] for k in self.right_keys]
-        self.keys = JoinKeys.of(keys, match_missing=not only_asks)
+        self.keys = JoinKeys.of(keys)
         if self.keys is None:
             return
         cols = self.keys.cols
@@ -335,12 +338,15 @@ class HeldSide:
         cols = None
         if self.keys is not None:
             cols = self.keys.numbered(keys)
-        elif self.members is not None and is_int_key(keys[0]):
+        missing = None
+        if self.keys is None and self.members is not None and is_int_key(keys[0]):
             # (the keys of a table that was only marked)
             cols = [int_values(keys[0], self.members.outside)]
+            if self.members.missing and not isinstance(keys[0], np.ndarray):
+                missing = np.asarray(keys[0].is_null())
         if cols is not None:
             if asks_only(join):
-                keep = self._kept_rows(cols)
+                keep = self._kept_rows(cols, missing)
                 out = None if keep is None else take_all_columns(left, keep)
             elif self.lookup is not None:
                 out = self._left_join(left, cols)
@@ -353,14 +359,23 @@ class HeldSide:
         where only the keys were marked, each of them once."""
         if not self.arrays and self.members is not None:
             (key,) = self.right_keys
-            self.arrays = {key: self.members.keys()}
+            keys: ArrayLike = self.members.keys()
+            if self.members.missing:
+                keys = pa.chunked_array([pa.array(keys), pa.nulls(1, pa.int64())])
+            self.arrays = {key: keys}
         return self.arrays
 
-    def _kept_rows(self, cols: list[np.ndarray]) -> np.ndarray | None:
-        """The rows of a batch that a semi or anti join keeps."""
+    def _kept_rows(
+        self, cols: list[np.ndarray], missing: np.ndarray | None
+    ) -> np.ndarray | None:
+        """The rows of a batch that a semi or anti join keeps. ``missing``:
+        those with a missing key, when the right table has one as well and
+        ``cols`` do not tell."""
         semi = self.join.how == "semi"
         if self.members is not None:
             mask = self.members.mask(cols[0])
+            if missing is not None:
+                mask |= missing
             return nonzero_rows(mask if semi else ~mask)
         if self.lookup is None:
             return None

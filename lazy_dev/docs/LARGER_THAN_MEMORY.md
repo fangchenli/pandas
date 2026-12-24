@@ -535,8 +535,8 @@ applies (`backends/arrow/text_keys.py`, `pandas/_libs/lazy_text_join.pyx`).
   batch to batch (`jointree.NumberedLinks`).
 - A table split by key is split by the hash of its text. Its size counts the
   table of texts.
-- Missing keys match each other in inner, left, right and outer joins, as in
-  `pd.merge`, and nothing in semi and anti joins, as before.
+- Missing keys match each other in every kind of join, as in `pd.merge`
+  (semi and anti joins since the review below).
 
 SF-10 with order, part and customer keys as text (`O#000000001`), below a
 group-by; Polars 2.2 for scale, its budget 500 MB too in the last column:
@@ -570,7 +570,7 @@ keys (`JoinKeys`), in memory, batch by batch and in chains.
 
 - A nullable integer stands for itself. A missing one gets a number next to
   the others that no row has, so it matches the missing ones of the other
-  side, or nothing in a semi or anti join. A column in one chunk without
+  side. A column in one chunk without
   missing values is read where it is.
 - More than two keys are packed into one number, each in the range of the held
   table's values. When the ranges are too wide for an int64 (three 64-bit
@@ -763,6 +763,39 @@ rows after it: `x - x.mean()`, `.over()` without partition columns, negative
 shifts, `bfill` and `cum_mean`. So are windows over computed partition keys and
 over inputs with categorical or nested columns, and scans of CSV files.
 
+Decimals, dates, time zones and binary columns of a file that pandas did not
+write are read as objects, as `read_parquet` does, and operators over objects
+hold their input whole too.
+
+### Review of December 24
+
+Random plans of up to five steps over up to three files, at budgets of 2% to
+30% of the data, were compared with the plan over the frames in memory, and
+every third with the reference evaluator without the optimizer. What they, and
+reading the code, found wrong:
+
+- **Sort keys that depend on other rows.** The planner takes the order of a
+  join's or group-by's rows as not seen below a sort without ties. A key such
+  as `cum_sum()` or `shift()` sees it, and has other values when a filter is
+  moved below the sort. `expr_props.is_order_transparent` and `is_row_wise` are
+  now asked of sort keys too (`decisions.py`, `join_reorder.py`, `passes.py`,
+  `distributed/properties.py`), and `sort_limit.sorts_in_parts` says when a
+  sort or a top-k may take its input in parts.
+- **Between a join's batches and a sort to a file**, a row limit or
+  `x - x.mean()` was applied to each batch (`pipeline._streamed_aggregate`).
+- **Missing keys in semi and anti joins** matched or not, by the type of the
+  key and how the join ran. They now match, as in the other joins.
+- **Rows without columns.** After a filter, a projection that reads no column
+  (a row number, a constant) gave no rows, in memory too, and so did a
+  `concat` of which no column is read. One column, the narrowest, is now kept
+  for its length.
+- **Arrow dates and times of day as keys** could not be hashed, so a group-by,
+  a window or a distinct on one failed once it was split.
+
+The rule behind the first two: before an operator is given its input in parts,
+in another order or with fewer rows, every expression between it and what sees
+the rows has to be row-wise, or order-transparent where only the order changes.
+
 ### A warning when a join will not fit
 
 `join_memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the
@@ -812,6 +845,10 @@ results at budgets of 256 KB to 1 GB and reads them back against
 `collect()`; checks run files are removed, row group sizes, in-memory
 frames, write errors; and merges runs of 7-row blocks against a stable
 argsort, counting the rows the merge sorts when the input is in order.
+
+`pandas/tests/lazy/test_dependent_rows.py` puts sort keys, limits, filters and
+columns that depend on other rows above joins, group-bys and distincts, in
+memory and from files at a 60 KB budget, against the reference evaluator.
 
 `pandas/tests/lazy/test_sorted_files.py` sorts files into a file with text and
 categorical columns carried as codes, and checks which sorts are not split.

@@ -9,8 +9,7 @@ batch. The numbers are rows of the numbered side, so without repeated texts
 they are 0, 1, 2, ..., which those kernels look up by position.
 
 A missing value is a text of its own: as in ``pd.merge``, it joins to the
-missing values of the other side. A semi or anti join takes it to match nothing
-(``match_missing``).
+missing values of the other side.
 """
 
 from __future__ import annotations
@@ -94,7 +93,7 @@ def _column(arr: pa.Array) -> TextColumn:
 class TextKeys:
     """The distinct texts of ``arr`` numbered; ``codes`` are its rows'."""
 
-    def __init__(self, arr: PyArrowArray, match_missing: bool = True) -> None:
+    def __init__(self, arr: PyArrowArray) -> None:
         from pandas._libs.lazy_text_join import TextTable
 
         from pandas.lazy.backends.numpy.join import by_slices
@@ -107,7 +106,7 @@ class TextKeys:
         column = _column(whole)
         # (numbers that nothing else has: -1 is a text that was not found)
         own_null, found_null = -2, -1
-        if match_missing and whole.null_count:
+        if whole.null_count:
             own_null = found_null = int(whole.is_null().index(True).as_py())
         self._table = TextTable(column, key_slots(n), own_null, found_null)
         self.codes = np.empty(n, dtype=np.int64)

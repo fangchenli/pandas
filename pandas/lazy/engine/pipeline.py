@@ -40,12 +40,9 @@ from dataclasses import (
 )
 from typing import TYPE_CHECKING, Any
 
-import pyarrow as pa
-
 from pandas.lazy import engine_entry
 from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.naming import extract_output_name
-from pandas.lazy.optimize.utils import get_referenced_columns
 
 # gates and entry points of ``parallel`` are read through the module, so
 # that a test patching them there is seen here
@@ -95,10 +92,13 @@ from pandas.lazy.physical.join import (
     PhysicalJoinChain,
 )
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
+from pandas.lazy.physical.sort_limit import sorts_in_parts
 from pandas.lazy.physical.text_codes import carried_columns
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from collections.abc import (
         Callable,
         Iterator,
@@ -155,12 +155,14 @@ def _streamed_aggregate(
     A distinct takes a scan's batches only when the scan would not fit in
     a quarter of the budget: it gains memory, not time."""
     node = _batch_taker(pipeline.sink)
-    if node is None or isinstance(node, PhysicalSort):
-        return node
+    if node is None:
+        return None
     scan = pipeline.source_node
     if scan is None:
         # a join's batches
         return node if all(map(_row_wise, pipeline.operators)) else None
+    if isinstance(node, PhysicalSort):
+        return node
     budget = ctx.memory_budget
     if budget is None or not isinstance(scan, PhysicalParquetScan):
         return node if isinstance(node, PhysicalHashAggregate) else None
@@ -1218,25 +1220,6 @@ def _concurrent_pipelines_enabled(
     )
 
 
-def _sorts_in_runs(sort: PhysicalSort) -> bool:
-    """Whether parts of the input of ``sort`` can be sorted alone. A key that
-    is not row-wise (``x - x.mean()``, a running sum) has another value in a
-    part, and the order of a categorical is that of its categories, which are
-    known once every batch is read."""
-    schema = sort.input.output_schema
-    kinds = [
-        schema[name]
-        for expr in sort.by
-        for name in get_referenced_columns(expr)
-        if name in schema
-    ]
-    return all(is_row_wise(expr._ir) for expr in sort.by) and not any(
-        kind.categorical is not None
-        or (kind.arrow_type is not None and pa.types.is_dictionary(kind.arrow_type))
-        for kind in kinds
-    )
-
-
 def write_as_pipelines(
     plan: PhysicalPlan, context: ExecutionContext, write: Callable[[ArrayDict], None]
 ) -> None:
@@ -1259,7 +1242,7 @@ def write_as_pipelines(
             isinstance(source, NodeSink)
             and isinstance(source.node, PhysicalSort)
             and _streams_out(pipeline)
-            and _sorts_in_runs(source.node)
+            and sorts_in_parts(source.node)
         ):
             source.stream_out = True
             source.node.codes_out = all(

@@ -33,8 +33,12 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Sequence,
+    )
 
+    from pandas._typing import AnyArrayLike
     from pandas.api.extensions import ExtensionArray
     from pandas.lazy.backends.types import ArrayLike
 
@@ -408,6 +412,11 @@ def ismember(
         # missing values is float64
         common = np.result_type(left_arr, right_arr)
         left_arr, right_arr = left_arr.astype(common), right_arr.astype(common)
+    elif left_arr.dtype.kind in "mM" and left_arr.dtype.kind == right_arr.dtype.kind:
+        # (as integers, for the table, and since NaT is not equal to NaT)
+        common = np.result_type(left_arr, right_arr)
+        left_arr = left_arr.astype(common, copy=False).view("i8")
+        right_arr = right_arr.astype(common, copy=False).view("i8")
     try:
         return htable.ismember(left_arr, right_arr)
     except TypeError:
@@ -842,6 +851,23 @@ _PRESCREEN_MAX_SPAN = 1 << 27
 _PRESCREEN_MAX_HIT = 0.25
 
 
+def members_in_pandas(
+    left: Sequence[AnyArrayLike], right: Sequence[AnyArrayLike]
+) -> np.ndarray:
+    """Which rows of the key columns ``left`` are among those of ``right``,
+    by eager pandas. Missing keys match each other, as in ``pd.merge``."""
+    import pandas as pd
+
+    if len(left) > 1:
+        return pd.MultiIndex.from_arrays(left).isin(pd.MultiIndex.from_arrays(right))
+    asked, present = (pd.Series(keys[0], copy=False) for keys in (left, right))
+    member = np.array(asked.isin(present), dtype=bool)
+    # (``isin`` of a nullable integer finds no missing value)
+    if present.isna().any():
+        member |= np.asarray(asked.isna(), dtype=bool)
+    return member
+
+
 class KeyMembers:
     """The integer keys of a table as a byte per value between the least
     and the greatest: whether a key is there is one read. The keys can be
@@ -849,6 +875,8 @@ class KeyMembers:
 
     def __init__(self, low: int, span: int) -> None:
         self.low = low
+        # whether a missing key was among them (noted by who marks them)
+        self.missing = False
         self.table = np.zeros(span, dtype=np.uint8)
 
     @classmethod

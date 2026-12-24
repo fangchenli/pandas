@@ -93,8 +93,11 @@ def _order_free_joins(plan: LogicalPlan) -> set[int]:
         if not isinstance(node, (Sort, TopK)):
             continue
         sort_keys = {name(e) for e in node.by}
+        # what sees the order of the groups or of the join's rows
+        above = list(node.by)
         agg = node.input
         while isinstance(agg, (Filter, Project)):
+            above.extend(agg.exprs if isinstance(agg, Project) else (agg.predicate,))
             agg = agg.input
         if not isinstance(agg, Aggregate) or not agg.group_by:
             continue
@@ -102,7 +105,7 @@ def _order_free_joins(plan: LogicalPlan) -> set[int]:
         if None in group_keys or not group_keys <= sort_keys:
             continue
         # first/last and the like read the join's row order
-        if not all(is_order_transparent(e._ir) for e in agg.agg_exprs):
+        if not all(is_order_transparent(e._ir) for e in (*above, *agg.agg_exprs)):
             continue
         child = agg.input
         transparent = True

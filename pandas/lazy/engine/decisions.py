@@ -27,7 +27,10 @@ from pandas.lazy.engine.pipeline import (
     Pipeline,
     PipelineGraph,
 )
-from pandas.lazy.expr_props import is_order_transparent
+from pandas.lazy.expr_props import (
+    is_order_transparent,
+    is_row_wise,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -491,7 +494,9 @@ def _aggregate_hides_order(
     first/last), but group order is first appearance, so that has to be
     unobservable downstream too. ``constant``: columns of its input that
     hold one value."""
-    if not all(_expr_is_order_transparent(e._ir) for e in node.agg_exprs):
+    if not all(
+        _expr_is_order_transparent(e._ir) for e in (*node.group_by, *node.agg_exprs)
+    ):
         return False
     keys = frozenset(extract_output_name(e) for e in node.group_by)
     if keys <= constant:
@@ -567,9 +572,12 @@ def _sink_hides_order(
                 _constant_columns(p.operators),
             )
         if isinstance(node, _ORDER_FREE_SINKS):
+            if not all(_expr_is_order_transparent(e._ir) for e in node.by):
+                return False  # a key like a running sum
             if _sort_cannot_tie(node, keys):
                 return True
-            if ties is not None:
+            # (the check computes the keys from the rows given)
+            if ties is not None and all(is_row_wise(e._ir) for e in node.by):
                 ties.append(node)
                 return True
             # Tied rows keep their input order. Relaxed mode gives

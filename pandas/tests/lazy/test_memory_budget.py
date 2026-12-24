@@ -344,3 +344,75 @@ class TestFoundOnClickBench:
         )
         got = query.collect(memory_budget="1MB")
         assert got["n"].sum() == int((np.arange(20_000) % 60 >= 30).sum())
+
+
+def _keys_of_type(kind, codes):
+    """Codes as keys of an Arrow type, those that 7 divides missing."""
+    missing = codes % 7 == 0
+    if pa.types.is_boolean(kind):
+        return pa.array(codes % 2 == 0, kind, mask=missing)
+    if pa.types.is_floating(kind) or pa.types.is_integer(kind):
+        return pa.array(codes, mask=missing).cast(kind)
+    if pa.types.is_temporal(kind):
+        whole = pa.int64() if kind.bit_width == 64 else pa.int32()
+        step = 86_400_000 if kind == pa.date64() else 1
+        return pa.array(codes * step, mask=missing).cast(whole).view(kind)
+    if pa.types.is_decimal(kind):
+        return pa.array(codes, mask=missing).cast(kind)
+    texts = pa.array(codes, mask=missing).cast(pa.string())
+    return texts.cast(pa.binary()) if kind == pa.binary() else texts.cast(kind)
+
+
+KEY_TYPES = [
+    pa.date32(),
+    pa.date64(),
+    pa.time32("s"),
+    pa.time32("ms"),
+    pa.time64("us"),
+    pa.timestamp("ms"),
+    pa.timestamp("us", "UTC"),
+    pa.duration("us"),
+    pa.decimal128(21, 2),
+    pa.binary(),
+    pa.string(),
+    pa.large_string(),
+    pa.uint64(),
+    pa.int16(),
+    pa.float32(),
+    pa.bool_(),
+]
+
+
+@pytest.mark.parametrize("kind", KEY_TYPES, ids=str)
+def test_key_of_every_arrow_type(kind, tmp_path, monkeypatch):
+    """Rows are split by the hash of a key of any type a file can hold."""
+    from pandas.lazy.physical import (
+        by_parts,
+        distinct_stream,
+        groupby_stream,
+    )
+
+    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 500)
+    monkeypatch.setattr(distinct_stream, "_SAMPLE_ROWS", 100)
+    monkeypatch.setattr(by_parts, "_SMALL_PART", 20_000)
+    codes = np.random.default_rng(5).integers(0, 1_000, 3_000)
+    keys = _keys_of_type(kind, codes)
+    hashes = groupby_stream.key_hashes({"k": keys}, ["k"])
+    n_keys = 2 if kind == pa.bool_() else (np.unique(codes) % 7 != 0).sum()
+    assert len(np.unique(hashes)) == n_keys + 1
+
+    path = tmp_path / "t.parquet"
+    x = np.arange(3_000) % 91
+    frame = pd.DataFrame({"k": pd.arrays.ArrowExtensionArray(keys), "x": x})
+    frame.to_parquet(path, row_group_size=500, index=False)
+    for query in (
+        lambda q: q.group_by("k").agg(
+            col("x").median().alias("m"), col("x").sum().alias("s")
+        ),
+        lambda q: q.with_columns(col("x").sum().over("k").alias("s")),
+    ):
+        budget = MemoryBudget(15_000)
+        got = query(scan(path)).collect(memory_budget=budget)
+        # (read_parquet gives decimals as objects, which are kept whole)
+        assert budget.spilled_bytes or pa.types.is_decimal(kind)
+        tm.assert_frame_equal(got, query(scan(path)).collect(memory_budget="4GB"))

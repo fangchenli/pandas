@@ -12,6 +12,7 @@ from typing import (
     cast,
 )
 
+import math
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -693,6 +694,18 @@ def _decoded_group_keys(
     return built
 
 
+def _narrowest(arrays: ArrayDict) -> tuple[str, ArrayLike]:
+    """The column of ``arrays`` whose rows are the cheapest to gather."""
+
+    def width(item: tuple[str, ArrayLike]) -> float:
+        arr = item[1]
+        # (NumPy text is objects)
+        fixed = isinstance(arr, np.ndarray) and arr.dtype != object
+        return arr.dtype.itemsize if fixed else math.inf
+
+    return min(arrays.items(), key=width)
+
+
 @dataclass
 class PhysicalFusedPipeline(PhysicalPlan):
     """
@@ -1063,11 +1076,14 @@ class PhysicalFusedPipeline(PhysicalPlan):
                 for expr in op.exprs:
                     needed |= get_referenced_columns(expr)
                 if needed.issubset(current_arrays.keys()):
-                    current_arrays = {
+                    read = {
                         name: arr
                         for name, arr in current_arrays.items()
                         if name in needed or is_index_col(name)
                     }
+                    # (a row number or a literal reads no column, but there
+                    # are as many as rows)
+                    current_arrays = read or dict([_narrowest(current_arrays)])
                 # else: a reference is missing (should not happen);
                 # fall through and mask everything - safe fallback
             current_arrays = self._apply_mask(current_arrays, current_mask)

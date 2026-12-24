@@ -61,7 +61,7 @@ Status: **Q** = quantified with controlled measurement; **U?** = upstreamable;
 | C | **Arrow `count_distinct` slower than pandas' Cython** on high-card. | Q | yes | med | `QGAP_DECOMP.md` |
 | D | **No predicate-transfer / Bloom-semijoin primitive** in Arrow/Acero (RPT shows it as 2 operators in DuckDB). | partial | tool gap | med | `PREDICATE_TRANSFER_PROBE.md` |
 | E | **`pd.merge` is GIL-bound** (sub-GIL contention, measured even free-threaded). | Q | pandas FT roadmap | med | `PERF_CEILING.md` |
-| F | **Free-threaded pandas ~2.6x slower single-threaded** today. | Q | CPython/pandas FT input | med | `PERF_CEILING.md` |
+| F | **Free-threaded pandas ~2.6x slower single-threaded** in June 2026; on 3.14 lazy TPC-H runs between 2% faster and 10% slower (December 2026). | Q | CPython/pandas FT input | med | `PERF_CEILING.md` |
 | G | **No core fused-expression evaluation** (numexpr/Gandiva exist, not in core). | scoping | tool gap | low-med | `ENGINE_DIFFERENTIATION.md` |
 | H | **`np.argsort` single-threaded** (motivated `lazy_radix`). | Q | tool/algo | low | `lazy_radix.pyx` |
 | I | **Arrow `string_view` kernel coverage** (at-scale/string gains). | planned | **PR planned** | high | `upstream/STRING_VIEW_CONTRIBUTION_PLAN.md` |

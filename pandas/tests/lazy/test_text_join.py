@@ -60,23 +60,19 @@ class TestTextKeys:
         keys = text_keys.TextKeys(pa.array([f"k{i}" for i in range(10_000)]))
         assert (keys.codes == np.arange(10_000)).all()
 
-    @pytest.mark.parametrize("match", [True, False])
-    def test_chunks_slices_and_missing_values(self, match):
+    def test_chunks_slices_and_missing_values(self):
         values = ["x", None, "yy", "", None, "x", "zz"] * 11
         whole = pa.array(values)
         chunked = pa.chunked_array(
             [whole.slice(0, 9), whole.slice(9, 0), whole.slice(9, 40), whole.slice(49)]
         )
-        keys = text_keys.TextKeys(chunked, match)
+        keys = text_keys.TextKeys(chunked)
         found = keys.find(pa.chunked_array([whole.slice(3, 30), whole.slice(33)]))
         same = keys.codes[3:]
         missing = np.array([v is None for v in values])[3:]
-        assert (found[~missing] == same[~missing]).all()
-        assert (found[~missing] >= 0).all()
-        if match:
-            assert (found[missing] == same[missing]).all()
-        else:
-            assert not set(found[missing]) & set(keys.codes)
+        assert (found == same).all()
+        assert (found >= 0).all()
+        assert not set(found[missing]) & set(found[~missing])
 
     def test_a_missing_value_that_the_table_does_not_have(self):
         keys = text_keys.TextKeys(pa.array(["", "a"]))
@@ -115,8 +111,7 @@ def eager_join(left, right, how, **keys):
     if how not in ("semi", "anti"):
         return left.merge(right, how=how, **keys)
     right_keys = keys.get("right_on") or keys["on"]
-    # (a missing key matches nothing here)
-    right = right[right_keys].dropna().drop_duplicates()
+    right = right[right_keys].drop_duplicates()
     rows = left.assign(row=np.arange(len(left))).merge(right, how="inner", **keys)
     hit = np.isin(np.arange(len(left)), rows["row"])
     return left[hit if how == "semi" else ~hit].reset_index(drop=True)

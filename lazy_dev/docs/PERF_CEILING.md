@@ -79,6 +79,9 @@ free-threaded build (2026-06-17, GIL confirmed off) — the hypothesis fails:**
   1099ms FT vs 423ms GIL'd 3.11) — the no-GIL refcount/allocator overhead isn't
   optimized away yet in pandas/numpy. So even perfect parallelism couldn't beat
   the GIL'd single-threaded baseline today.
+  **Update, December 2026:** measured again on 3.14, the lazy TPC-H queries on
+  one thread run between 2% faster and 10% slower without the GIL. The 2.6x
+  is out of date; the contention inside `pd.merge` was not measured again.
 - `DataFrame.iloc`/`concat` are pathologically slow under FT (the partition-
   parallel merge hit 107s) — FT immaturity.
 - **BUT** the asymmetry is the real lesson: our shipped **groupby kernel still
@@ -119,8 +122,8 @@ open about the multi-person-year cost.
 
 ~~If the goal is the best near-term experiment: Path C (free-threading).~~
 **Path C was probed and rejected** — free-threading does not unlock joins
-(`pd.merge` has sub-GIL contention; FT pandas is 2.6x slower single-threaded
-today). So the realistic ranking is now **A (whole-plan pushdown) for parity at
+(`pd.merge` has sub-GIL contention; FT pandas was 2.6x slower single-threaded
+when probed, see the update above). So the realistic ranking is now **A (whole-plan pushdown) for parity at
 bounded effort**, **B (native engine) for an owned engine**, with C parked
 until pandas/numpy shrink their free-threading single-thread overhead.
 

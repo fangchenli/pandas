@@ -276,6 +276,15 @@ def test_concat_of_split_inputs(tables, all_large):
         (lambda f: f.group_by("k").agg(col("x").sum().alias("s")).sort("k"), False),
         # groups with equal sums stay in the order of their first rows
         (lambda f: f.group_by("k").agg(col("x").sum().alias("s")).sort("s"), True),
+        # nor does a running sum over the groups come out the same in any order
+        (
+            lambda f: (
+                f.group_by("k")
+                .agg(col("x").sum().alias("s"))
+                .sort(col("s").cum_sum(), "k")
+            ),
+            True,
+        ),
         (lambda f: f.group_by("k").agg(col("x").sum().alias("s")), True),
         (lambda f: f.group_by("k").agg(col("x").first().alias("s")).sort("k"), True),
         (lambda f: f.agg(col("x").sum().alias("s")), False),

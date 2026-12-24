@@ -31,6 +31,7 @@ from pandas.lazy.backends.grouped import (
     one_zero,
     quantile_arguments,
 )
+from pandas.lazy.backends.numpy.join import members_in_pandas
 from pandas.lazy.backends.rolling_time import rolling_in_pandas
 from pandas.lazy.eval import Evaluator
 from pandas.lazy.ir import (
@@ -644,14 +645,9 @@ def _evaluate_join(
         # only; pd.merge has no such join, so test key membership
         left_keys = list(plan.on if plan.on is not None else plan.left_on or ())
         right_keys = list(plan.on if plan.on is not None else plan.right_on or ())
-        if len(left_keys) == 1:
-            member = left_df[left_keys[0]].isin(right_df[right_keys[0]]).to_numpy()
-        else:
-            from pandas import MultiIndex
-
-            member = MultiIndex.from_frame(left_df[left_keys]).isin(
-                MultiIndex.from_frame(right_df[right_keys])
-            )
+        member = members_in_pandas(
+            [left_df[key] for key in left_keys], [right_df[key] for key in right_keys]
+        )
         keep = member if plan.how == "semi" else ~member
         result = left_df[keep].reset_index(drop=True)
     elif plan.on is not None:
