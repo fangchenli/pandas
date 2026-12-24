@@ -30,6 +30,7 @@ from queue import (
     Full,
     Queue,
 )
+import sys
 import threading
 from typing import (
     TYPE_CHECKING,
@@ -838,7 +839,10 @@ def read_ahead(batches: Iterator[ArrayDict], depth: int = 2) -> Iterator[ArrayDi
             yield value  # type: ignore[misc]
     finally:
         stop.set()
-        thread.join()
+        # A generator kept alive by an error's traceback may be closed only
+        # as the interpreter exits, when daemon threads no longer run
+        if not sys.is_finalizing():
+            thread.join()
 
 
 def _joined(pieces: list[ArrayDict]) -> ArrayDict:

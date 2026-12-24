@@ -28,7 +28,6 @@ if TYPE_CHECKING:
         DataFrame,
         Timedelta,
     )
-    from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.spill import SpillConfig
     from pandas.lazy.backends.types import AggSpec
     from pandas.lazy.distributed.run import Workers
@@ -39,8 +38,6 @@ if TYPE_CHECKING:
 
 import glob
 import json
-import queue
-import threading
 from itertools import count
 
 import pyarrow.parquet as pq
@@ -49,6 +46,7 @@ from pandas.lazy.backends.asof import (
     AsofSpec,
     AsofStrategy,
 )
+from pandas.lazy.backends.budget import MemoryBudget
 from pandas.lazy.backends.convert import (
     FallbackEvent,
     LazyFallbackWarning,
@@ -153,6 +151,10 @@ def _strict_scope(strict: bool) -> Iterator[None]:
         raise StrictModeError(
             f"lazy: {event.direction} data conversion at {event.site}"
         )
+
+
+# The rows on their way to a Parquet file take at most this share of the budget
+_SINK_SHARE = 0.15
 
 
 class LazyDataFrame:
@@ -1934,62 +1936,36 @@ class LazyDataFrame:
         2  3
         """
         import pyarrow as pa
-        import pyarrow.parquet as pq
+
+        from pandas.lazy.parquet_sink import ParquetSink
 
         if row_group_size < 1:
             raise ValueError("row_group_size must be positive")
         plan = self._get_optimized_plan() if optimize else self._plan
-        physical_plan = PhysicalPlanner(memory_budget=memory_budget).plan(plan)
-        # Parquet encoding runs on its own thread (it lets go of the GIL)
-        # while the query makes the next batch; two tables wait at most
-        tables: queue.Queue[pa.Table | None] = queue.Queue(maxsize=2)
-        failed: list[BaseException] = []
-
-        def encode() -> None:
-            writer: pq.ParquetWriter | None = None
-            try:
-                while (table := tables.get()) is not None:
-                    if writer is None:
-                        writer = pq.ParquetWriter(
-                            path, table.schema, compression=compression
-                        )
-                    elif table.schema != writer.schema:
-                        table = table.replace_schema_metadata(
-                            writer.schema.metadata
-                        ).cast(writer.schema)
-                    writer.write_table(table, row_group_size=row_group_size)
-                    del table
-            except BaseException as exc:  # re-raised on the caller's thread
-                failed.append(exc)
-                while tables.get() is not None:
-                    pass
-            finally:
-                if writer is not None:
-                    writer.close()
-
-        def write(frame: DataFrame) -> None:
-            if failed:
-                raise failed[0]
-            for start in range(0, max(len(frame), 1), row_group_size):
-                tables.put(
-                    pa.Table.from_pandas(
-                        frame.iloc[start : start + row_group_size],
-                        preserve_index=False,
-                    )
-                )
-
-        thread = threading.Thread(target=encode, name="lazy-sink-parquet")
-        thread.start()
+        budget = MemoryBudget.from_setting(memory_budget)
+        physical_plan = PhysicalPlanner(memory_budget=budget).plan(plan)
         try:
-            with _strict_scope(strict):
+            with (
+                _strict_scope(strict),
+                ParquetSink(
+                    path,
+                    compression=compression,
+                    row_group_size=row_group_size,
+                    limit=budget.share(_SINK_SHARE) if budget is not None else None,
+                ) as sink,
+            ):
+
+                def write(frame: DataFrame) -> None:
+                    for start in range(0, max(len(frame), 1), row_group_size):
+                        rows = frame.iloc[start : start + row_group_size]
+                        sink.write(pa.Table.from_pandas(rows, preserve_index=False))
+
                 write_physical_plan(
-                    physical_plan, write, strict=strict, memory_budget=memory_budget
+                    physical_plan, write, strict=strict, memory_budget=budget
                 )
         finally:
-            tables.put(None)
-            thread.join()
-        if failed:
-            raise failed[0]
+            if budget is not None and budget is not memory_budget:
+                budget.close()
 
     def _collect_streaming(
         self,

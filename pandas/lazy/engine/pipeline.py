@@ -33,6 +33,7 @@ from abc import (
     ABC,
     abstractmethod,
 )
+from collections.abc import Generator
 from dataclasses import (
     dataclass,
     field,
@@ -471,8 +472,14 @@ class BatchSink(CollectSink):
 
     def consume(self, morsel: Morsel, slot: int, context: ExecutionContext) -> None:
         if morsel.stream is not None:
-            for batch in morsel.stream:
-                self._write(batch)
+            stream = morsel.stream
+            try:
+                for batch in stream:
+                    self._write(batch)
+            finally:
+                # (an error of ``write`` keeps it alive in its traceback)
+                if isinstance(stream, Generator):
+                    stream.close()
         elif morsel.batches is not None:
             for batch in morsel.batches:
                 self._write(batch)

@@ -160,9 +160,9 @@ The last pipeline hands it batches where it can: a file scan through
 row-wise operators (Parquet read in row-group tasks), a join chain whose
 largest table streams, a sort that merges spilled runs. Anything else
 gives its result whole, written in row groups. Batches become frames
-(`arrays_to_dataframe`, as collect makes them), then Arrow tables, and a
-writer thread encodes them (two tables wait at most) while the query
-makes the next. No sort checks for ties in this mode: rows already
+(`arrays_to_dataframe`, as collect makes them), then Arrow tables, which
+are encoded on other threads while the query makes the next (see "Writing
+Parquet on all threads"). No sort checks for ties in this mode: rows already
 written cannot be taken back, so join chains keep their order where a
 sort could see it. The row index is not written.
 
@@ -182,8 +182,6 @@ together. Run files are removed as the sort ends.
 | lazy, `memory_budget="2GB"` (10 GB spilled) | 50 s | 2.4 GB |
 | Polars `sink_parquet` | 34 s | 10.9 GB |
 
-Of the 50 s, about 30 s are Parquet encoding (on its own thread) and
-most of the rest Arrow gathers of the text columns.
 
 `trim_heap` also asks Arrow's allocator to give back unused memory
 (`release_unused`): q2 at 2 GB went from 1.26 to 0.93 GB at the same
@@ -667,14 +665,54 @@ SF-10 `lineitem` at a 500 MB budget:
 
 In memory, at the default budget, the ranking went from 23.3 s and 11.0 GB to
 4.6 s and 6.2 GB, and the distinct from 28.3 s and 9.5 GB to 9.8 s and 4.4 GB.
-About five seconds of the distinct are the Parquet file, which one thread
-encodes.
+(The distinct and the running sum write files, which got faster since: see
+the next section.)
 
 Two failures older than this were found on the way. Arithmetic on the result of
 a call that gives its input back (`ffill` of integers, `shift(0)`) reused that
 array as its buffer and overwrote the source column, in the caller's own frame
 too. And a lag over partitions gave a masked array, which a sort or filter
 after it refused.
+
+### Writing Parquet on all threads
+
+pyarrow encodes the columns of a row group one after the other. With one
+thread doing that, a join written to a file took 28 s, of which the encoding
+was 25. `ParquetSink` (`parquet_sink.py`) encodes each column of a row group
+alone, as a Parquet file in memory with one column, on all threads. One thread
+appends the column chunks to the output as they are, in order, and moves their
+footer entries: only the offsets in them change. The footer is read and written
+by a small codec for Thrift's compact protocol; all encoding is pyarrow's.
+
+- Tables and encoded columns that wait take at most 15% of the budget; the
+  query stops until there is room.
+- Batches of few rows are gathered into row groups of at least 256K rows,
+  unless they take over half of that share.
+- pyarrow tries a dictionary for every column and gives it up at 1 MB, which
+  is half of the encoding time of a column with many distinct values and makes
+  its chunk larger. A sample of 16,384 rows now tells when not to try.
+- When the query or the writing fails, the file is left without a footer, so
+  that no reader takes it for the whole result. Before, it was closed as a
+  valid file with the rows so far. The process of such a query could also hang
+  as it exited, waiting for the thread that reads ahead.
+
+SF-10 `lineitem`, five columns (two for the outer join and the running sum,
+three for the distinct), at a 500 MB budget:
+
+| | before | now | Polars |
+| --- | --- | --- | --- |
+| inner join with `orders` | 28 s / 1.2 GB | 10.8 s / 1.2 GB | 7.5 s / 1.9 GB |
+| left join with `orders` | 27 s / 1.2 GB | 10.0 s / 1.2 GB | 9.0 s / 1.9 GB |
+| outer join with `orders` | 13 s / 5.4 GB | 7.2 s / 5.4 GB | 5.2 s / 1.5 GB |
+| running sum | 6.6 s / 0.6 GB | 2.2 s / 0.6 GB | 2.7 s / 1.1 GB |
+| distinct rows | 14.2 s / 1.0 GB | 11.2 s / 1.0 GB | 5.9 s / 3.4 GB |
+| sort | 16.1 s / 0.8 GB | 13.2 s / 0.7 GB | 8.4 s / 4.9 GB |
+| group-by with 15M groups | 4.0 s / 1.7 GB | 3.4 s / 1.7 GB | 1.4 s / 1.2 GB |
+
+The file of the inner join went from 1,631 to 1,317 MB (Polars writes 1,062
+with zstd, its default). A sort of all 16 columns at 2 GB takes as long as
+before (55 s, Polars 34 s with 10.9 GB): it waits for its runs, 10 GB written
+to disk and read again, not for the encoding.
 
 ### What still takes more than its budget
 
@@ -683,14 +721,14 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 
 | | lazy pandas | Polars |
 | --- | --- | --- |
-| outer join, to a file | 13 s / 5.4 GB | 4.4 s / 1.5 GB |
+| outer join, to a file | 7.2 s / 5.4 GB | 5.2 s / 1.5 GB |
 | group-by over two scans put together (`concat`) | 3.3 s / 4.9 GB | 2.5 s / 1.8 GB |
 | sort, then the first of each group | 8.0 s / 4.9 GB | 10.3 s / 4.6 GB |
-| group-by with 15M groups, to a file | 4.0 s / 1.7 GB | 1.2 s / 1.2 GB |
-| inner join with `orders`, to a file | 30 s / 1.2 GB | 7.6 s / 1.9 GB |
-| left join with `orders`, to a file | 27 s / 1.2 GB | 8.7 s / 1.9 GB |
+| group-by with 15M groups, to a file | 3.4 s / 1.7 GB | 1.4 s / 1.2 GB |
+| inner join with `orders`, to a file | 10.8 s / 1.2 GB | 7.5 s / 1.9 GB |
+| left join with `orders`, to a file | 10.0 s / 1.2 GB | 9.0 s / 1.9 GB |
 | join with a group-by of the same table | 5.8 s / 0.8 GB | 3.3 s / 1.5 GB |
-| sort, to a file | 17 s / 0.8 GB | 7.4 s / 5.0 GB |
+| sort, to a file | 13.2 s / 0.7 GB | 8.4 s / 4.9 GB |
 | median, or distinct count, by group | 2.9 s / 0.7 GB | 3.8 s / 2.3 GB |
 
 Read whole: the input of a `concat`, both tables of an outer join whose row
@@ -738,6 +776,9 @@ have, windows and limits above the join) and for joins whose order is seen.
 statistics and distincts of a Parquet file at budgets of 100 KB to 3 MB
 against the frame in memory (every key type, missing keys, partitions that
 share columns or none, order seen and not), and checks the two kernels.
+
+`pandas/tests/lazy/test_parquet_sink.py` compares the files, their footers and
+their statistics with pyarrow's own for every column type, and checks failures.
 
 `pandas/tests/lazy/test_sink_parquet.py` writes scans, sorts (ties, text
 descending, NaN, computed keys, rows after the sort), group-bys and empty
