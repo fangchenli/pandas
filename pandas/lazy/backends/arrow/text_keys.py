@@ -64,6 +64,13 @@ def _n_slots(n: int) -> int:
     return max(16, int(n * (2 if n < _LARGE_ROWS else _LARGE_SLOTS)))
 
 
+def key_slots(n: int) -> np.ndarray:
+    """The free slots of a table for ``n`` rows (``lazy_text_join``)."""
+    if n > _MAX_ROWS:
+        raise OverflowError("too many rows for a table of join keys")
+    return np.zeros(_n_slots(n), dtype=np.uint64)
+
+
 def _column(arr: pa.Array) -> TextColumn:
     from pandas._libs.lazy_text_join import TextColumn
 
@@ -97,15 +104,12 @@ class TextKeys:
             arr = arr.cast(pa.large_string())
         whole = one_chunk(arr)
         n = len(whole)
-        if n > _MAX_ROWS:
-            raise OverflowError("too many rows for a table of text keys")
         column = _column(whole)
         # (numbers that nothing else has: -1 is a text that was not found)
         own_null, found_null = -2, -1
         if match_missing and whole.null_count:
             own_null = found_null = int(whole.is_null().index(True).as_py())
-        slots = np.zeros(_n_slots(n), dtype=np.uint64)
-        self._table = TextTable(column, slots, own_null, found_null)
+        self._table = TextTable(column, key_slots(n), own_null, found_null)
         self.codes = np.empty(n, dtype=np.int64)
         by_slices(n, self._enter)
 
@@ -150,14 +154,3 @@ def ranked_codes(
     rank[first[order]] = np.arange(len(first))
     ranks = rank[codes]
     return ranks[: len(left)], ranks[len(left) :]
-
-
-def paired_codes(
-    left: PyArrowArray, right: PyArrowArray, match_missing: bool = True
-) -> tuple[np.ndarray, np.ndarray]:
-    """Two text columns as integers that are equal where the texts are."""
-    if len(right) <= len(left):
-        keys = TextKeys(right, match_missing)
-        return keys.find(left), keys.codes
-    keys = TextKeys(left, match_missing)
-    return keys.codes, keys.find(right)

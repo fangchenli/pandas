@@ -1,0 +1,357 @@
+"""
+The key columns of a join as one or two integer columns.
+
+The join kernels take NumPy int64 columns. ``JoinKeys`` makes such columns of
+the keys of one table, the one that is held, and finds the same numbers for
+the rows of the other:
+
+- integers stand for themselves; a missing one, in an Arrow column (where
+  pandas' nullable integers are kept), is a number that no other row has;
+- texts are numbered (``TextKeys``);
+- more than two keys, or two whose ranges are too wide, are packed into one
+  number. Where that does not fit an int64 either, the values of a key are
+  numbered first.
+
+Missing keys match each other, as in ``pd.merge``, or nothing
+(``match_missing``), which is what semi and anti joins do.
+"""
+
+from __future__ import annotations
+
+from typing import (
+    TYPE_CHECKING,
+    TypeGuard,
+    cast,
+)
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from pandas.lazy.backends.arrow.text_keys import (
+    TextKeys,
+    is_text,
+    key_slots,
+    ranked_codes,
+)
+from pandas.lazy.backends.numpy.join import by_slices
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from pandas.lazy.backends.types import (
+        ArrayLike,
+        PyArrowArray,
+    )
+
+_INT64 = np.iinfo(np.int64)
+# How two key columns of a held table make one number: ``(least, width)`` of
+# each.
+Packing = tuple[int, int, int, int]
+
+
+def is_i64_key(arr: ArrayLike | None) -> TypeGuard[np.ndarray]:
+    """Whether a join key column is NumPy integers that an int64 holds."""
+    return (
+        isinstance(arr, np.ndarray)
+        and arr.ndim == 1
+        and arr.dtype.kind in "iu"
+        and arr.dtype != np.dtype("uint64")
+    )
+
+
+def is_arrow_i64_key(arr: ArrayLike | None) -> TypeGuard[PyArrowArray]:
+    """Whether a join key column is Arrow integers that an int64 holds."""
+    return isinstance(arr, (pa.Array, pa.ChunkedArray)) and is_arrow_i64(arr.type)
+
+
+def is_arrow_i64(typ: pa.DataType | None) -> bool:
+    return typ is not None and pa.types.is_integer(typ) and typ != pa.uint64()
+
+
+def is_int_key(arr: ArrayLike | None) -> bool:
+    """Either of the two."""
+    return is_i64_key(arr) or is_arrow_i64_key(arr)
+
+
+def joinable(a: ArrayLike | None, b: ArrayLike | None) -> bool:
+    """Whether key columns ``a`` and ``b`` can be numbered alike: both
+    integers, in either storage, or both text."""
+    return (is_int_key(a) and is_int_key(b)) or (is_text(a) and is_text(b))
+
+
+def as_i8(arr: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(arr, dtype=np.int64)
+
+
+def int_values(arr: ArrayLike, fill: int) -> np.ndarray:
+    """The integers of a key column, ``fill`` where one is missing; not to
+    be written to (they may be the column's own)."""
+    if isinstance(arr, np.ndarray):
+        return arr
+    chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+    if len(chunks) == 1 and not arr.null_count and arr.type == pa.int64():
+        return _buffer(chunks[0])
+    out = np.empty(len(arr), dtype=np.int64)
+    at = 0
+    for chunk in chunks:
+        _copy(chunk, fill, out[at : at + len(chunk)])
+        at += len(chunk)
+    return out
+
+
+def _copy(chunk: pa.Array, fill: int, out: np.ndarray) -> None:
+    values = _buffer(chunk)
+
+    def copy(lo: int, hi: int) -> None:
+        out[lo:hi] = values[lo:hi]
+        if chunk.null_count:
+            out[lo:hi][_missing(chunk.slice(lo, hi - lo))] = fill
+
+    by_slices(len(chunk), copy)
+
+
+def _buffer(chunk: pa.Array) -> np.ndarray:
+    """An Arrow integer array's values, any number where one is missing."""
+    dtype = chunk.type.to_pandas_dtype()
+    data = chunk.buffers()[1]
+    if data is None:
+        return np.empty(0, dtype=dtype)
+    return np.frombuffer(
+        data, dtype, len(chunk), chunk.offset * np.dtype(dtype).itemsize
+    )
+
+
+def _missing(arr: PyArrowArray) -> np.ndarray:
+    return np.asarray(arr.is_null())
+
+
+class _Integers:
+    """A held integer key column; ``codes`` are its rows' numbers."""
+
+    def __init__(self, arr: ArrayLike, match_missing: bool) -> None:
+        self._arr = arr
+        self._match_missing = match_missing
+        self._has_missing = is_arrow_i64_key(arr) and arr.null_count > 0
+        self._spare: tuple[int, int] | None = None
+        fill = self._spares()[0] if self._has_missing else 0
+        self.codes = int_values(arr, fill)
+
+    def _spares(self) -> tuple[int, int]:
+        """Two numbers that no row has: that of a missing value of the
+        column, and that of a row of another one that matches nothing."""
+        if self._spare is None:
+            self._spare = _unused(self._arr)
+        return self._spare
+
+    def find(self, arr: ArrayLike) -> np.ndarray:
+        """The numbers of another key column."""
+        if not self._has_missing:
+            if isinstance(arr, np.ndarray) or not arr.null_count:
+                return int_values(arr, 0)
+            return int_values(arr, self._spares()[1])
+        missing, nowhere = self._spares()
+        out = int_values(arr, nowhere)
+        alike = out == missing
+        if alike.any():
+            out = np.where(alike, nowhere, as_i8(out))
+        if self._match_missing and not isinstance(arr, np.ndarray) and arr.null_count:
+            # (a column with missing values was copied)
+            out[_missing(arr)] = missing
+        return out
+
+
+def _unused(arr: ArrayLike) -> tuple[int, int]:
+    """Two numbers that are not in ``arr``."""
+    if not len(arr) or (not isinstance(arr, np.ndarray) and arr.null_count == len(arr)):
+        return 0, 1
+    if isinstance(arr, np.ndarray):
+        low, high = int(arr.min()), int(arr.max())
+    else:
+        ends = pc.min_max(arr)
+        low, high = ends["min"].as_py(), ends["max"].as_py()
+    # (next to the others: a lookup by position stays as short)
+    if high <= _INT64.max - 2:
+        return high + 1, high + 2
+    if low >= _INT64.min + 2:
+        return low - 1, low - 2
+    some = np.setdiff1d(np.arange(len(arr) + 2), int_values(arr, 0))
+    return int(some[0]), int(some[1])
+
+
+class _Numbers:
+    """The distinct values of an int64 column numbered, for values too far
+    apart to be packed; ``codes`` are its rows'."""
+
+    def __init__(self, values: np.ndarray) -> None:
+        from pandas._libs.lazy_text_join import NumberTable
+
+        self.codes = np.empty(len(values), dtype=np.int64)
+        self._table = NumberTable(values, key_slots(len(values)))
+        by_slices(len(values), lambda lo, hi: self._table.insert(lo, hi, self.codes))
+
+    def find(self, values: np.ndarray) -> np.ndarray:
+        """The number of each of ``values``, -1 for one that is not there."""
+        out = np.empty(len(values), dtype=np.int64)
+        by_slices(len(values), lambda lo, hi: self._table.find(values, lo, hi, out))
+        return out
+
+
+class _Pair:
+    """Two int64 columns made one, ``codes``."""
+
+    def __init__(self, first: np.ndarray, second: np.ndarray) -> None:
+        self._numbers: list[_Numbers | None] = [None, None]
+        cols = [first, second]
+        packing = key_packing(*cols)
+        # (the numbers of two columns, below 2**31 each, always fit)
+        for i in sorted((0, 1), key=lambda i: -_width(cols[i])):
+            if packing is not None:
+                break
+            numbers = self._numbers[i] = _Numbers(cols[i])
+            cols[i] = numbers.codes
+            packing = key_packing(*cols)
+        assert packing is not None
+        self._packing = packing
+        self.codes = packed_keys(cols, packing)
+        for made in self._numbers:
+            if made is not None:
+                # (asked for once, and as long as the table)
+                del made.codes
+
+    def find(self, first: np.ndarray, second: np.ndarray) -> np.ndarray:
+        """The number of each row of two other columns, -1 for one that
+        the held ones do not have."""
+        cols = [
+            col if numbers is None else numbers.find(as_i8(col))
+            for numbers, col in zip(self._numbers, (first, second), strict=True)
+        ]
+        return packed_keys(cols, self._packing)
+
+
+def _width(arr: np.ndarray) -> int:
+    return int(arr.max()) - int(arr.min()) if len(arr) else 0
+
+
+def key_packing(k1: np.ndarray, k2: np.ndarray) -> Packing | None:
+    """How two key columns of a held table make one number; None when no
+    int64 holds it."""
+    if not len(k1):
+        return (0, 1, 0, 1)
+    lo1, lo2 = int(k1.min()), int(k2.min())
+    span1 = int(k1.max()) - lo1 + 1
+    span2 = int(k2.max()) - lo2 + 1
+    if span1 > (2**62) // span2:
+        return None
+    return (lo1, span1, lo2, span2)
+
+
+def packed_keys(cols: Sequence[np.ndarray], packing: Packing) -> np.ndarray:
+    """The two key columns ``cols`` as one; -1, which matches nothing, where
+    either is outside its range in ``packing``."""
+    from pandas._libs.lazy_morsel import pack2
+
+    first, second = map(as_i8, cols)
+    out = np.empty(len(first), dtype=np.int64)
+    by_slices(
+        len(out),
+        lambda lo, hi: pack2(
+            first[lo:hi], second[lo:hi], None, 0, hi - lo, *packing, out[lo:hi]
+        ),
+    )
+    return out
+
+
+class JoinKeys:
+    """The key columns of a held table as integers, ``cols``: at most two
+    columns, which ``key_packing`` can make one, or with ``single`` one."""
+
+    def __init__(
+        self,
+        keys: Sequence[ArrayLike],
+        match_missing: bool = True,
+        single: bool = False,
+    ) -> None:
+        self._each: list[TextKeys | _Integers] = [
+            TextKeys(key, match_missing)
+            if is_text(key)
+            else _Integers(key, match_missing)
+            for key in keys
+        ]
+        self._pairs: list[_Pair] = []
+        cols = [each.codes for each in self._each]
+        if len(cols) > 2 or (
+            len(cols) == 2 and (single or key_packing(cols[0], cols[1]) is None)
+        ):
+            for col in cols[1:]:
+                self._pairs.append(_Pair(cols[0], as_i8(col)))
+                cols[0] = self._pairs[-1].codes
+                del self._pairs[-1].codes
+            for each in self._each:
+                del each.codes
+            del cols[1:]
+        self.cols = cols
+
+    @classmethod
+    def of(
+        cls, keys: Sequence[ArrayLike], match_missing: bool = True
+    ) -> JoinKeys | None:
+        """None when a key is neither integers nor text."""
+        if not all(joinable(key, key) for key in keys):
+            return None
+        return cls(keys, match_missing)
+
+    def numbered(self, keys: Sequence[ArrayLike]) -> list[np.ndarray] | None:
+        """The key columns of the other table, or of a batch of it, as the
+        same integers; None when they are of another kind."""
+        cols = []
+        for each, key in zip(self._each, keys, strict=True):
+            if isinstance(each, TextKeys):
+                if not is_text(key):
+                    return None
+                cols.append(each.find(key))
+            elif is_int_key(key):
+                cols.append(each.find(key))
+            else:
+                return None
+        if self._pairs:
+            one = cols[0]
+            for pair, col in zip(self._pairs, cols[1:], strict=True):
+                one = pair.find(one, col)
+            return [one]
+        return cols
+
+
+def paired_keys(
+    left: Sequence[ArrayLike], right: Sequence[ArrayLike], match_missing: bool = True
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """The key columns of two tables as one integer column each, equal where
+    all the keys are; None when a pair is neither integers nor text."""
+    if not all(joinable(a, b) for a, b in zip(left, right, strict=True)):
+        return None
+    swap = len(left[0]) < len(right[0])
+    held, other = (left, right) if swap else (right, left)
+    keys = JoinKeys(held, match_missing, single=True)
+    found = cast("list[np.ndarray]", keys.numbered(other))
+    pair = as_i8(found[0]), as_i8(keys.cols[0])
+    return pair[::-1] if swap else pair
+
+
+def ranked_keys(
+    left: ArrayLike, right: ArrayLike
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """A key column of each of two tables as integers in the keys' order,
+    missing ones last; None when no int64 is left for these."""
+    if is_text(left) and is_text(right):
+        return ranked_codes(left, right)
+    top = max(_largest(left), _largest(right))
+    if top == _INT64.max:
+        return None
+    return int_values(left, top + 1), int_values(right, top + 1)
+
+
+def _largest(arr: ArrayLike) -> int:
+    """The largest of a column of integers, 0 when there is none."""
+    if isinstance(arr, np.ndarray):
+        return int(arr.max()) if len(arr) else 0
+    return pc.max(arr).as_py() or 0

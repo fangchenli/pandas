@@ -934,11 +934,11 @@ class TestOrderFreenessPropagation:
         )
         assert "JoinChain" in q.explain(physical=True)
 
-        # Three keys keep the nested joins (one or two pack into the join
-        # chain) -> both route to acero.
+        # Keys that are not all text or integers an int64 holds keep the nested
+        # joins (the others go into the join chain) -> both route to acero.
         def keyed(frame):
             return frame.assign(
-                k2=(frame["k"] % 7).astype(str), k3=(frame["k"] % 5).astype(str)
+                k2=(frame["k"] % 7).astype(str), k3=frame["k"].astype("uint64")
             )
 
         keys = ["k", "k2", "k3"]

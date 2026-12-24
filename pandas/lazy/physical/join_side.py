@@ -37,16 +37,16 @@ from __future__ import annotations
 import itertools
 from typing import (
     TYPE_CHECKING,
-    Any,
-    cast,
 )
 
 import numpy as np
 
 from pandas.lazy import engine_entry
-from pandas.lazy.backends.arrow.text_keys import (
-    TextKeys,
-    is_text,
+from pandas.lazy.backends.join_keys import (
+    JoinKeys,
+    int_values,
+    is_i64_key,
+    is_int_key,
 )
 from pandas.lazy.backends.numpy.join import KeyMembers
 from pandas.lazy.backends.types import is_index_col
@@ -58,7 +58,6 @@ from pandas.lazy.physical.base import (
 from pandas.lazy.physical.fused import nonzero_rows
 from pandas.lazy.physical.groupby_stream import in_one_piece
 from pandas.lazy.physical.join import (
-    is_i64_key,
     materialized,
     take_all_columns,
     with_unmatched,
@@ -79,7 +78,6 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import (
         ArrayDict,
-        ArrayLike,
     )
     from pandas.lazy.physical.base import (
         ExecutionContext,
@@ -177,8 +175,9 @@ def _marked(
     [(_, key)] = join.key_pairs() or []
     for batch in right.execute_batches(context):
         keys = batch[key]
-        assert is_i64_key(keys), "the key is planned as integers"
-        members.mark(cast("np.ndarray", keys))
+        if not isinstance(keys, np.ndarray) and keys.null_count:
+            keys = keys.drop_null()  # (they match nothing)
+        members.mark(int_values(keys, 0))
     return members
 
 
@@ -221,9 +220,9 @@ def _through_left(
     empty = empty_schema_arrays(right.output_schema)
     lookup = own = None
     if n_rows(left) and (asks_only(join) or join.pairs_rows(left, empty)):
-        own = _Keys.of([left[a] for a, _ in pairs], join)
+        own = JoinKeys.of([left[a] for a, _ in pairs], not asks_only(join))
         if own is not None:
-            lookup = _key_lookup(own.cols, distinct=asks_only(join))
+            lookup = engine_entry.key_lookup(own.cols, distinct=asks_only(join))
     if lookup is None or own is None:
         held = HeldSide(join, context, right.execute(context))
         yield from _joined(held, [left])
@@ -267,43 +266,6 @@ def _through_left(
         lookup.release()
 
 
-class _Keys:
-    """The key columns of a table that is held as the integers its lookup
-    takes, ``cols``: text by its number (``TextKeys``)."""
-
-    def __init__(self, cols: list[np.ndarray], texts: list[TextKeys | None]) -> None:
-        self.cols = cols
-        self.texts = texts
-
-    @classmethod
-    def of(cls, keys: list[ArrayLike], join: PhysicalHashJoin) -> _Keys | None:
-        """None when a key is neither integers nor text."""
-        cols: list[np.ndarray] = []
-        texts: list[TextKeys | None] = []
-        for key in keys:
-            text = None
-            if is_text(key):
-                text = TextKeys(key, match_missing=not asks_only(join))
-                key = text.codes
-            elif not is_i64_key(key):
-                return None
-            cols.append(cast("np.ndarray", key))
-            texts.append(text)
-        return cls(cols, texts)
-
-    def numbered(self, keys: list[ArrayLike]) -> list[np.ndarray] | None:
-        """The key columns of a batch that is joined to the table as the
-        same integers; None when they are of another kind."""
-        cols = []
-        for key, text in zip(keys, self.texts, strict=True):
-            if text is not None and is_text(key):
-                key = text.find(key)
-            elif text is not None or not is_i64_key(key):
-                return None
-            cols.append(cast("np.ndarray", key))
-        return cols
-
-
 def _with_rest(
     left_rows: np.ndarray, right_rows: np.ndarray, n_right: int
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -313,15 +275,6 @@ def _with_rest(
     rest = nonzero_rows(alone)
     nowhere = np.full(len(rest), -1, dtype=np.int64)
     return np.concatenate([left_rows, nowhere]), np.concatenate([right_rows, rest])
-
-
-def _key_lookup(cols: list[np.ndarray], distinct: bool) -> Any:
-    """The lookup of the key columns ``cols``; None when two of them do not
-    fit one number."""
-    try:
-        return engine_entry.key_lookup(cols, distinct=distinct)
-    except OverflowError:
-        return None
 
 
 class HeldSide:
@@ -343,7 +296,7 @@ class HeldSide:
         self.left_keys = [left for left, _ in pairs]
         self.right_keys = [right for _, right in pairs]
         self.arrays: ArrayDict = {}
-        self.keys: _Keys | None = None
+        self.keys: JoinKeys | None = None
         self.lookup = None
         self.members = members
         # for an outer join: the rows that have had a match
@@ -357,11 +310,12 @@ class HeldSide:
     def _build(self) -> None:
         """The lookup of the held keys; none when they are not of the kinds
         planned, and each batch then runs the join by itself."""
-        self.keys = _Keys.of([self.arrays[k] for k in self.right_keys], self.join)
+        only_asks = asks_only(self.join)
+        keys = [self.arrays[k] for k in self.right_keys]
+        self.keys = JoinKeys.of(keys, match_missing=not only_asks)
         if self.keys is None:
             return
         cols = self.keys.cols
-        only_asks = asks_only(self.join)
         if only_asks and len(cols) == 1 and len(cols[0]):
             span = max(_MEMBER_MIN_SPAN, _MEMBER_SPAN_PER_ROW * len(cols[0]))
             self.members = KeyMembers.of(cols[0], span)
@@ -370,7 +324,7 @@ class HeldSide:
                     # (``_right_arrays`` has the keys from the members)
                     self.arrays = {}
                 return
-        self.lookup = _key_lookup(cols, only_asks)
+        self.lookup = engine_entry.key_lookup(cols, distinct=only_asks)
 
     def joined_to(self, left: ArrayDict) -> ArrayDict:
         """The join of one batch of the left table; for an outer join
@@ -381,9 +335,9 @@ class HeldSide:
         cols = None
         if self.keys is not None:
             cols = self.keys.numbered(keys)
-        elif self.members is not None and all(map(is_i64_key, keys)):
+        elif self.members is not None and is_int_key(keys[0]):
             # (the keys of a table that was only marked)
-            cols = cast("list[np.ndarray]", keys)
+            cols = [int_values(keys[0], self.members.outside)]
         if cols is not None:
             if asks_only(join):
                 keep = self._kept_rows(cols)

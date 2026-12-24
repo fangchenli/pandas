@@ -32,6 +32,11 @@ from pandas.lazy.backends.arrow.text_keys import (
     is_text_type,
     text_keys_bytes,
 )
+from pandas.lazy.backends.join_keys import (
+    as_i8,
+    int_values,
+    is_arrow_i64,
+)
 from pandas.lazy.backends.budget import (
     MemoryBudget,
     MemoryBudgetWarning,
@@ -151,24 +156,22 @@ def streamed_sides(
 def takes_left_batches(join: PhysicalHashJoin) -> bool:
     """Whether ``join`` gives its rows batch by batch of its left table: a
     left, semi or anti join, or an outer one whose row order nobody sees (it
-    is that of the keys), on one or two keys that a lookup takes. Columns of
+    is that of the keys), on keys that a lookup takes. Columns of
     a table whose rows may be missing have to be of types that can be."""
     if join.how not in ("left", "outer", "semi", "anti") or not _morsel_pipelines():
         return False
     if join.how == "outer" and not join.order_free:
         return False
     pairs = join.key_pairs()
-    if not pairs or len(pairs) > 2 or not lookup_keys(join):
+    if not pairs or not lookup_keys(join):
         return False
     left, right = join.left.output_schema.fields, join.right.output_schema.fields
-    if any(_is_uint64(left[a]) or _is_uint64(right[b]) for a, b in pairs):
-        return False
     if asks_only(join):
         return True
     if any(
         a == b
-        and (left[a].numpy_dtype, left[a].arrow_type)
-        != (right[b].numpy_dtype, right[b].arrow_type)
+        and (left[a].numpy_dtype, left[a].arrow_type, left[a].na_semantics)
+        != (right[b].numpy_dtype, right[b].arrow_type, right[b].na_semantics)
         for a, b in pairs
     ):
         # the shared key takes the wider type
@@ -226,7 +229,7 @@ def _streamed_sides(
 
 def lookup_keys(join: PhysicalHashJoin) -> bool:
     """Whether each of the join's keys is one that lookups are built from:
-    integers in NumPy storage on both sides, or text on both."""
+    integers on both sides (but uint64), or text on both."""
     pairs = join.key_pairs()
     if not pairs:
         return False
@@ -240,18 +243,21 @@ def _joinable(left: LazyDtype, right: LazyDtype) -> bool:
     )
 
 
-def _is_uint64(dtype: LazyDtype) -> bool:
-    return dtype.arrow_type is None and dtype.numpy_dtype == np.dtype("uint64")
-
-
 def _is_integer(dtype: LazyDtype) -> bool:
-    kind = None if dtype.numpy_dtype is None else dtype.numpy_dtype.kind
+    if dtype.arrow_type is not None:
+        return is_arrow_i64(dtype.arrow_type)
+    # (a masked column too)
     return (
-        dtype.arrow_type is None
-        and dtype.na_semantics == "nan"  # (a masked column is held in Arrow)
-        and kind is not None
-        and kind in "iu"
+        dtype.numpy_dtype is not None
+        and dtype.numpy_dtype.kind in "iu"
+        and dtype.numpy_dtype != np.dtype("uint64")
     )
+
+
+def _is_numbered(dtype: LazyDtype) -> bool:
+    """Whether an integer key is held in Arrow, so its numbers are a column
+    of their own."""
+    return dtype.arrow_type is not None or dtype.na_semantics == "na"
 
 
 def streams_alone(
@@ -339,7 +345,8 @@ class SplitTable:
     member: bool
     # whether a filter drops some of its rows
     filtered: bool
-    # how many of the keys are text
+    # bytes a row takes for the keys as numbers, and how many keys are text
+    number_bytes: int = 0
     n_texts: int = 0
     # about the bytes it and its lookup take, before that filter
     size: int = 0
@@ -351,8 +358,9 @@ class SplitTable:
             return (hashed >> np.uint64(64 - PART_BITS)).astype(np.intp)
         low, high = self.key_range
         width = (high - low) // PARTS + 1
-        values = np.asarray(arrays[keys[0]]).astype(np.int64, copy=False)
-        # (a key outside the range matches nothing, wherever it goes)
+        # (missing keys go together, and a key outside the range matches
+        # nothing, wherever it goes)
+        values = as_i8(int_values(arrays[keys[0]], low))
         return np.clip((values - low) // width, 0, PARTS - 1).astype(np.intp)
 
     def held(self, nbytes: int, n_rows: int, bits: int = 0) -> int:
@@ -362,7 +370,7 @@ class SplitTable:
         if span is not None and self.key_range is not None:
             span = max(span >> bits, 1)
         n_rows = max(n_rows, 1)
-        nbytes += self.n_texts * text_keys_bytes(n_rows)
+        nbytes += self.n_texts * text_keys_bytes(n_rows) + self.number_bytes * n_rows
         return nbytes + engine_entry.lookup_bytes(n_rows, span, self.member)
 
 
@@ -374,7 +382,7 @@ def _split_table(
     integers or text, on both sides."""
     for key, parent_key in zip(probe.keys, probe.parent_keys, strict=True):
         pair = schema.fields[key], root.fields[parent_key]
-        if not _joinable(*pair) or any(map(_is_uint64, pair)):
+        if not _joinable(*pair):
             return None
     first = scan.key_range(probe.keys[0])
     if first is not None:
@@ -390,12 +398,21 @@ def _split_table(
         _key_span(scan, probe.keys),
         _only_filters(schema, probe.keys),
         scan.predicate is not None,
+        _number_bytes(schema, probe.keys),
         _n_texts(schema, probe.keys),
     )
 
 
 def _n_texts(schema: Schema, keys: list[str]) -> int:
     return sum(is_text_type(schema.fields[key].arrow_type) for key in keys)
+
+
+def _number_bytes(schema: Schema, keys: list[str]) -> int:
+    """The bytes a row takes for integer keys that are not used as they are
+    (backends/join_keys.py): held in Arrow, or packed with others."""
+    each = [schema.fields[key] for key in keys]
+    copied = sum(not is_text_type(dt.arrow_type) and _is_numbered(dt) for dt in each)
+    return 8 * (copied + (len(keys) > 2))
 
 
 def _width(key_range: tuple[int, int]) -> int:
@@ -470,6 +487,7 @@ def _lookup_size(
     of which the join takes the columns ``schema``."""
     member = _only_filters(schema, keys)
     size = engine_entry.lookup_bytes(n_rows, _key_span(scan, keys), member)
+    size += _number_bytes(schema, keys) * n_rows
     return size + _n_texts(schema, keys) * text_keys_bytes(n_rows)
 
 
@@ -480,8 +498,8 @@ def _only_filters(schema: Schema, keys: list[str]) -> bool:
 
 
 def _key_span(scan: PhysicalParquetScan, keys: list[str]) -> int | None:
-    """How many values the lookup's key can take (two keys are packed into
-    one number); None when the footers do not tell."""
+    """How many values the lookup's key can take (several keys are packed
+    into one number); None when the footers do not tell."""
     span = 1
     for key in keys:
         found = scan.key_range(key)

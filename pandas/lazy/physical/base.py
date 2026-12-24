@@ -28,6 +28,7 @@ from pandas.lazy.backends.spill import (
 )
 
 if TYPE_CHECKING:
+    from pandas.lazy.backends.types import ArrayLike
     from collections.abc import Iterator
 
     from pandas.lazy.backends.budget import MemoryBudget
@@ -51,7 +52,10 @@ def empty_schema_arrays(schema: Schema) -> ArrayDict:
             arrays[col_name] = pa.array([], type=dt.arrow_type)
         else:
             dtype = dt.numpy_dtype if dt.numpy_dtype is not None else object
-            arrays[col_name] = np.array([], dtype=dtype)
+            empty: ArrayLike = np.array([], dtype=dtype)
+            if dt.na_semantics == "na" and dt.numpy_dtype is not None:
+                empty = pa.array(empty)  # (a masked column is held in Arrow)
+            arrays[col_name] = empty
     return arrays
 
 

@@ -1,5 +1,5 @@
 """
-Hash table of the text keys of one side of a join.
+Hash tables of the keys of one side of a join.
 
 ``TextTable`` gives every distinct text of an Arrow string column a number,
 the row of one of its occurrences, and finds the number of any other text,
@@ -11,7 +11,8 @@ A slot is one 64-bit word: 32 bits of the text's hash and the row plus one, 0
 when free. A text is compared, byte by byte, only to one whose 32 bits agree,
 so the answer is exact. Threads insert disjoint rows into one table: a free
 slot is taken with a compare-and-swap, and nothing is ever removed, so two
-threads that insert the same text meet at the same slot.
+threads that insert the same text meet at the same slot. ``NumberTable`` does
+the same for integers that are too far apart to pack several into one.
 
 Rows are handled in blocks: first all their hashes, then all their slots, then
 the texts these point at, each asked of memory ahead of its use. The table and
@@ -291,6 +292,110 @@ cdef class TextTable:
                         if _offset(own, row + 1) - other == size and (
                             size == 0 or memcmp(own.data + other, text, size) == 0
                         ):
+                            out[i] = row
+                            break
+                    slot += 1
+                    if slot == n_slots:
+                        slot = 0
+
+
+cdef class NumberTable:
+    """The numbers of the integers ``values``, as ``TextTable`` has those of
+    texts."""
+
+    cdef:
+        const int64_t[::1] values
+        uint64_t[::1] slots
+
+    def __init__(self, const int64_t[::1] values, uint64_t[::1] slots):
+        if slots.shape[0] <= values.shape[0] or slots.shape[0] >= 2**32:
+            raise ValueError("the table needs more slots than rows, under 2**32")
+        self.values = values
+        self.slots = slots
+
+    def insert(self, Py_ssize_t lo, Py_ssize_t hi, int64_t[::1] out):
+        """The numbers of the table's own rows ``lo:hi`` into
+        ``out[lo:hi]``, their values entered into the table."""
+        self._checked_run(self.values, lo, hi, out, True)
+
+    def find(
+        self,
+        const int64_t[::1] other,
+        Py_ssize_t lo,
+        Py_ssize_t hi,
+        int64_t[::1] out,
+    ):
+        """The numbers of rows ``lo:hi`` of other values into ``out[lo:hi]``,
+        -1 for one that the table does not have."""
+        self._checked_run(other, lo, hi, out, False)
+
+    cdef _checked_run(
+        self,
+        const int64_t[::1] rows,
+        Py_ssize_t lo,
+        Py_ssize_t hi,
+        int64_t[::1] out,
+        bint add,
+    ):
+        if lo < 0 or hi > rows.shape[0] or hi > out.shape[0]:
+            raise ValueError("rows outside the column")
+        if lo < hi:
+            with nogil:
+                self._run(&rows[0], lo, hi, &out[0], add)
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.initializedcheck(False)
+    cdef void _run(
+        self,
+        const int64_t* rows,
+        Py_ssize_t lo,
+        Py_ssize_t hi,
+        int64_t* out,
+        bint add,
+    ) noexcept nogil:
+        cdef:
+            const int64_t* own = &self.values[0] if self.values.shape[0] else NULL
+            uint64_t* slots = &self.slots[0]
+            uint64_t n_slots = self.slots.shape[0]
+            uint64_t h, slot, seen, tag
+            uint64_t at[BLOCK]
+            uint64_t tags[BLOCK]
+            Py_ssize_t start, stop, i, k, row
+        stop = lo
+        while stop < hi:
+            start = stop
+            stop = min(start + BLOCK, hi)
+            for i in range(start, stop):
+                k = i - start
+                h = _mixed(SEED, <uint64_t>rows[i])
+                h ^= h >> 47
+                h *= M
+                h ^= h >> 47
+                at[k] = ((h >> 32) * n_slots) >> 32
+                tags[k] = h << 32
+                lazy_fetch(&slots[at[k]])
+            for k in range(stop - start):
+                seen = lazy_load_slot(&slots[at[k]])
+                if seen and (seen ^ tags[k]) >> 32 == 0:
+                    lazy_fetch(&own[<Py_ssize_t><uint32_t>seen - 1])
+            for i in range(start, stop):
+                k = i - start
+                slot = at[k]
+                tag = tags[k]
+                while True:
+                    seen = lazy_load_slot(&slots[slot])
+                    if seen == 0:
+                        if not add:
+                            out[i] = -1
+                            break
+                        seen = lazy_take_slot(&slots[slot], tag | <uint64_t>(i + 1))
+                        if seen == 0:
+                            out[i] = i
+                            break
+                    if (seen ^ tag) >> 32 == 0:
+                        row = <Py_ssize_t><uint32_t>seen - 1
+                        if own[row] == rows[i]:
                             out[i] = row
                             break
                     slot += 1

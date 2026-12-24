@@ -54,14 +54,18 @@ from pandas.lazy.engine.morsel.scheduler import (
     run_pipelines,
     worker_count,
 )
+from pandas.lazy.backends.join_keys import (
+    JoinKeys,
+    as_i8,
+    is_i64_key,
+    joinable,
+    key_packing,
+    packed_keys,
+)
 from pandas.lazy.expr_props import is_row_wise, split_conjuncts
 from pandas.lazy.ir import (
     Call,
     FieldRef,
-)
-from pandas.lazy.backends.arrow.text_keys import (
-    TextKeys,
-    is_text,
 )
 from pandas.lazy.optimize.utils import collect_columns
 from pandas.lazy.physical.join import (
@@ -85,7 +89,7 @@ from pandas.lazy.threads import elementwise_pool
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pandas.lazy.backends.types import ArrayDict, ArrayLike, PyArrowArray
+    from pandas.lazy.backends.types import ArrayDict, ArrayLike
     from pandas.lazy.engine.morsel.project import PartialSums, ProjectionPlan
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import ProjectionLevels
@@ -841,7 +845,7 @@ class KeyLookup:
 
     def _one_key(self, cols: list[np.ndarray]) -> np.ndarray:
         if self.packing is None:
-            return _as_i8(cols[0])
+            return as_i8(cols[0])
         return packed_keys(cols, self.packing)
 
     def matches(self, cols: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
@@ -850,30 +854,6 @@ class KeyLookup:
 
     def release(self) -> None:
         self.lookup.release()
-
-
-def key_packing(k1: np.ndarray, k2: np.ndarray) -> tuple[int, int, int, int] | None:
-    """How two key columns of a built table make one number, as ``(least,
-    width)`` of each; None when no int64 holds it."""
-    if not len(k1):
-        return (0, 1, 0, 1)
-    lo1, lo2 = int(k1.min()), int(k2.min())
-    span1 = int(k1.max()) - lo1 + 1
-    span2 = int(k2.max()) - lo2 + 1
-    if span1 > (2**62) // span2:
-        return None
-    return (lo1, span1, lo2, span2)
-
-
-def packed_keys(
-    cols: list[np.ndarray], packing: tuple[int, int, int, int]
-) -> np.ndarray:
-    """The two key columns ``cols`` as one; -1, which matches nothing, where
-    either is outside its range in ``packing``."""
-    out = np.empty(len(cols[0]), dtype=np.int64)
-    if len(out):
-        lm.pack2(_as_i8(cols[0]), _as_i8(cols[1]), None, 0, len(out), *packing, out)
-    return out
 
 
 class _Edge:
@@ -1560,19 +1540,6 @@ class TablePipeline(MorselPipeline):
 # ---------------------------------------------------------------------------
 
 
-def _int_key(arr: ArrayLike) -> bool:
-    return (
-        isinstance(arr, np.ndarray)
-        and arr.ndim == 1
-        and arr.dtype.kind in "iu"
-        and arr.dtype != np.dtype("uint64")
-    )
-
-
-def _as_i8(arr: np.ndarray) -> np.ndarray:
-    return np.ascontiguousarray(arr, dtype=np.int64)
-
-
 def plan_chain(
     steps: tuple[PhysicalHashJoin, ...],
     base_arrays: list[Any],
@@ -1600,7 +1567,7 @@ def plan_chain(
     links = []
     for i, step in enumerate(steps, start=1):
         pairs = step.key_pairs()
-        if step.how != "inner" or pairs is None or len(pairs) > 2:
+        if step.how != "inner" or not pairs:
             return None
         right = datas[i]
         owners = set()
@@ -1611,7 +1578,7 @@ def plan_chain(
                 return None
             la: Any = datas[owner].get(ln)
             ra: Any = right.get(rn)
-            if not ((_int_key(la) and _int_key(ra)) or (is_text(la) and is_text(ra))):
+            if not joinable(la, ra):
                 return None
             if ln == rn and not same_type(la, ra):
                 return None
@@ -1634,54 +1601,66 @@ def plan_chain(
     return datas, col_map, links, root
 
 
-class TextLinks:
-    """The text keys of a chain's links as integers, kept while a table
-    streams through the chain: the numbers of a table's texts serve every
-    batch until the table changes."""
+class NumberedLinks:
+    """The keys of a chain's links as at most two integer columns
+    (``JoinKeys``), kept while a table streams through the chain: the
+    numbers of a table's keys serve every batch until the table changes."""
 
     def __init__(self) -> None:
-        # (link, key): the texts numbered, and what the last lookup of a
-        # column among them gave
-        self.made: dict[tuple[int, int], tuple[int, ArrayLike, TextKeys]] = {}
-        self.found: dict[tuple[int, int], tuple[int, ArrayLike, np.ndarray]] = {}
+        # by link: the keys numbered, and what the last lookup of others
+        # among them gave
+        self.made: dict[int, tuple[int, list[ArrayLike], JoinKeys]] = {}
+        self.found: dict[int, tuple[int, list[ArrayLike], list[np.ndarray]]] = {}
 
     def drop(self, base: int) -> None:
         """Forget what came of the rows of table ``base``."""
         self.found = {k: v for k, v in self.found.items() if v[0] != base}
-        for key in [k for k, v in self.made.items() if v[0] == base]:
-            del self.made[key]
-            self.found.pop(key, None)
+        for link in [k for k, v in self.made.items() if v[0] == base]:
+            del self.made[link]
+            self.found.pop(link, None)
 
     def numbered(
         self,
-        key: tuple[int, int],
+        link: int,
         child: int,
-        own: PyArrowArray,
+        own: list[ArrayLike],
         parent: int | None,
-        other: PyArrowArray,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """The columns ``own`` of table ``child`` and ``other`` of the table
-        ``parent`` that probes it (None: the root, new with every batch), as
-        integers that are equal where the texts are."""
-        made = self.made.get(key)
-        if made is None or made[1] is not own:
-            made = self.made[key] = (child, own, TextKeys(own))
-            self.found.pop(key, None)
+        other: list[ArrayLike],
+    ) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        """The key columns ``own`` of table ``child`` and ``other`` of the
+        table ``parent`` that probes it (None: the root, new with every
+        batch), as integers that are equal where the keys are."""
+        made = self.made.get(link)
+        if made is None or not _same(made[1], own):
+            made = self.made[link] = (child, own, JoinKeys(own))
+            self.found.pop(link, None)
+        keys = made[2]
         if parent is None:
-            return made[2].codes, made[2].find(other)
-        found = self.found.get(key)
-        if found is None or found[1] is not other:
-            found = self.found[key] = (parent, other, made[2].find(other))
-        return made[2].codes, found[2]
+            return keys.cols, _found(keys, other)
+        found = self.found.get(link)
+        if found is None or not _same(found[1], other):
+            found = self.found[link] = (parent, other, _found(keys, other))
+        return keys.cols, found[2]
+
+
+def _same(a: list[ArrayLike], b: list[ArrayLike]) -> bool:
+    return all(x is y for x, y in zip(a, b, strict=True))
+
+
+def _found(keys: JoinKeys, other: list[ArrayLike]) -> list[np.ndarray]:
+    cols = keys.numbered(other)
+    assert cols is not None, "plan_chain checked the kinds"
+    return cols
 
 
 def _numbered_links(
     links: list[tuple[int, list[ArrayLike], list[ArrayLike]]],
     root: int,
-    texts: TextLinks,
+    numbers: NumberedLinks,
 ) -> list[tuple[int, list[np.ndarray], list[np.ndarray]]]:
-    """The links with text keys as integers: numbered in the table that is
-    probed, looked up from the one nearer the root."""
+    """The links with keys that the kernels take, one or two NumPy integer
+    columns: other ones are numbered in the table that is probed, looked up
+    from the one nearer the root."""
     out = list(links)
     seen = {root}
     todo = [root]
@@ -1692,15 +1671,13 @@ def _numbered_links(
             child = i + 1 if here == owner else owner
             seen.add(child)
             todo.append(child)
-            left, right = list(left_keys), list(right_keys)
+            if len(left_keys) <= 2 and all(map(is_i64_key, left_keys + right_keys)):
+                continue
             parent = None if here == root else here
-            for k, (a, b) in enumerate(zip(left_keys, right_keys, strict=True)):
-                if not is_text(a):
-                    continue
-                if here == owner:
-                    right[k], left[k] = texts.numbered((i, k), child, b, parent, a)
-                else:
-                    left[k], right[k] = texts.numbered((i, k), child, a, parent, b)
+            if here == owner:
+                right, left = numbers.numbered(i, child, right_keys, parent, left_keys)
+            else:
+                left, right = numbers.numbered(i, child, left_keys, parent, right_keys)
             out[i] = (owner, left, right)
     return out
 
@@ -2164,17 +2141,15 @@ def _link_pipelines(
                 rows, tests = _source(base_arrays[child])
                 n = len(next(iter(dict.values(datas[child]))))
                 new = TablePipeline(child, datas[child], n, rows, tests)
-                new.build_keys = [_as_i8(k) for k in child_keys]
+                new.build_keys = [as_i8(k) for k in child_keys]
                 for far, near_keys, _ in neighbours[child]:
                     if far != root:
                         pipeline = next(p for p in below if p.base == far)
-                        new.edges.append(
-                            _Edge(pipeline, [_as_i8(k) for k in near_keys])
-                        )
+                        new.edges.append(_Edge(pipeline, [as_i8(k) for k in near_keys]))
                 new.children_done = True
                 kept.pipelines[child] = new
             top.edges.append(
-                _Edge(kept.pipelines[child], [_as_i8(k) for k in parent_keys])
+                _Edge(kept.pipelines[child], [as_i8(k) for k in parent_keys])
             )
         top.children_done = True
         return top
@@ -2194,9 +2169,9 @@ def _link_pipelines(
                 continue
             seen.add(child)
             stack.append(child)
-            pipelines[child].build_keys = [_as_i8(k) for k in child_keys]
+            pipelines[child].build_keys = [as_i8(k) for k in child_keys]
             pipelines[parent].edges.append(
-                _Edge(pipelines[child], [_as_i8(k) for k in parent_keys])
+                _Edge(pipelines[child], [as_i8(k) for k in parent_keys])
             )
     if kept is not None:
         kept.pipelines = pipelines
@@ -2212,7 +2187,7 @@ class KeptTables:
     def __init__(self) -> None:
         self.pipelines: list[TablePipeline] | None = None
         self.built = False
-        self.texts = TextLinks()
+        self.numbers = NumberedLinks()
         # tables whose rows changed since they were built (``renew``)
         self.stale: set[int] = set()
         # a table's build was ineligible: every batch runs whole-column
@@ -2223,7 +2198,7 @@ class KeptTables:
         comes with other rows of it."""
         if self.pipelines is None or not self.built:
             return
-        self.texts.drop(base)
+        self.numbers.drop(base)
         old = self.pipelines[base]
         if old.lookup is not None:
             old.lookup.release()
@@ -2235,7 +2210,7 @@ class KeptTables:
 
     def release(self) -> None:
         pipelines, self.pipelines = self.pipelines, None
-        self.texts = TextLinks()
+        self.numbers = NumberedLinks()
         for pipeline in pipelines or ():
             if pipeline.lookup is not None:
                 pipeline.lookup.release()
@@ -2306,7 +2281,9 @@ def run_chain(
             # the large table in that one step, measured faster than the
             # morsels' probes (TPC-H q17, q20)
             return None
-    links = _numbered_links(links, root, TextLinks() if kept is None else kept.texts)
+    links = _numbered_links(
+        links, root, NumberedLinks() if kept is None else kept.numbers
+    )
     if restore:
         rank_bases, radices = _rank_plan(
             [len(next(iter(dict.values(d)))) for d in datas], links

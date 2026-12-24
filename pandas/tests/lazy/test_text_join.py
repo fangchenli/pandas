@@ -312,13 +312,13 @@ class TestChains:
 
     def test_a_table_is_numbered_once(self, tables, links, monkeypatch):
         made = []
-        orig = jointree.TextKeys
+        orig = text_keys.TextKeys.__init__
 
-        def keys(arr):
+        def init(self, arr, *args):
             made.append(len(arr))
-            return orig(arr)
+            orig(self, arr, *args)
 
-        monkeypatch.setattr(jointree, "TextKeys", keys)
+        monkeypatch.setattr(text_keys.TextKeys, "__init__", init)
         query = _three({k: scan(p) for k, p in tables[1].items()})
         query.collect(memory_budget="2MB")
         assert len(links) > 1

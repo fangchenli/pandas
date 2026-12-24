@@ -27,11 +27,6 @@ from pandas.lazy.backends import (
 )
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.codes import column_codes
-from pandas.lazy.backends.arrow.text_keys import (
-    is_text,
-    paired_codes,
-    ranked_codes,
-)
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     dataframe_to_arrays,
@@ -41,6 +36,18 @@ from pandas.lazy.backends.convert import (
     selection_to_arrow,
     selection_to_numpy,
     with_room_for_missing,
+)
+from pandas.lazy.backends.join_keys import (
+    is_arrow_i64_key,
+    is_i64_key,
+    Packing,
+    as_i8,
+    int_values,
+    joinable,
+    key_packing,
+    packed_keys,
+    paired_keys,
+    ranked_keys,
 )
 from pandas.lazy.backends.numpy.core import _argsort
 from pandas.lazy.backends.numpy.join import (
@@ -414,7 +421,7 @@ class CompositeJoin:
         idx = self.indices[b]
         if idx is None:
             return arr
-        if is_text(arr):
+        if not isinstance(arr, np.ndarray) and joinable(arr, arr):
             return _take_one(arr, idx)
         if not isinstance(arr, np.ndarray):
             return None
@@ -795,20 +802,44 @@ def decode_group_keys(result: ArrayDict, dictionaries: ArrayDict) -> ArrayDict:
 # =============================================================================
 
 
-def is_i64_key(arr: ArrayLike) -> bool:
-    """Whether a join key column is NumPy integers that an int64 holds."""
-    return (
-        isinstance(arr, np.ndarray)
-        and arr.dtype.kind in "iu"
-        and arr.dtype != np.dtype("uint64")
-    )
-
-
 def same_type(a: ArrayLike, b: ArrayLike) -> bool:
     """Whether two columns have one dtype, in the same storage."""
     return getattr(a, "dtype", None) == getattr(b, "dtype", None) and (
         getattr(a, "type", None) == getattr(b, "type", None)
     )
+
+
+def _one_key(
+    left: list[ArrayLike], right: list[ArrayLike]
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """The key columns of two tables with rows as one int64 column each.
+
+    One pair of NumPy keys passes through. Two are packed over the range of
+    both sides, so a side's distinct keys stay distinct. What does not fit,
+    and the other kinds, are numbered by one side's keys, -1 for any that it
+    does not have."""
+    if len(left) == 1 and is_i64_key(left[0]) and is_i64_key(right[0]):
+        return as_i8(left[0]), as_i8(right[0])
+    if len(left) == 2 and all(map(is_i64_key, [*left, *right])):
+        cols = cast("list[np.ndarray]", left), cast("list[np.ndarray]", right)
+        packing = _shared_packing(*cols)
+        if packing is not None:
+            return packed_keys(cols[0], packing), packed_keys(cols[1], packing)
+    return paired_keys(left, right)
+
+
+def _shared_packing(left: list[np.ndarray], right: list[np.ndarray]) -> Packing | None:
+    """``key_packing`` of two key columns over the rows of both tables."""
+    first, second = (
+        np.array(
+            [
+                min(int(a.min()), int(b.min())),
+                max(int(a.max()), int(b.max())),
+            ]
+        )
+        for a, b in zip(left, right, strict=True)
+    )
+    return key_packing(first, second)
 
 
 def with_unmatched(
@@ -863,6 +894,23 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
     return out
 
 
+def _order_by(keys: list[np.ndarray]) -> np.ndarray:
+    """The stable order of rows by ``keys``, the first the most telling."""
+    order = None
+    while keys:
+        key = keys.pop()
+        packing = key_packing(keys[-1], key) if keys else None
+        if packing is not None:
+            keys[-1] = packed_keys([keys[-1], key], packing)
+            continue
+        if order is None:
+            order = _argsort(key)
+        else:
+            order = parallel_index(order, _argsort(parallel_index(key, order)))
+    assert order is not None
+    return order
+
+
 def _from_either(
     left: ArrayLike, left_rows: np.ndarray, right: ArrayLike, right_rows: np.ndarray
 ) -> ArrayLike:
@@ -878,6 +926,15 @@ def _from_either(
     both = pa.chunked_array([*_chunks(left), *_chunks(right)], type=left.type)
     rows = np.where(there, left_rows, right_rows + len(left))
     return _take_one(both, rows)
+
+
+def _masked_integers(arr: pa.Array | pa.ChunkedArray) -> ExtensionArray:
+    """An Arrow integer column as a pandas nullable one (``pandas.array`` goes
+    through floats when some are missing)."""
+    from pandas.arrays import IntegerArray
+
+    values = int_values(arr, 1).astype(arr.type.to_pandas_dtype(), copy=False)
+    return IntegerArray(values, np.asarray(arr.is_null()))
 
 
 def _chunks(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
@@ -1145,10 +1202,11 @@ class PhysicalHashJoin(PhysicalPlan):
             lkeys = list(self.left_on or ())
             rkeys = list(self.right_on or ())
 
-        if len(lkeys) == 1:
-            ask, among = left_data[lkeys[0]], right_data[rkeys[0]]
-            if is_text(ask) and is_text(among):
-                ask, among = paired_codes(ask, among, match_missing=False)
+        lk = {k: left_data[k] for k in lkeys}
+        rk = {k: right_data[k] for k in rkeys}
+        paired = paired_keys([*lk.values()], [*rk.values()], match_missing=False)
+        if paired is not None:
+            ask, among = paired
             keep = _dense_membership_keep(ask, among, self.how == "semi")
             if keep is not None:
                 return {
@@ -1157,24 +1215,15 @@ class PhysicalHashJoin(PhysicalPlan):
                     else take_all_columns({n: a}, keep)[n]
                     for n, a in left_data.items()
                 }
+            # (one number for all the keys)
+            lkeys, rkeys = lkeys[:1], rkeys[:1]
+            lk, rk = {lkeys[0]: ask}, {rkeys[0]: among}
 
         # Keep-positions are computed from the key columns only, in their
         # storage; every left column is then gathered in its own storage.
         pos = fresh_name("__semi_pos__", {*lkeys, *rkeys})
         n_left = len(next(iter(left_data.values()))) if left_data else 0
         positions = np.arange(n_left, dtype=np.int64)
-        lk = {k: left_data[k] for k in lkeys}
-        rk = {k: right_data[k] for k in rkeys}
-        coded = {
-            (a, b): paired_codes(lk[a], rk[b], match_missing=False)
-            for a, b in zip(lkeys, rkeys, strict=True)
-            if is_text(lk[a]) and is_text(rk[b])
-        }
-        others = [lk[a] for a in lkeys if not is_text(lk[a])]
-        others += [rk[b] for b in rkeys if not is_text(rk[b])]
-        if coded and all(isinstance(arr, np.ndarray) for arr in others):
-            for (a, b), (left_codes, right_codes) in coded.items():
-                lk[a], rk[b] = left_codes, right_codes
         key_storage = _data_storage(lk, rk)
         on = {"keys": lkeys} if lkeys == rkeys else {}
         if not on:
@@ -1282,28 +1331,13 @@ class PhysicalHashJoin(PhysicalPlan):
     def _join_key_arrays_i64(
         self, left_get: Callable[..., Any], right_get: Callable[..., Any]
     ) -> tuple[np.ndarray, np.ndarray, list[tuple[str, str]]] | None:
-        """Resolve this join's key pair(s) to one int64 array per side.
-
-        One int key pair passes through; TWO int key pairs pack into a
-        single int64 key — ``(k1 - lo1) * span2 + (k2 - lo2)`` with offsets
-        and spans computed over BOTH sides so equal pairs map to equal
-        packed values (the same trick as the packed ``n_unique`` kernel).
-        This lets composite-key joins (TPC-H's ``partsupp`` steps) use the
-        Cython kernel and join chains. Returns ``(lk64, rk64, key_pairs)``
-        or ``None`` (>2 keys, keys that are not integers or text, uint64
-        keys, empty side, shared-name dtype mismatch, or a packed range that
-        would not fit int63). Text keys come as integers that are equal
-        where the texts are (backends/arrow/text_keys.py).
+        """This join's key pairs as one int64 array per side, equal where the
+        keys are, with the pairs; None for keys that are neither integers nor
+        text (backends/join_keys.py), an empty side, or a shared name whose
+        columns differ in type (``pd.merge`` widens them).
         """
-        if self.on is not None:
-            pairs = [(k, k) for k in self.on]
-        elif self.left_on is not None and self.right_on is not None:
-            if len(self.left_on) != len(self.right_on):
-                return None
-            pairs = list(zip(self.left_on, self.right_on, strict=True))
-        else:
-            return None
-        if len(pairs) not in (1, 2):
+        pairs = self.key_pairs()
+        if not pairs:
             return None
         larrs, rarrs = [], []
         for ln, rn in pairs:
@@ -1311,35 +1345,11 @@ class PhysicalHashJoin(PhysicalPlan):
             if la is None or ra is None or not (len(la) and len(ra)):
                 return None
             if ln == rn and not same_type(la, ra):
-                # Shared key column is gathered from one side; mismatched
-                # dtypes would diverge from pd.merge's upcast result.
-                return None
-            if is_text(la) and is_text(ra):
-                la, ra = paired_codes(la, ra)
-            if not (is_i64_key(la) and is_i64_key(ra)):
                 return None
             larrs.append(la)
             rarrs.append(ra)
-        if len(pairs) == 1:
-            return (
-                np.ascontiguousarray(larrs[0], dtype=np.int64),
-                np.ascontiguousarray(rarrs[0], dtype=np.int64),
-                pairs,
-            )
-        lo1 = min(int(larrs[0].min()), int(rarrs[0].min()))
-        hi1 = max(int(larrs[0].max()), int(rarrs[0].max()))
-        lo2 = min(int(larrs[1].min()), int(rarrs[1].min()))
-        hi2 = max(int(larrs[1].max()), int(rarrs[1].max()))
-        span2 = hi2 - lo2 + 1
-        if span2 <= 0 or (hi1 - lo1 + 1) > (2**62) // span2:
-            return None
-        lk = (larrs[0].astype(np.int64) - lo1) * span2 + (
-            larrs[1].astype(np.int64) - lo2
-        )
-        rk = (rarrs[0].astype(np.int64) - lo1) * span2 + (
-            rarrs[1].astype(np.int64) - lo2
-        )
-        return lk, rk, pairs
+        one = _one_key(larrs, rarrs)
+        return None if one is None else (*one, pairs)
 
     def _compose_step(
         self,
@@ -1356,8 +1366,8 @@ class PhysicalHashJoin(PhysicalPlan):
         materializes and joins through ``_join_arrays``, degrading
         gracefully).
 
-        Eligibility per step mirrors ``_try_cython_join``: inner, single
-        NumPy-int key, no overlapping payload names.
+        Eligibility per step mirrors ``_try_cython_join``: inner, integer
+        or text keys, no overlapping payload names.
 
         ``right_rows`` is the right side's pending selection (see
         ``SelectedArrays``): its key is gathered at those rows and the
@@ -1371,11 +1381,12 @@ class PhysicalHashJoin(PhysicalPlan):
 
             def right_get(name: str) -> ArrayLike | None:
                 arr = right_arrays.get(name)
-                if is_text(arr):
-                    return arr if right_rows is None else _take_one(arr, right_rows)
-                if not isinstance(arr, np.ndarray):
-                    return None  # the driver materializes this side
-                return parallel_index(arr, right_rows)
+                if arr is None or right_rows is None:
+                    return arr
+                if isinstance(arr, np.ndarray):
+                    return parallel_index(arr, right_rows)
+                # (else the driver materializes this side)
+                return _take_one(arr, right_rows) if joinable(arr, arr) else None
 
         resolved = self._join_key_arrays_i64(left_comp.column, right_get)
         if resolved is None:
@@ -1476,7 +1487,8 @@ class PhysicalHashJoin(PhysicalPlan):
         left_arrays: ArrayDict,
         right_arrays: ArrayDict,
     ) -> ArrayDict | None:
-        """Single-pass Cython hash join for inner equi-joins on one int key.
+        """Single-pass Cython hash join for inner equi-joins on integer or
+        text keys (``_join_key_arrays_i64``).
 
         ``pd.merge``'s factorize-then-join machinery is the dominant cost of
         analytical join pipelines (measured: ~52% of TPC-H q5 in
@@ -1492,9 +1504,9 @@ class PhysicalHashJoin(PhysicalPlan):
         with one stable integer argsort of the output indices.
 
         Falls through to ``pd.merge`` (returns None) unless: inner join,
-        exactly one key pair, both keys NumPy integer (uint64 excluded — its
-        upper range cannot round-trip through int64), and no overlapping
-        payload names (keeps output naming trivially identical to pd.merge).
+        integer or text keys (uint64 excluded — its upper range cannot
+        round-trip through int64), and no overlapping payload names (keeps
+        output naming trivially identical to pd.merge).
         """
         if self.how != "inner":
             return None
@@ -1558,7 +1570,7 @@ class PhysicalHashJoin(PhysicalPlan):
         left_arrays: ArrayDict,
         right_arrays: ArrayDict,
     ) -> ArrayDict | None:
-        """Left equi-join on one int key through the CSR kernel (q13).
+        """Left equi-join on integer or text keys through the CSR kernel (q13).
 
         The inner indexers are left-row-major with right matches in right
         order; each unmatched left row is slotted in at its place with right
@@ -1612,29 +1624,33 @@ class PhysicalHashJoin(PhysicalPlan):
     def _outer_join(
         self, left_arrays: ArrayDict, right_arrays: ArrayDict
     ) -> ArrayDict | None:
-        """Outer equi-join on one or two integer or text keys: the row pairs
-        of the left join, then the right rows without a match, put in the
-        order of their keys as ``pd.merge`` has them (missing ones last).
-        None when the keys or columns need ``pd.merge`` itself."""
+        """Outer equi-join on integer or text keys: the row pairs of the left
+        join, then the right rows without a match, put in the order of their
+        keys as ``pd.merge`` has them (missing ones last). None when the keys
+        or columns need ``pd.merge`` itself."""
         left_cols = {n: a for n, a in left_arrays.items() if not is_index_col(n)}
         right_cols = {n: a for n, a in right_arrays.items() if not is_index_col(n)}
         if not self.pairs_rows(left_cols, right_cols):
             return None
-        ordered = not self.order_free or self.ties_checked
         pairs = self.key_pairs() or []
-        if ordered:
-            # texts as numbers in the texts' order
-            left_keys, right_keys = dict(left_cols), dict(right_cols)
-            for a, b in pairs:
-                la, ra = left_cols[a], right_cols[b]
-                if is_text(la) and is_text(ra):
-                    left_keys[a], right_keys[b] = ranked_codes(la, ra)
-            resolved = self._join_key_arrays_i64(left_keys.get, right_keys.get)
-        else:
-            resolved = self._join_key_arrays_i64(left_cols.get, right_cols.get)
-        if resolved is None:
+        left_keys = [left_cols[a] for a, _ in pairs]
+        right_keys = [right_cols[b] for _, b in pairs]
+        if not (
+            len(left_keys[0])
+            and len(right_keys[0])
+            and all(map(joinable, left_keys, right_keys))
+        ):
             return None
-        lk64, rk64, _ = resolved
+        ordered = not self.order_free or self.ties_checked
+        if ordered:
+            ranks = list(map(ranked_keys, left_keys, right_keys))
+            if None in ranks:
+                return None
+            left_keys, right_keys = map(list, zip(*ranks, strict=True))
+        one = _one_key(left_keys, right_keys)
+        if one is None:
+            return None
+        lk64, rk64 = one
         info: dict[str, bool] = {}
         li, ri = inner_join_indexers_i8(lk64, rk64, info=info)
         alone = np.ones(len(rk64), dtype=bool)
@@ -1651,8 +1667,12 @@ class PhysicalHashJoin(PhysicalPlan):
             left_rows = np.concatenate([left_rows, none])
             right_rows = np.concatenate([right_rows, rest])
         if ordered:
-            keys = parallel_index(lk64, left_rows[:n_left])
-            order = _argsort(np.concatenate([keys, rk64[rest]]))
+            order = _order_by(
+                [
+                    np.concatenate([parallel_index(lk, left_rows[:n_left]), rk[rest]])
+                    for lk, rk in zip(left_keys, right_keys, strict=True)
+                ]
+            )
             left_rows = parallel_index(left_rows, order)
             right_rows = parallel_index(right_rows, order)
         else:
@@ -1754,6 +1774,14 @@ class PhysicalHashJoin(PhysicalPlan):
 
         left_df = to_frame(left_arrays, keep_left_index)
         right_df = to_frame(right_arrays)
+        for a, b in self.key_pairs() or []:
+            # integers in Arrow and floats: pd.merge would cast the one to
+            # the other's type, which not every value fits
+            la, ra = left_arrays[a], right_arrays[b]
+            if is_arrow_i64_key(la) and right_df[b].dtype.kind == "f":
+                left_df[a] = _masked_integers(la)
+            elif is_arrow_i64_key(ra) and left_df[a].dtype.kind == "f":
+                right_df[b] = _masked_integers(ra)
         if self.on is not None:
             merged = pd.merge(
                 left_df,

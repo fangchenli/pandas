@@ -417,8 +417,8 @@ coding can hide most of that).
 | q12, SF-50, 2 GB budget | | 12.0 s / 1.4 GB |
 
 **Not split:** a join whose row order is seen, tables below another table
-in the join tree, nullable keys, and tables in memory. Some of these still
-stream, and all but inner joins split in their own way (next sections).
+in the join tree, and tables in memory. Some of these still stream, and all but
+inner joins split in their own way (next sections).
 
 **Next to Polars 2.2** (its streaming engine, the default since 2.0; TPC-H
 SF-10 from Parquet, 4 cores, fresh process a query, all answers right; its
@@ -437,7 +437,7 @@ the left table's batches one after the other (`physical/join_side.py`,
 
 - **The left table streams** when it is a Parquet scan too big to read whole,
   or the result of a join that streams. The right table is held with one
-  lookup of its one or two integer keys, built once and probed by every batch
+  lookup of its keys, built once and probed by every batch
   (`HeldSide`, `jointree.KeyLookup`). A semi or anti join on one key keeps a
   byte per value of the key's range instead (`KeyMembers`).
 - **A large right table of a semi or anti join** is not held at all. Its
@@ -491,8 +491,7 @@ held either:
 | `lineitem`, SF-10, 500 MB budget | 3.2 s / 1.0 GB | 5.0 s / 0.6 GB |
 | `lineitem`, SF-50, 2 GB budget | not run | 24 s / 1.3 GB |
 
-**Still whole:** the right table of a left join whose row order is seen, and
-nullable or more than two keys.
+**Still whole:** the right table of a left join whose row order is seen.
 
 ### Right and outer joins
 
@@ -543,10 +542,10 @@ applies (`backends/arrow/text_keys.py`, `pandas/_libs/lazy_text_join.pyx`).
   occurrences. `find` gives the numbers of any other column, -1 for a text
   that is not there. Texts are compared byte by byte, so this is exact. 15M
   keys are entered in 0.2 s and 60M looked up in 0.7 s, on 4 cores.
-- One or two keys, each integers on both sides or text on both, go to the
-  integer kernels: joins in memory (`PhysicalHashJoin._join_key_arrays_i64`),
-  semi and anti joins, streamed sides (`join_side._Keys`), and join chains,
-  where the numbers are kept from batch to batch (`jointree.TextLinks`).
+- Keys that are each integers on both sides or text on both go to the integer
+  kernels: joins in memory (`PhysicalHashJoin._join_key_arrays_i64`), semi and
+  anti joins, streamed sides, and join chains, where the numbers are kept from
+  batch to batch (`jointree.NumberedLinks`).
 - A table split by key is split by the hash of its text. Its size counts the
   table of texts.
 - Missing keys match each other in inner, left, right and outer joins, as in
@@ -574,6 +573,47 @@ partitions above a chain that streams was computed batch by batch when a
 group-by followed. And a new column over a join of a file that stores an
 unnamed index raised `KeyError`: that index is no longer a column of the scan.
 
+### Joins on nullable integers and on many keys
+
+Two kinds of keys still went through `pd.merge` or Arrow's join, whole:
+integers held in Arrow (pandas' `Int64` and the like, and Arrow integer
+types), and three or more keys at once. `backends/join_keys.py` now makes the
+one or two integer columns the kernels take out of any mix of integer and text
+keys (`JoinKeys`), in memory, batch by batch and in chains.
+
+- A nullable integer stands for itself. A missing one gets a number next to
+  the others that no row has, so it matches the missing ones of the other
+  side, or nothing in a semi or anti join. A column in one chunk without
+  missing values is read where it is.
+- More than two keys are packed into one number, each in the range of the held
+  table's values. When the ranges are too wide for an int64 (three 64-bit
+  identifiers, say), a key's distinct values are numbered first, as texts are
+  (`NumberTable` in `lazy_text_join.pyx`).
+- The two sides may be of different widths, or one nullable and the other not.
+  When such a key has one name on both sides (`on=`), a join other than a semi
+  or anti join still goes through `pd.merge`, which widens the column.
+
+SF-10 with `Int64` keys, a thousandth of `lineitem`'s missing, and with the
+order key as three integer columns, below a group-by:
+
+| | before | now | now, 500 MB | Polars |
+| --- | --- | --- | --- | --- |
+| `lineitem` join `part` | 13.9 s / 6.2 GB | 1.6 / 5.0 | 4.6 / 1.2 | 1.2 / 0.6 |
+| `lineitem` join `orders` | 10.7 s / 8.7 GB | 2.1 / 5.4 | 6.2 / 1.3 | 1.6 / 1.9 |
+| `lineitem` left join `orders` | 10.0 s / 7.2 GB | 4.7 / 6.2 | 6.6 / 1.2 | 1.6 / 1.9 |
+| `lineitem` outer join `orders` | 12.8 s / 6.7 GB | 6.8 / 6.2 | 6.8 / 1.2 | 2.0 / 2.2 |
+| `lineitem` semi join `orders` | 2.1 s / 3.4 GB | 1.2 / 3.7 | 1.2 / 0.6 | 0.6 / 0.6 |
+| `lineitem` anti join `orders` | 3.2 s / 4.6 GB | 1.7 / 4.0 | 1.9 / 0.6 | 0.7 / 0.6 |
+| `lineitem` join `orders` join `part` | 19.2 s / 8.3 GB | 3.6 / 7.5 | 7.3 / 1.4 | 2.4 / 2.2 |
+| three keys, join | 10.1 s / 7.0 GB | 3.9 / 7.0 | 13.8 / 0.9 | 1.6 / 2.2 |
+| three keys, outer join | 16.6 s / 7.3 GB | 4.1 / 7.1 | 10.9 / 0.9 | 2.0 / 2.9 |
+| three keys, semi join | 7.3 s / 9.6 GB | 1.4 / 5.5 | 1.7 / 0.8 | 0.6 / 1.0 |
+
+Three failures older than this were found on the way: a semi or anti join of
+`Int64` to `Int32` keys raised, so did a nullable integer key joined to floats
+when a value of one did not fit the other's type, and an outer join's empty
+side had its nullable columns in the wrong storage.
+
 ### A warning when a join will not fit
 
 `join_memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the
@@ -600,6 +640,10 @@ of the streamed table, filters that pass nothing, chains whose order is
 seen; the tie check with and without ties (and at a top-k cut, and for a
 group-by's order); constant group keys; part compaction in the group-by;
 the distinct of a large scan; and scans that build no row index.
+
+`pandas/tests/lazy/test_join_keys.py` checks the numbers given to nullable,
+wide and many keys against Python's own comparisons, and joins on them in
+memory, streamed and split; `test_text_join.py` does so for text.
 
 `pandas/tests/lazy/test_join_side.py` does the same for all but inner
 joins (repeated, sparse and two-part keys, empty sides, names both tables

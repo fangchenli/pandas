@@ -235,7 +235,7 @@ evaluator and every optimizer pass already knows them.
 - **acero hash join** — for joins feeding an order-free sink (or under
   `collect(order="relaxed")`) with acero-safe keys; an internally-parallel
   fallback, now rarely faster than `pd.merge` for in-memory data.
-- **The engine's own kernels** — joins on one or two integer or text keys run
+- **The engine's own kernels** — joins on integer or text keys run
   on Cython indexers in `pd.merge`'s row order: inner, left and outer ones in
   memory, and all but cross joins batch by batch
   (see LARGER_THAN_MEMORY.md). A right join is planned as a left join with its

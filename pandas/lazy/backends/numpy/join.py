@@ -880,6 +880,13 @@ class KeyMembers:
         """Each key there once, in order."""
         return np.flatnonzero(self.table) + self.low
 
+    @property
+    def outside(self) -> int:
+        """A value that is not in the range."""
+        if self.low > np.iinfo(np.int64).min:
+            return self.low - 1
+        return self.low + len(self.table)
+
     def few_among(self, keys: np.ndarray, share: float) -> bool:
         """Whether at most ``share`` of a sample of ``keys`` are there."""
         sample = keys[:: max(len(keys) // 4096, 1)].astype(np.int64) - self.low

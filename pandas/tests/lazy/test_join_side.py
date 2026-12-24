@@ -515,7 +515,8 @@ def test_group_by_over_a_join_without_rows(tables, budget):
 @pytest.mark.parametrize("how", ["left", "semi", "anti", "inner", "right", "outer"])
 @pytest.mark.parametrize("missing", [False, True])
 def test_nullable_keys(tables, batches, marked, how, missing):
-    # a masked column is held in Arrow: such a join reads whole
+    # a masked column is held in Arrow, the plain ones in NumPy: a key they
+    # share is of one type for semi and anti joins only
     frames, paths = tables
     key = pd.array(frames["left"]["k"], dtype="Int64")
     if missing:
@@ -533,8 +534,10 @@ def test_nullable_keys(tables, batches, marked, how, missing):
     if how in ("semi", "anti"):
         check((frames, paths), query, ["masked", "masked"], budget="1MB")
         check((frames, paths), query, ["right", "masked"], budget="1MB")
-    assert not batches
-    assert not marked
+        assert batches
+        assert marked
+    else:
+        assert not batches
 
 
 def test_marked_keys_for_a_batch_of_another_type():
