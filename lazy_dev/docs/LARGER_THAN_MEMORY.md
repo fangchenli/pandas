@@ -327,6 +327,31 @@ Every query now stays under the budget. The kept lookups are still held
 whole: a budget smaller than them (q9 keeps about 4.4 GB) is exceeded,
 which would take partitioning the chain by key (a grace join).
 
+### Text queries at 20M rows
+
+- A group-by that takes a scan's batches has the filters and projections
+  below it run on the thread that read each batch
+  (`PhysicalParquetScan.batch_ops`), and the mean of a 64-bit integer or
+  Arrow column merges float64 partial sums instead of holding every row
+  (q28: the mean of a URL length held 20M lengths to the end).
+- Row-group reads keep two tasks beyond one per thread under way
+  (`scans._READ_AHEAD`).
+- A regex whose pattern RE2 answers differently for some rows (a trailing
+  newline) answers those in their chunks only (q29: 12 rows had cost three
+  copies of the column, 1.5 s).
+- A scan read whole without a filter decodes 1M-row batches
+  (`_WHOLE_BATCH_ROWS`; not with a filter, whose read-ahead batches are
+  held before it).
+
+Fresh process a query; this host varies about 8% between whole runs:
+
+| ClickBench, 20M rows | before | after | Polars |
+| --- | --- | --- | --- |
+| q28 | 1.59 s | 1.28 s | 0.47 s |
+| q29 | 3.20 s | 2.9-3.3 s | 2.2 s |
+| q34 | 2.21 s | 1.98 s | 1.43 s |
+| q35 | 1.81 s | 1.60 s | 1.40 s |
+
 ## Tests
 
 `pandas/tests/lazy/test_memory_budget.py` runs group-bys of a Parquet file
