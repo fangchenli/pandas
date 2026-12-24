@@ -152,7 +152,7 @@ class WindowStage:
 
         results = split.results(work, _WORK_FACTOR)
         if ordered:
-            results = in_input_order(results, budget, total, split.nbytes)
+            results = in_input_order(results, budget, total, lambda: split.done)
         yield from results
 
     def _read(self, batch: ArrayDict) -> ArrayDict:

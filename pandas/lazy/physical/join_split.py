@@ -161,10 +161,8 @@ class _Written:
         self.budget.spilled_bytes += self.parts.append(placed)
 
     def finish(self) -> None:
-        """The table was read: finish its files."""
+        """The table was read: take what is left of it."""
         self.placing.finish()
-        if self.parts is not None:
-            self.parts.close()
 
     def _slots(self, arrays: ArrayDict, keys: list[str]) -> np.ndarray:
         assert self.seen is not None
@@ -357,7 +355,6 @@ def _place_streamed(
     for batch in batches:
         placing.submit(2 * arrays_nbytes(batch), functools.partial(placed, batch))
     placing.finish()
-    files.close()
 
 
 def _files_of(batch: ArrayDict, written: list[_Written]) -> np.ndarray:

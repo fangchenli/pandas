@@ -18,6 +18,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas._libs.lazy_rows import number_keys
+
 from pandas.lazy.backends.arrow.core import grouped_text_extremes
 from pandas.lazy.backends.numpy.grouped_window import (
     _with_missing,
@@ -40,6 +42,7 @@ from pandas.lazy.physical.groupby_keys import (
     _first_rows_of_ordered_codes,
     _hashed_key_tuple_codes,
     _is_sorted,
+    _remember_groups,
     _mostly_selected,
     _selected_text_key_codes,
     dictionary_codes,
@@ -746,6 +749,55 @@ def _coded_grouped_arrays(
         out = take_all_columns(out, rows, late=False)
         reps = reps[rows]
     return out, reps
+
+
+def part_aggregates(
+    arrays: ArrayDict,
+    group_cols: list[str],
+    agg_specs: list[AggSpec],
+    quantiles: Mapping[str, tuple[float, str]],
+    arguments: Mapping[str, Mapping[str, int]],
+) -> ArrayDict | None:
+    """The group-by of one part of rows split by a hash of integer keys, on one
+    thread: the keys and aggregates of each group, in order of first
+    appearance. The rows are numbered through one hash table for all keys
+    (``lazy_rows.number_keys``): the range of a key says how many there are in
+    all parts, not in this one, and a table for each key and one more for
+    their pairs took most of the time. None for other keys, for a sorted one,
+    whose runs are the groups, and for values without a kernel."""
+    keys = []
+    for name in group_cols:
+        key = arrays[name]
+        if not (
+            isinstance(key, np.ndarray)
+            and key.dtype.kind in "iu"
+            and key.dtype != np.dtype("uint64")
+        ):
+            return None
+        keys.append(np.ascontiguousarray(key, dtype=np.int64))
+    if not len(keys[0]) or (len(keys) == 1 and _is_sorted(keys[0])):
+        return None
+    if not agg_specs or not {f for _, _, f in agg_specs} <= _CODED_AGGS:
+        return None
+    cols = _value_columns(arrays, agg_specs, arguments)
+    if cols is None:
+        return None
+    gid, reps, sizes = number_keys(keys)
+    _remember_groups(gid, reps, sizes)
+    out = _aggregates_on_ids(
+        cols,
+        agg_specs,
+        gid,
+        np.ones(len(gid), dtype=bool),
+        True,
+        len(reps),
+        reps,
+        False,
+        quantiles,
+    )
+    if out is None:
+        return None
+    return {**{name: arrays[name][reps] for name in group_cols}, **out}
 
 
 def _aggregates_on_ids(

@@ -769,8 +769,8 @@ class TestSortedKeyAfterFilter:
         )
         tm.assert_numpy_array_equal(out, np.array([-1, 0, -1, -1, 1, 2, -1, 3]))
         assert k == 4
-        # each group's key row: where its run starts in the codes
-        tm.assert_numpy_array_equal(first, np.array([0, 4, 5, 7]))
+        # each group's first row that was not dropped
+        tm.assert_numpy_array_equal(first, np.array([1, 4, 5, 7]))
 
 
 class TestKeysComputedFromAKey:

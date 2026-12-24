@@ -775,13 +775,12 @@ which holds `Partitions`, `key_hashes` and `bounded_map` for all of them):
 
 - **Batches are put in order side by side.** `Partitions.placed` needs nothing
   but the batch, so `InTurn` runs it for several at once, up to 20% to 30% of
-  the budget, and `append` adds the pieces in the order of the batches. A
-  streamed group-by still places its batches one at a time.
-- **Files are written by several threads**, each with files of its own, and the
-  batches of a split join are read back ahead of their use.
+  the budget, and `append` adds the pieces in the order of the batches.
+- **Files are written by several threads** (since then one file: see the next
+  section), and the batches of a split join are read back ahead of their use.
 - **An `int64` column whose values fit is held as `int32`** (`_narrowed`): keys
-  and row numbers mostly do. When a later batch has larger values, the files
-  written from then on have the wider type; reading gives `int64` either way.
+  and row numbers mostly do. When a later batch has larger values, what is
+  written from then on has the wider type; reading gives `int64` either way.
   The distinct rows of two scans now stay in memory, where they went to disk.
 - `lazy_rows.range_parts` finds the part of a key by its range in one pass.
 
@@ -799,6 +798,51 @@ every eighth.
 What is left of the split inner join: `orders` is built four times, once per
 group of parts, and the group-by above takes each batch on one thread.
 
+### Group-bys with many groups
+
+A group-by whose groups do not fit its share of the budget took two to three
+times as long as Polars, and held all groups at once to put them in order.
+
+- **One hash table for all keys of a part** (`lazy_rows.number_keys`, used by
+  `groupby_coded.part_aggregates`). A part has a 64th of the keys but the range
+  of all of them, so the in-memory group-by made a table for each key and one
+  more for their pairs. The kernel numbers the rows through one, and finds each
+  group's first row and size on the way.
+- **One file for all parts** (`backends/raw_file.py`). A batch was written as up
+  to 64 pieces of Arrow IPC for each column, each a small write under the GIL.
+  Now each column of a batch, its rows in the order of the parts, is one write,
+  and memory keeps where each part's rows are. Arrow columns are written as
+  record batches into the same file. The file goes once its last part was read,
+  not part by part.
+- `float64` columns whose values are all exact in `float32` are held as that, as
+  `int64` ones are held as `int32`.
+- **Batches are split on all threads**, as those of distincts and joins are.
+- **No split for an input in the order of its first key** (`groupby_run.py`), as
+  TPC-H's line items are by order. The groups of a batch then end with it, except
+  those of its last key. The rows are cut there into pieces of whole groups that
+  are already in order; they are finished alone, and written one after the other
+  past the budget. Nothing says beforehand that a file is in order: each batch is
+  checked, and when one is not, what is held goes the usual way.
+- **The groups are handed on in pieces** (`PhysicalHashAggregate.execute_batches`)
+  to a file, a filter, a sort or another group-by. Those of the parts go through
+  `InputOrder` where their order is seen. Its ranges are now cut by the rows
+  held so far, a sample of all: most groups are first seen early in the input,
+  so ranges of the same width left most of them nearly empty.
+
+| SF-10 `lineitem`, 500 MB, the same hour | before | now | Polars |
+| --- | --- | --- | --- |
+| sum by order (15M groups), to a file | 3.1 s / 1.9 GB | 1.7 s / 0.6 GB | 1.8 s / 1.2 GB |
+| sum and mean by part (2M), to a file | 4.1 s / 0.9 GB | 2.7 s / 1.1 GB | 1.9 s / 1.4 GB |
+| sum by part and supplier (8M), to a file | 6.4 s / 1.3 GB | 4.5 s / 1.2 GB | 3.1 s / 1.7 GB |
+| sum by order and part (nearly every row), then a maximum | 7.2 s / 3.6 GB | 3.0 s / 1.1 GB | 5.1 s / 4.4 GB |
+| median by part | 3.0 s / 0.7 GB | 2.4 s / 0.8 GB | 4.6 s / 2.2 GB |
+| sum by key of two scans put together | 4.4 s / 1.6 GB | 3.1 s / 1.6 GB | 2.9 s / 1.7 GB |
+
+The random queries found an older error in the in-memory group-by: over a
+filter and a sorted key, `first` gave the value of the row that the key's run
+starts with, also when the filter had left that row out
+(`groupby_reduce._reorder_selected_in_order`).
+
 ### What still takes more than its budget
 
 Time and peak of single operations on SF-10 `lineitem` (60M rows) at a 500 MB
@@ -807,11 +851,12 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | | lazy pandas | Polars |
 | --- | --- | --- |
 | outer join, to a file | 6.0 s / 0.9 GB | 5.2 s / 1.5 GB |
-| group-by over two scans put together (`concat`) | 3.8 s / 1.6 GB | 3.1 s / 1.7 GB |
-| distinct of two such scans, to a file | 7.0 s / 1.1 GB | 4.5 s / 1.9 GB |
-| inner join of two such scans with `orders`, then a group-by | 8.4 s / 1.4 GB | 3.9 s / 1.8 GB |
+| group-by over two scans put together (`concat`) | 3.1 s / 1.6 GB | 2.9 s / 1.7 GB |
+| distinct of two such scans, to a file | 6.6 s / 1.1 GB | 4.3 s / 1.8 GB |
+| inner join of two such scans with `orders`, then a group-by | 7.9 s / 1.3 GB | 4.4 s / 1.8 GB |
 | sort, then the first of each group | 8.0 s / 4.9 GB | 10.3 s / 4.6 GB |
-| group-by with 15M groups, to a file | 3.4 s / 1.7 GB | 1.4 s / 1.2 GB |
+| group-by with 15M groups in the order of the file, to a file | 1.7 s / 0.6 GB | 1.8 s / 1.2 GB |
+| group-by with 8M groups in no order, to a file | 4.5 s / 1.2 GB | 3.1 s / 1.7 GB |
 | inner join with `orders`, to a file | 9.0 s / 1.2 GB | 7.5 s / 1.9 GB |
 | left join with `orders`, to a file | 10.0 s / 1.2 GB | 9.0 s / 1.9 GB |
 | join with a group-by of the same table | 5.8 s / 0.8 GB | 3.3 s / 1.5 GB |
@@ -924,3 +969,8 @@ memory and from files at a 60 KB budget, against the reference evaluator.
 
 `pandas/tests/lazy/test_sorted_files.py` sorts files into a file with text and
 categorical columns carried as codes, and checks which sorts are not split.
+
+`pandas/tests/lazy/test_groupby_stream.py` runs group-bys of a file in the order
+of its key, nearly so and shuffled at budgets of 50 KB to 1 GB against the frame
+in memory, and checks the kernel that numbers keys, the cuts of a run and the
+file of the parts.

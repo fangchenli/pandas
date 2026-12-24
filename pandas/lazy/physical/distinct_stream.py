@@ -118,5 +118,5 @@ def _by_parts(
         total += n_rows(batch)
     results = split.results(distinct, _WORK_FACTOR)
     if ordered:
-        results = in_input_order(results, budget, total, split.nbytes)
+        results = in_input_order(results, budget, total, lambda: split.done)
     yield from results

@@ -117,8 +117,6 @@ def range_batches(
                 parts[-1].add(batch)
             parts[-1].placing.finish()
         del sides, side
-        for part in parts:
-            part.parts.close()
         left, right = parts
         yield from bounded_map(
             (

@@ -28,3 +28,6 @@ def text_ranges(
 def range_parts(
     values: np.ndarray, low: int, width: int, n_parts: int
 ) -> np.ndarray: ...
+def number_keys(
+    keys: list[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...

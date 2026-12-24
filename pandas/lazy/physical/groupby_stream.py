@@ -14,20 +14,24 @@ first. Two routes:
 - Otherwise the rows of the columns read are kept.
 
 Past the operator's share of the budget the state is split by a hash of
-the group keys into ``PARTS`` files (Arrow IPC streams), and later batches
-are appended to them. Each part holds whole groups, so it is finished alone
-with the in-memory group-by; a part still too large is split again by other
-bits of the hash. Each group carries the first input row it was seen at, so
-the result keeps the first-appearance group order of the in-memory paths.
+the group keys into ``PARTS`` parts (partitions.py), in memory and then on
+disk. Each part holds whole groups, so it is finished alone; a part still too
+large is split again by other bits of the hash. Each group carries the first
+input row it was seen at, by which the groups of all parts are put in the
+first-appearance order of the in-memory paths (``InputOrder``) where that is
+seen. An input in the order of its first key needs neither: see
+groupby_run.py. A consumer that takes batches gets the groups in pieces.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import functools
 import sys
 import threading
 from contextvars import copy_context
 from dataclasses import dataclass
+from itertools import chain
 from queue import (
     Full,
     Queue,
@@ -50,13 +54,23 @@ from pandas.lazy.physical.base import (
     PrecomputedInput,
     concat_batches,
 )
+from pandas.lazy.physical.by_parts import (
+    INPUT_ROW,
+    in_input_order,
+)
+from pandas.lazy.physical.groupby_coded import part_aggregates
+from pandas.lazy.physical.groupby_run import SortedRun
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     MAX_LEVEL,
     PARTS,
     RESPLIT_ROWS,
+    STATE_SHARE,
+    InTurn,
     Partitions,
+    Placed,
+    bounded_map,
     grouped,
 )
 from pandas.lazy.threads import shared_pool
@@ -79,9 +93,12 @@ _MIN_STREAM_ROWS = 1 << 16
 # batches of a stream in memory at once: those being read (a thread per
 # core), those read ahead, the one aggregated and its temporaries
 _BATCHES_HELD = 10
-# share of the query's budget a group-by's state may hold; the rest is
-# for the batch being read and the operators around it
-STATE_SHARE = 0.5
+# The batches being put in the order of their parts take this share at most
+_PLACING_SHARE = 0.2
+# The parts, or pieces, being finished take this share at most
+_WORK_SHARE = 0.5
+# Rows of an input in the order of its first key finished at once
+_RUN_ROWS = 1 << 18
 # Bytes a held input row costs by the end, as a multiple of its own
 _RAW_FINISH_FACTOR = 3
 # Kept rows become a partial table when it has at most this share of them
@@ -341,6 +358,10 @@ class _Streamed:
         self.pending: list[_Piece] = []
         self.held = 0
         self.parts: Partitions | None = None
+        self.placing = InTurn(
+            self._append,
+            None if self.budget is None else self.budget.share(_PLACING_SHARE),
+        )
         self.n_partials = 0
         # the plan with partial tables, while the rows are kept for now
         # (see ``_compact``)
@@ -349,11 +370,20 @@ class _Streamed:
         # plan they follow
         self.compacted: Partitions | None = None
         self.compacted_plan: _Plan | None = None
+        # while the input comes in the order of its first key: what is held
+        # is pieces of whole groups, in one part once on disk
+        self.run: SortedRun | None = None
+        self.run_on_disk: Partitions | None = None
+        self.started = False
+        self.n_input = 0
+        # the share of the parts whose groups were handed out
+        self.done = 0.0
 
     # -- batches ----------------------------------------------------------
 
     def add(self, batch: ArrayDict, offset: int) -> None:
         """Take a batch whose first row is input row ``offset``."""
+        self.n_input = offset + n_rows(batch)
         plan = self.plan
         relevant = list(
             dict.fromkeys([*plan.group_cols, *(c for _, c, _ in plan.specs)])
@@ -420,7 +450,78 @@ class _Streamed:
         # (a late text column is gathered: the pieces are joined and kept)
         return dict(out.items())
 
+    def _aggregate_part(
+        self, arrays: ArrayDict, specs: list[AggSpec], context: ExecutionContext
+    ) -> ArrayDict:
+        """``_aggregate`` of the rows, or partial tables, of one part, in the
+        order of the input."""
+        group_cols = self.plan.group_cols
+        if all(isinstance(a, np.ndarray) for a in arrays.values()):
+            first = self.plan.first_row
+            out = part_aggregates(
+                _with_floats(arrays, self.floats),
+                group_cols,
+                # (the first of rows in order is the smallest)
+                [(o, c, "first" if c == first else f) for o, c, f in specs],
+                self.helper._quantiles(),
+                self.helper._agg_arguments(),
+            )
+            if out is not None:
+                return out
+        return self._aggregate(arrays, specs, context=context)
+
     def _hold(self, piece: _Piece) -> None:
+        if not self.started:
+            self.started = True
+            if self.plan.group_cols:
+                merge = None if self.plan.merge is None else self._merge
+                self.run = SortedRun(self.plan.group_cols[0], merge)
+        if self.run is not None:
+            arrays = piece.with_first_rows(self.plan.first_row)
+            whole = self.run.cut(arrays)
+            if whole is not None:
+                self._hold_in_run(whole)
+                return
+            self._end_run()
+            piece = _Piece(arrays)
+        self._hold_any(piece)
+
+    def _hold_in_run(self, arrays: ArrayDict) -> None:
+        """Hold a piece of whole groups, which come after those held."""
+        if not n_rows(arrays) and self.pending:
+            return
+        if self.run_on_disk is None:
+            if self._fits(arrays_nbytes(arrays)):
+                self.pending.append(_Piece(arrays))
+                return
+            assert self.budget is not None
+            self.run_on_disk = Partitions(
+                [], 0, f"r{id(self):x}", self.budget.spill_dir(), n_parts=1
+            )
+            held, self.pending = self.pending, []
+            for p in held:
+                self.budget.spilled_bytes += self.run_on_disk.write_part(0, p.arrays)
+            self._free()
+        assert self.budget is not None
+        self.budget.spilled_bytes += self.run_on_disk.write_part(0, arrays)
+
+    def _end_run(self) -> None:
+        """The input is not in the order of its first key after all: hold
+        what there is as any other."""
+        run, on_disk = self.run, self.run_on_disk
+        assert run is not None
+        self.run = self.run_on_disk = None
+        held, self.pending = [p.arrays for p in self.pending], []
+        self._free()
+        on_disk_rows = () if on_disk is None else on_disk.batches(0, RESPLIT_ROWS)
+        for arrays in chain(held, on_disk_rows):
+            self._hold_any(_Piece(arrays))
+        if on_disk is not None:
+            on_disk.remove(0)
+        if run.rest is not None:
+            self._hold_any(_Piece(run.rest))
+
+    def _hold_any(self, piece: _Piece) -> None:
         if self.parts is not None:
             self._spill(piece)
             return
@@ -488,7 +589,7 @@ class _Streamed:
         assert plan.partial is not None and plan.merge is not None
         ctx = self.sub.clone_for_subplan()
         pieces = [
-            self._aggregate(rows, plan.partial, context=ctx)
+            self._aggregate_part(rows, plan.partial, ctx)
             for rows in parts.batches(i, STREAM_ROWS)
         ]
         parts.remove(i)
@@ -502,7 +603,7 @@ class _Streamed:
             return None
         if len(pieces) == 1:
             return pieces[0]
-        return self._aggregate(concat_batches(pieces, None), plan.merge, context=ctx)
+        return self._aggregate_part(concat_batches(pieces, None), plan.merge, ctx)
 
     def _each_part(self, task: Callable[[int], T]) -> list[T]:
         """``task(i)`` for every part, side by side (the parts are
@@ -527,12 +628,19 @@ class _Streamed:
         self.held = 0
 
     def _spill(self, piece: _Piece) -> None:
-        """Add ``piece`` to the parts: in memory while they fit the
-        budget, then on disk."""
+        """Add ``piece`` to the parts (after those before it)."""
+        size = 2 * arrays_nbytes(piece.arrays)
+        self.placing.submit(size, functools.partial(self._placed, piece))
+
+    def _placed(self, piece: _Piece) -> Placed:
+        assert self.parts is not None
+        return self.parts.placed(piece.with_first_rows(self.plan.first_row))
+
+    def _append(self, placed: Placed) -> None:
+        """Add rows to the parts: in memory while they fit the budget, then on
+        disk."""
         parts = self.parts
         assert parts is not None
-        arrays = piece.with_first_rows(self.plan.first_row)
-        placed = parts.placed(arrays)
         if parts.in_memory:
             size = placed.stored
             if self._fits(size) or (self._compact() and self._fits(size)):
@@ -551,45 +659,128 @@ class _Streamed:
     def _merge(
         self, pieces: list[ArrayDict], context: ExecutionContext | None = None
     ) -> ArrayDict:
+        """Partial tables as one (``context``: of one part, on its thread)."""
         joined = _joined(pieces)
         assert self.plan.merge is not None
-        return self._aggregate(joined, self.plan.merge, context=context)
+        if context is not None:
+            return self._aggregate_part(joined, self.plan.merge, context)
+        return self._aggregate(joined, self.plan.merge)
 
     # -- result -----------------------------------------------------------
 
     def finish(self, context: ExecutionContext) -> ArrayDict:
+        """The groups, in first-appearance order when that is seen."""
+        result = _joined(list(self._results()))
+        first_row = self.plan.first_row
+        if not self.in_order and first_row in result and n_rows(result):
+            order = np.argsort(np.asarray(result[first_row]), kind="stable")
+            if not (order[1:] > order[:-1]).all():
+                result = dict(take_all_columns(result, order, late=False))
+        return self._shape(result, context)
+
+    def finish_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """As ``finish``, in batches (one at least)."""
+        results = self._results()
+        if not self.in_order:
+            results = self._in_first_row_order(results)
+        for piece in results:
+            yield self._shape(piece, context)
+
+    @property
+    def in_order(self) -> bool:
+        """Whether ``_results`` come in the order the groups are wanted in."""
+        return self.run is not None or self.plan.first_row is None
+
+    def _in_first_row_order(self, results: Iterator[ArrayDict]) -> Iterator[ArrayDict]:
+        first = next(results)
+        first_row = self.plan.first_row
+        if first_row is None or first_row not in first or not n_rows(first):
+            yield first  # (the groups of the whole input: one, or none)
+            return
+        yield from in_input_order(
+            (_by_first_row(piece, first_row) for piece in _chain(first, results)),
+            self.budget,
+            self.n_input,
+            lambda: self.done,
+        )
+
+    def _results(self) -> Iterator[ArrayDict]:
+        """The groups in pieces (one at least)."""
         try:
-            if self.parts is None:
-                result = self._finish_held([p.arrays for p in self.pending])
-            elif self.compacted is not None:
-                # the rest of each part made partial too, and merged
-                plan = self.compacted_plan
-                assert plan is not None
-                self.parts.close()
-                self.compacted.close()
-                parts, compacted = self.parts, self.compacted
-                pieces = [
-                    piece
-                    for piece in self._each_part(
-                        lambda i: self._part_partial(plan, parts, compacted, i)
-                    )
-                    if piece is not None
-                ]
-                self.plan = plan
-                result = _joined(pieces)
+            self.placing.finish()
+            if self.run is not None:
+                yield from self._run_results(self.run)
+            elif self.parts is None:
+                yield self._finish_held([p.arrays for p in self.pending])
             else:
-                self.parts.close()
-                parts = self.parts
-                done = self._each_part(
-                    lambda i: list(
-                        self._finish_part(parts, i, self.sub.clone_for_subplan())
-                    )
-                )
-                result = _joined([p for part in done for p in part])
+                yield from _some(self._part_results(self.parts))
         finally:
             self.pending = []
             self._free()
-        return self._shape(result, context)
+
+    def _run_results(self, run: SortedRun) -> Iterator[ArrayDict]:
+        held, self.pending = [p.arrays for p in self.pending], []
+        rest = [] if run.rest is None else [run.rest]
+        run.rest = None
+        on_disk = self.run_on_disk
+        pieces = held if on_disk is None else on_disk.batches(0, _RUN_ROWS)
+        groups = grouped(chain(pieces, rest), _RUN_ROWS, n_rows)
+        if self.plan.merge is not None:
+            # partial tables of whole groups are done
+            results: Iterator[ArrayDict] = map(_joined, groups)
+        else:
+            results = bounded_map(
+                (
+                    (
+                        _RAW_FINISH_FACTOR * sum(map(arrays_nbytes, group)),
+                        functools.partial(
+                            self._finish_held, group, self.sub.clone_for_subplan()
+                        ),
+                    )
+                    for group in groups
+                ),
+                self._work_limit(),
+            )
+        yield from _some(results, lambda: self._finish_held(held or rest))
+        if on_disk is not None:
+            on_disk.remove(0)
+
+    def _work_limit(self) -> int | None:
+        return None if self.budget is None else self.budget.share(_WORK_SHARE)
+
+    def _part_results(self, parts: Partitions) -> Iterator[ArrayDict]:
+        if self.compacted is not None:
+            # the rest of each part made partial too, and merged
+            plan, compacted = self.compacted_plan, self.compacted
+            assert plan is not None
+            self.plan = plan
+            sizes = [
+                2 * (a + b) for a, b in zip(parts.sizes, compacted.sizes, strict=True)
+            ]
+
+            def finish(i: int) -> list[ArrayDict]:
+                piece = self._part_partial(plan, parts, compacted, i)
+                return [] if piece is None else [piece]
+
+        else:
+            factor = _RAW_FINISH_FACTOR if self.plan.merge is None else 2
+            sizes = [factor * size for size in parts.sizes]
+
+            def finish(i: int) -> list[ArrayDict]:
+                context = self.sub.clone_for_subplan()
+                return list(self._finish_part(parts, i, context))
+
+        whole = max(sum(sizes), 1)
+        for size, done in zip(
+            sizes,
+            bounded_map(
+                ((size, functools.partial(finish, i)) for i, size in enumerate(sizes)),
+                self._work_limit(),
+            ),
+            strict=True,
+        ):
+            self.done += size / whole
+            yield from done
 
     def _finish_held(
         self, pieces: list[ArrayDict], context: ExecutionContext | None = None
@@ -600,7 +791,9 @@ class _Streamed:
             specs = list(plan.specs)
             if plan.first_row is not None and plan.first_row in joined:
                 specs.append((plan.first_row, plan.first_row, "min"))
-            return self._aggregate(joined, specs, context=context)
+            if context is not None:
+                return self._aggregate_part(joined, specs, context)
+            return self._aggregate(joined, specs)
         if len(pieces) == 1 and self.n_partials <= 1:
             return pieces[0]
         return self._merge(pieces, context)
@@ -614,16 +807,10 @@ class _Streamed:
         too_big = self.cap is not None and size > self.cap
         if too_big and parts.folder is not None and parts.level < MAX_LEVEL:
             # split again by the next bits of the hash, a piece at a time
-            sub = Partitions(
-                parts.keys,
-                parts.level + 1,
-                parts.path(i).stem,
-                parts.folder,
-            )
+            sub = parts.split_part(i)
             for piece in parts.batches(i, RESPLIT_ROWS):
                 sub.write(piece)
             parts.remove(i)
-            sub.close()
             for j in range(PARTS):
                 yield from self._finish_part(sub, j, context)
             return
@@ -635,13 +822,8 @@ class _Streamed:
             yield self._merge([arrays], context)
 
     def _shape(self, result: ArrayDict, context: ExecutionContext) -> ArrayDict:
-        """Groups in first-appearance order, each mean finished, the
-        outputs in the operator's order."""
+        """Each mean finished, the outputs in the operator's order."""
         plan = self.plan
-        if plan.first_row is not None and plan.first_row in result and n_rows(result):
-            order = np.argsort(np.asarray(result[plan.first_row]), kind="stable")
-            if not (order[1:] > order[:-1]).all():
-                result = dict(take_all_columns(result, order, late=False))
         out: ArrayDict = {c: result[c] for c in plan.group_cols}
         for name, _, _ in plan.specs:
             if name in plan.means:
@@ -720,8 +902,36 @@ def _joined(pieces: list[ArrayDict]) -> ArrayDict:
 
 def gathered(batches: Iterable[ArrayDict], rows: int) -> Iterator[ArrayDict]:
     """``batches`` joined into pieces of about ``rows`` rows (``grouped``)."""
-    for group in grouped(batches, rows):
+    for group in grouped(batches, rows, n_rows):
         yield concat_batches(group, None)
+
+
+def _some(
+    pieces: Iterable[ArrayDict], default: Callable[[], ArrayDict] | None = None
+) -> Iterator[ArrayDict]:
+    """The ``pieces`` with rows; without one, the first of them, or else
+    ``default``, for its columns."""
+    empty: ArrayDict | None = None
+    found = False
+    for piece in pieces:
+        if n_rows(piece):
+            found = True
+            yield piece
+        elif empty is None:
+            empty = piece
+    if not found:
+        if empty is None and default is not None:
+            empty = default()
+        assert empty is not None
+        yield empty
+
+
+def _by_first_row(piece: ArrayDict, first_row: str) -> ArrayDict:
+    """``piece`` in the order of its groups' first rows, as ``INPUT_ROW``."""
+    rows = np.asarray(piece[first_row])
+    if not (rows[1:] > rows[:-1]).all():
+        piece = dict(take_all_columns(piece, np.argsort(rows), late=False))
+    return {INPUT_ROW if k == first_row else k: arr for k, arr in piece.items()}
 
 
 def execute_streamed(
@@ -731,13 +941,38 @@ def execute_streamed(
     context: ExecutionContext,
 ) -> ArrayDict:
     """The group-by ``node`` over its input's batches (see the module)."""
+    state = _run(node, group_cols, specs, context)
+    return state.finish(context) if isinstance(state, _Streamed) else state
+
+
+def streamed_batches(
+    node: PhysicalHashAggregate,
+    group_cols: list[str],
+    specs: list[AggSpec],
+    context: ExecutionContext,
+) -> Iterator[ArrayDict]:
+    """As ``execute_streamed``, the groups in batches."""
+    state = _run(node, group_cols, specs, context)
+    if isinstance(state, _Streamed):
+        yield from state.finish_batches(context)
+    else:
+        yield state
+
+
+def _run(
+    node: PhysicalHashAggregate,
+    group_cols: list[str],
+    specs: list[AggSpec],
+    context: ExecutionContext,
+) -> _Streamed | ArrayDict:
+    """The state after the last batch, or the result of the in-memory
+    group-by over the whole input where batches do not do."""
     rows = stream_rows(context.memory_budget, node.input.output_schema)
     source = gathered(node.input.execute_batches(context), rows)
     first = next(source, None)
     schema = node.input.output_schema
     plan = None if first is None else _plan(node, group_cols, specs, first)
     if plan is None:
-        # the in-memory group-by over the whole input
         rest = [] if first is None else [first, *source]
         whole = concat_batches(rest, schema)
         return dataclasses.replace(
@@ -750,7 +985,7 @@ def execute_streamed(
     for batch in _chain(first, source):
         state.add(batch, offset)
         offset += n_rows(batch)
-    return state.finish(context)
+    return state
 
 
 def _chain(first: ArrayDict | None, rest: Iterator[ArrayDict]) -> Iterator[ArrayDict]:

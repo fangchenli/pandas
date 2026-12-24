@@ -948,8 +948,7 @@ def _reorder_selected_in_order(
     (run codes of a sorted key), ``masked`` being them with the dropped rows
     set to -1: the selected rows' codes still ascend, so their order of
     first appearance is the codes' order, and the groups left are renumbered
-    by rank. A group's row for its key values is where its run starts in
-    ``gid`` (any row of a group holds its keys)."""
+    by rank."""
     shifted = masked + 1  # 0 = dropped
     seen = np.zeros(n_groups + 1, dtype=bool)
     seen[shifted] = True
@@ -958,6 +957,11 @@ def _reorder_selected_in_order(
     rank[~seen] = -1
     left = np.flatnonzero(seen[1:])
     first_rows = np.searchsorted(gid, left, side="left").astype(np.int64, copy=False)
+    dropped = masked[first_rows] < 0
+    if dropped.any():
+        # the first row of the run is not the group's: the next one kept is
+        kept = np.flatnonzero(masked >= 0)
+        first_rows[dropped] = kept[np.searchsorted(kept, first_rows[dropped])]
     return rank[shifted], len(left), first_rows
 
 

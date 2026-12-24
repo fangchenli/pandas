@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import functools
+import threading
 from typing import (
     TYPE_CHECKING,
 )
@@ -23,11 +25,11 @@ import pyarrow as pa
 from pandas._libs.algos import groupsort_indexer
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.backends.convert import concat_parts
 from pandas.lazy.backends.numpy.join import by_slices
-from pandas.lazy.backends.spill import (
-    _spill_table,
-    _unspill_table,
-    wider_schema,
+from pandas.lazy.backends.raw_file import (
+    RawFile,
+    as_bytes,
 )
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.join import take_all_columns
@@ -61,7 +63,12 @@ MAX_LEVEL = 64 // PART_BITS - 1
 RESPLIT_ROWS = 1 << 18
 # A batch of at least this many bytes is written by several threads
 _SHARED_WRITE = 1 << 21
+# share of the query's budget the state of an operator may hold; the rest is
+# for the batch being read and the operators around it
+STATE_SHARE = 0.5
 _INT32 = np.iinfo(np.int32)
+# Values that tell of most float columns whether they fit float32
+_FEW = 1 << 10
 
 
 # --------------------------------------------------------------------------
@@ -134,16 +141,18 @@ def bounded_map[T](
 # The parts
 
 
-def grouped(batches: Iterable[ArrayDict], rows: int) -> Iterator[list[ArrayDict]]:
-    """``batches`` in groups of about ``rows`` rows (a batch of most of that
-    many is a group alone); those without rows are left out."""
-    group: list[ArrayDict] = []
+def grouped[T](
+    pieces: Iterable[T], rows: int, count: Callable[[T], int]
+) -> Iterator[list[T]]:
+    """``pieces`` in groups of about ``rows`` rows, by the ``count`` of each (one
+    of most of that many is a group alone); those without rows are left out."""
+    group: list[T] = []
     n = 0
-    for batch in batches:
-        m = n_rows(batch)
+    for piece in pieces:
+        m = count(piece)
         if m == 0:
             continue
-        group.append(batch)
+        group.append(piece)
         n += m
         if n >= rows * 3 // 4:
             yield group
@@ -155,35 +164,69 @@ def grouped(batches: Iterable[ArrayDict], rows: int) -> Iterator[list[ArrayDict]
 @dataclass
 class Placed:
     """The rows of a batch in the order of their parts: those of part ``i``
-    are at ``bounds[i]:bounds[i + 1]``. Their columns in ``narrow`` are int64
-    columns held as int32."""
+    are at ``bounds[i]:bounds[i + 1]``. ``wide``: the types of the columns
+    that are held in half the space."""
 
     arrays: ArrayDict
     bounds: np.ndarray
-    narrow: frozenset[str]
+    wide: dict[str, np.dtype]
     stored: int
 
 
-def _narrowed(arrays: ArrayDict) -> tuple[ArrayDict, frozenset[str]]:
-    """``arrays`` with the int64 columns whose values all fit int32 held as
-    that, and their names: keys and row numbers mostly do, which halves what
-    is copied and written of them."""
-    narrow = {
-        name: arr.astype(np.int32)
+def _halved(arr: ArrayLike) -> np.ndarray | None:
+    """An int64 column as int32, or a float64 column as float32, when that
+    keeps every value."""
+    if not isinstance(arr, np.ndarray) or not len(arr):
+        return None
+    if arr.dtype == np.int64:
+        if arr.min() >= _INT32.min and arr.max() <= _INT32.max:
+            return arr.astype(np.int32)
+    elif arr.dtype == np.float64:
+        # (most columns that do not fit show it in a few values)
+        for values in (arr[:_FEW], arr) if len(arr) > _FEW else (arr,):
+            with np.errstate(over="ignore", invalid="ignore"):
+                half = values.astype(np.float32)
+            if not ((half == values) | (values != values)).all():
+                return None
+        return half
+    return None
+
+
+def _narrowed(arrays: ArrayDict) -> tuple[ArrayDict, dict[str, np.dtype]]:
+    """``arrays`` with the columns that fit held in half the space, and the
+    types these had: keys, row numbers and counts mostly do, which halves
+    what is copied and written of them."""
+    halves = {name: _halved(arr) for name, arr in arrays.items()}
+    narrow = {name: half for name, half in halves.items() if half is not None}
+    wide = {
+        name: arr.dtype
         for name, arr in arrays.items()
-        if isinstance(arr, np.ndarray)
-        and arr.dtype == np.int64
-        and len(arr)
-        and arr.min() >= _INT32.min
-        and arr.max() <= _INT32.max
+        if name in narrow and isinstance(arr, np.ndarray)
     }
-    return {**arrays, **narrow}, frozenset(narrow)
+    return {**arrays, **narrow}, wide
+
+
+@dataclass
+class _Extent:
+    """Rows ``lo:hi`` of a batch on disk: where each NumPy column of the batch
+    is, and where these rows of its Arrow columns are, as a record batch."""
+
+    columns: dict[str, tuple[np.dtype, int]]
+    lo: int
+    hi: int
+    schema: pa.Schema | None = None
+    at: int = 0
+    nbytes: int = 0
 
 
 class Partitions:
-    """Held rows in ``n_parts`` parts: arrays in memory, or Arrow IPC
-    stream files in a folder once ``to_disk`` moved them there. ``write``
-    places a row by ``PART_BITS`` bits of its key hash at ``level``."""
+    """Held rows in ``n_parts`` parts: arrays in memory, or in one file in a
+    folder once ``to_disk`` moved them there. ``write`` places a row by
+    ``PART_BITS`` bits of its key hash at ``level``.
+
+    On disk a batch is written column by column, its rows in the order of the
+    parts: a few large writes, where a file for each part took one for each
+    part and column. The file is removed when the last part is."""
 
     def __init__(
         self,
@@ -202,22 +245,23 @@ class Partitions:
         self.sizes = [0] * n_parts
         self.stored = [0] * n_parts
         self._held: list[list[ArrayDict]] = [[] for _ in range(n_parts)]
-        self._writers: list[pa.ipc.RecordBatchStreamWriter | None] = [None] * n_parts
-        # a part has another file for each schema it was written with
-        self._files = [0] * n_parts
-        self._written_as: list[pa.Schema | None] = [None] * n_parts
-        self._schema: pa.Schema | None = None
-        # int64 columns some of whose pieces are int32
-        self._narrow: frozenset[str] = frozenset()
+        self._extents: list[list[_Extent]] = [[] for _ in range(n_parts)]
+        self._file: RawFile | None = None
+        self._n_files = 0
+        self._names: list[str] = []
+        # the types of the columns some of whose pieces take half the space
+        self._wide: dict[str, np.dtype] = {}
+        self._lock = threading.Lock()
 
     @property
     def in_memory(self) -> bool:
         return self.folder is None
 
-    def path(self, i: int, file: int = 0) -> Path:
-        assert self.folder is not None
-        more = f"-{file}" if file else ""
-        return self.folder / f"{self.tag}-l{self.level}-p{i:02d}{more}.arrow"
+    def split_part(self, i: int) -> Partitions:
+        """Empty parts on disk for the rows of part ``i``, by the next bits of
+        their hash."""
+        tag = f"{self.tag}-{i}"
+        return Partitions(self.keys, self.level + 1, tag, self.folder)
 
     # -- writing ----------------------------------------------------------
 
@@ -233,12 +277,12 @@ class Partitions:
 
     def placed_at(self, arrays: ArrayDict, ids: np.ndarray) -> Placed:
         """As ``placed``, each row in the part ``ids`` gives it."""
-        arrays, narrow = _narrowed(arrays)
+        arrays, wide = _narrowed(arrays)
         # a counting sort (an argsort of the part numbers took 48 ms a
         # million rows)
         order, counts = groupsort_indexer(ids, self.n_parts)
         ordered = dict(take_all_columns(arrays, order, late=False))
-        return Placed(ordered, np.cumsum(counts), narrow, arrays_nbytes(ordered))
+        return Placed(ordered, np.cumsum(counts), wide, arrays_nbytes(ordered))
 
     def append(self, placed: Placed) -> int:
         """Append rows to their parts; the bytes held or written."""
@@ -250,30 +294,14 @@ class Partitions:
         ]
         if not spans:
             return 0
-        self._narrow |= placed.narrow
-        wider = 4 * len(placed.narrow)
+        self._wide |= placed.wide
         if self.folder is None:
             for i, lo, hi in spans:
                 piece = {k: a[lo:hi] for k, a in placed.arrays.items()}
                 self._held[i].append(piece)
-                self._count(i, arrays_nbytes(piece), wider * (hi - lo))
-            return placed.stored
-        table = self._typed(_spill_table(placed.arrays))
-
-        def write(spans: list[tuple[int, int, int]]) -> None:
-            for i, lo, hi in spans:
-                self._write_file(i, table.slice(lo, hi - lo), wider)
-
-        threads = 1 if on_engine_thread() else min(thread_count(), len(spans))
-        if threads > 1 and placed.stored >= _SHARED_WRITE:
-            # (each part has a file of its own)
-            list(
-                shared_pool("lazy-spill").map(
-                    write, [spans[t::threads] for t in range(threads)]
-                )
-            )
+                self._count(i, piece)
         else:
-            write(spans)
+            self._write(placed.arrays, spans)
         return placed.stored
 
     def write(self, arrays: ArrayDict, hashes: np.ndarray | None = None) -> int:
@@ -289,36 +317,68 @@ class Partitions:
     def write_in_order(self, arrays: ArrayDict, bounds: np.ndarray) -> int:
         """Append ``arrays``, whose rows ``bounds[i]:bounds[i + 1]`` belong to
         part ``i``."""
-        arrays, narrow = _narrowed(arrays)
-        return self.append(Placed(arrays, bounds, narrow, arrays_nbytes(arrays)))
+        arrays, wide = _narrowed(arrays)
+        return self.append(Placed(arrays, bounds, wide, arrays_nbytes(arrays)))
 
-    def _count(self, i: int, stored: int, wider: int) -> None:
+    def _count(self, i: int, piece: ArrayDict) -> None:
+        stored = arrays_nbytes(piece)
         self.stored[i] += stored
-        self.sizes[i] += stored + wider
+        self.sizes[i] += stored + self._saved(piece)
 
-    def _typed(self, table: pa.Table) -> pa.Table:
-        """``table`` in the types the files are written with, which become
-        wider when a column's values no longer fit them."""
-        if self._schema is None:
-            self._schema = table.schema
-        elif table.schema != self._schema:
-            self._schema = wider_schema(self._schema, table.schema, self._narrow)
-            table = table.cast(self._schema)
-        return table
+    def _saved(self, piece: ArrayDict) -> int:
+        """The bytes more that ``piece`` takes once it is read."""
+        return n_rows(piece) * sum(
+            dtype.itemsize - piece[name].dtype.itemsize
+            for name, dtype in self._wide.items()
+        )
 
-    def _write_file(self, i: int, table: pa.Table, wider: int) -> None:
-        writer = self._writers[i]
-        if writer is None or self._written_as[i] is not self._schema:
-            self.close_part(i)
-            writer = pa.ipc.new_stream(str(self.path(i, self._files[i])), self._schema)
-            self._writers[i] = writer
-            self._written_as[i] = self._schema
-            self._files[i] += 1
-        writer.write_table(table)
-        self._count(i, table.nbytes, wider * len(table))
+    def _write(self, arrays: ArrayDict, spans: list[tuple[int, int, int]]) -> None:
+        """Write the rows ``lo:hi`` of ``arrays`` to part ``i``, for each
+        ``(i, lo, hi)``."""
+        self._names = list(arrays)
+        with self._lock:
+            if self._file is None:
+                assert self.folder is not None
+                name = f"{self.tag}-{self._n_files}.rows"
+                self._file = RawFile(self.folder / name)
+                self._n_files += 1
+        file = self._file
+        numpy = {k: a for k, a in arrays.items() if isinstance(a, np.ndarray)}
+        jobs = [functools.partial(file.write, [as_bytes(a)]) for a in numpy.values()]
+        others = {k: a for k, a in arrays.items() if k not in numpy}
+        messages: list[pa.Buffer] = []
+        if others:
+            table = pa.table(others).combine_chunks()
+            (batch,) = table.to_batches() or [None]
+            messages = [batch.slice(lo, hi - lo).serialize() for _, lo, hi in spans]
+            jobs.append(functools.partial(file.write, messages))
+        size = arrays_nbytes(arrays)
+        if size >= _SHARED_WRITE and thread_count() > 1 and not on_engine_thread():
+            starts = list(shared_pool("lazy-spill").map(lambda job: job(), jobs))
+        else:
+            starts = [job() for job in jobs]
+        columns = {
+            k: (a.dtype, at) for (k, a), at in zip(numpy.items(), starts, strict=False)
+        }
+        fixed = sum(a.dtype.itemsize for a in numpy.values())
+        wider = sum(
+            dtype.itemsize - columns[name][0].itemsize
+            for name, dtype in self._wide.items()
+        )
+        at = starts[-1]
+        for j, (i, lo, hi) in enumerate(spans):
+            extent = _Extent(columns, lo, hi)
+            if messages:
+                extent.schema = batch.schema
+                extent.at, extent.nbytes = at, len(messages[j])
+                at += extent.nbytes
+            self._extents[i].append(extent)
+            stored = fixed * (hi - lo) + extent.nbytes
+            self.stored[i] += stored
+            self.sizes[i] += stored + wider * (hi - lo)
 
     def to_disk(self, folder: Path) -> int:
-        """Move the parts to files in ``folder``; the bytes written."""
+        """Move the parts to a file in ``folder``; the bytes written."""
         self.folder = folder
         held, self._held = self._held, [[] for _ in range(self.n_parts)]
         before = sum(self.stored)
@@ -326,68 +386,72 @@ class Partitions:
             self.sizes[i] = self.stored[i] = 0
             while pieces:
                 piece = pieces.pop(0)
-                narrow = sum(piece[k].dtype == np.int32 for k in self._narrow)
-                self._write_file(i, self._typed(_spill_table(piece)), 4 * narrow)
+                self._write(piece, [(i, 0, n_rows(piece))])
         return before
-
-    def close(self) -> None:
-        for i in range(self.n_parts):
-            self.close_part(i)
-
-    def close_part(self, i: int) -> None:
-        writer, self._writers[i] = self._writers[i], None
-        if writer is not None:
-            writer.close()
 
     # -- reading ----------------------------------------------------------
 
-    def _pieces(self, i: int, rows: int | None = None) -> Iterator[ArrayDict]:
-        """The rows of part ``i`` in pieces, narrow columns as they are held:
-        on disk of about ``rows`` rows, or of a file each."""
-        if self.sizes[i] == 0:
-            return
-        if self.folder is None:
-            yield from self._held[i]
-            return
-        for file in range(self._files[i]):
-            with pa.ipc.open_stream(str(self.path(i, file))) as reader:
-                if rows is None:
-                    yield _unspill_table(reader.read_all())
-                    continue
-                # (what a piece costs by itself adds up over small ones)
-                group: list[pa.RecordBatch] = []
-                n = 0
-                for batch in reader:
-                    group.append(batch)
-                    n += len(batch)
-                    if n >= rows * 3 // 4:
-                        yield _unspill_table(pa.Table.from_batches(group))
-                        group, n = [], 0
-                if group:
-                    yield _unspill_table(pa.Table.from_batches(group))
-
     def _joined(self, pieces: list[ArrayDict]) -> ArrayDict:
-        """``pieces`` as one, narrow columns as int64 again."""
+        """``pieces`` as one, narrow columns in their own type again."""
         rest = [
-            {k: a for k, a in piece.items() if k not in self._narrow}
-            for piece in pieces
+            {k: a for k, a in piece.items() if k not in self._wide} for piece in pieces
         ]
         joined = concat_batches(rest, None) if rest[0] else {}
         return {
-            k: np.concatenate([piece[k] for piece in pieces], dtype=np.int64)
-            if k in self._narrow
+            k: np.concatenate([piece[k] for piece in pieces], dtype=self._wide[k])
+            if k in self._wide
             else joined[k]
             for k in pieces[0]
         }
 
+    def _read(self, extents: list[_Extent]) -> ArrayDict:
+        """The rows of ``extents``."""
+        file = self._file
+        assert file is not None
+        ends = np.cumsum([e.hi - e.lo for e in extents]).tolist()
+        out: ArrayDict = {}
+        for name in extents[0].columns:
+            types = {e.columns[name][0] for e in extents}
+            whole = np.empty(ends[-1], self._wide.get(name) or np.result_type(*types))
+            # (read in place when that is the type of all)
+            held = whole if types == {whole.dtype} else None
+            if held is None and len(types) == 1:
+                held = np.empty(ends[-1], next(iter(types)))
+            for e, end in zip(extents, ends, strict=True):
+                dtype, at = e.columns[name]
+                lo = end - (e.hi - e.lo)
+                piece = np.empty(end - lo, dtype) if held is None else held[lo:end]
+                file.read_into(piece, at + e.lo * dtype.itemsize)
+                if held is None:
+                    whole[lo:end] = piece
+            if held is not None and held is not whole:
+                whole[:] = held
+            out[name] = whole
+        if extents[0].schema is not None:
+            batches = []
+            for e in extents:
+                message = np.empty(e.nbytes, np.uint8)
+                file.read_into(message, e.at)
+                batches.append(
+                    pa.ipc.read_record_batch(pa.py_buffer(message), e.schema)
+                )
+            for j, name in enumerate(extents[0].schema.names):
+                out[name] = concat_parts([b.column(j) for b in batches], "stream")
+        return {name: out[name] for name in self._names}
+
     def batches(self, i: int, rows: int) -> Iterator[ArrayDict]:
         """The rows of part ``i`` in pieces of about ``rows`` rows."""
-        for group in grouped(self._pieces(i, rows), rows):
-            yield self._joined(group)
+        if self.folder is None:
+            for group in grouped(self._held[i], rows, n_rows):
+                yield self._joined(group)
+        else:
+            for extents in grouped(self._extents[i], rows, lambda e: e.hi - e.lo):
+                yield self._read(extents)
 
     def read(self, i: int) -> ArrayDict:
-        pieces = list(self._pieces(i))
-        return self._joined(pieces) if pieces else {}
+        if self.folder is None:
+            return self._joined(self._held[i]) if self._held[i] else {}
+        return self._read(self._extents[i]) if self._extents[i] else {}
 
     def reduce(self, i: int, work: Callable[[ArrayDict], ArrayDict]) -> None:
         """Replace the rows of part ``i``, held in memory, by ``work`` of them,
@@ -401,18 +465,17 @@ class Partitions:
         same = all(t == types[0] for t in types)
         rows = work(concat_batches(pieces, None) if same else self._joined(pieces))
         self._held[i].append(rows)
-        narrow = sum(rows[k].dtype == np.int32 for k in self._narrow)
-        self._count(i, arrays_nbytes(rows), 4 * narrow * n_rows(rows))
+        self._count(i, rows)
 
     def remove(self, i: int) -> None:
+        """Let go of the rows of part ``i``."""
         self.sizes[i] = self.stored[i] = 0
-        if self.folder is None:
-            self._held[i] = []
-            return
-        self.close_part(i)
-        for file in range(self._files[i]):
-            self.path(i, file).unlink(missing_ok=True)
-        self._files[i] = 0
+        self._held[i] = []
+        self._extents[i] = []
+        with self._lock:
+            if self._file is not None and not any(self._extents):
+                self._file.remove()
+                self._file = None
 
 
 # --------------------------------------------------------------------------

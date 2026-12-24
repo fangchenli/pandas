@@ -44,6 +44,7 @@ from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
+from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -95,7 +96,10 @@ from pandas.lazy.physical.groupby_reduce import (
     _selected_counts,
     _source_key_unique,
 )
-from pandas.lazy.physical.groupby_stream import execute_streamed
+from pandas.lazy.physical.groupby_stream import (
+    execute_streamed,
+    streamed_batches,
+)
 from pandas.lazy.physical.groupby_sorted import (
     _HAVING_OPS,
     _GroupsFiltered,
@@ -379,15 +383,33 @@ class PhysicalHashAggregate(PhysicalPlan):
         result = self._execute(context)
         if self.having is not None:
             result = self._apply_having(result, context)
-        if self.coded_keys:
-            dictionaries = {
-                key: context.key_dictionaries.pop(src)
-                for key, src in self.coded_keys
-                if src in context.key_dictionaries
-            }
-            if dictionaries:
-                result = decode_group_keys(result, dictionaries)
-        return result
+        dictionaries = self._taken_dictionaries(context)
+        return decode_group_keys(result, dictionaries) if dictionaries else result
+
+    def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """The groups of a streamed input as its parts are finished."""
+        if not isinstance(self.input, StreamedBatches) or not (
+            self.having is None or is_row_wise(self.having._ir)
+        ):
+            yield self.execute(context)
+            return
+        group_cols, agg_specs = self._keys_and_specs()
+        dictionaries = None
+        for piece in streamed_batches(self, group_cols, agg_specs, context):
+            if dictionaries is None:
+                # (there once the input ran)
+                dictionaries = self._taken_dictionaries(context)
+            if self.having is not None:
+                piece = self._apply_having(piece, context)
+            yield decode_group_keys(piece, dictionaries) if dictionaries else piece
+
+    def _taken_dictionaries(self, context: ExecutionContext) -> ArrayDict:
+        """The dictionaries of the keys that came as codes."""
+        return {
+            key: context.key_dictionaries.pop(src)
+            for key, src in self.coded_keys
+            if src in context.key_dictionaries
+        }
 
     def _apply_having(self, result: ArrayDict, context: ExecutionContext) -> ArrayDict:
         """Keep the groups that pass ``having`` (unless the path that made
@@ -462,12 +484,10 @@ class PhysicalHashAggregate(PhysicalPlan):
             result[out_name] = counts
         return _GroupsFiltered(self._place_group_keys(result, group_cols, context))
 
-    def _execute(self, context: ExecutionContext) -> ArrayDict:
-        # Extract group-by column names and aggregation specs early
-        # (needed to decide if streaming is beneficial)
+    def _keys_and_specs(self) -> tuple[list[str], list[AggSpec]]:
+        """The group columns, and ``(output, input column, aggregate)`` of
+        each aggregate."""
         group_cols = [extract_output_name(e) for e in self.group_by]
-
-        # Build aggregation list: (output_name, input_col, agg_func)
         agg_specs: list[AggSpec] = []
         for expr in self.agg_exprs:
             output_name = extract_output_name(expr)
@@ -479,6 +499,10 @@ class PhysicalHashAggregate(PhysicalPlan):
                     col_name = ir.args[0].name
                     agg_func = ir.function
                     agg_specs.append((output_name, col_name, agg_func))
+        return group_cols, agg_specs
+
+    def _execute(self, context: ExecutionContext) -> ArrayDict:
+        group_cols, agg_specs = self._keys_and_specs()
 
         if isinstance(self.input, StreamedBatches):
             # a file scan's batches as they are read (groupby_stream.py)

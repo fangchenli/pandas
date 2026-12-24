@@ -24,15 +24,13 @@ import numpy as np
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.types import INDEX_COL_PREFIX
 from pandas.lazy.physical.base import concat_batches
-from pandas.lazy.physical.groupby_stream import (
-    STATE_SHARE,
-)
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     MAX_LEVEL,
     PARTS,
     RESPLIT_ROWS,
+    STATE_SHARE,
     InTurn,
     Partitions,
     Placed,
@@ -66,6 +64,8 @@ _ORDER_SHARE = 0.25
 # A range of rows read back at a time takes about this share
 _RANGE_SHARE = 0.04
 _MAX_RANGES = 256
+# and at most this many times as much
+_WIDEST = 4
 
 
 class KeyParts:
@@ -87,7 +87,8 @@ class KeyParts:
         self.reduce = reduce
         self.parts = Partitions([], 0, f"k{id(self):x}")
         self.held = 0
-        self.nbytes = 0
+        # the share of the rows whose results were handed out
+        self.done = 0.0
         limit = None if budget is None else budget.share(_PLACING_SHARE)
         self._placing = InTurn(self._take, limit)
 
@@ -95,7 +96,6 @@ class KeyParts:
         if not n_rows(arrays):
             return
         size = arrays_nbytes(arrays)
-        self.nbytes += size
         # (its rows once more, in their new order)
         self._placing.submit(2 * size, functools.partial(self._placed, arrays))
 
@@ -155,14 +155,21 @@ class KeyParts:
         takes ``factor`` times its size meanwhile. The parts are used up."""
         limit = None if self.budget is None else self.budget.share(_WORK_SHARE)
         self._placing.finish()
+        whole = max(sum(self.parts.sizes), 1)
+
+        def task(parts: Partitions, i: int, size: int) -> tuple[int, ArrayDict]:
+            return size, _work_on(parts, i, work)
+
         try:
-            yield from bounded_map(
+            for size, rows in bounded_map(
                 (
-                    (size * factor, functools.partial(_work_on, parts, i, work))
-                    for parts, i, size in self._cut(self.parts, factor, limit)
+                    (cut[-1] * factor, functools.partial(task, *cut))
+                    for cut in self._cut(self.parts, factor, limit)
                 ),
                 limit,
-            )
+            ):
+                self.done += size / whole
+                yield rows
         finally:
             self.close()
 
@@ -171,7 +178,6 @@ class KeyParts:
     ) -> Iterator[tuple[Partitions, int, int]]:
         """The parts, those too large to work on split again by the next
         bits of the hash."""
-        parts.close()
         whole = sum(parts.sizes)
         for i in range(PARTS):
             size = parts.sizes[i]
@@ -186,7 +192,7 @@ class KeyParts:
                 if size:
                     yield parts, i, size
                 continue
-            sub = Partitions([], parts.level + 1, parts.path(i).stem, parts.folder)
+            sub = parts.split_part(i)
             for piece in parts.batches(i, RESPLIT_ROWS):
                 sub.write(piece, self.hashes(piece))
             parts.remove(i)
@@ -209,15 +215,17 @@ def _work_on(
 class InputOrder:
     """Results that carry their input row (``INPUT_ROW``, ascending in each
     piece), put back in that order: joined and sorted when they are few,
-    else written to a file per range of input rows, read back in turn."""
+    else written to disk by ranges of input rows, read back in turn. ``done``
+    gives the share of the results that were added so far."""
 
-    def __init__(self, budget: MemoryBudget | None, total_rows: int, size: int) -> None:
+    def __init__(
+        self, budget: MemoryBudget | None, total_rows: int, done: Callable[[], float]
+    ) -> None:
         self.budget = budget
-        n_ranges = 1
-        if budget is not None:
-            n_ranges = min(size // budget.share(_RANGE_SHARE) + 1, _MAX_RANGES)
-        self.width = max(-(-total_rows // n_ranges), 1)
-        self.n_ranges = -(-total_rows // self.width)
+        self.total_rows = total_rows
+        self.done = done
+        # the first input row of each range on disk, and one past the last
+        self.bounds = np.array([0, total_rows])
         self.pieces: list[ArrayDict] = []
         self.held = 0
         self.files: Partitions | None = None
@@ -236,18 +244,39 @@ class InputOrder:
         if self.held + size <= budget.share(_ORDER_SHARE) and budget.reserve(size):
             self.held += size
             return
+        self.bounds = self._ranges(self.held + size, budget.share(_RANGE_SHARE))
         self.files = Partitions(
-            [], 0, f"o{id(self):x}", budget.spill_dir(), n_parts=self.n_ranges
+            [],
+            0,
+            f"o{id(self):x}",
+            budget.spill_dir(),
+            n_parts=len(self.bounds) - 1,
         )
         pieces, self.pieces = self.pieces, []
         while pieces:
             self._write(pieces.pop())
         self._free()
 
+    def _ranges(self, held: int, wanted: int) -> np.ndarray:
+        """Bounds between ranges of about ``wanted`` bytes, by the results so
+        far (``held`` bytes): a sample of all, as the parts are cut by a hash.
+
+        Most groups or distinct rows are first seen early in the input, so
+        ranges of the same width would leave most of them small. But where a
+        few keys have most of the rows, what is held says little of the
+        rest: a range is also not so wide that it could be far larger."""
+        rows = np.concatenate([np.asarray(p[INPUT_ROW]) for p in self.pieces])
+        n = min(int(held / max(self.done(), 1e-3)) // wanted + 1, _MAX_RANGES // 2)
+        at = np.linspace(0, len(rows), n, endpoint=False).astype(np.intp)[1:]
+        most = held * self.total_rows // len(rows)
+        m = min(most // (_WIDEST * wanted) + 1, _MAX_RANGES // 2)
+        even = np.linspace(0, self.total_rows, m + 1).astype(np.int64)
+        return np.union1d(np.partition(rows, at)[at], even)
+
     def _write(self, piece: ArrayDict) -> None:
         assert self.files is not None and self.budget is not None
         rows = np.asarray(piece[INPUT_ROW])
-        bounds = np.searchsorted(rows, np.arange(self.n_ranges + 1) * self.width)
+        bounds = np.searchsorted(rows, self.bounds)
         self.budget.spilled_bytes += self.files.write_in_order(piece, bounds)
 
     def _free(self) -> None:
@@ -264,7 +293,6 @@ class InputOrder:
             if pieces:
                 yield _in_order(concat_batches(pieces, None))
             return
-        files.close()
         try:
             yield from bounded_map(
                 (
@@ -307,10 +335,11 @@ def in_input_order(
     results: Iterator[ArrayDict],
     budget: MemoryBudget | None,
     total_rows: int,
-    size: int,
+    done: Callable[[], float],
 ) -> Iterator[ArrayDict]:
-    """``results`` of ``KeyParts`` (``size`` bytes of input) by ``INPUT_ROW``."""
-    order = InputOrder(budget, total_rows, size)
+    """``results``, each of the rows of some keys, by ``INPUT_ROW``. ``done``
+    gives the share of them that were handed out so far."""
+    order = InputOrder(budget, total_rows, done)
     try:
         for piece in results:
             order.add(piece)

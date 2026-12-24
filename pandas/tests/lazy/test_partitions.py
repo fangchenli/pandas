@@ -84,7 +84,6 @@ def test_rows_come_back(values, disk_after, tmp_path):
         if i == disk_after:
             parts.to_disk(tmp_path)
         parts.write(batch)
-    parts.close()
     whole = _whole(batches)
     part_of = (key_hashes(whole | {"s": pa.array(whole["s"])}, ["k"]) >> 58).astype(int)
     for i in range(64):

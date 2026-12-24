@@ -22,6 +22,8 @@ from libc.stdint cimport (
 from libc.stdlib cimport (
     calloc,
     free,
+    malloc,
+    realloc,
 )
 from libc.string cimport (
     memcmp,
@@ -478,3 +480,156 @@ def range_parts(
             part = part if values[i] > low else 0
             out[i] = <cnp.intp_t>(part if part < last else last)
     return result
+
+
+# Rows hashed at once, whose slots are then on their way from memory
+cdef enum:
+    AHEAD = 32
+
+
+cdef inline uint64_t _with_key(uint64_t h, int64_t key) noexcept nogil:
+    """The hash of a row's keys so far (``h``) and one more."""
+    h = (h ^ <uint64_t>key) * 0x9E3779B97F4A7C15ULL
+    return h ^ (h >> 32)
+
+
+cdef uint64_t* _grown_slots(
+    uint64_t* slots, uint64_t size, uint64_t new_size
+) noexcept nogil:
+    """The slots of ``number_keys`` in a table of ``new_size``; frees ``slots``.
+    NULL when out of memory."""
+    cdef:
+        uint64_t i, at, mask = new_size - 1
+        uint64_t* out = _table(new_size)
+    if out != NULL:
+        for i in range(size):
+            if slots[i]:
+                at = (slots[i] >> 32) & mask
+                while out[at]:
+                    at = (at + 1) & mask
+                out[at] = slots[i]
+    free(slots)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def number_keys(list keys):
+    """Number the rows of the int64 columns ``keys`` by their values, in order
+    of first appearance: ``(each row's number, each number's first row, how
+    many rows have it)``. One thread, one table that grows with the distinct
+    rows. A slot holds half of the hash and the number (from 1), so that a
+    row is compared with one whose hash is the same, and tables of many
+    distinct rows stay small."""
+    cdef:
+        Py_ssize_t i, j, k, last, n, n_keys = len(keys)
+        const int64_t[::1] column
+        const int64_t** cols = NULL
+        uint64_t* slots = NULL
+        int64_t* values = NULL
+        int64_t* first = NULL
+        int64_t* sizes = NULL
+        int64_t* codes
+        int64_t* grown
+        int64_t found = 0, room = 1024, number
+        uint64_t h, at, size = 4096, mask = 4095
+        uint64_t[AHEAD] hashes
+        bint failed = False
+        cnp.ndarray[int64_t, ndim=1] codes_arr, first_arr, sizes_arr
+    if not n_keys:
+        raise ValueError("no keys")
+    n = len(keys[0])
+    if n >= LOW32:
+        raise ValueError("too many rows")
+    for key in keys:
+        column = key
+        if column.shape[0] != n:
+            raise ValueError("keys of different lengths")
+    codes_arr = np.empty(n, dtype=np.int64)
+    codes = <int64_t*>cnp.PyArray_DATA(codes_arr)
+    cols = <const int64_t**>malloc(n_keys * sizeof(int64_t*))
+    slots = _table(size)
+    values = <int64_t*>malloc(room * n_keys * sizeof(int64_t))
+    first = <int64_t*>malloc(room * sizeof(int64_t))
+    sizes = <int64_t*>malloc(room * sizeof(int64_t))
+    if (
+        cols == NULL or slots == NULL or values == NULL
+        or first == NULL or sizes == NULL
+    ):
+        free(cols)
+        free(slots)
+        free(values)
+        free(first)
+        free(sizes)
+        raise MemoryError
+    for j in range(n_keys):
+        column = keys[j]
+        cols[j] = &column[0] if n else NULL
+    with nogil:
+        for i in range(n):
+            if i % AHEAD == 0:
+                last = min(i + AHEAD, n)
+                for k in range(i, last):
+                    h = 0
+                    for j in range(n_keys):
+                        h = _with_key(h, cols[j][k])
+                    hashes[k - i] = h & LOW32
+                    lazy_rows_fetch(&slots[h & mask])
+            h = hashes[i % AHEAD]
+            at = h & mask
+            number = -1
+            while slots[at]:
+                if slots[at] >> 32 == h:
+                    number = <int64_t>(slots[at] & LOW32) - 1
+                    for j in range(n_keys):
+                        if values[number * n_keys + j] != cols[j][i]:
+                            number = -1
+                            break
+                    if number >= 0:
+                        break
+                at = (at + 1) & mask
+            if number >= 0:
+                codes[i] = number
+                sizes[number] += 1
+                continue
+            if found == room:
+                room *= 2
+                grown = <int64_t*>realloc(values, room * n_keys * sizeof(int64_t))
+                if grown != NULL:
+                    values = grown
+                    grown = <int64_t*>realloc(first, room * sizeof(int64_t))
+                if grown != NULL:
+                    first = grown
+                    grown = <int64_t*>realloc(sizes, room * sizeof(int64_t))
+                if grown == NULL:
+                    failed = True
+                    break
+                sizes = grown
+            for j in range(n_keys):
+                values[found * n_keys + j] = cols[j][i]
+            codes[i] = found
+            first[found] = i
+            sizes[found] = 1
+            found += 1
+            slots[at] = h << 32 | <uint64_t>found
+            if <uint64_t>found * 2 > size:
+                slots = _grown_slots(slots, size, size * 4)
+                if slots == NULL:
+                    failed = True
+                    break
+                size *= 4
+                mask = size - 1
+    free(cols)
+    free(slots)
+    free(values)
+    if failed:
+        free(first)
+        free(sizes)
+        raise MemoryError
+    first_arr = np.empty(found, dtype=np.int64)
+    sizes_arr = np.empty(found, dtype=np.int64)
+    memcpy(cnp.PyArray_DATA(first_arr), first, found * sizeof(int64_t))
+    memcpy(cnp.PyArray_DATA(sizes_arr), sizes, found * sizeof(int64_t))
+    free(first)
+    free(sizes)
+    return codes_arr, first_arr, sizes_arr

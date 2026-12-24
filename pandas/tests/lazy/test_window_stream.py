@@ -444,7 +444,7 @@ class TestParts:
         rows = np.sort(rng.choice(5_000, 3_000, replace=False))
         part = rng.integers(0, 9, len(rows))
         budget = MemoryBudget(20_000)
-        order = InputOrder(budget, 5_000, 48_000)
+        order = InputOrder(budget, 5_000, lambda: 1)
         for i in rng.permutation(9):
             mine = rows[part == i]
             order.add({"a": mine * 2, INPUT_ROW: mine})
