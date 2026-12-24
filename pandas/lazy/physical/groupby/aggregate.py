@@ -249,6 +249,8 @@ class PhysicalHashAggregate(PhysicalPlan):
     # layer, engine/decisions.py): a streamed group-by need not keep each
     # group's first row to put them in first-appearance order.
     order_free: bool = False
+    # That is so only as long as the sorts above find no ties
+    ties_checked: bool = False
     # Set when a streamed run made use of ``order_free`` and the groups came
     # out in another order: the sorts above then check for ties
     # (``PhysicalSort.tie_sources``). One flag for the node and the

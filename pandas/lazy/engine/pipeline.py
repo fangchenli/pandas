@@ -43,6 +43,8 @@ from typing import (
     Any,
 )
 
+import numpy as np
+
 from pandas.lazy import engine_entry
 
 # gates and entry points of ``parallel`` are read through the module, so
@@ -76,6 +78,7 @@ from pandas.lazy.physical import (
     window_stream,
 )
 from pandas.lazy.physical.base import (
+    SELECTION_COL,
     Again,
     PrecomputedInput,
     StreamedBatches,
@@ -90,15 +93,18 @@ from pandas.lazy.physical.batching import (
     stream_rows,
 )
 from pandas.lazy.physical.children import with_inputs
+from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.groupby.acero_batches import takes_morsels
 from pandas.lazy.physical.groupby.over_sort import over_sorts
 from pandas.lazy.physical.groupby.partials import takes_batches
+from pandas.lazy.physical.groupby.stream import fits_table
 from pandas.lazy.physical.join import (
     memory as join_memory,
     stream as join_stream,
 )
 from pandas.lazy.physical.join.chain import PhysicalJoinChain
 from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
+from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 from pandas.lazy.physical.sort_limit import sorts_in_parts
 from pandas.lazy.physical.text_codes import carried_columns
@@ -111,6 +117,7 @@ if TYPE_CHECKING:
     )
 
     import pyarrow as pa
+    import pyarrow.dataset as ds
 
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.engine.decisions import PipelineDecisions
@@ -180,8 +187,14 @@ def _streamed_aggregate(
     ):
         return node
     if isinstance(node, PhysicalHashAggregate) and budget.choice(
-        node, "few_groups", lambda: _few_groups(scan, node)
+        node,
+        "in_batches",
+        lambda: _few_groups(scan, node) or _many_rows_fit_table(pipeline, scan, ctx),
     ):
+        if node.ties_checked:
+            # (there is room to keep their order: to find ties would mean to
+            # run the query again, and counts nearly always tie)
+            node.order_free = node.ties_checked = False
         return node
     return None
 
@@ -274,6 +287,67 @@ def _few_groups(scan: PhysicalParquetScan, node: PhysicalHashAggregate) -> bool:
 # groups are few (``_few_groups``): at most this share of a sample's rows.
 _FEW_GROUPS = 0.01
 _GROUP_SAMPLE_ROWS = 1 << 16
+
+
+def _many_rows_fit_table(
+    pipeline: Pipeline, scan: PhysicalParquetScan, ctx: ExecutionContext
+) -> bool:
+    """Whether to add a scan's batches to one table of groups (groupby/table.py)
+    rather than read it whole, judged by a sample of its rows.
+
+    That is faster for many rows by two or more keys that the table takes; one
+    key is faster read whole, where its values serve as places.
+    """
+    node = _batch_taker(pipeline.sink)
+    if (
+        not isinstance(node, PhysicalHashAggregate)
+        or len(node.group_by) < 2
+        or scan.limit is not None
+        or not all(map(_cheap, pipeline.operators))
+        or scan.file_rows() < _TABLE_MIN_ROWS
+    ):
+        return False
+    groups = scan.matching_groups()
+    rows = sum(n for _, _, n in groups)
+    if rows < _TABLE_MIN_ROWS:
+        return False
+    # One row group is mostly enough to say no; a yes takes more of them
+    spread = groups[:: max(len(groups) // _SAMPLED_ROW_GROUPS, 1)]
+    return all(
+        _sample_fits_table(pipeline, scan, node, some, rows, ctx)
+        for some in (groups[:1], spread[1 : _SAMPLED_ROW_GROUPS + 1])
+        if some
+    )
+
+
+def _sample_fits_table(
+    pipeline: Pipeline,
+    scan: PhysicalParquetScan,
+    node: PhysicalHashAggregate,
+    groups: list[tuple[ds.ParquetFileFragment, int, int]],
+    rows: int,
+    ctx: ExecutionContext,
+) -> bool:
+    """``_many_rows_fit_table`` judged by the row groups ``groups``; the scan has
+    ``rows`` rows."""
+    found = scan.sample_rows(groups, _GROUP_SAMPLE_ROWS // _SAMPLED_ROW_GROUPS)
+    if found is None:
+        return False
+    sample, n_read = found
+    sub = ctx.clone_for_subplan()
+    batch = next(_through(pipeline.operators, iter([sample]), sub))
+    selection = batch.get(SELECTION_COL)
+    if selection is not None:
+        batch = take_all_columns(batch, np.flatnonzero(selection))
+    kept = n_rows(batch)
+    return kept / n_read * rows >= _TABLE_MIN_ROWS and fits_table(
+        node, batch, int(_FEW_GROUPS * kept)
+    )
+
+
+# (at 12M rows both ways took as long, at 24M batches 0.5 to 0.9 of the time)
+_TABLE_MIN_ROWS = 1 << 24
+_SAMPLED_ROW_GROUPS = 4
 
 
 def _streams_into_join(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
@@ -1487,7 +1561,7 @@ def _keep_orders(plan: PhysicalPlan) -> None:
         ):
             node.order_free = False
             node.order_dropped.seen = False
-            if isinstance(node, PhysicalHashJoin):
+            if not isinstance(node, PhysicalDistinct):
                 node.ties_checked = False
         stack.extend(node.children())
 

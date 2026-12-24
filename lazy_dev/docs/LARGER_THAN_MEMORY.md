@@ -247,7 +247,8 @@ What the time went to, and what changed:
   each batch to a small partial table and reading and grouping overlap
   (TPC-H q1: 2.6 s against 4.7 read whole); many groups barely shrink, and
   the in-memory group-by over the whole input is faster (ClickBench q33,
-  q19, q22: about twice). A distinct takes batches only to save memory.
+  q19, q22: about twice), but for many rows by keys that one table takes
+  ("Many groups in no order"). A distinct takes batches only to save memory.
 - **Substring filters.** Arrow's `match_substring` is about 25 times
   slower than the engine's kernel (3.5 s against 0.14 for 20M URLs). A
   whole read whose predicate looks for a substring reads and tests each
@@ -929,8 +930,8 @@ was grouped twice. Now every batch is added to one table of all groups
   and a thread takes the rows of its regions, one batch after the other, whether or
   not the others are done with them.
 - **Sized by the first batch**: how many of its rows repeat tells how many groups
-  there are, if keys come at random (`estimated_groups`). A region that fills up moves to
-  a larger one.
+  there are, if keys come at random (`estimated_groups`). A region that fills up
+  moves to a larger one.
 - **When the budget is full**, a region lets no new group in. Rows of the groups it
   has are added, the others are held and split as before; a group is never in both.
 - **When it is used**: sums, counts, means, minima and maxima of NumPy numbers, by
@@ -946,8 +947,29 @@ SF-10 `lineitem`, 500 MB, to a file, old and new in turn:
 | sum and maximum by supplier and quantity (5M) | 5.6 s / 1.2 GB | 3.7 s / 0.9 GB | 3.4 s / 2.0 GB |
 | sum and mean by supplier and a text (700K) | 13.4 s / 1.0 GB | 3.6 s / 0.6 GB | 2.6 s / 2.8 GB |
 
-With memory for the whole input a group-by with many groups still reads it whole,
-which takes twice as long as batches would (7.1 s against 3.8 for the first).
+**With memory for the whole input** a group-by takes the batches of a scan too
+where that is faster (`_many_rows_fit_table` in engine/pipeline.py): by two keys or
+more, over at least 16M rows that the table takes. Up to 64K rows, from the row
+groups that can match the predicate, go through the query's filters and computed
+columns, and tell how many rows will reach the group-by, whether the keys pack and
+whether text keys have few values. This takes 20 to 50 ms, or 6 to 30 where one row
+group is enough to say no. Reading whole is still faster for fewer rows (6M: 0.8 s
+against 1.1), for one whole-number key, and for text keys of many values.
+
+SF-10 `lineitem` (60M rows), default budget:
+
+| | read whole | in batches |
+| --- | --- | --- |
+| sum by part and supplier (8M groups) | 5.1 s / 6.4 GB | 3.2 s / 1.6 GB |
+| the same with five aggregates | 9.6 s / 5.4 GB | 4.4 s / 2.5 GB |
+| the 10 largest sums | 5.4 s / 6.4 GB | 3.9 s / 1.5 GB |
+| the 10 largest counts | 4.3 s / 6.4 GB | 3.2 s / 1.6 GB |
+| sum by date and quantity (126K groups) | 2.8 s / 5.8 GB | 1.6 s / 0.9 GB |
+| sum by date and a text (18K groups) | 3.8 s / 5.2 GB | 2.2 s / 1.1 GB |
+
+A group-by that takes batches for speed keeps the order of its groups when a sort
+above would check for ties: counts nearly always tie, and the query then ran again
+in order (the 10 largest counts would take 5.8 s).
 
 ### Sorts in the middle of a plan
 

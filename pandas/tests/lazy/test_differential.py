@@ -178,6 +178,7 @@ def _low_gates(mp):
     mp.setattr(jointree, "_RANK_SORT_PARALLEL_MIN_ROWS", 0)
     mp.setattr(jointree, "_RANK_BUCKET_ROWS", 64)
     mp.setattr(gb_reduce, "_DENSE_COUNT_KERNEL_MAX_ROWS", 0)
+    mp.setattr("pandas.lazy.engine.pipeline._TABLE_MIN_ROWS", 0)
     from pandas.lazy.physical import late
 
     mp.setattr(late, "_LATE_MIN_ROWS", 0)

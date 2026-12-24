@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
+        Sequence,
     )
 
     from pandas import DataFrame
@@ -695,6 +696,59 @@ class PhysicalParquetScan(PhysicalPlan):
         if self.predicate is not None or self.limit is not None:
             return None
         return self.file_rows()
+
+    def matching_groups(self) -> list[tuple[ds.ParquetFileFragment, int, int]]:
+        """The row groups that may have rows the predicate keeps, by their
+        statistics: the file, the number in it and the rows of each."""
+        dataset = self.dataset()
+        test = self._pruning_filter()
+        return [
+            (fragment, info.id, info.num_rows)
+            for fragment in dataset.get_fragments()
+            for info in (
+                fragment
+                if test is None
+                else fragment.subset(filter=test, schema=dataset.schema)
+            ).row_groups
+            if info.num_rows
+        ]
+
+    def sample_rows(
+        self, groups: Sequence[tuple[ds.ParquetFileFragment, int, int]], rows: int
+    ) -> tuple[ArrayDict, int] | None:
+        """The first ``rows`` rows of each of the row groups, without those that
+        the predicate drops, and how many were read. None when none is left, or
+        the files differ."""
+        schema = self.dataset().schema
+        names = list(self.columns) if self.columns else schema.names
+        tested = set()
+        if self.predicate is not None:
+            tested = get_referenced_columns(self.predicate)
+        read = [*names, *sorted(tested - set(names))]
+        parts: list[pa.Table] = []
+        n_read = 0
+        for fragment, group, _ in groups:
+            if not fragment.physical_schema.equals(schema):
+                return None
+            file = pq.ParquetFile(
+                fragment.path,
+                filesystem=fragment.filesystem,
+                metadata=fragment.metadata,
+            )
+            # (the first batch only: its pages, not the whole row group)
+            batches = file.iter_batches(rows, [group], read, use_threads=False)
+            table = pa.Table.from_batches([next(batches)]).select(read)
+            n_read += table.num_rows
+            if self.predicate is not None:
+                kept = self._test_table(table, self.predicate, None)
+                if kept.dtype == np.bool_:
+                    kept = np.flatnonzero(kept)
+                table = table.take(pa.array(kept))
+            parts.append(table.select(names))
+        sample = pa.concat_tables(parts) if parts else None
+        if sample is None or not sample.num_rows:
+            return None
+        return self._engine_arrays(sample.combine_chunks(), None), n_read
 
     def sample(self, column: str) -> list[KeySample]:
         """Values of ``column`` from up to ``_SAMPLED_GROUPS`` row groups spread

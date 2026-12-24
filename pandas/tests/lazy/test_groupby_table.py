@@ -3,6 +3,8 @@ Group-bys that add every batch to one table of groups
 (pandas/lazy/physical/groupby/table.py).
 """
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -19,7 +21,11 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudget
-from pandas.lazy.physical import batching
+from pandas.lazy.engine import pipeline
+from pandas.lazy.physical import (
+    PhysicalParquetScan,
+    batching,
+)
 from pandas.lazy.physical.groupby import (
     stream as groupby_stream,
     table as groupby_table,
@@ -370,3 +376,97 @@ def test_an_error(path, tables, monkeypatch):
     with pytest.raises(RuntimeError, match="no luck"):
         scan(path).group_by("a", "b").agg(*AGGS).collect(memory_budget=memory)
     assert memory.used == 0
+
+
+class TestFileThatFits:
+    # a file that could be read whole: its batches are added to a table where
+    # that is faster (engine/pipeline.py ``_many_rows_fit_table``)
+    @pytest.fixture(autouse=True)
+    def gates(self, tables, monkeypatch):
+        monkeypatch.setattr(MemoryBudget, "too_big_to_read_whole", lambda *a: False)
+        monkeypatch.setattr(pipeline, "_TABLE_MIN_ROWS", N // 2)
+        # (a sample of so few rows has all values of a key many times)
+        monkeypatch.setattr(pipeline, "_FEW_GROUPS", 0.0003)
+
+    @pytest.mark.parametrize(
+        "query, taken",
+        [
+            (lambda q: q.group_by("a", "b").agg(*AGGS), True),
+            (lambda q: q.filter(col("i") > -90).group_by("a", "b").agg(*AGGS), True),
+            # too few rows are left
+            (lambda q: q.filter(col("i") > 20).group_by("a", "b").agg(*AGGS), False),
+            (
+                lambda q: (
+                    q.with_columns((col("a") + 1).alias("c"), (col("v") * 2).alias("w"))
+                    .group_by("c", "b")
+                    .agg(col("w").sum().alias("s"))
+                ),
+                True,
+            ),
+            # one key, an aggregate that no table holds, a text of many values
+            (lambda q: q.group_by("a").agg(*AGGS), False),
+            (lambda q: q.group_by("a", "b").agg(col("v").median().alias("m")), False),
+            (lambda q: q.group_by("a", "t").agg(*AGGS), False),
+        ],
+        ids=["plain", "filter", "few_left", "computed", "one_key", "median", "text"],
+    )
+    def test_when(self, frame, path, tables, query, taken):
+        result = query(scan(path)).collect()
+        tm.assert_frame_equal(result, query(frame.lazy()).collect(), rtol=1e-12)
+        assert (tables[:1] == ["start"]) == taken
+
+    def test_text_of_few_values(self, frame, path, tables, monkeypatch):
+        monkeypatch.setattr(pipeline, "_FEW_GROUPS", 0.002)
+        query = scan(path).group_by("a", "t").agg(*AGGS)
+        expected = frame.lazy().group_by("a", "t").agg(*AGGS).collect()
+        tm.assert_frame_equal(query.collect(), expected, rtol=1e-12)
+        assert tables[:1] == ["start"]
+
+    @pytest.mark.parametrize("cut", [True, False])
+    def test_ties(self, frame, path, tables, cut):
+        # the groups keep their order, so that rows that tie are in it, and the
+        # query does not run again
+        def query(table):
+            out = table.group_by("a", "b").agg(col("v").count().alias("n"))
+            out = out.sort("n", descending=True)
+            return out.limit(50) if cut else out
+
+        result = query(scan(path)).collect()
+        tm.assert_frame_equal(result, query(frame.lazy()).collect())
+        assert tables.count("start") == 1
+
+
+class TestSampleRows:
+    def _scan(self, path, **kwargs):
+        schema = scan(path)._schema
+        return PhysicalParquetScan(path=str(path), schema=schema, **kwargs)
+
+    def test_first_rows_of_row_groups(self, frame, path):
+        node = self._scan(path)
+        groups = node.matching_groups()
+        assert [(group, rows) for _, group, rows in groups] == [
+            (group, 2_500) for group in range(16)
+        ]
+        arrays, n_read = node.sample_rows(groups[::5], 100)
+        at = np.concatenate([np.arange(100) + 2_500 * g for g in (0, 5, 10, 15)])
+        tm.assert_numpy_array_equal(arrays["i"], frame["i"].to_numpy()[at])
+        assert n_read == 400
+
+    def test_predicate(self, frame, path):
+        node = self._scan(path, columns=("a", "v"), predicate=col("i") > 50)
+        arrays, n_read = node.sample_rows(node.matching_groups()[:1], 2_500)
+        first = frame[:2_500]
+        assert list(arrays) == ["a", "v"]
+        expected = first.loc[first["i"] > 50, "v"].to_numpy()
+        tm.assert_numpy_array_equal(arrays["v"], expected)
+        assert n_read == 2_500
+        # (no row group has such rows, by their statistics)
+        nothing = dataclasses.replace(node, predicate=col("i") > 100)
+        assert nothing.matching_groups() == []
+        assert nothing.sample_rows(node.matching_groups(), 100) is None
+
+    def test_no_rows(self, frame, tmp_path):
+        frame[:0].to_parquet(tmp_path / "e.parquet")
+        node = self._scan(tmp_path / "e.parquet")
+        assert node.matching_groups() == []
+        assert node.sample_rows([], 100) is None
