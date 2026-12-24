@@ -1,5 +1,7 @@
 """
-A sort larger than its budget: sorted runs on disk, merged as a stream.
+A sort larger than its budget: by ranges of its first key where that is
+possible (physical/sort_ranges.py), else sorted runs on disk, merged as a
+stream.
 
 The batches are held until they pass a share of the budget, sorted
 (stably, in the sort's directions) and written to an Arrow IPC file as
@@ -47,6 +49,10 @@ from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     in_one_piece,
 )
+from pandas.lazy.physical.sort_ranges import (
+    first_cuts,
+    sorted_ranges,
+)
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -58,6 +64,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.physical.sort_ranges import Lead
     from pandas.lazy.types import Schema
 
 # a run is sorted once the batches held pass this share of the budget
@@ -181,10 +188,15 @@ def sorted_stream(
     budget: MemoryBudget,
     schema: Schema | None,
     keys: list[str],
+    lead: Lead | None = None,
+    nbytes: int | None = None,
 ) -> Iterator[ArrayDict]:
     """``batches`` sorted by ``order`` (the stable sort permutation of a
     batch, by its columns ``keys``), in batches, holding about ``RUN_SHARE``
-    of ``budget`` plus a run being sorted."""
+    of ``budget`` plus a run being sorted. With its first key, ``lead``, they
+    are sorted by ranges of that where it has some (physical/sort_ranges.py).
+    ``nbytes``: the size of them all, if known."""
+    batches = iter(batches)
     cap = budget.share(RUN_SHARE)
     block_bytes = _step_bytes(budget) // _BLOCKS_HELD
     held: list[ArrayDict] = []
@@ -197,6 +209,28 @@ def sorted_stream(
             held.append(part)
             size += arrays_nbytes(part)
             if size > cap:
+                cuts = lead and first_cuts(held, lead, budget, nbytes)
+                if lead is not None and cuts is not None:
+                    first, held = held, []
+                    yield from sorted_ranges(
+                        itertools.chain(_handed_on(first), batches),
+                        cuts,
+                        lead,
+                        order,
+                        budget,
+                        schema,
+                        lambda rows, nbytes: sorted_stream(
+                            rows,
+                            order,
+                            budget,
+                            schema,
+                            keys,
+                            None if nbytes is None else lead,
+                            nbytes,
+                        ),
+                    )
+                    return
+                lead = None
                 arrays = concat_batches(held, schema)
                 held = []
                 size = 0
@@ -225,6 +259,12 @@ def sorted_stream(
     finally:
         for run in runs:
             run.close()
+
+
+def _handed_on(held: list[ArrayDict]) -> Iterator[ArrayDict]:
+    """The batches of ``held``, which lets go of each."""
+    while held:
+        yield held.pop(0)
 
 
 def _step_bytes(budget: MemoryBudget) -> int:

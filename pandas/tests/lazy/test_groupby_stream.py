@@ -13,6 +13,7 @@ from pandas._libs.lazy_rows import (
     add_at_keys,
     halved,
     number_keys,
+    read_pieces,
 )
 
 import pandas as pd
@@ -108,14 +109,15 @@ def test_raw_file(tmp_path):
     assert file.write([memoryview(a), memoryview(b"")]) == 0
     at = file.write([b, a[::-1].copy()])
     assert at == a.nbytes
-    got = np.empty(5)
-    file.read_into(got, at + 2 * 8)
-    tm.assert_numpy_array_equal(got, b[2:])
-    whole = np.empty(1_000, dtype=np.int64)
-    file.read_into(whole, at + b.nbytes)
+    got = file.read([at + 2 * 8, at], [5 * 8, 8]).view(np.float64)
+    tm.assert_numpy_array_equal(got, np.append(b[2:], b[0]))
+    whole = file.read([at + b.nbytes], [a.nbytes]).view(a.dtype)
     tm.assert_numpy_array_equal(whole, a[::-1])
-    with pytest.raises(EOFError, match="ends before"):
-        file.read_into(got, at + b.nbytes + a.nbytes - 8)
+    assert len(file.read([], [])) == len(file.read([3], [0])) == 0
+    with pytest.raises(EOFError, match="too early"):
+        file.read([at, at + b.nbytes + a.nbytes - 8], [8, 16])
+    with pytest.raises(ValueError, match="size"):
+        read_pieces(0, np.array([0]), np.array([4]), np.empty(3, np.uint8))
     file.remove()
     assert not list(tmp_path.iterdir())
 
@@ -466,3 +468,20 @@ class TestDenseGroups:
         if dtype in ("int64", "int32") and budget == "3MB":
             assert len(added) > 3
             assert ("end" in added) == (keys == "far off at the end")
+
+
+def test_split_before_there_is_a_place_for_each_key(tmp_path):
+    # The first batches' keys lie too far apart for a place each. Until enough
+    # rows came, the rows were split by key and the partial tables given up.
+    rng = np.random.default_rng(1)
+    values = rng.integers(0, 60_000, 60_000) * 7
+    frame = pd.DataFrame({"k": values, "v": np.arange(60_000)})
+    path = tmp_path / "f.parquet"
+    frame.to_parquet(path, index=False, row_group_size=2_000)
+    query = scan(path).group_by("k").agg(col("v").count().alias("n"))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(groupby_stream, "_MIN_STREAM_ROWS", 1_000)
+        mp.setattr(groupby_dense, "_PLACES_PER_ROW", 1)
+        result = query.collect(memory_budget=400_000)
+    expected = frame.groupby("k", sort=False, as_index=False).agg(n=("v", "count"))
+    tm.assert_frame_equal(result, expected)

@@ -17,6 +17,8 @@ from typing import (
 
 import numpy as np
 
+from pandas._libs.lazy_rows import read_pieces
+
 if TYPE_CHECKING:
     from collections.abc import (
         Buffer,
@@ -55,20 +57,23 @@ class RawFile:
                 view = view[done:]
         return start
 
-    def read_into(self, out: np.ndarray, at: int) -> None:
-        """Fill the contiguous array ``out`` with the bytes from ``at`` on."""
-        view = memoryview(as_bytes(out))
-        while view:
-            if _AT_PLACES and hasattr(os, "preadv"):
-                done = os.preadv(self._file.fileno(), [view], at)
-            else:
+    def read(self, places: Sequence[int], sizes: Sequence[int]) -> np.ndarray:
+        """The bytes of the pieces that start at ``places`` and have ``sizes``
+        bytes, one piece after the other."""
+        starts = np.array(places, dtype=np.int64)
+        lengths = np.array(sizes, dtype=np.int64)
+        out = np.empty(int(lengths.sum()), dtype=np.uint8)
+        if _AT_PLACES:
+            done = read_pieces(self._file.fileno(), starts, lengths, out)
+        else:
+            done = 0
+            for at, size in zip(places, sizes, strict=True):
                 with self._lock:
                     self._file.seek(at)
-                    done = self._file.readinto(view)
-            if not done:
-                raise EOFError(f"{self.path} ends before {at + len(view)}")
-            at += done
-            view = view[done:]
+                    done += self._file.readinto(out[done : done + size])
+        if done < len(out):
+            raise EOFError(f"{self.path} cannot be read, or ends too early")
+        return out
 
     def remove(self) -> None:
         self._file.close()

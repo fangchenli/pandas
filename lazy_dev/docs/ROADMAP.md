@@ -1057,7 +1057,8 @@ Newest first. Detail in the git log and the docs above.
 - **Thread-parallel radix argsort** — `_radix_sort_parallel` over the nogil
   phase kernels in `pandas/_libs/lazy_radix.pyx`; ~130 ms @10M float64,
   **1.6x faster than Polars**. 11-bit digits keep each chunk's histogram
-  cache-resident; serial 16-bit kernel below `RADIX_PARALLEL_MIN_ROWS` (1M).
+  cache-resident; serial kernel below `RADIX_PARALLEL_MIN_ROWS` (1M) and NumPy
+  below `RADIX_MIN_ROWS` (4,000).
 - **Cython LSD radix argsort** — replaced the k-way merge for large numeric
   single-key sorts; keys built vectorized in NumPy (sign/float transforms,
   -0.0 normalized), stable, matched Polars serially (~215 ms).

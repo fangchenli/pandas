@@ -16,6 +16,7 @@ and sorts only the rows it keeps, where their order is seen.
 from __future__ import annotations
 
 import functools
+import operator
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -170,7 +171,8 @@ def _by_parts(
         by = (*sorted_by, (INPUT_ROW, False))
         names = [name for name, _ in by]
         order = functools.partial(_sort_order, by)
-        for piece in sorted_stream(results, order, budget, None, names):
+        lead = (operator.itemgetter(names[0]), by[0][1])
+        for piece in sorted_stream(results, order, budget, None, names, lead):
             yield without_input_rows(piece)
         return
     if ordered:

@@ -34,17 +34,24 @@ def small_blocks(monkeypatch):
     monkeypatch.setattr(pipeline, "_CODES_SHARE", 0.1)
 
 
-@pytest.fixture
-def merges(monkeypatch):
-    """The number of runs of each merge."""
+@pytest.fixture(params=["ranges", "runs"])
+def merges(monkeypatch, request):
+    """The number of runs of each merge, or of ranges of each sort by those."""
     seen = []
-    merge = sort_stream._merge
+    merge, by_ranges = sort_stream._merge, sort_stream.sorted_ranges
 
     def counted(runs, *args):
         seen.append(len(runs))
         return merge(runs, *args)
 
+    def counted_ranges(batches, cuts, *args):
+        seen.append(cuts.n_ranges)
+        return by_ranges(batches, cuts, *args)
+
     monkeypatch.setattr(sort_stream, "_merge", counted)
+    monkeypatch.setattr(sort_stream, "sorted_ranges", counted_ranges)
+    if request.param == "runs":
+        monkeypatch.setattr(sort_stream, "first_cuts", lambda *args: None)
     return seen
 
 

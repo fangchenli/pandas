@@ -448,6 +448,10 @@ class _Streamed:
     ) -> bool:
         """Add a batch to the places of its keys, and what is held before it.
         False when it has to go the usual way."""
+        if self.parts is not None:
+            # (the rows were split while there was no place for all keys yet)
+            self.may_be_dense = False
+            return False
         plan = self.partial_plan or self.plan
         partial, first_row = plan.partial, plan.first_row
         assert partial is not None and plan.merge is not None
@@ -467,7 +471,7 @@ class _Streamed:
                 for piece in self.pending
             ]
             dense = DenseGroups(plan.group_cols[0], partial, self.like)
-            if self.parts is not None or not (
+            if not (
                 dense.takes(partial, arrays)
                 and all(dense.takes(specs, rows) for rows in held)
             ):

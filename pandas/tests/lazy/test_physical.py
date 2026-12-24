@@ -667,26 +667,6 @@ class TestParallelExecutionPaths:
     small test data.
     """
 
-    def test_parallel_argsort_is_stable_exact_permutation(self):
-        # Lazy sorts are stable by contract: the parallel path must return
-        # the EXACT same permutation as np.argsort(kind="stable"), so that
-        # tied rows keep their original relative order. Comparing only the
-        # sorted key values would miss tie-order divergence.
-        from pandas.lazy.backends.numpy.core import _parallel_argsort
-
-        rng = np.random.default_rng(42)
-        for arr in (
-            rng.standard_normal(10_001),
-            np.arange(5_000, dtype=np.float64),
-            np.arange(5_000, dtype=np.float64)[::-1].copy(),
-            rng.integers(0, 100, 10_000),  # heavy ties across chunks
-            rng.integers(0, 3, 10_000),  # extreme ties
-            np.zeros(10_000),  # all ties
-        ):
-            result = _parallel_argsort(arr)
-            expected = np.argsort(arr, kind="stable")
-            tm.assert_numpy_array_equal(result, expected)
-
     def test_radix_argsort_matches_numpy_stable_across_dtypes(self):
         # The Cython LSD radix kernel (pandas._libs.lazy_radix) must return
         # the EXACT np.argsort(kind="stable") permutation for every numeric
@@ -706,6 +686,11 @@ class TestParallelExecutionPaths:
             ),
             np.array([], dtype=np.float64),
             np.array([3.0]),
+            # keys of any width, whose rows fit in the same word or not
+            *(rng.integers(2**b, 2 ** (b + 1), 5_000) for b in range(1, 62, 6)),
+            np.array([0, 2**64 - 1, 1, 2**63], dtype=np.uint64),
+            np.array([2**63 - 1, -(2**63), 0, -(2**63)]),
+            np.full(5, 2**40),
         ]
         for arr in arrays:
             result = _radix_argsort(arr)
@@ -713,7 +698,7 @@ class TestParallelExecutionPaths:
             tm.assert_numpy_array_equal(result, expected)
 
     def test_radix_argsort_returns_none_for_unsupported_dtype(self):
-        # Non-numeric kinds fall back to the k-way merge / np.argsort.
+        # Non-numeric kinds fall back to np.argsort.
         from pandas.lazy.backends.numpy.core import _radix_argsort
 
         assert _radix_argsort(np.array(["b", "a", "c"], dtype=object)) is None
@@ -732,6 +717,7 @@ class TestParallelExecutionPaths:
             rng.integers(-(10**15), 10**15, 50_000).astype(np.int64),
             rng.integers(0, 10**15, 50_000).astype(np.uint64),
             rng.integers(-3, 3, 50_000).astype(np.int64),  # heavy ties
+            *(rng.integers(2**b, 2 ** (b + 1), 5_000) for b in range(1, 62, 6)),
             rng.choice([0.0, -0.0, np.inf, -np.inf, 1.0, -1.0], 50_000).astype(
                 np.float64
             ),
@@ -749,7 +735,7 @@ class TestParallelExecutionPaths:
 
         keys = np.array([5, 1, 9, 1, 7, 3, 3, 8], dtype=np.uint64)
         snapshot = keys.copy()
-        out = _radix_sort_parallel(keys, n_threads=4)
+        out = _radix_sort_parallel(keys, n_threads=4, bits=4)
         tm.assert_numpy_array_equal(keys, snapshot)
         # stable sort of the keys themselves
         tm.assert_numpy_array_equal(out, np.argsort(keys, kind="stable"))
@@ -874,7 +860,7 @@ class TestParallelExecutionPaths:
     def test_sort_kernel_uses_parallel_path(self, monkeypatch):
         import pandas.lazy.backends.numpy.core as np_core
 
-        monkeypatch.setattr(np_core, "PARALLEL_SORT_MIN_ROWS", 10)
+        monkeypatch.setattr(np_core, "RADIX_MIN_ROWS", 10)
         rng = np.random.default_rng(0)
         df = pd.DataFrame({"k": rng.standard_normal(5_000), "v": np.arange(5_000)})
 
@@ -890,7 +876,7 @@ class TestParallelExecutionPaths:
         import pandas.lazy.backends.numpy.core as np_core
         import pandas.lazy.physical.join as phys_join
 
-        monkeypatch.setattr(np_core, "PARALLEL_SORT_MIN_ROWS", 10)
+        monkeypatch.setattr(np_core, "RADIX_MIN_ROWS", 10)
         monkeypatch.setattr(phys_join, "PARALLEL_TAKE_MIN_ROWS", 10)
         rng = np.random.default_rng(3)
         df = pd.DataFrame(

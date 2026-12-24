@@ -23,7 +23,10 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas._libs.lazy_rows import text_ranges
+from pandas._libs.lazy_rows import (
+    ranges_of,
+    text_ranges,
+)
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.text_keys import is_text_type
 from pandas.lazy.backends.budget import arrays_nbytes
@@ -52,6 +55,7 @@ from pandas.lazy.physical.partitions import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterable,
         Iterator,
     )
@@ -109,12 +113,13 @@ def range_batches(
     limit = budget.share(_WORK_SHARE)
     each = max(limit / (_WORK_FACTOR * _AT_ONCE), _MIN_RANGE)
     bounds = key_bounds(samples, min(int(total / each) + 1, _MAX_RANGES))
-    parts: list[_SideParts] = []
+    parts: list[RangeParts] = []
     try:
         for side, key in zip(sides, keys, strict=True):
-            parts.append(_SideParts(key, bounds, budget, parts))
+            ranges = functools.partial(_ranges_by, key, bounds)
+            parts.append(RangeParts(ranges, len(bounds) + 1, budget, parts))
             for batch in side.execute_batches(context):
-                parts[-1].add(batch)
+                parts[-1].add(without_index(batch))
             parts[-1].placing.finish()
         del sides, side
         left, right = parts
@@ -134,11 +139,15 @@ def range_batches(
             part.remove()
 
 
+def _ranges_by(key: str, bounds: ArrayLike, batch: ArrayDict) -> np.ndarray:
+    return key_ranges(batch[key], bounds)
+
+
 def _joined(
     join: PhysicalHashJoin,
     context: ExecutionContext,
-    left: _SideParts,
-    right: _SideParts,
+    left: RangeParts,
+    right: RangeParts,
     i: int,
 ) -> ArrayDict:
     """The join of the rows of range ``i``."""
@@ -151,35 +160,35 @@ def _joined(
     return dict(join.widened(joined).items())
 
 
-class _SideParts:
-    """The rows of a table in parts by ranges of ``key``; with those of the
-    ``others`` they are held in memory while they fit."""
+class RangeParts:
+    """The rows of a table in ``n_parts`` parts by the ranges that ``ranges``
+    gives them; with those of the ``others`` (that list may get this one too)
+    they are held in memory while they fit."""
 
     def __init__(
         self,
-        key: str,
-        bounds: ArrayLike,
+        ranges: Callable[[ArrayDict], np.ndarray],
+        n_parts: int,
         budget: MemoryBudget,
-        others: list[_SideParts],
+        others: list[RangeParts] | None = None,
     ) -> None:
-        self.key = key
-        self.bounds = bounds
+        self.ranges = ranges
         self.budget = budget
-        self.others = others
+        self.others = [self] if others is None else others
         self.held = 0
-        self.parts = Partitions([], 0, f"o{id(self):x}", n_parts=len(bounds) + 1)
+        self.parts = Partitions([], 0, f"o{id(self):x}", n_parts=n_parts)
         self.placing = InTurn(self._append, budget.share(_PLACING_SHARE))
 
     def add(self, batch: ArrayDict) -> None:
         if not n_rows(batch):
             return
-        batch = dict(without_index(materialized(batch)).items())
+        batch = dict(materialized(batch).items())
         size = 2 * arrays_nbytes(batch)
         self.placing.submit(size, functools.partial(self._placed, batch))
 
     def _placed(self, batch: ArrayDict) -> Placed:
         batch = in_one_piece(batch)
-        return self.parts.placed_at(batch, key_ranges(batch[self.key], self.bounds))
+        return self.parts.placed_at(batch, self.ranges(batch))
 
     def _append(self, placed: Placed) -> None:
         budget = self.budget
@@ -270,11 +279,8 @@ def key_ranges(keys: ArrayLike, bounds: ArrayLike) -> np.ndarray:
     out = np.empty(len(keys), dtype=np.intp)
     if isinstance(bounds, np.ndarray):
         values = as_i8(int_values(keys, np.iinfo(np.int64).max))
-
-        def search(lo: int, hi: int) -> None:
-            out[lo:hi] = np.searchsorted(bounds, values[lo:hi], side="right")
-
-        by_slices(len(out), search)
+        cuts = as_i8(bounds)
+        by_slices(len(out), lambda lo, hi: ranges_of(values, cuts, out, lo, hi))
         return out
     texts = one_chunk(keys).cast(pa.large_string())
     cut_at, cuts = _text(bounds)

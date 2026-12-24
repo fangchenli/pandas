@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import operator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -506,7 +507,8 @@ class _SortedGroups:
                     multikey_sort_indices([arrays[k] for k in keys], descending)
                 )
 
-            results = sorted_stream(results, order, budget, None, keys)
+            lead = (operator.itemgetter(keys[0]), descending[0])
+            results = sorted_stream(results, order, budget, None, keys, lead)
         found = False
         for piece in results:
             if n_rows(piece):

@@ -832,84 +832,15 @@ def numpy_str_strip(arr: np.ndarray) -> np.ndarray:
 # =============================================================================
 
 
-# Minimum rows before chunked parallel argsort pays for its merge overhead.
-# Measured crossover vs serial stable argsort: floats win from ~200K rows,
-# ints break even around 500K and win above.
 import threading
 from typing import TYPE_CHECKING
 
-from pandas.lazy.cost import PARALLEL_SORT_MIN_ROWS
+from pandas.lazy.cost import RADIX_MIN_ROWS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pandas.lazy.backends.types import ArrayLike
-
-
-def _parallel_argsort(arr: np.ndarray) -> np.ndarray:
-    """
-    Multi-threaded *stable* argsort: sorted runs + k-way segment merge.
-
-    Phase 1: contiguous chunks stable-argsort concurrently (np.argsort
-    releases the GIL). Phase 2: pivot values sampled from the first run
-    split every run with ``searchsorted(..., side="right")`` — all ties
-    with a pivot land left of the boundary — partitioning the output
-    into disjoint value segments; each segment gathers its run slices
-    *in run order* and stable-argsorts locally, in parallel.
-
-    Stability: runs are contiguous original-index ranges in order, so
-    global stable tie order == (run, within-run position) == position
-    in the run-ordered gather; the local stable argsort breaks value
-    ties by exactly that position. Equivalent permutation to
-    ``np.argsort(arr, kind="stable")``.
-
-    This replaces a cascading pairwise merge (log2(k) full passes over
-    all rows). DuckDB's 2025 sort redesign measured the k-way shape at
-    ~6.5x vs ~3.5x for cascading two-way at 8 threads; here the segment
-    merge is one parallel compare-heavy pass plus one concatenation.
-    """
-
-    n_chunks = thread_count()
-    bounds = np.linspace(0, len(arr), n_chunks + 1, dtype=np.int64)
-
-    def sort_chunk(i: int) -> np.ndarray:
-        lo, hi = bounds[i], bounds[i + 1]
-        return np.argsort(arr[lo:hi], kind="stable") + lo
-
-    with LazyPool(n_chunks) as ex:
-        runs = list(ex.map(sort_chunk, range(n_chunks)))
-
-    # Pivots: evenly spaced sample from the first run's sorted values.
-    # Approximate splitters are fine — segments need not be equal-sized,
-    # only value-disjoint; heavy duplicate keys skew one segment, which
-    # costs balance, not correctness.
-    n_segments = n_chunks
-    first_keys = arr[runs[0]]
-    pivot_pos = np.linspace(0, len(first_keys) - 1, n_segments + 1, dtype=np.int64)[
-        1:-1
-    ]
-    pivots = first_keys[pivot_pos]
-
-    # Per-run split positions for each pivot (side="right": pivot-equal
-    # values stay left of the boundary in every run).
-    splits = np.empty((len(runs), n_segments + 1), dtype=np.int64)
-    splits[:, 0] = 0
-    for r, run in enumerate(runs):
-        splits[r, 1:-1] = np.searchsorted(arr[run], pivots, side="right")
-        splits[r, -1] = len(run)
-
-    def merge_segment(j: int) -> np.ndarray:
-        parts = [run[splits[r, j] : splits[r, j + 1]] for r, run in enumerate(runs)]
-        candidates = np.concatenate(parts)
-        if len(candidates) == 0:
-            return candidates
-        order = np.argsort(arr[candidates], kind="stable")
-        return candidates[order]
-
-    with LazyPool(n_segments) as ex:
-        segments = list(ex.map(merge_segment, range(n_segments)))
-
-    return np.concatenate(segments)
 
 
 _SIGN64 = np.uint64(0x8000000000000000)
@@ -919,13 +850,11 @@ _SIGN64 = np.uint64(0x8000000000000000)
 # robust threshold (the 500K margin is thin enough to invert under load).
 RADIX_PARALLEL_MIN_ROWS = 1_000_000
 _RADIX_BITS = 11
-_RADIX_BUCKETS = 1 << _RADIX_BITS
-_RADIX_MASK = _RADIX_BUCKETS - 1
-_RADIX_PASSES = (64 + _RADIX_BITS - 1) // _RADIX_BITS
 
 
-def _radix_sort_parallel(keys: np.ndarray, n_threads: int) -> np.ndarray:
-    """Thread-parallel stable LSD radix argsort over ``uint64`` keys.
+def _radix_sort_parallel(keys: np.ndarray, n_threads: int, bits: int) -> np.ndarray:
+    """Thread-parallel stable LSD radix argsort over ``uint64`` keys, each
+    below ``2 ** bits``.
 
     pandas avoids OpenMP, so the parallelism is driven here: the input is
     split into ``n_threads`` contiguous chunks and each pass runs in three
@@ -935,68 +864,87 @@ def _radix_sort_parallel(keys: np.ndarray, n_threads: int) -> np.ndarray:
     each bucket. Chunks are ordered contiguous ranges, so the result is the
     same stable permutation the serial kernel produces.
 
+    Where a key and a row number fit in 64 bits together, the passes move one
+    word a row (``pack_chunk``) instead of the two of ``scatter_chunk``.
+
     The nogil phase kernels live in ``pandas._libs.lazy_radix``; the GIL is
     released for their hot loops, so the worker threads run concurrently.
     """
 
     from pandas._libs.lazy_radix import (
         histogram_chunk,
+        pack_chunk,
         scatter_chunk,
+        scatter_words,
     )
 
     n = len(keys)
     p = n_threads
     bounds = [(n * c) // p for c in range(p + 1)]
+    row_bits = (n - 1).bit_length()
+    packed = bits + row_bits <= 64
+    passes = -(-bits // _RADIX_BITS)
+    digit = -(-bits // passes)
+    mask = (1 << digit) - 1
     keys = keys.copy()  # consumed: each pass scatters keys into the buffer
-    idx = np.arange(n, dtype=np.int64)
     kb = np.empty(n, dtype=np.uint64)
-    ib = np.empty(n, dtype=np.int64)
+    if not packed:
+        idx = np.arange(n, dtype=np.int64)
+        ib = np.empty(n, dtype=np.int64)
 
     with LazyPool(p) as ex:
-        for chunk_pass in range(_RADIX_PASSES):
-            shift = chunk_pass * _RADIX_BITS
-            local_hist = np.zeros((p, _RADIX_BUCKETS), dtype=np.int64)
 
+        def each_chunk(
+            kernel: Callable[..., None],
+            columns: tuple[np.ndarray, ...],
+            shift: int,
+            tables: np.ndarray,
+            out: tuple[np.ndarray, ...] = (),
+        ) -> None:
+            def run(c: int) -> None:
+                lo, hi = bounds[c], bounds[c + 1]
+                kernel(*columns, lo, hi, shift, mask, tables[c], *out)
+
+            list(ex.map(run, range(p)))
+
+        if packed:
             list(
                 ex.map(
-                    lambda c, sh=shift: histogram_chunk(
-                        keys, bounds[c], bounds[c + 1], sh, _RADIX_MASK, local_hist[c]
-                    ),
+                    lambda c: pack_chunk(keys, bounds[c], bounds[c + 1], row_bits),
                     range(p),
                 )
             )
+        for chunk_pass in range(passes):
+            shift = chunk_pass * digit + (row_bits if packed else 0)
+            local_hist = np.zeros((p, mask + 1), dtype=np.int64)
+            each_chunk(histogram_chunk, (keys,), shift, local_hist)
 
             # Combine: offset[c, b] = (start of bucket b) + (count of b in
             # chunks before c). Bucket starts are the exclusive prefix sum of
             # per-bucket totals; the per-chunk part is the exclusive prefix
             # sum down the chunk axis.
-            bucket_base = np.zeros(_RADIX_BUCKETS, dtype=np.int64)
+            bucket_base = np.zeros(mask + 1, dtype=np.int64)
             np.cumsum(local_hist.sum(axis=0)[:-1], out=bucket_base[1:])
-            thread_prefix = np.zeros((p, _RADIX_BUCKETS), dtype=np.int64)
+            thread_prefix = np.zeros((p, mask + 1), dtype=np.int64)
             np.cumsum(local_hist[:-1], axis=0, out=thread_prefix[1:])
             offsets = np.ascontiguousarray(bucket_base[None, :] + thread_prefix)
 
-            list(
-                ex.map(
-                    lambda c, sh=shift: scatter_chunk(
-                        keys,
-                        idx,
-                        bounds[c],
-                        bounds[c + 1],
-                        sh,
-                        _RADIX_MASK,
-                        offsets[c],
-                        kb,
-                        ib,
-                    ),
-                    range(p),
-                )
-            )
-
+            if packed:
+                each_chunk(scatter_words, (keys,), shift, offsets, (kb,))
+            else:
+                each_chunk(scatter_chunk, (keys, idx), shift, offsets, (kb, ib))
+                idx, ib = ib, idx
             keys, kb = kb, keys
-            idx, ib = ib, idx
+        if not packed:
+            return idx
+        rows = keys.view(np.int64)
 
-    return idx
+        def unpack(c: int) -> None:
+            chunk = rows[bounds[c] : bounds[c + 1]]
+            chunk &= (1 << row_bits) - 1
+
+        list(ex.map(unpack, range(p)))
+    return rows
 
 
 def _radix_argsort(arr: np.ndarray) -> np.ndarray | None:
@@ -1013,7 +961,7 @@ def _radix_argsort(arr: np.ndarray) -> np.ndarray | None:
       caller (`numpy_sort_indices`) replaces it with +/-inf first.
 
     Returns ``None`` for dtypes the kernel does not cover, so the caller
-    falls back to the NumPy k-way merge.
+    falls back to NumPy.
     """
     kind = arr.dtype.kind
     if kind == "f":
@@ -1031,14 +979,23 @@ def _radix_argsort(arr: np.ndarray) -> np.ndarray | None:
     else:
         return None
 
+    if not len(keys):
+        return np.empty(0, dtype=np.int64)
+    # only the bits that the keys differ in are sorted by
+    low = keys.min()
+    bits = int(keys.max() - low).bit_length()
+    if not bits:
+        return np.arange(len(keys), dtype=np.int64)
+    keys = keys - low
+
     if len(keys) >= RADIX_PARALLEL_MIN_ROWS:
         n_threads = thread_count()
         if n_threads > 1:
-            return _radix_sort_parallel(keys, n_threads)
+            return _radix_sort_parallel(keys, n_threads, bits)
 
     from pandas._libs.lazy_radix import radix_argsort_u64
 
-    return radix_argsort_u64(keys)
+    return radix_argsort_u64(keys, bits)
 
 
 def _argsort(arr: np.ndarray) -> np.ndarray:
@@ -1048,18 +1005,14 @@ def _argsort(arr: np.ndarray) -> np.ndarray:
     order on which the eager evaluator, the NumPy engine, and the Arrow
     engine (whose sorts are stable) can all agree.
 
-    Large integer/unsigned/float arrays go through the Cython LSD radix
-    argsort (`_radix_argsort`): thread-parallel above
-    ``RADIX_PARALLEL_MIN_ROWS`` (~130 ms at 10M float64, beating Polars),
-    serial below. The parallel k-way merge is the fallback if the kernel
-    declines, and ``np.argsort`` handles small or
-    non-numeric arrays.
+    Integer/unsigned/float arrays go through the Cython LSD radix argsort
+    (`_radix_argsort`): thread-parallel above ``RADIX_PARALLEL_MIN_ROWS``,
+    serial below. ``np.argsort`` handles small or non-numeric arrays.
     """
-    if len(arr) >= PARALLEL_SORT_MIN_ROWS and arr.dtype.kind in ("i", "u", "f"):
+    if len(arr) >= RADIX_MIN_ROWS and arr.dtype.kind in "iuf":
         result = _radix_argsort(arr)
         if result is not None:
             return result
-        return _parallel_argsort(arr)
     return np.argsort(arr, kind="stable")
 
 
@@ -1120,7 +1073,9 @@ def _sort_missing_mask(arr: np.ndarray) -> np.ndarray | None:
 
 def _sortable_values(arr: np.ndarray) -> np.ndarray:
     """``arr`` (no missing values) in a form ``_argsort`` orders correctly:
-    object values become sorted factorize codes."""
+    object values become sorted factorize codes, times their ticks."""
+    if arr.dtype.kind in "mM":
+        return arr.view(np.int64)
     if arr.dtype.kind == "O":
         import pandas as pd
 

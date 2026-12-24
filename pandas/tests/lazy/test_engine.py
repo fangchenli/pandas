@@ -1180,7 +1180,7 @@ class TestCostModel:
         from pandas.lazy.engine import parallel
 
         assert parallel.MAX_WORKERS is cost.MAX_WORKERS
-        assert core.PARALLEL_SORT_MIN_ROWS is cost.PARALLEL_SORT_MIN_ROWS
+        assert core.RADIX_MIN_ROWS is cost.RADIX_MIN_ROWS
         assert keycache.MIN_ENCODE_ROWS is cost.MIN_ENCODE_ROWS
 
 

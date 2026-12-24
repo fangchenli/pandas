@@ -55,8 +55,11 @@ def get_morsel_size() -> int:
 # ---------------------------------------------------------------------------
 # Below these, thread spawn + merge overhead exceeds the kernel win
 # (calibrated on 4P+4E Apple Silicon, June 2026).
-PARALLEL_SORT_MIN_ROWS = 500_000
 PARALLEL_TAKE_MIN_ROWS = 500_000
+
+# From here on a radix argsort is faster than NumPy's stable one: 6-27 ns a row
+# at 4,000 rows, by the bits the keys take, against 50 (4 cores, December 2026).
+RADIX_MIN_ROWS = 4_000
 
 # Arrow's table-level multi-key sort beats lexsort only at scale.
 ARROW_MULTIKEY_SORT_MIN_ROWS = 1_000_000

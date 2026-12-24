@@ -62,7 +62,25 @@ cdef extern from *:
     #else
     #define lazy_rows_memory(size) malloc(size)
     #endif
+    #if defined(_WIN32)
+    /* (raw_file.py reads there with a lock) */
+    static int64_t lazy_rows_pread(int fd, void *out, int64_t size, int64_t at) {
+        return -1;
+    }
+    #else
+    #include <errno.h>
+    #include <unistd.h>
+    /* The bytes read; -1 for an error */
+    static int64_t lazy_rows_pread(int fd, void *out, int64_t size, int64_t at) {
+        ssize_t done;
+        do {
+            done = pread(fd, out, (size_t)size, (off_t)at);
+        } while (done < 0 && errno == EINTR);
+        return (int64_t)done;
+    }
+    #endif
     """
+    int64_t lazy_rows_pread(int fd, void* out, int64_t size, int64_t at) noexcept nogil
     void lazy_rows_fetch(const void* p) noexcept nogil
     void* lazy_rows_memory(size_t size) noexcept nogil
 
@@ -481,6 +499,78 @@ def range_parts(
             part = part if values[i] > low else 0
             out[i] = <cnp.intp_t>(part if part < last else last)
     return result
+
+
+def read_pieces(
+    int fd, const int64_t[::1] places, const int64_t[::1] sizes, uint8_t[::1] out
+):
+    """Fill ``out`` with the pieces of a file that start at ``places`` and have
+    ``sizes`` bytes, one after the other; the number of bytes read, fewer when
+    the file ends before or cannot be read. The GIL is let go of once for all: a
+    read of a few KB takes less time than to get it back from other threads."""
+    cdef:
+        Py_ssize_t i, n = places.shape[0]
+        int64_t at, left, done, filled = 0, total = 0
+    if sizes.shape[0] != n:
+        raise ValueError("as many sizes as places")
+    for i in range(n):
+        if sizes[i] < 0:
+            raise ValueError("a piece of a negative size")
+        total += sizes[i]
+    if total != out.shape[0]:
+        raise ValueError("the pieces do not have the size of the array")
+    if not total:
+        return 0
+    with nogil:
+        for i in range(n):
+            at, left = places[i], sizes[i]
+            while left:
+                done = lazy_rows_pread(fd, &out[filled], left, at)
+                if done <= 0:
+                    break
+                filled += done
+                at += done
+                left -= done
+            if left:
+                break
+    return filled
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def ranges_of(
+    const int64_t[::1] values,
+    const int64_t[::1] bounds,
+    cnp.intp_t[::1] out,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+):
+    """Put in ``out[lo:hi]`` how many of the rising ``bounds`` are not above
+    each of ``values[lo:hi]``: ``np.searchsorted(bounds, values, "right")``
+    without a branch that depends on the values."""
+    cdef:
+        Py_ssize_t i, at, step, n_bounds = bounds.shape[0], size = 1
+        int64_t value
+        int64_t[::1] padded
+        const int64_t* cut
+    if not (0 <= lo <= hi <= values.shape[0] and hi <= out.shape[0]):
+        raise ValueError("rows out of range")
+    # (as many bounds as a search by halves tests)
+    while size <= n_bounds:
+        size *= 2
+    cuts = np.full(size, np.iinfo(np.int64).max, dtype=np.int64)
+    cuts[:n_bounds] = bounds
+    padded = cuts
+    cut = &padded[0]
+    with nogil:
+        for i in range(lo, hi):
+            value = values[i]
+            at = 0
+            step = size >> 1
+            while step:
+                at += step & -<Py_ssize_t>(cut[at + step - 1] <= value)
+                step >>= 1
+            out[i] = at if at < n_bounds else n_bounds
 
 
 # Rows hashed at once, whose slots are then on their way from memory

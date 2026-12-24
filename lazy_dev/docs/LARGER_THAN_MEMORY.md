@@ -168,7 +168,8 @@ sort could see it. The row index is not written.
 
 **External sort** (`physical/sort_stream.py`). A sort read batch by batch
 (the last pipeline of a sink) holds batches to 15% of the budget, sorts
-them stably and writes them as an IPC file of blocks: a run. One run is the
+them stably and writes them as an IPC file of blocks: a run. (Most sorts now
+split the rows by ranges instead: "Sorts by ranges of the key".) One run is the
 result. More are merged (see "Sorts of wide tables" for how). Run files are
 removed as the sort ends.
 
@@ -739,6 +740,52 @@ A sort is split into runs only when its keys are row-wise and no key is a
 categorical (`pipeline._sorts_in_runs`). Before, each run had running sums and
 shifts of its own, and a sort by one gave a wrong order.
 
+### Sorts by ranges of the key
+
+Sorted runs write, read and sort every row twice over: once for its run, on one
+thread at a time, and again in the merge. Now the rows are put in parts by ranges
+of the first sort key as they are read, and each range is sorted once
+(`physical/sort_ranges.py`, December 24, 2026):
+
+- **Ranges.** The batches held first (15% of the budget) give a sample of the
+  key, whose quantiles make 256 ranges (`Cuts`). Numbers, times and booleans are
+  compared as integers in their order, text as text; a descending key turns the
+  order round, and missing values go to the last range. Rows with the same first
+  key are in one range and keep the order of the input, so the sort is stable
+  and the later keys only matter within a range.
+- **Parts.** `RangeParts`, which outer joins use too, splits several batches side
+  by side, holds the parts while they fit half of the budget and writes them to
+  one file after. Ranges next to each other are sorted together up to 32 MB,
+  several at a time, and handed on in order.
+- **What it does not fit.** A range too large to sort in memory is sorted by
+  itself, by ranges again or, when one key has nearly all of its rows, by runs.
+  Input about in the order of the key (most of the second half of the sample is
+  outside the middle of the first) goes to sorted runs, which hardly overlap
+  then. So do binary and decimal keys and columns that a part cannot hold.
+- **Reading parts** takes one call without the GIL for all pieces of a column
+  (`lazy_rows.read_pieces`): 207,000 reads of 7 KB took 57 microseconds each when
+  every one gave up and took back the GIL.
+- **Sorting numbers** (`lazy_radix`) looks only at the bits in which the keys
+  differ, and moves key and row number as one word where they fit in 64 bits.
+  From 4,000 rows on it is used in place of NumPy's stable sort: 340,000 whole
+  numbers up to 2 million take 17 ns a row in place of 100, and decimals 59 in
+  place of 113. This serves every sort of the engine.
+
+SF-10 `lineitem` to Parquet, 500 MB:
+
+| | before | now | Polars |
+| --- | --- | --- | --- |
+| five columns by `l_partkey` | 12.3 s / 1.0 GB | 7.9 s / 0.9 GB | 8.9 s / 5.0 GB |
+| five by `l_shipdate`, `l_orderkey` | 15.7 s / 1.0 GB | 8.4 s / 0.8 GB | 14.5 s / 6.2 GB |
+| five by price descending, `l_partkey` | 18.4 s / 1.0 GB | 9.0 s / 0.9 GB | 16.1 s / 5.5 GB |
+| four by `l_quantity` (50 values) | 11.3 s / 1.0 GB | 6.2 s / 0.8 GB | 5.3 s / 4.8 GB |
+| three by `l_comment` | 57.7 s / 1.0 GB | 19.2 s / 0.8 GB | 27.0 s / 4.7 GB |
+| all 16 by `l_partkey` | 40.3 s / 0.9 GB | 32.3 s / 0.8 GB | 35.6 s / 10.9 GB |
+| five by `l_orderkey` (in order already) | 10.5 s / 0.9 GB | 9.6 s / 0.8 GB | 6.4 s / 3.3 GB |
+| running sum by order over a sort | 13.5 s / 1.3 GB | 4.9 s / 1.0 GB | 16.4 s / 4.5 GB |
+
+What is left: input in order already is still written to disk and read back.
+
 ### Concats of files, and outer joins in order
 
 **Concats.** `PhysicalConcat.execute_batches` gives the batches of its inputs
@@ -894,10 +941,10 @@ SF-10 `lineitem`, 500 MB, sorted by two keys:
 | | before | now | Polars |
 | --- | --- | --- | --- |
 | first of each order, summed | 8.3 s / 4.9 GB | 4.2 s / 0.8 GB | 12.2 s / 4.3 GB |
-| first of each order, to a file | 7.6 s / 4.9 GB | 8.5 s / 1.1 GB | 18.8 s / 4.6 GB |
+| first of each order, to a file | 7.6 s / 4.9 GB | 4.5 s / 0.9 GB | 18.8 s / 4.6 GB |
 | first, last and sum of each supplier | 7.5 s / 5.4 GB | 6.6 s / 0.9 GB | 11.2 s / 4.9 GB |
 | distinct orders, the first row kept | 6.9 s / 4.9 GB | 5.3 s / 1.0 GB | 11.5 s / 4.4 GB |
-| running sum by order | 9.3 s / 4.9 GB | 12.7 s / 1.3 GB | 16.4 s / 4.5 GB |
+| running sum by order | 9.3 s / 4.9 GB | 4.9 s / 1.0 GB | 16.4 s / 4.5 GB |
 
 Possible speedup: with one numeric key and only firsts or only lasts, the row of
 the smallest key in each group can be found without ranking the part.
@@ -919,7 +966,7 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | inner join with `orders`, to a file | 9.0 s / 1.2 GB | 7.5 s / 1.9 GB |
 | left join with `orders`, to a file | 10.0 s / 1.2 GB | 9.0 s / 1.9 GB |
 | join with a group-by of the same table | 4.1 s / 0.6 GB | 3.9 s / 1.4 GB |
-| sort, to a file | 12.0 s / 1.0 GB | 8.4 s / 4.9 GB |
+| sort, to a file | 7.9 s / 0.9 GB | 8.9 s / 5.0 GB |
 | median, or distinct count, by group | 2.9 s / 0.7 GB | 3.8 s / 2.3 GB |
 
 Read whole: the input of a sort by a categorical or by a key that is not
@@ -1037,3 +1084,8 @@ cuts of a run and the file of the parts.
 `pandas/tests/lazy/test_groupby_over_sort.py` runs group-bys, distincts and other
 operators above a sort of a file at 100 KB against the frame in memory, and
 checks which plans lose the sort and which keep it.
+
+`pandas/tests/lazy/test_sort_ranges.py` checks the ranges of every kind of key
+against the order of the sort, and sorts files with many equal keys, one key and
+keys about in order against pandas. `test_sorted_files.py` runs each sort by
+ranges and by runs.

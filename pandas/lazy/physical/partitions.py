@@ -403,31 +403,35 @@ class Partitions:
         assert file is not None
         ends = np.cumsum([e.hi - e.lo for e in extents]).tolist()
         out: ArrayDict = {}
+        rows = [e.hi - e.lo for e in extents]
         for name in extents[0].columns:
-            types = {e.columns[name][0] for e in extents}
-            whole = np.empty(ends[-1], self._wide.get(name) or np.result_type(*types))
-            # (read in place when that is the type of all)
-            held = whole if types == {whole.dtype} else None
-            if held is None and len(types) == 1:
-                held = np.empty(ends[-1], next(iter(types)))
-            for e, end in zip(extents, ends, strict=True):
-                dtype, at = e.columns[name]
-                lo = end - (e.hi - e.lo)
-                piece = np.empty(end - lo, dtype) if held is None else held[lo:end]
-                file.read_into(piece, at + e.lo * dtype.itemsize)
-                if held is None:
-                    whole[lo:end] = piece
-            if held is not None and held is not whole:
-                whole[:] = held
+            kinds = [e.columns[name][0] for e in extents]
+            places = [
+                e.columns[name][1] + e.lo * kind.itemsize
+                for e, kind in zip(extents, kinds, strict=True)
+            ]
+            sizes = [n * kind.itemsize for n, kind in zip(rows, kinds, strict=True)]
+            held = file.read(places, sizes)
+            types = set(kinds)
+            wanted = self._wide.get(name) or np.result_type(*types)
+            if len(types) == 1:
+                out[name] = held.view(kinds[0]).astype(wanted, copy=False)
+                continue
+            whole = np.empty(ends[-1], wanted)
+            start = 0
+            for n, end, kind, size in zip(rows, ends, kinds, sizes, strict=True):
+                whole[end - n : end] = np.frombuffer(held, kind, n, start)
+                start += size
             out[name] = whole
         if extents[0].schema is not None:
-            batches = []
-            for e in extents:
-                message = np.empty(e.nbytes, np.uint8)
-                file.read_into(message, e.at)
-                batches.append(
-                    pa.ipc.read_record_batch(pa.py_buffer(message), e.schema)
+            sizes = [e.nbytes for e in extents]
+            messages = pa.py_buffer(file.read([e.at for e in extents], sizes))
+            batches = [
+                pa.ipc.read_record_batch(
+                    messages.slice(end - e.nbytes, e.nbytes), e.schema
                 )
+                for e, end in zip(extents, np.cumsum(sizes).tolist(), strict=True)
+            ]
             for j, name in enumerate(extents[0].schema.names):
                 out[name] = concat_parts([b.column(j) for b in batches], "stream")
         return {name: out[name] for name in self._names}
@@ -442,9 +446,15 @@ class Partitions:
                 yield self._read(extents)
 
     def read(self, i: int) -> ArrayDict:
+        return self.read_parts(i, i + 1)
+
+    def read_parts(self, lo: int, hi: int) -> ArrayDict:
+        """The rows of the parts ``lo:hi``, one part after the other."""
         if self.folder is None:
-            return self._joined(self._held[i]) if self._held[i] else {}
-        return self._read(self._extents[i]) if self._extents[i] else {}
+            pieces = [piece for held in self._held[lo:hi] for piece in held]
+            return self._joined(pieces) if pieces else {}
+        extents = [extent for of in self._extents[lo:hi] for extent in of]
+        return self._read(extents) if extents else {}
 
     def reduce(
         self, i: int, work: Callable[[ArrayDict], ArrayDict], in_place: bool = True

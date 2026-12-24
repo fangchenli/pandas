@@ -159,7 +159,8 @@ def _low_gates(mp):
     mp.setattr(gb_gates, "BALANCED_BUCKETS_MIN_ROWS", 0)
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)
     mp.setattr(pjoin, "PARALLEL_TAKE_MIN_ROWS", 0)
-    mp.setattr(ncore, "PARALLEL_SORT_MIN_ROWS", 0)
+    mp.setattr(ncore, "RADIX_MIN_ROWS", 0)
+    mp.setattr("pandas.lazy.physical.sort_limit.RADIX_MIN_ROWS", 0)
     mp.setattr(ncore, "RADIX_PARALLEL_MIN_ROWS", 0)
     mp.setattr(acore, "_CHAIN_MIN_ROWS", 0)
     from pandas.lazy.engine.morsel import jointree
@@ -295,7 +296,7 @@ CONFIGS = {
 # Size gates the lowered configurations leave alone, on purpose.
 _GATES_NOT_LOWERED = {
     # the definitions; lowered in the modules that import them
-    ("pandas.lazy.cost", "PARALLEL_SORT_MIN_ROWS"),
+    ("pandas.lazy.cost", "RADIX_MIN_ROWS"),
     ("pandas.lazy.cost", "PARALLEL_TAKE_MIN_ROWS"),
     ("pandas.lazy.cost", "ARROW_MULTIKEY_SORT_MIN_ROWS"),
     # the numexpr evaluator has tests of its own (it is an optional install)

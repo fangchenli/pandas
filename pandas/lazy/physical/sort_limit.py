@@ -27,7 +27,10 @@ from pandas.lazy.backends.convert import (
     in_one_piece,
     selection_to_numpy,
 )
-from pandas.lazy.backends.numpy.core import radix_lexsort
+from pandas.lazy.backends.numpy.core import (
+    numpy_sort_indices,
+    radix_lexsort,
+)
 from pandas.lazy.backends.numpy.distinct import (
     equality_values,
     first_rows,
@@ -38,7 +41,10 @@ from pandas.lazy.backends.types import (
     ArrayDict,
     is_index_col,
 )
-from pandas.lazy.cost import ARROW_MULTIKEY_SORT_MIN_ROWS
+from pandas.lazy.cost import (
+    ARROW_MULTIKEY_SORT_MIN_ROWS,
+    RADIX_MIN_ROWS,
+)
 from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.ir import (
     Alias,
@@ -288,12 +294,15 @@ def multikey_sort_indices(
         _sort_key_codes(arr, desc)
         for arr, desc in zip(sort_key_arrays, descending, strict=True)
     ]
+    # order codes already encode direction and null placement
+    upwards = (False,) * len(codes)
     if n_rows >= ARROW_MULTIKEY_SORT_MIN_ROWS:
-        # order codes already encode direction and null placement
-        return radix_lexsort(codes, (False,) * len(codes))
+        return radix_lexsort(codes, upwards)
     composite = _composite_key(codes)
     if composite is not None:
-        return np.argsort(composite, kind="stable")
+        return numpy_sort_indices(composite)
+    if n_rows >= RADIX_MIN_ROWS and all(code.dtype.kind in "iuf" for code in codes):
+        return radix_lexsort(codes, upwards)
     return np.lexsort(codes[::-1])
 
 
@@ -565,41 +574,49 @@ class PhysicalSort(PhysicalPlan):
             yield self.execute(context)
             return
         from pandas.lazy.physical.sort_stream import sorted_stream
+        from pandas.lazy.physical.text_codes import TextCodes
 
         batches = self.input.execute_batches(context)
         schema = self.input.output_schema
         read: set[str] = set().union(*map(get_referenced_columns, self.by))
         # (a constant key reads none, but takes its length from one)
         keys = sorted(read) or schema.names[:1]
+        lead = (lambda arrays: self._keys(arrays, 1)[0], self.descending[0])
         coded = dict(self.input.coded or {})
         for name, dtype in schema.fields.items():
             if dtype.arrow_type is not None and pa.types.is_dictionary(
                 dtype.arrow_type
             ):
                 coded[name] = dtype.arrow_type
-        if not coded:
-            yield from sorted_stream(batches, self._order, budget, schema, keys)
-            return
-        from pandas.lazy.physical.text_codes import TextCodes
-
-        codes = TextCodes(coded)
-        for part in sorted_stream(
-            map(codes.encode, batches), self._order, budget, schema, keys
-        ):
-            yield codes.decode(part, self.codes_out)
+        codes = TextCodes(coded) if coded else None
+        parts = sorted_stream(
+            batches if codes is None else map(codes.encode, batches),
+            self._order,
+            budget,
+            schema,
+            keys,
+            lead,
+        )
+        for part in parts:
+            yield part if codes is None else codes.decode(part, self.codes_out)
 
     def _order(self, arrays: ArrayDict) -> np.ndarray:
         """The stable permutation that sorts ``arrays``."""
+        keys = self._keys(arrays, len(self.by))
+        return np.asarray(multikey_sort_indices(keys, self.descending))
+
+    def _keys(self, arrays: ArrayDict, n: int) -> list[ArrayLike]:
+        """The first ``n`` keys of the rows of ``arrays``."""
         evaluator = ArrayEvaluator(arrays, schema=self.input.output_schema)
         keys = []
-        for expr in self.by:
+        for expr in self.by[:n]:
             ir = expr._ir
             if isinstance(ir, Alias):
                 ir = ir.arg
             keys.append(
                 arrays[ir.name] if isinstance(ir, FieldRef) else evaluator.evaluate(ir)
             )
-        return np.asarray(multikey_sort_indices(keys, self.descending))
+        return keys
 
     def _execute(self, context: ExecutionContext) -> ArrayDict:
         # Check if we should use external sort (spill-enabled out-of-core sorting)
