@@ -425,7 +425,7 @@ def array_strptime(
         val = values[i]
         try:
             if isinstance(val, str):
-                if len(val) == 0 or val in nat_strings:
+                if len(val) == 0 or (len(val) <= 4 and val in nat_strings):
                     iresult[i] = NPY_NAT
                     continue
                 elif type(val) is not str:

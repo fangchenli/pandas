@@ -3,6 +3,10 @@ import numbers
 from sys import maxsize
 
 cimport cython
+from cpython.object cimport (
+    PyObject_TypeCheck,
+    PyTypeObject,
+)
 from cpython.datetime cimport (
     date,
     time,
@@ -175,7 +179,10 @@ cdef bint is_decimal_na(object val):
     """
     Is this a decimal.Decimal object Decimal("NAN").
     """
-    return isinstance(val, cDecimal) and val != val
+    # Not isinstance(val, cDecimal): Cython takes a reference to the class for
+    # the call, and threads that share its count wait on each other at every
+    # value on the free-threaded build.
+    return PyObject_TypeCheck(val, <PyTypeObject*>cDecimal) and val != val
 
 
 @cython.wraparound(False)
