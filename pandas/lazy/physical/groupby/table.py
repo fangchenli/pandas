@@ -88,21 +88,26 @@ _STEPS: dict[tuple[str, bool], tuple[int, int, str]] = {
 }
 
 
-def groups_of(rows: int, found: int) -> float:
-    """How many groups there are in all, when ``rows`` rows of groups at random
-    had ``found`` of them."""
-    if found >= rows:
-        return math.inf
-    share = found / rows
-    # found / rows = (1 - exp(-x)) / x, where x is the rows for each group
-    low, high = 0.0, rows / max(found, 1) + 1
-    for _ in range(50):
-        x = (low + high) / 2
-        if -math.expm1(-x) / x > share:
-            low = x
+def estimated_groups(rows_seen: int, groups_seen: int) -> float:
+    """Estimate how many groups the whole input has from its first rows.
+
+    If keys come at random, ``n`` rows of ``G`` groups show about
+    ``G * (1 - exp(-n / G))`` of them. This is solved for ``G`` by bisection, as
+    it has no simple closed form.
+    """
+    if groups_seen >= rows_seen:
+        return math.inf  # no key came twice: nothing to go by
+    # Bisect on the mean rows per group, n / G: the more there are, the smaller
+    # the share of the rows that show a new group.
+    new_share = groups_seen / rows_seen
+    low, high = 0.0, rows_seen / max(groups_seen, 1)
+    for _ in range(50):  # (to about the precision of a float)
+        per_group = (low + high) / 2
+        if -math.expm1(-per_group) / per_group > new_share:
+            low = per_group
         else:
-            high = x
-    return rows / high
+            high = per_group
+    return rows_seen / high
 
 
 class GroupTable:

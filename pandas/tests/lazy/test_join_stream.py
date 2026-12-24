@@ -295,7 +295,7 @@ class TestGroupBy:
 
         monkeypatch.setattr(groupby_stream._Streamed, "_compact", counted)
         # (a table of all groups would do: test_groupby_table.py)
-        monkeypatch.setattr(groupby_stream, "groups_of", lambda *a: np.inf)
+        monkeypatch.setattr(groupby_stream, "estimated_groups", lambda *a: np.inf)
 
         def query(lf):
             return lf.group_by("k").agg(

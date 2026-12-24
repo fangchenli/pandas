@@ -929,7 +929,7 @@ was grouped twice. Now every batch is added to one table of all groups
   and a thread takes the rows of its regions, one batch after the other, whether or
   not the others are done with them.
 - **Sized by the first batch**: how many of its rows repeat tells how many groups
-  there are, if keys come at random (`groups_of`). A region that fills up moves to
+  there are, if keys come at random (`estimated_groups`). A region that fills up moves to
   a larger one.
 - **When the budget is full**, a region lets no new group in. Rows of the groups it
   has are added, the others are held and split as before; a group is never in both.

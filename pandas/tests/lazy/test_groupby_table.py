@@ -211,8 +211,10 @@ def test_values_of_keys():
 def test_groups_of(groups):
     rows = 10_000
     found = groups * (1 - np.exp(-rows / groups))
-    assert groupby_table.groups_of(rows, found) == pytest.approx(groups, rel=1e-3)
-    assert groupby_table.groups_of(rows, rows) == np.inf
+    assert groupby_table.estimated_groups(rows, found) == pytest.approx(
+        groups, rel=1e-3
+    )
+    assert groupby_table.estimated_groups(rows, rows) == np.inf
 
 
 @pytest.fixture(scope="module")
@@ -307,8 +309,8 @@ def test_same_groups(frame, path, tables, keys, budget, some):
 def test_groups_without_room(frame, path, tables, monkeypatch):
     # the table stays as it is: the other groups go to disk
     monkeypatch.setattr(groupby_table.GroupTable, "_grow", lambda *a: False)
-    monkeypatch.setattr(groupby_table, "groups_of", lambda *a: 2_000)
-    monkeypatch.setattr(groupby_stream, "groups_of", lambda *a: 2_000)
+    monkeypatch.setattr(groupby_table, "estimated_groups", lambda *a: 2_000)
+    monkeypatch.setattr(groupby_stream, "estimated_groups", lambda *a: 2_000)
 
     def query(table):
         return table.group_by("a", "b").agg(*AGGS)
@@ -336,7 +338,7 @@ def test_batches_of_other_types(tmp_path, tables, room, monkeypatch):
     frame.to_parquet(path, index=False, row_group_size=2_500)
     if not room:
         monkeypatch.setattr(groupby_table.GroupTable, "_grow", lambda *a: False)
-        monkeypatch.setattr(groupby_stream, "groups_of", lambda *a: 2_000)
+        monkeypatch.setattr(groupby_stream, "estimated_groups", lambda *a: 2_000)
 
     def query(table):
         table = table.with_columns((col("i") // col("by")).alias("q"))

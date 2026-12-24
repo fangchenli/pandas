@@ -73,7 +73,7 @@ from pandas.lazy.physical.groupby.sorted_run import SortedRun
 from pandas.lazy.physical.groupby.table import (
     MOST_ROWS,
     GroupTable,
-    groups_of,
+    estimated_groups,
 )
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
@@ -273,7 +273,7 @@ class _Streamed:
                 self.like = {name: arr[:0] for name, arr in piece.items()}
                 many = n_rows(piece) >= _MANY_GROUPS
                 self.may_be_dense = self.may_be_dense and many
-                self.groups = groups_of(kept, n_rows(piece))
+                self.groups = estimated_groups(kept, n_rows(piece))
                 self.may_be_table = self.may_be_table and many
             if (
                 self.n_partials == 0
