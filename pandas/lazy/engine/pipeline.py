@@ -202,7 +202,7 @@ def _streams_into_join(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
 def _streamed_sides(
     pipeline: Pipeline, ctx: ExecutionContext
 ) -> dict[int, join_memory.StreamedSide]:
-    """The tables that the left, semi or anti join which ``pipeline``, a
+    """The tables that the left, outer, semi or anti join which ``pipeline``, a
     Parquet scan alone, feeds takes batch by batch."""
     sink = pipeline.sink
     if (
@@ -1171,6 +1171,8 @@ def _keep_orders(plan: PhysicalPlan) -> None:
         elif isinstance(node, (PhysicalHashAggregate, PhysicalHashJoin)):
             node.order_free = False
             node.order_dropped.seen = False
+            if isinstance(node, PhysicalHashJoin):
+                node.ties_checked = False
         stack.extend(node.children())
 
 

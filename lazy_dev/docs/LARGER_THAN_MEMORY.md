@@ -416,10 +416,9 @@ coding can hide most of that).
 | q19, SF-50, default budget | 17.5 s / 5.5 GB | 12.0 s / 2.7 GB |
 | q12, SF-50, 2 GB budget | | 12.0 s / 1.4 GB |
 
-**Not split:** a join whose row order is seen, right and outer joins, tables
-below another table in the join tree, nullable keys, and tables in memory.
-Some of these still stream, and left, semi and anti joins split in their own
-way (next section).
+**Not split:** a join whose row order is seen, tables below another table
+in the join tree, nullable keys, and tables in memory. Some of these still
+stream, and all but inner joins split in their own way (next sections).
 
 **Next to Polars 2.2** (its streaming engine, the default since 2.0; TPC-H
 SF-10 from Parquet, 4 cores, fresh process a query, all answers right; its
@@ -492,8 +491,46 @@ held either:
 | `lineitem`, SF-10, 500 MB budget | 3.2 s / 1.0 GB | 5.0 s / 0.6 GB |
 | `lineitem`, SF-50, 2 GB budget | not run | 24 s / 1.3 GB |
 
-**Still whole:** the right table of a left join whose row order is seen, right
-and outer joins, and nullable or more than two keys.
+**Still whole:** the right table of a left join whose row order is seen, and
+nullable or more than two keys.
+
+### Right and outer joins
+
+These went through `pd.merge` with both tables in memory.
+
+- **A right join is a left join with its tables swapped**
+  (`PhysicalHashJoin.as_left_join`, planned that way): the same rows in the
+  same order, the columns in the order of the join as written. All of the last
+  section applies. When the row index is kept it stays a right join in memory,
+  since the index comes from the left table.
+- **An outer join** is the left join followed by the right rows that nothing
+  matched. Where its row order is not seen, it streams and splits like a left
+  join: the held side notes which of its rows were matched, and gives the
+  others at the end.
+- `pd.merge` sorts an outer join by its keys. When that order is seen, the
+  pairs are put in it in memory (`_outer_join`; texts are ranked first,
+  `text_keys.ranked_codes`), so both tables are held.
+
+SF-10 below a group-by; `O#`, `P#` and `C#` stand for text keys. "Before" ran
+at the 500 MB budget, which these joins could not keep:
+
+| | before | now | now, 500 MB | Polars, 500 MB |
+| --- | --- | --- | --- | --- |
+| `orders` right join `customer` | 3.0 s / 1.4 GB | 2.0 / 2.4 | 1.9 / 0.5 | |
+| `customer` outer join `orders` | 2.7 s / 1.4 GB | 2.0 / 2.1 | 2.1 / 0.5 | |
+| `orders` right join `lineitem` | 3.7 s / 4.1 GB | 3.2 / 4.5 | 5.4 / 0.6 | |
+| `lineitem` outer join `orders` | 4.3 s / 4.6 GB | 3.1 / 6.3 | 5.7 / 0.6 | |
+| right join `customer`, `C#` | 7.3 s / 2.4 GB | 2.2 / 2.5 | 1.8 / 0.9 | 1.3 / 0.7 |
+| right join `lineitem`, `O#` | 13.7 s / 9.3 GB | 5.1 / 6.0 | 12.1 / 0.9 | 9.0 / 0.9 |
+| outer join `customer`, `C#` | 5.7 s / 1.8 GB | 2.1 / 2.6 | 1.9 / 0.8 | 1.1 / 0.7 |
+| outer join `part`, `P#` | 26.8 s / 5.4 GB | 5.1 / 5.6 | 5.7 / 1.3 | 3.5 / 0.8 |
+| outer join `orders`, `O#` | killed, over 13 GB | 4.9 / 6.5 | 11.9 / 0.9 | 10.2 / 0.9 |
+
+Found on the way: a group-by over a streamed join without any rows raised
+`KeyError`; the buffers for a join's rows were cut for every row matching a
+key that repeats very often (now for 16 matches a row at most, and again when
+that is too short); and with the index kept, a right join gave its key as
+floats and an outer join came in the left table's order.
 
 ### Joins on text keys
 
@@ -512,8 +549,8 @@ applies (`backends/arrow/text_keys.py`, `pandas/_libs/lazy_text_join.pyx`).
   where the numbers are kept from batch to batch (`jointree.TextLinks`).
 - A table split by key is split by the hash of its text. Its size counts the
   table of texts.
-- Missing keys match each other in inner and left joins, as in `pd.merge`,
-  and nothing in semi and anti joins, as before.
+- Missing keys match each other in inner, left, right and outer joins, as in
+  `pd.merge`, and nothing in semi and anti joins, as before.
 
 SF-10 with order, part and customer keys as text (`O#000000001`), below a
 group-by; Polars 2.2 for scale, its budget 500 MB too in the last column:
@@ -564,7 +601,7 @@ seen; the tie check with and without ties (and at a top-k cut, and for a
 group-by's order); constant group keys; part compaction in the group-by;
 the distinct of a large scan; and scans that build no row index.
 
-`pandas/tests/lazy/test_join_side.py` does the same for left, semi and anti
+`pandas/tests/lazy/test_join_side.py` does the same for all but inner
 joins (repeated, sparse and two-part keys, empty sides, names both tables
 have, windows and limits above the join) and for joins whose order is seen.
 

@@ -309,7 +309,7 @@ class TestLargeRight:
         most = [col(n).max().alias(f"max_{n}") for n in names]
         return joined.group_by(by).agg(*counts, *most).sort(by)
 
-    @pytest.mark.parametrize("how", ["left", "semi", "anti"])
+    @pytest.mark.parametrize("how", ["left", "outer", "semi", "anti"])
     @pytest.mark.parametrize("small", ["right", "many"])
     def test_small_left_table(self, tables, routes, how, small):
         # keys far apart: a semi or anti join cannot mark them
@@ -337,9 +337,10 @@ class TestLargeRight:
         check(tables, query, ["right", "left"], budget=str(16 * rows * 20))
         assert len(routes) == 1
 
-    def test_small_left_table_without_a_match(self, tables, routes):
+    @pytest.mark.parametrize("how", ["left", "outer"])
+    def test_small_left_table_without_a_match(self, tables, routes, how):
         def query(a, b):
-            joined = a.join(b.filter(col("k") < 0), on="k", how="left")
+            joined = a.join(b.filter(col("k") < 0), on="k", how=how)
             return self._grouped(joined, "w")
 
         check(tables, query, ["right", "left"], budget="1MB")
@@ -357,9 +358,10 @@ class TestLargeRight:
 
     @pytest.mark.parametrize("right", ["many", "wide"])
     @pytest.mark.parametrize("budget", ["100KB", "300KB"])
-    def test_left_join_split(self, tables, routes, right, budget):
+    @pytest.mark.parametrize("how", ["left", "outer"])
+    def test_split(self, tables, routes, right, budget, how):
         def query(a, b):
-            return self._grouped(a.join(b, on="k", how="left"))
+            return self._grouped(a.join(b, on="k", how=how))
 
         check(tables, query, ["left", right], budget=budget)
         assert routes == ["split"] or budget == "300KB"
@@ -380,21 +382,23 @@ class TestLargeRight:
 
     @pytest.mark.parametrize("names", [["left", "many"], ["right", "left"]])
     @pytest.mark.parametrize("ties", [False, True])
-    def test_order_seen_through_a_sort(self, tables, routes, names, ties):
+    @pytest.mark.parametrize("how", ["left", "outer"])
+    def test_order_seen_through_a_sort(self, tables, routes, names, ties, how):
         # tied rows show the join's order: the query runs again to keep it
         def query(a, b):
-            joined = a.join(b, on="k", how="left").filter(col("k") < 90)
+            joined = a.join(b, on="k", how=how).filter(col("k") < 90)
             by = ["k"] if ties else ["k", *(c for c in joined.columns if c != "k")]
             return joined.sort(*by)
 
         check(tables, query, names, budget="100KB")
         assert len(routes) == 1
 
-    def test_files_are_removed(self, tables, routes):
+    @pytest.mark.parametrize("how", ["left", "outer"])
+    def test_files_are_removed(self, tables, routes, how):
         frames, paths = tables
         budget = MemoryBudget(100_000)
         left, right = scan(paths["left"]), scan(paths["many"])
-        query = self._grouped(left.join(right, on="k", how="left"))
+        query = self._grouped(left.join(right, on="k", how=how))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", MemoryBudgetWarning)
             query.collect(memory_budget=budget)
@@ -404,7 +408,111 @@ class TestLargeRight:
         budget.close()
 
 
-@pytest.mark.parametrize("how", ["left", "semi", "anti", "inner"])
+def _eager(frames, names, how, **keys):
+    left, right = (frames[n] for n in names)
+    return left.merge(right, how=how, **keys)
+
+
+class TestRightAndOuter:
+    """Right joins, planned as left joins with the tables swapped, and outer
+    joins, whose rows ``pd.merge`` puts in the order of their keys."""
+
+    @pytest.mark.parametrize("how", ["right", "outer"])
+    @pytest.mark.parametrize(
+        "names", [["left", "right"], ["left", "many"], ["many", "left"]]
+    )
+    @pytest.mark.parametrize("budget", [None, SMALL])
+    def test_rows_in_order(self, tables, how, names, budget):
+        frames, paths = tables
+        left, right = (scan(paths[n]) for n in names)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", MemoryBudgetWarning)
+            got = left.join(right, on="k", how=how).collect(memory_budget=budget)
+        expected = _eager(frames, names, how, on="k")
+        tm.assert_frame_equal(got, expected, check_dtype=False)
+
+    @pytest.mark.parametrize("how", ["right", "outer"])
+    def test_without_pd_merge(self, tables, how, monkeypatch):
+        def merge(*args, **kwargs):
+            raise AssertionError("pd.merge")
+
+        frames = tables[0]
+        expected = _eager(frames, ["left", "many"], how, on="k")
+        monkeypatch.setattr(pd, "merge", merge)
+        monkeypatch.setattr(pd.DataFrame, "merge", merge)
+        left, right = frames["left"].lazy(), frames["many"].lazy()
+        got = left.join(right, on="k", how=how).collect()
+        tm.assert_frame_equal(got, expected, check_dtype=False)
+
+    @pytest.mark.parametrize("how", ["right", "outer"])
+    def test_two_keys_of_other_names(self, tables, how):
+        frames = tables[0]
+        keys = {"left_on": ["k", "j"], "right_on": ["a", "b"]}
+        got = frames["left"].lazy().join(frames["two"].lazy(), how=how, **keys)
+        expected = _eager(frames, ["left", "two"], how, **keys)
+        tm.assert_frame_equal(got.collect(), expected, check_dtype=False)
+
+    @pytest.mark.parametrize("how", ["right", "outer"])
+    @pytest.mark.parametrize("budget", [None, "100KB"])
+    def test_columns_named_alike(self, tables, how, budget):
+        # each side keeps its suffix, also in a join with the tables swapped
+        frames, paths = tables
+        got = scan(paths["right"]).join(
+            scan(paths["many"]), on="k", how=how, suffix=("_l", "_r")
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", MemoryBudgetWarning)
+            got = got.collect(memory_budget=budget)
+        expected = _eager(frames, ["right", "many"], how, on="k", suffixes=("_l", "_r"))
+        tm.assert_frame_equal(got, expected, check_dtype=False)
+        assert {"n_l", "n_r"} <= set(got.columns)
+
+    @pytest.mark.parametrize("how", ["right", "outer"])
+    @pytest.mark.parametrize("empty", [0, 1])
+    def test_no_rows_on_a_side(self, tables, how, empty):
+        def query(a, b):
+            sides = [a, b]
+            sides[empty] = sides[empty].filter(col("k") < 0)
+            return sides[0].join(sides[1], on="k", how=how)
+
+        frames = tables[0]
+        sides = [frames["left"], frames["many"]]
+        sides[empty] = sides[empty].iloc[:0]
+        got = check(tables, query, ["left", "many"])
+        expected = sides[0].merge(sides[1], on="k", how=how)
+        tm.assert_frame_equal(got, expected, check_dtype=False)
+
+    @pytest.mark.parametrize("how", ["right", "outer"])
+    def test_index_kept(self, how):
+        left = pd.DataFrame({"k": [3, 1, 1], "x": [0, 1, 2]}, index=[7, 8, 9])
+        right = pd.DataFrame({"k": [1, 5, 3], "y": [0, 1, 2]}, index=[4, 5, 6])
+        query = left.lazy().join(right.lazy(), on="k", how=how)
+        got = query.collect(preserve_index=True)
+        expected = query.collect(preserve_index=True, use_physical_planner=False)
+        tm.assert_frame_equal(got, expected)
+
+    @pytest.mark.parametrize("how", ["right", "outer"])
+    def test_index_set_before(self, how):
+        left = pd.DataFrame({"k": [3, 1, 1], "x": [0, 1, 2], "i": [7, 8, 9]})
+        right = pd.DataFrame({"k": [1, 5, 3], "y": [0, 1, 2]})
+        query = left.lazy().set_index("i").join(right.lazy(), on="k", how=how)
+        got = query.collect(preserve_index=True)
+        expected = query.collect(preserve_index=True, use_physical_planner=False)
+        tm.assert_frame_equal(got, expected)
+
+
+@pytest.mark.parametrize("budget", [None, SMALL])
+def test_group_by_over_a_join_without_rows(tables, budget):
+    # every batch is empty: the group-by still knows its columns
+    def query(a, b):
+        a, b = a.filter(col("k") < 0), b.filter(col("k") < 0)
+        joined = a.join(b, on="k", how="outer")
+        return joined.group_by("g").agg(col("n").sum().alias("n")).sort("g")
+
+    assert len(check(tables, query, ["left", "many"], budget=budget)) == 0
+
+
+@pytest.mark.parametrize("how", ["left", "semi", "anti", "inner", "right", "outer"])
 @pytest.mark.parametrize("missing", [False, True])
 def test_nullable_keys(tables, batches, marked, how, missing):
     # a masked column is held in Arrow: such a join reads whole
@@ -537,6 +645,16 @@ class TestLookups:
         )
         tm.assert_numpy_array_equal(rows, expected["l"].to_numpy(), check_dtype=False)
         tm.assert_numpy_array_equal(at, expected["r"].to_numpy(), check_dtype=False)
+
+    def test_rows_that_miss_a_key_with_many_rows(self):
+        # buffers are not cut for that key's rows times the rows that ask
+        n = 200_000
+        lookup = KeyLookup([np.zeros(n, dtype=np.int64)])
+        rows, places = lookup.matches([np.ones(n, dtype=np.int64)])
+        assert len(rows) == len(places) == 0
+        rows, places = lookup.matches([np.array([1, 0, 1])])
+        assert (rows == 1).all()
+        assert (np.sort(places) == np.arange(n)).all()
 
     def test_two_keys_past_an_int64(self):
         wide = np.array([-(2**62), 2**62])

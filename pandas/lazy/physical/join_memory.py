@@ -150,9 +150,12 @@ def streamed_sides(
 
 def takes_left_batches(join: PhysicalHashJoin) -> bool:
     """Whether ``join`` gives its rows batch by batch of its left table: a
-    left, semi or anti join on one or two keys that a lookup takes, whose
-    right columns can be gathered with rows missing."""
-    if join.how not in ("left", "semi", "anti") or not _morsel_pipelines():
+    left, semi or anti join, or an outer one whose row order nobody sees (it
+    is that of the keys), on one or two keys that a lookup takes. Columns of
+    a table whose rows may be missing have to be of types that can be."""
+    if join.how not in ("left", "outer", "semi", "anti") or not _morsel_pipelines():
+        return False
+    if join.how == "outer" and not join.order_free:
         return False
     pairs = join.key_pairs()
     if not pairs or len(pairs) > 2 or not lookup_keys(join):
@@ -160,7 +163,7 @@ def takes_left_batches(join: PhysicalHashJoin) -> bool:
     left, right = join.left.output_schema.fields, join.right.output_schema.fields
     if any(_is_uint64(left[a]) or _is_uint64(right[b]) for a, b in pairs):
         return False
-    if join.how != "left":
+    if asks_only(join):
         return True
     if any(
         a == b
@@ -170,12 +173,18 @@ def takes_left_batches(join: PhysicalHashJoin) -> bool:
     ):
         # the shared key takes the wider type
         return False
+    optional = [*right.values(), *(left.values() if join.how == "outer" else ())]
     return all(
         dt.arrow_type is not None
         or dt.na_semantics == "na"
         or (dt.numpy_dtype is not None and dt.numpy_dtype.kind in "iufmM")
-        for dt in right.values()
+        for dt in optional
     )
+
+
+def asks_only(join: PhysicalHashJoin) -> bool:
+    """Whether ``join`` only asks which left rows have a match."""
+    return join.how in ("semi", "anti")
 
 
 def _streamed_sides(
@@ -189,14 +198,14 @@ def _streamed_sides(
     if pairs is None or scan is None or scan.limit is not None:
         return sides
     too_big = _largest_scan([join.right], budget) is not None
-    if not too_big and join.how == "left" and join.order_free and not sides:
+    if not too_big and not asks_only(join) and join.order_free and not sides:
         # The result, whole too, has about every right row again.
         n_rows = scan.file_rows()
         result = scan.held_size(n_rows) + _ROW_PAIR_BYTES * n_rows
         too_big = budget.too_big_to_read_whole(scan.decoded_size() + result)
     if not too_big:
         return sides
-    if join.how != "left" and len(pairs) == 1:
+    if asks_only(join) and len(pairs) == 1:
         found = scan.key_range(pairs[0][1])
         if found is not None and _width(found) <= budget.share(_MARKED_SHARE):
             return {**sides, 1: StreamedSide(key_range=found)}
@@ -210,9 +219,7 @@ def _streamed_sides(
             split.size = split.held(scan.held_size(n_rows), n_rows)
     # Through the lookup of a left table that is held: a left join then gives
     # its rows in the right table's order. When both stream they are split.
-    if split is not None or (
-        0 not in sides and (join.how != "left" or join.order_free)
-    ):
+    if split is not None or (0 not in sides and (asks_only(join) or join.order_free)):
         sides[1] = StreamedSide(split=split)
     return sides
 

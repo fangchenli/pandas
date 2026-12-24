@@ -161,12 +161,15 @@ class PhysicalPlanner:
         self,
         keys_as_columns: frozenset[int] = frozenset(),
         memory_budget: int | str | MemoryBudget | None = None,
+        preserve_index: bool = False,
     ) -> None:
         # ids of the logical Aggregate nodes whose keys stay columns when the
         # index is preserved (pandas/lazy/index_keys.py)
         self.keys_as_columns = keys_as_columns
         # what the query will run under (see ``collect``)
         self.memory_budget = memory_budget
+        # the caller reads the row index, which joins take from their left
+        self.preserve_index = preserve_index
 
     def _materialize_for_breaker(
         self,
@@ -221,6 +224,7 @@ class PhysicalPlanner:
         # execute-once PhysicalCachedSubplan.
         self._shared_ids = self._find_shared_subplans(logical_plan)
         self._shared_wrappers: dict[int, PhysicalCachedSubplan] = {}
+        self._index_seen = self.preserve_index or _sets_index(logical_plan)
 
         physical_plan = self._plan_recursive(logical_plan)
 
@@ -792,7 +796,7 @@ class PhysicalPlanner:
         #
         # Note: PhysicalHashJoin internally chooses which side is build vs probe
         # based on row estimates. Both sides need materialization for now.
-        return PhysicalHashJoin(
+        join = PhysicalHashJoin(
             left=self._materialize_for_breaker(node.left, "hash_join_build"),
             right=self._materialize_for_breaker(node.right, "hash_join_build"),
             on=node.on,
@@ -804,6 +808,9 @@ class PhysicalPlanner:
             left_rows_estimate=left_rows,
             right_rows_estimate=right_rows,
         )
+        if node.how == "right" and not self._index_seen:
+            return join.as_left_join()
+        return join
 
     def _plan_set_index(self, node: SetIndex) -> PhysicalSetIndex:
         """Plan a SetIndex."""
@@ -1137,6 +1144,21 @@ def _reads_files_once(plan: PhysicalPlan) -> bool:
     if isinstance(plan, (PhysicalScan, PhysicalCachedSubplan)):
         return False
     return all(_reads_files_once(child) for child in plan.children())
+
+
+def _sets_index(plan: LogicalPlan) -> bool:
+    """Whether ``plan`` has a set_index."""
+    seen: set[int] = set()
+    stack = [plan]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, SetIndex):
+            return True
+        stack.extend(node.children())
+    return False
 
 
 def _resets_index(plan: PhysicalPlan) -> bool:

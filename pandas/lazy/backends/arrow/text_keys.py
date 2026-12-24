@@ -23,6 +23,7 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
 
@@ -126,6 +127,29 @@ class TextKeys:
 
     def _find(self, column: TextColumn, part: np.ndarray, lo: int, hi: int) -> None:
         self._table.find(column, lo, hi, part)
+
+
+def ranked_codes(
+    left: PyArrowArray, right: PyArrowArray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Two text columns as integers in the texts' order, equal where these
+    are; missing values come last."""
+    chunks = [
+        chunk
+        for arr in (left, right)
+        for chunk in (arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr])
+    ]
+    # (wide offsets: the two may be too long together for the others)
+    wide = pa.large_string()
+    both = pa.chunked_array([chunk.cast(wide) for chunk in chunks], type=wide)
+    codes = TextKeys(both).codes
+    first = np.flatnonzero(codes == np.arange(len(codes)))
+    # (missing values come out last)
+    order = pc.sort_indices(one_chunk(both).take(pa.array(first))).to_numpy()
+    rank = np.empty(len(codes), dtype=np.int64)
+    rank[first[order]] = np.arange(len(first))
+    ranks = rank[codes]
+    return ranks[: len(left)], ranks[len(left) :]
 
 
 def paired_codes(

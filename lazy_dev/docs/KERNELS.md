@@ -18,7 +18,7 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 | `PhysicalLimit` | Direct slicing | N/A | No kernel needed |
 | `PhysicalDistinct` | Arrow/NumPy kernel | sortedness-aware first-occurrence kernel (diff-based when sorted, hash-based `duplicated()` otherwise — no argsort) | Uses `unique_indices` kernel |
 | `PhysicalGroupByHead` | pandas `groupby().head(n)` | — | Group-wise head; with a preceding sort gives top-k rows per group |
-| `PhysicalHashJoin` | **`pd.merge` (in-memory equi-joins)** | Arrow/NumPy `hash_join`, Grace (size-triggered) | `pd.merge` is primary (eager semantics, fastest); acero/indexer/Grace are fallbacks |
+| `PhysicalHashJoin` | Cython indexers (one or two integer or text keys) | `pd.merge` (other keys), acero, Grace (size-triggered) | All in `pd.merge`'s row order where it is seen |
 | `PhysicalConvert` | Direct conversion | N/A | Backend conversion |
 
 ## Kernel Categories

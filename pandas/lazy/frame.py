@@ -1588,9 +1588,10 @@ class LazyDataFrame:
             buffers, so the process can peak somewhat above the budget. A
             chain of joins below a group-by, a sort or a distinct streams its
             largest table, and writes others that would not fit to temporary
-            files to join them part by part. So does a left, semi or anti
-            join, but when the result shows a left join's row order it holds
-            the right table. An inner join whose row order the result shows
+            files to join them part by part. So does a left, right, outer,
+            semi or anti join, but when the result shows the row order, a
+            left or right join holds the table that is matched, and an outer
+            join both. An inner join whose row order the result shows
             streams its left table only. Any other table of a join is held in
             memory: when the Parquet footers show that these take more than
             the budget, a ``MemoryBudgetWarning`` says so before anything is
@@ -1863,7 +1864,11 @@ class LazyDataFrame:
         if preserve_index:
             plan, keep = group_keys_placed(plan)
         # Convert logical plan to physical plan
-        planner = PhysicalPlanner(keys_as_columns=keep, memory_budget=memory_budget)
+        planner = PhysicalPlanner(
+            keys_as_columns=keep,
+            memory_budget=memory_budget,
+            preserve_index=preserve_index,
+        )
         physical_plan = planner.plan(plan)
 
         # Execute physical plan
@@ -2028,7 +2033,7 @@ class LazyDataFrame:
         if preserve_index:
             plan, keep = group_keys_placed(plan)
         # Convert logical plan to physical plan
-        planner = PhysicalPlanner(keys_as_columns=keep)
+        planner = PhysicalPlanner(keys_as_columns=keep, preserve_index=preserve_index)
         physical_plan = planner.plan(plan)
 
         # Create execution context with streaming configuration

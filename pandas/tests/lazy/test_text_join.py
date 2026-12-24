@@ -25,7 +25,9 @@ pa = pytest.importorskip("pyarrow")
 
 from pandas.lazy.backends.arrow import text_keys
 
-HOWS = ["inner", "left", "semi", "anti"]
+# Integers of a side that may have no match come as floats here even when
+# every row has one, not in eager pandas: those joins compare values alone.
+HOWS = ["inner", "left", "right", "outer", "semi", "anti"]
 
 
 def texts(rng, n, distinct, longest=30):
@@ -110,7 +112,7 @@ class TestTextKeys:
 
 
 def eager_join(left, right, how, **keys):
-    if how in ("inner", "left"):
+    if how not in ("semi", "anti"):
         return left.merge(right, how=how, **keys)
     right_keys = keys.get("right_on") or keys["on"]
     # (a missing key matches nothing here)
@@ -181,12 +183,25 @@ def collected(lazy, budget=None):
 
 
 class TestInMemory:
+    def test_outer_join_in_the_texts_order(self):
+        # texts, then the missing ones; within one text the left rows' order
+        left = pd.DataFrame({"k": ["b", None, "é", "", "b", "ab"], "x": range(6)})
+        right = pd.DataFrame({"k": ["c", "b", None, "b", "a"], "y": range(5)})
+        got = left.lazy().join(right.lazy(), on="k", how="outer").collect()
+        tm.assert_frame_equal(got, left.merge(right, on="k", how="outer"))
+        assert got["k"].tolist()[:3] == ["", "a", "ab"]
+        assert got["k"].isna().tolist() == [False] * 9 + [True]
+
     @pytest.mark.parametrize("how", HOWS)
     @pytest.mark.parametrize("right", ["right", "many", "missing"])
     def test_as_eager(self, tables, how, right):
         left, other = tables[0]["left"], tables[0][right]
         got = left.lazy().join(other.lazy(), on="k", how=how).collect()
-        tm.assert_frame_equal(got, eager_join(left, other, how, on=["k"]))
+        tm.assert_frame_equal(
+            got,
+            eager_join(left, other, how, on=["k"]),
+            check_dtype=how not in ("right", "outer"),
+        )
 
     @pytest.mark.parametrize("how", HOWS)
     def test_large_table_on_the_right(self, tables, how):
@@ -209,7 +224,11 @@ class TestInMemory:
         other = left.iloc[::7].drop_duplicates(["k", "p"])[["p", "k", "g"]]
         other = other.reset_index(drop=True)
         got = left.lazy().join(other.lazy(), on=["k", "p"], how=how).collect()
-        tm.assert_frame_equal(got, eager_join(left, other, how, on=["k", "p"]))
+        tm.assert_frame_equal(
+            got,
+            eager_join(left, other, how, on=["k", "p"]),
+            check_dtype=how not in ("right", "outer"),
+        )
 
     @pytest.mark.parametrize("how", HOWS)
     def test_text_of_two_widths(self, tables, how):
@@ -354,7 +373,7 @@ class TestStreamed:
         tm.assert_frame_equal(collected(lazy, "300KB"), expected)
         assert routes == ["batches"]
 
-    @pytest.mark.parametrize("how", ["left", "semi", "anti"])
+    @pytest.mark.parametrize("how", ["left", "outer", "semi", "anti"])
     @pytest.mark.parametrize("small", ["many", "missing"])
     def test_large_right_table(self, tables, routes, how, small):
         frames, paths = tables
@@ -366,7 +385,7 @@ class TestStreamed:
         tm.assert_frame_equal(got, expected)
         assert routes == ["through the left"]
 
-    @pytest.mark.parametrize("how", ["left", "semi", "anti"])
+    @pytest.mark.parametrize("how", ["left", "outer", "semi", "anti"])
     def test_both_large(self, tables, routes, how):
         frames, paths = tables
         lazy = scan(paths["left"]).join(scan(paths["missing"]), on="k", how=how)
@@ -374,5 +393,14 @@ class TestStreamed:
         got = collected(lazy.group_by("g").agg(total).sort("g"), "40KB")
         expected = eager_join(frames["left"], frames["missing"], how, on=["k"])
         expected = expected.groupby("g", as_index=False).agg(v=("v", "sum"))
-        tm.assert_frame_equal(got, expected)
+        # (an outer join's integers are floats, with or without a match)
+        tm.assert_frame_equal(got, expected, check_dtype=how != "outer")
         assert "split" in routes
+
+    @pytest.mark.parametrize("right", ["many", "missing"])
+    def test_right_join_is_the_left_one_swapped(self, tables, routes, right):
+        frames, paths = tables
+        lazy = scan(paths[right]).join(scan(paths["left"]), on="k", how="right")
+        expected = frames[right].merge(frames["left"], on="k", how="right")
+        tm.assert_frame_equal(collected(lazy, "300KB"), expected)
+        assert routes == ["batches"]

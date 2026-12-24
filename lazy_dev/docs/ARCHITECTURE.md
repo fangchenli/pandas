@@ -230,15 +230,18 @@ evaluator and every optimizer pass already knows them.
   (`_execute_pandas_merge`). `pd.merge` *is* the eager-pandas join semantics
   this engine promises to match, so it is row-order- and null-correct by
   construction, and it is the fastest path measured (it beats both the custom
-  indexer hash join and Arrow/acero — see `benchmarks/H2O_BENCHMARK.md`). Used
-  whenever the index is not observed downstream.
+  indexer hash join and Arrow/acero — see `benchmarks/H2O_BENCHMARK.md`). A
+  left table's index that is kept rides along as one of its columns.
 - **acero hash join** — for joins feeding an order-free sink (or under
   `collect(order="relaxed")`) with acero-safe keys; an internally-parallel
   fallback, now rarely faster than `pd.merge` for in-memory data.
-- **Indexer hash join** — the build/probe path (build on the smaller side;
-  left/right fix the build side; semi/anti via pandas Cython
-  `hashtable.ismember`). Kept for index-observing joins (preserves the left
-  index).
+- **The engine's own kernels** — joins on one or two integer or text keys run
+  on Cython indexers in `pd.merge`'s row order: inner, left and outer ones in
+  memory, and all but cross joins batch by batch
+  (see LARGER_THAN_MEMORY.md). A right join is planned as a left join with its
+  tables swapped (`as_left_join`), unless the row index is kept, which comes
+  from the left table. Semi and anti joins use pandas' `hashtable.ismember`
+  for other keys.
 - **Grace hash join (size-triggered, out-of-core)** — used *only* when
   spilling is enabled **and** the materialized inputs exceed the operator
   budget; small joins with spill enabled still take the fast `pd.merge` path.

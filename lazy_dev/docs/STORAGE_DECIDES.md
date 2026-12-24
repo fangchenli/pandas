@@ -125,12 +125,7 @@ it, so the remaining direct calls were audited by hand (see below).
   each code row is kept.
 - **Join.**
   - `pd.merge` / Cython fast paths gather each column in its storage.
-  - acero and the Arrow hash-join kernel run only when every data column on
-    both sides is Arrow.
-  - The indexer kernel serves NumPy and mixed inputs.
-  - Outer-join key coalescing runs in Arrow when both keys are Arrow; when the
-    keys are in different formats it raises `KernelUnavailable` and pandas
-    merges.
+  - acero runs only when every data column on both sides is Arrow.
   - Semi/anti joins compute keep-positions from the keys only (Arrow kernel,
     NumPy kernel, or eager `isin` for mixed keys), then gather.
   - Sort-merge and cross joins use zero-copy frames.

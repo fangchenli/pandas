@@ -1136,6 +1136,12 @@ def _probe_spans(n_left: int) -> list[tuple[int, int]]:
     ]
 
 
+# The most matches a row that buffers are cut for before a probe: a table of
+# few keys has many rows for each, which the probing rows may not hit at all
+# (then only the count is needed first).
+_MOST_ASSUMED = 16.0
+
+
 def pairs_in_order(
     probe: Callable[..., int], n_left: int, matches_per_row: float
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1145,7 +1151,7 @@ def pairs_in_order(
     buffers are too short; they are first cut for ``matches_per_row``."""
 
     def matches(lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
-        cap = int((hi - lo) * matches_per_row) + 16
+        cap = int((hi - lo) * min(matches_per_row, _MOST_ASSUMED)) + 16
         while True:
             out_l = np.empty(cap, dtype=np.intp)
             out_r = np.empty(cap, dtype=np.intp)

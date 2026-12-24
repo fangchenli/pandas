@@ -352,7 +352,7 @@ class DecisionLayer:
             # output, gated on collect(order="relaxed").
             if (
                 isinstance(sink.node, PhysicalHashJoin)
-                and sink.node.how in ("left", "semi", "anti")
+                and sink.node.how in ("left", "outer", "semi", "anti")
                 and not sink.node.order_free
             ):
                 self._plan_order(
@@ -456,6 +456,8 @@ class DecisionLayer:
             for sort in sorts:
                 sort.tie_sources = (*sort.tie_sources, node)
             node.order_free = True
+            if isinstance(node, PhysicalHashJoin):
+                node.ties_checked = True
 
 
 def _aggregate_hides_order(

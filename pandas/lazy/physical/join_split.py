@@ -193,11 +193,13 @@ def split_runs(
     slot: int,
     splits: dict[int, SplitTable],
     keep_unmatched: bool = False,
+    keep_split: bool = False,
 ) -> Iterator[Run]:
     """The runs that give ``chain``'s result, base ``slot`` streaming and
     the tables of ``splits`` cut into groups (see the module). Without a
     ``chain`` those are all its tables. ``keep_unmatched``: every row of the
-    streamed table is in some run, not only those that may have a match."""
+    streamed table is in some run, not only those that may have a match;
+    ``keep_split``: so is every row of a split table."""
     budget = context.memory_budget
     assert budget is not None
     streamed = cast("StreamedBatches", base_arrays[slot])
@@ -257,8 +259,9 @@ def split_runs(
             file = 0
             for j, w in enumerate(written):
                 file = file << w.bits | now[j]
-            if files.sizes[file] and (
-                keep_unmatched or all(written[j].rows(g) for j, g in now.items())
+            rows_of = [written[j].rows(g) for j, g in now.items()]
+            if (files.sizes[file] or (keep_split and any(rows_of))) and (
+                keep_unmatched or all(rows_of)
             ):
                 tables = {
                     written[j].table.base: functools.partial(written[j].read, g)

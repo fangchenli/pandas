@@ -681,7 +681,7 @@ class _Streamed:
     def _merge(
         self, pieces: list[ArrayDict], context: ExecutionContext | None = None
     ) -> ArrayDict:
-        joined = concat_batches(pieces, None)
+        joined = _joined(pieces)
         assert self.plan.merge is not None
         return self._aggregate(joined, self.plan.merge, context=context)
 
@@ -726,7 +726,7 @@ class _Streamed:
     ) -> ArrayDict:
         plan = self.plan
         if plan.merge is None:
-            joined = concat_batches(pieces, None)
+            joined = _joined(pieces)
             specs = list(plan.specs)
             if plan.first_row is not None and plan.first_row in joined:
                 specs.append((plan.first_row, plan.first_row, "min"))
@@ -838,6 +838,11 @@ def read_ahead(batches: Iterator[ArrayDict], depth: int = 2) -> Iterator[ArrayDi
     finally:
         stop.set()
         thread.join()
+
+
+def _joined(pieces: list[ArrayDict]) -> ArrayDict:
+    """``pieces`` as one; when all are empty, the first, for its columns."""
+    return concat_batches(pieces, None) or (pieces[0] if pieces else {})
 
 
 def gathered(batches: Iterable[ArrayDict], rows: int) -> Iterator[ArrayDict]:

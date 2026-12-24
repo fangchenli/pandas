@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from dataclasses import (
     dataclass,
@@ -21,7 +22,6 @@ import pyarrow.compute as pc
 
 from pandas.lazy import engine_entry
 from pandas.lazy.backends import (
-    KernelUnavailable,
     dispatch_kernel,
     has_kernel,
 )
@@ -30,6 +30,7 @@ from pandas.lazy.backends.arrow.codes import column_codes
 from pandas.lazy.backends.arrow.text_keys import (
     is_text,
     paired_codes,
+    ranked_codes,
 )
 from pandas.lazy.backends.convert import (
     array_to_pandas,
@@ -41,6 +42,7 @@ from pandas.lazy.backends.convert import (
     selection_to_numpy,
     with_room_for_missing,
 )
+from pandas.lazy.backends.numpy.core import _argsort
 from pandas.lazy.backends.numpy.join import (
     _BAIL,
     dense_unique_join,
@@ -861,6 +863,27 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
     return out
 
 
+def _from_either(
+    left: ArrayLike, left_rows: np.ndarray, right: ArrayLike, right_rows: np.ndarray
+) -> ArrayLike:
+    """A key column of an outer join: ``left`` at ``left_rows``, ``right`` at
+    ``right_rows`` where that is -1."""
+    there = left_rows >= 0
+    if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
+        out = np.empty(len(left_rows), dtype=left.dtype)
+        out[there] = parallel_index(left, left_rows[there])
+        out[~there] = parallel_index(right, right_rows[~there])
+        return out
+    assert not isinstance(left, np.ndarray) and not isinstance(right, np.ndarray)
+    both = pa.chunked_array([*_chunks(left), *_chunks(right)], type=left.type)
+    rows = np.where(there, left_rows, right_rows + len(left))
+    return _take_one(both, rows)
+
+
+def _chunks(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
+    return arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+
+
 def _all_missing(arr: ArrayLike, n: int) -> ArrayLike:
     if not isinstance(arr, np.ndarray):
         return pa.nulls(n, arr.type)
@@ -921,15 +944,17 @@ class PhysicalHashJoin(PhysicalPlan):
     # Set by the decision layer when this join feeds an order-insensitive
     # sink (groupby/sort/distinct) and key types are acero-safe: routes
     # to Arrow's internally-parallel hash join (~4x at 10M x 1M). Joins
-    # whose row order is observable keep the indexer path, whose order
-    # matches eager pd.merge by construction.
+    # whose row order is observable keep pd.merge's order.
     planned_acero: bool = False
-    # Nothing downstream sees the order of a left, semi or anti join's rows
-    # (set by the decision layer): one with a right table too large to hold
-    # may give them part by part (physical/join_side.py), and says so in
-    # ``order_dropped``.
+    # Nothing downstream sees the order of the rows of a left, outer, semi or
+    # anti join (set by the decision layer): one with a right table too large
+    # to hold may give them part by part (physical/join_side.py), and says so
+    # in ``order_dropped``.
     order_free: bool = False
     order_dropped: OrderDropped = field(default_factory=OrderDropped, compare=False)
+    # ... or only sorts that check for ties if it did (the query then runs
+    # again, so an order that costs little is kept)
+    ties_checked: bool = False
 
     def key_pairs(self) -> list[tuple[str, str]] | None:
         """The key columns joined to each other, ``(left, right)``; None
@@ -941,6 +966,22 @@ class PhysicalHashJoin(PhysicalPlan):
         if len(self.left_on) != len(self.right_on):
             return None
         return list(zip(self.left_on, self.right_on, strict=True))
+
+    def as_left_join(self) -> PhysicalHashJoin:
+        """This right join as a left one with its tables swapped: the same
+        rows, in the same order, with the columns in ``schema``'s."""
+        assert self.how == "right"
+        return dataclasses.replace(
+            self,
+            left=self.right,
+            right=self.left,
+            left_on=self.right_on,
+            right_on=self.left_on,
+            how="left",
+            suffix=(self.suffix[1], self.suffix[0]),
+            left_rows_estimate=self.right_rows_estimate,
+            right_rows_estimate=self.left_rows_estimate,
+        )
 
     def streams(self) -> bool:
         """Whether a side comes batch by batch (physical/join_side.py)."""
@@ -990,7 +1031,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
         Split from ``execute`` so PhysicalJoinChain can run any chain step on
         already-materialized arrays with exactly this node's semantics
-        (spill-aware Grace, pd.merge/Cython fast paths, acero, indexer).
+        (spill-aware Grace, pd.merge/Cython fast paths, acero).
         """
         equi = self.on is not None or (
             self.left_on is not None and self.right_on is not None
@@ -1026,8 +1067,8 @@ class PhysicalHashJoin(PhysicalPlan):
         # indexer hash join and Arrow/acero by 2-7x, because acero's parallel
         # join is undone by the Arrow<->pandas round-trip on payload columns.
         # Used for in-memory equi-joins whose index is not observed downstream
-        # (the default RangeIndex regenerates at output); index-observing joins
-        # keep the indexer path below, which carries the left index.
+        # (the default RangeIndex regenerates at output); for the others the
+        # left's index comes along (below).
         if (
             self.how in ("inner", "left", "right", "outer")
             and equi
@@ -1065,28 +1106,14 @@ class PhysicalHashJoin(PhysicalPlan):
         if self.how in ("semi", "anti"):
             return self._execute_semi_anti_join(left_data_with_index, right_data)
 
-        # An inner or left join keeps the left's order: the left's index
-        # rides along as one of its columns
-        if self.how in ("inner", "left") and equi:
+        # The left's index rides along as one of its columns
+        if self.how in ("inner", "left", "right", "outer") and equi:
             return self._execute_pandas_merge(
                 left_arrays, right_arrays, keep_left_index=True
             )
 
-        # The indexer kernel factorizes keys through pandas and gathers every
-        # payload column in its own storage, so it serves every storage, in
-        # the left's row order. (Not Arrow's join: its threads hand back the
-        # chunks of a chunked input in any order, so rows read from Parquet
-        # came out shuffled. Nor with the sides swapped to build on the
-        # smaller: the rows came in the right's order.)
-        if has_kernel("hash_join", "numpy"):
-            try:
-                result = self._execute_numpy_join(left_data_with_index, right_data)
-            except KernelUnavailable as err:
-                record_fallback("join", f"indexer kernel: {err}")
-            else:
-                return self._reorder_columns(result)
-
-        # Fallback to DataFrame-based join
+        # (not Arrow's join: its threads hand back the chunks of a chunked
+        # input in any order)
         return self._execute_dataframe_join(left_arrays, right_arrays, context)
 
     def _reorder_columns(self, result: ArrayDict) -> ArrayDict:
@@ -1582,6 +1609,93 @@ class PhysicalHashJoin(PhysicalPlan):
         raw_update(out, take_all_columns(_index_columns(left_arrays), left_rows))
         return with_late(out)
 
+    def _outer_join(
+        self, left_arrays: ArrayDict, right_arrays: ArrayDict
+    ) -> ArrayDict | None:
+        """Outer equi-join on one or two integer or text keys: the row pairs
+        of the left join, then the right rows without a match, put in the
+        order of their keys as ``pd.merge`` has them (missing ones last).
+        None when the keys or columns need ``pd.merge`` itself."""
+        left_cols = {n: a for n, a in left_arrays.items() if not is_index_col(n)}
+        right_cols = {n: a for n, a in right_arrays.items() if not is_index_col(n)}
+        if not self.pairs_rows(left_cols, right_cols):
+            return None
+        ordered = not self.order_free or self.ties_checked
+        pairs = self.key_pairs() or []
+        if ordered:
+            # texts as numbers in the texts' order
+            left_keys, right_keys = dict(left_cols), dict(right_cols)
+            for a, b in pairs:
+                la, ra = left_cols[a], right_cols[b]
+                if is_text(la) and is_text(ra):
+                    left_keys[a], right_keys[b] = ranked_codes(la, ra)
+            resolved = self._join_key_arrays_i64(left_keys.get, right_keys.get)
+        else:
+            resolved = self._join_key_arrays_i64(left_cols.get, right_cols.get)
+        if resolved is None:
+            return None
+        lk64, rk64, _ = resolved
+        info: dict[str, bool] = {}
+        li, ri = inner_join_indexers_i8(lk64, rk64, info=info)
+        alone = np.ones(len(rk64), dtype=bool)
+        alone[ri] = False
+        matches = None
+        if not info.get("right_unique"):
+            matches = np.bincount(li, minlength=len(lk64))
+        left_rows, right_rows = with_unmatched(li, ri, len(lk64), matches)
+        del li, ri, matches  # (as long as the result each)
+        n_left = len(left_rows)
+        rest = np.flatnonzero(alone)
+        if len(rest):
+            none = np.full(len(rest), -1, dtype=np.int64)
+            left_rows = np.concatenate([left_rows, none])
+            right_rows = np.concatenate([right_rows, rest])
+        if ordered:
+            keys = parallel_index(lk64, left_rows[:n_left])
+            order = _argsort(np.concatenate([keys, rk64[rest]]))
+            left_rows = parallel_index(left_rows, order)
+            right_rows = parallel_index(right_rows, order)
+        else:
+            self.order_dropped.seen = True
+        return self.row_pairs(left_cols, left_rows, right_cols, right_rows)
+
+    def pairs_rows(self, left: ArrayDict, right: ArrayDict) -> bool:
+        """Whether ``row_pairs`` can make the join's rows of these tables."""
+        shared = [a for a, b in self.key_pairs() or [] if a == b]
+        return (
+            all(same_type(left[k], right[k]) for k in shared)
+            and self._suffixed_columns(left, right, set(shared)) is not None
+            and all(map(takes_missing, right.values()))
+            and (self.how != "outer" or all(map(takes_missing, left.values())))
+        )
+
+    def row_pairs(
+        self,
+        left: ArrayDict,
+        left_rows: np.ndarray,
+        right: ArrayDict,
+        right_rows: np.ndarray,
+    ) -> ArrayDict:
+        """The rows of a left or outer join from its row pairs, -1 for a row
+        without a match. A key named alike on both sides comes from the row
+        there is."""
+        shared = {a for a, b in self.key_pairs() or [] if a == b}
+        renamed = self._suffixed_columns(left, right, shared)
+        assert renamed is not None
+        left, right = renamed
+        out: ArrayDict = {}
+        if self.how == "outer" and len(left_rows) and left_rows.min() < 0:
+            keys = with_late({n: a for n, a in raw_items(left) if n in shared})
+            others = with_late({n: a for n, a in raw_items(left) if n not in shared})
+            for name in keys:
+                out[name] = _from_either(left[name], left_rows, right[name], right_rows)
+            raw_update(out, take_or_missing(others, left_rows))
+        else:
+            raw_update(out, take_all_columns(left, left_rows))
+        wanted = with_late({n: a for n, a in raw_items(right) if n not in shared})
+        raw_update(out, take_or_missing(wanted, right_rows))
+        return self.widened(self._reorder_columns(with_late(out)))
+
     def _execute_pandas_merge(
         self,
         left_arrays: ArrayDict,
@@ -1592,7 +1706,7 @@ class PhysicalHashJoin(PhysicalPlan):
 
         Index columns are dropped (the merged row order is itself the eager
         order; the default RangeIndex regenerates at output), but the left's
-        with ``keep_left_index`` (an inner or left join). Arrow-backed
+        with ``keep_left_index`` (missing for a right row alone). Arrow-backed
         columns ride through as ArrowExtensionArray so string keys/payload
         stay columnar.
         """
@@ -1603,6 +1717,8 @@ class PhysicalHashJoin(PhysicalPlan):
         fast = self._try_cython_join(left_arrays, right_arrays)
         if fast is None and self.how == "left":
             fast = self._try_cython_left_join(left_arrays, right_arrays)
+        if fast is None and self.how == "outer" and not keep_left_index:
+            fast = self._outer_join(left_arrays, right_arrays)
         if fast is not None:
             return self._reorder_columns(fast)
 
@@ -1662,49 +1778,6 @@ class PhysicalHashJoin(PhysicalPlan):
                 if is_index_col(name):
                     out[name] = extract_array(merged[name])
         return self._reorder_columns(out)
-
-    def _execute_numpy_join(
-        self,
-        left_data: ArrayDict,
-        right_data: ArrayDict,
-    ) -> ArrayDict:
-        """Execute join using the indexer-based hash join kernel."""
-
-        # Pass arrays through in their native backend: the kernel computes
-        # indexers from key columns only and gathers payload columns with
-        # backend-preserving takes. (A previous np.asarray here converted
-        # Arrow string columns to object arrays on input - a full copy of
-        # every pass-through column.)
-        left_arrays = dict(left_data)
-        right_arrays = dict(right_data)
-
-        # Determine keys
-        if self.on is not None:
-            keys = list(self.on)
-            left_keys = None
-            right_keys = None
-        else:
-            keys = None
-            left_keys = list(self.left_on) if self.left_on else None
-            right_keys = list(self.right_on) if self.right_on else None
-
-        left_suffix, right_suffix = self.suffix
-
-        # Execute join
-        result = dispatch_kernel(
-            "hash_join",
-            "numpy",
-            left_arrays,
-            right_arrays,
-            keys=keys,
-            left_keys=left_keys,
-            right_keys=right_keys,
-            join_type=self.how,
-            left_suffix=left_suffix,
-            right_suffix=right_suffix,
-        )
-
-        return result
 
     def _execute_grace_hash_join(
         self,

@@ -1073,7 +1073,7 @@ class TestOrderRelaxedCollect:
 
     def test_relaxed_with_preserve_index_falls_back(self):
         # preserve_index observes row identity: the runtime guard keeps the
-        # indexer path even though the join is planned_acero. Result must
+        # join that carries the index even though the join is planned_acero. Result must
         # still equal the eager merge (index preserved).
         left, right = self._frames()
         q = left.lazy().join(right.lazy(), on="k", how="inner")

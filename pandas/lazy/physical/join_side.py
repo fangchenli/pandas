@@ -1,12 +1,17 @@
 """
-A left, semi or anti join whose tables come batch by batch.
+A left, outer, semi or anti join whose tables come batch by batch.
 
 Such a join gives its rows in the left table's order, each left row with its
 matches in the right table's order (or once, or not at all), so its result
 is that of the left table's batches one after the other. When the left table
 is a Parquet scan too big to read whole, or itself the result of a join that
 streams, the join takes it batch by batch: the right table is held, with one
-lookup of its keys that every batch goes through (``HeldSide``).
+lookup of its keys that every batch goes through (``HeldSide``). A right join
+is planned as a left one with its tables swapped.
+
+An outer join gives its rows in the order of their keys, so it only comes in
+batches when nobody sees the order: a left join's rows, and then the right rows
+that no batch had a match for.
 
 A right table that is a Parquet scan too big to read whole is not held:
 
@@ -20,7 +25,7 @@ A right table that is a Parquet scan too big to read whole is not held:
   (``_part_by_part``, physical/join_split.py), unless the right table proves to
   fit.
 
-The last two leave a left join's rows in another order, so they need a
+The last two leave a left or outer join's rows in another order, so they need a
 consumer that does not see it (``PhysicalHashJoin.order_free``).
 
 Which sides come in batches is decided from the footers
@@ -29,6 +34,7 @@ Which sides come in batches is decided from the footers
 
 from __future__ import annotations
 
+import itertools
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -46,24 +52,22 @@ from pandas.lazy.backends.numpy.join import KeyMembers
 from pandas.lazy.backends.types import is_index_col
 from pandas.lazy.physical.base import (
     StreamedBatches,
+    concat_batches,
     empty_schema_arrays,
 )
 from pandas.lazy.physical.fused import nonzero_rows
 from pandas.lazy.physical.groupby_stream import in_one_piece
 from pandas.lazy.physical.join import (
     is_i64_key,
-    same_type,
     materialized,
     take_all_columns,
-    take_or_missing,
-    takes_missing,
     with_unmatched,
 )
+from pandas.lazy.physical.join_memory import asks_only
 from pandas.lazy.physical.join_split import split_runs
 from pandas.lazy.physical.late import (
     n_rows,
     raw_items,
-    raw_update,
     with_late,
 )
 
@@ -141,11 +145,24 @@ def _batches(side: PhysicalPlan, context: ExecutionContext) -> Iterator[ArrayDic
 
 
 def _joined(held: HeldSide, batches: Iterable[ArrayDict]) -> Iterator[ArrayDict]:
-    """Each batch of the left table joined to the held right one."""
+    """Each batch of the left table joined to the held right one; for an
+    outer join, last the right rows that none had a match for."""
+    join = held.join
+    left: ArrayDict = {}
     try:
+        batches = (without_index(materialized(b)) for b in batches if n_rows(b))
+        if join.how == "outer":
+            left = next(batches, {}) or empty_schema_arrays(join.left.output_schema)
+            batches = itertools.chain([left], batches)
+            if not held.finds_unmatched(left):
+                # (the rows that no batch matches are not known)
+                parts = [dict(b.items()) for b in batches]
+                batches = iter([concat_batches(parts, None) or left])
         for batch in batches:
-            if n_rows(batch):
-                yield held.joined_to(batch)
+            left = {n: a[:0] for n, a in batch.items()}
+            yield held.joined_to(batch)
+        if held.matched is not None:
+            yield held.unmatched(left)
     finally:
         held.release()
 
@@ -181,6 +198,7 @@ def _part_by_part(
         0,
         {1: right.split},
         keep_unmatched=join.how != "semi",
+        keep_split=join.how == "outer",
     )
     for i, run in enumerate(runs):
         if i:
@@ -196,16 +214,16 @@ def _through_left(
     right: StreamedBatches,
 ) -> Iterator[ArrayDict]:
     """The right table's batches through a lookup of the left one's keys. A
-    semi or anti join notes which keys were seen; a left join gives the
-    matches as they come and last the left rows without one."""
+    semi or anti join notes which keys were seen; a left or outer join gives
+    the matches as they come, an outer one with them the right rows without
+    any, and last the left rows without one."""
     pairs = join.key_pairs() or []
-    shared = {a for a, b in pairs if a == b}
     empty = empty_schema_arrays(right.output_schema)
     lookup = own = None
-    if n_rows(left) and join._suffixed_columns(left, empty, shared) is not None:
+    if n_rows(left) and (asks_only(join) or join.pairs_rows(left, empty)):
         own = _Keys.of([left[a] for a, _ in pairs], join)
         if own is not None:
-            lookup = _key_lookup(own.cols, distinct=join.how != "left")
+            lookup = _key_lookup(own.cols, distinct=asks_only(join))
     if lookup is None or own is None:
         held = HeldSide(join, context, right.execute(context))
         yield from _joined(held, [left])
@@ -217,7 +235,7 @@ def _through_left(
         return lookup.matches(keys)
 
     try:
-        if join.how != "left":
+        if asks_only(join):
             found = np.zeros(lookup.n, dtype=bool)
             for batch in right.execute_batches(context):
                 found[matches(batch)[1]] = True
@@ -235,14 +253,16 @@ def _through_left(
             batch = without_index(materialized(batch))
             empty = {n: a[:0] for n, a in batch.items()}
             right_rows, left_rows = matches(batch)
+            alone[left_rows] = False
+            if join.how == "outer":
+                left_rows, right_rows = _with_rest(left_rows, right_rows, n_rows(batch))
             if len(left_rows):
-                alone[left_rows] = False
                 given = True
-                yield _row_pairs(join, left, left_rows, batch, right_rows)
+                yield join.row_pairs(left, left_rows, batch, right_rows)
         rest = nonzero_rows(alone)
         if len(rest) or not given:
             nowhere = np.full(len(rest), -1, dtype=np.int64)
-            yield _row_pairs(join, left, rest, empty, nowhere)
+            yield join.row_pairs(left, rest, empty, nowhere)
     finally:
         lookup.release()
 
@@ -263,7 +283,7 @@ class _Keys:
         for key in keys:
             text = None
             if is_text(key):
-                text = TextKeys(key, match_missing=join.how == "left")
+                text = TextKeys(key, match_missing=not asks_only(join))
                 key = text.codes
             elif not is_i64_key(key):
                 return None
@@ -284,6 +304,17 @@ class _Keys:
         return cols
 
 
+def _with_rest(
+    left_rows: np.ndarray, right_rows: np.ndarray, n_right: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Row pairs and after them the right rows that are in none."""
+    alone = np.ones(n_right, dtype=bool)
+    alone[right_rows] = False
+    rest = nonzero_rows(alone)
+    nowhere = np.full(len(rest), -1, dtype=np.int64)
+    return np.concatenate([left_rows, nowhere]), np.concatenate([right_rows, rest])
+
+
 def _key_lookup(cols: list[np.ndarray], distinct: bool) -> Any:
     """The lookup of the key columns ``cols``; None when two of them do not
     fit one number."""
@@ -291,25 +322,6 @@ def _key_lookup(cols: list[np.ndarray], distinct: bool) -> Any:
         return engine_entry.key_lookup(cols, distinct=distinct)
     except OverflowError:
         return None
-
-
-def _row_pairs(
-    join: PhysicalHashJoin,
-    left: ArrayDict,
-    left_rows: np.ndarray,
-    right: ArrayDict,
-    right_rows: np.ndarray,
-) -> ArrayDict:
-    """The rows of a left join from its row pairs, right row -1 for none."""
-    shared = {a for a, b in join.key_pairs() or [] if a == b}
-    renamed = join._suffixed_columns(left, right, shared)
-    assert renamed is not None
-    left, right = renamed
-    wanted = with_late({n: a for n, a in raw_items(right) if n not in shared})
-    out: ArrayDict = {}
-    raw_update(out, take_all_columns(left, left_rows))
-    raw_update(out, take_or_missing(wanted, right_rows))
-    return join.widened(join._reorder_columns(with_late(out)))
 
 
 class HeldSide:
@@ -334,6 +346,8 @@ class HeldSide:
         self.keys: _Keys | None = None
         self.lookup = None
         self.members = members
+        # for an outer join: the rows that have had a match
+        self.matched: np.ndarray | None = None
         if arrays is not None:
             # (every batch gathers from its columns: no late ones, and none
             # in many chunks)
@@ -347,7 +361,7 @@ class HeldSide:
         if self.keys is None:
             return
         cols = self.keys.cols
-        only_asks = self.join.how != "left"
+        only_asks = asks_only(self.join)
         if only_asks and len(cols) == 1 and len(cols[0]):
             span = max(_MEMBER_MIN_SPAN, _MEMBER_SPAN_PER_ROW * len(cols[0]))
             self.members = KeyMembers.of(cols[0], span)
@@ -359,8 +373,8 @@ class HeldSide:
         self.lookup = _key_lookup(cols, only_asks)
 
     def joined_to(self, left: ArrayDict) -> ArrayDict:
-        """The join of one batch of the left table."""
-        left = without_index(materialized(left))
+        """The join of one batch of the left table; for an outer join
+        without the right rows that it has no match for (``unmatched``)."""
         join = self.join
         keys = [left[k] for k in self.left_keys]
         out = None
@@ -371,7 +385,7 @@ class HeldSide:
             # (the keys of a table that was only marked)
             cols = cast("list[np.ndarray]", keys)
         if cols is not None:
-            if join.how != "left":
+            if asks_only(join):
                 keep = self._kept_rows(cols)
                 out = None if keep is None else take_all_columns(left, keep)
             elif self.lookup is not None:
@@ -405,14 +419,7 @@ class HeldSide:
 
     def _left_join(self, left: ArrayDict, cols: list[np.ndarray]) -> ArrayDict | None:
         """A batch's left join; None when it needs ``pd.merge``'s rules."""
-        shared = {
-            a for a, b in zip(self.left_keys, self.right_keys, strict=True) if a == b
-        }
-        if not all(same_type(left[k], self.arrays[k]) for k in shared):
-            return None
-        if self.join._suffixed_columns(left, self.arrays, shared) is None:
-            return None
-        if not all(map(takes_missing, self.arrays.values())):
+        if not self.join.pairs_rows(left, self.arrays):
             return None
         assert self.lookup is not None
         n_left = len(cols[0])
@@ -420,8 +427,32 @@ class HeldSide:
         matches = None
         if not self.lookup.unique:
             matches = np.bincount(left_rows, minlength=n_left)
+        if self.matched is not None:
+            self.matched[right_rows] = True
         left_rows, right_rows = with_unmatched(left_rows, right_rows, n_left, matches)
-        return _row_pairs(self.join, left, left_rows, self.arrays, right_rows)
+        return self.join.row_pairs(left, left_rows, self.arrays, right_rows)
+
+    def finds_unmatched(self, left: ArrayDict) -> bool:
+        """Whether batches like ``left`` go through the lookup, so that the
+        right rows they match are known; these are then noted."""
+        if self.lookup is None or self.keys is None:
+            return False
+        keys = [left[k] for k in self.left_keys]
+        if self.keys.numbered(keys) is None:
+            return False
+        if not self.join.pairs_rows(left, self.arrays):
+            return False
+        self.matched = np.zeros(n_rows(self.arrays), dtype=bool)
+        return True
+
+    def unmatched(self, left: ArrayDict) -> ArrayDict:
+        """The right rows that no left row matched, beside ``left``'s
+        columns (which has no rows)."""
+        assert self.matched is not None
+        self.join.order_dropped.seen = True
+        rest = nonzero_rows(~self.matched)
+        nowhere = np.full(len(rest), -1, dtype=np.int64)
+        return self.join.row_pairs(left, nowhere, self.arrays, rest)
 
     def release(self) -> None:
         if self.lookup is not None:
