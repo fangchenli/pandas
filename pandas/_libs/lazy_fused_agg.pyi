@@ -155,6 +155,12 @@ def conjunction_mask(
     piece: int = ...,
     every: int = ...,
 ) -> None: ...
+def codes_mask(
+    codes: np.ndarray,  # const int32_t[::1]
+    table: np.ndarray,  # const uint8_t[::1]
+    out: np.ndarray,  # uint8_t[::1]
+    narrow: bool,
+) -> None: ...
 def mask_rows(
     mask: np.ndarray,
     start: int,

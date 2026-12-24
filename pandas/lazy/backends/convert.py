@@ -24,6 +24,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
+    cast,
 )
 
 import numpy as np
@@ -276,6 +277,37 @@ def _arrow_common_type(types: list[pa.DataType]) -> pa.DataType | None:
     return common.pyarrow_dtype if isinstance(common, pd.ArrowDtype) else None
 
 
+# Bytes from which NumPy parts are joined on several threads: most of the
+# time goes to the output's fresh pages (900 MB of them: 0.35 s on one core)
+_PARALLEL_JOIN_MIN_BYTES = 1 << 24
+
+
+def _numpy_joined(parts: list[np.ndarray]) -> np.ndarray:
+    """``np.concatenate``, large parts of one type on several threads."""
+    from pandas.lazy.threads import (
+        elementwise_pool,
+        on_elementwise_thread,
+    )
+
+    dtype = parts[0].dtype
+    if (
+        len(parts) < 2
+        or dtype.hasobject
+        or any(p.dtype != dtype or p.ndim != 1 for p in parts)
+        or sum(p.nbytes for p in parts) < _PARALLEL_JOIN_MIN_BYTES
+        or on_elementwise_thread()
+    ):
+        return np.concatenate(parts)
+    ends = np.cumsum([len(p) for p in parts])
+    out = np.empty(int(ends[-1]), dtype=dtype)
+
+    def copy(part: np.ndarray, end: int) -> None:
+        out[end - len(part) : end] = part
+
+    list(elementwise_pool().map(copy, parts, ends.tolist()))
+    return out
+
+
 def concat_parts(parts: list[ArrayLike], op: str = "concat") -> ArrayLike:
     """Concatenate one column's parts, keeping their storage.
 
@@ -309,7 +341,7 @@ def concat_parts(parts: list[ArrayLike], op: str = "concat") -> ArrayLike:
                 pass
         reason = "Arrow parts with no common Arrow type"
     elif not any(is_arrow):
-        return np.concatenate(parts)
+        return _numpy_joined(cast("list[np.ndarray]", parts))
     import pandas as pd
 
     record_fallback(op, reason, "coverage" if all(is_arrow) else "coercion")
@@ -1178,7 +1210,11 @@ def _empty_as_planned(
         target = dt.to_pandas_dtype()
     except (TypeError, ValueError):
         return result
-    if getattr(result, "dtype", None) == target:
+    have = getattr(result, "dtype", None)
+    if have == target:
+        return result
+    if isinstance(have, pd.CategoricalDtype) and dt.categorical is None:
+        # (planned as object: a file's categories are not known then)
         return result
     try:
         return (

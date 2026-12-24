@@ -1500,6 +1500,36 @@ def conjunction_mask(
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
+def codes_mask(
+    const cnp.int32_t[::1] codes,
+    const cnp.uint8_t[::1] table,
+    cnp.uint8_t[::1] out,
+    bint narrow,
+) -> None:
+    """``out[i] = table[codes[i]]``, or ``out[i] &= table[codes[i]]`` with
+    ``narrow``, for a table of 0s and 1s (``np.take`` first copies the codes
+    to a wider type)."""
+    cdef:
+        Py_ssize_t i, n = codes.shape[0]
+        cnp.uint32_t size = <cnp.uint32_t>table.shape[0]
+        cnp.uint32_t code
+        bint outside = False
+    if out.shape[0] != n:
+        raise ValueError("one code for each row of the mask")
+    with nogil:
+        for i in range(n):
+            code = <cnp.uint32_t>codes[i]
+            if code >= size:
+                outside = True
+                break
+            if narrow:
+                out[i] &= table[code]
+            else:
+                out[i] = table[code]
+    if outside:
+        raise IndexError("a code outside the table")
+
+
 def mask_rows(
     const cnp.uint8_t[::1] mask,
     Py_ssize_t start,

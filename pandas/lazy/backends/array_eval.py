@@ -549,7 +549,7 @@ def _eager_string_column(arr: PyArrowArray) -> bool:
     )
 
 
-def _arrow_nan_to_null(result: PyArrowArray) -> PyArrowArray:
+def arrow_nan_to_null(result: PyArrowArray) -> PyArrowArray:
     """Make a float NaN in an Arrow arithmetic result null.
 
     With NaN treated as NA (the default), ``ArrowExtensionArray`` arithmetic
@@ -1211,20 +1211,21 @@ class ArrayEvaluator:
     def _chunked_predicate(self, node: Call) -> np.ndarray | None:
         """A filter of and / or / not over comparisons of plain NumPy
         columns with literals (``CounterID == 62 & EventDate >= d & ...``),
-        computed slice by slice on the elementwise pool: each slice's tests
+        computed slice by slice, on the elementwise pool: each slice's tests
         stay in cache and no whole-column mask is made per test (ClickBench
         q39's six tests over 2M rows: 15 -> 4 ms). The same booleans as
         the ufuncs over whole columns. None for any other shape."""
-        if on_elementwise_thread():
-            return None
         tree = self._predicate_tree(node)
         if tree is None:
             return None
         n = _predicate_rows(tree)
         if n is None or n < _CHUNKED_PREDICATE_MIN_ROWS:
             return None
+        # on a thread of the pool (a Parquet scan's row groups), the slices
+        # run one after the other: the other cores have their own
+        inline = on_elementwise_thread()
         pool = elementwise_pool()
-        if pool._max_workers <= 1:
+        if pool._max_workers <= 1 and not inline:
             return None
         out = np.empty(n, dtype=bool)
         compiled = _compiled_conjunction(tree)
@@ -1233,6 +1234,9 @@ class ArrayEvaluator:
             # ``workers``-th slice, so a filter whose rows sit together is
             # shared out (q43: CounterID 62 is one run of 600K of 2M rows)
             step = _COMPILED_PREDICATE_CHUNK_ROWS
+            if inline:
+                compiled.mask_parts(out, range(0, n, step), step)
+                return out
             workers = pool._max_workers
             list(
                 pool.map(
@@ -1250,7 +1254,7 @@ class ArrayEvaluator:
             with np.errstate(all="ignore"):  # a pool thread has its own state
                 out[lo:hi] = _predicate_slice(tree, lo, hi)
 
-        list(pool.map(run, range(0, n, step)))
+        list((map if inline else pool.map)(run, range(0, n, step)))
         return out
 
     def _predicate_tree(self, node: IRNode) -> PredicateTree | None:
@@ -1456,7 +1460,7 @@ class ArrayEvaluator:
         if backend == "arrow":
             result = self._try_arrow_cached_call(func, args, node.kwargs)
             if result is not None:
-                return _arrow_nan_to_null(result) if func in _ARITHMETIC else result
+                return arrow_nan_to_null(result) if func in _ARITHMETIC else result
 
         # For NumPy backend with pooling, reuse an ephemeral intermediate as the
         # output buffer to save an allocation. Only a freshly-computed
@@ -1631,7 +1635,7 @@ class ArrayEvaluator:
             # no Arrow kernel for these input types (e.g. bool - int16,
             # which eager computes on its masked arrays)
             return self._eager_call(node, args, f"{backend} kernel: {err}")
-        return _arrow_nan_to_null(result) if arrow_arith else result
+        return arrow_nan_to_null(result) if arrow_arith else result
 
     def _fallback_evaluate_call(
         self, node: Call, args: list[Any], backend: Literal["arrow", "numpy"]

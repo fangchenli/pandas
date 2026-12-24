@@ -459,7 +459,11 @@ def _eager_scan_schema(
                 dtype = np.dtype("float64")
             elif dtype.kind == "b":
                 dtype = np.dtype("object")
-        fields[name] = LazyDtype.from_pandas_dtype(dtype)
+        field = LazyDtype.from_pandas_dtype(dtype)
+        if field.categorical is not None and field.arrow_type is not None:
+            # the categories are in the data, which is not read here
+            field = replace(field, categorical=None)
+        fields[name] = field
     return Schema(fields)
 
 

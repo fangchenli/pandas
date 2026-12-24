@@ -227,7 +227,14 @@ def _low_gates(mp):
         (pipeline, ("_CONCURRENT_INPUT_MIN_ROWS",)),
         (array_eval, ("_PARALLEL_UFUNC_MIN_ROWS", "_CHUNKED_PREDICATE_MIN_ROWS")),
         (acore, ("_PARALLEL_ELEMENTWISE_MIN_ROWS",)),
-        (fused, ("_PARALLEL_NONZERO_MIN_ROWS", "_CHAIN_PENDING_MIN_ROWS")),
+        (
+            fused,
+            (
+                "_KERNEL_NONZERO_MIN_ROWS",
+                "_PARALLEL_NONZERO_MIN_ROWS",
+                "_CHAIN_PENDING_MIN_ROWS",
+            ),
+        ),
         (
             ncore,
             (

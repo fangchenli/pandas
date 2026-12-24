@@ -25,7 +25,12 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from pyarrow import csv
 
-from pandas.lazy.backends.array_eval import ArrayEvaluator
+from pandas._config import is_nan_na
+
+from pandas.lazy.backends.array_eval import (
+    ArrayEvaluator,
+    arrow_nan_to_null,
+)
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import (
     column_array,
@@ -73,7 +78,16 @@ from pandas.lazy.physical.base import (
     get_ordered_columns,
 )
 from pandas.lazy.physical.late import with_late
-from pandas.lazy.threads import arrow_use_threads
+from pandas.lazy.physical.parquet_filter import (
+    FilterFirst,
+    joined,
+)
+from pandas.lazy.threads import (
+    READ_PREFIX,
+    LazyPool,
+    arrow_use_threads,
+    thread_count,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -119,6 +133,40 @@ def _masked_arrow_type(dt: LazyDtype) -> pa.DataType | None:
     return pa.from_numpy_dtype(np.dtype(dt.numpy_dtype))
 
 
+def _plain_values(
+    column: pa.Array | pa.ChunkedArray, dt: LazyDtype | None
+) -> np.ndarray | None:
+    """The values of a scanned number or naive timestamp column that eager
+    reads as NumPy of the same layout, where they lie; None for another
+    column, one with missing values or in pieces, or memory that must not be
+    written to (kernels take writable arrays)."""
+    if dt is None or dt.numpy_dtype is None or dt.arrow_type is not None:
+        return None
+    if dt.na_semantics == "na" or column.null_count:
+        return None
+    kind = column.type
+    if not (
+        pa.types.is_integer(kind)
+        or pa.types.is_floating(kind)
+        or (pa.types.is_timestamp(kind) and kind.tz is None)
+    ):
+        return None
+    dtype = np.dtype(dt.numpy_dtype)
+    if np.dtype(kind.to_pandas_dtype()).newbyteorder("=") != dtype and not (
+        pa.types.is_timestamp(kind) and dtype == np.dtype(f"M8[{kind.unit}]")
+    ):
+        return None
+    if isinstance(column, pa.ChunkedArray):
+        if column.num_chunks != 1:
+            return None
+        column = column.chunk(0)
+    values = column.buffers()[1]
+    if values is None or not values.is_mutable:
+        return None
+    n = len(column)
+    return np.frombuffer(values, dtype, n, column.offset * dtype.itemsize)
+
+
 def _scanned_arrays(
     batch: pa.RecordBatch,
     dtype_backend: str | None,
@@ -141,13 +189,19 @@ def _scanned_arrays(
     # a masked column (Int64, Float64, boolean) is stored in Arrow: the
     # scanned column already is that storage, so it is kept as read rather
     # than converted to the masked array and back
+    # (its NaNs are missing values, as ``FloatingArray`` reads them)
     direct = {
-        name: batch.column(name)
+        name: arrow_nan_to_null(batch.column(name))
         for name in batch.schema.names
         if schema is not None
         and name in schema
         and _masked_arrow_type(schema[name]) == batch.schema.field(name).type
     }
+    if dtype_backend is None and schema is not None:
+        for name in batch.schema.names:
+            plain = _plain_values(batch.column(name), schema.fields.get(name))
+            if plain is not None:
+                direct[name] = plain
     if direct:
         rest = [n for n in batch.schema.names if n not in direct]
         converted = eager_source_columns(batch.select(rest), dtype_backend)
@@ -242,32 +296,35 @@ _Task = tuple["ds.ParquetFileFragment", list[int], list[int]]
 
 def _read_in_order(
     tasks: list[_Task],
-    columns: list[str],
-    convert: Callable[[pa.Table, _Task], ArrayDict | None],
+    read_task: Callable[[pq.ParquetFile, _Task, bool], ArrayDict | None],
+    coded: Callable[[_Task], list[str] | None],
 ) -> Iterator[ArrayDict]:
-    """``convert`` of the row groups of each (file fragment, row groups)
-    task, in order (None results left out); up to a thread per core read
-    and convert side by side, each decoding its own row groups."""
-    from pandas.lazy.threads import LazyPool, thread_count
-
+    """``read_task`` of the open file and row groups of each task, in order
+    (None results left out); up to a thread per core read side by side, each
+    decoding its own row groups. With fewer tasks than cores each is told
+    (its last argument) to decode its columns side by side too. ``coded``:
+    the text columns of a task's file to read as dictionary codes."""
     metadata: dict[str, pq.FileMetaData] = {}
     for fragment, _, _ in tasks:
         if fragment.path not in metadata:
             metadata[fragment.path] = fragment.metadata
 
     def read(task: _Task) -> ArrayDict | None:
-        fragment, groups, _ = task
+        fragment = task[0]
         file = pq.ParquetFile(
             fragment.path,
             filesystem=fragment.filesystem,
             metadata=metadata[fragment.path],
+            read_dictionary=coded(task),
             pre_buffer=False,
         )
-        table = file.read_row_groups(groups, columns=columns, use_threads=False)
-        return convert(table, task) if table.num_rows else None
+        return read_task(file, task, few)
 
     width = max(thread_count(), 1)
-    with LazyPool(max_workers=width, thread_name_prefix="lazy-scan-read") as pool:
+    few = len(tasks) < width and arrow_use_threads()
+    # (with cores to spare, the kernels may use them too)
+    prefix = "lazy-scan-read" if few else READ_PREFIX
+    with LazyPool(max_workers=width, thread_name_prefix=prefix) as pool:
         pending: deque[Any] = deque()
         it = iter(tasks)
         for task in itertools.islice(it, width + _READ_AHEAD):
@@ -279,6 +336,32 @@ def _read_in_order(
                 pending.append(pool.submit(read, nxt))
             if arrays is not None:
                 yield arrays
+
+
+def _arrow_mask(table: pa.Table, test: pc.Expression, predicate: Expr) -> np.ndarray:
+    """The rows of ``table`` that ``predicate`` keeps, tested as the Arrow
+    filter ``test``, as a mask."""
+    read = table.select(sorted(get_referenced_columns(predicate)))
+    numbered = read.append_column(_ROW_NUMBER, pa.array(np.arange(table.num_rows)))
+    mask = np.zeros(table.num_rows, dtype=bool)
+    mask[numbered.filter(test).column(_ROW_NUMBER).to_numpy()] = True
+    return mask
+
+
+def _narrowed(mask: np.ndarray, among: np.ndarray | None) -> np.ndarray:
+    return mask if among is None else np.logical_and(mask, among)
+
+
+def _row_numbers(task: _Task) -> np.ndarray:
+    """The number in the whole scan of each row of a task's row groups."""
+    fragment, groups, firsts = task
+    sizes = {g.id: g.num_rows for g in fragment.row_groups}
+    return np.concatenate(
+        [
+            np.arange(f, f + sizes[g], dtype=np.int64)
+            for g, f in zip(groups, firsts, strict=True)
+        ]
+    )
 
 
 def _in_one_piece(arrays: ArrayDict) -> ArrayDict:
@@ -834,13 +917,40 @@ class PhysicalParquetScan(PhysicalPlan):
             context.index_names = [None]
             yield arrays
 
-    def _kept_rows(
-        self, table: pa.Table, numbers: np.ndarray | None = None
+    def _read_rows(
+        self,
+        file: pq.ParquetFile,
+        groups: list[int],
+        columns: list[str],
+        numbers: np.ndarray | None,
+        use_threads: bool,
     ) -> ArrayDict | None:
-        """A row-group batch as engine arrays, converted once and then cut
-        to the rows the predicate keeps (a NumPy column by a mask, an Arrow
-        one by Arrow's filter); None when it keeps none. No row index."""
-        keep = list(self.columns) if self.columns else None
+        """All rows of the row groups as engine arrays, with ``numbers`` as
+        the row index if given; None when they hold none."""
+        table = file.read_row_groups(groups, columns=columns, use_threads=use_threads)
+        if table.num_rows == 0:
+            return None
+        return self._engine_arrays(table, numbers)
+
+    def _read_kept_rows(
+        self,
+        file: pq.ParquetFile,
+        groups: list[int],
+        first: FilterFirst,
+        numbers: np.ndarray | None,
+        use_threads: bool,
+    ) -> ArrayDict | None:
+        """The rows of the row groups that the predicate keeps, as engine
+        arrays (as ``_read_rows``); its columns are read and tested first."""
+        found = first.read(file, groups, self._test_table, use_threads)
+        if found is None:
+            return None
+        table, rows = found
+        return self._engine_arrays(table, None if numbers is None else numbers[rows])
+
+    def _engine_arrays(self, table: pa.Table, numbers: np.ndarray | None) -> ArrayDict:
+        """A row-group batch as engine arrays, with ``numbers`` as the row
+        index if given, else none."""
         arrays = _scanned_arrays(
             table, self.dtype_backend, 0, schema=self.schema, index=False
         )
@@ -848,30 +958,65 @@ class PhysicalParquetScan(PhysicalPlan):
         if numbers is not None:
             # each row numbered by its place in the file
             arrays[INDEX_COL_NAME] = numbers
-            if keep is not None:
-                keep = [*keep, INDEX_COL_NAME]
-        if self.predicate is not None:
-            try:
-                mask = self._mask(arrays, table.num_rows)
-            except TypeError:
-                # a comparison eager refuses on the converted column (a
-                # date32 column read as dates, against a Timestamp) that
-                # Arrow's filter takes, as the dataset scanner applied it
-                arrow_filter = self._build_arrow_filters(self.predicate)
-                if arrow_filter is None:
-                    raise
-                if numbers is not None:
-                    table = table.append_column(INDEX_COL_NAME, pa.array(numbers))
-                return self._kept_rows_filtered(table.filter(arrow_filter))
-            return _cut(arrays, mask, keep)
-        if keep is not None:
-            arrays = {name: arrays[name] for name in keep}
         return arrays
 
-    def _mask(self, arrays: ArrayDict, n: int) -> np.ndarray:
-        """The predicate tested on converted columns, as a NumPy mask."""
-        assert self.predicate is not None
-        mask = ArrayEvaluator(arrays, schema=self.schema).evaluate(self.predicate._ir)
+    def _test_table(
+        self, table: pa.Table, predicate: Expr, among: np.ndarray | None
+    ) -> np.ndarray:
+        """The rows of ``table`` that ``predicate`` keeps among those of the
+        mask ``among`` (all: None), as a mask or as their positions; tested
+        on the columns as eager reads them."""
+        from pandas.lazy.physical.fused import kept_rows
+
+        parts = split_conjuncts(predicate._ir)
+        if self.dtype_backend is None and any(
+            pa.types.is_date(kind) for kind in table.schema.types
+        ):
+            # eager reads a date as a Python object: Arrow's filter tests
+            # the days in place
+            by_arrow: list[IRNode] = []
+            left: list[IRNode] = []
+            for part in parts:
+                read = get_referenced_columns(Expr(part))
+                dates = any(pa.types.is_date(table.field(c).type) for c in read)
+                (by_arrow if dates else left).append(part)
+            days = joined(by_arrow)
+            test = self._build_arrow_filters(days)
+            if test is None:
+                left = parts
+            else:
+                among = _narrowed(_arrow_mask(table, test, days), among)
+            if not left:
+                assert among is not None
+                return among
+            if len(left) < len(parts):
+                predicate = joined(left)
+                table = table.select(sorted(get_referenced_columns(predicate)))
+        arrays = _scanned_arrays(
+            table, self.dtype_backend, 0, schema=self.schema, index=False
+        )
+        try:
+            rows = kept_rows(arrays, predicate._ir, self.schema, among)
+            if rows is not None:
+                return rows
+            mask = self._mask(arrays, table.num_rows, predicate)
+        except TypeError:
+            # a comparison eager refuses on the converted column that
+            # Arrow's filter takes, as the dataset scanner applied it
+            test = self._build_arrow_filters(predicate)
+            if test is None:
+                raise
+            mask = _arrow_mask(table, test, predicate)
+        return _narrowed(mask, among)
+
+    def _mask(
+        self, arrays: ArrayDict, n: int, predicate: Expr | None = None
+    ) -> np.ndarray:
+        """``predicate`` (the scan's: None) tested on converted columns, as
+        a NumPy mask."""
+        predicate = self.predicate if predicate is None else predicate
+        assert predicate is not None
+        mask = ArrayEvaluator(arrays, schema=self.schema).evaluate(predicate._ir)
         if not isinstance(mask, (np.ndarray, pa.Array, pa.ChunkedArray)):
             mask = selection_mask(mask, n)
         if isinstance(mask, (pa.Array, pa.ChunkedArray)):
@@ -918,26 +1063,6 @@ class PhysicalParquetScan(PhysicalPlan):
                     cut = {name: arr[:left] for name, arr in cut.items()}
                 left -= rows
             yield cut
-
-    def _kept_rows_filtered(self, table: pa.Table) -> ArrayDict | None:
-        """``_kept_rows`` of a batch Arrow already filtered."""
-        if table.num_rows == 0:
-            return None
-        numbers = None
-        if INDEX_COL_NAME in table.column_names:
-            # the rows' numbers in the file (``_numbered_batches``)
-            numbers = table.column(INDEX_COL_NAME).to_numpy()
-            table = table.drop_columns([INDEX_COL_NAME])
-        arrays = _scanned_arrays(
-            table, self.dtype_backend, 0, schema=self.schema, index=False
-        )
-        arrays.pop(INDEX_COL_NAME, None)
-        keep = list(self.columns) if self.columns else None
-        if keep is not None:
-            arrays = {name: arrays[name] for name in keep}
-        if numbers is not None:
-            arrays[INDEX_COL_NAME] = numbers
-        return arrays
 
     def _batches_through_ops(
         self, dataset: ds.Dataset, context: ExecutionContext
@@ -991,16 +1116,19 @@ class PhysicalParquetScan(PhysicalPlan):
         if self.pieces is not None or not isinstance(dataset, ds.FileSystemDataset):
             return None
         partitioning = getattr(dataset, "partitioning", None)
-        if has_view_types(dataset.schema) or (
-            partitioning is not None and partitioning.schema.names
-        ):
+        if partitioning is not None and partitioning.schema.names:
             return None
+        columns = list(self.columns) if self.columns else list(dataset.schema.names)
+        # (a categorical's categories are the values of every row group)
         filter_expr = (
             None
-            if self.predicate is None
-            else self._build_arrow_filters(self.predicate)
+            if any(
+                pa.types.is_dictionary(dataset.schema.field(c).type)
+                for c in columns
+                if c in dataset.schema.names
+            )
+            else self._pruning_filter()
         )
-        columns = list(self.columns) if self.columns else list(dataset.schema.names)
         needed = list(columns)
         if self.predicate is not None:
             for name in sorted(get_referenced_columns(self.predicate)):
@@ -1009,52 +1137,69 @@ class PhysicalParquetScan(PhysicalPlan):
         fragments = list(dataset.get_fragments())
         if not all(set(needed) <= set(f.physical_schema.names) for f in fragments):
             return None
-        tasks: list[_Task] = []
+        if any(has_view_types(f.physical_schema) for f in fragments):
+            return None  # (read cast, see ``_open``)
+        # (row groups to read of each file, with the number of their first row)
+        found: list[tuple[ds.ParquetFileFragment, list[tuple[int, int, int]]]] = []
         file_start = 0
         for fragment in fragments:
-            groups = (
-                [g.id for g in fragment.row_groups]
-                if filter_expr is None
-                else [
+            kept = {g.id for g in fragment.row_groups}
+            if filter_expr is not None:
+                kept = {
                     g.id
                     for piece in fragment.split_by_row_group(filter_expr)
                     for g in piece.row_groups
-                ]
-            )
-            sizes = {g.id: g.num_rows for g in fragment.row_groups}
-            starts = {}
+                }
+            groups = []
             for g in fragment.row_groups:
-                starts[g.id] = file_start
+                if g.id in kept:
+                    groups.append((g.id, g.num_rows, file_start))
                 file_start += g.num_rows
+            found.append((fragment, groups))
+        if sum(n for _, groups in found for _, n, _ in groups) < rows * thread_count():
+            # too few rows for a task a core: a row group is a task
+            rows = 1
+        tasks: list[_Task] = []
+        for fragment, groups in found:
             chunk: list[int] = []
+            firsts: list[int] = []
             n = 0
-            for g in groups:
+            for g, size, first in groups:
                 chunk.append(g)
-                n += sizes[g]
+                firsts.append(first)
+                n += size
                 if n >= rows:
-                    tasks.append((fragment, chunk, [starts[i] for i in chunk]))
-                    chunk, n = [], 0
+                    tasks.append((fragment, chunk, firsts))
+                    chunk, firsts, n = [], [], 0
             if chunk:
-                tasks.append((fragment, chunk, [starts[i] for i in chunk]))
-        if not numbered:
-            if then is not None:
-                return _read_in_order(
-                    tasks, needed, lambda t, _: then(self._kept_rows(t))
+                tasks.append((fragment, chunk, firsts))
+        filters: dict[str, FilterFirst] = {}
+        if self.predicate is not None:
+            for fragment in fragments:
+                filters[fragment.path] = FilterFirst.of(
+                    fragment.metadata,
+                    fragment.physical_schema,
+                    columns,
+                    self.predicate,
                 )
-            return _read_in_order(tasks, needed, lambda t, _: self._kept_rows(t))
 
-        def numbered_rows(table: pa.Table, task: _Task) -> ArrayDict | None:
-            fragment, groups, firsts = task
-            sizes = {g.id: g.num_rows for g in fragment.row_groups}
-            numbers = np.concatenate(
-                [
-                    np.arange(f, f + sizes[g], dtype=np.int64)
-                    for g, f in zip(groups, firsts, strict=True)
-                ]
+        def read(
+            file: pq.ParquetFile, task: _Task, use_threads: bool
+        ) -> ArrayDict | None:
+            numbers = _row_numbers(task) if numbered else None
+            first = filters.get(task[0].path)
+            arrays = (
+                self._read_rows(file, task[1], needed, numbers, use_threads)
+                if first is None
+                else self._read_kept_rows(file, task[1], first, numbers, use_threads)
             )
-            return self._kept_rows(table, numbers)
+            return arrays if then is None else then(arrays)
 
-        return _read_in_order(tasks, needed, numbered_rows)
+        return _read_in_order(
+            tasks,
+            read,
+            lambda task: filters[task[0].path].coded if filters else None,
+        )
 
     def _keep_matching(self, rows: _Rows, predicate: IRNode) -> _Rows:
         """The rows of an Arrow batch or table that ``predicate`` keeps."""
@@ -1105,9 +1250,9 @@ class PhysicalParquetScan(PhysicalPlan):
         first = self._read_filtered_first(dataset)
         if first is not None:
             return first
-        if self.predicate is not None and searches_text(self.predicate._ir):
-            # Arrow's substring search runs ~25x slower than the engine's:
-            # the row groups are read and tested on all cores
+        if self.predicate is not None:
+            # the row groups are read and tested on all cores, the
+            # predicate's columns first
             groups = self._row_group_batches(dataset, _TASK_ROWS)
             if groups is not None:
                 parts = list(self._converted_row_groups(groups, context))
@@ -1228,6 +1373,18 @@ class PhysicalParquetScan(PhysicalPlan):
         expr = self._ir_to_arrow_expr(predicate._ir)
         return expr if isinstance(expr, pc.Expression) else None
 
+    def _pruning_filter(self) -> pc.Expression | None:
+        """The conditions of the predicate that Arrow's filter can express,
+        to rule row groups out by their statistics; None for none."""
+        if self.predicate is None:
+            return None
+        found = None
+        for part in split_conjuncts(self.predicate._ir):
+            test = self._build_arrow_filters(Expr(part))
+            if test is not None:
+                found = test if found is None else found & test
+        return found
+
     def pieces_that_can_match(self) -> ParquetPieces:
         """``pieces`` without the row groups in which, by their statistics, no
         row passes the predicate. The Arrow scanner skips the same ones."""
@@ -1290,6 +1447,15 @@ class PhysicalParquetScan(PhysicalPlan):
         dt = self.schema.fields.get(name)
         return dt is None or dt.na_semantics == "nan"
 
+    def _is_categorical(self, ir: IRNode) -> bool:
+        """Whether ``ir`` is a column read as an Arrow dictionary."""
+        dt = self.schema.fields.get(ir.name) if isinstance(ir, FieldRef) else None
+        return (
+            dt is not None
+            and dt.arrow_type is not None
+            and pa.types.is_dictionary(dt.arrow_type)
+        )
+
     def _nan_fields(self, ir: Call) -> list[str]:
         """The NaN-semantics columns a leaf predicate's arguments reference."""
         return [
@@ -1297,6 +1463,20 @@ class PhysicalParquetScan(PhysicalPlan):
             for a in ir.args
             if isinstance(a, FieldRef) and self._nan_semantics(a.name)
         ]
+
+    def _masked_float_fields(self, ir: Call) -> list[str]:
+        """The masked float columns (``Float64``) a leaf predicate's
+        arguments reference, unless a NaN is kept apart from a missing
+        value (``future.distinguish_nan_and_na``)."""
+        if not is_nan_na():
+            return []
+        out = []
+        for arg in ir.args:
+            dt = self.schema.fields.get(arg.name) if isinstance(arg, FieldRef) else None
+            kind = None if dt is None else _masked_arrow_type(dt)
+            if kind is not None and pa.types.is_floating(kind):
+                out.append(cast("FieldRef", arg).name)
+        return out
 
     def _is_float(self, name: str) -> bool:
         dt = self.schema.fields.get(name)
@@ -1344,6 +1524,13 @@ class PhysicalParquetScan(PhysicalPlan):
                         expr, pc.is_null(pc.field(name), nan_is_null=True)
                     )
                 return expr
+            if negated or func == "not_equal":
+                # a NaN in a masked float column is a missing value: the
+                # comparison is null there, not True
+                for name in self._masked_float_fields(ir):
+                    expr = pc.if_else(
+                        pc.is_nan(pc.field(name)), pa.scalar(None, pa.bool_()), expr
+                    )
             return self._two_valued(expr, ir, negated)
 
         if func in ("and_", "or_") and len(ir.args) == 2:
@@ -1368,7 +1555,7 @@ class PhysicalParquetScan(PhysicalPlan):
                 isinstance(target, FieldRef)
                 and self._nan_semantics(target.name)
                 and self._is_float(target.name)
-            )
+            ) or bool(self._masked_float_fields(ir))
             expr = pc.is_null(arg, nan_is_null=nan_is_null)
             return pc.invert(expr) if func == "is_not_null" else expr
 
@@ -1402,6 +1589,8 @@ class PhysicalParquetScan(PhysicalPlan):
             value = arg.value if isinstance(arg, IRLiteral) else arg
             if col is None or not isinstance(value, str):
                 return None
+            if self._is_categorical(ir.args[0]):
+                return None  # Arrow has no text kernel for a dictionary
             if func == "str_startswith":
                 expr = pc.starts_with(col, value)
             elif func == "str_endswith":

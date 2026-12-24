@@ -305,6 +305,39 @@ gap on the text queries (q23 in memory 2.5 s against Polars 0.44; q34
 Polars' reader (Title 1.1 s). In this dev build each fresh process also
 compiles the engine modules it imports first (~20 ms a query).
 
+### The filter's columns first
+
+A filtered scan was read by Arrow's dataset scanner, which decodes every
+column and then filters them all. `physical/parquet_filter.py` reads each task
+of row groups in two steps: the columns the predicate tests, then, at the rows
+it keeps, the others. Row groups without such a row skip the second step.
+
+- **Text as codes.** A narrow dictionary-coded text column (under 3 bytes a
+  row in the footer) is read as Arrow dictionary codes. A condition on it alone
+  is tested once per value and looked up by code (`codes_mask`). Decoding
+  `l_shipinstruct` as text took 380 ms at SF-10, as codes 42 ms.
+- **The engine's kernels.** The other conditions run through the same ordered
+  conjuncts as an in-memory filter (`fused.kept_rows`), on one thread per
+  task. Conditions on a `date32` column stay with Arrow's filter.
+- **Few row groups.** With fewer tasks than cores a row group is a task, its
+  columns are decoded side by side and the kernels may use the other cores.
+- **What is left is decoding.** Snappy pages of `l_partkey` and
+  `l_extendedprice` take 0.22 s each on four cores (Polars: 0.15 s).
+
+| | before | now |
+| --- | --- | --- |
+| TPC-H SF-10, 22 queries, default budget | 35.7 s, peaks 62.3 GB | 31.1 s, 55.2 GB |
+| the same at 500 MB | 62.0 s | 49.4 s |
+| q6 / q12 / q14 / q19 | 0.92 / 1.59 / 1.07 / 2.27 s | 0.67 / 1.17 / 0.85 / 1.23 s |
+| ClickBench, 20M rows, 43 queries | 27.8 s, 61.5 GB | 26.8 s, 58.8 GB |
+
+ClickBench q37 to q43 read two row groups and are 10 to 30 ms slower.
+
+Two wrong results older than this were found by random filters: a categorical
+column scanned from Parquet came back as all missing (the plan took the empty
+schema's categories for the column's), and a NaN in a `Float64` column
+compared as a value.
+
 ### Join lookups at SF-50
 
 q9 at SF-50 peaked at 12.5 GB at the default budget (9.8 GB here): the
@@ -394,8 +427,8 @@ budget set with `POLARS_OOC_MEMORY_BUDGET_MB`):
 
 | | lazy pandas | Polars 2.2 |
 | --- | --- | --- |
-| default budget: total time / largest peak | 38.3 s / 7.6 GB | 20.1 s / 3.7 GB |
-| 500 MB budget: total time / largest peak | 62.0 s / 1.5 GB | 37.0 s / 1.3 GB |
+| default budget: total time / largest peak | 31.1 s / 7.6 GB | 20.1 s / 3.7 GB |
+| 500 MB budget: total time / largest peak | 49.4 s / 1.4 GB | 37.0 s / 1.3 GB |
 
 ### A warning when a join will not fit
 

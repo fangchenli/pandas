@@ -63,6 +63,9 @@ def thread_count() -> int:
 # inside a morsel must not fan out again).
 _ENGINE_PREFIX = "lazy-"
 _ELEMENTWISE_PREFIX = "lazy-arrow-elementwise"
+# The threads that read a file's row groups side by side and test the
+# scan's predicate on each: its kernels must not fan out either
+READ_PREFIX = f"{_ELEMENTWISE_PREFIX}-read"
 
 
 # The pool whose task the calling thread is running in place of one of the

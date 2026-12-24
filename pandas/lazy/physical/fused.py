@@ -210,6 +210,9 @@ _CONJUNCT_SPARSE_BELOW = 1 / 64
 _CONJUNCT_ROWS_BELOW = 0.2
 
 
+# (NumPy's branches on each row: 1.0 ms for a mixed mask of 512K rows that
+# the kernel writes in 0.3)
+_KERNEL_NONZERO_MIN_ROWS = 10_000
 _PARALLEL_NONZERO_MIN_ROWS = 2_000_000
 
 
@@ -243,15 +246,19 @@ def nonzero_rows(mask: np.ndarray) -> np.ndarray:
 
     n = len(mask)
     if (
-        n < _PARALLEL_NONZERO_MIN_ROWS
+        n < _KERNEL_NONZERO_MIN_ROWS
         or mask.dtype != np.bool_
         or mask.ndim != 1
         or not mask.flags.c_contiguous
-        or on_elementwise_thread()
     ):
         return np.flatnonzero(mask)
 
     from pandas._libs.lazy_fused_agg import mask_rows
+
+    if n < _PARALLEL_NONZERO_MIN_ROWS or on_elementwise_thread():
+        rows = np.empty(int(np.count_nonzero(mask)), dtype=np.intp)
+        mask_rows(mask.view(np.uint8), 0, n, rows, 0)
+        return rows
 
     pool = elementwise_pool()
     step = -(-n // pool._max_workers)
@@ -629,6 +636,15 @@ def _conjunctive_mask(
     out = np.zeros(n, dtype=bool)
     out[idx] = True
     return out
+
+
+def kept_rows(
+    arrays: ArrayDict, ir: IRNode, schema: Schema | None, among: np.ndarray | None
+) -> np.ndarray | None:
+    """The rows a predicate keeps among those of the mask ``among`` (all:
+    None), as a mask or as ascending positions; None when it is not worth
+    splitting into its conditions and the evaluator should run it."""
+    return _conjunctive_mask(arrays, ir, schema, among, rows_ok=True)
 
 
 def _merged_fused_parts(

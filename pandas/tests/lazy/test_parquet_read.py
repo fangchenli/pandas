@@ -125,11 +125,9 @@ class TestTextSearch:
         # takes batches of more)
         assert len(by_row_groups) == 1
 
-    def test_other_filters_stay_with_arrow(self, pages, by_row_groups):
+    def test_a_scan_without_a_filter_stays_with_arrow(self, pages, by_row_groups):
         frame, path = pages
-        got = scan(path).filter(col("phrase") == "cats").collect()
-        expected = frame.lazy().filter(col("phrase") == "cats").collect()
-        tm.assert_frame_equal(got, expected)
+        tm.assert_frame_equal(scan(path).collect(), frame)
         assert by_row_groups == []
 
 
