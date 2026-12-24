@@ -248,7 +248,8 @@ What the time went to, and what changed:
   (TPC-H q1: 2.6 s against 4.7 read whole); many groups barely shrink, and
   the in-memory group-by over the whole input is faster (ClickBench q33,
   q19, q22: about twice), but for many rows by keys that one table takes
-  ("Many groups in no order"). A distinct takes batches only to save memory.
+  ("Many groups in no order"). A distinct chooses in the same way ("Distinct
+  rows that repeat").
 - **Substring filters.** Arrow's `match_substring` is about 25 times
   slower than the engine's kernel (3.5 s against 0.14 for 20M URLs). A
   whole read whose predicate looks for a substring reads and tests each
@@ -948,7 +949,7 @@ SF-10 `lineitem`, 500 MB, to a file, old and new in turn:
 | sum and mean by supplier and a text (700K) | 13.4 s / 1.0 GB | 3.6 s / 0.6 GB | 2.6 s / 2.8 GB |
 
 **With memory for the whole input** a group-by takes the batches of a scan too
-where that is faster (`_many_rows_fit_table` in engine/pipeline.py): by two keys or
+where that is faster (`_many_rows` in engine/pipeline.py): by two keys or
 more, over at least 16M rows that the table takes. Up to 64K rows, from the row
 groups that can match the predicate, go through the query's filters and computed
 columns, and tell how many rows will reach the group-by, whether the keys pack and
@@ -1039,10 +1040,33 @@ SF-10 `lineitem`, 500 MB, to a file:
 | distinct pairs of a text and part (13M) | 6.1 s / 1.1 GB | 5.2 s / 1.1 GB | 3.3 s / 3.2 GB |
 | distinct parts (2M) | 1.5 s / 0.9 GB | 1.0 s / 0.6 GB | 0.9 s / 0.9 GB |
 
-With memory for the whole input a distinct still reads it whole. Batches would be
-faster and take a fifth of the memory where many rows repeat (3.8 s against 5.1
-for the first query), and are slower on files of a few million rows, on text and
-on a file in the order of its key.
+**While what stays fits in memory** nothing is split by key at all
+(`physical/distinct_one_table.py`). A batch is looked up on a thread, its new keys
+are entered in the order of the batches, and the rows that were new are the
+result, in the order of the input. When memory runs out, or a row has no key, the
+rows found so far and the table go on to the split above. Where the first 4M rows
+show that a row hardly comes again in a later batch (a file in the order of its
+key), one table is used only if all are sure to fit. Distinct parts at 500 MB, to a
+file: 0.9 s against 1.2.
+
+**With memory for the whole input** a distinct now takes the batches of a scan
+where that is faster (`_few_groups` and `_many_rows` in engine/pipeline.py): when a
+sample has few distinct values, or when 16M rows or more reach it. It still reads
+whole for one whole-number key, whose values serve as places, for keys of
+many texts, and where a text comes along that is no key (up to 1.8 times as slow in
+batches).
+
+SF-10 `lineitem` (60M rows), default budget:
+
+| | read whole | in batches |
+| --- | --- | --- |
+| part and supplier (8M) | 2.5 s / 4.4 GB | 1.7 s / 1.1 GB |
+| supplier and quantity (5M) | 2.6 s / 4.7 GB | 1.3 s / 1.0 GB |
+| a text and part (14M) | 4.6 s / 5.2 GB | 2.7 s / 1.8 GB |
+| two dates (442K) | 1.6 s / 4.0 GB | 0.8 s / 0.8 GB |
+| a text of 7 values | 3.1 s / 3.0 GB | 1.1 s / 0.7 GB |
+| order and line (all distinct) | 2.4 s / 4.0 GB | 1.4 s / 1.9 GB |
+| part and price (46M) | 3.3 s / 5.0 GB | 3.4 s / 2.1 GB |
 
 ### Distinct rows that hardly repeat
 

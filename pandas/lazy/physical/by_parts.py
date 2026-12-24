@@ -50,6 +50,10 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.physical.seen_keys import (
+        KeyTable,
+        PackedColumn,
+    )
 
 # The input row of a row, in a column that projections and filters pass on
 # as they do an index
@@ -134,6 +138,17 @@ class KeyParts:
         self.seen = SeenKeys.of(
             arrays, keys, self._reserve, self._release, self._make_room
         )
+
+    def start_from(
+        self, arrays: ArrayDict, table: KeyTable, columns: list[PackedColumn]
+    ) -> None:
+        """Add ``arrays``, whose keys ``table`` holds, and leave out later rows
+        with these keys."""
+        seen = SeenKeys.of_table(
+            table, columns, self._reserve, self._release, self._make_room
+        )
+        self.add(arrays)
+        self.seen = seen
 
     def _make_room(self) -> bool:
         """Put the parts on disk, for a table that leaves out most of the rows

@@ -63,8 +63,8 @@ class _TooManyRepeat(Exception):
     """More keys may repeat than there is memory for."""
 
 
-class _Memory:
-    """What the two passes hold of the budget."""
+class Memory:
+    """What a distinct holds of the budget."""
 
     def __init__(self, budget: MemoryBudget | None) -> None:
         self.budget = budget
@@ -89,6 +89,10 @@ class _Memory:
             self.budget.release(size)
         self.held -= size
 
+    def work_limit(self) -> int | None:
+        """What the batches worked on may take."""
+        return None if self.budget is None else self.budget.share(_WORK_SHARE)
+
 
 def distinct_in_two_passes(
     first: ArrayDict,
@@ -106,7 +110,7 @@ def distinct_in_two_passes(
     columns = pack_plan(first, keys)
     if columns is None:
         return None
-    memory = _Memory(budget)
+    memory = Memory(budget)
     # Of twice the rows twice the share repeats, if the keys come at random
     share = min(repeats * again.rows / max(n_rows(first), 1), 1)
     if not memory.fits(KeyTable.size_for(int(share * again.rows))):
@@ -131,7 +135,7 @@ def distinct_in_two_passes(
     return batches
 
 
-def _bits(rows: int, memory: _Memory) -> np.ndarray | None:
+def _bits(rows: int, memory: Memory) -> np.ndarray | None:
     """Memory for the bits of ``rows`` rows; None when there is too little."""
     for each in range(_BITS, _FEWEST_BITS - 1, -2):
         words = max(rows * each // 64, 64)
@@ -145,7 +149,7 @@ def _repeated(
     rest: Iterator[ArrayDict],
     columns: list[PackedColumn],
     bits: np.ndarray,
-    memory: _Memory,
+    memory: Memory,
 ) -> tuple[np.ndarray, int]:
     """The bits of every key that comes more than once, and of a few others;
     about how many keys have them, at most."""
@@ -176,7 +180,7 @@ def _first_rows(
     columns: list[PackedColumn],
     repeated: np.ndarray,
     n_keys: int,
-    memory: _Memory,
+    memory: Memory,
 ) -> Iterator[ArrayDict]:
     """The rows of ``batches`` whose key has not its bits in ``repeated``, and
     the first row of each of the other keys; before them an empty batch, by which
@@ -202,7 +206,7 @@ def _first_rows(
 
     try:
         yield {}
-        for piece in bounded_map(chosen(), _limit(memory)):
+        for piece in bounded_map(chosen(), memory.work_limit()):
             if n_rows(piece):
                 yield piece
     finally:
@@ -218,12 +222,8 @@ def _without(arrays: ArrayDict, goes: np.ndarray) -> ArrayDict:
     return dict(take_all_columns(arrays, np.flatnonzero(stays), late=False))
 
 
-def _limit(memory: _Memory) -> int | None:
-    return None if memory.budget is None else memory.budget.share(_WORK_SHARE)
-
-
 def _side_by_side[T](
-    batches: Iterator[ArrayDict], work: Callable[[ArrayDict], T], memory: _Memory
+    batches: Iterator[ArrayDict], work: Callable[[ArrayDict], T], memory: Memory
 ) -> Iterator[T]:
     return bounded_map(
         (
@@ -231,5 +231,5 @@ def _side_by_side[T](
             for batch in batches
             if n_rows(batch)
         ),
-        _limit(memory),
+        memory.work_limit(),
     )

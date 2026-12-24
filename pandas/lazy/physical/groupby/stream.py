@@ -86,7 +86,10 @@ from pandas.lazy.physical.partitions import (
     bounded_map,
     grouped,
 )
-from pandas.lazy.physical.seen_keys import pack_plan
+from pandas.lazy.physical.seen_keys import (
+    few_texts,
+    pack_plan,
+)
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -975,13 +978,10 @@ def fits_table(node: PhysicalHashAggregate, sample: ArrayDict, texts: int) -> bo
     plan = _plan(node, *node._keys_and_specs(), sample)
     if plan is None or plan.partial is None:
         return False
-    columns = pack_plan(sample, plan.group_cols)
     # (the rows' numbers come with each batch)
     specs = [spec for spec in plan.partial if spec[0] != plan.first_row]
-    return (
-        columns is not None
-        and all(c.texts is None or len(c.texts) <= texts for c in columns)
-        and _addable(specs, _with_floats(sample, plan.floats))
+    return few_texts(pack_plan(sample, plan.group_cols), texts) and _addable(
+        specs, _with_floats(sample, plan.floats)
     )
 
 

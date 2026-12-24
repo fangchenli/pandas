@@ -1448,6 +1448,8 @@ class PhysicalDistinct(PhysicalPlan):
     order_dropped: OrderDropped = dataclasses.field(
         default_factory=OrderDropped, compare=False, repr=False
     )
+    # That is so only as long as the sorts above find no ties
+    ties_checked: bool = False
     # The rows count as in the order of these columns (name, descending): the
     # sort that sat right below, of a table too large to hold (set by the
     # pipeline engine: physical/groupby/over_sort.py). The input has them

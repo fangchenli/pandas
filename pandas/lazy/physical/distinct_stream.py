@@ -4,12 +4,12 @@ A distinct over batches (lazy_dev/docs/LARGER_THAN_MEMORY.md).
 Keeping the first of each row is decomposable: the distinct rows of a
 prefix, followed by the rest, give the same rows in the same order. So the
 batches are held until they pass a share of the budget, then made distinct
-and kept as one. When most of the rows stay, that does not help: they are
-split by a hash of the columns compared (physical/by_parts.py), and each
-part is made distinct alone. Where rows repeat, those whose key was seen are
-left out before that, by a table of the keys (physical/seen_keys.py). Where they
-hardly do and the input can be read again, it is read twice instead of split
-(physical/distinct_two_passes.py).
+and kept as one. When some of them repeat, one table of the keys then finds the
+new rows of each batch (physical/distinct_one_table.py), as long as they fit in
+memory. After that the rows are split by a hash of the columns compared
+(physical/by_parts.py), without those whose key was seen (physical/seen_keys.py),
+and each part is made distinct alone. Where they hardly repeat and the input can
+be read again, it is read twice instead (physical/distinct_two_passes.py).
 
 A distinct right above a sort of a large table keeps the first row by the
 sort's keys, which come as columns (``over_sorts`` in groupby/over_sort.py),
@@ -19,6 +19,7 @@ and sorts only the rows it keeps, where their order is seen.
 from __future__ import annotations
 
 import functools
+import itertools
 import operator
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,7 @@ from pandas.lazy.physical.by_parts import (
     with_input_rows,
     without_input_rows,
 )
+from pandas.lazy.physical.distinct_one_table import OneTable
 from pandas.lazy.physical.distinct_two_passes import distinct_in_two_passes
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
@@ -90,6 +92,7 @@ def distinct_batches(
     held: list[ArrayDict] = []
     size = total = rows = 0
     sample = _SAMPLE_ROWS
+    tried = False
     batches = (batch for batch in batches if n_rows(batch))
     for batch in batches:
         batch = with_input_rows(batch, total) if ordered else dict(batch.items())
@@ -106,10 +109,23 @@ def distinct_batches(
         before, size = size, arrays_nbytes(kept)
         keys = _keys(kept, subset)
         # (rows after a sort may come before those seen)
-        seen = not sorted_by and n_rows(kept) > _FEW and repeats > _REPEATS
-        if (size > before * _MANY or seen) and all(
-            storable(arr, name in keys) for name, arr in kept.items()
-        ):
+        repeat = not sorted_by and repeats > _REPEATS
+        seen = repeat and n_rows(kept) > _FEW
+        can_split = all(storable(arr, name in keys) for name, arr in kept.items())
+        table = None
+        if repeat and can_split and not tried:
+            tried = True
+            n_input = None if again is None else again.rows
+            table = OneTable.of(kept, total, keys, budget, n_input)
+        if table is not None:
+            if table.read(batches):
+                return table.results(with_rows=False), False
+            # (the split goes on from there)
+            total = table.total
+            batches = itertools.chain(table.left, batches)
+            kept = concat_batches(list(table.results(with_rows=True)), None)
+            seen = table.pays
+        if table is not None or ((size > before * _MANY or seen) and can_split):
             if (
                 again is not None
                 and not sorted_by
@@ -134,6 +150,7 @@ def distinct_batches(
                     ordered,
                     sorted_by,
                     seen,
+                    table if table and table.exact and table.pays else None,
                 ),
                 not ordered,
             )
@@ -200,14 +217,19 @@ def _by_parts(
     ordered: bool,
     sorted_by: tuple[tuple[str, bool], ...],
     drop_seen: bool,
+    table: OneTable | None,
 ) -> Iterator[ArrayDict]:
     """The distinct rows of ``kept`` (of the first ``total`` input rows) and
     the ``batches`` after them, part by part."""
     hashes = functools.partial(key_hashes, keys=keys)
     with KeyParts(hashes, budget, reduce=distinct) as split:
-        split.add(kept)
-        if drop_seen:
-            split.drop_seen(kept, keys)
+        if table is not None:
+            split.start_from(kept, table.table, table.columns)
+            del table
+        else:
+            split.add(kept)
+            if drop_seen:
+                split.drop_seen(kept, keys)
         del kept
         for batch in batches:
             rows_of = functools.partial(with_input_rows, start=total)

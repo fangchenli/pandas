@@ -1,0 +1,265 @@
+"""
+A distinct of rows that repeat, by one table of their keys in memory
+(lazy_dev/docs/LARGER_THAN_MEMORY.md).
+
+A row stays if its key was not in the table when its batch came, so the rows that
+stay are found in the order of the input, and nothing is split by key. Keys are
+packed as in physical/seen_keys.py, exactly. What stays is held until the last
+batch: when the memory runs out, or a row has no key, it is handed back for the
+split by key.
+"""
+
+from __future__ import annotations
+
+import functools
+from typing import (
+    TYPE_CHECKING,
+    NamedTuple,
+)
+
+import numpy as np
+import pyarrow as pa
+
+from pandas._libs.lazy_rows import unseen_rows
+
+from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.physical.by_parts import (
+    INPUT_ROW,
+    without_input_rows,
+)
+from pandas.lazy.physical.distinct_two_passes import Memory
+from pandas.lazy.physical.gather import take_all_columns
+from pandas.lazy.physical.late import n_rows
+from pandas.lazy.physical.partitions import bounded_map
+from pandas.lazy.physical.seen_keys import (
+    NO_KEY,
+    PAYS,
+    TRIAL_ROWS,
+    KeyTable,
+    few_texts,
+    pack_plan,
+    packed,
+)
+from pandas.lazy.threads import shared_pool
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
+    from concurrent.futures import Future
+
+    from pandas.lazy.backends.budget import MemoryBudget
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+    )
+    from pandas.lazy.physical.seen_keys import PackedColumn
+
+
+def fits_one_table(sample: ArrayDict, keys: list[str], texts: int) -> bool:
+    """Whether one table does for a distinct by ``keys``, judged by a ``sample`` of
+    its input. A text key may have ``texts`` values in it; a text that is no key
+    is faster read whole."""
+    return all(
+        _fixed_width(arr) for name, arr in sample.items() if name not in keys
+    ) and few_texts(pack_plan(sample, keys), texts)
+
+
+def _fixed_width(arr: ArrayLike) -> bool:
+    if isinstance(arr, np.ndarray):
+        return arr.dtype.kind != "O"
+    return pa.types.is_primitive(arr.type)
+
+
+# The slots for each key that the table has at least
+_LEAST_ROOM = 1.5
+
+
+class _LookedUp(NamedTuple):
+    """A batch, its rows whose keys were not in the table, and those keys; None
+    when a row has no key."""
+
+    arrays: ArrayDict
+    rows: np.ndarray
+    keys: np.ndarray | None
+
+
+class OneTable:
+    """The distinct rows of a stream, by their ``keys``.
+
+    ``kept`` are those of its first ``total`` rows. Once ``read`` has taken the
+    batches after them, ``results`` has all of them; where it returned False, they
+    are those of the first ``total`` rows, and ``left`` the batches to come."""
+
+    def __init__(
+        self,
+        kept: ArrayDict,
+        total: int,
+        columns: list[PackedColumn],
+        budget: MemoryBudget | None,
+        n_input: int | None,
+    ) -> None:
+        self.total = total
+        self.left: list[ArrayDict] = []
+        self.columns = columns
+        self.memory = Memory(budget)
+        self.pieces: list[Future[ArrayDict] | ArrayDict] = [kept]
+        self.ordered = INPUT_ROW in kept
+        self.table = KeyTable(2 * n_rows(kept))
+        # whether the table has the keys of the first ``total`` rows, and no other
+        self.exact = True
+        # whether rows of a batch were in those before it, by the first of them
+        self.pays = True
+        self.n_input = n_input
+        self._looked_up = self._found = 0
+
+    @classmethod
+    def of(
+        cls,
+        kept: ArrayDict,
+        total: int,
+        keys: list[str],
+        budget: MemoryBudget | None,
+        n_input: int | None,
+    ) -> OneTable | None:
+        """None when the ``keys`` cannot be packed, or there is no memory. The
+        input has ``n_input`` rows at most (None: not known)."""
+        columns = pack_plan(kept, keys)
+        if columns is None:
+            return None
+        self = cls(kept, total, columns, budget, n_input)
+        row_keys = packed(kept, columns)
+        if (
+            (row_keys == NO_KEY).any()
+            or not self.memory.take(self.table.nbytes + arrays_nbytes(kept))
+            or not self.table.enter(row_keys)
+        ):
+            self.memory.give()
+            return None
+        return self
+
+    def read(self, batches: Iterator[ArrayDict]) -> bool:
+        """Add ``batches``; False when they are not all in."""
+
+        def look_ups() -> Iterator[tuple[int, Callable[[], _LookedUp]]]:
+            while not self.left:
+                batch = next(batches, None)
+                if batch is None:
+                    return
+                yield 2 * arrays_nbytes(batch), functools.partial(self._look_up, batch)
+
+        try:
+            for found in bounded_map(look_ups(), self.memory.work_limit()):
+                if self.left or not self._add(found):
+                    self.left.append(found.arrays)
+        except BaseException:
+            self.close()
+            raise
+        return not self.left
+
+    def _look_up(self, arrays: ArrayDict) -> _LookedUp:
+        keys = packed(arrays, self.columns)
+        rows = np.empty(len(keys), dtype=np.int64)
+        if (keys == NO_KEY).any():
+            return _LookedUp(arrays, rows[:0], None)
+        rows = rows[: unseen_rows(keys, self.table.slots, rows)]
+        return _LookedUp(arrays, rows, keys[rows])
+
+    def _add(self, found: _LookedUp) -> bool:
+        """Keep the rows whose keys did not come before; False, and none of them,
+        when that cannot be."""
+        arrays, rows, keys = found
+        if keys is None:
+            return False
+        n = n_rows(arrays)
+        if self._looked_up < TRIAL_ROWS:
+            self._looked_up += n
+            self._found += n - len(rows)
+            if self._looked_up >= TRIAL_ROWS and not self._goes_on():
+                self.pays = False
+                return False
+        size = arrays_nbytes(arrays) * len(rows) // max(n, 1)
+        if not self.memory.take(size):
+            return False
+        if not self._has_room(len(keys)):
+            self.memory.give(size)
+            return False
+        # (a batch before it may have brought some of the keys since)
+        new = np.zeros(len(rows), dtype=np.uint8)
+        while not self.table.enter(keys, new):
+            # (one region is too full)
+            if not self._larger(2 * len(self.table)):
+                self.exact = False
+                return False
+        rows = rows[new != 0]
+        if len(rows):
+            start = self.total if self.ordered else None
+            task = functools.partial(_rows_of, arrays, rows, start)
+            self.pieces.append(shared_pool("lazy-parts").submit(task))
+        self.memory.give(size - arrays_nbytes(arrays) * len(rows) // max(n, 1))
+        self.total += n
+        return True
+
+    def _goes_on(self) -> bool:
+        """Whether to go on after the first rows: where a row hardly comes again in
+        a later batch, only if all are sure to fit, as splitting them is as fast."""
+        budget = self.memory.budget
+        if budget is None or self._found >= PAYS * self._looked_up:
+            return True
+        if self.n_input is None:
+            return False
+        more = self.n_input / max(self.total, 1) - 1
+        return self.memory.fits(int(more * self.memory.held))
+
+    def _has_room(self, more: int) -> bool:
+        """Whether the table has room for ``more`` keys, or a larger one has."""
+        n_keys = len(self.table) + more
+        return (
+            n_keys * _LEAST_ROOM <= len(self.table.slots)
+            or self._larger(2 * n_keys)
+            or self._larger(n_keys)
+        )
+
+    def _larger(self, n_keys: int) -> bool:
+        """Move to a table for ``n_keys``; False when that cannot be."""
+        old, size = self.table, KeyTable.size_for(n_keys)
+        # (one no larger does not help where the hashes crowd one region)
+        if size <= old.nbytes or not self.memory.take(size):
+            return False
+        table = KeyTable(n_keys)
+        if not table.enter_all(old):
+            self.memory.give(size)
+            return False
+        # (threads that look rows up go on with the table they have)
+        self.table = table
+        self.memory.give(old.nbytes)
+        return True
+
+    def results(self, with_rows: bool) -> Iterator[ArrayDict]:
+        """The distinct rows, in the order of the input; ``with_rows`` with their
+        input rows, if ``kept`` had them."""
+        try:
+            for i, piece in enumerate(self.pieces):
+                self.pieces[i] = {}
+                rows = piece if isinstance(piece, dict) else piece.result()
+                yield rows if with_rows else without_input_rows(rows)
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        for piece in self.pieces:
+            if not isinstance(piece, dict):
+                piece.cancel()
+        self.pieces = []
+        self.memory.give()
+
+
+def _rows_of(arrays: ArrayDict, rows: np.ndarray, start: int | None) -> ArrayDict:
+    """The ``rows`` of ``arrays``, with the input rows they are when it begins at
+    ``start``."""
+    if len(rows) < n_rows(arrays):
+        arrays = dict(take_all_columns(arrays, rows, late=False))
+    if start is not None:
+        arrays = {**arrays, INPUT_ROW: rows + start}
+    return arrays

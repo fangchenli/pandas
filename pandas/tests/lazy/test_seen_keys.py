@@ -26,6 +26,7 @@ from pandas.lazy.physical import (
     distinct_stream,
     seen_keys,
 )
+from pandas.lazy.physical.distinct_one_table import OneTable
 from pandas.lazy.physical.seen_keys import SeenKeys
 
 NOT_SEEN = np.iinfo(np.uint64).max
@@ -176,7 +177,7 @@ class TestSeenKeys:
         assert len(seen.unseen({"k": k})[0]["k"]) == len(k)
 
     def test_gone_when_few_repeat(self, monkeypatch):
-        monkeypatch.setattr(seen_keys, "_TRIAL_ROWS", 1_000)
+        monkeypatch.setattr(seen_keys, "TRIAL_ROWS", 1_000)
         seen = _seen({"k": np.arange(2_000)})
         assert seen.add(seen.unseen({"k": np.arange(1_000)})[1], 1_000)
         assert not seen.add(seen.unseen({"k": np.arange(5_000, 6_000)})[1], 1_000)
@@ -281,6 +282,8 @@ def seen_used(monkeypatch):
         return rows, keys
 
     monkeypatch.setattr(SeenKeys, "unseen", counted)
+    # (the way for what one table in memory does not take)
+    monkeypatch.setattr(OneTable, "of", lambda *a: None)
     monkeypatch.setattr(MemoryBudget, "too_big_to_read_whole", lambda *a: True)
     monkeypatch.setattr(distinct_stream, "_FEW", 100)
     monkeypatch.setattr(distinct_stream, "_SAMPLE_ROWS", 4_000)

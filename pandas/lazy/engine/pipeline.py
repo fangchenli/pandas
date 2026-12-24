@@ -93,6 +93,7 @@ from pandas.lazy.physical.batching import (
     stream_rows,
 )
 from pandas.lazy.physical.children import with_inputs
+from pandas.lazy.physical.distinct_one_table import fits_one_table
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.groupby.acero_batches import takes_morsels
 from pandas.lazy.physical.groupby.over_sort import over_sorts
@@ -167,9 +168,8 @@ def _streamed_aggregate(
 ) -> PhysicalPlan | None:
     """The group-by or distinct a pipeline ends in, when it takes the
     batches of the scan or join chain below as they come
-    (physical/groupby/stream.py, physical/distinct_stream.py).
-    A distinct takes a scan's batches only when the scan would not fit in
-    a quarter of the budget: it gains memory, not time."""
+    (physical/groupby/stream.py, physical/distinct_stream.py). Those of a scan
+    that could be read whole it takes where that is faster."""
     node = _batch_taker(pipeline.sink)
     if node is None:
         return None
@@ -186,10 +186,10 @@ def _streamed_aggregate(
         budget.choice(scan, "scan_size", lambda: scan.decoded_size())
     ):
         return node
-    if isinstance(node, PhysicalHashAggregate) and budget.choice(
+    if isinstance(node, (PhysicalHashAggregate, PhysicalDistinct)) and budget.choice(
         node,
         "in_batches",
-        lambda: _few_groups(scan, node) or _many_rows_fit_table(pipeline, scan, ctx),
+        lambda: _few_groups(scan, node) or _many_rows(pipeline, scan, node, ctx),
     ):
         if node.ties_checked:
             # (there is room to keep their order: to find ties would mean to
@@ -264,15 +264,22 @@ def _carried_codes(
     return scan.codable(carried, ctx.memory_budget.share(_CODES_SHARE))
 
 
-def _few_groups(scan: PhysicalParquetScan, node: PhysicalHashAggregate) -> bool:
-    """Whether a group-by over a scan has few groups, by those in the
+def _few_groups(
+    scan: PhysicalParquetScan, node: PhysicalHashAggregate | PhysicalDistinct
+) -> bool:
+    """Whether a group-by or distinct over a scan has few groups, by those in the
     file's first row group: then each batch shrinks to a small partial
     table, and reading and grouping batch by batch, on all cores at once,
     is faster than reading whole (TPC-H q1: 4 groups, 2.6 s against 4.7).
     With many groups the batches barely shrink, and the in-memory group-by
     over the whole input is faster (ClickBench q33: 1.2 s against 2.6).
     A group-by without keys always has few."""
-    keys = [extract_output_name(e) for e in node.group_by]
+    if isinstance(node, PhysicalDistinct):
+        keys = _compared(node)
+        if scan.file_rows() < _DISTINCT_MIN_ROWS:
+            return False
+    else:
+        keys = [extract_output_name(e) for e in node.group_by]
     if not keys:
         return True
     share = scan.group_share(keys, _GROUP_SAMPLE_ROWS)
@@ -283,25 +290,28 @@ def _few_groups(scan: PhysicalParquetScan, node: PhysicalHashAggregate) -> bool:
 
 
 # A group-by or distinct takes the batches of a Parquet scan too big to read
-# whole (``MemoryBudget.too_big_to_read_whole``); a group-by also when its
-# groups are few (``_few_groups``): at most this share of a sample's rows.
+# whole (``MemoryBudget.too_big_to_read_whole``), and where its groups are few
+# (``_few_groups``): at most this share of a sample's rows.
 _FEW_GROUPS = 0.01
+# (over fewer rows a distinct is done at once, in batches or not)
+_DISTINCT_MIN_ROWS = 1 << 21
 _GROUP_SAMPLE_ROWS = 1 << 16
 
 
-def _many_rows_fit_table(
-    pipeline: Pipeline, scan: PhysicalParquetScan, ctx: ExecutionContext
+def _many_rows(
+    pipeline: Pipeline,
+    scan: PhysicalParquetScan,
+    node: PhysicalHashAggregate | PhysicalDistinct,
+    ctx: ExecutionContext,
 ) -> bool:
-    """Whether to add a scan's batches to one table of groups (groupby/table.py)
-    rather than read it whole, judged by a sample of its rows.
+    """Whether so many rows of a scan reach a group-by or distinct that adding
+    batches to one table is faster than reading whole, judged by a sample.
 
-    That is faster for many rows by two or more keys that the table takes; one
-    key is faster read whole, where its values serve as places.
+    A group-by needs keys and aggregates that the table takes (groupby/table.py).
+    One whole-number key is faster read whole, where its values serve as places.
     """
-    node = _batch_taker(pipeline.sink)
     if (
-        not isinstance(node, PhysicalHashAggregate)
-        or len(node.group_by) < 2
+        _one_key(node)
         or scan.limit is not None
         or not all(map(_cheap, pipeline.operators))
         or scan.file_rows() < _TABLE_MIN_ROWS
@@ -314,22 +324,35 @@ def _many_rows_fit_table(
     # One row group is mostly enough to say no; a yes takes more of them
     spread = groups[:: max(len(groups) // _SAMPLED_ROW_GROUPS, 1)]
     return all(
-        _sample_fits_table(pipeline, scan, node, some, rows, ctx)
+        _many_in_sample(pipeline, scan, node, some, rows, ctx)
         for some in (groups[:1], spread[1 : _SAMPLED_ROW_GROUPS + 1])
         if some
     )
 
 
-def _sample_fits_table(
+def _one_key(node: PhysicalHashAggregate | PhysicalDistinct) -> bool:
+    """Whether ``node`` has one key, for a distinct one of whole numbers."""
+    if isinstance(node, PhysicalHashAggregate):
+        return len(node.group_by) < 2
+    names = _compared(node)
+    dtype = node.output_schema.fields[names[0]].numpy_dtype
+    return len(names) == 1 and dtype is not None and dtype.kind in "iu"
+
+
+def _compared(node: PhysicalDistinct) -> list[str]:
+    return list(node.subset or node.output_schema.names)
+
+
+def _many_in_sample(
     pipeline: Pipeline,
     scan: PhysicalParquetScan,
-    node: PhysicalHashAggregate,
+    node: PhysicalHashAggregate | PhysicalDistinct,
     groups: list[tuple[ds.ParquetFileFragment, int, int]],
     rows: int,
     ctx: ExecutionContext,
 ) -> bool:
-    """``_many_rows_fit_table`` judged by the row groups ``groups``; the scan has
-    ``rows`` rows."""
+    """``_many_rows`` judged by the row groups ``groups``; the scan has ``rows``
+    rows."""
     found = scan.sample_rows(groups, _GROUP_SAMPLE_ROWS // _SAMPLED_ROW_GROUPS)
     if found is None:
         return False
@@ -340,9 +363,12 @@ def _sample_fits_table(
     if selection is not None:
         batch = take_all_columns(batch, np.flatnonzero(selection))
     kept = n_rows(batch)
-    return kept / n_read * rows >= _TABLE_MIN_ROWS and fits_table(
-        node, batch, int(_FEW_GROUPS * kept)
-    )
+    if kept / n_read * rows < _TABLE_MIN_ROWS:
+        return False
+    texts = int(_FEW_GROUPS * kept)
+    if isinstance(node, PhysicalDistinct):
+        return fits_one_table(batch, _compared(node), texts)
+    return fits_table(node, batch, texts)
 
 
 # (at 12M rows both ways took as long, at 24M batches 0.5 to 0.9 of the time)
@@ -1561,8 +1587,7 @@ def _keep_orders(plan: PhysicalPlan) -> None:
         ):
             node.order_free = False
             node.order_dropped.seen = False
-            if not isinstance(node, PhysicalDistinct):
-                node.ties_checked = False
+            node.ties_checked = False
         stack.extend(node.children())
 
 

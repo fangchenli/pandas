@@ -380,7 +380,7 @@ def test_an_error(path, tables, monkeypatch):
 
 class TestFileThatFits:
     # a file that could be read whole: its batches are added to a table where
-    # that is faster (engine/pipeline.py ``_many_rows_fit_table``)
+    # that is faster (engine/pipeline.py ``_many_rows``)
     @pytest.fixture(autouse=True)
     def gates(self, tables, monkeypatch):
         monkeypatch.setattr(MemoryBudget, "too_big_to_read_whole", lambda *a: False)

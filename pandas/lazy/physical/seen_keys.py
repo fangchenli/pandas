@@ -63,8 +63,8 @@ _PARALLEL_KEYS = 1 << 17
 # (the largest of all: NOT_SEEN there)
 NO_KEY = np.iinfo(np.uint64).max
 # The table goes when, over this many rows, fewer than this share were in it
-_TRIAL_ROWS = 1 << 22
-_PAYS = 0.1
+TRIAL_ROWS = 1 << 22
+PAYS = 0.1
 
 
 @dataclass(frozen=True)
@@ -253,6 +253,14 @@ def pack_plan(arrays: ArrayDict, keys: list[str]) -> list[PackedColumn] | None:
     return columns
 
 
+def few_texts(columns: list[PackedColumn] | None, most: int) -> bool:
+    """Whether there is such a plan, by ``pack_plan`` of a sample, and in it no
+    text of more than ``most`` values: more may come than a table takes."""
+    return columns is not None and all(
+        c.texts is None or len(c.texts) <= most for c in columns
+    )
+
+
 def _space(columns: list[PackedColumn]) -> int:
     """How many keys ``columns`` can have."""
     return math.prod(column.width + 1 for column in columns)
@@ -422,6 +430,22 @@ class SeenKeys:
         seen._enter(packed(arrays, columns))
         return seen
 
+    @classmethod
+    def of_table(
+        cls,
+        table: KeyTable,
+        columns: list[PackedColumn],
+        reserve: Callable[[int], bool],
+        release: Callable[[int], None],
+        make_room: Callable[[], bool],
+    ) -> SeenKeys | None:
+        """The keys in ``table``; None when that does not fit the budget."""
+        if not reserve(table.nbytes):
+            return None
+        seen = cls(columns, reserve, release, make_room)
+        seen._table = table
+        return seen
+
     def unseen(self, arrays: ArrayDict) -> tuple[ArrayDict, np.ndarray]:
         """The rows of ``arrays`` whose key is not in the table, and their
         keys."""
@@ -440,8 +464,8 @@ class SeenKeys:
         no longer pays and is gone."""
         self._rows += n_before
         self._found += n_before - len(keys)
-        if self._rows >= _TRIAL_ROWS:
-            if self._found < _PAYS * self._rows:
+        if self._rows >= TRIAL_ROWS:
+            if self._found < PAYS * self._rows:
                 self.close()
                 return False
             self._rows = self._found = 0

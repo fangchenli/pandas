@@ -433,8 +433,7 @@ class DecisionLayer:
             for sort in sorts:
                 sort.tie_sources = (*sort.tie_sources, node)
             node.order_free = True
-            if not isinstance(node, PhysicalDistinct):
-                node.ties_checked = True
+            node.ties_checked = True
 
 
 def _aggregate_hides_order(
