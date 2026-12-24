@@ -14,7 +14,7 @@ schedule:
 - ``hash_build``: a large join build side is hashed across the engine's
   threads (``backends.numpy.join``);
 - ``lookup_bytes``: the size a join's lookup will have, for the check of a
-  query's joins against its memory budget (``physical.join_stream``);
+  query's joins against its memory budget (``physical.join_memory``);
 - ``kept_tables``: the lookups a join chain keeps from batch to batch of
   a table that streams through it (``physical.join_stream``).
 

@@ -566,6 +566,10 @@ class PhysicalParquetScan(PhysicalPlan):
         that unknown before it runs."""
         if self.predicate is not None or self.limit is not None:
             return None
+        return self.file_rows()
+
+    def file_rows(self) -> int:
+        """The rows scanned, before the predicate and limit."""
         return sum(
             metadata.row_group(g).num_rows
             for metadata, groups in self._row_groups()
@@ -593,8 +597,8 @@ class PhysicalParquetScan(PhysicalPlan):
             )
         return size
 
-    def key_span(self, column: str) -> int | None:
-        """The width of an integer column's value range, from the row
+    def key_range(self, column: str) -> tuple[int, int] | None:
+        """An integer column's smallest and largest value, from the row
         groups' statistics; None when one has none."""
         low, high = [], []
         for metadata, groups in self._row_groups():
@@ -619,7 +623,7 @@ class PhysicalParquetScan(PhysicalPlan):
                 high.append(stats.max)
         if not low or not isinstance(low[0], int):
             return None
-        return max(high) - min(low) + 1
+        return min(low), max(high)
 
     def _fragment_size(
         self, fragment: ds.ParquetFileFragment, columns: tuple[str, ...] | None

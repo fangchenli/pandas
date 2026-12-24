@@ -80,7 +80,10 @@ from pandas.lazy.physical.groupby_stream import (
     stream_rows,
     takes_batches,
 )
-from pandas.lazy.physical import join_stream
+from pandas.lazy.physical import (
+    join_memory,
+    join_stream,
+)
 from pandas.lazy.physical.join import (
     PhysicalHashJoin,
     PhysicalJoinChain,
@@ -96,6 +99,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.engine.decisions import PipelineDecisions
+    from pandas.lazy.physical.join_memory import SplitTable
     from pandas.lazy.threads import LazyPool
     from pandas.lazy.types import Schema
 
@@ -184,22 +188,42 @@ _GROUP_SAMPLE_ROWS = 1 << 16
 
 def _streams_into_chain(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
     """Whether a pipeline that reads a Parquet scan into a join chain hands
-    the chain the scan's batches, to stream through the other tables
-    (physical/join_stream.py)."""
+    the chain the scan's batches: the table that streams through the others
+    (physical/join_stream.py), or one that is split by key."""
+    slot = _chain_slot(pipeline, ctx)
+    return slot is not None and (
+        slot == pipeline.sink_slot or _chain_split(pipeline, ctx, slot) is not None
+    )
+
+
+def _chain_split(
+    pipeline: Pipeline, ctx: ExecutionContext, slot: int
+) -> SplitTable | None:
+    """How the chain that ``pipeline`` feeds splits its table by key."""
     sink = pipeline.sink
-    return (
+    assert isinstance(sink, NodeSink) and isinstance(sink.node, PhysicalJoinChain)
+    splits = join_memory.split_tables(sink.node, slot, ctx.memory_budget)
+    return splits.get(pipeline.sink_slot)
+
+
+def _chain_slot(pipeline: Pipeline, ctx: ExecutionContext) -> int | None:
+    """The base that streams through the join chain that ``pipeline``, a
+    Parquet scan alone, feeds; None when it feeds none or none streams."""
+    sink = pipeline.sink
+    if (
         isinstance(sink, NodeSink)
         and isinstance(sink.node, PhysicalJoinChain)
         and isinstance(pipeline.source_node, PhysicalParquetScan)
         and all(isinstance(op, PhysicalMaterialize) for op in pipeline.operators)
         and not (ctx.spill_enabled or ctx.preserve_index or ctx.user_set_index)
-        and join_stream.stream_slot(sink.node, ctx.memory_budget) == pipeline.sink_slot
-    )
+    ):
+        return join_memory.stream_slot(sink.node, ctx.memory_budget)
+    return None
 
 
 def _warn_of_large_joins(graph: PipelineGraph, ctx: ExecutionContext) -> None:
     """Warn, before anything is read, of joins that will hold more than the
-    memory budget (``join_stream.warn_of_large_joins``)."""
+    memory budget (``join_memory.warn_of_large_joins``)."""
     if ctx.memory_budget is None:
         return
     slots: dict[int, int | None] = {}
@@ -210,9 +234,10 @@ def _warn_of_large_joins(graph: PipelineGraph, ctx: ExecutionContext) -> None:
             continue
         if isinstance(sink.node, (PhysicalJoinChain, PhysicalHashJoin)):
             joins[id(sink.node)] = sink.node
-            if _streams_into_chain(pipeline, ctx):
-                slots[id(sink.node)] = pipeline.sink_slot
-    join_stream.warn_of_large_joins(
+            slot = _chain_slot(pipeline, ctx)
+            if slot is not None:
+                slots[id(sink.node)] = slot
+    join_memory.warn_of_large_joins(
         ((node, slots.get(key)) for key, node in joins.items()), ctx.memory_budget
     )
 
@@ -270,6 +295,8 @@ class Morsel:
     batches: list[Any] | None = None
     # a file scan's batches, read as the consuming group-by asks for them
     stream: Iterator[ArrayDict] | None = None
+    # how the join chain it goes to splits this table (``_chain_split``)
+    split: SplitTable | None = None
     index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
@@ -440,6 +467,7 @@ class NodeSink(Sink):
                 StreamedBatches(
                     batches=m.stream,  # type: ignore[union-attr]
                     schema=child.output_schema,
+                    split=m.split,  # type: ignore[union-attr]
                 )
                 if m.stream is not None  # type: ignore[union-attr]
                 else PrecomputedBatches(
@@ -815,11 +843,14 @@ class PipelineExecutor:
             scan = pipeline.source_node
             assert isinstance(scan, PhysicalParquetScan)
             assert ctx.memory_budget is not None
-            rows = join_stream.batch_rows(ctx.memory_budget, scan.output_schema)
+            rows = join_memory.batch_rows(ctx.memory_budget, scan.output_schema)
             scan = dataclasses.replace(scan, stream_rows=rows)
             # batches a filter thinned out are joined back to about ``rows``
             stream = read_ahead(gathered(scan.execute_batches(ctx), rows))
-            pipeline.sink.consume(Morsel({}, stream=stream), pipeline.sink_slot, ctx)
+            slot = _chain_slot(pipeline, ctx)
+            assert slot is not None
+            morsel = Morsel({}, stream=stream, split=_chain_split(pipeline, ctx, slot))
+            pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
             return
         if (
             pipeline.source_node is not None

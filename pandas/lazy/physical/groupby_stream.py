@@ -77,9 +77,9 @@ _MIN_STREAM_ROWS = 1 << 16
 _BATCHES_HELD = 10
 # files the state is split into when it passes its share of the budget
 PARTS = 64
-_PART_BITS = 6
+PART_BITS = 6
 # times a part can be split again (by other bits of the 64-bit hash)
-_MAX_LEVEL = 64 // _PART_BITS - 1
+_MAX_LEVEL = 64 // PART_BITS - 1
 # share of the query's budget a group-by's state may hold; the rest is
 # for the batch being read and the operators around it
 STATE_SHARE = 0.5
@@ -294,21 +294,27 @@ def _arrow_number(arr: ArrayLike) -> bool:
     return t is not None and (pa.types.is_integer(t) or t == pa.float64())
 
 
-class _Partitions:
-    """``PARTS`` parts of the held rows, one per value of ``_PART_BITS``
-    bits of the key hash at ``level``: arrays in memory, or Arrow IPC
-    stream files in a folder once ``to_disk`` moved them there."""
+class Partitions:
+    """Held rows in ``n_parts`` parts: arrays in memory, or Arrow IPC
+    stream files in a folder once ``to_disk`` moved them there. ``write``
+    places a row by ``PART_BITS`` bits of its key hash at ``level``."""
 
     def __init__(
-        self, keys: list[str], level: int, tag: str, folder: Path | None = None
+        self,
+        keys: list[str],
+        level: int,
+        tag: str,
+        folder: Path | None = None,
+        n_parts: int = PARTS,
     ) -> None:
+        self.n_parts = n_parts
         self.keys = keys
         self.level = level
         self.tag = tag
         self.folder = folder
-        self.sizes = [0] * PARTS
-        self._held: list[list[ArrayDict]] = [[] for _ in range(PARTS)]
-        self._writers: list[pa.ipc.RecordBatchStreamWriter | None] = [None] * PARTS
+        self.sizes = [0] * n_parts
+        self._held: list[list[ArrayDict]] = [[] for _ in range(n_parts)]
+        self._writers: list[pa.ipc.RecordBatchStreamWriter | None] = [None] * n_parts
         self._schema: pa.Schema | None = None
 
     @property
@@ -321,20 +327,23 @@ class _Partitions:
 
     def write(self, arrays: ArrayDict) -> int:
         """Append ``arrays``' rows to their parts; the bytes added."""
-        n = n_rows(arrays)
-        if n == 0:
+        if n_rows(arrays) == 0:
             return 0
-        shift = 64 - _PART_BITS * (self.level + 1)
+        shift = 64 - PART_BITS * (self.level + 1)
         ids = (
             (key_hashes(arrays, self.keys) >> np.uint64(shift)) & np.uint64(PARTS - 1)
         ).astype(np.intp)
+        return self.place(arrays, ids)
+
+    def place(self, arrays: ArrayDict, ids: np.ndarray) -> int:
+        """Append each of ``arrays``' rows to the part ``ids`` gives it."""
         # a counting sort (an argsort of the part numbers took 48 ms a
         # million rows)
-        order, counts = groupsort_indexer(ids, PARTS)
+        order, counts = groupsort_indexer(ids, self.n_parts)
         bounds = np.cumsum(counts)
         ordered = dict(take_all_columns(arrays, order, late=False))
         written = 0
-        for i in range(PARTS):
+        for i in range(self.n_parts):
             lo, hi = int(bounds[i]), int(bounds[i + 1])
             if lo == hi:
                 continue
@@ -370,7 +379,7 @@ class _Partitions:
     def to_disk(self, folder: Path) -> int:
         """Move the parts to files in ``folder``; the bytes written."""
         self.folder = folder
-        held, self._held = self._held, [[] for _ in range(PARTS)]
+        held, self._held = self._held, [[] for _ in range(self.n_parts)]
         written = 0
         for i, pieces in enumerate(held):
             for piece in pieces:
@@ -378,7 +387,7 @@ class _Partitions:
         return written
 
     def close(self) -> None:
-        for i in range(PARTS):
+        for i in range(self.n_parts):
             self.close_part(i)
 
     def close_part(self, i: int) -> None:
@@ -460,14 +469,14 @@ class _Streamed:
         )
         self.pending: list[_Piece] = []
         self.held = 0
-        self.parts: _Partitions | None = None
+        self.parts: Partitions | None = None
         self.n_partials = 0
         # the plan with partial tables, while the rows are kept for now
         # (see ``_compact``)
         self.partial_plan: _Plan | None = None
         # the parts' rows made into partial tables, part by part, and the
         # plan they follow
-        self.compacted: _Partitions | None = None
+        self.compacted: Partitions | None = None
         self.compacted_plan: _Plan | None = None
 
     # -- batches ----------------------------------------------------------
@@ -569,7 +578,7 @@ class _Streamed:
         # so the rows held cost about their own size by the end
         held, self.pending = [*self.pending, piece], []
         self._free()
-        self.parts = _Partitions(self.plan.group_cols, 0, f"g{id(self):x}")
+        self.parts = Partitions(self.plan.group_cols, 0, f"g{id(self):x}")
         for p in held:
             self._spill(p)
 
@@ -584,7 +593,7 @@ class _Streamed:
             return False
         before = self.held
         if self.compacted is None:
-            self.compacted = _Partitions(parts.keys, 0, parts.tag + "c")
+            self.compacted = Partitions(parts.keys, 0, parts.tag + "c")
             self.compacted_plan = plan
         compacted = self.compacted
         partials = self._each_part(
@@ -601,7 +610,7 @@ class _Streamed:
         return after < before
 
     def _part_partial(
-        self, plan: _Plan, parts: _Partitions, compacted: _Partitions, i: int
+        self, plan: _Plan, parts: Partitions, compacted: Partitions, i: int
     ) -> ArrayDict | None:
         """Part ``i``'s rows as one partial table with what ``compacted``
         holds of it (both emptied); None when there is nothing."""
@@ -724,7 +733,7 @@ class _Streamed:
         return self._merge(pieces, context)
 
     def _finish_part(
-        self, parts: _Partitions, i: int, context: ExecutionContext
+        self, parts: Partitions, i: int, context: ExecutionContext
     ) -> Iterator[ArrayDict]:
         size = parts.sizes[i]
         if size == 0:
@@ -732,7 +741,7 @@ class _Streamed:
         too_big = self.cap is not None and size > self.cap
         if too_big and parts.folder is not None and parts.level < _MAX_LEVEL:
             # split again by the next bits of the hash, a piece at a time
-            sub = _Partitions(
+            sub = Partitions(
                 parts.keys,
                 parts.level + 1,
                 parts.path(i).stem,

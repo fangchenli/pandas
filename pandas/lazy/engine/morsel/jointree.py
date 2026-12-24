@@ -2014,7 +2014,22 @@ def _link_pipelines(
         rows, tests = _source(base_arrays[root])
         n = len(next(iter(dict.values(datas[root]))))
         top = TablePipeline(root, datas[root], n, rows, tests)
-        for child, parent_keys, _ in neighbours[root]:
+        for child, parent_keys, child_keys in neighbours[root]:
+            if child in kept.stale:
+                # the table's new rows, probing the kept tables below it
+                below = [e.child for e in kept.pipelines[child].edges]
+                rows, tests = _source(base_arrays[child])
+                n = len(next(iter(dict.values(datas[child]))))
+                new = TablePipeline(child, datas[child], n, rows, tests)
+                new.build_keys = [_as_i8(k) for k in child_keys]
+                for far, near_keys, _ in neighbours[child]:
+                    if far != root:
+                        pipeline = next(p for p in below if p.base == far)
+                        new.edges.append(
+                            _Edge(pipeline, [_as_i8(k) for k in near_keys])
+                        )
+                new.children_done = True
+                kept.pipelines[child] = new
             top.edges.append(
                 _Edge(kept.pipelines[child], [_as_i8(k) for k in parent_keys])
             )
@@ -2054,8 +2069,24 @@ class KeptTables:
     def __init__(self) -> None:
         self.pipelines: list[TablePipeline] | None = None
         self.built = False
+        # tables whose rows changed since they were built (``renew``)
+        self.stale: set[int] = set()
         # a table's build was ineligible: every batch runs whole-column
         self.failed = False
+
+    def renew(self, base: int) -> None:
+        """Let go of table ``base``, which the root probes: the next batch
+        comes with other rows of it."""
+        if self.pipelines is None or not self.built:
+            return
+        old = self.pipelines[base]
+        if old.lookup is not None:
+            old.lookup.release()
+        # (its place, and the tables below it, which stay as they are)
+        empty = TablePipeline(base, {}, 0, None, [])
+        empty.edges = old.edges
+        self.pipelines[base] = empty
+        self.stale.add(base)
 
     def release(self) -> None:
         pipelines, self.pipelines = self.pipelines, None
@@ -2221,6 +2252,16 @@ def _run_tree(
                 kept.release()
                 return False
             kept.built = True
+        elif kept.stale:
+            try:
+                for edge in top.edges:
+                    if edge.child.base in kept.stale:
+                        run_pipelines(edge.child)
+            except Ineligible:
+                kept.failed = True
+                kept.release()
+                return False
+        kept.stale.clear()
         top.children_done = True
         try:
             run_pipelines(top)

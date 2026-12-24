@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.expr import Expr
+    from pandas.lazy.physical.join_memory import SplitTable
     from pandas.lazy.types import Schema
 
 
@@ -580,6 +581,10 @@ class StreamedBatches(PhysicalPlan):
 
     batches: Iterator[ArrayDict]
     schema: Schema | None = None
+    # how a join chain splits this table by key, when it is one of those
+    # that would not fit (physical/join_memory.py); None for the table that
+    # streams through the chain
+    split: SplitTable | None = None
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         return concat_batches(list(self.batches), self.schema)

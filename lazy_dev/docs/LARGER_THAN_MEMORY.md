@@ -327,59 +327,64 @@ Every query now stays under the budget. The kept lookups are still held
 whole: a budget smaller than them (q9 keeps about 4.4 GB) is exceeded,
 which would take partitioning the chain by key (a grace join).
 
-### A warning when a join will not fit
+### Tables that do not fit: joined part by part
 
 What a streamed chain keeps, every table but the streamed one and their
-lookups, has no way to disk: a smaller budget is exceeded. The size is
-known before any data is read, so `join_stream.warn_of_large_joins` works
-it out when a query starts and raises a `MemoryBudgetWarning` when it is
-more than the budget.
+lookups, had no way to disk. Now the large ones are split by key
+(`physical/join_memory.py` decides, `physical/join_split.py` runs it).
 
-- **Table**: the footer's row count times the width of its numbers and
-  times, plus the decoded size of its text columns
-  (`PhysicalParquetScan.held_size`).
-- **Lookup**: from the row count and the keys' min and max in the row
-  groups' statistics (`key_span`), by the rule the lookup itself follows
-  (`jointree.lookup_bytes`: dense positions, a byte a key, or hash slots).
-- **Not counted**: a table with a filter (its rows are not known), the
-  lookup of a table that a filtered one below it reduces first, tables in
-  memory, and subqueries. The message then says "at least", not "about".
-- A join that does not stream (two tables, or its row order is seen) holds
-  all its tables; their sizes are counted, not its lookups.
+**When.** Before any data is read the size of each kept table and its
+lookup is worked out from the Parquet footers: row count, column widths
+(`PhysicalParquetScan.held_size`), and the keys' min and max for the lookup
+(`key_range`, `jointree.lookup_bytes`). A filtered table counts as if it
+kept every row. If the sum may pass half the budget (`KEPT_SHARE`), the
+large ones that the streamed table probes itself, by integer keys, are
+handed over batch by batch (`split_tables`). They stay in memory until they
+are really seen not to fit, so a query whose filters leave little pays about
+nothing.
 
-Against what the chains really kept: q9 4.4 GB estimated and 4.5 GB kept at
-SF-50, 0.94 and 0.95 GB at SF-10; q18 0.53 and 0.54; q10 0.26 and 0.33 (a
-filtered orders is left out). TPC-H does not warn at the default budget. The
-check itself takes under 3 ms a query; opening the files, which the
-query needs anyway, is done earlier.
+**How.**
 
-A key-partitioned (grace) chain would keep such joins inside the budget. It
-is not built.
+1. Each such table goes to 64 temporary files by its key: by equal ranges
+   of the key when the keys fill their range (a part's lookup then still
+   addresses its range directly), else by a hash.
+2. The tables' sizes are now known. Each is cut into 1, 2, 4, ... 64 groups
+   of files, the largest first, until one group of each fits 30% of the
+   budget. One that needs no cut is kept like the others.
+3. The streamed table is written to one file for each combination of groups
+   (at most 128). Rows that the kept tables, or a filtered split table, have
+   no match for are dropped first (q9: 300M rows, 16M written).
+4. The chain runs once for each combination, unchanged: those groups are its
+   tables, that file its batches. The other tables' lookups stay
+   (`KeptTables.renew` replaces one table's).
 
-### Text queries at 20M rows
+Measured (all answers right):
 
-- A group-by that takes a scan's batches has the filters and projections
-  below it run on the thread that read each batch
-  (`PhysicalParquetScan.batch_ops`), and the mean of a 64-bit integer or
-  Arrow column merges float64 partial sums instead of holding every row
-  (q28: the mean of a URL length held 20M lengths to the end).
-- Row-group reads keep two tasks beyond one per thread under way
-  (`scans._READ_AHEAD`).
-- A regex whose pattern RE2 answers differently for some rows (a trailing
-  newline) answers those in their chunks only (q29: 12 rows had cost three
-  copies of the column, 1.5 s).
-- A scan read whole without a filter decodes 1M-row batches
-  (`_WHOLE_BATCH_ROWS`; not with a filter, whose read-ahead batches are
-  held before it).
+| | not split | split |
+| --- | --- | --- |
+| q9, SF-50, `memory_budget="4GB"` | 22 s / 5.9 GB | 22 s / 2.8 GB |
+| q9, SF-50, `memory_budget="2GB"` | | 32 s / 1.5 GB |
+| q9, SF-50, default budget (not cut) | 12 s / 6.9 GB | 13 s / 6.8 GB |
+| q9, SF-10, `memory_budget="1GB"` | 3.6 s / 1.5 GB | 5.5 s / 0.8 GB |
 
-Fresh process a query; this host varies about 8% between whole runs:
+TPC-H SF-10 at a 500 MB budget: all 22 right, the largest peak 1.5 GB
+(q18).
 
-| ClickBench, 20M rows | before | after | Polars |
-| --- | --- | --- | --- |
-| q28 | 1.59 s | 1.28 s | 0.47 s |
-| q29 | 3.20 s | 2.9-3.3 s | 2.2 s |
-| q34 | 2.21 s | 1.98 s | 1.43 s |
-| q35 | 1.81 s | 1.60 s | 1.40 s |
+**Not split:** a join of two tables only (it is not a chain and reads both
+whole), a chain whose row order is seen, tables below another table in the
+join tree, text or nullable keys, and tables in memory.
+
+### A warning when a join will not fit
+
+For those, `join_memory.warn_of_large_joins` raises a `MemoryBudgetWarning`
+before the query reads anything, when the tables a join holds take more than
+the budget. Tables with a filter, the lookup of a table that a filtered one
+below it reduces first, tables in memory and subqueries are left out: their
+size is not known. The message then says "at least", not "about". A join
+that does not stream holds all its tables; their sizes are counted, not its
+lookups. TPC-H does not warn at the default budget. The check takes under
+3 ms a query; opening the files, which the query needs anyway, is done
+earlier.
 
 ## Tests
 

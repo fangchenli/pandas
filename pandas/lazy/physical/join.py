@@ -329,9 +329,10 @@ def _reduce_pending(pending: SelectedArrays, key: str, present: ArrayLike) -> No
 
 
 def streamed_slot(base_arrays: list[ArrayDict | StreamedBatches]) -> int | None:
-    """The place of the base that streams (``StreamedBatches``), if any."""
+    """The place of the base that streams (``StreamedBatches`` not split by
+    key), if any."""
     for i, arrays in enumerate(base_arrays):
-        if isinstance(arrays, StreamedBatches):
+        if isinstance(arrays, StreamedBatches) and arrays.split is None:
             return i
     return None
 

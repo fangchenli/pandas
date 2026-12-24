@@ -25,8 +25,10 @@ from pandas.lazy.engine import pipeline
 from pandas.lazy.engine.morsel import jointree
 from pandas.lazy.physical import (
     groupby_stream,
+    join_memory,
     join_stream,
 )
+from pandas.lazy.physical.join import PhysicalJoinChain
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
@@ -402,7 +404,12 @@ class TestScanIndex:
 
 
 class TestLargeJoinWarning:
-    """A join that will hold more than the budget says so before it reads."""
+    """A join that will hold more than the budget says so before it reads
+    (one that is not split by key: ``TestSplitChain``)."""
+
+    @pytest.fixture(autouse=True)
+    def _not_split(self, monkeypatch):
+        monkeypatch.setattr(join_memory, "_SPLIT_JOINS", False)
 
     @staticmethod
     def _tables(folder, n=4_000, step=1, **write):
@@ -435,11 +442,11 @@ class TestLargeJoinWarning:
     @pytest.mark.parametrize("step", [1, 5, 10**12])
     def test_size_is_what_the_join_keeps(self, tmp_path, monkeypatch, step):
         estimates, kept = [], []
-        held_tables = join_stream.held_tables
+        held_tables = join_memory.held_tables
         release = jointree.KeptTables.release
 
-        def held(join, slot):
-            estimates.append((slot, *held_tables(join, slot)))
+        def held(join, slot, split):
+            estimates.append((slot, *held_tables(join, slot, split)))
             return estimates[-1][1:]
 
         def measured(self):
@@ -452,7 +459,7 @@ class TestLargeJoinWarning:
             kept.append(total)
             release(self)
 
-        monkeypatch.setattr(join_stream, "held_tables", held)
+        monkeypatch.setattr(join_memory, "held_tables", held)
         monkeypatch.setattr(jointree.KeptTables, "release", measured)
         self._query(**self._tables(tmp_path, step=step)).collect(memory_budget="1MB")
         [(slot, sizes, known)] = estimates
@@ -509,3 +516,192 @@ class TestLargeJoinWarning:
             query.collect(memory_budget="100KB")
         assert len(reruns) == 1
         assert [w.category for w in caught] == [MemoryBudgetWarning]
+
+
+class TestSplitChain:
+    """The tables of a streamed chain that would not fit, joined part by
+    part (pandas/lazy/physical/join_split.py)."""
+
+    @pytest.fixture
+    def runs(self, monkeypatch):
+        """How many times each split chain ran."""
+        counts = []
+        split_runs = join_stream.split_runs
+
+        def counted(*args):
+            counts.append(0)
+            for run in split_runs(*args):
+                counts[-1] += 1
+                yield run
+
+        monkeypatch.setattr(join_stream, "split_runs", counted)
+        return counts
+
+    @staticmethod
+    def _star(folder, step=1, repeats=1, n=6_000, rows=150_000):
+        """fact -> orders (key o) -> customer (key c), fact -> parts (keys
+        p and s), fact -> kind (key k); ``step`` apart, the orders'
+        ``repeats`` times each."""
+        rng = np.random.default_rng(11)
+        o = np.repeat(rng.permutation(n) * step - 7 * step, repeats)
+        p = np.arange(n)
+        frames = {
+            "fact": pd.DataFrame(
+                {
+                    # (some rows match nothing)
+                    "o": rng.choice(np.append(o, [-(10**14), 10**14, 3]), rows),
+                    "p": rng.integers(0, n // 4 + 9, rows).astype("int32"),
+                    "s": rng.integers(0, 4, rows),
+                    "k": rng.integers(0, 40, rows),
+                    "v": rng.integers(0, 1000, rows) / 8,
+                    "t": pd.array(rng.choice(["x", "yy", None], rows), dtype="str"),
+                }
+            ),
+            "orders": pd.DataFrame(
+                {
+                    "o2": o,
+                    "c": rng.integers(0, 300, len(o)),
+                    "day": rng.integers(0, 100, len(o)),
+                    "note": pd.array(
+                        [None if i % 9 == 0 else f"n{i % 90}" for i in range(len(o))],
+                        dtype="str",
+                    ),
+                }
+            ),
+            "customer": pd.DataFrame({"c2": np.arange(300), "seg": np.arange(300) % 7}),
+            "parts": pd.DataFrame(
+                {"p2": p // 4, "s2": p % 4, "cost": rng.integers(0, 90, n) / 4}
+            ),
+            "kind": pd.DataFrame({"k2": np.arange(35), "g": np.arange(35) % 4}),
+        }
+        paths = {}
+        for name, frame in frames.items():
+            paths[name] = str(folder / f"{name}.parquet")
+            table = pa.Table.from_pandas(frame, preserve_index=False)
+            pq.write_table(table, paths[name], row_group_size=20_000)
+        return frames, paths
+
+    @staticmethod
+    def _joined(fact, orders, customer, parts, kind):
+        return (
+            fact.join(orders, left_on="o", right_on="o2")
+            .join(customer, left_on="c", right_on="c2")
+            .join(parts, left_on=["p", "s"], right_on=["p2", "s2"])
+            .join(kind, left_on="k", right_on="k2")
+        )
+
+    @staticmethod
+    def _totals(joined, *keys):
+        return (
+            joined.group_by(*keys)
+            .agg(
+                (col("v") * col("cost")).sum().alias("total"),
+                col("day").max().alias("last"),
+                col("v").count().alias("n"),
+            )
+            .sort(*keys)
+        )
+
+    def _check(self, query, star, budget, on_disk=True):
+        frames, paths = star
+        expected = query(**{k: f.lazy() for k, f in frames.items()}).collect()
+        memory = MemoryBudget(parse_size(budget))
+        got = query(**{k: scan(p) for k, p in paths.items()}).collect(
+            memory_budget=memory
+        )
+        tm.assert_frame_equal(got, expected, check_exact=False, rtol=1e-9)
+        assert len(got)
+        assert (memory.spilled_bytes > 0) == on_disk
+        assert list(memory.spill_dir().iterdir()) == []
+        memory.close()
+        return got
+
+    @pytest.mark.parametrize("budget", ["150KB", "400KB"])
+    @pytest.mark.parametrize("step, repeats", [(1, 1), (3, 1), (10**11, 1), (1, 3)])
+    def test_same_as_in_memory(self, tmp_path, runs, budget, step, repeats):
+        def query(**tables):
+            return self._totals(self._joined(**tables), "g", "seg")
+
+        self._check(query, self._star(tmp_path, step, repeats), budget)
+        assert runs and runs[0] > 2
+
+    def test_text_of_a_split_table(self, tmp_path, runs):
+        # its codes would differ from group to group
+        def query(**tables):
+            return self._totals(self._joined(**tables), "note", "g")
+
+        self._check(query, self._star(tmp_path), "300KB")
+        assert runs and runs[0] > 2
+
+    def test_rows_of_the_join(self, tmp_path, runs):
+        def query(**tables):
+            joined = self._joined(**tables).filter(col("v") < 1)
+            names = ["o", "p", "s", "k", "v", "t", "day", "note", "seg", "cost", "g"]
+            return joined.select(*names).sort(*names)
+
+        self._check(query, self._star(tmp_path), "300KB")
+        assert runs and runs[0] > 2
+
+    @pytest.mark.parametrize("last", [2, 50])
+    def test_filtered_tables(self, tmp_path, runs, last):
+        def query(orders, customer, kind, **tables):
+            joined = self._joined(
+                orders=orders.filter(col("day") < last),
+                customer=customer.filter(col("seg") != 3),
+                kind=kind.filter(col("g") > 0),
+                **tables,
+            )
+            return self._totals(joined, "g", "seg")
+
+        self._check(query, self._star(tmp_path), "300KB")
+        assert runs and runs[0] > 1
+
+    def test_filters_leave_tables_that_fit(self, tmp_path, runs):
+        def query(orders, parts, **tables):
+            joined = self._joined(
+                orders=orders.filter(col("day") < 1),
+                parts=parts.filter(col("cost") < 1),
+                **tables,
+            )
+            return self._totals(joined, "g")
+
+        self._check(query, self._star(tmp_path), "400KB", on_disk=False)
+        assert runs == [1]
+
+    @pytest.mark.parametrize("table", ["orders", "fact", "kind"])
+    def test_nothing_passes(self, tmp_path, runs, table):
+        frames, paths = self._star(tmp_path)
+        tables = {name: scan(path) for name, path in paths.items()}
+        first = frames[table].columns[0]
+        tables[table] = tables[table].filter(col(first) == -5_000)
+        got = self._totals(self._joined(**tables), "g").collect(memory_budget="300KB")
+        assert len(got) == 0
+        assert list(got.columns) == ["g", "total", "last", "n"]
+        assert len(runs) == 1
+
+    def test_fits_the_budget(self, tmp_path, runs):
+        frames, paths = self._star(tmp_path)
+        tables = {name: scan(path) for name, path in paths.items()}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", MemoryBudgetWarning)
+            self._totals(self._joined(**tables), "g").collect(memory_budget="2MB")
+            assert not runs
+            self._totals(self._joined(**tables), "g").collect(memory_budget="200KB")
+        assert len(runs) == 1
+
+    def test_files_removed_after_an_error(self, tmp_path, monkeypatch):
+        _, paths = self._star(tmp_path)
+        tables = {name: scan(path) for name, path in paths.items()}
+        folders = []
+
+        def fails(chain, context, *args):
+            folder = context.memory_budget.spill_dir()
+            folders.append((folder, len(list(folder.iterdir()))))
+            raise ValueError("stop")
+
+        monkeypatch.setattr(PhysicalJoinChain, "execute_arrays", fails)
+        with pytest.raises(ValueError, match="stop"):
+            self._totals(self._joined(**tables), "g").collect(memory_budget="200KB")
+        [(folder, n_files)] = folders
+        assert n_files > 0
+        assert not folder.exists()
