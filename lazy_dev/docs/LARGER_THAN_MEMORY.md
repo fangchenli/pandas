@@ -1010,6 +1010,38 @@ The rule behind the first two: before an operator is given its input in parts,
 in another order or with fewer rows, every expression between it and what sees
 the rows has to be row-wise, or order-transparent where only the order changes.
 
+### Review of the code that splits rows by key
+
+The same day the group-by, sort and spill code of the sections above was read
+again, and run on random queries with many small batches, with large tables,
+and with an error put into its reads and writes. What was wrong:
+
+- **Columns whose type depends on the batch.** NumPy's `int // int` and
+  `int % int` give int64, or float64 where a divisor is zero, and which one is
+  decided batch by batch. Rows held as int32 or int64 took the infinities of a
+  later batch as whole numbers, or stopped with a `TypeError`; equal keys, whole
+  in one batch and floats in another, were counted twice. `Partitions` now
+  keeps the widest type seen of each NumPy column and reads all pieces in it,
+  and a whole float has the hash of the integer (`lazy_rows.float_hashes`).
+  `sink_parquet` starts the file over with the wider types (`WiderTypes`),
+  which it cannot for a file object: there it raises.
+- **Infinities of both signs.** The sum of a group with `inf` in one batch and
+  `-inf` in the next came out right, but with both in one batch the partial
+  sum is NaN (missing in Arrow), and merging skipped it as a missing value.
+  `groupby_stream.merged` marks such groups (a partial sum of only missing
+  values is 0, so nothing else gives a NaN) and sets them again;
+  `add_at_keys` has a step that adds NaN. The distributed plans did this
+  already. A running sum went on from the wrong value when the batch with the
+  infinities also held a zero.
+- **A budget shared by several queries** did not get back what a group-by,
+  window or distinct held when it stopped with an error. `KeyParts` is now a
+  context manager, and `_Streamed.let_go` runs on an error too.
+- **Parts reduced side by side** changed the dict of column types while
+  another thread read it.
+
+Arrow variances of a group with an infinity are missing when the keys are
+text, and `inf` or NaN otherwise; this is left.
+
 ### A warning when a join will not fit
 
 `join_memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the

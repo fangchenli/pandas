@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 from typing import (
     TYPE_CHECKING,
+    Self,
 )
 
 import numpy as np
@@ -94,6 +95,13 @@ class KeyParts:
         self.done = 0.0
         limit = None if budget is None else budget.share(_PLACING_SHARE)
         self._placing = InTurn(self._take, limit)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *error: object) -> None:
+        """An error, or an early end: let go of what is held."""
+        self.close()
 
     def add(
         self,

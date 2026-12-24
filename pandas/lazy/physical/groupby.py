@@ -19,6 +19,7 @@ from pandas.lazy.backends.convert import (
     array_to_pandas,
     extract_array,
     get_array_backend,
+    mask_nan_to_null,
     record_fallback,
     selection_to_arrow,
     selection_to_numpy,
@@ -1441,11 +1442,14 @@ class PhysicalHashAggregate(PhysicalPlan):
 
         # acero's hash_sum returns null for a group whose values are all null;
         # pandas sum (min_count=0) returns 0 there. Fill so the two agree.
+        # Infinities of both signs add up to NaN, which is missing there.
         for out_name, in_col, func in agg_specs:
             if func == "sum" and out_name in result:
                 result[out_name] = _arrow_sum_in_eager_type(
                     pc.fill_null(result[out_name], 0), table.schema.field(in_col).type
                 )
+            if out_name in result:
+                result[out_name] = mask_nan_to_null(result[out_name])
 
         return result
 

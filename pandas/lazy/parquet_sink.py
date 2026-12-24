@@ -11,6 +11,7 @@ here for that; everything else, and all encoding, is pyarrow's.
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import threading
@@ -289,8 +290,61 @@ def _open(path: Target) -> pa.NativeFile:
     return filesystem.open_output_stream(path, compression=None)
 
 
+class WiderTypes(Exception):
+    """Raised by ``ParquetSink.write`` for floats in a column that the file has
+    as whole numbers: a division is floats from the first batch on that has a
+    divisor of zero. ``schema``: that of the file with room for both, to write
+    it again from the start."""
+
+    def __init__(self, schema: pa.Schema) -> None:
+        super().__init__("a column of whole numbers has floats in a later batch")
+        self.schema = schema
+
+
+def _with_floats(schema: pa.Schema, later: pa.Schema) -> pa.Schema:
+    """``schema`` with the columns of whole numbers that ``later`` has as
+    floats in a type for both."""
+    fields = list(schema)
+    changed = {}
+    for i, (field, other) in enumerate(zip(schema, later, strict=True)):
+        if pa.types.is_integer(field.type) and pa.types.is_floating(other.type):
+            both = np.result_type(
+                field.type.to_pandas_dtype(), other.type.to_pandas_dtype()
+            )
+            fields[i] = field.with_type(pa.from_numpy_dtype(both))
+            changed[field.name] = both.name
+    metadata = dict(schema.metadata or {})
+    if changed and b"pandas" in metadata:
+        about = json.loads(metadata[b"pandas"])
+        for column in about["columns"]:
+            if column["field_name"] in changed:
+                name = changed[column["field_name"]]
+                column["pandas_type"] = column["numpy_type"] = name
+        metadata[b"pandas"] = json.dumps(about).encode()
+    return pa.schema(fields, metadata)
+
+
+def _in_types(table: pa.Table, schema: pa.Schema) -> pa.Table:
+    """``table`` with the columns in the types of ``schema``."""
+    return pa.table(
+        [
+            # (a whole number too large for a float is rounded, as NumPy does)
+            column.cast(
+                field.type,
+                safe=not (
+                    pa.types.is_integer(column.type)
+                    and pa.types.is_floating(field.type)
+                ),
+            )
+            for column, field in zip(table.columns, schema, strict=True)
+        ],
+        schema=schema,
+    )
+
+
 class ParquetSink:
-    """A Parquet file written from tables in turn.
+    """A Parquet file written from tables in turn, in the types of ``schema`` or
+    else of the first.
 
     Tables wait for encoding, and encoded columns for those before them,
     while together they take at most ``limit`` bytes (one row group always
@@ -306,8 +360,10 @@ class ParquetSink:
         compression: Codec = "snappy",
         row_group_size: int = 1 << 20,
         limit: int | None = None,
+        schema: pa.Schema | None = None,
     ) -> None:
         self.path = path
+        self._wanted = schema
         self.compression = compression
         self.group_rows = min(row_group_size, _MAX_GROUP_ROWS)
         self.limit = limit
@@ -340,10 +396,16 @@ class ParquetSink:
         if schema is None:
             schema = table.schema
         if self.schema is None:
-            self._start(schema)
-        elif schema != self.schema:
-            table = table.replace_schema_metadata(self.schema.metadata)
-            table = table.cast(self.schema)
+            self._start(self._wanted or schema)
+        assert self.schema is not None
+        if schema != self.schema:
+            try:
+                table = _in_types(table, self.schema)
+            except pa.ArrowInvalid:
+                wider = _with_floats(self.schema, schema)
+                if wider.equals(self.schema):
+                    raise
+                raise WiderTypes(wider) from None
         if self._held and self._held[0].schema != table.schema:
             self._encode_held()
         for start in range(0, len(table), self.group_rows):

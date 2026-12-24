@@ -392,12 +392,14 @@ def _numpy_kind(field: LazyDtype) -> str:
 
 
 def _in_type(arr: ArrayLike, field: LazyDtype) -> ArrayLike:
-    """``arr`` in the planned type of the concatenation."""
+    """``arr`` in the planned type of the concatenation. (Floats stay floats: a
+    division of whole numbers has infinities where a divisor is zero.)"""
     if (
         isinstance(arr, np.ndarray)
         and arr.dtype.kind in "iuf"
         and field.arrow_type is None
         and field.numpy_dtype is not None
+        and (arr.dtype.kind != "f" or field.numpy_dtype.kind == "f")
     ):
         return arr.astype(field.numpy_dtype, copy=False)
     return arr

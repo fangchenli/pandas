@@ -150,8 +150,9 @@ def _cast_target(target: LazyDtype | Dtype) -> LazyDtype:
     if isinstance(target, LazyDtype):
         return target
     if isinstance(target, str):
-        # a name always resolves alike; pandas_dtype of one costs ~10 us, and a plan of many casts
-        # is inferred many times (ClickBench q30: 90 casts, ~700 a plan)
+        # a name always resolves alike; pandas_dtype of one costs ~10 us, and a
+        # plan of many casts is inferred many times (ClickBench q30: 90 casts,
+        # ~700 a plan)
         return _named_cast_target(target)
     return _resolve_cast_target(target)
 

@@ -14,6 +14,7 @@ running_stream.py).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 from typing import (
     TYPE_CHECKING,
     NamedTuple,
@@ -128,32 +129,33 @@ class WindowStage:
             # a column that no spill file holds
             yield apply(self.ops, concat_batches([first, *batches], None), context)
             return
-        split = KeyParts(lambda arrays: key_hashes(arrays, self.keys), budget)
-        # rows of the input that a part may need (``_part``): one with a
-        # missing key for each partition column that has any, and one whose
-        # keys are all there
-        samples: dict[str | None, ArrayDict] = {}
-        total = 0
-        batch: ArrayDict | None = first
-        while batch is not None:
-            batch = with_input_rows(batch, total) if ordered else dict(batch)
-            total += n_rows(batch)
-            for name in (None, *self.all_keys):
-                if name not in samples:
-                    row = self._sample(batch, name)
-                    if row is not None:
-                        samples[name] = _take(batch, np.array([row]))
-            split.add(batch)
-            batch = next(batches, None)
-        del first
+        hashes = functools.partial(key_hashes, keys=self.keys)
+        with KeyParts(hashes, budget) as split:
+            # rows of the input that a part may need (``_part``): one with a
+            # missing key for each partition column that has any, and one whose
+            # keys are all there
+            samples: dict[str | None, ArrayDict] = {}
+            total = 0
+            batch: ArrayDict | None = first
+            while batch is not None:
+                batch = with_input_rows(batch, total) if ordered else dict(batch)
+                total += n_rows(batch)
+                for name in (None, *self.all_keys):
+                    if name not in samples:
+                        row = self._sample(batch, name)
+                        if row is not None:
+                            samples[name] = _take(batch, np.array([row]))
+                split.add(batch)
+                batch = next(batches, None)
+            del first
 
-        def work(rows: ArrayDict) -> ArrayDict:
-            return self._part(rows, samples, context.clone_for_subplan())
+            def work(rows: ArrayDict) -> ArrayDict:
+                return self._part(rows, samples, context.clone_for_subplan())
 
-        results = split.results(work, _WORK_FACTOR)
-        if ordered:
-            results = in_input_order(results, budget, total, lambda: split.done)
-        yield from results
+            results = split.results(work, _WORK_FACTOR)
+            if ordered:
+                results = in_input_order(results, budget, total, lambda: split.done)
+            yield from results
 
     def _read(self, batch: ArrayDict) -> ArrayDict:
         if self.reads is None:

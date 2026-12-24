@@ -118,6 +118,34 @@ def hash_column(
             )
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def float_hashes(const double[::1] values, uint64_t missing, uint64_t[::1] out):
+    """Put a hash of each of ``values`` in ``out``: for a whole number that of
+    the integer (``lazy_groupby.splitmix_i8``), so that rows with equal keys are
+    together where a column is integers in some batches and floats in others.
+    -0.0 is 0.0, and ``missing`` the hash of every NaN."""
+    cdef:
+        Py_ssize_t i, n = values.shape[0]
+        double value
+        int64_t whole
+        uint64_t bits
+    if out.shape[0] != n:
+        raise ValueError("values and out do not have as many rows")
+    with nogil:
+        for i in range(n):
+            value = values[i]
+            if value != value:
+                out[i] = missing
+                continue
+            memcpy(&bits, &value, sizeof(double))
+            if -9223372036854775808.0 <= value < 9223372036854775808.0:
+                whole = <int64_t>value
+                if <double>whole == value:
+                    bits = <uint64_t>whole
+            out[i] = _mix(bits)
+
+
 cdef uint64_t* _table(uint64_t size) noexcept nogil:
     """A table of free slots; NULL without memory."""
     cdef void* out = lazy_rows_memory(size * sizeof(uint64_t))
@@ -778,6 +806,7 @@ cdef enum:
     MAX_FLOAT = 5
     MIN_INT = 6
     MAX_INT = 7
+    ADD_SUMS = 8
 
 
 cdef struct Step:
@@ -824,6 +853,9 @@ cdef void _add_block(
             x = f[rows[j]]
             if x == x and not real[at[j]] >= x:
                 real[at[j]] = x
+    elif s.kind == ADD_SUMS:
+        for j in range(m):
+            real[at[j]] += f[rows[j]]
     elif s.kind == MIN_INT:
         for j in range(m):
             y = v[rows[j]]
@@ -867,7 +899,7 @@ def add_at_keys(
     if chosen and selection.shape[0] != n:
         raise ValueError("keys and selection do not have as many rows")
     for kind, into, values in steps:
-        if not 0 <= kind <= MAX_INT:
+        if not 0 <= kind <= ADD_SUMS:
             raise ValueError(f"no step {kind}")
         if len(into) < hi:
             raise ValueError("a place past the last")
@@ -885,7 +917,7 @@ def add_at_keys(
             if not into.flags.writeable:
                 raise ValueError("into is read-only")
             # (the views check the types; ``steps`` keeps the arrays alive)
-            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT):
+            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT, ADD_SUMS):
                 real = into
                 todo[j].into = <void*>&real[0] if len(into) else NULL
             else:
@@ -893,7 +925,9 @@ def add_at_keys(
                 todo[j].into = <void*>&whole[0] if len(into) else NULL
             if values is None or n == 0:
                 continue
-            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT, COUNT_FLOAT):
+            if kind in (
+                SUM_FLOAT, MIN_FLOAT, MAX_FLOAT, COUNT_FLOAT, ADD_SUMS
+            ):
                 real = values
                 todo[j].values = <const void*>&real[0]
             else:

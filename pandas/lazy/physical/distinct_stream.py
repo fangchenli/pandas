@@ -160,21 +160,22 @@ def _by_parts(
 ) -> Iterator[ArrayDict]:
     """The distinct rows of ``kept`` (of the first ``total`` input rows) and
     the ``batches`` after them, part by part."""
-    split = KeyParts(lambda arrays: key_hashes(arrays, keys), budget, reduce=distinct)
-    split.add(kept)
-    del kept
-    for batch in batches:
-        split.add(with_input_rows(batch, total) if ordered else dict(batch.items()))
-        total += n_rows(batch)
-    results = split.results(distinct, _WORK_FACTOR)
-    if ordered and sorted_by and budget is not None:
-        by = (*sorted_by, (INPUT_ROW, False))
-        names = [name for name, _ in by]
-        order = functools.partial(_sort_order, by)
-        lead = (operator.itemgetter(names[0]), by[0][1])
-        for piece in sorted_stream(results, order, budget, None, names, lead):
-            yield without_input_rows(piece)
-        return
-    if ordered:
-        results = in_input_order(results, budget, total, lambda: split.done)
-    yield from results
+    hashes = functools.partial(key_hashes, keys=keys)
+    with KeyParts(hashes, budget, reduce=distinct) as split:
+        split.add(kept)
+        del kept
+        for batch in batches:
+            split.add(with_input_rows(batch, total) if ordered else dict(batch.items()))
+            total += n_rows(batch)
+        results = split.results(distinct, _WORK_FACTOR)
+        if ordered and sorted_by and budget is not None:
+            by = (*sorted_by, (INPUT_ROW, False))
+            names = [name for name, _ in by]
+            order = functools.partial(_sort_order, by)
+            lead = (operator.itemgetter(names[0]), by[0][1])
+            for piece in sorted_stream(results, order, budget, None, names, lead):
+                yield without_input_rows(piece)
+            return
+        if ordered:
+            results = in_input_order(results, budget, total, lambda: split.done)
+        yield from results

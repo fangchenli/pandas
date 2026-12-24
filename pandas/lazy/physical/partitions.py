@@ -23,7 +23,10 @@ import numpy as np
 import pyarrow as pa
 
 from pandas._libs.algos import groupsort_indexer
-from pandas._libs.lazy_rows import halved
+from pandas._libs.lazy_rows import (
+    float_hashes,
+    halved,
+)
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.convert import concat_parts
@@ -162,12 +165,12 @@ def grouped[T](
 @dataclass
 class Placed:
     """The rows of a batch in the order of their parts: those of part ``i``
-    are at ``bounds[i]:bounds[i + 1]``. ``wide``: the types of the columns
-    that are held in half the space."""
+    are at ``bounds[i]:bounds[i + 1]``. ``types``: the types that the NumPy
+    columns have by themselves; some are held in half the space."""
 
     arrays: ArrayDict
     bounds: np.ndarray
-    wide: dict[str, np.dtype]
+    types: dict[str, np.dtype]
     stored: int
 
 
@@ -187,16 +190,14 @@ def _halved(arr: ArrayLike) -> np.ndarray | None:
 
 def _narrowed(arrays: ArrayDict) -> tuple[ArrayDict, dict[str, np.dtype]]:
     """``arrays`` with the columns that fit held in half the space, and the
-    types these had: keys, row numbers and counts mostly do, which halves
-    what is copied and written of them."""
+    types the NumPy columns had: keys, row numbers and counts mostly fit, which
+    halves what is copied and written of them."""
     halves = {name: _halved(arr) for name, arr in arrays.items()}
     narrow = {name: half for name, half in halves.items() if half is not None}
-    wide = {
-        name: arr.dtype
-        for name, arr in arrays.items()
-        if name in narrow and isinstance(arr, np.ndarray)
+    types = {
+        name: arr.dtype for name, arr in arrays.items() if isinstance(arr, np.ndarray)
     }
-    return {**arrays, **narrow}, wide
+    return {**arrays, **narrow}, types
 
 
 @dataclass
@@ -242,8 +243,10 @@ class Partitions:
         self._file: RawFile | None = None
         self._n_files = 0
         self._names: list[str] = []
-        # the types of the columns some of whose pieces take half the space
-        self._wide: dict[str, np.dtype] = {}
+        # the types the NumPy columns are read back in: pieces of them may take
+        # half the space, or be whole numbers where others are floats (a
+        # division has infinities in the batches with a divisor of zero only)
+        self._types: dict[str, np.dtype] = {}
         self._lock = threading.Lock()
 
     @property
@@ -270,12 +273,12 @@ class Partitions:
 
     def placed_at(self, arrays: ArrayDict, ids: np.ndarray) -> Placed:
         """As ``placed``, each row in the part ``ids`` gives it."""
-        arrays, wide = _narrowed(arrays)
+        arrays, types = _narrowed(arrays)
         # a counting sort (an argsort of the part numbers took 48 ms a
         # million rows)
         order, counts = groupsort_indexer(ids, self.n_parts)
         ordered = dict(take_all_columns(arrays, order, late=False))
-        return Placed(ordered, np.cumsum(counts), wide, arrays_nbytes(ordered))
+        return Placed(ordered, np.cumsum(counts), types, arrays_nbytes(ordered))
 
     def append(self, placed: Placed) -> int:
         """Append rows to their parts; the bytes held or written."""
@@ -287,7 +290,13 @@ class Partitions:
         ]
         if not spans:
             return 0
-        self._wide |= placed.wide
+        with self._lock:
+            # (parts are written side by side as they are reduced)
+            for name, dtype in placed.types.items():
+                known = self._types.get(name, dtype)
+                self._types[name] = (
+                    known if known == dtype else np.result_type(known, dtype)
+                )
         if self.folder is None:
             for i, lo, hi in spans:
                 piece = {k: a[lo:hi] for k, a in placed.arrays.items()}
@@ -310,8 +319,8 @@ class Partitions:
     def write_in_order(self, arrays: ArrayDict, bounds: np.ndarray) -> int:
         """Append ``arrays``, whose rows ``bounds[i]:bounds[i + 1]`` belong to
         part ``i``."""
-        arrays, wide = _narrowed(arrays)
-        return self.append(Placed(arrays, bounds, wide, arrays_nbytes(arrays)))
+        arrays, types = _narrowed(arrays)
+        return self.append(Placed(arrays, bounds, types, arrays_nbytes(arrays)))
 
     def _count(self, i: int, piece: ArrayDict) -> None:
         stored = arrays_nbytes(piece)
@@ -320,9 +329,14 @@ class Partitions:
 
     def _saved(self, piece: ArrayDict) -> int:
         """The bytes more that ``piece`` takes once it is read."""
-        return n_rows(piece) * sum(
-            dtype.itemsize - piece[name].dtype.itemsize
-            for name, dtype in self._wide.items()
+        return n_rows(piece) * self._wider(piece)
+
+    def _wider(self, arrays: ArrayDict) -> int:
+        """The bytes more that a row of ``arrays`` takes once it is read."""
+        return sum(
+            self._types[name].itemsize - arr.dtype.itemsize
+            for name, arr in arrays.items()
+            if isinstance(arr, np.ndarray)
         )
 
     def _write(self, arrays: ArrayDict, spans: list[tuple[int, int, int]]) -> None:
@@ -354,10 +368,7 @@ class Partitions:
             k: (a.dtype, at) for (k, a), at in zip(numpy.items(), starts, strict=False)
         }
         fixed = sum(a.dtype.itemsize for a in numpy.values())
-        wider = sum(
-            dtype.itemsize - columns[name][0].itemsize
-            for name, dtype in self._wide.items()
-        )
+        wider = self._wider(numpy)
         at = starts[-1]
         for j, (i, lo, hi) in enumerate(spans):
             extent = _Extent(columns, lo, hi)
@@ -385,14 +396,17 @@ class Partitions:
     # -- reading ----------------------------------------------------------
 
     def _joined(self, pieces: list[ArrayDict]) -> ArrayDict:
-        """``pieces`` as one, narrow columns in their own type again."""
-        rest = [
-            {k: a for k, a in piece.items() if k not in self._wide} for piece in pieces
-        ]
+        """``pieces`` as one, each column in its own type."""
+        other = {
+            k: dtype
+            for k, dtype in self._types.items()
+            if any(getattr(piece[k], "dtype", dtype) != dtype for piece in pieces)
+        }
+        rest = [{k: a for k, a in piece.items() if k not in other} for piece in pieces]
         joined = concat_batches(rest, None) if rest[0] else {}
         return {
-            k: np.concatenate([piece[k] for piece in pieces], dtype=self._wide[k])
-            if k in self._wide
+            k: np.concatenate([piece[k] for piece in pieces], dtype=other[k])
+            if k in other
             else joined[k]
             for k in pieces[0]
         }
@@ -412,9 +426,8 @@ class Partitions:
             ]
             sizes = [n * kind.itemsize for n, kind in zip(rows, kinds, strict=True)]
             held = file.read(places, sizes)
-            types = set(kinds)
-            wanted = self._wide.get(name) or np.result_type(*types)
-            if len(types) == 1:
+            wanted = self._types[name]
+            if len(set(kinds)) == 1:
                 out[name] = held.view(kinds[0]).astype(wanted, copy=False)
                 continue
             whole = np.empty(ends[-1], wanted)
@@ -504,7 +517,8 @@ def _mix(h: np.ndarray) -> np.ndarray:
 def key_hashes(arrays: ArrayDict, keys: list[str]) -> np.ndarray:
     """A 64-bit hash of each row's group keys on which keys the group-by
     takes as one group are equal, whatever batch they came in (-0.0 and
-    0.0, every NaN, every missing value)."""
+    0.0, every NaN, every missing value, a whole number as an integer or as a
+    float)."""
     n = n_rows(arrays)
     h: np.ndarray | None = None
     for k in keys:
@@ -535,11 +549,9 @@ def _column_hash(arr: ArrayLike, n: int) -> np.ndarray:
     if isinstance(arr, np.ndarray):
         kind = arr.dtype.kind
         if kind == "f":
-            v = arr.astype(np.float64) + 0.0
-            nan = np.isnan(v)
-            v[nan] = 0.0
-            out = _int_hash(v.view(np.int64))
-            out[nan] = _NULL_HASH
+            out = np.empty(n, dtype=np.uint64)
+            values = np.ascontiguousarray(arr, dtype=np.float64)
+            float_hashes(values, int(_NULL_HASH), out)
             return out
         if kind in "mM":
             out = _int_hash(arr.view(np.int64))

@@ -52,6 +52,8 @@ _STEPS: dict[tuple[str, bool], tuple[int, float]] = {
     ("max", False): (7, _INT64.min),
 }
 _COUNT_ROWS = 2
+# (a partial sum that is NaN met infinities of both signs, and stays NaN)
+_ADD_SUMS = 8
 # As many places as this for each row seen so far are worth their memory
 _PLACES_PER_ROW = 4
 # Rows below which one thread adds a batch
@@ -98,12 +100,24 @@ class DenseGroups:
         return 8 * places * (len(self.specs) + 1)
 
     def takes(self, specs: Sequence[AggSpec], arrays: ArrayDict) -> bool:
-        """Whether rows like ``arrays`` can be added."""
-        return _is_whole(arrays[self.key]) and all(
-            func in ("sum", "count", "min", "max")
-            and (_is_whole(arrays[col]) or _is_float(arrays[col]))
-            for _, col, func in specs
-        )
+        """Whether ``arrays`` can be added: whole numbers and floats, of the
+        kind that the places have (a computed column may be whole numbers in
+        some batches and floats in others)."""
+        if not _is_whole(arrays[self.key]):
+            return False
+        for out, col, func in specs:
+            floats = _is_float(arrays[col])
+            if func not in ("sum", "count", "min", "max") or not (
+                floats or _is_whole(arrays[col])
+            ):
+                return False
+            if (
+                func != "count"
+                and out in self.places
+                and _is_float(self.places[out]) != floats
+            ):
+                return False
+        return True
 
     def reach(
         self, tables: list[ArrayDict], rows_seen: int, reserve: Callable[[int], bool]
@@ -154,9 +168,10 @@ class DenseGroups:
         arrays: ArrayDict,
         specs: Sequence[AggSpec],
         selection: np.ndarray | None,
+        merges: bool = False,
     ) -> None:
         """Add rows whose keys have their places, or a partial table with the
-        ``specs`` that merge it."""
+        ``specs`` that merge it (``merges``)."""
         keys = np.ascontiguousarray(arrays[self.key], dtype=np.int64)
         steps: list[tuple[int, np.ndarray, np.ndarray | None]] = [
             (_COUNT_ROWS, self.rows, None)
@@ -167,6 +182,8 @@ class DenseGroups:
                 arrays[col], dtype=np.float64 if floats else np.int64
             )
             kind = _STEPS[func, floats][0]
+            if merges and func == "sum" and floats:
+                kind = _ADD_SUMS
             steps.append(
                 (kind, self.places[out], None if kind == _COUNT_ROWS else values)
             )

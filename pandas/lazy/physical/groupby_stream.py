@@ -25,6 +25,7 @@ groupby_run.py. A consumer that takes batches gets the groups in pieces.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import sys
@@ -77,7 +78,12 @@ from pandas.lazy.physical.partitions import (
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import (
+        Callable,
+        Generator,
+        Iterable,
+        Iterator,
+    )
 
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import AggSpec, ArrayDict, ArrayLike
@@ -480,12 +486,20 @@ class _Streamed:
             if not dense.reach([arrays, *held], self.n_input, self._fits):
                 self.dense_from = dense.pays_from
                 return False
+            if not all(dense.takes(specs, rows) for rows in held):
+                # (floats in one batch, whole numbers in another)
+                self._free(dense.nbytes)
+                self.may_be_dense = False
+                return False
             for rows in held:
-                dense.add(rows, specs, None)
+                dense.add(rows, specs, None, merges=specs is plan.merge)
             self._free(self.held - dense.nbytes)
             self.pending = []
             self.dense = dense
-        elif not dense.reach([arrays], self.n_input, self._fits):
+        elif not (
+            dense.takes(partial, arrays)
+            and dense.reach([arrays], self.n_input, self._fits)
+        ):
             return False
         dense.add(arrays, partial, selection)
         return True
@@ -672,7 +686,7 @@ class _Streamed:
             return None
         if len(pieces) == 1:
             return pieces[0]
-        return self._aggregate_part(concat_batches(pieces, None), plan.merge, ctx)
+        return self._merge_part(concat_batches(pieces, None), plan.merge, ctx)
 
     def _each_part(self, task: Callable[[int], T]) -> list[T]:
         """``task(i)`` for every part, side by side (the parts are
@@ -734,8 +748,19 @@ class _Streamed:
         joined = _joined(pieces)
         assert self.plan.merge is not None
         if context is not None:
-            return self._aggregate_part(joined, self.plan.merge, context)
-        return self._aggregate(joined, self.plan.merge)
+            return self._merge_part(joined, self.plan.merge, context)
+        no_number = None if self.plan.group_cols else float("nan")
+        return merged(joined, self.plan.merge, self._aggregate, no_number)
+
+    def _merge_part(
+        self, partials: ArrayDict, specs: list[AggSpec], context: ExecutionContext
+    ) -> ArrayDict:
+        """``_aggregate_part`` of partial tables."""
+        return merged(
+            partials,
+            specs,
+            functools.partial(self._aggregate_part, context=context),
+        )
 
     # -- result -----------------------------------------------------------
 
@@ -751,11 +776,10 @@ class _Streamed:
 
     def finish_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
         """As ``finish``, in batches (one at least)."""
-        results = self._results()
-        if not self.in_order:
-            results = self._in_first_row_order(results)
-        for piece in results:
-            yield self._shape(piece, context)
+        with contextlib.closing(self._results()) as results:
+            ordered = results if self.in_order else self._in_first_row_order(results)
+            for piece in ordered:
+                yield self._shape(piece, context)
 
     @property
     def in_order(self) -> bool:
@@ -775,7 +799,7 @@ class _Streamed:
             lambda: self.done,
         )
 
-    def _results(self) -> Iterator[ArrayDict]:
+    def _results(self) -> Generator[ArrayDict]:
         """The groups in pieces (one at least)."""
         try:
             self.placing.finish()
@@ -788,8 +812,12 @@ class _Streamed:
             else:
                 yield from _some(self._part_results(self.parts))
         finally:
-            self.pending = []
-            self._free()
+            self.let_go()
+
+    def let_go(self) -> None:
+        """Give back what is held: at the end, or after an error."""
+        self.pending = []
+        self._free()
 
     def _run_results(self, run: SortedRun) -> Iterator[ArrayDict]:
         held, self.pending = [p.arrays for p in self.pending], []
@@ -959,7 +987,8 @@ def shaped(
                 out[name] = total / count
             if _arrow_out(node, name):
                 # the mean of an Arrow column: missing where no value
-                out[name] = pa.array(out[name], mask=count == 0)
+                missing = np.isnan(out[name]) if plan.group_cols else count == 0
+                out[name] = pa.array(out[name], mask=missing)
         else:
             out[name] = result[plan.names.get(name, name)]
     for name, arr in list(out.items()):
@@ -1018,6 +1047,50 @@ def read_ahead(batches: Iterator[ArrayDict], depth: int = 2) -> Iterator[ArrayDi
         # as the interpreter exits, when daemon threads no longer run
         if not sys.is_finalizing():
             thread.join()
+
+
+def merged(
+    arrays: ArrayDict,
+    specs: list[AggSpec],
+    group: Callable[[ArrayDict, list[AggSpec]], ArrayDict],
+    no_number: float | None = None,
+) -> ArrayDict:
+    """``group`` of partial tables by the ``specs`` that merge them.
+
+    A partial sum is NaN where it met infinities of both signs, and stays so
+    whatever is added; a sum of input rows would take it for a missing value and
+    leave it out. Such a group is marked, and set to NaN again. (The sum of
+    missing values only is 0. The aggregate of a group in an Arrow column is
+    missing instead, ``no_number``.)"""
+    marks: dict[str, str] = {}
+    marked = dict(arrays)
+    for out, col, func in specs:
+        nan = _no_number(arrays[col]) if func in _ADDS else None
+        if nan is not None:
+            marks[out] = fresh_name(f"__nan_{out}__", {*marked, *marks.values()})
+            marked[marks[out]] = nan.astype(np.int64)
+    if not marks:
+        return group(arrays, specs)
+    result = group(marked, [*specs, *((m, m, "max") for m in marks.values())])
+    for out, mark in marks.items():
+        nan = np.asarray(result.pop(mark)) > 0
+        values = result[out]
+        if isinstance(values, np.ndarray):
+            result[out] = np.where(nan, values.dtype.type(np.nan), values)
+        else:
+            other = pa.scalar(no_number, values.type)
+            result[out] = pc.if_else(pa.array(nan), other, values)
+    return result
+
+
+def _no_number(arr: ArrayLike) -> np.ndarray | None:
+    """Which of the floats ``arr`` are NaN or missing; None when none is."""
+    nan: np.ndarray | None = None
+    if isinstance(arr, np.ndarray):
+        nan = np.isnan(arr) if arr.dtype.kind == "f" else None
+    elif pa.types.is_floating(arr.type):
+        nan = np.asarray(pc.is_null(arr, nan_is_null=True))
+    return nan if nan is not None and nan.any() else None
 
 
 def _joined(pieces: list[ArrayDict]) -> ArrayDict:
@@ -1138,9 +1211,13 @@ def _run(
         node.order_dropped.seen = True
     state = _Streamed(node, plan, context)
     offset = 0
-    for batch in _chain(first, source):
-        state.add(batch, offset)
-        offset += n_rows(batch)
+    try:
+        for batch in _chain(first, source):
+            state.add(batch, offset)
+            offset += n_rows(batch)
+    except BaseException:
+        state.let_go()
+        raise
     return state
 
 

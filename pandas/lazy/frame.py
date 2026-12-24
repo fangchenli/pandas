@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     )
     import os
 
+    import pyarrow as pa
+
     from pandas import (
         DataFrame,
         Timedelta,
@@ -1904,6 +1906,10 @@ class LazyDataFrame:
         chain whose largest table streams, or a sort that merged spilled
         runs are written as they come. The row index is not written.
 
+        An integer column computed with ``//`` or ``%`` holds floats once a
+        divisor is zero. When a later batch is the first with one, the query
+        is run again and the file written anew.
+
         Parameters
         ----------
         path : str or path-like
@@ -1938,52 +1944,28 @@ class LazyDataFrame:
         1  2
         2  3
         """
-        import pyarrow as pa
-
-        from pandas.lazy.parquet_sink import ParquetSink
+        from pandas.lazy.parquet_sink import WiderTypes
 
         if row_group_size < 1:
             raise ValueError("row_group_size must be positive")
         plan = self._get_optimized_plan() if optimize else self._plan
-        budget = MemoryBudget.from_setting(memory_budget)
-        physical_plan = PhysicalPlanner(memory_budget=budget).plan(plan)
-        try:
-            with (
-                _strict_scope(strict),
-                ParquetSink(
-                    path,
-                    compression=compression,
-                    row_group_size=row_group_size,
-                    limit=budget.share(_SINK_SHARE) if budget is not None else None,
-                ) as sink,
-            ):
-
-                def write(
-                    frame: DataFrame, coded: ArrayDict, whole: DataFrame | None
-                ) -> None:
-                    schema = None
-                    if whole is not None:
-                        schema = pa.Schema.from_pandas(whole, preserve_index=False)
-                    for start in range(0, max(len(frame), 1), row_group_size):
-                        rows = frame.iloc[start : start + row_group_size]
-                        table = pa.Table.from_pandas(rows, preserve_index=False)
-                        if schema is not None:
-                            table = pa.table(
-                                {
-                                    name: coded[name][start : start + row_group_size]
-                                    if name in coded
-                                    else table.column(name)
-                                    for name in schema.names
-                                }
-                            )
-                        sink.write(table, schema)
-
-                write_physical_plan(
-                    physical_plan, write, strict=strict, memory_budget=budget
-                )
-        finally:
-            if budget is not None and budget is not memory_budget:
-                budget.close()
+        types: pa.Schema | None = None
+        while True:
+            budget = MemoryBudget.from_setting(memory_budget)
+            try:
+                with _strict_scope(strict):
+                    _write_parquet(
+                        plan, path, compression, row_group_size, budget, strict, types
+                    )
+                return
+            except WiderTypes as wider:
+                # the types of the first rows do not hold a later one
+                if hasattr(path, "write"):
+                    raise
+                types = wider.schema
+            finally:
+                if budget is not None and budget is not memory_budget:
+                    budget.close()
 
     def _collect_streaming(
         self,
@@ -2357,6 +2339,51 @@ class LazyDataFrame:
 
     def __repr__(self) -> str:
         return f"LazyDataFrame(columns={self.columns})"
+
+
+def _write_parquet(
+    plan: LogicalPlan,
+    path: str | os.PathLike[str],
+    compression: str | None,
+    row_group_size: int,
+    budget: MemoryBudget | None,
+    strict: bool,
+    types: pa.Schema | None,
+) -> None:
+    """Run ``plan`` and write its result to ``path`` (``sink_parquet``), in
+    ``types`` or else those of its first rows."""
+    import pyarrow as pa
+
+    from pandas.lazy.parquet_sink import ParquetSink
+
+    physical_plan = PhysicalPlanner(memory_budget=budget).plan(plan)
+    with ParquetSink(
+        path,
+        compression=compression,
+        row_group_size=row_group_size,
+        limit=budget.share(_SINK_SHARE) if budget is not None else None,
+        schema=types,
+    ) as sink:
+
+        def write(frame: DataFrame, coded: ArrayDict, whole: DataFrame | None) -> None:
+            schema = None
+            if whole is not None:
+                schema = pa.Schema.from_pandas(whole, preserve_index=False)
+            for start in range(0, max(len(frame), 1), row_group_size):
+                rows = frame.iloc[start : start + row_group_size]
+                table = pa.Table.from_pandas(rows, preserve_index=False)
+                if schema is not None:
+                    table = pa.table(
+                        {
+                            name: coded[name][start : start + row_group_size]
+                            if name in coded
+                            else table.column(name)
+                            for name in schema.names
+                        }
+                    )
+                sink.write(table, schema)
+
+        write_physical_plan(physical_plan, write, strict=strict, memory_budget=budget)
 
 
 def _get_parquet_row_group_stats(path: str) -> DataFrame:

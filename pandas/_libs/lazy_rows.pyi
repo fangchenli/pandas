@@ -1,6 +1,7 @@
 import numpy as np
 
 def hash_column(values: np.ndarray, hashes: np.ndarray, lo: int, hi: int) -> None: ...
+def float_hashes(values: np.ndarray, missing: int, out: np.ndarray) -> None: ...
 def mark_first_rows(
     columns: list[np.ndarray],
     hashes: np.ndarray,

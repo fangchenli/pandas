@@ -27,6 +27,7 @@ from pandas.lazy.backends.numpy.grouped_window import (
 )
 from pandas.lazy.backends.convert import (
     in_one_piece,
+    mask_nan_to_null,
     selection_to_numpy,
 )
 from pandas.lazy.naming import (
@@ -230,11 +231,11 @@ def _arrow_by_codes(
             out[out_name] = selection_to_numpy(arr).astype(np.int64, copy=False)
         elif func == "sum":
             # a group with no value sums to 0, as eager's
-            out[out_name] = _arrow_sum_in_eager_type(
-                pc.fill_null(arr, 0), columns[in_col].type
-            )
+            total = _arrow_sum_in_eager_type(pc.fill_null(arr, 0), columns[in_col].type)
+            # (infinities of both signs add up to NaN, which is missing in Arrow)
+            out[out_name] = mask_nan_to_null(total)
         else:
-            out[out_name] = arr
+            out[out_name] = mask_nan_to_null(arr)
     return out
 
 

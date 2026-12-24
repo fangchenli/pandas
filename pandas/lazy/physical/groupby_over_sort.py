@@ -58,6 +58,7 @@ from pandas.lazy.physical.groupby_stream import (
     _plan,
     _storable,
     _with_floats,
+    merged,
     part_group_by,
     shaped,
     takes_batches,
@@ -269,8 +270,18 @@ def _missing(arr: ArrayLike) -> np.ndarray | None:
     return np.asarray(pc.is_null(arr))
 
 
-def _summed(arr: ArrayLike) -> ArrayLike:
-    """``arr`` in the type its sum has, so that rows and partial sums mix."""
+def _added(arr: ArrayLike, func: str) -> ArrayLike:
+    """``arr`` in the type its sum has, so that rows and partial sums mix. A
+    missing value adds nothing: NaN is a partial sum of infinities of both signs
+    (``merged``)."""
+    if isinstance(arr, np.ndarray) and arr.dtype.kind == "f":
+        missing = _missing(arr)
+        neutral = arr.dtype.type(func == "product")
+        return arr if missing is None else np.where(missing, neutral, arr)
+    if not isinstance(arr, np.ndarray) and pa.types.is_floating(arr.type):
+        return arr.fill_null(float(func == "product"))
+    if func == "product":
+        return arr
     if isinstance(arr, np.ndarray):
         if arr.dtype.kind in "bi":
             return arr.astype(np.int64, copy=False)
@@ -353,8 +364,8 @@ class _SortedGroups:
         out: ArrayDict = {name: batch[name] for name in names}
         for name, col, func in self.partial:
             arr = source[col]
-            if func == "sum":
-                arr = _summed(arr)
+            if func in ("sum", "product"):
+                arr = _added(arr, func)
             elif func == "count":
                 missing = _missing(arr)
                 n = len(arr)
@@ -408,12 +419,15 @@ class _SortedGroups:
             else:
                 skipping[col, func] = out = f"{of_some}{func}"
                 specs.append((out, of_some, "min" if func == "first" else "max"))
-        table = part_group_by(
-            self.helper,
-            self.group_cols,
-            arrays,
-            specs,
-            self.context.clone_for_subplan(),
+
+        def group(arrays: ArrayDict, specs: list[AggSpec]) -> ArrayDict:
+            context = self.context.clone_for_subplan()
+            return part_group_by(self.helper, self.group_cols, arrays, specs, context)
+
+        # (without partial results these are aggregates of the rows)
+        n_merged = len(self.merge) if self.partial else 0
+        table = merged(
+            arrays, specs[:n_merged], lambda a, s: group(a, [*s, *specs[n_merged:]])
         )
 
         def rows_at(ranks: ArrayLike) -> np.ndarray:
@@ -478,49 +492,49 @@ class _SortedGroups:
     def run(self, batches: Iterator[ArrayDict]) -> Iterator[ArrayDict]:
         budget = self.context.memory_budget
         assert budget is not None
-        split = KeyParts(
-            lambda arrays: key_hashes(arrays, self.group_cols),
+        with KeyParts(
+            functools.partial(key_hashes, keys=self.group_cols),
             budget,
             reduce=self._cut if self.may_cut else None,
             in_place=False,
-        )
-        offset = 0
-        cuts: bool | None = None if self.may_cut else False
-        none: ArrayDict = {}
-        for batch in batches:
-            none = none or {name: arr[:0] for name, arr in batch.items()}
-            if cuts is None:
-                rows = self._rows(batch, offset)
-                few = self._cut(rows)
-                cuts = n_rows(few) * _CUT_RATIO <= n_rows(rows)
-                split.add(few if cuts else rows)
-            else:
-                split.add(batch, functools.partial(self._held, offset, cuts))
-            offset += n_rows(batch)
-        results = split.results(self._finish, _WORK_FACTOR)
-        if self.first_row is not None:
-            keys = [self._key(i) for i in range(len(self.by))] + [self.first_row]
-            descending = (*(d for _, d in self.by), False)
+        ) as split:
+            offset = 0
+            cuts: bool | None = None if self.may_cut else False
+            none: ArrayDict = {}
+            for batch in batches:
+                none = none or {name: arr[:0] for name, arr in batch.items()}
+                if cuts is None:
+                    rows = self._rows(batch, offset)
+                    few = self._cut(rows)
+                    cuts = n_rows(few) * _CUT_RATIO <= n_rows(rows)
+                    split.add(few if cuts else rows)
+                else:
+                    split.add(batch, functools.partial(self._held, offset, cuts))
+                offset += n_rows(batch)
+            results = split.results(self._finish, _WORK_FACTOR)
+            if self.first_row is not None:
+                keys = [self._key(i) for i in range(len(self.by))] + [self.first_row]
+                descending = (*(d for _, d in self.by), False)
 
-            def order(arrays: ArrayDict) -> np.ndarray:
-                return np.asarray(
-                    multikey_sort_indices([arrays[k] for k in keys], descending)
+                def order(arrays: ArrayDict) -> np.ndarray:
+                    return np.asarray(
+                        multikey_sort_indices([arrays[k] for k in keys], descending)
+                    )
+
+                lead = (operator.itemgetter(keys[0]), descending[0])
+                results = sorted_stream(results, order, budget, None, keys, lead)
+            found = False
+            for piece in results:
+                if n_rows(piece):
+                    found = True
+                    yield shaped(self.node, self.plan, piece, self.context)
+            if not found:
+                node = dataclasses.replace(
+                    self.node,
+                    input=PrecomputedInput(none, schema=self.node.input.output_schema),
+                    sorted_by=(),
                 )
-
-            lead = (operator.itemgetter(keys[0]), descending[0])
-            results = sorted_stream(results, order, budget, None, keys, lead)
-        found = False
-        for piece in results:
-            if n_rows(piece):
-                found = True
-                yield shaped(self.node, self.plan, piece, self.context)
-        if not found:
-            node = dataclasses.replace(
-                self.node,
-                input=PrecomputedInput(none, schema=self.node.input.output_schema),
-                sorted_by=(),
-            )
-            yield node._execute(self.context)
+                yield node._execute(self.context)
 
     def _held(self, offset: int, cuts: bool, batch: ArrayDict) -> ArrayDict:
         rows = self._rows(batch, offset)

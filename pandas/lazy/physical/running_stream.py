@@ -146,7 +146,7 @@ class _Running:
         if not self.from_last:
             self.before = joined[max(len(joined) - self.rows, 0) :]
             return out[n:]
-        last = _last_present(joined, out)
+        last = _last_present(joined, out, self.call.function)
         if last is not None:
             self.before = last
         return out[n:]
@@ -160,7 +160,7 @@ def _like(values: ArrayLike, before: ArrayLike) -> ArrayLike:
     return values.cast(before.type)
 
 
-def _last_present(values: ArrayLike, out: ArrayLike) -> ArrayLike | None:
+def _last_present(values: ArrayLike, out: ArrayLike, func: str) -> ArrayLike | None:
     """What the running result ``out`` of ``values`` goes on from: its last
     value that is not missing, in an array of its own."""
     if not isinstance(out, np.ndarray):
@@ -176,7 +176,7 @@ def _last_present(values: ArrayLike, out: ArrayLike) -> ArrayLike | None:
     if absent(out[last : last + 1])[0]:
         # inf - inf (or inf * 0): not a number from here on, which a first
         # value that is missing would not say
-        lost = [np.inf, -np.inf] if not (values == 0).any() else [np.inf, 0.0]
+        lost = [np.inf, 0.0 if func == "cum_prod" else -np.inf]
         return np.array(lost, dtype=out.dtype)
     return out[last : last + 1].copy()
 

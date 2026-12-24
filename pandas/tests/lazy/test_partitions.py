@@ -4,6 +4,8 @@ whole numbers in half the space until a value needs all of it, and batches
 that several threads put in order.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+import sys
 import threading
 
 import numpy as np
@@ -11,7 +13,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from pandas._libs.lazy_rows import range_parts
+from pandas._libs.lazy_rows import (
+    float_hashes,
+    range_parts,
+)
 
 import pandas as pd
 import pandas._testing as tm
@@ -277,3 +282,79 @@ def test_values_outgrow_int32(files, query, budget, tmp_path, monkeypatch):
         expected = expected.sort_values(by, ignore_index=True)
     tm.assert_frame_equal(got, expected.reset_index(drop=True))
     assert memory.used == 0
+
+
+# A column "v" that is whole numbers in some batches, floats in others
+KINDS = {
+    "whole first": [lambda x: x, lambda x: x / 4, lambda x: x + BIG],
+    "whole last": [lambda x: x / 3, lambda x: np.where(x % 9, x, np.inf), lambda x: x],
+    "missing": [lambda x: x, lambda x: np.where(x % 5, np.nan, 1.0), lambda x: -x],
+    "small": [lambda x: (x % 7).astype(np.int8), lambda x: x, lambda x: x / 2],
+}
+
+
+@pytest.mark.parametrize("disk_after", [0, 1, 2, None])
+@pytest.mark.parametrize("values", KINDS)
+def test_whole_numbers_and_floats(values, disk_after, tmp_path):
+    parts = Partitions(["v"], 0, "x")
+    batches = [_batch(i * 1_000, 1_000, f) for i, f in enumerate(KINDS[values])]
+    for i, batch in enumerate(batches):
+        if i == disk_after:
+            parts.to_disk(tmp_path)
+        parts.write(batch)
+    whole = np.concatenate([b["v"] for b in batches])
+    assert whole.dtype == np.float64
+    # equal values have one part, whatever type their batch has
+    part_of = (key_hashes({"v": whole}, ["v"]) >> 58).astype(int)
+    for i in range(64):
+        for found in (parts.read(i), *parts.batches(i, 1 << 20)):
+            if found:
+                tm.assert_numpy_array_equal(found["v"], whole[part_of == i])
+        parts.remove(i)
+
+
+def test_float_hashes():
+    whole = np.array([0, 1, -1, 5, 2**31, 2**53, -(2**63)])
+    floats = np.array([-0.0, 0.5, np.nan, np.inf, -np.inf, 2.0**63, 1e300])
+    of_whole = key_hashes({"k": whole}, ["k"])
+    tm.assert_numpy_array_equal(key_hashes({"k": whole.astype(float)}, ["k"]), of_whole)
+    of_floats = key_hashes({"k": floats}, ["k"])
+    assert of_floats[0] == of_whole[0]
+    assert len({*of_floats[1:], *of_whole}) == len(floats) - 1 + len(whole)
+    missing = pa.array([None, 1.0])
+    assert key_hashes({"k": missing}, ["k"])[0] == of_floats[2]
+    with pytest.raises(ValueError, match="as many rows"):
+        float_hashes(floats, 0, np.empty(2, np.uint64))
+
+
+def test_parts_reduced_side_by_side():
+    # The types of the columns were changed by one thread while another went
+    # through them: "dictionary changed size during iteration"
+    columns = range(40)
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for repeat in range(20):
+            parts = Partitions([], 0, "x")
+            batches = [
+                {
+                    f"c{j}": np.arange(5) + BIG * ((i * 7 + j) % 64 != repeat)
+                    for j in columns
+                }
+                for i in range(64)
+            ]
+            for i, batch in enumerate(batches):
+                parts.write_part(i, batch)
+            with ThreadPoolExecutor(8) as pool:
+                list(
+                    pool.map(
+                        lambda i: parts.reduce(i, lambda rows: rows, in_place=False),
+                        range(64),
+                    )
+                )
+            for i in range(0, 64, 9):
+                found = parts.read(i)
+                for name, column in batches[i].items():
+                    tm.assert_numpy_array_equal(found[name], column)
+    finally:
+        sys.setswitchinterval(interval)

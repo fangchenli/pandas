@@ -321,6 +321,16 @@ class TestAddAtKeys:
         (7, "max", False, np.iinfo(np.int64).min),
     )
 
+    def test_sums_that_are_not_a_number(self):
+        # the step for rows skips a missing value, the one for partial sums
+        # (inf - inf) does not
+        keys = np.array([0, 1, 0, 1, 2])
+        values = np.array([1.5, np.nan, 2, 3, np.inf])
+        rows, partials = np.zeros(3), np.zeros(3)
+        add_at_keys(keys, 0, 0, 3, None, [(0, rows, values), (8, partials, values)])
+        tm.assert_numpy_array_equal(rows, np.array([3.5, 3, np.inf]))
+        tm.assert_numpy_array_equal(partials, np.array([3.5, np.nan, np.inf]))
+
     @pytest.mark.parametrize("n", [0, 1, 512, 5_000])
     @pytest.mark.parametrize("selected", [True, False])
     @pytest.mark.parametrize("low", [0, -300, 2**62])
@@ -354,7 +364,7 @@ class TestAddAtKeys:
             (0, 9, 3, 1, "past the last"),
             (-1, 4, 3, 1, "before the first"),
             (0, 4, 2, 1, "as many rows"),
-            (0, 4, 3, 8, "no step"),
+            (0, 4, 3, 9, "no step"),
             (0, 4, 3, 2, "counted without values"),
         ],
     )
@@ -405,8 +415,8 @@ class TestDenseGroups:
         monkeypatch.setattr(
             DenseGroups,
             "add",
-            lambda self, arrays, *a: (
-                added.append(len(arrays[self.key])) or add(self, arrays, *a)
+            lambda self, arrays, *a, **k: (
+                added.append(len(arrays[self.key])) or add(self, arrays, *a, **k)
             ),
         )
         monkeypatch.setattr(
