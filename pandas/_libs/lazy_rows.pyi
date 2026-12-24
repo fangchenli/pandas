@@ -31,3 +31,12 @@ def range_parts(
 def number_keys(
     keys: list[np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+def halved(values: np.ndarray, out: np.ndarray) -> bool: ...
+def add_at_keys(
+    keys: np.ndarray,
+    low: int,
+    lo: int,
+    hi: int,
+    selection: np.ndarray | None,
+    steps: list[tuple[int, np.ndarray, np.ndarray | None]],
+) -> None: ...

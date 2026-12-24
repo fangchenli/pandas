@@ -23,6 +23,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas._libs.algos import groupsort_indexer
+from pandas._libs.lazy_rows import halved
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.convert import concat_parts
@@ -66,9 +67,6 @@ _SHARED_WRITE = 1 << 21
 # share of the query's budget the state of an operator may hold; the rest is
 # for the batch being read and the operators around it
 STATE_SHARE = 0.5
-_INT32 = np.iinfo(np.int32)
-# Values that tell of most float columns whether they fit float32
-_FEW = 1 << 10
 
 
 # --------------------------------------------------------------------------
@@ -179,17 +177,12 @@ def _halved(arr: ArrayLike) -> np.ndarray | None:
     if not isinstance(arr, np.ndarray) or not len(arr):
         return None
     if arr.dtype == np.int64:
-        if arr.min() >= _INT32.min and arr.max() <= _INT32.max:
-            return arr.astype(np.int32)
+        half = np.empty(len(arr), dtype=np.int32)
     elif arr.dtype == np.float64:
-        # (most columns that do not fit show it in a few values)
-        for values in (arr[:_FEW], arr) if len(arr) > _FEW else (arr,):
-            with np.errstate(over="ignore", invalid="ignore"):
-                half = values.astype(np.float32)
-            if not ((half == values) | (values != values)).all():
-                return None
-        return half
-    return None
+        half = np.empty(len(arr), dtype=np.float32)
+    else:
+        return None
+    return half if halved(np.ascontiguousarray(arr), half) else None
 
 
 def _narrowed(arrays: ArrayDict) -> tuple[ArrayDict, dict[str, np.dtype]]:

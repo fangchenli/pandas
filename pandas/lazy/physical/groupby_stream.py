@@ -59,6 +59,7 @@ from pandas.lazy.physical.by_parts import (
     in_input_order,
 )
 from pandas.lazy.physical.groupby_coded import part_aggregates
+from pandas.lazy.physical.groupby_dense import DenseGroups
 from pandas.lazy.physical.groupby_run import SortedRun
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
@@ -99,6 +100,8 @@ _PLACING_SHARE = 0.2
 _WORK_SHARE = 0.5
 # Rows of an input in the order of its first key finished at once
 _RUN_ROWS = 1 << 18
+# Groups of the first batch from which a place for each key may pay
+_MANY_GROUPS = 1 << 10
 # Bytes a held input row costs by the end, as a multiple of its own
 _RAW_FINISH_FACTOR = 3
 # Kept rows become a partial table when it has at most this share of them
@@ -375,6 +378,13 @@ class _Streamed:
         self.run: SortedRun | None = None
         self.run_on_disk: Partitions | None = None
         self.started = False
+        # a place for each value of a key of close whole numbers, which the
+        # batches are added to; None until, and unless, that will do
+        self.dense: DenseGroups | None = None
+        self.may_be_dense = len(plan.group_cols) == 1 and plan.partial is not None
+        self.dense_from = 0
+        # a partial table, for the types of its columns
+        self.like: ArrayDict = {}
         self.n_input = 0
         # the share of the parts whose groups were handed out
         self.done = 0.0
@@ -398,10 +408,18 @@ class _Streamed:
                 selection = None
             else:
                 rows = np.flatnonzero(selection)
+        if self.may_be_dense and self.like:
+            if self._add_dense(arrays, selection, offset):
+                return
+            self._end_dense()
+            plan = self.plan
         if plan.partial is not None:
             if plan.group_cols and plan.first_row is not None:
                 arrays[plan.first_row] = np.arange(offset, offset + n, dtype=np.int64)
             piece = self._aggregate(arrays, plan.partial, selection)
+            if self.may_be_dense and not self.like:
+                self.like = {name: arr[:0] for name, arr in piece.items()}
+                self.may_be_dense = n_rows(piece) >= _MANY_GROUPS
             kept = n if rows is None else len(rows)
             if (
                 self.n_partials == 0
@@ -424,6 +442,64 @@ class _Streamed:
         if rows is not None:
             arrays = dict(take_all_columns(arrays, rows, late=False))
         self._hold(_Piece(arrays, offset, rows))
+
+    def _add_dense(
+        self, arrays: ArrayDict, selection: np.ndarray | None, offset: int
+    ) -> bool:
+        """Add a batch to the places of its keys, and what is held before it.
+        False when it has to go the usual way."""
+        plan = self.partial_plan or self.plan
+        partial, first_row = plan.partial, plan.first_row
+        assert partial is not None and plan.merge is not None
+        arrays = _with_floats(arrays, self.floats)
+        if first_row is not None:
+            arrays = {
+                **arrays,
+                first_row: np.arange(offset, self.n_input, dtype=np.int64),
+            }
+        dense = self.dense
+        if dense is None:
+            if self.run is not None or self.n_input < self.dense_from:
+                return False
+            specs = partial if self.plan.partial is None else plan.merge
+            held = [
+                _with_floats(piece.with_first_rows(first_row), self.floats)
+                for piece in self.pending
+            ]
+            dense = DenseGroups(plan.group_cols[0], partial, self.like)
+            if self.parts is not None or not (
+                dense.takes(partial, arrays)
+                and all(dense.takes(specs, rows) for rows in held)
+            ):
+                self.may_be_dense = False
+                return False
+            if not dense.reach([arrays, *held], self.n_input, self._fits):
+                self.dense_from = dense.pays_from
+                return False
+            for rows in held:
+                dense.add(rows, specs, None)
+            self._free(self.held - dense.nbytes)
+            self.pending = []
+            self.dense = dense
+        elif not dense.reach([arrays], self.n_input, self._fits):
+            return False
+        dense.add(arrays, partial, selection)
+        return True
+
+    def _end_dense(self) -> None:
+        """The next batch's keys lie too far from those before: the groups so
+        far are a partial table like any other."""
+        dense = self.dense
+        if dense is None:
+            return
+        self.dense = None
+        self.may_be_dense = False
+        self.plan = self.partial_plan or self.plan
+        self.partial_plan = None
+        self.n_partials = 1
+        self._free()
+        for _, read in dense.pieces():
+            self._hold_any(_Piece(read()))
 
     def _aggregate(
         self,
@@ -622,10 +698,12 @@ class _Streamed:
         self.held += size
         return True
 
-    def _free(self) -> None:
+    def _free(self, size: int | None = None) -> None:
+        """Give back ``size`` bytes held, or all."""
+        size = self.held if size is None else size
         if self.budget is not None:
-            self.budget.release(self.held)
-        self.held = 0
+            self.budget.release(size)
+        self.held -= size
 
     def _spill(self, piece: _Piece) -> None:
         """Add ``piece`` to the parts (after those before it)."""
@@ -708,7 +786,9 @@ class _Streamed:
         """The groups in pieces (one at least)."""
         try:
             self.placing.finish()
-            if self.run is not None:
+            if self.dense is not None:
+                yield from _some(self._dense_results(self.dense))
+            elif self.run is not None:
                 yield from self._run_results(self.run)
             elif self.parts is None:
                 yield self._finish_held([p.arrays for p in self.pending])
@@ -744,6 +824,13 @@ class _Streamed:
         yield from _some(results, lambda: self._finish_held(held or rest))
         if on_disk is not None:
             on_disk.remove(0)
+
+    def _dense_results(self, dense: DenseGroups) -> Iterator[ArrayDict]:
+        self.plan = self.partial_plan or self.plan
+        pieces = dense.pieces()
+        for piece in bounded_map(pieces, self._work_limit()):
+            self.done += 1 / len(pieces)
+            yield piece
 
     def _work_limit(self) -> int | None:
         return None if self.budget is None else self.budget.share(_WORK_SHARE)

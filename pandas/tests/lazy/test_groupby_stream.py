@@ -9,7 +9,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from pandas._libs.lazy_rows import number_keys
+from pandas._libs.lazy_rows import (
+    add_at_keys,
+    halved,
+    number_keys,
+)
 
 import pandas as pd
 import pandas._testing as tm
@@ -22,9 +26,13 @@ from pandas.lazy.backends.budget import (
     parse_size,
 )
 from pandas.lazy.backends.raw_file import RawFile
-from pandas.lazy.physical import groupby_stream
+from pandas.lazy.physical import (
+    groupby_dense,
+    groupby_stream,
+)
 from pandas.lazy.physical.by_parts import InputOrder
 from pandas.lazy.physical.groupby_coded import part_aggregates
+from pandas.lazy.physical.groupby_dense import DenseGroups
 from pandas.lazy.physical.groupby_run import SortedRun
 
 
@@ -296,3 +304,165 @@ def test_first_of_the_rows_kept(func):
         {"k": [0, 1], "a": [1, 2] if func == "first" else [1, 3], "s": [1, 5]}
     )
     tm.assert_frame_equal(got, expected)
+
+
+class TestAddAtKeys:
+    # (kind of the kernel, aggregate, whether of floats, what places start with)
+    KINDS = (
+        (0, "sum", True, 0.0),
+        (1, "sum", False, 0),
+        (2, "size", False, 0),
+        (3, "count", True, 0),
+        (4, "min", True, np.nan),
+        (5, "max", True, np.nan),
+        (6, "min", False, np.iinfo(np.int64).max),
+        (7, "max", False, np.iinfo(np.int64).min),
+    )
+
+    @pytest.mark.parametrize("n", [0, 1, 512, 5_000])
+    @pytest.mark.parametrize("selected", [True, False])
+    @pytest.mark.parametrize("low", [0, -300, 2**62])
+    def test_as_pandas(self, n, selected, low):
+        rng = np.random.default_rng(n)
+        size = 200
+        keys = rng.integers(3, size - 3, n) + low
+        floats = np.where(rng.random(n) < 0.3, np.nan, rng.integers(-99, 99, n) / 4)
+        whole = rng.integers(-(2**40), 2**40, n)
+        chosen = rng.random(n) < 0.5 if selected else np.ones(n, dtype=bool)
+        steps, expected = [], []
+        frame = pd.DataFrame({"k": keys - low, "f": floats, "i": whole})[chosen]
+        for kind, func, of_floats, start in self.KINDS:
+            grouped = frame.groupby("k")["f" if of_floats else "i"].agg(func)
+            dtype = float if of_floats and func != "count" else np.int64
+            into = np.full(size, start, dtype=dtype)
+            want = into.copy()
+            want[grouped.index] = grouped.to_numpy()
+            expected.append(want)
+            values = None if func == "size" else floats if of_floats else whole
+            steps.append((kind, into, values))
+        selection = chosen.view(np.uint8) if selected else None
+        for lo, hi in ((0, 77), (77, 78), (78, 78), (78, size)):
+            add_at_keys(keys, low, lo, hi, selection, steps)
+        for (_, got, _), want in zip(steps, expected, strict=True):
+            tm.assert_numpy_array_equal(got, want)
+
+    @pytest.mark.parametrize(
+        "lo, hi, n_values, kind, match",
+        [
+            (0, 9, 3, 1, "past the last"),
+            (-1, 4, 3, 1, "before the first"),
+            (0, 4, 2, 1, "as many rows"),
+            (0, 4, 3, 8, "no step"),
+            (0, 4, 3, 2, "counted without values"),
+        ],
+    )
+    def test_checks(self, lo, hi, n_values, kind, match):
+        into = np.zeros(4, dtype=np.int64)
+        steps = [(kind, into, np.arange(n_values))]
+        with pytest.raises(ValueError, match=match):
+            add_at_keys(np.arange(3), 0, lo, hi, None, steps)
+        assert not into.any()
+
+    def test_types(self):
+        steps = [(0, np.zeros(4, dtype=np.int64), np.arange(3.0))]
+        with pytest.raises(ValueError, match="mismatch"):
+            add_at_keys(np.arange(3), 0, 0, 4, None, steps)
+
+
+@pytest.mark.parametrize(
+    "values, kept",
+    [
+        (np.arange(5_000), True),
+        (np.array([2**31 - 1, -(2**31)]), True),
+        (np.array([0, 2**31]), False),
+        (np.append(np.zeros(5_000, dtype=np.int64), -(2**31) - 1), False),
+        (np.array([0.25, np.nan, -np.inf, 2.0**100]), True),
+        (np.array([0.5, 0.1]), False),
+        (np.array([1e300]), False),
+        (np.array([], dtype=np.int64), True),
+    ],
+)
+def test_halved(values, kept):
+    out = np.empty(len(values), np.float32 if values.dtype == float else np.int32)
+    assert halved(values, out) is kept
+    if kept:
+        tm.assert_numpy_array_equal(out.astype(values.dtype), values)
+    with pytest.raises(TypeError, match="do not mix"):
+        halved(
+            values, np.empty(len(values), np.int32 if out.dtype.kind == "f" else "f4")
+        )
+
+
+class TestDenseGroups:
+    @pytest.fixture
+    def added(self, monkeypatch):
+        """The rows each table of places was given, and the ends of one."""
+        added = []
+        add = DenseGroups.add
+        end = groupby_stream._Streamed._end_dense
+        monkeypatch.setattr(
+            DenseGroups,
+            "add",
+            lambda self, arrays, *a: (
+                added.append(len(arrays[self.key])) or add(self, arrays, *a)
+            ),
+        )
+        monkeypatch.setattr(
+            groupby_stream._Streamed,
+            "_end_dense",
+            lambda self: (self.dense and added.append("end")) or end(self),
+        )
+        monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 1_000)
+        monkeypatch.setattr(groupby_dense, "_PIECE", 1_000)
+        monkeypatch.setattr(groupby_dense, "_SHARED_ROWS", 500)
+        return added
+
+    @staticmethod
+    def _query(df):
+        return (
+            df.filter(col("u") < 0.9)
+            .group_by("k")
+            .agg(
+                col("f").sum().alias("a"),
+                col("f").mean().alias("b"),
+                col("f").count().alias("c"),
+                col("f").min().alias("d"),
+                col("i").max().alias("e"),
+                col("small").min().alias("g"),
+                col("i").mean().alias("h"),
+            )
+        )
+
+    @pytest.mark.parametrize("budget", ["3MB", "1GB"])
+    @pytest.mark.parametrize("dtype", ["int64", "int32", "uint8", "uint64"])
+    @pytest.mark.parametrize("keys", ["even", "growing", "far off at the end"])
+    def test_same_groups(self, budget, dtype, keys, added, tmp_path):
+        rng = np.random.default_rng(11)
+        few = dtype == "uint8"
+        k = rng.integers(0, 200 if few else 4_000, N)
+        if keys == "growing" and not few:
+            k += np.arange(N) // 3_000 * 700
+        if keys == "far off at the end" and not few:
+            k[-1] = 2**31 - 1
+        f = np.where(rng.random(N) < 0.1, np.nan, rng.integers(-99, 99, N) / 4)
+        f[k == 7] = np.nan
+        frame = pd.DataFrame(
+            {
+                "k": k.astype(dtype),
+                "f": f,
+                "i": rng.integers(-(2**40), 2**40, N),
+                "small": rng.integers(-9, 9, N).astype("int16"),
+                "u": rng.random(N),
+            }
+        )
+        path, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+        frame.to_parquet(path, row_group_size=N // 15)
+        expected = self._query(frame.lazy()).collect(memory_budget="6GB")
+        memory = MemoryBudget(parse_size(budget))
+        added.clear()
+        self._query(scan(path)).sink_parquet(out, memory_budget=memory)
+        tm.assert_frame_equal(pd.read_parquet(out), expected)
+        assert memory.used == 0
+        if dtype in ("int64", "int32") and budget == "3MB":
+            assert len(added) > 3
+            assert ("end" in added) == (keys == "far off at the end")

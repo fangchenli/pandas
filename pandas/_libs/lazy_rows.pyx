@@ -14,6 +14,7 @@ is written once.
 cimport cython
 from cython cimport Py_ssize_t
 from libc.stdint cimport (
+    int32_t,
     int64_t,
     uint8_t,
     uint32_t,
@@ -633,3 +634,200 @@ def number_keys(list keys):
     free(first)
     free(sizes)
     return codes_arr, first_arr, sizes_arr
+
+
+ctypedef fused wide_t:
+    int64_t
+    double
+
+
+ctypedef fused half_t:
+    int32_t
+    float
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def halved(const wide_t[::1] values, half_t[::1] out):
+    """Write ``values`` to ``out`` in half the space; whether that kept every
+    one (a NaN stays one). Stops after a block of rows that it does not."""
+    cdef:
+        Py_ssize_t i = 0, end, n = values.shape[0]
+        half_t half
+        uint8_t kept = 1
+    if wide_t is double:
+        if half_t is not float:
+            raise TypeError("whole numbers and floats do not mix")
+    elif half_t is float:
+        raise TypeError("whole numbers and floats do not mix")
+    if out.shape[0] != n:
+        raise ValueError("values and out do not have as many rows")
+    with nogil:
+        while i < n and kept:
+            end = min(i + 1024, n)
+            while i < end:
+                half = <half_t>values[i]
+                out[i] = half
+                if wide_t is double:
+                    kept &= (<double>half == values[i]) | (values[i] != values[i])
+                else:
+                    kept &= <int64_t>half == values[i]
+                i += 1
+    return bool(kept)
+
+
+cdef enum:
+    # rows whose places are found before their values are added
+    PLACE_BLOCK = 512
+    # ``add_at_keys``: what is done with the values of a key's rows
+    SUM_FLOAT = 0
+    SUM_INT = 1
+    COUNT_ROWS = 2
+    COUNT_FLOAT = 3
+    MIN_FLOAT = 4
+    MAX_FLOAT = 5
+    MIN_INT = 6
+    MAX_INT = 7
+
+
+cdef struct Step:
+    int kind
+    void* into
+    const void* values
+
+
+cdef void _add_block(
+    Step* s, const Py_ssize_t* rows, const Py_ssize_t* at, Py_ssize_t m
+) noexcept nogil:
+    cdef:
+        Py_ssize_t j
+        int64_t* whole = <int64_t*>s.into
+        double* real = <double*>s.into
+        const int64_t* v = <const int64_t*>s.values
+        const double* f = <const double*>s.values
+        double x
+        int64_t y
+    if s.kind == SUM_FLOAT:
+        for j in range(m):
+            x = f[rows[j]]
+            if x == x:
+                real[at[j]] += x
+    elif s.kind == SUM_INT:
+        for j in range(m):
+            # (wraps as NumPy's sum does)
+            whole[at[j]] = <int64_t>(<uint64_t>whole[at[j]] + <uint64_t>v[rows[j]])
+    elif s.kind == COUNT_ROWS:
+        for j in range(m):
+            whole[at[j]] += 1
+    elif s.kind == COUNT_FLOAT:
+        for j in range(m):
+            x = f[rows[j]]
+            whole[at[j]] += x == x
+    elif s.kind == MIN_FLOAT:
+        for j in range(m):
+            x = f[rows[j]]
+            # (NaN until the key's first value)
+            if x == x and not real[at[j]] <= x:
+                real[at[j]] = x
+    elif s.kind == MAX_FLOAT:
+        for j in range(m):
+            x = f[rows[j]]
+            if x == x and not real[at[j]] >= x:
+                real[at[j]] = x
+    elif s.kind == MIN_INT:
+        for j in range(m):
+            y = v[rows[j]]
+            if y < whole[at[j]]:
+                whole[at[j]] = y
+    else:
+        for j in range(m):
+            y = v[rows[j]]
+            if y > whole[at[j]]:
+                whole[at[j]] = y
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def add_at_keys(
+    const int64_t[::1] keys,
+    int64_t low,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    const uint8_t[::1] selection,
+    list steps,
+):
+    """Add the rows whose key is one of ``low + lo`` to ``low + hi - 1`` to
+    the arrays of ``steps`` at ``key - low``. A step is ``(kind, into,
+    values)``: ``into`` int64 or float64 by its kind, ``values`` of the same
+    type with a value for each row (None to count rows). Rows not in
+    ``selection`` (when given) are left out. Threads that take ranges of their
+    own share nothing."""
+    cdef:
+        Py_ssize_t i = 0, j, m, end, n = keys.shape[0], n_steps = len(steps)
+        uint64_t place, width = <uint64_t>(hi - lo) if hi > lo else 0
+        uint64_t base = <uint64_t>low + <uint64_t>lo
+        bint chosen = selection is not None
+        Py_ssize_t rows[PLACE_BLOCK]
+        Py_ssize_t at[PLACE_BLOCK]
+        Step* todo
+        const int64_t[::1] whole
+        const double[::1] real
+    if lo < 0:
+        raise ValueError("a place before the first")
+    if chosen and selection.shape[0] != n:
+        raise ValueError("keys and selection do not have as many rows")
+    for kind, into, values in steps:
+        if not 0 <= kind <= MAX_INT:
+            raise ValueError(f"no step {kind}")
+        if len(into) < hi:
+            raise ValueError("a place past the last")
+        if (values is None) != (kind == COUNT_ROWS):
+            raise ValueError("rows are counted without values, only")
+        if values is not None and len(values) != n:
+            raise ValueError("keys and values do not have as many rows")
+    todo = <Step*>malloc(max(n_steps, 1) * sizeof(Step))
+    if todo == NULL:
+        raise MemoryError()
+    try:
+        for j, (kind, into, values) in enumerate(steps):
+            todo[j].kind = kind
+            todo[j].values = NULL
+            if not into.flags.writeable:
+                raise ValueError("into is read-only")
+            # (the views check the types; ``steps`` keeps the arrays alive)
+            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT):
+                real = into
+                todo[j].into = <void*>&real[0] if len(into) else NULL
+            else:
+                whole = into
+                todo[j].into = <void*>&whole[0] if len(into) else NULL
+            if values is None or n == 0:
+                continue
+            if kind in (SUM_FLOAT, MIN_FLOAT, MAX_FLOAT, COUNT_FLOAT):
+                real = values
+                todo[j].values = <const void*>&real[0]
+            else:
+                whole = values
+                todo[j].values = <const void*>&whole[0]
+        with nogil:
+            while i < n:
+                end = min(i + PLACE_BLOCK, n)
+                m = 0
+                if chosen:
+                    while i < end:
+                        place = <uint64_t>keys[i] - base
+                        rows[m] = i
+                        at[m] = lo + <Py_ssize_t>place
+                        m += (place < width) & (selection[i] != 0)
+                        i += 1
+                else:
+                    while i < end:
+                        place = <uint64_t>keys[i] - base
+                        rows[m] = i
+                        at[m] = lo + <Py_ssize_t>place
+                        m += place < width
+                        i += 1
+                for j in range(n_steps):
+                    _add_block(&todo[j], rows, at, m)
+    finally:
+        free(todo)

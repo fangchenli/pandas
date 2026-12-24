@@ -795,9 +795,6 @@ every eighth.
 | inner join of two scans with `orders`, group-by | 12.8 s / 1.4 GB | 8.4 s / 1.4 GB | 3.9 s / 1.8 GB |
 | inner join with `orders`, to a file | 10.7 s / 1.2 GB | 9.0 s / 1.2 GB | 9.3 s / 1.9 GB |
 
-What is left of the split inner join: `orders` is built four times, once per
-group of parts, and the group-by above takes each batch on one thread.
-
 ### Group-bys with many groups
 
 A group-by whose groups do not fit its share of the budget took two to three
@@ -843,6 +840,33 @@ filter and a sorted key, `first` gave the value of the row that the key's run
 starts with, also when the filter had left that row out
 (`groupby_reduce._reorder_selected_in_order`).
 
+### Group-bys above a join
+
+More than half the time of an inner join split by key with a group-by above it
+was the group-by: a million customers, of which each batch of the join has most,
+so each batch became a table of nearly its own size, to be merged with the
+others.
+
+- **A place for each value of the key** (`groupby_dense.py`), for a single
+  whole-number key whose values lie close together and sums, counts, means,
+  minima and maxima of numbers. Every batch is added to the places of its keys
+  (`lazy_rows.add_at_keys`) on all threads, each with a range of the places that
+  fits its cache; there is nothing to merge or to split. It is used once there
+  are at most four places for each row seen, and while the places fit the
+  group-by's share of the budget. When a later key lies too far off, the groups
+  so far become a partial table, and the usual way takes over.
+- `lazy_rows.halved` tests and converts a column that may be held in half the
+  space in one pass, and stops at the first block that does not fit.
+
+| SF-10, 500 MB, the same hour | before | now | Polars |
+| --- | --- | --- | --- |
+| inner join of two scans with `orders`, group-by | 8.0 s / 1.3 GB | 4.7 s / 0.6 GB | 3.8 s / 1.7 GB |
+| join with a group-by of the same table | 4.8 s / 1.0 GB | 4.1 s / 0.6 GB | 3.9 s / 1.4 GB |
+| sum and mean by part (2M), to a file | 2.9 s / 1.1 GB | 2.0 s / 0.9 GB | 1.9 s / 1.4 GB |
+
+What is left of the split inner join: `orders` is built four times, once per
+group of parts, about a second in all.
+
 ### What still takes more than its budget
 
 Time and peak of single operations on SF-10 `lineitem` (60M rows) at a 500 MB
@@ -853,13 +877,13 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | outer join, to a file | 6.0 s / 0.9 GB | 5.2 s / 1.5 GB |
 | group-by over two scans put together (`concat`) | 3.1 s / 1.6 GB | 2.9 s / 1.7 GB |
 | distinct of two such scans, to a file | 6.6 s / 1.1 GB | 4.3 s / 1.8 GB |
-| inner join of two such scans with `orders`, then a group-by | 7.9 s / 1.3 GB | 4.4 s / 1.8 GB |
+| inner join of two such scans with `orders`, then a group-by | 4.7 s / 0.6 GB | 3.8 s / 1.7 GB |
 | sort, then the first of each group | 8.0 s / 4.9 GB | 10.3 s / 4.6 GB |
 | group-by with 15M groups in the order of the file, to a file | 1.7 s / 0.6 GB | 1.8 s / 1.2 GB |
 | group-by with 8M groups in no order, to a file | 4.5 s / 1.2 GB | 3.1 s / 1.7 GB |
 | inner join with `orders`, to a file | 9.0 s / 1.2 GB | 7.5 s / 1.9 GB |
 | left join with `orders`, to a file | 10.0 s / 1.2 GB | 9.0 s / 1.9 GB |
-| join with a group-by of the same table | 5.8 s / 0.8 GB | 3.3 s / 1.5 GB |
+| join with a group-by of the same table | 4.1 s / 0.6 GB | 3.9 s / 1.4 GB |
 | sort, to a file | 12.0 s / 1.0 GB | 8.4 s / 4.9 GB |
 | median, or distinct count, by group | 2.9 s / 0.7 GB | 3.8 s / 2.3 GB |
 
@@ -972,5 +996,5 @@ categorical columns carried as codes, and checks which sorts are not split.
 
 `pandas/tests/lazy/test_groupby_stream.py` runs group-bys of a file in the order
 of its key, nearly so and shuffled at budgets of 50 KB to 1 GB against the frame
-in memory, and checks the kernel that numbers keys, the cuts of a run and the
-file of the parts.
+in memory, and checks the kernels that number keys and add to their places, the
+cuts of a run and the file of the parts.
