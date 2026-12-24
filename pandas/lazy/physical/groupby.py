@@ -352,6 +352,10 @@ class PhysicalHashAggregate(PhysicalPlan):
     # the coded path returns only those, in that order, and need not number
     # the groups by first appearance. The top-k or limit still runs above.
     top_groups: TopGroups | None = None
+    # The rows count as in the order of these columns (name, descending), ties
+    # in their own order: the sort that sat right below, of a table too large
+    # to hold (set by the pipeline engine: physical/groupby_over_sort.py)
+    sorted_by: tuple[tuple[str, bool], ...] = ()
     # Nothing downstream sees the order of the groups (set by the decision
     # layer, engine/decisions.py): a streamed group-by need not keep each
     # group's first row to put them in first-appearance order.
@@ -507,6 +511,21 @@ class PhysicalHashAggregate(PhysicalPlan):
         if isinstance(self.input, StreamedBatches):
             # a file scan's batches as they are read (groupby_stream.py)
             return execute_streamed(self, group_cols, agg_specs, context)
+        if self.sorted_by:
+            from pandas.lazy.physical.sort_limit import PhysicalSort
+
+            schema = self.input.output_schema
+            ordered = PhysicalSort(
+                self.input,
+                by=tuple(Expr(FieldRef(name)) for name, _ in self.sorted_by),
+                descending=tuple(descending for _, descending in self.sorted_by),
+                schema=schema,
+            )
+            return dataclasses.replace(
+                self,
+                input=PrecomputedInput(ordered.execute(context), schema=schema),
+                sorted_by=(),
+            )._execute(context)
 
         # Try streaming aggregation for memory-efficient processing of large inputs
         # (e.g., Concat nodes that scan multiple files).
@@ -1532,7 +1551,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         agg expr a simple mergeable Call(FieldRef). The map phase runs on
         the calling thread after the morsel workers finish."""
         group_cols = [extract_output_name(e) for e in self.group_by]
-        if not group_cols:
+        if not group_cols or self.sorted_by:
             return False
         specs: list[AggSpec] = []
         for expr in self.agg_exprs:

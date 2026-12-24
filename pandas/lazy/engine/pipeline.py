@@ -77,6 +77,7 @@ from pandas.lazy.physical.base import (
     take_finished,
 )
 from pandas.lazy.physical.children import with_inputs
+from pandas.lazy.physical.groupby_over_sort import over_sorts
 from pandas.lazy.physical.groupby_stream import (
     gathered,
     read_ahead,
@@ -313,15 +314,31 @@ def _note_batches(graph: PipelineGraph, ctx: ExecutionContext) -> None:
     takes them so (``NodeSink.gives_batches``), and for which of these the
     Parquet scans they put together are too big to read whole
     (``NodeSink.scans_stream``). Also which outer joins do
-    (``PhysicalHashJoin.gives_batches``)."""
+    (``PhysicalHashJoin.gives_batches``), and which sorts of batches
+    (``NodeSink.stream_out``): not those of a frame or a scan read whole, and none
+    that may find ties, for which the query runs again."""
     budget = ctx.memory_budget
     if budget is None or ctx.source_index_read or not _joins_in_batches(ctx):
         return
     sizes: dict[int, int] = {}
+    sorts: set[int] = set()
     # (a consumer comes after what it reads)
     for pipeline in reversed(graph.pipelines):
         source, scan, sink = pipeline.source_sink, pipeline.source_node, pipeline.sink
-        if isinstance(source, NodeSink) and isinstance(source.node, PhysicalConcat):
+        if isinstance(sink, NodeSink) and id(sink) in sorts:
+            sink.stream_out = scan is None or (
+                isinstance(scan, PhysicalParquetScan)
+                and budget.too_big_to_read_whole(scan.decoded_size())
+            )
+        if isinstance(source, NodeSink) and isinstance(source.node, PhysicalSort):
+            node = source.node
+            if (
+                not (source.stream_out or node.check_ties or node.tie_sources)
+                and sorts_in_parts(node)
+                and _takes_batches(pipeline, ctx)
+            ):
+                sorts.add(id(source))
+        elif isinstance(source, NodeSink) and isinstance(source.node, PhysicalConcat):
             source.gives_batches = source.node.fits_in_batches() and _takes_batches(
                 pipeline, ctx
             )
@@ -632,7 +649,7 @@ class NodeSink(Sink):
         self.n_slots = n_slots
         self._slots: list[Morsel | None] = [None] * n_slots
         self._result: ArrayDict | None = None
-        # a sort read batch by batch by the last pipeline (``BatchSink``)
+        # a sort whose consumer takes its result in batches
         self.stream_out = False
         # a concat whose consumer takes its result in batches
         self.gives_batches = False
@@ -1320,6 +1337,7 @@ def write_as_pipelines(
     not be taken back."""
     from pandas.lazy.engine.decisions import annotate_decisions
 
+    plan = over_sorts(plan, context)
     graph = annotate_decisions(
         PipelineCompiler().compile(plan), order_relaxed=context.order_relaxed
     )
@@ -1348,6 +1366,7 @@ def execute_as_pipelines(plan: PhysicalPlan, context: ExecutionContext) -> Array
     """Compile a physical plan to a pipeline graph and execute it."""
     from pandas.lazy.engine.decisions import annotate_decisions
 
+    plan = over_sorts(plan, context)
     graph = annotate_decisions(
         PipelineCompiler().compile(plan),
         order_relaxed=context.order_relaxed,

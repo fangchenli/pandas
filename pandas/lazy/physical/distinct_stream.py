@@ -7,16 +7,25 @@ batches are held until they pass a share of the budget, then made distinct
 and kept as one. When most of the rows stay, that does not help: they are
 split by a hash of the columns compared (physical/by_parts.py), and each
 part is made distinct alone.
+
+A distinct right above a sort of a large table keeps the first row by the
+sort's keys, which come as columns (``over_sorts`` in groupby_over_sort.py),
+and sorts only the rows it keeps, where their order is seen.
 """
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.types import is_index_col
+from pandas.lazy.naming import fresh_name
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.by_parts import (
+    INPUT_ROW,
     KeyParts,
     in_input_order,
     with_input_rows,
@@ -25,10 +34,13 @@ from pandas.lazy.physical.by_parts import (
 from pandas.lazy.physical.groupby_stream import (
     _storable,
 )
+from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     key_hashes,
 )
+from pandas.lazy.physical.sort_limit import multikey_sort_indices
+from pandas.lazy.physical.sort_stream import sorted_stream
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -55,11 +67,16 @@ def distinct_batches(
     subset: tuple[str, ...] | None,
     budget: MemoryBudget | None,
     ordered: bool,
+    sorted_by: tuple[tuple[str, bool], ...] = (),
 ) -> tuple[Iterator[ArrayDict], bool]:
     """``distinct`` of all rows of ``batches``, which keeps the first row of
     each value of ``subset`` (None: of all columns), in batches; and whether
     they come in another order than that of the input (never if
-    ``ordered``)."""
+    ``ordered``). The input counts as sorted by ``sorted_by`` (name,
+    descending)."""
+    if sorted_by:
+        assert subset is not None
+        distinct = functools.partial(_first_sorted, distinct, subset, sorted_by)
     cap = None if budget is None else budget.share(_HELD_SHARE)
     held: list[ArrayDict] = []
     size = total = rows = 0
@@ -81,7 +98,9 @@ def distinct_batches(
             _storable(arr, name in keys) for name, arr in kept.items()
         ):
             return (
-                _by_parts(kept, batches, total, distinct, keys, budget, ordered),
+                _by_parts(
+                    kept, batches, total, distinct, keys, budget, ordered, sorted_by
+                ),
                 not ordered,
             )
         # what stays is not made distinct again until as much comes after it
@@ -92,7 +111,36 @@ def distinct_batches(
     if not held:
         return iter(()), False
     kept = distinct(concat_batches(held, None))
-    return iter([without_input_rows(kept)]), False
+    if sorted_by and ordered:
+        order = _sort_order((*sorted_by, (INPUT_ROW, False)), kept)
+        kept = dict(take_all_columns(kept, order, late=False))
+    return iter([without_input_rows(kept)]), bool(sorted_by) and not ordered
+
+
+def _sort_order(by: tuple[tuple[str, bool], ...], arrays: ArrayDict) -> np.ndarray:
+    keys = [arrays[name] for name, _ in by]
+    return np.asarray(multikey_sort_indices(keys, tuple(down for _, down in by)))
+
+
+def _first_sorted(
+    distinct: Callable[[ArrayDict], ArrayDict],
+    subset: tuple[str, ...],
+    sorted_by: tuple[tuple[str, bool], ...],
+    arrays: ArrayDict,
+) -> ArrayDict:
+    """The first row of each value of ``subset`` by ``sorted_by``, ties in the
+    order of ``arrays``, as are the rows returned."""
+    # (rows with the same value do not differ in these)
+    within = tuple(by for by in sorted_by if by[0] not in subset)
+    if not within or not n_rows(arrays):
+        return distinct(arrays)
+    at = _sort_order(within, arrays)
+    compared = {name: arrays[name] for name in subset}
+    compared = dict(take_all_columns(compared, at, late=False))
+    row = fresh_name("__row__", set(subset))
+    compared[row] = at
+    rows = np.sort(np.asarray(distinct(compared)[row]))
+    return dict(take_all_columns(arrays, rows, late=False))
 
 
 def _keys(arrays: ArrayDict, subset: tuple[str, ...] | None) -> list[str]:
@@ -107,6 +155,7 @@ def _by_parts(
     keys: list[str],
     budget: MemoryBudget | None,
     ordered: bool,
+    sorted_by: tuple[tuple[str, bool], ...],
 ) -> Iterator[ArrayDict]:
     """The distinct rows of ``kept`` (of the first ``total`` input rows) and
     the ``batches`` after them, part by part."""
@@ -117,6 +166,13 @@ def _by_parts(
         split.add(with_input_rows(batch, total) if ordered else dict(batch.items()))
         total += n_rows(batch)
     results = split.results(distinct, _WORK_FACTOR)
+    if ordered and sorted_by and budget is not None:
+        by = (*sorted_by, (INPUT_ROW, False))
+        names = [name for name, _ in by]
+        order = functools.partial(_sort_order, by)
+        for piece in sorted_stream(results, order, budget, None, names):
+            yield without_input_rows(piece)
+        return
     if ordered:
         results = in_input_order(results, budget, total, lambda: split.done)
     yield from results

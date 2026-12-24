@@ -867,6 +867,41 @@ others.
 What is left of the split inner join: `orders` is built four times, once per
 group of parts, about a second in all.
 
+### Sorts in the middle of a plan
+
+Only a sort written to a file was done in parts; one with an operator above it
+held the whole table, however small the budget. Two changes (December 24, 2026):
+
+- A sort whose consumer takes batches gives them (`_note_batches` in
+  engine/pipeline.py sets `NodeSink.stream_out`): group-bys, distincts, joins,
+  windows, concats and files. Not a sort of a frame or of a scan small enough to
+  read whole, by a key that is not row-wise, or one that checks for ties.
+- A group-by or distinct right above a sort does not need the sort
+  (`over_sorts`, physical/groupby_over_sort.py). It sees which row of a group is
+  first or last, and perhaps the order of the groups. The sort leaves the plan
+  and its keys come as columns (`sorted_by`). The rows are split by a hash of
+  the group's keys and ranked in each part, ties in the order of the input, and
+  a first or last is the value at the group's smallest or largest rank. Only the
+  groups are sorted at the end, by the keys of their first rows, and only where
+  their order is seen. A batch is cut down to the rows that may still count when
+  that halves it; the partial sums of a group then sit on its first row.
+
+At most one row-wise projection may sit between the two, and the sort must have
+no other reader. A limit or a running sum in between keeps the sort.
+
+SF-10 `lineitem`, 500 MB, sorted by two keys:
+
+| | before | now | Polars |
+| --- | --- | --- | --- |
+| first of each order, summed | 8.3 s / 4.9 GB | 4.2 s / 0.8 GB | 12.2 s / 4.3 GB |
+| first of each order, to a file | 7.6 s / 4.9 GB | 8.5 s / 1.1 GB | 18.8 s / 4.6 GB |
+| first, last and sum of each supplier | 7.5 s / 5.4 GB | 6.6 s / 0.9 GB | 11.2 s / 4.9 GB |
+| distinct orders, the first row kept | 6.9 s / 4.9 GB | 5.3 s / 1.0 GB | 11.5 s / 4.4 GB |
+| running sum by order | 9.3 s / 4.9 GB | 12.7 s / 1.3 GB | 16.4 s / 4.5 GB |
+
+Possible speedup: with one numeric key and only firsts or only lasts, the row of
+the smallest key in each group can be found without ranking the part.
+
 ### What still takes more than its budget
 
 Time and peak of single operations on SF-10 `lineitem` (60M rows) at a 500 MB
@@ -878,7 +913,7 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | group-by over two scans put together (`concat`) | 3.1 s / 1.6 GB | 2.9 s / 1.7 GB |
 | distinct of two such scans, to a file | 6.6 s / 1.1 GB | 4.3 s / 1.8 GB |
 | inner join of two such scans with `orders`, then a group-by | 4.7 s / 0.6 GB | 3.8 s / 1.7 GB |
-| sort, then the first of each group | 8.0 s / 4.9 GB | 10.3 s / 4.6 GB |
+| sort, then the first of each group | 4.2 s / 0.8 GB | 12.2 s / 4.3 GB |
 | group-by with 15M groups in the order of the file, to a file | 1.7 s / 0.6 GB | 1.8 s / 1.2 GB |
 | group-by with 8M groups in no order, to a file | 4.5 s / 1.2 GB | 3.1 s / 1.7 GB |
 | inner join with `orders`, to a file | 9.0 s / 1.2 GB | 7.5 s / 1.9 GB |
@@ -998,3 +1033,7 @@ categorical columns carried as codes, and checks which sorts are not split.
 of its key, nearly so and shuffled at budgets of 50 KB to 1 GB against the frame
 in memory, and checks the kernels that number keys and add to their places, the
 cuts of a run and the file of the parts.
+
+`pandas/tests/lazy/test_groupby_over_sort.py` runs group-bys, distincts and other
+operators above a sort of a file at 100 KB against the frame in memory, and
+checks which plans lose the sort and which keep it.

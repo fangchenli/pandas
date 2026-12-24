@@ -73,7 +73,8 @@ class KeyParts:
 
     ``reduce`` leaves out rows of a part that can never count, given those
     before them (a distinct's repeats); it is run on the parts when they
-    outgrow their share of the budget, while that frees most of them.
+    outgrow their share of the budget, while that frees most of them. Not
+    ``in_place``: it may change values, which can then need a wider type.
     """
 
     def __init__(
@@ -81,10 +82,12 @@ class KeyParts:
         hashes: Callable[[ArrayDict], np.ndarray],
         budget: MemoryBudget | None,
         reduce: Callable[[ArrayDict], ArrayDict] | None = None,
+        in_place: bool = True,
     ) -> None:
         self.hashes = hashes
         self.budget = budget
         self.reduce = reduce
+        self.in_place = in_place
         self.parts = Partitions([], 0, f"k{id(self):x}")
         self.held = 0
         # the share of the rows whose results were handed out
@@ -92,15 +95,26 @@ class KeyParts:
         limit = None if budget is None else budget.share(_PLACING_SHARE)
         self._placing = InTurn(self._take, limit)
 
-    def add(self, arrays: ArrayDict) -> None:
+    def add(
+        self,
+        arrays: ArrayDict,
+        rows_of: Callable[[ArrayDict], ArrayDict] | None = None,
+    ) -> None:
+        """Add ``arrays``, or ``rows_of`` them, made on a thread of the pool."""
         if not n_rows(arrays):
             return
         size = arrays_nbytes(arrays)
         # (its rows once more, in their new order)
-        self._placing.submit(2 * size, functools.partial(self._placed, arrays))
+        self._placing.submit(2 * size, functools.partial(self._placed, arrays, rows_of))
 
-    def _placed(self, arrays: ArrayDict) -> Placed:
+    def _placed(
+        self,
+        arrays: ArrayDict,
+        rows_of: Callable[[ArrayDict], ArrayDict] | None,
+    ) -> Placed:
         arrays = in_one_piece(arrays)
+        if rows_of is not None:
+            arrays = in_one_piece(rows_of(arrays))
         return self.parts.placed(arrays, self.hashes(arrays))
 
     def _take(self, placed: Placed) -> None:
@@ -134,7 +148,9 @@ class KeyParts:
             return False
         before = sum(self.parts.stored)
         pool = shared_pool("lazy-parts")
-        reduce = functools.partial(self.parts.reduce, work=self.reduce)
+        reduce = functools.partial(
+            self.parts.reduce, work=self.reduce, in_place=self.in_place
+        )
         list(pool.map(reduce, range(PARTS)))
         self._free()
         after = sum(self.parts.stored)

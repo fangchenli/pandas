@@ -1421,11 +1421,30 @@ class PhysicalDistinct(PhysicalPlan):
     order_dropped: OrderDropped = dataclasses.field(
         default_factory=OrderDropped, compare=False, repr=False
     )
+    # The rows count as in the order of these columns (name, descending): the
+    # sort that sat right below, of a table too large to hold (set by the
+    # pipeline engine: physical/groupby_over_sort.py). The input has them
+    # besides the columns of ``schema``.
+    sorted_by: tuple[tuple[str, bool], ...] = ()
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         if isinstance(self.input, StreamedBatches):
             return concat_batches(list(self.execute_batches(context)), self.schema)
-        return self._distinct(self.input.execute(context))
+        arrays = self.input.execute(context)
+        if self.sorted_by and arrays:
+            order = multikey_sort_indices(
+                [arrays[name] for name, _ in self.sorted_by],
+                tuple(descending for _, descending in self.sorted_by),
+            )
+            arrays = _take_rows(arrays, order)
+        return self._without_keys(self._distinct(arrays))
+
+    def _without_keys(self, arrays: ArrayDict) -> ArrayDict:
+        """``arrays`` without the columns only ``sorted_by`` needs."""
+        if not self.sorted_by:
+            return arrays
+        names = set(self.schema.names)
+        return {n: arr for n, arr in arrays.items() if n in names or is_index_col(n)}
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
         """The distinct rows of a file scan's or join's batches, in batches
@@ -1442,15 +1461,17 @@ class PhysicalDistinct(PhysicalPlan):
             self.subset,
             context.memory_budget,
             order_seen,
+            self.sorted_by,
         )
         if dropped:
             self.order_dropped.seen = True
         empty = True
         for part in rows:
             empty = False
-            yield part
+            yield self._without_keys(part)
         if empty:
-            yield self._distinct(concat_batches([], self.input.schema))
+            none = concat_batches([], self.input.schema)
+            yield self._without_keys(self._distinct(none))
 
     def _distinct(self, input_arrays: ArrayDict) -> ArrayDict:
         # Get columns to check for distinctness

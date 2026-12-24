@@ -446,13 +446,18 @@ class Partitions:
             return self._joined(self._held[i]) if self._held[i] else {}
         return self._read(self._extents[i]) if self._extents[i] else {}
 
-    def reduce(self, i: int, work: Callable[[ArrayDict], ArrayDict]) -> None:
+    def reduce(
+        self, i: int, work: Callable[[ArrayDict], ArrayDict], in_place: bool = True
+    ) -> None:
         """Replace the rows of part ``i``, held in memory, by ``work`` of them,
-        which only leaves out rows."""
+        which only leaves out rows, if ``in_place``."""
         assert self.folder is None
         pieces, self._held[i] = self._held[i], []
         self.sizes[i] = self.stored[i] = 0
         if not pieces:
+            return
+        if not in_place:
+            self.write_part(i, work(self._joined(pieces)))
             return
         types = [[getattr(a, "dtype", None) for a in p.values()] for p in pieces]
         same = all(t == types[0] for t in types)

@@ -508,8 +508,6 @@ class _Streamed:
         selection: np.ndarray | None = None,
         context: ExecutionContext | None = None,
     ) -> ArrayDict:
-        from pandas.lazy.physical.groupby import relevant_storage
-
         group_cols = self.plan.group_cols
         arrays = _with_floats(arrays, self.floats)
         if not group_cols:
@@ -518,33 +516,24 @@ class _Streamed:
                     take_all_columns(arrays, np.flatnonzero(selection), late=False)
                 )
             return dict(self.helper._execute_global_aggregation(arrays, specs).items())
-        present = list(dict.fromkeys([*group_cols, *(c for _, c, _ in specs)]))
-        backend = relevant_storage({get_array_backend(arrays[c]) for c in present})
-        out = self.helper._execute_grouped_aggregation(
-            arrays, group_cols, specs, backend, context or self.sub, selection
+        return _group_by(
+            self.helper, group_cols, arrays, specs, context or self.sub, selection
         )
-        # (a late text column is gathered: the pieces are joined and kept)
-        return dict(out.items())
 
     def _aggregate_part(
         self, arrays: ArrayDict, specs: list[AggSpec], context: ExecutionContext
     ) -> ArrayDict:
         """``_aggregate`` of the rows, or partial tables, of one part, in the
         order of the input."""
-        group_cols = self.plan.group_cols
-        if all(isinstance(a, np.ndarray) for a in arrays.values()):
-            first = self.plan.first_row
-            out = part_aggregates(
-                _with_floats(arrays, self.floats),
-                group_cols,
-                # (the first of rows in order is the smallest)
-                [(o, c, "first" if c == first else f) for o, c, f in specs],
-                self.helper._quantiles(),
-                self.helper._agg_arguments(),
-            )
-            if out is not None:
-                return out
-        return self._aggregate(arrays, specs, context=context)
+        first = self.plan.first_row
+        return part_group_by(
+            self.helper,
+            self.plan.group_cols,
+            _with_floats(arrays, self.floats),
+            # (the first of rows in order is the smallest)
+            [(o, c, "first" if c == first else f) for o, c, f in specs],
+            context,
+        )
 
     def _hold(self, piece: _Piece) -> None:
         if not self.started:
@@ -909,27 +898,72 @@ class _Streamed:
             yield self._merge([arrays], context)
 
     def _shape(self, result: ArrayDict, context: ExecutionContext) -> ArrayDict:
-        """Each mean finished, the outputs in the operator's order."""
-        plan = self.plan
-        out: ArrayDict = {c: result[c] for c in plan.group_cols}
-        for name, _, _ in plan.specs:
-            if name in plan.means:
-                s, c = plan.means[name]
-                total = np.asarray(result[s], dtype=np.float64)
-                count = np.asarray(result[c], dtype=np.float64)
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    out[name] = total / count
-                if _arrow_out(self.node, name):
-                    # the mean of an Arrow column: missing where no value
-                    out[name] = pa.array(out[name], mask=count == 0)
-            else:
-                out[name] = result[plan.names.get(name, name)]
-        for name, arr in list(out.items()):
-            if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
-                out[name] = arr.chunk(0)
-        if plan.group_cols:
-            return self.node._place_group_keys(out, plan.group_cols, context)
-        return out
+        return shaped(self.node, self.plan, result, context)
+
+
+def _group_by(
+    helper: PhysicalHashAggregate,
+    group_cols: list[str],
+    arrays: ArrayDict,
+    specs: list[AggSpec],
+    context: ExecutionContext,
+    selection: np.ndarray | None = None,
+) -> ArrayDict:
+    from pandas.lazy.physical.groupby import relevant_storage
+
+    present = list(dict.fromkeys([*group_cols, *(c for _, c, _ in specs)]))
+    backend = relevant_storage({get_array_backend(arrays[c]) for c in present})
+    out = helper._execute_grouped_aggregation(
+        arrays, group_cols, specs, backend, context, selection
+    )
+    # (a late text column is gathered: the pieces are joined and kept)
+    return dict(out.items())
+
+
+def part_group_by(
+    helper: PhysicalHashAggregate,
+    group_cols: list[str],
+    arrays: ArrayDict,
+    specs: list[AggSpec],
+    context: ExecutionContext,
+) -> ArrayDict:
+    """The aggregates ``specs`` of the groups of one part of the rows, on its
+    thread. ``helper``: the group-by, for the arguments of its aggregates."""
+    if all(isinstance(a, np.ndarray) for a in arrays.values()):
+        out = part_aggregates(
+            arrays, group_cols, specs, helper._quantiles(), helper._agg_arguments()
+        )
+        if out is not None:
+            return out
+    return _group_by(helper, group_cols, arrays, specs, context)
+
+
+def shaped(
+    node: PhysicalHashAggregate,
+    plan: _Plan,
+    result: ArrayDict,
+    context: ExecutionContext,
+) -> ArrayDict:
+    """Each mean finished, the outputs in the operator's order."""
+    out: ArrayDict = {c: result[c] for c in plan.group_cols}
+    for name, _, _ in plan.specs:
+        if name in plan.means:
+            s, c = plan.means[name]
+            total = np.asarray(result[s], dtype=np.float64)
+            count = np.asarray(result[c], dtype=np.float64)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                out[name] = total / count
+            if _arrow_out(node, name):
+                # the mean of an Arrow column: missing where no value
+                out[name] = pa.array(out[name], mask=count == 0)
+        else:
+            out[name] = result[plan.names.get(name, name)]
+    for name, arr in list(out.items()):
+        if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
+            out[name] = arr.chunk(0)
+    if plan.group_cols:
+        return node._place_group_keys(out, plan.group_cols, context)
+    return out
 
 
 def read_ahead(batches: Iterator[ArrayDict], depth: int = 2) -> Iterator[ArrayDict]:
@@ -1028,6 +1062,8 @@ def execute_streamed(
     context: ExecutionContext,
 ) -> ArrayDict:
     """The group-by ``node`` over its input's batches (see the module)."""
+    if node.sorted_by:
+        return _joined(list(streamed_batches(node, group_cols, specs, context)))
     state = _run(node, group_cols, specs, context)
     return state.finish(context) if isinstance(state, _Streamed) else state
 
@@ -1039,11 +1075,40 @@ def streamed_batches(
     context: ExecutionContext,
 ) -> Iterator[ArrayDict]:
     """As ``execute_streamed``, the groups in batches."""
+    if node.sorted_by:
+        yield from _over_sorted(node, group_cols, specs, context)
+        return
     state = _run(node, group_cols, specs, context)
     if isinstance(state, _Streamed):
         yield from state.finish_batches(context)
     else:
         yield state
+
+
+def _over_sorted(
+    node: PhysicalHashAggregate,
+    group_cols: list[str],
+    specs: list[AggSpec],
+    context: ExecutionContext,
+) -> Iterator[ArrayDict]:
+    """The groups in batches, the rows in the order ``node.sorted_by``."""
+    from pandas.lazy.physical.groupby_over_sort import sorted_group_batches
+
+    schema = node.input.output_schema
+    rows = stream_rows(context.memory_budget, schema)
+    source = gathered(node.input.execute_batches(context), rows)
+    first = next(source, None)
+    if first is not None:
+        batches = _chain(first, source)
+        groups = sorted_group_batches(node, group_cols, specs, first, batches, context)
+        if groups is not None:
+            yield from groups
+            return
+    rest = [] if first is None else [first, *source]
+    whole = concat_batches(rest, schema)
+    yield dataclasses.replace(
+        node, input=PrecomputedInput(arrays=whole, schema=schema)
+    )._execute(context)
 
 
 def _run(
