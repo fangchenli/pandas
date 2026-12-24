@@ -26,18 +26,18 @@ from pandas.lazy.expr_props import (
 )
 from pandas.lazy.optimize import join_reorder
 from pandas.lazy.physical import (
+    batching,
     distinct_stream,
-    groupby_stream,
-    join_memory,
     sort_stream,
 )
+from pandas.lazy.physical.join import memory as join_memory
 
 pytest.importorskip("pyarrow")
 
 
 @pytest.fixture(autouse=True)
 def small_batches(monkeypatch):
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 500)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 500)
     monkeypatch.setattr(join_memory, "_MIN_BATCH_ROWS", 500)
     monkeypatch.setattr(distinct_stream, "_SAMPLE_ROWS", 500)
     monkeypatch.setattr(sort_stream, "_MIN_BLOCK_ROWS", 50)

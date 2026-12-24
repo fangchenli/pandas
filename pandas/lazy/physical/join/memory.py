@@ -2,32 +2,34 @@
 Which tables a join holds in memory, from the Parquet footers alone.
 
 A join chain keeps every table but the one that streams through it
-(physical/join_stream.py), with their lookups, from its first batch to its
+(physical/join/stream.py), with their lookups, from its first batch to its
 last. Before a query reads any data this module decides
 
 - which table streams (``stream_slot``: the largest);
 - which of the others are split by key because together they may not fit
-  (``split_tables``; they are joined group by group, physical/join_split.py);
+  (``split_tables``; they are joined group by group, physical/join/split.py);
 - which tables of a left, semi or anti join are read batch by batch
-  (``streamed_sides``, physical/join_side.py);
+  (``streamed_sides``, physical/join/side.py);
 - whether what is left, or a join that does not stream at all, is more than
   the budget (``warn_of_large_joins``).
 """
 
 from __future__ import annotations
 
-import functools
-import warnings
 from dataclasses import dataclass
+import functools
 from typing import (
     TYPE_CHECKING,
     NamedTuple,
 )
+import warnings
 
 import numpy as np
 import pyarrow as pa
 
 from pandas._libs.lazy_rows import range_parts
+from pandas.util._exceptions import find_stack_level
+
 from pandas.lazy import engine_entry
 from pandas.lazy.backends.arrow.text_keys import (
     is_text_type,
@@ -44,8 +46,7 @@ from pandas.lazy.backends.join_keys import (
 )
 from pandas.lazy.ir import FieldRef
 from pandas.lazy.physical.base import PhysicalMaterialize
-from pandas.lazy.physical.join import (
-    PhysicalHashJoin,
+from pandas.lazy.physical.join.chain import (
     PhysicalJoinChain,
     _morsel_pipelines,
 )
@@ -57,7 +58,6 @@ from pandas.lazy.physical.partitions import (
 from pandas.lazy.physical.project_filter import PhysicalProject
 from pandas.lazy.physical.reshape import PhysicalConcat
 from pandas.lazy.physical.scans import PhysicalParquetScan
-from pandas.util._exceptions import find_stack_level
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -69,7 +69,8 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.physical.base import PhysicalPlan
-    from pandas.lazy.physical.join_ranges import KeySample
+    from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
+    from pandas.lazy.physical.range_parts import KeySample
     from pandas.lazy.types import (
         LazyDtype,
         Schema,
@@ -151,13 +152,13 @@ def stream_slot(chain: PhysicalJoinChain, budget: MemoryBudget | None) -> int | 
 
 class StreamedSide(NamedTuple):
     """How a left, semi or anti join takes a table batch by batch
-    (physical/join_side.py)."""
+    (physical/join/side.py)."""
 
     # the range of the key of a right table that is only marked
     key_range: tuple[int, int] | None = None
     # how a right table is split by key when the left one streams too
     split: SplitTable | None = None
-    # values of its key, for an outer join by ranges (physical/join_ranges.py)
+    # values of its key, for an outer join by ranges (physical/join/ranges.py)
     sample_key: Callable[[], list[KeySample]] | None = None
 
 
@@ -486,7 +487,7 @@ def split_tables(
     base ``slot`` streams may pass ``KEPT_SHARE`` of the budget: the large
     Parquet scans that the streamed table probes itself. A table with a
     filter counts as if it kept every row; how many it does is known once
-    they are written (physical/join_split.py)."""
+    they are written (physical/join/split.py)."""
     if slot is None or budget is None or not chain.order_free or not _SPLIT_JOINS:
         # (the rows of a chain split by key come part by part)
         return {}

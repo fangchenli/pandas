@@ -24,9 +24,9 @@ from pandas.lazy.backends.numpy.distinct import (
 )
 from pandas.lazy.backends.numpy.grouped_rank import grouped_rank
 from pandas.lazy.physical import (
+    batching,
     by_parts,
     distinct_stream,
-    groupby_stream,
 )
 from pandas.lazy.physical.by_parts import (
     INPUT_ROW,
@@ -44,7 +44,7 @@ N = 30_000
 @pytest.fixture(autouse=True)
 def small_steps(monkeypatch):
     """Batches, samples and parts as small as the test's file."""
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 2_000)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 2_000)
     monkeypatch.setattr(distinct_stream, "_SAMPLE_ROWS", 4_000)
     monkeypatch.setattr(by_parts, "_SMALL_PART", 1 << 16)
 

@@ -16,11 +16,11 @@ from pandas.lazy.physical import (
     planner,
     range_mask,
 )
-from pandas.lazy.physical import (
-    groupby as gb,
+from pandas.lazy.physical.groupby import (
+    aggregate as gb,
+    gates as gb_gates,
 )
-from pandas.lazy.physical import groupby_gates as gb_gates
-from pandas.lazy.physical.join import SelectedArrays
+from pandas.lazy.physical.join.composite import SelectedArrays
 
 OPS = {
     "less": np.less,
@@ -209,7 +209,7 @@ class TestMaskedRunSums:
     @pytest.mark.parametrize("kept", [0.02, 0.6, 1.0])
     @pytest.mark.parametrize("key_dtype", ["int64", "int32", "uint8"])
     def test_matches_gathered_rows(self, spec, kept, key_dtype, rng, small):
-        from pandas.lazy.physical import groupby_sorted as gs
+        from pandas.lazy.physical.groupby import sorted_keys as gs
 
         n = 6_000
         key = np.sort(rng.integers(0, 200, n)).astype(key_dtype)
@@ -224,7 +224,7 @@ class TestMaskedRunSums:
         tm.assert_numpy_array_equal(got[1], expected[1].astype(np.int64))
 
     def test_declines(self, rng, small):
-        from pandas.lazy.physical import groupby_sorted as gs
+        from pandas.lazy.physical.groupby import sorted_keys as gs
 
         n = 2_000
         key = np.sort(rng.integers(0, 50, n))

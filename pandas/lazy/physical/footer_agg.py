@@ -36,7 +36,7 @@ from pandas.lazy.physical.scans import (
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.expr import Expr
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
     from pandas.lazy.types import Schema
 
 # (output, column, function)

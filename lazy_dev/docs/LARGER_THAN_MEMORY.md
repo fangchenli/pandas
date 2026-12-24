@@ -14,7 +14,7 @@ spill when it says no. It owns the query's spill folder, which is removed
 when the query ends, also on errors. Arrays are counted by their buffers.
 
 **Streaming a scan into a group-by** (`engine/pipeline.py`,
-`physical/groupby_stream.py`). A pipeline that starts at a Parquet or CSV
+`physical/groupby/stream.py`). A pipeline that starts at a Parquet or CSV
 scan and ends at a group-by whose aggregates are plain `Call(FieldRef)` no
 longer joins the scan's batches into whole columns. The trailing
 `Materialize` is skipped. The group-by gets a `StreamedBatches` input, a
@@ -75,7 +75,7 @@ build and probe sides are still whole (phase 2).
 
 ## Phase 2 (first part): the largest table streams through a join chain
 
-**Which table** (`physical/join_stream.py`). A join chain whose output
+**Which table** (`physical/join/stream.py`). A join chain whose output
 order is not needed (`order_free`) and whose largest base is a Parquet
 scan decoding to more than a quarter of the budget reads that base in
 batches (`stream_slot`; the choice is made once per node and kept on the
@@ -352,7 +352,7 @@ which would take partitioning the chain by key (a grace join).
 
 What a streamed chain keeps, every table but the streamed one and their
 lookups, had no way to disk. Now the large ones are split by key
-(`physical/join_memory.py` decides, `physical/join_split.py` runs it).
+(`physical/join/memory.py` decides, `physical/join/split.py` runs it).
 
 **When.** Before any data is read the size of each kept table and its
 lookup is worked out from the Parquet footers: row count, column widths
@@ -392,7 +392,7 @@ TPC-H SF-10 at a 500 MB budget: all 22 right, the largest peak 1.5 GB
 (q18).
 
 **Joins of two tables.** An inner join on integer keys with a file scan too
-big to read whole (`join_memory.streams_alone`) is planned as a chain of one
+big to read whole (`join.memory.streams_alone`) is planned as a chain of one
 step, so it streams and splits in the same way. A table streams from a quarter of the budget by
 its decoded size, or half by the size its columns take in memory (dictionary
 coding can hide most of that).
@@ -420,8 +420,8 @@ budget set with `POLARS_OOC_MEMORY_BUDGET_MB`):
 ### Left, semi and anti joins, and joins whose order is seen
 
 These give their rows in the left table's order, so the result is that of
-the left table's batches one after the other (`physical/join_side.py`,
-`join_memory.streamed_sides`).
+the left table's batches one after the other (`physical/join/side.py`,
+`join.memory.streamed_sides`).
 
 - **The left table streams** when it is a Parquet scan too big to read whole,
   or the result of a join that streams. The right table is held with one
@@ -464,7 +464,7 @@ held either:
   row again, would be too big to hold.
 - When both stream, the right table is read into memory first. If it does not
   fit, both are split by key into files and joined group by group
-  (`_part_by_part`, `join_split.split_runs`), as join chains are.
+  (`_part_by_part`, `join.split.split_runs`), as join chains are.
 - Both put a left join's rows in another order, so it needs a consumer that
   does not see it: a group-by, or a sort that checks for ties
   (`PhysicalHashJoin.order_free`). A sort that finds ties runs the query again
@@ -800,7 +800,7 @@ whole.
 
 **Outer joins** give their rows in the order of the keys. When that is seen and
 the consumer takes batches, both tables are cut by ranges of their first key
-(`physical/join_ranges.py`): `PhysicalParquetScan.sample` reads the key of up
+(`physical/join/ranges.py`): `PhysicalParquetScan.sample` reads the key of up
 to 64 row groups, `key_bounds` picks bounds with about the same number of bytes
 between them, and each range is joined by itself, up to a few side by side.
 The results one after the other are in the join's order, so nothing is sorted
@@ -848,7 +848,7 @@ A group-by whose groups do not fit its share of the budget took two to three
 times as long as Polars, and held all groups at once to put them in order.
 
 - **One hash table for all keys of a part** (`lazy_rows.number_keys`, used by
-  `groupby_coded.part_aggregates`). A part has a 64th of the keys but the range
+  `groupby.coded.part_aggregates`). A part has a 64th of the keys but the range
   of all of them, so the in-memory group-by made a table for each key and one
   more for their pairs. The kernel numbers the rows through one, and finds each
   group's first row and size on the way.
@@ -861,7 +861,7 @@ times as long as Polars, and held all groups at once to put them in order.
 - `float64` columns whose values are all exact in `float32` are held as that, as
   `int64` ones are held as `int32`.
 - **Batches are split on all threads**, as those of distincts and joins are.
-- **No split for an input in the order of its first key** (`groupby_run.py`), as
+- **No split for an input in the order of its first key** (`groupby/sorted_run.py`), as
   TPC-H's line items are by order. The groups of a batch then end with it, except
   those of its last key. The rows are cut there into pieces of whole groups that
   are already in order; they are finished alone, and written one after the other
@@ -885,7 +885,7 @@ times as long as Polars, and held all groups at once to put them in order.
 The random queries found an older error in the in-memory group-by: over a
 filter and a sorted key, `first` gave the value of the row that the key's run
 starts with, also when the filter had left that row out
-(`groupby_reduce._reorder_selected_in_order`).
+(`groupby.reduce._reorder_selected_in_order`).
 
 ### Group-bys above a join
 
@@ -894,7 +894,7 @@ was the group-by: a million customers, of which each batch of the join has most,
 so each batch became a table of nearly its own size, to be merged with the
 others.
 
-- **A place for each value of the key** (`groupby_dense.py`), for a single
+- **A place for each value of the key** (`groupby/dense.py`), for a single
   whole-number key whose values lie close together and sums, counts, means,
   minima and maxima of numbers. Every batch is added to the places of its keys
   (`lazy_rows.add_at_keys`) on all threads, each with a range of the places that
@@ -919,7 +919,7 @@ group of parts, about a second in all.
 A key that comes a few times in the whole input hardly comes twice in a batch.
 The rows were split by key into 64 parts, for the most part on disk, and each part
 was grouped twice. Now every batch is added to one table of all groups
-(`groupby_table.py`, December 24, 2026).
+(`groupby/table.py`, December 24, 2026).
 
 - **One record per group**: its key, packed into 64 bits as in "Distinct rows that
   repeat", and its sums, counts, minima, maxima and first row, 20 bytes for one
@@ -959,7 +959,7 @@ held the whole table, however small the budget. Two changes (December 24, 2026):
   windows, concats and files. Not a sort of a frame or of a scan small enough to
   read whole, by a key that is not row-wise, or one that checks for ties.
 - A group-by or distinct right above a sort does not need the sort
-  (`over_sorts`, physical/groupby_over_sort.py). It sees which row of a group is
+  (`over_sorts`, physical/groupby/over_sort.py). It sees which row of a group is
   first or last, and perhaps the order of the groups. The sort leaves the plan
   and its keys come as columns (`sorted_by`). The rows are split by a hash of
   the group's keys and ranked in each part, ties in the order of the input, and
@@ -1135,7 +1135,7 @@ and with an error put into its reads and writes. What was wrong:
 - **Infinities of both signs.** The sum of a group with `inf` in one batch and
   `-inf` in the next came out right, but with both in one batch the partial
   sum is NaN (missing in Arrow), and merging skipped it as a missing value.
-  `groupby_stream.merged` marks such groups (a partial sum of only missing
+  `groupby.partials.merged` marks such groups (a partial sum of only missing
   values is 0, so nothing else gives a NaN) and sets them again;
   `add_at_keys` has a step that adds NaN. The distributed plans did this
   already. A running sum went on from the wrong value when the batch with the
@@ -1151,7 +1151,7 @@ text, and `inf` or NaN otherwise; this is left.
 
 ### A warning when a join will not fit
 
-`join_memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the
+`join.memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the
 query reads anything, when the tables a join holds take more than the budget. Tables with a filter, the lookup of a table that a filtered one
 below it reduces first, tables in memory and subqueries are left out: their
 size is not known. The message then says "at least", not "about". A join

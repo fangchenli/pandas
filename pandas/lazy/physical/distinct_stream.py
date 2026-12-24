@@ -12,7 +12,7 @@ hardly do and the input can be read again, it is read twice instead of split
 (physical/distinct_two_passes.py).
 
 A distinct right above a sort of a large table keeps the first row by the
-sort's keys, which come as columns (``over_sorts`` in groupby_over_sort.py),
+sort's keys, which come as columns (``over_sorts`` in groupby/over_sort.py),
 and sorts only the rows it keeps, where their order is seen.
 """
 
@@ -36,12 +36,10 @@ from pandas.lazy.physical.by_parts import (
     without_input_rows,
 )
 from pandas.lazy.physical.distinct_two_passes import distinct_in_two_passes
-from pandas.lazy.physical.groupby_stream import (
-    _storable,
-)
-from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
+    _storable,
     key_hashes,
 )
 from pandas.lazy.physical.sort_limit import multikey_sort_indices

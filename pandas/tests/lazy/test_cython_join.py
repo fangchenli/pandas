@@ -278,7 +278,7 @@ class TestJoinChainComposition:
         # a filter feeding the chain leaves its columns in place and passes
         # the kept rows; the chain gathers the key there and the payloads
         # once at the end. Left-most, middle and last base alike.
-        from pandas.lazy.physical.join import SelectedArrays
+        from pandas.lazy.physical.join.composite import SelectedArrays
 
         a, b, c = self._chain_tables(rng)
         la = a.lazy().filter((col("v") > -0.3) & (col("k2") < 70))
@@ -294,7 +294,7 @@ class TestJoinChainComposition:
         # a filter keeping every row hands over plain columns; one keeping
         # none an empty selection; a string payload is gathered by the
         # chain like any other
-        from pandas.lazy.physical.join import SelectedArrays
+        from pandas.lazy.physical.join.composite import SelectedArrays
 
         a, b, c = self._chain_tables(rng)
         b["s"] = pd.array([f"s{i % 7}" for i in range(300)], dtype="string[pyarrow]")
@@ -337,19 +337,21 @@ class TestJoinChainComposition:
         membership masks the chain narrows them with."""
         from pandas.lazy.physical import (
             fused,
-            join,
+        )
+        from pandas.lazy.physical.join import (
+            composite as join_composite,
         )
 
         monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0)
         monkeypatch.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
         reduced = []
-        orig = join.SelectedArrays.reduce
+        orig = join_composite.SelectedArrays.reduce
 
         def spy(self, member):
             reduced.append((len(member), int(member.sum())))
             return orig(self, member)
 
-        monkeypatch.setattr(join.SelectedArrays, "reduce", spy)
+        monkeypatch.setattr(join_composite.SelectedArrays, "reduce", spy)
         return reduced
 
     def _fact_and_dims(self, rng, n=8000):
@@ -496,7 +498,7 @@ class TestJoinChainComposition:
         assert len(none[0]) == 0 and len(none[1]) == 0
 
     def test_chain_under_projection_gathers_only_read_columns(self, rng):
-        from pandas.lazy.physical.join import PhysicalJoinChain
+        from pandas.lazy.physical.join.chain import PhysicalJoinChain
         from pandas.lazy.physical.planner import PhysicalPlanner
 
         a = pd.DataFrame(
@@ -707,7 +709,7 @@ class TestPayloadAwareGate:
         """Return (fast_path_used, phys, eager): whether the Cython indexer
         ran (it avoids pd.merge), seen by spying on the name the join
         operator calls."""
-        import pandas.lazy.physical.join as J
+        from pandas.lazy.physical.join import hash_join as J
 
         calls = []
         orig = J.inner_join_indexers_i8
@@ -874,7 +876,7 @@ class TestLeftJoinKernel:
     """Left join through the CSR / direct-address kernels matches pd.merge."""
 
     def _check(self, left, right, **kw):
-        from pandas.lazy.physical import join as join_mod
+        from pandas.lazy.physical.join import hash_join as join_mod
 
         calls = []
         orig = join_mod.PhysicalHashJoin._try_cython_left_join
@@ -1049,8 +1051,9 @@ class TestDenseAndUniqueProbeKernels:
     def test_parallel_dense_build_matches_serial(self, dup, monkeypatch):
         # slot-range split: same array as the serial build, and a repeated
         # key is caught whichever thread's range it falls in
-        import pandas.lazy.backends.numpy.join as nj
         from pandas._libs.lazy_join import dense_build_i8
+
+        import pandas.lazy.backends.numpy.join as nj
 
         monkeypatch.setattr(nj, "PARALLEL_JOIN_MIN_ROWS", 100)
         keys = np.random.default_rng(7).permutation(np.arange(50, 20_050))[:9_000]
@@ -1092,13 +1095,13 @@ class TestStringGroupKeysAsCodes:
         """Code at any size; records the arrays that were coded."""
         from pandas.lazy.physical import (
             fused,
-            join,
+            string_keys,
         )
+        from pandas.lazy.physical.join import chain as join_chain
 
-        monkeypatch.setattr(join, "_CODE_KEYS_MIN_ROWS", 0)
-        monkeypatch.setattr(fused, "_CODE_KEYS_MIN_ROWS", 0)
+        monkeypatch.setattr(string_keys, "CODE_KEYS_MIN_ROWS", 0)
         seen = []
-        orig = join.string_codes
+        orig = string_keys.string_codes
 
         def spy(arr):
             out = orig(arr)
@@ -1106,7 +1109,7 @@ class TestStringGroupKeysAsCodes:
                 seen.append(len(arr))
             return out
 
-        gathered = join.gathered_string_codes
+        gathered = string_keys.gathered_string_codes
 
         def gather_spy(arr, idx):
             # (a column with kept one-byte codes is not coded again)
@@ -1116,7 +1119,8 @@ class TestStringGroupKeysAsCodes:
                 seen.append(len(arr))
             return out
 
-        monkeypatch.setattr(join, "string_codes", spy)
+        monkeypatch.setattr(string_keys, "string_codes", spy)
+        monkeypatch.setattr(join_chain, "string_codes", spy)
         monkeypatch.setattr(fused, "gathered_string_codes", gather_spy)
         return seen
 
@@ -1185,13 +1189,16 @@ class TestStringGroupKeysAsCodes:
         # keys are joined at those rows and columns read from the base
         from pandas.lazy.physical import (
             fused,
-            join,
+        )
+        from pandas.lazy.physical.join import (
+            chain as join_chain,
+            composite as join_composite,
         )
 
         monkeypatch.setattr(fused, "_CHAIN_SELECTION_MIN_ROWS", 0)
         monkeypatch.setattr(fused, "_CHAIN_PENDING_MIN_ROWS", 0 if pending else 10**9)
         selections = []
-        orig = join.selected_rows
+        orig = join_composite.selected_rows
 
         def spy(arrays):
             rows = orig(arrays)
@@ -1199,7 +1206,8 @@ class TestStringGroupKeysAsCodes:
             return rows
 
         # the join operator and the fused join-aggregate each call it
-        monkeypatch.setattr(join, "selected_rows", spy)
+        monkeypatch.setattr(join_chain, "selected_rows", spy)
+        monkeypatch.setattr(join_composite, "selected_rows", spy)
         monkeypatch.setattr(fused, "selected_rows", spy)
         fact, dim, _, bad = self._frames(rng, "large_string[pyarrow]")
         left, right = fact.lazy(), dim.lazy()

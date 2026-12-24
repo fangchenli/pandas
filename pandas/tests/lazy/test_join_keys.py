@@ -14,9 +14,9 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudgetWarning
-from pandas.lazy.physical import (
-    join_side,
-    join_stream,
+from pandas.lazy.physical.join import (
+    side as join_side,
+    stream as join_stream,
 )
 
 pa = pytest.importorskip("pyarrow")

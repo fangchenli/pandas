@@ -6,7 +6,7 @@ or the option ``compute.lazy.memory_budget``). An operator that keeps state
 (a group-by's running table, a join's build side, a sort's rows) reserves the
 bytes of that state before it grows it and releases them when it is done.
 When a reservation is refused, the operator writes part of its state to disk
-and carries on (``pandas/lazy/physical/groupby_stream.py``).
+and carries on (``pandas/lazy/physical/groupby/stream.py``).
 
 Bytes are counted from the buffers of NumPy and Arrow arrays, so Python
 objects, allocator retention and short-lived temporaries are not seen: the
@@ -17,17 +17,17 @@ from __future__ import annotations
 
 import functools
 import os
+from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
 import threading
-import weakref
-from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     TypeVar,
 )
+import weakref
 
 from pandas.errors import PerformanceWarning
 

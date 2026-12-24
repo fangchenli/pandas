@@ -14,11 +14,11 @@ schedule:
 - ``hash_build``: a large join build side is hashed across the engine's
   threads (``backends.numpy.join``);
 - ``lookup_bytes``: the size a join's lookup will have, for the check of a
-  query's joins against its memory budget (``physical.join_memory``);
+  query's joins against its memory budget (``physical.join.memory``);
 - ``kept_tables``: the lookups a join chain keeps from batch to batch of
-  a table that streams through it (``physical.join_stream``);
+  a table that streams through it (``physical.join.stream``);
 - ``key_lookup``: the lookup of the right table of a left, semi or anti
-  join whose left table streams (``physical.join_side``).
+  join whose left table streams (``physical.join.side``).
 
 The engine assigns them when it is imported, which ``import pandas.lazy``
 does (the frame imports the engine), so they are set before any query runs.

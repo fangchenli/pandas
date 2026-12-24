@@ -22,9 +22,9 @@ from pandas.lazy import (
 )
 from pandas.lazy.backends.budget import MemoryBudget
 from pandas.lazy.physical import (
+    batching,
     distinct_stream,
     distinct_two_passes,
-    groupby_stream,
 )
 from pandas.lazy.physical.base import Again
 from pandas.lazy.physical.seen_keys import KeyTable
@@ -87,8 +87,8 @@ def passes(monkeypatch):
     monkeypatch.setattr(MemoryBudget, "too_big_to_read_whole", lambda *a: True)
     monkeypatch.setattr(distinct_stream, "_FEW", 100)
     monkeypatch.setattr(distinct_stream, "_SAMPLE_ROWS", 4_000)
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 1_000)
-    monkeypatch.setattr(groupby_stream, "STREAM_ROWS", 2_000)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 1_000)
+    monkeypatch.setattr(batching, "STREAM_ROWS", 2_000)
     return done
 
 

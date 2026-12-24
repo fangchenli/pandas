@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     )
 
     from pandas._typing import ArrayLike
+
     from pandas.lazy.backends.convert import PyArrowArray
 
 # window function -> the value dtypes it takes here (numpy kinds)
@@ -68,7 +69,7 @@ _VALUE_DTYPES = frozenset(np.dtype(t) for t in (np.int64, np.float64, np.bool_))
 
 
 # The group-by's key coding (``_first_appearance_key_codes``,
-# ``_combine_key_codes``) lives in physical/groupby_keys.py, a layer above this
+# ``_combine_key_codes``) lives in physical/groupby/keys.py, a layer above this
 # one; that module hands it over when it loads. Without it every window
 # runs in eager pandas.
 if TYPE_CHECKING:
@@ -96,13 +97,13 @@ class _KeyCoding:
 
 
 def register_key_coding(first_appearance: KeyCoder, combine: CodeCombiner) -> None:
-    """Called by physical/groupby.py at import."""
+    """Called by physical/groupby/aggregate.py at import."""
     _KeyCoding.first_appearance = first_appearance
     _KeyCoding.combine = combine
 
 
 def register_partition_aggregate(aggregate: PartitionAggregate) -> None:
-    """Called by physical/groupby_coded.py at import: ``aggregate(function,
+    """Called by physical/groupby/coded.py at import: ``aggregate(function,
     values, keys, options)`` is each partition's aggregate at each of its
     rows (missing where a key is missing), None where the group-by has no
     kernel for it."""
@@ -378,7 +379,10 @@ def _aggregate(
     has_missing: bool,
 ) -> np.ndarray | None:
     """A per-group sum / mean / min / max broadcast to every row."""
-    from pandas._libs.lazy_groupby import window_extremes, window_sums
+    from pandas._libs.lazy_groupby import (
+        window_extremes,
+        window_sums,
+    )
 
     n = len(values)
     codes = labels.view(np.int64)
@@ -443,8 +447,9 @@ def _shift(
     (``eval._convert_series_to_nullable``): the masked type of the column's
     own dtype when anything is missing (a NaN included), else the plain
     values."""
-    import pandas as pd
     from pandas._libs.lazy_groupby import window_shift_values
+
+    import pandas as pd
 
     if values.dtype.kind in "mM":
         # the ticks moved, a gap (or a NaT moved) NaT, as eager's shift

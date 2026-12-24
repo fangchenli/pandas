@@ -19,7 +19,8 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.parquet_sink import WiderTypes
-from pandas.lazy.physical import groupby_stream
+from pandas.lazy.physical import batching
+from pandas.lazy.physical.groupby import stream as groupby_stream
 
 N = 20_000
 # The rows with a divisor of zero, in row groups of 2,000 rows
@@ -111,8 +112,8 @@ def table(request, tmp_path_factory):
 @pytest.mark.parametrize("budget", [50_000, 500_000, 10**9])
 @pytest.mark.parametrize("query", QUERIES)
 def test_same_as_in_memory(table, query, budget, tmp_path, monkeypatch):
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 500)
-    monkeypatch.setattr(groupby_stream, "STREAM_ROWS", 2_000)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 500)
+    monkeypatch.setattr(batching, "STREAM_ROWS", 2_000)
     monkeypatch.setattr(groupby_stream, "_MANY_GROUPS", 50)
     frame, path = table
     expected = QUERIES[query](frame.lazy()).collect().reset_index(drop=True)

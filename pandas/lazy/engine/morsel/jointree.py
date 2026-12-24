@@ -30,6 +30,7 @@ import numpy as np
 
 from pandas._libs import lazy_morsel as lm
 from pandas.compat._optional import import_optional_dependency
+
 from pandas.lazy import (
     cost,
     engine_entry,
@@ -41,7 +42,19 @@ from pandas.lazy.backends.arrow.codes import (
     selection_table,
 )
 from pandas.lazy.backends.convert import selection_to_numpy
-from pandas.lazy.backends.numpy.join import give_pos, join_pool
+from pandas.lazy.backends.join_keys import (
+    JoinKeys,
+    as_i8,
+    is_i64_key,
+    joinable,
+    key_packing,
+    packed_keys,
+)
+from pandas.lazy.backends.numpy.join import (
+    give_pos,
+    join_pool,
+)
+from pandas.lazy.backends.types import is_index_col
 from pandas.lazy.cost import get_morsel_size
 from pandas.lazy.engine.morsel.project import (
     concat_pieces,
@@ -55,28 +68,25 @@ from pandas.lazy.engine.morsel.scheduler import (
     run_pipelines,
     worker_count,
 )
-from pandas.lazy.backends.join_keys import (
-    JoinKeys,
-    as_i8,
-    is_i64_key,
-    joinable,
-    key_packing,
-    packed_keys,
+from pandas.lazy.expr_props import (
+    is_row_wise,
+    split_conjuncts,
 )
-from pandas.lazy.expr_props import is_row_wise, split_conjuncts
 from pandas.lazy.ir import (
     Call,
     FieldRef,
 )
 from pandas.lazy.optimize.utils import collect_columns
-from pandas.lazy.physical.join import (
+from pandas.lazy.physical.join.composite import (
     CompositeJoin,
     SelectedArrays,
-    is_index_col,
-    same_type,
     selected_rows,
 )
-from pandas.lazy.physical.late import raw_items, with_late
+from pandas.lazy.physical.join.pairs import same_type
+from pandas.lazy.physical.late import (
+    raw_items,
+    with_late,
+)
 from pandas.lazy.physical.range_mask import (
     datetime_value,
     int_bounds,
@@ -90,11 +100,17 @@ from pandas.lazy.threads import elementwise_pool
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pandas.lazy.backends.types import ArrayDict, ArrayLike
-    from pandas.lazy.engine.morsel.project import PartialSums, ProjectionPlan
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+    )
+    from pandas.lazy.engine.morsel.project import (
+        PartialSums,
+        ProjectionPlan,
+    )
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import ProjectionLevels
-    from pandas.lazy.physical.join import PhysicalHashJoin
+    from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
     from pandas.lazy.types import Schema
 
 
@@ -831,7 +847,7 @@ class Lookup:
 class KeyLookup:
     """The one or two integer key columns of a table built once, for joins
     that probe it again and again in their rows' order
-    (physical/join_side.py)."""
+    (physical/join/side.py)."""
 
     def __init__(self, cols: list[np.ndarray], distinct: bool = False) -> None:
         # ``distinct``: the joins only ask whether a key is there

@@ -1,6 +1,6 @@
 """
 Queries over a sort of a file too large to hold: a group-by or distinct
-right above it without the sort (pandas/lazy/physical/groupby_over_sort.py),
+right above it without the sort (pandas/lazy/physical/groupby/over_sort.py),
 and any other consumer that takes the sort's result in batches.
 """
 
@@ -20,11 +20,11 @@ from pandas.lazy.backends.budget import (
 )
 from pandas.lazy.engine import pipeline
 from pandas.lazy.physical import (
+    batching,
     distinct_stream,
-    groupby_over_sort,
-    groupby_stream,
 )
 from pandas.lazy.physical.by_parts import KeyParts
+from pandas.lazy.physical.groupby import over_sort as groupby_over_sort
 from pandas.lazy.physical.partitions import key_hashes
 
 BUDGET = 100_000
@@ -67,7 +67,7 @@ def path(frame, tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def small_batches(monkeypatch):
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 1_000)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 1_000)
 
 
 def count_calls(monkeypatch, owner, name):

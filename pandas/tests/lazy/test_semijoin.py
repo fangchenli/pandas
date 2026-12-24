@@ -286,7 +286,7 @@ class TestReductionThroughJoinChain:
 class TestDenseMembership:
     @pytest.mark.parametrize("semi", [True, False])
     def test_matches_isin(self, semi):
-        from pandas.lazy.physical.join import _dense_membership_keep
+        from pandas.lazy.physical.join.pairs import _dense_membership_keep
 
         rng = np.random.default_rng(0)
         left = rng.integers(0, 5_000, 50_000)
@@ -298,7 +298,7 @@ class TestDenseMembership:
         )
 
     def test_negative_and_wide_probe(self):
-        from pandas.lazy.physical.join import _dense_membership_keep
+        from pandas.lazy.physical.join.pairs import _dense_membership_keep
 
         right = np.arange(10)
         tm.assert_numpy_array_equal(
@@ -311,14 +311,14 @@ class TestDenseMembership:
         )
 
     def test_declines_wide_ranges_and_floats(self):
-        from pandas.lazy.physical.join import _dense_membership_keep
+        from pandas.lazy.physical.join.pairs import _dense_membership_keep
 
         right = np.array([0, 5, 10**12])
         assert _dense_membership_keep(np.array([1, 10**12]), right, True) is None
         assert _dense_membership_keep(np.array([1.0, 2.0]), np.arange(10), True) is None
 
     def test_large_probe_runs_by_row_slices(self):
-        from pandas.lazy.physical.join import _dense_membership_keep
+        from pandas.lazy.physical.join.pairs import _dense_membership_keep
 
         rng = np.random.default_rng(3)
         left = rng.integers(-1_000, 3_000_000, 2_500_000)
@@ -331,7 +331,7 @@ class TestDenseMembership:
             )
 
     def test_empty_sides(self):
-        from pandas.lazy.physical.join import _dense_membership_keep
+        from pandas.lazy.physical.join.pairs import _dense_membership_keep
 
         left = np.array([1, 2, 3])
         empty = np.array([], dtype=np.int64)
@@ -547,7 +547,7 @@ class TestChainPrefilter:
             .join(d2.lazy(), left_on="k2", right_on="d2")
             .filter(col("g1") == col("g2"))
         )
-        from pandas.lazy.physical.join import PhysicalJoinChain
+        from pandas.lazy.physical.join.chain import PhysicalJoinChain
         from pandas.lazy.physical.planner import PhysicalPlanner
 
         physical = PhysicalPlanner().plan(query._get_optimized_plan())

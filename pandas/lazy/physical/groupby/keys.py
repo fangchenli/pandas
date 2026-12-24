@@ -4,8 +4,11 @@ group ids (first-appearance order), for every key storage the engine takes."""
 from __future__ import annotations
 
 import threading
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 import weakref
-from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyarrow as pa
@@ -25,7 +28,7 @@ from pandas.lazy.backends.numpy.grouped_window import (
 from pandas.lazy.naming import (
     fresh_name,
 )
-from pandas.lazy.physical import groupby_gates as gates
+from pandas.lazy.physical.groupby import gates
 from pandas.lazy.physical.late import (
     BlankedText,
     LateColumn,

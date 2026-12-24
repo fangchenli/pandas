@@ -1,8 +1,8 @@
 """Larger-than-memory joins and group-bys: a join chain whose largest table
-streams through it batch by batch (pandas/lazy/physical/join_stream.py), the
+streams through it batch by batch (pandas/lazy/physical/join/stream.py), the
 sorts that check for ties in place of a kept row order, and the group-by
 that makes its held rows into partial tables part by part
-(pandas/lazy/physical/groupby_stream.py)."""
+(pandas/lazy/physical/groupby/stream.py)."""
 
 import warnings
 
@@ -23,13 +23,13 @@ from pandas.lazy.backends.budget import (
 )
 from pandas.lazy.engine import pipeline
 from pandas.lazy.engine.morsel import jointree
-from pandas.lazy.physical import (
-    distinct_stream,
-    groupby_stream,
-    join_memory,
-    join_stream,
+from pandas.lazy.physical import distinct_stream
+from pandas.lazy.physical.groupby import stream as groupby_stream
+from pandas.lazy.physical.join import (
+    memory as join_memory,
+    stream as join_stream,
 )
-from pandas.lazy.physical.join import PhysicalJoinChain
+from pandas.lazy.physical.join.chain import PhysicalJoinChain
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
@@ -525,7 +525,7 @@ class TestLargeJoinWarning:
 
 class TestSplitChain:
     """The tables of a streamed chain that would not fit, joined part by
-    part (pandas/lazy/physical/join_split.py)."""
+    part (pandas/lazy/physical/join/split.py)."""
 
     @pytest.fixture
     def runs(self, monkeypatch):

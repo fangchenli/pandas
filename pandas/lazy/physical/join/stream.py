@@ -9,7 +9,7 @@ joins, so its result is the union of each batch's result: the other
 tables are run and their lookups built once, for the first batch
 (``jointree.KeptTables``), and every batch is probed through them. The
 consumer above takes the results batch by batch where it can (a group-by
-that takes batches, physical/groupby_stream.py), or joined into one.
+that takes batches, physical/groupby/stream.py), or joined into one.
 
 A chain whose consumer sees the row order streams its first table only: the
 rows come in that table's order, and each batch's are put in the order of the
@@ -17,9 +17,9 @@ joins as written. No chain streams that leaves columns for the aggregate above
 to gather (``deferred``): those are published once for the whole result.
 
 Which table streams, and which of the others would not fit and are split by
-key, is decided from the Parquet footers (physical/join_memory.py). A split
+key, is decided from the Parquet footers (physical/join/memory.py). A split
 table's batches are written to disk part by part, and the chain runs once
-for each group of parts (physical/join_split.py).
+for each group of parts (physical/join/split.py).
 """
 
 from __future__ import annotations
@@ -37,11 +37,8 @@ from pandas.lazy.physical.base import (
     concat_batches,
     empty_schema_arrays,
 )
-from pandas.lazy.physical.join import (
-    ChainBatch,
-    string_codes,
-)
-from pandas.lazy.physical.join_split import (
+from pandas.lazy.physical.join.chain import ChainBatch
+from pandas.lazy.physical.join.split import (
     Run,
     split_runs,
 )
@@ -49,6 +46,7 @@ from pandas.lazy.physical.late import LateColumns
 from pandas.lazy.physical.partitions import (
     in_one_piece,
 )
+from pandas.lazy.physical.string_keys import string_codes
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -59,11 +57,14 @@ if TYPE_CHECKING:
     import numpy as np
     import pyarrow as pa
 
-    from pandas.lazy.backends.types import ArrayDict, ArrayLike
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+    )
     from pandas.lazy.physical.base import (
         ExecutionContext,
     )
-    from pandas.lazy.physical.join import (
+    from pandas.lazy.physical.join.chain import (
         Encoder,
         PhysicalJoinChain,
     )

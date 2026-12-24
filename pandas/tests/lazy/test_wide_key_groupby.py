@@ -12,10 +12,12 @@ import pandas._testing as tm
 from pandas.lazy import col
 from pandas.lazy.backends.convert import LazyFallbackWarning
 from pandas.lazy.backends.grouped import ints_as_64_bits
-from pandas.lazy.physical import groupby_coded as physical_groupby_coded
-from pandas.lazy.physical import groupby_gates as physical_groupby_gates
-from pandas.lazy.physical import groupby_keys as physical_groupby_keys
-from pandas.lazy.physical import groupby_reduce as physical_groupby_reduce
+from pandas.lazy.physical.groupby import (
+    coded as physical_groupby_coded,
+    gates as physical_groupby_gates,
+    keys as physical_groupby_keys,
+    reduce as physical_groupby_reduce,
+)
 
 MODES = [
     {"use_physical_planner": False},

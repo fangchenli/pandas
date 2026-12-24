@@ -3,8 +3,8 @@ min / max, distinct counts, and the selection (deferred filter) helpers."""
 
 from __future__ import annotations
 
-import itertools
 from dataclasses import dataclass
+import itertools
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,8 +20,9 @@ from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.naming import (
     fresh_name,
 )
-from pandas.lazy.physical import groupby_gates as gates
-from pandas.lazy.physical.groupby_keys import (
+from pandas.lazy.physical.gather import take_all_columns
+from pandas.lazy.physical.groupby import gates
+from pandas.lazy.physical.groupby.keys import (
     _EARLY_EXIT_SORT_CHECK,
     _SMALL_SPACE,
     _SMALL_SPACE_MAX_GROUPS,
@@ -30,9 +31,6 @@ from pandas.lazy.physical.groupby_keys import (
     groupby_pool,
     known_group_sizes,
     min_max,
-)
-from pandas.lazy.physical.join import (
-    take_all_columns,
 )
 from pandas.lazy.threads import (
     on_engine_thread,
@@ -1021,7 +1019,10 @@ def _int_counts_many(
     """``_bincount_many`` in int64 for count and integer-sum jobs: one
     scatter-add pass a job (no float64 copy of the weights), row chunks
     side by side with their own totals unless the groups are dense."""
-    from pandas._libs.lazy_groupby import grouped_int_sum, grouped_row_count
+    from pandas._libs.lazy_groupby import (
+        grouped_int_sum,
+        grouped_row_count,
+    )
 
     def run(g: np.ndarray, w: np.ndarray | None, lo: int, hi: int) -> np.ndarray:
         out = np.zeros(n_groups, dtype=np.int64)

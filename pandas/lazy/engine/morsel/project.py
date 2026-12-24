@@ -27,10 +27,15 @@ import numpy as np
 
 from pandas._libs import lazy_morsel as lm
 from pandas.compat._optional import import_optional_dependency
+
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import broadcast_scalar
 from pandas.lazy.expr_props import is_row_wise
-from pandas.lazy.ir import Alias, Call, FieldRef
+from pandas.lazy.ir import (
+    Alias,
+    Call,
+    FieldRef,
+)
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical.base import (  # noqa: F401
@@ -41,9 +46,15 @@ from pandas.lazy.physical.base import (  # noqa: F401
 from pandas.lazy.physical.fused import projected_schema
 
 if TYPE_CHECKING:
-    from pandas.lazy.backends.types import ArrayDict, ArrayLike
-    from pandas.lazy.physical.base import PhysicalPlan, ProjectionLevels
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+    )
+    from pandas.lazy.physical.base import (
+        PhysicalPlan,
+        ProjectionLevels,
+    )
+    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
     from pandas.lazy.types import Schema
 
 

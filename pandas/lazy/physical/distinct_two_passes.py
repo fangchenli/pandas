@@ -22,8 +22,9 @@ from pandas._libs.lazy_rows import (
     rows_with_bits,
     set_key_bits,
 )
+
 from pandas.lazy.backends.budget import arrays_nbytes
-from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
     STATE_SHARE,

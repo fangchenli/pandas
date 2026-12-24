@@ -31,13 +31,15 @@ import pyarrow.compute as pc
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.text_keys import is_text_type
 from pandas.lazy.physical.base import concat_batches
-from pandas.lazy.physical.groupby_stream import _storable
-from pandas.lazy.physical.join_ranges import (
+from pandas.lazy.physical.partitions import (
+    _storable,
+    bounded_map,
+)
+from pandas.lazy.physical.range_parts import (
     RangeParts,
     key_bounds,
     key_ranges,
 )
-from pandas.lazy.physical.partitions import bounded_map
 from pandas.lazy.threads import thread_count
 
 if TYPE_CHECKING:

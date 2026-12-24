@@ -22,14 +22,14 @@ A right table that is a Parquet scan too big to read whole is not held:
   of the left's keys (``_through_left``): a left join gives the matches as they
   come, then the left rows that had none.
 - When both stream, both are split by key into files and joined group by group
-  (``_part_by_part``, physical/join_split.py), unless the right table proves to
+  (``_part_by_part``, physical/join/split.py), unless the right table proves to
   fit.
 
 The last two leave a left or outer join's rows in another order, so they need a
 consumer that does not see it (``PhysicalHashJoin.order_free``).
 
 Which sides come in batches is decided from the footers
-(``join_memory.streamed_sides``).
+(``join.memory.streamed_sides``).
 """
 
 from __future__ import annotations
@@ -50,20 +50,18 @@ from pandas.lazy.backends.join_keys import (
     is_int_key,
 )
 from pandas.lazy.backends.numpy.join import KeyMembers
-from pandas.lazy.physical import join_ranges
 from pandas.lazy.physical.base import (
     StreamedBatches,
     concat_batches,
     empty_schema_arrays,
 )
 from pandas.lazy.physical.fused import nonzero_rows
-from pandas.lazy.physical.join import (
-    materialized,
-    take_all_columns,
-    with_unmatched,
-)
-from pandas.lazy.physical.join_memory import asks_only
-from pandas.lazy.physical.join_split import split_runs
+from pandas.lazy.physical.gather import take_all_columns
+from pandas.lazy.physical.join import ranges as join_ranges
+from pandas.lazy.physical.join.composite import materialized
+from pandas.lazy.physical.join.memory import asks_only
+from pandas.lazy.physical.join.pairs import with_unmatched
+from pandas.lazy.physical.join.split import split_runs
 from pandas.lazy.physical.late import (
     n_rows,
     without_index,
@@ -86,7 +84,7 @@ if TYPE_CHECKING:
         ExecutionContext,
         PhysicalPlan,
     )
-    from pandas.lazy.physical.join import PhysicalHashJoin
+    from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 
 # A byte per value of the right table's key range, up to this many values,
 # answers a semi or anti join; past it (or 32 a row) the keys are hashed
@@ -128,7 +126,7 @@ def side_batches(
         given = True
         yield without_index(part)
         if budget is not None:
-            # (see join_stream.chain_batches)
+            # (see join.stream.chain_batches)
             budget.trim()
     if not given:
         # no left rows

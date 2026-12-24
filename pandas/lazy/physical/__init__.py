@@ -39,15 +39,13 @@ from pandas.lazy.physical.fused import (
     PhysicalFusedJoinAgg,
     PhysicalFusedPipeline,
 )
-from pandas.lazy.physical.groupby import (
+from pandas.lazy.physical.groupby.aggregate import (
     PhysicalHashAggregate,
     relevant_storage,
 )
-from pandas.lazy.physical.join import (
-    PhysicalHashJoin,
-    PhysicalJoinChain,
-    PhysicalSortMergeJoin,
-)
+from pandas.lazy.physical.join.chain import PhysicalJoinChain
+from pandas.lazy.physical.join.grace import PhysicalSortMergeJoin
+from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
     PhysicalProject,

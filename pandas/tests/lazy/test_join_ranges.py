@@ -1,5 +1,5 @@
 """Outer joins of files whose row order is seen, by ranges of their key
-(pandas/lazy/physical/join_ranges.py)."""
+(pandas/lazy/physical/join/ranges.py)."""
 
 import bisect
 import warnings
@@ -20,8 +20,9 @@ from pandas.lazy.backends.budget import (
 
 pa = pytest.importorskip("pyarrow")
 
-from pandas.lazy.physical import join_ranges
-from pandas.lazy.physical.join_ranges import (
+from pandas.lazy.physical import range_parts
+from pandas.lazy.physical.join import ranges as join_ranges
+from pandas.lazy.physical.range_parts import (
     key_bounds,
     key_ranges,
 )
@@ -88,7 +89,7 @@ def small_ranges(monkeypatch):
     """Ranges of a few KB; the list of how many there were for each join."""
     monkeypatch.setattr(join_ranges, "_MIN_RANGE", 2_000)
     seen = []
-    orig = join_ranges.key_bounds
+    orig = range_parts.key_bounds
 
     def counted(samples, n):
         bounds = orig(samples, n)
@@ -172,7 +173,7 @@ def test_files_and_memory_are_given_back(tables, tmp_path, small_ranges):
 
 def test_held_in_memory_while_it_fits(tables, tmp_path, small_ranges, monkeypatch):
     _, _, folder = tables
-    monkeypatch.setattr(join_ranges, "_HELD_SHARE", 1)
+    monkeypatch.setattr(range_parts, "_HELD_SHARE", 1)
     query = QUERIES["on"](scan(folder / "left.parquet"), scan(folder / "right.parquet"))
     budget = MemoryBudget(1_000_000)
     query.sink_parquet(tmp_path / "out.parquet", memory_budget=budget)

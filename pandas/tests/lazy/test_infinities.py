@@ -14,7 +14,8 @@ from pandas.lazy import (
 )
 from pandas.lazy.backends.budget import MemoryBudget
 from pandas.lazy.backends.raw_file import RawFile
-from pandas.lazy.physical import groupby_stream
+from pandas.lazy.physical import batching
+from pandas.lazy.physical.groupby import stream as groupby_stream
 
 # (NumPy's own, as from eager pandas)
 pytestmark = pytest.mark.filterwarnings("ignore:invalid value:RuntimeWarning")
@@ -25,8 +26,8 @@ FUNCS = {"sum": "sum", "mean": "mean", "product": "prod", "max": "max"}
 
 @pytest.fixture
 def small_batches(monkeypatch):
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 500)
-    monkeypatch.setattr(groupby_stream, "STREAM_ROWS", 2_000)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 500)
+    monkeypatch.setattr(batching, "STREAM_ROWS", 2_000)
     monkeypatch.setattr(groupby_stream, "_MANY_GROUPS", 50)
 
 

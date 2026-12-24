@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections import deque
-import glob as glob_module
-import itertools
-import os
 from dataclasses import (
     dataclass,
     field,
     replace,
 )
+import glob as glob_module
+import itertools
+import os
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,10 +20,10 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
+from pyarrow import csv
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
-from pyarrow import csv
 
 from pandas._config import is_nan_na
 
@@ -60,8 +60,6 @@ from pandas.lazy.expr_props import (
 from pandas.lazy.ir import (
     Call,
     FieldRef,
-)
-from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
 from pandas.lazy.optimize.utils import get_referenced_columns
@@ -102,7 +100,7 @@ if TYPE_CHECKING:
     from pandas.lazy.csv_pieces import CSVPieces
     from pandas.lazy.ir import IRNode
     from pandas.lazy.parquet_pieces import ParquetPieces
-    from pandas.lazy.physical.join_ranges import KeySample
+    from pandas.lazy.physical.range_parts import KeySample
     from pandas.lazy.types import (
         LazyDtype,
         Schema,
@@ -559,7 +557,7 @@ class PhysicalParquetScan(PhysicalPlan):
     # The row groups to read; None reads all of ``path``
     pieces: ParquetPieces | None = None
     # Rows per batch when a group-by takes the batches as they are read
-    # (set by the pipeline engine, physical/groupby_stream.py): such a scan
+    # (set by the pipeline engine, physical/groupby/stream.py): such a scan
     # is never read in one piece. None reads context.batch_size rows.
     stream_rows: int | None = None
     # The dataset once opened (``dataset``), shared by the copies of the

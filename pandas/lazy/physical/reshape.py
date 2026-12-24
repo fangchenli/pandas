@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import threading
 from dataclasses import dataclass
+import threading
 from typing import (
     TYPE_CHECKING,
 )
@@ -35,7 +35,7 @@ from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
 )
-from pandas.lazy.physical.join import (
+from pandas.lazy.physical.join.composite import (
     SelectedArrays,
     materialized,
 )

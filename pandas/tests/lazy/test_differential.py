@@ -107,8 +107,8 @@ def _tiny_morsels(mp, stack):
     """Force every row-wise pipeline morsel-parallel in 97-row morsels and
     stream aggregation inputs in small ragged blocks."""
     import pandas.lazy.engine.parallel as par
-    import pandas.lazy.physical.groupby as gb
     from pandas.lazy.engine.pipeline import PrecomputedBatches
+    from pandas.lazy.physical.groupby import aggregate as gb
 
     mp.setattr(par, "MIN_PARALLEL_ROWS", 64)
     mp.setattr(par, "_chain_has_compute_bound", lambda p: True)
@@ -133,18 +133,23 @@ def _always_defer(mp):
 
 def _low_gates(mp):
     """Run the large-input physical paths on test-sized data."""
+    from pandas.lazy.backends.arrow import codes
     import pandas.lazy.backends.arrow.core as acore
     import pandas.lazy.backends.numpy.core as ncore
     import pandas.lazy.backends.numpy.datetime as ndatetime
     import pandas.lazy.backends.numpy.join as njoin
-    import pandas.lazy.physical.groupby as gb
-    import pandas.lazy.physical.join as pjoin
-    from pandas.lazy.backends.arrow import codes
-    from pandas.lazy.physical import fused
-    from pandas.lazy.physical import groupby_gates as gb_gates
-    from pandas.lazy.physical import groupby_keys as gb_keys
-    from pandas.lazy.physical import groupby_reduce as gb_reduce
-    from pandas.lazy.physical import project_filter
+    from pandas.lazy.physical import (
+        fused,
+        gather,
+        project_filter,
+        string_keys,
+    )
+    from pandas.lazy.physical.groupby import (
+        aggregate as gb,
+        gates as gb_gates,
+        keys as gb_keys,
+        reduce as gb_reduce,
+    )
 
     mp.setattr(fused, "_CONJUNCT_MIN_ROWS", 0)
     mp.setattr(project_filter, "_PARALLEL_PROJECT_MIN_ROWS", 0)
@@ -158,7 +163,7 @@ def _low_gates(mp):
     mp.setattr(gb, "_TEXT_DISTINCT_MIN_ROWS", 0)
     mp.setattr(gb_gates, "BALANCED_BUCKETS_MIN_ROWS", 0)
     mp.setattr(njoin, "PARALLEL_JOIN_MIN_ROWS", 0)
-    mp.setattr(pjoin, "PARALLEL_TAKE_MIN_ROWS", 0)
+    mp.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 0)
     mp.setattr(ncore, "RADIX_MIN_ROWS", 0)
     mp.setattr("pandas.lazy.physical.sort_limit.RADIX_MIN_ROWS", 0)
     mp.setattr(ncore, "RADIX_PARALLEL_MIN_ROWS", 0)
@@ -215,14 +220,14 @@ def _low_gates(mp):
             ("_SORTED_PROBE_MIN_ROWS", "_PRESCREEN_MIN_ROWS", "_SHARED_BUILD_MIN_KEYS"),
         ),
         (
-            pjoin,
+            gather,
             (
                 "_PARALLEL_INDEX_MIN_ROWS",
                 "_PARALLEL_INDEX_MIN_ROWS_BIG_SOURCE",
                 "_PARALLEL_STRING_TAKE_MIN_ROWS",
-                "_CODE_KEYS_MIN_ROWS",
             ),
         ),
+        (string_keys, ("CODE_KEYS_MIN_ROWS",)),
         (
             sort_limit,
             (
@@ -255,7 +260,7 @@ def _low_gates(mp):
     ):
         for name in names:
             mp.setattr(mod, name, 1)
-    mp.setattr(pjoin, "_SPLIT_STRING_TAKE_MIN_ROWS", 2)
+    mp.setattr(gather, "_SPLIT_STRING_TAKE_MIN_ROWS", 2)
     mp.setattr(ncore, "_TAKE_CLIP_MIN_ROWS", 1)
     mp.setattr(array_eval, "_PREDICATE_CHUNK_ROWS", 7)  # several slices
 
@@ -263,7 +268,11 @@ def _low_gates(mp):
 def _low_optimizer_gates(mp):
     """Let the size-gated rewrites (semi-join reduction, count-before-join,
     join reordering) fire on test-sized data."""
-    from pandas.lazy.optimize import eager_agg, join_reorder, semijoin
+    from pandas.lazy.optimize import (
+        eager_agg,
+        join_reorder,
+        semijoin,
+    )
 
     mp.setattr(semijoin, "_MIN_ROWS", 0)
     mp.setattr(semijoin, "_MAX_KEPT", 1.0)

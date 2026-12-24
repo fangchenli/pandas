@@ -1,6 +1,6 @@
 """
 Group-bys that add every batch to one table of groups
-(pandas/lazy/physical/groupby_table.py).
+(pandas/lazy/physical/groupby/table.py).
 """
 
 import numpy as np
@@ -19,9 +19,10 @@ from pandas.lazy import (
     scan,
 )
 from pandas.lazy.backends.budget import MemoryBudget
-from pandas.lazy.physical import (
-    groupby_stream,
-    groupby_table,
+from pandas.lazy.physical import batching
+from pandas.lazy.physical.groupby import (
+    stream as groupby_stream,
+    table as groupby_table,
 )
 from pandas.lazy.physical.seen_keys import (
     NO_KEY,
@@ -247,8 +248,8 @@ def path(frame, tmp_path_factory):
 def tables(monkeypatch):
     """What happened to tables of groups."""
     monkeypatch.setattr(MemoryBudget, "too_big_to_read_whole", lambda *a: True)
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 1_000)
-    monkeypatch.setattr(groupby_stream, "STREAM_ROWS", 5_000)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 1_000)
+    monkeypatch.setattr(batching, "STREAM_ROWS", 5_000)
     monkeypatch.setattr(groupby_stream, "_MANY_GROUPS", 10)
     done = []
 

@@ -19,7 +19,10 @@ from pandas.lazy.engine import (
     execute_as_pipelines,
     write_as_pipelines,
 )
-from pandas.lazy.engine.morsel.project import partial_sums, projection_levels
+from pandas.lazy.engine.morsel.project import (
+    partial_sums,
+    projection_levels,
+)
 from pandas.lazy.expr import (
     Expr,
     extract_output_name,
@@ -29,8 +32,6 @@ from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
-)
-from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
 from pandas.lazy.naming import renamed_column
@@ -39,7 +40,6 @@ from pandas.lazy.optimize.utils import (
     counted_column,
     get_referenced_columns,
 )
-from pandas.lazy.physical import join_memory
 from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalMaterialize,
@@ -59,14 +59,13 @@ from pandas.lazy.physical.fused import (
     blanked_text_parts,
 )
 from pandas.lazy.physical.fused_translate import translate
-from pandas.lazy.physical.groupby import PhysicalHashAggregate
-from pandas.lazy.physical.groupby_coded import TopGroups
-from pandas.lazy.physical.groupby_reduce import _CODED_DISTINCT_AGGS
-from pandas.lazy.physical.groupby_sorted import _HAVING_OPS
-from pandas.lazy.physical.join import (
-    PhysicalHashJoin,
-    PhysicalJoinChain,
-)
+from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
+from pandas.lazy.physical.groupby.coded import TopGroups
+from pandas.lazy.physical.groupby.reduce import _CODED_DISTINCT_AGGS
+from pandas.lazy.physical.groupby.sorted_keys import _HAVING_OPS
+from pandas.lazy.physical.join import memory as join_memory
+from pandas.lazy.physical.join.chain import PhysicalJoinChain
+from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
     PhysicalProject,
@@ -119,8 +118,8 @@ if TYPE_CHECKING:
 
     import pandas as pd
     from pandas import DataFrame
-    from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.backends.spill import SpillConfig
+    from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.physical.fused import FusedAggSpec
 
 

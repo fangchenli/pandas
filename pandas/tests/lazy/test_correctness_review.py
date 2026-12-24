@@ -7,12 +7,12 @@ pandas and runs the query through the public lazy API.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import itertools
+from pathlib import Path
 import sys
 import threading
 import warnings
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -104,10 +104,10 @@ def _chain_is_order_free(q, check_ties: bool = False) -> list[bool]:
     the decision layer does not let a sort check for ties in place of the
     chain's order (the strict rule)."""
     from pandas.lazy.engine import decisions
-    from pandas.lazy.physical import join as pjoin
+    from pandas.lazy.physical.join import chain as join_chain
 
     seen = []
-    original = pjoin.PhysicalJoinChain.execute
+    original = join_chain.PhysicalJoinChain.execute
     annotate = decisions.annotate_decisions
 
     def spy(self, context):
@@ -118,7 +118,7 @@ def _chain_is_order_free(q, check_ties: bool = False) -> list[bool]:
         return annotate(graph, order_relaxed, False)
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(pjoin.PhysicalJoinChain, "execute", spy)
+        mp.setattr(join_chain.PhysicalJoinChain, "execute", spy)
         if not check_ties:
             mp.setattr(decisions, "annotate_decisions", strict)
         _collect(q, use_physical_planner=True)

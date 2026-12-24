@@ -7,7 +7,10 @@ shape is not the kernel's: the operators then run as planned.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 
@@ -25,8 +28,11 @@ from pandas.lazy.physical.fused import FusedAggSpec
 if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
     from pandas.lazy.ir import IRNode
-    from pandas.lazy.physical.fused import FusedOperation, PhysicalFusedPipeline
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.fused import (
+        FusedOperation,
+        PhysicalFusedPipeline,
+    )
+    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
 
 
 # Kernel aggregate kinds: (out_name, kind, col_a, col_b, col_c).

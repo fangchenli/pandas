@@ -53,20 +53,22 @@ from pandas.lazy.physical.base import (
 from pandas.lazy.physical.by_parts import KeyParts
 from pandas.lazy.physical.children import with_inputs
 from pandas.lazy.physical.fused import projected_schema
-from pandas.lazy.physical.groupby_stream import (
+from pandas.lazy.physical.gather import take_all_columns
+from pandas.lazy.physical.groupby.partials import (
     _Plan,
     _plan,
-    _storable,
     _with_floats,
     merged,
     part_group_by,
     shaped,
     takes_batches,
 )
-from pandas.lazy.physical.join import take_all_columns
-from pandas.lazy.physical.join_memory import base_scan
+from pandas.lazy.physical.join.memory import base_scan
 from pandas.lazy.physical.late import n_rows
-from pandas.lazy.physical.partitions import key_hashes
+from pandas.lazy.physical.partitions import (
+    _storable,
+    key_hashes,
+)
 from pandas.lazy.physical.project_filter import PhysicalProject
 from pandas.lazy.physical.sort_limit import (
     PhysicalDistinct,
@@ -88,7 +90,7 @@ if TYPE_CHECKING:
         ExecutionContext,
         PhysicalPlan,
     )
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
 
 # What a part takes while it is worked on, as a multiple of its rows
 _WORK_FACTOR = 4
@@ -103,7 +105,7 @@ _CUT_RATIO = 2
 def over_sorts(plan: PhysicalPlan, context: ExecutionContext) -> PhysicalPlan:
     """``plan`` with each group-by and distinct that is right above a sort of a Parquet
     scan too big to read whole above the scan, the sort's keys as columns."""
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
 
     if (
         context.memory_budget is None
@@ -146,7 +148,7 @@ def _over_sort(
     context: ExecutionContext,
 ) -> PhysicalPlan | None:
     """``node`` over the input of the sort below it, or None."""
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
 
     budget = context.memory_budget
     assert budget is not None

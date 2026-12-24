@@ -7,15 +7,18 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from pandas._libs import lazy_groupby as lg
+
 import pandas as pd
 import pandas._testing as tm
-from pandas._libs import lazy_groupby as lg
 from pandas.lazy import col
-from pandas.lazy.physical import groupby as G
-from pandas.lazy.physical import groupby_coded as G_coded
-from pandas.lazy.physical import groupby_gates as G_gates
-from pandas.lazy.physical import groupby_keys as G_keys
-from pandas.lazy.physical import groupby_reduce as G_reduce
+from pandas.lazy.physical.groupby import (
+    aggregate as G,
+    coded as G_coded,
+    gates as G_gates,
+    keys as G_keys,
+    reduce as G_reduce,
+)
 
 INT_DTYPES = ["int64", "int32", "int16", "int8", "uint32", "uint16", "uint8"]
 

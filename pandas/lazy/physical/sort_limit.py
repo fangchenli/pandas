@@ -64,17 +64,27 @@ from pandas.lazy.physical.base import (
     empty_schema_arrays,
     get_ordered_columns,
 )
-from pandas.lazy.physical.join import take_all_columns
-from pandas.lazy.physical.late import LateColumn, LateColumns, with_late
-from pandas.lazy.threads import on_engine_thread, thread_count
+from pandas.lazy.physical.gather import take_all_columns
+from pandas.lazy.physical.late import (
+    LateColumn,
+    LateColumns,
+    with_late,
+)
+from pandas.lazy.threads import (
+    on_engine_thread,
+    thread_count,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from pandas.lazy.backends.types import ArrayLike, PyArrowArray
+    from pandas.lazy.backends.types import (
+        ArrayLike,
+        PyArrowArray,
+    )
     from pandas.lazy.expr import Expr
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
-    from pandas.lazy.physical.join import PhysicalHashJoin
+    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
+    from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
     from pandas.lazy.types import Schema
 
 
@@ -1440,7 +1450,7 @@ class PhysicalDistinct(PhysicalPlan):
     )
     # The rows count as in the order of these columns (name, descending): the
     # sort that sat right below, of a table too large to hold (set by the
-    # pipeline engine: physical/groupby_over_sort.py). The input has them
+    # pipeline engine: physical/groupby/over_sort.py). The input has them
     # besides the columns of ``schema``.
     sorted_by: tuple[tuple[str, bool], ...] = ()
 

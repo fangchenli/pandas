@@ -30,7 +30,8 @@ from pandas._libs.lazy_rows import (
     move_groups,
     rows_by_region,
 )
-from pandas.lazy.physical.groupby_dense import (
+
+from pandas.lazy.physical.groupby.dense import (
     is_float,
     is_whole,
 )

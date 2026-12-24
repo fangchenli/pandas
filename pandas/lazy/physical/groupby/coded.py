@@ -21,21 +21,22 @@ import pyarrow.compute as pc
 from pandas._libs.lazy_rows import number_keys
 
 from pandas.lazy.backends.arrow.core import grouped_text_extremes
-from pandas.lazy.backends.numpy.grouped_window import (
-    _with_missing,
-    register_partition_aggregate,
-)
 from pandas.lazy.backends.convert import (
     in_one_piece,
     mask_nan_to_null,
     selection_to_numpy,
 )
+from pandas.lazy.backends.numpy.grouped_window import (
+    _with_missing,
+    register_partition_aggregate,
+)
 from pandas.lazy.naming import (
     fresh_name,
 )
-from pandas.lazy.physical import groupby_gates as gates
 from pandas.lazy.physical import late as late_columns
-from pandas.lazy.physical.groupby_keys import (
+from pandas.lazy.physical.gather import take_all_columns
+from pandas.lazy.physical.groupby import gates
+from pandas.lazy.physical.groupby.keys import (
     _combine_key_codes,
     _dense_value_codes,
     _first_appearance_key_codes,
@@ -43,8 +44,8 @@ from pandas.lazy.physical.groupby_keys import (
     _first_rows_of_ordered_codes,
     _hashed_key_tuple_codes,
     _is_sorted,
-    _remember_groups,
     _mostly_selected,
+    _remember_groups,
     _selected_text_key_codes,
     dictionary_codes,
     groupby_pool,
@@ -52,7 +53,7 @@ from pandas.lazy.physical.groupby_keys import (
     known_first_rows,
     late_text_key_codes,
 )
-from pandas.lazy.physical.groupby_reduce import (
+from pandas.lazy.physical.groupby.reduce import (
     _CODED_AGGS,
     _CODED_DISTINCT_AGGS,
     _CODED_MINMAX_AGGS,
@@ -75,10 +76,7 @@ from pandas.lazy.physical.groupby_reduce import (
     grouped_codes,
     grouped_quantiles,
 )
-from pandas.lazy.physical.join import take_all_columns
-from pandas.lazy.physical.groupby_sorted import (
-    _sorted_key_aggs,
-)
+from pandas.lazy.physical.groupby.sorted_keys import _sorted_key_aggs
 from pandas.lazy.physical.late import (
     LateColumn,
     with_late,

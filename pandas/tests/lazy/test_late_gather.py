@@ -7,7 +7,7 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import col
 from pandas.lazy.physical import late
-from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import (
     LateColumn,
     LateColumns,
@@ -343,7 +343,7 @@ class TestFilteredTextKeyHashedInPlace:
 
     @pytest.fixture
     def parallel(self, monkeypatch):
-        from pandas.lazy.physical import groupby_gates
+        from pandas.lazy.physical.groupby import gates as groupby_gates
 
         monkeypatch.setattr(groupby_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 16)
         monkeypatch.setattr(groupby_gates, "PARALLEL_GROUPBY_MIN_ROWS", 16)
@@ -354,7 +354,7 @@ class TestFilteredTextKeyHashedInPlace:
     def test_grouped_without_gathering_the_key(
         self, rng, counted, parallel, monkeypatch, storage
     ):
-        from pandas.lazy.physical import groupby_coded
+        from pandas.lazy.physical.groupby import coded as groupby_coded
 
         hashed = []
         real = groupby_coded.late_text_key_codes

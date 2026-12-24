@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+import math
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -12,12 +13,12 @@ from typing import (
     cast,
 )
 
-import math
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas._libs.algos import groupsort_indexer
+
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.arrow.codes import (
     coded_test_column,
@@ -32,7 +33,10 @@ from pandas.lazy.backends.convert import (
     selection_mask,
     selection_to_numpy,
 )
-from pandas.lazy.backends.numpy.join import inner_join_indexers_i8, key_member_mask
+from pandas.lazy.backends.numpy.join import (
+    inner_join_indexers_i8,
+    key_member_mask,
+)
 from pandas.lazy.backends.types import (
     ArrayDict,
     is_index_col,
@@ -41,16 +45,21 @@ from pandas.lazy.expr import (
     Expr,
     extract_output_name,
 )
-from pandas.lazy.expr_props import is_row_wise, split_conjuncts
+from pandas.lazy.expr_props import (
+    is_row_wise,
+    split_conjuncts,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
     FieldRef,
-)
-from pandas.lazy.ir import (
     Literal as IRLiteral,
 )
-from pandas.lazy.optimize.utils import collect_columns, get_referenced_columns
+from pandas.lazy.optimize.utils import (
+    collect_columns,
+    get_referenced_columns,
+)
+from pandas.lazy.physical import string_keys
 from pandas.lazy.physical.base import (
     SELECTION_COL,
     ExecutionContext,
@@ -58,20 +67,19 @@ from pandas.lazy.physical.base import (
     PrecomputedInput,
     take_finished,
 )
-from pandas.lazy.physical.groupby_keys import (
+from pandas.lazy.physical.gather import (
+    parallel_index,
+    parallel_take_many,
+    take_all_columns,
+)
+from pandas.lazy.physical.groupby.keys import (
     groupby_pool,
     present_bytes,
     single_byte_string_codes,
 )
-from pandas.lazy.physical.join import (
-    _CODE_KEYS_MIN_ROWS,
+from pandas.lazy.physical.join.composite import (
     SelectedArrays,
-    decode_group_keys,
-    gathered_string_codes,
-    parallel_index,
-    parallel_take_many,
     selected_rows,
-    take_all_columns,
 )
 from pandas.lazy.physical.late import BlankedText
 from pandas.lazy.physical.range_mask import (
@@ -83,6 +91,10 @@ from pandas.lazy.physical.range_mask import (
     range_mask,
     range_rows,
 )
+from pandas.lazy.physical.string_keys import (
+    decode_group_keys,
+    gathered_string_codes,
+)
 from pandas.lazy.threads import (
     elementwise_pool,
     on_elementwise_thread,
@@ -91,13 +103,16 @@ from pandas.lazy.threads import (
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas.lazy.backends.types import ArrayLike
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import ProjectionLevels
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
-    from pandas.lazy.physical.join import PhysicalHashJoin
+    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
+    from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
     from pandas.lazy.types import LazyDtype
 
 
@@ -1886,7 +1901,7 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             idx = (left_idx, right_idx)[side]
             coded = None
             if c in codable and (
-                len(idx) >= max(_CODE_KEYS_MIN_ROWS, len(arr) // 2)
+                len(idx) >= max(string_keys.CODE_KEYS_MIN_ROWS, len(arr) // 2)
                 or column_codes(arr, peek=True) is not None
             ):
                 coded = gathered_string_codes(arr, idx)

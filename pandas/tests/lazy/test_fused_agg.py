@@ -531,7 +531,8 @@ class TestGroupedKernel:
 
 def test_byte_histogram_and_present_bytes():
     from pandas._libs.lazy_fused_agg import byte_histogram
-    from pandas.lazy.physical.groupby_keys import present_bytes
+
+    from pandas.lazy.physical.groupby.keys import present_bytes
 
     rng = np.random.default_rng(8)
     for n in (0, 1, 3, 4, 5, 10_007):
@@ -550,9 +551,10 @@ def test_byte_histogram_and_present_bytes():
 @pytest.mark.parametrize("selected", [False, True])
 @pytest.mark.parametrize("threads", [2, 4])
 def test_dense_count_order_chunks_is_the_single_pass(n, span, selected, threads):
-    import pandas as pd
     from pandas._libs.lazy_groupby import dense_count_order
-    from pandas.lazy.physical import groupby_reduce as gb_reduce
+
+    import pandas as pd
+    from pandas.lazy.physical.groupby import reduce as gb_reduce
 
     rng = np.random.default_rng(n + span)
     keys = rng.integers(7, 7 + span, n)
@@ -599,7 +601,7 @@ def test_string_hash_groupby_declines_an_empty_table():
     # the sampled cardinality gate divided by the sample's length
     import pyarrow as pa
 
-    from pandas.lazy.physical import groupby_keys as gb_keys
+    from pandas.lazy.physical.groupby import keys as gb_keys
 
     table = pa.table(
         {"k": pa.array([], type=pa.string()), "v": pa.array([], pa.int64())}

@@ -1,6 +1,6 @@
 """
 Group-bys over a file's batches with more groups than the budget holds
-(pandas/lazy/physical/groupby_stream.py): split by a hash of the keys, or
+(pandas/lazy/physical/groupby/stream.py): split by a hash of the keys, or
 cut into runs where the file is in the order of the first key.
 """
 
@@ -27,14 +27,15 @@ from pandas.lazy.backends.budget import (
     parse_size,
 )
 from pandas.lazy.backends.raw_file import RawFile
-from pandas.lazy.physical import (
-    groupby_dense,
-    groupby_stream,
-)
+from pandas.lazy.physical import batching
 from pandas.lazy.physical.by_parts import InputOrder
-from pandas.lazy.physical.groupby_coded import part_aggregates
-from pandas.lazy.physical.groupby_dense import DenseGroups
-from pandas.lazy.physical.groupby_run import SortedRun
+from pandas.lazy.physical.groupby import (
+    dense as groupby_dense,
+    stream as groupby_stream,
+)
+from pandas.lazy.physical.groupby.coded import part_aggregates
+from pandas.lazy.physical.groupby.dense import DenseGroups
+from pandas.lazy.physical.groupby.sorted_run import SortedRun
 
 
 class TestNumberKeys:
@@ -237,7 +238,7 @@ QUERIES = {
 def test_same_groups_in_the_same_order(
     frame, path, query, budget, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 1_000)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 1_000)
     monkeypatch.setattr(groupby_stream, "_RUN_ROWS", 500)
     expected = QUERIES[query](frame.lazy()).collect(memory_budget="6GB")
     out = tmp_path / "out.parquet"
@@ -276,7 +277,7 @@ def test_no_split_in_key_order(frame, path, tmp_path, monkeypatch):
             sizes.append(len(piece["k"])) or shape(self, piece, ctx)
         ),
     )
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 1_000)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 1_000)
     monkeypatch.setattr(groupby_stream, "_RUN_ROWS", 500)
     QUERIES["sums"](scan(path)).sink_parquet(
         tmp_path / "out.parquet", memory_budget="60KB"
@@ -424,7 +425,7 @@ class TestDenseGroups:
             "_end_dense",
             lambda self: (self.dense and added.append("end")) or end(self),
         )
-        monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 1_000)
+        monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 1_000)
         monkeypatch.setattr(groupby_dense, "_PIECE", 1_000)
         monkeypatch.setattr(groupby_dense, "_SHARED_ROWS", 500)
         return added
@@ -490,7 +491,7 @@ def test_split_before_there_is_a_place_for_each_key(tmp_path):
     frame.to_parquet(path, index=False, row_group_size=2_000)
     query = scan(path).group_by("k").agg(col("v").count().alias("n"))
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(groupby_stream, "_MIN_STREAM_ROWS", 1_000)
+        mp.setattr(batching, "MIN_STREAM_ROWS", 1_000)
         mp.setattr(groupby_dense, "_PLACES_PER_ROW", 1)
         result = query.collect(memory_budget=400_000)
     expected = frame.groupby("k", sort=False, as_index=False).agg(n=("v", "count"))

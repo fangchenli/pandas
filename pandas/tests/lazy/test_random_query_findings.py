@@ -389,7 +389,7 @@ def test_whole_column_aggregates_side_by_side():
 def test_n_unique_of_a_large_text_column(monkeypatch, dtype, kind):
     # from _TEXT_DISTINCT_MIN_ROWS rows a text n_unique counts the group-by's
     # key codes (Arrow's count_distinct was slow on nearly unique text)
-    import pandas.lazy.physical.groupby as G
+    from pandas.lazy.physical.groupby import aggregate as G
 
     monkeypatch.setattr(G, "_TEXT_DISTINCT_MIN_ROWS", 10)
     n = 500
@@ -658,7 +658,7 @@ def test_grouped_temporal_extremes_run_in_the_engine(keys):
 def test_sliced_text_key_codes(monkeypatch, threads):
     # a text key of few values coded by row slices: the slices' dictionaries
     # merged give first-appearance codes over all rows, nulls -1
-    from pandas.lazy.physical import groupby_keys as gb_keys
+    from pandas.lazy.physical.groupby import keys as gb_keys
 
     monkeypatch.setattr(gb_keys, "_SLICED_ENCODE_MIN_ROWS", 1)
     rng = np.random.default_rng(6)
@@ -707,9 +707,11 @@ def test_blanked_text_key_grouped_in_place(monkeypatch, threads, top):
     # .otherwise("") beside a renamed text column. The blank must group
     # with a real empty string, a missing condition is false, and the key
     # is only built for the groups returned
-    from pandas.lazy.physical import groupby as gb
-    from pandas.lazy.physical import groupby_gates as gb_gates
-    from pandas.lazy.physical import groupby_keys as gb_keys
+    from pandas.lazy.physical.groupby import (
+        aggregate as gb,
+        gates as gb_gates,
+        keys as gb_keys,
+    )
 
     monkeypatch.setattr(gb_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 1)
     monkeypatch.setattr(gb_keys, "_HASHED_STRING_KEY_MIN_BYTES", 0)
@@ -758,8 +760,10 @@ def test_blanked_text_key_grouped_in_place(monkeypatch, threads, top):
 def test_blanked_text_key_built_when_not_grouped_in_place(monkeypatch):
     # an aggregate the coded group-by does not take: the blanked key is
     # built for every row and grouped as before
-    from pandas.lazy.physical import groupby_gates as gb_gates
-    from pandas.lazy.physical import groupby_keys as gb_keys
+    from pandas.lazy.physical.groupby import (
+        gates as gb_gates,
+        keys as gb_keys,
+    )
 
     monkeypatch.setattr(gb_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 1)
     monkeypatch.setattr(gb_keys, "_HASHED_STRING_KEY_MIN_BYTES", 0)
@@ -850,7 +854,7 @@ def test_floor_on_ticks_and_stepped_time_keys(monkeypatch, threads, unit):
     # dt.floor to a fixed step on the ticks (NaT kept), and a key of times
     # on a common step coded as (ticks - least) // step
     from pandas.lazy.backends.numpy import datetime as ndatetime
-    from pandas.lazy.physical import groupby_keys as gb_keys
+    from pandas.lazy.physical.groupby import keys as gb_keys
 
     monkeypatch.setattr(ndatetime, "_PARALLEL_FLOOR_MIN_ROWS", 1)
     rng = np.random.default_rng(9)
@@ -1045,7 +1049,7 @@ def test_text_literal_column_is_arrow_from_the_start(make):
 def test_text_values_judged_from_rows_spread_over_the_column(monkeypatch):
     # the first rows alone (all blank here) made a column of many values
     # look like one of few
-    from pandas.lazy.physical import groupby_keys as gb_keys
+    from pandas.lazy.physical.groupby import keys as gb_keys
 
     monkeypatch.setattr(gb_keys, "_SLICED_ENCODE_MIN_ROWS", 0)
     n = 40_000
@@ -1068,7 +1072,7 @@ def test_text_values_judged_from_rows_spread_over_the_column(monkeypatch):
 def test_grouped_spread_on_group_codes(function, column, filtered):
     # grouped std / var went to eager pandas (4x a grouped mean); they run
     # on the group codes with pandas' own kernel now, eager's values exactly
-    from pandas.lazy.physical import groupby_coded
+    from pandas.lazy.physical.groupby import coded as groupby_coded
 
     rng = np.random.default_rng(3)
     n = 20_000

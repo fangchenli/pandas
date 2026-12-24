@@ -9,11 +9,9 @@ from pandas.lazy.physical.fused import (
     PhysicalFusedFilterAgg,
     PhysicalFusedJoinAgg,
 )
-from pandas.lazy.physical.join import (
-    PhysicalHashJoin,
-    PhysicalJoinChain,
-    PhysicalSortMergeJoin,
-)
+from pandas.lazy.physical.join.chain import PhysicalJoinChain
+from pandas.lazy.physical.join.grace import PhysicalSortMergeJoin
+from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 from pandas.lazy.physical.reshape import PhysicalConcat
 
 if TYPE_CHECKING:

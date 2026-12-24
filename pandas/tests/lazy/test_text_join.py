@@ -15,11 +15,11 @@ from pandas.lazy import (
 )
 from pandas.lazy.backends.budget import MemoryBudgetWarning
 from pandas.lazy.engine.morsel import jointree
-from pandas.lazy.physical import (
-    join_side,
-    join_stream,
+from pandas.lazy.physical.join import (
+    side as join_side,
+    stream as join_stream,
 )
-from pandas.lazy.physical.join_split import split_runs
+from pandas.lazy.physical.join.split import split_runs
 
 pa = pytest.importorskip("pyarrow")
 

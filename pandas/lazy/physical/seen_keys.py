@@ -28,8 +28,9 @@ from pandas._libs.lazy_rows import (
     pack_column,
     unseen_rows,
 )
+
 from pandas.lazy.backends.arrow.chunks import one_chunk
-from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.threads import (
     shared_pool,

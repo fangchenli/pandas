@@ -1,7 +1,7 @@
 """
 A streamed join chain whose other tables do not fit, joined part by part.
 
-The tables that would not fit (``join_memory.split_tables``) are not kept
+The tables that would not fit (``join.memory.split_tables``) are not kept
 whole. Each is read batch by batch and its rows written to ``PARTS``
 temporary files by its join key. How large the tables are is then known, and
 with it into how many groups of parts each has to be cut to fit. The table
@@ -18,9 +18,9 @@ once and kept through all runs (``jointree.KeptTables.renew``).
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import functools
 import itertools
-from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     cast,
@@ -34,12 +34,12 @@ from pandas.lazy.physical.base import (
     StreamedBatches,
     concat_batches,
 )
-from pandas.lazy.physical.groupby_stream import (
+from pandas.lazy.physical.batching import (
     gathered,
     read_ahead,
 )
-from pandas.lazy.physical.join import take_all_columns
-from pandas.lazy.physical.join_memory import (
+from pandas.lazy.physical.gather import take_all_columns
+from pandas.lazy.physical.join.memory import (
     KEPT_SHARE,
     SplitTable,
     batch_rows,
@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.physical.base import ExecutionContext
-    from pandas.lazy.physical.join import PhysicalJoinChain
+    from pandas.lazy.physical.join.chain import PhysicalJoinChain
 
 # What the kept tables of a chain that is split take of the budget: less
 # than makes it split, as its files are read back in batches meanwhile

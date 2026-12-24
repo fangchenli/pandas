@@ -7,18 +7,21 @@ from dataclasses import (
     dataclass,
     field,
 )
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 import pyarrow as pa
 
-from pandas.lazy.physical import groupby_gates as gates
-from pandas.lazy.physical.groupby_keys import (
+from pandas.lazy.physical.groupby import gates
+from pandas.lazy.physical.groupby.keys import (
     _is_sorted,
     groupby_pool,
     min_max,
 )
-from pandas.lazy.physical.groupby_reduce import (
+from pandas.lazy.physical.groupby.reduce import (
     _CODED_DISTINCT_AGGS,
     _arrow_number_as_numpy,
     _sum_in_eager_dtype,
@@ -33,9 +36,7 @@ if TYPE_CHECKING:
         ArrayDict,
         ArrayLike,
     )
-    from pandas.lazy.physical.join import (
-        SelectedArrays,
-    )
+    from pandas.lazy.physical.join.composite import SelectedArrays
 
 
 # the key of the run lengths among the per-run results ("size" is no

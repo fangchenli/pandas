@@ -295,8 +295,8 @@ class TestErrors:
         )
         code = f"""
         from pandas.lazy import parquet_sink, scan
-        from pandas.lazy.physical import groupby_stream
-        groupby_stream._MIN_STREAM_ROWS = 1000
+        from pandas.lazy.physical import batching
+        batching.MIN_STREAM_ROWS = 1000
 
         def fail(*args):
             raise RuntimeError("encoding")

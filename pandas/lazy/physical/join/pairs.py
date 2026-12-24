@@ -1,0 +1,218 @@
+"""
+Row pairs of a join: the keys they are found by, made comparable, and the rows
+without a match.
+"""
+
+from __future__ import annotations
+
+from typing import (
+    TYPE_CHECKING,
+    cast,
+)
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from pandas.lazy.backends.join_keys import (
+    as_i8,
+    int_values,
+    is_i64_key,
+    key_packing,
+    packed_keys,
+    paired_keys,
+)
+from pandas.lazy.backends.numpy.core import _argsort
+from pandas.lazy.backends.numpy.join import key_member_mask
+from pandas.lazy.physical.gather import (
+    _chunks,
+    _take_one,
+    parallel_index,
+)
+
+if TYPE_CHECKING:
+    from pandas.api.extensions import ExtensionArray
+    from pandas.lazy.backends.join_keys import Packing
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+        PyArrowArray,
+    )
+
+
+def _without_missing_keys(
+    left: list[PyArrowArray], right: list[PyArrowArray]
+) -> tuple[pa.Table, pa.Table]:
+    """The key columns of two tables such that missing keys match each other,
+    which Arrow's joins never let them do: with a key of both sides that has
+    any goes a column that tells which, and they get some one value."""
+    columns: tuple[ArrayDict, ArrayDict] = ({}, {})
+    for i, keys in enumerate(zip(left, right, strict=True)):
+        filled = keys
+        if all(key.null_count for key in keys):
+            present = [key for key in keys if key.null_count < len(key)]
+            value = pc.drop_null(present[0])[0] if present else None
+            for out, key in zip(columns, keys, strict=True):
+                out[f"missing{i}"] = pc.is_null(key)
+            if value is None:
+                continue
+            filled = tuple(pc.fill_null(key, value) for key in keys)
+        for out, key in zip(columns, filled, strict=True):
+            out[f"key{i}"] = key
+    return pa.table(columns[0]), pa.table(columns[1])
+
+
+def _dense_membership_keep(
+    left: ArrayLike, right: ArrayLike, semi: bool
+) -> np.ndarray | None:
+    """Positions of ``left`` whose value is (semi) / is not (anti) in
+    ``right``, through a byte table over ``right``'s value range; None
+    unless both are NumPy integer arrays and that range is small next to
+    the inputs."""
+    if not (
+        isinstance(left, np.ndarray)
+        and isinstance(right, np.ndarray)
+        and left.dtype.kind in "iu"
+        and right.dtype.kind in "iu"
+    ):
+        return None
+    n = len(left)
+    if len(right) == 0:
+        return np.empty(0, dtype=np.intp) if semi else np.arange(n, dtype=np.intp)
+    if n == 0:
+        return np.empty(0, dtype=np.intp)
+    # A byte table over the build side's value range, probed by row slices
+    # on the join pool, then the kept positions by row slices as well (q4:
+    # 6M lineitem keys against 57K orders, 17 ms when min/max, the bitmap
+    # gather and flatnonzero each ran on one core).
+    from pandas.lazy.physical.fused import nonzero_rows
+
+    max_span = max(4 * (n + len(right)), 1 << 16)
+    member = key_member_mask(left, right, max_span)
+    if member is None:
+        # a stray build value far from the rest: only the build values
+        # inside the probe's own range can match
+        lmin, lmax = left.min(), left.max()
+        inside = right[(right >= lmin) & (right <= lmax)]
+        if len(inside) == 0:
+            member = np.zeros(n, dtype=bool)
+        else:
+            member = key_member_mask(left, inside, max_span)
+            if member is None:
+                return None
+    if not semi:
+        np.logical_not(member, out=member)
+    return nonzero_rows(member)
+
+
+# =============================================================================
+# Join Nodes
+# =============================================================================
+
+
+def same_type(a: ArrayLike, b: ArrayLike) -> bool:
+    """Whether two columns have one dtype, in the same storage."""
+    return getattr(a, "dtype", None) == getattr(b, "dtype", None) and (
+        getattr(a, "type", None) == getattr(b, "type", None)
+    )
+
+
+def _one_key(
+    left: list[ArrayLike], right: list[ArrayLike]
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """The key columns of two tables with rows as one int64 column each.
+
+    One pair of NumPy keys passes through. Two are packed over the range of
+    both sides, so a side's distinct keys stay distinct. What does not fit,
+    and the other kinds, are numbered by one side's keys, -1 for any that it
+    does not have."""
+    if len(left) == 1 and is_i64_key(left[0]) and is_i64_key(right[0]):
+        return as_i8(left[0]), as_i8(right[0])
+    if len(left) == 2 and all(map(is_i64_key, [*left, *right])):
+        cols = cast("list[np.ndarray]", left), cast("list[np.ndarray]", right)
+        packing = _shared_packing(*cols)
+        if packing is not None:
+            return packed_keys(cols[0], packing), packed_keys(cols[1], packing)
+    return paired_keys(left, right)
+
+
+def _shared_packing(left: list[np.ndarray], right: list[np.ndarray]) -> Packing | None:
+    """``key_packing`` of two key columns over the rows of both tables."""
+    first, second = (
+        np.array(
+            [
+                min(int(a.min()), int(b.min())),
+                max(int(a.max()), int(b.max())),
+            ]
+        )
+        for a, b in zip(left, right, strict=True)
+    )
+    return key_packing(first, second)
+
+
+def with_unmatched(
+    left_rows: np.ndarray,
+    right_rows: np.ndarray,
+    n_left: int,
+    matches: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The row pairs of a left join from those of the inner join, left rows
+    in order: each of the ``n_left`` left rows without a match at its place,
+    with right row -1. ``matches`` counts each left row's; None when none
+    has more than one."""
+    if matches is None:
+        if len(left_rows) == n_left:
+            return left_rows, right_rows
+        out = np.full(n_left, -1, dtype=np.int64)
+        out[left_rows] = right_rows
+        return np.arange(n_left, dtype=np.int64), out
+    has = matches > 0
+    if bool(has.all()):
+        return left_rows, right_rows
+    per_row = np.maximum(matches, 1)
+    out = np.full(int(per_row.sum()), -1, dtype=np.int64)
+    out[np.repeat(has, per_row)] = right_rows
+    return np.repeat(np.arange(n_left, dtype=np.int64), per_row), out
+
+
+def _order_by(keys: list[np.ndarray]) -> np.ndarray:
+    """The stable order of rows by ``keys``, the first the most telling."""
+    order = None
+    while keys:
+        key = keys.pop()
+        packing = key_packing(keys[-1], key) if keys else None
+        if packing is not None:
+            keys[-1] = packed_keys([keys[-1], key], packing)
+            continue
+        if order is None:
+            order = _argsort(key)
+        else:
+            order = parallel_index(order, _argsort(parallel_index(key, order)))
+    assert order is not None
+    return order
+
+
+def _from_either(
+    left: ArrayLike, left_rows: np.ndarray, right: ArrayLike, right_rows: np.ndarray
+) -> ArrayLike:
+    """A key column of an outer join: ``left`` at ``left_rows``, ``right`` at
+    ``right_rows`` where that is -1."""
+    there = left_rows >= 0
+    if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
+        out = np.empty(len(left_rows), dtype=left.dtype)
+        out[there] = parallel_index(left, left_rows[there])
+        out[~there] = parallel_index(right, right_rows[~there])
+        return out
+    assert not isinstance(left, np.ndarray) and not isinstance(right, np.ndarray)
+    both = pa.chunked_array([*_chunks(left), *_chunks(right)], type=left.type)
+    rows = np.where(there, left_rows, right_rows + len(left))
+    return _take_one(both, rows)
+
+
+def _masked_integers(arr: pa.Array | pa.ChunkedArray) -> ExtensionArray:
+    """An Arrow integer column as a pandas nullable one (``pandas.array`` goes
+    through floats when some are missing)."""
+    from pandas.arrays import IntegerArray
+
+    values = int_values(arr, 1).astype(arr.type.to_pandas_dtype(), copy=False)
+    return IntegerArray(values, np.asarray(arr.is_null()))

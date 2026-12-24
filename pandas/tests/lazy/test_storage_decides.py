@@ -17,18 +17,17 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from pandas.core.dtypes.common import pandas_dtype
+
 import pandas as pd
 import pandas._testing as tm
-from pandas.core.dtypes.common import pandas_dtype
 from pandas.lazy import (
     coalesce,
     col,
+    frame as lazy_frame,
     lit,
     scan,
     when,
-)
-from pandas.lazy import (
-    frame as lazy_frame,
 )
 from pandas.lazy.backends.convert import (
     LazyFallbackWarning,
@@ -306,7 +305,7 @@ class TestCodedGroupBy:
         "keys", [["s"], ["a"], ["s", "a"], ["fk"], ["s", "fk", "a"], ["hk", "s"]]
     )
     def test_matches_eager(self, frame, keys, monkeypatch):
-        from pandas.lazy.physical import groupby as gb
+        from pandas.lazy.physical.groupby import aggregate as gb
 
         served = []
         original = gb._coded_grouped_arrays

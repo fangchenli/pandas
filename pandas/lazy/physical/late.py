@@ -23,18 +23,26 @@ a join's own gather, a projection passing a column through) reads with
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 
 from pandas.compat._optional import import_optional_dependency
+
 from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.types import is_index_col
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
 
-    from pandas.lazy.backends.types import ArrayDict, ArrayLike, PyArrowArray
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+        PyArrowArray,
+    )
 
 
 pa = import_optional_dependency("pyarrow")
@@ -66,7 +74,7 @@ class LateColumn:
         return LateColumn(self.source, self.rows.take(idx))
 
     def gather(self) -> PyArrowArray:
-        from pandas.lazy.physical.join import take_all_columns
+        from pandas.lazy.physical.gather import take_all_columns
 
         stats["gathered"] += 1
         stats["rows"] += len(self.rows)
@@ -118,7 +126,7 @@ class BlankedText(LateColumn):
     def gather(self) -> PyArrowArray:
         import pyarrow.compute as pc
 
-        from pandas.lazy.physical.join import take_all_columns
+        from pandas.lazy.physical.gather import take_all_columns
 
         stats["gathered"] += 1
         stats["rows"] += len(self.keep)

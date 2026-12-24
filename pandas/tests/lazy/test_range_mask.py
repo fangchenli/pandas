@@ -369,7 +369,7 @@ class TestRangeRows:
 
 class TestTakeAllColumns:
     def test_lone_string_column_is_gathered_in_pieces(self, monkeypatch):
-        import pandas.lazy.physical.join as join_mod
+        from pandas.lazy.physical import gather
 
         rng = np.random.default_rng(2)
         n = 5_000
@@ -383,9 +383,9 @@ class TestTakeAllColumns:
             "x": np.arange(n),
         }
         idx = rng.integers(0, n, 3_000)
-        want = join_mod.take_all_columns(arrays, idx)
-        monkeypatch.setattr(join_mod, "_SPLIT_STRING_TAKE_MIN_ROWS", 64)
-        got = join_mod.take_all_columns(arrays, idx)
+        want = gather.take_all_columns(arrays, idx)
+        monkeypatch.setattr(gather, "_SPLIT_STRING_TAKE_MIN_ROWS", 64)
+        got = gather.take_all_columns(arrays, idx)
         assert list(got) == list(want)
         assert isinstance(got["s"], pa.ChunkedArray)
         assert got["s"].num_chunks == 1
@@ -395,7 +395,7 @@ class TestTakeAllColumns:
         tm.assert_numpy_array_equal(got["x"], want["x"])
 
     def test_every_row_in_order_is_not_gathered(self):
-        from pandas.lazy.physical.join import take_all_columns
+        from pandas.lazy.physical.gather import take_all_columns
 
         arrays = {"x": np.arange(100.0), "s": pa.array([str(i) for i in range(100)])}
         out = take_all_columns(arrays, np.arange(100))

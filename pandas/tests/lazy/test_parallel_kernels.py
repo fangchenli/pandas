@@ -5,17 +5,14 @@ computation it replaces."""
 import numpy as np
 import pytest
 
-import pandas as pd
-import pandas._testing as tm
 from pandas._libs import (
     lazy_fused_agg as lf,
-)
-from pandas._libs import (
     lazy_groupby as lg,
-)
-from pandas._libs import (
     lazy_morsel as lm,
 )
+
+import pandas as pd
+import pandas._testing as tm
 from pandas.lazy.backends.numpy import join as nj
 from pandas.lazy.engine.morsel import jointree
 from pandas.lazy.ir import (
@@ -23,16 +20,14 @@ from pandas.lazy.ir import (
     FieldRef,
 )
 from pandas.lazy.physical import (
-    groupby as gb,
-)
-from pandas.lazy.physical import groupby_gates as gb_gates
-from pandas.lazy.physical import groupby_keys as gb_keys
-from pandas.lazy.physical import groupby_reduce as gb_reduce
-from pandas.lazy.physical import (
-    join as pj,
-)
-from pandas.lazy.physical import (
     range_mask,
+    string_keys,
+)
+from pandas.lazy.physical.groupby import (
+    aggregate as gb,
+    gates as gb_gates,
+    keys as gb_keys,
+    reduce as gb_reduce,
 )
 
 pa = pytest.importorskip("pyarrow")
@@ -331,8 +326,8 @@ class TestGatheredStringCodes:
             values[rng.random(3000) < 0.1] = None
         arr = pa.array(values, type=pa.string())
         idx = rng.integers(0, 3000, 7000)
-        codes, dictionary = pj.string_codes(arr)
-        job, finish, got_dictionary = pj.gathered_string_codes(arr, idx)
+        codes, dictionary = string_keys.string_codes(arr)
+        job, finish, got_dictionary = string_keys.gathered_string_codes(arr, idx)
         got = finish(job[0][job[1]])
         assert got.dtype == np.int64
         decode = np.array([*dictionary.to_pylist(), None], dtype=object)
@@ -341,7 +336,7 @@ class TestGatheredStringCodes:
 
     def test_not_a_string_column(self):
         idx = np.arange(3)
-        assert pj.gathered_string_codes(pa.array([1, 2, 3]), idx) is None
+        assert string_keys.gathered_string_codes(pa.array([1, 2, 3]), idx) is None
 
 
 COMPARE = [np.less, np.less_equal, np.greater, np.greater_equal, np.equal, np.not_equal]

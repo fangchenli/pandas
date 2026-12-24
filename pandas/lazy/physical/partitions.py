@@ -27,6 +27,7 @@ from pandas._libs.lazy_rows import (
     float_hashes,
     halved,
 )
+
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.convert import concat_parts
@@ -36,7 +37,7 @@ from pandas.lazy.backends.raw_file import (
     as_bytes,
 )
 from pandas.lazy.physical.base import concat_batches
-from pandas.lazy.physical.join import take_all_columns
+from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.threads import (
     on_engine_thread,
@@ -136,6 +137,20 @@ def bounded_map[T](
         for _, future in running:
             if not future.cancel():
                 future.exception()
+
+
+def _storable(arr: ArrayLike, key: bool) -> bool:
+    """Whether a column can be held in spill files and keyed by hash."""
+    if isinstance(arr, np.ndarray):
+        return arr.dtype.kind in "iufbmM"
+    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
+        t = arr.type
+        if pa.types.is_dictionary(t) or pa.types.is_nested(t):
+            return False
+        if pa.types.is_string_view(t) or pa.types.is_binary_view(t):
+            return False  # (pyarrow takes no rows of these)
+        return not (key and pa.types.is_null(t))
+    return False
 
 
 # --------------------------------------------------------------------------

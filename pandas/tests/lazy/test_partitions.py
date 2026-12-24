@@ -29,9 +29,9 @@ from pandas.lazy.backends.budget import (
     parse_size,
 )
 from pandas.lazy.physical import (
+    batching,
     by_parts,
     distinct_stream,
-    groupby_stream,
 )
 from pandas.lazy.physical.partitions import (
     InTurn,
@@ -264,7 +264,7 @@ QUERIES = {
 @pytest.mark.parametrize("budget", ["150KB", "600KB", "3MB"])
 @pytest.mark.parametrize("query", QUERIES)
 def test_values_outgrow_int32(files, query, budget, tmp_path, monkeypatch):
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 2_000)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 2_000)
     monkeypatch.setattr(distinct_stream, "_SAMPLE_ROWS", 4_000)
     monkeypatch.setattr(by_parts, "_SMALL_PART", 1 << 14)
     left, right, left_path, right_path = files

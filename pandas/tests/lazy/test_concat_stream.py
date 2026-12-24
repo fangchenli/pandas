@@ -18,11 +18,11 @@ from pandas.lazy.backends.budget import (
     MemoryBudgetWarning,
 )
 from pandas.lazy.physical import (
+    batching,
     distinct_stream,
-    groupby_stream,
-    join_memory,
     reshape,
 )
+from pandas.lazy.physical.join import memory as join_memory
 
 pytest.importorskip("pyarrow")
 
@@ -67,7 +67,7 @@ def tables(tmp_path_factory):
 @pytest.fixture
 def streamed(monkeypatch):
     """The rows of each batch that a concat gave."""
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 500)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 500)
     monkeypatch.setattr(join_memory, "_MIN_BATCH_ROWS", 500)
     monkeypatch.setattr(distinct_stream, "_SAMPLE_ROWS", 100)
     seen = []
@@ -216,7 +216,7 @@ def test_read_whole_when_it_fits(tables, streamed):
 @pytest.mark.parametrize("budget", [30_000, 100_000, 400_000])
 def test_group_by_without_groups(tmp_path, monkeypatch, func, budget):
     """A row with a missing key is in no group, and here every row is one."""
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 500)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 500)
     n = np.arange(12_000.0)
     even = n % 2 == 0
     frame = pd.DataFrame(

@@ -244,7 +244,7 @@ def _arrow_frame(n=4000, n_groups=10):
 
 
 def _spy_streaming(monkeypatch):
-    from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
 
     calls = []
     real = PhysicalHashAggregate._execute_streaming_aggregation

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from abc import (
     ABC,
     abstractmethod,
@@ -11,6 +10,7 @@ from dataclasses import (
     dataclass,
     field,
 )
+import threading
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -28,17 +28,19 @@ from pandas.lazy.backends.spill import (
 )
 
 if TYPE_CHECKING:
-    from pandas.lazy.backends.types import ArrayLike
     from collections.abc import (
         Callable,
         Iterator,
     )
 
     from pandas.lazy.backends.budget import MemoryBudget
-    from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+    )
     from pandas.lazy.expr import Expr
-    from pandas.lazy.physical.join_memory import SplitTable
-    from pandas.lazy.physical.join_ranges import KeySample
+    from pandas.lazy.physical.join.memory import SplitTable
+    from pandas.lazy.physical.range_parts import KeySample
     from pandas.lazy.types import Schema
 
 
@@ -606,22 +608,22 @@ class Again:
 class StreamedBatches(PhysicalPlan):
     """Adapter: the batches of a file-scan pipeline, read as they are
     asked for (once). Stands in for the input of a group-by or a join
-    chain (physical/groupby_stream.py, physical/join_stream.py)."""
+    chain (physical/groupby/stream.py, physical/join/stream.py)."""
 
     supports_streaming: ClassVar[bool] = True
 
     batches: Iterator[ArrayDict]
     schema: Schema | None = None
     # how a join chain splits this table by key, when it is one of those
-    # that would not fit (physical/join_memory.py); None for the table that
+    # that would not fit (physical/join/memory.py); None for the table that
     # streams through the chain
     split: SplitTable | None = None
     # the range of its key when a semi or anti join only marks the keys of
-    # this table (physical/join_side.py)
+    # this table (physical/join/side.py)
     key_range: tuple[int, int] | None = None
     # its text columns that come as codes, for a sort (physical/text_codes.py)
     coded: dict[str, pa.DataType] | None = None
-    # values of its key, for an outer join in ranges (physical/join_ranges.py)
+    # values of its key, for an outer join in ranges (physical/join/ranges.py)
     sample_key: Callable[[], list[KeySample]] | None = None
     # set where reading them once more is cheap (distinct_two_passes.py)
     again: Again | None = None

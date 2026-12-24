@@ -375,7 +375,7 @@ class TestTopKCandidates:
     @pytest.mark.parametrize("threads", [1, 4])
     def test_strictly_increasing_chunks(self, threads, monkeypatch):
         import pandas as pd
-        from pandas.lazy.physical import groupby_reduce as gb_reduce
+        from pandas.lazy.physical.groupby import reduce as gb_reduce
 
         monkeypatch.setattr(gb_reduce, "_INCREASING_CHUNK_ROWS", 7)
         with pd.option_context("compute.lazy.threads", threads):

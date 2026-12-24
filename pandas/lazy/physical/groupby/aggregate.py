@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import numpy as np
 import pyarrow as pa
@@ -56,7 +59,6 @@ from pandas.lazy.naming import (
     fresh_name,
     fresh_names,
 )
-from pandas.lazy.physical import groupby_gates as gates
 from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.base import (
     SELECTION_COL,
@@ -67,7 +69,12 @@ from pandas.lazy.physical.base import (
     StreamedBatches,
     empty_schema_arrays,
 )
-from pandas.lazy.physical.groupby_coded import (
+from pandas.lazy.physical.gather import (
+    parallel_index,
+    take_all_columns,
+)
+from pandas.lazy.physical.groupby import gates
+from pandas.lazy.physical.groupby.coded import (
     TopGroups,
     _coded_beats_acero,
     _coded_grouped_arrays,
@@ -75,7 +82,7 @@ from pandas.lazy.physical.groupby_coded import (
     _keys_beside_values,
     _quantiles_together,
 )
-from pandas.lazy.physical.groupby_keys import (
+from pandas.lazy.physical.groupby.keys import (
     _combine_key_codes,
     _combine_partition_keys,
     _dense_value_codes,
@@ -83,10 +90,10 @@ from pandas.lazy.physical.groupby_keys import (
     _partition_key_arrays,
     _string_hash_grouped_table,
     few_text_distinct_count,
-    hashed_text_distinct_count,
     groupby_pool,
+    hashed_text_distinct_count,
 )
-from pandas.lazy.physical.groupby_reduce import (
+from pandas.lazy.physical.groupby.reduce import (
     _CODED_DISTINCT_AGGS,
     _apply_selection,
     _arrow_sum_in_eager_type,
@@ -97,29 +104,25 @@ from pandas.lazy.physical.groupby_reduce import (
     _selected_counts,
     _source_key_unique,
 )
-from pandas.lazy.physical.groupby_stream import (
-    execute_streamed,
-    streamed_batches,
-)
-from pandas.lazy.physical.groupby_sorted import (
+from pandas.lazy.physical.groupby.sorted_keys import (
     _HAVING_OPS,
     _GroupsFiltered,
     _sorted_key_aggs,
     _sorted_key_aggs_selected,
     _sorted_key_having,
 )
-from pandas.lazy.physical.join import (
-    SelectedArrays,
-    decode_group_keys,
-    parallel_index,
-    take_all_columns,
+from pandas.lazy.physical.groupby.stream import (
+    execute_streamed,
+    streamed_batches,
 )
+from pandas.lazy.physical.join.composite import SelectedArrays
 from pandas.lazy.physical.late import (
     BlankedText,
     LateColumn,
     late_source,
     with_late,
 )
+from pandas.lazy.physical.string_keys import decode_group_keys
 from pandas.lazy.threads import (
     on_engine_thread,
     thread_count,
@@ -355,7 +358,7 @@ class PhysicalHashAggregate(PhysicalPlan):
     top_groups: TopGroups | None = None
     # The rows count as in the order of these columns (name, descending), ties
     # in their own order: the sort that sat right below, of a table too large
-    # to hold (set by the pipeline engine: physical/groupby_over_sort.py)
+    # to hold (set by the pipeline engine: physical/groupby/over_sort.py)
     sorted_by: tuple[tuple[str, bool], ...] = ()
     # Nothing downstream sees the order of the groups (set by the decision
     # layer, engine/decisions.py): a streamed group-by need not keep each
@@ -510,7 +513,7 @@ class PhysicalHashAggregate(PhysicalPlan):
         group_cols, agg_specs = self._keys_and_specs()
 
         if isinstance(self.input, StreamedBatches):
-            # a file scan's batches as they are read (groupby_stream.py)
+            # a file scan's batches as they are read (groupby/stream.py)
             return execute_streamed(self, group_cols, agg_specs, context)
         if self.sorted_by:
             from pandas.lazy.physical.sort_limit import PhysicalSort

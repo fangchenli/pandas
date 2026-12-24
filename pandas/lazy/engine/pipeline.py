@@ -27,25 +27,23 @@ Current state (beyond M1):
 
 from __future__ import annotations
 
-import dataclasses
-import threading
 from abc import (
     ABC,
     abstractmethod,
 )
 from collections.abc import Generator
+import dataclasses
 from dataclasses import (
     dataclass,
     field,
 )
-from typing import TYPE_CHECKING, Any
+import threading
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 from pandas.lazy import engine_entry
-from pandas.lazy.expr_props import (
-    is_cheap,
-    is_row_wise,
-)
-from pandas.lazy.naming import extract_output_name
 
 # gates and entry points of ``parallel`` are read through the module, so
 # that a test patching them there is seen here
@@ -53,14 +51,19 @@ from pandas.lazy.engine import parallel
 from pandas.lazy.engine.parallel import (
     concat_morsel_results,
 )
+from pandas.lazy.expr_props import (
+    is_cheap,
+    is_row_wise,
+)
+from pandas.lazy.naming import extract_output_name
 from pandas.lazy.physical import (
     ExecutionContext,
+    PhysicalConcat,
     PhysicalCSVScan,
     PhysicalDistinct,
     PhysicalFilter,
     PhysicalFusedPipeline,
     PhysicalHashAggregate,
-    PhysicalConcat,
     PhysicalLimit,
     PhysicalMaterialize,
     PhysicalParquetScan,
@@ -70,6 +73,7 @@ from pandas.lazy.physical import (
     PhysicalSort,
     PhysicalTopK,
     fused,
+    window_stream,
 )
 from pandas.lazy.physical.base import (
     Again,
@@ -80,40 +84,37 @@ from pandas.lazy.physical.base import (
     empty_schema_arrays,
     take_finished,
 )
-from pandas.lazy.physical.children import with_inputs
-from pandas.lazy.physical.groupby_over_sort import over_sorts
-from pandas.lazy.physical.groupby_stream import (
+from pandas.lazy.physical.batching import (
     gathered,
     read_ahead,
     stream_rows,
-    takes_batches,
 )
-from pandas.lazy.physical import (
-    join_memory,
-    join_stream,
-    window_stream,
-)
+from pandas.lazy.physical.children import with_inputs
+from pandas.lazy.physical.groupby.over_sort import over_sorts
+from pandas.lazy.physical.groupby.partials import takes_batches
 from pandas.lazy.physical.join import (
-    PhysicalHashJoin,
-    PhysicalJoinChain,
+    memory as join_memory,
+    stream as join_stream,
 )
+from pandas.lazy.physical.join.chain import PhysicalJoinChain
+from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
 from pandas.lazy.physical.sort_limit import sorts_in_parts
 from pandas.lazy.physical.text_codes import carried_columns
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
-    import pyarrow as pa
-
     from collections.abc import (
         Callable,
         Iterator,
     )
 
+    import pyarrow as pa
+
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.engine.decisions import PipelineDecisions
-    from pandas.lazy.physical.join_memory import SplitTable
-    from pandas.lazy.physical.join_ranges import KeySample
+    from pandas.lazy.physical.join.memory import SplitTable
+    from pandas.lazy.physical.range_parts import KeySample
     from pandas.lazy.threads import LazyPool
     from pandas.lazy.types import Schema
 
@@ -158,7 +159,7 @@ def _streamed_aggregate(
 ) -> PhysicalPlan | None:
     """The group-by or distinct a pipeline ends in, when it takes the
     batches of the scan or join chain below as they come
-    (physical/groupby_stream.py, physical/distinct_stream.py).
+    (physical/groupby/stream.py, physical/distinct_stream.py).
     A distinct takes a scan's batches only when the scan would not fit in
     a quarter of the budget: it gains memory, not time."""
     node = _batch_taker(pipeline.sink)
@@ -277,8 +278,8 @@ _GROUP_SAMPLE_ROWS = 1 << 16
 def _streams_into_join(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
     """Whether a pipeline that reads a Parquet scan into a join hands the
     join the scan's batches: a chain the table that streams through the
-    others (physical/join_stream.py), or one that is split by key; a left,
-    semi or anti join either table (physical/join_side.py)."""
+    others (physical/join/stream.py), or one that is split by key; a left,
+    semi or anti join either table (physical/join/side.py)."""
     slot = _chain_slot(pipeline, ctx)
     if slot is not None:
         return (

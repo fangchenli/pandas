@@ -874,10 +874,10 @@ class TestParallelExecutionPaths:
         # between the eager evaluator and the physical engine (stable sort
         # contract), including through the parallel argsort path.
         import pandas.lazy.backends.numpy.core as np_core
-        import pandas.lazy.physical.join as phys_join
+        from pandas.lazy.physical import gather
 
         monkeypatch.setattr(np_core, "RADIX_MIN_ROWS", 10)
-        monkeypatch.setattr(phys_join, "PARALLEL_TAKE_MIN_ROWS", 10)
+        monkeypatch.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 10)
         rng = np.random.default_rng(3)
         df = pd.DataFrame(
             {
@@ -896,11 +896,11 @@ class TestParallelExecutionPaths:
             assert (np.diff(payloads) > 0).all()
 
     def test_multikey_sort_ties_match_across_engines(self, monkeypatch):
-        import pandas.lazy.physical.join as phys_join
+        from pandas.lazy.physical import gather
         import pandas.lazy.physical.sort_limit as phys_sort
 
         monkeypatch.setattr(phys_sort, "ARROW_MULTIKEY_SORT_MIN_ROWS", 10)
-        monkeypatch.setattr(phys_join, "PARALLEL_TAKE_MIN_ROWS", 10)
+        monkeypatch.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 10)
         rng = np.random.default_rng(4)
         df = pd.DataFrame(
             {
@@ -916,11 +916,11 @@ class TestParallelExecutionPaths:
         tm.assert_frame_equal(eager, physical, check_dtype=False)
 
     def test_arrow_multikey_sort_path(self, monkeypatch):
-        import pandas.lazy.physical.join as phys_join
+        from pandas.lazy.physical import gather
         import pandas.lazy.physical.sort_limit as phys_sort
 
         monkeypatch.setattr(phys_sort, "ARROW_MULTIKEY_SORT_MIN_ROWS", 10)
-        monkeypatch.setattr(phys_join, "PARALLEL_TAKE_MIN_ROWS", 10)
+        monkeypatch.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 10)
         rng = np.random.default_rng(0)
         df = pd.DataFrame(
             {
@@ -957,9 +957,9 @@ class TestParallelExecutionPaths:
         tm.assert_frame_equal(result, expected, check_dtype=False)
 
     def test_parallel_take_after_single_key_sort(self, monkeypatch):
-        import pandas.lazy.physical.join as phys_join
+        from pandas.lazy.physical import gather
 
-        monkeypatch.setattr(phys_join, "PARALLEL_TAKE_MIN_ROWS", 10)
+        monkeypatch.setattr(gather, "PARALLEL_TAKE_MIN_ROWS", 10)
         rng = np.random.default_rng(2)
         df = pd.DataFrame(
             {
@@ -1411,8 +1411,10 @@ class TestParallelPartitionedGroupBy:
     )
     def test_parallel_matches_single_multikey(self, monkeypatch, agg):
         # Force the parallel path on small data and assert bit-exact vs single.
-        import pandas.lazy.physical.groupby as P
-        from pandas.lazy.physical import groupby_gates as P_gates
+        from pandas.lazy.physical.groupby import (
+            aggregate as P,
+            gates as P_gates,
+        )
 
         monkeypatch.setattr(P_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         monkeypatch.setattr(P_gates, "PARALLEL_GROUPBY_MIN_RATIO", 0.0)
@@ -1445,8 +1447,10 @@ class TestParallelPartitionedGroupBy:
 
     def test_parallel_matches_single_datetime_key(self, monkeypatch):
         # Temporal keys are packed via their int64 view; must stay bit-exact.
-        import pandas.lazy.physical.groupby as P
-        from pandas.lazy.physical import groupby_gates as P_gates
+        from pandas.lazy.physical.groupby import (
+            aggregate as P,
+            gates as P_gates,
+        )
 
         monkeypatch.setattr(P_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         monkeypatch.setattr(P_gates, "PARALLEL_GROUPBY_MIN_RATIO", 0.0)
@@ -1477,7 +1481,7 @@ class TestParallelPartitionedGroupBy:
     def test_string_keys_still_correct(self, monkeypatch):
         # String keys now route to the parallel factorize path (not single);
         # the result must still match pandas.
-        from pandas.lazy.physical import groupby_gates as P_gates
+        from pandas.lazy.physical.groupby import gates as P_gates
 
         monkeypatch.setattr(P_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         monkeypatch.setattr(P_gates, "PARALLEL_GROUPBY_MIN_RATIO", 0.0)
@@ -1514,8 +1518,10 @@ class TestStringHashGroupBy:
     """
 
     def _force(self, monkeypatch):
-        import pandas.lazy.physical.groupby as P
-        from pandas.lazy.physical import groupby_gates as P_gates
+        from pandas.lazy.physical.groupby import (
+            aggregate as P,
+            gates as P_gates,
+        )
 
         monkeypatch.setattr(P_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
         monkeypatch.setattr(P_gates, "PARALLEL_GROUPBY_MIN_RATIO", 0.0)
@@ -1901,7 +1907,7 @@ class TestParallelKernels:
 
     @pytest.mark.parametrize("clustered", [True, False])
     def test_grouped_nunique_parallel_matches_eager(self, monkeypatch, clustered):
-        from pandas.lazy.physical import groupby_gates as gb_mod_gates
+        from pandas.lazy.physical.groupby import gates as gb_mod_gates
 
         monkeypatch.setattr(gb_mod_gates, "PARALLEL_GROUPBY_MIN_ROWS", 10)
         rng = np.random.default_rng(3)
@@ -1925,8 +1931,10 @@ class TestParallelKernels:
     def test_sorted_key_int_nunique_matches_eager(
         self, monkeypatch, sorted_keys, key_hi
     ):
-        from pandas.lazy.physical import groupby as gb_mod
-        from pandas.lazy.physical import groupby_gates as gb_mod_gates
+        from pandas.lazy.physical.groupby import (
+            aggregate as gb_mod,
+            gates as gb_mod_gates,
+        )
 
         monkeypatch.setattr(gb_mod_gates, "PARALLEL_GROUPBY_MIN_ROWS", 10)
         calls = []
@@ -1972,8 +1980,10 @@ class TestParallelKernels:
     def test_sorted_key_float_sum_mean_matches_eager(self, monkeypatch, with_nan):
         # the fused run-sum kernel; a NaN anywhere sends the whole aggregate
         # to the skip-NaN general path
-        from pandas.lazy.physical import groupby as gb_mod
-        from pandas.lazy.physical import groupby_gates as gb_mod_gates
+        from pandas.lazy.physical.groupby import (
+            aggregate as gb_mod,
+            gates as gb_mod_gates,
+        )
 
         monkeypatch.setattr(gb_mod_gates, "PARALLEL_GROUPBY_MIN_ROWS", 10)
         calls = []
@@ -2051,8 +2061,10 @@ class TestSharedSubplanPruning:
 class TestSortedKeyAggs:
     @pytest.mark.parametrize("sorted_keys", [True, False])
     def test_moments_and_extremes_match_eager(self, monkeypatch, sorted_keys):
-        from pandas.lazy.physical import groupby as gb_mod
-        from pandas.lazy.physical import groupby_gates as gb_mod_gates
+        from pandas.lazy.physical.groupby import (
+            aggregate as gb_mod,
+            gates as gb_mod_gates,
+        )
 
         monkeypatch.setattr(gb_mod_gates, "PARALLEL_GROUPBY_MIN_ROWS", 10)
         calls = []
@@ -2105,7 +2117,7 @@ class TestSortedKeyAggs:
         assert any(calls) == sorted_keys
 
     def test_nan_values_fall_back(self, monkeypatch):
-        from pandas.lazy.physical import groupby_gates as gb_mod_gates
+        from pandas.lazy.physical.groupby import gates as gb_mod_gates
 
         monkeypatch.setattr(gb_mod_gates, "PARALLEL_GROUPBY_MIN_ROWS", 10)
         df = pd.DataFrame({"k": np.repeat(np.arange(100), 3), "x": np.arange(300.0)})
@@ -2173,8 +2185,10 @@ class TestIntDistinct:
         assert _int_first_occurrence(np.array([2**60, 0, 5])) is None
 
     def test_count_skips_nan_on_fast_path(self, monkeypatch):
-        from pandas.lazy.physical import groupby as gb_mod
-        from pandas.lazy.physical import groupby_gates as gb_mod_gates
+        from pandas.lazy.physical.groupby import (
+            aggregate as gb_mod,
+            gates as gb_mod_gates,
+        )
 
         monkeypatch.setattr(gb_mod_gates, "PARALLEL_GROUPBY_MIN_ROWS", 10)
         calls = []
@@ -2244,7 +2258,7 @@ class TestDependentGroupKeys:
 
     @pytest.mark.parametrize("dup_key", [False, True])
     def test_matches_eager(self, dup_key):
-        from pandas.lazy.physical import groupby as gb_mod
+        from pandas.lazy.physical.groupby import aggregate as gb_mod
         from pandas.lazy.physical.planner import PhysicalPlanner
 
         cust, nat, orders = self._frames(np.random.default_rng(9), dup_key)

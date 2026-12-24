@@ -15,9 +15,10 @@ import threading
 import numpy as np
 import pytest
 
+from pandas._libs import lazy_morsel as lm
+
 import pandas as pd
 import pandas._testing as tm
-from pandas._libs import lazy_morsel as lm
 from pandas.lazy import col
 from pandas.lazy.engine.morsel import (
     jointree,
@@ -1022,17 +1023,17 @@ class TestProjectedChains:
     @pytest.fixture
     def projected(self, monkeypatch):
         """Count the chains that returned a finished projection."""
-        from pandas.lazy.physical import join as pjoin
+        from pandas.lazy.physical.join import chain as join_chain
 
         seen = []
-        orig = pjoin.PhysicalJoinChain._finish_projected
+        orig = join_chain.PhysicalJoinChain._finish_projected
 
         def spy(self, *args):
             out = orig(self, *args)
             seen.append(out)
             return out
 
-        monkeypatch.setattr(pjoin.PhysicalJoinChain, "_finish_projected", spy)
+        monkeypatch.setattr(join_chain.PhysicalJoinChain, "_finish_projected", spy)
         return seen
 
     def _eager(self, fact, da, db):
@@ -1347,14 +1348,10 @@ class TestPartialAggregates:
 
     def test_string_key(self, rng, forced, reduced, monkeypatch):
         from pandas.lazy.physical import (
-            fused,
-        )
-        from pandas.lazy.physical import (
-            join as pjoin,
+            string_keys,
         )
 
-        monkeypatch.setattr(pjoin, "_CODE_KEYS_MIN_ROWS", 0)
-        monkeypatch.setattr(fused, "_CODE_KEYS_MIN_ROWS", 0)
+        monkeypatch.setattr(string_keys, "CODE_KEYS_MIN_ROWS", 0)
         monkeypatch.setattr(jointree, "get_morsel_size", lambda: 500)
         fact, da, db = self._tables(rng)
         da.loc[3, "name"] = pd.NA
@@ -1621,7 +1618,7 @@ class TestMemberLookups:
 
     def test_aggregate_names_the_chain_outputs(self, rng, monkeypatch):
         from pandas.lazy.physical import planner
-        from pandas.lazy.physical.join import PhysicalJoinChain
+        from pandas.lazy.physical.join.chain import PhysicalJoinChain
 
         fact = pd.DataFrame({"a": rng.integers(0, 9, 50), "v": rng.random(50)})
         da = pd.DataFrame({"a": np.arange(9), "x": rng.random(9)})
@@ -1744,6 +1741,7 @@ class TestParallelHashBuild:
     @pytest.mark.parametrize("threads", [2, 4])
     def test_same_lookups_as_serial(self, n, kind, region_slots, threads, monkeypatch):
         from pandas._libs import lazy_join
+
         from pandas.lazy.engine.morsel import jointree
 
         monkeypatch.setattr(jointree, "_PARALLEL_HASH_BUILD_MIN_KEYS", 0)

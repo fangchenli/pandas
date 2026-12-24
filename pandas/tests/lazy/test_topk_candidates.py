@@ -16,10 +16,12 @@ from pandas.lazy.backends.numpy.core import (
     numpy_min,
     numpy_select_k,
 )
-from pandas.lazy.physical import groupby_gates as physical_groupby_gates
-from pandas.lazy.physical import groupby_reduce as physical_groupby_reduce
 from pandas.lazy.physical import (
     sort_limit,
+)
+from pandas.lazy.physical.groupby import (
+    gates as physical_groupby_gates,
+    reduce as physical_groupby_reduce,
 )
 
 MODES = [

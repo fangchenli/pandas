@@ -490,7 +490,7 @@ class TestDirectAddressGroupBy:
         import numpy as np
         import pyarrow as pa
 
-        from pandas.lazy.physical.groupby_reduce import _direct_address_grouped_arrays
+        from pandas.lazy.physical.groupby.reduce import _direct_address_grouped_arrays
 
         rng = np.random.default_rng(1)
         keys = rng.integers(0, 50_000, size=200_000).astype(np.int64)
@@ -514,7 +514,7 @@ class TestDirectAddressGroupBy:
         # groups come out in first appearance over the selected rows only.
         import numpy as np
 
-        from pandas.lazy.physical.groupby_reduce import _direct_address_grouped_arrays
+        from pandas.lazy.physical.groupby.reduce import _direct_address_grouped_arrays
 
         rng = np.random.default_rng(4)
         n = 200_000
@@ -541,7 +541,7 @@ class TestDirectAddressGroupBy:
     def test_first_positions_and_order(self, n, nbins):
         # chunked parallel scatter and the O(n) inverse order agree with
         # np.unique / argsort (both serial and parallel sizes)
-        from pandas.lazy.physical.groupby_reduce import (
+        from pandas.lazy.physical.groupby.reduce import (
             _first_positions,
             _order_by_positions,
         )
@@ -558,7 +558,7 @@ class TestDirectAddressGroupBy:
     def test_gate_rejections_fall_back(self):
         import numpy as np
 
-        from pandas.lazy.physical.groupby_reduce import _direct_address_grouped_arrays
+        from pandas.lazy.physical.groupby.reduce import _direct_address_grouped_arrays
 
         n = 100_000
         keys = np.random.default_rng(2).integers(0, 20_000, n).astype(np.int64)

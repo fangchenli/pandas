@@ -1,5 +1,5 @@
 """Grouped ``first`` / ``last`` of NumPy columns run in the coded group-by
-(physical/groupby.py ``_grouped_at_position``), beside sums and alone, as
+(physical/groupby/aggregate.py ``_grouped_at_position``), beside sums and alone, as
 eager ``groupby(keys, sort=False).first()`` / ``.last()``: missing values
 skipped, missing where a group has none."""
 

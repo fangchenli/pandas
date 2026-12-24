@@ -1,6 +1,6 @@
 """Left, semi and anti joins whose tables come batch by batch
-(pandas/lazy/physical/join_side.py), and joins that stream their first table
-because their row order is seen (pandas/lazy/physical/join_stream.py)."""
+(pandas/lazy/physical/join/side.py), and joins that stream their first table
+because their row order is seen (pandas/lazy/physical/join/stream.py)."""
 
 import warnings
 
@@ -19,11 +19,11 @@ from pandas.lazy.backends.budget import (
 )
 from pandas.lazy.backends.numpy.join import KeyMembers
 from pandas.lazy.engine.morsel.jointree import KeyLookup
-from pandas.lazy.physical import (
-    join_side,
-    join_stream,
+from pandas.lazy.physical.join import (
+    side as join_side,
+    stream as join_stream,
 )
-from pandas.lazy.physical.join_split import split_runs
+from pandas.lazy.physical.join.split import split_runs
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")

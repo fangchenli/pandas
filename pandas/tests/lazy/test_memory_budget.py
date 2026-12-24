@@ -1,6 +1,6 @@
 """One memory budget per query, and the group-by that streams a file scan's
 batches and spills past it (pandas/lazy/backends/budget.py,
-pandas/lazy/physical/groupby_stream.py)."""
+pandas/lazy/physical/groupby/stream.py)."""
 
 import gc
 import os
@@ -280,7 +280,7 @@ def test_key_hashes_agree_across_pieces(frame):
 
 
 def test_read_ahead_raises_in_order():
-    from pandas.lazy.physical.groupby_stream import read_ahead
+    from pandas.lazy.physical.batching import read_ahead
 
     def batches():
         yield {"a": np.arange(3)}
@@ -387,13 +387,13 @@ KEY_TYPES = [
 def test_key_of_every_arrow_type(kind, tmp_path, monkeypatch):
     """Rows are split by the hash of a key of any type a file can hold."""
     from pandas.lazy.physical import (
+        batching,
         by_parts,
         distinct_stream,
-        groupby_stream,
         partitions,
     )
 
-    monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 500)
+    monkeypatch.setattr(batching, "MIN_STREAM_ROWS", 500)
     monkeypatch.setattr(distinct_stream, "_SAMPLE_ROWS", 100)
     monkeypatch.setattr(by_parts, "_SMALL_PART", 20_000)
     codes = np.random.default_rng(5).integers(0, 1_000, 3_000)
