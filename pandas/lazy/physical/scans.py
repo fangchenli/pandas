@@ -175,6 +175,13 @@ def _scanned_arrays(
     return arrays
 
 
+# Rows of each batch Arrow's scanner decodes for a scan read whole without
+# a filter: the batches are joined anyway, and small ones cost (20M URLs:
+# 0.79 s in batches of 64K rows, 0.49 s in batches of 1M). With a filter,
+# the batches read ahead are held before it: TPC-H q19 at SF-10 took
+# 2.4 GB at the peak in batches of 1M rows, 1.3 GB in the usual ones.
+_WHOLE_BATCH_ROWS = 1 << 20
+
 # Rows of the row groups one task reads and tests when a scan read whole
 # tests its predicate itself: smaller ones cost more to hand out and join
 # than they gain (TPC-H orders at SF-10: 122 groups of 123K rows).
@@ -195,46 +202,14 @@ def _cut(
     if kept == len(mask):
         return arrays
     arrow_mask = None
-    runs: list[tuple[int, int]] | None = None
     for name, arr in arrays.items():
         if isinstance(arr, np.ndarray):
             arrays[name] = arr[mask]
-            continue
-        if runs is None:
-            runs = _kept_runs(mask)
-        if len(runs) <= _SLICED_RUNS:
-            # the kept rows lie in a few runs (``URL != ''`` drops a few
-            # rows): slices of the column, not a copy of all its values
-            arrays[name] = pa.chunked_array(
-                [c for start, stop in runs for c in _chunks(arr.slice(start, stop))],
-                type=arr.type,
-            )
-            continue
-        if arrow_mask is None:
-            arrow_mask = pa.array(mask)
-        arrays[name] = arr.filter(arrow_mask)
+        else:
+            if arrow_mask is None:
+                arrow_mask = pa.array(mask)
+            arrays[name] = arr.filter(arrow_mask)
     return arrays
-
-
-# An Arrow column cut to at most this many runs of rows is sliced
-_SLICED_RUNS = 32
-
-
-def _kept_runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    """(start, length) of each run of True in ``mask``; more than
-    ``_SLICED_RUNS`` of them are not all listed."""
-    edges = np.flatnonzero(np.diff(mask.view(np.int8))) + 1
-    if len(edges) > 2 * _SLICED_RUNS + 1:
-        return [(0, 0)] * (_SLICED_RUNS + 1)
-    bounds = [0, *edges.tolist(), len(mask)]
-    first = 0 if mask[0] else 1
-    return [
-        (bounds[i], bounds[i + 1] - bounds[i]) for i in range(first, len(bounds) - 1, 2)
-    ]
-
-
-def _chunks(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
-    return arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
 
 
 def searches_text(ir: IRNode) -> bool:
@@ -1070,7 +1045,12 @@ class PhysicalParquetScan(PhysicalPlan):
                 if not parts:
                     return _empty_scanned(self.schema)
                 return _concat_scanned(parts)
-        scanner, left_over = self._dataset_scanner(dataset, context.batch_size)
+        scanner, left_over = self._dataset_scanner(
+            dataset,
+            context.batch_size
+            if self.predicate is not None
+            else max(context.batch_size, _WHOLE_BATCH_ROWS),
+        )
         table = scanner.to_table()
         if left_over is not None and table.num_rows:
             table = self._keep_matching(table, left_over)

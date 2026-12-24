@@ -164,30 +164,6 @@ class TestGroupShare:
         assert physical.group_share(["not a column"], 10_000) is None
 
 
-class TestCut:
-    # a filter on the reading threads cuts an Arrow column into slices when
-    # the kept rows lie in a few runs (``scans._cut``)
-    @pytest.mark.parametrize("seed", range(30))
-    def test_rows_kept(self, seed):
-        from pandas.lazy.physical.scans import _cut
-
-        rng = np.random.default_rng(seed)
-        n = int(rng.integers(1, 60))
-        mask = np.ones(n, dtype=bool)
-        mask[rng.integers(0, n, int(rng.integers(0, 4)))] = False
-        if seed % 3 == 0:
-            mask = rng.random(n) < 0.5
-        words = pa.array([f"w{i}" for i in range(n)])
-        text = pa.chunked_array([words]) if seed % 2 else words
-        out = _cut({"s": text, "x": np.arange(n)}, mask, None)
-        kept = np.flatnonzero(mask)
-        if not len(kept):
-            assert out is None
-            return
-        assert out["s"].to_pylist() == [f"w{i}" for i in kept]
-        tm.assert_numpy_array_equal(out["x"], kept)
-
-
 class TestStreamedGroupBy:
     # a group-by that takes the batches of a scan (few groups): the
     # row-wise steps below it run on the reading threads, and the mean of a
