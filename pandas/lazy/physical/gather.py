@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     )
 
 
-def _stable_row_order(rows: np.ndarray, n: int) -> np.ndarray:
+def stable_row_order(rows: np.ndarray, n: int) -> np.ndarray:
     """Stable argsort of row numbers in ``[0, n)``: an O(len) counting sort
     (NumPy's stable sort is a timsort for int64, ~7x slower here)."""
     from pandas._libs.algos import groupsort_indexer
@@ -103,8 +103,8 @@ def parallel_take_many(jobs: list[tuple[ArrayLike, ArrayLike]]) -> list[ArrayLik
         )
         if n_big >= 2:
             pool = elementwise_pool()
-            return list(pool.map(lambda job: _take_one(*job), jobs))
-        return [_take_one(arr, idx) for arr, idx in jobs]
+            return list(pool.map(lambda job: take_column(*job), jobs))
+        return [take_column(arr, idx) for arr, idx in jobs]
 
     pool = elementwise_pool()
     piece = 262_144
@@ -122,7 +122,7 @@ def parallel_take_many(jobs: list[tuple[ArrayLike, ArrayLike]]) -> list[ArrayLik
     def run(task: tuple[np.ndarray, np.ndarray, np.ndarray, int]) -> None:
         arr, idx, out, lo = task
         if out is None:
-            outs[lo] = _take_one(arr, idx)
+            outs[lo] = take_column(arr, idx)
         else:
             np.take(arr, idx[lo : lo + piece], out=out[lo : lo + piece], mode="clip")
 
@@ -130,7 +130,7 @@ def parallel_take_many(jobs: list[tuple[ArrayLike, ArrayLike]]) -> list[ArrayLik
     return outs
 
 
-def _take_one(arr: ArrayLike, idx: ArrayLike) -> ArrayLike:
+def take_column(arr: ArrayLike, idx: ArrayLike) -> ArrayLike:
     if isinstance(arr, np.ndarray):
         if not isinstance(idx, np.ndarray):
             idx = selection_to_numpy(idx)
@@ -138,7 +138,7 @@ def _take_one(arr: ArrayLike, idx: ArrayLike) -> ArrayLike:
     return dispatch_kernel("take", get_array_backend(arr), arr, idx)
 
 
-def _is_arrow(arr: ArrayLike) -> bool:
+def is_arrow(arr: ArrayLike) -> bool:
     return isinstance(arr, (pa.Array, pa.ChunkedArray))
 
 
@@ -289,7 +289,7 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
             # (a table without rows: every row is missing)
             out[name] = _all_missing(arr, len(rows))
             continue
-        if _is_arrow(arr):
+        if is_arrow(arr):
             if arrow_rows is None:
                 arrow_rows = pa.array(rows, mask=missing)
             out[name] = arr.take(arrow_rows)
@@ -302,7 +302,7 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
     return out
 
 
-def _chunks(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
+def chunks_of(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
     return arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
 
 
@@ -316,4 +316,4 @@ def _all_missing(arr: ArrayLike, n: int) -> ArrayLike:
 
 def takes_missing(arr: ArrayLike) -> bool:
     """Whether ``take_or_missing`` can gather the column."""
-    return _is_arrow(arr) or (isinstance(arr, np.ndarray) and arr.dtype.kind in "iufMm")
+    return is_arrow(arr) or (isinstance(arr, np.ndarray) and arr.dtype.kind in "iufMm")

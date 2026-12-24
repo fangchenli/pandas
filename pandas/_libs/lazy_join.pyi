@@ -30,11 +30,6 @@ def probe_fill_chunk(
     out_right: np.ndarray,  # int64_t[::1]
     out_start: int,
 ) -> None: ...
-def dense_build_i8(
-    keys: np.ndarray,  # const int64_t[::1]
-    kmin: int,
-    span: int,
-) -> np.ndarray | None: ...  # int32 positions, None if keys repeat
 def dense_build_range_i8(
     keys: np.ndarray,
     kmin: int,
@@ -50,11 +45,6 @@ def dense_probe_chunk(
     kmin: int,
     out_left: np.ndarray,  # int64_t[::1]
     out_right: np.ndarray,  # int64_t[::1]
-) -> int: ...
-def dense_probe_count(
-    keys: np.ndarray,  # const int64_t[::1]
-    pos: np.ndarray,  # const int32_t[::1]
-    kmin: int,
 ) -> int: ...
 def probe_unique_chunk(
     keys: np.ndarray,  # const int64_t[::1]
@@ -140,20 +130,3 @@ def region_fill(
     cursor: np.ndarray,
     group_rows: np.ndarray,
 ) -> None: ...
-def partition_by_bucket(
-    keys: np.ndarray,
-    n_buckets: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
-def join_gather_bucket_rm(
-    lkeys: np.ndarray,
-    lrows: np.ndarray,
-    llo: int,
-    lhi: int,
-    rkeys: np.ndarray,
-    rrows: np.ndarray,
-    rlo: int,
-    rhi: int,
-    rpay: np.ndarray,
-    out: np.ndarray,
-    out_lrow: np.ndarray,
-) -> int: ...

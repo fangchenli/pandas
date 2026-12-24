@@ -10,7 +10,6 @@ from pandas.lazy.physical.fused import (
     PhysicalFusedJoinAgg,
 )
 from pandas.lazy.physical.join.chain import PhysicalJoinChain
-from pandas.lazy.physical.join.grace import PhysicalSortMergeJoin
 from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 from pandas.lazy.physical.reshape import PhysicalConcat
 
@@ -30,9 +29,7 @@ def with_inputs(node: PhysicalPlan, inputs: Sequence[PhysicalPlan]) -> PhysicalP
         return dataclasses.replace(
             node, left=inputs[0], right=inputs[1], reducer=inputs[2]
         )
-    if isinstance(
-        node, (PhysicalHashJoin, PhysicalSortMergeJoin, PhysicalFusedJoinAgg)
-    ):
+    if isinstance(node, (PhysicalHashJoin, PhysicalFusedJoinAgg)):
         return dataclasses.replace(node, left=inputs[0], right=inputs[1])
     if isinstance(node, PhysicalJoinChain):
         return dataclasses.replace(node, bases=tuple(inputs))

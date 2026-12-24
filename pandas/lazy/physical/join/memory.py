@@ -48,7 +48,7 @@ from pandas.lazy.ir import FieldRef
 from pandas.lazy.physical.base import PhysicalMaterialize
 from pandas.lazy.physical.join.chain import (
     PhysicalJoinChain,
-    _morsel_pipelines,
+    runs_morsels,
 )
 from pandas.lazy.physical.partitions import (
     PART_BITS,
@@ -135,7 +135,7 @@ def stream_slot(chain: PhysicalJoinChain, budget: MemoryBudget | None) -> int | 
         or not (chain.order_free or chain.restore_order)
         or chain.deferred
         or not chain.steps
-        or not _morsel_pipelines()
+        or not runs_morsels()
     ):
         return None
     if chain.order_free:
@@ -185,7 +185,7 @@ def takes_left_batches(join: PhysicalHashJoin) -> bool:
     left, semi or anti join, or an outer one whose row order nobody sees (it
     is that of the keys), on keys that a lookup takes. Columns of
     a table whose rows may be missing have to be of types that can be."""
-    if join.how not in ("left", "outer", "semi", "anti") or not _morsel_pipelines():
+    if join.how not in ("left", "outer", "semi", "anti") or not runs_morsels():
         return False
     if join.how == "outer" and not join.order_free:
         return False
@@ -222,7 +222,7 @@ def _ranged_sides(
     if (
         not pairs
         or not lookup_keys(join)
-        or not _morsel_pipelines()
+        or not runs_morsels()
         or not all(_storable(side.output_schema) for side in join.children())
     ):
         return {}

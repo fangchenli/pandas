@@ -244,16 +244,16 @@ def _arrow_frame(n=4000, n_groups=10):
 
 
 def _spy_streaming(monkeypatch):
-    from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
+    from pandas.lazy.physical.groupby import acero_batches
 
     calls = []
-    real = PhysicalHashAggregate._execute_streaming_aggregation
+    real = acero_batches.group_batches
 
-    def spy(self, *args, **kwargs):
+    def spy(*args):
         calls.append(True)
-        return real(self, *args, **kwargs)
+        return real(*args)
 
-    monkeypatch.setattr(PhysicalHashAggregate, "_execute_streaming_aggregation", spy)
+    monkeypatch.setattr(acero_batches, "group_batches", spy)
     return calls
 
 
@@ -274,6 +274,47 @@ def test_deferred_selection_streaming_groupby(small_morsels, morsel_calls, monke
         result.sort_values("g")["total"].to_numpy(dtype="int64"),
         expected.to_numpy(dtype="int64"),
     )
+
+
+def test_streamed_sum_of_missing_values_is_zero(small_morsels, monkeypatch):
+    # each batch is grouped by itself: a group whose values are all missing
+    # sums to 0, as it does when the table is grouped at once
+    streaming = _spy_streaming(monkeypatch)
+    df = _arrow_frame()
+    df["v"] = df["v"].astype("float64[pyarrow]").mask(df["g"] == 3)
+    df["v"] = df["v"].mask((df["g"] == 4) & (df.index < 2000))
+    inf = df["g"] == 5
+    df.loc[inf & (df.index < 2000), "v"] = np.inf
+    df.loc[inf & (df.index >= 2000), "v"] = -np.inf
+    result = (
+        df.lazy()
+        .filter(col("s").str.upper() != "Z")
+        .group_by("g")
+        .agg(col("v").sum().alias("total"), col("v").count().alias("n"))
+        .collect(use_physical_planner=True)
+        .set_index("g")
+    )
+    assert streaming
+    assert result.loc[3, "total"] == 0
+    assert result.loc[3, "n"] == 0
+    assert result.loc[4, "total"] == 200
+    assert pd.isna(result.loc[5, "total"])
+
+
+def test_streamed_group_by_of_no_rows(small_morsels, monkeypatch):
+    # a filter leaves no row in any batch
+    streaming = _spy_streaming(monkeypatch)
+    result = (
+        _arrow_frame()
+        .lazy()
+        .filter(col("s").str.upper() == "Z")
+        .group_by("g")
+        .agg(col("v").sum().alias("total"), col("v").mean().alias("m"))
+        .collect(use_physical_planner=True)
+    )
+    assert streaming
+    assert list(result.columns) == ["g", "total", "m"]
+    assert len(result) == 0
 
 
 def test_deferred_selection_streaming_high_cardinality_fallback(

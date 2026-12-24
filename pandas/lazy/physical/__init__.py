@@ -9,11 +9,14 @@ single ~8k-line ``physical.py`` module; the submodules are:
   :class:`PhysicalMaterialize`, shared helpers.
 - ``scans`` — scan nodes (DataFrame/Parquet/CSV).
 - ``project_filter`` — projection and filter nodes.
-- ``groupby`` — hash-aggregate node and the group-by kernels/toggles.
-- ``join`` — hash/sort-merge join, join chains, join helpers.
+- ``groupby`` — package: the hash-aggregate node and the ways it takes.
+- ``join`` — package: joins of two tables, join chains and the ways they take.
 - ``reshape`` — convert, set/reset index, concat, cached subplan.
 - ``fused`` — fused pipeline / filter-agg / join-agg nodes.
 - ``sort_limit`` — sort, top-k, limit, distinct, group-by-head.
+- ``gather``, ``string_keys``, ``batching``, ``partitions``, ``range_parts`` —
+  shared by operators: taking rows, text keys as codes, cutting and reading
+  ahead batches, rows split by key or by ranges of a key.
 - ``planner`` — :class:`PhysicalPlanner` and :func:`execute_physical_plan`
   (above the pipeline engine; loaded on first use).
 
@@ -44,7 +47,6 @@ from pandas.lazy.physical.groupby.aggregate import (
     relevant_storage,
 )
 from pandas.lazy.physical.join.chain import PhysicalJoinChain
-from pandas.lazy.physical.join.grace import PhysicalSortMergeJoin
 from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
 from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
@@ -116,7 +118,6 @@ __all__ = [
     "PhysicalScan",
     "PhysicalSetIndex",
     "PhysicalSort",
-    "PhysicalSortMergeJoin",
     "PhysicalTimeRolling",
     "PhysicalTopK",
     "execute_physical_plan",

@@ -7,7 +7,7 @@ These kernels use PyArrow compute functions directly on Arrow arrays.
 Submodules:
 - core: String, null, arithmetic, comparison, logical, aggregation, sort, unique, cast
 - groupby: GroupBy aggregation operations
-- join: Join operations (inner, left, right, outer, cross)
+- join: Semi join
 - window: Cumulative and window functions
 - datetime: Datetime extraction and manipulation
 - string: Additional string operations

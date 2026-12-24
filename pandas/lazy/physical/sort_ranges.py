@@ -32,8 +32,8 @@ from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.text_keys import is_text_type
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.partitions import (
-    _storable,
     bounded_map,
+    storable,
 )
 from pandas.lazy.physical.range_parts import (
     RangeParts,
@@ -230,7 +230,7 @@ def first_cuts(
 ) -> Cuts | None:
     """The ranges to sort the rows in of which ``held`` are the first batches,
     ``size`` bytes in all if that is known."""
-    if not all(_storable(arr, False) for arr in held[0].values()):
+    if not all(storable(arr, False) for arr in held[0].values()):
         return None
     key, descending = lead
     n = _RANGES
@@ -257,7 +257,7 @@ def sorted_ranges(
     """``batches`` sorted by ``order``. ``by_itself`` sorts the batches of a
     range too large to sort in memory, given its size when it may be cut
     again."""
-    from pandas.lazy.physical.sort_stream import _take
+    from pandas.lazy.physical.sort_stream import take_in_slices
 
     key, _ = lead
     split = RangeParts(lambda batch: cuts(key(batch)), cuts.n_ranges, budget)
@@ -267,7 +267,7 @@ def sorted_ranges(
         rows = concat_batches([parts.read_parts(lo, hi)], schema)
         for i in range(lo, hi):
             parts.remove(i)
-        return _take(rows, order(rows))
+        return take_in_slices(rows, order(rows))
 
     try:
         for batch in batches:

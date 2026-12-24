@@ -23,11 +23,16 @@ from pandas.lazy.backends.join_keys import (
     paired_keys,
 )
 from pandas.lazy.backends.numpy.core import _argsort
-from pandas.lazy.backends.numpy.join import key_member_mask
+from pandas.lazy.backends.numpy.join import (
+    dense_unique_join,
+    inner_join_indexers_i8,
+    key_member_mask,
+)
 from pandas.lazy.physical.gather import (
-    _chunks,
-    _take_one,
+    chunks_of,
     parallel_index,
+    stable_row_order,
+    take_column,
 )
 
 if TYPE_CHECKING:
@@ -105,11 +110,6 @@ def _dense_membership_keep(
     return nonzero_rows(member)
 
 
-# =============================================================================
-# Join Nodes
-# =============================================================================
-
-
 def same_type(a: ArrayLike, b: ArrayLike) -> bool:
     """Whether two columns have one dtype, in the same storage."""
     return getattr(a, "dtype", None) == getattr(b, "dtype", None) and (
@@ -148,6 +148,47 @@ def _shared_packing(left: list[np.ndarray], right: list[np.ndarray]) -> Packing 
         for a, b in zip(left, right, strict=True)
     )
     return key_packing(first, second)
+
+
+def inner_pairs(
+    left: np.ndarray,
+    right: np.ndarray,
+    info: dict[str, bool] | None = None,
+    keep_order: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The row pairs of an inner join on int64 keys, left rows in order and
+    each one's matches in the right's order, as ``pd.merge`` has them; in any
+    order without ``keep_order``. ``info`` as in ``inner_join_indexers_i8``."""
+    large = len(right) > 4 * len(left)
+    if large and len(right) <= 8 * len(left):
+        # A large right side with unique, dense keys (a primary key such
+        # as o_orderkey) still builds cheaply as a position array, and the
+        # natural direction needs no order-restoring sort. Only up to 8x:
+        # past that the hash build on the small left wins (q3, q5).
+        dense = dense_unique_join(left, right)
+        if dense is not None:
+            if info is not None:
+                info["right_unique"] = True
+            return dense
+    if not keep_order and len(left) <= 8 * len(right):
+        # a unique, dense left key (q5's customer keys) builds a position
+        # array and the right side probes it, skipping the hash build over
+        # the duplicated right keys. Also when the left is the larger side
+        # (q10: 150K customers against 57K filtered orders, 6 ms hashed and
+        # 0.2 ms this way).
+        swapped = dense_unique_join(right, left)
+        if swapped is not None:
+            right_rows, left_rows = swapped
+            return left_rows, right_rows
+    if not large:
+        return inner_join_indexers_i8(left, right, info=info)
+    # Right side much larger: build on the (small) left and probe with the
+    # right, then restore the order of the left.
+    right_rows, left_rows = inner_join_indexers_i8(right, left)
+    if keep_order:
+        order = stable_row_order(left_rows, len(left))
+        left_rows, right_rows = left_rows[order], right_rows[order]
+    return left_rows, right_rows
 
 
 def with_unmatched(
@@ -204,9 +245,9 @@ def _from_either(
         out[~there] = parallel_index(right, right_rows[~there])
         return out
     assert not isinstance(left, np.ndarray) and not isinstance(right, np.ndarray)
-    both = pa.chunked_array([*_chunks(left), *_chunks(right)], type=left.type)
+    both = pa.chunked_array([*chunks_of(left), *chunks_of(right)], type=left.type)
     rows = np.where(there, left_rows, right_rows + len(left))
-    return _take_one(both, rows)
+    return take_column(both, rows)
 
 
 def _masked_integers(arr: pa.Array | pa.ChunkedArray) -> ExtensionArray:

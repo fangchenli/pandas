@@ -5,9 +5,9 @@ Tests the disk spilling infrastructure for handling memory pressure
 during physical plan execution.
 """
 
+from pathlib import Path
 import tempfile
 import warnings
-from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -696,7 +696,7 @@ class TestPhysicalHashJoinWithSpill:
 
         import pandas as pd
         from pandas.lazy.backends.spill import SpillConfig
-        from pandas.lazy.physical import PhysicalHashJoin
+        from pandas.lazy.physical.join import grace
 
         left = pd.DataFrame(
             {"key": np.arange(1_000_000) % 5000, "lv": np.arange(1_000_000)}
@@ -704,13 +704,13 @@ class TestPhysicalHashJoinWithSpill:
         right = pd.DataFrame({"key": np.arange(5000), "rv": np.arange(5000) * 10})
 
         calls = {"grace": 0}
-        original = PhysicalHashJoin._execute_grace_hash_join
+        original = grace.grace_hash_join
 
-        def spy(self, context, left_arrays=None, right_arrays=None):
+        def spy(*args):
             calls["grace"] += 1
-            return original(self, context, left_arrays, right_arrays)
+            return original(*args)
 
-        monkeypatch.setattr(PhysicalHashJoin, "_execute_grace_hash_join", spy)
+        monkeypatch.setattr(grace, "grace_hash_join", spy)
 
         def run(budget_mb):
             calls["grace"] = 0

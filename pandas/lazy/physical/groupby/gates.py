@@ -1,5 +1,5 @@
 """Size gates of the group-by read by more than one of its modules (tests
-lower them here: ``monkeypatch.setattr(groupby_gates, ...)``)."""
+lower them here: ``monkeypatch.setattr(gates, ...)``)."""
 
 from __future__ import annotations
 

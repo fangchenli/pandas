@@ -1,10 +1,10 @@
 """
 The decision pass over a compiled PipelineGraph (lazy_dev/docs/ENGINE_DESIGN.md).
 
-It decides one thing: which joins may run on acero's parallel hash join,
-because nothing after them can observe their row order
-(``_plan_acero_joins``; ``collect(order="relaxed")`` widens that to joins
-feeding the result). The rest is annotation for
+It decides one thing: which operators may give their rows in another order,
+because nothing after them can observe it (``_plan_row_order``;
+``collect(order="relaxed")`` widens that to those feeding the result). The
+rest is annotation for
 ``explain(physical=True)``: each pipeline's per-column storage (NumPy or
 Arrow) and what its sink will do (a group-by's key and value storage, a
 join's expected build side, a sort's input storage).
@@ -57,7 +57,6 @@ from pandas.lazy.physical import (
     PhysicalTopK,
     relevant_storage,
 )
-
 from pandas.lazy.physical.window_stream import has_windows
 
 # Sorts and top-k are stable, so rows that tie on the sort keys keep their
@@ -251,9 +250,7 @@ class DecisionLayer:
         check_ties: bool = False,
     ) -> None:
         self._annotate_pipelines(graph)
-        self._plan_acero_joins(
-            graph, order_relaxed=order_relaxed, check_ties=check_ties
-        )
+        self._plan_row_order(graph, order_relaxed=order_relaxed, check_ties=check_ties)
 
     def _annotate_pipelines(self, graph: PipelineGraph) -> None:
         for pipeline in graph.pipelines:
@@ -304,31 +301,23 @@ class DecisionLayer:
                 kind = "topk" if isinstance(node, PhysicalTopK) else "sort"
                 decisions.sink_decision = f"{kind}[{'/'.join(backends)}]"
 
-    def _plan_acero_joins(
+    def _plan_row_order(
         self,
         graph: PipelineGraph,
         order_relaxed: bool = False,
         check_ties: bool = False,
     ) -> None:
-        """Route order-free joins to acero's parallel hash join.
+        """Set ``order_free`` on the joins, group-bys and distincts whose
+        row order nothing sees.
 
-        Eligible when (a) the join's output feeds an order-insensitive
-        sink — groupby/sort/topk/distinct do not observe input row
-        order, so acero's nondeterministic output order is unobservable;
-        (b) how is inner/left; (c) every key column is an integer or
-        string with no nulls in either input's schema (pandas merge
-        matches NaN==NaN and None==None; acero follows SQL and does
-        not — excluding nullable/float keys keeps semantics identical).
-        Measured at 10M x 1M ints: acero 160 ms vs indexer path 684 ms
-        vs Polars ~700 ms. Joins whose order is observable (direct
-        materialization) keep the eager-order-matching indexer path.
-
-        When ``order_relaxed`` (collect(order="relaxed")), condition (a)
-        widens: a join feeding the *terminal collect output* also counts
-        as order-unobservable, since the user has opted out of the eager
-        row-order contract for the final result. Intermediate
-        order-dependent operators (shift/cum_*) still block routing —
-        relaxed mode relaxes the output order, not computed values.
+        That is so when the output feeds an order-insensitive sink
+        (group-by, sort, top-k and distinct do not observe the order of
+        their input). When ``order_relaxed`` (collect(order="relaxed")),
+        an operator feeding the *terminal collect output* also counts,
+        since the user has opted out of the eager row-order contract for
+        the final result. Intermediate order-dependent operators
+        (shift/cum_*) still block it: relaxed mode relaxes the output
+        order, not computed values.
 
         With ``check_ties``, a join chain whose order only a sort or top-k
         further down could see, through ties of its keys, runs order-free
@@ -336,17 +325,11 @@ class DecisionLayer:
         (``check_ties`` on the node) and raises ``TiesSeen`` when two do,
         for the query to run again without (``execute_as_pipelines``).
         """
-        # Pipeline whose source is a given sink (downstream walk), and
-        # feeder schemas per sink slot.
+        # Pipeline whose source is a given sink (downstream walk).
         consumer_pipeline: dict[int, Pipeline] = {}
-        feeder_schemas: dict[int, dict[int, Schema | None]] = {}
         for p in graph.pipelines:
             if p.source_sink is not None:
                 consumer_pipeline[id(p.source_sink)] = p
-            if isinstance(p.sink, NodeSink):
-                feeder_schemas.setdefault(id(p.sink), {})[p.sink_slot] = (
-                    _pipeline_output_schema(p)
-                )
 
         for p in graph.pipelines:
             if has_windows(p.operators):
@@ -367,6 +350,11 @@ class DecisionLayer:
                 self._plan_order(
                     consumer_pipeline, sink, sink.node, None, order_relaxed, check_ties
                 )
+                if sink.node.order_free and p.decisions is not None:
+                    p.decisions.sink_decision = (
+                        p.decisions.sink_decision or "join"
+                    ) + " -> order-free"
+                continue
             if isinstance(sink.node, PhysicalHashAggregate) and sink.node.group_by:
                 keys = frozenset(extract_output_name(e) for e in sink.node.group_by)
                 self._plan_order(
@@ -418,38 +406,6 @@ class DecisionLayer:
                 node.order_free = _aggregate_hides_order(
                     consumer_pipeline, sink, node.agg, order_relaxed
                 )
-                continue
-            if not isinstance(node, PhysicalHashJoin):
-                continue
-            if node.planned_acero:  # already planned via the other feeder
-                continue
-            if node.how not in ("inner", "left"):
-                continue
-            strict = output_order_unobservable(consumer_pipeline, sink, False)
-            if not strict and not (
-                order_relaxed
-                and output_order_unobservable(consumer_pipeline, sink, True)
-            ):
-                continue
-
-            schemas = feeder_schemas.get(id(sink), {})
-            left_schema, right_schema = schemas.get(0), schemas.get(1)
-            if left_schema is None or right_schema is None:
-                continue
-            if node.on is not None:
-                left_keys = right_keys = list(node.on)
-            else:
-                left_keys = list(node.left_on or ())
-                right_keys = list(node.right_on or ())
-            if _acero_keys_safe(left_schema, left_keys) and _acero_keys_safe(
-                right_schema, right_keys
-            ):
-                node.planned_acero = True
-                if p.decisions is not None:
-                    reason = "order-free consumer" if strict else "order-relaxed"
-                    p.decisions.sink_decision = (
-                        p.decisions.sink_decision or "join"
-                    ) + f" -> acero ({reason})"
 
     @staticmethod
     def _plan_order(
@@ -596,27 +552,8 @@ def _sink_hides_order(
         return False  # some other order-observing breaker
     # nxt is the terminal collect output. Under the eager
     # row-order contract this order is observable; collect(
-    # order="relaxed") opts out, so the join may go to acero.
+    # order="relaxed") opts out, so any order does.
     return relaxed
-
-
-def _acero_keys_safe(schema: Schema, names: list[str]) -> bool:
-    """Whether acero matches these join keys exactly as pandas does: each
-    is a non-nullable integer or string column of ``schema``."""
-    for name in names:
-        if name not in schema:
-            return False
-        dt = schema[name]
-        if dt.nullable:
-            return False
-        if dt.category == "string":
-            continue
-        if dt.category == "numeric" and (
-            dt.numpy_dtype is not None and dt.numpy_dtype.kind in ("i", "u")
-        ):
-            continue
-        return False
-    return True
 
 
 def annotate_decisions(

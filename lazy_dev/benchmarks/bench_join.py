@@ -109,11 +109,6 @@ def benchmark_semi_anti_join(metrics: dict[str, float]):
     print("Semi/Anti Join Benchmark")
     print("=" * 70)
 
-    from pandas.lazy.backends.numpy.join import (
-        numpy_anti_join,
-        numpy_semi_join,
-    )
-
     scenarios = [
         (100_000, 10_000, 5_000, "100k_10k", "100K left, 10K right"),
         (100_000, 100_000, 10_000, "100k_100k", "100K left, 100K right"),
@@ -130,27 +125,15 @@ def benchmark_semi_anti_join(metrics: dict[str, float]):
 
         left_df, right_df = generate_join_data(left_size, right_size, key_card)
 
-        # Convert to numpy arrays for kernel test
-        left_arrays = {
-            "id": left_df["id"].values,
-            "left_val": left_df["left_val"].values,
-        }
-        right_arrays = {
-            "id": right_df["id"].values,
-            "right_val": right_df["right_val"].values,
-        }
+        def semi_join():
+            return left_df.lazy().join(right_df.lazy(), on="id", how="semi").collect()
 
-        # Semi join kernel
-        def semi_join_kernel():
-            return numpy_semi_join(left_arrays, right_arrays, keys=["id"])
+        semi_result = benchmark(semi_join)
 
-        semi_result = benchmark(semi_join_kernel)
+        def anti_join():
+            return left_df.lazy().join(right_df.lazy(), on="id", how="anti").collect()
 
-        # Anti join kernel
-        def anti_join_kernel():
-            return numpy_anti_join(left_arrays, right_arrays, keys=["id"])
-
-        anti_result = benchmark(anti_join_kernel)
+        anti_result = benchmark(anti_join)
 
         # Equivalent using isin (semi)
         def isin_semi():
@@ -166,11 +149,11 @@ def benchmark_semi_anti_join(metrics: dict[str, float]):
 
         isin_anti_result = benchmark(isin_anti)
 
-        print(f"  Semi join kernel:  {semi_result['mean_ms']:.2f} ms")
+        print(f"  Semi join:         {semi_result['mean_ms']:.2f} ms")
         print(f"  Semi via isin:     {isin_semi_result['mean_ms']:.2f} ms")
         semi_speedup = isin_semi_result["mean_ms"] / semi_result["mean_ms"]
         print(f"  Semi speedup:      {semi_speedup:.2f}x")
-        print(f"  Anti join kernel:  {anti_result['mean_ms']:.2f} ms")
+        print(f"  Anti join:         {anti_result['mean_ms']:.2f} ms")
         print(f"  Anti via isin:     {isin_anti_result['mean_ms']:.2f} ms")
         anti_speedup = isin_anti_result["mean_ms"] / anti_result["mean_ms"]
         print(f"  Anti speedup:      {anti_speedup:.2f}x")

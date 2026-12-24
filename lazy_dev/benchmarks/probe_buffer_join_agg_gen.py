@@ -53,9 +53,9 @@ def _t(fn, n=5):
 def _join_idx(left_keys, right_keys):
     """(left_idx, right_idx) building on the smaller side (order irrelevant)."""
     if len(right_keys) <= len(left_keys):
-        li, ri = inner_join_indexers_i8(left_keys, right_keys, max_hit_fraction=None)
+        li, ri = inner_join_indexers_i8(left_keys, right_keys)
         return li, ri
-    ri, li = inner_join_indexers_i8(right_keys, left_keys, max_hit_fraction=None)
+    ri, li = inner_join_indexers_i8(right_keys, left_keys)
     return li, ri
 
 

@@ -1,9 +1,7 @@
 """
-NumPy Join kernel implementations.
-
-This module contains join operations (inner, left, right, outer, cross).
-
-Uses vectorized factorize-based composite key creation for performance.
+Which rows of two integer key columns match, on all threads: position arrays
+for dense keys, hash tables (``pandas._libs.lazy_join``) for others, always in
+the row order of ``pd.merge``.
 """
 
 from __future__ import annotations
@@ -12,20 +10,15 @@ import threading
 from typing import (
     TYPE_CHECKING,
     Any,
-    overload,
 )
 
 import numpy as np
-import pyarrow as pa
-import pyarrow.compute as pc
 
 from pandas.lazy import engine_entry
 from pandas.lazy.backends import (
-    KernelUnavailable,
     dispatch_kernel,
     register_kernel,
 )
-from pandas.lazy.backends.convert import selection_to_arrow
 from pandas.lazy.threads import (
     LazyPool,
     shared_pool,
@@ -39,621 +32,7 @@ if TYPE_CHECKING:
     )
 
     from pandas._typing import AnyArrayLike
-    from pandas.api.extensions import ExtensionArray
-    from pandas.lazy.backends.types import ArrayLike
 
-
-# Join Operations
-# =============================================================================
-
-
-def _create_composite_key_vectorized(arrays: list[np.ndarray]) -> np.ndarray:
-    """
-    Create composite key codes from multiple arrays using vectorized factorize.
-
-    This is O(n) per column with no Python loops over rows.
-
-    Parameters
-    ----------
-    arrays : list[np.ndarray]
-        Arrays to combine into composite keys.
-
-    Returns
-    -------
-    np.ndarray
-        Integer array of composite key codes.
-    """
-    if len(arrays) == 0:
-        return np.array([], dtype=np.int64)
-
-    n = len(arrays[0])
-    if n == 0:
-        return np.array([], dtype=np.int64)
-
-    if len(arrays) == 1:
-        # Single key - just factorize it
-        codes, _, _ = dispatch_kernel("factorize", "numpy", arrays[0])
-        return codes.astype(np.int64)
-
-    # Multiple keys - create composite codes using factorize
-    # Similar to groupby: code0 + code1*n0 + code2*n0*n1 + ...
-    all_codes = []
-    multipliers = []
-    current_multiplier = 1
-
-    for arr in arrays:
-        codes, uniques, _ = dispatch_kernel("factorize", "numpy", arr)
-        all_codes.append(codes)
-        multipliers.append(current_multiplier)
-        current_multiplier *= len(uniques) + 1  # +1 for potential -1 codes (NA)
-
-    # Create composite codes vectorized
-    composite = np.zeros(n, dtype=np.int64)
-    for codes, mult in zip(all_codes, multipliers, strict=False):
-        # Handle -1 codes (NA values) by shifting to positive
-        shifted_codes = (codes + 1).astype(np.int64)
-        composite += shifted_codes * mult
-
-    return composite
-
-
-def _key_for_indexer(arr: ArrayLike) -> np.ndarray | ExtensionArray:
-    """
-    Normalize a key column for pandas' join-indexer machinery.
-
-    pandas' _factorize_keys handles NumPy arrays and ExtensionArrays;
-    raw PyArrow arrays are wrapped zero-copy as ArrowExtensionArray so
-    only the *key* columns ever interact with pandas — payload columns
-    are gathered in their native format afterwards.
-    """
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-        import pandas as pd
-
-        chunked = pa.chunked_array([arr]) if isinstance(arr, pa.Array) else arr
-        return pd.arrays.ArrowExtensionArray(chunked)
-    return arr
-
-
-def _get_join_indexers(
-    left_keys: list[np.ndarray | ExtensionArray],
-    right_keys: list[np.ndarray | ExtensionArray],
-    join_type: str,
-    *,
-    n_left: int,
-    n_right: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Compute (left_indices, right_indices) via pandas' Cython hash join.
-
-    -1 in an indexer means "no match" (missing row). pandas may return
-    None for an indexer to mean "all rows in original order"; that is
-    normalized to an explicit arange here.
-    """
-    from pandas.core.reshape.merge import get_join_indexers
-
-    left_idx, right_idx = get_join_indexers(
-        left_keys,
-        right_keys,
-        sort=False,
-        how=join_type,  # type: ignore[arg-type]
-    )
-    if left_idx is None:
-        left_idx = np.arange(n_left, dtype=np.intp)
-    if right_idx is None:
-        right_idx = np.arange(n_right, dtype=np.intp)
-    return left_idx, right_idx
-
-
-@register_kernel("hash_join", "numpy")
-def numpy_hash_join(
-    left_arrays: dict[str, np.ndarray],
-    right_arrays: dict[str, np.ndarray],
-    *,
-    keys: list[str] | None = None,
-    left_keys: list[str] | None = None,
-    right_keys: list[str] | None = None,
-    join_type: str = "inner",
-    left_suffix: str = "",
-    right_suffix: str = "_right",
-) -> dict[str, np.ndarray]:
-    """
-    Perform a hash join between two sets of NumPy arrays.
-
-    Uses vectorized factorize-based key matching for performance.
-
-    Parameters
-    ----------
-    left_arrays : dict[str, np.ndarray]
-        Left table as dict of column name to array.
-    right_arrays : dict[str, np.ndarray]
-        Right table as dict of column name to array.
-    keys : list[str] or None
-        Column names to join on (used for both tables).
-    left_keys : list[str] or None
-        Column names from left table to join on.
-    right_keys : list[str] or None
-        Column names from right table to join on.
-    join_type : str, default "inner"
-        Type of join: "inner", "left", "right", "outer".
-    left_suffix : str, default ""
-        Suffix to add to left column names for disambiguation.
-    right_suffix : str, default "_right"
-        Suffix to add to right column names for disambiguation.
-
-    Returns
-    -------
-    dict[str, np.ndarray]
-        Result of the join operation.
-    """
-    # Determine keys
-    if keys is not None:
-        left_key_cols = keys
-        right_key_cols = keys
-    else:
-        left_key_cols = left_keys or []
-        right_key_cols = right_keys or []
-
-    # Compute join indexers with pandas' Cython merge machinery — the
-    # same code path eager pd.merge uses. This replaced a pure-NumPy
-    # factorize/searchsorted implementation that was ~6x slower at
-    # 1M x 100K rows, and it makes row-order and NaN-key semantics match
-    # the eager evaluator by construction.
-    left_indices, right_indices = _get_join_indexers(
-        [_key_for_indexer(left_arrays[k]) for k in left_key_cols],
-        [_key_for_indexer(right_arrays[k]) for k in right_key_cols],
-        join_type,
-        n_left=len(next(iter(left_arrays.values()))) if left_arrays else 0,
-        n_right=len(next(iter(right_arrays.values()))) if right_arrays else 0,
-    )
-
-    # Build result arrays
-    result = {}
-
-    # Determine column name handling
-    left_cols = set(left_arrays.keys())
-    right_cols = set(right_arrays.keys())
-    common_cols = left_cols & right_cols - set(left_key_cols)
-
-    # Add left columns
-    for col, arr in left_arrays.items():
-        out_col = col
-        if col in common_cols:
-            out_col = col + left_suffix
-
-        if col in left_key_cols:
-            # Key column - coalesce from left and right for outer join
-            result_arr = _take_key_column_coalesced(
-                arr,
-                left_indices,
-                right_arrays.get(col, None) if col in right_key_cols else None,
-                right_indices,
-            )
-            result[col] = result_arr
-        else:
-            # Non-key column from left
-            result_arr = _take_with_missing(arr, left_indices)
-            result[out_col] = result_arr
-
-    # Add right columns (excluding key columns)
-    for col, arr in right_arrays.items():
-        if col in right_key_cols:
-            continue  # Skip key columns (already included from left)
-
-        out_col = col
-        if col in common_cols:
-            out_col = col + right_suffix
-
-        result_arr = _take_with_missing(arr, right_indices)
-        result[out_col] = result_arr
-
-    return result
-
-
-def _take_key_column_coalesced(
-    left_arr: np.ndarray,
-    left_indices: np.ndarray,
-    right_arr: np.ndarray | None,
-    right_indices: np.ndarray,
-) -> np.ndarray:
-    """
-    Take key column values, coalescing from right when left is missing.
-
-    This is vectorized - no Python loops.
-    """
-
-    left_is_arrow = isinstance(left_arr, (pa.Array, pa.ChunkedArray))
-    right_is_arrow = isinstance(right_arr, (pa.Array, pa.ChunkedArray))
-    if left_is_arrow or right_is_arrow:
-        if right_arr is None or not (np.asarray(left_indices) < 0).any():
-            # every row has a left key (inner/left joins): nothing to coalesce
-            return _take_with_missing(left_arr, left_indices)
-        if not (left_is_arrow and right_is_arrow):
-            raise KernelUnavailable("join key coalesce across NumPy/Arrow keys")
-        # coalesce in Arrow: left value, else the right value
-        taken_left: Any = _take_with_missing(left_arr, left_indices)
-        taken_right: Any = _take_with_missing(right_arr, right_indices)
-        if taken_right.type != taken_left.type:
-            raise KernelUnavailable("join key coalesce across Arrow types")
-        return pc.coalesce(taken_left, taken_right)
-
-    n = len(left_indices)
-    if n == 0:
-        return np.array([], dtype=left_arr.dtype)
-
-    # Start with left values where available
-    left_valid = left_indices >= 0
-    right_valid = right_indices >= 0
-
-    # Check if we have any missing values
-    all_left_valid = left_valid.all()
-    if all_left_valid:
-        # No missing values - simple take, preserve dtype
-        return left_arr[left_indices]
-
-    # Has missing values - need to handle NaN/None
-    if np.issubdtype(left_arr.dtype, np.floating):
-        result = np.full(n, np.nan, dtype=left_arr.dtype)
-    elif np.issubdtype(left_arr.dtype, np.integer):
-        # Need float to handle NaN
-        result = np.full(n, np.nan, dtype=np.float64)
-    else:
-        result = np.empty(n, dtype=object)
-        result[:] = None
-
-    # Fill from left where valid
-    result[left_valid] = left_arr[left_indices[left_valid]]
-
-    # Fill from right where left is missing but right is valid
-    if right_arr is not None:
-        need_right = ~left_valid & right_valid
-        result[need_right] = right_arr[right_indices[need_right]]
-
-    return result
-
-
-def _take_with_missing(arr: ArrayLike, indices: np.ndarray) -> ArrayLike:
-    """
-    Take elements from array, handling -1 as missing.
-
-    Arrow arrays are gathered natively with pc.take (missing indices
-    become nulls) so payload columns never round-trip through NumPy
-    object arrays.
-
-    Parameters
-    ----------
-    arr : np.ndarray, pa.Array, or pa.ChunkedArray
-        Source array.
-    indices : np.ndarray
-        Indices to take (-1 means missing).
-
-    Returns
-    -------
-    Array of the same backend with NaN/None/null for missing values.
-    """
-    if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-        # -1 indices become nulls via the mask; Arrow take maps null
-        # indices to null output values
-
-        pa_indices = selection_to_arrow(pa.array(indices, mask=indices < 0))
-        return pc.take(arr, pa_indices)
-
-    mask = indices >= 0
-    has_missing = not mask.all()
-
-    if not has_missing:
-        # No missing values - simple take, preserve dtype
-        return arr[indices]
-
-    # Has missing values - need to handle NaN/None
-    if np.issubdtype(arr.dtype, np.floating):
-        result = np.empty(len(indices), dtype=arr.dtype)
-        result[mask] = arr[indices[mask]]
-        result[~mask] = np.nan
-    elif np.issubdtype(arr.dtype, np.integer):
-        # Convert to float to handle NaN
-        result = np.empty(len(indices), dtype=np.float64)
-        result[mask] = arr[indices[mask]]
-        result[~mask] = np.nan
-    else:
-        # Object dtype
-        result = np.empty(len(indices), dtype=object)
-        result[mask] = arr[indices[mask]]
-        result[~mask] = None
-
-    return result
-
-
-# =============================================================================
-# Semi and Anti Joins
-# =============================================================================
-
-
-@register_kernel("ismember", "numpy")
-def ismember(
-    left_arr: np.ndarray,
-    right_arr: np.ndarray,
-) -> np.ndarray:
-    """
-    Return boolean mask indicating which left elements exist in right.
-
-    Uses pandas' Cython hashtable.ismember for O(1) lookup per element.
-    Falls back to np.isin for unsupported dtypes.
-
-    Parameters
-    ----------
-    left_arr : np.ndarray
-        Values to check membership for.
-    right_arr : np.ndarray
-        Values to check membership against.
-
-    Returns
-    -------
-    np.ndarray[bool]
-        Boolean mask of same length as left_arr.
-    """
-    from pandas._libs import hashtable as htable
-
-    if len(left_arr) == 0:
-        return np.array([], dtype=np.bool_)
-
-    if len(right_arr) == 0:
-        return np.zeros(len(left_arr), dtype=np.bool_)
-
-    # Ensure contiguous arrays
-    left_arr = np.ascontiguousarray(left_arr)
-    right_arr = np.ascontiguousarray(right_arr)
-
-    # htable.ismember supports: int8/16/32/64, uint8/16/32/64,
-    # float32/64, complex64/128, object
-    if left_arr.dtype != right_arr.dtype and all(
-        arr.dtype.kind in "iufb" for arr in (left_arr, right_arr)
-    ):
-        # as a merge compares them: an int64 key that an outer join gave
-        # missing values is float64
-        common = np.result_type(left_arr, right_arr)
-        left_arr, right_arr = left_arr.astype(common), right_arr.astype(common)
-    elif left_arr.dtype.kind in "mM" and left_arr.dtype.kind == right_arr.dtype.kind:
-        # (as integers, for the table, and since NaT is not equal to NaT)
-        common = np.result_type(left_arr, right_arr)
-        left_arr = left_arr.astype(common, copy=False).view("i8")
-        right_arr = right_arr.astype(common, copy=False).view("i8")
-    try:
-        return htable.ismember(left_arr, right_arr)
-    except TypeError:
-        # Fallback for unsupported dtypes (e.g., strings in some cases)
-        return np.isin(left_arr, right_arr)
-
-
-# Keep the old name as an alias for internal use
-_ismember_mask = ismember
-
-
-def _semi_join_single_key(
-    left_arr: np.ndarray,
-    right_arr: np.ndarray,
-) -> np.ndarray:
-    """
-    Semi join on a single key column using ismember.
-
-    Returns indices of left rows that have a match in right.
-    """
-    mask = _ismember_mask(left_arr, right_arr)
-    return np.where(mask)[0].astype(np.intp)
-
-
-def _anti_join_single_key(
-    left_arr: np.ndarray,
-    right_arr: np.ndarray,
-) -> np.ndarray:
-    """
-    Anti join on a single key column using ismember.
-
-    Returns indices of left rows that have NO match in right.
-    """
-    mask = _ismember_mask(left_arr, right_arr)
-    return np.where(~mask)[0].astype(np.intp)
-
-
-def _semi_join_composite_key(
-    left_key_arrays: list[np.ndarray],
-    right_key_arrays: list[np.ndarray],
-) -> np.ndarray:
-    """
-    Semi join on composite (multi-column) keys.
-
-    Creates composite key codes via factorize, then uses ismember.
-    """
-    if not left_key_arrays or not right_key_arrays:
-        return np.array([], dtype=np.intp)
-
-    n_left = len(left_key_arrays[0])
-    if n_left == 0:
-        return np.array([], dtype=np.intp)
-
-    n_right = len(right_key_arrays[0])
-    if n_right == 0:
-        return np.array([], dtype=np.intp)
-
-    # Concatenate and factorize to get consistent codes
-    combined_arrays = []
-    for left_arr, right_arr in zip(left_key_arrays, right_key_arrays, strict=False):
-        combined_arrays.append(np.concatenate([left_arr, right_arr]))
-
-    combined_codes = _create_composite_key_vectorized(combined_arrays)
-    left_codes = combined_codes[:n_left]
-    right_codes = combined_codes[n_left:]
-
-    # Use ismember on the codes (int64)
-    mask = _ismember_mask(left_codes, right_codes)
-    return np.where(mask)[0].astype(np.intp)
-
-
-def _anti_join_composite_key(
-    left_key_arrays: list[np.ndarray],
-    right_key_arrays: list[np.ndarray],
-) -> np.ndarray:
-    """
-    Anti join on composite (multi-column) keys.
-
-    Creates composite key codes via factorize, then uses ismember.
-    """
-    if not left_key_arrays:
-        return np.array([], dtype=np.intp)
-
-    n_left = len(left_key_arrays[0])
-    if n_left == 0:
-        return np.array([], dtype=np.intp)
-
-    if not right_key_arrays or len(right_key_arrays[0]) == 0:
-        # No right keys - all left rows don't match
-        return np.arange(n_left, dtype=np.intp)
-
-    # Concatenate and factorize to get consistent codes
-    combined_arrays = []
-    for left_arr, right_arr in zip(left_key_arrays, right_key_arrays, strict=False):
-        combined_arrays.append(np.concatenate([left_arr, right_arr]))
-
-    combined_codes = _create_composite_key_vectorized(combined_arrays)
-    left_codes = combined_codes[:n_left]
-    right_codes = combined_codes[len(left_key_arrays[0]) :]
-
-    # Use ismember on the codes (int64)
-    mask = _ismember_mask(left_codes, right_codes)
-    return np.where(~mask)[0].astype(np.intp)
-
-
-@register_kernel("semi_join", "numpy")
-def numpy_semi_join(
-    left_arrays: dict[str, np.ndarray],
-    right_arrays: dict[str, np.ndarray],
-    *,
-    keys: list[str] | None = None,
-    left_keys: list[str] | None = None,
-    right_keys: list[str] | None = None,
-) -> dict[str, np.ndarray]:
-    """
-    Perform a left semi join - return left rows that exist in right.
-
-    Semi join is useful for filtering (EXISTS subquery equivalent).
-    Only returns columns from the left table.
-
-    Uses pandas' Cython hashtable for O(n+m) performance.
-
-    Parameters
-    ----------
-    left_arrays : dict[str, np.ndarray]
-        Left table as dict of column name to array.
-    right_arrays : dict[str, np.ndarray]
-        Right table as dict of column name to array.
-    keys : list[str] or None
-        Column names to join on (used for both tables).
-    left_keys : list[str] or None
-        Column names from left table to join on.
-    right_keys : list[str] or None
-        Column names from right table to join on.
-
-    Returns
-    -------
-    dict[str, np.ndarray]
-        Left rows that have a match in right.
-    """
-    # Determine keys
-    if keys is not None:
-        left_key_cols = keys
-        right_key_cols = keys
-    else:
-        left_key_cols = left_keys or []
-        right_key_cols = right_keys or []
-
-    # Get key arrays
-    left_key_arrays = [left_arrays[k] for k in left_key_cols]
-    right_key_arrays = [right_arrays[k] for k in right_key_cols]
-
-    # Choose optimal path based on number of keys
-    if len(left_key_cols) == 1:
-        # Single key - use direct ismember (fastest path)
-        left_indices = _semi_join_single_key(left_key_arrays[0], right_key_arrays[0])
-    else:
-        # Multiple keys - use composite key approach
-        left_indices = _semi_join_composite_key(left_key_arrays, right_key_arrays)
-
-    # Build result - only left columns
-    result = {}
-    for col, arr in left_arrays.items():
-        result[col] = arr[left_indices]
-
-    return result
-
-
-@register_kernel("anti_join", "numpy")
-def numpy_anti_join(
-    left_arrays: dict[str, np.ndarray],
-    right_arrays: dict[str, np.ndarray],
-    *,
-    keys: list[str] | None = None,
-    left_keys: list[str] | None = None,
-    right_keys: list[str] | None = None,
-) -> dict[str, np.ndarray]:
-    """
-    Perform a left anti join - return left rows that do NOT exist in right.
-
-    Anti join is useful for filtering (NOT EXISTS subquery equivalent).
-    Only returns columns from the left table.
-
-    Uses pandas' Cython hashtable for O(n+m) performance.
-
-    Parameters
-    ----------
-    left_arrays : dict[str, np.ndarray]
-        Left table as dict of column name to array.
-    right_arrays : dict[str, np.ndarray]
-        Right table as dict of column name to array.
-    keys : list[str] or None
-        Column names to join on (used for both tables).
-    left_keys : list[str] or None
-        Column names from left table to join on.
-    right_keys : list[str] or None
-        Column names from right table to join on.
-
-    Returns
-    -------
-    dict[str, np.ndarray]
-        Left rows that have no match in right.
-    """
-    # Determine keys
-    if keys is not None:
-        left_key_cols = keys
-        right_key_cols = keys
-    else:
-        left_key_cols = left_keys or []
-        right_key_cols = right_keys or []
-
-    # Get key arrays
-    left_key_arrays = [left_arrays[k] for k in left_key_cols]
-    right_key_arrays = [right_arrays[k] for k in right_key_cols]
-
-    # Choose optimal path based on number of keys
-    if len(left_key_cols) == 1:
-        # Single key - use direct ismember (fastest path)
-        left_indices = _anti_join_single_key(left_key_arrays[0], right_key_arrays[0])
-    else:
-        # Multiple keys - use composite key approach
-        left_indices = _anti_join_composite_key(left_key_arrays, right_key_arrays)
-
-    # Build result - only left columns
-    result = {}
-    for col, arr in left_arrays.items():
-        result[col] = arr[left_indices]
-
-    return result
-
-
-# =============================================================================
-
-
-# =============================================================================
-# Cython single-pass hash join driver (pandas._libs.lazy_join)
-# =============================================================================
 
 # Probe rows below this run single-threaded (thread-pool overhead dominates).
 PARALLEL_JOIN_MIN_ROWS = 500_000
@@ -666,7 +45,6 @@ PARALLEL_JOIN_MIN_ROWS = 500_000
 _DENSE_JOIN_SLOTS_PER_ROW = 32
 _DENSE_JOIN_MIN_SLOTS = 1 << 22
 _DENSE_JOIN_MAX_SLOTS = 1 << 28
-_BAIL = object()
 
 
 def join_pool() -> LazyPool:
@@ -747,16 +125,15 @@ def _dense_build(keys: np.ndarray, kmin: int, pos: np.ndarray) -> bool:
 
 
 def dense_unique_join(
-    left_keys: np.ndarray, right_keys: np.ndarray, max_hit_fraction: float | None
-) -> Any:
+    left_keys: np.ndarray, right_keys: np.ndarray
+) -> tuple[np.ndarray, np.ndarray] | None:
     """Inner join through a key -> row position array, or ``None``.
 
     Applies when the build (right) keys are unique and span a small range.
     Build is one fused scatter with duplicate detection and the probe one
     fused bounds-check-and-load pass per chunk (``pandas._libs.lazy_join``
     dense kernels, ``nogil``), run on threads, so output stays
-    left-row-major exactly like the hash kernel. Returns ``_BAIL`` when
-    the sampled hit rate exceeds ``max_hit_fraction``.
+    left-row-major exactly like the hash kernel.
     """
     n_right = len(right_keys)
     kmin = int(right_keys.min())
@@ -775,20 +152,17 @@ def dense_unique_join(
             np.ascontiguousarray(right_keys, dtype=np.int64), kmin, pos
         ):
             return None  # duplicate build keys: CSR hash table handles fan-out
-        return _dense_probe(left_keys, pos, kmin, max_hit_fraction)
+        return _dense_probe(left_keys, pos, kmin)
     finally:
         give_pos(scratch)
 
 
 def _dense_probe(
-    left_keys: np.ndarray, pos: np.ndarray, kmin: int, max_hit_fraction: float | None
-) -> Any:
+    left_keys: np.ndarray, pos: np.ndarray, kmin: int
+) -> tuple[np.ndarray, np.ndarray]:
     """Probe ``left_keys`` against a built position array (see
     ``dense_unique_join``)."""
-    from pandas._libs.lazy_join import (
-        dense_probe_chunk,
-        dense_probe_count,
-    )
+    from pandas._libs.lazy_join import dense_probe_chunk
 
     left_keys = np.ascontiguousarray(left_keys, dtype=np.int64)
 
@@ -799,13 +173,6 @@ def _dense_probe(
         return out_l[:n], out_r[:n]
 
     n_left = len(left_keys)
-    if max_hit_fraction is not None and n_left > 200_000:
-        step = max(1, n_left // 65_536)
-        samp = np.ascontiguousarray(left_keys[::step])
-        est = dense_probe_count(samp, pos, kmin) / len(samp)
-        if est > max_hit_fraction:
-            return _BAIL
-
     n_threads = thread_count()
     if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
         return probe(0, n_left)
@@ -849,6 +216,56 @@ _PRESCREEN_RATIO = 8
 _PRESCREEN_MIN_ROWS = 200_000
 _PRESCREEN_MAX_SPAN = 1 << 27
 _PRESCREEN_MAX_HIT = 0.25
+
+
+@register_kernel("semi_join", "numpy")
+def numpy_semi_join(left: list[np.ndarray], right: list[np.ndarray]) -> np.ndarray:
+    """Which rows of the key columns ``left`` are among those of ``right``.
+    Missing keys match each other, as in ``pd.merge``."""
+    if len(left) == 1:
+        return _members(left[0], right[0])
+    n_left = len(left[0])
+    codes = _row_codes(
+        [np.concatenate([a, b]) for a, b in zip(left, right, strict=True)]
+    )
+    return _members(codes[:n_left], codes[n_left:])
+
+
+def _row_codes(columns: list[np.ndarray]) -> np.ndarray:
+    """One int64 per row, equal where the rows are."""
+    codes = np.zeros(len(columns[0]), dtype=np.int64)
+    size = 1  # codes are below it
+    for column in columns:
+        found, uniques, _ = dispatch_kernel("factorize", "numpy", column)
+        n_values = len(uniques) + 1  # (0 for a missing key)
+        if size * n_values >= 1 << 63:
+            codes, uniques, _ = dispatch_kernel("factorize", "numpy", codes)
+            size = len(uniques)
+        codes = codes * n_values + (found + 1)
+        size *= n_values
+    return codes
+
+
+def _members(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Which values of ``left`` are among those of ``right``."""
+    from pandas._libs import hashtable as htable
+
+    if not len(left) or not len(right):
+        return np.zeros(len(left), dtype=np.bool_)
+    if left.dtype != right.dtype and all(a.dtype.kind in "iufb" for a in (left, right)):
+        # as a merge compares them: an int64 key that an outer join gave
+        # missing values is float64
+        common = np.result_type(left, right)
+        left, right = left.astype(common), right.astype(common)
+    elif left.dtype.kind in "mM" and left.dtype.kind == right.dtype.kind:
+        # (as integers, for the table, and since NaT is not equal to NaT)
+        common = np.result_type(left, right)
+        left = left.astype(common, copy=False).view("i8")
+        right = right.astype(common, copy=False).view("i8")
+    try:
+        return htable.ismember(np.ascontiguousarray(left), np.ascontiguousarray(right))
+    except TypeError:
+        return np.isin(left, right)  # a type without a table
 
 
 def members_in_pandas(
@@ -1030,33 +447,12 @@ def _sorted_unique_join(
     return pos, right_idx
 
 
-@overload
 def inner_join_indexers_i8(
     left_keys: np.ndarray,
     right_keys: np.ndarray,
-    max_hit_fraction: None = None,
     info: dict[Any, Any] | None = None,
     _prescreen: bool = True,
-) -> tuple[np.ndarray, np.ndarray]: ...
-
-
-@overload
-def inner_join_indexers_i8(
-    left_keys: np.ndarray,
-    right_keys: np.ndarray,
-    max_hit_fraction: float | None,
-    info: dict[Any, Any] | None = None,
-    _prescreen: bool = True,
-) -> tuple[np.ndarray, np.ndarray] | None: ...
-
-
-def inner_join_indexers_i8(
-    left_keys: np.ndarray,
-    right_keys: np.ndarray,
-    max_hit_fraction: float | None = None,
-    info: dict[Any, Any] | None = None,
-    _prescreen: bool = True,
-) -> tuple[np.ndarray, np.ndarray] | None:
+) -> tuple[np.ndarray, np.ndarray]:
     """``(left_idx, right_idx)`` for an inner join on int64 keys.
 
     ``info``, when given, gets ``right_unique=True`` if the right keys were
@@ -1071,21 +467,18 @@ def inner_join_indexers_i8(
     kernels driven by a thread pool above ``PARALLEL_JOIN_MIN_ROWS`` probe
     rows — the same no-OpenMP pattern as the radix sort driver in core.py.
     """
-    from pandas._libs.lazy_join import (
-        build_join_table_i8,
-        probe_count_chunk,
-    )
+    from pandas._libs.lazy_join import build_join_table_i8
 
     n_left = len(left_keys)
     if n_left == 0 or len(right_keys) == 0:
         empty = np.empty(0, dtype=np.int64)
         return empty, empty
 
-    dense = dense_unique_join(left_keys, right_keys, max_hit_fraction)
+    dense = dense_unique_join(left_keys, right_keys)
     if dense is not None:
-        if info is not None and dense is not _BAIL:
+        if info is not None:
             info["right_unique"] = True
-        return None if dense is _BAIL else dense
+        return dense
 
     if (
         _prescreen
@@ -1096,10 +489,6 @@ def inner_join_indexers_i8(
     ):
         found = _sorted_unique_join(left_keys, right_keys)
         if found is not None:
-            if max_hit_fraction is not None and len(found[0]) > (
-                max_hit_fraction * n_left
-            ):
-                return None
             return found
         member = key_member_mask(
             left_keys,
@@ -1110,8 +499,6 @@ def inner_join_indexers_i8(
         if member is not None:
             # probe the hits only; they stay in left row order
             hits = np.flatnonzero(member)
-            if max_hit_fraction is not None and len(hits) > max_hit_fraction * n_left:
-                return None
             if not len(hits):
                 empty = np.empty(0, dtype=np.int64)
                 return empty, empty
@@ -1132,22 +519,9 @@ def inner_join_indexers_i8(
         and left_keys.flags.c_contiguous
         and right_keys.flags.c_contiguous
     ):
-        return _shared_build_join(left_keys, right_keys, max_hit_fraction, info)
+        return _shared_build_join(left_keys, right_keys, info)
 
     slot_key, slot_gid, counts, offsets, group_rows = build_join_table_i8(right_keys)
-
-    if max_hit_fraction is not None and n_left > 200_000:
-        # Sampled selectivity pre-screen: the caller only wants this path for
-        # *selective* joins (high-hit shapes lose to pd.merge's consolidated
-        # block gather on wide intermediates). A strided sample of the probe
-        # estimates output/probe cheaply; bail before paying the full probe.
-        step = max(1, n_left // 65_536)
-        samp = np.ascontiguousarray(left_keys[::step])
-        est = probe_count_chunk(samp, 0, len(samp), slot_key, slot_gid, counts) / len(
-            samp
-        )
-        if est > max_hit_fraction:
-            return None
 
     if len(counts) == len(right_keys):
         # unique build keys (a primary key): one probe pass, no count pass
@@ -1283,9 +657,8 @@ _SHARED_BUILD_MIN_KEYS = 100_000
 def _shared_build_join(
     left_keys: np.ndarray,
     right_keys: np.ndarray,
-    max_hit_fraction: float | None,
     info: Any,
-) -> tuple[np.ndarray, np.ndarray] | None:
+) -> tuple[np.ndarray, np.ndarray]:
     """``inner_join_indexers_i8`` past its shortcuts, on the hash table the
     morsel joins build across threads. Same output: left rows in order,
     a left row's matches in right order."""
@@ -1294,7 +667,6 @@ def _shared_build_join(
     n_left = len(left_keys)
     slots, counts, offsets, group_rows = engine_entry.hash_build(right_keys)
     unique = counts is None
-    none = np.empty(0, dtype=np.intp)
 
     def probe(lo: int, n: int, *out: np.ndarray) -> int:
         if unique:
@@ -1303,128 +675,7 @@ def _shared_build_join(
             left_keys, None, lo, n, slots, counts, offsets, group_rows, *out
         )
 
-    if max_hit_fraction is not None and n_left > 200_000:
-        # the sampled selectivity pre-screen of the caller above
-        step = max(1, n_left // 65_536)
-        samp = np.ascontiguousarray(left_keys[::step])
-        if unique:
-            est = lm.probe_unique(
-                samp,
-                None,
-                0,
-                len(samp),
-                slots,
-                np.empty(len(samp), dtype=np.intp),
-                np.empty(len(samp), dtype=np.intp),
-                np.empty(len(samp), dtype=np.intp),
-            )
-        else:
-            est = abs(
-                lm.probe_multi(
-                    samp,
-                    None,
-                    0,
-                    len(samp),
-                    slots,
-                    counts,
-                    offsets,
-                    group_rows,
-                    none,
-                    none,
-                    none,
-                )
-            )
-        if est / len(samp) > max_hit_fraction:
-            return None
-
     if unique and info is not None:
         info["right_unique"] = True
     per_row = 1.0 if unique else len(right_keys) / len(counts)
     return pairs_in_order(probe, n_left, per_row)
-
-
-def partitioned_join_gather(
-    left_keys: np.ndarray,
-    right_keys: np.ndarray,
-    right_payload_rm: np.ndarray,
-    n_buckets: int = 16,
-    preserve_order: bool = True,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Fused partitioned parallel inner join + row-major payload gather.
-
-    For an inner join on a single ``int64`` key with a **unique build (right)
-    side** (TPC-H fact→dim joins): radix-partition both sides by key hash, then
-    per partition build a cache-resident hash table on the right keys, probe the
-    left keys, and ``memcpy`` the matched right row's payload directly into the
-    output (fused — no intermediate index array). Beats Polars on wide payloads
-    at SF-3 scale in the unordered mode (see ``JOIN_KERNEL_REBUILD_PROBE.md``).
-
-    ``right_payload_rm`` is the right (dim) payload as a **row-major** block of
-    shape ``(n_right, P)`` float64 (so each match is one contiguous copy).
-    Returns ``(out_payload_rm, out_left_rows)``: the gathered payload as a
-    row-major ``(K, P)`` block and the matched left row indices.
-
-    ``preserve_order=True`` returns rows in exact ``pd.merge`` (left-row) order
-    via an O(N) position map (valid under the unique-build assumption); the
-    ``False`` fast core returns partition order.
-
-    The unique-build assumption is NOT checked here (the engine gates on it /
-    falls back); a non-unique build produces wrong counts.
-    """
-
-    from pandas._libs.lazy_join import (
-        join_gather_bucket_rm,
-        partition_by_bucket,
-    )
-
-    n_left = len(left_keys)
-    p_cols = right_payload_rm.shape[1]
-    if n_left == 0 or len(right_keys) == 0:
-        return np.empty((0, p_cols), dtype=np.float64), np.empty(0, dtype=np.int64)
-
-    lks, lrs, lb = partition_by_bucket(left_keys, n_buckets)
-    rks, rrs, rb = partition_by_bucket(right_keys, n_buckets)
-
-    def _bucket(b: Any) -> tuple[np.ndarray, np.ndarray] | None:
-        cap = int(lb[b + 1] - lb[b])
-        if cap == 0 or rb[b + 1] == rb[b]:
-            return None
-        out = np.empty((cap, p_cols), dtype=np.float64)
-        out_lrow = np.empty(cap, dtype=np.int64)
-        cnt = join_gather_bucket_rm(
-            lks,
-            lrs,
-            int(lb[b]),
-            int(lb[b + 1]),
-            rks,
-            rrs,
-            int(rb[b]),
-            int(rb[b + 1]),
-            right_payload_rm,
-            out,
-            out_lrow,
-        )
-        if cnt == 0:
-            return None
-        return out[:cnt], out_lrow[:cnt]
-
-    if n_left < PARALLEL_JOIN_MIN_ROWS:
-        parts = [r for r in map(_bucket, range(n_buckets)) if r is not None]
-    else:
-        n_workers = min(8, n_buckets)
-        with LazyPool(n_workers) as ex:
-            parts = [r for r in ex.map(_bucket, range(n_buckets)) if r is not None]
-
-    if not parts:
-        return np.empty((0, p_cols), dtype=np.float64), np.empty(0, dtype=np.int64)
-    out = np.concatenate([p[0] for p in parts], axis=0)
-    out_lrow = np.concatenate([p[1] for p in parts])
-    if preserve_order:
-        # O(N) stable position map: unique build ⇒ left rows unique in the
-        # output, so ordering by left row reproduces pd.merge inner order.
-        pos = np.full(n_left, -1, dtype=np.int64)
-        pos[out_lrow] = np.arange(len(out_lrow))
-        order = pos[pos >= 0]
-        out = out[order]
-        out_lrow = out_lrow[order]
-    return out, out_lrow

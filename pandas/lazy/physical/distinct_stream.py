@@ -39,8 +39,8 @@ from pandas.lazy.physical.distinct_two_passes import distinct_in_two_passes
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
-    _storable,
     key_hashes,
+    storable,
 )
 from pandas.lazy.physical.sort_limit import multikey_sort_indices
 from pandas.lazy.physical.sort_stream import sorted_stream
@@ -108,7 +108,7 @@ def distinct_batches(
         # (rows after a sort may come before those seen)
         seen = not sorted_by and n_rows(kept) > _FEW and repeats > _REPEATS
         if (size > before * _MANY or seen) and all(
-            _storable(arr, name in keys) for name, arr in kept.items()
+            storable(arr, name in keys) for name, arr in kept.items()
         ):
             if (
                 again is not None

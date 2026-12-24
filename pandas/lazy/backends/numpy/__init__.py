@@ -7,7 +7,7 @@ These kernels use NumPy functions directly on NumPy arrays.
 Submodules:
 - core: Arithmetic, comparison, logical, null, aggregation, sort, unique, cast
 - groupby: GroupBy aggregation operations
-- join: Join operations (inner, left, right, outer, cross)
+- join: Matching rows of integer keys, on all threads
 - window: Cumulative and window functions
 - datetime: Datetime extraction and manipulation
 - string: String operations

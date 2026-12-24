@@ -98,14 +98,6 @@ class TestSortedUniqueJoin:
         tm.assert_numpy_array_equal(got[0], want[0], check_dtype=False)
         tm.assert_numpy_array_equal(got[1], want[1], check_dtype=False)
 
-    def test_hit_fraction_bails(self, monkeypatch):
-        monkeypatch.setattr(nj, "_PRESCREEN_MIN_ROWS", 0)
-        left = np.arange(1000, dtype=np.int64)
-        # (repeats: unique build keys take the position-array join)
-        right = np.repeat(np.arange(50, dtype=np.int64), 2)
-        assert nj.inner_join_indexers_i8(left, right, 0.05) is None
-        assert nj.inner_join_indexers_i8(left, right, 0.5) is not None
-
 
 class TestGroupedNunique:
     @pytest.mark.parametrize("seed", range(10))

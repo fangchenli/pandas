@@ -134,7 +134,7 @@ def main():
     con.close()
     print(f"sf={args.sf} buckets={args.b}  li={len(lk):,}  ord={len(ok):,}")
 
-    cur = inner_join_indexers_i8(lk, ok, max_hit_fraction=None)
+    cur = inner_join_indexers_i8(lk, ok)
     par = partitioned_join(lk, ok, args.b)
     cs_cur = checksum(lk, ok, cur[0], cur[1])
     cs_par = checksum(lk, ok, par[0], par[1])
@@ -150,7 +150,7 @@ def main():
             .collect()
         )
 
-    cur_ms = med(lambda: inner_join_indexers_i8(lk, ok, max_hit_fraction=None))
+    cur_ms = med(lambda: inner_join_indexers_i8(lk, ok))
     par_ms = med(lambda: partitioned_join(lk, ok, args.b))
     pol_ms = med(pol)
     print(f"\nCURRENT inner_join_indexers_i8 : {cur_ms:7.1f} ms")

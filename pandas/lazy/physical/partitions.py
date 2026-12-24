@@ -139,7 +139,7 @@ def bounded_map[T](
                 future.exception()
 
 
-def _storable(arr: ArrayLike, key: bool) -> bool:
+def storable(arr: ArrayLike, key: bool) -> bool:
     """Whether a column can be held in spill files and keyed by hash."""
     if isinstance(arr, np.ndarray):
         return arr.dtype.kind in "iufbmM"

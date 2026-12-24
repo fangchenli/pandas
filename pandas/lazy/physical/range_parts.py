@@ -132,7 +132,7 @@ class RangeParts:
 # Ranges
 
 
-def _evenly(values: ArrayLike, n: int) -> ArrayLike:
+def evenly(values: ArrayLike, n: int) -> ArrayLike:
     """At most about ``n`` of ``values``, evenly spaced."""
     step = max(len(values) // n, 1)
     if isinstance(values, np.ndarray):

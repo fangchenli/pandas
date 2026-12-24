@@ -24,6 +24,7 @@ from pandas._libs.lazy_rows import (
 )
 
 from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.physical.batching import with_first
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
@@ -162,7 +163,7 @@ def _repeated(
         return len(keys)
 
     total = 0
-    for n in _side_by_side(_chain(first, rest), mark, memory):
+    for n in _side_by_side(with_first(first, rest), mark, memory):
         total += n
         # (the bits held now are given back before the table is made)
         if not memory.fits(KeyTable.size_for(total) - bits.nbytes):
@@ -197,7 +198,7 @@ def _first_rows(
                 # (more keys than expected look like repeats)
                 came = came.larger()
             goes = rows[new == 0]
-            yield 2 * arrays_nbytes(arrays), functools.partial(_take, arrays, goes)
+            yield 2 * arrays_nbytes(arrays), functools.partial(_without, arrays, goes)
 
     try:
         yield {}
@@ -208,7 +209,7 @@ def _first_rows(
         memory.give()
 
 
-def _take(arrays: ArrayDict, goes: np.ndarray) -> ArrayDict:
+def _without(arrays: ArrayDict, goes: np.ndarray) -> ArrayDict:
     """``arrays`` without the rows ``goes``."""
     if not len(goes):
         return arrays
@@ -232,8 +233,3 @@ def _side_by_side[T](
         ),
         _limit(memory),
     )
-
-
-def _chain(first: ArrayDict, rest: Iterator[ArrayDict]) -> Iterator[ArrayDict]:
-    yield first
-    yield from rest

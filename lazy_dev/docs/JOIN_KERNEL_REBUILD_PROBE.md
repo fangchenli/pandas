@@ -117,7 +117,8 @@ left, and **`memcpy`s the matched right row's payload directly** into a
   Row-major gather measured ~2.2x faster than column-major at high P; the
   dim-side transpose to row-major is cheap (small build side, done once).
 
-Validated (`benchmarks/bench_partitioned_join.py`, 10M⋈2.5M unique build,
+(The prototype and its benchmarks were removed on 2026-12-24.) Validated
+(`benchmarks/bench_partitioned_join.py`, 10M⋈2.5M unique build,
 best-of-5; correctness vs pd.merge exact for ordered, multiset for unordered):
 
 | P | fused unordered | fused ordered | pd.merge | polars |

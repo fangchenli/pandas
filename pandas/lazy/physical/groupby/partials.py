@@ -25,7 +25,7 @@ from pandas.lazy.naming import (
 )
 from pandas.lazy.physical.base import SELECTION_COL
 from pandas.lazy.physical.groupby.coded import part_aggregates
-from pandas.lazy.physical.partitions import _storable
+from pandas.lazy.physical.partitions import storable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -125,7 +125,7 @@ def _plan(
     relevant = list(dict.fromkeys([*group_cols, *(c for _, c, _ in specs)]))
     if any(c not in batch for c in relevant):
         return None
-    if not all(_storable(batch[c], c in group_cols) for c in relevant):
+    if not all(storable(batch[c], c in group_cols) for c in relevant):
         return None
     taken = {*relevant, *(out for out, _, _ in specs), SELECTION_COL}
     first_row = None

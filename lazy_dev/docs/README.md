@@ -74,9 +74,9 @@ pandas/lazy/
 │                     # is tested against: collect(use_physical_planner=False))
 ├── scan.py           # Lazy file scanning (Parquet, CSV)
 ├── physical/         # Physical planner and operators (package: base, scans,
-│                     # project_filter, groupby + groupby_keys / _reduce /
-│                     # _sorted / _coded / _gates, join, reshape, fused,
-│                     # sort_limit, planner)
+│                     # project_filter, reshape, fused, sort_limit, planner)
+│   ├── groupby/      # Group-bys: the operator and its ways, one per module
+│   └── join/         # Joins of two tables and chains of joins, likewise
 ├── cost.py           # Engine cost model: decision constants + provenance
 ├── engine/           # Pipeline engine: graph compiler, executor,
 │                     # decision layer, morsel parallelism (ENGINE_DESIGN.md)

@@ -89,7 +89,7 @@ class ChainBatch:
     encode: Encoder
 
 
-def _morsel_pipelines() -> bool:
+def runs_morsels() -> bool:
     from pandas import get_option
 
     return bool(get_option("compute.lazy.morsel_pipelines"))
@@ -219,7 +219,7 @@ class PhysicalJoinChain(PhysicalPlan):
             compose_ok
             and (self.order_free or restore)
             and self.steps
-            and _morsel_pipelines()
+            and runs_morsels()
         ):
             ran = self._run_morsels(base_arrays, restore, batch)
             encode = None if batch is None else batch.encode

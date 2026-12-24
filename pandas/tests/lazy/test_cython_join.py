@@ -67,13 +67,6 @@ class TestKernelIndexers:
         assert (lk == rk[ri]).all()
         assert (li == np.arange(len(lk))).all()  # left order preserved
 
-    def test_selectivity_bail(self, rng):
-        from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
-
-        lk = rng.integers(0, 1000, 300_000).astype(np.int64)
-        rk = np.arange(1000, dtype=np.int64)  # 100% hit rate
-        assert inner_join_indexers_i8(lk, rk, max_hit_fraction=0.5) is None
-
 
 class TestDenseUniqueJoin:
     """Direct-address path: unique, dense build keys."""
@@ -88,7 +81,7 @@ class TestDenseUniqueJoin:
         # probe keys below, inside and above the build range, plus extremes
         lk = rng.integers(-2000, 3000, 4000).astype(np.int64)
         lk[:2] = [np.iinfo(np.int64).min, np.iinfo(np.int64).max]
-        assert join_mod.dense_unique_join(lk, rk, None) is not None
+        assert join_mod.dense_unique_join(lk, rk) is not None
         li, ri = join_mod.inner_join_indexers_i8(lk, rk)
         left = pd.DataFrame({"k": lk, "li": np.arange(len(lk))})
         right = pd.DataFrame({"k": rk, "ri": np.arange(len(rk))})
@@ -102,19 +95,8 @@ class TestDenseUniqueJoin:
         lk = np.arange(10, dtype=np.int64)
         dup = np.array([1, 2, 2, 3], dtype=np.int64)
         sparse = np.array([0, 2**40], dtype=np.int64)
-        assert dense_unique_join(lk, dup, None) is None
-        assert dense_unique_join(lk, sparse, None) is None
-
-    def test_selectivity_bail(self, rng):
-        from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
-
-        lk = rng.integers(0, 1000, 300_000).astype(np.int64)
-        rk = np.arange(1000, dtype=np.int64)
-        assert inner_join_indexers_i8(lk, rk, max_hit_fraction=0.5) is None
-        lk[::4] += 5000  # 25% misses: under the cap, so the join runs
-        li, ri = inner_join_indexers_i8(lk, rk, max_hit_fraction=0.9)
-        assert (lk[li] == rk[ri]).all()
-        assert len(li) == int((lk < 1000).sum())
+        assert dense_unique_join(lk, dup) is None
+        assert dense_unique_join(lk, sparse) is None
 
 
 class TestEngineParity:
@@ -540,7 +522,7 @@ class TestJoinChainComposition:
         for hi in (50_000, 500, 20_000, 60_000):
             right = rng.permutation(np.arange(hi, dtype=np.int64))[: hi // 2]
             left = rng.integers(0, hi + 50, 3_000).astype(np.int64)
-            got = nj.dense_unique_join(left, right, None)
+            got = nj.dense_unique_join(left, right)
             lookup = pd.Series(np.arange(len(right)), index=right)
             hit = np.flatnonzero(np.isin(left, right))
             tm.assert_numpy_array_equal(got[0], hit.astype(np.int64))
@@ -709,7 +691,7 @@ class TestPayloadAwareGate:
         """Return (fast_path_used, phys, eager): whether the Cython indexer
         ran (it avoids pd.merge), seen by spying on the name the join
         operator calls."""
-        from pandas.lazy.physical.join import hash_join as J
+        from pandas.lazy.physical.join import pairs as J
 
         calls = []
         orig = J.inner_join_indexers_i8
@@ -773,103 +755,6 @@ class TestPayloadAwareGate:
         used, phys, eager = self._run(left, right, on="k")
         tm.assert_frame_equal(phys, eager)
         assert used
-
-
-class TestPartitionByBucket:
-    """The radix-partition foundation for the partitioned parallel hash join
-    (``lazy_dev/docs/JOIN_KERNEL_REBUILD_PROBE.md``)."""
-
-    def test_partition_preserves_keys_and_groups(self):
-        from pandas._libs.lazy_join import partition_by_bucket
-
-        rng = np.random.default_rng(0)
-        keys = rng.integers(0, 1000, 50_000).astype(np.int64)
-        for n_buckets in (1, 2, 8, 64):
-            sk, sr, bounds = partition_by_bucket(keys, n_buckets)
-            # row mapping reconstructs the sorted keys exactly
-            tm.assert_numpy_array_equal(keys[sr], sk)
-            # it is a permutation of the input rows
-            tm.assert_numpy_array_equal(
-                np.sort(sr), np.arange(len(keys), dtype=np.int64)
-            )
-            # bounds delimit n_buckets contiguous groups covering all rows
-            assert len(bounds) == n_buckets + 1
-            assert bounds[0] == 0 and bounds[-1] == len(keys)
-            assert np.all(np.diff(bounds) >= 0)
-            # within each bucket, all keys hash to the same bucket id
-            h = (sk.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(40)
-            bid = (h & np.uint64(n_buckets - 1)).astype(np.int64)
-            for b in range(n_buckets):
-                seg = bid[bounds[b] : bounds[b + 1]]
-                assert np.all(seg == b)
-
-    def test_partition_empty(self):
-        from pandas._libs.lazy_join import partition_by_bucket
-
-        sk, sr, bounds = partition_by_bucket(np.empty(0, dtype=np.int64), 8)
-        assert len(sk) == 0 and len(sr) == 0
-        tm.assert_numpy_array_equal(bounds, np.zeros(9, dtype=np.int64))
-
-
-class TestPartitionedJoinGather:
-    """Fused partitioned parallel join + row-major gather
-    (``partitioned_join_gather``; ``JOIN_KERNEL_REBUILD_PROBE.md``)."""
-
-    def _oracle(self, lk, rk, rpay_cols):
-        # pd.merge inner order with payload columns from the (unique) right side
-        P = rpay_cols.shape[0]
-        ldf = pd.DataFrame({"key": lk, "_lrow": np.arange(len(lk))})
-        rdf = pd.DataFrame({"key": rk, **{f"p{j}": rpay_cols[j] for j in range(P)}})
-        m = pd.merge(ldf, rdf, on="key", how="inner")
-        return m
-
-    @pytest.mark.parametrize("P", [0, 1, 3, 9])
-    def test_ordered_matches_pd_merge(self, P):
-        from pandas.lazy.backends.numpy.join import partitioned_join_gather
-
-        rng = np.random.default_rng(P + 1)
-        nL, nR = 4000, 900
-        lk = rng.integers(0, nR, nL).astype(np.int64)
-        rk = np.arange(nR, dtype=np.int64)  # unique build
-        rpay_cols = rng.standard_normal((P, nR))
-        rpay_rm = np.ascontiguousarray(rpay_cols.T) if P else np.empty((nR, 0))
-        out, lrow = partitioned_join_gather(lk, rk, rpay_rm, preserve_order=True)
-        m = self._oracle(lk, rk, rpay_cols)
-        tm.assert_numpy_array_equal(lrow, m["_lrow"].to_numpy())
-        for j in range(P):
-            tm.assert_numpy_array_equal(out[:, j], m[f"p{j}"].to_numpy())
-
-    def test_unordered_is_pd_merge_multiset(self):
-        from pandas.lazy.backends.numpy.join import partitioned_join_gather
-
-        rng = np.random.default_rng(0)
-        nL, nR, P = 4000, 900, 3
-        lk = rng.integers(0, nR, nL).astype(np.int64)
-        rk = np.arange(nR, dtype=np.int64)
-        rpay_cols = rng.standard_normal((P, nR))
-        rpay_rm = np.ascontiguousarray(rpay_cols.T)
-        out, lrow = partitioned_join_gather(lk, rk, rpay_rm, preserve_order=False)
-        m = self._oracle(lk, rk, rpay_cols)
-        assert sorted(lrow.tolist()) == sorted(m["_lrow"].to_numpy().tolist())
-        # payload still tracks its left row (sort both by left row, compare)
-        order = np.argsort(lrow, kind="stable")
-        tm.assert_numpy_array_equal(lrow[order], np.sort(m["_lrow"].to_numpy()))
-
-    def test_no_match_and_empty(self):
-        from pandas.lazy.backends.numpy.join import partitioned_join_gather
-
-        rk = np.arange(50, dtype=np.int64)
-        payload = np.random.default_rng(0).standard_normal((2, 50))
-        rpay_rm = np.ascontiguousarray(payload.T)
-        # no overlap
-        lk = np.arange(100, 200, dtype=np.int64)
-        out, lrow = partitioned_join_gather(lk, rk, rpay_rm, preserve_order=True)
-        assert len(lrow) == 0 and out.shape == (0, 2)
-        # empty left
-        out, lrow = partitioned_join_gather(
-            np.empty(0, np.int64), rk, rpay_rm, preserve_order=True
-        )
-        assert len(lrow) == 0
 
 
 class TestLeftJoinKernel:
@@ -1035,36 +920,29 @@ class TestDenseAndUniqueProbeKernels:
         rng = np.random.default_rng(5)
         right = rng.permutation(np.arange(100, 5_100, dtype=np.int64))[:3_000]
         left = rng.integers(0, 5_300, n_left).astype(np.int64)
-        got = nj.dense_unique_join(left, right, None)
+        got = nj.dense_unique_join(left, right)
         exp = self._reference(left, right)
         tm.assert_numpy_array_equal(got[0], exp[0])
         tm.assert_numpy_array_equal(got[1], exp[1])
 
-    def test_dense_build_rejects_duplicates(self):
-        from pandas._libs.lazy_join import dense_build_i8
-
-        assert dense_build_i8(np.array([3, 5, 3], dtype=np.int64), 3, 3) is None
-        pos = dense_build_i8(np.array([5, 3], dtype=np.int64), 3, 3)
-        tm.assert_numpy_array_equal(pos, np.array([1, -1, 0], dtype=np.int32))
-
+    @pytest.mark.parametrize("parallel", [False, True])
     @pytest.mark.parametrize("dup", [False, True])
-    def test_parallel_dense_build_matches_serial(self, dup, monkeypatch):
-        # slot-range split: same array as the serial build, and a repeated
-        # key is caught whichever thread's range it falls in
-        from pandas._libs.lazy_join import dense_build_i8
-
+    def test_dense_build(self, dup, parallel, monkeypatch):
+        # one slot per key value holding its row, -1 where no key is; a
+        # repeated key is caught whichever thread's range of slots it is in
         import pandas.lazy.backends.numpy.join as nj
 
-        monkeypatch.setattr(nj, "PARALLEL_JOIN_MIN_ROWS", 100)
+        monkeypatch.setattr(nj, "PARALLEL_JOIN_MIN_ROWS", 100 if parallel else 10**6)
         keys = np.random.default_rng(7).permutation(np.arange(50, 20_050))[:9_000]
         keys = keys.astype(np.int64)
         if dup:
             keys[-1] = keys[4_000]
         got = np.empty(20_000, dtype=np.int32)
-        ok = nj._dense_build(keys, 50, got)
-        assert ok == (not dup)
+        assert nj._dense_build(keys, 50, got) == (not dup)
         if not dup:
-            tm.assert_numpy_array_equal(got, dense_build_i8(keys, 50, 20_000))
+            expected = np.full(20_000, -1, dtype=np.int32)
+            expected[keys - 50] = np.arange(len(keys), dtype=np.int32)
+            tm.assert_numpy_array_equal(got, expected)
 
     @pytest.mark.parametrize("n_left", [1, 10_000, 700_000])
     def test_unique_probe_matches_reference(self, n_left, monkeypatch):
@@ -1296,16 +1174,13 @@ def test_shared_build_join_is_the_serial_build_join(seed, monkeypatch):
     else:
         right = rng.permutation(np.arange(n_right) * 10**7)
     left = rng.choice(right, n_left) if seed % 5 else rng.integers(-span, span, n_left)
-    hit = None if seed % 4 else 0.5
     got = []
     for gate in (10**12, 0):
         monkeypatch.setattr(nj, "_SHARED_BUILD_MIN_KEYS", gate)
         info: dict = {}
         with pd.option_context("compute.lazy.threads", 4):
-            got.append((nj.inner_join_indexers_i8(left, right, hit, info=info), info))
+            got.append((nj.inner_join_indexers_i8(left, right, info=info), info))
     (old, old_info), (new, new_info) = got
     assert old_info == new_info
-    assert (old is None) == (new is None)
-    if old is not None:
-        tm.assert_numpy_array_equal(new[0], old[0])
-        tm.assert_numpy_array_equal(new[1], old[1])
+    tm.assert_numpy_array_equal(new[0], old[0])
+    tm.assert_numpy_array_equal(new[1], old[1])

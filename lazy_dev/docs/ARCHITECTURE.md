@@ -232,22 +232,20 @@ evaluator and every optimizer pass already knows them.
   construction, and it is the fastest path measured (it beats both the custom
   indexer hash join and Arrow/acero — see `benchmarks/H2O_BENCHMARK.md`). A
   left table's index that is kept rides along as one of its columns.
-- **acero hash join** — for joins feeding an order-free sink (or under
-  `collect(order="relaxed")`) with acero-safe keys; an internally-parallel
-  fallback, now rarely faster than `pd.merge` for in-memory data.
 - **The engine's own kernels** — joins on integer or text keys run
   on Cython indexers in `pd.merge`'s row order: inner, left and outer ones in
   memory, and all but cross joins batch by batch
   (see LARGER_THAN_MEMORY.md). A right join is planned as a left join with its
   tables swapped (`as_left_join`), unless the row index is kept, which comes
-  from the left table. Semi and anti joins use pandas' `hashtable.ismember`
-  for other keys.
+  from the left table. Semi and anti joins on other keys
+  use pandas' `hashtable.ismember` or Arrow's semi join, whichever has the
+  keys' storage (the `semi_join` kernels).
 - **Grace hash join (size-triggered, out-of-core)** — used *only* when
   spilling is enabled **and** the materialized inputs exceed the operator
   budget; small joins with spill enabled still take the fast `pd.merge` path.
   Both sides are hash-partitioned and spilled, partition pairs joined in
-  memory (each pair itself via `pd.merge`), with a **sort-merge fallback**
-  on pathological skew (`physical/join.py:_execute_sort_merge_fallback`).
+  memory (each pair itself via `pd.merge`), and both tables are
+  merged whole on pathological skew (`physical/join/grace.py`).
 - **Parallel side execution** — left and right subplans execute concurrently.
 
 ### Windows and Distinct Out of Core
@@ -317,7 +315,7 @@ small data never pays pool overhead.
   order): it is the only tie order the eager evaluator, NumPy engine, and
   Arrow engine (whose sorts are inherently stable) can all agree on, and
   the equivalence suite asserts it.
-- **Parallel gather** (`physical/join.py:take_all_columns`) — applying sort
+- **Parallel gather** (`physical/gather.py:take_all_columns`) — applying sort
   indices to result columns fans out per column (~2.5x for 4 columns at
   10M rows); used by single- and multi-key sort paths.
 - **Parallel concat inputs** — `PhysicalConcat.execute()` runs independent

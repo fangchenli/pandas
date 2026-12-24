@@ -57,22 +57,22 @@ Usage
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import tempfile
-import uuid
 from dataclasses import (
     dataclass,
     field,
 )
 from enum import Enum
+import json
+import os
 from pathlib import Path
+import shutil
+import tempfile
 from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
 )
+import uuid
 
 import numpy as np
 import pyarrow as pa
@@ -94,9 +94,15 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from pandas.lazy.backends.types import ArrayDict, ArrayLike
+    from pandas.lazy.backends.types import (
+        ArrayDict,
+        ArrayLike,
+    )
 
-from typing import TYPE_CHECKING, Self
+from typing import (
+    TYPE_CHECKING,
+    Self,
+)
 
 # =============================================================================
 # Grace-partition hashing
@@ -1395,7 +1401,7 @@ class GraceHashJoiner:
         # Only inner joins are supported: outer-family joins need the
         # missing side of a single-sided partition null-padded to the full
         # output schema, which is not implemented. Callers gate on this
-        # (physical/join.py only spills inner joins); fail loudly otherwise
+        # (physical/join/hash_join.py only spills inner joins); fail loudly otherwise
         # rather than dropping columns / crashing in the concat below.
         if how != "inner":
             raise NotImplementedError(

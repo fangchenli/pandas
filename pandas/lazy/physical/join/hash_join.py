@@ -10,22 +10,18 @@ from dataclasses import (
     field,
 )
 from typing import TYPE_CHECKING
-import warnings
 
 import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends import (
     dispatch_kernel,
-    has_kernel,
 )
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     dataframe_to_arrays,
     extract_array,
     record_fallback,
-    selection_to_arrow,
-    selection_to_numpy,
     with_room_for_missing,
 )
 from pandas.lazy.backends.join_keys import (
@@ -35,37 +31,26 @@ from pandas.lazy.backends.join_keys import (
     ranked_keys,
 )
 from pandas.lazy.backends.numpy.join import (
-    _BAIL,
     dense_unique_join,
     inner_join_indexers_i8,
     members_in_pandas,
 )
-from pandas.lazy.backends.spill import (
-    GraceHashJoiner,
-    get_arrays_bytes,
-)
 from pandas.lazy.backends.types import is_index_col
-from pandas.lazy.naming import fresh_name
 from pandas.lazy.physical.base import (
     OrderDropped,
     PhysicalPlan,
     StreamedBatches,
 )
 from pandas.lazy.physical.gather import (
-    _is_arrow,
-    _stable_row_order,
-    _take_one,
+    is_arrow,
     parallel_index,
     take_all_columns,
+    take_column,
     take_or_missing,
     takes_missing,
 )
+from pandas.lazy.physical.join import grace
 from pandas.lazy.physical.join.composite import _selected
-from pandas.lazy.physical.join.grace import (
-    PhysicalSortMergeJoin,
-    _key_sort_indices,
-    zero_copy_frame,
-)
 from pandas.lazy.physical.join.pairs import (
     _dense_membership_keep,
     _from_either,
@@ -73,6 +58,7 @@ from pandas.lazy.physical.join.pairs import (
     _one_key,
     _order_by,
     _without_missing_keys,
+    inner_pairs,
     same_type,
     with_unmatched,
 )
@@ -83,7 +69,6 @@ from pandas.lazy.physical.late import (
 )
 from pandas.lazy.threads import (
     LazyPool,
-    arrow_use_threads,
 )
 
 if TYPE_CHECKING:
@@ -116,7 +101,7 @@ def _index_columns(arrays: ArrayDict) -> ArrayDict:
 def _data_storage(*sides: ArrayDict) -> str:
     """'arrow' / 'numpy' / 'mixed' over the data (non-index) columns."""
     kinds = {
-        "arrow" if _is_arrow(arr) else "numpy"
+        "arrow" if is_arrow(arr) else "numpy"
         for side in sides
         for name, arr in side.items()
         if not is_index_col(name)
@@ -129,33 +114,15 @@ def _data_storage(*sides: ArrayDict) -> str:
 @dataclass
 class PhysicalHashJoin(PhysicalPlan):
     """
-    Hash-based join with build/probe optimization.
+    The join of two tables on equal keys, in the row order of ``pd.merge``.
 
-    Good for equi-joins with reasonable key cardinality.
-    Uses kernel dispatch for efficient join on Arrow or NumPy arrays.
+    Over whole tables (``_join_arrays``), joins on integer or text keys run on
+    the kernels of ``pandas._libs.lazy_join``: the lookup is built on the
+    smaller table where that pays, and the rows are put back in order. Other
+    keys go to ``pd.merge``. Under a ``SpillConfig``, an inner join of tables
+    larger than an operator may hold runs through parts on disk (grace.py).
 
-    Build/Probe Optimization
-    ------------------------
-    For inner joins and semi/anti joins, the hash table is built on the
-    smaller side for optimal performance. This reduces memory usage and
-    improves cache locality.
-
-    - Inner join: Build on smaller side, probe with larger
-    - Left join: Must build on right (probe side is left)
-    - Right join: Must build on left (probe side is right)
-    - Outer join: No optimization (need both sides)
-
-    Grace Hash Join (Spill-Enabled)
-    -------------------------------
-    When spilling is enabled and data exceeds memory budget, this operator
-    uses Grace hash join:
-
-    1. Partition both sides by hash of join key(s) into N partitions
-    2. Spill partitions to disk
-    3. For each partition pair (i, i): load into memory and perform regular hash join
-    4. Concatenate results from all partition joins
-
-    This allows joining datasets larger than available memory.
+    Where a side comes in batches (``execute_batches``): side.py.
     """
 
     left: PhysicalPlan
@@ -170,11 +137,6 @@ class PhysicalHashJoin(PhysicalPlan):
     # Estimated row counts for build/probe optimization (set by planner)
     left_rows_estimate: int | None = None
     right_rows_estimate: int | None = None
-    # Set by the decision layer when this join feeds an order-insensitive
-    # sink (groupby/sort/distinct) and key types are acero-safe: routes
-    # to Arrow's internally-parallel hash join (~4x at 10M x 1M). Joins
-    # whose row order is observable keep pd.merge's order.
-    planned_acero: bool = False
     # Nothing downstream sees the order of the rows of a left, outer, semi or
     # anti join (set by the decision layer): one with a right table too large
     # to hold may give them part by part (physical/join/side.py), and says so
@@ -264,90 +226,32 @@ class PhysicalHashJoin(PhysicalPlan):
 
         Split from ``execute`` so PhysicalJoinChain can run any chain step on
         already-materialized arrays with exactly this node's semantics
-        (spill-aware Grace, pd.merge/Cython fast paths, acero).
+        (parts on disk, the kernels, ``pd.merge``).
         """
-        equi = self.on is not None or (
-            self.left_on is not None and self.right_on is not None
-        )
-
-        # Out-of-core: spill to a Grace hash join, but only when the
-        # materialized inputs actually exceed the operator memory budget.
-        # Size-triggered (not merely spill-enabled), so turning spilling on no
-        # longer pessimizes small joins - those fall through to the fast
-        # in-memory pd.merge below; only genuinely large joins partition/spill.
-        # Only inner joins spill: the Grace path's single-sided partitions need
-        # null-padding of the missing side, which is not implemented (it would
-        # crash / drop columns), so left/right/outer fall through to the
-        # in-memory pd.merge below rather than partitioning.
-        if (
-            context.spill_enabled
-            and context.spill_manager is not None
-            and self.how == "inner"
-            and equi
-        ):
-            assert context._spill_config is not None
-            budget = context._spill_config.operator_budget_mb * 1024 * 1024
-            in_memory_bytes = get_arrays_bytes(left_arrays) + get_arrays_bytes(
-                right_arrays
-            )
-            if in_memory_bytes > budget:
-                return self._execute_grace_hash_join(context, left_arrays, right_arrays)
-
-        # pd.merge fast path. pd.merge IS the eager-pandas semantics this join
-        # promises to match - so it is row-order- and null-correct by
-        # construction (no acero-safe key gate needed) - and it is the fastest
-        # path measured on the H2O db-benchmark: it beats both the custom
-        # indexer hash join and Arrow/acero by 2-7x, because acero's parallel
-        # join is undone by the Arrow<->pandas round-trip on payload columns.
-        # Used for in-memory equi-joins whose index is not observed downstream
-        # (the default RangeIndex regenerates at output); for the others the
-        # left's index comes along (below).
-        if (
-            self.how in ("inner", "left", "right", "outer")
-            and equi
-            and not context.preserve_index
-            and not context.user_set_index
-        ):
-            return self._execute_pandas_merge(left_arrays, right_arrays)
-
-        # Acero fast path (planned): only when the index is not observed
-        # downstream - index columns cannot survive an order-destroying
-        # join meaningfully, and the default RangeIndex is regenerated
-        # at output anyway.
-        if (
-            self.planned_acero
-            and not context.preserve_index
-            and not context.user_set_index
-            and _data_storage(left_arrays, right_arrays) == "arrow"
-        ):
-            return self._execute_acero_join(left_arrays, right_arrays)
-
-        # Separate index columns - we'll include left index in join to preserve it
-        left_index_cols = {k: v for k, v in left_arrays.items() if is_index_col(k)}
-        left_data = {k: v for k, v in left_arrays.items() if not is_index_col(k)}
-        right_data = {k: v for k, v in right_arrays.items() if not is_index_col(k)}
-
-        # Include left index columns in left_data so they get the same row selection
-        # This allows index preservation when preserve_index=True is used
-        left_data_with_index = {**left_data, **left_index_cols}
-
-        # Cross join requires special handling (no kernel, use DataFrame)
         if self.how == "cross":
-            return self._execute_cross_join(left_data_with_index, right_data)
-
-        # Semi and anti joins
+            return self._execute_cross_join(left_arrays, right_arrays)
         if self.how in ("semi", "anti"):
-            return self._execute_semi_anti_join(left_data_with_index, right_data)
-
-        # The left's index rides along as one of its columns
-        if self.how in ("inner", "left", "right", "outer") and equi:
-            return self._execute_pandas_merge(
-                left_arrays, right_arrays, keep_left_index=True
+            return self._execute_semi_anti_join(left_arrays, right_arrays)
+        # Only inner joins spill: an outer one needs the rows of a part that
+        # has no counterpart filled up with missing values.
+        if (
+            self.how == "inner"
+            and self.key_pairs()
+            and grace.exceeds_operator_budget(context, left_arrays, right_arrays)
+        ):
+            return self._reorder_columns(
+                grace.grace_hash_join(self, context, left_arrays, right_arrays)
             )
-
-        # (not Arrow's join: its threads hand back the chunks of a chunked
-        # input in any order)
-        return self._execute_dataframe_join(left_arrays, right_arrays, context)
+        # The left table's index rides along as one of its columns where it is
+        # observed downstream (else a RangeIndex is made at output). Not
+        # through Arrow's join: its threads hand back the chunks of a chunked
+        # input in any order, and its round trip on payload columns costs more
+        # than its parallel join gains.
+        return self._execute_pandas_merge(
+            left_arrays,
+            right_arrays,
+            keep_left_index=context.preserve_index or context.user_set_index,
+        )
 
     def _reorder_columns(self, result: ArrayDict) -> ArrayDict:
         """Reorder result columns to match schema order."""
@@ -369,9 +273,7 @@ class PhysicalHashJoin(PhysicalPlan):
         left_data: ArrayDict,
         right_data: ArrayDict,
     ) -> ArrayDict:
-        """Execute semi or anti join."""
-
-        kernel_name = "semi_join" if self.how == "semi" else "anti_join"
+        """The left rows that have a match on the right, or have none."""
         if self.on is not None:
             lkeys = rkeys = list(self.on)
         else:
@@ -392,100 +294,27 @@ class PhysicalHashJoin(PhysicalPlan):
                     for n, a in left_data.items()
                 }
             # (one number for all the keys)
-            lkeys, rkeys = lkeys[:1], rkeys[:1]
             lk, rk = {lkeys[0]: ask}, {rkeys[0]: among}
 
-        # Keep-positions are computed from the key columns only, in their
+        # The rows to keep are found from the key columns only, in their
         # storage; every left column is then gathered in its own storage.
-        pos = fresh_name("__semi_pos__", {*lkeys, *rkeys})
-        n_left = len(next(iter(left_data.values()))) if left_data else 0
-        positions = np.arange(n_left, dtype=np.int64)
+        left_keys, right_keys = [*lk.values()], [*rk.values()]
         key_storage = _data_storage(lk, rk)
-        on = {"keys": lkeys} if lkeys == rkeys else {}
-        if not on:
-            on = {"left_keys": lkeys, "right_keys": rkeys}
         if key_storage == "arrow":
-            # (the kernel joins on shared names)
-            left_table, right_table = _without_missing_keys(
-                [*lk.values()], [*rk.values()]
+            member = dispatch_kernel(
+                "semi_join", "arrow", *_without_missing_keys(left_keys, right_keys)
             )
-            names = left_table.column_names
-            out = dispatch_kernel(
-                kernel_name,
-                "arrow",
-                left_table.append_column(pos, selection_to_arrow(positions)),
-                right_table,
-                keys=names,
-            )
-            keep = np.sort(selection_to_numpy(out.column(pos)))
-        elif key_storage == "numpy" and has_kernel(kernel_name, "numpy"):
-            out = dispatch_kernel(
-                kernel_name,
-                "numpy",
-                {**lk, pos: positions},
-                rk,
-                keys=on.get("keys"),
-                left_keys=on.get("left_keys"),
-                right_keys=on.get("right_keys"),
-            )
-            keep = out[pos]
+        elif key_storage == "numpy":
+            member = dispatch_kernel("semi_join", "numpy", left_keys, right_keys)
         else:
             # mixed key storage: eager pandas membership (``isin``)
-            record_fallback(
-                self.how + "_join",
-                f"{key_storage} key storage",
-                "coercion" if key_storage == "mixed" else "coverage",
-            )
+            record_fallback(self.how + "_join", "mixed key storage", "coercion")
             member = members_in_pandas(
-                [array_to_pandas(lk[k]) for k in lkeys],
-                [array_to_pandas(rk[k]) for k in rkeys],
+                [array_to_pandas(a) for a in left_keys],
+                [array_to_pandas(a) for a in right_keys],
             )
-            keep = np.flatnonzero(member if self.how == "semi" else ~member)
+        keep = np.flatnonzero(member if self.how == "semi" else ~member)
         return take_all_columns(left_data, keep)
-
-    def _execute_acero_join(
-        self,
-        left_arrays: ArrayDict,
-        right_arrays: ArrayDict,
-    ) -> ArrayDict:
-        """Order-free join through Arrow's internally-parallel hash join.
-
-        Used only when the decision layer planned it (consumer sink is
-        order-insensitive, key types acero-safe) and the runtime index
-        guards passed. Index columns are dropped: row order does not
-        survive, and the caller's sink does not observe it.
-        """
-
-        def to_table(arrays: ArrayDict) -> pa.Table:
-            cols = {}
-            for name, arr in arrays.items():
-                if is_index_col(name):
-                    continue
-                cols[name] = arr  # all-Arrow (gated by the caller)
-            return pa.table(cols)
-
-        left_table = to_table(left_arrays)
-        right_table = to_table(right_arrays)
-
-        if self.on is not None:
-            keys = list(self.on)
-            right_keys = keys
-        else:
-            keys = list(self.left_on or ())
-            right_keys = list(self.right_on or ())
-
-        join_type = "inner" if self.how == "inner" else "left outer"
-        result = left_table.join(
-            right_table,
-            keys=keys,
-            right_keys=right_keys,
-            join_type=join_type,
-            left_suffix=self.suffix[0],
-            right_suffix=self.suffix[1],
-            use_threads=arrow_use_threads(),
-        )
-        out: ArrayDict = {name: result.column(name) for name in result.column_names}
-        return self._reorder_columns(out)
 
     def _single_key_pair(self) -> tuple[str, str] | None:
         """(left name, right name) of an inner join on one key pair."""
@@ -559,7 +388,7 @@ class PhysicalHashJoin(PhysicalPlan):
                 if isinstance(arr, np.ndarray):
                     return parallel_index(arr, right_rows)
                 # (else the driver materializes this side)
-                return _take_one(arr, right_rows) if joinable(arr, arr) else None
+                return take_column(arr, right_rows) if joinable(arr, arr) else None
 
         resolved = self._join_key_arrays_i64(left_comp.column, right_get)
         if resolved is None:
@@ -569,52 +398,16 @@ class PhysicalHashJoin(PhysicalPlan):
         if (set(left_comp.col_map) & set(right_arrays)) - shared:
             return None  # driver materializes and joins via _join_arrays
 
-        dense = None
-        if 4 * len(lk64) < len(rk64) <= 8 * len(lk64):
-            # A large right side with unique, dense keys (a primary key such
-            # as o_orderkey) still builds cheaply as a position array, and the
-            # natural direction needs no order-restoring sort. Only up to 8x:
-            # past that the hash build on the small left wins (q3, q5).
-            dense = dense_unique_join(lk64, rk64, None)
-        if dense is None and not preserve_order and len(lk64) <= 8 * len(rk64):
-            # order-free: a unique, dense chain key (q5's customer keys)
-            # builds a position array and the right side probes it, skipping
-            # the hash build over the duplicated right keys. Also when the
-            # chain is the larger side (q10: 150K customers against 57K
-            # filtered orders, 6 ms hashed and 0.2 ms this way).
-            swapped = dense_unique_join(rk64, lk64, None)
-            if swapped is not None:
-                right_idx, chain_rows = swapped
-                right_idx = _selected(right_rows, right_idx)
-                return left_comp.extend(chain_rows, right_arrays, right_idx, shared)
         info: dict[str, bool] = {}
-        if dense is not None:
-            chain_rows, right_idx = dense
-            info["right_unique"] = True
-        elif len(rk64) <= 4 * len(lk64):
-            # Natural: build right, probe the chain in row order — preserves
-            # pd.merge's cascade order by construction.
-            chain_rows, right_idx = inner_join_indexers_i8(lk64, rk64, info=info)
-        if info.get("right_unique") and len(chain_rows) == len(lk64):
-            # Unique right keys and every chain row matched: the output is
-            # the chain's rows in order (a fact table against a dimension's
-            # primary key), so nothing is re-mapped and base columns stay
-            # zero-copy.
-            right_idx = _selected(right_rows, right_idx)
-            return left_comp.extend(None, right_arrays, right_idx, shared)
-        if dense is not None or len(rk64) <= 4 * len(lk64):
-            pass
-        elif preserve_order:
-            right_probe, chain_build = inner_join_indexers_i8(rk64, lk64)
-            order = _stable_row_order(chain_build, len(lk64))
-            chain_rows = chain_build[order]
-            right_idx = right_probe[order]
-        else:
-            # Order-free chain: keep the kernel's probe-major order.
-            right_idx, chain_rows = inner_join_indexers_i8(rk64, lk64)
-
+        chain_rows, right_idx = inner_pairs(lk64, rk64, info, preserve_order)
+        # Unique right keys and every chain row matched: the output is the
+        # chain's rows in order (a fact table against a dimension's primary
+        # key), so nothing is re-mapped and base columns stay zero-copy.
+        whole = info.get("right_unique") and len(chain_rows) == len(lk64)
         right_idx = _selected(right_rows, right_idx)
-        return left_comp.extend(chain_rows, right_arrays, right_idx, shared)
+        return left_comp.extend(
+            None if whole else chain_rows, right_arrays, right_idx, shared
+        )
 
     def _suffixed_columns(
         self,
@@ -701,35 +494,7 @@ class PhysicalHashJoin(PhysicalPlan):
         # with a smaller side over 500K rows, or more than half the probes
         # hitting, to pd.merge, whose key factorization then took 85 of
         # TPC-H q14's 143 ms at SF-10.
-        cap = None
-        if 4 * len(lk64) < len(rk64) <= 8 * len(lk64):
-            # see _compose_step: a unique, dense large right side builds
-            # cheaply and keeps the natural (order-preserving) direction
-
-            dense = dense_unique_join(lk64, rk64, cap)
-            if dense is _BAIL:
-                return None
-        else:
-            dense = None
-        if dense is not None:
-            left_idx, right_idx = dense
-        elif len(rk64) <= 4 * len(lk64):
-            # Natural direction: build right, probe left → pd.merge order.
-            result = inner_join_indexers_i8(lk64, rk64, max_hit_fraction=cap)
-            if result is None:
-                return None
-            left_idx, right_idx = result
-        else:
-            # Right side much larger: build on the (small) left, probe with
-            # the right, then restore left-row-major order. NumPy's stable
-            # sort on integers is a radix sort.
-            result = inner_join_indexers_i8(rk64, lk64, max_hit_fraction=cap)
-            if result is None:
-                return None
-            right_probe, left_build = result
-            order = _stable_row_order(left_build, len(lk64))
-            left_idx = left_build[order]
-            right_idx = right_probe[order]
+        left_idx, right_idx = inner_pairs(lk64, rk64)
 
         out: ArrayDict = {}
         raw_update(out, take_all_columns(left_cols, left_idx))
@@ -769,7 +534,7 @@ class PhysicalHashJoin(PhysicalPlan):
             return None
 
         n_left = len(lk64)
-        swapped = dense_unique_join(rk64, lk64, None) if len(rk64) > len(lk64) else None
+        swapped = dense_unique_join(rk64, lk64) if len(rk64) > len(lk64) else None
         if swapped is not None:
             # unique, dense left keys (customer.c_custkey): build on the left,
             # probe the large right, then order left-major with a counting
@@ -920,7 +685,7 @@ class PhysicalHashJoin(PhysicalPlan):
             for name, arr in arrays.items():
                 if is_index_col(name) and not keep_index:
                     continue
-                if _is_arrow(arr):
+                if is_arrow(arr):
                     ca = (
                         arr
                         if isinstance(arr, pa.ChunkedArray)
@@ -980,178 +745,6 @@ class PhysicalHashJoin(PhysicalPlan):
                     out[name] = extract_array(merged[name])
         return self._reorder_columns(out)
 
-    def _execute_grace_hash_join(
-        self,
-        context: ExecutionContext,
-        left_arrays: ArrayDict | None = None,
-        right_arrays: ArrayDict | None = None,
-    ) -> ArrayDict:
-        """
-        Execute join using Grace hash join for larger-than-memory data.
-
-        Grace hash join partitions both sides by hash of join keys, spills
-        partitions to disk, then joins matching partition pairs in memory.
-
-        Runtime Adaptation
-        ------------------
-        After partitioning, if the join detects pathological behavior
-        (skewed partitions, max partition exceeds budget), it falls back
-        to sort-merge join which has more predictable I/O patterns.
-        """
-
-        # Sides are normally materialized by the caller (execute) and passed
-        # in so the size-based spill decision can be made; materialize here
-        # only when called directly without them.
-        if left_arrays is None or right_arrays is None:
-            left_arrays, right_arrays = self._execute_sides_parallel(context)
-
-        spill_manager = context.spill_manager
-        if spill_manager is None:
-            # Fallback to regular in-memory join
-            return self._execute_dataframe_join(left_arrays, right_arrays, context)
-
-        # Separate index columns
-        left_index_cols = {k: v for k, v in left_arrays.items() if is_index_col(k)}
-        left_data = {k: v for k, v in left_arrays.items() if not is_index_col(k)}
-        right_data = {k: v for k, v in right_arrays.items() if not is_index_col(k)}
-
-        # Determine join keys
-        if self.on is not None:
-            left_keys = list(self.on)
-            right_keys = list(self.on)
-        else:
-            left_keys = list(self.left_on) if self.left_on else []
-            right_keys = list(self.right_on) if self.right_on else []
-
-        # Determine number of partitions based on data size and memory budget
-        spill_config = context._spill_config
-        assert spill_config is not None
-        operator_budget = spill_config.operator_budget_mb * 1024 * 1024
-
-        # Estimate size of left + right data
-
-        left_size = get_arrays_bytes(left_data)
-        right_size = get_arrays_bytes(right_data)
-        total_size = left_size + right_size
-
-        # Calculate number of partitions needed
-        # Each partition pair should fit in operator budget
-        num_partitions = max(4, int(total_size / operator_budget) + 1)
-        # Cap at reasonable number to avoid too many small files
-        num_partitions = min(num_partitions, 256)
-
-        # Create Grace hash joiner
-        joiner = GraceHashJoiner(
-            spill_manager=spill_manager,
-            num_partitions=num_partitions,
-            name="join",
-            suffix=self.suffix,
-        )
-
-        # Partition both sides
-        joiner.partition_left(left_data, left_keys)
-        joiner.partition_right(right_data, right_keys)
-
-        # Check for pathological behavior after partitioning
-        # If detected, fall back to sort-merge join
-        if joiner.is_pathological(operator_budget):
-            stats = joiner.get_stats()
-            warnings.warn(
-                f"Hash join detected pathological spill behavior "
-                f"(skew_ratio={stats['skew_ratio']:.1f}, "
-                f"empty_partitions={stats['empty_partitions']}/{num_partitions * 2}). "
-                f"Falling back to sort-merge join.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return self._execute_sort_merge_fallback(
-                left_data, right_data, left_keys, right_keys, context
-            )
-
-        # Perform join across all partition pairs
-        # the caller sends only inner joins here
-        result = joiner.join(how=self.how)  # type: ignore[arg-type]
-
-        # Add back left index columns if present
-        # Note: index ordering may not be preserved in partitioned join
-        if left_index_cols:
-            # For now, we don't preserve index in Grace hash join
-            # This could be added by including index cols in partition data
-            pass
-
-        return self._reorder_columns(result)
-
-    def _execute_sort_merge_fallback(
-        self,
-        left_data: ArrayDict,
-        right_data: ArrayDict,
-        left_keys: list[str],
-        right_keys: list[str],
-        context: ExecutionContext,
-    ) -> ArrayDict:
-        """
-        Fall back to sort-merge join when hash join becomes pathological.
-
-        Sort-merge join has more predictable I/O patterns and handles
-        skewed data better than hash join with many partitions.
-        """
-
-        # Sort both sides by join keys
-        def sort_by_keys(arrays: ArrayDict, keys: list[str]) -> ArrayDict:
-            if not keys:
-                return arrays
-            return take_all_columns(arrays, _key_sort_indices(arrays[keys[0]]))
-
-        left_sorted = sort_by_keys(left_data, left_keys)
-        right_sorted = sort_by_keys(right_data, right_keys)
-
-        # Use PhysicalSortMergeJoin's merge logic
-        # Create a temporary instance to reuse the merge code
-        temp_join = PhysicalSortMergeJoin(
-            left=self.left,  # Not used, just for schema
-            right=self.right,
-            on=self.on,
-            left_on=self.left_on,
-            right_on=self.right_on,
-            how=self.how,  # type: ignore[arg-type]
-            suffix=self.suffix,
-            schema=self.schema,
-        )
-
-        return temp_join._merge_sorted(
-            left_sorted, right_sorted, left_keys, right_keys, context
-        )
-
-    def _execute_dataframe_join(
-        self,
-        left_arrays: ArrayDict,
-        right_arrays: ArrayDict,
-        context: ExecutionContext,
-    ) -> ArrayDict:
-        """Fallback: eager ``DataFrame.merge`` over zero-copy frames."""
-
-        left_df = zero_copy_frame(left_arrays)
-        right_df = zero_copy_frame(right_arrays)
-
-        if self.on is not None:
-            result_df = left_df.merge(
-                right_df,
-                on=list(self.on),
-                how=self.how,  # type: ignore[arg-type]
-                suffixes=self.suffix,
-            )
-        else:
-            result_df = left_df.merge(
-                right_df,
-                left_on=list(self.left_on) if self.left_on else None,
-                right_on=list(self.right_on) if self.right_on else None,
-                how=self.how,  # type: ignore[arg-type]
-                suffixes=self.suffix,
-            )
-
-        arrays, _, _ = dataframe_to_arrays(result_df)
-        return {k: v for k, v in arrays.items() if not is_index_col(k)}
-
     def _execute_cross_join(
         self,
         left_data: ArrayDict,
@@ -1159,12 +752,11 @@ class PhysicalHashJoin(PhysicalPlan):
     ) -> ArrayDict:
         """Execute cross join (Cartesian product)."""
 
-        left_df = zero_copy_frame(left_data)
-        right_df = zero_copy_frame(right_data)
-
-        result_df = left_df.merge(right_df, how="cross", suffixes=self.suffix)
-        arrays, _, _ = dataframe_to_arrays(result_df)
-        return {k: v for k, v in arrays.items() if not is_index_col(k)}
+        left_df = grace.zero_copy_frame(left_data)
+        right_df = grace.zero_copy_frame(right_data)
+        return grace.data_columns(
+            left_df.merge(right_df, how="cross", suffixes=self.suffix)
+        )
 
     def _execute_sides_parallel(
         self, context: ExecutionContext

@@ -35,7 +35,6 @@ from libc.stdlib cimport (
     free,
     malloc,
 )
-from libc.string cimport memcpy
 
 import numpy as np
 
@@ -515,174 +514,11 @@ def region_fill(
 
 
 # ---------------------------------------------------------------------------
-# Radix partition for the partitioned parallel hash join.
-#
-# A monolithic hash join on a large key set is single-threaded on the build and
-# does two full probe passes (count, fill). Partitioning both sides by key-hash
-# into B cache-resident buckets lets the per-bucket joins run in parallel and
-# keeps each hash table in cache. This is an O(N) counting sort (two passes), the
-# same no-OpenMP pattern as lazy_radix.pyx; the per-bucket joins are driven by a
-# Python thread pool over ``build_join_table_i8`` + ``probe_*_chunk``.
-# ---------------------------------------------------------------------------
-@cython.boundscheck(False)
-@cython.wraparound(False)
-def partition_by_bucket(const int64_t[::1] keys, int64_t n_buckets):
-    """Counting-sort ``keys`` into ``n_buckets`` (power-of-two) hash buckets.
-
-    Returns ``(sorted_keys, sorted_rows, bounds)`` where each bucket ``b`` is the
-    contiguous slice ``[bounds[b], bounds[b+1])`` of ``sorted_keys`` (and the
-    original row index in ``sorted_rows``). ``nogil`` two-pass O(N) counting sort.
-    """
-    cdef Py_ssize_t n = keys.shape[0]
-    bucket_of = np.empty(n, dtype=np.int64)
-    counts = np.zeros(n_buckets, dtype=np.int64)
-    cdef int64_t[::1] bucket_v = bucket_of
-    cdef int64_t[::1] counts_v = counts
-    cdef Py_ssize_t i
-    cdef int64_t b
-    cdef uint64_t mask = <uint64_t>(n_buckets - 1)
-    cdef uint64_t h
-    # histogram first (need offsets before scatter)
-    with nogil:
-        for i in range(n):
-            h = (<uint64_t>keys[i]) * <uint64_t>0x9E3779B97F4A7C15
-            b = <int64_t>((h >> 40) & mask)
-            bucket_v[i] = b
-            counts_v[b] += 1
-    bounds = np.empty(n_buckets + 1, dtype=np.int64)
-    bounds[0] = 0
-    np.cumsum(counts, out=bounds[1:])
-    out_keys = np.empty(n, dtype=np.int64)
-    out_rows = np.empty(n, dtype=np.int64)
-    cursor = np.empty(n_buckets, dtype=np.int64)
-    cdef int64_t[::1] outk_v = out_keys
-    cdef int64_t[::1] outr_v = out_rows
-    cdef int64_t[::1] cursor_v = cursor
-    cdef const int64_t[::1] bounds_v = bounds[:n_buckets]
-    cdef int64_t p
-    with nogil:
-        for i in range(n_buckets):
-            cursor_v[i] = bounds_v[i]
-        for i in range(n):
-            b = bucket_v[i]
-            p = cursor_v[b]
-            cursor_v[b] = p + 1
-            outk_v[p] = keys[i]
-            outr_v[p] = i
-    return out_keys, out_rows, bounds
-
-
-# ---------------------------------------------------------------------------
-# Fused per-partition build + probe + ROW-MAJOR payload gather.
-#
-# Variant of join_gather_bucket_f64 that gathers a row-major payload block
-# ``rpay`` of shape (n_right, P): on each match it memcpy's the matched right
-# row's P contiguous float64s into the output row. Row-major makes the gather
-# one cache-line-friendly copy per match (measured ~2.2x faster than a
-# column-major scalar/np.take gather at high P). The build side is small (dim
-# table), so transposing its columns to a row-major block once is cheap; the
-# output is itself a row-major block (the natural consolidated-block form a
-# pandas-returning engine consumes, as pd.merge does). Unique build assumed.
-# ---------------------------------------------------------------------------
-@cython.boundscheck(False)
-@cython.wraparound(False)
-def join_gather_bucket_rm(
-    const int64_t[::1] lkeys,
-    const int64_t[::1] lrows,
-    Py_ssize_t llo,
-    Py_ssize_t lhi,
-    const int64_t[::1] rkeys,
-    const int64_t[::1] rrows,
-    Py_ssize_t rlo,
-    Py_ssize_t rhi,
-    const double[:, ::1] rpay,
-    double[:, ::1] out,
-    int64_t[::1] out_lrow,
-):
-    """Fused inner-join + row-major gather for one partition. Returns count."""
-    cdef Py_ssize_t nr = rhi - rlo
-    cdef Py_ssize_t P = rpay.shape[1]
-    cdef Py_ssize_t cursor = 0
-    cdef Py_ssize_t i, j
-    cdef int64_t key, lrow, rrow
-    cdef uint64_t slot, mask
-    cdef Py_ssize_t m = 8
-    cdef size_t rowbytes = <size_t>P * sizeof(double)
-    cdef int64_t* slot_key
-    cdef int64_t* slot_row
-    if nr == 0 or lhi <= llo:
-        return 0
-    while m < 2 * nr:
-        m <<= 1
-    with nogil:
-        slot_key = <int64_t*>malloc(m * sizeof(int64_t))
-        slot_row = <int64_t*>malloc(m * sizeof(int64_t))
-        if slot_key == NULL or slot_row == NULL:
-            if slot_key != NULL:
-                free(slot_key)
-            if slot_row != NULL:
-                free(slot_row)
-            with gil:
-                raise MemoryError()
-        mask = <uint64_t>(m - 1)
-        for i in range(m):
-            slot_row[i] = -1
-        for j in range(rlo, rhi):
-            key = rkeys[j]
-            slot = _hash(key) & mask
-            while slot_row[slot] != -1:
-                slot = (slot + 1) & mask
-            slot_key[slot] = key
-            slot_row[slot] = rrows[j]
-        for i in range(llo, lhi):
-            key = lkeys[i]
-            slot = _hash(key) & mask
-            while slot_row[slot] != -1:
-                if slot_key[slot] == key:
-                    lrow = lrows[i]
-                    rrow = slot_row[slot]
-                    if P > 0:
-                        memcpy(&out[cursor, 0], &rpay[rrow, 0], rowbytes)
-                    out_lrow[cursor] = lrow
-                    cursor += 1
-                    break
-                slot = (slot + 1) & mask
-        free(slot_key)
-        free(slot_row)
-    return cursor
-
-
-# ---------------------------------------------------------------------------
 # Direct-address ("dense") join: a build side with unique keys over a small
 # range is a key -> row position array, and the probe is one bounds check
 # and one load per probe row. Both are fused single passes here; the NumPy
 # formulation they replace made seven passes and five temporaries per chunk.
 # ---------------------------------------------------------------------------
-@cython.boundscheck(False)
-@cython.wraparound(False)
-def dense_build_i8(const int64_t[::1] keys, int64_t kmin, int64_t span):
-    """Position array ``pos[key - kmin] = row`` (int32, -1 = absent).
-
-    Returns ``None`` if a key repeats (the build side is not unique). Every
-    key must lie in ``[kmin, kmin + span)``.
-    """
-    pos = np.full(span, -1, dtype=np.int32)
-    cdef int32_t[::1] p = pos
-    cdef Py_ssize_t i, n = keys.shape[0]
-    cdef int64_t k
-    cdef bint dup = False
-    with nogil:
-        for i in range(n):
-            k = keys[i] - kmin
-            if p[k] != -1:
-                dup = True
-                break
-            p[k] = <int32_t>i
-    if dup:
-        return None
-    return pos
-
-
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def dense_build_range_i8(
@@ -742,25 +578,6 @@ def dense_probe_chunk(
                     out_right[n_out] = r
                     n_out += 1
     return n_out
-
-
-@cython.boundscheck(False)
-@cython.wraparound(False)
-def dense_probe_count(
-    const int64_t[::1] keys,
-    const int32_t[::1] pos,
-    int64_t kmin,
-):
-    """Number of ``keys`` present in ``pos`` (selectivity samples)."""
-    cdef Py_ssize_t i, n_hit = 0
-    cdef uint64_t span = <uint64_t>pos.shape[0]
-    cdef uint64_t k
-    with nogil:
-        for i in range(keys.shape[0]):
-            k = <uint64_t>(keys[i] - kmin)
-            if k < span and pos[k] >= 0:
-                n_hit += 1
-    return n_hit
 
 
 @cython.boundscheck(False)

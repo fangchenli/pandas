@@ -7,14 +7,14 @@ query that can be optimized and executed.
 
 from __future__ import annotations
 
-import os
-import warnings
 from contextlib import contextmanager
+import os
 from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
 )
+import warnings
 
 from pandas.util._exceptions import find_stack_level
 
@@ -40,10 +40,9 @@ if TYPE_CHECKING:
     from pandas.lazy.physical.base import PhysicalPlan
     from pandas.lazy.types import Schema
 
-
 import glob
-import json
 from itertools import count
+import json
 
 import pyarrow.parquet as pq
 
@@ -1544,9 +1543,9 @@ class LazyDataFrame:
         order : {"stable", "relaxed"}, default "stable"
             Output row-order contract. ``"stable"`` (default) matches the
             eager pandas row order exactly. ``"relaxed"`` leaves the final
-            row order unspecified, which lets order-preserving inner/left
-            joins route to acero's parallel hash join (substantially faster
-            on large keyed joins). Intermediate order-dependent values
+            row order unspecified, which spares joins, group-bys and
+            distincts putting their rows back in order (and lets some run
+            within a memory budget). Intermediate order-dependent values
             (``shift``/``cum_*``) are still computed over a well-defined
             order — only the terminal output order is relaxed. A sort or
             top-k that ends the query may then also place rows with equal
@@ -1852,7 +1851,7 @@ class LazyDataFrame:
             If True, preserve the original DataFrame index.
         order_relaxed : bool, default False
             If True, leave the final output row order unspecified so
-            order-preserving joins can route to acero (see ``collect``).
+            no operator has to put its rows back in order (see ``collect``).
         spill_config : SpillConfig or None, default None
             Configuration for disk spilling under memory pressure.
         memory_budget : int, str, MemoryBudget or None, default None

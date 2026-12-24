@@ -1,164 +1,33 @@
 """
-Arrow Join kernel implementations.
-
-This module contains join operations (inner, left, right, outer, cross).
+Arrow kernels for joins.
 """
 
-from typing import Any
+from __future__ import annotations
 
-import pyarrow as pa
+from typing import TYPE_CHECKING
+
+import numpy as np
 
 from pandas.lazy.backends import register_kernel
+from pandas.lazy.backends.convert import (
+    selection_to_arrow,
+    selection_to_numpy,
+)
+from pandas.lazy.naming import fresh_name
 
-# Join Operations
-# =============================================================================
-
-
-@register_kernel("hash_join", "arrow")
-def arrow_hash_join(
-    left_table: pa.Table,
-    right_table: pa.Table,
-    *,
-    keys: list[str] | None = None,
-    left_keys: list[str] | None = None,
-    right_keys: list[str] | None = None,
-    join_type: str = "inner",
-    left_suffix: str = "",
-    right_suffix: str = "_right",
-    coalesce_keys: bool = True,
-) -> pa.Table:
-    """
-    Perform a hash join between two Arrow tables.
-
-    Parameters
-    ----------
-    left_table : pa.Table
-        Left table in the join.
-    right_table : pa.Table
-        Right table in the join.
-    keys : list[str] or None
-        Column names to join on (used for both tables).
-    left_keys : list[str] or None
-        Column names from left table to join on.
-    right_keys : list[str] or None
-        Column names from right table to join on.
-    join_type : str, default "inner"
-        Type of join: "inner", "left", "right", "outer", "left semi",
-        "right semi", "left anti", "right anti".
-    left_suffix : str, default ""
-        Suffix to add to left column names for disambiguation.
-    right_suffix : str, default "_right"
-        Suffix to add to right column names for disambiguation.
-    coalesce_keys : bool, default True
-        Whether to coalesce duplicate key columns.
-
-    Returns
-    -------
-    pa.Table
-        Result of the join operation.
-    """
-    # Map pandas join types to PyArrow join types
-    join_type_map = {
-        "inner": "inner",
-        "left": "left outer",
-        "right": "right outer",
-        "outer": "full outer",
-        "cross": None,  # Special case - handled separately
-        "left_semi": "left semi",
-        "right_semi": "right semi",
-        "left_anti": "left anti",
-        "right_anti": "right anti",
-    }
-
-    pa_join_type = join_type_map.get(join_type, join_type)
-
-    if pa_join_type is None:
-        raise ValueError(f"Join type '{join_type}' not supported by Arrow kernel")
-
-    # Determine keys
-    join_keys: list[Any]
-    right_join_keys: list[Any] | None
-    if keys is not None:
-        join_keys = keys if isinstance(keys, list) else [keys]
-        right_join_keys = None
-    else:
-        join_keys = left_keys if isinstance(left_keys, list) else [left_keys]
-        right_join_keys = right_keys if isinstance(right_keys, list) else [right_keys]
-
-    # Perform join
-    result = left_table.join(
-        right_table,
-        keys=join_keys,
-        right_keys=right_join_keys,
-        join_type=pa_join_type,
-        left_suffix=left_suffix if left_suffix else None,
-        right_suffix=right_suffix if right_suffix else None,
-        coalesce_keys=coalesce_keys,
-    )
-
-    return result
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 
 @register_kernel("semi_join", "arrow")
-def arrow_semi_join(
-    left_table: pa.Table,
-    right_table: pa.Table,
-    keys: list[str],
-) -> pa.Table:
-    """
-    Perform a left semi join (filter left by existence in right).
-
-    Parameters
-    ----------
-    left_table : pa.Table
-        Left table in the join.
-    right_table : pa.Table
-        Right table in the join.
-    keys : list[str]
-        Column names to join on.
-
-    Returns
-    -------
-    pa.Table
-        Rows from left table that have matches in right table.
-    """
-    return left_table.join(
-        right_table,
-        keys=keys,
-        join_type="left semi",
-        coalesce_keys=True,
-    )
-
-
-@register_kernel("anti_join", "arrow")
-def arrow_anti_join(
-    left_table: pa.Table,
-    right_table: pa.Table,
-    keys: list[str],
-) -> pa.Table:
-    """
-    Perform a left anti join (filter left by non-existence in right).
-
-    Parameters
-    ----------
-    left_table : pa.Table
-        Left table in the join.
-    right_table : pa.Table
-        Right table in the join.
-    keys : list[str]
-        Column names to join on.
-
-    Returns
-    -------
-    pa.Table
-        Rows from left table that have no matches in right table.
-    """
-    return left_table.join(
-        right_table,
-        keys=keys,
-        join_type="left anti",
-        coalesce_keys=True,
-    )
-
-
-# =============================================================================
+def arrow_semi_join(left: pa.Table, right: pa.Table) -> np.ndarray:
+    """Which rows of the key columns ``left`` are among those of ``right``
+    (columns of the same names, with no missing value)."""
+    names = left.column_names
+    row = fresh_name("__row__", set(names))
+    numbered = left.append_column(row, selection_to_arrow(np.arange(left.num_rows)))
+    # (Arrow's threads give the rows back in any order)
+    found = numbered.join(right, keys=names, join_type="left semi").column(row)
+    member = np.zeros(left.num_rows, dtype=np.bool_)
+    member[selection_to_numpy(found)] = True
+    return member

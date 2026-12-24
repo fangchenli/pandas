@@ -19,10 +19,10 @@ from pandas.lazy.backends.numpy.join import key_member_mask
 from pandas.lazy.backends.types import is_index_col
 from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.gather import (
-    _take_one,
     parallel_index,
     parallel_take_many,
     take_all_columns,
+    take_column,
 )
 from pandas.lazy.physical.late import (
     LateColumn,
@@ -191,7 +191,7 @@ class CompositeJoin:
         if idx is None:
             return arr
         if not isinstance(arr, np.ndarray) and joinable(arr, arr):
-            return _take_one(arr, idx)
+            return take_column(arr, idx)
         if not isinstance(arr, np.ndarray):
             return None
         got = self._cached(name)

@@ -109,7 +109,11 @@ def gathered(batches: Iterable[ArrayDict], rows: int) -> Iterator[ArrayDict]:
         yield concat_batches(group, None)
 
 
-def _chain(first: ArrayDict | None, rest: Iterator[ArrayDict]) -> Iterator[ArrayDict]:
+def with_first(
+    first: ArrayDict | None, rest: Iterator[ArrayDict]
+) -> Iterator[ArrayDict]:
+    """``first`` again, which was looked at, and the ``rest`` of its batches
+    (closed with this one, as ``itertools.chain`` does not)."""
     if first is not None:
         yield first
     yield from rest

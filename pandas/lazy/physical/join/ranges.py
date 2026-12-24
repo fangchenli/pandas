@@ -27,7 +27,7 @@ from pandas.lazy.physical.late import without_index
 from pandas.lazy.physical.partitions import bounded_map
 from pandas.lazy.physical.range_parts import (
     RangeParts,
-    _evenly,
+    evenly,
     key_bounds,
     key_ranges,
 )
@@ -80,7 +80,7 @@ def range_batches(
             arrays = materialized(side.execute(context.clone_for_subplan()))
             side = PrecomputedInput(arrays=arrays, schema=side.output_schema)
             if size := arrays_nbytes(arrays):
-                picked = _evenly(arrays[key], _SAMPLE_ROWS * 4)
+                picked = evenly(arrays[key], _SAMPLE_ROWS * 4)
                 samples.append((picked, size / len(picked)))
         sides.append(side)
     total = sum(len(values) * weight for values, weight in samples)

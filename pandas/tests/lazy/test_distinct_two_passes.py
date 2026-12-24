@@ -219,7 +219,7 @@ def test_to_another_file(tmp_path, frame, paths, passes):
     assert passes == [True, True]
 
 
-@pytest.mark.parametrize("name", ["packed", "_take"])
+@pytest.mark.parametrize("name", ["packed", "_without"])
 def test_an_error(monkeypatch, paths, passes, name):
     # in the first pass, or in the second
     calls = []

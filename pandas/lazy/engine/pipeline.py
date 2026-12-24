@@ -90,6 +90,7 @@ from pandas.lazy.physical.batching import (
     stream_rows,
 )
 from pandas.lazy.physical.children import with_inputs
+from pandas.lazy.physical.groupby.acero_batches import takes_morsels
 from pandas.lazy.physical.groupby.over_sort import over_sorts
 from pandas.lazy.physical.groupby.partials import takes_batches
 from pandas.lazy.physical.join import (
@@ -1324,9 +1325,8 @@ class PipelineExecutor:
                     and pipeline.sink.n_slots == 1
                     else None
                 )
-                if (
-                    isinstance(sink_node, PhysicalHashAggregate)
-                    and sink_node.can_preaggregate()
+                if isinstance(sink_node, PhysicalHashAggregate) and takes_morsels(
+                    sink_node
                 ):
                     batches = parallel.run_morsel_parallel(
                         pipeline, arrays, ctx, n_rows, return_batches=True

@@ -22,11 +22,8 @@ from pandas.lazy.backends.convert import (
     array_to_pandas,
     extract_array,
     get_array_backend,
-    mask_nan_to_null,
     record_fallback,
-    selection_to_arrow,
     selection_to_numpy,
-    to_arrow,
 )
 from pandas.lazy.backends.grouped import (
     NamedAggregates,
@@ -36,7 +33,6 @@ from pandas.lazy.backends.grouped import (
     quantile_arguments,
 )
 from pandas.lazy.backends.numpy.core import sliced_reduce
-from pandas.lazy.backends.numpy.distinct import distinct_count
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
     AggSpec,
@@ -55,10 +51,6 @@ from pandas.lazy.ir import (
     FieldRef,
     Literal,
 )
-from pandas.lazy.naming import (
-    fresh_name,
-    fresh_names,
-)
 from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.base import (
     SELECTION_COL,
@@ -67,13 +59,16 @@ from pandas.lazy.physical.base import (
     PhysicalPlan,
     PrecomputedInput,
     StreamedBatches,
-    empty_schema_arrays,
 )
 from pandas.lazy.physical.gather import (
     parallel_index,
     take_all_columns,
 )
-from pandas.lazy.physical.groupby import gates
+from pandas.lazy.physical.groupby import (
+    acero,
+    acero_batches,
+    gates,
+)
 from pandas.lazy.physical.groupby.coded import (
     TopGroups,
     _coded_beats_acero,
@@ -83,12 +78,7 @@ from pandas.lazy.physical.groupby.coded import (
     _quantiles_together,
 )
 from pandas.lazy.physical.groupby.keys import (
-    _combine_key_codes,
-    _combine_partition_keys,
-    _dense_value_codes,
     _first_appearance_key_codes,
-    _partition_key_arrays,
-    _string_hash_grouped_table,
     few_text_distinct_count,
     groupby_pool,
     hashed_text_distinct_count,
@@ -96,11 +86,7 @@ from pandas.lazy.physical.groupby.keys import (
 from pandas.lazy.physical.groupby.reduce import (
     _CODED_DISTINCT_AGGS,
     _apply_selection,
-    _arrow_sum_in_eager_type,
-    _arrow_value_codes,
     _direct_address_grouped_arrays,
-    _grouped_nunique,
-    _one_zero_distinct,
     _selected_counts,
     _source_key_unique,
 )
@@ -144,43 +130,8 @@ if TYPE_CHECKING:
 # Aggregation Nodes
 # =============================================================================
 
-# Merge functions for two-phase streaming aggregation
-# Maps: original_agg -> merge_agg (to combine partial results)
-_STREAMING_MERGE_FUNCS: dict[str, str] = {
-    "sum": "sum",  # sum of partial sums
-    "count": "sum",  # sum of partial counts
-    "min": "min",  # min of partial mins
-    "max": "max",  # max of partial maxes
-    "first": "first",  # first of firsts (batch order preserved)
-    "last": "last",  # last of lasts (batch order preserved)
-    # mean handled specially: track (sum, count), then divide
-}
-
-
-# Parallel partitioned grouped-aggregate (lazy_dev/docs/PARALLEL_GROUPBY_SCOPE.md).
-# Arrow's Table.group_by is single-threaded but has the best serial hash-agg
-# kernel measured (2.4x Polars' serial). Polars wins high-cardinality group-bys
-# purely by parallelism. So: hash-partition rows by the group key so every group
-# lands wholly in one bucket, run Arrow's group_by on each bucket on its own
-# thread (pyarrow releases the GIL), then concat — no cross-bucket merge. Beats
-# Polars ~1.9x on q20's shape (52 vs 102 ms SF-3) and is bit-exact vs the single
-# Arrow group_by. Module toggle for controlled A/B.
-_PARALLEL_GROUPBY = True
 # rows from which a whole-column n_unique of text uses the group-by's key codes
 _TEXT_DISTINCT_MIN_ROWS = 100_000
-
-
-# ---------------------------------------------------------------------------
-# Parallel string-key group-by via the lazy_groupby factorize kernel
-# (lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md). Arrow's group_by on raw string
-# keys is single-threaded and ~2x Polars on high-cardinality string groups; dictionary-
-# encoding doesn't pay when keys are near-unique. So factorize the mixed
-# (string + numeric/temporal) key into dense int64 codes IN PARALLEL, aggregate
-# on the cheap codes via the existing Arrow kernel (covers every agg func, null
-# semantics, decode), then attach the real key columns at each group's
-# representative row. Reaches Polars parity on q10's group (~30 vs ~57 ms).
-# Module toggle for controlled A/B.
-_STRING_HASH_GROUPBY = True
 
 
 def relevant_storage(storages: set[str]) -> str:
@@ -229,72 +180,6 @@ _PANDAS_AGG_NAMES = {
     "n_unique": "nunique",
     "count_distinct": "nunique",
 }
-
-
-# Hidden streaming-aggregation column: each group's first input position.
-_FIRST_ROW = "__first_row__"
-
-
-def _first_row_name(
-    columns: ArrayDict, group_cols: list[str], agg_specs: list[AggSpec]
-) -> str:
-    """A name for the first-input-row helper column that no input column,
-    key or aggregate output has (``__first_row__`` is a label a user may
-    use too)."""
-    return fresh_name(
-        _FIRST_ROW, {*columns, *group_cols, *(out for out, _, _ in agg_specs)}
-    )
-
-
-def _rebatch_fixed(batches: Any, block_rows: int = 2_000_000) -> Iterator[Any]:
-    """Re-slice a batch stream into EXACT fixed-size blocks.
-
-    Parquet scanner batch boundaries vary run to run (readahead-dependent),
-    so per-batch partial float sums were nondeterministic — measured at
-    SF-300: 1.8M of 3M group sums differed between two identical runs,
-    which broke TPC-H q15's ``total_revenue == max`` equality when its
-    shared subquery was computed twice. Fixed block boundaries make the
-    summation order a pure function of the row stream.
-    """
-    buf: list[Any] = []
-    rows = 0
-
-    def emit(n: int) -> ArrayDict:
-        nonlocal buf, rows
-        names = buf[0].keys()
-        merged = {}
-        for name in names:
-            parts = [b[name] for b in buf]
-            if isinstance(parts[0], (pa.Array, pa.ChunkedArray)):
-                chunks: list[pa.Array] = []
-                for p in parts:
-                    chunks.extend(p.chunks if isinstance(p, pa.ChunkedArray) else [p])
-                merged[name] = pa.chunked_array(chunks)
-            else:
-                merged[name] = np.concatenate(parts) if len(parts) > 1 else parts[0]
-        out = {
-            k: v.slice(0, n) if hasattr(v, "slice") else v[:n]
-            for k, v in merged.items()
-        }
-        rest = {
-            k: v.slice(n) if hasattr(v, "slice") else v[n:] for k, v in merged.items()
-        }
-        buf = [rest] if rows - n > 0 else []
-        rows = rows - n
-        return out
-
-    for b in batches:
-        if not b:
-            continue
-        n = len(next(iter(b.values())))
-        if n == 0:
-            continue
-        buf.append(b)
-        rows += n
-        while rows >= block_rows:
-            yield emit(block_rows)
-    if rows:
-        yield emit(rows)
 
 
 @dataclass
@@ -531,35 +416,13 @@ class PhysicalHashAggregate(PhysicalPlan):
                 sorted_by=(),
             )._execute(context)
 
-        # Try streaming aggregation for memory-efficient processing of large inputs
-        # (e.g., Concat nodes that scan multiple files).
-        #
-        # Streaming is only possible for "mergeable" aggregations where partial
-        # results can be combined algebraically:
-        # - sum: sum of partial sums
-        # - count: sum of partial counts
-        # - min/max: min/max of partial min/max
-        # - mean: sum of sums / sum of counts
-        # - first/last: first of firsts / last of lasts (requires ordering)
-        #
-        # Non-mergeable aggregations (nunique, std, var) require full materialization
-        # because there's no algebraic way to merge partial results without
-        # maintaining per-group state that can grow unbounded.
-        #
-        # Trade-off: Streaming uses less peak memory but has ~2x merge overhead.
-        # For data that fits in RAM, non-streaming is faster.
-        # For data exceeding RAM, streaming prevents OOM errors.
-        # Streaming partials aggregate in Arrow, so they are only an option
-        # when every relevant column is Arrow-stored.
         if (
-            not self.deferred_keys
+            self.input.supports_streaming
+            and not self.deferred_keys
             and not self.coded_keys
-            and self.input.supports_streaming
-            and group_cols
-            and self._can_stream_aggregation(agg_specs)
-            and self._schema_storage(group_cols, agg_specs) == "arrow"
+            and acero_batches.takes_batches(self, group_cols, agg_specs)
         ):
-            return self._execute_streaming_aggregation(group_cols, agg_specs, context)
+            return acero_batches.group_batches(self, group_cols, agg_specs, context)
 
         input_arrays = self.input.execute(context)
 
@@ -1041,16 +904,10 @@ class PhysicalHashAggregate(PhysicalPlan):
             )
             if coded is not None:
                 return self._coded_result(input_arrays, group_cols, coded, context)
-        if self._can_use_arrow_groupby(agg_specs):
-            # count-distinct: acero's hash_count_distinct is slow; the
-            # hybrid path factorizes in Arrow and counts by codes.
+        if acero.takes(input_arrays, group_cols, agg_specs):
             try:
-                if any(spec[2] in _CODED_DISTINCT_AGGS for spec in agg_specs):
-                    return self._execute_hybrid_groupby(
-                        input_arrays, group_cols, agg_specs, context
-                    )
-                return self._execute_arrow_table_groupby(
-                    input_arrays, group_cols, agg_specs, context
+                return acero.group_table(
+                    self, input_arrays, group_cols, agg_specs, context
                 )
             except pa.ArrowNotImplementedError:
                 # no acero kernel for this column type (the sum of a
@@ -1096,17 +953,13 @@ class PhysicalHashAggregate(PhysicalPlan):
             _keys_beside_values(keys, values), group_cols, context
         )
 
-    def _keys_to_index(self, context: ExecutionContext) -> bool:
-        """Whether the group keys become the index: when the index is
-        preserved, unless something above reads them as columns
-        (``keys_as_columns``, see pandas/lazy/index_keys.py)."""
-        return context.preserve_index and not self.keys_as_columns
-
     def _place_group_keys(
         self, result: ArrayDict, group_cols: list[str], context: ExecutionContext
     ) -> ArrayDict:
-        """Move group-key columns to index slots when preserve_index is on."""
-        if not self._keys_to_index(context):
+        """Move group-key columns to index slots when the index is preserved,
+        unless something above reads them as columns (``keys_as_columns``, see
+        pandas/lazy/index_keys.py)."""
+        if not context.preserve_index or self.keys_as_columns:
             return result
         is_multi = len(group_cols) > 1
         out: ArrayDict = {}
@@ -1229,684 +1082,6 @@ class PhysicalHashAggregate(PhysicalPlan):
                 values = values.cast(wanted)  # every group is missing
             result[output_name] = values
         return self._place_group_keys(result, group_cols, context)
-
-    def _can_use_arrow_groupby(self, agg_specs: list[AggSpec]) -> bool:
-        """Check if all aggregations are supported by Arrow's group_by."""
-        # PyArrow's hash aggregation supports these functions
-        arrow_supported_aggs = {
-            "sum",
-            "mean",
-            "min",
-            "max",
-            "count",
-            "first",
-            "last",
-            "std",
-            "var",
-            "any",
-            "all",
-            "count_distinct",
-            "nunique",
-            "n_unique",
-            "prod",
-        }
-        return all(agg_func in arrow_supported_aggs for _, _, agg_func in agg_specs)
-
-    @staticmethod
-    def _string_key_bytes(input_arrays: ArrayDict, group_cols: list[str]) -> int:
-        """Total bytes of string-typed group-key columns, any container."""
-        total = 0
-        for c in group_cols:
-            arr = input_arrays.get(c)
-            if isinstance(arr, (pa.Array, pa.ChunkedArray)):
-                if (
-                    pa.types.is_string(arr.type)
-                    or pa.types.is_binary(arr.type)
-                    or pa.types.is_large_string(arr.type)
-                ):
-                    total += arr.nbytes
-            else:
-                dt = str(getattr(arr, "dtype", "")).lower()
-                if "string" in dt or "object" in dt or "binary" in dt:
-                    total += int(getattr(arr, "nbytes", 0))
-        return total
-
-    def _grouped_arrow_table(
-        self, table: pa.Table, group_cols: list[str], agg_specs: list[AggSpec]
-    ) -> pa.Table:
-        """Run the Arrow group_by, parallel-partitioned when it pays off.
-
-        Returns the result ``pa.Table`` (group keys + aggregate columns), with
-        identical schema to the single ``group_by`` kernel either way. Falls
-        back to the single kernel on small inputs, non-packable keys, count-
-        distinct (Arrow's is slow; handled by the hybrid path), or any error.
-        """
-
-        def single() -> pa.Table:
-            return dispatch_kernel("group_by", "arrow", table, group_cols, agg_specs)
-
-        n_rows = table.num_rows
-        _nuniq = {"nunique", "n_unique", "count_distinct"}
-        if (
-            not _PARALLEL_GROUPBY
-            or n_rows < gates.PARALLEL_GROUPBY_MIN_ROWS
-            or any(f in _nuniq for _, _, f in agg_specs)
-        ):
-            return single()
-
-        # String-keyed groups: the int partition path below can't pack string
-        # keys, so they would fall to the single-threaded kernel. Route them to
-        # the parallel factorize kernel instead (no-op/fall-through for all-
-        # numeric keys, which _partition_key_arrays handles).
-        if _STRING_HASH_GROUPBY:
-            res = _string_hash_grouped_table(table, group_cols, agg_specs)
-            if res is not None:
-                return res
-
-        key_arrays = _partition_key_arrays(table, group_cols)
-        if key_arrays is None:
-            return single()
-
-        # Cardinality gate FIRST, on a cheap strided sample — before building the
-        # full combined key. Parallel partitioning only pays with many groups;
-        # for few groups Arrow's single group_by is already fast and the full
-        # comb + partition would be pure overhead (the q1 low-card case).
-        n = len(key_arrays[0])
-        if n == 0:
-            return single()
-        step = max(1, n // 8192)
-        samp = _combine_partition_keys([a[::step] for a in key_arrays])
-        if distinct_count(samp) / len(samp) < gates.PARALLEL_GROUPBY_MIN_RATIO:
-            return single()
-
-        try:
-            from pandas._libs.lazy_groupby import partition_by_key
-
-            comb = _combine_partition_keys(key_arrays)
-
-            # Narrow to just the columns group_by touches before the per-bucket
-            # take — otherwise wide (post-join) inputs pay to copy every payload
-            # column into each of the T buckets (the q17/q18 regression).
-            needed = list(dict.fromkeys(group_cols + [c for _, c, _ in agg_specs]))
-            if len(needed) < table.num_columns:
-                table = table.select(needed)
-
-            t_buckets = gates.PARALLEL_GROUPBY_BUCKETS
-            perm, off = partition_by_key(np.ascontiguousarray(comb), t_buckets)
-            perm_pa = pa.array(perm)
-
-            def _bucket(i: int) -> pa.Table | None:
-                lo = int(off[i])
-                hi = int(off[i + 1])
-                if hi == lo:
-                    return None
-                sub = table.take(perm_pa[lo:hi])
-                return dispatch_kernel("group_by", "arrow", sub, group_cols, agg_specs)
-
-            parts = [
-                p
-                for p in groupby_pool().map(_bucket, range(t_buckets))
-                if p is not None and p.num_rows
-            ]
-            if not parts:
-                return single()
-            # Groups are disjoint across buckets, so a plain concat is the full
-            # result — no re-aggregation/merge needed.
-            return pa.concat_tables(parts)
-        except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
-            # a kernel Arrow lacks for a bucket's types: the one-table call
-            # reports it (or handles what the bucketed form could not)
-            return single()
-
-    def _execute_arrow_table_groupby(
-        self,
-        input_arrays: ArrayDict,
-        group_cols: list[str],
-        agg_specs: list[AggSpec],
-        context: ExecutionContext,
-    ) -> ArrayDict:
-        """
-        Execute groupby using Arrow's native table group_by.
-
-        Every arrow-groupby route MUST pass through here: acero's
-        hash_aggregate row table ABORTS the process (uncatchable C++
-        std::length_error) when group-key string payload nears int32
-        limits (q10 at SF-300: ~20M rows x 7 customer key columns incl.
-        comments). Such inputs fall back to the pandas groupby path.
-
-        This is the preferred path for Arrow data because:
-        1. Zero-copy table construction from existing Arrow arrays
-        2. Multi-threaded aggregation (except first/last)
-        3. Vectorized SIMD operations in Arrow's C++ backend
-        4. Memory-efficient columnar processing
-        """
-
-        # Build Arrow table from arrays (excluding index columns)
-        if self._string_key_bytes(input_arrays, group_cols) >= 1_500_000_000:
-            return self._execute_pandas_groupby(
-                input_arrays, group_cols, agg_specs, context
-            )
-
-        # Only the relevant (all Arrow-stored) columns enter the table.
-        columns = {
-            c: input_arrays[c] for c in self._relevant_columns(group_cols, agg_specs)
-        }
-        agg_specs = _one_zero_distinct(columns, group_cols, agg_specs)
-        # Each group's first input position: Arrow's threaded hash aggregate
-        # and the partitioned parallel paths do not keep eager's
-        # first-appearance group order, so it is restored from this.
-        n = len(next(iter(columns.values()))) if columns else 0
-        first_row = _first_row_name(columns, group_cols, agg_specs)
-        columns[first_row] = pa.array(np.arange(n, dtype=np.int64))
-        table = pa.table(columns)
-
-        # Execute groupby using Arrow's native group_by (single-threaded), or the
-        # parallel partitioned path on large high-cardinality inputs.
-        result_table = self._grouped_arrow_table(
-            table, group_cols, [*agg_specs, (first_row, first_row, "min")]
-        )
-        order = pc.sort_indices(result_table.column(first_row))
-        result_table = result_table.take(order).drop_columns([first_row])
-
-        # Convert result table back to ArrayDict
-        # Combine chunks for consistency (Table.column returns ChunkedArray)
-        result: ArrayDict = {}
-
-        if self._keys_to_index(context):
-            # Store group keys as index columns for index reconstruction
-            is_multi = len(group_cols) > 1
-            for i, col in enumerate(group_cols):
-                chunked = result_table.column(col)
-                # Use INDEX_COL_NAME for single key, index_col_name(i) for multi-key
-                idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
-                if isinstance(chunked, pa.ChunkedArray):
-                    result[idx_col] = chunked.combine_chunks()
-                else:
-                    result[idx_col] = chunked
-            context.index_names = list(group_cols)
-            context.index_is_multi = is_multi
-
-            # Add aggregation result columns (skip group cols)
-            for col_name in result_table.column_names:
-                if col_name not in group_cols:
-                    chunked = result_table.column(col_name)
-                    if isinstance(chunked, pa.ChunkedArray):
-                        result[col_name] = chunked.combine_chunks()
-                    else:
-                        result[col_name] = chunked
-        else:
-            # Default: store group keys as regular data columns
-            for col_name in result_table.column_names:
-                chunked = result_table.column(col_name)
-                if isinstance(chunked, pa.ChunkedArray):
-                    result[col_name] = chunked.combine_chunks()
-                else:
-                    result[col_name] = chunked
-
-        # acero's hash_sum returns null for a group whose values are all null;
-        # pandas sum (min_count=0) returns 0 there. Fill so the two agree.
-        # Infinities of both signs add up to NaN, which is missing there.
-        for out_name, in_col, func in agg_specs:
-            if func == "sum" and out_name in result:
-                result[out_name] = _arrow_sum_in_eager_type(
-                    pc.fill_null(result[out_name], 0), table.schema.field(in_col).type
-                )
-            if out_name in result:
-                result[out_name] = mask_nan_to_null(result[out_name])
-
-        return result
-
-    def _execute_hybrid_groupby(
-        self,
-        input_arrays: ArrayDict,
-        group_cols: list[str],
-        agg_specs: list[AggSpec],
-        context: ExecutionContext,
-    ) -> ArrayDict:
-        """All-Arrow group-by with count-distinct aggregations.
-
-        acero's ``hash_count_distinct`` is slow, so the keys are factorized in
-        Arrow into first-appearance group ids (selection data) and each
-        distinct count comes from (group, value-code) pairs. The other
-        aggregations run in acero keyed by the group id and are reordered by
-        it. Null keys are dropped and groups come in first-appearance order,
-        as eager ``groupby(keys, sort=False)``. Falls back to acero for keys
-        or values the codes cannot represent (float, dictionary keys).
-        """
-        n = len(input_arrays[group_cols[0]])
-        code_list, n_list = [], []
-        for k in group_cols:
-            res = _first_appearance_key_codes(input_arrays[k], len(group_cols) == 1)
-            if res is None:
-                break
-            code_list.append(res[0])
-            n_list.append(res[1])
-        combined = (
-            _combine_key_codes(code_list, n_list, n)
-            if len(code_list) == len(group_cols) and n
-            else None
-        )
-        distinct = [s for s in agg_specs if s[2] in _CODED_DISTINCT_AGGS]
-        value_codes = {}
-        if combined is not None:
-            for _, col_name, _ in distinct:
-                if col_name in value_codes:
-                    continue
-                arr = input_arrays[col_name]
-                vc = (
-                    _arrow_value_codes(arr)
-                    if isinstance(arr, (pa.Array, pa.ChunkedArray))
-                    else _dense_value_codes(arr)
-                )
-                if vc is None:
-                    combined = None
-                    break
-                value_codes[col_name] = vc
-        if combined is None or combined[1] == 0:
-            return self._execute_arrow_table_groupby(
-                input_arrays, group_cols, agg_specs, context
-            )
-        gid, n_groups = combined
-        valid = gid >= 0
-        all_valid = bool(valid.all())
-
-        rows = np.arange(n, dtype=np.int64)
-        reps = np.full(n_groups, n, dtype=np.int64)
-        g_valid = gid if all_valid else gid[valid]
-        r_valid = rows if all_valid else rows[valid]
-        reps[g_valid[::-1]] = r_valid[::-1]  # first row of each group
-
-        values: ArrayDict = {}
-        for out_name, col_name, _ in distinct:
-            vcodes, n_values = value_codes[col_name]
-            counted = _grouped_nunique(gid, valid, vcodes, n_values, n_groups)
-            if counted is None:
-                return self._execute_arrow_table_groupby(
-                    input_arrays, group_cols, agg_specs, context
-                )
-            values[out_name] = counted
-
-        other = [s for s in agg_specs if s[2] not in _CODED_DISTINCT_AGGS]
-        if other:
-            gid_name = fresh_name(
-                "__gid__", {name for out, col, _ in other for name in (out, col)}
-            )
-            cols = {gid_name: selection_to_arrow(gid)}
-            for _, col_name, _ in other:
-                cols[col_name] = input_arrays[col_name]
-            table = pa.table(cols)
-            if not all_valid:
-                table = table.filter(selection_to_arrow(valid))
-            grouped = dispatch_kernel("group_by", "arrow", table, [gid_name], other)
-            grouped = grouped.take(pc.sort_indices(grouped.column(gid_name)))
-            for out_name, _, _ in other:
-                values[out_name] = grouped.column(out_name)
-
-        keys = take_all_columns({k: input_arrays[k] for k in group_cols}, reps)
-        result: ArrayDict = dict(keys)
-        for out_name, _, _ in agg_specs:  # eager's column order
-            result[out_name] = values[out_name]
-        return self._place_group_keys(result, group_cols, context)
-
-    # =========================================================================
-    # Streaming Aggregation (v2) - Array-based, uses optimized kernels
-    # =========================================================================
-
-    def can_preaggregate(self) -> bool:
-        """True when this aggregation can consume unconcatenated morsel
-        batches (G4) through its streaming map/reduce path: grouped, every
-        agg expr a simple mergeable Call(FieldRef). The map phase runs on
-        the calling thread after the morsel workers finish."""
-        group_cols = [extract_output_name(e) for e in self.group_by]
-        if not group_cols or self.sorted_by:
-            return False
-        specs: list[AggSpec] = []
-        for expr in self.agg_exprs:
-            ir = expr._ir
-            if isinstance(ir, Alias):
-                ir = ir.arg
-            if (
-                isinstance(ir, Call)
-                and ir.is_aggregate
-                and ir.args
-                and isinstance(ir.args[0], FieldRef)
-            ):
-                specs.append((extract_output_name(expr), ir.args[0].name, ir.function))
-            else:
-                return False  # non-simple agg: streaming would drop it
-        return (
-            self._can_stream_aggregation(specs)
-            and self._schema_storage(group_cols, specs) == "arrow"
-        )
-
-    def _can_stream_aggregation(self, agg_specs: list[AggSpec]) -> bool:
-        """
-        Check if all aggregations can be computed in streaming mode.
-
-        Streaming requires that partial results can be merged algebraically.
-        Non-mergeable aggregations (nunique, std, var) require full data.
-
-        Parameters
-        ----------
-        agg_specs : list[AggSpec]
-            Aggregation specs: (output_name, input_col, agg_func)
-
-        Returns
-        -------
-        bool
-            True if all aggregations are streaming-compatible.
-        """
-        mergeable_aggs = set(_STREAMING_MERGE_FUNCS.keys()) | {"mean"}
-        return all(agg_func in mergeable_aggs for _, _, agg_func in agg_specs)
-
-    def _arrow_batch_table(
-        self,
-        batch: ArrayDict,
-        group_cols: list[str],
-        agg_specs: list[AggSpec],
-        row_offset: int | None = None,
-        first_row: str = "",
-    ) -> pa.Table:
-        """The relevant columns of a streamed batch as an Arrow table.
-
-        Streaming is planned only for all-Arrow inputs (from the schema); a
-        NumPy column here means the schema and the data disagree, so it is
-        converted through the ledger, where tests flag it as a defect.
-
-        A deferred filter (``SELECTION_COL``) is applied here, so every
-        streamed batch (file scans, G4 morsel batches) contributes only
-        its selected rows to the map phase.
-        """
-        columns = {
-            c: to_arrow(batch[c]) for c in self._relevant_columns(group_cols, agg_specs)
-        }
-        if row_offset is not None:
-            # input positions, so the merged result can restore eager's
-            # first-appearance group order (Arrow's threaded hash
-            # aggregate does not keep it across chunks or partials)
-            n = len(next(iter(batch.values())))
-            columns[first_row] = pa.array(
-                np.arange(row_offset, row_offset + n, dtype=np.int64)
-            )
-        table = pa.table(columns)
-        selection = batch.get(SELECTION_COL)
-        if selection is not None:
-            table = table.filter(pa.array(np.asarray(selection, dtype=bool)))
-        return table
-
-    def _execute_streaming_aggregation(
-        self,
-        group_cols: list[str],
-        agg_specs: list[AggSpec],
-        context: ExecutionContext,
-    ) -> ArrayDict:
-        """
-        Execute aggregation in streaming mode using two-phase map-reduce.
-
-        This method keeps data as Arrow arrays throughout and uses the same
-        optimized Arrow group_by kernel for both phases:
-
-        Phase 1 (Map): For each batch, compute partial aggregates per group
-        Phase 2 (Reduce): Concatenate partials and re-aggregate with merge funcs
-
-        This enables memory-efficient aggregation for streaming sources like
-        ConcatNode (multi-file scans) without materializing all data at once.
-
-        Parameters
-        ----------
-        group_cols : list[str]
-            Column names to group by.
-        agg_specs : list[AggSpec]
-            Aggregation specs: (output_name, input_col, agg_func)
-        context : ExecutionContext
-            Execution context.
-
-        Returns
-        -------
-        ArrayDict
-            Aggregated result with group keys and aggregated values.
-        """
-
-        # Separate mean aggregations (need special handling)
-        mean_aggs: list[tuple[str, str]] = []  # (output_name, input_col)
-        direct_aggs: list[AggSpec] = []  # (output_name, input_col, agg)
-
-        for output_name, col_name, agg_func in agg_specs:
-            if agg_func == "mean":
-                mean_aggs.append((output_name, col_name))
-            else:
-                direct_aggs.append((output_name, col_name, agg_func))
-
-        # Build per-batch aggregation specs
-        # For mean, we need to compute sum and count, then divide at the end
-        batch_agg_specs: list[AggSpec] = list(direct_aggs)
-        # helper columns of this operator, under names no input column,
-        # key or output has: each mean's partial sum and count, and each
-        # group's first input row
-        taken = {
-            *self._relevant_columns(group_cols, agg_specs),
-            *group_cols,
-            *(out for out, _, _ in agg_specs),
-        }
-        mean_parts: dict[str, tuple[str, str]] = {}
-        for output_name, col_name in mean_aggs:
-            sum_name, count_name = fresh_names(
-                [f"__sum_{output_name}__", f"__count_{output_name}__"], taken
-            )
-            taken.update((sum_name, count_name))
-            mean_parts[output_name] = (sum_name, count_name)
-            batch_agg_specs.append((sum_name, col_name, "sum"))
-            batch_agg_specs.append((count_name, col_name, "count"))
-        first_row = fresh_name(_FIRST_ROW, taken)
-
-        batch_agg_specs.append((first_row, first_row, "min"))
-
-        # Phase 1: Per-batch aggregation
-        partial_tables: list[pa.Table] = []
-        rows_seen = 0
-
-        for batch in _rebatch_fixed(self.input.execute_batches(context)):
-            # Skip empty batches
-            first_arr = next(iter(batch.values()))
-            if len(first_arr) == 0:
-                continue
-
-            batch_table = self._arrow_batch_table(
-                batch,
-                group_cols,
-                agg_specs,
-                row_offset=rows_seen,
-                first_row=first_row,
-            )
-            rows_seen += len(first_arr)
-
-            # Aggregate this batch using Arrow's optimized group_by
-            partial = dispatch_kernel(
-                "group_by", "arrow", batch_table, group_cols, batch_agg_specs
-            )
-
-            # Reduction-quality bail (G4): with a high-cardinality group key
-            # the partials barely shrink, so map/reduce re-aggregates nearly
-            # the full input twice (measured: q3's ~3M-group key regressed
-            # 1.07x). When the input is pre-batched in memory (the G4
-            # adapter — materializing is an option there, unlike file
-            # streams), a poor first reduction falls back to one-shot
-            # aggregation over the concatenated input.
-            if (
-                not partial_tables
-                and getattr(self.input, "batches", None) is not None
-                and partial.num_rows * 2 > batch_table.num_rows
-            ):
-                arrays = self.input.execute(context)
-                # the one-shot path takes a deferred filter's mask as an
-                # explicit selection, never as a data column
-                selection = arrays.pop(SELECTION_COL, None)
-                present = [
-                    c
-                    for c in self._relevant_columns(group_cols, agg_specs)
-                    if c in arrays
-                ]
-                return self._execute_grouped_aggregation(
-                    arrays,
-                    group_cols,
-                    agg_specs,
-                    relevant_storage({get_array_backend(arrays[c]) for c in present}),
-                    context,
-                    selection,
-                )
-            partial_tables.append(partial)
-
-        return self._merge_streaming_partials(
-            partial_tables,
-            group_cols,
-            agg_specs,
-            mean_aggs,
-            direct_aggs,
-            context,
-            mean_parts,
-            first_row,
-        )
-
-    def _merge_streaming_partials(
-        self,
-        partial_tables: list[pa.Table],
-        group_cols: list[str],
-        agg_specs: list[AggSpec],
-        mean_aggs: list[tuple[str, str]],
-        direct_aggs: list[AggSpec],
-        context: ExecutionContext,
-        mean_parts: dict[str, tuple[str, str]],
-        first_row: str,
-    ) -> ArrayDict:
-        """Phase 2 of streaming aggregation: merge partials and finish.
-        ``mean_parts`` names each mean's partial sum and count columns and
-        ``first_row`` the first-input-row column of the partials."""
-        helpers = {first_row, *(n for pair in mean_parts.values() for n in pair)}
-        # Handle empty result
-        if not partial_tables:
-            return self._make_empty_aggregate_result(group_cols, agg_specs, context)
-
-        # Single batch - no merge needed
-        if len(partial_tables) == 1:
-            result_table = partial_tables[0]
-        else:
-            # Phase 2: Merge partial results
-            # Concatenate all partial tables
-            merged_table = pa.concat_tables(partial_tables)
-
-            # Build merge aggregation specs
-            merge_specs: list[AggSpec] = []
-            for output_name, _, agg_func in direct_aggs:
-                merge_func = _STREAMING_MERGE_FUNCS[agg_func]
-                merge_specs.append((output_name, output_name, merge_func))
-            for output_name, _ in mean_aggs:
-                # Sum the partial sums, sum the partial counts
-                sum_name, count_name = mean_parts[output_name]
-                merge_specs.append((sum_name, sum_name, "sum"))
-                merge_specs.append((count_name, count_name, "sum"))
-            merge_specs.append((first_row, first_row, "min"))
-
-            # Re-aggregate with merge functions
-            result_table = dispatch_kernel(
-                "group_by", "arrow", merged_table, group_cols, merge_specs
-            )
-
-        # first-appearance group order, as every other group-by path
-        order = pc.sort_indices(result_table.column(first_row))
-        result_table = result_table.take(order).drop_columns([first_row])
-
-        # Post-process: compute mean from sum/count
-        if mean_aggs:
-            # We need to compute mean = sum / count and remove intermediate columns
-            result_columns = {
-                name: result_table.column(name)
-                for name in result_table.column_names
-                if name not in helpers
-            }
-
-            for output_name, _ in mean_aggs:
-                sum_name, count_name = mean_parts[output_name]
-                sum_col = result_table.column(sum_name)
-                count_col = result_table.column(count_name)
-                # Compute mean (handle chunked arrays)
-
-                mean_arr = pc.divide(
-                    pc.cast(sum_col, pa.float64()), pc.cast(count_col, pa.float64())
-                )
-                if isinstance(mean_arr, pa.ChunkedArray):
-                    mean_arr = mean_arr.combine_chunks()
-                result_columns[output_name] = mean_arr
-
-            # Rebuild table with correct column order
-            final_columns = []
-            final_names = []
-            for col in group_cols:
-                final_columns.append(result_columns[col])
-                final_names.append(col)
-            for output_name, _, _ in agg_specs:
-                final_columns.append(result_columns[output_name])
-                final_names.append(output_name)
-            result_table = pa.table(dict(zip(final_names, final_columns, strict=True)))
-
-        # Convert result table to ArrayDict
-        result: ArrayDict = {}
-
-        if self._keys_to_index(context):
-            is_multi = len(group_cols) > 1
-            for i, col in enumerate(group_cols):
-                idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
-                chunked = result_table.column(col)
-                if isinstance(chunked, pa.ChunkedArray):
-                    result[idx_col] = chunked.combine_chunks()
-                else:
-                    result[idx_col] = chunked
-            context.index_names = list(group_cols)
-            context.index_is_multi = is_multi
-        else:
-            for col in group_cols:
-                chunked = result_table.column(col)
-                if isinstance(chunked, pa.ChunkedArray):
-                    result[col] = chunked.combine_chunks()
-                else:
-                    result[col] = chunked
-
-        for output_name, _, _ in agg_specs:
-            chunked = result_table.column(output_name)
-            if isinstance(chunked, pa.ChunkedArray):
-                result[output_name] = chunked.combine_chunks()
-            else:
-                result[output_name] = chunked
-
-        return result
-
-    def _make_empty_aggregate_result(
-        self,
-        group_cols: list[str],
-        agg_specs: list[AggSpec],
-        context: ExecutionContext,
-    ) -> ArrayDict:
-        """Create empty result for aggregation with no input rows."""
-
-        # zero-row arrays in the output schema's storage
-        empty = empty_schema_arrays(self.schema)
-        missing = np.array([], dtype=object)
-        result: ArrayDict = {}
-
-        if self._keys_to_index(context):
-            is_multi = len(group_cols) > 1
-            for i, col in enumerate(group_cols):
-                idx_col = index_col_name(i) if is_multi else INDEX_COL_NAME
-                result[idx_col] = empty.get(col, missing)
-            context.index_names = list(group_cols)
-            context.index_is_multi = is_multi
-        else:
-            for col in group_cols:
-                result[col] = empty.get(col, missing)
-
-        for output_name, _, _ in agg_specs:
-            result[output_name] = empty.get(output_name, missing)
-
-        return result
 
     def children(self) -> list[PhysicalPlan]:
         return [self.input]

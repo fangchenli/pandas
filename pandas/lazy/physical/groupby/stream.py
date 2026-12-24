@@ -47,9 +47,9 @@ from pandas.lazy.physical.base import (
     concat_batches,
 )
 from pandas.lazy.physical.batching import (
-    _chain,
     gathered,
     stream_rows,
+    with_first,
 )
 from pandas.lazy.physical.by_parts import (
     INPUT_ROW,
@@ -788,7 +788,7 @@ class _Streamed:
             yield first  # (the groups of the whole input: one, or none)
             return
         yield from in_input_order(
-            (_by_first_row(piece, first_row) for piece in _chain(first, results)),
+            (_by_first_row(piece, first_row) for piece in with_first(first, results)),
             self.budget,
             self.n_input,
             lambda: self.done,
@@ -1045,7 +1045,7 @@ def _over_sorted(
     source = gathered(node.input.execute_batches(context), rows)
     first = next(source, None)
     if first is not None:
-        batches = _chain(first, source)
+        batches = with_first(first, source)
         groups = sorted_group_batches(node, group_cols, specs, first, batches, context)
         if groups is not None:
             yield from groups
@@ -1081,7 +1081,7 @@ def _run(
     state = _Streamed(node, plan, context)
     offset = 0
     try:
-        for batch in _chain(first, source):
+        for batch in with_first(first, source):
             state.add(batch, offset)
             offset += n_rows(batch)
     except BaseException:

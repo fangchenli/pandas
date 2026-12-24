@@ -1845,16 +1845,10 @@ class PhysicalFusedJoinAgg(PhysicalPlan):
             return None
 
         if len(rk64) <= 4 * len(lk64):
-            res = inner_join_indexers_i8(lk64, rk64, max_hit_fraction=None)
-            if res is None:
-                return None
-            left_idx, right_idx = res
+            left_idx, right_idx = inner_join_indexers_i8(lk64, rk64)
         else:
             # Build on the (smaller) left, probe with the right
-            res = inner_join_indexers_i8(rk64, lk64, max_hit_fraction=None)
-            if res is None:
-                return None
-            right_idx, left_idx = res
+            right_idx, left_idx = inner_join_indexers_i8(rk64, lk64)
             if not self.order_free:
                 # a counting sort, which keeps each left row's matches in
                 # the right's order

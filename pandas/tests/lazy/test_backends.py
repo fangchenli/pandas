@@ -809,72 +809,35 @@ class TestGroupByTableKernels:
         assert len(result) == 4
 
 
-class TestJoinKernels:
-    """Tests for Join kernels."""
+class TestSemiJoinKernel:
+    """Which left rows have a match on the right."""
 
-    # Arrow join tests
-    def test_arrow_semi_join(self):
-        """Test Arrow semi join kernel."""
+    def test_arrow(self):
         from pandas.lazy.backends import dispatch_kernel
 
-        left = pa.table({"key": [1, 2, 3], "a": [10, 20, 30]})
-        right = pa.table({"key": [2, 3, 4], "b": [200, 300, 400]})
+        left = pa.table({"key": [1, 2, 3, 2]})
+        result = dispatch_kernel("semi_join", "arrow", left, pa.table({"key": [2, 3]}))
+        tm.assert_numpy_array_equal(result, np.array([False, True, True, True]))
 
-        result = dispatch_kernel("semi_join", "arrow", left, right, ["key"])
-
-        assert len(result) == 2  # Only keys 2 and 3 from left
-        assert "b" not in result.column_names  # No columns from right
-
-    def test_arrow_anti_join(self):
-        """Test Arrow anti join kernel."""
+    def test_numpy(self):
         from pandas.lazy.backends import dispatch_kernel
 
-        left = pa.table({"key": [1, 2, 3], "a": [10, 20, 30]})
-        right = pa.table({"key": [2, 3, 4], "b": [200, 300, 400]})
+        left = [np.array([1.5, 2.5, np.nan]), np.array(["a", "b", "a"], dtype=object)]
+        right = [np.array([2.5, 1.5, np.nan]), np.array(["b", "b", "a"], dtype=object)]
+        result = dispatch_kernel("semi_join", "numpy", left, right)
+        tm.assert_numpy_array_equal(result, np.array([False, True, True]))
+        result = dispatch_kernel("semi_join", "numpy", left[:1], right[:1])
+        tm.assert_numpy_array_equal(result, np.array([True, True, True]))
 
-        result = dispatch_kernel("anti_join", "arrow", left, right, ["key"])
-
-        assert len(result) == 1  # Only key 1 (no match in right)
-        assert result.column("key").to_pylist() == [1]
-
-    def test_arrow_hash_join_different_keys(self):
-        """Test Arrow hash join with different key names."""
+    def test_numpy_many_values_in_many_columns(self):
+        # the numbers of the columns' values do not fit 64 bits together
         from pandas.lazy.backends import dispatch_kernel
 
-        left = pa.table({"left_key": [1, 2, 3], "a": [10, 20, 30]})
-        right = pa.table({"right_key": [2, 3, 4], "b": [200, 300, 400]})
-
-        result = dispatch_kernel(
-            "hash_join",
-            "arrow",
-            left,
-            right,
-            left_keys=["left_key"],
-            right_keys=["right_key"],
-            join_type="inner",
-        )
-
-        assert len(result) == 2
-
-    # NumPy join tests
-    def test_numpy_hash_join_different_keys(self):
-        """Test NumPy hash join with different key names."""
-        from pandas.lazy.backends import dispatch_kernel
-
-        left = {"left_key": np.array([1, 2, 3]), "a": np.array([10, 20, 30])}
-        right = {"right_key": np.array([2, 3, 4]), "b": np.array([200, 300, 400])}
-
-        result = dispatch_kernel(
-            "hash_join",
-            "numpy",
-            left,
-            right,
-            left_keys=["left_key"],
-            right_keys=["right_key"],
-            join_type="inner",
-        )
-
-        assert len(result["left_key"]) == 2
+        rng = np.random.default_rng(3)
+        left = [rng.permutation(20_000) + 0.5 for _ in range(5)]
+        right = [column[::2] for column in left]
+        result = dispatch_kernel("semi_join", "numpy", left, right)
+        tm.assert_numpy_array_equal(result, np.arange(20_000) % 2 == 0)
 
 
 class TestCumulativeKernels:

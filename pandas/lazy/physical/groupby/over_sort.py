@@ -66,8 +66,8 @@ from pandas.lazy.physical.groupby.partials import (
 from pandas.lazy.physical.join.memory import base_scan
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
-    _storable,
     key_hashes,
+    storable,
 )
 from pandas.lazy.physical.project_filter import PhysicalProject
 from pandas.lazy.physical.sort_limit import (
@@ -248,7 +248,7 @@ def sorted_group_batches(
     others = [s for s in specs if s[2] not in ("first", "last")]
     held = [*group_cols, *by, *(col for _, col, _ in specs)]
     plan = None
-    if all(name in first and _storable(first[name], True) for name in held):
+    if all(name in first and storable(first[name], True) for name in held):
         plan = _plan(node, group_cols, others, first)
     if plan is None:
         return None

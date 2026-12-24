@@ -2,6 +2,7 @@
 Tests for pandas.lazy distinct and join operations.
 """
 
+import numpy as np
 import pytest
 
 import pandas as pd
@@ -401,120 +402,31 @@ class TestJoinChaining:
         tm.assert_frame_equal(result, expected)
 
 
-class TestSemiAntiJoinKernels:
-    """Tests for semi and anti join kernel implementations."""
+class TestSemiAntiJoins:
+    """Left rows that have, or do not have, a match on the right."""
 
-    def test_semi_join_basic(self):
-        """Test basic semi join - return left rows that exist in right."""
-        import numpy as np
-
-        from pandas.lazy.backends.numpy.join import numpy_semi_join
-
-        left = {"id": np.array([1, 2, 3, 4]), "val": np.array(["a", "b", "c", "d"])}
-        right = {"id": np.array([2, 3, 5]), "other": np.array([10, 20, 30])}
-
-        result = numpy_semi_join(left, right, keys=["id"])
-
-        # Only ids 2 and 3 exist in right
-        assert list(result["id"]) == [2, 3]
-        assert list(result["val"]) == ["b", "c"]
-        # Right columns should NOT be in result
-        assert "other" not in result
-
-    def test_anti_join_basic(self):
-        """Test basic anti join - return left rows that DON'T exist in right."""
-        import numpy as np
-
-        from pandas.lazy.backends.numpy.join import numpy_anti_join
-
-        left = {"id": np.array([1, 2, 3, 4]), "val": np.array(["a", "b", "c", "d"])}
-        right = {"id": np.array([2, 3, 5]), "other": np.array([10, 20, 30])}
-
-        result = numpy_anti_join(left, right, keys=["id"])
-
-        # Only ids 1 and 4 do NOT exist in right
-        assert list(result["id"]) == [1, 4]
-        assert list(result["val"]) == ["a", "d"]
-        assert "other" not in result
-
-    def test_semi_join_empty_right(self):
-        """Semi join with empty right table returns empty result."""
-        import numpy as np
-
-        from pandas.lazy.backends.numpy.join import numpy_semi_join
-
-        left = {"id": np.array([1, 2, 3]), "val": np.array(["a", "b", "c"])}
-        right = {
-            "id": np.array([], dtype=np.int64),
-            "other": np.array([], dtype=np.int64),
-        }
-
-        result = numpy_semi_join(left, right, keys=["id"])
-        assert len(result["id"]) == 0
-
-    def test_anti_join_empty_right(self):
-        """Anti join with empty right table returns all left rows."""
-        import numpy as np
-
-        from pandas.lazy.backends.numpy.join import numpy_anti_join
-
-        left = {"id": np.array([1, 2, 3]), "val": np.array(["a", "b", "c"])}
-        right = {
-            "id": np.array([], dtype=np.int64),
-            "other": np.array([], dtype=np.int64),
-        }
-
-        result = numpy_anti_join(left, right, keys=["id"])
-        assert list(result["id"]) == [1, 2, 3]
-        assert list(result["val"]) == ["a", "b", "c"]
-
-    def test_semi_join_all_match(self):
-        """Semi join where all left rows match returns all left rows."""
-        import numpy as np
-
-        from pandas.lazy.backends.numpy.join import numpy_semi_join
-
-        left = {"id": np.array([1, 2]), "val": np.array(["a", "b"])}
-        right = {"id": np.array([1, 2, 3]), "other": np.array([10, 20, 30])}
-
-        result = numpy_semi_join(left, right, keys=["id"])
-        assert list(result["id"]) == [1, 2]
-        assert list(result["val"]) == ["a", "b"]
-
-    def test_anti_join_all_match(self):
-        """Anti join where all left rows match returns empty result."""
-        import numpy as np
-
-        from pandas.lazy.backends.numpy.join import numpy_anti_join
-
-        left = {"id": np.array([1, 2]), "val": np.array(["a", "b"])}
-        right = {"id": np.array([1, 2, 3]), "other": np.array([10, 20, 30])}
-
-        result = numpy_anti_join(left, right, keys=["id"])
-        assert len(result["id"]) == 0
-
-    def test_semi_join_composite_keys(self):
-        """Test semi join with multiple key columns."""
-        import numpy as np
-
-        from pandas.lazy.backends.numpy.join import numpy_semi_join
-
-        left = {
-            "k1": np.array([1, 1, 2, 2]),
-            "k2": np.array(["a", "b", "a", "b"]),
-            "val": np.array([10, 20, 30, 40]),
-        }
-        right = {
-            "k1": np.array([1, 2]),
-            "k2": np.array(["a", "b"]),
-            "other": np.array([100, 200]),
-        }
-
-        result = numpy_semi_join(left, right, keys=["k1", "k2"])
-        # Only (1, 'a') and (2, 'b') exist in right
-        assert list(result["k1"]) == [1, 2]
-        assert list(result["k2"]) == ["a", "b"]
-        assert list(result["val"]) == [10, 40]
+    @pytest.mark.parametrize(
+        "right, matched",
+        [
+            ({"k1": [1, 2], "k2": ["a", "b"]}, [0, 3]),
+            ({"k1": [2, 1, 2, 1], "k2": ["b", "b", "a", "a"]}, [0, 1, 2, 3]),
+            ({"k1": [3], "k2": ["a"]}, []),
+            ({"k1": np.array([], dtype="int64"), "k2": np.array([], dtype=str)}, []),
+        ],
+        ids=["some", "all", "none", "empty"],
+    )
+    @pytest.mark.parametrize("on", [["k1"], ["k2"], ["k1", "k2"]])
+    def test_rows_with_and_without_match(self, right, matched, on):
+        left = pd.DataFrame(
+            {"k1": [1, 1, 2, 2], "k2": ["a", "b", "a", "b"], "v": [10, 20, 30, 40]}
+        )
+        right = pd.DataFrame(right)
+        if len(on) == 1:
+            matched = np.flatnonzero(left[on[0]].isin(right[on[0]]))
+        mask = np.isin(np.arange(len(left)), matched)
+        for how, rows in (("semi", mask), ("anti", ~mask)):
+            result = left.lazy().join(right.lazy(), on=on, how=how).collect()
+            tm.assert_frame_equal(result, left[rows].reset_index(drop=True))
 
 
 class TestJoinCardinalityEstimation:

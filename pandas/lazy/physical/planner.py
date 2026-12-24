@@ -499,8 +499,7 @@ class PhysicalPlanner:
                 return False
             # Steps on several keys collapse only when these are integers or
             # text (one number at run time). Other composite keys keep the
-            # nested joins so the decision layer can still route them to
-            # acero (chains have no acero fallback inside).
+            # nested joins (a chain has no pd.merge inside).
             return len(pairs) == 1 or join_memory.lookup_keys(node)
 
         def rewrite(node: PhysicalPlan) -> PhysicalPlan:
@@ -1016,8 +1015,8 @@ def execute_physical_plan(
     preserve_index : bool, default False
         If True, preserve the original DataFrame index.
     order_relaxed : bool, default False
-        If True, the final output row order is unspecified, which lets
-        order-preserving joins route to acero's parallel hash join.
+        If True, the final output row order is unspecified, so no
+        operator has to put its rows back in order.
     spill_config : SpillConfig or None, default None
         Configuration for disk spilling under memory pressure.
         When enabled, intermediate results can be spilled to disk.

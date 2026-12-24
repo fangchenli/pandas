@@ -8,6 +8,8 @@ The operator, over whole columns in memory:
 - ``coded`` -- the aggregates of NumPy and Arrow columns over group ids.
 - ``reduce`` -- sums, minima, distinct counts and so on over group ids.
 - ``sorted_keys`` -- keys stored in order: their runs are the groups.
+- ``acero`` -- Arrow columns in Arrow's own group-by.
+- ``acero_batches`` -- the same for Arrow batches, each grouped by itself.
 - ``gates`` -- from which sizes on these pay.
 
 Over batches, within a memory budget (lazy_dev/docs/LARGER_THAN_MEMORY.md):

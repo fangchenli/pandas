@@ -112,7 +112,7 @@ def run_cython(data, threaded):
     from pandas.lazy.backends.numpy.join import inner_join_indexers_i8
 
     def threaded_run():
-        res = inner_join_indexers_i8(lk, rk, max_hit_fraction=None)
+        res = inner_join_indexers_i8(lk, rk)
         ol, orr = res
         return lv[ol], rv[orr]
 

@@ -59,8 +59,8 @@ from pandas.lazy.physical.fused import (
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
-    _storable,
     key_hashes,
+    storable,
 )
 from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
@@ -123,7 +123,7 @@ class WindowStage:
         first = next(batches, None)
         if first is None:
             return
-        if not all(_storable(arr, name in self.keys) for name, arr in first.items()):
+        if not all(storable(arr, name in self.keys) for name, arr in first.items()):
             # a column that no spill file holds
             yield apply(self.ops, concat_batches([first, *batches], None), context)
             return
@@ -142,7 +142,9 @@ class WindowStage:
                     if name not in samples:
                         row = self._sample(batch, name)
                         if row is not None:
-                            samples[name] = _take(batch, np.array([row]))
+                            samples[name] = dict(
+                                take_all_columns(batch, np.array([row]), late=False)
+                            )
                 split.add(batch)
                 batch = next(batches, None)
             del first
@@ -211,10 +213,6 @@ def run_stages(
     for stage in stages:
         batches = stage.run(batches, context, ordered)
     return batches
-
-
-def _take(arrays: ArrayDict, rows: np.ndarray) -> ArrayDict:
-    return dict(take_all_columns(arrays, rows, late=False))
 
 
 def _missing(arr: ArrayLike) -> np.ndarray | None:

@@ -12,13 +12,13 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 | `PhysicalParquetScan` | PyArrow Parquet | N/A | Lazy Parquet with pushdown |
 | `PhysicalFilter` | Arrow/NumPy kernel | pandas DataFrame | Uses `filter` kernel |
 | `PhysicalProject` | Arrow/NumPy kernel | pandas Evaluator | Expression evaluation |
-| `PhysicalHashAggregate` | Cython group-by kernels / Arrow `group_by` | pandas groupby | See `physical/groupby/aggregate.py` and its `groupby_*` modules; the Arrow path uses the `group_by` kernel |
+| `PhysicalHashAggregate` | Cython group-by kernels / Arrow `group_by` | pandas groupby | See `physical/groupby/aggregate.py` and the other modules of `physical/groupby/`; the Arrow path uses the `group_by` kernel |
 | `PhysicalSort` | Cython radix argsort / radix lexsort | `np.lexsort` | Numeric keys via `pandas._libs.lazy_radix` (single-key parallel radix, multi-key + factorized-string lexsort); Arrow/`np.lexsort` fallback |
 | `PhysicalTopK` | Arrow/NumPy kernel | Full sort | Uses `select_k_unstable` kernel |
 | `PhysicalLimit` | Direct slicing | N/A | No kernel needed |
 | `PhysicalDistinct` | `lazy_rows` hash table over all key columns, on all threads | columns that are not held as 64-bit integers are given equality codes first | Split by key on disk when the rows do not fit the budget |
 | `PhysicalGroupByHead` | pandas `groupby().head(n)` | — | Group-wise head; with a preceding sort gives top-k rows per group |
-| `PhysicalHashJoin` | Cython indexers (integer or text keys) | `pd.merge` (other keys), acero, Grace (size-triggered) | All in `pd.merge`'s row order where it is seen |
+| `PhysicalHashJoin` | Cython indexers (integer or text keys) | `pd.merge` (other keys), Grace (size-triggered) | All in `pd.merge`'s row order where it is seen |
 | `PhysicalConvert` | Direct conversion | N/A | Backend conversion |
 
 ## Kernel Categories
@@ -145,10 +145,9 @@ Cython path, or the Arrow `group_by` kernel. The `groupby_*` and
 
 | Kernel | NumPy | Arrow | Performance Notes |
 |--------|-------|-------|-------------------|
-| `hash_join` | Factorize-based | `pa.Table.join` | Fallback only — the primary in-memory path is `pd.merge` (see below) |
-| `semi_join` | N/A | `pa.Table.join` | **Arrow only** |
-| `anti_join` | N/A | `pa.Table.join` | **Arrow only** |
-| `cross_join` | DataFrame fallback | DataFrame fallback | Always uses pandas |
+| `semi_join` | `hashtable.ismember` | `pa.Table.join` | Which left rows have a match; for keys that are neither integers nor text. An anti join negates it |
+
+The other joins are not kernels: see `physical/join/`.
 
 ### Datetime Operations
 
@@ -345,13 +344,13 @@ result = ldf.collect(use_physical_planner=True)
 | `pandas/lazy/backends/numpy/string.py` | NumPy string kernels |
 | `pandas/lazy/backends/numpy/datetime.py` | NumPy datetime kernels |
 | `pandas/lazy/backends/numpy/groupby.py` | NumPy groupby kernels |
-| `pandas/lazy/backends/numpy/join.py` | NumPy join kernel (hash_join) |
+| `pandas/lazy/backends/numpy/join.py` | Matching rows of integer keys, semi join |
 | `pandas/lazy/backends/numpy/misc.py` | Rolling, cumulative, fill kernels (with Bottleneck) |
 | `pandas/lazy/backends/arrow/core.py` | Arrow arithmetic/comparison kernels |
 | `pandas/lazy/backends/arrow/string.py` | Arrow string kernels |
 | `pandas/lazy/backends/arrow/datetime.py` | Arrow datetime kernels |
 | `pandas/lazy/backends/arrow/groupby.py` | Arrow groupby kernels |
-| `pandas/lazy/backends/arrow/join.py` | Arrow join kernel |
+| `pandas/lazy/backends/arrow/join.py` | Arrow semi join |
 
 ## Cython kernels (`pandas/_libs/`)
 

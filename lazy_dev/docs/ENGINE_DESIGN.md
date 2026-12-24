@@ -166,7 +166,7 @@ original spec; the live forms are noted in the right column.
 |---|---|---|
 | Aggregate | per-worker partial aggregation (Arrow `group_by` per morsel or pandas Cython), **radix over-partitioned** → parallel per-partition merge | acero hash aggregate (`PhysicalHashAggregate._can_use_arrow_groupby` routes numeric/arrow-string keys); streaming partials for mergeable aggs |
 | Sort | per-worker stable sorted runs → **k-way merge** | **Cython radix argsort/lexsort** (`lazy_radix`); k-way merge is the fallback |
-| Join build | partition-by-hash into per-worker hash tables; stream-probe | **`pd.merge`** (in-memory equi-joins); acero for order-free sinks; Grace (size-triggered) out-of-core |
+| Join build | partition-by-hash into per-worker hash tables; stream-probe | **`pd.merge`** (in-memory equi-joins); Grace (size-triggered) out-of-core |
 | Distinct | per-worker seen-sets on hashed keys → merge | unique-indices kernel |
 
 Research-driven specifications for the two hardest sinks:

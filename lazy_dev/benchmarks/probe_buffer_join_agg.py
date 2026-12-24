@@ -168,7 +168,7 @@ def main():
     odate_pa = pa.array(odate)
 
     def buffer_narrow():
-        li_idx, oi_idx = inner_join_indexers_i8(lk, ok, max_hit_fraction=None)
+        li_idx, oi_idx = inner_join_indexers_i8(lk, ok)
         g_price = pc.take(price_pa, pa.array(li_idx))
         g_date = pc.take(odate_pa, pa.array(oi_idx))
         tbl = pa.table({"o_orderdate": g_date, "l_extendedprice": g_price})
@@ -183,7 +183,7 @@ def main():
 
     # ---- decompose BUFFER_NARROW into probe / gather / group ----
     def sub_probe():
-        return inner_join_indexers_i8(lk, ok, max_hit_fraction=None)
+        return inner_join_indexers_i8(lk, ok)
 
     t_probe, (li_idx, oi_idx) = _t(sub_probe, args.n)
     li_idx_pa, oi_idx_pa = pa.array(li_idx), pa.array(oi_idx)

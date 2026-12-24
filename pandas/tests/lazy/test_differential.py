@@ -108,14 +108,12 @@ def _tiny_morsels(mp, stack):
     stream aggregation inputs in small ragged blocks."""
     import pandas.lazy.engine.parallel as par
     from pandas.lazy.engine.pipeline import PrecomputedBatches
-    from pandas.lazy.physical.groupby import aggregate as gb
+    from pandas.lazy.physical.groupby import acero_batches
 
     mp.setattr(par, "MIN_PARALLEL_ROWS", 64)
     mp.setattr(par, "_chain_has_compute_bound", lambda p: True)
     mp.setattr(PrecomputedBatches, "COALESCE_ROWS", 150)
-    mp.setattr(
-        gb, "_rebatch_fixed", functools.partial(gb._rebatch_fixed, block_rows=113)
-    )
+    mp.setattr(acero_batches, "_BLOCK_ROWS", 113)
     stack.enter_context(pd.option_context("compute.lazy.morsel_size", 97))
 
 

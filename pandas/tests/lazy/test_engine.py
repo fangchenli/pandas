@@ -717,8 +717,8 @@ class TestCategoricalDictionaryRouting:
         assert np.allclose(result["s"].to_numpy(dtype="float64"), eager.to_numpy())
 
 
-class TestAceroJoinRouting:
-    """M5: order-free joins route to acero's parallel hash join."""
+class TestOrderFreeJoins:
+    """Joins whose row order nothing downstream sees are marked."""
 
     def _frames(self, n=5_000):
         rng = np.random.default_rng(13)
@@ -731,27 +731,23 @@ class TestAceroJoinRouting:
         right = pd.DataFrame({"k": np.arange(500), "w": rng.standard_normal(500)})
         return left, right
 
-    def test_join_groupby_routed_to_acero_and_matches_eager(self):
+    def test_join_under_sorted_groupby_matches_eager(self):
         left, right = self._frames()
         q = (
             left.lazy()
-            .join(right.lazy(), on="k")
+            .join(right.lazy(), on="k", how="left")
             .group_by("k")
             .agg(col("v").sum().alias("s"), col("w").mean().alias("m"))
             .sort("k")
         )
-        assert "acero (order-free consumer)" in q.explain(physical=True)
+        assert "order-free" in q.explain(physical=True)
 
-        result = (
-            q.collect(use_physical_planner=True).sort_values("k").reset_index(drop=True)
-        )
+        result = q.collect(use_physical_planner=True)
         eager = (
-            left.merge(right, on="k")
+            left.merge(right, on="k", how="left")
             .groupby("k")
             .agg(s=("v", "sum"), m=("w", "mean"))
             .reset_index()
-            .sort_values("k")
-            .reset_index(drop=True)
         )
         assert len(result) == len(eager)
         assert np.allclose(result["s"].to_numpy(dtype="float64"), eager["s"].to_numpy())
@@ -759,48 +755,27 @@ class TestAceroJoinRouting:
 
     def test_unsorted_groupby_keeps_join_order(self):
         # group-by output is in first-appearance order, which depends on
-        # the join's row order: without a downstream sort, no acero
+        # the join's row order
         left, right = self._frames()
         q = (
             left.lazy()
-            .join(right.lazy(), on="k")
+            .join(right.lazy(), on="k", how="left")
             .group_by("k")
             .agg(col("v").sum().alias("s"))
         )
-        assert "acero" not in q.explain(physical=True)
+        assert "order-free" not in q.explain(physical=True)
         result = q.collect(use_physical_planner=True)
         eager = left.merge(right, on="k").groupby("k", sort=False)["v"].sum()
         tm.assert_numpy_array_equal(
             result["k"].to_numpy(dtype="int64"), eager.index.to_numpy(dtype="int64")
         )
 
-    def test_direct_join_keeps_indexer_path(self):
-        # Order is observable on direct materialization: the indexer
-        # path (eager pd.merge order by construction) must be kept.
+    def test_order_of_a_collected_join_is_seen(self):
         left, right = self._frames()
-        text = left.lazy().join(right.lazy(), on="k").explain(physical=True)
-        assert "acero" not in text
+        q = left.lazy().join(right.lazy(), on="k", how="left")
+        assert "order-free" not in q.explain(physical=True)
 
-    def test_float_keys_not_routed(self):
-        # pandas merge matches NaN==NaN; acero (SQL semantics) does not.
-        rng = np.random.default_rng(14)
-        left = pd.DataFrame(
-            {"k": rng.standard_normal(1000), "v": rng.standard_normal(1000)}
-        )
-        right = pd.DataFrame(
-            {"k": rng.standard_normal(100), "w": rng.standard_normal(100)}
-        )
-        q = (
-            left.lazy()
-            .join(right.lazy(), on="k")
-            .group_by("k")
-            .agg(col("v").sum().alias("s"))
-        )
-        assert "acero" not in q.explain(physical=True)
-
-    def test_preserve_index_falls_back_at_runtime(self):
-        # planned acero, but preserve_index observes row identity ->
-        # runtime guard must use the indexer path; values still correct
+    def test_preserve_index_under_a_sort(self):
         left, right = self._frames(500)
         q = left.lazy().join(right.lazy(), on="k").sort("k")
         result = q.collect(use_physical_planner=True, preserve_index=True)
@@ -859,7 +834,7 @@ class TestScanStreamingThroughPipelines:
 
 
 class TestOrderFreenessPropagation:
-    """Acero routing propagates through order-transparent streaming ops."""
+    """Order-freeness propagates through order-transparent streaming ops."""
 
     def _frames(self, n=5_000):
         rng = np.random.default_rng(13)
@@ -869,22 +844,22 @@ class TestOrderFreenessPropagation:
 
     def test_order_freeness_propagates_through_filter(self):
         # join -> filter -> groupby: the filter is order-transparent, so
-        # the join's output order is still unobservable -> acero routes
+        # the join's output order is still unobservable
         left, right = self._frames()
         q = (
             left.lazy()
-            .join(right.lazy(), on="k")
+            .join(right.lazy(), on="k", how="left")
             .filter(col("v") > 0)
             .group_by("k")
             .agg(col("v").sum().alias("s"))
             .sort("k")
         )
-        assert "acero" in q.explain(physical=True)
+        assert "order-free" in q.explain(physical=True)
         result = (
             q.collect(use_physical_planner=True).sort_values("k").reset_index(drop=True)
         )
         eager = (
-            left.merge(right, on="k")
+            left.merge(right, on="k", how="left")
             .query("v > 0")
             .groupby("k")["v"]
             .sum()
@@ -899,29 +874,27 @@ class TestOrderFreenessPropagation:
         left, right = self._frames()
         q = (
             left.lazy()
-            .join(right.lazy(), on="k")
+            .join(right.lazy(), on="k", how="left")
             .head(100)
             .group_by("k")
             .agg(col("v").sum().alias("s"))
         )
-        assert "acero" not in q.explain(physical=True)
+        assert "order-free" not in q.explain(physical=True)
 
     def test_order_dependent_expr_blocks_order_freeness(self):
         left, right = self._frames()
         q = (
             left.lazy()
-            .join(right.lazy(), on="k")
+            .join(right.lazy(), on="k", how="left")
             .with_columns(col("v").cum_sum().alias("c"))
             .group_by("k")
             .agg(col("c").max().alias("m"))
         )
-        assert "acero" not in q.explain(physical=True)
+        assert "order-free" not in q.explain(physical=True)
 
     def test_order_freeness_recurses_through_joins(self):
-        # join -> join -> groupby. Single-int-key inner chains now collapse
-        # into one PhysicalJoinChain (late materialization supersedes acero
-        # routing for these trees); acero recursion still applies to joins
-        # the chain does not take, e.g. composite keys.
+        # join -> join -> groupby: inner joins collapse into one
+        # PhysicalJoinChain, others stay nested.
         rng = np.random.default_rng(15)
         left, right = self._frames()
         third = pd.DataFrame({"k": np.arange(500), "z": rng.standard_normal(500)})
@@ -934,28 +907,19 @@ class TestOrderFreenessPropagation:
         )
         assert "JoinChain" in q.explain(physical=True)
 
-        # Keys that are not all text or integers an int64 holds keep the nested
-        # joins (the others go into the join chain) -> both route to acero.
-        def keyed(frame):
-            return frame.assign(
-                k2=(frame["k"] % 7).astype(str), k3=frame["k"].astype("uint64")
-            )
-
-        keys = ["k", "k2", "k3"]
         q2 = (
-            keyed(left)
-            .lazy()
-            .join(keyed(right).lazy(), on=keys)
-            .join(keyed(third).lazy(), on=keys)
+            left.lazy()
+            .join(right.lazy(), on="k", how="left")
+            .join(third.lazy(), on="k", how="left")
             .group_by("k")
             .agg(col("v").sum().alias("s"))
             .sort("k")
         )
-        assert q2.explain(physical=True).count("acero") == 2
+        assert q2.explain(physical=True).count("order-free") == 2
 
 
 class TestOrderRelaxedCollect:
-    """collect(order="relaxed") widens acero routing to terminal joins."""
+    """collect(order="relaxed") widens order-freeness to terminal joins."""
 
     def _frames(self, n=5_000):
         rng = np.random.default_rng(21)
@@ -964,8 +928,8 @@ class TestOrderRelaxedCollect:
         return left, right
 
     @staticmethod
-    def _join_acero_flags(q, order_relaxed):
-        """planned_acero for each join sink under the given order mode."""
+    def _order_free_flags(q, order_relaxed):
+        """order_free for each join sink under the given order mode."""
         from pandas.lazy.engine.decisions import annotate_decisions
         from pandas.lazy.engine.pipeline import (
             NodeSink,
@@ -982,24 +946,24 @@ class TestOrderRelaxedCollect:
             PipelineCompiler().compile(pplan), order_relaxed=order_relaxed
         )
         return [
-            p.sink.node.planned_acero
+            p.sink.node.order_free
             for p in graph.pipelines
             if isinstance(p.sink, NodeSink)
             and isinstance(p.sink.node, PhysicalHashJoin)
         ]
 
-    def test_direct_join_routes_only_when_relaxed(self):
+    def test_direct_join_only_when_relaxed(self):
         left, right = self._frames()
-        q = left.lazy().join(right.lazy(), on="k", how="inner")
-        # stable: terminal output order observable -> indexer path
-        assert all(f is False for f in self._join_acero_flags(q, False))
-        # relaxed: output order unspecified -> acero
-        assert any(f for f in self._join_acero_flags(q, True))
+        q = left.lazy().join(right.lazy(), on="k", how="left")
+        # stable: terminal output order observable
+        assert all(f is False for f in self._order_free_flags(q, False))
+        # relaxed: output order unspecified
+        assert any(f for f in self._order_free_flags(q, True))
 
     def test_relaxed_result_matches_eager_as_set(self):
         left, right = self._frames()
-        q = left.lazy().join(right.lazy(), on="k", how="inner")
-        ref = left.merge(right, on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="left")
+        ref = left.merge(right, on="k", how="left")
         relaxed = q.collect(use_physical_planner=True, order="relaxed")
         stable = q.collect(use_physical_planner=True)
         assert relaxed.shape == ref.shape
@@ -1021,75 +985,74 @@ class TestOrderRelaxedCollect:
         from pandas.lazy.physical import PhysicalPlanner
 
         left, right = self._frames()
-        q = left.lazy().join(right.lazy(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="left")
         pplan = PhysicalPlanner().plan(q._get_optimized_plan())
         graph = annotate_decisions(
             PipelineCompiler().compile(pplan), order_relaxed=True
         )
-        assert "acero (order-relaxed)" in graph.describe()
+        assert "order-free" in graph.describe()
 
     def test_order_sensitive_intermediate_blocks_relaxed(self):
         # join -> cum_sum -> collect: reordering the join would change the
-        # cumulative values, not just output order. Relaxed must NOT route.
+        # cumulative values, not just output order. Relaxed must NOT mark it.
         left, right = self._frames()
         q = (
             left.lazy()
-            .join(right.lazy(), on="k", how="inner")
+            .join(right.lazy(), on="k", how="left")
             .with_columns(col("v").cum_sum().alias("c"))
         )
-        assert all(f is False for f in self._join_acero_flags(q, True))
+        assert all(f is False for f in self._order_free_flags(q, True))
 
-    def test_relaxed_filter_passthrough_routes(self):
+    def test_relaxed_filter_passthrough(self):
         # join -> filter -> collect: filter is order-transparent, so relaxed
         # output-order relaxation reaches the join.
         left, right = self._frames()
-        q = left.lazy().join(right.lazy(), on="k", how="inner").filter(col("v") > 0)
-        assert all(f is False for f in self._join_acero_flags(q, False))
-        assert any(f for f in self._join_acero_flags(q, True))
+        q = left.lazy().join(right.lazy(), on="k", how="left").filter(col("v") > 0)
+        assert all(f is False for f in self._order_free_flags(q, False))
+        assert any(f for f in self._order_free_flags(q, True))
 
     def test_order_free_consumer_unaffected_by_mode(self):
-        # join -> groupby -> sort routes in BOTH modes (order-free
+        # join -> groupby -> sort marks it in BOTH modes (order-free
         # consumer); the decision does not depend on the relaxed flag.
         left, right = self._frames()
         q = (
             left.lazy()
-            .join(right.lazy(), on="k", how="inner")
+            .join(right.lazy(), on="k", how="left")
             .group_by("k")
             .agg(col("v").sum().alias("s"))
             .sort("k")
         )
-        assert any(f for f in self._join_acero_flags(q, False))
-        assert any(f for f in self._join_acero_flags(q, True))
+        assert any(f for f in self._order_free_flags(q, False))
+        assert any(f for f in self._order_free_flags(q, True))
         # without the sort the group order is the collected output order:
-        # only relaxed mode may route
+        # only relaxed mode may
         q2 = (
             left.lazy()
-            .join(right.lazy(), on="k", how="inner")
+            .join(right.lazy(), on="k", how="left")
             .group_by("k")
             .agg(col("v").sum().alias("s"))
         )
-        assert not any(f for f in self._join_acero_flags(q2, False))
-        assert any(f for f in self._join_acero_flags(q2, True))
+        assert not any(f for f in self._order_free_flags(q2, False))
+        assert any(f for f in self._order_free_flags(q2, True))
 
     def test_relaxed_with_preserve_index_falls_back(self):
-        # preserve_index observes row identity: the runtime guard keeps the
-        # join that carries the index even though the join is planned_acero. Result must
-        # still equal the eager merge (index preserved).
+        # preserve_index observes row identity: the result must still
+        # equal the eager merge (index preserved).
         left, right = self._frames()
-        q = left.lazy().join(right.lazy(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="left")
         out = q.collect(use_physical_planner=True, order="relaxed", preserve_index=True)
-        ref = left.merge(right, on="k", how="inner")
+        ref = left.merge(right, on="k", how="left")
         assert len(out) == len(ref)
 
     def test_relaxed_requires_physical_planner(self):
         left, right = self._frames()
-        q = left.lazy().join(right.lazy(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="left")
         with pytest.raises(ValueError, match="needs the physical planner"):
             q.collect(order="relaxed", use_physical_planner=False)
 
     def test_invalid_order_value_raises(self):
         left, right = self._frames()
-        q = left.lazy().join(right.lazy(), on="k", how="inner")
+        q = left.lazy().join(right.lazy(), on="k", how="left")
         with pytest.raises(ValueError, match="order must be"):
             q.collect(use_physical_planner=True, order="nonsense")
 

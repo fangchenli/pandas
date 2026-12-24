@@ -308,8 +308,8 @@ class ExecutionContext:
     writes_to: str | None = None
 
     # Relaxed output ordering (collect(order="relaxed")). When True, the
-    # final result's row order is unspecified, which lets the decision
-    # layer route order-preserving joins to acero's parallel hash join.
+    # final result's row order is unspecified, so no
+    # operator has to put its rows back in order.
     # Intermediate order-dependent values (shift/cum_*) are still computed
     # over a well-defined order; only the terminal output order is relaxed.
     order_relaxed: bool = False

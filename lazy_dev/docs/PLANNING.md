@@ -12,8 +12,8 @@
 >   (M1). `explain(physical=True)` renders the graph.
 > - A **decision layer** (`engine/decisions.py`) annotates the graph at
 >   plan time — per-column backends, groupby/filter backend choices,
->   join build sides, and acero join routing with order-freeness
->   propagation (M2/M5). Engine decision constants live in the cost
+>   join build sides, and joins whose row order nothing
+>   sees (M2/M5). Engine decision constants live in the cost
 >   model, `pandas/lazy/cost.py`.
 > - Stateless compute-bound chains over in-memory sources run
 >   **morsel-parallel** (`engine/parallel.py`, M3, measurement-gated).
@@ -106,7 +106,7 @@ the physical node:
 | `Limit` | `PhysicalLimit` | streaming early termination (`head`); `tail` non-streaming |
 | `Distinct` | `PhysicalDistinct` | input materialized |
 | `GroupByHead` | `PhysicalGroupByHead` | group-wise head (first n rows per group); with a preceding `Sort` gives top-k per group |
-| `Join` | `PhysicalHashJoin` | both sides materialized; in-memory equi-joins route to `pd.merge` (primary), with acero / indexer / size-triggered Grace as fallbacks; left/right row estimates attached for build-side choice |
+| `Join` | `PhysicalHashJoin` | both sides materialized; in-memory equi-joins route to `pd.merge` (primary), with the indexers for integer and text keys and size-triggered Grace; left/right row estimates attached for build-side choice |
 | `Concat` | `PhysicalConcat` | sequential batch streaming across inputs |
 | `SetIndex`/`ResetIndex` | `PhysicalSetIndex`/`PhysicalResetIndex` | sets `user_set_index` semantics |
 
@@ -178,13 +178,13 @@ column runs on the kernels of its storage, see
 [ENGINE_DESIGN.md](ENGINE_DESIGN.md)):
 
 - Join strategy: in-memory equi-joins use `pd.merge` (eager-correct, fastest);
-  acero for order-free sinks; the indexer hash join for index-observing joins
+  the engine's own indexers for integer and text keys
   (build on the smaller side by estimate, re-checked against materialized
   sizes)
 - Grace hash join: **size-triggered** — only when a `spill_manager` is present
   *and* the materialized inputs exceed the operator budget (small joins with
   spill enabled still take `pd.merge`). After partitioning, **skew statistics
-  are inspected and the join falls back to sort-merge** when partitions are
+  are inspected and the join merges both tables whole** when partitions are
   pathological (high skew ratio or a partition exceeding the budget)
 - NumExpr fusion of arithmetic subtrees by array size
   (`compute.lazy.numexpr_min_elements`)

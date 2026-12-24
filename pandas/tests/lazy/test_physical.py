@@ -1150,16 +1150,16 @@ class TestParallelExecutionPaths:
         # only: a leading NumPy column never matters; an Arrow key with an
         # Arrow value takes the Arrow path, with a NumPy value it is mixed
         # (pandas groupby, no conversion).
-        from pandas.lazy.physical import PhysicalHashAggregate
+        from pandas.lazy.physical.groupby import acero
 
         calls = []
-        original = PhysicalHashAggregate._execute_arrow_table_groupby
+        original = acero.group_table
 
-        def spy(self, *args, **kwargs):
+        def spy(*args):
             calls.append(True)
-            return original(self, *args, **kwargs)
+            return original(*args)
 
-        monkeypatch.setattr(PhysicalHashAggregate, "_execute_arrow_table_groupby", spy)
+        monkeypatch.setattr(acero, "group_table", spy)
 
         rng = np.random.default_rng(0)
         n = 2_000
@@ -1366,7 +1366,7 @@ class TestCollectDoesNotAliasSource:
 
 class TestParallelPartitionedGroupBy:
     """Regression tests for the parallel partitioned hash-aggregate path
-    (pandas._libs.lazy_groupby + PhysicalHashAggregate._grouped_arrow_table).
+    (pandas._libs.lazy_groupby + physical/groupby/acero.py).
 
     The parallel path hash-partitions rows by group key so each group lands
     wholly in one bucket, runs Arrow's group_by per bucket on a thread pool,
@@ -1412,7 +1412,7 @@ class TestParallelPartitionedGroupBy:
     def test_parallel_matches_single_multikey(self, monkeypatch, agg):
         # Force the parallel path on small data and assert bit-exact vs single.
         from pandas.lazy.physical.groupby import (
-            aggregate as P,
+            acero as P,
             gates as P_gates,
         )
 
@@ -1448,7 +1448,7 @@ class TestParallelPartitionedGroupBy:
     def test_parallel_matches_single_datetime_key(self, monkeypatch):
         # Temporal keys are packed via their int64 view; must stay bit-exact.
         from pandas.lazy.physical.groupby import (
-            aggregate as P,
+            acero as P,
             gates as P_gates,
         )
 
@@ -1513,13 +1513,13 @@ class TestParallelPartitionedGroupBy:
 class TestStringHashGroupBy:
     """Regression tests for the parallel string-key factorize group-by
     (pandas._libs.lazy_groupby.hash_*/bucket_factorize +
-    physical._string_hash_grouped_table). Routes high-cardinality string-keyed
+    groupby.keys._string_hash_grouped_table). Routes high-cardinality string-keyed
     groups off the single-threaded Arrow kernel; must be exact vs it.
     """
 
     def _force(self, monkeypatch):
         from pandas.lazy.physical.groupby import (
-            aggregate as P,
+            acero as P,
             gates as P_gates,
         )
 

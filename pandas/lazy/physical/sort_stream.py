@@ -85,7 +85,7 @@ _MAX_STEP_BYTES = 1 << 30
 _TAKE_ROWS = 1 << 18
 
 
-def _take(arrays: ArrayDict, rows: np.ndarray) -> ArrayDict:
+def take_in_slices(arrays: ArrayDict, rows: np.ndarray) -> ArrayDict:
     """``arrays`` at ``rows``. An Arrow column is gathered in slices, side by
     side: with one text column much wider than the rest, its gather alone took
     as long as all others together."""
@@ -234,7 +234,7 @@ def sorted_stream(
                 arrays = concat_batches(held, schema)
                 held = []
                 size = 0
-                ordered = _take(arrays, order(arrays))
+                ordered = take_in_slices(arrays, order(arrays))
                 del arrays
                 path = budget.spill_dir() / f"sort-{id(runs):x}-{len(runs)}.arrow"
                 runs.append(_Run(path, ordered, keys, block_bytes))
@@ -244,7 +244,7 @@ def sorted_stream(
         if held:
             arrays = concat_batches(held, schema)
             held = []
-            last = _take(arrays, order(arrays))
+            last = take_in_slices(arrays, order(arrays))
             del arrays
             if not runs:
                 yield last
@@ -352,7 +352,7 @@ def _merge(
         row = int(end.ends[number[closing[to]]]) - end.given - 1
         row += int(counts[: active.index(end)].sum())
         taken = perm[: int(np.flatnonzero(perm == row)[0]) + 1]
-        yield _take(joined, taken)
+        yield take_in_slices(joined, taken)
         del joined
         # a run's rows come out in its own order: what is left of each is
         # the end of what it held
