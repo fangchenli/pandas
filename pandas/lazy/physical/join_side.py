@@ -50,7 +50,6 @@ from pandas.lazy.backends.join_keys import (
     is_int_key,
 )
 from pandas.lazy.backends.numpy.join import KeyMembers
-from pandas.lazy.backends.types import is_index_col
 from pandas.lazy.physical.base import (
     StreamedBatches,
     concat_batches,
@@ -63,12 +62,12 @@ from pandas.lazy.physical.join import (
     take_all_columns,
     with_unmatched,
 )
+from pandas.lazy.physical import join_ranges
 from pandas.lazy.physical.join_memory import asks_only
 from pandas.lazy.physical.join_split import split_runs
 from pandas.lazy.physical.late import (
     n_rows,
-    raw_items,
-    with_late,
+    without_index,
 )
 
 if TYPE_CHECKING:
@@ -101,6 +100,9 @@ def side_batches(
     context.index_names = [None]
     context.index_is_multi = False
     left, right = join.left, join.right
+    if any(isinstance(s, StreamedBatches) and s.sample_key for s in (left, right)):
+        yield from map(without_index, join_ranges.range_batches(join, context))
+        return
     parts: Iterator[ArrayDict]
     if not isinstance(right, StreamedBatches):
         arrays = materialized(right.execute(context.clone_for_subplan()))
@@ -122,7 +124,7 @@ def side_batches(
     given = False
     for part in parts:
         given = True
-        yield part
+        yield without_index(part)
         if budget is not None:
             # (see join_stream.chain_batches)
             budget.trim()
@@ -426,11 +428,3 @@ class HeldSide:
     def release(self) -> None:
         if self.lookup is not None:
             self.lookup.release()
-
-
-def without_index(arrays: ArrayDict) -> ArrayDict:
-    """``arrays`` without the columns of a source's index: nobody reads the
-    index of a join that streams."""
-    if not any(map(is_index_col, dict.keys(arrays))):
-        return arrays
-    return with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})

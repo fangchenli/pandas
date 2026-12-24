@@ -87,6 +87,7 @@ from pandas.lazy.threads import (
     READ_PREFIX,
     LazyPool,
     arrow_use_threads,
+    shared_pool,
     thread_count,
 )
 
@@ -101,6 +102,7 @@ if TYPE_CHECKING:
     from pandas.lazy.csv_pieces import CSVPieces
     from pandas.lazy.ir import IRNode
     from pandas.lazy.parquet_pieces import ParquetPieces
+    from pandas.lazy.physical.join_ranges import KeySample
     from pandas.lazy.types import (
         LazyDtype,
         Schema,
@@ -444,6 +446,11 @@ def _decoded_size(
     return int(size * n_rows / max(group.num_rows, 1))
 
 
+# Row groups read for a sample of a column at most, and the values from each
+_SAMPLED_GROUPS = 64
+_SAMPLED_ROWS = 1 << 12
+
+
 @dataclass
 class PhysicalScan(PhysicalPlan):
     """
@@ -690,6 +697,32 @@ class PhysicalParquetScan(PhysicalPlan):
         if self.predicate is not None or self.limit is not None:
             return None
         return self.file_rows()
+
+    def sample(self, column: str) -> list[KeySample]:
+        """Values of ``column`` from up to ``_SAMPLED_GROUPS`` row groups spread
+        over the files, evenly spaced in each, with the bytes of scanned rows
+        that each value stands for (before the predicate)."""
+        dataset = self.dataset()
+        found = [
+            (fragment, info)
+            for fragment in dataset.get_fragments()
+            for info in fragment.row_groups
+            if info.num_rows
+        ]
+        every = max(-(-len(found) // _SAMPLED_GROUPS), 1)
+        width = self.held_size(1 << 20) / (1 << 20)
+
+        def values(at: int) -> KeySample:
+            fragment, info = found[at]
+            table = fragment.subset(row_group_ids=[info.id]).to_table(
+                schema=dataset.schema, columns=[column], use_threads=False
+            )
+            step = max(info.num_rows // _SAMPLED_ROWS, 1)
+            picked = table.column(0).take(pa.array(np.arange(0, info.num_rows, step)))
+            return picked, width * every * info.num_rows / len(picked)
+
+        pool = shared_pool("lazy-sample")
+        return list(pool.map(values, range(0, len(found), every)))
 
     def file_rows(self) -> int:
         """The rows scanned, before the predicate and limit."""

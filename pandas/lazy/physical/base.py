@@ -29,12 +29,16 @@ from pandas.lazy.backends.spill import (
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayLike
-    from collections.abc import Iterator
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.expr import Expr
     from pandas.lazy.physical.join_memory import SplitTable
+    from pandas.lazy.physical.join_ranges import KeySample
     from pandas.lazy.types import Schema
 
 
@@ -605,6 +609,8 @@ class StreamedBatches(PhysicalPlan):
     key_range: tuple[int, int] | None = None
     # its text columns that come as codes, for a sort (physical/text_codes.py)
     coded: dict[str, pa.DataType] | None = None
+    # values of its key, for an outer join in ranges (physical/join_ranges.py)
+    sample_key: Callable[[], list[KeySample]] | None = None
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         return concat_batches(list(self.batches), self.schema)

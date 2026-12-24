@@ -632,7 +632,8 @@ class _Streamed:
         compacted.remove(i)
         if old:
             pieces.insert(0, old)
-        pieces = [p for p in pieces if n_rows(p)]
+        # (every key may be missing: one piece is kept for its columns)
+        pieces = [p for p in pieces if n_rows(p)] or pieces[:1]
         if not pieces:
             return None
         if len(pieces) == 1:
@@ -710,7 +711,7 @@ class _Streamed:
                     if piece is not None
                 ]
                 self.plan = plan
-                result = concat_batches(pieces, None)
+                result = _joined(pieces)
             else:
                 self.parts.close()
                 parts = self.parts
@@ -719,7 +720,7 @@ class _Streamed:
                         self._finish_part(parts, i, self.sub.clone_for_subplan())
                     )
                 )
-                result = concat_batches([p for part in done for p in part], None)
+                result = _joined([p for part in done for p in part])
         finally:
             self.pending = []
             self._free()

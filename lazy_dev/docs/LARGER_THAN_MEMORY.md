@@ -739,6 +739,33 @@ A sort is split into runs only when its keys are row-wise and no key is a
 categorical (`pipeline._sorts_in_runs`). Before, each run had running sums and
 shifts of its own, and a sort by one gave a wrong order.
 
+### Concats of files, and outer joins in order
+
+**Concats.** `PhysicalConcat.execute_batches` gives the batches of its inputs
+one input after the other. The executor notes before it runs which concats have
+a consumer that takes batches (`pipeline._note_batches`): a group-by, distinct,
+window or sort to a file, a file, a left join's left side, the table that
+streams through a join chain, another concat. The scans below then stream when
+they are together too big to read whole. Each batch has to be given the types
+of the whole result by itself (`fits_in_batches`): NumPy numbers of different
+widths are cast to the planned type; categoricals and object columns are read
+whole.
+
+**Outer joins** give their rows in the order of the keys. When that is seen and
+the consumer takes batches, both tables are cut by ranges of their first key
+(`physical/join_ranges.py`): `PhysicalParquetScan.sample` reads the key of up
+to 64 row groups, `key_bounds` picks bounds with about the same number of bytes
+between them, and each range is joined by itself, up to a few side by side.
+The results one after the other are in the join's order, so nothing is sorted
+again. The ranges stay in memory while they fit half the budget. Rows with one
+first key are never cut.
+
+| SF-10, 500 MB | before | now |
+| --- | --- | --- |
+| group-by over two scans of `lineitem` | 3.2 s / 4.9 GB | 3.8 s / 1.6 GB |
+| inner join of the two with `orders`, group-by | 9.9 s / 10.8 GB | 10.6 s / 1.4 GB |
+| outer join of `lineitem` and `orders`, to a file | 5.0 s / 5.4 GB | 6.0 s / 0.9 GB |
+
 ### What still takes more than its budget
 
 Time and peak of single operations on SF-10 `lineitem` (60M rows) at a 500 MB
@@ -746,8 +773,10 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 
 | | lazy pandas | Polars |
 | --- | --- | --- |
-| outer join, to a file | 7.2 s / 5.4 GB | 5.2 s / 1.5 GB |
-| group-by over two scans put together (`concat`) | 3.3 s / 4.9 GB | 2.5 s / 1.8 GB |
+| outer join, to a file | 6.0 s / 0.9 GB | 5.2 s / 1.5 GB |
+| group-by over two scans put together (`concat`) | 3.8 s / 1.6 GB | 3.1 s / 1.7 GB |
+| distinct of two such scans, to a file | 12.4 s / 0.9 GB | 4.5 s / 1.9 GB |
+| inner join of two such scans with `orders`, then a group-by | 10.6 s / 1.4 GB | 4.1 s / 1.8 GB |
 | sort, then the first of each group | 8.0 s / 4.9 GB | 10.3 s / 4.6 GB |
 | group-by with 15M groups, to a file | 3.4 s / 1.7 GB | 1.4 s / 1.2 GB |
 | inner join with `orders`, to a file | 10.8 s / 1.2 GB | 7.5 s / 1.9 GB |
@@ -757,8 +786,9 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | median, or distinct count, by group | 2.9 s / 0.7 GB | 3.8 s / 2.3 GB |
 
 Read whole: the input of a sort by a categorical or by a key that is not
-row-wise, the input of a `concat`, both tables of an outer join whose row
-order is seen (a file shows it), and windows that need the whole column or the
+row-wise, a `concat` of categorical or object columns or one that is the right
+table of a left join, both tables of an outer join in order whose keys are not
+integers or text, and windows that need the whole column or the
 rows after it: `x - x.mean()`, `.over()` without partition columns, negative
 shifts, `bfill` and `cum_mean`. So are windows over computed partition keys and
 over inputs with categorical or nested columns, and scans of CSV files.
@@ -830,6 +860,11 @@ memory, streamed and split; `test_text_join.py` does so for text.
 `pandas/tests/lazy/test_join_side.py` does the same for all but inner
 joins (repeated, sparse and two-part keys, empty sides, names both tables
 have, windows and limits above the join) and for joins whose order is seen.
+
+`pandas/tests/lazy/test_join_ranges.py` checks outer joins whose order is seen
+(sorted, skewed, nullable and text keys, two keys, a held side, empty sides) and
+the ranges; `test_concat_stream.py` runs concats of files with inputs of other
+types, orders and kinds below every consumer.
 
 `pandas/tests/lazy/test_window_stream.py` runs windows, rankings, running
 statistics and distincts of a Parquet file at budgets of 100 KB to 3 MB

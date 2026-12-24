@@ -16,3 +16,12 @@ def rank_groups(
     hi: int,
     out: np.ndarray,
 ) -> None: ...
+def text_ranges(
+    offsets: np.ndarray,
+    data: np.ndarray,
+    cut_at: np.ndarray,
+    cuts: np.ndarray,
+    out: np.ndarray,
+    lo: int,
+    hi: int,
+) -> None: ...

@@ -9,6 +9,7 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 
 from pandas.lazy import engine_entry
 from pandas.lazy.backends.asof import (
@@ -34,7 +35,10 @@ from pandas.lazy.physical.base import (
     ExecutionContext,
     PhysicalPlan,
 )
-from pandas.lazy.physical.join import SelectedArrays
+from pandas.lazy.physical.join import (
+    SelectedArrays,
+    materialized,
+)
 from pandas.lazy.threads import (
     LazyPool,
     thread_count,
@@ -45,7 +49,10 @@ if TYPE_CHECKING:
 
     from pandas import DataFrame
     from pandas.lazy.backends.types import ArrayLike
-    from pandas.lazy.types import Schema
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 
 @dataclass
@@ -260,18 +267,30 @@ class PhysicalConcat(PhysicalPlan):
         return all(inp.supports_streaming for inp in self.inputs)
 
     def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
-        """
-        Stream batches from all inputs sequentially.
-
-        This is the preferred execution path as it doesn't require
-        materializing all data at once.
-        """
-        for input_plan in self.inputs:
-            if input_plan.supports_streaming:
-                yield from input_plan.execute_batches(context)
+        """The batches of each input in turn, all of the result's columns in
+        its order and types, without an index (for ``fits_in_batches``)."""
+        for plan in self.inputs:
+            if plan.supports_streaming:
+                batches = plan.execute_batches(context)
             else:
-                # For non-streaming inputs, wrap in single batch
-                yield input_plan.execute(context)
+                batches = iter([plan.execute(context.clone_for_subplan())])
+            for batch in batches:
+                if batch:
+                    batch = materialized(batch)
+                    yield {
+                        name: _in_type(batch[name], field)
+                        for name, field in self.schema.fields.items()
+                    }
+
+    def fits_in_batches(self) -> bool:
+        """Whether each input's rows can be given the result's types without
+        the others: numbers, times and text that the inputs hold alike, or
+        numbers in NumPy of different widths."""
+        schemas = [plan.output_schema.fields for plan in self.inputs]
+        return all(
+            _one_type([fields[name] for fields in schemas], target)
+            for name, target in self.schema.fields.items()
+        )
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         """
@@ -339,6 +358,49 @@ class PhysicalConcat(PhysicalPlan):
     @property
     def output_schema(self) -> Schema:
         return self.schema
+
+
+def _one_type(fields: list[LazyDtype], target: LazyDtype) -> bool:
+    """Whether every array of a column planned as one of ``fields`` can be
+    brought to the type ``target`` by itself."""
+    if any(field.pandas_dtype is not None for field in fields):
+        return False
+    if target.arrow_type is not None:
+        return not pa.types.is_dictionary(target.arrow_type) and all(
+            field.arrow_type == target.arrow_type for field in fields
+        )
+    if target.numpy_dtype is None or target.na_semantics != "nan":
+        return False
+    kinds = [_numpy_kind(field) for field in fields]
+    if set(kinds) <= set("iuf"):
+        return np.dtype(target.numpy_dtype).kind in "iuf"
+    # (times of different units: their arrays decide the unit)
+    return target.numpy_dtype.kind in "bmM" and all(
+        field.numpy_dtype == target.numpy_dtype for field in fields
+    )
+
+
+def _numpy_kind(field: LazyDtype) -> str:
+    """The kind of a column held in NumPy, else ``"O"``."""
+    if (
+        field.arrow_type is not None
+        or field.numpy_dtype is None
+        or field.na_semantics != "nan"
+    ):
+        return "O"
+    return np.dtype(field.numpy_dtype).kind
+
+
+def _in_type(arr: ArrayLike, field: LazyDtype) -> ArrayLike:
+    """``arr`` in the planned type of the concatenation."""
+    if (
+        isinstance(arr, np.ndarray)
+        and arr.dtype.kind in "iuf"
+        and field.arrow_type is None
+        and field.numpy_dtype is not None
+    ):
+        return arr.astype(field.numpy_dtype, copy=False)
+    return arr
 
 
 def _result_frame(plan: PhysicalPlan, context: ExecutionContext) -> DataFrame:

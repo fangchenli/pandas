@@ -57,6 +57,7 @@ from pandas.lazy.physical import (
     PhysicalFilter,
     PhysicalFusedPipeline,
     PhysicalHashAggregate,
+    PhysicalConcat,
     PhysicalLimit,
     PhysicalMaterialize,
     PhysicalParquetScan,
@@ -107,6 +108,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.engine.decisions import PipelineDecisions
     from pandas.lazy.physical.join_memory import SplitTable
+    from pandas.lazy.physical.join_ranges import KeySample
     from pandas.lazy.threads import LazyPool
     from pandas.lazy.types import Schema
 
@@ -159,7 +161,7 @@ def _streamed_aggregate(
         return None
     scan = pipeline.source_node
     if scan is None:
-        # a join's batches
+        # the batches of a join or a concat
         return node if all(map(_row_wise, pipeline.operators)) else None
     if isinstance(node, PhysicalSort):
         return node
@@ -265,12 +267,85 @@ def _reads_scan_alone(pipeline: Pipeline) -> bool:
 
 
 def _takes_join_batches(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
-    """Whether a pipeline over the batches of a join that streams hands
-    them on: to a group-by, distinct or sort that takes them, or to the
-    left side of a join whose rows come in that side's order."""
+    """Whether a pipeline over the batches of a join or concat that streams
+    hands them on: to a group-by, distinct or sort that takes them, to the
+    left side of a join whose rows come in that side's order, to a join chain
+    as the table that streams through it, or to a concat."""
     if _streamed_aggregate(pipeline, ctx) is not None:
         return True
-    return all(map(_row_wise, pipeline.operators)) and _is_streamed_left(pipeline, ctx)
+    return all(map(_row_wise, pipeline.operators)) and (
+        _is_streamed_left(pipeline, ctx)
+        or _is_streamed_base(pipeline, ctx)
+        or _feeds_concat(pipeline)
+    )
+
+
+def _is_streamed_base(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
+    """Whether a pipeline feeds a join chain with the concat of files that
+    streams through it."""
+    source, sink = pipeline.source_sink, pipeline.sink
+    return (
+        isinstance(source, NodeSink)
+        and isinstance(source.node, PhysicalConcat)
+        and isinstance(sink, NodeSink)
+        and isinstance(sink.node, PhysicalJoinChain)
+        and _joins_in_batches(ctx)
+        and join_memory.stream_slot(sink.node, ctx.memory_budget) == pipeline.sink_slot
+    )
+
+
+def _takes_batches(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
+    """Whether a pipeline takes the result of a join or concat in batches."""
+    return (
+        _streams_out(pipeline)
+        or _takes_join_batches(pipeline, ctx)
+        or window_stream.window_stages(pipeline.operators) is not None
+    )
+
+
+def _feeds_concat(pipeline: Pipeline) -> bool:
+    """Whether a pipeline feeds a concat whose result is taken in batches."""
+    return isinstance(pipeline.sink, NodeSink) and pipeline.sink.gives_batches
+
+
+def _note_batches(graph: PipelineGraph, ctx: ExecutionContext) -> None:
+    """Note which concats give their result in batches, those whose consumer
+    takes them so (``NodeSink.gives_batches``), and for which of these the
+    Parquet scans they put together are too big to read whole
+    (``NodeSink.scans_stream``). Also which outer joins do
+    (``PhysicalHashJoin.gives_batches``)."""
+    budget = ctx.memory_budget
+    if budget is None or ctx.source_index_read or not _joins_in_batches(ctx):
+        return
+    sizes: dict[int, int] = {}
+    # (a consumer comes after what it reads)
+    for pipeline in reversed(graph.pipelines):
+        source, scan, sink = pipeline.source_sink, pipeline.source_node, pipeline.sink
+        if isinstance(source, NodeSink) and isinstance(source.node, PhysicalConcat):
+            source.gives_batches = source.node.fits_in_batches() and _takes_batches(
+                pipeline, ctx
+            )
+            # (the chain has chosen this table for its size)
+            source.scans_stream = _is_streamed_base(pipeline, ctx)
+        elif isinstance(source, NodeSink) and isinstance(source.node, PhysicalHashJoin):
+            source.node.gives_batches = _takes_batches(pipeline, ctx)
+        elif isinstance(scan, PhysicalParquetScan) and _feeds_concat(pipeline):
+            assert isinstance(sink, NodeSink)
+            size = sizes.get(id(sink), 0) + scan.decoded_size()
+            sizes[id(sink)] = size
+            sink.scans_stream |= budget.too_big_to_read_whole(size)
+
+
+def _streams_into_concat(pipeline: Pipeline) -> bool:
+    """Whether a pipeline that reads a Parquet scan hands its batches to a
+    concat."""
+    return (
+        _feeds_concat(pipeline)
+        and isinstance(pipeline.sink, NodeSink)
+        and pipeline.sink.scans_stream
+        and isinstance(pipeline.source_node, PhysicalParquetScan)
+        and all(map(_row_wise, pipeline.operators))
+    )
 
 
 def _is_streamed_left(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
@@ -409,6 +484,8 @@ class Morsel:
     split: SplitTable | None = None
     # the range of the key, when a semi or anti join only marks it
     key_range: tuple[int, int] | None = None
+    # values of the key of ``stream``, for a join in ranges of it
+    sample_key: Callable[[], list[KeySample]] | None = None
     # the text columns of ``stream`` that are codes
     coded: dict[str, pa.DataType] | None = None
     index_names: list[Any] | None = None
@@ -557,6 +634,10 @@ class NodeSink(Sink):
         self._result: ArrayDict | None = None
         # a sort read batch by batch by the last pipeline (``BatchSink``)
         self.stream_out = False
+        # a concat whose consumer takes its result in batches
+        self.gives_batches = False
+        # and whether that comes from the batches of the scans it reads
+        self.scans_stream = False
 
     def consume(self, morsel: Morsel, slot: int, context: ExecutionContext) -> None:
         self._slots[slot] = morsel
@@ -594,6 +675,7 @@ class NodeSink(Sink):
                     split=m.split,  # type: ignore[union-attr]
                     key_range=m.key_range,  # type: ignore[union-attr]
                     coded=m.coded,  # type: ignore[union-attr]
+                    sample_key=m.sample_key,  # type: ignore[union-attr]
                 )
                 if m.stream is not None  # type: ignore[union-attr]
                 else PrecomputedBatches(
@@ -847,6 +929,7 @@ class PipelineExecutor:
     """
 
     def execute(self, graph: PipelineGraph, context: ExecutionContext) -> ArrayDict:
+        _note_batches(graph, context)
         _warn_of_large_joins(graph, context)
         if _concurrent_pipelines_enabled(graph, context):
             self._execute_concurrent(graph, context)
@@ -985,7 +1068,7 @@ class PipelineExecutor:
                 morsel.split = _chain_split(pipeline, ctx, slot)
             else:
                 side = _streamed_sides(pipeline, ctx)[pipeline.sink_slot]
-                morsel.key_range, morsel.split = side
+                morsel.key_range, morsel.split, morsel.sample_key = side
             pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
             return
         windows = _window_stages(pipeline, ctx)
@@ -998,13 +1081,16 @@ class PipelineExecutor:
             and (
                 _streamed_aggregate(pipeline, ctx) is not None
                 or _streams_out(pipeline)
+                or _streams_into_concat(pipeline)
                 or not _scan_reads_whole(pipeline)
             )
         ):
             node = pipeline.source_node
             streamed: PhysicalPlan | None = _streamed_aggregate(pipeline, ctx)
-            if streamed is None and _streams_out(pipeline):
-                # the result written as the scan reads it
+            if streamed is None and (
+                _streams_out(pipeline) or _streams_into_concat(pipeline)
+            ):
+                # the result written, or put together, as the scan reads it
                 streamed = pipeline.source_node
             ops = pipeline.operators
             coded: dict[str, pa.DataType] = {}
@@ -1084,6 +1170,11 @@ class PipelineExecutor:
                     # batch by batch
                     parts = source.bound().execute_batches(ctx)
                     stream = _through(pipeline.operators, parts, ctx)
+                    if _is_streamed_base(pipeline, ctx):
+                        assert ctx.memory_budget is not None
+                        schema = source.node.output_schema
+                        rows = join_memory.batch_rows(ctx.memory_budget, schema)
+                        stream = gathered(stream, rows)
                     pipeline.sink.consume(
                         Morsel({}, stream=stream), pipeline.sink_slot, ctx
                     )
@@ -1189,6 +1280,7 @@ class PipelineExecutor:
         sink = pipeline.sink
         if (
             isinstance(sink, BatchSink)
+            or _feeds_concat(pipeline)
             or _batch_taker(sink) is not None
             or _is_streamed_left(pipeline, ctx)
         ):

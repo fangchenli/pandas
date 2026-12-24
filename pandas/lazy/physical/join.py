@@ -1038,6 +1038,10 @@ class PhysicalHashJoin(PhysicalPlan):
     # ... or only sorts that check for ties if it did (the query then runs
     # again, so an order that costs little is kept)
     ties_checked: bool = False
+    # Whether the result is taken in batches (set by the pipeline executor):
+    # an outer join whose order is seen may then run by ranges of its key
+    # (physical/join_ranges.py)
+    gives_batches: bool = False
 
     def key_pairs(self) -> list[tuple[str, str]] | None:
         """The key columns joined to each other, ``(left, right)``; None

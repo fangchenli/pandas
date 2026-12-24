@@ -54,11 +54,13 @@ from pandas.lazy.physical.join import (
     _morsel_pipelines,
 )
 from pandas.lazy.physical.project_filter import PhysicalProject
+from pandas.lazy.physical.reshape import PhysicalConcat
 from pandas.lazy.physical.scans import PhysicalParquetScan
 from pandas.util._exceptions import find_stack_level
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Collection,
         Iterable,
         Sequence,
@@ -66,6 +68,7 @@ if TYPE_CHECKING:
 
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.physical.base import PhysicalPlan
+    from pandas.lazy.physical.join_ranges import KeySample
     from pandas.lazy.types import (
         LazyDtype,
         Schema,
@@ -99,6 +102,20 @@ def base_scan(base: PhysicalPlan) -> PhysicalParquetScan | None:
     while isinstance(base, PhysicalMaterialize) or picks_columns(base):
         base = base.children()[0]
     return base if isinstance(base, PhysicalParquetScan) else None
+
+
+def _scans_of(base: PhysicalPlan) -> list[PhysicalParquetScan]:
+    """The Parquet scans whose batches make up a join's table: its scan, or
+    those that a concat puts together; none when it is another one."""
+    while isinstance(base, PhysicalMaterialize) or picks_columns(base):
+        base = base.children()[0]
+    tables = [base]
+    if isinstance(base, PhysicalConcat):
+        tables = list(base.inputs) if base.fits_in_batches() else []
+    scans = [base_scan(table) for table in tables]
+    if any(scan is None or scan.limit is not None for scan in scans):
+        return []
+    return [scan for scan in scans if scan is not None]
 
 
 def picks_columns(op: PhysicalPlan) -> bool:
@@ -139,6 +156,8 @@ class StreamedSide(NamedTuple):
     key_range: tuple[int, int] | None = None
     # how a right table is split by key when the left one streams too
     split: SplitTable | None = None
+    # values of its key, for an outer join by ranges (physical/join_ranges.py)
+    sample_key: Callable[[], list[KeySample]] | None = None
 
 
 def streamed_sides(
@@ -146,7 +165,13 @@ def streamed_sides(
 ) -> dict[int, StreamedSide]:
     """The tables of ``join`` (0 the left, 1 the right) read batch by batch,
     as Parquet scans too big to read whole."""
-    if budget is None or not takes_left_batches(join):
+    if budget is None:
+        return {}
+    if join.how == "outer" and not join.order_free and join.gives_batches:
+        return budget.choice(
+            join, "ranged_sides", functools.partial(_ranged_sides, join, budget)
+        )
+    if not takes_left_batches(join):
         return {}
     # (the query may run again with its order seen)
     what = "free_sides" if join.order_free else "ordered_sides"
@@ -183,6 +208,32 @@ def takes_left_batches(join: PhysicalHashJoin) -> bool:
         or (dt.numpy_dtype is not None and dt.numpy_dtype.kind in "iufmM")
         for dt in optional
     )
+
+
+def _ranged_sides(
+    join: PhysicalHashJoin, budget: MemoryBudget
+) -> dict[int, StreamedSide]:
+    """The tables, Parquet scans, that an outer join whose row order is seen
+    reads batch by batch into ranges of its key; none when they and the result
+    fit."""
+    pairs = join.key_pairs()
+    if (
+        not pairs
+        or not lookup_keys(join)
+        or not _morsel_pipelines()
+        or not all(_storable(side.output_schema) for side in join.children())
+    ):
+        return {}
+    sides = {}
+    size = 0
+    for i, (side, key) in enumerate(zip(join.children(), pairs[0], strict=True)):
+        scan = base_scan(side)
+        if scan is not None and scan.limit is None:
+            sides[i] = StreamedSide(sample_key=functools.partial(scan.sample, key))
+            n_rows = scan.file_rows()
+            result = scan.held_size(n_rows) + _ROW_PAIR_BYTES * n_rows
+            size += scan.decoded_size() + result
+    return sides if budget.too_big_to_read_whole(size) else {}
 
 
 def asks_only(join: PhysicalHashJoin) -> bool:
@@ -267,25 +318,20 @@ def streams_alone(
     ``memory_budget`` among them, can run as a chain that streams it."""
     if join.how != "inner" or not lookup_keys(join):
         return False
-    if all(base_scan(side) is None for side in join.children()):
-        return False
     budget = MemoryBudget.from_setting(memory_budget)
     return budget is not None and _largest_scan(join.children(), budget) is not None
 
 
 def _largest_scan(bases: Sequence[PhysicalPlan], budget: MemoryBudget) -> int | None:
-    scans = [base_scan(base) for base in bases]
-    sizes = [
-        -1 if scan is None or scan.limit is not None else scan.decoded_size()
-        for scan in scans
-    ]
+    tables = [_scans_of(base) for base in bases]
+    sizes = [sum(scan.decoded_size() for scan in scans) for scans in tables]
     slot = max(range(len(sizes)), key=sizes.__getitem__)
-    scan = scans[slot]
-    if scan is None or sizes[slot] < 0:
+    if not tables[slot]:
         return None
     # (dictionary-coded columns can take several times what they decode to)
+    held = sum(scan.held_size(scan.file_rows()) for scan in tables[slot])
     if not budget.too_big_to_read_whole(sizes[slot]) and (
-        scan.held_size(scan.file_rows()) <= budget.share(KEPT_SHARE)
+        held <= budget.share(KEPT_SHARE)
     ):
         return None
     return slot

@@ -29,6 +29,7 @@ import numpy as np
 
 from pandas.compat._optional import import_optional_dependency
 from pandas.lazy.backends.convert import selection_to_numpy
+from pandas.lazy.backends.types import is_index_col
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -265,3 +266,11 @@ def raw_update(
     result must be handed on through ``with_late``."""
     for name, arr in raw_items(other):
         dict.__setitem__(out, name, arr)
+
+
+def without_index(arrays: ArrayDict) -> ArrayDict:
+    """``arrays`` without the columns of a source's index: nobody reads the
+    index of a join that streams."""
+    if not any(map(is_index_col, dict.keys(arrays))):
+        return arrays
+    return with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})

@@ -24,6 +24,7 @@ from libc.stdlib cimport (
     free,
 )
 from libc.string cimport (
+    memcmp,
     memcpy,
     memset,
 )
@@ -400,3 +401,52 @@ def rank_groups(
         free(starts)
     if failed:
         raise MemoryError
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def text_ranges(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    const int64_t[::1] cut_at,
+    const uint8_t[::1] cuts,
+    cnp.intp_t[::1] out,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+):
+    """Set ``out`` of rows ``lo`` to ``hi`` to how many of the rising texts
+    ``cuts`` are not above the row's text, by the order of their bytes."""
+    cdef:
+        Py_ssize_t i, low, high, mid, n_cuts = cut_at.shape[0] - 1
+        int64_t size, length
+        int cmp
+        const uint8_t* text = &data[0] if data.shape[0] else NULL
+        const uint8_t* cut = &cuts[0] if cuts.shape[0] else NULL
+    if not 0 <= lo <= hi <= min(offsets.shape[0] - 1, out.shape[0]):
+        raise ValueError("rows out of bounds")
+    if n_cuts < 0:
+        raise ValueError("no offsets")
+    if lo < hi and not 0 <= offsets[lo] <= offsets[hi] <= data.shape[0]:
+        raise ValueError("texts out of bounds")
+    if n_cuts and not 0 <= cut_at[0] <= cut_at[n_cuts] <= cuts.shape[0]:
+        raise ValueError("cuts out of bounds")
+    with nogil:
+        for i in range(lo, hi):
+            size = offsets[i + 1] - offsets[i]
+            low = 0
+            high = n_cuts
+            while low < high:
+                mid = (low + high) // 2
+                length = cut_at[mid + 1] - cut_at[mid]
+                cmp = 0
+                if size and length:
+                    cmp = memcmp(
+                        text + offsets[i], cut + cut_at[mid], min(size, length)
+                    )
+                if cmp == 0:
+                    cmp = (size > length) - (size < length)
+                if cmp >= 0:
+                    low = mid + 1
+                else:
+                    high = mid
+            out[i] = low
