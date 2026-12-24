@@ -45,10 +45,14 @@ _CODED_MAX_WIDTH = 3.0
 
 
 def coded_columns(
-    metadata: pq.FileMetaData, schema: pa.Schema, columns: list[str]
+    metadata: pq.FileMetaData,
+    schema: pa.Schema,
+    columns: list[str],
+    many_values: bool = False,
 ) -> dict[str, int]:
     """The text columns among ``columns`` that are read as codes, with the
-    bytes of their dictionaries in the file (compressed, all row groups)."""
+    bytes of their dictionaries in the file (compressed, all row groups).
+    ``many_values``: also those whose dictionaries are large."""
     if metadata.num_row_groups == 0:
         return {}
     group = metadata.row_group(0)
@@ -65,7 +69,7 @@ def coded_columns(
         if (
             (pa.types.is_string(kind) or pa.types.is_large_string(kind))
             and any("DICTIONARY" in e for e in chunk.encodings)
-            and chunk.total_uncompressed_size <= _CODED_MAX_WIDTH * group.num_rows
+            and _coded_size(chunk, many_values) <= _CODED_MAX_WIDTH * group.num_rows
         ):
             out[name] = _dictionary_bytes(metadata, i)
     return out
@@ -73,12 +77,23 @@ def coded_columns(
 
 def _dictionary_bytes(metadata: pq.FileMetaData, column: int) -> int:
     """The bytes of a column's dictionary pages in the file."""
-    size = 0
-    for i in range(metadata.num_row_groups):
-        chunk = metadata.row_group(i).column(column)
-        if chunk.has_dictionary_page:
-            size += max(chunk.data_page_offset - chunk.dictionary_page_offset, 0)
-    return size
+    return sum(
+        _dictionary_page(metadata.row_group(i).column(column))
+        for i in range(metadata.num_row_groups)
+    )
+
+
+def _dictionary_page(chunk: pq.ColumnChunkMetaData) -> int:
+    if not chunk.has_dictionary_page:
+        return 0
+    return max(chunk.data_page_offset - chunk.dictionary_page_offset, 0)
+
+
+def _coded_size(chunk: pq.ColumnChunkMetaData, many_values: bool) -> int:
+    """The bytes of a column chunk, without its dictionary if ``many_values``."""
+    if many_values and _dictionary_page(chunk):
+        return chunk.total_compressed_size - _dictionary_page(chunk)
+    return chunk.total_uncompressed_size
 
 
 def joined(parts: list[IRNode]) -> Expr:

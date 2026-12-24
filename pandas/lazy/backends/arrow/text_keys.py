@@ -70,7 +70,7 @@ def key_slots(n: int) -> np.ndarray:
     return np.zeros(_n_slots(n), dtype=np.uint64)
 
 
-def _column(arr: pa.Array) -> TextColumn:
+def text_column(arr: pa.Array) -> TextColumn:
     from pandas._libs.lazy_text_join import TextColumn
 
     valid, offsets, data = arr.buffers()
@@ -103,7 +103,7 @@ class TextKeys:
             arr = arr.cast(pa.large_string())
         whole = one_chunk(arr)
         n = len(whole)
-        column = _column(whole)
+        column = text_column(whole)
         # (numbers that nothing else has: -1 is a text that was not found)
         own_null, found_null = -2, -1
         if whole.null_count:
@@ -121,7 +121,9 @@ class TextKeys:
         at = 0
         for chunk in arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]:
             part = out[at : at + len(chunk)]
-            by_slices(len(chunk), functools.partial(self._find, _column(chunk), part))
+            by_slices(
+                len(chunk), functools.partial(self._find, text_column(chunk), part)
+            )
             at += len(chunk)
         return out
 

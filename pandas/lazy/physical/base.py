@@ -621,7 +621,8 @@ class StreamedBatches(PhysicalPlan):
     # the range of its key when a semi or anti join only marks the keys of
     # this table (physical/join/side.py)
     key_range: tuple[int, int] | None = None
-    # its text columns that come as codes, for a sort (physical/text_codes.py)
+    # its text columns that come as codes, for a sort or a distinct
+    # (physical/text_codes.py)
     coded: dict[str, pa.DataType] | None = None
     # values of its key, for an outer join in ranges (physical/join/ranges.py)
     sample_key: Callable[[], list[KeySample]] | None = None

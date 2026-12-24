@@ -572,7 +572,7 @@ class PhysicalParquetScan(PhysicalPlan):
     batch_ops: tuple[PhysicalPlan, ...] = field(default=(), compare=False, repr=False)
     # Text columns that ``stream_rows`` batches hold as Arrow dictionaries,
     # with the type of their values (set by the pipeline engine for a sort
-    # that carries them, physical/text_codes.py)
+    # that carries them or a distinct, physical/text_codes.py)
     coded: dict[str, pa.DataType] = field(
         default_factory=dict, compare=False, repr=False
     )
@@ -603,10 +603,10 @@ class PhysicalParquetScan(PhysicalPlan):
             )
         return dataset
 
-    def codable(self, names: set[str], limit: int) -> dict[str, pa.DataType]:
+    def codable(self, names: set[str], limit: int | None) -> dict[str, pa.DataType]:
         """The text columns of ``names`` to read as codes, by their type in
         the engine: every file stores them as dictionaries, and those, of all
-        row groups together, take about ``limit`` bytes at most."""
+        row groups together, take about ``limit`` bytes at most (None: any)."""
         dataset = self.dataset()
         if (
             not names
@@ -619,10 +619,13 @@ class PhysicalParquetScan(PhysicalPlan):
             sizes = {
                 name: sizes[name] + size
                 for name, size in coded_columns(
-                    fragment.metadata, fragment.physical_schema, list(sizes)
+                    fragment.metadata,
+                    fragment.physical_schema,
+                    list(sizes),
+                    many_values=limit is None,
                 ).items()
             }
-        few = [name for name, size in sizes.items() if size <= limit]
+        few = [name for name, size in sizes.items() if limit is None or size <= limit]
         if not few:
             return {}
         empty = dataset.schema.empty_table().select(few)

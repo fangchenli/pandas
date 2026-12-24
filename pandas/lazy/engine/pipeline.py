@@ -46,6 +46,7 @@ from typing import (
 import numpy as np
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.arrow.text_keys import is_text_type
 
 # gates and entry points of ``parallel`` are read through the module, so
 # that a test patching them there is seen here
@@ -254,13 +255,16 @@ _CODES_SHARE = 0.005
 def _carried_codes(
     pipeline: Pipeline, scan: PhysicalParquetScan, ctx: ExecutionContext
 ) -> dict[str, pa.DataType]:
-    """The text columns of a scan that the sort it feeds carries as codes
-    (physical/text_codes.py)."""
-    sort = _batch_taker(pipeline.sink)
-    if not isinstance(sort, PhysicalSort) or ctx.memory_budget is None:
-        return {}
+    """The text columns of a scan that the sort or distinct it feeds takes as
+    codes (physical/text_codes.py)."""
+    node = _batch_taker(pipeline.sink)
     names = scan.output_schema.names
-    carried = carried_columns(names, pipeline.operators, sort.by)
+    if isinstance(node, PhysicalDistinct) and not node.sorted_by:
+        # (it numbers the values of a dictionary, and not each row's)
+        return scan.codable(carried_columns(names, pipeline.operators, ()), None)
+    if not isinstance(node, PhysicalSort) or ctx.memory_budget is None:
+        return {}
+    carried = carried_columns(names, pipeline.operators, node.by)
     return scan.codable(carried, ctx.memory_budget.share(_CODES_SHARE))
 
 
@@ -308,18 +312,19 @@ def _many_rows(
     batches to one table is faster than reading whole, judged by a sample.
 
     A group-by needs keys and aggregates that the table takes (groupby/table.py).
-    One whole-number key is faster read whole, where its values serve as places.
+    One whole-number key is faster read whole, where its values serve as places,
+    and text sooner in batches, as the codes that the file stores.
     """
     if (
         _one_key(node)
         or scan.limit is not None
         or not all(map(_cheap, pipeline.operators))
-        or scan.file_rows() < _TABLE_MIN_ROWS
+        or scan.file_rows() < _least_rows(node)
     ):
         return False
     groups = scan.matching_groups()
     rows = sum(n for _, _, n in groups)
-    if rows < _TABLE_MIN_ROWS:
+    if rows < _least_rows(node):
         return False
     # One row group is mostly enough to say no; a yes takes more of them
     spread = groups[:: max(len(groups) // _SAMPLED_ROW_GROUPS, 1)]
@@ -337,6 +342,16 @@ def _one_key(node: PhysicalHashAggregate | PhysicalDistinct) -> bool:
     names = _compared(node)
     dtype = node.output_schema.fields[names[0]].numpy_dtype
     return len(names) == 1 and dtype is not None and dtype.kind in "iu"
+
+
+def _least_rows(node: PhysicalHashAggregate | PhysicalDistinct) -> int:
+    """From how many rows on batches are faster."""
+    if isinstance(node, PhysicalDistinct) and all(
+        is_text_type(node.output_schema.fields[name].arrow_type)
+        for name in _compared(node)
+    ):
+        return _DISTINCT_MIN_ROWS
+    return _TABLE_MIN_ROWS
 
 
 def _compared(node: PhysicalDistinct) -> list[str]:
@@ -363,12 +378,12 @@ def _many_in_sample(
     if selection is not None:
         batch = take_all_columns(batch, np.flatnonzero(selection))
     kept = n_rows(batch)
-    if kept / n_read * rows < _TABLE_MIN_ROWS:
+    if kept / n_read * rows < _least_rows(node):
         return False
-    texts = int(_FEW_GROUPS * kept)
     if isinstance(node, PhysicalDistinct):
-        return fits_one_table(batch, _compared(node), texts)
-    return fits_table(node, batch, texts)
+        coded = _carried_codes(pipeline, scan, ctx).keys()
+        return fits_one_table(batch, _compared(node), coded)
+    return fits_table(node, batch, int(_FEW_GROUPS * kept))
 
 
 # (at 12M rows both ways took as long, at 24M batches 0.5 to 0.9 of the time)

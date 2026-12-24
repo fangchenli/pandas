@@ -141,3 +141,34 @@ class TextCodes:
 def as_text(arr: pa.DictionaryArray) -> pa.Array:
     """The values that a dictionary made by ``TextCodes.decode`` stands for."""
     return pc.take(arr.dictionary, arr.indices)
+
+
+def texts_at(
+    arr: pa.DictionaryArray | pa.ChunkedArray,
+    rows: np.ndarray | None,
+    kind: pa.DataType,
+) -> pa.Array | pa.ChunkedArray:
+    """The texts, of type ``kind``, that the codes ``arr`` stand for at ``rows``
+    (ascending; None: all)."""
+    out, start = [], 0
+    for chunk in arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]:
+        indices = chunk.indices
+        if rows is not None:
+            lo, hi = np.searchsorted(rows, [start, start + len(chunk)])
+            indices = indices.take(pa.array(rows[lo:hi] - start))
+            start += len(chunk)
+        if len(indices):
+            out.append(chunk.dictionary.take(indices).cast(kind))
+    return out[0] if len(out) == 1 else pa.chunked_array(out, kind)
+
+
+def text_codes(arr: pa.DictionaryArray | pa.ChunkedArray) -> np.ndarray:
+    """A number for each value of ``arr``, -1 for a missing one: rows with the same
+    have the same text, but not the other way round."""
+    out, n_values = [], 0
+    for chunk in arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]:
+        indices = chunk.indices.cast(pa.int64())
+        codes = indices.fill_null(-1 - n_values).to_numpy(zero_copy_only=False)
+        out.append(codes + n_values)
+        n_values += len(chunk.dictionary)
+    return np.concatenate(out)

@@ -23,10 +23,7 @@ import pyarrow as pa
 from pandas._libs.lazy_rows import unseen_rows
 
 from pandas.lazy.backends.budget import arrays_nbytes
-from pandas.lazy.physical.by_parts import (
-    INPUT_ROW,
-    without_input_rows,
-)
+from pandas.lazy.physical.by_parts import INPUT_ROW
 from pandas.lazy.physical.distinct_two_passes import Memory
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
@@ -36,16 +33,18 @@ from pandas.lazy.physical.seen_keys import (
     PAYS,
     TRIAL_ROWS,
     KeyTable,
-    few_texts,
     pack_plan,
     packed,
 )
+from pandas.lazy.physical.text_codes import texts_at
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
+        Mapping,
+        Set as AbstractSet,
     )
     from concurrent.futures import Future
 
@@ -57,13 +56,17 @@ if TYPE_CHECKING:
     from pandas.lazy.physical.seen_keys import PackedColumn
 
 
-def fits_one_table(sample: ArrayDict, keys: list[str], texts: int) -> bool:
+def fits_one_table(sample: ArrayDict, keys: list[str], coded: AbstractSet[str]) -> bool:
     """Whether one table does for a distinct by ``keys``, judged by a ``sample`` of
-    its input. A text key may have ``texts`` values in it; a text that is no key
-    is faster read whole."""
-    return all(
-        _fixed_width(arr) for name, arr in sample.items() if name not in keys
-    ) and few_texts(pack_plan(sample, keys), texts)
+    its input. A text that is no key is faster read whole, if not ``coded``."""
+    return (
+        all(
+            name in coded or _fixed_width(arr)
+            for name, arr in sample.items()
+            if name not in keys
+        )
+        and pack_plan(sample, keys, numbered=True) is not None
+    )
 
 
 def _fixed_width(arr: ArrayLike) -> bool:
@@ -86,61 +89,76 @@ class _LookedUp(NamedTuple):
 
 
 class OneTable:
-    """The distinct rows of a stream, by their ``keys``.
+    """The distinct rows of a stream, by their keys.
 
-    ``kept`` are those of its first ``total`` rows. Once ``read`` has taken the
-    batches after them, ``results`` has all of them; where it returned False, they
-    are those of the first ``total`` rows, and ``left`` the batches to come."""
+    Once ``read`` has taken all batches, ``results`` has all of them; where it
+    returned False, they are those of the first ``total`` rows, and ``left`` the
+    batches read after them. Text columns in ``coded`` come as codes, and are texts
+    of this type in the results."""
 
     def __init__(
         self,
-        kept: ArrayDict,
-        total: int,
         columns: list[PackedColumn],
+        n_keys: int,
         budget: MemoryBudget | None,
         n_input: int | None,
+        coded: Mapping[str, pa.DataType],
     ) -> None:
-        self.total = total
-        self.left: list[ArrayDict] = []
         self.columns = columns
         self.memory = Memory(budget)
-        self.pieces: list[Future[ArrayDict] | ArrayDict] = [kept]
-        self.ordered = INPUT_ROW in kept
-        self.table = KeyTable(2 * n_rows(kept))
+        self.n_input = n_input
+        self.coded = coded
+        self.total = 0
+        self.left: list[ArrayDict] = []
+        # each with the first of its input rows, and which of them it has
+        self.pieces: list[tuple[int, np.ndarray, Future[ArrayDict]]] = []
+        self.table = KeyTable(n_keys)
+        self.numbered = [c.ids for c in columns if c.ids is not None]
+        self.numbered_bytes = 0
         # whether the table has the keys of the first ``total`` rows, and no other
         self.exact = True
         # whether rows of a batch were in those before it, by the first of them
         self.pays = True
-        self.n_input = n_input
         self._looked_up = self._found = 0
 
     @classmethod
     def of(
         cls,
-        kept: ArrayDict,
-        total: int,
+        sample: ArrayDict,
         keys: list[str],
         budget: MemoryBudget | None,
         n_input: int | None,
+        coded: Mapping[str, pa.DataType],
     ) -> OneTable | None:
-        """None when the ``keys`` cannot be packed, or there is no memory. The
-        input has ``n_input`` rows at most (None: not known)."""
-        columns = pack_plan(kept, keys)
+        """None when ``keys`` cannot be packed, by the first rows (``sample``), or
+        there is no memory. The input has ``n_input`` rows at most (None: not
+        known)."""
+        columns = pack_plan(sample, keys, numbered=True)
         if columns is None:
             return None
-        self = cls(kept, total, columns, budget, n_input)
-        row_keys = packed(kept, columns)
-        if (
-            (row_keys == NO_KEY).any()
-            or not self.memory.take(self.table.nbytes + arrays_nbytes(kept))
-            or not self.table.enter(row_keys)
-        ):
-            self.memory.give()
-            return None
-        return self
+        self = cls(columns, 2 * n_rows(sample), budget, n_input, coded)
+        return self if self.memory.take(self.table.nbytes) else None
 
-    def read(self, batches: Iterator[ArrayDict]) -> bool:
-        """Add ``batches``; False when they are not all in."""
+    @property
+    def repeats(self) -> float:
+        """The share of the rows so far that repeat others."""
+        return 1 - len(self.table) / max(self.total, 1)
+
+    def packs_without(self, sample: ArrayDict) -> bool:
+        """Whether the keys can be packed without numbers for values."""
+        keys = [column.name for column in self.columns]
+        return not self.numbered or pack_plan(sample, keys) is not None
+
+    def handed_on(self) -> tuple[KeyTable, list[PackedColumn]] | None:
+        """The table, for the rows still to come, where that is of use."""
+        if self.exact and self.pays and not self.numbered:
+            return self.table, self.columns
+        return None
+
+    def read(self, batches: Iterator[ArrayDict], trial: bool = True) -> bool:
+        """Add ``batches``; False when they are not all in, in a ``trial`` also as
+        it does not pay."""
+        self._looked_up = 0 if trial else TRIAL_ROWS
 
         def look_ups() -> Iterator[tuple[int, Callable[[], _LookedUp]]]:
             while not self.left:
@@ -173,6 +191,8 @@ class OneTable:
         if keys is None:
             return False
         n = n_rows(arrays)
+        if not self._numbers_fit():
+            return False
         if self._looked_up < TRIAL_ROWS:
             self._looked_up += n
             self._found += n - len(rows)
@@ -194,11 +214,19 @@ class OneTable:
                 return False
         rows = rows[new != 0]
         if len(rows):
-            start = self.total if self.ordered else None
-            task = functools.partial(_rows_of, arrays, rows, start)
-            self.pieces.append(shared_pool("lazy-parts").submit(task))
+            task = functools.partial(rows_at, arrays, rows, self.coded)
+            made = shared_pool("lazy-parts").submit(task)
+            self.pieces.append((self.total, rows, made))
         self.memory.give(size - arrays_nbytes(arrays) * len(rows) // max(n, 1))
         self.total += n
+        return True
+
+    def _numbers_fit(self) -> bool:
+        """Whether there is memory for the texts that have numbers."""
+        more = sum(ids.nbytes for ids in self.numbered) - self.numbered_bytes
+        if more > 0 and not self.memory.take(more):
+            return False
+        self.numbered_bytes += more
         return True
 
     def _goes_on(self) -> bool:
@@ -236,30 +264,35 @@ class OneTable:
         self.memory.give(old.nbytes)
         return True
 
-    def results(self, with_rows: bool) -> Iterator[ArrayDict]:
+    def results(self, with_rows: bool = False) -> Iterator[ArrayDict]:
         """The distinct rows, in the order of the input; ``with_rows`` with their
-        input rows, if ``kept`` had them."""
+        input rows."""
         try:
-            for i, piece in enumerate(self.pieces):
-                self.pieces[i] = {}
-                rows = piece if isinstance(piece, dict) else piece.result()
-                yield rows if with_rows else without_input_rows(rows)
+            self.pieces.reverse()
+            while self.pieces:
+                start, rows, made = self.pieces.pop()
+                piece = made.result()
+                yield {**piece, INPUT_ROW: rows + start} if with_rows else piece
         finally:
             self.close()
 
     def close(self) -> None:
-        for piece in self.pieces:
-            if not isinstance(piece, dict):
-                piece.cancel()
+        for _, _, made in self.pieces:
+            made.cancel()
         self.pieces = []
         self.memory.give()
 
 
-def _rows_of(arrays: ArrayDict, rows: np.ndarray, start: int | None) -> ArrayDict:
-    """The ``rows`` of ``arrays``, with the input rows they are when it begins at
-    ``start``."""
-    if len(rows) < n_rows(arrays):
-        arrays = dict(take_all_columns(arrays, rows, late=False))
-    if start is not None:
-        arrays = {**arrays, INPUT_ROW: rows + start}
-    return arrays
+def rows_at(
+    arrays: ArrayDict, rows: np.ndarray | None, coded: Mapping[str, pa.DataType]
+) -> ArrayDict:
+    """The ``rows`` of ``arrays`` (None: all), the ``coded`` columns as text."""
+    if rows is not None and len(rows) == n_rows(arrays):
+        rows = None
+    plain = {name: arr for name, arr in arrays.items() if name not in coded}
+    if rows is not None and plain:
+        plain = dict(take_all_columns(plain, rows, late=False))
+    return {
+        name: plain[name] if name in plain else texts_at(arr, rows, coded[name])
+        for name, arr in arrays.items()
+    }

@@ -5,8 +5,9 @@ LARGER_THAN_MEMORY.md).
 A row whose key came before never counts. Where many rows repeat, finding
 them as a batch is read saves putting them in parts and comparing them there.
 The keys of a row are packed into one 64-bit number, which tells them apart
-exactly, so the table is that and nothing else (``lazy_rows.enter_keys``). What
-does not fit a number is not in the table: such a row stays and is compared
+exactly, so the table is that and nothing else (``lazy_rows.enter_keys``). Texts,
+and numbers too wide to pack, can be numbered first (``pack_plan``'s ``numbered``).
+What does not fit a number is not in the table: such a row stays and is compared
 later, with the rest of its part. A row may always stay.
 """
 
@@ -28,8 +29,13 @@ from pandas._libs.lazy_rows import (
     pack_column,
     unseen_rows,
 )
+from pandas._libs.lazy_text_join import (
+    TextColumn,
+    TextIds,
+)
 
 from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.text_keys import text_column
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.threads import (
@@ -47,6 +53,9 @@ if TYPE_CHECKING:
 
 # (as in lazy_rows.pyx)
 _REGIONS = 64
+# Values that are numbered: so many at most, and the least there is room for
+_NUMBERS = (1 << 32) - 1
+_FEWEST_NUMBERS = (1 << 28) - 1
 # The slots for each key a table is made for
 _ROOM = 1.6
 _MIN_SLOTS = 32
@@ -71,7 +80,8 @@ PAYS = 0.1
 class PackedColumn:
     """How a key column is packed: a code, 0 for a missing value or else
     ``1 + (value * scale - low) / unit``, below ``width + 1``, times ``step``.
-    The value of a text is its place in ``texts``."""
+    The value of a text is its place in ``texts``, or its number in ``ids``, which
+    has the bytes of numbers of type ``dtype`` too."""
 
     name: str
     family: object
@@ -81,6 +91,8 @@ class PackedColumn:
     width: int
     step: int
     texts: pa.Array | None = None
+    ids: TextIds | None = None
+    dtype: np.dtype | None = None
 
 
 def _family(arr: ArrayLike) -> object:
@@ -90,23 +102,82 @@ def _family(arr: ArrayLike) -> object:
     t = arr.type
     if pa.types.is_integer(t) or pa.types.is_floating(t):
         return "arrow number"
-    return "text" if _is_text(t) else t
+    return "text" if _is_text(_value_type(t)) else t
 
 
 def _is_text(t: pa.DataType) -> bool:
     return bool(pa.types.is_string(t) or pa.types.is_large_string(t))
 
 
-def _few_texts(arr: ArrayLike) -> pa.Array | None:
+def _value_type(t: pa.DataType) -> pa.DataType:
+    return t.value_type if pa.types.is_dictionary(t) else t
+
+
+def _few_texts(arr: pa.Array | pa.ChunkedArray) -> pa.Array | None:
     """The values of the text column ``arr``; None when they are many."""
-    if isinstance(arr, np.ndarray) or not _is_text(arr.type):
-        return None
+    if pa.types.is_dictionary(arr.type):
+        arr = pa.chunked_array([c.dictionary for c in _chunks(arr)])
     sample = arr.slice(0, 4 * _MAX_TEXTS)
     for rows in (sample, arr) if len(arr) > len(sample) else (arr,):
         texts = rows.unique().drop_null()
         if len(texts) > _MAX_TEXTS:
             return None
     return texts
+
+
+def _chunks(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
+    return arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+
+
+def _text_numbers(
+    arr: pa.Array | pa.ChunkedArray, ids: TextIds
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """The number in ``ids`` of each value of ``arr``, -1 for a missing one, and
+    which are missing."""
+    out = np.empty(len(arr), dtype=np.int64)
+    at = 0
+    for chunk in _chunks(arr):
+        part = out[at : at + len(chunk)]
+        at += len(chunk)
+        if not pa.types.is_dictionary(chunk.type):
+            ids.ids(text_column(chunk), part)
+        elif len(chunk.dictionary) > len(chunk):
+            ids.ids(text_column(chunk.dictionary.take(chunk.indices)), part)
+        else:
+            # (one more for the missing)
+            of_value = np.full(len(chunk.dictionary) + 1, -1, dtype=np.int64)
+            ids.ids(text_column(chunk.dictionary), of_value)
+            indices = chunk.indices
+            if indices.null_count:
+                indices = indices.cast(pa.int64()).fill_null(-1)
+            part[:] = of_value[indices.to_numpy(zero_copy_only=False)]
+    missing = (out < 0).view(np.uint8)
+    return out, missing if missing.any() else None
+
+
+def _value_numbers(
+    plain: tuple[np.ndarray, np.ndarray | None, bool],
+    ids: TextIds,
+    dtype: np.dtype | None,
+) -> tuple[np.ndarray, np.ndarray | None, bool] | None:
+    """As ``_plain``, with the numbers in ``ids`` of the values; None when they are
+    not of type ``dtype``."""
+    values, missing, nan_is_missing = plain
+    if values.dtype != dtype:
+        return None
+    nans = None
+    if values.dtype.kind == "f":
+        values = values + 0.0  # (-0.0 is 0.0)
+        nans = np.isnan(values)
+    n, width = len(values), values.dtype.itemsize
+    ends = np.arange(0, width * n + 1, width, dtype=np.int64)
+    out = np.empty(n, dtype=np.int64)
+    ids.ids(TextColumn(ends, values.view(np.uint8)), out)
+    if nans is not None and nans.any():
+        out[nans] = -1  # (no code, if it is not a missing value)
+        if nan_is_missing:
+            missing = nans.view(np.uint8)
+    return out, missing, nan_is_missing
 
 
 def _places(
@@ -207,50 +278,106 @@ def _unit(values: np.ndarray, missing: np.ndarray | None, low: int) -> int:
     return max(int(unit), 1)
 
 
-def pack_plan(arrays: ArrayDict, keys: list[str]) -> list[PackedColumn] | None:
+def pack_plan(
+    arrays: ArrayDict, keys: list[str], numbered: bool = False
+) -> list[PackedColumn] | None:
     """How ``keys`` are packed, by the values they have in ``arrays``; None
-    when one has no code or 64 bits are too few."""
+    when one has no code or 64 bits are too few. If ``numbered``, a text column is
+    packed as the numbers of its values (``TextIds``), and so are others that would
+    not fit: that takes any values to come, and holds all of them."""
     columns: list[PackedColumn] = []
     plains: list[tuple[np.ndarray, np.ndarray | None, bool] | None] = []
     for name in keys:
-        family = _family(arrays[name])
-        texts = _few_texts(arrays[name])
-        if texts is not None:
-            width = max(len(texts), 1)
-            columns.append(PackedColumn(name, family, 1, 1, 0, width, 1, texts))
+        arr = arrays[name]
+        family = _family(arr)
+        if family == "text":
+            texts = None if numbered else _few_texts(arr)
+            if texts is None and not numbered:
+                return None
+            columns.append(_text_column(name, texts))
             plains.append(None)
             continue
-        plain = _plain(arrays[name])
+        plain = _plain(arr)
         if plain is None:
             return None
         scale, low, high = _range(plain[0], plain[1])
-        if not scale or not _INT64.min < low <= high < _INT64.max:
+        if scale and _INT64.min < low <= high < _INT64.max:
+            column = PackedColumn(name, family, scale, 1, low, high - low + 1, 1)
+            columns.append(column)
+            plains.append(plain)
+        elif numbered:
+            columns.append(_numbered(name, family, plain[0]))
+            plains.append(None)
+        else:
             return None
-        columns.append(PackedColumn(name, family, scale, 1, low, high - low + 1, 1))
-        plains.append(plain)
     if _space(columns) > _MOST:
         for i, (column, plain) in enumerate(zip(columns, plains, strict=True)):
             if plain is not None:
                 unit = _unit(plain[0], plain[1], column.low)
                 width = (column.width - 1) // unit + 1
                 columns[i] = replace(column, unit=unit, width=width)
+            elif column.dtype is None and column.ids is not None:
+                columns[i] = _text_column(column.name, _few_texts(arrays[column.name]))
+    if numbered and not _numbers_fit(columns, plains):
+        return None
     space = _space(columns)
     if space > _MOST:
         return None
     # the values to come may lie outside the range of those seen: what is
     # left of the 64 bits is shared by the columns (a text not known has no code)
-    numbers = max(sum(column.texts is None for column in columns), 1)
+    numbers = max(sum(plain is not None for plain in plains), 1)
     spare = 1 << ((_MOST // space).bit_length() - 1) // numbers
     step = 1
     for i, column in enumerate(columns):
         low, width, unit = column.low, column.width, column.unit
-        if column.texts is None:
+        if plains[i] is not None:
             below = (low - int(_INT64.min)) // unit
             low -= min(width * (spare - 1) // 2, below) * unit
             width = min(width * spare, (int(_INT64.max) - low) // unit + 1)
         columns[i] = replace(column, low=low, width=width, step=step)
         step *= width + 1
     return columns
+
+
+def _text_column(name: str, texts: pa.Array | None) -> PackedColumn:
+    if texts is None:
+        return PackedColumn(name, "text", 1, 1, 0, _NUMBERS, 1, ids=TextIds())
+    return PackedColumn(name, "text", 1, 1, 0, max(len(texts), 1), 1, texts)
+
+
+def _numbered(name: str, family: object, values: np.ndarray) -> PackedColumn:
+    """A column of values such as ``values``, as their numbers."""
+    ids, dtype = TextIds(), values.dtype
+    return PackedColumn(name, family, 1, 1, 0, _NUMBERS, 1, ids=ids, dtype=dtype)
+
+
+def _numbers_fit(
+    columns: list[PackedColumn],
+    plains: list[tuple[np.ndarray, np.ndarray | None, bool] | None],
+) -> bool:
+    """Make ``columns`` fit 64 bits: with fewer numbers for those that have them,
+    and numbers for the widest that have none; False when that cannot be."""
+    while True:
+        # (at most 32 bits each)
+        with_ids = [i for i, column in enumerate(columns) if column.ids is not None]
+        others = _space([column for column in columns if column.ids is None])
+        if others <= _MOST:
+            bits = (_MOST // others).bit_length() - 1
+            width = (1 << min(bits // max(len(with_ids), 1), 32)) - 1
+            if not with_ids or width >= _FEWEST_NUMBERS:
+                for i in with_ids:
+                    columns[i] = replace(columns[i], width=width)
+                return True
+        widths = [
+            0 if plain is None else column.width
+            for column, plain in zip(columns, plains, strict=True)
+        ]
+        i = int(np.argmax(np.array(widths, dtype=np.float64)))
+        plain = plains[i]
+        if plain is None or widths[i] <= _FEWEST_NUMBERS:
+            return False
+        columns[i] = _numbered(columns[i].name, columns[i].family, plain[0])
+        plains[i] = None
 
 
 def few_texts(columns: list[PackedColumn] | None, most: int) -> bool:
@@ -278,8 +405,13 @@ def packed(
             plain = None
         elif column.texts is not None and not isinstance(arr, np.ndarray):
             plain = (*_places(arr, column.texts), True)
+        elif column.ids is not None and column.dtype is None:
+            assert not isinstance(arr, np.ndarray)
+            plain = (*_text_numbers(arr, column.ids), True)
         else:
             plain = _plain(arr)
+            if plain is not None and column.ids is not None:
+                plain = _value_numbers(plain, column.ids, column.dtype)
         if plain is None:
             keys[:] = NO_KEY
             return keys

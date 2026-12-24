@@ -1402,7 +1402,7 @@ def _int_first_occurrence(arr: np.ndarray) -> np.ndarray | None:
     return dense_first_rows(keys, lo, span)
 
 
-def _equality_columns(arr: ArrayLike) -> list[np.ndarray]:
+def equality_columns(arr: ArrayLike) -> list[np.ndarray]:
     """Int64 columns on which two rows agree where they hold one value of
     ``arr`` (every missing value is one): the values themselves where they
     fit, else equality codes."""
@@ -1492,6 +1492,7 @@ class PhysicalDistinct(PhysicalPlan):
             order_seen,
             self.sorted_by,
             self.input.again,
+            self.input.coded,
         )
         if dropped:
             self.order_dropped.seen = True
@@ -1524,7 +1525,7 @@ class PhysicalDistinct(PhysicalPlan):
                 if rows is not None:
                     return _take_rows(input_arrays, rows)
         columns = [
-            column for c in check_cols for column in _equality_columns(input_arrays[c])
+            column for c in check_cols for column in equality_columns(input_arrays[c])
         ]
         return _take_rows(input_arrays, first_rows(columns))
 

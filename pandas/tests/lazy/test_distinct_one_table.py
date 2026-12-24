@@ -46,7 +46,10 @@ def frame():
 
 @pytest.fixture
 def path(frame, tmp_path):
-    frame.to_parquet(tmp_path / "1.parquet", index=False, row_group_size=2_000)
+    # (the texts of u are stored as they are)
+    frame.to_parquet(
+        tmp_path / "1.parquet", index=False, row_group_size=2_000, use_dictionary=["t"]
+    )
     return tmp_path / "1.parquet"
 
 
@@ -55,9 +58,14 @@ def reads(monkeypatch):
     """Whether all batches were read into one table, each time that began."""
     done = []
     read = OneTable.read
+    tables = []
 
-    def noted(self, batches):
-        done.append(read(self, batches))
+    def noted(self, batches, trial=True):
+        if self not in tables:
+            tables.append(self)
+            done.append(None)
+        # (first a few batches, then the rest)
+        done[-1] = read(self, batches, trial)
         return done[-1]
 
     monkeypatch.setattr(OneTable, "read", noted)
@@ -101,6 +109,40 @@ class TestDistinct:
     @pytest.mark.parametrize("query", QUERIES)
     def test_files(self, frame, path, reads, query, budget):
         _check(QUERIES[query], frame, path, budget)
+        if budget == "1GB":
+            assert reads == [True]
+
+    @pytest.mark.parametrize("budget", ["1GB", 1_000_000, 200_000])
+    @pytest.mark.parametrize("dictionary", [True, False])
+    @pytest.mark.parametrize("wide", [False, True])
+    @pytest.mark.parametrize(
+        "query",
+        [
+            lambda t: t.select("u").distinct(),
+            lambda t: t.distinct("u", "t"),
+            lambda t: t.distinct("a", "u").sort("row"),
+            lambda t: t.filter(col("a") > 40).distinct("u"),
+            lambda t: t.filter(col("u") > "3").distinct("a", "u"),
+            # numbers that take 64 bits, and some that are no amounts
+            lambda t: t.distinct("k", "t"),
+            lambda t: t.distinct("k", "f"),
+        ],
+        ids=["one", "two", "number", "filter", "text_filter", "wide", "floats"],
+    )
+    def test_many_texts(self, frame, path, reads, query, dictionary, wide, budget):
+        rng = np.random.default_rng(1)
+        some = rng.integers(-(2**62), 2**62, 900)
+        frame["k"] = some[rng.integers(0, 900, N)]
+        frame["f"] = (some / 3)[rng.integers(0, 9, N)]
+        frame.loc[::50, ["u", "f"]] = np.nan
+        frame.loc[1::50, "f"] = 0.0
+        frame.loc[2::50, "f"] = -0.0
+        if wide:
+            frame["u"] = "a longer text " + frame["u"] + " é"
+        frame.to_parquet(
+            path, index=False, row_group_size=3_000, use_dictionary=dictionary
+        )
+        _check(query, frame, path, budget)
         if budget == "1GB":
             assert reads == [True]
 
@@ -186,28 +228,31 @@ class TestFileThatFits:
         "query, taken",
         [
             (lambda q: q.select("a", "b").distinct(), True),
-            (lambda q: q.distinct("a", "x"), False),  # (with a text that is no key)
+            # a text that is no key, that the file stores as codes or not
+            (lambda q: q.select("a", "x", "t").distinct("a", "x"), True),
+            (lambda q: q.select("a", "x", "u").distinct("a", "x"), False),
             (lambda q: q.select("a", "x", "row").distinct("a", "x"), True),
             (lambda q: q.select("x").distinct(), True),
             (lambda q: q.select("t", "a").distinct(), True),
             # few values, whatever comes with them
             (lambda q: q.distinct("t"), True),
-            # one whole number, a text of many values
+            (lambda q: q.select("a", "u").distinct(), True),
+            # one whole number
             (lambda q: q.select("a").distinct(), False),
-            (lambda q: q.select("a", "u").distinct(), False),
             # too few rows are left
             (lambda q: q.select("a", "b").filter(col("a") < 50).distinct(), False),
             (lambda q: q.select("a", "b").filter(col("a") < 150).distinct(), True),
         ],
         ids=[
             "plain",
+            "codes_beside",
             "text_beside",
             "number_beside",
             "float",
             "few_texts",
             "few",
-            "one_whole_number",
             "many_texts",
+            "one_whole_number",
             "few_left",
             "filter",
         ],
@@ -237,16 +282,17 @@ class TestFileThatFits:
 
 
 @pytest.mark.parametrize(
-    "sample, texts, fits",
+    "sample, coded, fits",
     [
-        ({"a": np.arange(5), "b": np.arange(5.0)}, 0, True),
-        ({"a": pa.array(["x", "y"])}, 2, True),
-        ({"a": pa.array(["x", "y"])}, 1, False),
-        ({"a": np.arange(2), "b": pa.array(["x", "y"])}, 9, False),
-        ({"a": np.arange(2), "b": np.array(["x", 1], dtype=object)}, 9, False),
-        ({"a": np.arange(2), "b": pa.array([1, None])}, 9, True),
-        ({"a": np.array([0.123456789, 1])}, 9, False),
+        ({"a": np.arange(5), "b": np.arange(5.0)}, set(), True),
+        ({"a": pa.array(["x", "y"])}, set(), True),
+        ({"a": np.arange(2), "b": pa.array(["x", "y"])}, set(), False),
+        ({"a": np.arange(2), "b": pa.array(["x", "y"])}, {"b"}, True),
+        ({"a": np.arange(2), "b": np.array(["x", 1], dtype=object)}, set(), False),
+        ({"a": np.arange(2), "b": pa.array([1, None])}, set(), True),
+        ({"a": np.array([0.123456789, 1])}, set(), True),
+        ({"a": pa.array([b"x"])}, set(), False),
     ],
 )
-def test_fits_one_table(sample, texts, fits):
-    assert fits_one_table(sample, ["a"], texts) == fits
+def test_fits_one_table(sample, coded, fits):
+    assert fits_one_table(sample, ["a"], coded) == fits

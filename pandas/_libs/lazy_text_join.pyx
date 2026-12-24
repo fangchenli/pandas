@@ -14,6 +14,9 @@ slot is taken with a compare-and-swap, and nothing is ever removed, so two
 threads that insert the same text meet at the same slot. ``NumberTable`` does
 the same for integers that are too far apart to pack several into one.
 
+``TextIds`` numbers the texts of a stream, batch after batch, and keeps a copy of
+each: for keys that must stay comparable once their batch is gone.
+
 Rows are handled in blocks: first all their hashes, then all their slots, then
 the texts these point at, each asked of memory ahead of its use. The table and
 the texts are much larger than the caches, and the misses then overlap.
@@ -27,6 +30,12 @@ from libc.stdint cimport (
     uint8_t,
     uint32_t,
     uint64_t,
+)
+from libc.stdlib cimport (
+    calloc,
+    free,
+    malloc,
+    realloc,
 )
 from libc.string cimport (
     memcmp,
@@ -51,6 +60,13 @@ cdef extern from *:
             (volatile __int64 *)p, (__int64)v, 0);
     }
     #define lazy_fetch(p) ((void)0)
+    static inline int lazy_try_lock(long *p) {
+        return _InterlockedExchange((volatile long *)p, 1) == 0;
+    }
+    static inline void lazy_unlock(long *p) {
+        _InterlockedExchange((volatile long *)p, 0);
+    }
+    static inline void lazy_pause(void) { _mm_pause(); }
     #else
     static inline uint64_t lazy_load_slot(const uint64_t *p) {
         return __atomic_load_n(p, __ATOMIC_RELAXED);
@@ -63,11 +79,22 @@ cdef extern from *:
         return seen;
     }
     #define lazy_fetch(p) __builtin_prefetch(p)
+    #include <sched.h>
+    static inline int lazy_try_lock(long *p) {
+        return __atomic_exchange_n(p, 1, __ATOMIC_ACQUIRE) == 0;
+    }
+    static inline void lazy_unlock(long *p) {
+        __atomic_store_n(p, 0, __ATOMIC_RELEASE);
+    }
+    static inline void lazy_pause(void) { sched_yield(); }
     #endif
     """
     uint64_t lazy_load_slot(const uint64_t* p) noexcept nogil
     uint64_t lazy_take_slot(uint64_t* p, uint64_t v) noexcept nogil
     void lazy_fetch(const void* p) noexcept nogil
+    int lazy_try_lock(long* p) noexcept nogil
+    void lazy_unlock(long* p) noexcept nogil
+    void lazy_pause() noexcept nogil
 
 # Rows whose memory accesses overlap.
 cdef enum:
@@ -401,3 +428,259 @@ cdef class NumberTable:
                     slot += 1
                     if slot == n_slots:
                         slot = 0
+
+
+# The texts of a stream are spread over so many regions by their hash
+cdef enum:
+    REGIONS = 64
+    REGION_BITS = 6
+
+
+cdef struct Region:
+    # the texts of one region: text i is data[ends[i]:ends[i + 1]]; a slot is
+    # as in TextTable, the 32 bits of the hash also giving its place
+    long lock
+    uint64_t* slots
+    uint64_t n_slots
+    int64_t n
+    int64_t* ends
+    int64_t room
+    uint8_t* data
+    int64_t data_room
+
+
+cdef inline uint64_t _place(uint64_t slot, uint64_t n_slots) noexcept nogil:
+    return ((slot >> 32) * n_slots) >> 32
+
+
+cdef bint _more_slots(Region* r) noexcept nogil:
+    """Twice the slots; False without memory for them."""
+    cdef:
+        uint64_t n_slots = max(2 * r.n_slots, <uint64_t>4 * BLOCK), i, at
+        uint64_t* slots
+    if n_slots >= <uint64_t>1 << 32:
+        return False
+    slots = <uint64_t*>calloc(n_slots, sizeof(uint64_t))
+    if slots == NULL:
+        return False
+    for i in range(r.n_slots):
+        if r.slots[i]:
+            at = _place(r.slots[i], n_slots)
+            while slots[at]:
+                at += 1
+                if at == n_slots:
+                    at = 0
+            slots[at] = r.slots[i]
+    free(r.slots)
+    r.slots = slots
+    r.n_slots = n_slots
+    return True
+
+
+cdef bint _has_room(Region* r, int64_t rows, int64_t size) noexcept nogil:
+    """Room for ``rows`` more texts, or for ``size`` more bytes of them."""
+    cdef:
+        int64_t room
+        void* moved
+    while <uint64_t>(r.n + rows) * 3 > r.n_slots * 2:
+        if not _more_slots(r):
+            return False
+    if r.n + rows >= r.room:
+        room = max(2 * r.room, r.n + rows + 1)
+        moved = realloc(r.ends, room * sizeof(int64_t))
+        if moved == NULL:
+            return False
+        r.ends = <int64_t*>moved
+        if r.n == 0:
+            r.ends[0] = 0
+        r.room = room
+    if r.ends[r.n] + size > r.data_room:
+        room = max(r.data_room + r.data_room // 2, r.ends[r.n] + size)
+        moved = realloc(r.data, room)
+        if moved == NULL:
+            return False
+        r.data = <uint8_t*>moved
+        r.data_room = room
+    return True
+
+
+cdef class TextIds:
+    """The texts of a stream, each with a number (see the module): below 64
+    times the most texts that a region has. Any thread may ask for more."""
+
+    cdef Region regions[REGIONS]
+
+    def __cinit__(self):
+        # (all zero: Cython clears the struct)
+        pass
+
+    def __dealloc__(self):
+        cdef int i
+        for i in range(REGIONS):
+            free(self.regions[i].slots)
+            free(self.regions[i].ends)
+            free(self.regions[i].data)
+
+    def __len__(self):
+        cdef int i
+        return sum([self.regions[i].n for i in range(REGIONS)])
+
+    @property
+    def nbytes(self):
+        """The bytes held."""
+        cdef int i
+        return sum(
+            [
+                8 * (self.regions[i].n_slots + self.regions[i].room)
+                + self.regions[i].data_room
+                for i in range(REGIONS)
+            ]
+        )
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.initializedcheck(False)
+    def ids(self, TextColumn column, int64_t[::1] out):
+        """The numbers of the texts of ``column`` into ``out``, -1 where one is
+        missing."""
+        cdef:
+            const Texts* rows = &column.texts
+            Py_ssize_t n = column.n, i, first[REGIONS + 1]
+            uint64_t* hashes
+            Py_ssize_t* order
+            int64_t begin
+            bint waiting[REGIONS]
+            int left = REGIONS, r, part = 0
+            bint enough = True, moved
+        if out.shape[0] < n:
+            raise ValueError("out has fewer rows")
+        if n == 0:
+            return
+        hashes = <uint64_t*>malloc(n * sizeof(uint64_t))
+        order = <Py_ssize_t*>malloc(n * sizeof(Py_ssize_t))
+        if hashes == NULL or order == NULL:
+            free(hashes)
+            free(order)
+            raise MemoryError
+        with nogil:
+            for r in range(REGIONS + 1):
+                first[r] = 0
+            for i in range(n):
+                if _is_valid(rows, i):
+                    begin = _offset(rows, i)
+                    hashes[i] = _hash(rows.data + begin, _offset(rows, i + 1) - begin)
+                    first[(hashes[i] & (REGIONS - 1)) + 1] += 1
+                else:
+                    out[i] = -1
+            for r in range(REGIONS):
+                first[r + 1] += first[r]
+            for i in range(n):
+                if _is_valid(rows, i):
+                    r = hashes[i] & (REGIONS - 1)
+                    order[first[r]] = i
+                    first[r] += 1
+            # (first[r] is now where the rows of region r end)
+            for r in range(REGIONS):
+                waiting[r] = True
+            # (threads begin apart, and pass over a region that is taken)
+            part = hashes[order[0]] >> (64 - REGION_BITS) if first[REGIONS - 1] else 0
+            while left and enough:
+                moved = False
+                for i in range(REGIONS):
+                    r = (part + i) % REGIONS
+                    if not waiting[r] or not lazy_try_lock(&self.regions[r].lock):
+                        continue
+                    begin = first[r - 1] if r else 0
+                    enough = _number(
+                        &self.regions[r],
+                        rows,
+                        hashes,
+                        order + begin,
+                        first[r] - begin,
+                        r,
+                        &out[0],
+                    )
+                    lazy_unlock(&self.regions[r].lock)
+                    waiting[r] = False
+                    left -= 1
+                    moved = True
+                    if not enough:
+                        break
+                if left and not moved:
+                    lazy_pause()
+            free(hashes)
+            free(order)
+        if not enough:
+            raise MemoryError
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef bint _number(
+    Region* region,
+    const Texts* rows,
+    const uint64_t* hashes,
+    const Py_ssize_t* order,
+    Py_ssize_t n,
+    int number,
+    int64_t* out,
+) noexcept nogil:
+    """The numbers of the rows ``order``, all of one region; False when the
+    memory ran out."""
+    cdef:
+        Py_ssize_t start, stop = 0, k, row
+        uint64_t at[BLOCK]
+        uint64_t slot, seen, tag, n_slots
+        int64_t begin, size, own, entry
+        const uint8_t* text
+    while stop < n:
+        start = stop
+        stop = min(start + BLOCK, n)
+        if not _has_room(region, stop - start, 0):
+            return False
+        n_slots = region.n_slots
+        for k in range(start, stop):
+            at[k - start] = _place(hashes[order[k]], n_slots)
+            lazy_fetch(&region.slots[at[k - start]])
+            lazy_fetch(_offset_at(rows, order[k]))
+        for k in range(start, stop):
+            seen = region.slots[at[k - start]]
+            if seen and (seen ^ hashes[order[k]]) >> 32 == 0:
+                lazy_fetch(&region.ends[<uint32_t>seen - 1])
+            lazy_fetch(rows.data + _offset(rows, order[k]))
+        for k in range(start, stop):
+            seen = region.slots[at[k - start]]
+            if seen and (seen ^ hashes[order[k]]) >> 32 == 0:
+                lazy_fetch(region.data + region.ends[<uint32_t>seen - 1])
+        for k in range(start, stop):
+            row = order[k]
+            tag = (hashes[row] >> 32) << 32
+            begin = _offset(rows, row)
+            size = _offset(rows, row + 1) - begin
+            text = rows.data + begin
+            slot = at[k - start]
+            while True:
+                seen = region.slots[slot]
+                if seen == 0:
+                    if not _has_room(region, 0, size):
+                        return False
+                    entry = region.n
+                    own = region.ends[entry]
+                    if size:
+                        memcpy(region.data + own, text, size)
+                    region.ends[entry + 1] = own + size
+                    region.n = entry + 1
+                    region.slots[slot] = tag | <uint64_t>(entry + 1)
+                    break
+                if (seen ^ tag) >> 32 == 0:
+                    entry = <uint32_t>seen - 1
+                    own = region.ends[entry]
+                    if region.ends[entry + 1] - own == size and (
+                        size == 0 or memcmp(region.data + own, text, size) == 0
+                    ):
+                        break
+                slot += 1
+                if slot == n_slots:
+                    slot = 0
+            out[row] = (entry << REGION_BITS) | number
+    return True

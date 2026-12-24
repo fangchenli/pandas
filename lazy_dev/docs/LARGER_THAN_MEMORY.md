@@ -1052,9 +1052,9 @@ file: 0.9 s against 1.2.
 **With memory for the whole input** a distinct now takes the batches of a scan
 where that is faster (`_few_groups` and `_many_rows` in engine/pipeline.py): when a
 sample has few distinct values, or when 16M rows or more reach it. It still reads
-whole for one whole-number key, whose values serve as places, for keys of
-many texts, and where a text comes along that is no key (up to 1.8 times as slow in
-batches).
+whole for one whole-number key, whose values serve as places, and where a text
+comes along that is no key and that the file does not store as a dictionary (up to
+1.8 times as slow in batches). When all keys are text, 2M rows are enough.
 
 SF-10 `lineitem` (60M rows), default budget:
 
@@ -1067,6 +1067,37 @@ SF-10 `lineitem` (60M rows), default budget:
 | a text of 7 values | 3.1 s / 3.0 GB | 1.1 s / 0.7 GB |
 | order and line (all distinct) | 2.4 s / 4.0 GB | 1.4 s / 1.9 GB |
 | part and price (46M) | 3.3 s / 5.0 GB | 3.4 s / 2.1 GB |
+
+**Texts of many values** had no number, so such a distinct was read whole, or every
+row was split by its key. Now (December 24, 2026):
+
+- **A number for each text.** `TextIds` (`_libs/lazy_text_join.pyx`) keeps one copy
+  of every text seen and numbers it, on all threads: 64 tables by hash, each with
+  its lock. The number goes into the 64-bit key like a whole number. Numbers too
+  wide to pack (64-bit hashes, prices in fractions of a cent) are numbered too.
+- **Read as codes.** Where the Parquet file stores a text as a dictionary, it is read
+  as one, of any size: each value is numbered once per batch, and only the rows kept
+  are turned into text. Arrow falls back to plain text where a column chunk
+  outgrew its dictionary.
+- **At small budgets** the repeats within a batch are left out by these codes before
+  its rows are split by key, while that leaves at most 80% of them.
+
+Times in seconds, before, now and in Polars 2.2; 20M rows of ClickBench `hits`,
+then SF-10 TPC-H. The runs at 500 MB write to a file.
+
+| | default budget | 500 MB |
+| --- | --- | --- |
+| URLs | 4.3, 2.2, 1.2 | 7.0, 5.5, 4.7 |
+| titles | 4.5, 1.85, 1.4 | 10.7, 6.1, 5.6 |
+| search phrases | 1.5, 0.77, 0.29 | 2.1, 1.25, 0.57 |
+| referers | 4.5, 2.3, 1.4 | 8.7, 7.9, 5.7 |
+| user and search phrase | 1.77, 1.63, 0.64 | 2.9, 2.9, 1.3 |
+| URL and two numbers | 4.5, 2.4, 1.5 | 8.5, 6.3, 2.8 |
+| order comments (15M) | 4.9, 3.2, 1.75 | 6.7, 5.7, 5.1 |
+| line comments (60M) | 24.2, 7.4, 6.5 | |
+
+The line comments took 7.2 GB before and take 5.6 GB now, as Polars does. Behind
+Polars most: keys of a number and a text at 500 MB.
 
 ### Distinct rows that hardly repeat
 
