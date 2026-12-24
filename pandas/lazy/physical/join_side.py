@@ -50,24 +50,26 @@ from pandas.lazy.backends.join_keys import (
     is_int_key,
 )
 from pandas.lazy.backends.numpy.join import KeyMembers
+from pandas.lazy.physical import join_ranges
 from pandas.lazy.physical.base import (
     StreamedBatches,
     concat_batches,
     empty_schema_arrays,
 )
 from pandas.lazy.physical.fused import nonzero_rows
-from pandas.lazy.physical.groupby_stream import in_one_piece
 from pandas.lazy.physical.join import (
     materialized,
     take_all_columns,
     with_unmatched,
 )
-from pandas.lazy.physical import join_ranges
 from pandas.lazy.physical.join_memory import asks_only
 from pandas.lazy.physical.join_split import split_runs
 from pandas.lazy.physical.late import (
     n_rows,
     without_index,
+)
+from pandas.lazy.physical.partitions import (
+    in_one_piece,
 )
 
 if TYPE_CHECKING:

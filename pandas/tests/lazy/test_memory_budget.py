@@ -261,7 +261,7 @@ def test_spill_folder_of_an_unclosed_budget(tmp_path):
 
 def test_key_hashes_agree_across_pieces(frame):
     from pandas.lazy.backends.convert import column_array
-    from pandas.lazy.physical.groupby_stream import key_hashes
+    from pandas.lazy.physical.partitions import key_hashes
 
     arrays = {c: column_array(frame[c]) for c in ["k", "s", "f", "t", "b"]}
     keys = list(arrays)
@@ -390,6 +390,7 @@ def test_key_of_every_arrow_type(kind, tmp_path, monkeypatch):
         by_parts,
         distinct_stream,
         groupby_stream,
+        partitions,
     )
 
     monkeypatch.setattr(groupby_stream, "_MIN_STREAM_ROWS", 500)
@@ -397,7 +398,7 @@ def test_key_of_every_arrow_type(kind, tmp_path, monkeypatch):
     monkeypatch.setattr(by_parts, "_SMALL_PART", 20_000)
     codes = np.random.default_rng(5).integers(0, 1_000, 3_000)
     keys = _keys_of_type(kind, codes)
-    hashes = groupby_stream.key_hashes({"k": keys}, ["k"])
+    hashes = partitions.key_hashes({"k": keys}, ["k"])
     n_keys = 2 if kind == pa.bool_() else (np.unique(codes) % 7 != 0).sum()
     assert len(np.unique(hashes)) == n_keys + 1
 

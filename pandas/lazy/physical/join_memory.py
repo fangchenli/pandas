@@ -27,31 +27,32 @@ from typing import (
 import numpy as np
 import pyarrow as pa
 
+from pandas._libs.lazy_rows import range_parts
 from pandas.lazy import engine_entry
 from pandas.lazy.backends.arrow.text_keys import (
     is_text_type,
     text_keys_bytes,
+)
+from pandas.lazy.backends.budget import (
+    MemoryBudget,
+    MemoryBudgetWarning,
 )
 from pandas.lazy.backends.join_keys import (
     as_i8,
     int_values,
     is_arrow_i64,
 )
-from pandas.lazy.backends.budget import (
-    MemoryBudget,
-    MemoryBudgetWarning,
-)
 from pandas.lazy.ir import FieldRef
 from pandas.lazy.physical.base import PhysicalMaterialize
-from pandas.lazy.physical.groupby_stream import (
-    PART_BITS,
-    PARTS,
-    key_hashes,
-)
 from pandas.lazy.physical.join import (
     PhysicalHashJoin,
     PhysicalJoinChain,
     _morsel_pipelines,
+)
+from pandas.lazy.physical.partitions import (
+    PART_BITS,
+    PARTS,
+    key_hashes,
 )
 from pandas.lazy.physical.project_filter import PhysicalProject
 from pandas.lazy.physical.reshape import PhysicalConcat
@@ -407,7 +408,7 @@ class SplitTable:
         # (missing keys go together, and a key outside the range matches
         # nothing, wherever it goes)
         values = as_i8(int_values(arrays[keys[0]], low))
-        return np.clip((values - low) // width, 0, PARTS - 1).astype(np.intp)
+        return range_parts(values, low, width, PARTS)
 
     def held(self, nbytes: int, n_rows: int, bits: int = 0) -> int:
         """About the bytes that ``n_rows`` rows in ``nbytes`` and their

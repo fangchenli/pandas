@@ -90,7 +90,7 @@ def split(monkeypatch):
     return seen
 
 
-def _check(query, frame, path, budget="1MB", **kwargs):
+def _check(query, frame, path, budget="500KB", **kwargs):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         expected = query(frame.lazy()).collect(**kwargs)

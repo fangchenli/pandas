@@ -24,9 +24,11 @@ from pandas.lazy.physical.by_parts import (
 )
 from pandas.lazy.physical.groupby_stream import (
     _storable,
-    key_hashes,
 )
 from pandas.lazy.physical.late import n_rows
+from pandas.lazy.physical.partitions import (
+    key_hashes,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (

@@ -25,3 +25,6 @@ def text_ranges(
     lo: int,
     hi: int,
 ) -> None: ...
+def range_parts(
+    values: np.ndarray, low: int, width: int, n_parts: int
+) -> np.ndarray: ...

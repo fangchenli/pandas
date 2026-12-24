@@ -42,9 +42,11 @@ from pandas.lazy.backends.spill import (
     _unspill_table,
 )
 from pandas.lazy.physical.base import concat_batches
-from pandas.lazy.physical.groupby_stream import in_one_piece
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
+from pandas.lazy.physical.partitions import (
+    in_one_piece,
+)
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:

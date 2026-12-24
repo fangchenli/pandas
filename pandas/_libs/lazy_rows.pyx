@@ -450,3 +450,31 @@ def text_ranges(
                 else:
                     high = mid
             out[i] = low
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def range_parts(
+    const int64_t[:] values, int64_t low, int64_t width, Py_ssize_t n_parts
+):
+    """The part of each of ``values``, of ``n_parts`` that each take ``width``
+    values from ``low`` on. Values below go to the first part, those above to
+    the last."""
+    cdef:
+        Py_ssize_t i, n = values.shape[0]
+        # (a product with the inverse: a division of integers takes most of
+        # the time. The parts still are in the order of the values, and equal
+        # values are in one part.)
+        double each, part, last = n_parts - 1
+        cnp.ndarray[cnp.intp_t, ndim=1] result = np.empty(n, dtype=np.intp)
+        cnp.intp_t* out = <cnp.intp_t*>cnp.PyArray_DATA(result)
+    if width < 1 or n_parts < 1:
+        raise ValueError("parts of no values")
+    each = 1.0 / width
+    with nogil:
+        for i in range(n):
+            # (as unsigned numbers, whose difference is right for any two)
+            part = (<uint64_t>values[i] - <uint64_t>low) * each
+            part = part if values[i] > low else 0
+            out[i] = <cnp.intp_t>(part if part < last else last)
+    return result

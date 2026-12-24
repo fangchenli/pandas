@@ -37,7 +37,6 @@ from pandas.lazy.physical.base import (
     concat_batches,
     empty_schema_arrays,
 )
-from pandas.lazy.physical.groupby_stream import in_one_piece
 from pandas.lazy.physical.join import (
     ChainBatch,
     string_codes,
@@ -47,6 +46,9 @@ from pandas.lazy.physical.join_split import (
     split_runs,
 )
 from pandas.lazy.physical.late import LateColumns
+from pandas.lazy.physical.partitions import (
+    in_one_piece,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (

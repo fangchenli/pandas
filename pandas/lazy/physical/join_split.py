@@ -35,12 +35,8 @@ from pandas.lazy.physical.base import (
     concat_batches,
 )
 from pandas.lazy.physical.groupby_stream import (
-    PART_BITS,
-    PARTS,
-    Partitions,
     gathered,
-    in_one_piece,
-    key_hashes,
+    read_ahead,
 )
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.join_memory import (
@@ -50,13 +46,24 @@ from pandas.lazy.physical.join_memory import (
     probes_from,
 )
 from pandas.lazy.physical.late import n_rows
+from pandas.lazy.physical.partitions import (
+    PART_BITS,
+    PARTS,
+    InTurn,
+    Partitions,
+    Placed,
+    in_one_piece,
+    key_hashes,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Generator,
         Iterable,
         Iterator,
     )
+
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.physical.base import ExecutionContext
@@ -67,6 +74,8 @@ if TYPE_CHECKING:
 _RUN_SHARE = 0.3
 # The streamed table goes to at most 2**_MAX_BITS files
 _MAX_BITS = 7
+# The batches being put in the order of their parts take this share at most
+_PLACING_SHARE = 0.2
 # The seen keys of a filtered table that is split take this share
 _SEEN_SHARE = 0.05
 # The other tables test the streamed rows before they are written while
@@ -110,6 +119,7 @@ class _Written:
         self.batches: list[ArrayDict] = []
         self.parts: Partitions | None = None
         self.counts = np.zeros(PARTS, dtype=np.int64)
+        self.placing = InTurn(self._append, budget.share(_PLACING_SHARE))
         # for a table that a filter cuts down: whether a key with this hash
         # was seen (its first ``log2(len(seen))`` bits), which rules out
         # most rows of the streamed table without a match
@@ -135,13 +145,26 @@ class _Written:
             self._write(batches.pop())
 
     def _write(self, batch: ArrayDict) -> None:
+        size = 2 * arrays_nbytes(batch)
+        self.placing.submit(size, functools.partial(self._placed, batch))
+
+    def _placed(self, batch: ArrayDict) -> Placed:
         assert self.parts is not None
         batch = in_one_piece(batch)
-        ids = self.table.parts(batch, self.table.keys)
-        self.counts += np.bincount(ids, minlength=PARTS)
         if self.seen is not None:
             self.seen[self._slots(batch, self.table.keys)] = True
-        self.budget.spilled_bytes += self.parts.place(batch, ids)
+        return self.parts.placed_at(batch, self.table.parts(batch, self.table.keys))
+
+    def _append(self, placed: Placed) -> None:
+        assert self.parts is not None
+        self.counts += np.diff(placed.bounds)
+        self.budget.spilled_bytes += self.parts.append(placed)
+
+    def finish(self) -> None:
+        """The table was read: finish its files."""
+        self.placing.finish()
+        if self.parts is not None:
+            self.parts.close()
 
     def _slots(self, arrays: ArrayDict, keys: list[str]) -> np.ndarray:
         assert self.seen is not None
@@ -245,9 +268,7 @@ def split_runs(
         for w in written:
             if w.seen is not None and not keep_unmatched:
                 batches = _matching(w, batches)
-        for batch in map(in_one_piece, gathered(batches, rows)):
-            budget.spilled_bytes += files.place(batch, _files_of(batch, written))
-        files.close()
+        _place_streamed(files, gathered(batches, rows), written, budget)
         for w in written:
             w.seen = None
         budget.trim()
@@ -268,7 +289,14 @@ def split_runs(
                     for j, g in now.items()
                     if before.get(j) != g
                 }
-                yield Run(whole | tables, gathered(files.tables(file), rows))
+                ahead = cast(
+                    "Generator[ArrayDict]", read_ahead(files.batches(file, rows))
+                )
+                try:
+                    yield Run(whole | tables, ahead)
+                finally:
+                    # (nothing may still read the file)
+                    ahead.close()
                 before, whole = now, {}
             files.remove(file)
     finally:
@@ -294,8 +322,7 @@ def _read_tables(
                 for t in written:
                     t.to_files()
     for w in written:
-        if w.parts is not None:
-            w.parts.close()
+        w.finish()
 
 
 def _choose_groups(written: list[_Written], kept: int, budget: MemoryBudget) -> None:
@@ -311,13 +338,41 @@ def _choose_groups(written: list[_Written], kept: int, budget: MemoryBudget) -> 
         max(cut, key=_Written.held).bits += 1
 
 
+def _place_streamed(
+    files: Partitions,
+    batches: Iterable[ArrayDict],
+    written: list[_Written],
+    budget: MemoryBudget,
+) -> None:
+    """Write the streamed table's rows to their ``files``."""
+
+    def placed(batch: ArrayDict) -> Placed:
+        batch = in_one_piece(batch)
+        return files.placed_at(batch, _files_of(batch, written))
+
+    def append(placed: Placed) -> None:
+        budget.spilled_bytes += files.append(placed)
+
+    placing = InTurn(append, budget.share(_PLACING_SHARE))
+    for batch in batches:
+        placing.submit(2 * arrays_nbytes(batch), functools.partial(placed, batch))
+    placing.finish()
+    files.close()
+
+
 def _files_of(batch: ArrayDict, written: list[_Written]) -> np.ndarray:
     """The file of each row of the streamed table: the group of each split
     table that it can join to, as one number."""
-    file = np.zeros(n_rows(batch), dtype=np.intp)
+    file: np.ndarray | None = None
     for w in written:
         part = w.table.parts(batch, w.table.root_keys)
-        file = file << w.bits | part >> (PART_BITS - w.bits)
+        part >>= PART_BITS - w.bits
+        if file is None:
+            file = part
+        else:
+            file <<= w.bits
+            file |= part
+    assert file is not None
     return file
 
 

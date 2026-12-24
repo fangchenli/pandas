@@ -227,7 +227,7 @@ def _repeats(column: pa.ChunkedArray) -> bool:
 
 
 def _encoded(
-    table: pa.Table, compression: Codec
+    table: pa.Table, compression: Codec, dictionary: bool
 ) -> tuple[pa.Buffer, list[Struct], int]:
     """The column of ``table`` as the bytes of its chunk (one for each leaf
     of a nested column, one after the other), their footer entries as
@@ -237,7 +237,7 @@ def _encoded(
         out,
         table.schema,
         compression=compression,
-        use_dictionary=_repeats(table.column(0)),
+        use_dictionary=dictionary,
         store_schema=False,
     ) as writer:
         writer.write_table(table, row_group_size=len(table))
@@ -271,6 +271,9 @@ def _moved(chunks: list[Struct], by: int) -> None:
 _MAX_GROUP_ROWS = 1 << 26
 # Batches of fewer rows wait for more
 _MIN_GROUP_ROWS = 1 << 18
+# A column's repeats are looked at again every so many row groups (the look
+# takes about a third of the time to encode a small group)
+_LOOK_AGAIN = 8
 
 
 def _open(path: Target) -> pa.NativeFile:
@@ -314,6 +317,9 @@ class ParquetSink:
         self._groups: queue.Queue[tuple[int, int, deque[Future[Any]]] | None] = (
             queue.Queue()
         )
+        # the row groups started, and whether a dictionary of each column paid
+        self._started = 0
+        self._dictionary: dict[int, bool] = {}
         self._waiting = 0
         self._room = threading.Condition()
         self._failed: BaseException | None = None
@@ -378,10 +384,22 @@ class ParquetSink:
                 raise self._failed
             self._waiting += size
         columns = deque(
-            self._pool.submit(_encoded, table.select([i]), self.compression)
+            self._pool.submit(
+                self._encode, i, table.select([i]), self._started % _LOOK_AGAIN == 0
+            )
             for i in range(table.num_columns)
         )
+        self._started += 1
         self._groups.put((len(table), size, columns))
+
+    def _encode(
+        self, i: int, table: pa.Table, look: bool
+    ) -> tuple[pa.Buffer, list[Struct], int]:
+        """Column ``i`` of a row group as ``_encoded`` gives it."""
+        dictionary = None if look else self._dictionary.get(i)
+        if dictionary is None:
+            dictionary = self._dictionary[i] = _repeats(table.column(0))
+        return _encoded(table, self.compression, dictionary)
 
     def _write_out(self) -> None:
         """Write the row groups in turn as their columns are encoded."""

@@ -23,15 +23,15 @@ the result keeps the first-appearance group order of the in-memory paths.
 
 from __future__ import annotations
 
-from contextvars import copy_context
 import dataclasses
+import sys
+import threading
+from contextvars import copy_context
 from dataclasses import dataclass
 from queue import (
     Full,
     Queue,
 )
-import sys
-import threading
 from typing import (
     TYPE_CHECKING,
     TypeVar,
@@ -41,13 +41,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas._libs.algos import groupsort_indexer
-
-from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.convert import get_array_backend
-from pandas.lazy.backends.spill import _spill_table, _unspill_table
-from pandas.lazy.backends.numpy.join import by_slices
 from pandas.lazy.ir import Alias, Call, FieldRef
 from pandas.lazy.naming import fresh_name, fresh_names
 from pandas.lazy.physical.base import (
@@ -57,11 +52,17 @@ from pandas.lazy.physical.base import (
 )
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
+from pandas.lazy.physical.partitions import (
+    MAX_LEVEL,
+    PARTS,
+    RESPLIT_ROWS,
+    Partitions,
+    grouped,
+)
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
-    from pathlib import Path
 
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import AggSpec, ArrayDict, ArrayLike
@@ -78,11 +79,6 @@ _MIN_STREAM_ROWS = 1 << 16
 # batches of a stream in memory at once: those being read (a thread per
 # core), those read ahead, the one aggregated and its temporaries
 _BATCHES_HELD = 10
-# files the state is split into when it passes its share of the budget
-PARTS = 64
-PART_BITS = 6
-# times a part can be split again (by other bits of the 64-bit hash)
-_MAX_LEVEL = 64 // PART_BITS - 1
 # share of the query's budget a group-by's state may hold; the rest is
 # for the batch being read and the operators around it
 STATE_SHARE = 0.5
@@ -299,138 +295,6 @@ def _arrow_number(arr: ArrayLike) -> bool:
     return t is not None and (pa.types.is_integer(t) or t == pa.float64())
 
 
-class Partitions:
-    """Held rows in ``n_parts`` parts: arrays in memory, or Arrow IPC
-    stream files in a folder once ``to_disk`` moved them there. ``write``
-    places a row by ``PART_BITS`` bits of its key hash at ``level``."""
-
-    def __init__(
-        self,
-        keys: list[str],
-        level: int,
-        tag: str,
-        folder: Path | None = None,
-        n_parts: int = PARTS,
-    ) -> None:
-        self.n_parts = n_parts
-        self.keys = keys
-        self.level = level
-        self.tag = tag
-        self.folder = folder
-        self.sizes = [0] * n_parts
-        self._held: list[list[ArrayDict]] = [[] for _ in range(n_parts)]
-        self._writers: list[pa.ipc.RecordBatchStreamWriter | None] = [None] * n_parts
-        self._schema: pa.Schema | None = None
-
-    @property
-    def in_memory(self) -> bool:
-        return self.folder is None
-
-    def path(self, i: int) -> Path:
-        assert self.folder is not None
-        return self.folder / f"{self.tag}-l{self.level}-p{i:02d}.arrow"
-
-    def write(self, arrays: ArrayDict, hashes: np.ndarray | None = None) -> int:
-        """Append ``arrays``' rows to their parts, by ``hashes`` when their
-        keys are not columns; the bytes added."""
-        if n_rows(arrays) == 0:
-            return 0
-        shift = 64 - PART_BITS * (self.level + 1)
-        arrays = in_one_piece(arrays)
-        if hashes is None:
-            hashes = key_hashes(arrays, self.keys)
-        ids = ((hashes >> np.uint64(shift)) & np.uint64(PARTS - 1)).astype(np.intp)
-        return self.place(arrays, ids)
-
-    def place(self, arrays: ArrayDict, ids: np.ndarray) -> int:
-        """Append each of ``arrays``' rows to the part ``ids`` gives it."""
-        # a counting sort (an argsort of the part numbers took 48 ms a
-        # million rows)
-        order, counts = groupsort_indexer(ids, self.n_parts)
-        bounds = np.cumsum(counts)
-        ordered = dict(take_all_columns(arrays, order, late=False))
-        written = 0
-        for i in range(self.n_parts):
-            lo, hi = int(bounds[i]), int(bounds[i + 1])
-            if lo == hi:
-                continue
-            written += self._add(i, {k: a[lo:hi] for k, a in ordered.items()})
-        return written
-
-    def write_part(self, i: int, arrays: ArrayDict) -> int:
-        """Append ``arrays``, all of whose rows belong to part ``i``."""
-        return self._add(i, arrays)
-
-    def _add(self, i: int, arrays: ArrayDict) -> int:
-        if self.folder is None:
-            self._held[i].append(arrays)
-            size = arrays_nbytes(arrays)
-        else:
-            size = self._write_file(i, arrays)
-        self.sizes[i] += size
-        return size
-
-    def _write_file(self, i: int, arrays: ArrayDict) -> int:
-        table = _spill_table(dict(arrays))
-        if self._schema is None:
-            self._schema = table.schema
-        elif table.schema != self._schema:
-            table = table.cast(self._schema)
-        writer = self._writers[i]
-        if writer is None:
-            writer = pa.ipc.new_stream(str(self.path(i)), self._schema)
-            self._writers[i] = writer
-        writer.write_table(table)
-        return table.nbytes
-
-    def to_disk(self, folder: Path) -> int:
-        """Move the parts to files in ``folder``; the bytes written."""
-        self.folder = folder
-        held, self._held = self._held, [[] for _ in range(self.n_parts)]
-        written = 0
-        for i, pieces in enumerate(held):
-            for piece in pieces:
-                written += self._write_file(i, piece)
-        return written
-
-    def close(self) -> None:
-        for i in range(self.n_parts):
-            self.close_part(i)
-
-    def close_part(self, i: int) -> None:
-        writer, self._writers[i] = self._writers[i], None
-        if writer is not None:
-            writer.close()
-
-    def tables(self, i: int) -> Iterator[ArrayDict]:
-        """The pieces of part ``i`` as they were written."""
-        if self.sizes[i] == 0:
-            return
-        if self.folder is None:
-            yield from self._held[i]
-            return
-        with pa.ipc.open_stream(str(self.path(i))) as reader:
-            for batch in reader:
-                yield _unspill_table(pa.Table.from_batches([batch]))
-
-    def read(self, i: int) -> ArrayDict:
-        if self.sizes[i] == 0:
-            return {}
-        if self.folder is None:
-            return concat_batches(self._held[i], None)
-        with pa.ipc.open_stream(str(self.path(i))) as reader:
-            table = reader.read_all()
-        return _unspill_table(table)
-
-    def remove(self, i: int) -> None:
-        self.sizes[i] = 0
-        if self.folder is None:
-            self._held[i] = []
-        else:
-            self.close_part(i)
-            self.path(i).unlink(missing_ok=True)
-
-
 @dataclass
 class _Piece:
     """Rows a group-by holds: a partial table (which has its groups' first
@@ -610,7 +474,7 @@ class _Streamed:
             if partial is not None:
                 compacted.write_part(i, partial)
         self._free()
-        after = sum(compacted.sizes)
+        after = sum(compacted.stored)
         self._fits(after)
         if after * _REGROUP_RATIO > before:
             self.partial_plan = None  # does not pay: next time to disk
@@ -625,7 +489,7 @@ class _Streamed:
         ctx = self.sub.clone_for_subplan()
         pieces = [
             self._aggregate(rows, plan.partial, context=ctx)
-            for rows in gathered(parts.tables(i), STREAM_ROWS)
+            for rows in parts.batches(i, STREAM_ROWS)
         ]
         parts.remove(i)
         old = compacted.read(i)
@@ -668,10 +532,11 @@ class _Streamed:
         parts = self.parts
         assert parts is not None
         arrays = piece.with_first_rows(self.plan.first_row)
+        placed = parts.placed(arrays)
         if parts.in_memory:
-            size = arrays_nbytes(arrays)
+            size = placed.stored
             if self._fits(size) or (self._compact() and self._fits(size)):
-                parts.write(arrays)
+                parts.append(placed)
                 return
             assert self.budget is not None
             folder = self.budget.spill_dir()
@@ -679,7 +544,7 @@ class _Streamed:
             if self.compacted is not None:
                 self.budget.spilled_bytes += self.compacted.to_disk(folder)
             self._free()
-        written = parts.write(arrays)
+        written = parts.append(placed)
         if self.budget is not None:
             self.budget.spilled_bytes += written
 
@@ -747,7 +612,7 @@ class _Streamed:
         if size == 0:
             return
         too_big = self.cap is not None and size > self.cap
-        if too_big and parts.folder is not None and parts.level < _MAX_LEVEL:
+        if too_big and parts.folder is not None and parts.level < MAX_LEVEL:
             # split again by the next bits of the hash, a piece at a time
             sub = Partitions(
                 parts.keys,
@@ -755,7 +620,7 @@ class _Streamed:
                 parts.path(i).stem,
                 parts.folder,
             )
-            for piece in parts.tables(i):
+            for piece in parts.batches(i, RESPLIT_ROWS):
                 sub.write(piece)
             parts.remove(i)
             sub.close()
@@ -854,20 +719,8 @@ def _joined(pieces: list[ArrayDict]) -> ArrayDict:
 
 
 def gathered(batches: Iterable[ArrayDict], rows: int) -> Iterator[ArrayDict]:
-    """``batches`` joined into pieces of about ``rows`` rows (a batch of
-    most of that many is passed on alone, not joined to the next)."""
-    group: list[ArrayDict] = []
-    n = 0
-    for b in batches:
-        m = n_rows(b)
-        if m == 0:
-            continue
-        group.append(b)
-        n += m
-        if n >= rows * 3 // 4:
-            yield concat_batches(group, None)
-            group, n = [], 0
-    if group:
+    """``batches`` joined into pieces of about ``rows`` rows (``grouped``)."""
+    for group in grouped(batches, rows):
         yield concat_batches(group, None)
 
 
@@ -904,121 +757,3 @@ def _chain(first: ArrayDict | None, rest: Iterator[ArrayDict]) -> Iterator[Array
     if first is not None:
         yield first
     yield from rest
-
-
-# =============================================================================
-# Key hashes
-# =============================================================================
-
-_GOLDEN = np.uint64(0x9E3779B97F4A7C15)
-_NULL_HASH = np.uint64(0x5BD1E9955BD1E995)
-
-
-def _mix(h: np.ndarray) -> np.ndarray:
-    """splitmix64's finaliser, in place."""
-    from pandas._libs.lazy_groupby import splitmix_inplace
-
-    splitmix_inplace(h)
-    return h
-
-
-def key_hashes(arrays: ArrayDict, keys: list[str]) -> np.ndarray:
-    """A 64-bit hash of each row's group keys on which keys the group-by
-    takes as one group are equal, whatever batch they came in (-0.0 and
-    0.0, every NaN, every missing value)."""
-    n = n_rows(arrays)
-    h: np.ndarray | None = None
-    for k in keys:
-        column = _column_hash(arrays[k], n)
-        if h is None:
-            h = column
-        else:
-            with np.errstate(over="ignore"):
-                h *= _GOLDEN
-                h += column
-    if h is None:
-        h = np.zeros(n, dtype=np.uint64)
-    return _mix(h)
-
-
-def _int_hash(v: np.ndarray) -> np.ndarray:
-    """A hash of each value of ``v`` (its bits as an int64), fresh."""
-    from pandas._libs.lazy_groupby import splitmix_i8
-
-    out = np.empty(len(v), dtype=np.uint64)
-    splitmix_i8(np.ascontiguousarray(v.astype(np.int64, copy=False)), out)
-    return out
-
-
-def _column_hash(arr: ArrayLike, n: int) -> np.ndarray:
-    from pandas.core.util.hashing import hash_array
-
-    if isinstance(arr, np.ndarray):
-        kind = arr.dtype.kind
-        if kind == "f":
-            v = arr.astype(np.float64) + 0.0
-            nan = np.isnan(v)
-            v[nan] = 0.0
-            out = _int_hash(v.view(np.int64))
-            out[nan] = _NULL_HASH
-            return out
-        if kind in "mM":
-            out = _int_hash(arr.view(np.int64))
-            out[np.isnat(arr)] = _NULL_HASH
-            return out
-        if kind in "iub":
-            return _int_hash(arr)
-        return hash_array(arr, categorize=False)
-    if isinstance(arr, pa.ChunkedArray):
-        arr = arr.combine_chunks() if arr.num_chunks != 1 else arr.chunk(0)
-    t = arr.type
-    nulls = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
-    if pa.types.is_string(t) or pa.types.is_large_string(t):
-        out = _text_hash(arr.fill_null("") if nulls is not None else arr, n)
-    elif pa.types.is_integer(t) or pa.types.is_boolean(t) or pa.types.is_temporal(t):
-        if pa.types.is_boolean(t):
-            arr = arr.cast(pa.int8())
-        elif not pa.types.is_integer(t):
-            arr = arr.view(pa.int64() if t.bit_width == 64 else pa.int32())
-        v = arr.fill_null(0).to_numpy(zero_copy_only=False)
-        out = _int_hash(v)
-    elif pa.types.is_floating(t):
-        v = arr.cast(pa.float64()).fill_null(0.0).to_numpy(zero_copy_only=False)
-        return _column_hash(np.where(nulls, np.nan, v) if nulls is not None else v, n)
-    else:
-        # decimals, binary and the rest: through their pandas values
-        from pandas.lazy.backends.convert import array_to_pandas
-
-        return hash_array(np.asarray(array_to_pandas(arr), dtype=object))
-    if nulls is not None:
-        out[nulls] = _NULL_HASH
-    return out
-
-
-def in_one_piece(arrays: ArrayDict) -> ArrayDict:
-    """``arrays`` with every column in one chunk, before its rows are hashed
-    and put in another order (either would join the chunks by itself)."""
-    return {
-        k: one_chunk(a) if isinstance(a, pa.ChunkedArray) and a.num_chunks > 1 else a
-        for k, a in arrays.items()
-    }
-
-
-def _text_hash(arr: pa.Array, n: int) -> np.ndarray:
-    from pandas._libs.lazy_groupby import hash_string_col
-
-    bufs = arr.buffers()
-    wide = pa.types.is_large_string(arr.type)
-    offsets = np.frombuffer(
-        bufs[1], dtype=np.int64 if wide else np.int32, count=arr.offset + n + 1
-    )[arr.offset :]
-    offsets = np.ascontiguousarray(offsets.astype(np.int64, copy=False))
-    data = (
-        np.zeros(0, dtype=np.uint8)
-        if bufs[2] is None
-        else np.frombuffer(bufs[2], dtype=np.uint8)
-    )
-    acc = np.empty(n, dtype=np.uint64)
-    acc2 = np.empty(n, dtype=np.uint64)
-    by_slices(n, lambda lo, hi: hash_string_col(offsets, data, acc, acc2, True, lo, hi))
-    return acc

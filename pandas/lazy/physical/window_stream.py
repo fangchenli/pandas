@@ -57,10 +57,12 @@ from pandas.lazy.physical.fused import (
 )
 from pandas.lazy.physical.groupby_stream import (
     _storable,
-    key_hashes,
 )
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
+from pandas.lazy.physical.partitions import (
+    key_hashes,
+)
 from pandas.lazy.physical.project_filter import (
     PhysicalFilter,
     PhysicalProject,

@@ -91,6 +91,7 @@ from pandas.lazy.backends.convert import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
     )
 
@@ -565,6 +566,28 @@ def _spill_table(arrays: ArrayDict) -> pa.Table:
     meta = dict(table.schema.metadata or {})
     meta[_STORAGE_KEY] = json.dumps(storage).encode()
     return table.replace_schema_metadata(meta)
+
+
+def wider_schema(
+    schema: pa.Schema, other: pa.Schema, names: Iterable[str]
+) -> pa.Schema:
+    """``schema`` of a spill table with the columns ``names`` that are int32
+    in it and int64 in ``other`` as int64 too; itself when there is none."""
+    wide = [
+        name
+        for name in names
+        if schema.field(name).type == pa.int32()
+        and other.field(name).type == pa.int64()
+    ]
+    if not wide:
+        return schema
+    meta = dict(schema.metadata)
+    storage = json.loads(meta[_STORAGE_KEY])
+    for name in wide:
+        schema = schema.set(schema.get_field_index(name), other.field(name))
+        storage[name] = np.dtype(np.int64).str
+    meta[_STORAGE_KEY] = json.dumps(storage).encode()
+    return schema.with_metadata(meta)
 
 
 def _unspill_table(table: pa.Table) -> ArrayDict:

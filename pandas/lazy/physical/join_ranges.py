@@ -24,7 +24,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas._libs.lazy_rows import text_ranges
-
 from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.text_keys import is_text_type
 from pandas.lazy.backends.budget import arrays_nbytes
@@ -38,15 +37,17 @@ from pandas.lazy.physical.base import (
     StreamedBatches,
     concat_batches,
 )
-from pandas.lazy.physical.by_parts import bounded_map
-from pandas.lazy.physical.groupby_stream import (
-    Partitions,
-    in_one_piece,
-)
 from pandas.lazy.physical.join import materialized
 from pandas.lazy.physical.late import (
     n_rows,
     without_index,
+)
+from pandas.lazy.physical.partitions import (
+    InTurn,
+    Partitions,
+    Placed,
+    bounded_map,
+    in_one_piece,
 )
 
 if TYPE_CHECKING:
@@ -68,6 +69,8 @@ if TYPE_CHECKING:
 
 # The parts held take this share of the budget before they go to disk
 _HELD_SHARE = 0.5
+# The batches being put in the order of the ranges take this share at most
+_PLACING_SHARE = 0.2
 # The ranges being joined take this share, all together
 _WORK_SHARE = 0.5
 # Joining a range takes about this many times the size of its rows
@@ -112,6 +115,7 @@ def range_batches(
             parts.append(_SideParts(key, bounds, budget, parts))
             for batch in side.execute_batches(context):
                 parts[-1].add(batch)
+            parts[-1].placing.finish()
         del sides, side
         for part in parts:
             part.parts.close()
@@ -166,20 +170,29 @@ class _SideParts:
         self.others = others
         self.held = 0
         self.parts = Partitions([], 0, f"o{id(self):x}", n_parts=len(bounds) + 1)
+        self.placing = InTurn(self._append, budget.share(_PLACING_SHARE))
 
     def add(self, batch: ArrayDict) -> None:
         if not n_rows(batch):
             return
-        batch = in_one_piece(dict(without_index(materialized(batch)).items()))
-        size = arrays_nbytes(batch)
+        batch = dict(without_index(materialized(batch)).items())
+        size = 2 * arrays_nbytes(batch)
+        self.placing.submit(size, functools.partial(self._placed, batch))
+
+    def _placed(self, batch: ArrayDict) -> Placed:
+        batch = in_one_piece(batch)
+        return self.parts.placed_at(batch, key_ranges(batch[self.key], self.bounds))
+
+    def _append(self, placed: Placed) -> None:
         budget = self.budget
+        size = placed.stored
         if self.parts.in_memory:
             if budget.used + size <= budget.share(_HELD_SHARE) and budget.reserve(size):
                 self.held += size
             else:
                 for side in self.others:
                     side.to_disk()
-        written = self.parts.place(batch, key_ranges(batch[self.key], self.bounds))
+        written = self.parts.append(placed)
         if not self.parts.in_memory:
             budget.spilled_bytes += written
 

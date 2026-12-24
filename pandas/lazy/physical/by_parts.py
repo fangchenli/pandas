@@ -14,7 +14,6 @@ at a time.
 
 from __future__ import annotations
 
-from collections import deque
 import functools
 from typing import (
     TYPE_CHECKING,
@@ -26,23 +25,27 @@ from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.types import INDEX_COL_PREFIX
 from pandas.lazy.physical.base import concat_batches
 from pandas.lazy.physical.groupby_stream import (
-    _MAX_LEVEL,
-    PARTS,
     STATE_SHARE,
-    Partitions,
-    in_one_piece,
 )
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
+from pandas.lazy.physical.partitions import (
+    MAX_LEVEL,
+    PARTS,
+    RESPLIT_ROWS,
+    InTurn,
+    Partitions,
+    Placed,
+    bounded_map,
+    in_one_piece,
+)
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Iterable,
         Iterator,
     )
-    from concurrent.futures import Future
 
     from pandas.lazy.backends.budget import MemoryBudget
     from pandas.lazy.backends.types import ArrayDict
@@ -50,6 +53,8 @@ if TYPE_CHECKING:
 # The input row of a row, in a column that projections and filters pass on
 # as they do an index
 INPUT_ROW = f"{INDEX_COL_PREFIX}_input_row"
+# The batches being put in the order of their parts take this share at most
+_PLACING_SHARE = 0.3
 # What the parts being worked on take at most, all together
 _WORK_SHARE = 0.5
 # A part this small is worked on as it is, whatever the budget
@@ -61,35 +66,6 @@ _ORDER_SHARE = 0.25
 # A range of rows read back at a time takes about this share
 _RANGE_SHARE = 0.04
 _MAX_RANGES = 256
-
-
-def bounded_map[T](
-    tasks: Iterable[tuple[int, Callable[[], T]]], limit: int | None
-) -> Iterator[T]:
-    """The results of ``(bytes it takes, task)`` in turn, run side by side
-    while those not yet handed out take at most ``limit`` bytes (one always
-    runs)."""
-    pool = shared_pool("lazy-parts")
-    running: deque[tuple[int, Future[T]]] = deque()
-    taken = 0
-    try:
-        for size, task in tasks:
-            while running and (
-                (limit is not None and taken + size > limit)
-                or len(running) > pool._max_workers
-            ):
-                done, future = running.popleft()
-                yield future.result()
-                taken -= done
-            running.append((size, pool.submit(task)))
-            taken += size
-        while running:
-            yield running.popleft()[1].result()
-    finally:
-        # (an error or an early end: nothing may still read the files)
-        for _, future in running:
-            if not future.cancel():
-                future.exception()
 
 
 class KeyParts:
@@ -112,17 +88,27 @@ class KeyParts:
         self.parts = Partitions([], 0, f"k{id(self):x}")
         self.held = 0
         self.nbytes = 0
+        limit = None if budget is None else budget.share(_PLACING_SHARE)
+        self._placing = InTurn(self._take, limit)
 
     def add(self, arrays: ArrayDict) -> None:
         if not n_rows(arrays):
             return
-        arrays = in_one_piece(arrays)
         size = arrays_nbytes(arrays)
+        self.nbytes += size
+        # (its rows once more, in their new order)
+        self._placing.submit(2 * size, functools.partial(self._placed, arrays))
+
+    def _placed(self, arrays: ArrayDict) -> Placed:
+        arrays = in_one_piece(arrays)
+        return self.parts.placed(arrays, self.hashes(arrays))
+
+    def _take(self, placed: Placed) -> None:
+        size = placed.stored
         if self.parts.in_memory and not self._fits(size):
             if not (self._reduced() and self._fits(size)):
                 self._to_disk()
-        written = self.parts.write(arrays, self.hashes(arrays))
-        self.nbytes += written
+        written = self.parts.append(placed)
         if not self.parts.in_memory:
             assert self.budget is not None
             self.budget.spilled_bytes += written
@@ -146,22 +132,16 @@ class KeyParts:
         """Reduce the parts held in memory; whether that freed half."""
         if self.reduce is None:
             return False
-        before = sum(self.parts.sizes)
+        before = sum(self.parts.stored)
         pool = shared_pool("lazy-parts")
-        list(pool.map(self._reduce_part, range(PARTS)))
+        reduce = functools.partial(self.parts.reduce, work=self.reduce)
+        list(pool.map(reduce, range(PARTS)))
         self._free()
-        after = sum(self.parts.sizes)
+        after = sum(self.parts.stored)
         self._fits(after)
         if after * 2 > before:
             self.reduce = None  # the next time it goes to disk
         return after < before
-
-    def _reduce_part(self, i: int) -> None:
-        assert self.reduce is not None
-        rows = self.parts.read(i)
-        if rows:
-            self.parts.remove(i)
-            self.parts.write_part(i, self.reduce(rows))
 
     def _to_disk(self) -> None:
         assert self.budget is not None
@@ -174,6 +154,7 @@ class KeyParts:
         """``work`` of the rows of each part, in their input order; a part
         takes ``factor`` times its size meanwhile. The parts are used up."""
         limit = None if self.budget is None else self.budget.share(_WORK_SHARE)
+        self._placing.finish()
         try:
             yield from bounded_map(
                 (
@@ -199,14 +180,14 @@ class KeyParts:
                 or size * factor <= limit
                 or size <= _SMALL_PART
                 or parts.folder is None
-                or parts.level >= _MAX_LEVEL
+                or parts.level >= MAX_LEVEL
                 or (parts.level and size > whole * _ONE_KEY)
             ):
                 if size:
                     yield parts, i, size
                 continue
             sub = Partitions([], parts.level + 1, parts.path(i).stem, parts.folder)
-            for piece in parts.tables(i):
+            for piece in parts.batches(i, RESPLIT_ROWS):
                 sub.write(piece, self.hashes(piece))
             parts.remove(i)
             yield from self._cut(sub, factor, limit)
@@ -266,14 +247,8 @@ class InputOrder:
     def _write(self, piece: ArrayDict) -> None:
         assert self.files is not None and self.budget is not None
         rows = np.asarray(piece[INPUT_ROW])
-        first, last = int(rows[0]) // self.width, int(rows[-1]) // self.width
-        ends = np.searchsorted(rows, np.arange(first + 1, last + 2) * self.width)
-        lo = 0
-        for i, hi in zip(range(first, last + 1), ends.tolist(), strict=True):
-            if hi > lo:
-                part = {name: arr[lo:hi] for name, arr in piece.items()}
-                self.budget.spilled_bytes += self.files.write_part(i, part)
-            lo = hi
+        bounds = np.searchsorted(rows, np.arange(self.n_ranges + 1) * self.width)
+        self.budget.spilled_bytes += self.files.write_in_order(piece, bounds)
 
     def _free(self) -> None:
         if self.budget is not None:

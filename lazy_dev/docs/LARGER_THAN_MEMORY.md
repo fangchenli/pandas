@@ -766,6 +766,39 @@ first key are never cut.
 | inner join of the two with `orders`, group-by | 9.9 s / 10.8 GB | 10.6 s / 1.4 GB |
 | outer join of `lineitem` and `orders`, to a file | 5.0 s / 5.4 GB | 6.0 s / 0.9 GB |
 
+### Rows split on all threads
+
+Group-bys, windows, distincts and joins that are split by key put the rows of
+each batch in the order of their parts and append them to 4 to 256 files. All
+of that ran on the thread that took the batches. Now (`physical/partitions.py`,
+which holds `Partitions`, `key_hashes` and `bounded_map` for all of them):
+
+- **Batches are put in order side by side.** `Partitions.placed` needs nothing
+  but the batch, so `InTurn` runs it for several at once, up to 20% to 30% of
+  the budget, and `append` adds the pieces in the order of the batches. A
+  streamed group-by still places its batches one at a time.
+- **Files are written by several threads**, each with files of its own, and the
+  batches of a split join are read back ahead of their use.
+- **An `int64` column whose values fit is held as `int32`** (`_narrowed`): keys
+  and row numbers mostly do. When a later batch has larger values, the files
+  written from then on have the wider type; reading gives `int64` either way.
+  The distinct rows of two scans now stay in memory, where they went to disk.
+- `lazy_rows.range_parts` finds the part of a key by its range in one pass.
+
+The Parquet sink took a sample of every column of every row group to see if a
+dictionary pays, a third of the encoding time of small groups; it now looks at
+every eighth.
+
+| SF-10, 500 MB, the same hour | before | now | Polars |
+| --- | --- | --- | --- |
+| distinct of two scans, to a file | 14.8 s / 0.9 GB | 7.0 s / 1.1 GB | 4.5 s / 1.9 GB |
+| distinct rows of three columns, to a file | 12.8 s / 1.0 GB | 8.5 s / 1.1 GB | 6.0 s / 3.5 GB |
+| inner join of two scans with `orders`, group-by | 12.8 s / 1.4 GB | 8.4 s / 1.4 GB | 3.9 s / 1.8 GB |
+| inner join with `orders`, to a file | 10.7 s / 1.2 GB | 9.0 s / 1.2 GB | 9.3 s / 1.9 GB |
+
+What is left of the split inner join: `orders` is built four times, once per
+group of parts, and the group-by above takes each batch on one thread.
+
 ### What still takes more than its budget
 
 Time and peak of single operations on SF-10 `lineitem` (60M rows) at a 500 MB
@@ -775,11 +808,11 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | --- | --- | --- |
 | outer join, to a file | 6.0 s / 0.9 GB | 5.2 s / 1.5 GB |
 | group-by over two scans put together (`concat`) | 3.8 s / 1.6 GB | 3.1 s / 1.7 GB |
-| distinct of two such scans, to a file | 12.4 s / 0.9 GB | 4.5 s / 1.9 GB |
-| inner join of two such scans with `orders`, then a group-by | 10.6 s / 1.4 GB | 4.1 s / 1.8 GB |
+| distinct of two such scans, to a file | 7.0 s / 1.1 GB | 4.5 s / 1.9 GB |
+| inner join of two such scans with `orders`, then a group-by | 8.4 s / 1.4 GB | 3.9 s / 1.8 GB |
 | sort, then the first of each group | 8.0 s / 4.9 GB | 10.3 s / 4.6 GB |
 | group-by with 15M groups, to a file | 3.4 s / 1.7 GB | 1.4 s / 1.2 GB |
-| inner join with `orders`, to a file | 10.8 s / 1.2 GB | 7.5 s / 1.9 GB |
+| inner join with `orders`, to a file | 9.0 s / 1.2 GB | 7.5 s / 1.9 GB |
 | left join with `orders`, to a file | 10.0 s / 1.2 GB | 9.0 s / 1.9 GB |
 | join with a group-by of the same table | 5.8 s / 0.8 GB | 3.3 s / 1.5 GB |
 | sort, to a file | 12.0 s / 1.0 GB | 8.4 s / 4.9 GB |
@@ -860,6 +893,10 @@ memory, streamed and split; `test_text_join.py` does so for text.
 `pandas/tests/lazy/test_join_side.py` does the same for all but inner
 joins (repeated, sparse and two-part keys, empty sides, names both tables
 have, windows and limits above the join) and for joins whose order is seen.
+
+`pandas/tests/lazy/test_partitions.py` checks the parts themselves: values that
+outgrow `int32` in a later batch, in memory and on disk, batches in turn, and
+the kernel for ranges.
 
 `pandas/tests/lazy/test_join_ranges.py` checks outer joins whose order is seen
 (sorted, skewed, nullable and text keys, two keys, a held side, empty sides) and

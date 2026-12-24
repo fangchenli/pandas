@@ -301,7 +301,7 @@ class TestGroupBy:
             )
 
         expected = query(frame.lazy()).collect()
-        memory = MemoryBudget(parse_size("24MB"))
+        memory = MemoryBudget(parse_size("17MB"))
         got = query(scan(str(out))).collect(memory_budget=memory)
         tm.assert_frame_equal(got, expected, check_exact=False, rtol=1e-9)
         assert True in compacted
