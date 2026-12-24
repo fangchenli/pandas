@@ -16,7 +16,7 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 | `PhysicalSort` | Cython radix argsort / radix lexsort | `np.lexsort` | Numeric keys via `pandas._libs.lazy_radix` (single-key parallel radix, multi-key + factorized-string lexsort); Arrow/`np.lexsort` fallback |
 | `PhysicalTopK` | Arrow/NumPy kernel | Full sort | Uses `select_k_unstable` kernel |
 | `PhysicalLimit` | Direct slicing | N/A | No kernel needed |
-| `PhysicalDistinct` | Arrow/NumPy kernel | sortedness-aware first-occurrence kernel (diff-based when sorted, hash-based `duplicated()` otherwise — no argsort) | Uses `unique_indices` kernel |
+| `PhysicalDistinct` | `lazy_rows` hash table over all key columns, on all threads | columns that are not held as 64-bit integers are given equality codes first | Split by key on disk when the rows do not fit the budget |
 | `PhysicalGroupByHead` | pandas `groupby().head(n)` | — | Group-wise head; with a preceding sort gives top-k rows per group |
 | `PhysicalHashJoin` | Cython indexers (integer or text keys) | `pd.merge` (other keys), acero, Grace (size-triggered) | All in `pd.merge`'s row order where it is seen |
 | `PhysicalConvert` | Direct conversion | N/A | Backend conversion |
@@ -359,4 +359,5 @@ result = ldf.collect(use_physical_planner=True)
 |---|---|---|
 | single-pass hash join | `lazy_join.pyx` | CSR-grouped open-addressing build + nogil thread-parallel count/fill probe; selective int-key inner joins (single key, or two int keys packed into one int64); feeds `PhysicalHashJoin._try_cython_join` and `PhysicalJoinChain` steps |
 | text join keys, and integers too far apart to pack, as small integers | `lazy_text_join.pyx` | one open-addressing table entered by all threads (compare-and-swap), 32 hash bits and a row per slot, texts compared exactly, prefetched in blocks; `TextKeys` (`backends/arrow/text_keys.py`) feeds every integer join path |
+| first of equal rows, and rank within groups | `lazy_rows.pyx` | rows hashed over all key columns; an exact open-addressing table a thread, each for its share of the hashes, kept in huge pages; ranks by a counting sort on the group, then insertion, merge or radix sort in each group (`backends/numpy/distinct.py`, `backends/numpy/grouped_rank.py`) |
 | fused filter+aggregate | `lazy_fused_agg.pyx` | chunk-vectorized single pass: range predicates into an L1-resident 4096-row mask, accumulators consume the masked chunk (sum / sum-of-product / count / min / max, plus grouped variants with `sum(a*(1-b))` forms); ungrouped fusion is ON via `PhysicalFusedFilterAgg` (q6 0.29x controlled, beats Polars); grouped fusion is translation-gated OFF (measured losses — scatter cannot auto-vectorize, fetch copies beat selective baselines) |

@@ -1,0 +1,18 @@
+import numpy as np
+
+def hash_column(values: np.ndarray, hashes: np.ndarray, lo: int, hi: int) -> None: ...
+def mark_first_rows(
+    columns: list[np.ndarray],
+    hashes: np.ndarray,
+    part: int,
+    n_parts: int,
+    first: np.ndarray,
+) -> None: ...
+def rank_groups(
+    codes: np.ndarray,
+    keys: np.ndarray,
+    method: int,
+    lo: int,
+    hi: int,
+    out: np.ndarray,
+) -> None: ...

@@ -327,15 +327,16 @@ class Partitions:
         assert self.folder is not None
         return self.folder / f"{self.tag}-l{self.level}-p{i:02d}.arrow"
 
-    def write(self, arrays: ArrayDict) -> int:
-        """Append ``arrays``' rows to their parts; the bytes added."""
+    def write(self, arrays: ArrayDict, hashes: np.ndarray | None = None) -> int:
+        """Append ``arrays``' rows to their parts, by ``hashes`` when their
+        keys are not columns; the bytes added."""
         if n_rows(arrays) == 0:
             return 0
         shift = 64 - PART_BITS * (self.level + 1)
         arrays = in_one_piece(arrays)
-        ids = (
-            (key_hashes(arrays, self.keys) >> np.uint64(shift)) & np.uint64(PARTS - 1)
-        ).astype(np.intp)
+        if hashes is None:
+            hashes = key_hashes(arrays, self.keys)
+        ids = ((hashes >> np.uint64(shift)) & np.uint64(PARTS - 1)).astype(np.intp)
         return self.place(arrays, ids)
 
     def place(self, arrays: ArrayDict, ids: np.ndarray) -> int:

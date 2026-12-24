@@ -177,6 +177,13 @@ def _low_gates(mp):
     from pandas.lazy.physical import late
 
     mp.setattr(late, "_LATE_MIN_ROWS", 0)
+    from pandas.lazy.backends.numpy import (
+        distinct,
+        grouped_rank,
+    )
+
+    mp.setattr(distinct, "_PARALLEL_MIN_ROWS", 0)
+    mp.setattr(grouped_rank, "_PARALLEL_MIN_ROWS", 0)
     from pandas.lazy.physical import range_mask
 
     # filters hand over kept rows (to join chains, and shared ones to

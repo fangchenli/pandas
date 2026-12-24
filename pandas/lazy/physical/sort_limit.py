@@ -17,10 +17,9 @@ import pyarrow.compute as pc
 
 from pandas.lazy.backends import (
     dispatch_kernel,
-    has_kernel,
 )
 from pandas.lazy.backends.array_eval import ArrayEvaluator
-from pandas.lazy.backends.budget import arrays_nbytes
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     concat_parts,
@@ -29,6 +28,10 @@ from pandas.lazy.backends.convert import (
     selection_to_numpy,
 )
 from pandas.lazy.backends.numpy.core import radix_lexsort
+from pandas.lazy.backends.numpy.distinct import (
+    equality_values,
+    first_rows,
+)
 from pandas.lazy.backends.numpy.join import join_pool
 from pandas.lazy.backends.spill import ExternalSorter
 from pandas.lazy.backends.types import (
@@ -43,6 +46,7 @@ from pandas.lazy.ir import (
 from pandas.lazy.optimize.utils import collect_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
+    OrderDropped,
     PhysicalPlan,
     StreamedBatches,
     TiesSeen,
@@ -513,9 +517,9 @@ class PhysicalSort(PhysicalPlan):
     # Group-bys and joins below that may drop their order (set by the
     # decision layer): ties are checked as with ``check_ties`` if one did
     # (``order_dropped``).
-    tie_sources: tuple[PhysicalHashAggregate | PhysicalHashJoin, ...] = (
-        dataclasses.field(default=(), compare=False)
-    )
+    tie_sources: tuple[
+        PhysicalHashAggregate | PhysicalHashJoin | PhysicalDistinct, ...
+    ] = dataclasses.field(default=(), compare=False)
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         if isinstance(self.input, StreamedBatches):
@@ -791,9 +795,9 @@ class PhysicalTopK(PhysicalPlan):
     # which rows are kept or their order
     check_ties: bool = False
     # as ``PhysicalSort.tie_sources``
-    tie_sources: tuple[PhysicalHashAggregate | PhysicalHashJoin, ...] = (
-        dataclasses.field(default=(), compare=False)
-    )
+    tie_sources: tuple[
+        PhysicalHashAggregate | PhysicalHashJoin | PhysicalDistinct, ...
+    ] = dataclasses.field(default=(), compare=False)
 
     @property
     def supports_streaming(self) -> bool:
@@ -1326,38 +1330,34 @@ def _int_first_occurrence(arr: np.ndarray) -> np.ndarray | None:
     return dense_first_rows(keys, lo, span)
 
 
-def _first_rows_of_combinations(codes: list[np.ndarray]) -> np.ndarray:
-    """Ascending first row of each distinct combination of the columns'
-    equality codes (each from 0). The codes fold into one int64 key, coded
-    again whenever the next column would overflow it, and the first rows
-    of that key come from one hash pass, not a sort of the rows (``np.unique``
-    over stacked rows sorted them as byte strings: 1.7 s for 2M rows)."""
-    import pandas as pd
-
-    combined = codes[0].astype(np.int64, copy=False)
-    span = int(combined.max()) + 1 if len(combined) else 1
-    for nxt in codes[1:]:
-        nxt = nxt.astype(np.int64, copy=False)
-        width = int(nxt.max()) + 1 if len(nxt) else 1
-        if span * width >= 1 << 62:
-            combined, uniques = pd.factorize(combined)
-            combined = combined.astype(np.int64, copy=False)
-            span = len(uniques)
-        combined = combined * width + nxt
-        span *= width
-    fast = _int_first_occurrence(combined)
-    if fast is not None:
-        return fast
-    from pandas._libs.lazy_groupby import dense_first_rows
-
-    dense, uniques = pd.factorize(combined)
-    keys = np.ascontiguousarray(dense, dtype=np.int64)
-    return dense_first_rows(keys, 0, len(uniques))
-
-
-# A distinct that takes a scan's batches makes them distinct when they
-# pass this share of the budget.
-_DISTINCT_SHARE = 0.25
+def _equality_columns(arr: ArrayLike) -> list[np.ndarray]:
+    """Int64 columns on which two rows agree where they hold one value of
+    ``arr`` (every missing value is one): the values themselves where they
+    fit, else equality codes."""
+    if isinstance(arr, np.ndarray):
+        values = equality_values(arr)
+        if values is not None:
+            return [values]
+    elif (
+        pa.types.is_integer(arr.type)
+        or pa.types.is_floating(arr.type)
+        or pa.types.is_boolean(arr.type)
+        or (pa.types.is_temporal(arr.type) and arr.type.bit_width == 64)
+    ):
+        arr = one_chunk(arr) if isinstance(arr, pa.ChunkedArray) else arr
+        missing = []
+        if arr.null_count:
+            missing = [arr.is_null().to_numpy(zero_copy_only=False).astype(np.int64)]
+        if pa.types.is_temporal(arr.type):
+            arr = arr.view(pa.int64())
+        if missing:
+            zero = pa.scalar(False if pa.types.is_boolean(arr.type) else 0, arr.type)
+            arr = arr.fill_null(zero)
+        values = equality_values(arr.to_numpy(zero_copy_only=False))
+        if values is not None:
+            return [values, *missing]
+    codes = _distinct_codes(arr)
+    return [np.ascontiguousarray(codes.astype(np.int64, copy=False))]
 
 
 @dataclass
@@ -1369,36 +1369,43 @@ class PhysicalDistinct(PhysicalPlan):
     input: PhysicalPlan
     subset: tuple[str, ...] | None
     schema: Schema
+    # Set by the decision layer: nothing sees the order of its rows, or
+    # only sorts that check for ties when ``order_dropped`` says that it
+    # gave them in another
+    order_free: bool = False
+    order_dropped: OrderDropped = dataclasses.field(
+        default_factory=OrderDropped, compare=False, repr=False
+    )
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         if isinstance(self.input, StreamedBatches):
-            return self._execute_streamed(context, self.input)
+            return concat_batches(list(self.execute_batches(context)), self.schema)
         return self._distinct(self.input.execute(context))
 
-    def _execute_streamed(
-        self, context: ExecutionContext, streamed: StreamedBatches
-    ) -> ArrayDict:
-        """A file scan's batches, held until they pass a quarter of the
-        budget, then made distinct and kept as one part. Keeping the
-        first of each row is decomposable: the distinct rows of a prefix,
-        followed by the rest, give the same rows in the same order."""
-        budget = context.memory_budget
-        cap = budget.share(_DISTINCT_SHARE) if budget is not None else None
-        held: list[ArrayDict] = []
-        size = 0
-        for part in streamed.execute_batches(context):
-            if not part or not len(next(iter(dict.values(part)))):
-                continue
-            held.append(part)
-            size += arrays_nbytes(part)
-            if cap is not None and size > cap and len(held) > 1:
-                kept = self._distinct(concat_batches(held, streamed.schema))
-                held = [kept]
-                # what stays distinct is not compacted again until as
-                # much comes after it
-                size = arrays_nbytes(kept)
-                cap = max(cap, 2 * size)
-        return self._distinct(concat_batches(held, streamed.schema))
+    def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """The distinct rows of a file scan's or join's batches, in batches
+        when they are many (physical/distinct_stream.py)."""
+        if not isinstance(self.input, StreamedBatches):
+            yield self.execute(context)
+            return
+        from pandas.lazy.physical.distinct_stream import distinct_batches
+
+        order_seen = not self.order_free
+        rows, dropped = distinct_batches(
+            self.input.execute_batches(context),
+            self._distinct,
+            self.subset,
+            context.memory_budget,
+            order_seen,
+        )
+        if dropped:
+            self.order_dropped.seen = True
+        empty = True
+        for part in rows:
+            empty = False
+            yield part
+        if empty:
+            yield self._distinct(concat_batches([], self.input.schema))
 
     def _distinct(self, input_arrays: ArrayDict) -> ArrayDict:
         # Get columns to check for distinctness
@@ -1410,42 +1417,20 @@ class PhysicalDistinct(PhysicalPlan):
                 name for name in input_arrays.keys() if not is_index_col(name)
             ]
 
-        # Single column distinct - use unique kernel directly
-        if len(check_cols) == 1:
-            col_name = check_cols[0]
-            arr = input_arrays[col_name]
-            backend = get_array_backend(arr)
-
-            # Get unique values and find first occurrence indices
-            fast = _int_first_occurrence(arr) if backend == "numpy" else None
-            if fast is not None:
-                unique_indices = fast
-            elif backend == "numpy" and has_kernel("unique_indices", "numpy"):
-                _, unique_indices = dispatch_kernel("unique_indices", backend, arr)
-            else:
-                # first occurrence of each equality code (Arrow hashing)
-                _, unique_indices = np.unique(_distinct_codes(arr), return_index=True)
-            if fast is None:
-                # Sort indices to maintain original order
-                unique_indices = np.sort(unique_indices)
-
-            # Apply indices to all arrays
-            return _take_rows(input_arrays, unique_indices)
-
         # Defensive: an empty input (no rows materialized upstream, e.g. a
-        # fully-filtered scan) must return empty, not crash on the
-        # structured-array path below.
+        # fully-filtered scan) must return empty
         if not input_arrays or not check_cols:
             return dict(input_arrays)
-
-        # Multi-column distinct: each column is coded for equality in its own
-        # storage, and the first occurrence of each code row is kept.
-        unique_indices = _first_rows_of_combinations(
-            [_distinct_codes(input_arrays[c]) for c in check_cols]
-        )
-
-        # Apply indices to all arrays
-        return _take_rows(input_arrays, unique_indices)
+        if len(check_cols) == 1:
+            arr = input_arrays[check_cols[0]]
+            if isinstance(arr, np.ndarray):
+                rows = _int_first_occurrence(arr)
+                if rows is not None:
+                    return _take_rows(input_arrays, rows)
+        columns = [
+            column for c in check_cols for column in _equality_columns(input_arrays[c])
+        ]
+        return _take_rows(input_arrays, first_rows(columns))
 
     def children(self) -> list[PhysicalPlan]:
         return [self.input]

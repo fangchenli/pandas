@@ -1,0 +1,402 @@
+"""
+Rows compared to other rows of a table: which are the first of their values
+(a distinct), and how each ranks within its group.
+
+Both take 64-bit integers that stand for the values: ``lazy/backends/
+numpy/distinct.py`` and ``grouped_rank.py`` make them of any column, equal
+where the values are and, for a ranking, in the same order.
+
+A thread takes a part of the hashes or of the groups and passes over all
+rows for it, so the threads share nothing but the output, in which each row
+is written once.
+"""
+
+cimport cython
+from cython cimport Py_ssize_t
+from libc.stdint cimport (
+    int64_t,
+    uint8_t,
+    uint32_t,
+    uint64_t,
+)
+from libc.stdlib cimport (
+    calloc,
+    free,
+)
+from libc.string cimport (
+    memcpy,
+    memset,
+)
+
+import numpy as np
+
+cimport numpy as cnp
+
+cnp.import_array()
+
+cdef extern from *:
+    """
+    #if defined(_MSC_VER) && !defined(__clang__)
+    #define lazy_rows_fetch(p) ((void)0)
+    #else
+    #define lazy_rows_fetch(p) __builtin_prefetch(p)
+    #endif
+    #if defined(__linux__)
+    #include <stdlib.h>
+    #include <string.h>
+    #include <sys/mman.h>
+    /* Memory for a table; for a large one on huge pages where the system gives
+       them: the threads otherwise wait on one another for each 4 KB page */
+    static void *lazy_rows_memory(size_t size) {
+        const size_t huge = (size_t)1 << 21;
+        void *p = NULL;
+        if (size < 2 * huge) return malloc(size);
+        if (posix_memalign(&p, huge, size)) return NULL;
+        madvise(p, size, MADV_HUGEPAGE);
+        return p;
+    }
+    #else
+    #define lazy_rows_memory(size) malloc(size)
+    #endif
+    """
+    void lazy_rows_fetch(const void* p) noexcept nogil
+    void* lazy_rows_memory(size_t size) noexcept nogil
+
+# Rows whose slots are asked of memory together
+cdef enum:
+    BLOCK = 32
+    MAX_COLUMNS = 64
+
+cdef uint64_t LOW32 = 0xFFFFFFFF
+
+
+cdef inline uint64_t _mix(uint64_t h) noexcept nogil:
+    """splitmix64's finaliser."""
+    h ^= h >> 30
+    h *= 0xBF58476D1CE4E5B9ULL
+    h ^= h >> 27
+    h *= 0x94D049BB133111EBULL
+    return h ^ (h >> 31)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def hash_column(
+    const int64_t[::1] values, uint64_t[::1] hashes, Py_ssize_t lo, Py_ssize_t hi
+):
+    """Mix ``values`` of rows ``lo`` to ``hi`` into their ``hashes`` (0 for
+    the first column)."""
+    cdef Py_ssize_t i
+    if not 0 <= lo <= hi <= min(values.shape[0], hashes.shape[0]):
+        raise ValueError("rows out of bounds")
+    with nogil:
+        for i in range(lo, hi):
+            hashes[i] = _mix(
+                (hashes[i] + 0x9E3779B97F4A7C15ULL) ^ <uint64_t>values[i]
+            )
+
+
+cdef uint64_t* _table(uint64_t size) noexcept nogil:
+    """A table of free slots; NULL without memory."""
+    cdef void* out = lazy_rows_memory(size * sizeof(uint64_t))
+    if out != NULL:
+        memset(out, 0, size * sizeof(uint64_t))
+    return <uint64_t*>out
+
+
+cdef uint64_t* _grown(
+    uint64_t* slots, uint64_t size, uint64_t new_size, const uint64_t* hashes
+) noexcept nogil:
+    """The table in one of ``new_size`` slots; NULL without memory."""
+    cdef:
+        uint64_t* out = _table(new_size)
+        uint64_t mask = new_size - 1
+        uint64_t i, at, slot
+    if out == NULL:
+        return NULL
+    for i in range(size):
+        slot = slots[i]
+        if slot:
+            at = hashes[(slot & LOW32) - 1] & mask
+            while out[at]:
+                at = (at + 1) & mask
+            out[at] = slot
+    free(slots)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def mark_first_rows(
+    list columns,
+    const uint64_t[::1] hashes,
+    int part,
+    int n_parts,
+    uint8_t[::1] first,
+):
+    """Set ``first`` to 1 at the first row of each distinct combination of
+    ``columns``' values, among the rows whose hash falls in ``part`` of
+    ``n_parts``. The other rows are left as they are.
+
+    The table is open addressing with linear probing (Knuth TAOCP Vol. 3
+    6.4). A slot holds the upper 32 bits of a hash and the row plus one;
+    rows are entered in order, so it is the first with its values. Rows are
+    compared column by column, so the answer is exact."""
+    cdef:
+        const int64_t* cols[MAX_COLUMNS]
+        const int64_t[::1] column
+        Py_ssize_t n = hashes.shape[0], i = 0
+        int n_cols = len(columns), c, m, j
+        uint64_t size = 1 << 12, new_size, mask, held = 0, at, slot, h, tag
+        uint64_t rows[BLOCK]
+        uint64_t shift = 32
+        uint64_t* slots
+        uint64_t row, other
+        bint same, failed = False
+    if n_cols > MAX_COLUMNS or n >= <Py_ssize_t>LOW32:
+        raise ValueError("too many rows or columns")
+    if first.shape[0] < n or not 0 <= part < n_parts:
+        raise ValueError("out does not fit")
+    for c in range(n_cols):
+        column = columns[c]
+        if column.shape[0] != n:
+            raise ValueError("columns of different lengths")
+        cols[c] = &column[0] if n else NULL
+    if n == 0:
+        return
+    slots = _table(size)
+    if slots == NULL:
+        raise MemoryError
+    mask = size - 1
+    with nogil:
+        while i < n:
+            m = 0
+            while i < n and m < BLOCK:
+                h = hashes[i]
+                # (the upper half picks the part: the lower ones the slot)
+                if ((h >> shift) * <uint64_t>n_parts) >> 32 == <uint64_t>part:
+                    lazy_rows_fetch(&slots[h & mask])
+                    rows[m] = <uint64_t>i
+                    m += 1
+                i += 1
+            for j in range(m):
+                slot = slots[hashes[rows[j]] & mask]
+                if slot:
+                    lazy_rows_fetch(&cols[0][(slot & LOW32) - 1])
+            for j in range(m):
+                row = rows[j]
+                h = hashes[row]
+                tag = h & ~LOW32
+                at = h & mask
+                while True:
+                    slot = slots[at]
+                    if slot == 0:
+                        slots[at] = tag | (row + 1)
+                        first[row] = 1
+                        held += 1
+                        break
+                    if (slot & ~LOW32) == tag:
+                        other = (slot & LOW32) - 1
+                        same = True
+                        for c in range(n_cols):
+                            if cols[c][other] != cols[c][row]:
+                                same = False
+                                break
+                        if same:
+                            break
+                    at = (at + 1) & mask
+            if (held + BLOCK) * 2 > size:
+                new_size = size * 4
+                if held * n_parts * 2 > <uint64_t>i:
+                    # most rows are the first of their values so far: a slot
+                    # for every row to come
+                    while new_size < 2 * (<uint64_t>n // n_parts + BLOCK):
+                        new_size *= 2
+                slots = _grown(slots, size, new_size, &hashes[0])
+                if slots == NULL:
+                    failed = True
+                    break
+                size = new_size
+                mask = size - 1
+        free(slots)
+    if failed:
+        raise MemoryError
+
+
+ctypedef struct Item:
+    uint64_t key
+    int64_t row
+
+
+cdef inline void _sort_few(Item* a, Py_ssize_t n) noexcept nogil:
+    """Insertion sort."""
+    cdef:
+        Py_ssize_t i, j
+        Item x
+    for i in range(1, n):
+        x = a[i]
+        j = i
+        while j > 0 and a[j - 1].key > x.key:
+            a[j] = a[j - 1]
+            j -= 1
+        a[j] = x
+
+
+cdef void _merge_sort(Item* a, Item* tmp, Py_ssize_t n) noexcept nogil:
+    """Bottom-up merge sort of runs of 16."""
+    cdef:
+        Py_ssize_t width = 16, lo, mid, hi, i, j, k
+        Item* src = a
+        Item* dst = tmp
+        Item* swap
+    lo = 0
+    while lo < n:
+        _sort_few(&a[lo], min(width, n - lo))
+        lo += width
+    while width < n:
+        lo = 0
+        while lo < n:
+            mid = min(lo + width, n)
+            hi = min(lo + 2 * width, n)
+            i, j = lo, mid
+            for k in range(lo, hi):
+                if i < mid and (j >= hi or src[i].key <= src[j].key):
+                    dst[k] = src[i]
+                    i += 1
+                else:
+                    dst[k] = src[j]
+                    j += 1
+            lo = hi
+        swap = src
+        src = dst
+        dst = swap
+        width *= 2
+    if src != a:
+        memcpy(a, src, n * sizeof(Item))
+
+
+cdef void _radix_sort(Item* a, Item* tmp, Py_ssize_t n) noexcept nogil:
+    """Least significant digit radix sort by bytes (Knuth TAOCP Vol. 3
+    5.2.5), without the bytes all keys share."""
+    cdef:
+        Py_ssize_t counts[256]
+        Py_ssize_t i, at, c
+        int digit, b
+        uint64_t any_set = 0, all_set = ~(<uint64_t>0), differ
+        Item* src = a
+        Item* dst = tmp
+        Item* swap
+    for i in range(n):
+        any_set |= a[i].key
+        all_set &= a[i].key
+    differ = any_set & ~all_set
+    for digit in range(0, 64, 8):
+        if not (differ >> digit) & 0xFF:
+            continue
+        for b in range(256):
+            counts[b] = 0
+        for i in range(n):
+            counts[(src[i].key >> digit) & 0xFF] += 1
+        at = 0
+        for b in range(256):
+            c = counts[b]
+            counts[b] = at
+            at += c
+        for i in range(n):
+            b = (src[i].key >> digit) & 0xFF
+            dst[counts[b]] = src[i]
+            counts[b] += 1
+        swap = src
+        src = dst
+        dst = swap
+    if src != a:
+        memcpy(a, src, n * sizeof(Item))
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def rank_groups(
+    const int64_t[::1] codes,
+    const uint64_t[::1] keys,
+    int method,
+    int64_t lo,
+    int64_t hi,
+    double[::1] out,
+):
+    """The 1-based rank of each row's ``keys`` among the rows with the same
+    ``codes``, for the groups ``lo`` to ``hi``; other rows (a code below 0
+    has no group) are left as they are. ``method``: 0 min, 1 max, 2
+    average, 3 dense."""
+    cdef:
+        Py_ssize_t n = codes.shape[0], i, start, end, run, last, k
+        Py_ssize_t total = 0, largest = 0, c, dense
+        int64_t g, width = hi - lo
+        int64_t* starts
+        Item* items = NULL
+        Item* tmp = NULL
+        double rank
+        bint failed = False
+    if keys.shape[0] != n or out.shape[0] != n:
+        raise ValueError("columns of different lengths")
+    if width <= 0:
+        return
+    starts = <int64_t*>calloc(width + 2, sizeof(int64_t))
+    if starts == NULL:
+        raise MemoryError
+    with nogil:
+        # starts[g + 2] counts group g, and after the sums starts[g + 1] is
+        # where its next row goes; when all are placed, where it ends
+        for i in range(n):
+            g = codes[i] - lo
+            if 0 <= g < width:
+                starts[g + 2] += 1
+        for g in range(width):
+            c = starts[g + 2]
+            largest = max(largest, c)
+            total += c
+            starts[g + 2] = total
+        if total:
+            items = <Item*>lazy_rows_memory(total * sizeof(Item))
+            tmp = <Item*>lazy_rows_memory(largest * sizeof(Item))
+            failed = items == NULL or tmp == NULL
+        if total and not failed:
+            for i in range(n):
+                g = codes[i] - lo
+                if 0 <= g < width:
+                    k = starts[g + 1]
+                    items[k].key = keys[i]
+                    items[k].row = i
+                    starts[g + 1] = k + 1
+            for g in range(width):
+                start = starts[g]
+                end = starts[g + 1]
+                c = end - start
+                if c <= 24:
+                    _sort_few(&items[start], c)
+                elif c <= 4096:
+                    _merge_sort(&items[start], tmp, c)
+                else:
+                    _radix_sort(&items[start], tmp, c)
+                run = start
+                dense = 0
+                while run < end:
+                    last = run
+                    while last + 1 < end and items[last + 1].key == items[run].key:
+                        last += 1
+                    dense += 1
+                    if method == 0:
+                        rank = <double>(run - start + 1)
+                    elif method == 1:
+                        rank = <double>(last - start + 1)
+                    elif method == 2:
+                        rank = <double>((run - start + 1) + (last - start + 1)) / 2.0
+                    else:
+                        rank = <double>dense
+                    for k in range(run, last + 1):
+                        out[items[k].row] = rank
+                    run = last + 1
+        free(items)
+        free(tmp)
+        free(starts)
+    if failed:
+        raise MemoryError

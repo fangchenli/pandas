@@ -4,11 +4,25 @@ NumPy 2.5's ``np.unique`` hashes integer arrays and is 10-25x slower than a
 sort there (65,536 random int64: 12 ms against 0.6 ms; floats still sort, at
 0.6 ms). Code that only needs the distinct values of integers goes through
 ``sorted_distinct``.
+
+``first_rows`` finds the first row of each distinct combination of columns
+that are given as 64-bit integers, in a hash table a thread.
 """
 
 from __future__ import annotations
 
+from functools import partial
+
 import numpy as np
+
+from pandas.lazy.backends.numpy.join import by_slices
+from pandas.lazy.threads import (
+    on_engine_thread,
+    shared_pool,
+    thread_count,
+)
+
+_PARALLEL_MIN_ROWS = 1 << 18
 
 
 def sorted_distinct(arr: np.ndarray) -> np.ndarray:
@@ -31,3 +45,48 @@ def sorted_distinct(arr: np.ndarray) -> np.ndarray:
 def distinct_count(arr: np.ndarray) -> int:
     """``len(np.unique(arr))`` of a 1-D array."""
     return len(sorted_distinct(arr))
+
+
+def equality_values(arr: np.ndarray) -> np.ndarray | None:
+    """An int64 for each value of ``arr``, the same for two values where
+    they are one to ``np.unique`` (-0.0 and 0.0, every NaN, every NaT); None
+    for a type that has none."""
+    kind = arr.dtype.kind
+    if kind in "mM" or arr.dtype == np.uint64:
+        out = arr.view(np.int64)
+    elif kind in "iub":
+        out = arr.astype(np.int64, copy=False)
+    elif kind == "f" and arr.dtype.itemsize <= 8:
+        values = arr.astype(np.float64, copy=False) + 0.0
+        nan = np.isnan(values)
+        if nan.any():
+            values[nan] = np.nan
+        out = values.view(np.int64)
+    else:
+        return None
+    return np.ascontiguousarray(out)
+
+
+def first_rows(columns: list[np.ndarray]) -> np.ndarray:
+    """The first row of each distinct combination of the int64 ``columns``,
+    ascending."""
+    from pandas._libs.lazy_rows import (
+        hash_column,
+        mark_first_rows,
+    )
+
+    n = len(columns[0])
+    hashes = np.zeros(n, dtype=np.uint64)
+    for column in columns:
+        by_slices(n, partial(hash_column, column, hashes))
+    first = np.zeros(n, dtype=np.uint8)
+    n_tasks = 1
+    if n >= _PARALLEL_MIN_ROWS and not on_engine_thread():
+        n_tasks = thread_count()
+    list(
+        shared_pool("lazy-distinct").map(
+            lambda part: mark_first_rows(columns, hashes, part, n_tasks, first),
+            range(n_tasks),
+        )
+    )
+    return np.flatnonzero(first)

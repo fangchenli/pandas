@@ -250,6 +250,14 @@ evaluator and every optimizer pass already knows them.
   on pathological skew (`physical/join.py:_execute_sort_merge_fallback`).
 - **Parallel side execution** — left and right subplans execute concurrently.
 
+### Windows and Distinct Out of Core
+
+Over a Parquet scan too large for the memory budget, windows and rankings run
+on parts of their input split by partition key, distincts on parts split by the
+compared columns, and running statistics of a whole column batch by batch, with
+the end of the previous batch in front. The operator that runs in memory runs
+on each part (see LARGER_THAN_MEMORY.md).
+
 ### Join Column Disambiguation
 
 Overlapping non-key columns are suffixed in the join output schema (pandas

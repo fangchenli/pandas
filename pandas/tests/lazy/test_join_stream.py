@@ -24,6 +24,7 @@ from pandas.lazy.backends.budget import (
 from pandas.lazy.engine import pipeline
 from pandas.lazy.engine.morsel import jointree
 from pandas.lazy.physical import (
+    distinct_stream,
     groupby_stream,
     join_memory,
     join_stream,
@@ -361,13 +362,13 @@ class TestDistinct:
     @pytest.mark.parametrize("budget", ["64KB", "1MB", "1GB"])
     def test_distinct_of_a_large_scan(self, star, budget, monkeypatch):
         held = []
-        distinct = pipeline.PhysicalDistinct._execute_streamed
+        distinct = distinct_stream.distinct_batches
 
-        def spy(self, context, streamed):
+        def spy(*args):
             held.append(True)
-            return distinct(self, context, streamed)
+            return distinct(*args)
 
-        monkeypatch.setattr(pipeline.PhysicalDistinct, "_execute_streamed", spy)
+        monkeypatch.setattr(distinct_stream, "distinct_batches", spy)
 
         def query(fact, da, db, dc):
             return fact.filter(col("q") < 25).select("a", "b").distinct()

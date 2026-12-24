@@ -70,6 +70,7 @@ from pandas.lazy.physical.base import (
     PrecomputedInput,
     StreamedBatches,
     TiesSeen,
+    concat_batches,
     empty_schema_arrays,
     take_finished,
 )
@@ -83,6 +84,7 @@ from pandas.lazy.physical.groupby_stream import (
 from pandas.lazy.physical import (
     join_memory,
     join_stream,
+    window_stream,
 )
 from pandas.lazy.physical.join import (
     PhysicalHashJoin,
@@ -124,25 +126,32 @@ def _scan_reads_whole(pipeline: Pipeline) -> bool:
     )
 
 
+def _batch_taker(sink: Sink) -> PhysicalPlan | None:
+    """The group-by, distinct or sort of ``sink`` when it takes its input
+    batch by batch."""
+    if not (isinstance(sink, NodeSink) and sink.n_slots == 1):
+        return None
+    node = sink.node
+    if (
+        (isinstance(node, PhysicalSort) and sink.stream_out)
+        or (isinstance(node, PhysicalHashAggregate) and takes_batches(node))
+        or isinstance(node, PhysicalDistinct)
+    ):
+        return node
+    return None
+
+
 def _streamed_aggregate(
     pipeline: Pipeline, ctx: ExecutionContext
 ) -> PhysicalPlan | None:
     """The group-by or distinct a pipeline ends in, when it takes the
     batches of the scan or join chain below as they come
-    (physical/groupby_stream.py, ``PhysicalDistinct._execute_streamed``).
+    (physical/groupby_stream.py, physical/distinct_stream.py).
     A distinct takes a scan's batches only when the scan would not fit in
     a quarter of the budget: it gains memory, not time."""
-    sink = pipeline.sink
-    if not (isinstance(sink, NodeSink) and sink.n_slots == 1):
-        return None
-    node = sink.node
-    if isinstance(node, PhysicalSort) and sink.stream_out:
+    node = _batch_taker(pipeline.sink)
+    if node is None or isinstance(node, PhysicalSort):
         return node
-    if not (
-        (isinstance(node, PhysicalHashAggregate) and takes_batches(node))
-        or isinstance(node, PhysicalDistinct)
-    ):
-        return None
     scan = pipeline.source_node
     if scan is None:
         # a join's batches
@@ -236,15 +245,45 @@ def _takes_join_batches(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
     left side of a join whose rows come in that side's order."""
     if _streamed_aggregate(pipeline, ctx) is not None:
         return True
+    return all(map(_row_wise, pipeline.operators)) and _is_streamed_left(pipeline, ctx)
+
+
+def _is_streamed_left(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
+    """Whether a pipeline feeds the left side of a join that takes it in
+    batches."""
     sink = pipeline.sink
     return (
         isinstance(sink, NodeSink)
         and pipeline.sink_slot == 0
         and isinstance(sink.node, PhysicalHashJoin)
-        and all(map(_row_wise, pipeline.operators))
         and _joins_in_batches(ctx)
         and join_memory.takes_left_batches(sink.node)
     )
+
+
+def _window_stages(
+    pipeline: Pipeline, ctx: ExecutionContext
+) -> window_stream.WindowStages | None:
+    """How a pipeline with windows over partitions runs part by part
+    (physical/window_stream.py): over a Parquet scan too big to read whole,
+    or a join or distinct that gives its rows in batches."""
+    budget = ctx.memory_budget
+    if (
+        budget is None
+        or not _joins_in_batches(ctx)
+        or ctx.source_index_read
+        or not window_stream.has_windows(pipeline.operators)
+    ):
+        return None
+    scan, source = pipeline.source_node, pipeline.source_sink
+    if isinstance(scan, PhysicalParquetScan):
+        if not budget.too_big_to_read_whole(
+            budget.choice(scan, "scan_size", lambda: scan.decoded_size())
+        ):
+            return None
+    elif not (isinstance(source, NodeSink) and source.streams):
+        return None
+    return window_stream.window_stages(pipeline.operators)
 
 
 def _chain_split(
@@ -554,6 +593,8 @@ class Pipeline:
     sink_slot: int
     # Set by the decision layer (engine/decisions.py)
     decisions: PipelineDecisions | None = None
+    # whether nothing sees the order of the rows it hands its sink
+    hides_order: bool = False
 
     def describe(self) -> str:
         if self.source_node is not None:
@@ -913,6 +954,10 @@ class PipelineExecutor:
                 morsel.key_range, morsel.split = side
             pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
             return
+        windows = _window_stages(pipeline, ctx)
+        if windows is not None:
+            self._run_windows(pipeline, windows, ctx)
+            return
         if (
             pipeline.source_node is not None
             and isinstance(pipeline.source_node, (PhysicalParquetScan, PhysicalCSVScan))
@@ -1078,6 +1123,40 @@ class PipelineExecutor:
             morsel.user_set_index = ctx.user_set_index
         pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
 
+    @staticmethod
+    def _run_windows(
+        pipeline: Pipeline, windows: window_stream.WindowStages, ctx: ExecutionContext
+    ) -> None:
+        """Run a pipeline with windows part by part of their keys, its
+        result handed on in batches where the sink takes them."""
+        scan = pipeline.source_node
+        if isinstance(scan, PhysicalParquetScan):
+            node = dataclasses.replace(
+                scan,
+                stream_rows=stream_rows(ctx.memory_budget, scan.output_schema),
+                batch_ops=tuple(windows.before),
+            )
+            batches = read_ahead(node.execute_batches(ctx))
+        else:
+            source = pipeline.source_sink
+            assert isinstance(source, NodeSink)
+            parts = source.bound().execute_batches(ctx)
+            batches = _through(windows.before, parts, ctx)
+        stream = window_stream.run_stages(
+            windows.stages, batches, ctx, ordered=not pipeline.hides_order
+        )
+        sink = pipeline.sink
+        if (
+            isinstance(sink, BatchSink)
+            or _batch_taker(sink) is not None
+            or _is_streamed_left(pipeline, ctx)
+        ):
+            morsel = Morsel({}, stream=stream)
+        else:
+            schema = pipeline.operators[-1].output_schema
+            morsel = Morsel(concat_batches(list(stream), schema))
+        sink.consume(morsel, pipeline.sink_slot, ctx)
+
 
 def _concurrent_pipelines_enabled(
     graph: PipelineGraph, context: ExecutionContext
@@ -1168,7 +1247,9 @@ def _keep_orders(plan: PhysicalPlan) -> None:
             node.tie_sources = ()
         elif isinstance(node, PhysicalJoinChain):
             node.order_free = False
-        elif isinstance(node, (PhysicalHashAggregate, PhysicalHashJoin)):
+        elif isinstance(
+            node, (PhysicalHashAggregate, PhysicalHashJoin, PhysicalDistinct)
+        ):
             node.order_free = False
             node.order_dropped.seen = False
             if isinstance(node, PhysicalHashJoin):

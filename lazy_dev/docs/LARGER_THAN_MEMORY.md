@@ -614,6 +614,68 @@ Three failures older than this were found on the way: a semi or anti join of
 when a value of one did not fit the other's type, and an outer join's empty
 side had its nullable columns in the wrong storage.
 
+### Windows, rankings, running statistics and distinct
+
+These read their input whole. When a Parquet scan is too large for that
+(`too_big_to_read_whole`), they now run in parts or batch by batch.
+
+**Windows over partitions** (`physical/window_stream.py`, rankings included).
+The input's batches are split by a hash of the partition columns into 64 parts
+(`KeyParts` in `physical/by_parts.py`), in memory up to half the budget, then
+in files. Each part holds whole partitions, so the same operator that runs in
+memory runs on it, several parts at once while they fit. A part that is still
+too large is split by the next bits of the hash, unless it is under 2 MB or
+nearly all one key.
+
+- Windows over different partition columns are split by a column they share
+  (`over("a", "b")` and `over("a", "c")` by `a`). Without one they run in
+  stages, one after the other.
+- Window calls inside an expression, or in a filter, are computed as columns
+  of their own, in the same stage.
+- Rows carry their input row number. Results are written to files by range of
+  it, and each range is read back and put in order (`InputOrder`). When nothing
+  sees the order of the rows, as below a group-by, this is left out.
+- A row with a missing partition key makes integer results floats. So that all
+  parts agree on the type, a part without such a row borrows one while it is
+  worked on.
+
+**Running statistics of a whole column** (`physical/running_stream.py`):
+`cum_sum`, `cum_min`, `cum_max`, `cum_prod`, `ffill`, `shift`, `diff`,
+`pct_change`, the `rolling_*` functions and row numbers need only the rows
+before. Each batch gets the last result, or the last few rows, of the one
+before it in front.
+
+**Distinct** (`physical/distinct_stream.py`). Few distinct rows are gathered
+batch by batch, as before. When over half of a sample of two million rows is
+new, or the distinct rows pass 15% of the budget, rows are split by a hash of
+the compared columns, and each part keeps its first rows.
+
+Two kernels in `lazy_rows.pyx` replace serial ones, in memory as well: the
+first of equal rows with one exact hash table a thread, and a ranking that
+sorts by group with a counting sort, then each group by insertion, merge or
+radix sort according to its size.
+
+SF-10 `lineitem` at a 500 MB budget:
+
+| | before | now | Polars |
+| --- | --- | --- | --- |
+| rank over partitions, then a filter | 25 s / 11.0 GB | 4.9 s / 0.7 GB | 4.7 s / 3.1 GB |
+| sum over partitions, then a filter | 3.7 s / 4.8 GB | 3.5 s / 0.7 GB | 2.6 s / 2.3 GB |
+| join, then a sum over partitions | 7.1 s / 2.7 GB | 8.1 s / 0.8 GB | 3.1 s / 2.3 GB |
+| running sum, to a file | 8.4 s / 4.3 GB | 6.6 s / 0.6 GB | 2.0 s / 0.6 GB |
+| distinct rows of three columns, to a file | 58 s / 8.5 GB | 14.2 s / 1.0 GB | 4.7 s / 3.6 GB |
+
+In memory, at the default budget, the ranking went from 23.3 s and 11.0 GB to
+4.6 s and 6.2 GB, and the distinct from 28.3 s and 9.5 GB to 9.8 s and 4.4 GB.
+About five seconds of the distinct are the Parquet file, which one thread
+encodes.
+
+Two failures older than this were found on the way. Arithmetic on the result of
+a call that gives its input back (`ffill` of integers, `shift(0)`) reused that
+array as its buffer and overwrote the source column, in the caller's own frame
+too. And a lag over partitions gave a masked array, which a sort or filter
+after it refused.
+
 ### What still takes more than its budget
 
 Time and peak of single operations on SF-10 `lineitem` (60M rows) at a 500 MB
@@ -621,14 +683,9 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 
 | | lazy pandas | Polars |
 | --- | --- | --- |
-| rank over partitions, then a filter | 25 s / 11.0 GB | 4.7 s / 3.1 GB |
-| distinct rows of three columns, to a file | 58 s / 8.5 GB | 4.7 s / 3.6 GB |
 | outer join, to a file | 13 s / 5.4 GB | 4.4 s / 1.5 GB |
 | group-by over two scans put together (`concat`) | 3.3 s / 4.9 GB | 2.5 s / 1.8 GB |
 | sort, then the first of each group | 8.0 s / 4.9 GB | 10.3 s / 4.6 GB |
-| sum over partitions, then a filter | 3.7 s / 4.8 GB | 2.6 s / 2.3 GB |
-| running sum, to a file | 8.4 s / 4.3 GB | 2.0 s / 0.6 GB |
-| join, then a sum over partitions | 7.1 s / 2.7 GB | 3.1 s / 2.3 GB |
 | group-by with 15M groups, to a file | 4.0 s / 1.7 GB | 1.2 s / 1.2 GB |
 | inner join with `orders`, to a file | 30 s / 1.2 GB | 7.6 s / 1.9 GB |
 | left join with `orders`, to a file | 27 s / 1.2 GB | 8.7 s / 1.9 GB |
@@ -636,9 +693,11 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | sort, to a file | 17 s / 0.8 GB | 7.4 s / 5.0 GB |
 | median, or distinct count, by group | 2.9 s / 0.7 GB | 3.8 s / 2.3 GB |
 
-Windows and rankings read their input whole, and so does a distinct with many
-distinct rows, the input of a `concat`, and both tables of an outer join whose
-row order is seen (a file shows it).
+Read whole: the input of a `concat`, both tables of an outer join whose row
+order is seen (a file shows it), and windows that need the whole column or the
+rows after it: `x - x.mean()`, `.over()` without partition columns, negative
+shifts, `bfill` and `cum_mean`. So are windows over computed partition keys and
+over inputs with categorical or nested columns, and scans of CSV files.
 
 ### A warning when a join will not fit
 
@@ -674,6 +733,11 @@ memory, streamed and split; `test_text_join.py` does so for text.
 `pandas/tests/lazy/test_join_side.py` does the same for all but inner
 joins (repeated, sparse and two-part keys, empty sides, names both tables
 have, windows and limits above the join) and for joins whose order is seen.
+
+`pandas/tests/lazy/test_window_stream.py` runs windows, rankings, running
+statistics and distincts of a Parquet file at budgets of 100 KB to 3 MB
+against the frame in memory (every key type, missing keys, partitions that
+share columns or none, order seen and not), and checks the two kernels.
 
 `pandas/tests/lazy/test_sink_parquet.py` writes scans, sorts (ties, text
 descending, NaN, computed keys, rows after the sort), group-bys and empty

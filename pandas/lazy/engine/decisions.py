@@ -55,6 +55,8 @@ from pandas.lazy.physical import (
     relevant_storage,
 )
 
+from pandas.lazy.physical.window_stream import has_windows
+
 # Sorts and top-k are stable, so rows that tie on the sort keys keep their
 # input order: such a sink hides its input's order only when its keys cannot
 # tie, which is known when they cover a set of columns that identifies each
@@ -344,6 +346,10 @@ class DecisionLayer:
                 )
 
         for p in graph.pipelines:
+            if has_windows(p.operators):
+                p.hides_order = _sink_hides_order(consumer_pipeline, p, False) or (
+                    order_relaxed and _sink_hides_order(consumer_pipeline, p, True)
+                )
             sink = p.sink
             if not isinstance(sink, NodeSink):
                 continue
@@ -362,6 +368,18 @@ class DecisionLayer:
                 keys = frozenset(extract_output_name(e) for e in sink.node.group_by)
                 self._plan_order(
                     consumer_pipeline, sink, sink.node, keys, order_relaxed, check_ties
+                )
+                continue
+            if isinstance(sink.node, PhysicalDistinct):
+                # its first rows are those of its input, in any order
+                names = sink.node.subset or sink.node.output_schema.names
+                self._plan_order(
+                    consumer_pipeline,
+                    sink,
+                    sink.node,
+                    frozenset(names),
+                    order_relaxed,
+                    check_ties,
                 )
                 continue
             if isinstance(sink.node, PhysicalJoinChain):
@@ -434,7 +452,7 @@ class DecisionLayer:
     def _plan_order(
         consumer_pipeline: dict[int, Pipeline],
         sink: NodeSink,
-        node: PhysicalHashAggregate | PhysicalHashJoin,
+        node: PhysicalHashAggregate | PhysicalHashJoin | PhysicalDistinct,
         keys: frozenset[str] | None,
         order_relaxed: bool,
         check_ties: bool,
@@ -512,6 +530,18 @@ def output_order_unobservable(
         return False
     for op in p.operators:
         keys = _keys_through_op(keys, op)
+    return _sink_hides_order(consumer_pipeline, p, relaxed, keys, ties)
+
+
+def _sink_hides_order(
+    consumer_pipeline: dict[int, Pipeline],
+    p: Pipeline,
+    relaxed: bool,
+    keys: frozenset[str] | None = None,
+    ties: list[PhysicalSort | PhysicalTopK] | None = None,
+) -> bool:
+    """``output_order_unobservable`` for the rows that ``p`` hands its
+    sink, of which ``keys`` identify each."""
     nxt = p.sink
     if isinstance(nxt, NodeSink):
         node = nxt.node
