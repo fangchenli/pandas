@@ -647,6 +647,8 @@ def single_byte_string_codes(arr: PyArrowArray) -> np.ndarray | None:
         if part is None:
             return None
         parts.append(part)
+    if not parts:
+        return None  # a column of no chunks
     return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 

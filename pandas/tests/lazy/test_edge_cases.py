@@ -12,6 +12,7 @@ Tests boundary conditions, unusual inputs, and corner cases:
 """
 
 import numpy as np
+import pytest
 
 import pandas as pd
 import pandas._testing as tm
@@ -453,3 +454,17 @@ class TestArrowBackend:
             .collect()
         )
         assert list(result["sum"]) == [11, 22, 33]
+
+
+def test_group_by_arrow_text_of_no_chunks():
+    # what a filter or join that keeps nothing leaves of an Arrow column
+    pa = pytest.importorskip("pyarrow")
+    frame = pd.DataFrame(
+        {
+            name: pd.arrays.ArrowExtensionArray(pa.chunked_array([], type=kind))
+            for name, kind in (("s", pa.string()), ("y", pa.int64()))
+        }
+    )
+    result = frame.lazy().group_by("s").agg(col("y").n_unique().alias("n")).collect()
+    assert list(result.columns) == ["s", "n"]
+    assert len(result) == 0
