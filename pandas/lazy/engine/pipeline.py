@@ -40,9 +40,12 @@ from dataclasses import (
 )
 from typing import TYPE_CHECKING, Any
 
+import pyarrow as pa
+
 from pandas.lazy import engine_entry
 from pandas.lazy.expr_props import is_row_wise
 from pandas.lazy.naming import extract_output_name
+from pandas.lazy.optimize.utils import get_referenced_columns
 
 # gates and entry points of ``parallel`` are read through the module, so
 # that a test patching them there is seen here
@@ -92,6 +95,7 @@ from pandas.lazy.physical.join import (
     PhysicalJoinChain,
 )
 from pandas.lazy.physical.reshape import PhysicalCachedSubplan
+from pandas.lazy.physical.text_codes import carried_columns
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -169,6 +173,24 @@ def _streamed_aggregate(
     ):
         return node
     return None
+
+
+# The dictionaries of text columns that a sort carries as codes take at most
+# this share of the budget, as stored in the file
+_CODES_SHARE = 0.005
+
+
+def _carried_codes(
+    pipeline: Pipeline, scan: PhysicalParquetScan, ctx: ExecutionContext
+) -> dict[str, pa.DataType]:
+    """The text columns of a scan that the sort it feeds carries as codes
+    (physical/text_codes.py)."""
+    sort = _batch_taker(pipeline.sink)
+    if not isinstance(sort, PhysicalSort) or ctx.memory_budget is None:
+        return {}
+    names = scan.output_schema.names
+    carried = carried_columns(names, pipeline.operators, sort.by)
+    return scan.codable(carried, ctx.memory_budget.share(_CODES_SHARE))
 
 
 def _few_groups(scan: PhysicalParquetScan, node: PhysicalHashAggregate) -> bool:
@@ -385,6 +407,8 @@ class Morsel:
     split: SplitTable | None = None
     # the range of the key, when a semi or anti join only marks it
     key_range: tuple[int, int] | None = None
+    # the text columns of ``stream`` that are codes
+    coded: dict[str, pa.DataType] | None = None
     index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
@@ -567,6 +591,7 @@ class NodeSink(Sink):
                     schema=child.output_schema,
                     split=m.split,  # type: ignore[union-attr]
                     key_range=m.key_range,  # type: ignore[union-attr]
+                    coded=m.coded,  # type: ignore[union-attr]
                 )
                 if m.stream is not None  # type: ignore[union-attr]
                 else PrecomputedBatches(
@@ -980,11 +1005,14 @@ class PipelineExecutor:
                 # the result written as the scan reads it
                 streamed = pipeline.source_node
             ops = pipeline.operators
+            coded: dict[str, pa.DataType] = {}
             if streamed is not None and isinstance(node, PhysicalParquetScan):
                 node = dataclasses.replace(
                     node,
                     stream_rows=stream_rows(ctx.memory_budget, node.output_schema),
+                    coded=_carried_codes(pipeline, node, ctx),
                 )
+                coded = node.coded
                 if (
                     not ctx.source_index_read
                     and ops
@@ -1005,7 +1033,11 @@ class PipelineExecutor:
                 node = with_inputs(op, [node])
             if streamed is not None:
                 pipeline.sink.consume(
-                    Morsel({}, stream=read_ahead(node.execute_batches(ctx))),
+                    Morsel(
+                        {},
+                        stream=read_ahead(node.execute_batches(ctx)),
+                        coded=coded,
+                    ),
                     pipeline.sink_slot,
                     ctx,
                 )
@@ -1186,6 +1218,25 @@ def _concurrent_pipelines_enabled(
     )
 
 
+def _sorts_in_runs(sort: PhysicalSort) -> bool:
+    """Whether parts of the input of ``sort`` can be sorted alone. A key that
+    is not row-wise (``x - x.mean()``, a running sum) has another value in a
+    part, and the order of a categorical is that of its categories, which are
+    known once every batch is read."""
+    schema = sort.input.output_schema
+    kinds = [
+        schema[name]
+        for expr in sort.by
+        for name in get_referenced_columns(expr)
+        if name in schema
+    ]
+    return all(is_row_wise(expr._ir) for expr in sort.by) and not any(
+        kind.categorical is not None
+        or (kind.arrow_type is not None and pa.types.is_dictionary(kind.arrow_type))
+        for kind in kinds
+    )
+
+
 def write_as_pipelines(
     plan: PhysicalPlan, context: ExecutionContext, write: Callable[[ArrayDict], None]
 ) -> None:
@@ -1208,8 +1259,12 @@ def write_as_pipelines(
             isinstance(source, NodeSink)
             and isinstance(source.node, PhysicalSort)
             and _streams_out(pipeline)
+            and _sorts_in_runs(source.node)
         ):
             source.stream_out = True
+            source.node.codes_out = all(
+                isinstance(op, PhysicalMaterialize) for op in pipeline.operators
+            )
     graph.collect_sink = out
     PipelineExecutor().execute(graph, context)
 

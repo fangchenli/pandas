@@ -328,13 +328,18 @@ class ParquetSink:
         self._thread = threading.Thread(target=self._write_out, name="lazy-sink-file")
         self._thread.start()
 
-    def write(self, table: pa.Table) -> None:
-        """Add the rows of ``table`` to the file."""
+    def write(self, table: pa.Table, schema: pa.Schema | None = None) -> None:
+        """Add the rows of ``table`` to the file. A column that ``schema``
+        has as text may be a dictionary of it, which saves encoding it."""
+        if schema is None:
+            schema = table.schema
         if self.schema is None:
-            self._start(table.schema)
-        elif table.schema != self.schema:
+            self._start(schema)
+        elif schema != self.schema:
             table = table.replace_schema_metadata(self.schema.metadata)
             table = table.cast(self.schema)
+        if self._held and self._held[0].schema != table.schema:
+            self._encode_held()
         for start in range(0, len(table), self.group_rows):
             self._held.append(table.slice(start, self.group_rows))
             rows = sum(map(len, self._held))
@@ -356,6 +361,8 @@ class ParquetSink:
             return
         # (metadata of the batches may differ)
         table = pa.concat_tables([t.replace_schema_metadata(None) for t in self._held])
+        # (the writer takes one dictionary a column chunk)
+        table = table.unify_dictionaries()
         self._held = []
         size = table.nbytes
         with self._room:

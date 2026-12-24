@@ -249,6 +249,16 @@ def test_spill_files_removed(frame, path, tmp_path):
     assert not root.exists() or list(root.iterdir()) == []
 
 
+def test_spill_folder_of_an_unclosed_budget(tmp_path):
+    budget = MemoryBudget(1 << 20)
+    budget.use_spill_root(tmp_path)
+    folder = budget.spill_dir()
+    (folder / "part").write_bytes(b"x")
+    del budget
+    gc.collect()
+    assert not folder.exists()
+
+
 def test_key_hashes_agree_across_pieces(frame):
     from pandas.lazy.backends.convert import column_array
     from pandas.lazy.physical.groupby_stream import key_hashes

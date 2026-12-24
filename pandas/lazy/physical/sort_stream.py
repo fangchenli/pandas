@@ -4,42 +4,48 @@ A sort larger than its budget: sorted runs on disk, merged as a stream.
 The batches are held until they pass a share of the budget, sorted
 (stably, in the sort's directions) and written to an Arrow IPC file as
 blocks: one sorted run. When the input ends with one run in memory, that
-is the result. Otherwise the runs are merged block by block:
+is the result. Otherwise the runs are merged in steps:
 
-- every run not yet read to its end holds some rows (its block);
-- the blocks, in run order, are sorted together, stably: tied rows then
-  keep run order, and within a run their input order, which is the input
-  order of the whole stream;
-- the rows up to the first position where some run's block ends are
-  final: nothing still unread in any run sorts before them (a later row
-  of a run sorts at or after its block's last row, and on a tie with a row
-  of a later run, before it, so after that row's position too);
-- the rest stay with their runs, and the run that ran out reads its next
-  block.
+- The keys of the first and last row of every block, of all runs, are kept
+  and sorted together once. Tied rows then come in the order of their runs
+  and blocks, which is their input order, as in the result.
+- A step gives all rows up to the last row of some block. It needs the
+  blocks that start before that row and were not given wholly before; it
+  goes as far as those fit the merge's share of the budget, and at least to
+  the end of one block.
+- Its blocks are joined in run order and sorted stably; what sorts after
+  the step's last row stays for the next.
 
-Each step yields at least one row: the last row of the block that ends
-first. The merge holds a block of every run, so blocks get smaller as
-runs get more numerous.
+So only blocks that overlap are held and sorted together. Input that is
+nearly in order already is read through; before, each step sorted a block of
+every run to give one.
 """
 
 from __future__ import annotations
 
+import itertools
+import json
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas.lazy.backends.budget import (
     arrays_nbytes,
     trim_heap,
 )
+from pandas.lazy.backends.convert import _arrow_common_type
 from pandas.lazy.backends.spill import (
+    _STORAGE_KEY,
     _spill_table,
     _unspill_table,
 )
 from pandas.lazy.physical.base import concat_batches
+from pandas.lazy.physical.groupby_stream import in_one_piece
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
+from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -54,61 +60,117 @@ if TYPE_CHECKING:
 
 # a run is sorted once the batches held pass this share of the budget
 RUN_SHARE = 0.15
-# the blocks the merge holds, all runs together, as a share of the budget
+# The blocks that the merge joins in a step, as a share of the budget; twice
+# that when it is little (a step's cost is partly the same for any size)
 MERGE_SHARE = 0.125
-# rows of a block written to a run file, and fewest the merge reads
-_MIN_BLOCK_ROWS = 1 << 12
-_RUN_BLOCK_ROWS = 1 << 16
-_RUN_TAG = "__sort_run__"
+_SMALL_STEP_BYTES = 1 << 27
+# The blocks of a run file are so large that the merge holds this many at a
+# time, within these numbers of rows
+_BLOCKS_HELD = 256
+_MIN_BLOCK_ROWS = 1 << 10
+_MAX_BLOCK_ROWS = 1 << 16
+# (an Arrow text column with 32-bit offsets holds 2 GB)
+_MAX_STEP_BYTES = 1 << 30
+
+# Rows of an Arrow column gathered at a time
+_TAKE_ROWS = 1 << 18
 
 
 def _take(arrays: ArrayDict, rows: np.ndarray) -> ArrayDict:
-    return dict(take_all_columns(arrays, rows, late=False))
-
-
-def _slice(arrays: ArrayDict, start: int, stop: int) -> ArrayDict:
-    return {name: arr[start:stop] for name, arr in arrays.items()}
+    """``arrays`` at ``rows``. An Arrow column is gathered in slices, side by
+    side: with one text column much wider than the rest, its gather alone took
+    as long as all others together."""
+    n = len(rows)
+    wide = [name for name, arr in arrays.items() if not isinstance(arr, np.ndarray)]
+    if not wide or n < 2 * _TAKE_ROWS:
+        return dict(take_all_columns(arrays, rows, late=False))
+    arrays = in_one_piece(arrays)
+    index = pa.array(rows)
+    tasks = [
+        (arrays[name], index.slice(start, _TAKE_ROWS))
+        for name in wide
+        for start in range(0, n, _TAKE_ROWS)
+    ]
+    narrow = [name for name in arrays if name not in wide]
+    pool = shared_pool("lazy-sort")
+    parts = pool.map(
+        lambda arr, at: (
+            np.take(arr, rows) if isinstance(arr, np.ndarray) else pc.take(arr, at)
+        ),
+        *zip(*tasks, *((arrays[name], None) for name in narrow), strict=True),
+    )
+    n_slices = len(range(0, n, _TAKE_ROWS))
+    taken: ArrayDict = {
+        name: pa.chunked_array(list(itertools.islice(parts, n_slices))) for name in wide
+    }
+    taken.update(zip(narrow, parts, strict=True))
+    return {name: taken[name] for name in arrays}
 
 
 class _Run:
-    """One sorted run in an IPC file, read block by block."""
+    """One sorted run in an IPC file, read block by block. ``edges``: the
+    columns ``keys`` of the first and last row of each block in turn."""
 
-    def __init__(self, path: Path, arrays: ArrayDict) -> None:
+    def __init__(
+        self, path: Path, arrays: ArrayDict, keys: list[str], block_bytes: int
+    ) -> None:
         self.path = path
-        table = _spill_table(arrays)
+        # (a file holds one dictionary a categorical)
+        table = _spill_table(arrays).unify_dictionaries()
+        rows = block_bytes * table.num_rows // max(table.nbytes, 1)
+        rows = min(max(rows, _MIN_BLOCK_ROWS), _MAX_BLOCK_ROWS)
+        # (a chunk's end cuts a block short)
+        blocks = table.to_batches(max_chunksize=rows)
         with pa.ipc.new_file(str(path), table.schema) as writer:
-            for start in range(0, table.num_rows, _RUN_BLOCK_ROWS):
-                writer.write_table(table.slice(start, _RUN_BLOCK_ROWS))
+            for block in blocks:
+                writer.write_batch(block)
         self.nbytes = table.nbytes
-        self.rows = table.num_rows
+        self.schema = table.schema
+        self.sizes = np.array([block.num_rows for block in blocks])
+        # the row after each block
+        self.ends = np.cumsum(self.sizes)
+        edges = np.stack([self.ends - self.sizes, self.ends - 1], axis=1).ravel()
+        self.edges = table.select(keys).take(pa.array(edges))
+        # rows given so far, and those read and not given
+        self.given = 0
+        self.held = self.schema.empty_table()
         self._reader: pa.ipc.RecordBatchFileReader | None = None
-        self._next = 0
 
-    def read(self, rows: int) -> ArrayDict | None:
-        """About ``rows`` more rows (whole file blocks), or None at the end."""
+    def load(self, blocks: list[int], schema: pa.Schema) -> None:
+        """Hold ``blocks``, the next ones, too; the file goes with its last."""
         if self._reader is None:
             self._reader = pa.ipc.open_file(str(self.path))
-        reader = self._reader
-        if self._next >= reader.num_record_batches:
-            return None
-        batches: list[pa.RecordBatch] = []
-        got = 0
-        while self._next < reader.num_record_batches and (not batches or got < rows):
-            batch = reader.get_batch(self._next)
-            self._next += 1
-            batches.append(batch)
-            got += batch.num_rows
-        return _unspill_table(pa.Table.from_batches(batches))
-
-    @property
-    def done(self) -> bool:
-        return (
-            self._reader is not None and self._next >= self._reader.num_record_batches
+        batches = [self._reader.get_batch(i) for i in blocks]
+        self.held = pa.concat_tables(
+            [_cast(self.held, schema), _cast(pa.Table.from_batches(batches), schema)]
         )
+        if blocks[-1] == len(self.sizes) - 1:
+            self.close()
 
     def close(self) -> None:
         self._reader = None
         self.path.unlink(missing_ok=True)
+
+
+def _cast(table: pa.Table, schema: pa.Schema) -> pa.Table:
+    for i, field in enumerate(schema):
+        column = table.column(i)
+        if column.type == field.type:
+            continue
+        if pa.types.is_dictionary(field.type):  # (Arrow casts none to another)
+            chunks = [
+                pa.DictionaryArray.from_arrays(
+                    chunk.indices.cast(field.type.index_type),
+                    chunk.dictionary,
+                    ordered=field.type.ordered,
+                )
+                for chunk in column.chunks
+            ]
+            column = pa.chunked_array(chunks, type=field.type)
+        else:
+            column = column.cast(field.type, safe=False)
+        table = table.set_column(i, field, column)
+    return table.replace_schema_metadata(schema.metadata)
 
 
 def sorted_stream(
@@ -116,11 +178,13 @@ def sorted_stream(
     order: Callable[[ArrayDict], np.ndarray],
     budget: MemoryBudget,
     schema: Schema | None,
+    keys: list[str],
 ) -> Iterator[ArrayDict]:
     """``batches`` sorted by ``order`` (the stable sort permutation of a
-    batch), in batches, holding about ``RUN_SHARE`` of ``budget`` plus a
-    run being sorted."""
+    batch, by its columns ``keys``), in batches, holding about ``RUN_SHARE``
+    of ``budget`` plus a run being sorted."""
     cap = budget.share(RUN_SHARE)
+    block_bytes = _step_bytes(budget) // _BLOCKS_HELD
     held: list[ArrayDict] = []
     size = 0
     runs: list[_Run] = []
@@ -137,7 +201,7 @@ def sorted_stream(
                 ordered = _take(arrays, order(arrays))
                 del arrays
                 path = budget.spill_dir() / f"sort-{id(runs):x}-{len(runs)}.arrow"
-                runs.append(_Run(path, ordered))
+                runs.append(_Run(path, ordered, keys, block_bytes))
                 budget.spilled_bytes += runs[-1].nbytes
                 del ordered
                 trim_heap()
@@ -150,7 +214,7 @@ def sorted_stream(
                 yield last
                 return
             path = budget.spill_dir() / f"sort-{id(runs):x}-{len(runs)}.arrow"
-            runs.append(_Run(path, last))
+            runs.append(_Run(path, last, keys, block_bytes))
             budget.spilled_bytes += runs[-1].nbytes
             del last
         if not runs:
@@ -161,69 +225,107 @@ def sorted_stream(
             run.close()
 
 
+def _step_bytes(budget: MemoryBudget) -> int:
+    """What the merge holds in a step."""
+    share = budget.share(MERGE_SHARE)
+    return min(max(share, min(2 * share, _SMALL_STEP_BYTES)), _MAX_STEP_BYTES)
+
+
+def _common_schema(schemas: list[pa.Schema]) -> pa.Schema:
+    """One schema for the columns of all runs. They differ where the codes of
+    a text column got wider as more values were seen, or a computed column
+    came as integers from some batches and as floats from others."""
+    first = schemas[0]
+    if all(schema.equals(first, check_metadata=True) for schema in schemas):
+        return first
+    dtypes = [json.loads(schema.metadata[_STORAGE_KEY]) for schema in schemas]
+    fields = []
+    storage = {}
+    for name in first.names:
+        kinds = list(dict.fromkeys(schema.field(name).type for schema in schemas))
+        held = {dtype.get(name) for dtype in dtypes}
+        kind: pa.DataType | None = kinds[0]
+        if None not in held and "object" not in held:
+            dtype = np.result_type(*map(np.dtype, held))
+            storage[name] = dtype.str
+            if len(kinds) > 1:
+                kind = pa.from_numpy_dtype(dtype)
+        elif held == {"object"}:
+            storage[name] = "object"
+        if len(kinds) > 1 and name not in storage:
+            if all(map(pa.types.is_dictionary, kinds)):
+                kind = max(kinds, key=lambda kind: kind.index_type.bit_width)
+            else:
+                kind = _arrow_common_type(kinds)
+        if kind is None:
+            raise TypeError(f"batches of column {name!r} have types {kinds}")
+        fields.append(pa.field(name, kind))
+    return pa.schema(fields, {_STORAGE_KEY: json.dumps(storage).encode()})
+
+
 def _merge(
     runs: list[_Run], order: Callable[[ArrayDict], np.ndarray], budget: MemoryBudget
 ) -> Iterator[ArrayDict]:
     """The rows of the sorted ``runs`` in one stable order (see the module
     docstring)."""
-    row_bytes = max(sum(r.nbytes for r in runs) // max(sum(r.rows for r in runs), 1), 1)
-    block = max(budget.share(MERGE_SHARE) // (row_bytes * len(runs)), _MIN_BLOCK_ROWS)
-    pending: list[ArrayDict | None] = [run.read(block) for run in runs]
-    while True:
-        live = [i for i, p in enumerate(pending) if p is not None and n_rows(p)]
-        if not live:
-            return
-        parts = []
-        ends = {}
-        spans = {}
-        at = 0
-        for i in live:
-            part = pending[i]
-            assert part is not None
-            n = n_rows(part)
-            parts.append({**part, _RUN_TAG: np.full(n, i, dtype=np.int32)})
-            spans[i] = (at, at + n)
-            at += n
-            if not runs[i].done:
-                # the block's last row, in the joined rows
-                ends[i] = at - 1
-            pending[i] = None
-        joined = concat_batches(parts, None)
-        del parts, part
+    schema = _common_schema([run.schema for run in runs])
+    keys = pa.schema(
+        [schema.field(name) for name in runs[0].edges.column_names], schema.metadata
+    )
+    edges = _arrays_of(pa.concat_tables([_cast(run.edges, keys) for run in runs]))
+    place = np.empty(n_rows(edges), dtype=np.int64)
+    place[order(edges)] = np.arange(len(place))
+    del edges
+    # of each block: the places of its first and last row among those of all,
+    # its rows, its run and its number there
+    firsts, lasts = place[::2], place[1::2]
+    sizes = np.concatenate([run.sizes for run in runs])
+    owner = np.repeat(np.arange(len(runs)), [len(run.sizes) for run in runs])
+    number = np.concatenate([np.arange(len(run.sizes)) for run in runs])
+    opening, closing = np.argsort(firsts), np.argsort(lasts)
+    # when the blocks closing up to the k-th are given: how many blocks have
+    # started, the rows of those, and of the closed ones
+    started = np.searchsorted(firsts[opening], lasts[closing], side="right")
+    read = np.cumsum(sizes[opening])[started - 1]
+    closed = np.cumsum(sizes[closing])
+
+    row_bytes = max(sum(r.nbytes for r in runs) // int(closed[-1]), 1)
+    limit = _step_bytes(budget) // row_bytes
+    pool = shared_pool("lazy-sort")
+    at = loaded = 0
+    while at < len(closing):
+        done = int(closed[at - 1]) if at else 0
+        to = max(int(np.searchsorted(read, done + limit, side="right")) - 1, at)
+        blocks: dict[int, list[int]] = {}
+        for block in np.sort(opening[loaded : started[to]]).tolist():
+            blocks.setdefault(int(owner[block]), []).append(int(number[block]))
+        list(pool.map(lambda i: runs[i].load(blocks[i], schema), blocks))
+        loaded = int(started[to])
+        active = [run for run in runs if run.held.num_rows]
+        counts = np.array([run.held.num_rows for run in active])
+        joined = _arrays_of(pa.concat_tables([run.held for run in active]))
         perm = order(joined)
-        if ends:
-            # where each unfinished run's last row went; the first is the cut
-            where = np.empty(len(perm), dtype=np.int64)
-            where[perm] = np.arange(len(perm), dtype=np.int64)
-            cut = int(min(where[e] for e in ends.values())) + 1
-        else:
-            cut = len(perm)
-        taken = perm[:cut]
+        # the step's last row, among the joined rows
+        end = runs[owner[closing[to]]]
+        row = int(end.ends[number[closing[to]]]) - end.given - 1
+        row += int(counts[: active.index(end)].sum())
+        taken = perm[: int(np.flatnonzero(perm == row)[0]) + 1]
+        yield _take(joined, taken)
+        del joined
         # a run's rows come out in its own order: what is left of each is
-        # the end of its block
-        counts = np.bincount(np.asarray(joined[_RUN_TAG])[taken], minlength=len(runs))
-        out = _take(joined, taken)
-        del out[_RUN_TAG]
-        yield out
-        del out
-        del joined[_RUN_TAG]
-        for i in live:
-            lo, hi = spans[i]
-            lo += int(counts[i])
-            left = _slice(joined, lo, hi) if lo < hi else {}
-            more = (
-                runs[i].read(block)
-                if not runs[i].done and n_rows(left) < block
-                else None
-            )
-            if more is not None and n_rows(left):
-                pending[i] = concat_batches([left, more], None)
-            elif more is not None:
-                pending[i] = more
-            elif n_rows(left):
-                # a copy: a view would keep all of the joined rows
-                pending[i] = _take(joined, np.arange(lo, hi))
-            else:
-                pending[i] = {}
-        del joined, left
+        # the end of what it held
+        of = np.repeat(np.arange(len(active)), counts)
+        gone = np.bincount(of[taken], minlength=len(active)).tolist()
+        for run, n in zip(active, gone, strict=True):
+            run.given += n
+            run.held = run.held.slice(n)
+        at = to + 1
         trim_heap()
+
+
+def _arrays_of(table: pa.Table) -> ArrayDict:
+    """The arrays of a spill table, its columns joined side by side."""
+    names = table.column_names
+    pool = shared_pool("lazy-sort")
+    parts = pool.map(lambda name: _unspill_table(table.select([name])), names)
+    return {name: part[name] for name, part in zip(names, parts, strict=True)}

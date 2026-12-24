@@ -29,7 +29,10 @@ if TYPE_CHECKING:
         Timedelta,
     )
     from pandas.lazy.backends.spill import SpillConfig
-    from pandas.lazy.backends.types import AggSpec
+    from pandas.lazy.backends.types import (
+        AggSpec,
+        ArrayDict,
+    )
     from pandas.lazy.distributed.run import Workers
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import PhysicalPlan
@@ -1955,10 +1958,25 @@ class LazyDataFrame:
                 ) as sink,
             ):
 
-                def write(frame: DataFrame) -> None:
+                def write(
+                    frame: DataFrame, coded: ArrayDict, whole: DataFrame | None
+                ) -> None:
+                    schema = None
+                    if whole is not None:
+                        schema = pa.Schema.from_pandas(whole, preserve_index=False)
                     for start in range(0, max(len(frame), 1), row_group_size):
                         rows = frame.iloc[start : start + row_group_size]
-                        sink.write(pa.Table.from_pandas(rows, preserve_index=False))
+                        table = pa.Table.from_pandas(rows, preserve_index=False)
+                        if schema is not None:
+                            table = pa.table(
+                                {
+                                    name: coded[name][start : start + row_group_size]
+                                    if name in coded
+                                    else table.column(name)
+                                    for name in schema.names
+                                }
+                            )
+                        sink.write(table, schema)
 
                 write_physical_plan(
                     physical_plan, write, strict=strict, memory_budget=budget

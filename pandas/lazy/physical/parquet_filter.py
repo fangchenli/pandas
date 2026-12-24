@@ -46,15 +46,16 @@ _CODED_MAX_WIDTH = 3.0
 
 def coded_columns(
     metadata: pq.FileMetaData, schema: pa.Schema, columns: list[str]
-) -> list[str]:
-    """The text columns among ``columns`` that are read as codes."""
+) -> dict[str, int]:
+    """The text columns among ``columns`` that are read as codes, with the
+    bytes of their dictionaries in the file (compressed, all row groups)."""
     if metadata.num_row_groups == 0:
-        return []
+        return {}
     group = metadata.row_group(0)
     if group.num_rows == 0:
-        return []
+        return {}
     wanted = set(columns)
-    out = []
+    out = {}
     for i in range(group.num_columns):
         chunk = group.column(i)
         name = chunk.path_in_schema
@@ -66,8 +67,18 @@ def coded_columns(
             and any("DICTIONARY" in e for e in chunk.encodings)
             and chunk.total_uncompressed_size <= _CODED_MAX_WIDTH * group.num_rows
         ):
-            out.append(name)
+            out[name] = _dictionary_bytes(metadata, i)
     return out
+
+
+def _dictionary_bytes(metadata: pq.FileMetaData, column: int) -> int:
+    """The bytes of a column's dictionary pages in the file."""
+    size = 0
+    for i in range(metadata.num_row_groups):
+        chunk = metadata.row_group(i).column(column)
+        if chunk.has_dictionary_page:
+            size += max(chunk.data_page_offset - chunk.dictionary_page_offset, 0)
+    return size
 
 
 def joined(parts: list[IRNode]) -> Expr:
@@ -97,6 +108,8 @@ class FilterFirst:
     # Whether a categorical is read: the values of every row group are its
     # categories, so a row group is read whole even when no row is kept
     categorical: bool
+    # The coded columns whose codes the caller takes
+    keep: frozenset[str] = frozenset()
 
     @classmethod
     def of(
@@ -105,11 +118,14 @@ class FilterFirst:
         schema: pa.Schema,
         columns: list[str],
         predicate: Expr,
+        keep: frozenset[str] = frozenset(),
     ) -> FilterFirst:
         """``columns`` of a file's rows that ``predicate`` keeps."""
         tested = sorted(get_referenced_columns(predicate))
-        coded = coded_columns(
-            metadata, schema, [*columns, *(c for c in tested if c not in columns)]
+        coded = list(
+            coded_columns(
+                metadata, schema, [*columns, *(c for c in tested if c not in columns)]
+            )
         )
         by_value, others = [], []
         for part in split_conjuncts(predicate._ir):
@@ -130,6 +146,7 @@ class FilterFirst:
             tested,
             answers,
             categorical,
+            keep,
         )
 
     def read(
@@ -229,13 +246,14 @@ class FilterFirst:
         """``table`` at the positions ``rows`` (all: None)."""
         if rows is not None and table.num_columns:
             table = table.take(rows)
-        table = self.as_text(table)
+        table = self.as_text(table, self.keep)
         return {name: table.column(name) for name in table.column_names}
 
-    def as_text(self, table: pa.Table) -> pa.Table:
-        """``table`` with its coded columns in the type the file gives."""
+    def as_text(self, table: pa.Table, keep: frozenset[str] = frozenset()) -> pa.Table:
+        """``table`` with its coded columns, but for ``keep``, in the type the
+        file gives."""
         for i, name in enumerate(table.column_names):
-            if name in self.coded:
+            if name in self.coded and name not in keep:
                 kind = self.schema.field(name)
                 table = table.set_column(i, kind, table.column(i).cast(kind.type))
         return table

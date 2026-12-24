@@ -43,7 +43,10 @@ from pandas.lazy.ir import (
     Alias,
     FieldRef,
 )
-from pandas.lazy.optimize.utils import collect_columns
+from pandas.lazy.optimize.utils import (
+    collect_columns,
+    get_referenced_columns,
+)
 from pandas.lazy.physical.base import (
     ExecutionContext,
     OrderDropped,
@@ -520,6 +523,9 @@ class PhysicalSort(PhysicalPlan):
     tie_sources: tuple[
         PhysicalHashAggregate | PhysicalHashJoin | PhysicalDistinct, ...
     ] = dataclasses.field(default=(), compare=False)
+    # Whether its batches may hold Arrow dictionaries for the text columns
+    # that it was given as codes (set by the pipeline engine)
+    codes_out: bool = dataclasses.field(default=False, compare=False)
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         if isinstance(self.input, StreamedBatches):
@@ -540,12 +546,27 @@ class PhysicalSort(PhysicalPlan):
             return
         from pandas.lazy.physical.sort_stream import sorted_stream
 
-        yield from sorted_stream(
-            self.input.execute_batches(context),
-            self._order,
-            budget,
-            self.input.output_schema,
-        )
+        batches = self.input.execute_batches(context)
+        schema = self.input.output_schema
+        read: set[str] = set().union(*map(get_referenced_columns, self.by))
+        # (a constant key reads none, but takes its length from one)
+        keys = sorted(read) or schema.names[:1]
+        coded = dict(self.input.coded or {})
+        for name, dtype in schema.fields.items():
+            if dtype.arrow_type is not None and pa.types.is_dictionary(
+                dtype.arrow_type
+            ):
+                coded[name] = dtype.arrow_type
+        if not coded:
+            yield from sorted_stream(batches, self._order, budget, schema, keys)
+            return
+        from pandas.lazy.physical.text_codes import TextCodes
+
+        codes = TextCodes(coded)
+        for part in sorted_stream(
+            map(codes.encode, batches), self._order, budget, schema, keys
+        ):
+            yield codes.decode(part, self.codes_out)
 
     def _order(self, arrays: ArrayDict) -> np.ndarray:
         """The stable permutation that sorts ``arrays``."""

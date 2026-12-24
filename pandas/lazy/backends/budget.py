@@ -22,6 +22,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import weakref
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -216,6 +217,10 @@ class MemoryBudget:
                         prefix="pandas-lazy-spill-",
                         dir=None if root is None else os.fspath(root),
                     )
+                )
+                # (a budget that the caller made may never be closed)
+                weakref.finalize(
+                    self, shutil.rmtree, self._spill_dir, ignore_errors=True
                 )
             return self._spill_dir
 

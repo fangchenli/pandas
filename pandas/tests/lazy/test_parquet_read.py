@@ -60,6 +60,19 @@ class TestOneChunk:
         assert chunks.one_chunk(pa.chunked_array([arr])) is not None
         assert chunks.one_chunk(arr) is arr
 
+    @pytest.mark.parametrize("ordered", [False, True])
+    def test_dictionaries_with_too_many_values_together(self, ordered):
+        # 100 values a chunk fit into 8-bit codes, 300 do not
+        kind = pa.dictionary(pa.int8(), pa.string(), ordered=ordered)
+        parts = [[f"{i}-{j}" for j in range(100)] + [None] for i in range(3)]
+        chunked = pa.chunked_array(
+            [pa.array(part).dictionary_encode().cast(kind) for part in parts]
+        )
+        got = chunks.one_chunk(chunked)
+        got.validate(full=True)
+        assert got.type.ordered == ordered
+        assert got.to_pylist() == [value for part in parts for value in part]
+
 
 @pytest.fixture(scope="module")
 def pages(tmp_path_factory):

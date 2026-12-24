@@ -168,20 +168,9 @@ sort could see it. The row index is not written.
 
 **External sort** (`physical/sort_stream.py`). A sort read batch by batch
 (the last pipeline of a sink) holds batches to 15% of the budget, sorts
-them stably and writes them as an IPC file of 64K-row blocks: a run. One
-run is the result. More are merged block by block: every unfinished run
-holds a block; the blocks, in run order, are sorted together stably; the
-rows up to the first place where some run's block ends are final (later
-rows of every run sort at or after them, ties included, since ties keep
-run order); what is left of each run is the end of its block, a slice;
-the run that ran out reads more. Blocks hold 12.5% of the budget
-together. Run files are removed as the sort ends.
-
-| SF-10 lineitem (60M rows, 16 columns) sorted to Parquet | time | peak |
-| --- | --- | --- |
-| lazy, `memory_budget="2GB"` (10 GB spilled) | 50 s | 2.4 GB |
-| Polars `sink_parquet` | 34 s | 10.9 GB |
-
+them stably and writes them as an IPC file of blocks: a run. One run is the
+result. More are merged (see "Sorts of wide tables" for how). Run files are
+removed as the sort ends.
 
 `trim_heap` also asks Arrow's allocator to give back unused memory
 (`release_unused`): q2 at 2 GB went from 1.26 to 0.93 GB at the same
@@ -710,9 +699,45 @@ three for the distinct), at a 500 MB budget:
 | group-by with 15M groups | 4.0 s / 1.7 GB | 3.4 s / 1.7 GB | 1.4 s / 1.2 GB |
 
 The file of the inner join went from 1,631 to 1,317 MB (Polars writes 1,062
-with zstd, its default). A sort of all 16 columns at 2 GB takes as long as
-before (55 s, Polars 34 s with 10.9 GB): it waits for its runs, 10 GB written
-to disk and read again, not for the encoding.
+with zstd, its default).
+
+### Sorts of wide tables
+
+A sort of all 16 columns of SF-10 `lineitem` to a file took 55 s at a 2 GB
+budget: 19 s to make the runs, 10 GB on disk, and 32 s to merge them, most of
+it on one thread. At 500 MB it took 5.2 GB, as the merge held a block of 64K
+rows of each of about 100 runs.
+
+- **Planned merge** (`sort_stream._merge`). The keys of the first and last row
+  of every block are kept and sorted together once. From their places, each step
+  reads the blocks that start before its last row, as many as fit its share of
+  the budget (12.5%), sorts them stably in run order and gives the rows up to
+  that one. Tied rows stay in input order, since the blocks are sorted in that
+  order. Before, each step sorted a block of every run to give one; on input
+  that is nearly in order it gave few rows a step and hardly ended.
+- **Blocks sized by the budget**, so that the merge holds about 256 at a time,
+  of 1K to 64K rows.
+- **Text as codes** (`physical/text_codes.py`). A text column that the file
+  stores as a dictionary, and that nothing between the scan and the sort's keys
+  reads, is read as codes and carried as integers of 1, 2 or 4 bytes. The
+  Parquet writer gets it as an Arrow dictionary and need not encode it again.
+  It must have a dictionary in every file, and all its dictionaries together may
+  take 0.5% of the budget. A filter in the scan may test the column.
+- **Categoricals** are carried so too. Their batches can have different
+  categories; before, a sort in runs failed on them or lost some.
+- Arrow columns are gathered in slices, and runs read, side by side.
+
+| SF-10 `lineitem` to Parquet | before | now | Polars |
+| --- | --- | --- | --- |
+| all 16 columns by `l_partkey`, 2 GB | 55 s / 2.4 GB | 32 s / 1.9 GB | 34 s / 10.9 GB |
+| the same, 500 MB | 85 s / 5.2 GB | 45 s / 0.8 GB | |
+| all by `l_shipdate`, 500 MB | 79 s / 5.4 GB | 38 s / 0.8 GB | |
+| all by `l_orderkey` (in order already), 500 MB | stopped after 280 s | 30 s / 0.9 GB | |
+| five columns by `l_partkey`, 500 MB | 13.2 s / 0.7 GB | 12.0 s / 1.0 GB | 8.4 s / 4.9 GB |
+
+A sort is split into runs only when its keys are row-wise and no key is a
+categorical (`pipeline._sorts_in_runs`). Before, each run had running sums and
+shifts of its own, and a sort by one gave a wrong order.
 
 ### What still takes more than its budget
 
@@ -728,10 +753,11 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | inner join with `orders`, to a file | 10.8 s / 1.2 GB | 7.5 s / 1.9 GB |
 | left join with `orders`, to a file | 10.0 s / 1.2 GB | 9.0 s / 1.9 GB |
 | join with a group-by of the same table | 5.8 s / 0.8 GB | 3.3 s / 1.5 GB |
-| sort, to a file | 13.2 s / 0.7 GB | 8.4 s / 4.9 GB |
+| sort, to a file | 12.0 s / 1.0 GB | 8.4 s / 4.9 GB |
 | median, or distinct count, by group | 2.9 s / 0.7 GB | 3.8 s / 2.3 GB |
 
-Read whole: the input of a `concat`, both tables of an outer join whose row
+Read whole: the input of a sort by a categorical or by a key that is not
+row-wise, the input of a `concat`, both tables of an outer join whose row
 order is seen (a file shows it), and windows that need the whole column or the
 rows after it: `x - x.mean()`, `.over()` without partition columns, negative
 shifts, `bfill` and `cum_mean`. So are windows over computed partition keys and
@@ -785,4 +811,7 @@ descending, NaN, computed keys, rows after the sort), group-bys and empty
 results at budgets of 256 KB to 1 GB and reads them back against
 `collect()`; checks run files are removed, row group sizes, in-memory
 frames, write errors; and merges runs of 7-row blocks against a stable
-argsort.
+argsort, counting the rows the merge sorts when the input is in order.
+
+`pandas/tests/lazy/test_sorted_files.py` sorts files into a file with text and
+categorical columns carried as codes, and checks which sorts are not split.

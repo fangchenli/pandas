@@ -91,6 +91,7 @@ from pandas.lazy.physical.sort_limit import (
     PhysicalSort,
     PhysicalTopK,
 )
+from pandas.lazy.physical.text_codes import as_text
 from pandas.lazy.plan import (
     Aggregate,
     AsofJoin,
@@ -1048,15 +1049,26 @@ def execute_physical_plan(
             budget.close()
 
 
+def _is_text(schema: Schema, name: str) -> bool:
+    """Whether an Arrow dictionary in column ``name`` stands for text, not
+    for a categorical."""
+    dtype = schema[name].arrow_type if name in schema else None
+    return dtype is None or not pa.types.is_dictionary(dtype)
+
+
 def write_physical_plan(
     plan: PhysicalPlan,
-    write: Callable[[DataFrame], None],
+    write: Callable[[DataFrame, ArrayDict, DataFrame | None], None],
     *,
     strict: bool = False,
     memory_budget: int | str | MemoryBudget | None = None,
 ) -> None:
     """Run a physical plan and hand its result to ``write`` as frames, a
-    batch at a time, without the row index (``LazyFrame.sink_parquet``)."""
+    batch at a time, without the row index (``LazyFrame.sink_parquet``).
+
+    Text columns that a sort carried as codes (physical/text_codes.py) are
+    left out of the frame and handed over beside it, as Arrow dictionaries,
+    with a frame of no rows that has all columns in their order and types."""
     budget = MemoryBudget.from_setting(memory_budget)
     context = ExecutionContext(
         strict=strict,
@@ -1065,15 +1077,31 @@ def write_physical_plan(
     )
     schema = plan.output_schema
 
-    def frame(arrays: ArrayDict) -> None:
-        write(
-            arrays_to_dataframe(
-                arrays,
-                index_names=context.index_names,
-                index_is_multi=context.index_is_multi,
-                schema=schema,
-            )
+    def as_frame(arrays: ArrayDict) -> DataFrame:
+        return arrays_to_dataframe(
+            arrays,
+            index_names=context.index_names,
+            index_is_multi=context.index_is_multi,
+            schema=schema,
+            # (only read, to be written: no copies)
+            materialized_output=True,
         )
+
+    def frame(arrays: ArrayDict) -> None:
+        coded = {
+            name: arr
+            for name, arr in arrays.items()
+            if isinstance(arr, pa.DictionaryArray) and _is_text(schema, name)
+        }
+        if not coded:
+            write(as_frame(arrays), {}, None)
+            return
+        none = {
+            name: as_text(coded[name][:0]) if name in coded else arr[:0]
+            for name, arr in arrays.items()
+        }
+        rest = {name: arr for name, arr in arrays.items() if name not in coded}
+        write(as_frame(rest), coded, as_frame(none))
 
     written = []
 

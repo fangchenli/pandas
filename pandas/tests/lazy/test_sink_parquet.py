@@ -14,6 +14,7 @@ from pandas.lazy.backends.budget import (
     MemoryBudget,
     parse_size,
 )
+from pandas.lazy.backends.spill import _spill_table
 from pandas.lazy.physical import sort_stream
 
 pa = pytest.importorskip("pyarrow")
@@ -109,7 +110,7 @@ class TestMerge:
 
     @pytest.mark.parametrize("seed", range(6))
     def test_merge_is_a_stable_sort(self, seed, tmp_path, monkeypatch):
-        monkeypatch.setattr(sort_stream, "_RUN_BLOCK_ROWS", 7)
+        monkeypatch.setattr(sort_stream, "_MAX_BLOCK_ROWS", 7)
         monkeypatch.setattr(sort_stream, "_MIN_BLOCK_ROWS", 5)
         rng = np.random.default_rng(seed)
         n = 3_000
@@ -124,11 +125,58 @@ class TestMerge:
         def order(arrays):
             return np.argsort(np.asarray(arrays["k"]), kind="stable")
 
-        out = list(sort_stream.sorted_stream(iter(batches), order, memory, None))
+        out = list(sort_stream.sorted_stream(iter(batches), order, memory, None, ["k"]))
         assert len(out) > 1
         got = np.concatenate([o["row"] for o in out])
         tm.assert_numpy_array_equal(got, np.argsort(keys, kind="stable"))
         memory.close()
+
+    @pytest.mark.parametrize("kind", ["sorted", "nearly sorted", "reversed", "one key"])
+    def test_steps_of_ordered_input(self, kind, tmp_path, monkeypatch):
+        """What each step sorts: input in order is read through once, not a
+        block of every run for each step."""
+        monkeypatch.setattr(sort_stream, "_MAX_BLOCK_ROWS", 50)
+        monkeypatch.setattr(sort_stream, "_MIN_BLOCK_ROWS", 50)
+        n = 20_000
+        rows = np.arange(n)
+        keys = {
+            "sorted": rows,
+            "nearly sorted": rows + np.random.default_rng(0).integers(0, 60, n),
+            "reversed": rows[::-1].copy(),
+            "one key": np.zeros(n, dtype=np.int64),
+        }[kind]
+        batches = [
+            {"k": keys[i : i + 250], "row": rows[i : i + 250]} for i in range(0, n, 250)
+        ]
+        memory = MemoryBudget(parse_size("64KB"))
+        memory.use_spill_root(tmp_path)
+        sorted_rows = []
+
+        def order(arrays):
+            sorted_rows.append(len(arrays["k"]))
+            return np.argsort(np.asarray(arrays["k"]), kind="stable")
+
+        out = list(sort_stream.sorted_stream(iter(batches), order, memory, None, ["k"]))
+        assert len(out) > 10
+        got = np.concatenate([o["row"] for o in out])
+        tm.assert_numpy_array_equal(got, np.argsort(keys, kind="stable"))
+        # once for the runs, once for the merge, the first and last rows of
+        # the blocks, and what overlaps
+        assert sum(sorted_rows) < 3 * n
+        memory.close()
+
+    def test_runs_of_different_types(self):
+        """A column that some runs have as integers, some as floats, and codes
+        of different widths."""
+        schemas = [
+            _spill_table({"a": a, "c": c, "t": pa.array(["x"])}).schema
+            for a, c in [
+                (np.zeros(1, "i8"), np.zeros(1, "i1")),
+                (np.zeros(1, "f8"), np.zeros(1, "i2")),
+            ]
+        ]
+        common = sort_stream._common_schema(schemas)
+        assert common.types == [pa.float64(), pa.int16(), pa.string()]
 
 
 def test_write_error_is_raised(tmp_path):

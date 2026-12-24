@@ -157,7 +157,7 @@ def test_other_columns_not_read_where_nothing_is_kept(path, monkeypatch):
 def test_coded_columns(path):
     file = pq.ParquetFile(path)
     names = file.schema_arrow.names
-    got = parquet_filter.coded_columns(file.metadata, file.schema_arrow, names)
+    got = list(parquet_filter.coded_columns(file.metadata, file.schema_arrow, names))
     # not the wide text, nor the categorical, which is read as it is
     assert set(got) == {"mode", "part", "none"}
 

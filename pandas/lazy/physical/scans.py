@@ -80,6 +80,7 @@ from pandas.lazy.physical.base import (
 from pandas.lazy.physical.late import with_late
 from pandas.lazy.physical.parquet_filter import (
     FilterFirst,
+    coded_columns,
     joined,
 )
 from pandas.lazy.threads import (
@@ -563,6 +564,12 @@ class PhysicalParquetScan(PhysicalPlan):
     # Row-wise operators run on each batch on the thread that read it, for
     # a scan whose batches a group-by takes (set by the pipeline engine)
     batch_ops: tuple[PhysicalPlan, ...] = field(default=(), compare=False, repr=False)
+    # Text columns that ``stream_rows`` batches hold as Arrow dictionaries,
+    # with the type of their values (set by the pipeline engine for a sort
+    # that carries them, physical/text_codes.py)
+    coded: dict[str, pa.DataType] = field(
+        default_factory=dict, compare=False, repr=False
+    )
 
     @property
     def supports_streaming(self) -> bool:
@@ -589,6 +596,39 @@ class PhysicalParquetScan(PhysicalPlan):
                 schema=without_view_types(dataset.schema),
             )
         return dataset
+
+    def codable(self, names: set[str], limit: int) -> dict[str, pa.DataType]:
+        """The text columns of ``names`` to read as codes, by their type in
+        the engine: every file stores them as dictionaries, and those, of all
+        row groups together, take about ``limit`` bytes at most."""
+        dataset = self.dataset()
+        if (
+            not names
+            or self.pieces is not None
+            or not isinstance(dataset, ds.FileSystemDataset)
+        ):
+            return {}
+        sizes = dict.fromkeys(sorted(names), 0)
+        for fragment in dataset.get_fragments():
+            sizes = {
+                name: sizes[name] + size
+                for name, size in coded_columns(
+                    fragment.metadata, fragment.physical_schema, list(sizes)
+                ).items()
+            }
+        few = [name for name, size in sizes.items() if size <= limit]
+        if not few:
+            return {}
+        empty = dataset.schema.empty_table().select(few)
+        arrays = _scanned_arrays(
+            empty, self.dtype_backend, 0, schema=self.schema, index=False
+        )
+        return {
+            name: arr.type
+            for name, arr in arrays.items()
+            if isinstance(arr, (pa.Array, pa.ChunkedArray))
+            and (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type))
+        }
 
     def group_share(self, keys: list[str], rows: int) -> float | None:
         """Groups of ``keys`` per row among the first ``rows`` rows of the
@@ -951,10 +991,16 @@ class PhysicalParquetScan(PhysicalPlan):
     def _engine_arrays(self, table: pa.Table, numbers: np.ndarray | None) -> ArrayDict:
         """A row-group batch as engine arrays, with ``numbers`` as the row
         index if given, else none."""
+        names = table.column_names
+        codes = {name: table.column(name) for name in self.coded if name in names}
+        if codes:
+            table = table.drop_columns(list(codes))
         arrays = _scanned_arrays(
             table, self.dtype_backend, 0, schema=self.schema, index=False
         )
         arrays.pop(INDEX_COL_NAME, None)
+        if codes:
+            arrays = {n: codes[n] if n in codes else arrays[n] for n in names}
         if numbers is not None:
             # each row numbered by its place in the file
             arrays[INDEX_COL_NAME] = numbers
@@ -1181,6 +1227,7 @@ class PhysicalParquetScan(PhysicalPlan):
                     fragment.physical_schema,
                     columns,
                     self.predicate,
+                    frozenset(self.coded),
                 )
 
         def read(
@@ -1198,7 +1245,10 @@ class PhysicalParquetScan(PhysicalPlan):
         return _read_in_order(
             tasks,
             read,
-            lambda task: filters[task[0].path].coded if filters else None,
+            lambda task: [
+                *(filters[task[0].path].coded if filters else ()),
+                *self.coded,
+            ],
         )
 
     def _keep_matching(self, rows: _Rows, predicate: IRNode) -> _Rows:

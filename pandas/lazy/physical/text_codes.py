@@ -1,0 +1,143 @@
+"""
+Text columns that an operator only carries along, held as small integers.
+
+A sort that spills writes every column to disk and reads it back, and gathers
+it twice. A text column with few values, which its Parquet file stores as a
+dictionary, is read as codes into that (``PhysicalParquetScan.coded``), and the
+sort carries those: a byte or two a row in place of the text and its offset.
+The rows it gives have the text again, or, for a Parquet file written from
+them, Arrow dictionaries, which the writer need not make (``parquet_sink.py``).
+
+A categorical is carried so as well. Its batches may each have categories of
+their own; the result has those of all batches, in the order they were read, as
+when the file is read whole.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from pandas.lazy.ir import (
+    Alias,
+    FieldRef,
+)
+from pandas.lazy.naming import extract_output_name
+from pandas.lazy.optimize.utils import get_referenced_columns
+from pandas.lazy.physical.base import PhysicalMaterialize
+from pandas.lazy.physical.project_filter import (
+    PhysicalFilter,
+    PhysicalProject,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+        Mapping,
+    )
+
+    from pandas.lazy.backends.types import ArrayDict
+    from pandas.lazy.expr import Expr
+    from pandas.lazy.physical.base import PhysicalPlan
+
+
+def carried_columns(
+    names: Iterable[str], operators: Iterable[PhysicalPlan], keys: Iterable[Expr]
+) -> set[str]:
+    """Those of ``names`` that ``operators`` pass on under their name and
+    that neither they nor ``keys`` read."""
+    carried = set(names)
+    for op in operators:
+        if isinstance(op, PhysicalMaterialize):
+            continue
+        if isinstance(op, PhysicalFilter):
+            carried -= get_referenced_columns(op.predicate)
+        elif isinstance(op, PhysicalProject):
+            passed = set()
+            for expr in op.exprs:
+                ir = expr._ir
+                while isinstance(ir, Alias):
+                    ir = ir.arg
+                if isinstance(ir, FieldRef) and ir.name == extract_output_name(expr):
+                    passed.add(ir.name)
+                else:
+                    carried -= get_referenced_columns(expr)
+            carried &= passed
+        else:
+            return set()
+    for expr in keys:
+        carried -= get_referenced_columns(expr)
+    return carried
+
+
+class TextCodes:
+    """The values of coded columns, in the order they first came. ``types``
+    has the type of each: text, or a dictionary for a categorical."""
+
+    def __init__(self, types: Mapping[str, pa.DataType]) -> None:
+        self.categoricals = {
+            name: kind for name, kind in types.items() if pa.types.is_dictionary(kind)
+        }
+        self.values = {
+            name: pa.array([], kind.value_type if name in self.categoricals else kind)
+            for name, kind in types.items()
+        }
+
+    def encode(self, arrays: ArrayDict) -> ArrayDict:
+        """``arrays`` with the coded columns as NumPy integers, -1 for a
+        missing value, as narrow as the values seen so far allow."""
+        out = dict(arrays)
+        for name in list(self.values):
+            column = arrays[name]
+            assert not isinstance(column, np.ndarray)
+            if not pa.types.is_dictionary(column.type):
+                column = pc.dictionary_encode(column)
+            chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
+            codes = [self._codes(name, chunk) for chunk in chunks if len(chunk)]
+            n = len(self.values[name])
+            width = np.int8 if n < 1 << 7 else np.int16 if n < 1 << 15 else np.int32
+            out[name] = (
+                np.concatenate(codes).astype(width) if codes else np.empty(0, width)
+            )
+        return out
+
+    def _codes(self, name: str, chunk: pa.DictionaryArray) -> np.ndarray:
+        known = self.values[name]
+        values = chunk.dictionary.cast(known.type)
+        found = pc.index_in(values, value_set=known)
+        if found.null_count:
+            fresh = pc.drop_null(pc.unique(values.filter(found.is_null())))
+            known = self.values[name] = pa.concat_arrays([known, fresh])
+            found = pc.index_in(values, value_set=known)
+        # (a missing value of the dictionary itself stays missing)
+        place = np.append(found.fill_null(-1).to_numpy(zero_copy_only=False), -1)
+        indices = chunk.indices
+        if indices.null_count:
+            indices = indices.cast(pa.int64()).fill_null(-1)
+        return place.astype(np.int32)[indices.to_numpy(zero_copy_only=False)]
+
+    def decode(self, arrays: ArrayDict, dictionaries: bool = False) -> ArrayDict:
+        """``arrays`` with the values of the coded columns: a categorical as
+        an Arrow dictionary, and text as one when ``dictionaries``."""
+        out = dict(arrays)
+        for name, values in self.values.items():
+            codes = arrays[name]
+            missing = codes < 0
+            indices = pa.array(codes, mask=missing if missing.any() else None)
+            if name in self.categoricals:
+                out[name] = pa.DictionaryArray.from_arrays(
+                    indices, values, ordered=self.categoricals[name].ordered
+                )
+            elif dictionaries:
+                out[name] = pa.DictionaryArray.from_arrays(indices, values)
+            else:
+                out[name] = pc.take(values, indices)
+        return out
+
+
+def as_text(arr: pa.DictionaryArray) -> pa.Array:
+    """The values that a dictionary made by ``TextCodes.decode`` stands for."""
+    return pc.take(arr.dictionary, arr.indices)

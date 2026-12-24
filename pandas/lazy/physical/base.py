@@ -603,6 +603,8 @@ class StreamedBatches(PhysicalPlan):
     # the range of its key when a semi or anti join only marks the keys of
     # this table (physical/join_side.py)
     key_range: tuple[int, int] | None = None
+    # its text columns that come as codes, for a sort (physical/text_codes.py)
+    coded: dict[str, pa.DataType] | None = None
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         return concat_batches(list(self.batches), self.schema)

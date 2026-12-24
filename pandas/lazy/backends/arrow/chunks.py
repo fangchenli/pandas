@@ -23,12 +23,33 @@ from pandas.lazy.threads import (
 _PARALLEL_MIN_BYTES = 64 << 20
 
 
+def _one_dictionary(arr: pa.ChunkedArray) -> pa.Array:
+    """``arr`` with one dictionary, under wider codes where its type has too
+    few: files of a categorical may each have values that fit into 8 bits and
+    have more than that together."""
+    try:
+        return arr.combine_chunks()
+    except pa.ArrowInvalid:
+        wide = pa.dictionary(pa.int32(), arr.type.value_type, arr.type.ordered)
+        chunks = [
+            pa.DictionaryArray.from_arrays(
+                chunk.indices.cast(pa.int32()),
+                chunk.dictionary,
+                ordered=arr.type.ordered,
+            )
+            for chunk in arr.chunks
+        ]
+        return pa.chunked_array(chunks, type=wide).combine_chunks()
+
+
 def one_chunk(arr: pa.ChunkedArray | pa.Array) -> pa.Array:
     """``arr`` as one array (the chunk itself when there is only one)."""
     if isinstance(arr, pa.Array):
         return arr
     if arr.num_chunks == 1:
         return arr.chunk(0)
+    if pa.types.is_dictionary(arr.type):
+        return _one_dictionary(arr)
     if arr.num_chunks == 0 or thread_count() <= 1 or arr.nbytes < _PARALLEL_MIN_BYTES:
         return arr.combine_chunks()
     typ = arr.type
