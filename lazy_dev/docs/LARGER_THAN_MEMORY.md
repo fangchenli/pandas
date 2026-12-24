@@ -614,6 +614,32 @@ Three failures older than this were found on the way: a semi or anti join of
 when a value of one did not fit the other's type, and an outer join's empty
 side had its nullable columns in the wrong storage.
 
+### What still takes more than its budget
+
+Time and peak of single operations on SF-10 `lineitem` (60M rows) at a 500 MB
+budget (December 24, 2026; Polars 2.2 with the same budget):
+
+| | lazy pandas | Polars |
+| --- | --- | --- |
+| rank over partitions, then a filter | 25 s / 11.0 GB | 4.7 s / 3.1 GB |
+| distinct rows of three columns, to a file | 58 s / 8.5 GB | 4.7 s / 3.6 GB |
+| outer join, to a file | 13 s / 5.4 GB | 4.4 s / 1.5 GB |
+| group-by over two scans put together (`concat`) | 3.3 s / 4.9 GB | 2.5 s / 1.8 GB |
+| sort, then the first of each group | 8.0 s / 4.9 GB | 10.3 s / 4.6 GB |
+| sum over partitions, then a filter | 3.7 s / 4.8 GB | 2.6 s / 2.3 GB |
+| running sum, to a file | 8.4 s / 4.3 GB | 2.0 s / 0.6 GB |
+| join, then a sum over partitions | 7.1 s / 2.7 GB | 3.1 s / 2.3 GB |
+| group-by with 15M groups, to a file | 4.0 s / 1.7 GB | 1.2 s / 1.2 GB |
+| inner join with `orders`, to a file | 30 s / 1.2 GB | 7.6 s / 1.9 GB |
+| left join with `orders`, to a file | 27 s / 1.2 GB | 8.7 s / 1.9 GB |
+| join with a group-by of the same table | 5.8 s / 0.8 GB | 3.3 s / 1.5 GB |
+| sort, to a file | 17 s / 0.8 GB | 7.4 s / 5.0 GB |
+| median, or distinct count, by group | 2.9 s / 0.7 GB | 3.8 s / 2.3 GB |
+
+Windows and rankings read their input whole, and so does a distinct with many
+distinct rows, the input of a `concat`, and both tables of an outer join whose
+row order is seen (a file shows it).
+
 ### A warning when a join will not fit
 
 `join_memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the
