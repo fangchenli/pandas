@@ -6,7 +6,8 @@ prefix, followed by the rest, give the same rows in the same order. So the
 batches are held until they pass a share of the budget, then made distinct
 and kept as one. When most of the rows stay, that does not help: they are
 split by a hash of the columns compared (physical/by_parts.py), and each
-part is made distinct alone.
+part is made distinct alone. Where rows repeat, those whose key was seen are
+left out before that, by a table of the keys (physical/seen_keys.py).
 
 A distinct right above a sort of a large table keeps the first row by the
 sort's keys, which come as columns (``over_sorts`` in groupby_over_sort.py),
@@ -58,6 +59,10 @@ _HELD_SHARE = 0.15
 _SAMPLE_ROWS = 1 << 21
 # They are split by key when more than this share of them stays
 _MANY = 0.5
+# Batches are looked up in a table of the keys seen when more than this share
+# of the rows so far were repeats of others, and more than so many were not
+_REPEATS = 0.03
+_FEW = 1 << 16
 # Making a part distinct takes about this many times its size
 _WORK_FACTOR = 3
 
@@ -93,14 +98,25 @@ def distinct_batches(
             continue
         kept = distinct(concat_batches(held, None))
         held = [kept]
+        repeats = 1 - n_rows(kept) / rows
         before, size = size, arrays_nbytes(kept)
         keys = _keys(kept, subset)
-        if size > before * _MANY and all(
+        # (rows after a sort may come before those seen)
+        seen = not sorted_by and n_rows(kept) > _FEW and repeats > _REPEATS
+        if (size > before * _MANY or seen) and all(
             _storable(arr, name in keys) for name, arr in kept.items()
         ):
             return (
                 _by_parts(
-                    kept, batches, total, distinct, keys, budget, ordered, sorted_by
+                    kept,
+                    batches,
+                    total,
+                    distinct,
+                    keys,
+                    budget,
+                    ordered,
+                    sorted_by,
+                    seen,
                 ),
                 not ordered,
             )
@@ -157,15 +173,19 @@ def _by_parts(
     budget: MemoryBudget | None,
     ordered: bool,
     sorted_by: tuple[tuple[str, bool], ...],
+    drop_seen: bool,
 ) -> Iterator[ArrayDict]:
     """The distinct rows of ``kept`` (of the first ``total`` input rows) and
     the ``batches`` after them, part by part."""
     hashes = functools.partial(key_hashes, keys=keys)
     with KeyParts(hashes, budget, reduce=distinct) as split:
         split.add(kept)
+        if drop_seen:
+            split.drop_seen(kept, keys)
         del kept
         for batch in batches:
-            split.add(with_input_rows(batch, total) if ordered else dict(batch.items()))
+            rows_of = functools.partial(with_input_rows, start=total)
+            split.add(batch, rows_of if ordered else None)
             total += n_rows(batch)
         results = split.results(distinct, _WORK_FACTOR)
         if ordered and sorted_by and budget is not None:

@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 from typing import (
     TYPE_CHECKING,
+    NamedTuple,
     Self,
 )
 
@@ -38,6 +39,7 @@ from pandas.lazy.physical.partitions import (
     bounded_map,
     in_one_piece,
 )
+from pandas.lazy.physical.seen_keys import SeenKeys
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
@@ -69,6 +71,15 @@ _MAX_RANGES = 256
 _WIDEST = 4
 
 
+class _Taken(NamedTuple):
+    """A batch in the order of its parts, the rows it had before those seen
+    were left out, and the keys of the rest (None: all are there)."""
+
+    placed: Placed
+    n_before: int
+    keys: np.ndarray | None
+
+
 class KeyParts:
     """The rows of a stream, in parts by ``hashes`` of their keys.
 
@@ -93,6 +104,7 @@ class KeyParts:
         self.held = 0
         # the share of the rows whose results were handed out
         self.done = 0.0
+        self.seen: SeenKeys | None = None
         limit = None if budget is None else budget.share(_PLACING_SHARE)
         self._placing = InTurn(self._take, limit)
 
@@ -113,19 +125,44 @@ class KeyParts:
             return
         size = arrays_nbytes(arrays)
         # (its rows once more, in their new order)
-        self._placing.submit(2 * size, functools.partial(self._placed, arrays, rows_of))
+        task = functools.partial(self._placed, arrays, rows_of, self.seen)
+        self._placing.submit(2 * size, task)
+
+    def drop_seen(self, arrays: ArrayDict, keys: list[str]) -> None:
+        """From now on leave out rows whose ``keys`` came before, where that can
+        be told as a batch is read. ``arrays`` are the rows added so far."""
+        self.seen = SeenKeys.of(
+            arrays, keys, self._reserve, self._release, self._make_room
+        )
+
+    def _make_room(self) -> bool:
+        """Put the parts on disk, for a table that leaves out most of the rows
+        to come; False when that frees nothing."""
+        if self.budget is None or not self.held:
+            return False
+        self._to_disk()
+        return True
 
     def _placed(
         self,
         arrays: ArrayDict,
         rows_of: Callable[[ArrayDict], ArrayDict] | None,
-    ) -> Placed:
+        seen: SeenKeys | None,
+    ) -> _Taken:
         arrays = in_one_piece(arrays)
         if rows_of is not None:
             arrays = in_one_piece(rows_of(arrays))
-        return self.parts.placed(arrays, self.hashes(arrays))
+        n, keys = n_rows(arrays), None
+        if seen is not None:
+            arrays, keys = seen.unseen(arrays)
+        return _Taken(self.parts.placed(arrays, self.hashes(arrays)), n, keys)
 
-    def _take(self, placed: Placed) -> None:
+    def _take(self, taken: _Taken) -> None:
+        placed = taken.placed
+        # (the rows before them are in the table, not those after them)
+        if taken.keys is not None and self.seen is not None:
+            if not self.seen.add(taken.keys, taken.n_before):
+                self.seen = None
         size = placed.stored
         if self.parts.in_memory and not self._fits(size):
             if not (self._reduced() and self._fits(size)):
@@ -136,18 +173,23 @@ class KeyParts:
             self.budget.spilled_bytes += written
 
     def _fits(self, size: int) -> bool:
-        if self.budget is None:
-            return True
-        if self.budget.used + size > self.budget.share(
-            STATE_SHARE
-        ) or not self.budget.reserve(size):
+        if not self._reserve(size):
             return False
         self.held += size
         return True
 
-    def _free(self) -> None:
+    def _reserve(self, size: int) -> bool:
+        budget = self.budget
+        return budget is None or (
+            budget.used + size <= budget.share(STATE_SHARE) and budget.reserve(size)
+        )
+
+    def _release(self, size: int) -> None:
         if self.budget is not None:
-            self.budget.release(self.held)
+            self.budget.release(size)
+
+    def _free(self) -> None:
+        self._release(self.held)
         self.held = 0
 
     def _reduced(self) -> bool:
@@ -179,6 +221,7 @@ class KeyParts:
         takes ``factor`` times its size meanwhile. The parts are used up."""
         limit = None if self.budget is None else self.budget.share(_WORK_SHARE)
         self._placing.finish()
+        self._forget_seen()
         whole = max(sum(self.parts.sizes), 1)
 
         def task(parts: Partitions, i: int, size: int) -> tuple[int, ArrayDict]:
@@ -222,8 +265,14 @@ class KeyParts:
             parts.remove(i)
             yield from self._cut(sub, factor, limit)
 
+    def _forget_seen(self) -> None:
+        if self.seen is not None:
+            self.seen.close()
+            self.seen = None
+
     def close(self) -> None:
         self._free()
+        self._forget_seen()
         for i in range(PARTS):
             self.parts.remove(i)
 

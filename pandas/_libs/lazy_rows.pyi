@@ -47,3 +47,17 @@ def add_at_keys(
     selection: np.ndarray | None,
     steps: list[tuple[int, np.ndarray, np.ndarray | None]],
 ) -> None: ...
+def pack_column(
+    values: np.ndarray,
+    missing: np.ndarray | None,
+    nan_is_missing: bool,
+    scale: int,
+    low: int,
+    width: int,
+    step: int,
+    keys: np.ndarray,
+) -> None: ...
+def unseen_rows(keys: np.ndarray, slots: np.ndarray, out: np.ndarray) -> int: ...
+def enter_keys(
+    keys: np.ndarray, slots: np.ndarray, counts: np.ndarray, lo: int, hi: int
+) -> bool: ...

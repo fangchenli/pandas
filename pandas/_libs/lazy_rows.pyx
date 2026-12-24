@@ -2,6 +2,9 @@
 Rows compared to other rows of a table: which are the first of their values
 (a distinct), and how each ranks within its group.
 
+(And a table of the keys seen so far, for the rows of the batches to come:
+``enter_keys``, ``unseen_rows``.)
+
 Both take 64-bit integers that stand for the values: ``lazy/backends/
 numpy/distinct.py`` and ``grouped_rank.py`` make them of any column, equal
 where the values are and, for a ranking, in the same order.
@@ -42,8 +45,13 @@ cdef extern from *:
     """
     #if defined(_MSC_VER) && !defined(__clang__)
     #define lazy_rows_fetch(p) ((void)0)
+    #define lazy_rows_load(p) (*(const volatile uint64_t *)(p))
+    #define lazy_rows_store(p, v) (*(volatile uint64_t *)(p) = (v))
     #else
     #define lazy_rows_fetch(p) __builtin_prefetch(p)
+    /* (a slot of a table that another thread adds to) */
+    #define lazy_rows_load(p) __atomic_load_n((p), __ATOMIC_RELAXED)
+    #define lazy_rows_store(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
     #endif
     #if defined(__linux__)
     #include <stdlib.h>
@@ -82,6 +90,8 @@ cdef extern from *:
     """
     int64_t lazy_rows_pread(int fd, void* out, int64_t size, int64_t at) noexcept nogil
     void lazy_rows_fetch(const void* p) noexcept nogil
+    uint64_t lazy_rows_load(const uint64_t* p) noexcept nogil
+    void lazy_rows_store(uint64_t* p, uint64_t value) noexcept nogil
     void* lazy_rows_memory(size_t size) noexcept nogil
 
 # Rows whose slots are asked of memory together
@@ -955,3 +965,195 @@ def add_at_keys(
                     _add_block(&todo[j], rows, at, m)
     finally:
         free(todo)
+
+
+# --------------------------------------------------------------------------
+# A table of the keys seen
+
+cdef enum:
+    # the table is cut into regions by the upper bits of a hash
+    REGIONS = 64
+
+# A free slot, and the key of a row that cannot be one
+cdef uint64_t NO_KEY = 0
+cdef uint64_t NOT_SEEN = 0xFFFFFFFFFFFFFFFFULL
+
+ctypedef fused packed_t:
+    int32_t
+    int64_t
+    uint64_t
+    float
+    double
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def pack_column(
+    const packed_t[::1] values,
+    const uint8_t[::1] missing,
+    bint nan_is_missing,
+    int64_t scale,
+    int64_t low,
+    uint64_t width,
+    uint64_t step,
+    uint64_t[::1] keys,
+):
+    """Add ``step`` times a code of each of ``values`` to its row of ``keys``
+    (1 for the first column): 0 for a missing value, else ``1 + value * scale -
+    low``. Where that is not a whole number below ``width``, the row's key is
+    the largest of all, which no table holds."""
+    cdef:
+        Py_ssize_t i, n = values.shape[0]
+        packed_t value
+        int64_t whole = 0
+        uint64_t code
+        double real
+        # whole numbers below this times ``scale`` are floats one by one
+        int64_t limit = (<int64_t>1 << 53) // scale if scale > 0 else 0
+        bint ok
+        const uint8_t* absent = NULL
+    if keys.shape[0] != n or (missing is not None and missing.shape[0] != n):
+        raise ValueError("values, missing and keys do not have as many rows")
+    if scale < 1:
+        raise ValueError("scale is not positive")
+    if missing is not None and n:
+        absent = &missing[0]
+    with nogil:
+        for i in range(n):
+            if absent != NULL and absent[i]:
+                continue
+            value = values[i]
+            if packed_t is float or packed_t is double:
+                if value != value:
+                    if not nan_is_missing:
+                        keys[i] = NOT_SEEN
+                    continue
+                real = <double>value * <double>scale
+                # (beyond these, floats are not whole numbers one by one)
+                ok = -9007199254740992.0 < real < 9007199254740992.0
+                if ok:
+                    whole = <int64_t>(real + (0.5 if real >= 0 else -0.5))
+                    ok = <double>whole / <double>scale == <double>value
+            else:
+                ok = True
+                if packed_t is uint64_t:
+                    ok = value <= 9223372036854775807ULL
+                whole = <int64_t>value
+                if scale != 1:
+                    ok = ok and -limit < whole < limit
+                    if ok:
+                        whole *= scale
+            code = <uint64_t>whole - <uint64_t>low
+            if ok and whole >= low and code < width and keys[i] != NOT_SEEN:
+                keys[i] += (code + 1) * step
+            else:
+                keys[i] = NOT_SEEN
+
+
+cdef inline uint64_t _slot_of(uint64_t h, uint64_t size) noexcept nogil:
+    """The slot in its region of a key with hash ``h``."""
+    return ((h & LOW32) * size) >> 32
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def unseen_rows(
+    const uint64_t[::1] keys, const uint64_t[::1] slots, int64_t[::1] out
+):
+    """Put the rows of ``keys`` that ``slots`` does not hold in ``out``,
+    ascending; how many there are. Another thread may add keys meanwhile."""
+    cdef:
+        Py_ssize_t n = keys.shape[0], i = 0, j, m, found = 0
+        uint64_t size = slots.shape[0] // REGIONS
+        uint64_t h, key, at, held
+        const uint64_t* region[BLOCK]
+        uint64_t places[BLOCK]
+    if out.shape[0] < n or size < 1:
+        raise ValueError("out or slots do not fit")
+    with nogil:
+        while i < n:
+            m = min(<Py_ssize_t>BLOCK, n - i)
+            for j in range(m):
+                h = _mix(keys[i + j])
+                region[j] = &slots[0] + (h >> 58) * size
+                places[j] = _slot_of(h, size)
+                lazy_rows_fetch(region[j] + places[j])
+            for j in range(m):
+                key = keys[i + j]
+                at = places[j]
+                # (a region always has a free slot)
+                while True:
+                    held = lazy_rows_load(region[j] + at)
+                    if held == key or held == NO_KEY:
+                        break
+                    at += 1
+                    if at == size:
+                        at = 0
+                # (branch-free: the keys found follow no pattern)
+                out[found] = i + j
+                found += held != key
+            i += m
+    return found
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def enter_keys(
+    const uint64_t[::1] keys,
+    uint64_t[::1] slots,
+    int64_t[::1] counts,
+    int lo,
+    int hi,
+):
+    """Add the ``keys`` that belong to the regions ``lo:hi`` of ``slots`` where
+    it does not hold them; ``counts`` has the keys of each region. False when a
+    region is too full, and some keys were left out. One thread at a time may
+    add to a region."""
+    cdef:
+        Py_ssize_t n = keys.shape[0], i = 0, j, m
+        uint64_t size = slots.shape[0] // REGIONS
+        int64_t most = size - size // 4 - 1
+        uint64_t h, key, at
+        uint64_t* region
+        uint64_t hashes[BLOCK]
+        uint64_t todo[BLOCK]
+        int part
+        bint full = False
+    if counts.shape[0] != REGIONS or not 0 <= lo <= hi <= REGIONS or most < 1:
+        raise ValueError("counts, slots or regions do not fit")
+    with nogil:
+        while i < n:
+            m = 0
+            while i < n and m < BLOCK:
+                key = keys[i]
+                h = _mix(key)
+                part = <int>(h >> 58)
+                if (
+                    lo <= part
+                    and part < hi
+                    and key != NO_KEY
+                    and key != NOT_SEEN
+                ):
+                    lazy_rows_fetch(&slots[0] + part * size + _slot_of(h, size))
+                    hashes[m] = h
+                    todo[m] = key
+                    m += 1
+                i += 1
+            for j in range(m):
+                h = hashes[j]
+                key = todo[j]
+                part = <int>(h >> 58)
+                region = &slots[0] + part * size
+                at = _slot_of(h, size)
+                while region[at] != NO_KEY and region[at] != key:
+                    at += 1
+                    if at == size:
+                        at = 0
+                if region[at] == key:
+                    continue
+                if counts[part] >= most:
+                    full = True
+                    continue
+                lazy_rows_store(region + at, key)
+                counts[part] += 1
+    return not full

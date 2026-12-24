@@ -949,6 +949,45 @@ SF-10 `lineitem`, 500 MB, sorted by two keys:
 Possible speedup: with one numeric key and only firsts or only lasts, the row of
 the smallest key in each group can be found without ranking the part.
 
+### Distinct rows that repeat
+
+A distinct split by key put every row in its part, and compared the rows held
+once more each time the parts outgrew their share: nine times for two scans of
+60M rows with 8M distinct pairs. Now a table of the keys seen
+(`physical/seen_keys.py`) leaves out the rows that repeat as a batch is read,
+before they are put anywhere (December 24, 2026).
+
+- **One number per key.** The key columns of a row are packed into 64 bits, each
+  value less the least one seen, with room on both sides for values to come.
+  Floats are packed where they are whole numbers or amounts in cents, text while
+  a column has at most 4,096 values. The table holds these numbers alone and
+  tells keys apart exactly. A row that has no such number (out of the range, a new
+  text) stays and is compared in its part, as before.
+- **Looked up on all threads, added in turn.** Keys are added when their batch
+  is taken, in the order of the batches, so the table never holds the key of a
+  later row, and the first row of each key is the one kept.
+- **When it is used.** After the first 2M rows, if more than 3% of them were
+  repeats and over 65,536 were not. It goes when under 10% of 4M rows were in
+  it. The table is part of the state's share of the budget: the rows held go to
+  disk before it stops growing.
+- Not above a sort (`sorted_by`), where a later row may come first.
+
+SF-10 `lineitem`, 500 MB, to a file:
+
+| | before | now | Polars |
+| --- | --- | --- | --- |
+| distinct pairs of two scans (8M) | 5.8 s / 1.1 GB | 3.1 s / 0.9 GB | 4.9 s / 1.9 GB |
+| distinct pairs of supplier and quantity (5M) | 2.7 s / 1.0 GB | 1.7 s / 0.9 GB | 2.3 s / 1.4 GB |
+| first row of each part and supplier (8M) | 4.0 s / 1.0 GB | 2.6 s / 1.0 GB | 2.8 s / 2.8 GB |
+| distinct pairs of a text and part (13M) | 6.1 s / 1.1 GB | 5.2 s / 1.1 GB | 3.3 s / 3.2 GB |
+| distinct parts (2M) | 1.5 s / 0.9 GB | 1.0 s / 0.6 GB | 0.9 s / 0.9 GB |
+| three columns, nearly all distinct (57M) | 7.2 s / 1.1 GB | 7.1 s / 1.1 GB | 5.6 s / 3.5 GB |
+
+With memory for the whole input a distinct still reads it whole. Batches would be
+faster and take a fifth of the memory where many rows repeat (3.8 s against 5.1
+for the first query), and slower where few do (8.3 s against 4.9 for the last), and
+the first rows of a file do not tell which it is.
+
 ### What still takes more than its budget
 
 Time and peak of single operations on SF-10 `lineitem` (60M rows) at a 500 MB
@@ -958,7 +997,7 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | --- | --- | --- |
 | outer join, to a file | 6.0 s / 0.9 GB | 5.2 s / 1.5 GB |
 | group-by over two scans put together (`concat`) | 3.1 s / 1.6 GB | 2.9 s / 1.7 GB |
-| distinct of two such scans, to a file | 6.6 s / 1.1 GB | 4.3 s / 1.8 GB |
+| distinct of two such scans, to a file | 3.1 s / 0.9 GB | 4.9 s / 1.9 GB |
 | inner join of two such scans with `orders`, then a group-by | 4.7 s / 0.6 GB | 3.8 s / 1.7 GB |
 | sort, then the first of each group | 4.2 s / 0.8 GB | 12.2 s / 4.3 GB |
 | group-by with 15M groups in the order of the file, to a file | 1.7 s / 0.6 GB | 1.8 s / 1.2 GB |
@@ -1112,6 +1151,9 @@ categorical columns carried as codes, and checks which sorts are not split.
 of its key, nearly so and shuffled at budgets of 50 KB to 1 GB against the frame
 in memory, and checks the kernels that number keys and add to their places, the
 cuts of a run and the file of the parts.
+
+`pandas/tests/lazy/test_seen_keys.py` checks the table of the keys seen, its
+kernels and the distincts that use it.
 
 `pandas/tests/lazy/test_groupby_over_sort.py` runs group-bys, distincts and other
 operators above a sort of a file at 100 KB against the frame in memory, and
