@@ -425,7 +425,9 @@ def array_strptime(
         val = values[i]
         try:
             if isinstance(val, str):
-                if len(val) == 0 or val in nat_strings:
+                # The length check keeps threads from sharing the set's reference
+                # count and lock at every value on the free-threaded build.
+                if len(val) == 0 or (len(val) <= 3 and val in nat_strings):
                     iresult[i] = NPY_NAT
                     continue
                 elif type(val) is not str:

@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from pandas._libs.tslibs.dtypes import NpyDatetimeUnit
+from pandas._libs.tslibs.nattype import nat_strings
 from pandas._libs.tslibs.strptime import array_strptime
 
 import pandas as pd
@@ -106,3 +107,10 @@ class TestArrayStrptimeResolutionInference:
         fmt2 = "%b %d, %Y"
         res2, _ = array_strptime(vals2, fmt=fmt2, creso=creso_infer)
         tm.assert_numpy_array_equal(res2, expected2)
+
+    @pytest.mark.parametrize("nat_string", sorted(nat_strings))
+    def test_array_strptime_nat_strings(self, nat_string):
+        # the length check in front of the nat_strings lookup covers them all
+        arr = np.array([nat_string, "2016-01-01"], dtype=object)
+        result, _ = array_strptime(arr, fmt="%Y-%m-%d", utc=False)
+        assert np.isnat(result).tolist() == [True, False]

@@ -8,6 +8,10 @@ from cpython.datetime cimport (
     time,
     timedelta,
 )
+from cpython.object cimport (
+    PyObject_TypeCheck,
+    PyTypeObject,
+)
 from cython cimport Py_ssize_t
 
 import numpy as np
@@ -175,7 +179,9 @@ cdef bint is_decimal_na(object val):
     """
     Is this a decimal.Decimal object Decimal("NAN").
     """
-    return isinstance(val, cDecimal) and val != val
+    # isinstance(val, cDecimal) takes a reference to cDecimal, which makes
+    # threads contend at every value on the free-threaded build.
+    return PyObject_TypeCheck(val, <PyTypeObject*>cDecimal) and val != val
 
 
 @cython.wraparound(False)
