@@ -187,13 +187,13 @@ class TestStreamedChain:
 
         _check(query, star)
 
-    def test_order_seen_runs_whole(self, star, streamed):
+    def test_order_seen_streams_the_first_table(self, star, streamed):
         # the joined rows themselves are the result: their order is seen
         def query(fact, da, db, dc):
             return _chain(fact, da, db, dc).select("a", "b", "v", "name")
 
         _check(query, star)
-        assert not streamed
+        assert streamed[0] > 1
 
 
 class TestTies:
@@ -505,7 +505,9 @@ class TestLargeJoinWarning:
         with tm.assert_produces_warning(
             MemoryBudgetWarning, match=r"at least 1.06 MB in memory \(\S*fact.parquet"
         ):
-            tables["fact"].join(tables["da"], on="a").collect(memory_budget="1MB")
+            tables["fact"].join(tables["da"], on="a", how="outer").collect(
+                memory_budget="1MB"
+            )
 
     def test_once_when_ties_run_the_query_again(self, tmp_path, reruns):
         tables = self._tables(tmp_path)
@@ -736,17 +738,19 @@ class TestSplitChain:
 
     @pytest.mark.parametrize("preserve_index", [False, True])
     def test_two_tables_order_seen(self, tmp_path, streamed, preserve_index):
-        # the joined rows are the result: read whole, in the order of a merge
+        # the joined rows are the result, in the order of a merge: the first
+        # table streams, but not with the index kept
         frames, paths = self._star(tmp_path)
         expected = frames["fact"].merge(frames["orders"], left_on="o", right_on="o2")
-        with tm.assert_produces_warning(MemoryBudgetWarning, match="at least"):
+        warning = MemoryBudgetWarning if preserve_index else None
+        with tm.assert_produces_warning(warning, match="at least"):
             result = (
                 scan(paths["fact"])
                 .join(scan(paths["orders"]), left_on="o", right_on="o2")
                 .collect(memory_budget="300KB", preserve_index=preserve_index)
             )
         tm.assert_frame_equal(result.reset_index(drop=True), expected)
-        assert not streamed
+        assert (len(streamed) == 0) == preserve_index
 
 
 def test_joined_frames_not_shared_with_the_result():

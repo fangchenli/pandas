@@ -33,6 +33,8 @@ from pandas.lazy.threads import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pandas.api.extensions import ExtensionArray
     from pandas.lazy.backends.types import ArrayLike
 
@@ -840,6 +842,69 @@ _PRESCREEN_MAX_SPAN = 1 << 27
 _PRESCREEN_MAX_HIT = 0.25
 
 
+class KeyMembers:
+    """The integer keys of a table as a byte per value between the least
+    and the greatest: whether a key is there is one read. The keys can be
+    marked piece by piece (``mark``), and probed as often as wanted."""
+
+    def __init__(self, low: int, span: int) -> None:
+        self.low = low
+        self.table = np.zeros(span, dtype=np.uint8)
+
+    @classmethod
+    def of(cls, present: np.ndarray, max_span: int) -> KeyMembers | None:
+        """Those of ``present`` (NumPy integers, at least one); None when
+        they are more than ``max_span`` apart."""
+        low, high = int(present.min()), int(present.max())
+        if high - low + 1 > max_span or high > np.iinfo(np.int64).max:
+            # (uint64 keys past the int64 range: the kernel reads int64)
+            return None
+        members = cls(low, high - low + 1)
+        members.table[present - low] = 1
+        return members
+
+    def mark(self, keys: np.ndarray) -> None:
+        """Add ``keys``, all of them inside the range."""
+        from pandas._libs.lazy_morsel import member_build_range
+
+        keys = np.ascontiguousarray(keys, dtype=np.int64)
+        # (threads that meet in a slot both write a 1)
+        _by_slices(
+            len(keys),
+            lambda lo, hi: member_build_range(
+                keys[lo:hi], self.low, 0, len(self.table), self.table, False
+            ),
+        )
+
+    def keys(self) -> np.ndarray:
+        """Each key there once, in order."""
+        return np.flatnonzero(self.table) + self.low
+
+    def few_among(self, keys: np.ndarray, share: float) -> bool:
+        """Whether at most ``share`` of a sample of ``keys`` are there."""
+        sample = keys[:: max(len(keys) // 4096, 1)].astype(np.int64) - self.low
+        inside = sample[(sample >= 0) & (sample < len(self.table))]
+        return bool(np.count_nonzero(self.table[inside]) <= share * len(sample))
+
+    def mask(self, keys: np.ndarray) -> np.ndarray:
+        """Bool mask of the ``keys`` rows whose value is there."""
+        from pandas._libs.lazy_join import dense_member_chunk
+
+        keys = np.ascontiguousarray(keys, dtype=np.int64)
+        out = np.empty(len(keys), dtype=np.uint8)
+        _by_slices(
+            len(keys),
+            lambda lo, hi: dense_member_chunk(keys, lo, hi, self.low, self.table, out),
+        )
+        return out.view(bool)
+
+
+def _by_slices(n: int, run: Callable[[int, int], object]) -> None:
+    """``run(lo, hi)`` over ``n`` rows, a slice for each thread."""
+    step = max(-(-n // thread_count()), 1)
+    list(join_pool().map(lambda lo: run(lo, min(lo + step, n)), range(0, n, step)))
+
+
 def key_member_mask(
     keys: np.ndarray,
     present: np.ndarray,
@@ -851,36 +916,18 @@ def key_member_mask(
     None when that range is wider than ``max_span``, or a sample of
     ``keys`` hits more often than ``max_hit``."""
 
-    from pandas._libs.lazy_join import dense_member_chunk
-
-    n = len(keys)
     if not len(present):
-        return np.zeros(n, dtype=bool)
-    kmin, kmax = int(present.min()), int(present.max())
-    span = kmax - kmin + 1
-    if span > max_span or kmax > np.iinfo(np.int64).max:
-        # (uint64 keys past the int64 range: the kernel reads int64)
+        return np.zeros(len(keys), dtype=bool)
+    members = KeyMembers.of(present, max_span)
+    if members is None:
         return None
-    table = np.zeros(span, dtype=np.uint8)
-    table[present - kmin] = 1
-    if max_hit is not None and n > 65_536:
-        sample = keys[:: n // 4096].astype(np.int64) - kmin
-        inside = sample[(sample >= 0) & (sample < span)]
-        if np.count_nonzero(table[inside]) > max_hit * len(sample):
-            return None
-    keys = np.ascontiguousarray(keys, dtype=np.int64)
-    out = np.empty(n, dtype=np.uint8)
-    n_threads = thread_count()
-    step = max(-(-n // n_threads), 1)
-    list(
-        join_pool().map(
-            lambda lo: dense_member_chunk(
-                keys, lo, min(lo + step, n), kmin, table, out
-            ),
-            range(0, n, step),
-        )
-    )
-    return out.view(bool)
+    if (
+        max_hit is not None
+        and len(keys) > 65_536
+        and not members.few_among(keys, max_hit)
+    ):
+        return None
+    return members.mask(keys)
 
 
 _SORTED_PROBE_MIN_ROWS = 20_000
@@ -1089,6 +1136,33 @@ def _probe_spans(n_left: int) -> list[tuple[int, int]]:
     ]
 
 
+def pairs_in_order(
+    probe: Callable[..., int], n_left: int, matches_per_row: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """The matches of ``n_left`` rows as (left rows, right rows), left rows
+    in order. ``probe(lo, n, out_left, out_place, out_right)`` writes those
+    of rows ``lo:lo + n`` and returns how many, or minus how many where the
+    buffers are too short; they are first cut for ``matches_per_row``."""
+
+    def matches(lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+        cap = int((hi - lo) * matches_per_row) + 16
+        while True:
+            out_l = np.empty(cap, dtype=np.intp)
+            out_r = np.empty(cap, dtype=np.intp)
+            # (the row's place within the span is not needed: the kernels
+            # write the right row after it, over it)
+            m = probe(lo, hi - lo, out_l, out_r, out_r)
+            if m >= 0:
+                return out_l[:m], out_r[:m]
+            cap = -m
+
+    spans = _probe_spans(n_left)
+    if len(spans) == 1:
+        return matches(*spans[0])
+    ex = join_pool()
+    return _parallel_concat_pairs(list(ex.map(lambda sp: matches(*sp), spans)), ex)
+
+
 def _probe_unique_table(
     left_keys: np.ndarray, slot_key: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1181,46 +1255,12 @@ def _shared_build_join(
     unique = counts is None
     none = np.empty(0, dtype=np.intp)
 
-    def probe(lo: Any, hi: Any, cap: int) -> int | tuple[np.ndarray, np.ndarray]:
-        """Matches of rows ``lo:hi`` as (left, right), or the row count
-        the buffers lacked."""
-        out_l = np.empty(cap, dtype=np.intp)
-        out_r = np.empty(cap, dtype=np.intp)
+    def probe(lo: int, n: int, *out: np.ndarray) -> int:
         if unique:
-            m = lm.probe_unique(
-                left_keys, None, lo, hi - lo, slots, out_l, out_l, out_r
-            )
-            # the kernel's second output, the place within lo:hi, was
-            # written over the row
-            out_l[:m] += lo
-        else:
-            m = lm.probe_multi(
-                left_keys,
-                None,
-                lo,
-                hi - lo,
-                slots,
-                counts,
-                offsets,
-                group_rows,
-                out_l,
-                np.empty(cap, dtype=np.intp),
-                out_r,
-            )
-            if m < 0:
-                return -m
-        return out_l[:m], out_r[:m]
-
-    def matches(lo: Any, hi: Any) -> tuple[np.ndarray, np.ndarray]:
-        if unique:
-            cap = hi - lo
-        else:
-            cap = (hi - lo) * len(right_keys) // len(counts) + 16
-        got = probe(lo, hi, cap)
-        if isinstance(got, int):  # the matches did not fit: their count
-            got = probe(lo, hi, got)
-        assert isinstance(got, tuple)
-        return got
+            return lm.probe_unique(left_keys, None, lo, n, slots, *out)
+        return lm.probe_multi(
+            left_keys, None, lo, n, slots, counts, offsets, group_rows, *out
+        )
 
     if max_hit_fraction is not None and n_left > 200_000:
         # the sampled selectivity pre-screen of the caller above
@@ -1258,18 +1298,8 @@ def _shared_build_join(
 
     if unique and info is not None:
         info["right_unique"] = True
-    n_threads = thread_count()
-    if n_left < PARALLEL_JOIN_MIN_ROWS or n_threads == 1:
-        return matches(0, n_left)
-    bounds = np.linspace(0, n_left, n_threads + 1).astype(np.int64)
-    spans = [
-        (int(bounds[i]), int(bounds[i + 1]))
-        for i in range(n_threads)
-        if bounds[i] < bounds[i + 1]
-    ]
-    ex = join_pool()
-    parts = list(ex.map(lambda sp: matches(*sp), spans))
-    return _parallel_concat_pairs(parts, ex)
+    per_row = 1.0 if unique else len(right_keys) / len(counts)
+    return pairs_in_order(probe, n_left, per_row)
 
 
 def partitioned_join_gather(

@@ -145,8 +145,8 @@ def _streamed_aggregate(
         return None
     scan = pipeline.source_node
     if scan is None:
-        # a join chain's batches
-        return node
+        # a join's batches
+        return node if all(map(_row_wise, pipeline.operators)) else None
     budget = ctx.memory_budget
     if budget is None or not isinstance(scan, PhysicalParquetScan):
         return node if isinstance(node, PhysicalHashAggregate) else None
@@ -186,13 +186,65 @@ _FEW_GROUPS = 0.01
 _GROUP_SAMPLE_ROWS = 1 << 16
 
 
-def _streams_into_chain(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
-    """Whether a pipeline that reads a Parquet scan into a join chain hands
-    the chain the scan's batches: the table that streams through the others
-    (physical/join_stream.py), or one that is split by key."""
+def _streams_into_join(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
+    """Whether a pipeline that reads a Parquet scan into a join hands the
+    join the scan's batches: a chain the table that streams through the
+    others (physical/join_stream.py), or one that is split by key; a left,
+    semi or anti join either table (physical/join_side.py)."""
     slot = _chain_slot(pipeline, ctx)
-    return slot is not None and (
-        slot == pipeline.sink_slot or _chain_split(pipeline, ctx, slot) is not None
+    if slot is not None:
+        return (
+            slot == pipeline.sink_slot or _chain_split(pipeline, ctx, slot) is not None
+        )
+    return pipeline.sink_slot in _streamed_sides(pipeline, ctx)
+
+
+def _streamed_sides(
+    pipeline: Pipeline, ctx: ExecutionContext
+) -> dict[int, tuple[int, int] | None]:
+    """The tables that the left, semi or anti join which ``pipeline``, a
+    Parquet scan alone, feeds takes batch by batch, and the range of the
+    key of one it only marks."""
+    sink = pipeline.sink
+    if (
+        isinstance(sink, NodeSink)
+        and isinstance(sink.node, PhysicalHashJoin)
+        and _reads_scan_alone(pipeline)
+        and _joins_in_batches(ctx)
+    ):
+        return join_memory.streamed_sides(sink.node, ctx.memory_budget)
+    return {}
+
+
+def _joins_in_batches(ctx: ExecutionContext) -> bool:
+    """Whether joins may take a table in batches: not when an index goes
+    through them, or they spill as a whole."""
+    return not (ctx.spill_enabled or ctx.preserve_index or ctx.user_set_index)
+
+
+def _reads_scan_alone(pipeline: Pipeline) -> bool:
+    """Whether a pipeline is a Parquet scan and at most a choice of its
+    columns (what ``join_memory.base_scan`` looks through)."""
+    return isinstance(pipeline.source_node, PhysicalParquetScan) and all(
+        isinstance(op, PhysicalMaterialize) or join_memory.picks_columns(op)
+        for op in pipeline.operators
+    )
+
+
+def _takes_join_batches(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
+    """Whether a pipeline over the batches of a join that streams hands
+    them on: to a group-by, distinct or sort that takes them, or to the
+    left side of a join whose rows come in that side's order."""
+    if _streamed_aggregate(pipeline, ctx) is not None:
+        return True
+    sink = pipeline.sink
+    return (
+        isinstance(sink, NodeSink)
+        and pipeline.sink_slot == 0
+        and isinstance(sink.node, PhysicalHashJoin)
+        and all(map(_row_wise, pipeline.operators))
+        and _joins_in_batches(ctx)
+        and join_memory.takes_left_batches(sink.node)
     )
 
 
@@ -213,9 +265,8 @@ def _chain_slot(pipeline: Pipeline, ctx: ExecutionContext) -> int | None:
     if (
         isinstance(sink, NodeSink)
         and isinstance(sink.node, PhysicalJoinChain)
-        and isinstance(pipeline.source_node, PhysicalParquetScan)
-        and all(isinstance(op, PhysicalMaterialize) for op in pipeline.operators)
-        and not (ctx.spill_enabled or ctx.preserve_index or ctx.user_set_index)
+        and _reads_scan_alone(pipeline)
+        and _joins_in_batches(ctx)
     ):
         return join_memory.stream_slot(sink.node, ctx.memory_budget)
     return None
@@ -226,19 +277,15 @@ def _warn_of_large_joins(graph: PipelineGraph, ctx: ExecutionContext) -> None:
     memory budget (``join_memory.warn_of_large_joins``)."""
     if ctx.memory_budget is None:
         return
-    slots: dict[int, int | None] = {}
     joins = {}
     for pipeline in graph.pipelines:
         sink = pipeline.sink
-        if not isinstance(sink, NodeSink):
-            continue
-        if isinstance(sink.node, (PhysicalJoinChain, PhysicalHashJoin)):
+        if isinstance(sink, NodeSink) and isinstance(
+            sink.node, (PhysicalJoinChain, PhysicalHashJoin)
+        ):
             joins[id(sink.node)] = sink.node
-            slot = _chain_slot(pipeline, ctx)
-            if slot is not None:
-                slots[id(sink.node)] = slot
     join_memory.warn_of_large_joins(
-        ((node, slots.get(key)) for key, node in joins.items()), ctx.memory_budget
+        ((node, _joins_in_batches(ctx)) for node in joins.values()), ctx.memory_budget
     )
 
 
@@ -297,6 +344,8 @@ class Morsel:
     stream: Iterator[ArrayDict] | None = None
     # how the join chain it goes to splits this table (``_chain_split``)
     split: SplitTable | None = None
+    # the range of the key, when a semi or anti join only marks it
+    key_range: tuple[int, int] | None = None
     index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
@@ -404,6 +453,10 @@ def _streams_out(pipeline: Pipeline) -> bool:
     )
 
 
+# the row-wise operators that may leave rows out
+_CUTS_ROWS = (PhysicalFilter, PhysicalFusedPipeline)
+
+
 def _row_wise(op: PhysicalPlan) -> bool:
     """Whether ``op`` gives the same rows run on each batch as on all."""
     if isinstance(op, PhysicalMaterialize):
@@ -468,6 +521,7 @@ class NodeSink(Sink):
                     batches=m.stream,  # type: ignore[union-attr]
                     schema=child.output_schema,
                     split=m.split,  # type: ignore[union-attr]
+                    key_range=m.key_range,  # type: ignore[union-attr]
                 )
                 if m.stream is not None  # type: ignore[union-attr]
                 else PrecomputedBatches(
@@ -831,6 +885,7 @@ class PipelineExecutor:
         # logic (join: left wins; concat: first wins) is unchanged.
         isolated = isinstance(pipeline.sink, NodeSink) and pipeline.sink.n_slots > 1
         ctx = context.clone_for_subplan() if isolated else context
+        node: PhysicalPlan
 
         # M6 / streaming restoration: file-scan-sourced pipelines run
         # through the nodes' native execute_batches protocol — the
@@ -839,17 +894,24 @@ class PipelineExecutor:
         # glob must not read every file). Materializing the scan via
         # execute() before applying the chain — M1's original shape —
         # read 4 files completely for 1000 rows (2,788 ms vs 137 ms).
-        if _streams_into_chain(pipeline, ctx):
+        if _streams_into_join(pipeline, ctx):
             scan = pipeline.source_node
             assert isinstance(scan, PhysicalParquetScan)
             assert ctx.memory_budget is not None
             rows = join_memory.batch_rows(ctx.memory_budget, scan.output_schema)
-            scan = dataclasses.replace(scan, stream_rows=rows)
+            node = dataclasses.replace(scan, stream_rows=rows)
+            for op in pipeline.operators:
+                if not isinstance(op, PhysicalMaterialize):
+                    node = with_inputs(op, [node])
             # batches a filter thinned out are joined back to about ``rows``
-            stream = read_ahead(gathered(scan.execute_batches(ctx), rows))
+            stream = read_ahead(gathered(node.execute_batches(ctx), rows))
             slot = _chain_slot(pipeline, ctx)
-            assert slot is not None
-            morsel = Morsel({}, stream=stream, split=_chain_split(pipeline, ctx, slot))
+            morsel = Morsel(
+                {},
+                stream=stream,
+                split=None if slot is None else _chain_split(pipeline, ctx, slot),
+                key_range=_streamed_sides(pipeline, ctx).get(pipeline.sink_slot),
+            )
             pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
             return
         if (
@@ -861,7 +923,7 @@ class PipelineExecutor:
                 or not _scan_reads_whole(pipeline)
             )
         ):
-            node: PhysicalPlan = pipeline.source_node
+            node = pipeline.source_node
             streamed: PhysicalPlan | None = _streamed_aggregate(pipeline, ctx)
             if streamed is None and _streams_out(pipeline):
                 # the result written as the scan reads it
@@ -931,15 +993,28 @@ class PipelineExecutor:
                 if (
                     isinstance(source, NodeSink)
                     and source.streams
-                    and _streamed_aggregate(pipeline, ctx) is not None
+                    and _takes_join_batches(pipeline, ctx)
                 ):
-                    # a join chain streaming a scan through: the group-by
-                    # takes its result batch by batch
+                    # a join streaming a scan through: its result is taken
+                    # batch by batch
                     parts = source.bound().execute_batches(ctx)
                     stream = _through(pipeline.operators, parts, ctx)
                     pipeline.sink.consume(
                         Morsel({}, stream=stream), pipeline.sink_slot, ctx
                     )
+                    return
+                if (
+                    isinstance(source, NodeSink)
+                    and source.streams
+                    and any(isinstance(op, _CUTS_ROWS) for op in pipeline.operators)
+                    and all(map(_row_wise, pipeline.operators))
+                ):
+                    # filtered batch by batch, and only then joined
+                    parts = source.bound().execute_batches(ctx)
+                    arrays = join_stream.joined(
+                        _through(pipeline.operators, parts, ctx)
+                    )
+                    pipeline.sink.consume(Morsel(arrays), pipeline.sink_slot, ctx)
                     return
                 arrays = (
                     source.take(ctx)

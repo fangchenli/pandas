@@ -11,8 +11,9 @@ tables are run and their lookups built once, for the first batch
 consumer above takes the results batch by batch where it can (a group-by
 that takes batches, physical/groupby_stream.py), or joined into one.
 
-Only a chain whose consumer does not see the row order streams
-(``order_free``), and not one that leaves columns for the aggregate above
+A chain whose consumer sees the row order streams its first table only: the
+rows come in that table's order, and each batch's are put in the order of the
+joins as written. No chain streams that leaves columns for the aggregate above
 to gather (``deferred``): those are published once for the whole result.
 
 Which table streams, and which of the others would not fit and are split by

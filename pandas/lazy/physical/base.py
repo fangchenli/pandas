@@ -585,6 +585,9 @@ class StreamedBatches(PhysicalPlan):
     # that would not fit (physical/join_memory.py); None for the table that
     # streams through the chain
     split: SplitTable | None = None
+    # the range of its key when a semi or anti join only marks the keys of
+    # this table (physical/join_side.py)
+    key_range: tuple[int, int] | None = None
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         return concat_batches(list(self.batches), self.schema)

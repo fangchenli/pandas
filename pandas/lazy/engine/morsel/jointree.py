@@ -786,6 +786,21 @@ class Lookup:
             )
         return 0
 
+    def matches(self, keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The rows of ``keys`` (contiguous int64) that match, in order,
+        and the build row of each match (a row's in the build's order)."""
+        from pandas.lazy.backends.numpy.join import pairs_in_order
+
+        if self.kind == "empty":
+            none = np.empty(0, dtype=np.intp)
+            return none, none
+
+        def probe(lo: int, n: int, *out: np.ndarray) -> int:
+            return self.probe(keys, None, lo, n, *out)
+
+        per_row = 1.0 if self.unique else self.n / len(self.counts)
+        return pairs_in_order(probe, len(keys), per_row)
+
     def release(self) -> None:
         if self._scratch is not None:
             give_pos(self._scratch)
@@ -796,6 +811,62 @@ class Lookup:
 # ---------------------------------------------------------------------------
 # Pipelines
 # ---------------------------------------------------------------------------
+
+
+class KeyLookup:
+    """The one or two integer key columns of a table built once, for joins
+    that probe it again and again in their rows' order
+    (physical/join_side.py)."""
+
+    def __init__(self, cols: list[np.ndarray], distinct: bool = False) -> None:
+        # ``distinct``: the joins only ask whether a key is there
+        from pandas import unique
+
+        self.packing = None
+        if len(cols) == 2:
+            self.packing = key_packing(cols[0], cols[1])
+            if self.packing is None:
+                raise OverflowError("the two keys do not fit one int64")
+        keys = self._one_key(cols)
+        self.lookup = Lookup(unique(keys) if distinct else keys)
+        # whether a probing row matches one row at most
+        self.unique = self.lookup.unique
+
+    def _one_key(self, cols: list[np.ndarray]) -> np.ndarray:
+        if self.packing is None:
+            return _as_i8(cols[0])
+        return packed_keys(cols, self.packing)
+
+    def matches(self, cols: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        """``Lookup.matches`` of the probing table's key columns."""
+        return self.lookup.matches(self._one_key(cols))
+
+    def release(self) -> None:
+        self.lookup.release()
+
+
+def key_packing(k1: np.ndarray, k2: np.ndarray) -> tuple[int, int, int, int] | None:
+    """How two key columns of a built table make one number, as ``(least,
+    width)`` of each; None when no int64 holds it."""
+    if not len(k1):
+        return (0, 1, 0, 1)
+    lo1, lo2 = int(k1.min()), int(k2.min())
+    span1 = int(k1.max()) - lo1 + 1
+    span2 = int(k2.max()) - lo2 + 1
+    if span1 > (2**62) // span2:
+        return None
+    return (lo1, span1, lo2, span2)
+
+
+def packed_keys(
+    cols: list[np.ndarray], packing: tuple[int, int, int, int]
+) -> np.ndarray:
+    """The two key columns ``cols`` as one; -1, which matches nothing, where
+    either is outside its range in ``packing``."""
+    out = np.empty(len(cols[0]), dtype=np.int64)
+    if len(out):
+        lm.pack2(_as_i8(cols[0]), _as_i8(cols[1]), None, 0, len(out), *packing, out)
+    return out
 
 
 class _Edge:
@@ -1464,18 +1535,11 @@ class TablePipeline(MorselPipeline):
                 np.ascontiguousarray(cols[0], dtype=np.int64), self.member_only
             )
             return
-        k1, k2 = cols
-        if not len(k1):
-            self.pack = (0, 1, 0, 1)
-            self.lookup = Lookup(np.empty(0, dtype=np.int64))
-            return
-        lo1, lo2 = int(k1.min()), int(k2.min())
-        span1 = int(k1.max()) - lo1 + 1
-        span2 = int(k2.max()) - lo2 + 1
-        if span1 > (2**62) // span2:
+        packing = key_packing(*cols)
+        if packing is None:
             raise Ineligible
-        self.pack = (lo1, span1, lo2, span2)
-        self.lookup = Lookup((k1 - lo1) * span2 + (k2 - lo2), self.member_only)
+        self.pack = packing
+        self.lookup = Lookup(packed_keys(cols, packing), self.member_only)
 
     def release(self) -> None:
         if self.lookup is not None:
@@ -2148,7 +2212,12 @@ def run_chain(
     datas, col_map, links, root = planned
     rank_bases: list[int] = []
     radices: list[int] | None = None
-    if restore and root == 0 and _RESTORE_SKIPS_FILTERED_FIRST_JOIN:
+    if (
+        restore
+        and root == 0
+        and kept is None  # (a batch goes through the lookups it has)
+        and _RESTORE_SKIPS_FILTERED_FIRST_JOIN
+    ):
         if isinstance(base_arrays[1], SelectedArrays):
             # the written order starts at the largest table and its first
             # join is to a filtered one: the order-keeping joins shrink
@@ -2289,3 +2358,4 @@ engine_entry.run_chain = run_chain
 engine_entry.hash_build = hash_build
 engine_entry.lookup_bytes = lookup_bytes
 engine_entry.kept_tables = KeptTables
+engine_entry.key_lookup = KeyLookup

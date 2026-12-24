@@ -8,6 +8,8 @@ last. Before a query reads any data this module decides
 - which table streams (``stream_slot``: the largest);
 - which of the others are split by key because together they may not fit
   (``split_tables``; they are joined group by group, physical/join_split.py);
+- which tables of a left, semi or anti join are read batch by batch
+  (``streamed_sides``, physical/join_side.py);
 - whether what is left, or a join that does not stream at all, is more than
   the budget (``warn_of_large_joins``).
 """
@@ -30,6 +32,7 @@ from pandas.lazy.backends.budget import (
     MemoryBudget,
     MemoryBudgetWarning,
 )
+from pandas.lazy.ir import FieldRef
 from pandas.lazy.physical.base import PhysicalMaterialize
 from pandas.lazy.physical.groupby_stream import (
     PART_BITS,
@@ -41,6 +44,7 @@ from pandas.lazy.physical.join import (
     PhysicalJoinChain,
     _morsel_pipelines,
 )
+from pandas.lazy.physical.project_filter import PhysicalProject
 from pandas.lazy.physical.scans import PhysicalParquetScan
 from pandas.util._exceptions import find_stack_level
 
@@ -70,16 +74,27 @@ KEPT_SHARE = 0.5
 # A table is worth splitting from this share of the budget
 _MIN_SPLIT_SHARE = 0.05
 _SPLIT_JOINS = True
+# A semi or anti join reads its right table for the keys alone, marked in a
+# byte per value of their range, when that takes at most this share
+_MARKED_SHARE = 0.2
 # The tables a warning of a join too big for the budget names: those of at
 # least this share of what it holds
 _NAMED_SHARE = 0.1
 
 
 def base_scan(base: PhysicalPlan) -> PhysicalParquetScan | None:
-    """The Parquet scan a chain base reads, under its materialize."""
-    while isinstance(base, PhysicalMaterialize):
-        base = base.input
+    """The Parquet scan a join's table reads, under its materialize and
+    projections that only leave out or reorder columns."""
+    while isinstance(base, PhysicalMaterialize) or picks_columns(base):
+        base = base.children()[0]
     return base if isinstance(base, PhysicalParquetScan) else None
+
+
+def picks_columns(op: PhysicalPlan) -> bool:
+    """Whether ``op`` is a projection to columns as they are."""
+    return isinstance(op, PhysicalProject) and all(
+        isinstance(e._ir, FieldRef) for e in op.exprs
+    )
 
 
 def stream_slot(chain: PhysicalJoinChain, budget: MemoryBudget | None) -> int | None:
@@ -87,16 +102,84 @@ def stream_slot(chain: PhysicalJoinChain, budget: MemoryBudget | None) -> int | 
     the same answer for every pipeline of a query that asks."""
     if (
         budget is None
-        or not chain.order_free
-        or chain.restore_order
+        or not (chain.order_free or chain.restore_order)
         or chain.deferred
         or not chain.steps
         or not _morsel_pipelines()
     ):
         return None
+    if chain.order_free:
+        return budget.choice(
+            chain, "stream_slot", lambda: _largest_scan(chain.bases, budget)
+        )
+    # the rows come in the first table's order: only its batches, one after
+    # the other, give them so (the query may run again with its order seen,
+    # hence the choice of its own)
     return budget.choice(
-        chain, "stream_slot", lambda: _largest_scan(chain.bases, budget)
+        chain, "ordered_slot", lambda: _largest_scan(chain.bases[:1], budget)
     )
+
+
+def streamed_sides(
+    join: PhysicalHashJoin, budget: MemoryBudget | None
+) -> dict[int, tuple[int, int] | None]:
+    """The tables of ``join`` (0 the left, 1 the right) read batch by batch
+    as Parquet scans too big to read whole (physical/join_side.py); the
+    right one with the range of its key."""
+    if budget is None or not takes_left_batches(join):
+        return {}
+    return budget.choice(
+        join, "streamed_sides", functools.partial(_streamed_sides, join, budget)
+    )
+
+
+def takes_left_batches(join: PhysicalHashJoin) -> bool:
+    """Whether ``join`` gives its rows batch by batch of its left table: a
+    left, semi or anti join on one or two integer keys, whose right columns
+    can be gathered with rows missing."""
+    if join.how not in ("left", "semi", "anti") or not _morsel_pipelines():
+        return False
+    pairs = join.key_pairs()
+    if not pairs or len(pairs) > 2 or not integer_keys(join):
+        return False
+    left, right = join.left.output_schema.fields, join.right.output_schema.fields
+    keys = [(left[a].numpy_dtype, right[b].numpy_dtype) for a, b in pairs]
+    if any(np.dtype("uint64") in pair for pair in keys):
+        return False
+    if join.how != "left":
+        return True
+    if any(
+        a == b and types[0] != types[1]
+        for (a, b), types in zip(pairs, keys, strict=True)
+    ):
+        # the shared key takes the wider type
+        return False
+    return all(
+        dt.arrow_type is not None
+        or dt.na_semantics == "na"
+        or (dt.numpy_dtype is not None and dt.numpy_dtype.kind in "iufmM")
+        for dt in right.values()
+    )
+
+
+def _streamed_sides(
+    join: PhysicalHashJoin, budget: MemoryBudget
+) -> dict[int, tuple[int, int] | None]:
+    sides: dict[int, tuple[int, int] | None] = {}
+    if _largest_scan([join.left], budget) is not None:
+        sides[0] = None
+    pairs = join.key_pairs()
+    if (
+        join.how != "left"
+        and pairs is not None
+        and len(pairs) == 1
+        and _largest_scan([join.right], budget) is not None
+    ):
+        scan = base_scan(join.right)
+        found = None if scan is None else scan.key_range(pairs[0][1])
+        if found is not None and _width(found) <= budget.share(_MARKED_SHARE):
+            sides[1] = found
+    return sides
 
 
 def integer_keys(join: PhysicalHashJoin) -> bool:
@@ -113,7 +196,12 @@ def integer_keys(join: PhysicalHashJoin) -> bool:
 
 def _is_integer(dtype: LazyDtype) -> bool:
     kind = None if dtype.numpy_dtype is None else dtype.numpy_dtype.kind
-    return dtype.arrow_type is None and kind is not None and kind in "iu"
+    return (
+        dtype.arrow_type is None
+        and dtype.na_semantics == "nan"  # (a masked column is held in Arrow)
+        and kind is not None
+        and kind in "iu"
+    )
 
 
 def streams_alone(
@@ -225,11 +313,11 @@ class SplitTable:
 
 
 def _split_table(
-    base: int, probe: Probe, scan: PhysicalParquetScan, root: Schema
+    base: int, probe: Probe, scan: PhysicalParquetScan, schema: Schema, root: Schema
 ) -> SplitTable | None:
-    """How to split ``scan``, probed from the streamed base; None when its
-    keys are not integers on both sides."""
-    schema = scan.output_schema
+    """How to split a table of columns ``schema``, read by ``scan`` and
+    probed from the streamed base; None when its keys are not integers on
+    both sides."""
     for table, keys in ((schema, probe.keys), (root, probe.parent_keys)):
         for key in keys:
             dtype = table.fields[key]
@@ -247,7 +335,7 @@ def _split_table(
         probe.parent_keys,
         first,
         _key_span(scan, probe.keys),
-        _only_filters(scan, probe.keys),
+        _only_filters(schema, probe.keys),
         scan.predicate is not None,
     )
 
@@ -277,7 +365,8 @@ def split_tables(
     Parquet scans that the streamed table probes itself. A table with a
     filter counts as if it kept every row; how many it does is known once
     they are written (physical/join_split.py)."""
-    if slot is None or budget is None or not _SPLIT_JOINS:
+    if slot is None or budget is None or not chain.order_free or not _SPLIT_JOINS:
+        # (the rows of a chain split by key come part by part)
         return {}
     return budget.choice(
         chain, "split_tables", functools.partial(_split_tables, chain, slot, budget)
@@ -299,7 +388,10 @@ def _split_tables(
             continue
         n_rows = scan.file_rows()
         nbytes = scan.held_size(n_rows)
-        table = _split_table(i, probe, scan, root) if probe.parent == slot else None
+        schema = chain.bases[i].output_schema
+        table = None
+        if probe.parent == slot:
+            table = _split_table(i, probe, scan, schema, root)
         size = nbytes
         if table is not None:
             size = table.size = table.held(nbytes, n_rows)
@@ -307,22 +399,25 @@ def _split_tables(
         if (
             table is not None
             and size > budget.share(_MIN_SPLIT_SHARE)
-            and _storable(scan.output_schema)
+            and _storable(schema)
         ):
             found[i] = table
     return found if total > budget.share(KEPT_SHARE) else {}
 
 
-def _lookup_size(scan: PhysicalParquetScan, n_rows: int, keys: list[str]) -> int:
-    """About the bytes of the lookup over all ``n_rows`` rows of ``scan``."""
-    member = _only_filters(scan, keys)
+def _lookup_size(
+    scan: PhysicalParquetScan, schema: Schema, n_rows: int, keys: list[str]
+) -> int:
+    """About the bytes of the lookup over all ``n_rows`` rows of ``scan``,
+    of which the join takes the columns ``schema``."""
+    member = _only_filters(schema, keys)
     return engine_entry.lookup_bytes(n_rows, _key_span(scan, keys), member)
 
 
-def _only_filters(scan: PhysicalParquetScan, keys: list[str]) -> bool:
+def _only_filters(schema: Schema, keys: list[str]) -> bool:
     """Whether a table is read for its keys only (its lookup then gives no
     rows, only whether a key is there)."""
-    return set(scan.output_schema.fields) <= set(keys)
+    return set(schema.fields) <= set(keys)
 
 
 def _key_span(scan: PhysicalParquetScan, keys: list[str]) -> int | None:
@@ -345,9 +440,9 @@ def held_tables(
     """``(bytes per Parquet file, whether that is all)`` that ``join``
     holds until it ends: every table but the one that streams (base
     ``slot``) and those ``split`` by key, which take what the budget leaves
-    them, and the lookups those are probed through. Without a ``slot``
-    every table is read whole; their lookups, which depend on how the join
-    runs, are left out.
+    them, and the lookups those are probed through. The lookups of a join
+    that is no chain, or that streams no table, are left out: they depend on
+    how it runs.
 
     A table is counted when its rows are known before it is read: a scan
     without a filter. So is its lookup, unless a table below it may drop
@@ -377,29 +472,36 @@ def held_tables(
             filtered.add(probe.parent)
             known = False
         elif i not in split:
-            held[scan.path] += _lookup_size(scan, n_rows, probe.keys)
+            schema = bases[i].output_schema
+            held[scan.path] += _lookup_size(scan, schema, n_rows, probe.keys)
     return held, known
 
 
 def warn_of_large_joins(
-    joins: Iterable[tuple[PhysicalJoinChain | PhysicalHashJoin, int | None]],
+    joins: Iterable[tuple[PhysicalJoinChain | PhysicalHashJoin, bool]],
     budget: MemoryBudget,
 ) -> None:
-    """Warn of each of a query's ``joins`` (with the base that streams, if
-    one does) that holds more than ``budget`` for as long as it runs. Each
+    """Warn of each of a query's ``joins`` (with whether it may take tables
+    in batches) that holds more than ``budget`` for as long as it runs. Each
     is looked at once a query, also when ties make the query run again."""
-    for join, slot in joins:
+    for join, batches in joins:
         budget.choice(
-            join, "size_checked", functools.partial(_warn_if_large, join, slot, budget)
+            join,
+            "size_checked",
+            functools.partial(_warn_if_large, join, batches, budget),
         )
 
 
 def _warn_if_large(
-    join: PhysicalJoinChain | PhysicalHashJoin, slot: int | None, budget: MemoryBudget
+    join: PhysicalJoinChain | PhysicalHashJoin, batches: bool, budget: MemoryBudget
 ) -> None:
-    split = {}
+    slot = None
+    split: Collection[int] = ()
     if isinstance(join, PhysicalJoinChain):
+        slot = stream_slot(join, budget) if batches else None
         split = split_tables(join, slot, budget)
+    elif batches:
+        split = streamed_sides(join, budget)
     held, known = held_tables(join, slot, split)
     total = sum(held.values())
     if total <= budget.limit:

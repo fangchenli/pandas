@@ -52,7 +52,10 @@ from pandas.lazy.backends.convert import (
     eager_csv_nulls,
     eager_source_frame,
 )
-from pandas.lazy.backends.types import INDEX_COL_PREFIX
+from pandas.lazy.backends.types import (
+    INDEX_COL_PREFIX,
+    is_index_col,
+)
 from pandas.lazy.expr import (
     Expr,
     extract_output_name,
@@ -570,7 +573,12 @@ class ParquetSource(LogicalPlan):
         null_columns = (
             _parquet_null_columns(files) if self.dtype_backend is None else frozenset()
         )
-        return _eager_scan_schema(arrow_schema, self.dtype_backend, null_columns)
+        schema = _eager_scan_schema(arrow_schema, self.dtype_backend, null_columns)
+        # An unnamed index that pandas stored (``__index_level_0__``) is no
+        # column of the scan: the engine numbers the rows itself, and leaves
+        # out columns of such names (a projection that listed it failed over
+        # a join).
+        return Schema({n: t for n, t in schema.fields.items() if not is_index_col(n)})
 
     def children(self) -> list[LogicalPlan]:
         return []

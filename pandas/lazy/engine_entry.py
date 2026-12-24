@@ -3,7 +3,7 @@ The engine's entry points, for the layers below it.
 
 The layers are, bottom up: kernels (``backends``), physical operators
 (``physical``), the pipeline engine (``engine``), then the planner and the
-user-facing frame. Imports go downwards only. Five operations go the other
+user-facing frame. Imports go downwards only. Six operations go the other
 way at run time, because a lower layer has work that only the engine can
 schedule:
 
@@ -16,7 +16,9 @@ schedule:
 - ``lookup_bytes``: the size a join's lookup will have, for the check of a
   query's joins against its memory budget (``physical.join_memory``);
 - ``kept_tables``: the lookups a join chain keeps from batch to batch of
-  a table that streams through it (``physical.join_stream``).
+  a table that streams through it (``physical.join_stream``);
+- ``key_lookup``: the lookup of the right table of a left, semi or anti
+  join whose left table streams (``physical.join_side``).
 
 The engine assigns them when it is imported, which ``import pandas.lazy``
 does (the frame imports the engine), so they are set before any query runs.
@@ -41,3 +43,5 @@ hash_build: Any = _not_loaded
 lookup_bytes: Any = _not_loaded
 # engine.morsel.jointree.KeptTables()
 kept_tables: Any = _not_loaded
+# engine.morsel.jointree.KeyLookup(key columns)
+key_lookup: Any = _not_loaded

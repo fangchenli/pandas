@@ -781,6 +781,68 @@ def decode_group_keys(result: ArrayDict, dictionaries: ArrayDict) -> ArrayDict:
 # =============================================================================
 
 
+def is_i64_key(arr: ArrayLike) -> bool:
+    """Whether a join key column is NumPy integers that an int64 holds."""
+    return (
+        isinstance(arr, np.ndarray)
+        and arr.dtype.kind in "iu"
+        and arr.dtype != np.dtype("uint64")
+    )
+
+
+def with_unmatched(
+    left_rows: np.ndarray,
+    right_rows: np.ndarray,
+    n_left: int,
+    matches: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The row pairs of a left join from those of the inner join, left rows
+    in order: each of the ``n_left`` left rows without a match at its place,
+    with right row -1. ``matches`` counts each left row's; None when none
+    has more than one."""
+    if matches is None:
+        if len(left_rows) == n_left:
+            return left_rows, right_rows
+        out = np.full(n_left, -1, dtype=np.int64)
+        out[left_rows] = right_rows
+        return np.arange(n_left, dtype=np.int64), out
+    has = matches > 0
+    if bool(has.all()):
+        return left_rows, right_rows
+    per_row = np.maximum(matches, 1)
+    out = np.full(int(per_row.sum()), -1, dtype=np.int64)
+    out[np.repeat(has, per_row)] = right_rows
+    return np.repeat(np.arange(n_left, dtype=np.int64), per_row), out
+
+
+def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
+    """``columns`` at ``rows``, missing where the row is -1: NumPy numbers
+    as float64 with NaN, times with NaT, Arrow columns with nulls."""
+    missing = rows < 0
+    if not missing.any():
+        return take_all_columns(columns, rows)
+    safe = np.where(missing, 0, rows)
+    arrow_rows = None
+    out: ArrayDict = {}
+    for name, arr in columns.items():
+        if _is_arrow(arr):
+            if arrow_rows is None:
+                arrow_rows = pa.array(rows, mask=missing)
+            out[name] = arr.take(arrow_rows)
+            continue
+        if arr.dtype.kind in "iu":
+            arr = arr.astype(np.float64)
+        vals = parallel_index(arr, safe)
+        vals[missing] = np.nan if arr.dtype.kind == "f" else np.array("NaT", arr.dtype)
+        out[name] = vals
+    return out
+
+
+def takes_missing(arr: ArrayLike) -> bool:
+    """Whether ``take_or_missing`` can gather the column."""
+    return _is_arrow(arr) or (isinstance(arr, np.ndarray) and arr.dtype.kind in "iufMm")
+
+
 @dataclass
 class PhysicalHashJoin(PhysicalPlan):
     """
@@ -843,13 +905,35 @@ class PhysicalHashJoin(PhysicalPlan):
             return None
         return list(zip(self.left_on, self.right_on, strict=True))
 
+    def streams(self) -> bool:
+        """Whether a side comes batch by batch (physical/join_side.py)."""
+        return any(isinstance(side, StreamedBatches) for side in self.children())
+
+    def execute_batches(self, context: ExecutionContext) -> Iterator[ArrayDict]:
+        """The result batch by batch, one per batch of a left side that
+        streams, else one."""
+        if not self.streams():
+            yield self.execute(context)
+            return
+        from pandas.lazy.physical import join_side
+
+        yield from join_side.side_batches(self, context)
+
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        # Execute left and right sides in parallel. Every join path needs both
-        # sides materialized (a hash join needs the full build side; this
-        # engine does not stream join inputs), so we do it once up front and
-        # then choose the join strategy from the actual materialized sizes.
+        if self.streams():
+            from pandas.lazy.physical import join_stream
+
+            return join_stream.joined(self.execute_batches(context))
+        # Every other path needs both sides materialized (a hash join needs
+        # the full build side): done once up front, side by side, and the
+        # join strategy chosen from their actual sizes.
         left_arrays, right_arrays = self._execute_sides_parallel(context)
-        result = self._join_arrays(context, left_arrays, right_arrays)
+        return self.widened(self._join_arrays(context, left_arrays, right_arrays))
+
+    def widened(self, result: ArrayDict) -> ArrayDict:
+        """``result`` with its columns in their planned types where rows of
+        the other side may be missing (ints come as float64 even if none
+        is)."""
         if self.how in ("left", "right", "outer"):
             fields = self.schema.fields
             for name, arr in list(dict.items(result)):
@@ -1147,16 +1231,7 @@ class PhysicalHashJoin(PhysicalPlan):
         larrs, rarrs = [], []
         for ln, rn in pairs:
             la, ra = left_get(ln), right_get(rn)
-            if not (
-                isinstance(la, np.ndarray)
-                and isinstance(ra, np.ndarray)
-                and la.dtype.kind in "iu"
-                and ra.dtype.kind in "iu"
-                and la.dtype != np.dtype("uint64")
-                and ra.dtype != np.dtype("uint64")
-                and len(la)
-                and len(ra)
-            ):
+            if not (is_i64_key(la) and is_i64_key(ra) and len(la) and len(ra)):
                 return None
             if ln == rn and la.dtype != ra.dtype:
                 # Shared key column is gathered from one side; mismatched
@@ -1424,11 +1499,8 @@ class PhysicalHashJoin(PhysicalPlan):
             return None
         left_cols, right_cols = renamed
         right_gather = {n: a for n, a in right_cols.items() if n not in shared}
-        for a in right_gather.values():
-            if _is_arrow(a):
-                continue
-            if not isinstance(a, np.ndarray) or a.dtype.kind not in "iufMm":
-                return None
+        if not all(map(takes_missing, right_gather.values())):
+            return None
 
         n_left = len(lk64)
         swapped = dense_unique_join(rk64, lk64, None) if len(rk64) > len(lk64) else None
@@ -1442,44 +1514,18 @@ class PhysicalHashJoin(PhysicalPlan):
             order, counts = groupsort_indexer(li.astype(np.intp, copy=False), n_left)
             ri = parallel_index(ri, order)
             matches = counts[1:]
+            li = np.repeat(np.arange(n_left, dtype=np.int64), matches)
         else:
-            li, ri = inner_join_indexers_i8(lk64, rk64)
-            matches = np.bincount(li, minlength=n_left)
-        has = matches > 0
-        any_missing = not bool(has.all())
-        if any_missing:
-            per_row = np.maximum(matches, 1)
-            left_idx = np.repeat(np.arange(n_left, dtype=np.int64), per_row)
-            right_idx = np.full(len(left_idx), -1, dtype=np.int64)
-            right_idx[np.repeat(has, per_row)] = ri
-        elif swapped is not None:
-            left_idx = np.repeat(np.arange(n_left, dtype=np.int64), matches)
-            right_idx = ri
-        else:
-            left_idx, right_idx = li, ri
-
+            info: dict[str, bool] = {}
+            li, ri = inner_join_indexers_i8(lk64, rk64, info=info)
+            matches = None
+            if not info.get("right_unique"):
+                matches = np.bincount(li, minlength=n_left)
+        left_rows, right_rows = with_unmatched(li, ri, n_left, matches)
         out: ArrayDict = {}
-        raw_update(out, take_all_columns(left_cols, left_idx))
-        left_index = take_all_columns(_index_columns(left_arrays), left_idx)
-        if not any_missing:
-            raw_update(out, take_all_columns(right_gather, right_idx))
-            raw_update(out, left_index)
-            return with_late(out)
-        missing = right_idx < 0
-        safe_idx = np.where(missing, 0, right_idx)
-
-        def gather(item: tuple[str, ArrayLike]) -> tuple[str, ArrayLike]:
-            name, a = item
-            if _is_arrow(a):
-                return name, a.take(pa.array(right_idx, mask=missing))
-            if a.dtype.kind in "iu":
-                a = a.astype(np.float64)
-            vals = parallel_index(a, safe_idx)
-            vals[missing] = np.nan if a.dtype.kind == "f" else np.array("NaT", a.dtype)
-            return name, vals
-
-        out.update(map(gather, right_gather.items()))
-        raw_update(out, left_index)
+        raw_update(out, take_all_columns(left_cols, left_rows))
+        raw_update(out, take_or_missing(right_gather, right_rows))
+        raw_update(out, take_all_columns(_index_columns(left_arrays), left_rows))
         return with_late(out)
 
     def _execute_pandas_merge(
@@ -1966,7 +2012,10 @@ class PhysicalJoinChain(PhysicalPlan):
             and not context.user_set_index
         )
         # one join whose row order is seen keeps it at least cost by itself
-        compose_ok = compose_ok and (self.order_free or len(self.steps) > 1)
+        # (not batch by batch: it would build its lookup for each)
+        compose_ok = compose_ok and (
+            self.order_free or len(self.steps) > 1 or batch is not None
+        )
         restore = self.restore_order and not self.order_free
         if (
             compose_ok

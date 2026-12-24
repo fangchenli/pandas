@@ -405,8 +405,7 @@ TPC-H SF-10 at a 500 MB budget: all 22 right, the largest peak 1.5 GB
 
 **Joins of two tables.** An inner join on integer keys with a file scan too
 big to read whole (`join_memory.streams_alone`) is planned as a chain of one
-step, so it streams and splits in the same way. When its row order is seen it
-runs as the plain join it was. A table streams from a quarter of the budget by
+step, so it streams and splits in the same way. A table streams from a quarter of the budget by
 its decoded size, or half by the size its columns take in memory (dictionary
 coding can hide most of that).
 
@@ -419,7 +418,7 @@ coding can hide most of that).
 
 **Not split:** a join whose row order is seen, left, outer, semi and anti
 joins, tables below another table in the join tree, text or nullable keys,
-and tables in memory.
+and tables in memory. Some of these still stream (next section).
 
 **Next to Polars 2.2** (its streaming engine, the default since 2.0; TPC-H
 SF-10 from Parquet, 4 cores, fresh process a query, all answers right; its
@@ -430,11 +429,56 @@ budget set with `POLARS_OOC_MEMORY_BUDGET_MB`):
 | default budget: total time / largest peak | 31.1 s / 7.6 GB | 20.1 s / 3.7 GB |
 | 500 MB budget: total time / largest peak | 49.4 s / 1.4 GB | 37.0 s / 1.3 GB |
 
+### Left, semi and anti joins, and joins whose order is seen
+
+These give their rows in the left table's order, so the result is that of
+the left table's batches one after the other (`physical/join_side.py`,
+`join_memory.streamed_sides`).
+
+- **The left table streams** when it is a Parquet scan too big to read whole,
+  or the result of a join that streams. The right table is held with one
+  lookup of its one or two integer keys, built once and probed by every batch
+  (`HeldSide`, `jointree.KeyLookup`). A semi or anti join on one key keeps a
+  byte per value of the key's range instead (`KeyMembers`).
+- **A large right table of a semi or anti join** is not held at all. Its
+  batches are marked in a byte table over the range the footers give, when
+  that takes at most a fifth of the budget.
+- **An inner join or chain whose row order is seen** streams its first table,
+  if that is the one too big to read whole. Each batch's rows are put in the
+  order of the joins as written (`restore` in `run_chain`).
+- A projection that only leaves out or reorders columns no longer keeps the
+  scan below it from streaming.
+- A filter above a streamed join runs on each batch before they are joined.
+
+`lineitem` on the left, `part`, or the urgent `orders`, on the right; for
+the last but one, `orders` on the left and late `lineitem` rows on the right:
+
+| SF-10, 500 MB budget | before | now |
+| --- | --- | --- |
+| left join into a group-by on text | 4.7 s / 4.9 GB | 6.3 s / 0.5 GB |
+| semi join into a group-by | 1.1 s / 3.1 GB | 1.3 s / 0.3 GB |
+| anti join into a group-by | 1.4 s / 3.1 GB | 2.2 s / 0.4 GB |
+| left join, few rows kept in order | 2.1 s / 3.6 GB | 2.5 s / 0.3 GB |
+| semi join with the large table right | 1.6 s / 2.7 GB | 1.6 s / 0.5 GB |
+| inner join, rows kept in order | 0.9 s / 2.7 GB | 1.1 s / 0.3 GB |
+
+At SF-50 (`lineitem` 300M rows) and the default budget the semi and anti
+joins take 4.5 and 5.2 s and 1.8 and 2.5 GB, the left joins 10 and 26 s and
+1.8 and 4.8 GB. The anti join was killed for lack of memory before.
+
+**Still whole:** the right table of a left join, right and outer joins, and
+text, nullable or more than two keys. A left join with 75M `orders` on the
+right peaks at 11 GB at SF-50.
+
+Two wrong results older than this were found on the way. A window over
+partitions above a chain that streams was computed batch by batch when a
+group-by followed. And a new column over a join of a file that stores an
+unnamed index raised `KeyError`: that index is no longer a column of the scan.
+
 ### A warning when a join will not fit
 
-For those, `join_memory.warn_of_large_joins` raises a `MemoryBudgetWarning`
-before the query reads anything, when the tables a join holds take more than
-the budget. Tables with a filter, the lookup of a table that a filtered one
+`join_memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the
+query reads anything, when the tables a join holds take more than the budget. Tables with a filter, the lookup of a table that a filtered one
 below it reduces first, tables in memory and subqueries are left out: their
 size is not known. The message then says "at least", not "about". A join
 that does not stream holds all its tables; their sizes are counted, not its
@@ -457,6 +501,10 @@ of the streamed table, filters that pass nothing, chains whose order is
 seen; the tie check with and without ties (and at a top-k cut, and for a
 group-by's order); constant group keys; part compaction in the group-by;
 the distinct of a large scan; and scans that build no row index.
+
+`pandas/tests/lazy/test_join_side.py` does the same for left, semi and anti
+joins (repeated, sparse and two-part keys, empty sides, names both tables
+have, windows and limits above the join) and for joins whose order is seen.
 
 `pandas/tests/lazy/test_sink_parquet.py` writes scans, sorts (ties, text
 descending, NaN, computed keys, rows after the sort), group-bys and empty
