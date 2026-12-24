@@ -914,6 +914,41 @@ others.
 What is left of the split inner join: `orders` is built four times, once per
 group of parts, about a second in all.
 
+### Many groups in no order
+
+A key that comes a few times in the whole input hardly comes twice in a batch.
+The rows were split by key into 64 parts, for the most part on disk, and each part
+was grouped twice. Now every batch is added to one table of all groups
+(`groupby_table.py`, December 24, 2026).
+
+- **One record per group**: its key, packed into 64 bits as in "Distinct rows that
+  repeat", and its sums, counts, minima, maxima and first row, 20 bytes for one
+  sum. A byte for each record with 7 bits of the key's hash leads to the right one
+  of eight at once (`lazy_rows.add_to_groups`).
+- **Threads share nothing and do not wait.** The table has 64 regions by the hash,
+  and a thread takes the rows of its regions, one batch after the other, whether or
+  not the others are done with them.
+- **Sized by the first batch**: how many of its rows repeat tells how many groups
+  there are, if keys come at random (`groups_of`). A region that fills up moves to
+  a larger one.
+- **When the budget is full**, a region lets no new group in. Rows of the groups it
+  has are added, the others are held and split as before; a group is never in both.
+- **When it is used**: sums, counts, means, minima and maxima of NumPy numbers, by
+  keys that pack, from 1,024 groups in the first batch on, if a quarter of the
+  groups may fit. A single key of close whole numbers has its place without a table
+  ("Group-bys above a join"), and an input in the order of its key needs none.
+
+SF-10 `lineitem`, 500 MB, to a file, old and new in turn:
+
+| | before | now | Polars |
+| --- | --- | --- | --- |
+| sum by part and supplier (8M groups) | 4.5 s / 1.3 GB | 3.7 s / 0.9 GB | 3.0 s / 1.7 GB |
+| sum and maximum by supplier and quantity (5M) | 5.6 s / 1.2 GB | 3.7 s / 0.9 GB | 3.4 s / 2.0 GB |
+| sum and mean by supplier and a text (700K) | 13.4 s / 1.0 GB | 3.6 s / 0.6 GB | 2.6 s / 2.8 GB |
+
+With memory for the whole input a group-by with many groups still reads it whole,
+which takes twice as long as batches would (7.1 s against 3.8 for the first).
+
 ### Sorts in the middle of a plan
 
 Only a sort written to a file was done in parts; one with an operator above it
@@ -1034,7 +1069,7 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | inner join of two such scans with `orders`, then a group-by | 4.7 s / 0.6 GB | 3.8 s / 1.7 GB |
 | sort, then the first of each group | 4.2 s / 0.8 GB | 12.2 s / 4.3 GB |
 | group-by with 15M groups in the order of the file, to a file | 1.7 s / 0.6 GB | 1.8 s / 1.2 GB |
-| group-by with 8M groups in no order, to a file | 4.5 s / 1.2 GB | 3.1 s / 1.7 GB |
+| group-by with 8M groups in no order, to a file | 3.7 s / 0.9 GB | 3.0 s / 1.7 GB |
 | inner join with `orders`, to a file | 9.0 s / 1.2 GB | 7.5 s / 1.9 GB |
 | left join with `orders`, to a file | 10.0 s / 1.2 GB | 9.0 s / 1.9 GB |
 | join with a group-by of the same table | 4.1 s / 0.6 GB | 3.9 s / 1.4 GB |
@@ -1184,6 +1219,9 @@ categorical columns carried as codes, and checks which sorts are not split.
 of its key, nearly so and shuffled at budgets of 50 KB to 1 GB against the frame
 in memory, and checks the kernels that number keys and add to their places, the
 cuts of a run and the file of the parts.
+
+`pandas/tests/lazy/test_groupby_table.py` checks the table of groups, its kernels,
+and group-bys whose groups do not all fit it.
 
 `pandas/tests/lazy/test_seen_keys.py` checks the table of the keys seen, its
 kernels and the distincts that use it.

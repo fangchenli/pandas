@@ -25,9 +25,11 @@ groupby_run.py. A consumer that takes batches gets the groups in pieces.
 
 from __future__ import annotations
 
+from collections import deque
 import contextlib
 import dataclasses
 import functools
+import math
 import sys
 import threading
 from contextvars import copy_context
@@ -60,8 +62,18 @@ from pandas.lazy.physical.by_parts import (
     in_input_order,
 )
 from pandas.lazy.physical.groupby_coded import part_aggregates
-from pandas.lazy.physical.groupby_dense import DenseGroups
+from pandas.lazy.physical.groupby_dense import (
+    DenseGroups,
+    is_float,
+    is_whole,
+)
 from pandas.lazy.physical.groupby_run import SortedRun
+from pandas.lazy.physical.groupby_table import (
+    MOST_ROWS,
+    AddedRows,
+    GroupTable,
+    groups_of,
+)
 from pandas.lazy.physical.join import take_all_columns
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import (
@@ -108,6 +120,8 @@ _WORK_SHARE = 0.5
 _RUN_ROWS = 1 << 18
 # Groups of the first batch from which a place for each key may pay
 _MANY_GROUPS = 1 << 10
+# Batches on their way into a table of groups at once, at most
+_BATCHES_ADDED = 4
 # Bytes a held input row costs by the end, as a multiple of its own
 _RAW_FINISH_FACTOR = 3
 # Kept rows become a partial table when it has at most this share of them
@@ -344,6 +358,12 @@ class _Piece:
         )
         return {**self.arrays, name: at}
 
+    def of_rows(self, rows: np.ndarray) -> _Piece:
+        """The piece of ``rows``, ascending, of these."""
+        arrays = dict(take_all_columns(self.arrays, rows, late=False))
+        at = rows if self.rows is None else self.rows[rows]
+        return _Piece(arrays, self.start, None if self.start is None else at)
+
 
 class _Streamed:
     """The running state of one streamed group-by."""
@@ -389,6 +409,18 @@ class _Streamed:
         self.dense: DenseGroups | None = None
         self.may_be_dense = len(plan.group_cols) == 1 and plan.partial is not None
         self.dense_from = 0
+        # a table of all groups, as far as they fit, which the batches are
+        # added to, and the plan of its partial tables; what is held besides
+        # are rows of other groups
+        self.table: GroupTable | None = None
+        self.table_plan: _Plan | None = None
+        # the batches on their way there: bytes, rows, what takes the others
+        self.adding: deque[tuple[int, AddedRows, Callable[[np.ndarray], None]]] = (
+            deque()
+        )
+        self.may_be_table = bool(plan.group_cols) and plan.partial is not None
+        # about how many groups there are, by those of the first batch
+        self.groups = 0.0
         # a partial table, for the types of its columns
         self.like: ArrayDict = {}
         self.n_input = 0
@@ -405,7 +437,6 @@ class _Streamed:
             dict.fromkeys([*plan.group_cols, *(c for _, c, _ in plan.specs)])
         )
         arrays: ArrayDict = {c: batch[c] for c in relevant}
-        n = n_rows(batch)
         selection = batch.get(SELECTION_COL)
         rows = None
         if selection is not None:
@@ -418,15 +449,33 @@ class _Streamed:
             if self._add_dense(arrays, selection, offset):
                 return
             self._end_dense()
-            plan = self.plan
+        if self.may_be_table and self.like and self._add_table(arrays, rows, offset):
+            return
+        self._add_rows(arrays, rows, selection, offset)
+
+    def _add_rows(
+        self,
+        arrays: ArrayDict,
+        rows: np.ndarray | None,
+        selection: np.ndarray | None,
+        offset: int,
+    ) -> None:
+        """Hold the ``rows`` of a batch, or all, as they are or as a partial
+        table. ``selection`` says the same."""
+        plan = self.plan
+        n = n_rows(arrays)
         if plan.partial is not None:
             if plan.group_cols and plan.first_row is not None:
-                arrays[plan.first_row] = np.arange(offset, offset + n, dtype=np.int64)
+                first_rows = np.arange(offset, offset + n, dtype=np.int64)
+                arrays = {**arrays, plan.first_row: first_rows}
             piece = self._aggregate(arrays, plan.partial, selection)
-            if self.may_be_dense and not self.like:
-                self.like = {name: arr[:0] for name, arr in piece.items()}
-                self.may_be_dense = n_rows(piece) >= _MANY_GROUPS
             kept = n if rows is None else len(rows)
+            if (self.may_be_dense or self.may_be_table) and not self.like:
+                self.like = {name: arr[:0] for name, arr in piece.items()}
+                many = n_rows(piece) >= _MANY_GROUPS
+                self.may_be_dense = self.may_be_dense and many
+                self.groups = groups_of(kept, n_rows(piece))
+                self.may_be_table = self.may_be_table and many
             if (
                 self.n_partials == 0
                 and plan.group_cols
@@ -518,6 +567,147 @@ class _Streamed:
         self._free()
         for _, read in dense.pieces():
             self._hold_any(_Piece(read()))
+
+    def _add_table(
+        self, arrays: ArrayDict, rows: np.ndarray | None, offset: int
+    ) -> bool:
+        """Add a batch (its ``rows``, or all) to the table of groups, and what
+        is held before it. False when it has to go the usual way."""
+        plan = self.table_plan or self.partial_plan or self.plan
+        partial, first_row = plan.partial, plan.first_row
+        assert partial is not None and plan.merge is not None
+        batch = arrays
+        arrays = _with_floats(arrays, self.floats)
+        if first_row is not None:
+            at = np.arange(offset, self.n_input, dtype=np.int64)
+            arrays = {**arrays, first_row: at}
+        table = self.table
+        if table is None:
+            if self.run is not None or self.parts is not None:
+                # (in the order of its first key, so far; or it is too late)
+                self.may_be_table = self.parts is None
+                return False
+            if self.may_be_dense and self.dense_from <= 4 * self.n_input:
+                return False  # a place for each key takes less, and soon will do
+            self.may_be_table = False
+            if self.groups == math.inf:
+                return False  # (no key came twice yet)
+            specs = partial if self.plan.partial is None else plan.merge
+            held = [
+                _with_floats(piece.with_first_rows(first_row), self.floats)
+                for piece in self.pending
+            ]
+            if not _addable(partial, arrays):
+                return False
+            table = GroupTable(
+                plan.group_cols,
+                partial,
+                first_row,
+                arrays,
+                self.like,
+                self._reserve,
+                self._release,
+            )
+            if self.n_input > MOST_ROWS or not all(
+                table.takes(specs, part) for part in held
+            ):
+                return False
+            # (what is held moves there; until then it counts twice at most)
+            size = self.held
+            self._free()
+            if not table.start(arrays, self.n_input, self.groups):
+                self._fits(size)
+                return False
+            self.may_be_table = True
+            self.may_be_dense = False
+            self.table, self.table_plan = table, plan
+            pending, self.pending = self.pending, []
+            for piece, part in zip(pending, held, strict=True):
+                added = table.add(part, specs, None, merges=specs is plan.merge)
+                hold = functools.partial(self._hold_rows, piece)
+                self._on_its_way(arrays_nbytes(part), added, hold)
+        if self.n_input > MOST_ROWS or not table.takes(partial, arrays):
+            self._end_table()
+            return False
+        self._on_its_way(
+            arrays_nbytes(arrays),
+            table.add(arrays, partial, rows),
+            functools.partial(self._add_others, batch, offset),
+        )
+        return True
+
+    def _on_its_way(
+        self, size: int, added: AddedRows, hold: Callable[[np.ndarray], None]
+    ) -> None:
+        """Rows are being added to the table: ``hold`` takes those of them that
+        have no place there, in the order of the batches."""
+        self.adding.append((size, added, hold))
+        most = None if self.budget is None else self.budget.share(_PLACING_SHARE)
+        while len(self.adding) > _BATCHES_ADDED or (
+            len(self.adding) > 1
+            and most is not None
+            and sum(size for size, _, _ in self.adding) > most
+        ):
+            self._added()
+
+    def _added(self) -> None:
+        _, added, hold = self.adding.popleft()
+        left = added.left()
+        if len(left):
+            hold(left)
+
+    def _hold_rows(self, piece: _Piece, rows: np.ndarray) -> None:
+        self._hold_any(piece.of_rows(rows))
+
+    def _add_others(self, arrays: ArrayDict, offset: int, rows: np.ndarray) -> None:
+        """Hold ``rows`` of a batch, whose groups are not in the table."""
+        n = n_rows(arrays)
+        if len(rows) == n:
+            self._add_rows(arrays, None, None, offset)
+            return
+        selection = np.zeros(n, dtype=bool)
+        selection[rows] = True
+        self._add_rows(arrays, rows, selection, offset)
+
+    def _end_table(self) -> None:
+        """The batches to come cannot be added to the table (floats, where the
+        others had whole numbers): its groups are partial tables from now on."""
+        while self.adding:
+            self._added()
+        table, plan = self.table, self.table_plan
+        assert table is not None and plan is not None
+        self.table = self.table_plan = None
+        self.may_be_table = False
+        if self.plan.partial is None and not self.pending and self.parts is None:
+            self.plan = plan  # (every row had a place)
+            self.partial_plan = None
+        if self.plan.partial is not None:
+            self.n_partials += 2  # (they have to be merged)
+            for _, read in table.pieces():
+                self._hold_any(_Piece(read()))
+            return
+        # rows of other groups are held as they are: the table goes beside them,
+        # as if it were made of the rows of each part (``_compact``)
+        self.placing.finish()
+        held, self.pending = self.pending, []
+        self._free()
+        if self.parts is None:
+            self.parts = Partitions(plan.group_cols, 0, f"g{id(self):x}")
+        parts, compacted = self.parts, self.compacted
+        if compacted is None:
+            compacted = Partitions(parts.keys, 0, parts.tag + "c", parts.folder)
+        self.compacted, self.compacted_plan = compacted, plan
+        self.partial_plan = None
+        if self.budget is not None and parts.in_memory:
+            folder = self.budget.spill_dir()
+            self.budget.spilled_bytes += parts.to_disk(folder)
+            self.budget.spilled_bytes += compacted.to_disk(folder)
+        for p in held:
+            self._spill(p)
+        for _, read in table.pieces():
+            written = compacted.write(read())
+            if self.budget is not None:
+                self.budget.spilled_bytes += written
 
     def _aggregate(
         self,
@@ -695,21 +885,27 @@ class _Streamed:
         return list(pool.map(task, range(PARTS)))
 
     def _fits(self, size: int) -> bool:
+        if not self._reserve(size):
+            return False
+        self.held += size
+        return True
+
+    def _reserve(self, size: int) -> bool:
         if self.budget is None:
             return True
         assert self.cap is not None
         # the cap is for the state of every group-by of the query together
         # (two can stream side by side)
-        if self.budget.used + size > self.cap or not self.budget.reserve(size):
-            return False
-        self.held += size
-        return True
+        return self.budget.used + size <= self.cap and self.budget.reserve(size)
+
+    def _release(self, size: int) -> None:
+        if self.budget is not None:
+            self.budget.release(size)
 
     def _free(self, size: int | None = None) -> None:
         """Give back ``size`` bytes held, or all."""
         size = self.held if size is None else size
-        if self.budget is not None:
-            self.budget.release(size)
+        self._release(size)
         self.held -= size
 
     def _spill(self, piece: _Piece) -> None:
@@ -802,9 +998,13 @@ class _Streamed:
     def _results(self) -> Generator[ArrayDict]:
         """The groups in pieces (one at least)."""
         try:
+            while self.adding:
+                self._added()
             self.placing.finish()
             if self.dense is not None:
                 yield from _some(self._dense_results(self.dense))
+            elif self.table is not None:
+                yield from _some(self._table_results(self.table))
             elif self.run is not None:
                 yield from self._run_results(self.run)
             elif self.parts is None:
@@ -818,6 +1018,11 @@ class _Streamed:
         """Give back what is held: at the end, or after an error."""
         self.pending = []
         self._free()
+        for _, added, _ in self.adding:
+            added.wait()
+        self.adding.clear()
+        if self.table is not None:
+            self.table.close()
 
     def _run_results(self, run: SortedRun) -> Iterator[ArrayDict]:
         held, self.pending = [p.arrays for p in self.pending], []
@@ -853,6 +1058,22 @@ class _Streamed:
             self.done += 1 / len(pieces)
             yield piece
 
+    def _table_results(self, table: GroupTable) -> Iterator[ArrayDict]:
+        """The groups of the table, then the others."""
+        n = len(table)
+        share = n / max(n + table.left, 1)
+        pieces = table.pieces()
+        for piece in bounded_map(pieces, self._work_limit()):
+            self.done += share / len(pieces)
+            yield piece
+        if self.parts is not None:
+            yield from self._part_results(self.parts)
+        elif self.pending:
+            first_row = self.plan.first_row
+            yield self._finish_held(
+                [p.with_first_rows(first_row) for p in self.pending]
+            )
+
     def _work_limit(self) -> int | None:
         return None if self.budget is None else self.budget.share(_WORK_SHARE)
 
@@ -878,7 +1099,8 @@ class _Streamed:
                 context = self.sub.clone_for_subplan()
                 return list(self._finish_part(parts, i, context))
 
-        whole = max(sum(sizes), 1)
+        # (what is not done yet, if there was a table besides)
+        whole = max(sum(sizes), 1) / (1 - min(self.done, 0.99))
         for size, done in zip(
             sizes,
             bounded_map(
@@ -897,7 +1119,11 @@ class _Streamed:
         if plan.merge is None:
             joined = _joined(pieces)
             specs = list(plan.specs)
-            if plan.first_row is not None and plan.first_row in joined:
+            if self.table_plan is not None:
+                # (as the groups of the table are)
+                assert self.table_plan.partial is not None
+                specs = self.table_plan.partial
+            elif plan.first_row is not None and plan.first_row in joined:
                 specs.append((plan.first_row, plan.first_row, "min"))
             if context is not None:
                 return self._aggregate_part(joined, specs, context)
@@ -930,7 +1156,8 @@ class _Streamed:
             yield self._merge([arrays], context)
 
     def _shape(self, result: ArrayDict, context: ExecutionContext) -> ArrayDict:
-        return shaped(self.node, self.plan, result, context)
+        plan = self.table_plan or self.plan
+        return shaped(self.node, plan, result, context)
 
 
 def _group_by(
@@ -1091,6 +1318,15 @@ def _no_number(arr: ArrayLike) -> np.ndarray | None:
     elif pa.types.is_floating(arr.type):
         nan = np.asarray(pc.is_null(arr, nan_is_null=True))
     return nan if nan is not None and nan.any() else None
+
+
+def _addable(specs: list[AggSpec], arrays: ArrayDict) -> bool:
+    """Whether the values of ``specs`` may be added to a table of groups."""
+    return all(
+        func in ("sum", "count", "min", "max")
+        and (is_whole(arrays[col]) or is_float(arrays[col]))
+        for _, col, func in specs
+    )
 
 
 def _joined(pieces: list[ArrayDict]) -> ArrayDict:

@@ -69,3 +69,26 @@ def enter_keys(
 ) -> bool: ...
 def set_key_bits(keys: np.ndarray, bits: np.ndarray, out: np.ndarray) -> int: ...
 def rows_with_bits(keys: np.ndarray, bits: np.ndarray, out: np.ndarray) -> int: ...
+def add_to_groups(
+    keys: np.ndarray,
+    chosen: np.ndarray | None,
+    regions: list[np.ndarray],
+    sizes: np.ndarray,
+    counts: np.ndarray,
+    most: np.ndarray,
+    lo: int,
+    hi: int,
+    width: int,
+    steps: list[tuple[int, int, np.ndarray | None]],
+    out: np.ndarray,
+) -> int: ...
+def rows_by_region(
+    keys: np.ndarray,
+    chosen: np.ndarray | None,
+    start: int,
+    cuts: np.ndarray,
+    out: np.ndarray,
+) -> np.ndarray: ...
+def move_groups(
+    region: np.ndarray, size: int, into: np.ndarray, new_size: int, width: int
+) -> None: ...

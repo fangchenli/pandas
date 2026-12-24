@@ -62,7 +62,7 @@ _SHARED_ROWS = 1 << 15
 _PIECE = 1 << 19
 
 
-def _is_whole(arr: ArrayLike) -> bool:
+def is_whole(arr: ArrayLike) -> bool:
     return (
         isinstance(arr, np.ndarray)
         and arr.dtype.kind in "iu"
@@ -70,7 +70,7 @@ def _is_whole(arr: ArrayLike) -> bool:
     )
 
 
-def _is_float(arr: ArrayLike) -> bool:
+def is_float(arr: ArrayLike) -> bool:
     return isinstance(arr, np.ndarray) and arr.dtype == np.float64
 
 
@@ -103,18 +103,18 @@ class DenseGroups:
         """Whether ``arrays`` can be added: whole numbers and floats, of the
         kind that the places have (a computed column may be whole numbers in
         some batches and floats in others)."""
-        if not _is_whole(arrays[self.key]):
+        if not is_whole(arrays[self.key]):
             return False
         for out, col, func in specs:
-            floats = _is_float(arrays[col])
+            floats = is_float(arrays[col])
             if func not in ("sum", "count", "min", "max") or not (
-                floats or _is_whole(arrays[col])
+                floats or is_whole(arrays[col])
             ):
                 return False
             if (
                 func != "count"
                 and out in self.places
-                and _is_float(self.places[out]) != floats
+                and is_float(self.places[out]) != floats
             ):
                 return False
         return True
@@ -154,7 +154,7 @@ class DenseGroups:
 
         self.rows = moved(self.rows if self.size else None, 0, np.int64)
         for out, col, func in self.specs:
-            floats = _is_float(tables[0][col])
+            floats = is_float(tables[0][col])
             self.places[out] = moved(
                 self.places.get(out),
                 _STEPS[func, floats][1],
@@ -177,7 +177,7 @@ class DenseGroups:
             (_COUNT_ROWS, self.rows, None)
         ]
         for out, col, func in specs:
-            floats = _is_float(arrays[col])
+            floats = is_float(arrays[col])
             values = np.ascontiguousarray(
                 arrays[col], dtype=np.float64 if floats else np.int64
             )

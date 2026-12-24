@@ -257,8 +257,11 @@ def _space(columns: list[PackedColumn]) -> int:
     return math.prod(column.width + 1 for column in columns)
 
 
-def packed(arrays: ArrayDict, columns: list[PackedColumn]) -> np.ndarray:
-    """The key of each row, ``NO_KEY`` where it has none."""
+def packed(
+    arrays: ArrayDict, columns: list[PackedColumn], missing_has_key: bool = True
+) -> np.ndarray:
+    """The key of each row, ``NO_KEY`` where it has none, or where a value is
+    missing if not ``missing_has_key``."""
     keys = np.ones(n_rows(arrays), dtype=np.uint64)
     for column in columns:
         arr = arrays[column.name]
@@ -275,7 +278,7 @@ def packed(arrays: ArrayDict, columns: list[PackedColumn]) -> np.ndarray:
         pack_column(
             values,
             missing,
-            nan_is_missing,
+            nan_is_missing and missing_has_key,
             column.scale,
             column.unit,
             column.low,
@@ -283,7 +286,42 @@ def packed(arrays: ArrayDict, columns: list[PackedColumn]) -> np.ndarray:
             column.step,
             keys,
         )
+        if missing is not None and not missing_has_key:
+            keys[missing != 0] = NO_KEY
     return keys
+
+
+def unpacked(
+    keys: np.ndarray, columns: list[PackedColumn], like: ArrayDict
+) -> ArrayDict:
+    """The values that ``packed`` made ``keys`` of, none missing, in the types
+    of ``like``."""
+    out: ArrayDict = {}
+    keys = keys - np.uint64(1)
+    for column in columns:
+        codes = keys // np.uint64(column.step) % np.uint64(column.width + 1)
+        at = (codes - np.uint64(1)).astype(np.int64)
+        arr = like[column.name]
+        if column.texts is not None:
+            assert not isinstance(arr, np.ndarray)
+            out[column.name] = column.texts.take(pa.array(at)).cast(arr.type)
+            continue
+        values: np.ndarray = at * column.unit + column.low
+        if column.scale != 1:
+            values = values / column.scale
+        if isinstance(arr, np.ndarray):
+            out[column.name] = (
+                values.view(arr.dtype)
+                if arr.dtype.kind in "mM"
+                else values.astype(arr.dtype, copy=False)
+            )
+        elif pa.types.is_temporal(arr.type):
+            wide = arr.type.bit_width == 64
+            held = pa.array(values if wide else values.astype(np.int32))
+            out[column.name] = held.view(arr.type)
+        else:
+            out[column.name] = pa.array(values).cast(arr.type)
+    return out
 
 
 class KeyTable:
