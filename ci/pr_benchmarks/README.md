@@ -1,0 +1,78 @@
+# Benchmarks on pull requests
+
+A maintainer comments on a pull request, and gets a comparison of the pull request
+with the commit it started from:
+
+| Comment | Benchmarks |
+| --- | --- |
+| `/benchmark` | those that run the code the pull request changes |
+| `/benchmark rolling.Methods` | those that match a pattern |
+
+Only people with write access can start a run. A run times at most 200 benchmarks,
+counting each set of parameters as one, and stops timing after two hours.
+
+## How it works
+
+1. `.github/workflows/pr-benchmarks.yml` checks who commented and fixes the two commits.
+2. `azure/run.sh` starts an Azure machine and waits for one results file.
+3. On the machine, `azure/machine.sh` builds both versions, `related.py` picks the
+   benchmarks, and `measure.py` times them.
+4. The machine is deleted, and `report.py` turns the results into a comment.
+
+**Picking benchmarks.** `changed_code.py` finds the functions that differ between the
+two commits, in Python and Cython. `related.py` runs the benchmarks once and watches
+for those functions. It keeps the benchmarks that spend the largest share of their
+time in them. Two things it cannot see:
+
+- code compiled by Numba
+- changed Cython operators and properties, for which every benchmark that uses the
+  module counts as related, after all others
+
+**Comparing.** The two versions take turns, three times each. A benchmark is reported
+only if the middle values are more than 10% apart and every run of one version is
+slower than every run of the other. Small changes are therefore missed. The full
+timings are in the artifact of the workflow run.
+
+## Security
+
+Pull request code runs on the Azure machine and nowhere else. The machine has no Azure
+identity, accepts no connections, and can create one results file. The jobs that hold
+credentials never check out the pull request, and `report.py` treats the results as
+untrusted. Keep it that way when changing these files.
+
+## Set up
+
+You need the Azure CLI, and the Owner role on the subscription.
+
+```sh
+az login
+az account set --subscription "<subscription>"
+az group create --name pandas-benchmarks --location eastus
+az deployment group create --resource-group pandas-benchmarks \
+  --template-file ci/pr_benchmarks/azure/setup.bicep \
+  --parameters repositories='["pandas-dev/pandas"]' alertEmails='["<you@example.com>"]' \
+  --query properties.outputs
+```
+
+Then on GitHub, under Settings:
+
+1. **Environments:** create `azure-benchmarks`. Limit its deployment branches to `main`.
+   Add the five outputs of the last command as environment **variables**. None of them
+   is a secret.
+2. **Secrets and variables > Actions > Variables:** add `PR_BENCHMARKS` with the value
+   `on`. Delete it to turn everything off.
+
+The variable `MACHINE_SIZE` in the environment changes the machine from the default
+`Standard_D8as_v5`. A new subscription may need a quota increase for its size.
+
+GitHub runs comment workflows from the default branch, so `/benchmark` works only once
+these files are on it.
+
+## Cost
+
+A run costs about as much as the machine does for its length: $0.34 an hour in East US
+in September 2026. The budget in `setup.bicep` sends mail and does not stop anything.
+A machine that is left behind is deleted within about seven hours.
+
+To remove everything, delete the resource group:
+`az group delete --name pandas-benchmarks`.

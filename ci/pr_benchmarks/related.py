@@ -1,0 +1,320 @@
+"""
+Choose the benchmarks that run the code a pull request changes.
+
+Every benchmark is run once with each of its parameters, while watching for the
+changed functions. The ones that spend the largest share of their time in those
+functions are kept, up to a limit. Benchmarks run side by side in here, because
+only the share matters and not the exact time.
+
+This runs pull request code, so it belongs on the benchmark machine.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import itertools
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import re
+import sys
+from time import perf_counter
+
+from changed_code import changed_code
+
+TOOL = 3  # An id that sys.monitoring leaves free
+CHUNK = 40  # Sets of parameters that one child process runs
+TIMEOUT = 300  # Seconds for one child process
+
+
+class Watch:
+    """Measure the time spent in the changed functions."""
+
+    def __init__(self, changed: dict, benchmark_dir: str) -> None:
+        self.files = {
+            **changed["python"],
+            **{f"benchmarks/{k}": v for k, v in changed["benchmarks"].items()},
+        }
+        self.cython = {
+            module: re.compile("|".join(names))
+            for module, names in changed["cython"].items()
+        }
+        self.benchmark_dir = os.path.dirname(benchmark_dir) + os.sep
+        self.unseen = set(changed["unseen"])
+        self.known: dict = {}
+        self.reset()
+
+    def reset(self) -> None:
+        self.depth = 0
+        self.started = 0.0
+        self.inside = 0.0
+        self.calls = 0
+        self.near = False
+
+    def enter(self) -> None:
+        self.calls += 1
+        if self.depth == 0:
+            self.started = perf_counter()
+        self.depth += 1
+
+    def leave(self) -> None:
+        if self.depth:
+            self.depth -= 1
+            if self.depth == 0:
+                self.inside += perf_counter() - self.started
+
+    def is_changed_python(self, code) -> bool:
+        if (known := self.known.get(code)) is None:
+            path = code.co_filename
+            if path.startswith(self.benchmark_dir):
+                path = path.removeprefix(self.benchmark_dir)
+            else:
+                path = "pandas/" + path.rpartition("/pandas/")[2]
+            names = self.files.get(path, ())
+            outer = code.co_qualname.split(".<locals>")[0]
+            known = self.known[code] = outer in names
+        return known
+
+    def is_changed_cython(self, function) -> bool:
+        module = getattr(function, "__module__", None)
+        if not isinstance(module, str):
+            owner = getattr(function, "__objclass__", None)
+            owner = owner or type(getattr(function, "__self__", None))
+            module = getattr(owner, "__module__", None)
+        self.near |= module in self.unseen
+        pattern = self.cython.get(module)
+        name = getattr(function, "__name__", None)
+        if pattern is None or not isinstance(name, str):
+            return False
+        # Calling a class runs its constructor.
+        names = (
+            ("__cinit__", "__init__", "__new__")
+            if isinstance(function, type)
+            else (name,)
+        )
+        return any(pattern.fullmatch(n) for n in names)
+
+    @contextlib.contextmanager
+    def on(self):
+        monitoring = sys.monitoring
+        events = monitoring.events
+
+        def start(code, offset):
+            if not self.is_changed_python(code):
+                return monitoring.DISABLE
+            self.enter()
+
+        def stop(code, offset, value):
+            if not self.is_changed_python(code):
+                return monitoring.DISABLE
+            self.leave()
+
+        def unwind(code, offset, error):
+            if self.is_changed_python(code):
+                self.leave()
+
+        def call(code, offset, function, first):
+            if self.is_changed_cython(function):
+                self.enter()
+
+        def returned(code, offset, function, first):
+            if self.is_changed_cython(function):
+                self.leave()
+
+        callbacks = {
+            events.PY_START: start,
+            events.PY_RESUME: start,
+            events.PY_RETURN: stop,
+            events.PY_YIELD: stop,
+            events.PY_UNWIND: unwind,
+        }
+        if self.cython:
+            callbacks |= {
+                events.CALL: call,
+                events.C_RETURN: returned,
+                events.C_RAISE: returned,
+            }
+        monitoring.use_tool_id(TOOL, "pandas-benchmarks")
+        for event, callback in callbacks.items():
+            monitoring.register_callback(TOOL, event, callback)
+        chosen = events.PY_START | events.PY_RESUME | events.PY_RETURN
+        chosen |= events.PY_YIELD | events.PY_UNWIND
+        if self.cython:
+            chosen |= events.CALL
+        monitoring.set_events(TOOL, chosen)
+        try:
+            yield
+        finally:
+            monitoring.set_events(TOOL, 0)
+            monitoring.free_tool_id(TOOL)
+
+
+def find_benchmarks(root: str) -> list:
+    from asv_runner.discovery import disc_benchmarks
+
+    return list(disc_benchmarks(root, ignore_import_errors=True))
+
+
+def full_names(benchmark) -> list[str]:
+    """The name with each set of parameters, as asv matches it with --bench."""
+    if not benchmark.params:
+        return [benchmark.name]
+    combinations = itertools.product(*benchmark.params)
+    return [f"{benchmark.name}({', '.join(names)})" for names in combinations]
+
+
+def spread(benchmark) -> list[int]:
+    """
+    A few sets of parameters that use every value of every parameter.
+
+    Trying all sets of a benchmark that never runs the changed code is most of the
+    work: one group-by benchmark has 1,632 of them, but no parameter over 34.
+    """
+    chosen = {0}
+    lengths = [len(values) for values in benchmark.params]
+    for turn in range(max(lengths, default=0)):
+        index = 0
+        for length in lengths:
+            index = index * length + turn % length
+        chosen.add(index)
+    return sorted(chosen)
+
+
+def run_benchmark(benchmark, which: list[int], watch: Watch, connection) -> None:
+    """Run one benchmark with some of its parameters, in a child process."""
+    # If memory runs out, lose this process and not the one that waits for it.
+    with contextlib.suppress(OSError):
+        Path("/proc/self/oom_score_adj").write_text("1000")
+    sink = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(sink, 1)
+    os.dup2(sink, 2)
+    found = []
+    if benchmark._setup_cache is not None:
+        benchmark.set_cache(benchmark.do_setup_cache())
+    names = full_names(benchmark)
+    for i in which:
+        name = names[i]
+        if benchmark.params:
+            benchmark.set_param_idx(i)
+        try:
+            watch.reset()
+            with watch.on():
+                skip = benchmark.do_setup()
+            if skip:
+                continue
+            near = watch.near
+            watch.reset()
+            with watch.on():
+                began = perf_counter()
+                benchmark.func(*benchmark._build_params())
+                total = perf_counter() - began
+            benchmark.do_teardown()
+        except Exception:
+            # It fails in the timed runs as well, which is where it is reported.
+            continue
+        # A changed operator cannot be seen, so a benchmark that uses its module
+        # counts as related, but comes after the ones that surely are.
+        if watch.calls or near or watch.near:
+            found.append((name, min(watch.inside / total, 1.0)))
+    connection.send(found)
+    connection.close()
+
+
+def watch_parts(parts: list, watch: Watch, jobs: int) -> list:
+    """Run each part in a child process. The result is None if it broke."""
+    context = multiprocessing.get_context("fork")
+
+    def one(part):
+        receiver, sender = context.Pipe(duplex=False)
+        process = context.Process(
+            target=run_benchmark, args=(*part, watch, sender), daemon=True
+        )
+        process.start()
+        sender.close()
+        try:
+            return receiver.recv() if receiver.poll(TIMEOUT) else None
+        except EOFError:
+            return None
+        finally:
+            process.kill()
+            process.join()
+
+    with ThreadPoolExecutor(jobs) as pool:
+        return list(pool.map(one, parts))
+
+
+def watch_all(benchmarks: list, watch: Watch, jobs: int) -> tuple[int, list, list]:
+    """Try a few parameters of every benchmark, then all where that found some."""
+    first = [(b, spread(b)) for b in benchmarks]
+    results = watch_parts(first, watch, jobs)
+    second = []
+    for (benchmark, tried), result in zip(first, results, strict=True):
+        if result:
+            rest = sorted(set(range(len(full_names(benchmark)))) - set(tried))
+            second += [
+                (benchmark, rest[i : i + CHUNK]) for i in range(0, len(rest), CHUNK)
+            ]
+    results += watch_parts(second, watch, jobs)
+    found = [item for result in results for item in result or ()]
+    lost = {
+        b.name
+        for (b, _), result in zip(first + second, results, strict=True)
+        if result is None
+    }
+    return sum(len(full_names(b)) for b in benchmarks), found, sorted(lost)
+
+
+def choose(found: list[tuple[str, float]], limit: int) -> list[str]:
+    """
+    Take the benchmarks with the largest share of their time in changed code.
+
+    One set of parameters is taken from every benchmark before a second one is
+    taken from any, so that a benchmark with many parameters cannot fill the run.
+    """
+    groups = defaultdict(list)
+    for name, share in sorted(found, key=lambda item: (-item[1], item[0])):
+        groups[name.split("(")[0]].append((name, share))
+    order = sorted(
+        (turn, -share, name)
+        for group in groups.values()
+        for turn, (name, share) in enumerate(group)
+    )
+    return [name for _, _, name in order[:limit]]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True, help="clone with both commits")
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head", required=True)
+    parser.add_argument(
+        "--pattern", default="", help="take the benchmarks that match this instead"
+    )
+    parser.add_argument("--limit", type=int, default=200)
+    parser.add_argument("--jobs", type=int, default=os.cpu_count())
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+
+    root = str(Path(args.repo).resolve() / "asv_bench" / "benchmarks")
+    sys.path.insert(0, os.path.dirname(root))
+    report = {"watched": 0, "related": 0, "lost": [], "chosen": []}
+    if args.pattern:
+        names = [n for b in find_benchmarks(root) for n in full_names(b)]
+        found = [(n, 0.0) for n in names if re.search(args.pattern, n)]
+        report.update(watched=len(names), related=len(found))
+        report["chosen"] = choose(found, args.limit)
+    elif any((changed := changed_code(args.repo, args.base, args.head)).values()):
+        watch = Watch(changed, root)
+        total, found, lost = watch_all(find_benchmarks(root), watch, args.jobs)
+        report.update(watched=total, related=len(found), lost=lost, changed=changed)
+        report.update(chosen=choose(found, args.limit), shares=dict(found))
+    Path(args.out).write_text(json.dumps(report, indent=1))
+    print(f"{report['related']} of {report['watched']} timings are related")
+
+
+if __name__ == "__main__":
+    main()

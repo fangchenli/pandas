@@ -1,0 +1,138 @@
+"""
+Time the chosen benchmarks on both versions of pandas, taking turns.
+
+A machine gets faster and slower over time. Taking turns spreads that over both
+versions, so that it is not mistaken for a difference between them.
+
+This runs pull request code, so it belongs on the benchmark machine.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from time import monotonic
+
+# Neither version always goes first.
+ROUNDS = (("base", "head"), ("head", "base"), ("base", "head"))
+
+
+def run_once(
+    python: str, commit: str, bench_dir: Path, names: list[str], seconds: float
+) -> dict[str, float]:
+    """Run asv once and return the result of every benchmark that worked."""
+    results = bench_dir / "results"
+    shutil.rmtree(results, ignore_errors=True)
+    asv = [python, "-m", "asv"]
+    environment = {
+        **os.environ,
+        "PATH": f"{Path(python).parent}{os.pathsep}{os.environ['PATH']}",
+        "PYTHONSAFEPATH": "1",
+    }
+    options = {"cwd": bench_dir, "env": environment}
+    subprocess.run([*asv, "machine", "--yes", "--machine=here"], check=True, **options)
+    command = [
+        *asv,
+        "run",
+        "--machine=here",
+        "--python=same",
+        "--launch-method=forkserver",
+        f"--set-commit-hash={commit}",
+    ]
+    command += [f"--bench=^{re.escape(name)}$" for name in names]
+    # asv exits with an error when any benchmark fails, so the file decides.
+    subprocess.run(command, timeout=seconds, check=False, **options)
+    (path,) = (results / "here").glob(f"{commit[:8]}-*.json")
+    data = json.loads(path.read_text())
+    values = {}
+    for name, row in data["results"].items():
+        row = dict(zip(data["result_columns"], row, strict=False))
+        for params, value in zip(
+            itertools.product(*row["params"]), row["result"] or [], strict=False
+        ):
+            full = f"{name}({', '.join(params)})" if params else name
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                values[full] = value
+    return values
+
+
+def units(bench_dir: Path) -> dict[str, str]:
+    data = json.loads((bench_dir / "results" / "benchmarks.json").read_text())
+    return {k: v.get("unit", "") for k, v in data.items() if isinstance(v, dict)}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--related", required=True)
+    parser.add_argument("--bench-dir", required=True)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--base-python", required=True)
+    parser.add_argument("--head-python", required=True)
+    parser.add_argument("--minutes", type=float, default=120)
+    parser.add_argument("--machine", default="")
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+
+    related = json.loads(Path(args.related).read_text())
+    names = related["chosen"]
+    bench_dir = Path(args.bench_dir).resolve()
+    # Not resolve(): that would follow the link out of the environment.
+    pythons = {
+        "base": os.path.abspath(args.base_python),
+        "head": os.path.abspath(args.head_python),
+    }
+    commits = {"base": args.base, "head": args.head}
+    values: dict = {"base": defaultdict(list), "head": defaultdict(list)}
+    unit: dict[str, str] = {}
+    rounds = 0
+    deadline = monotonic() + args.minutes * 60
+    for order in ROUNDS if names else ():
+        this_round = {}
+        try:
+            for side in order:
+                left = max(deadline - monotonic(), 1)
+                this_round[side] = run_once(
+                    pythons[side], commits[side], bench_dir, names, left
+                )
+        except subprocess.TimeoutExpired:
+            print("Out of time")
+            break
+        unit = unit or units(bench_dir)
+        for side, found in this_round.items():
+            for name, value in found.items():
+                values[side][name].append(value)
+        rounds += 1
+
+    result = {
+        "base": args.base,
+        "head": args.head,
+        "machine": args.machine,
+        "rounds": rounds,
+        "watched": related["watched"],
+        "related": related["related"],
+        "chosen": len(names),
+        "lost": related["lost"],
+        "timings": [
+            {
+                "name": name,
+                "unit": unit.get(name.split("(")[0], ""),
+                "base": values["base"].get(name, []),
+                "head": values["head"].get(name, []),
+            }
+            for name in names
+        ],
+    }
+    Path(args.out).write_text(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,79 @@
+#!/bin/bash
+# Build both versions of pandas and time the benchmarks on them.
+#
+# This is the start-up script of the benchmark machine. It runs pull request
+# code, and the only thing it is trusted with is UPLOAD_URL, which can create
+# one file. run.sh sets the variables.
+set -uo pipefail
+
+export HOME=/root WORK=${WORK:-/work}
+mkdir -p "$WORK"
+cd "$WORK" || exit 1
+
+send_results() {
+    # Always send something, so that the waiting job can stop early.
+    python3 - "$WORK" <<'PYTHON'
+import json, pathlib, sys
+
+work = pathlib.Path(sys.argv[1])
+results = {}
+if (work / "results.json").exists():
+    results = json.loads((work / "results.json").read_text())
+log = (work / "log.txt").read_text(errors="replace")
+results["log"] = log[-200_000:]
+(work / "upload.json").write_text(json.dumps(results))
+PYTHON
+    if [ -n "${UPLOAD_URL:-}" ]; then
+        curl --fail --silent --show-error --retry 5 --request PUT \
+            --header 'x-ms-blob-type: BlockBlob' \
+            --upload-file upload.json "$UPLOAD_URL"
+    fi
+}
+trap send_results EXIT
+
+build() {
+    (
+        cd "$1" || exit 1
+        # Not the build-pandas task: that is an editable install, which checks
+        # for changed files on every import and would add to the timings.
+        pixi run --environment asv bash -c '
+            python -m pip uninstall --yes pandas
+            python -m pip install . --no-build-isolation --no-deps --no-cache-dir'
+    )
+}
+
+main() {
+    set -ex
+    apt-get update -q
+    DEBIAN_FRONTEND=noninteractive apt-get install -qy git curl ca-certificates
+    # Ubuntu updates itself in the background, which would disturb the timings.
+    systemctl disable --now unattended-upgrades apt-daily.timer \
+        apt-daily-upgrade.timer || true
+    if ! command -v pixi; then
+        curl -fsSL https://pixi.sh/install.sh |
+            PIXI_VERSION=v0.82.1 PIXI_HOME=/usr/local PIXI_NO_PATH_UPDATE=1 bash
+    fi
+
+    git clone --quiet "https://github.com/$REPOSITORY" clone
+    # The version number comes from the tags, which a fork may not have.
+    git -C clone fetch --quiet --tags https://github.com/pandas-dev/pandas
+    git -C clone fetch --quiet origin "refs/pull/$PULL_REQUEST/head"
+    for tree in tools:"$TOOLS" base:"$BASE" head:"$HEAD"; do
+        git -C clone worktree add --quiet --detach "$WORK/${tree%%:*}" "${tree#*:}"
+    done
+    git -C clone checkout --quiet --detach "$HEAD"
+    # asv refuses to start without this branch
+    git -C clone branch --force main "$BASE"
+    build base
+    build head
+
+    python=.pixi/envs/asv/bin/python
+    "head/$python" tools/ci/pr_benchmarks/related.py --repo clone \
+        --base "$BASE" --head "$HEAD" --pattern "${PATTERN:-}" --out related.json
+    "head/$python" tools/ci/pr_benchmarks/measure.py --related related.json \
+        --bench-dir clone/asv_bench --base "$BASE" --head "$HEAD" \
+        --base-python "base/$python" --head-python "head/$python" \
+        --minutes "$MINUTES" --machine "$MACHINE" --out results.json
+}
+# A subshell, so that a failure still reaches send_results.
+(main) >log.txt 2>&1
