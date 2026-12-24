@@ -28,6 +28,10 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy import engine_entry
+from pandas.lazy.backends.arrow.text_keys import (
+    is_text_type,
+    text_keys_bytes,
+)
 from pandas.lazy.backends.budget import (
     MemoryBudget,
     MemoryBudgetWarning,
@@ -146,22 +150,23 @@ def streamed_sides(
 
 def takes_left_batches(join: PhysicalHashJoin) -> bool:
     """Whether ``join`` gives its rows batch by batch of its left table: a
-    left, semi or anti join on one or two integer keys, whose right columns
-    can be gathered with rows missing."""
+    left, semi or anti join on one or two keys that a lookup takes, whose
+    right columns can be gathered with rows missing."""
     if join.how not in ("left", "semi", "anti") or not _morsel_pipelines():
         return False
     pairs = join.key_pairs()
-    if not pairs or len(pairs) > 2 or not integer_keys(join):
+    if not pairs or len(pairs) > 2 or not lookup_keys(join):
         return False
     left, right = join.left.output_schema.fields, join.right.output_schema.fields
-    keys = [(left[a].numpy_dtype, right[b].numpy_dtype) for a, b in pairs]
-    if any(np.dtype("uint64") in pair for pair in keys):
+    if any(_is_uint64(left[a]) or _is_uint64(right[b]) for a, b in pairs):
         return False
     if join.how != "left":
         return True
     if any(
-        a == b and types[0] != types[1]
-        for (a, b), types in zip(pairs, keys, strict=True)
+        a == b
+        and (left[a].numpy_dtype, left[a].arrow_type)
+        != (right[b].numpy_dtype, right[b].arrow_type)
+        for a, b in pairs
     ):
         # the shared key takes the wider type
         return False
@@ -212,16 +217,24 @@ def _streamed_sides(
     return sides
 
 
-def integer_keys(join: PhysicalHashJoin) -> bool:
-    """Whether the join's keys are integers in NumPy storage on both sides:
-    what the lookups that a streamed table probes are built from."""
+def lookup_keys(join: PhysicalHashJoin) -> bool:
+    """Whether each of the join's keys is one that lookups are built from:
+    integers in NumPy storage on both sides, or text on both."""
     pairs = join.key_pairs()
     if not pairs:
         return False
     left, right = join.left.output_schema, join.right.output_schema
-    return all(
-        _is_integer(left.fields[a]) and _is_integer(right.fields[b]) for a, b in pairs
+    return all(_joinable(left.fields[a], right.fields[b]) for a, b in pairs)
+
+
+def _joinable(left: LazyDtype, right: LazyDtype) -> bool:
+    return (_is_integer(left) and _is_integer(right)) or (
+        is_text_type(left.arrow_type) and is_text_type(right.arrow_type)
     )
+
+
+def _is_uint64(dtype: LazyDtype) -> bool:
+    return dtype.arrow_type is None and dtype.numpy_dtype == np.dtype("uint64")
 
 
 def _is_integer(dtype: LazyDtype) -> bool:
@@ -239,7 +252,7 @@ def streams_alone(
 ) -> bool:
     """Whether a join of two tables, a file scan too big to read whole under
     ``memory_budget`` among them, can run as a chain that streams it."""
-    if join.how != "inner" or not integer_keys(join):
+    if join.how != "inner" or not lookup_keys(join):
         return False
     if all(base_scan(side) is None for side in join.children()):
         return False
@@ -319,6 +332,8 @@ class SplitTable:
     member: bool
     # whether a filter drops some of its rows
     filtered: bool
+    # how many of the keys are text
+    n_texts: int = 0
     # about the bytes it and its lookup take, before that filter
     size: int = 0
 
@@ -339,20 +354,21 @@ class SplitTable:
         span = self.span
         if span is not None and self.key_range is not None:
             span = max(span >> bits, 1)
-        return nbytes + engine_entry.lookup_bytes(max(n_rows, 1), span, self.member)
+        n_rows = max(n_rows, 1)
+        nbytes += self.n_texts * text_keys_bytes(n_rows)
+        return nbytes + engine_entry.lookup_bytes(n_rows, span, self.member)
 
 
 def _split_table(
     base: int, probe: Probe, scan: PhysicalParquetScan, schema: Schema, root: Schema
 ) -> SplitTable | None:
     """How to split a table of columns ``schema``, read by ``scan`` and
-    probed from the streamed base; None when its keys are not integers on
-    both sides."""
-    for table, keys in ((schema, probe.keys), (root, probe.parent_keys)):
-        for key in keys:
-            dtype = table.fields[key]
-            if not _is_integer(dtype) or dtype.numpy_dtype == np.dtype("uint64"):
-                return None
+    probed from the streamed base; None when its keys are not the same kind,
+    integers or text, on both sides."""
+    for key, parent_key in zip(probe.keys, probe.parent_keys, strict=True):
+        pair = schema.fields[key], root.fields[parent_key]
+        if not _joinable(*pair) or any(map(_is_uint64, pair)):
+            return None
     first = scan.key_range(probe.keys[0])
     if first is not None:
         # does a lookup of this key address its range directly?
@@ -367,7 +383,12 @@ def _split_table(
         _key_span(scan, probe.keys),
         _only_filters(schema, probe.keys),
         scan.predicate is not None,
+        _n_texts(schema, probe.keys),
     )
+
+
+def _n_texts(schema: Schema, keys: list[str]) -> int:
+    return sum(is_text_type(schema.fields[key].arrow_type) for key in keys)
 
 
 def _width(key_range: tuple[int, int]) -> int:
@@ -441,7 +462,8 @@ def _lookup_size(
     """About the bytes of the lookup over all ``n_rows`` rows of ``scan``,
     of which the join takes the columns ``schema``."""
     member = _only_filters(schema, keys)
-    return engine_entry.lookup_bytes(n_rows, _key_span(scan, keys), member)
+    size = engine_entry.lookup_bytes(n_rows, _key_span(scan, keys), member)
+    return size + _n_texts(schema, keys) * text_keys_bytes(n_rows)
 
 
 def _only_filters(schema: Schema, keys: list[str]) -> bool:

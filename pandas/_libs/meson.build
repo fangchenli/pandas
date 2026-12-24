@@ -116,6 +116,7 @@ libs_sources = {
         'sources': ['lazy_string.pyx'],
         'deps': [lazy_strfind_dep, lazy_select_dep],
     },
+    'lazy_text_join': {'sources': ['lazy_text_join.pyx']},
     'lib': {
         'sources': ['lib.pyx'],
         'deps': [tokenizer_dep],

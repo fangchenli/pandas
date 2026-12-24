@@ -37,6 +37,7 @@ from pandas.lazy.physical.base import (
     concat_batches,
     empty_schema_arrays,
 )
+from pandas.lazy.physical.groupby_stream import in_one_piece
 from pandas.lazy.physical.join import (
     ChainBatch,
     string_codes,
@@ -120,7 +121,8 @@ def chain_batches(
         runs = split_runs(chain, context, base_arrays, slot, splits)
     else:
         runs = [Run({}, streamed.execute_batches(context))]
-    arrays = list(base_arrays)
+    # (every batch gathers from the other tables' columns)
+    arrays = [in_one_piece(a) if type(a) is dict else a for a in base_arrays]
     budget = context.memory_budget
     given = False
     try:
@@ -130,7 +132,7 @@ def chain_batches(
                 arrays[i] = {}
                 batch.kept.renew(i)
             for i, load in run.tables.items():
-                arrays[i] = load()
+                arrays[i] = in_one_piece(load())
             for part in run.batches:
                 if not part or not len(next(iter(dict.values(part)))):
                     continue

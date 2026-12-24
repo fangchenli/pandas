@@ -934,15 +934,19 @@ class TestOrderFreenessPropagation:
         )
         assert "JoinChain" in q.explain(physical=True)
 
-        # Non-integer composite keys keep the nested joins (int composite
-        # keys now pack into the join chain) -> both route to acero.
-        left2 = left.assign(k2=(left["k"] % 7).astype(str))
-        right2 = right.assign(k2=(right["k"] % 7).astype(str))
-        third2 = third.assign(k2=(third["k"] % 7).astype(str))
+        # Three keys keep the nested joins (one or two pack into the join
+        # chain) -> both route to acero.
+        def keyed(frame):
+            return frame.assign(
+                k2=(frame["k"] % 7).astype(str), k3=(frame["k"] % 5).astype(str)
+            )
+
+        keys = ["k", "k2", "k3"]
         q2 = (
-            left2.lazy()
-            .join(right2.lazy(), on=["k", "k2"])
-            .join(third2.lazy(), on=["k", "k2"])
+            keyed(left)
+            .lazy()
+            .join(keyed(right).lazy(), on=keys)
+            .join(keyed(third).lazy(), on=keys)
             .group_by("k")
             .agg(col("v").sum().alias("s"))
             .sort("k")

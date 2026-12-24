@@ -59,11 +59,16 @@ from pandas.lazy.ir import (
     Call,
     FieldRef,
 )
+from pandas.lazy.backends.arrow.text_keys import (
+    TextKeys,
+    is_text,
+)
 from pandas.lazy.optimize.utils import collect_columns
 from pandas.lazy.physical.join import (
     CompositeJoin,
     SelectedArrays,
     is_index_col,
+    same_type,
     selected_rows,
 )
 from pandas.lazy.physical.late import raw_items, with_late
@@ -80,7 +85,7 @@ from pandas.lazy.threads import elementwise_pool
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pandas.lazy.backends.types import ArrayDict, ArrayLike
+    from pandas.lazy.backends.types import ArrayDict, ArrayLike, PyArrowArray
     from pandas.lazy.engine.morsel.project import PartialSums, ProjectionPlan
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import ProjectionLevels
@@ -1576,7 +1581,8 @@ def plan_chain(
     """The join tree of a chain as ``(datas, col_map, links, root)``;
     None when a step cannot run here. ``links[i]`` joins base ``i + 1`` to
     an earlier base: ``(earlier base, its key columns, the new base's key
-    columns)``. The root is the largest base unless ``root`` names one."""
+    columns)``, integers or text (``_numbered_links``). The root is the
+    largest base unless ``root`` names one."""
 
     datas = [
         with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
@@ -1605,9 +1611,9 @@ def plan_chain(
                 return None
             la: Any = datas[owner].get(ln)
             ra: Any = right.get(rn)
-            if not (_int_key(la) and _int_key(ra)):
+            if not ((_int_key(la) and _int_key(ra)) or (is_text(la) and is_text(ra))):
                 return None
-            if ln == rn and la.dtype != ra.dtype:
+            if ln == rn and not same_type(la, ra):
                 return None
             owners.add(owner)
             left_keys.append(la)
@@ -1626,6 +1632,77 @@ def plan_chain(
         if sizes[root] < _MIN_ROWS:
             return None
     return datas, col_map, links, root
+
+
+class TextLinks:
+    """The text keys of a chain's links as integers, kept while a table
+    streams through the chain: the numbers of a table's texts serve every
+    batch until the table changes."""
+
+    def __init__(self) -> None:
+        # (link, key): the texts numbered, and what the last lookup of a
+        # column among them gave
+        self.made: dict[tuple[int, int], tuple[int, ArrayLike, TextKeys]] = {}
+        self.found: dict[tuple[int, int], tuple[int, ArrayLike, np.ndarray]] = {}
+
+    def drop(self, base: int) -> None:
+        """Forget what came of the rows of table ``base``."""
+        self.found = {k: v for k, v in self.found.items() if v[0] != base}
+        for key in [k for k, v in self.made.items() if v[0] == base]:
+            del self.made[key]
+            self.found.pop(key, None)
+
+    def numbered(
+        self,
+        key: tuple[int, int],
+        child: int,
+        own: PyArrowArray,
+        parent: int | None,
+        other: PyArrowArray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The columns ``own`` of table ``child`` and ``other`` of the table
+        ``parent`` that probes it (None: the root, new with every batch), as
+        integers that are equal where the texts are."""
+        made = self.made.get(key)
+        if made is None or made[1] is not own:
+            made = self.made[key] = (child, own, TextKeys(own))
+            self.found.pop(key, None)
+        if parent is None:
+            return made[2].codes, made[2].find(other)
+        found = self.found.get(key)
+        if found is None or found[1] is not other:
+            found = self.found[key] = (parent, other, made[2].find(other))
+        return made[2].codes, found[2]
+
+
+def _numbered_links(
+    links: list[tuple[int, list[ArrayLike], list[ArrayLike]]],
+    root: int,
+    texts: TextLinks,
+) -> list[tuple[int, list[np.ndarray], list[np.ndarray]]]:
+    """The links with text keys as integers: numbered in the table that is
+    probed, looked up from the one nearer the root."""
+    out = list(links)
+    seen = {root}
+    todo = [root]
+    for here in todo:
+        for i, (owner, left_keys, right_keys) in enumerate(links):
+            if here not in (owner, i + 1) or {owner, i + 1} <= seen:
+                continue
+            child = i + 1 if here == owner else owner
+            seen.add(child)
+            todo.append(child)
+            left, right = list(left_keys), list(right_keys)
+            parent = None if here == root else here
+            for k, (a, b) in enumerate(zip(left_keys, right_keys, strict=True)):
+                if not is_text(a):
+                    continue
+                if here == owner:
+                    right[k], left[k] = texts.numbered((i, k), child, b, parent, a)
+                else:
+                    left[k], right[k] = texts.numbered((i, k), child, a, parent, b)
+            out[i] = (owner, left, right)
+    return out
 
 
 # A string key of the sums-only aggregate is coded when its table has at
@@ -2135,6 +2212,7 @@ class KeptTables:
     def __init__(self) -> None:
         self.pipelines: list[TablePipeline] | None = None
         self.built = False
+        self.texts = TextLinks()
         # tables whose rows changed since they were built (``renew``)
         self.stale: set[int] = set()
         # a table's build was ineligible: every batch runs whole-column
@@ -2145,6 +2223,7 @@ class KeptTables:
         comes with other rows of it."""
         if self.pipelines is None or not self.built:
             return
+        self.texts.drop(base)
         old = self.pipelines[base]
         if old.lookup is not None:
             old.lookup.release()
@@ -2156,6 +2235,7 @@ class KeptTables:
 
     def release(self) -> None:
         pipelines, self.pipelines = self.pipelines, None
+        self.texts = TextLinks()
         for pipeline in pipelines or ():
             if pipeline.lookup is not None:
                 pipeline.lookup.release()
@@ -2226,6 +2306,7 @@ def run_chain(
             # the large table in that one step, measured faster than the
             # morsels' probes (TPC-H q17, q20)
             return None
+    links = _numbered_links(links, root, TextLinks() if kept is None else kept.texts)
     if restore:
         rank_bases, radices = _rank_plan(
             [len(next(iter(dict.values(d)))) for d in datas], links

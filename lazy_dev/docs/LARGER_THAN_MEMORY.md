@@ -416,9 +416,10 @@ coding can hide most of that).
 | q19, SF-50, default budget | 17.5 s / 5.5 GB | 12.0 s / 2.7 GB |
 | q12, SF-50, 2 GB budget | | 12.0 s / 1.4 GB |
 
-**Not split:** a join whose row order is seen, left, outer, semi and anti
-joins, tables below another table in the join tree, text or nullable keys,
-and tables in memory. Some of these still stream (next section).
+**Not split:** a join whose row order is seen, right and outer joins, tables
+below another table in the join tree, nullable keys, and tables in memory.
+Some of these still stream, and left, semi and anti joins split in their own
+way (next section).
 
 **Next to Polars 2.2** (its streaming engine, the default since 2.0; TPC-H
 SF-10 from Parquet, 4 cores, fresh process a query, all answers right; its
@@ -492,7 +493,44 @@ held either:
 | `lineitem`, SF-50, 2 GB budget | not run | 24 s / 1.3 GB |
 
 **Still whole:** the right table of a left join whose row order is seen, right
-and outer joins, and text, nullable or more than two keys.
+and outer joins, and nullable or more than two keys.
+
+### Joins on text keys
+
+A join on text used to leave the engine's own paths: `pd.merge` in memory,
+and no streaming. Now its keys are turned into integers and everything above
+applies (`backends/arrow/text_keys.py`, `pandas/_libs/lazy_text_join.pyx`).
+
+- `TextKeys` enters one side's texts in a hash table, all threads into the
+  same one, and gives each distinct text a number: the row of one of its
+  occurrences. `find` gives the numbers of any other column, -1 for a text
+  that is not there. Texts are compared byte by byte, so this is exact. 15M
+  keys are entered in 0.2 s and 60M looked up in 0.7 s, on 4 cores.
+- One or two keys, each integers on both sides or text on both, go to the
+  integer kernels: joins in memory (`PhysicalHashJoin._join_key_arrays_i64`),
+  semi and anti joins, streamed sides (`join_side._Keys`), and join chains,
+  where the numbers are kept from batch to batch (`jointree.TextLinks`).
+- A table split by key is split by the hash of its text. Its size counts the
+  table of texts.
+- Missing keys match each other in inner and left joins, as in `pd.merge`,
+  and nothing in semi and anti joins, as before.
+
+SF-10 with order, part and customer keys as text (`O#000000001`), below a
+group-by; Polars 2.2 for scale, its budget 500 MB too in the last column:
+
+| | before | now | now, 500 MB | Polars | Polars, 500 MB |
+| --- | --- | --- | --- | --- | --- |
+| `lineitem` join `part` | 21.8 s / 5.9 GB | 4.2 / 5.5 | 5.3 / 1.3 | 2.9 / 0.8 | 2.9 / 0.7 |
+| `lineitem` semi join `orders` | 9.0 s / 5.0 GB | 2.2 / 5.0 | 2.2 / 0.9 | 1.0 / 0.8 | 1.0 / 0.9 |
+| `lineitem` anti join `orders` | 9.4 s / 6.0 GB | 2.8 / 5.8 | 2.9 / 0.9 | 1.2 / 0.9 | |
+| `lineitem` join `orders` | killed, over 14 GB | 4.6 / 6.0 | 11.7 / 0.9 | 3.6 / 2.5 | 8.9 / 0.9 |
+| `lineitem` left join `orders` | 19.2 s / 13.5 GB | 4.6 / 6.0 | 12.4 / 0.9 | 3.2 / 2.4 | 8.6 / 0.9 |
+| `customer` left join `orders` | 5.0 s / 1.8 GB | 2.1 / 2.5 | 1.8 / 0.9 | 0.7 / 0.6 | |
+| `lineitem` join `orders` join `part` | killed, over 14 GB | 5.7 / 7.3 | 21.3 / 0.9 | 5.6 / 2.6 | 20.2 / 1.1 |
+
+Files are written and read faster too, for text: a batch's chunks are joined
+once before its rows are hashed and put in order (`in_one_piece`), and so are
+the columns of a table that every batch gathers from.
 
 Two wrong results older than this were found on the way. A window over
 partitions above a chain that streams was computed batch by batch when a

@@ -497,11 +497,11 @@ class PhysicalPlanner:
                 return True
             if len(pairs) != 2:
                 return False
-            # Two-key steps collapse only when both keys are integer (they
-            # pack into one int64 at runtime). Non-int composite keys keep
+            # Two-key steps collapse only when both keys are integer or text
+            # (they pack into one int64 at runtime). Other composite keys keep
             # the nested joins so the decision layer can still route them
             # to acero (chains have no acero fallback inside).
-            return join_memory.integer_keys(node)
+            return join_memory.lookup_keys(node)
 
         def rewrite(node: PhysicalPlan) -> PhysicalPlan:
             inner = _unwrap_materialize(node)

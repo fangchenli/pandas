@@ -869,7 +869,7 @@ class KeyMembers:
 
         keys = np.ascontiguousarray(keys, dtype=np.int64)
         # (threads that meet in a slot both write a 1)
-        _by_slices(
+        by_slices(
             len(keys),
             lambda lo, hi: member_build_range(
                 keys[lo:hi], self.low, 0, len(self.table), self.table, False
@@ -892,14 +892,14 @@ class KeyMembers:
 
         keys = np.ascontiguousarray(keys, dtype=np.int64)
         out = np.empty(len(keys), dtype=np.uint8)
-        _by_slices(
+        by_slices(
             len(keys),
             lambda lo, hi: dense_member_chunk(keys, lo, hi, self.low, self.table, out),
         )
         return out.view(bool)
 
 
-def _by_slices(n: int, run: Callable[[int, int], object]) -> None:
+def by_slices(n: int, run: Callable[[int, int], object]) -> None:
     """``run(lo, hi)`` over ``n`` rows, a slice for each thread."""
     step = max(-(-n // thread_count()), 1)
     list(join_pool().map(lambda lo: run(lo, min(lo + step, n)), range(0, n, step)))

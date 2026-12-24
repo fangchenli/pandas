@@ -26,6 +26,7 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
 )
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.regex_compat import (
     PythonRows,
     answer_in_python,
@@ -1272,6 +1273,10 @@ def _take_chunked(
     starts = np.concatenate([[0], np.cumsum(lengths)[:-1]])
     owner = np.searchsorted(starts, idx, side="right") - 1
     ordered = len(idx) < 2 or bool((owner[1:] >= owner[:-1]).all())
+    if not ordered and 2 * len(idx) >= n and arr.nbytes < 2**31:
+        # most rows, in another order: joining the chunks is less work than
+        # gathering twice
+        return pa.chunked_array([pc.take(one_chunk(arr), pa.array(idx))])
     order = None if ordered else np.argsort(owner, kind="stable")
     by_chunk = owner if order is None else owner[order]
     rows = idx if order is None else idx[order]

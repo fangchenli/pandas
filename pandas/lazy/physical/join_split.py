@@ -39,6 +39,7 @@ from pandas.lazy.physical.groupby_stream import (
     PARTS,
     Partitions,
     gathered,
+    in_one_piece,
     key_hashes,
 )
 from pandas.lazy.physical.join import take_all_columns
@@ -135,6 +136,7 @@ class _Written:
 
     def _write(self, batch: ArrayDict) -> None:
         assert self.parts is not None
+        batch = in_one_piece(batch)
         ids = self.table.parts(batch, self.table.keys)
         self.counts += np.bincount(ids, minlength=PARTS)
         if self.seen is not None:
@@ -241,7 +243,7 @@ def split_runs(
         for w in written:
             if w.seen is not None and not keep_unmatched:
                 batches = _matching(w, batches)
-        for batch in gathered(batches, rows):
+        for batch in map(in_one_piece, gathered(batches, rows)):
             budget.spilled_bytes += files.place(batch, _files_of(batch, written))
         files.close()
         for w in written:

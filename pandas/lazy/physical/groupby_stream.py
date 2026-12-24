@@ -42,9 +42,11 @@ import pyarrow.compute as pc
 
 from pandas._libs.algos import groupsort_indexer
 
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.budget import arrays_nbytes
 from pandas.lazy.backends.convert import get_array_backend
 from pandas.lazy.backends.spill import _spill_table, _unspill_table
+from pandas.lazy.backends.numpy.join import by_slices
 from pandas.lazy.ir import Alias, Call, FieldRef
 from pandas.lazy.naming import fresh_name, fresh_names
 from pandas.lazy.physical.base import (
@@ -330,6 +332,7 @@ class Partitions:
         if n_rows(arrays) == 0:
             return 0
         shift = 64 - PART_BITS * (self.level + 1)
+        arrays = in_one_piece(arrays)
         ids = (
             (key_hashes(arrays, self.keys) >> np.uint64(shift)) & np.uint64(PARTS - 1)
         ).astype(np.intp)
@@ -979,6 +982,15 @@ def _column_hash(arr: ArrayLike, n: int) -> np.ndarray:
     return out
 
 
+def in_one_piece(arrays: ArrayDict) -> ArrayDict:
+    """``arrays`` with every column in one chunk, before its rows are hashed
+    and put in another order (either would join the chunks by itself)."""
+    return {
+        k: one_chunk(a) if isinstance(a, pa.ChunkedArray) and a.num_chunks > 1 else a
+        for k, a in arrays.items()
+    }
+
+
 def _text_hash(arr: pa.Array, n: int) -> np.ndarray:
     from pandas._libs.lazy_groupby import hash_string_col
 
@@ -995,5 +1007,5 @@ def _text_hash(arr: pa.Array, n: int) -> np.ndarray:
     )
     acc = np.empty(n, dtype=np.uint64)
     acc2 = np.empty(n, dtype=np.uint64)
-    hash_string_col(offsets, data, acc, acc2, True, 0, n)
+    by_slices(n, lambda lo, hi: hash_string_col(offsets, data, acc, acc2, True, lo, hi))
     return acc
