@@ -52,6 +52,7 @@ def pack_column(
     missing: np.ndarray | None,
     nan_is_missing: bool,
     scale: int,
+    unit: int,
     low: int,
     width: int,
     step: int,
@@ -59,5 +60,12 @@ def pack_column(
 ) -> None: ...
 def unseen_rows(keys: np.ndarray, slots: np.ndarray, out: np.ndarray) -> int: ...
 def enter_keys(
-    keys: np.ndarray, slots: np.ndarray, counts: np.ndarray, lo: int, hi: int
+    keys: np.ndarray,
+    slots: np.ndarray,
+    counts: np.ndarray,
+    lo: int,
+    hi: int,
+    added: np.ndarray | None = ...,
 ) -> bool: ...
+def set_key_bits(keys: np.ndarray, bits: np.ndarray, out: np.ndarray) -> int: ...
+def rows_with_bits(keys: np.ndarray, bits: np.ndarray, out: np.ndarray) -> int: ...

@@ -1479,6 +1479,7 @@ class PhysicalDistinct(PhysicalPlan):
             context.memory_budget,
             order_seen,
             self.sorted_by,
+            self.input.again,
         )
         if dropped:
             self.order_dropped.seen = True

@@ -41,7 +41,10 @@ from dataclasses import (
 from typing import TYPE_CHECKING, Any
 
 from pandas.lazy import engine_entry
-from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.expr_props import (
+    is_cheap,
+    is_row_wise,
+)
 from pandas.lazy.naming import extract_output_name
 
 # gates and entry points of ``parallel`` are read through the module, so
@@ -69,6 +72,7 @@ from pandas.lazy.physical import (
     fused,
 )
 from pandas.lazy.physical.base import (
+    Again,
     PrecomputedInput,
     StreamedBatches,
     TiesSeen,
@@ -178,6 +182,53 @@ def _streamed_aggregate(
     ):
         return node
     return None
+
+
+def _scanned_again(
+    pipeline: Pipeline, node: PhysicalPlan, ctx: ExecutionContext
+) -> Again | None:
+    """How the batches of ``node``, the scan of a pipeline that hands them on and
+    what runs on each, are read once more for a distinct; None where that is not
+    cheap, or the file may be another by then."""
+    scan, sink = pipeline.source_node, pipeline.sink
+    if (
+        not isinstance(scan, PhysicalParquetScan)
+        or not isinstance(sink, NodeSink)
+        or not isinstance(sink.node, (PhysicalDistinct, PhysicalConcat))
+        or scan.limit is not None
+        or ctx.source_index_read
+        or not scan.can_read_again(ctx.writes_to)
+        or not all(map(_cheap, pipeline.operators))
+        or (scan.predicate is not None and not is_cheap(scan.predicate._ir))
+    ):
+        return None
+    return Again(lambda: read_ahead(node.execute_batches(ctx)), scan.file_rows())
+
+
+def _put_together_again(
+    pipeline: Pipeline, source: NodeSink, ctx: ExecutionContext
+) -> Again | None:
+    """As ``_scanned_again``, for the scans that a concat puts together."""
+    if not isinstance(source.node, PhysicalConcat) or not isinstance(
+        _batch_taker(pipeline.sink), PhysicalDistinct
+    ):
+        return None
+    if not all(map(_cheap, pipeline.operators)):
+        return None
+    parts = [m.again for m in source.morsels() if m.again is not None]
+    if len(parts) < source.n_slots:
+        return None
+    concat = source.node
+
+    def batches() -> Iterator[ArrayDict]:
+        inputs = [
+            StreamedBatches(part.batches(), child.output_schema)
+            for part, child in zip(parts, concat.children(), strict=True)
+        ]
+        plan = with_inputs(concat, list(inputs))
+        return _through(pipeline.operators, plan.execute_batches(ctx), ctx)
+
+    return Again(batches, sum(part.rows for part in parts))
 
 
 # The dictionaries of text columns that a sort carries as codes take at most
@@ -505,6 +556,8 @@ class Morsel:
     sample_key: Callable[[], list[KeySample]] | None = None
     # the text columns of ``stream`` that are codes
     coded: dict[str, pa.DataType] | None = None
+    # how ``stream`` is read once more
+    again: Again | None = None
     index_names: list[Any] | None = None
     index_is_multi: bool = False
     user_set_index: bool = False
@@ -622,6 +675,24 @@ def _streams_out(pipeline: Pipeline) -> bool:
 _CUTS_ROWS = (PhysicalFilter, PhysicalFusedPipeline)
 
 
+def _cheap(op: PhysicalPlan) -> bool:
+    """Whether to run ``op`` on every row once more costs little."""
+    if isinstance(op, PhysicalMaterialize):
+        return True
+    if isinstance(op, PhysicalProject):
+        return all(is_cheap(e._ir) for e in op.exprs)
+    if isinstance(op, PhysicalFilter):
+        return is_cheap(op.predicate._ir)
+    if isinstance(op, PhysicalFusedPipeline):
+        return all(
+            is_cheap(e._ir)
+            for f in op.operations
+            for e in (f.predicate, *(f.exprs or ()))
+            if e is not None
+        )
+    return False
+
+
 def _row_wise(op: PhysicalPlan) -> bool:
     """Whether ``op`` gives the same rows run on each batch as on all."""
     if isinstance(op, PhysicalMaterialize):
@@ -659,6 +730,10 @@ class NodeSink(Sink):
     def consume(self, morsel: Morsel, slot: int, context: ExecutionContext) -> None:
         self._slots[slot] = morsel
 
+    def morsels(self) -> list[Morsel]:
+        """What came for each input."""
+        return [m for m in self._slots if m is not None]
+
     @property
     def streams(self) -> bool:
         """Whether an input is a file scan's batches, read as they are
@@ -693,6 +768,7 @@ class NodeSink(Sink):
                     key_range=m.key_range,  # type: ignore[union-attr]
                     coded=m.coded,  # type: ignore[union-attr]
                     sample_key=m.sample_key,  # type: ignore[union-attr]
+                    again=m.again,  # type: ignore[union-attr]
                 )
                 if m.stream is not None  # type: ignore[union-attr]
                 else PrecomputedBatches(
@@ -1142,6 +1218,7 @@ class PipelineExecutor:
                         {},
                         stream=read_ahead(node.execute_batches(ctx)),
                         coded=coded,
+                        again=_scanned_again(pipeline, node, ctx),
                     ),
                     pipeline.sink_slot,
                     ctx,
@@ -1187,13 +1264,14 @@ class PipelineExecutor:
                     # batch by batch
                     parts = source.bound().execute_batches(ctx)
                     stream = _through(pipeline.operators, parts, ctx)
+                    again = _put_together_again(pipeline, source, ctx)
                     if _is_streamed_base(pipeline, ctx):
                         assert ctx.memory_budget is not None
                         schema = source.node.output_schema
                         rows = join_memory.batch_rows(ctx.memory_budget, schema)
                         stream = gathered(stream, rows)
                     pipeline.sink.consume(
-                        Morsel({}, stream=stream), pipeline.sink_slot, ctx
+                        Morsel({}, stream=stream, again=again), pipeline.sink_slot, ctx
                     )
                     return
                 if (

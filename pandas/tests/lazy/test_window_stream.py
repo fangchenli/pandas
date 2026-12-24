@@ -394,6 +394,11 @@ class TestRunning:
 
 
 class TestDistinct:
+    @pytest.fixture(autouse=True)
+    def one_pass(self, monkeypatch):
+        # reading the file twice is tested in test_distinct_two_passes.py
+        monkeypatch.setattr(distinct_stream, "distinct_in_two_passes", lambda *a: None)
+
     @pytest.mark.parametrize("budget", ["200KB", "600KB", "1MB"])
     @pytest.mark.parametrize(
         "columns", [["row"], ["k", "v"], ["x", "s", "few"], ["n", "t", "x", "v"]]

@@ -12,8 +12,11 @@ later, with the rest of its part. A row may always stay.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-import functools
+from dataclasses import (
+    dataclass,
+    replace,
+)
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -48,24 +51,31 @@ _ROOM = 1.6
 _MIN_SLOTS = 32
 # What floats are multiplied by to be whole numbers (amounts in cents)
 _SCALES = (1, 100, 10_000)
+# Values looked at for the unit they are multiples of
+_SAMPLED = 1 << 14
 # Text is packed while a column has at most so many values
 _MAX_TEXTS = 1 << 12
 _MOST = (1 << 64) - 2
 _INT64 = np.iinfo(np.int64)
+# Fewer keys are added by one thread
+_PARALLEL_KEYS = 1 << 17
+# (the largest of all: NOT_SEEN there)
+NO_KEY = np.iinfo(np.uint64).max
 # The table goes when, over this many rows, fewer than this share were in it
 _TRIAL_ROWS = 1 << 22
 _PAYS = 0.1
 
 
 @dataclass(frozen=True)
-class _Column:
+class PackedColumn:
     """How a key column is packed: a code, 0 for a missing value or else
-    ``1 + value * scale - low``, below ``width + 1``, times ``step``. The value
-    of a text is its place in ``texts``."""
+    ``1 + (value * scale - low) / unit``, below ``width + 1``, times ``step``.
+    The value of a text is its place in ``texts``."""
 
     name: str
     family: object
     scale: int
+    unit: int
     low: int
     width: int
     step: int
@@ -181,15 +191,33 @@ def _range(values: np.ndarray, missing: np.ndarray | None) -> tuple[int, int, in
     return scale, round(low * scale), round(high * scale)
 
 
-def _plan(arrays: ArrayDict, keys: list[str]) -> list[_Column] | None:
+def _unit(values: np.ndarray, missing: np.ndarray | None, low: int) -> int:
+    """The largest number that divides the whole ``values`` less ``low`` (days
+    are 86,400,000,000 microseconds apart)."""
+    if values.dtype.kind == "f":
+        return 1
+    if missing is not None:
+        values = values[missing == 0]
+    apart = values.astype(np.uint64) - np.uint64(low % 2**64)
+    # (a sample, and then whether it holds for all)
+    unit = np.gcd.reduce(apart[:: len(apart) // _SAMPLED + 1])
+    if unit > 1 and (apart % unit).any():
+        unit = np.gcd.reduce(apart)
+    return max(int(unit), 1)
+
+
+def pack_plan(arrays: ArrayDict, keys: list[str]) -> list[PackedColumn] | None:
     """How ``keys`` are packed, by the values they have in ``arrays``; None
     when one has no code or 64 bits are too few."""
-    ranges = []
-    texts = {name: _few_texts(arrays[name]) for name in keys}
+    columns: list[PackedColumn] = []
+    plains: list[tuple[np.ndarray, np.ndarray | None, bool] | None] = []
     for name in keys:
-        known = texts[name]
-        if known is not None:
-            ranges.append((name, 1, 0, max(len(known) - 1, 0)))
+        family = _family(arrays[name])
+        texts = _few_texts(arrays[name])
+        if texts is not None:
+            width = max(len(texts), 1)
+            columns.append(PackedColumn(name, family, 1, 1, 0, width, 1, texts))
+            plains.append(None)
             continue
         plain = _plain(arrays[name])
         if plain is None:
@@ -197,32 +225,40 @@ def _plan(arrays: ArrayDict, keys: list[str]) -> list[_Column] | None:
         scale, low, high = _range(plain[0], plain[1])
         if not scale or not _INT64.min < low <= high < _INT64.max:
             return None
-        ranges.append((name, scale, low, high))
-    space = 1
-    for _, _, low, high in ranges:
-        space *= high - low + 2
+        columns.append(PackedColumn(name, family, scale, 1, low, high - low + 1, 1))
+        plains.append(plain)
+    if _space(columns) > _MOST:
+        for i, (column, plain) in enumerate(zip(columns, plains, strict=True)):
+            if plain is not None:
+                unit = _unit(plain[0], plain[1], column.low)
+                width = (column.width - 1) // unit + 1
+                columns[i] = replace(column, unit=unit, width=width)
+    space = _space(columns)
     if space > _MOST:
         return None
     # the values to come may lie outside the range of those seen: what is
     # left of the 64 bits is shared by the columns (a text not known has no code)
-    numbers = max(sum(known is None for known in texts.values()), 1)
+    numbers = max(sum(column.texts is None for column in columns), 1)
     spare = 1 << ((_MOST // space).bit_length() - 1) // numbers
-    columns = []
     step = 1
-    for name, scale, low, high in ranges:
-        width = high - low + 1
-        if texts[name] is None:
-            low = max(low - width * (spare - 1) // 2, int(_INT64.min))
-            width = min(width * spare, int(_INT64.max) - low + 1)
-        columns.append(
-            _Column(name, _family(arrays[name]), scale, low, width, step, texts[name])
-        )
+    for i, column in enumerate(columns):
+        low, width, unit = column.low, column.width, column.unit
+        if column.texts is None:
+            below = (low - int(_INT64.min)) // unit
+            low -= min(width * (spare - 1) // 2, below) * unit
+            width = min(width * spare, (int(_INT64.max) - low) // unit + 1)
+        columns[i] = replace(column, low=low, width=width, step=step)
         step *= width + 1
     return columns
 
 
-def _packed(arrays: ArrayDict, columns: list[_Column]) -> np.ndarray:
-    """The key of each row, the largest of all where it has none."""
+def _space(columns: list[PackedColumn]) -> int:
+    """How many keys ``columns`` can have."""
+    return math.prod(column.width + 1 for column in columns)
+
+
+def packed(arrays: ArrayDict, columns: list[PackedColumn]) -> np.ndarray:
+    """The key of each row, ``NO_KEY`` where it has none."""
     keys = np.ones(n_rows(arrays), dtype=np.uint64)
     for column in columns:
         arr = arrays[column.name]
@@ -233,7 +269,7 @@ def _packed(arrays: ArrayDict, columns: list[_Column]) -> np.ndarray:
         else:
             plain = _plain(arr)
         if plain is None:
-            keys[:] = np.iinfo(np.uint64).max
+            keys[:] = NO_KEY
             return keys
         values, missing, nan_is_missing = plain
         pack_column(
@@ -241,12 +277,67 @@ def _packed(arrays: ArrayDict, columns: list[_Column]) -> np.ndarray:
             missing,
             nan_is_missing,
             column.scale,
+            column.unit,
             column.low,
             column.width,
             column.step,
             keys,
         )
     return keys
+
+
+class KeyTable:
+    """A set of packed keys, with room for about ``n_keys`` of them."""
+
+    def __init__(self, n_keys: int) -> None:
+        self.per_region = max(int(n_keys * _ROOM) // _REGIONS, _MIN_SLOTS)
+        self.slots = np.zeros(self.per_region * _REGIONS, dtype=np.uint64)
+        self.counts = np.zeros(_REGIONS, dtype=np.int64)
+
+    @staticmethod
+    def size_for(n_keys: int) -> int:
+        """The bytes a table for ``n_keys`` keys takes."""
+        return 8 * _REGIONS * max(int(n_keys * _ROOM) // _REGIONS, _MIN_SLOTS)
+
+    def larger(self) -> KeyTable:
+        """The keys in a table twice the size."""
+        n_keys = int(2 * len(self.slots) / _ROOM) + 1
+        while True:
+            out = KeyTable(n_keys)
+            if out.enter_all(self):
+                return out
+            n_keys *= 2
+
+    @property
+    def nbytes(self) -> int:
+        return self.slots.nbytes
+
+    def __len__(self) -> int:
+        return int(self.counts.sum())
+
+    def enter(self, keys: np.ndarray, added: np.ndarray | None = None) -> bool:
+        """Add ``keys``, and set ``added`` to 1 at the first row of each that
+        was not there; whether there was room for all."""
+        n_tasks = thread_count() if len(keys) >= _PARALLEL_KEYS else 1
+        if n_tasks == 1:
+            return enter_keys(keys, self.slots, self.counts, 0, _REGIONS, added)
+        bounds = np.linspace(0, _REGIONS, n_tasks + 1).astype(int).tolist()
+
+        def put(lo: int, hi: int) -> bool:
+            return enter_keys(keys, self.slots, self.counts, lo, hi, added)
+
+        done = shared_pool("lazy-seen").map(put, bounds[:-1], bounds[1:])
+        return all(list(done))
+
+    def enter_all(self, other: KeyTable) -> bool:
+        """Add the keys of ``other``."""
+        n = other.per_region
+
+        def move(i: int) -> bool:
+            held = other.slots[i * n : (i + 1) * n]
+            return enter_keys(held, self.slots, self.counts, i, i + 1)
+
+        return all(list(shared_pool("lazy-seen").map(move, range(_REGIONS))))
 
 
 class SeenKeys:
@@ -258,7 +349,7 @@ class SeenKeys:
 
     def __init__(
         self,
-        columns: list[_Column],
+        columns: list[PackedColumn],
         reserve: Callable[[int], bool],
         release: Callable[[int], None],
         make_room: Callable[[], bool],
@@ -267,8 +358,7 @@ class SeenKeys:
         self._make_room = make_room
         self._reserve = reserve
         self._release = release
-        self._slots = np.zeros(0, dtype=np.uint64)
-        self._counts = np.zeros(_REGIONS, dtype=np.int64)
+        self._table: KeyTable | None = None
         self._full = False
         self._rows = self._found = 0
 
@@ -283,25 +373,25 @@ class SeenKeys:
     ) -> SeenKeys | None:
         """A table of the ``keys`` of ``arrays``; None when they do not fit a
         number, or the table the budget."""
-        columns = _plan(arrays, keys)
+        columns = pack_plan(arrays, keys)
         if columns is None:
             return None
         seen = cls(columns, reserve, release, make_room)
         # (as many again are sure to come, or the table would not be made)
         if not seen._resize(2 * n_rows(arrays)):
             return None
-        seen._enter(_packed(arrays, columns))
+        seen._enter(packed(arrays, columns))
         return seen
 
     def unseen(self, arrays: ArrayDict) -> tuple[ArrayDict, np.ndarray]:
         """The rows of ``arrays`` whose key is not in the table, and their
         keys."""
-        keys = _packed(arrays, self.columns)
-        slots = self._slots
-        if not len(slots):  # (closed meanwhile)
+        keys = packed(arrays, self.columns)
+        table = self._table
+        if table is None:  # (closed meanwhile)
             return arrays, keys
         rows = np.empty(len(keys), dtype=np.int64)
-        rows = rows[: unseen_rows(keys, slots, rows)]
+        rows = rows[: unseen_rows(keys, table.slots, rows)]
         if len(rows) == len(keys):
             return arrays, keys
         return dict(take_all_columns(arrays, rows, late=False)), keys[rows]
@@ -321,8 +411,8 @@ class SeenKeys:
         return True
 
     def _enter(self, keys: np.ndarray) -> None:
-        while not self._put(keys):
-            held = int(self._counts.sum())
+        while self._table is not None and not self._table.enter(keys):
+            held = len(self._table)
             if not (
                 self._resize(2 * held)
                 or self._resize(held * 3 // 2)
@@ -331,44 +421,25 @@ class SeenKeys:
                 self._full = True
                 return
 
-    def _put(self, keys: np.ndarray) -> bool:
-        """Add ``keys``; whether there was room for all."""
-        n_tasks = thread_count() if len(keys) >= 1 << 17 else 1
-        bounds = np.linspace(0, _REGIONS, n_tasks + 1).astype(int).tolist()
-        put = functools.partial(enter_keys, keys, self._slots, self._counts)
-        done = shared_pool("lazy-seen").map(put, bounds[:-1], bounds[1:])
-        return all(list(done))
-
     def _resize(self, n_keys: int) -> bool:
         """Move to a table with room for ``n_keys``; False when there is no
         memory for it."""
-        size = max(int(n_keys * _ROOM) // _REGIONS, _MIN_SLOTS)
-        old = self._slots
-        nbytes = 8 * size * _REGIONS
+        old, nbytes = self._table, KeyTable.size_for(n_keys)
         # (no larger: the hashes of the keys crowd one region)
-        if nbytes <= old.nbytes or not self._reserve(nbytes):
+        if (old is not None and nbytes <= old.nbytes) or not self._reserve(nbytes):
             return False
-        slots = np.zeros(size * _REGIONS, dtype=np.uint64)
-        counts = np.zeros(_REGIONS, dtype=np.int64)
-        per_region = len(old) // _REGIONS
-
-        def move(i: int) -> bool:
-            held = old[i * per_region : (i + 1) * per_region]
-            return enter_keys(held, slots, counts, i, i + 1)
-
-        fits = not len(old) or all(
-            list(shared_pool("lazy-seen").map(move, range(_REGIONS)))
-        )
-        if not fits:
+        table = KeyTable(n_keys)
+        if old is not None and not table.enter_all(old):
             self._release(nbytes)
             return False
         # (threads that look rows up go on with the table they have)
-        self._slots, self._counts = slots, counts
-        self._release(old.nbytes)
+        self._table = table
+        self._release(old.nbytes if old is not None else 0)
         return True
 
     def close(self) -> None:
         """Let go of the table."""
-        self._release(self._slots.nbytes)
-        self._slots = np.zeros(0, dtype=np.uint64)
+        if self._table is not None:
+            self._release(self._table.nbytes)
+        self._table = None
         self._full = True

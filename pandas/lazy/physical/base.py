@@ -301,6 +301,9 @@ class ExecutionContext:
     # array of every row: 46 MB for TPC-H's lineitem at SF-1). Set by
     # ``execute_physical_plan``; True (keep it) elsewhere.
     source_index_read: bool = True
+    # The file being written, "" for one that is not known by name: a query may
+    # write the file it reads, which cannot be read again then
+    writes_to: str | None = None
 
     # Relaxed output ordering (collect(order="relaxed")). When True, the
     # final result's row order is unspecified, which lets the decision
@@ -590,6 +593,15 @@ class OrderDropped:
     seen: bool = False
 
 
+@dataclass(frozen=True)
+class Again:
+    """How the batches of a file scan are read once more, from the first, and
+    no fewer than the rows they have."""
+
+    batches: Callable[[], Iterator[ArrayDict]]
+    rows: int
+
+
 @dataclass
 class StreamedBatches(PhysicalPlan):
     """Adapter: the batches of a file-scan pipeline, read as they are
@@ -611,6 +623,8 @@ class StreamedBatches(PhysicalPlan):
     coded: dict[str, pa.DataType] | None = None
     # values of its key, for an outer join in ranges (physical/join_ranges.py)
     sample_key: Callable[[], list[KeySample]] | None = None
+    # set where reading them once more is cheap (distinct_two_passes.py)
+    again: Again | None = None
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
         return concat_batches(list(self.batches), self.schema)

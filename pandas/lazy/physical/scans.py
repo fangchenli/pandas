@@ -724,6 +724,21 @@ class PhysicalParquetScan(PhysicalPlan):
         pool = shared_pool("lazy-sample")
         return list(pool.map(values, range(0, len(found), every)))
 
+    def can_read_again(self, writes_to: str | None) -> bool:
+        """Whether the files can be read a second time at the same cost, and not
+        be other files then, as when the query writes to ``writes_to``."""
+        if writes_to == "" or "://" in self.path:
+            return False
+        if writes_to is None or not os.path.exists(writes_to):
+            return True
+        paths = resolve_paths(self.path)
+        written = os.path.realpath(writes_to)
+        return not any(
+            written.startswith(os.path.realpath(path))
+            or os.path.samefile(path, writes_to)
+            for path in ([paths] if isinstance(paths, str) else paths)
+        )
+
     def file_rows(self) -> int:
         """The rows scanned, before the predicate and limit."""
         return sum(

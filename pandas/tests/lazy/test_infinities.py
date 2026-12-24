@@ -137,7 +137,7 @@ def test_running(tmp_path, function, zeros):
     [
         lambda t: t.group_by("k", "row").agg(col("v").sum().alias("v")),
         lambda t: t.group_by("t").agg(col("v").median().alias("v")),
-        lambda t: t.distinct("row"),
+        lambda t: t.distinct("row", "v"),
         lambda t: t.with_columns(col("row").max().over("t").alias("m")),
         lambda t: t.sort("row").group_by("k").agg(col("v").first().alias("v")),
     ],

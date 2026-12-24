@@ -78,37 +78,57 @@ class TestKernels:
         with pytest.raises(ValueError, match="do not fit"):
             enter_keys(keys, slots, counts[:5], 0, 64)
         with pytest.raises(ValueError, match="as many rows"):
-            pack_column(np.arange(4), None, True, 1, 0, 9, 1, keys)
+            pack_column(np.arange(4), None, True, 1, 1, 0, 9, 1, keys)
+        with pytest.raises(ValueError, match="unit"):
+            pack_column(np.arange(3), None, True, 1, 0, 0, 9, 1, keys)
         with pytest.raises(ValueError, match="scale"):
-            pack_column(np.arange(3), None, True, 0, 0, 9, 1, keys)
+            pack_column(np.arange(3), None, True, 0, 1, 0, 9, 1, keys)
 
     @pytest.mark.parametrize("dtype", ["i4", "i8", "f4", "f8"])
     def test_pack(self, dtype):
         values = np.array([-2, -1, 0, 5, 6], dtype=dtype)
         keys = np.ones(5, dtype=np.uint64)
         missing = np.array([0, 0, 1, 0, 0], dtype=np.uint8)
-        pack_column(values, missing, True, 1, -1, 7, 10, keys)
+        pack_column(values, missing, True, 1, 1, -1, 7, 10, keys)
         expected = np.array([NOT_SEEN, 11, 1, 71, NOT_SEEN], dtype=np.uint64)
         tm.assert_numpy_array_equal(keys, expected)
         # a key that is none stays so
-        pack_column(np.zeros(5, np.int64), None, True, 1, 0, 1, 1, keys)
+        pack_column(np.zeros(5, np.int64), None, True, 1, 1, 0, 1, 1, keys)
         expected = np.array([NOT_SEEN, 12, 2, 72, NOT_SEEN], dtype=np.uint64)
         tm.assert_numpy_array_equal(keys, expected)
+
+    def test_pack_multiples(self):
+        values = np.array([-7, -4, 0, 2, 5, 8])
+        keys = np.ones(6, dtype=np.uint64)
+        pack_column(values, None, True, 1, 3, -4, 4, 1, keys)
+        expected = [NOT_SEEN, 2, NOT_SEEN, 4, 5, NOT_SEEN]
+        tm.assert_numpy_array_equal(keys, np.array(expected, dtype=np.uint64))
+
+    def test_keys_added(self):
+        slots = np.zeros(64 * 8, dtype=np.uint64)
+        counts = np.zeros(64, dtype=np.int64)
+        added = np.zeros(5, dtype=np.uint8)
+        keys = np.array([5, 6, 5, 7, 6], dtype=np.uint64)
+        assert enter_keys(keys[1:2], slots, counts, 0, 64)
+        assert enter_keys(keys, slots, counts, 0, 64, added)
+        tm.assert_numpy_array_equal(added, np.array([1, 0, 0, 1, 0], dtype=np.uint8))
+        with pytest.raises(ValueError, match="as many rows"):
+            enter_keys(keys, slots, counts, 0, 64, added[1:])
 
     def test_pack_amounts(self):
         values = np.array([0.07, 0.1 + 0.2, -0.0, 1e300, np.inf, np.nan, 90071.25])
         keys = np.ones(len(values), dtype=np.uint64)
-        pack_column(values, None, True, 100, 0, 10**8, 1, keys)
+        pack_column(values, None, True, 100, 1, 0, 10**8, 1, keys)
         # (0.1 + 0.2 is not 0.3)
         expected = [9, NOT_SEEN, 2, NOT_SEEN, NOT_SEEN, 1, 9007127]
         tm.assert_numpy_array_equal(keys, np.array(expected, dtype=np.uint64))
         keys[:] = 1
-        pack_column(values, None, False, 100, 0, 10**8, 1, keys)
+        pack_column(values, None, False, 100, 1, 0, 10**8, 1, keys)
         assert keys[5] == NOT_SEEN
         # the same number as an integer has the same key
         whole = np.array([3, 2**62, -(2**63)])
         keys = np.ones(3, dtype=np.uint64)
-        pack_column(whole, None, True, 100, 0, 10**8, 1, keys)
+        pack_column(whole, None, True, 100, 1, 0, 10**8, 1, keys)
         expected = np.array([302, NOT_SEEN, NOT_SEEN], dtype=np.uint64)
         tm.assert_numpy_array_equal(keys, expected)
 
@@ -203,9 +223,26 @@ class TestSeenKeys:
         assert _seen({"k": values}) is None
 
     def test_too_wide(self):
-        wide = np.array([0, 2**40])
+        wide = np.array([0, 2**40, 1])
         assert _seen({"a": wide, "b": wide}, ["a", "b"]) is None
         assert _seen({"a": wide, "b": wide // 2**20}, ["a", "b"]) is not None
+
+    def test_multiples(self):
+        # days in microseconds take 48 bits for ten years
+        days = np.arange("2020", 3_000, dtype="M8[D]").astype("M8[us]")
+        second = np.timedelta64(1, "s")
+        other = np.arange(3_000) * 1_000_000_007 - 2**40
+        first = {"a": days, "b": other, "c": np.arange(3_000)}
+        seen = _seen(first, ["a", "b", "c"])
+        assert len(seen.unseen(first)[1]) == 0
+        then = {
+            "a": np.array([days[5], days[5] + second, days[-1] + 86_400 * second]),
+            "b": np.array([other[5], other[5], other[5]]),
+            "c": np.array([5, 5, 5]),
+        }
+        left, keys = seen.unseen(then)
+        tm.assert_numpy_array_equal(left["a"], then["a"][1:])
+        assert (keys == NOT_SEEN).tolist() == [True, False]
 
     def test_many_texts(self, monkeypatch):
         monkeypatch.setattr(seen_keys, "_MAX_TEXTS", 3)

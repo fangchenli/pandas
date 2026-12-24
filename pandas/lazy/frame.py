@@ -7,6 +7,7 @@ query that can be optimized and executed.
 
 from __future__ import annotations
 
+import os
 import warnings
 from contextlib import contextmanager
 from typing import (
@@ -22,7 +23,6 @@ if TYPE_CHECKING:
         Callable,
         Iterator,
     )
-    import os
 
     import pyarrow as pa
 
@@ -2383,7 +2383,10 @@ def _write_parquet(
                     )
                 sink.write(table, schema)
 
-        write_physical_plan(physical_plan, write, strict=strict, memory_budget=budget)
+        writes_to = os.fspath(path) if isinstance(path, (str, os.PathLike)) else ""
+        write_physical_plan(
+            physical_plan, write, writes_to, strict=strict, memory_budget=budget
+        )
 
 
 def _get_parquet_row_group_stats(path: str) -> DataFrame:

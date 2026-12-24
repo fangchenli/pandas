@@ -305,6 +305,25 @@ def is_row_wise(ir: IRNode) -> bool:
     return all(is_row_wise(c) for c in children)
 
 
+def is_cheap(ir: IRNode) -> bool:
+    """
+    True if ``ir`` is row-wise and costs about as much as reading its columns:
+    arithmetic, comparisons and parts of dates, not work on text.
+    """
+    if isinstance(ir, Call) and (
+        ir.is_aggregate
+        or ir.function not in ROW_WISE_FUNCTIONS
+        or ir.function.startswith(_DEAR)
+    ):
+        return False
+    children = child_nodes(ir)
+    return children is not None and all(map(is_cheap, children))
+
+
+# Row-wise functions that make or read a text or an object for each row
+_DEAR = ("str_", "dt_strftime", "dt_date", "dt_time")
+
+
 def is_order_transparent(ir: IRNode) -> bool:
     """
     True if evaluating ``ir`` cannot observe input row order.

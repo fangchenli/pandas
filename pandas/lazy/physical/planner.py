@@ -1059,12 +1059,14 @@ def _is_text(schema: Schema, name: str) -> bool:
 def write_physical_plan(
     plan: PhysicalPlan,
     write: Callable[[DataFrame, ArrayDict, DataFrame | None], None],
+    writes_to: str,
     *,
     strict: bool = False,
     memory_budget: int | str | MemoryBudget | None = None,
 ) -> None:
     """Run a physical plan and hand its result to ``write`` as frames, a
     batch at a time, without the row index (``LazyFrame.sink_parquet``).
+    ``writes_to``: see ``ExecutionContext``.
 
     Text columns that a sort carried as codes (physical/text_codes.py) are
     left out of the frame and handed over beside it, as Arrow dictionaries,
@@ -1074,6 +1076,7 @@ def write_physical_plan(
         strict=strict,
         source_index_read=_resets_index(plan),
         memory_budget=budget,
+        writes_to=writes_to,
     )
     schema = plan.output_schema
 

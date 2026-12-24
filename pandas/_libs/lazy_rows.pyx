@@ -47,11 +47,24 @@ cdef extern from *:
     #define lazy_rows_fetch(p) ((void)0)
     #define lazy_rows_load(p) (*(const volatile uint64_t *)(p))
     #define lazy_rows_store(p, v) (*(volatile uint64_t *)(p) = (v))
+    #include <intrin.h>
+    static uint64_t lazy_rows_set_bits(uint64_t *p, uint64_t bits) {
+        #if defined(_M_X64) || defined(_M_ARM64)
+        return (uint64_t)_InterlockedOr64((volatile __int64 *)p, (__int64)bits);
+        #else
+        __int64 old, *at = (__int64 *)p;
+        do {
+            old = *(volatile __int64 *)at;
+        } while (_InterlockedCompareExchange64(at, old | (__int64)bits, old) != old);
+        return (uint64_t)old;
+        #endif
+    }
     #else
     #define lazy_rows_fetch(p) __builtin_prefetch(p)
     /* (a slot of a table that another thread adds to) */
     #define lazy_rows_load(p) __atomic_load_n((p), __ATOMIC_RELAXED)
     #define lazy_rows_store(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+    #define lazy_rows_set_bits(p, bits) __atomic_fetch_or((p), (bits), __ATOMIC_RELAXED)
     #endif
     #if defined(__linux__)
     #include <stdlib.h>
@@ -92,6 +105,7 @@ cdef extern from *:
     void lazy_rows_fetch(const void* p) noexcept nogil
     uint64_t lazy_rows_load(const uint64_t* p) noexcept nogil
     void lazy_rows_store(uint64_t* p, uint64_t value) noexcept nogil
+    uint64_t lazy_rows_set_bits(uint64_t* p, uint64_t bits) noexcept nogil
     void* lazy_rows_memory(size_t size) noexcept nogil
 
 # Rows whose slots are asked of memory together
@@ -993,15 +1007,16 @@ def pack_column(
     const uint8_t[::1] missing,
     bint nan_is_missing,
     int64_t scale,
+    int64_t unit,
     int64_t low,
     uint64_t width,
     uint64_t step,
     uint64_t[::1] keys,
 ):
     """Add ``step`` times a code of each of ``values`` to its row of ``keys``
-    (1 for the first column): 0 for a missing value, else ``1 + value * scale -
-    low``. Where that is not a whole number below ``width``, the row's key is
-    the largest of all, which no table holds."""
+    (1 for the first column): 0 for a missing value, else ``1 + (value * scale -
+    low) / unit``. Where that is not a whole number below ``width``, the row's
+    key is the largest of all, which no table holds."""
     cdef:
         Py_ssize_t i, n = values.shape[0]
         packed_t value
@@ -1014,8 +1029,8 @@ def pack_column(
         const uint8_t* absent = NULL
     if keys.shape[0] != n or (missing is not None and missing.shape[0] != n):
         raise ValueError("values, missing and keys do not have as many rows")
-    if scale < 1:
-        raise ValueError("scale is not positive")
+    if scale < 1 or unit < 1:
+        raise ValueError("scale or unit is not positive")
     if missing is not None and n:
         absent = &missing[0]
     with nogil:
@@ -1044,6 +1059,9 @@ def pack_column(
                     if ok:
                         whole *= scale
             code = <uint64_t>whole - <uint64_t>low
+            if unit != 1:
+                ok = ok and code % <uint64_t>unit == 0
+                code //= <uint64_t>unit
             if ok and whole >= low and code < width and keys[i] != NOT_SEEN:
                 keys[i] += (code + 1) * step
             else:
@@ -1104,11 +1122,12 @@ def enter_keys(
     int64_t[::1] counts,
     int lo,
     int hi,
+    uint8_t[::1] added=None,
 ):
     """Add the ``keys`` that belong to the regions ``lo:hi`` of ``slots`` where
-    it does not hold them; ``counts`` has the keys of each region. False when a
-    region is too full, and some keys were left out. One thread at a time may
-    add to a region."""
+    it does not hold them; ``counts`` has the keys of each region, and ``added``
+    is set to 1 at the rows that were. False when a region is too full, and some
+    keys were left out. One thread at a time may add to a region."""
     cdef:
         Py_ssize_t n = keys.shape[0], i = 0, j, m
         uint64_t size = slots.shape[0] // REGIONS
@@ -1117,8 +1136,14 @@ def enter_keys(
         uint64_t* region
         uint64_t hashes[BLOCK]
         uint64_t todo[BLOCK]
+        Py_ssize_t rows[BLOCK]
+        uint8_t* mark = NULL
         int part
         bint full = False
+    if added is not None:
+        if added.shape[0] != n:
+            raise ValueError("keys and added do not have as many rows")
+        mark = &added[0] if n else NULL
     if counts.shape[0] != REGIONS or not 0 <= lo <= hi <= REGIONS or most < 1:
         raise ValueError("counts, slots or regions do not fit")
     with nogil:
@@ -1137,6 +1162,7 @@ def enter_keys(
                     lazy_rows_fetch(&slots[0] + part * size + _slot_of(h, size))
                     hashes[m] = h
                     todo[m] = key
+                    rows[m] = i
                     m += 1
                 i += 1
             for j in range(m):
@@ -1156,4 +1182,80 @@ def enter_keys(
                     continue
                 lazy_rows_store(region + at, key)
                 counts[part] += 1
+                if mark != NULL:
+                    mark[rows[j]] = 1
     return not full
+
+
+cdef inline uint64_t _word_of(uint64_t h, uint64_t size) noexcept nogil:
+    """The word of the bits of a key with hash ``h``, of ``size`` words."""
+    return ((h >> 32) * size) >> 32
+
+
+cdef inline uint64_t _bits_of(uint64_t h) noexcept nogil:
+    """The bits of a key with hash ``h`` in its word."""
+    return (
+        (<uint64_t>1 << (h & 63))
+        | (<uint64_t>1 << ((h >> 6) & 63))
+        | (<uint64_t>1 << ((h >> 12) & 63))
+    )
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def set_key_bits(const uint64_t[::1] keys, uint64_t[::1] bits, int64_t[::1] out):
+    """Set three bits of a word of ``bits`` for each of ``keys``, and put the
+    rows whose bits were all set before in ``out``, ascending; how many there
+    are. Of the rows with one key, on any thread, all but one are among them;
+    the others there are few while ``bits`` has many for each key (a Bloom
+    filter in blocks of a word: Putze, Sanders, Singler 2007)."""
+    cdef:
+        Py_ssize_t n = keys.shape[0], i = 0, j, m, found = 0
+        uint64_t size = bits.shape[0], h, mask
+        uint64_t words[BLOCK]
+        uint64_t masks[BLOCK]
+    if out.shape[0] < n or not 0 < size <= LOW32:
+        raise ValueError("out or bits do not fit")
+    with nogil:
+        while i < n:
+            m = min(<Py_ssize_t>BLOCK, n - i)
+            for j in range(m):
+                h = _mix(keys[i + j])
+                words[j] = _word_of(h, size)
+                masks[j] = _bits_of(h)
+                lazy_rows_fetch(&bits[words[j]])
+            for j in range(m):
+                mask = masks[j]
+                out[found] = i + j
+                found += lazy_rows_set_bits(&bits[words[j]], mask) & mask == mask
+            i += m
+    return found
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def rows_with_bits(
+    const uint64_t[::1] keys, const uint64_t[::1] bits, int64_t[::1] out
+):
+    """Put the rows of ``keys`` whose bits ``set_key_bits`` set in ``bits`` in
+    ``out``, ascending; how many there are."""
+    cdef:
+        Py_ssize_t n = keys.shape[0], i = 0, j, m, found = 0
+        uint64_t size = bits.shape[0], h
+        uint64_t words[BLOCK]
+        uint64_t masks[BLOCK]
+    if out.shape[0] < n or not 0 < size <= LOW32:
+        raise ValueError("out or bits do not fit")
+    with nogil:
+        while i < n:
+            m = min(<Py_ssize_t>BLOCK, n - i)
+            for j in range(m):
+                h = _mix(keys[i + j])
+                words[j] = _word_of(h, size)
+                masks[j] = _bits_of(h)
+                lazy_rows_fetch(&bits[words[j]])
+            for j in range(m):
+                out[found] = i + j
+                found += bits[words[j]] & masks[j] == masks[j]
+            i += m
+    return found

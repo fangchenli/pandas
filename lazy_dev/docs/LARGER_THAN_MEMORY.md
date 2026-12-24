@@ -981,12 +981,44 @@ SF-10 `lineitem`, 500 MB, to a file:
 | first row of each part and supplier (8M) | 4.0 s / 1.0 GB | 2.6 s / 1.0 GB | 2.8 s / 2.8 GB |
 | distinct pairs of a text and part (13M) | 6.1 s / 1.1 GB | 5.2 s / 1.1 GB | 3.3 s / 3.2 GB |
 | distinct parts (2M) | 1.5 s / 0.9 GB | 1.0 s / 0.6 GB | 0.9 s / 0.9 GB |
-| three columns, nearly all distinct (57M) | 7.2 s / 1.1 GB | 7.1 s / 1.1 GB | 5.6 s / 3.5 GB |
 
 With memory for the whole input a distinct still reads it whole. Batches would be
 faster and take a fifth of the memory where many rows repeat (3.8 s against 5.1
-for the first query), and slower where few do (8.3 s against 4.9 for the last), and
-the first rows of a file do not tell which it is.
+for the first query), and are slower on files of a few million rows, on text and
+on a file in the order of its key.
+
+### Distinct rows that hardly repeat
+
+Where nearly every row stays, a distinct split by key wrote the whole table to
+disk by its key, and once more to have it in the order of the input, to find a few
+rows that go. Now it reads its input twice and writes nothing but the result
+(`physical/distinct_two_passes.py`, December 24, 2026).
+
+- **The first pass** reads only the key columns, packed into one number as above,
+  and sets three bits for each key in one word of a table of bits (6 to 16 bits a
+  row, as memory allows). The threads set them at once, atomically, so of the rows
+  of one key all but one find their bits set. Those keys, and a few that share
+  bits by chance, may repeat; their bits go to a second, small table.
+- **The second pass** lets every row through whose key is not in the second table.
+  The others go through an exact table of keys, in the order of the batches, so
+  the first row of each key is the one kept.
+- **When it is used.** After the first 2M rows, if at most 3% of them were repeats
+  and none was left out yet; if the input can be read again at little cost (scans
+  of files, put together or not, with cheap filters and columns above them, but no
+  text functions, limits, sorts or joins, no URLs, and not the file that is being
+  written: `Again` in `physical/base.py`); and if every key packs.
+- **When it gives up.** A key without a number, or more keys that may repeat than
+  the state's share holds: the input is read again from the start and split by key
+  as before. All of this comes before the first row is given out.
+- Whole numbers that are multiples of something, such as days held in microseconds,
+  are divided by it where the key would not fit in 64 bits otherwise.
+
+SF-10 `lineitem`, 500 MB, to a file, old and new in turn:
+
+| | before | now | Polars |
+| --- | --- | --- | --- |
+| three columns, nearly all distinct (57M) | 8.0 s / 1.2 GB | 4.9 s / 0.9 GB | 6.2 s / 3.5 GB |
+| part and price, nearly all distinct | 5.9 s / 1.1 GB | 4.7 s / 1.0 GB | 4.7 s / 2.9 GB |
 
 ### What still takes more than its budget
 
@@ -998,6 +1030,7 @@ budget (December 24, 2026; Polars 2.2 with the same budget):
 | outer join, to a file | 6.0 s / 0.9 GB | 5.2 s / 1.5 GB |
 | group-by over two scans put together (`concat`) | 3.1 s / 1.6 GB | 2.9 s / 1.7 GB |
 | distinct of two such scans, to a file | 3.1 s / 0.9 GB | 4.9 s / 1.9 GB |
+| distinct of three columns, nearly all rows stay, to a file | 4.9 s / 0.9 GB | 6.2 s / 3.5 GB |
 | inner join of two such scans with `orders`, then a group-by | 4.7 s / 0.6 GB | 3.8 s / 1.7 GB |
 | sort, then the first of each group | 4.2 s / 0.8 GB | 12.2 s / 4.3 GB |
 | group-by with 15M groups in the order of the file, to a file | 1.7 s / 0.6 GB | 1.8 s / 1.2 GB |
@@ -1154,6 +1187,8 @@ cuts of a run and the file of the parts.
 
 `pandas/tests/lazy/test_seen_keys.py` checks the table of the keys seen, its
 kernels and the distincts that use it.
+`pandas/tests/lazy/test_distinct_two_passes.py` does so for the distincts that read
+their files twice, with the cases that start over and errors in either pass.
 
 `pandas/tests/lazy/test_groupby_over_sort.py` runs group-bys, distincts and other
 operators above a sort of a file at 100 KB against the frame in memory, and
