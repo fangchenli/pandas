@@ -1,9 +1,12 @@
 """usage: tpch.py TABLES_DIR OUT.json THREADS[,THREADS] [RUNS]
 
 One build's lazy TPC-H times: one query at a time, best of RUNS, at each
-engine thread count. Every result is checked against DuckDB's."""
+engine thread count. Every result is checked against DuckDB's. JOIN_MORSEL=n
+in the environment fixes the join pipelines' morsel size, which otherwise
+grows with the thread count to spare the GIL."""
 
 import json
+import os
 import sys
 
 from common import (
@@ -14,6 +17,10 @@ from common import (
 
 import bench_tpch
 import pandas as pd
+from pandas.lazy.engine.morsel import jointree
+
+if "JOIN_MORSEL" in os.environ:
+    jointree._morsel_rows = lambda: int(os.environ["JOIN_MORSEL"])
 
 data, out = sys.argv[1], sys.argv[2]
 threads = [int(x) for x in sys.argv[3].split(",")]
