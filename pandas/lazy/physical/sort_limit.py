@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.types import ArrayLike, PyArrowArray
     from pandas.lazy.expr import Expr
     from pandas.lazy.physical.groupby import PhysicalHashAggregate
+    from pandas.lazy.physical.join import PhysicalHashJoin
     from pandas.lazy.types import Schema
 
 
@@ -509,11 +510,11 @@ class PhysicalSort(PhysicalPlan):
     # Set by the decision layer when the order of the input was not kept
     # (engine/decisions.py): raise ``TiesSeen`` if two rows tie
     check_ties: bool = False
-    # Group-bys below that may drop their group order (set by the decision
-    # layer): ties are checked as with ``check_ties`` if one did
-    # (``PhysicalHashAggregate.order_dropped``).
-    tie_aggregates: tuple[PhysicalHashAggregate, ...] = dataclasses.field(
-        default=(), compare=False
+    # Group-bys and joins below that may drop their order (set by the
+    # decision layer): ties are checked as with ``check_ties`` if one did
+    # (``order_dropped``).
+    tie_sources: tuple[PhysicalHashAggregate | PhysicalHashJoin, ...] = (
+        dataclasses.field(default=(), compare=False)
     )
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
@@ -789,9 +790,9 @@ class PhysicalTopK(PhysicalPlan):
     # (engine/decisions.py): raise ``TiesSeen`` if two rows tie that decide
     # which rows are kept or their order
     check_ties: bool = False
-    # as ``PhysicalSort.tie_aggregates``
-    tie_aggregates: tuple[PhysicalHashAggregate, ...] = dataclasses.field(
-        default=(), compare=False
+    # as ``PhysicalSort.tie_sources``
+    tie_sources: tuple[PhysicalHashAggregate | PhysicalHashJoin, ...] = (
+        dataclasses.field(default=(), compare=False)
     )
 
     @property
@@ -801,11 +802,11 @@ class PhysicalTopK(PhysicalPlan):
         return False
 
     def execute(self, context: ExecutionContext) -> ArrayDict:
-        if not (self.check_ties or self.tie_aggregates):
+        if not (self.check_ties or self.tie_sources):
             return self._execute(context)
         # one row more: a tie at the cut decides which rows are kept
         wider = dataclasses.replace(
-            self, k=self.k + 1, check_ties=False, tie_aggregates=()
+            self, k=self.k + 1, check_ties=False, tie_sources=()
         )
         out = wider._execute(context)
         if _checks_ties(self) and _keys_tie(out, self.by, self.schema):
@@ -1507,9 +1508,9 @@ class PhysicalGroupByHead(PhysicalPlan):
 
 def _checks_ties(node: PhysicalSort | PhysicalTopK) -> bool:
     """Whether a sort has to check its rows for ties: the order of its
-    input was not kept (a join chain decided so), or a group-by below
-    dropped its group order as it ran."""
-    return node.check_ties or any(a.order_dropped.seen for a in node.tie_aggregates)
+    input was not kept (a join chain decided so), or a group-by or join
+    below dropped its order as it ran."""
+    return node.check_ties or any(a.order_dropped.seen for a in node.tie_sources)
 
 
 def _keys_tie(arrays: ArrayDict, by: tuple[Expr, ...], schema: Schema) -> bool:

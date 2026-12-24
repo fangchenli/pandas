@@ -13,13 +13,17 @@ from pandas.lazy import (
     col,
     scan,
 )
-from pandas.lazy.backends.budget import MemoryBudgetWarning
+from pandas.lazy.backends.budget import (
+    MemoryBudget,
+    MemoryBudgetWarning,
+)
 from pandas.lazy.backends.numpy.join import KeyMembers
 from pandas.lazy.engine.morsel.jointree import KeyLookup
 from pandas.lazy.physical import (
     join_side,
     join_stream,
 )
+from pandas.lazy.physical.join_split import split_runs
 
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
@@ -91,13 +95,13 @@ def batches(monkeypatch):
 def marked(monkeypatch):
     """The key ranges of the right tables that were only marked."""
     seen = []
-    orig = join_side.HeldSide._marked
+    orig = join_side._marked
 
-    def record(self, right):
+    def record(join, right, context):
         seen.append(right.key_range)
-        return orig(self, right)
+        return orig(join, right, context)
 
-    monkeypatch.setattr(join_side.HeldSide, "_marked", record)
+    monkeypatch.setattr(join_side, "_marked", record)
     return seen
 
 
@@ -272,6 +276,132 @@ class TestRightMarked:
         left, right = scan(paths["left"]), scan(paths["left"])
         with tm.assert_produces_warning(None):
             left.join(right, on="k", how="semi").collect(memory_budget="1MB")
+
+
+class TestLargeRight:
+    """A right table too large to hold, the row order not seen."""
+
+    @pytest.fixture
+    def routes(self, monkeypatch):
+        """How each join took its right table."""
+        seen = []
+        orig = join_side._through_left
+
+        def through(*args):
+            seen.append("through the left")
+            return orig(*args)
+
+        def runs(*args, **kwargs):
+            n = 0
+            for run in split_runs(*args, **kwargs):
+                n += 1
+                yield run
+            seen.append("split" if n > 1 else "held")
+
+        monkeypatch.setattr(join_side, "_through_left", through)
+        monkeypatch.setattr(join_side, "split_runs", runs)
+        return seen
+
+    @staticmethod
+    def _grouped(joined, by="g"):
+        names = [n for n in joined.columns if n not in (by, "s", "w", "t")]
+        counts = [col(n).count().alias(f"n_{n}") for n in joined.columns if n != by]
+        most = [col(n).max().alias(f"max_{n}") for n in names]
+        return joined.group_by(by).agg(*counts, *most).sort(by)
+
+    @pytest.mark.parametrize("how", ["left", "semi", "anti"])
+    @pytest.mark.parametrize("small", ["right", "many"])
+    def test_small_left_table(self, tables, routes, how, small):
+        # keys far apart: a semi or anti join cannot mark them
+        def query(a, b):
+            return self._grouped(a.join(b, left_on="n", right_on="j", how=how), "w")
+
+        frames, paths = tables
+        far = frames["left"].assign(j=frames["left"]["k"] * 10**10)
+        far = far.assign(j=far["j"].where(far["k"] % 3 == 0, far["k"]))
+        path = paths["left"].replace("left", f"far_{small}_{how}")
+        far.to_parquet(path, index=False, row_group_size=10_000)
+        frames, paths = {**frames, "far": far}, {**paths, "far": path}
+        check((frames, paths), query, [small, "far"], budget="1MB")
+        assert routes == ["through the left"]
+
+    def test_result_too_large_to_hold(self, tables, routes):
+        # the right table's columns alone would fit
+        def query(a, b):
+            b = b.select("k", "v")
+            return self._grouped(a.join(b, on="k", how="left"), "w")
+
+        rows = len(tables[0]["left"])
+        check(tables, query, ["right", "left"], budget=str(16 * rows * 6))
+        assert routes == ["through the left"]
+        check(tables, query, ["right", "left"], budget=str(16 * rows * 20))
+        assert len(routes) == 1
+
+    def test_small_left_table_without_a_match(self, tables, routes):
+        def query(a, b):
+            joined = a.join(b.filter(col("k") < 0), on="k", how="left")
+            return self._grouped(joined, "w")
+
+        check(tables, query, ["right", "left"], budget="1MB")
+        assert routes == ["through the left"]
+
+    @pytest.mark.parametrize("how", ["left", "semi", "anti"])
+    def test_both_large(self, tables, routes, how):
+        def query(a, b):
+            b = b.select("k", "v", "s").distinct("k") if how == "left" else b
+            keys = ["k", "j"] if how != "left" else ["k"]
+            return self._grouped(a.join(b, on=keys, how=how))
+
+        check(tables, query, ["left", "left"])
+        assert routes == ([] if how == "left" else ["split"])
+
+    @pytest.mark.parametrize("right", ["many", "wide"])
+    @pytest.mark.parametrize("budget", ["100KB", "300KB"])
+    def test_left_join_split(self, tables, routes, right, budget):
+        def query(a, b):
+            return self._grouped(a.join(b, on="k", how="left"))
+
+        check(tables, query, ["left", right], budget=budget)
+        assert routes == ["split"] or budget == "300KB"
+
+    def test_text_of_the_right_table(self, tables, routes):
+        def query(a, b):
+            joined = a.join(b, on="k", how="left").filter(col("v") > 0)
+            return joined.group_by("w").agg(col("v").count().alias("n")).sort("w")
+
+        check(tables, query, ["left", "many"], budget="40KB")
+        assert routes == ["split"]
+
+    def test_order_seen_holds_the_right_table(self, tables, routes, batches):
+        check(tables, lambda a, b: a.join(b, on="k", how="left"), ["left", "many"])
+        check(tables, lambda a, b: a.join(b, on="k", how="left"), ["right", "left"])
+        assert not routes
+        assert len(batches) > 1
+
+    @pytest.mark.parametrize("names", [["left", "many"], ["right", "left"]])
+    @pytest.mark.parametrize("ties", [False, True])
+    def test_order_seen_through_a_sort(self, tables, routes, names, ties):
+        # tied rows show the join's order: the query runs again to keep it
+        def query(a, b):
+            joined = a.join(b, on="k", how="left").filter(col("k") < 90)
+            by = ["k"] if ties else ["k", *(c for c in joined.columns if c != "k")]
+            return joined.sort(*by)
+
+        check(tables, query, names, budget="100KB")
+        assert len(routes) == 1
+
+    def test_files_are_removed(self, tables, routes):
+        frames, paths = tables
+        budget = MemoryBudget(100_000)
+        left, right = scan(paths["left"]), scan(paths["many"])
+        query = self._grouped(left.join(right, on="k", how="left"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", MemoryBudgetWarning)
+            query.collect(memory_budget=budget)
+        assert routes == ["split"]
+        assert budget.spilled_bytes > 0
+        assert list(budget.spill_dir().iterdir()) == []
+        budget.close()
 
 
 @pytest.mark.parametrize("how", ["left", "semi", "anti", "inner"])

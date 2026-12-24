@@ -831,6 +831,8 @@ class KeyLookup:
         self.lookup = Lookup(unique(keys) if distinct else keys)
         # whether a probing row matches one row at most
         self.unique = self.lookup.unique
+        # the rows, or distinct keys, that ``matches`` numbers
+        self.n = self.lookup.n
 
     def _one_key(self, cols: list[np.ndarray]) -> np.ndarray:
         if self.packing is None:

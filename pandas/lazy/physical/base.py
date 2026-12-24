@@ -572,6 +572,17 @@ def concat_batches(parts: list[ArrayDict], schema: Schema | None) -> ArrayDict:
 
 
 @dataclass
+class OrderDropped:
+    """Whether an operator that may leave its rows in another order than
+    eager's (``order_free``) did so as it ran: a streamed group-by, a left
+    join part by part. The sorts above then check for ties
+    (``PhysicalSort.tie_sources``). One for the node and the copies made of
+    it to run."""
+
+    seen: bool = False
+
+
+@dataclass
 class StreamedBatches(PhysicalPlan):
     """Adapter: the batches of a file-scan pipeline, read as they are
     asked for (once). Stands in for the input of a group-by or a join

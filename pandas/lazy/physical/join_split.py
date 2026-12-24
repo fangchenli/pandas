@@ -185,14 +185,17 @@ class _Written:
 
 
 def split_runs(
-    chain: PhysicalJoinChain,
+    chain: PhysicalJoinChain | None,
     context: ExecutionContext,
     base_arrays: list[ArrayDict | StreamedBatches],
     slot: int,
     splits: dict[int, SplitTable],
+    keep_unmatched: bool = False,
 ) -> Iterator[Run]:
     """The runs that give ``chain``'s result, base ``slot`` streaming and
-    the tables of ``splits`` cut into groups (see the module)."""
+    the tables of ``splits`` cut into groups (see the module). Without a
+    ``chain`` those are all its tables. ``keep_unmatched``: every row of the
+    streamed table is in some run, not only those that may have a match."""
     budget = context.memory_budget
     assert budget is not None
     streamed = cast("StreamedBatches", base_arrays[slot])
@@ -227,14 +230,16 @@ def split_runs(
         files = Partitions(
             [],
             0,
-            f"r{id(chain):x}",
+            f"r{id(streamed):x}",
             budget.spill_dir(),
             n_parts=1 << sum(w.bits for w in written),
         )
         splitting = {w.table.base for w in written}
-        batches = _tested(chain, arrays, slot, splitting, context)
+        batches = streamed.execute_batches(context)
+        if chain is not None:
+            batches = _tested(chain, arrays, slot, splitting, context)
         for w in written:
-            if w.seen is not None:
+            if w.seen is not None and not keep_unmatched:
                 batches = _matching(w, batches)
         for batch in gathered(batches, rows):
             budget.spilled_bytes += files.place(batch, _files_of(batch, written))
@@ -250,7 +255,9 @@ def split_runs(
             file = 0
             for j, w in enumerate(written):
                 file = file << w.bits | now[j]
-            if files.sizes[file] and all(written[j].rows(g) for j, g in now.items()):
+            if files.sizes[file] and (
+                keep_unmatched or all(written[j].rows(g) for j, g in now.items())
+            ):
                 tables = {
                     written[j].table.base: functools.partial(written[j].read, g)
                     for j, g in now.items()

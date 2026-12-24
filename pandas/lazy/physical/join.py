@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    field,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -54,6 +57,7 @@ from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.physical import late as late_columns
 from pandas.lazy.physical.base import (
     ExecutionContext,
+    OrderDropped,
     PhysicalPlan,
     Projected,
     StreamedBatches,
@@ -825,6 +829,10 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
     arrow_rows = None
     out: ArrayDict = {}
     for name, arr in columns.items():
+        if not len(arr):
+            # (a table without rows: every row is missing)
+            out[name] = _all_missing(arr, len(rows))
+            continue
         if _is_arrow(arr):
             if arrow_rows is None:
                 arrow_rows = pa.array(rows, mask=missing)
@@ -836,6 +844,14 @@ def take_or_missing(columns: ArrayDict, rows: np.ndarray) -> ArrayDict:
         vals[missing] = np.nan if arr.dtype.kind == "f" else np.array("NaT", arr.dtype)
         out[name] = vals
     return out
+
+
+def _all_missing(arr: ArrayLike, n: int) -> ArrayLike:
+    if not isinstance(arr, np.ndarray):
+        return pa.nulls(n, arr.type)
+    if arr.dtype.kind in "mM":
+        return np.full(n, np.array("NaT", arr.dtype))
+    return np.full(n, np.nan, arr.dtype if arr.dtype.kind == "f" else np.float64)
 
 
 def takes_missing(arr: ArrayLike) -> bool:
@@ -893,6 +909,12 @@ class PhysicalHashJoin(PhysicalPlan):
     # whose row order is observable keep the indexer path, whose order
     # matches eager pd.merge by construction.
     planned_acero: bool = False
+    # Nothing downstream sees the order of a left, semi or anti join's rows
+    # (set by the decision layer): one with a right table too large to hold
+    # may give them part by part (physical/join_side.py), and says so in
+    # ``order_dropped``.
+    order_free: bool = False
+    order_dropped: OrderDropped = field(default_factory=OrderDropped, compare=False)
 
     def key_pairs(self) -> list[tuple[str, str]] | None:
         """The key columns joined to each other, ``(left, right)``; None

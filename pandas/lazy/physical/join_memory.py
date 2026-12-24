@@ -74,6 +74,8 @@ KEPT_SHARE = 0.5
 # A table is worth splitting from this share of the budget
 _MIN_SPLIT_SHARE = 0.05
 _SPLIT_JOINS = True
+# A join's row numbers, left and right, for one row of its result.
+_ROW_PAIR_BYTES = 16
 # A semi or anti join reads its right table for the keys alone, marked in a
 # byte per value of their range, when that takes at most this share
 _MARKED_SHARE = 0.2
@@ -120,17 +122,26 @@ def stream_slot(chain: PhysicalJoinChain, budget: MemoryBudget | None) -> int | 
     )
 
 
+class StreamedSide(NamedTuple):
+    """How a left, semi or anti join takes a table batch by batch
+    (physical/join_side.py)."""
+
+    # the range of the key of a right table that is only marked
+    key_range: tuple[int, int] | None = None
+    # how a right table is split by key when the left one streams too
+    split: SplitTable | None = None
+
+
 def streamed_sides(
     join: PhysicalHashJoin, budget: MemoryBudget | None
-) -> dict[int, tuple[int, int] | None]:
-    """The tables of ``join`` (0 the left, 1 the right) read batch by batch
-    as Parquet scans too big to read whole (physical/join_side.py); the
-    right one with the range of its key."""
+) -> dict[int, StreamedSide]:
+    """The tables of ``join`` (0 the left, 1 the right) read batch by batch,
+    as Parquet scans too big to read whole."""
     if budget is None or not takes_left_batches(join):
         return {}
-    return budget.choice(
-        join, "streamed_sides", functools.partial(_streamed_sides, join, budget)
-    )
+    # (the query may run again with its order seen)
+    what = "free_sides" if join.order_free else "ordered_sides"
+    return budget.choice(join, what, functools.partial(_streamed_sides, join, budget))
 
 
 def takes_left_batches(join: PhysicalHashJoin) -> bool:
@@ -164,21 +175,40 @@ def takes_left_batches(join: PhysicalHashJoin) -> bool:
 
 def _streamed_sides(
     join: PhysicalHashJoin, budget: MemoryBudget
-) -> dict[int, tuple[int, int] | None]:
-    sides: dict[int, tuple[int, int] | None] = {}
+) -> dict[int, StreamedSide]:
+    sides = {}
     if _largest_scan([join.left], budget) is not None:
-        sides[0] = None
+        sides[0] = StreamedSide()
     pairs = join.key_pairs()
-    if (
-        join.how != "left"
-        and pairs is not None
-        and len(pairs) == 1
-        and _largest_scan([join.right], budget) is not None
-    ):
-        scan = base_scan(join.right)
-        found = None if scan is None else scan.key_range(pairs[0][1])
+    scan = base_scan(join.right)
+    if pairs is None or scan is None or scan.limit is not None:
+        return sides
+    too_big = _largest_scan([join.right], budget) is not None
+    if not too_big and join.how == "left" and join.order_free and not sides:
+        # The result, whole too, has about every right row again.
+        n_rows = scan.file_rows()
+        result = scan.held_size(n_rows) + _ROW_PAIR_BYTES * n_rows
+        too_big = budget.too_big_to_read_whole(scan.decoded_size() + result)
+    if not too_big:
+        return sides
+    if join.how != "left" and len(pairs) == 1:
+        found = scan.key_range(pairs[0][1])
         if found is not None and _width(found) <= budget.share(_MARKED_SHARE):
-            sides[1] = found
+            return {**sides, 1: StreamedSide(key_range=found)}
+    left, right = join.left.output_schema, join.right.output_schema
+    split = None
+    if join.order_free and _storable(left) and _storable(right):
+        probe = Probe(0, [a for a, _ in pairs], [b for _, b in pairs])
+        split = _split_table(1, probe, scan, right, left)
+        if split is not None:
+            n_rows = scan.file_rows()
+            split.size = split.held(scan.held_size(n_rows), n_rows)
+    # Through the lookup of a left table that is held: a left join then gives
+    # its rows in the right table's order. When both stream they are split.
+    if split is not None or (
+        0 not in sides and (join.how != "left" or join.order_free)
+    ):
+        sides[1] = StreamedSide(split=split)
     return sides
 
 

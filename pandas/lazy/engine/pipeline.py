@@ -201,10 +201,9 @@ def _streams_into_join(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
 
 def _streamed_sides(
     pipeline: Pipeline, ctx: ExecutionContext
-) -> dict[int, tuple[int, int] | None]:
+) -> dict[int, join_memory.StreamedSide]:
     """The tables that the left, semi or anti join which ``pipeline``, a
-    Parquet scan alone, feeds takes batch by batch, and the range of the
-    key of one it only marks."""
+    Parquet scan alone, feeds takes batch by batch."""
     sink = pipeline.sink
     if (
         isinstance(sink, NodeSink)
@@ -342,7 +341,7 @@ class Morsel:
     batches: list[Any] | None = None
     # a file scan's batches, read as the consuming group-by asks for them
     stream: Iterator[ArrayDict] | None = None
-    # how the join chain it goes to splits this table (``_chain_split``)
+    # how the join it goes to splits this table
     split: SplitTable | None = None
     # the range of the key, when a semi or anti join only marks it
     key_range: tuple[int, int] | None = None
@@ -905,13 +904,13 @@ class PipelineExecutor:
                     node = with_inputs(op, [node])
             # batches a filter thinned out are joined back to about ``rows``
             stream = read_ahead(gathered(node.execute_batches(ctx), rows))
+            morsel = Morsel({}, stream=stream)
             slot = _chain_slot(pipeline, ctx)
-            morsel = Morsel(
-                {},
-                stream=stream,
-                split=None if slot is None else _chain_split(pipeline, ctx, slot),
-                key_range=_streamed_sides(pipeline, ctx).get(pipeline.sink_slot),
-            )
+            if slot is not None:
+                morsel.split = _chain_split(pipeline, ctx, slot)
+            else:
+                side = _streamed_sides(pipeline, ctx)[pipeline.sink_slot]
+                morsel.key_range, morsel.split = side
             pipeline.sink.consume(morsel, pipeline.sink_slot, ctx)
             return
         if (
@@ -1154,7 +1153,7 @@ def execute_as_pipelines(plan: PhysicalPlan, context: ExecutionContext) -> Array
 
 
 def _keep_orders(plan: PhysicalPlan) -> None:
-    """Undo the decisions that let a join chain or a group-by drop its
+    """Undo the decisions that let a join or a group-by drop its
     order for a sort that checks for ties (the decision layer then makes
     the others)."""
     stack = [plan]
@@ -1166,10 +1165,10 @@ def _keep_orders(plan: PhysicalPlan) -> None:
         seen.add(id(node))
         if isinstance(node, (PhysicalSort, PhysicalTopK)):
             node.check_ties = False
-            node.tie_aggregates = ()
+            node.tie_sources = ()
         elif isinstance(node, PhysicalJoinChain):
             node.order_free = False
-        elif isinstance(node, PhysicalHashAggregate):
+        elif isinstance(node, (PhysicalHashAggregate, PhysicalHashJoin)):
             node.order_free = False
             node.order_dropped.seen = False
         stack.extend(node.children())

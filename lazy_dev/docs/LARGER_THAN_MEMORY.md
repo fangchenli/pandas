@@ -250,7 +250,7 @@ What the time went to, and what changed:
   ties, rerunning the query, even where the group-by ran in memory and
   kept its order (q33 6.5 s, q40, q32). The sort now checks only when a
   group-by below did drop its order as it ran
-  (`PhysicalSort.tie_aggregates`, `PhysicalHashAggregate.order_dropped`,
+  (`PhysicalSort.tie_sources`, `PhysicalHashAggregate.order_dropped`,
   one flag shared by the node's copies).
 - **Pieces or whole.** A group-by over a scan that fits in a quarter of
   the budget takes batches only when its groups are few: at most 1% of
@@ -466,9 +466,33 @@ At SF-50 (`lineitem` 300M rows) and the default budget the semi and anti
 joins take 4.5 and 5.2 s and 1.8 and 2.5 GB, the left joins 10 and 26 s and
 1.8 and 4.8 GB. The anti join was killed for lack of memory before.
 
-**Still whole:** the right table of a left join, right and outer joins, and
-text, nullable or more than two keys. A left join with 75M `orders` on the
-right peaks at 11 GB at SF-50.
+**A large right table of any of the three** that cannot be marked is not
+held either:
+
+- With a left table that is held, the right one's batches go through a lookup
+  of the left's keys (`_through_left`). A semi or anti join notes which keys
+  were seen. A left join gives the matches as they come, and last the left
+  rows without one. It also does so when only its result, about every right
+  row again, would be too big to hold.
+- When both stream, the right table is read into memory first. If it does not
+  fit, both are split by key into files and joined group by group
+  (`_part_by_part`, `join_split.split_runs`), as join chains are.
+- Both put a left join's rows in another order, so it needs a consumer that
+  does not see it: a group-by, or a sort that checks for ties
+  (`PhysicalHashJoin.order_free`). A sort that finds ties runs the query again
+  with the order kept.
+
+`orders` on the right, `customer` or `lineitem` on the left, below a group-by:
+
+| | before | now |
+| --- | --- | --- |
+| `customer`, SF-10, 500 MB budget | 1.8 s / 2.0 GB | 1.8 s / 0.5 GB |
+| `customer`, SF-50, default budget | 11 s / 11.1 GB | 5.9 s / 2.6 GB |
+| `lineitem`, SF-10, 500 MB budget | 3.2 s / 1.0 GB | 5.0 s / 0.6 GB |
+| `lineitem`, SF-50, 2 GB budget | not run | 24 s / 1.3 GB |
+
+**Still whole:** the right table of a left join whose row order is seen, right
+and outer joins, and text, nullable or more than two keys.
 
 Two wrong results older than this were found on the way. A window over
 partitions above a chain that streams was computed batch by batch when a

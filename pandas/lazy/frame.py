@@ -1588,11 +1588,13 @@ class LazyDataFrame:
             buffers, so the process can peak somewhat above the budget. A
             chain of joins below a group-by, a sort or a distinct streams its
             largest table, and writes others that would not fit to temporary
-            files to join them part by part. A left, semi or anti join, and
-            an inner join whose row order the result shows, streams its left
-            table. Any other table of a join is held in memory: when the
-            Parquet footers show that these take more than the budget, a
-            ``MemoryBudgetWarning`` says so before anything is read.
+            files to join them part by part. So does a left, semi or anti
+            join, but when the result shows a left join's row order it holds
+            the right table. An inner join whose row order the result shows
+            streams its left table only. Any other table of a join is held in
+            memory: when the Parquet footers show that these take more than
+            the budget, a ``MemoryBudgetWarning`` says so before anything is
+            read.
 
         Returns
         -------

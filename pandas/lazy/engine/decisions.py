@@ -350,24 +350,19 @@ class DecisionLayer:
             # Unobservable without relaxing → an order-free downstream
             # consumer (always safe). Only-when-relaxed → the terminal
             # output, gated on collect(order="relaxed").
+            if (
+                isinstance(sink.node, PhysicalHashJoin)
+                and sink.node.how in ("left", "semi", "anti")
+                and not sink.node.order_free
+            ):
+                self._plan_order(
+                    consumer_pipeline, sink, sink.node, None, order_relaxed, check_ties
+                )
             if isinstance(sink.node, PhysicalHashAggregate) and sink.node.group_by:
                 keys = frozenset(extract_output_name(e) for e in sink.node.group_by)
-                sink.node.order_free = output_order_unobservable(
-                    consumer_pipeline, sink, False, keys
-                ) or (
-                    order_relaxed
-                    and output_order_unobservable(consumer_pipeline, sink, True, keys)
+                self._plan_order(
+                    consumer_pipeline, sink, sink.node, keys, order_relaxed, check_ties
                 )
-                if not sink.node.order_free and check_ties:
-                    # the group order shows only through sorts that
-                    # check for ties (the query reruns in order if any)
-                    tie_sorts: list[PhysicalSort | PhysicalTopK] = []
-                    if output_order_unobservable(
-                        consumer_pipeline, sink, False, keys, ties=tie_sorts
-                    ):
-                        for sort in tie_sorts:
-                            sort.tie_aggregates = (*sort.tie_aggregates, sink.node)
-                        sink.node.order_free = True
                 continue
             if isinstance(sink.node, PhysicalJoinChain):
                 strict = output_order_unobservable(consumer_pipeline, sink, False)
@@ -434,6 +429,33 @@ class DecisionLayer:
                     p.decisions.sink_decision = (
                         p.decisions.sink_decision or "join"
                     ) + f" -> acero ({reason})"
+
+    @staticmethod
+    def _plan_order(
+        consumer_pipeline: dict[int, Pipeline],
+        sink: NodeSink,
+        node: PhysicalHashAggregate | PhysicalHashJoin,
+        keys: frozenset[str] | None,
+        order_relaxed: bool,
+        check_ties: bool,
+    ) -> None:
+        """Whether ``node``, ``sink``'s, may give its rows in another order
+        (``order_free``): nobody sees it, or only sorts that check for ties
+        if it did (the query then runs again in order if there are any).
+        ``keys`` are columns that identify each of its rows."""
+        node.order_free = output_order_unobservable(
+            consumer_pipeline, sink, False, keys
+        ) or (
+            order_relaxed
+            and output_order_unobservable(consumer_pipeline, sink, True, keys)
+        )
+        if node.order_free or not check_ties:
+            return
+        sorts: list[PhysicalSort | PhysicalTopK] = []
+        if output_order_unobservable(consumer_pipeline, sink, False, keys, ties=sorts):
+            for sort in sorts:
+                sort.tie_sources = (*sort.tie_sources, node)
+            node.order_free = True
 
 
 def _aggregate_hides_order(
