@@ -1892,7 +1892,8 @@ class ArrayEvaluator:
             return ranked
         windowed = self._partitioned_window(node)
         if windowed is not None:
-            return windowed
+            # (a lag or lead of a NumPy column gives a masked array)
+            return extract_array(windowed)
         return self._eager_node(node, "window functions run in eager pandas")
 
     def _partitioned_window(self, node: Call) -> ArrayLike | None:
@@ -1988,6 +1989,7 @@ class ArrayEvaluator:
         back in whatever format pandas produced.
         """
         import pandas as pd
+        from pandas.api.extensions import ExtensionArray
 
         record_fallback(getattr(node, "function", type(node).__name__), reason)
         df = pd.DataFrame(
@@ -1995,7 +1997,8 @@ class ArrayEvaluator:
             copy=False,
         )
         result = Evaluator(df).evaluate(node)
-        if isinstance(result, pd.Series):
+        if isinstance(result, (pd.Series, ExtensionArray)):
+            # (a lag or lead gives a bare masked array)
             return extract_array(result)
         return result
 
@@ -2178,6 +2181,14 @@ class ArrayEvaluator:
             node = node.arg
         return isinstance(node, (Call, Cast))
 
+    def _is_of_column(self, arr: np.ndarray) -> bool:
+        """Whether ``arr`` is a column, or a view of one: a call that has
+        nothing to change (a forward fill of integers) returns its input."""
+        return any(
+            isinstance(column, np.ndarray) and np.may_share_memory(arr, column)
+            for column in dict.values(self._arrays)
+        )
+
     def _try_pooled_numpy_call(
         self, func: str, args: list[Any], ephemeral: list[bool]
     ) -> ArrayLike | None:
@@ -2264,6 +2275,7 @@ class ArrayEvaluator:
                 and isinstance(arg, np.ndarray)
                 and arg.dtype == out_dtype
                 and arg.shape == (size,)
+                and not self._is_of_column(arg)
             ):
                 out = arg
                 break
