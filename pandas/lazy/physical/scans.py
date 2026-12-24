@@ -195,14 +195,46 @@ def _cut(
     if kept == len(mask):
         return arrays
     arrow_mask = None
+    runs: list[tuple[int, int]] | None = None
     for name, arr in arrays.items():
         if isinstance(arr, np.ndarray):
             arrays[name] = arr[mask]
-        else:
-            if arrow_mask is None:
-                arrow_mask = pa.array(mask)
-            arrays[name] = arr.filter(arrow_mask)
+            continue
+        if runs is None:
+            runs = _kept_runs(mask)
+        if len(runs) <= _SLICED_RUNS:
+            # the kept rows lie in a few runs (``URL != ''`` drops a few
+            # rows): slices of the column, not a copy of all its values
+            arrays[name] = pa.chunked_array(
+                [c for start, stop in runs for c in _chunks(arr.slice(start, stop))],
+                type=arr.type,
+            )
+            continue
+        if arrow_mask is None:
+            arrow_mask = pa.array(mask)
+        arrays[name] = arr.filter(arrow_mask)
     return arrays
+
+
+# An Arrow column cut to at most this many runs of rows is sliced
+_SLICED_RUNS = 32
+
+
+def _kept_runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """(start, length) of each run of True in ``mask``; more than
+    ``_SLICED_RUNS`` of them are not all listed."""
+    edges = np.flatnonzero(np.diff(mask.view(np.int8))) + 1
+    if len(edges) > 2 * _SLICED_RUNS + 1:
+        return [(0, 0)] * (_SLICED_RUNS + 1)
+    bounds = [0, *edges.tolist(), len(mask)]
+    first = 0 if mask[0] else 1
+    return [
+        (bounds[i], bounds[i + 1] - bounds[i]) for i in range(first, len(bounds) - 1, 2)
+    ]
+
+
+def _chunks(arr: pa.Array | pa.ChunkedArray) -> list[pa.Array]:
+    return arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
 
 
 def searches_text(ir: IRNode) -> bool:
@@ -223,6 +255,10 @@ def _index_if_read(arrays: ArrayDict, context: ExecutionContext) -> ArrayDict:
         del arrays[INDEX_COL_NAME]
     return arrays
 
+
+# Tasks read beyond one per thread, so that a thread that finishes before
+# the task the batches wait on starts another
+_READ_AHEAD = 2
 
 # A read of a file's row groups: (file fragment, row group ids, the number
 # in the whole scan of each row group's first row).
@@ -259,7 +295,7 @@ def _read_in_order(
     with LazyPool(max_workers=width, thread_name_prefix="lazy-scan-read") as pool:
         pending: deque[Any] = deque()
         it = iter(tasks)
-        for task in itertools.islice(it, width):
+        for task in itertools.islice(it, width + _READ_AHEAD):
             pending.append(pool.submit(read, task))
         while pending:
             arrays = pending.popleft().result()
@@ -466,6 +502,9 @@ class PhysicalParquetScan(PhysicalPlan):
     opened: dict[tuple[str, int], ds.Dataset] = field(
         default_factory=dict, compare=False, repr=False
     )
+    # Row-wise operators run on each batch on the thread that read it, for
+    # a scan whose batches a group-by takes (set by the pipeline engine)
+    batch_ops: tuple[PhysicalPlan, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def supports_streaming(self) -> bool:
@@ -632,6 +671,9 @@ class PhysicalParquetScan(PhysicalPlan):
         scanner, fallback_predicate = self._dataset_scanner(
             dataset, self.stream_rows or context.batch_size
         )
+        if self.batch_ops:
+            yield from self._batches_through_ops(dataset, context)
+            return
         if self.stream_rows is not None and self.limit is None:
             groups = self._row_group_batches(dataset, self.stream_rows)
             if groups is not None:
@@ -853,8 +895,41 @@ class PhysicalParquetScan(PhysicalPlan):
             arrays[INDEX_COL_NAME] = numbers
         return arrays
 
+    def _batches_through_ops(
+        self, dataset: ds.Dataset, context: ExecutionContext
+    ) -> Iterator[ArrayDict]:
+        """The batches run through ``batch_ops``: on the reading threads
+        where the row groups are read as tasks, else as they come."""
+        from pandas.lazy.physical.base import PrecomputedInput
+        from pandas.lazy.physical.children import with_inputs
+
+        def through(arrays: ArrayDict | None) -> ArrayDict | None:
+            if arrays is None:
+                return None
+            for op in self.batch_ops:
+                child = op.children()[0]
+                arrays = with_inputs(
+                    op, [PrecomputedInput(arrays=arrays, schema=child.output_schema)]
+                ).execute(context)
+            return arrays
+
+        plain = replace(self, batch_ops=())
+        if self.stream_rows is not None and self.limit is None:
+            groups = plain._row_group_batches(dataset, self.stream_rows, then=through)
+            if groups is not None:
+                yield from groups
+                return
+        for arrays in plain.execute_batches(context):
+            out = through(arrays)
+            if out is not None:
+                yield out
+
     def _row_group_batches(
-        self, dataset: ds.Dataset, rows: int, numbered: bool = False
+        self,
+        dataset: ds.Dataset,
+        rows: int,
+        numbered: bool = False,
+        then: Callable[[ArrayDict | None], ArrayDict | None] | None = None,
     ) -> Iterator[ArrayDict] | None:
         """The rows of the scan as batches of whole row groups of about
         ``rows`` rows, in order, each read and cut to the rows the
@@ -918,6 +993,10 @@ class PhysicalParquetScan(PhysicalPlan):
             if chunk:
                 tasks.append((fragment, chunk, [starts[i] for i in chunk]))
         if not numbered:
+            if then is not None:
+                return _read_in_order(
+                    tasks, needed, lambda t, _: then(self._kept_rows(t))
+                )
             return _read_in_order(tasks, needed, lambda t, _: self._kept_rows(t))
 
         def numbered_rows(table: pa.Table, task: _Task) -> ArrayDict | None:

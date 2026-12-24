@@ -811,12 +811,26 @@ class PipelineExecutor:
             if streamed is None and _streams_out(pipeline):
                 # the result written as the scan reads it
                 streamed = pipeline.source_node
+            ops = pipeline.operators
             if streamed is not None and isinstance(node, PhysicalParquetScan):
                 node = dataclasses.replace(
                     node,
                     stream_rows=stream_rows(ctx.memory_budget, node.output_schema),
                 )
-            for op in pipeline.operators:
+                if (
+                    not ctx.source_index_read
+                    and ops
+                    and all(_row_wise(op) for op in ops)
+                ):
+                    # each batch through them on the thread that read it
+                    node = dataclasses.replace(
+                        node,
+                        batch_ops=tuple(
+                            op for op in ops if not isinstance(op, PhysicalMaterialize)
+                        ),
+                    )
+                    ops = []
+            for op in ops:
                 if streamed is not None and isinstance(op, PhysicalMaterialize):
                     # the group-by takes the batches unjoined
                     continue

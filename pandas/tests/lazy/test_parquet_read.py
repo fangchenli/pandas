@@ -162,3 +162,75 @@ class TestGroupShare:
         assert physical.group_share(["phrase"], 10_000) == pytest.approx(3 / 10_000)
         assert physical.group_share(["v"], 10_000) == pytest.approx(0.1, abs=0.01)
         assert physical.group_share(["not a column"], 10_000) is None
+
+
+class TestCut:
+    # a filter on the reading threads cuts an Arrow column into slices when
+    # the kept rows lie in a few runs (``scans._cut``)
+    @pytest.mark.parametrize("seed", range(30))
+    def test_rows_kept(self, seed):
+        from pandas.lazy.physical.scans import _cut
+
+        rng = np.random.default_rng(seed)
+        n = int(rng.integers(1, 60))
+        mask = np.ones(n, dtype=bool)
+        mask[rng.integers(0, n, int(rng.integers(0, 4)))] = False
+        if seed % 3 == 0:
+            mask = rng.random(n) < 0.5
+        words = pa.array([f"w{i}" for i in range(n)])
+        text = pa.chunked_array([words]) if seed % 2 else words
+        out = _cut({"s": text, "x": np.arange(n)}, mask, None)
+        kept = np.flatnonzero(mask)
+        if not len(kept):
+            assert out is None
+            return
+        assert out["s"].to_pylist() == [f"w{i}" for i in kept]
+        tm.assert_numpy_array_equal(out["x"], kept)
+
+
+class TestStreamedGroupBy:
+    # a group-by that takes the batches of a scan (few groups): the
+    # row-wise steps below it run on the reading threads, and the mean of a
+    # 64-bit integer or Arrow column merges partial float sums instead of
+    # holding every row (ClickBench q28, the mean of a text length)
+    @pytest.fixture
+    def path(self, tmp_path):
+        rng = np.random.default_rng(4)
+        n = 40_000
+        df = pd.DataFrame(
+            {
+                "k": rng.integers(0, 4, n),
+                "i": rng.integers(-5, 50, n),
+                "big": rng.integers(2**62, 2**63 - 1, n),
+                "s": pd.array(rng.choice(["ab", "cde", None, ""], n), dtype="str"),
+                "a": pd.array(rng.integers(0, 9, n), dtype="int64[pyarrow]"),
+            }
+        )
+        df.loc[df["k"] == 2, "a"] = None
+        out = tmp_path / "x.parquet"
+        pq.write_table(
+            pa.Table.from_pandas(df, preserve_index=False), out, row_group_size=3000
+        )
+        return str(out)
+
+    @pytest.mark.parametrize("budget", [None, "16KB"])
+    def test_same_as_in_memory(self, path, budget):
+        def query(lf):
+            return (
+                lf.filter(col("s") != "")
+                .with_columns((col("i") * 2).alias("i2"))
+                .group_by("k")
+                .agg(
+                    col("i2").mean().alias("m"),
+                    col("big").mean().alias("b"),
+                    col("s").str.len().mean().alias("l"),
+                    col("a").mean().alias("am"),
+                    col("i").max().alias("x"),
+                )
+            )
+
+        expected = query(pd.read_parquet(path).lazy()).collect()
+        got = query(scan(path)).collect(memory_budget=budget)
+        tm.assert_frame_equal(got, expected, check_exact=False, rtol=1e-12)
+        assert got["am"].dtype == "double[pyarrow]"
+        assert got["am"].isna().sum() == 1

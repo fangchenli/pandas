@@ -38,6 +38,7 @@ from typing import (
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from pandas._libs.algos import groupsort_indexer
 
@@ -184,6 +185,9 @@ class _Plan:
     means: dict[str, tuple[str, str]]
     # other output -> its partial column
     names: dict[str, str] = dataclasses.field(default_factory=dict)
+    # a 64-bit integer column a mean sums -> its values in float64, made
+    # for each batch (``_with_floats``)
+    floats: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 def _plan(
@@ -209,12 +213,10 @@ def _plan(
     for _, col, func in specs:
         arr = batch[col]
         if func == "mean":
-            # a partial sum of 64-bit integers can wrap where the mean
-            # (summed in float64) does not: ClickBench's mean of UserID
-            ok = isinstance(arr, np.ndarray) and (
-                arr.dtype.kind == "b"
-                or (arr.dtype.kind in "iu" and arr.dtype.itemsize < 8)
-                or arr.dtype == np.float64
+            ok = (
+                arr.dtype.kind in "biu" or arr.dtype == np.float64
+                if isinstance(arr, np.ndarray)
+                else _arrow_number(arr)
             )
         elif func in _MERGES:
             ok = func not in _ADDS or _number(arr)
@@ -229,12 +231,24 @@ def _plan(
     merge: list[AggSpec] = []
     means: dict[str, tuple[str, str]] = {}
     names: dict[str, str] = {}
+    floats: dict[str, str] = {}
     for out, col, func in specs:
         if func == "mean":
             s, c = fresh_names([f"__sum_{out}__", f"__count_{out}__"], taken)
             taken.update((s, c))
             means[out] = (s, c)
-            partial += [(s, col, "sum"), (c, col, "count")]
+            summed = col
+            arr = batch[col]
+            if not isinstance(arr, np.ndarray) or (
+                arr.dtype.kind in "iu" and arr.dtype.itemsize == 8
+            ):
+                # a partial sum of 64-bit integers can wrap where the mean
+                # (summed in float64) does not: ClickBench's mean of UserID
+                if col not in floats:
+                    floats[col] = fresh_name(f"__float_{col}__", taken)
+                    taken.add(floats[col])
+                summed = floats[col]
+            partial += [(s, summed, "sum"), (c, col, "count")]
             merge += [(s, s, "sum"), (c, c, "sum")]
         else:
             p = fresh_name(f"__part_{out}__", taken)
@@ -245,7 +259,39 @@ def _plan(
     if group_cols and first_row is not None:
         partial.append((first_row, first_row, "min"))
         merge.append((first_row, first_row, "min"))
-    return _Plan(group_cols, specs, first_row, partial, merge, means, names)
+    return _Plan(group_cols, specs, first_row, partial, merge, means, names, floats)
+
+
+def _with_floats(arrays: ArrayDict, floats: dict[str, str]) -> ArrayDict:
+    """``arrays`` with the float64 values of the columns ``floats`` maps
+    (those it holds)."""
+    if not floats:
+        return arrays
+    out = dict(arrays)
+    for col, name in floats.items():
+        if col in out and name not in out:
+            arr = out[col]
+            if not isinstance(arr, np.ndarray):
+                # an Arrow column: a missing value is NaN, which a sum
+                # leaves out as it leaves out the missing value
+                arr = pc.cast(arr, pa.float64(), safe=False)
+                arr = (
+                    arr.combine_chunks() if isinstance(arr, pa.ChunkedArray) else arr
+                ).to_numpy(zero_copy_only=False)
+            out[name] = np.asarray(arr, dtype=np.float64)
+    return out
+
+
+def _arrow_out(node: PhysicalHashAggregate, name: str) -> bool:
+    """Whether output ``name`` of ``node`` is held in Arrow."""
+    dt = node.schema.fields.get(name)
+    return dt is not None and dt.na_semantics != "nan"
+
+
+def _arrow_number(arr: ArrayLike) -> bool:
+    """An Arrow column of integers or float64."""
+    t = getattr(arr, "type", None)
+    return t is not None and (pa.types.is_integer(t) or t == pa.float64())
 
 
 class _Partitions:
@@ -401,6 +447,7 @@ class _Streamed:
     ) -> None:
         self.node = node
         self.plan = plan
+        self.floats = plan.floats
         self.budget: MemoryBudget | None = context.memory_budget
         self.cap = None if self.budget is None else self.budget.share(STATE_SHARE)
         sub = context.clone_for_subplan()
@@ -478,6 +525,7 @@ class _Streamed:
         from pandas.lazy.physical.groupby import relevant_storage
 
         group_cols = self.plan.group_cols
+        arrays = _with_floats(arrays, self.floats)
         if not group_cols:
             if selection is not None:
                 arrays = dict(
@@ -720,6 +768,9 @@ class _Streamed:
                 count = np.asarray(result[c], dtype=np.float64)
                 with np.errstate(invalid="ignore", divide="ignore"):
                     out[name] = total / count
+                if _arrow_out(self.node, name):
+                    # the mean of an Arrow column: missing where no value
+                    out[name] = pa.array(out[name], mask=count == 0)
             else:
                 out[name] = result[plan.names.get(name, name)]
         for name, arr in list(out.items()):
