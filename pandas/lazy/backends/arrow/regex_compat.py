@@ -105,6 +105,11 @@ def _ends_in_newline(arr: PyArrowArray) -> np.ndarray:
     if isinstance(arr, pa.ChunkedArray):
         if arr.num_chunks == 0:
             return np.zeros(0, dtype=bool)
+        if arr.num_chunks > 1 and not on_elementwise_thread():
+            # the chunks side by side (each one on its thread, not split)
+            return np.concatenate(
+                list(elementwise_pool().map(_ends_in_newline, arr.chunks))
+            )
         return np.concatenate([_ends_in_newline(c) for c in arr.chunks])
     n = len(arr)
     _, offsets_buf, data_buf = arr.buffers()[:3]
@@ -187,11 +192,43 @@ def answer_in_python(
     mask = rows.mask(arr)
     if mask is None:
         return result
-    values = in_one_piece(arr) if isinstance(arr, pa.ChunkedArray) else arr
-    taken = values.take(pa.array(np.flatnonzero(mask))).to_pylist()
-    out = in_one_piece(result) if isinstance(result, pa.ChunkedArray) else result
-    answers = pa.array([per_row(s) for s in taken], type=out.type)
-    return pc.replace_with_mask(out, pa.array(mask), answers)
+    at = np.flatnonzero(mask)
+    taken = _values_at(arr, at).to_pylist()
+    answers = pa.array([per_row(s) for s in taken], type=result.type)
+    if not isinstance(result, pa.ChunkedArray):
+        return pc.replace_with_mask(result, pa.array(mask), answers)
+    # only the chunks that hold such a row are built again (the column is
+    # often millions of rows, and a few rows need Python)
+    chunks = []
+    start = 0
+    for chunk in result.chunks:
+        stop = start + len(chunk)
+        lo, hi = np.searchsorted(at, [start, stop])
+        if hi > lo:
+            chunk = pc.replace_with_mask(
+                chunk, pa.array(mask[start:stop]), answers.slice(lo, hi - lo)
+            )
+        chunks.append(chunk)
+        start = stop
+    return pa.chunked_array(chunks, type=result.type)
+
+
+def _values_at(arr: PyArrowArray, at: np.ndarray) -> pa.Array:
+    """The values of ``arr`` at the sorted positions ``at``, taken chunk by
+    chunk (``take`` of a chunked array first joins every chunk)."""
+    if not isinstance(arr, pa.ChunkedArray):
+        return arr.take(pa.array(at))
+    parts = []
+    start = 0
+    for chunk in arr.chunks:
+        stop = start + len(chunk)
+        lo, hi = np.searchsorted(at, [start, stop])
+        if hi > lo:
+            parts.append(chunk.take(pa.array(at[lo:hi] - start)))
+        start = stop
+    if not parts:
+        return pa.array([], type=arr.type)
+    return pa.concat_arrays(parts)
 
 
 def python_semantics(

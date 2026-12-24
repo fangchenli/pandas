@@ -234,3 +234,32 @@ class TestStreamedGroupBy:
         tm.assert_frame_equal(got, expected, check_exact=False, rtol=1e-12)
         assert got["am"].dtype == "double[pyarrow]"
         assert got["am"].isna().sum() == 1
+
+
+class TestRegexRowsInPython:
+    # rows a pattern needs Python's ``re`` for (here: a trailing newline)
+    # are answered in the chunks that hold them; the other chunks are kept
+    # as they are (regex_compat.answer_in_python)
+    @pytest.mark.parametrize("chunked", [False, True])
+    def test_replace(self, chunked):
+        import re
+
+        from pandas.lazy.backends.arrow.core import arrow_str_replace
+
+        pattern = r"^https?://(?:www\.)?([^/]+)/.*$"
+        values = [
+            "http://a.ru/x",
+            "https://www.b.com/y\n",
+            None,
+            "ftp://c/z",
+            "http://d.org/\n",
+            "",
+            "http://e.net/q",
+        ] * 5
+        arr = pa.array(values, type=pa.large_string())
+        if chunked:
+            arr = pa.chunked_array([arr.slice(i, 4) for i in range(0, len(values), 4)])
+        got = arrow_str_replace(arr, pattern, r"\1", python_regex=True)
+        compiled = re.compile(pattern)
+        expected = [None if v is None else compiled.sub(r"\1", v) for v in values]
+        assert got.to_pylist() == expected
