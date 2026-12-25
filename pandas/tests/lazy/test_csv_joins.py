@@ -139,6 +139,21 @@ def test_three_tables(tables, ways, memory_budget):
     assert ("chain" in ways) == (memory_budget is not None)
 
 
+@pytest.mark.parametrize("memory_budget", [None, 100_000])
+def test_a_filter_above_a_distinct(tables, memory_budget):
+    # (the filter marks the rows of each batch of the distinct)
+    def query(left, right):
+        kept = right.distinct("k").filter(col("x1") > 0.5)
+        return kept.join(left, on="k", how="inner")
+
+    frames, paths = tables
+    expected = query(*(f.lazy() for f in frames[:2])).collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", MemoryBudgetWarning)
+        result = query(*map(scan, paths[:2])).collect(memory_budget=memory_budget)
+    tm.assert_frame_equal(result, expected)
+
+
 def test_several_files(tables, ways, tmp_path):
     frames, paths = tables
     for i in range(3):

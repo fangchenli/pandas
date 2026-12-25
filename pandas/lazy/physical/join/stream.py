@@ -38,6 +38,7 @@ from pandas.lazy.physical.base import (
     empty_schema_arrays,
 )
 from pandas.lazy.physical.join.chain import ChainBatch
+from pandas.lazy.physical.join.composite import SelectedArrays
 from pandas.lazy.physical.join.split import (
     Run,
     split_runs,
@@ -158,7 +159,10 @@ def chain_batches(
 
 
 def materialized_batch(arrays: ArrayDict) -> ArrayDict:
-    """A batch's late columns gathered (it outlives the batch's arrays)."""
+    """A batch's late columns gathered (it outlives the batch's arrays), and only the
+    rows that a filter below a join marked."""
+    if isinstance(arrays, SelectedArrays):
+        return arrays.materialize()
     if isinstance(arrays, LateColumns):
         return dict(arrays.items())
     return arrays
