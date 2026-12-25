@@ -177,7 +177,13 @@ def is_value_dependent(node: IRNode, schema: Schema) -> bool:
     return children is None or any(is_value_dependent(c, schema) for c in children)
 
 
-_NUMBERS_OF_TEXT = ("str_len", "str_find", "str_rfind", "str_count")
+_NUMBERS_OF_TEXT = (
+    "str_len",
+    "str_len_bytes",
+    "str_find",
+    "str_rfind",
+    "str_count",
+)
 
 
 def may_miss_by_value(node: IRNode, schema: Schema) -> bool:
@@ -675,7 +681,7 @@ def _dtype_string_to_int(node: Call, schema: Schema) -> LazyDtype:
     if inner is not None and _is_arrow_string(inner):
         int_type = (
             pa.int32()
-            if node.function in {"str_len", "str_count"}
+            if node.function in {"str_len", "str_len_bytes", "str_count"}
             and pa.types.is_string(inner.arrow_type)
             else pa.int64()
         )

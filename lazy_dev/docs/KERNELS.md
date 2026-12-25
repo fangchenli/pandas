@@ -63,6 +63,7 @@ This document describes which operations use which backend (Arrow, NumPy, or pan
 | `str_lower` | pandas StringMethods | `pc.utf8_lower` | **Arrow 2-10x faster** |
 | `str_upper` | pandas StringMethods | `pc.utf8_upper` | **Arrow 2-10x faster** |
 | `str_len` | pandas StringMethods | `pc.utf8_length` | **Arrow 2-10x faster** |
+| `str_len_bytes` | pandas `encode` and `len` | `pc.binary_length` | **Arrow only reads the offsets** |
 | `str_strip` | pandas StringMethods | `pc.utf8_trim_whitespace` | **Arrow 2-10x faster** |
 | `str_contains` | pandas StringMethods | `pc.match_substring_regex` | **Arrow only** |
 | `str_startswith` | pandas StringMethods | `pc.starts_with` | **Arrow only** |

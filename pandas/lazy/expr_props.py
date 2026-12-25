@@ -97,6 +97,7 @@ ROW_WISE_FUNCTIONS = frozenset(
         "str_is_title",
         "str_is_upper",
         "str_len",
+        "str_len_bytes",
         "str_ljust",
         "str_lower",
         "str_lstrip",

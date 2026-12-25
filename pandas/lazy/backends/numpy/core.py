@@ -816,6 +816,12 @@ def numpy_str_len(arr: np.ndarray) -> np.ndarray:
     return np.char.str_len(arr)
 
 
+@register_kernel("str_len_bytes", "numpy")
+def numpy_str_len_bytes(arr: np.ndarray) -> np.ndarray:
+    """Get string lengths in bytes of UTF-8."""
+    return np.char.str_len(np.char.encode(arr, "utf-8"))
+
+
 @register_kernel("str_strip", "numpy")
 def numpy_str_strip(arr: np.ndarray) -> np.ndarray:
     """Strip whitespace from both ends."""

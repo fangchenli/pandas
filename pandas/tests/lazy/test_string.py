@@ -599,3 +599,40 @@ def test_string_kernels_split_by_rows_match_serial(monkeypatch, kernel, args, kw
     as_list = lambda a: a.to_pylist()
     assert as_list(split) == as_list(serial)
     assert split.type == serial.type
+
+
+@pytest.mark.parametrize("engine", [True, False])
+@pytest.mark.parametrize("missing", [True, False])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        *("str", "string[python]", "string[pyarrow]", object, "category"),
+        *("arrow string", "arrow large_string"),
+    ],
+)
+def test_len_bytes(dtype, missing, engine):
+    pa = pytest.importorskip("pyarrow")
+    if isinstance(dtype, str) and dtype.startswith("arrow"):
+        dtype = pd.ArrowDtype(getattr(pa, dtype.split()[1])())
+    texts = ["a", "é€😀", "", None if missing else "z", "abc def"]
+    frame = pd.DataFrame({"s": pd.Series(texts, dtype=dtype)})
+    query = frame.lazy().select(
+        col("s").str.len_bytes().alias("bytes"),
+        col("s").str.len().alias("chars"),
+        (col("s").str.len_bytes() > 2).alias("long"),
+    )
+    if engine:
+        result = query.collect()
+    else:
+        result = query.collect(optimize=False, use_physical_planner=False)
+    third = None if missing else 1
+    assert [None if pd.isna(n) else n for n in result["bytes"]] == [1, 9, 0, third, 7]
+    # (as ``len`` in every storage)
+    assert result["bytes"].dtype == result["chars"].dtype == frame["s"].str.len().dtype
+    assert result["long"].fillna(False).tolist() == [False, True, False, False, True]
+
+
+def test_len_bytes_of_numbers():
+    frame = pd.DataFrame({"s": [1, 2]})
+    with pytest.raises(AttributeError, match="Can only use .str accessor"):
+        frame.lazy().select(col("s").str.len_bytes().alias("n")).collect()

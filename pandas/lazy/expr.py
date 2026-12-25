@@ -1688,6 +1688,23 @@ class ExprStringAccessor:
         """
         return self._make_call("str_len")
 
+    def len_bytes(self) -> Expr:
+        """
+        Compute the number of bytes of each string in UTF-8.
+
+        This is ``len`` for ASCII text, and faster than it on others.
+
+        Returns
+        -------
+        Expr
+            Expression with string lengths in bytes.
+
+        Examples
+        --------
+        >>> col("name").str.len_bytes()
+        """
+        return self._make_call("str_len_bytes")
+
     def strip(self) -> Expr:
         """
         Strip whitespace from both ends of strings.

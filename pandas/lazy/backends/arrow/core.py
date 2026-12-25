@@ -77,6 +77,12 @@ def arrow_str_len(arr: PyArrowArray) -> PyArrowArray:
     return parallel_elementwise(pc.utf8_length, arr)
 
 
+@register_kernel("str_len_bytes", "arrow")
+def arrow_str_len_bytes(arr: PyArrowArray) -> PyArrowArray:
+    """Get string lengths in bytes."""
+    return parallel_elementwise(pc.binary_length, arr)
+
+
 def _char_lengths(arr: PyArrowArray) -> PyArrowArray | None:
     """``pc.utf8_length`` through the Cython count (bytes less UTF-8
     continuation bytes, pandas/_libs/lazy_string.pyx), split across threads:

@@ -828,6 +828,24 @@ def _call_between(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     )
 
 
+def _call_str_len_bytes(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
+    # (eager pandas has no such method)
+    import pyarrow.compute as pc
+
+    import pandas as pd
+
+    texts = args[0]
+    chars = texts.str.len()
+    if isinstance(texts.dtype, pd.ArrowDtype):
+        found = pc.binary_length(texts.array.__arrow_array__())
+        return pd.Series(
+            found, index=texts.index, name=texts.name, dtype=pd.ArrowDtype(found.type)
+        )
+    sizes = texts.str.encode("utf-8", "surrogatepass").str.len()
+    # (what is missing, or no text, as ``len`` gives it)
+    return sizes.astype(chars.dtype)
+
+
 def _call_str_contains(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     pattern = args[1]
     regex = node.kwargs.get("regex", True)
@@ -1290,6 +1308,7 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "str_lower": lambda ev, node, args: args[0].str.lower(),
     "str_upper": lambda ev, node, args: args[0].str.upper(),
     "str_len": lambda ev, node, args: args[0].str.len(),
+    "str_len_bytes": _call_str_len_bytes,
     "str_strip": lambda ev, node, args: args[0].str.strip(),
     "str_lstrip": lambda ev, node, args: args[0].str.lstrip(),
     "str_rstrip": lambda ev, node, args: args[0].str.rstrip(),
