@@ -209,3 +209,39 @@ def test_invalid_arguments():
         lazy_frame.join_asof(right, left_on="t", right_on="nope")
     with pytest.raises(pd.errors.MergeError, match="duplicate columns"):
         lazy_frame.join_asof(right, on="t", suffix=("", ""))
+
+
+@pytest.mark.parametrize("rows", [2, 0])
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
+def test_text_keys_after_a_join(how, rows):
+    # the engine holds text of a join as large_string
+    pa = pytest.importorskip("pyarrow")
+    text = pd.ArrowDtype(pa.string())
+    frame = pd.DataFrame(
+        {
+            "a": pd.array([1, 2], "int64[pyarrow]"),
+            "s": pd.array(["x", "y"], text),
+            "k": pd.array(["x", "y"], text),
+        }
+    )
+    joined = frame.lazy().join(
+        frame.head(rows).lazy(), left_on="s", right_on="k", how=how, suffix=("", "_r")
+    )
+    left = joined.select("a", col("s_r").alias("s")).filter(col("a").is_not_null())
+    lazy_frame = left.sort("a").join_asof(frame.head(rows).lazy(), on="a", by="s")
+    results = [lazy_frame.collect(**kwargs) for kwargs in MODES.values()]
+    matched = ["x", "y"][:rows] if how != "outer" or rows else []
+    assert results[0]["k"].dropna().tolist() == matched
+    for result in results[1:]:
+        tm.assert_frame_equal(result, results[0])
+
+
+def test_text_keys_without_rows():
+    pa = pytest.importorskip("pyarrow")
+    frame = pd.DataFrame({"a": [1, 2], "s": ["x", "y"]})
+    frame = frame.astype({"s": pd.ArrowDtype(pa.string())})
+    none = frame.lazy().filter(col("a") > 5).sort("a")
+    for kwargs in MODES.values():
+        result = none.join_asof(none, on="a", by="s").collect(**kwargs)
+        assert result.shape == (0, 2)
+        assert result["s"].dtype == frame["s"].dtype
