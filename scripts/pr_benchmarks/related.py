@@ -32,8 +32,6 @@ import tempfile
 from time import perf_counter
 from typing import TYPE_CHECKING
 
-from changed_code import changed_code
-
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -458,12 +456,10 @@ def choose_matching(benchmarks: list, pattern: str, limit: int, jobs: int):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, help="clone with both commits")
-    parser.add_argument("--base", required=True)
-    parser.add_argument("--head", required=True)
-    parser.add_argument(
-        "--pattern", default="", help="take the benchmarks that match this instead"
-    )
+    parser.add_argument("--repo", required=True, help="clone with the benchmarks")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--changed", help="the file that changed_code.py wrote")
+    which.add_argument("--pattern", help="take the benchmarks that match this instead")
     parser.add_argument("--limit", type=int, default=200)
     parser.add_argument("--jobs", type=int, default=os.cpu_count())
     parser.add_argument("--out", required=True)
@@ -473,6 +469,7 @@ def main() -> None:
     sys.path.insert(0, os.path.dirname(root))
     report = {"watched": 0, "related": 0, "lost": [], "chosen": []}
     report["changed"] = {}
+    changed = json.loads(Path(args.changed).read_text()) if args.changed else {}
     if args.pattern:
         benchmarks = find_benchmarks(root)
         related, chosen = choose_matching(
@@ -481,7 +478,7 @@ def main() -> None:
         watched = sum(len(full_names(b)) for b in benchmarks)
         report.update(watched=watched, related=related, chosen=chosen)
         report.update(lost=failed_modules(root))
-    elif any((changed := changed_code(args.repo, args.base, args.head)).values()):
+    elif any(changed.values()):
         benchmarks = find_benchmarks(root)
         watch = Watch(changed, root)
         total, found, lost = watch_all(benchmarks, watch, args.jobs)

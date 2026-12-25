@@ -18,14 +18,15 @@ requests on one pull request run one after another.
 
 1. `.github/workflows/pr-benchmarks.yml` checks who commented and fixes the two commits.
 2. `azure/run.sh` starts an Azure machine and waits for one results file.
-3. On the machine, `azure/machine.sh` builds both versions, `related.py` picks the
-   benchmarks, and `measure.py` times them.
-4. `azure/delete.sh` deletes the machine, and `report.py` turns the results into a comment.
+3. On the machine, `azure/machine.sh` builds both versions, `changed_code.py` and
+   `related.py` pick the benchmarks, and `measure.py` times them.
+4. `azure/delete.sh` deletes the machine, and `report.py` turns the results into a
+   comment.
 
 **Picking benchmarks.** `changed_code.py` finds the functions that differ between the
-two commits, in Python and Cython. `related.py` runs every benchmark
-and watches for those functions. It keeps the benchmarks that spend the largest share of their
-time in them. The benchmarks that fail in changed code come first. What it cannot see:
+two commits, in Python and Cython. `related.py` runs every benchmark and watches for
+those functions. It keeps the benchmarks that spend the largest share of their time in
+them. The benchmarks that fail in changed code come first. What it cannot see:
 
 - code compiled by Numba
 - constants and class attributes that another Python file uses, if only their value
@@ -73,7 +74,7 @@ Create everything in one of them:
 ```sh
 az group create --name pandas-benchmarks --location westus3
 az deployment group create --resource-group pandas-benchmarks \
-  --template-file ci/pr_benchmarks/azure/setup.bicep \
+  --template-file scripts/pr_benchmarks/azure/setup.bicep \
   --parameters repositories='["pandas-dev/pandas"]' alertEmails='["<you@example.com>"]' \
   --query properties.outputs
 ```

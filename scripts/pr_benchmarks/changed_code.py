@@ -9,12 +9,17 @@ up to the ones Python can call.
 
 from __future__ import annotations
 
+import argparse
 import ast
 from collections import (
     Counter,
     defaultdict,
 )
-from pathlib import PurePosixPath
+import json
+from pathlib import (
+    Path,
+    PurePosixPath,
+)
 import re
 import subprocess
 
@@ -662,3 +667,18 @@ def changed_code(repo: str, base: str, head: str) -> dict:
         "unseen": sources.unseen(cython) if sources else [],
         "stopped": sorted(stopped),
     }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True, help="clone with both commits")
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    changed = changed_code(args.repo, args.base, args.head)
+    Path(args.out).write_text(json.dumps(changed, indent=1))
+
+
+if __name__ == "__main__":
+    main()

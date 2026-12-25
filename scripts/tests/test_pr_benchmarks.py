@@ -1,23 +1,23 @@
+from functools import partial
 import multiprocessing
-from pathlib import Path
 import subprocess
 import sys
 from textwrap import dedent
-from functools import partial
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parents[2] / "ci" / "pr_benchmarks"))
-
-from changed_code import (
+from scripts.pr_benchmarks import (
+    measure,
+    related,
+    report,
+)
+from scripts.pr_benchmarks.changed_code import (
     changed_benchmarks,
     changed_code,
     changed_cython,
     changed_python,
 )
-import measure
-import related
-from related import (
+from scripts.pr_benchmarks.related import (
     Watch,
     choose,
     choose_matching,
@@ -25,8 +25,7 @@ from related import (
     run_all_values,
     run_benchmark,
 )
-import report
-from report import (
+from scripts.pr_benchmarks.report import (
     compare,
     write_comment,
 )
