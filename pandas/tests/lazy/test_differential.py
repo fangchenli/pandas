@@ -131,6 +131,7 @@ def _always_defer(mp):
 
 def _low_gates(mp):
     """Run the large-input physical paths on test-sized data."""
+    from pandas.lazy.backends import zones
     from pandas.lazy.backends.arrow import codes
     import pandas.lazy.backends.arrow.core as acore
     import pandas.lazy.backends.numpy.core as ncore
@@ -264,6 +265,7 @@ def _low_gates(mp):
             ),
         ),
         (ndatetime, ("_PARALLEL_FLOOR_MIN_ROWS",)),
+        (zones, ("_PARALLEL_MIN_ROWS",)),
     ):
         for name in names:
             mp.setattr(mod, name, 1)
