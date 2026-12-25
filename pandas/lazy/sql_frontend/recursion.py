@@ -34,14 +34,14 @@ from pandas.lazy.sql_frontend.errors import (
     only,
     unsupported,
 )
-from pandas.lazy.sql_frontend.names import (
-    Output,
-    Relation,
-)
 from pandas.lazy.sql_frontend.kinds import (
     Val,
     masked_name,
     null_like,
+)
+from pandas.lazy.sql_frontend.names import (
+    Output,
+    Relation,
 )
 from pandas.lazy.sql_frontend.values import (
     Values,
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     )
 
     from pandas._typing import DtypeObj
+
     from pandas.lazy.optimize.cardinality import ColumnStats
     from pandas.lazy.schema import Schema
     from pandas.lazy.sql_frontend.binder import Statement

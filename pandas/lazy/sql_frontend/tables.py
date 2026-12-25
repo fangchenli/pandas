@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import datetime
-import os
 from functools import partial
+import os
 from typing import (
     TYPE_CHECKING,
 )
@@ -46,8 +46,9 @@ from pandas.lazy.threads import (
 _MANY_ROWS = 500_000
 
 if TYPE_CHECKING:
-    from pandas import DataFrame
     from pandas._typing import ArrayLike
+
+    from pandas import DataFrame
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.sql_frontend.binder import Statement
     from pandas.lazy.sql_frontend.names import Names

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import math
-import re
 from decimal import (
     ROUND_HALF_UP,
     Decimal,
     localcontext,
 )
+import math
+import re
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,9 +43,9 @@ from pandas.lazy.sql_frontend.kinds import (
     Const,
     Truth,
     Val,
-    constant_for,
     any_missing,
     as_time,
+    constant_for,
     stored_as,
 )
 from pandas.lazy.sql_frontend.zones import (

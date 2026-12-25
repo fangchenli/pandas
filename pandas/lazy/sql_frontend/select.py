@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections import ChainMap
-from dataclasses import dataclass, replace
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from functools import partial
 from itertools import count
 from typing import (
@@ -37,6 +40,12 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
+from pandas.lazy.sql_frontend.kinds import (
+    NULL,
+    Const,
+    Val,
+    null_like,
+)
 from pandas.lazy.sql_frontend.matching import same_rows
 from pandas.lazy.sql_frontend.names import (
     Column,
@@ -56,12 +65,6 @@ from pandas.lazy.sql_frontend.sources import (
     factored,
 )
 from pandas.lazy.sql_frontend.subqueries import keep_rows
-from pandas.lazy.sql_frontend.kinds import (
-    NULL,
-    Const,
-    Val,
-    null_like,
-)
 from pandas.lazy.sql_frontend.values import (
     Values,
 )
@@ -89,10 +92,10 @@ if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.sql_frontend.binder import Statement
-    from pandas.lazy.sql_frontend.names import Names
     from pandas.lazy.sql_frontend.kinds import (
         Value,
     )
+    from pandas.lazy.sql_frontend.names import Names
 
 
 def run_query(

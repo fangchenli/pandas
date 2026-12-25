@@ -8,8 +8,11 @@ shows its query.
 import os
 import random
 
+import numpy as np
 import pytest
 
+import pandas as pd
+import pandas._testing as tm
 from pandas.tests.lazy.sql_cases import (
     QUERIES,
     STORAGES,
@@ -26,7 +29,9 @@ from pandas.tests.lazy.sql_cases import (
 pytest.importorskip("pyarrow")
 pytest.importorskip("sqlglot", minversion="30.41.0")
 duckdb = pytest.importorskip("duckdb")
-join_order = pytest.importorskip("pandas.lazy.sql_frontend.join_order")
+
+from pandas.lazy import sql
+from pandas.lazy.optimize import join_reorder
 
 # (a join of two storages converts the key of one)
 pytestmark = pytest.mark.allow_conversion
@@ -51,7 +56,7 @@ def test_written_query(query, backend):
 def test_random_query(seed, tmp_path, monkeypatch):
     if seed % 2:
         # the order of the joins is chosen only for large tables
-        monkeypatch.setattr(join_order, "_MANY_ROWS", 0)
+        monkeypatch.setattr(join_reorder, "_MIN_REORDER_ROWS", 0)
     r = random.Random(seed)
     # one table in five queries is stored unlike the others
     storage = STORAGES[seed % 4] if seed % 5 else None
@@ -68,3 +73,42 @@ def test_random_query(seed, tmp_path, monkeypatch):
         pytest.skip(f"DuckDB: {err}")
     result = lazy_rows(query, lazy)
     assert in_any_order(result) == in_any_order(expected), query
+
+
+_FREE_JOINS = "t JOIN u ON t.a = u.a JOIN v ON u.b = v.b JOIN w ON t.c = w.c"
+
+
+@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT t.i, u.i, v.i, x.i FROM {} LEFT JOIN x ON x.a = t.a AND x.i > v.i",
+        "SELECT t.i, u.i, v.i, x.i FROM {} FULL JOIN x ON x.a = t.a AND x.i > v.i",
+        "SELECT t.i, u.i, v.i, x.i FROM {} ASOF JOIN x ON x.a = t.a AND v.i >= x.i",
+        "SELECT t.i, u.i, v.i FROM {} WHERE EXISTS "
+        "(SELECT 1 FROM x WHERE x.a = t.a AND x.i > v.i AND x.b > u.b)",
+        "SELECT t.i, u.i, v.i, sum(v.i) OVER (PARTITION BY t.a ORDER BY u.i "
+        "RANGE BETWEEN 5 PRECEDING AND 3 FOLLOWING) FROM {}",
+    ],
+)
+def test_rows_numbered_above_reordered_joins(seed, query, monkeypatch):
+    # (the numbers are made once, and read by both sides of a join)
+    monkeypatch.setattr(join_reorder, "_MIN_REORDER_ROWS", 0)
+    rng = np.random.default_rng(seed)
+    tables = {}
+    for name in "tuvwx":
+        rows = 30 if name == "x" else rng.choice([1, 3, 60, 90])
+        columns = {c: rng.integers(0, rng.choice([3, 8, 20]), rows) for c in "abc"}
+        tables[name] = pd.DataFrame({"i": np.arange(rows), **columns})
+    connection = duckdb.connect()
+    for name, table in tables.items():
+        connection.register(name, table)
+    query = query.format(_FREE_JOINS)
+    result = sql(query, **tables).collect().astype("Int64")
+    expected = connection.execute(query).df().astype("Int64")
+    result.columns = expected.columns = range(expected.shape[1])
+    by = list(expected.columns)
+    tm.assert_frame_equal(
+        result.sort_values(by, ignore_index=True),
+        expected.sort_values(by, ignore_index=True),
+    )

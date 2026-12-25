@@ -19,6 +19,7 @@ from pandas import (
     Timestamp,
 )
 from pandas.lazy.scan import scan
+from pandas.lazy.sql_frontend.asof import asof_join
 from pandas.lazy.sql_frontend.binder import (
     all_of,
     column_node,
@@ -30,8 +31,10 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
-from pandas.lazy.sql_frontend.asof import asof_join
-from pandas.lazy.sql_frontend.join_order import JoinOrder
+from pandas.lazy.sql_frontend.intervals import Interval
+from pandas.lazy.sql_frontend.kinds import (
+    Const,
+)
 from pandas.lazy.sql_frontend.matching import (
     Matcher,
     split_condition,
@@ -50,10 +53,6 @@ from pandas.lazy.sql_frontend.tables import (
     find_table,
     table_relation,
     typed,
-)
-from pandas.lazy.sql_frontend.intervals import Interval
-from pandas.lazy.sql_frontend.kinds import (
-    Const,
 )
 from pandas.lazy.sql_frontend.values import (
     Values,
@@ -423,13 +422,12 @@ class Sources:
             mine = [node for node, _, home in waiting if home is item]
             self._filter(item, mine)
         rest = [(node, read) for node, read, home in waiting if home is None]
-        order = JoinOrder(statement, items)
         groups: list[Relation] = []
         left = list(items)
         while left:
             current = left.pop(0)
             while True:
-                following = order.next(current, left, [node for node, _ in rest])
+                following = self._tied(current, left, [node for node, _ in rest])
                 if following is None:
                     break
                 left.remove(following)
@@ -444,6 +442,18 @@ class Sources:
         # conditions that read no column
         self._filter(current, [*(node for node, _ in rest), *late])
         return current
+
+    def _tied(
+        self, current: Relation, others: list[Relation], nodes: list[exp.Expr]
+    ) -> Relation | None:
+        """The first table that an equality ties to ``current``."""
+        for other in others:
+            condition = split_condition(
+                self.statement, nodes, current.names, other.names
+            )
+            if condition.keys:
+                return other
+        return None
 
     def _inner(
         self,
