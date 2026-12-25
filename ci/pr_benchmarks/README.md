@@ -32,7 +32,7 @@ time in them. The benchmarks that fail in changed code come first. What it canno
   changes
 - statements at the top level of a Python file other than imports and assignments, such
   as a changed default in `cf.register_option(...)`
-- options in the build files
+- options in the build files, and the templates of `Styler`
 - some combinations of parameters, for the few benchmarks that have more than 200. Each
   value is still tried.
 - calls from Cython to a changed `def` function, if its name also appears in Python
@@ -84,7 +84,8 @@ Then on GitHub, under Settings:
    Add the five outputs of the last command as environment **variables**. None of them
    is a secret.
 2. **Secrets and variables > Actions > Variables:** add `PR_BENCHMARKS` with the value
-   `on`. Change it to `off` to stop new runs. Machines that were left behind are then
+   `on`. Change it to `off` to stop new runs. Then `/benchmark cancel` does not work
+   either, so cancel runs on the Actions page. Machines that were left behind are then
    still deleted, which would end if you removed the variable.
 
 The variable `MACHINE_SIZE` in the environment changes the machine from the default

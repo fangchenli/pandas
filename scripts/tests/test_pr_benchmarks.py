@@ -691,6 +691,8 @@ def test_comment_when_little_time_is_in_changed_code(share, unseen, note):
     row = ("a", [1.0] * 3, [1.0] * 3)
     text = comment(row, shares={"a": share, "b": "x"}, changed={"unseen": unseen})
     assert ("at most 1.4% of their time" in text) == note
+    text = comment(("a", [1.0] * 3, [0.5] * 3), shares={"a": share}, changed={})
+    assert "of their time" not in text
 
 
 def test_comment_after_running_out_of_time():
