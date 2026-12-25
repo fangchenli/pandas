@@ -205,6 +205,33 @@ def _dictionary_codes(arr: PyArrowArray) -> tuple[np.ndarray, int]:
     return codes.astype(np.int64, copy=False), len(combined.dictionary)
 
 
+def _whole_number_key(arr: ArrayLike, desc: bool) -> np.ndarray | None:
+    """An Arrow key of whole numbers, dates or times as integers that sort upwards in
+    the wanted order, nulls last; None for another key. (Selection data, as ranks
+    are, which take Arrow ten times longer.)"""
+    if isinstance(arr, np.ndarray):
+        return None
+    kind = arr.type
+    if pa.types.is_temporal(kind) and not pa.types.is_interval(kind):
+        kind = pa.int32() if kind.bit_width == 32 else pa.int64()
+    elif not pa.types.is_integer(kind):
+        return None
+    numbers = one_chunk(arr).view(kind)
+    missing = numbers.is_null() if numbers.null_count else None
+    values = selection_to_numpy(numbers if missing is None else numbers.fill_null(0))
+    if values.dtype != np.uint64:
+        values = values.astype(np.int64, copy=False)
+    if desc:
+        values = ~values
+    if missing is None:
+        return values
+    last = np.iinfo(values.dtype).max
+    at = selection_to_numpy(missing)
+    if (values[~at] == last).any():
+        return None
+    return np.where(at, last, values)
+
+
 def _arrow_rank_key(arr: PyArrowArray, desc: bool) -> np.ndarray:
     """Order codes of an Arrow-stored key, computed by Arrow.
 
@@ -262,7 +289,8 @@ def _sort_key_codes(arr: ArrayLike, desc: bool) -> np.ndarray:
     """A key for an ascending ``np.lexsort``, computed in the key's storage."""
     if isinstance(arr, np.ndarray):
         return _lexsort_key(arr, desc)
-    return _arrow_rank_key(arr, desc)
+    numbers = _whole_number_key(arr, desc)
+    return _arrow_rank_key(arr, desc) if numbers is None else numbers
 
 
 def multikey_sort_indices(
@@ -270,7 +298,8 @@ def multikey_sort_indices(
 ) -> np.ndarray | pa.Array:
     """Stable sort permutation over several keys, each read in its storage.
 
-    - all keys Arrow: Arrow's table ``sort_indices`` (multi-threaded);
+    - all keys Arrow: whole numbers, dates and times, if there are enough, by the
+      radix lexsort of their integers, others by Arrow's table ``sort_indices``;
     - all keys NumPy and large: the radix lexsort (~6x over Arrow at 10M);
     - otherwise each key is turned into order codes in its own storage
       (NumPy: ``_lexsort_key``; Arrow: dense ``pc.rank``) and the codes are
@@ -278,6 +307,15 @@ def multikey_sort_indices(
     """
     descending = tuple(descending)
     n_rows = len(sort_key_arrays[0]) if sort_key_arrays else 0
+    if n_rows >= RADIX_MIN_ROWS:
+        numbers = []
+        for arr, desc in zip(sort_key_arrays, descending, strict=True):
+            key = _whole_number_key(arr, desc)
+            if key is None:
+                break
+            numbers.append(key)
+        else:
+            return radix_lexsort(numbers, (False,) * len(numbers))
     if all(
         isinstance(a, (pa.Array, pa.ChunkedArray))
         and not pa.types.is_dictionary(a.type)
@@ -652,7 +690,12 @@ class PhysicalSort(PhysicalPlan):
                 descending = self.descending[0]
 
                 # Get sort indices using kernel
-                if backend == "arrow":
+                numbers = None
+                if len(arr) >= RADIX_MIN_ROWS:
+                    numbers = _whole_number_key(arr, descending)
+                if numbers is not None:
+                    sort_indices = numpy_sort_indices(numbers)
+                elif backend == "arrow":
                     order = "descending" if descending else "ascending"
                     sort_indices = dispatch_kernel(
                         "array_sort_indices", backend, arr, order=order
