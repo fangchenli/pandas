@@ -2064,11 +2064,12 @@ class ArrayEvaluator:
                 # (a masked integer beside NaN is a float: missing is NaN)
                 return np.asarray(result.to_numpy(zero_copy_only=False))
             return result
-        evaluated = [(c, _coerce_temporal_scalar(v)) for c, v in evaluated]
-        known = [_coerce_temporal_scalar(v) for v in known]
-        chosen = _numpy_case_when(
-            _coerce_temporal_scalar(otherwise), evaluated, known, arr_len
-        )
+        if not any(getattr(v, "tzinfo", None) is not None for v in known):
+            # (NumPy has no times with a zone)
+            otherwise = _coerce_temporal_scalar(otherwise)
+            evaluated = [(c, _coerce_temporal_scalar(v)) for c, v in evaluated]
+            known = [_coerce_temporal_scalar(v) for v in known]
+        chosen = _numpy_case_when(otherwise, evaluated, known, arr_len)
         if isinstance(chosen, np.ndarray) and chosen.dtype.kind in "mM":
             # (a constant has a unit of its own)
             planned = self._node_dtype(node)

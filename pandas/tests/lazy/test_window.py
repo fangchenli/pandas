@@ -258,12 +258,12 @@ def test_lag_lead_over_partition(lag_lead_df, func_name, expected):
 @pytest.mark.parametrize(
     "func_name,default,expected",
     [
-        ("lag", 0, [0.0, 1.0, 2.0, 0.0, 10.0, 20.0]),
-        ("lead", -1, [2.0, 3.0, -1.0, 20.0, 30.0, -1.0]),
+        ("lag", 0, [0, 1, 2, 0, 10, 20]),
+        ("lead", -1, [2, 3, -1, 20, 30, -1]),
     ],
 )
 def test_lag_lead_with_default(lag_lead_df, func_name, default, expected):
-    """Test lag/lead with default value."""
+    """Integers stay integers: with a default nothing is missing."""
     expr = getattr(col("value"), func_name)(1, default=default)
     result = (
         lag_lead_df.lazy()

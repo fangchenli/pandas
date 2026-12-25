@@ -165,3 +165,12 @@ def test_when_of_times_and_constants(kind, constant):
     tm.assert_frame_equal(result, query.collect(**REFERENCE))
     assert result["b"].dtype == column.dtype
     assert result["a"].dtype.kind == column.dtype.kind
+
+
+def test_when_of_constants_with_a_time_zone():
+    first = pd.Timestamp("2024-01-01", tz="Europe/Berlin")
+    frame = pd.DataFrame({"i": [1, 2]})
+    query = frame.lazy().select(
+        when(col("i") > 1).then(lit(first)).otherwise(lit(first)).alias("t")
+    )
+    assert query.collect()["t"].tolist() == [first, first]
