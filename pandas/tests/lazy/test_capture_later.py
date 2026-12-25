@@ -68,6 +68,17 @@ def test_filtered_rows_with_the_columns_named_later(monkeypatch):
     assert "Output columns: ['a', 'x', 'y']" in whole
 
 
+def test_rows_of_one_total_are_not_kept(monkeypatch):
+    def program(df):
+        some = df[df["b"] > 3]
+        return (some["x"] * some["y"] + abs(some["x"])).sum()
+
+    queries = count_queries(monkeypatch)
+    df = _frame()
+    assert capture(program)(df) == pytest.approx(program(df))
+    assert len(queries) == 1
+
+
 def test_rows_that_nothing_reads_again_are_not_kept(monkeypatch):
     def program(df):
         totals = df.groupby("a", as_index=False)["x"].sum()
@@ -142,19 +153,20 @@ def test_variables_read_after_a_call(func, names, words):
 
 def _in_a_statement(a, b, c):
     a["one"]
-    return c[c["two"] > here(b["three"])]  # noqa: F821
+    return c[a["one"]] + c[c["two"] > here(b["three"] + b["three"])]  # noqa: F821
 
 
 def test_variables_read_before_the_call_in_its_statement():
     func, seen = _in_a_statement, []
     scope = {"here": lambda _: seen.append(_at(func)) or 0}
     numbers = np.arange(3)
-    given = {"a": {"one": 1}, "b": {"three": 1}, "c": pd.DataFrame({"two": numbers})}
+    given = {"a": {"one": "two"}, "b": {"three": 1}}
+    given["c"] = pd.DataFrame({"two": numbers, "four": numbers})
     type(func)(func.__code__, scope)(**given)
     found = _read_after(func.__code__, seen[0])
-    assert found.begun == {"c"}
+    assert found.begun == {"a", "c"}
     assert found.names == set()
-    assert found.words == {"two", "three"}
+    assert found.words == {"one", "two", "three"}
 
 
 class _Anything:

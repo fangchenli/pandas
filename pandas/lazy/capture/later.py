@@ -73,11 +73,13 @@ def used_later() -> Later | None:
         if reads is None:
             return None
         words |= reads.words
+        # an inner function that may run later, or not, reads these
+        shared = {*frame.f_code.co_cellvars, *frame.f_code.co_freevars}
         for name, value in frame.f_locals.items():
             for proxy in _stand_ins(value):
                 if name in reads.names or name in reads.begun:
                     live[id(proxy)] = proxy
-                else:
+                elif name not in shared:
                     done.add(id(proxy))
         frame = frame.f_back  # type: ignore[assignment]
     return None
@@ -101,7 +103,7 @@ class _Reads(NamedTuple):
     """What a function reads after an instruction."""
 
     names: frozenset[str]  # variables
-    begun: frozenset[str]  # those that the statement it is in read before
+    begun: frozenset[str]  # those whose values wait in the statement it is in
     words: frozenset[str]  # text constants and attributes, of that statement too
 
 
@@ -119,21 +121,19 @@ def _read_after(code: CodeType, instruction: int) -> _Reads | None:
             and each.argval < start
         ):
             start = each.argval
-    before: list[str] = []  # read by this statement, whose values wait for the call
+    stack: list[set[str]] = []  # the variables that each value is made of
     words: set[str] = set()
     for each in instructions:
         if each.offset > instruction:
             break
         if each.opname.startswith(("STORE_", "POP_TOP", "RETURN")):
-            before.clear()
+            stack.clear()
             words.clear()
-        before.extend(_variables(each))
-        words.update(_words(each))
-    # the call itself is of what was read last, or of a part of it
-    begun = {name for name in before if name != before[-1]} | {
-        name for name in before if before.count(name) > 1
-    }
-    names = {*code.co_cellvars, *code.co_freevars}  # inner functions may read them
+        else:
+            _step(stack, each)
+            words.update(_words(each))
+    begun = set().union(*stack[:-1])  # the last is what the call gives
+    names: set[str] = set()
     written: set[str] = set()  # before anything reads it, for sure
     straight = start > instruction
     for each in instructions:
@@ -148,12 +148,37 @@ def _read_after(code: CodeType, instruction: int) -> _Reads | None:
     return _Reads(frozenset(names), frozenset(begun), frozenset(words))
 
 
+def _step(stack: list[set[str]], instruction: dis.Instruction) -> None:
+    """Do to ``stack`` what an instruction does to the values of a statement,
+    as far as it matters which variables they are made of."""
+    name, arg = instruction.opname, instruction.arg or 0
+    grows = dis.stack_effect(instruction.opcode, instruction.arg, jump=False)
+    if name == "COPY":
+        stack.append(stack[-arg] if arg <= len(stack) else set())
+        return
+    if name == "SWAP":
+        if arg <= len(stack):
+            stack[-1], stack[-arg] = stack[-arg], stack[-1]
+        return
+    read = _variables(instruction)
+    if read or (grows > 0 and not name.startswith("LOAD_ATTR")):
+        stack.extend({variable} for variable in read)
+        stack.extend(set() for _ in range(grows - len(read)))
+        return
+    # everything else takes values and gives one, or a method and its object
+    gives = 2 if name.startswith("LOAD_ATTR") and grows else 1
+    takes = min(gives - grows, len(stack))
+    used = set().union(*stack[len(stack) - takes :])
+    del stack[len(stack) - takes :]
+    stack.extend(used for _ in range(gives))
+
+
 def _variables(instruction: dis.Instruction) -> tuple[str, ...]:
     """The local variables that an instruction reads."""
     name, value = instruction.opname, instruction.argval
     if name.startswith("STORE_FAST_LOAD_FAST"):
         return (value[1],)
-    if name.startswith("LOAD_FAST"):
+    if name.startswith(("LOAD_FAST", "LOAD_DEREF")):
         return value if isinstance(value, tuple) else (value,)
     return ()
 
