@@ -1,0 +1,390 @@
+"""Rows of one relation that go with rows of another: joins, EXISTS and IN.
+
+The engine joins as pandas does, where a missing key matches a missing key. In SQL
+it matches nothing, so the rows without a key are left out of one side first.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pyarrow as pa
+from sqlglot import exp
+
+from pandas.lazy.expr import (
+    col,
+    lit,
+)
+from pandas.lazy.frame import LazyDataFrame
+from pandas.lazy.ir import FieldRef
+from pandas.lazy.plan import Join
+from pandas.lazy.sql_frontend.binder import (
+    all_of,
+    column_node,
+)
+from pandas.lazy.sql_frontend.errors import SQLError
+from pandas.lazy.sql_frontend.names import Relation
+from pandas.lazy.sql_frontend.values import (
+    Val,
+    Values,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+        Sequence,
+    )
+    from typing import Literal
+
+    from pandas.lazy.expr import Expr
+    from pandas.lazy.sql_frontend.binder import Statement
+    from pandas.lazy.sql_frontend.names import Names
+
+_COMPARISONS = (exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)
+_SWAPPED = {
+    exp.NEQ: exp.NEQ,
+    exp.LT: exp.GT,
+    exp.LTE: exp.GTE,
+    exp.GT: exp.LT,
+    exp.GTE: exp.LTE,
+}
+
+
+@dataclass
+class Condition:
+    """When a row of the left side goes with one of the right side: all pairs of
+    ``keys`` are equal, and all of ``rest`` hold."""
+
+    keys: list[tuple[exp.Expr, exp.Expr]]
+    rest: list[exp.Expr]
+
+
+def split_condition(
+    statement: Statement,
+    nodes: Sequence[exp.Expr],
+    left: set[str],
+    right: set[str],
+) -> Condition:
+    keys, rest = [], []
+    for node in nodes:
+        if isinstance(node, exp.EQ) and not statement.has_subquery(node):
+            a, b = (statement.references(side) for side in (node.this, node.expression))
+            if a and b and a <= left and b <= right:
+                keys.append((node.this, node.expression))
+                continue
+            if a and b and a <= right and b <= left:
+                keys.append((node.expression, node.this))
+                continue
+        rest.append(node)
+    return Condition(keys, rest)
+
+
+class Matcher:
+    """Joins ``right`` to ``left``. ``left.frame`` may gain helper columns."""
+
+    def __init__(
+        self,
+        statement: Statement,
+        left: Relation,
+        right: Relation,
+        condition: Condition,
+    ) -> None:
+        self.statement = statement
+        self.names: Names = statement.names
+        self.left = left
+        self.right = right
+        self.condition = condition
+        self.left_keys: list[str] = []
+        self.right_keys: list[str] = []
+        # pairs that may both be missing
+        self._unsafe: list[tuple[str, str]] = []
+        for a, b in condition.keys:
+            self._add_key(a, b)
+
+    def _values(self, relation: Relation) -> Values:
+        return Values(relation, self.names, self.statement.subqueries)
+
+    def _add_key(self, a: exp.Expr, b: exp.Expr) -> None:
+        left, right = self._values(self.left), self._values(self.right)
+        x, y = left.column(a), right.column(b)
+        kinds = {left.kind(x), right.kind(y)}
+        if len(kinds) > 1:
+            if kinds <= {"time", "date", "object"}:
+                x, y = (
+                    Val(side.moment(value), value.missing)
+                    for side, value in ((left, x), (right, y))
+                )
+                x, y = _as_arrow_times((left, x), (right, y))
+            elif kinds == {"int", "float"}:
+                x, y = left.as_float(x), right.as_float(y)
+            elif not kinds <= {"text", "object"}:
+                raise SQLError(
+                    f"cannot join {' with '.join(sorted(kinds))}: {a.sql()} = {b.sql()}"
+                )
+        elif kinds == {"time"}:
+            x, y = _times_alike((left, x), (right, y))
+        elif kinds == {"bool"}:
+            # (pandas cannot merge a NumPy key with a masked one that has a NULL)
+            x = Val(left.with_room(x.expr), x.missing)
+            y = Val(right.with_room(y.expr), y.missing)
+        self.left_keys.append(self._named(self.left, x, self.left_keys))
+        self.right_keys.append(self._named(self.right, y, self.right_keys))
+        if x.missing and y.missing:
+            self._unsafe.append((self.left_keys[-1], self.right_keys[-1]))
+
+    def _named(self, relation: Relation, value: Val, taken: list[str]) -> str:
+        node = value.expr._ir
+        if isinstance(node, FieldRef) and node.name not in taken:
+            return node.name
+        name = self.names.fresh("key", value.missing)
+        relation.add(value.expr.alias(name))
+        return name
+
+    def _right_with_keys(self) -> LazyDataFrame:
+        """The right side without the rows that match nothing."""
+        frame = self.right.frame
+        for _, key in self._unsafe:
+            frame = frame.filter(col(key).is_not_null())
+        return frame
+
+    def pairs(self) -> Relation:
+        """Every left row beside every right row that goes with it."""
+        right = self._right_with_keys()
+        if self.left_keys:
+            frame = self.left.frame.join(
+                right, left_on=self.left_keys, right_on=self.right_keys
+            )
+        else:
+            frame = self.left.frame.join(right, how="cross")
+        joined = Relation(frame, [*self.left.columns, *self.right.columns])
+        if self.condition.rest:
+            joined.filter(self._values(joined).definite(all_of(self.condition.rest)))
+        return joined
+
+    # ----------------------------------------------------------------------
+    # joins
+    # ----------------------------------------------------------------------
+
+    def left_join(self) -> Relation:
+        right_names = self.right.frame.columns
+        if self.condition.rest or not self.left_keys:
+            row, same_row = self._number_rows(self.left)
+            pairs = self.pairs().frame.select(
+                col(row).alias(same_row), *(col(name) for name in right_names)
+            )
+            frame = self.left.frame.join(
+                pairs, left_on=row, right_on=same_row, how="left"
+            )
+        else:
+            frame = self.left.frame.join(
+                self._right_with_keys(),
+                left_on=self.left_keys,
+                right_on=self.right_keys,
+                how="left",
+            )
+        self.names.set_missing(right_names)
+        return Relation(frame, [*self.left.columns, *self.right.columns])
+
+    def full_join(self) -> Relation:
+        columns = [*self.left.columns, *self.right.columns]
+        left_names, right_names = self.left.frame.columns, self.right.frame.columns
+        left, right = self.left.frame, self.right.frame
+        left_keys, right_keys = self.left_keys, self.right_keys
+        if self.condition.rest or not left_keys:
+            # each left row beside the numbers of the right rows that go with it;
+            # -1 is the number of none
+            row, same_row = self._number_rows(self.left)
+            number, matched = self._number_rows(self.right)
+            pairs = self.pairs().frame.select(
+                col(row).alias(same_row), col(number).alias(matched)
+            )
+            left = self.left.frame.join(
+                pairs, left_on=row, right_on=same_row, how="left"
+            ).with_columns(col(matched).fill_null(-1).cast("int64").alias(matched))
+            right = self.right.frame
+            left_keys, right_keys = [matched], [number]
+        elif self._unsafe:
+            # a key more, which differs where the others are missing
+            a, b = self.names.fresh("key", False), self.names.fresh("key", False)
+            left = left.with_columns(_no_key(x for x, _ in self._unsafe).alias(a))
+            no_key = _no_key(y for _, y in self._unsafe)
+            right = right.with_columns((-no_key).alias(b))
+            left_keys, right_keys = [*left_keys, a], [*right_keys, b]
+        frame = left.join(right, left_on=left_keys, right_on=right_keys, how="outer")
+        self.names.set_missing([*left_names, *right_names])
+        return Relation(frame.select(*left_names, *right_names), columns)
+
+    def _number_rows(self, relation: Relation) -> tuple[str, str]:
+        name = self.names.fresh("row", False)
+        relation.frame = relation.frame.with_row_index(name)
+        return name, self.names.fresh("row", False)
+
+    # ----------------------------------------------------------------------
+    # EXISTS
+    # ----------------------------------------------------------------------
+
+    def keep(self, how: Literal["semi", "anti"]) -> None:
+        """Keep the left rows with (without) a right row."""
+        if self.condition.rest:
+            extreme = self._extreme()
+            if extreme is not None:
+                self._join_grouped(extreme[0], "inner" if how == "semi" else "left")
+                test = self._values(self.left).definite(extreme[1])
+                self.left.filter(test if how == "semi" else ~test)
+                return
+            row, same_row = self._number_rows(self.left)
+            matched = self.pairs().frame.select(col(row).alias(same_row))
+            self.left.frame = _semi(self.left.frame, matched, [row], [same_row], how)
+        elif not self.left_keys:
+            some = self.flag()
+            self.left.filter(some if how == "semi" else ~some)
+        else:
+            self.left.frame = _semi(
+                self.left.frame,
+                self._right_with_keys().select(*dict.fromkeys(self.right_keys)),
+                self.left_keys,
+                self.right_keys,
+                how,
+            )
+
+    def flag(self) -> Expr:
+        """Whether a left row has a right row, as a column that is never missing."""
+        if self.condition.rest:
+            extreme = self._extreme()
+            if extreme is not None:
+                self._join_grouped(extreme[0], "left")
+                return self._values(self.left).definite(extreme[1])
+            row, same_row = self._number_rows(self.left)
+            found = self.pairs().frame.select(col(row).alias(same_row)).distinct()
+            left_on, right_on = [row], [same_row]
+        elif not self.left_keys:
+            count = self.names.fresh("rows", False)
+            number = self.right.frame.select(lit(1).alias(count))
+            self.left.frame = self.left.frame.join(
+                number.agg(col(count).count().alias(count)), how="cross"
+            )
+            return col(count) > 0
+        else:
+            left_on, right_on = self.left_keys, self.right_keys
+            found = self._right_with_keys().select(*dict.fromkeys(right_on)).distinct()
+        mark = self.names.fresh("found", True)
+        self.left.frame = self.left.frame.join(
+            found.with_columns(lit(1).alias(mark)),
+            left_on=left_on,
+            right_on=right_on,
+            how="left",
+        )
+        return col(mark).is_not_null()
+
+    def _join_grouped(
+        self, grouped: LazyDataFrame, how: Literal["inner", "left"]
+    ) -> None:
+        self.left.frame = self.left.frame.join(
+            grouped, left_on=self.left_keys, right_on=self.right_keys, how=how
+        )
+        if how == "left":
+            self.names.set_missing(grouped.columns)
+
+    def _extreme(self) -> tuple[LazyDataFrame, exp.Expr] | None:
+        """For one comparison beside the keys: the smallest and largest value of
+        each key on the right, and the test of them that says whether any value
+        passes. (Of the values of a key, one is unequal to x if the smallest or
+        the largest is, and one is less than x if the smallest is.)"""
+        if len(self.condition.rest) != 1 or not self.left_keys:
+            return None
+        node = self.condition.rest[0]
+        if not isinstance(node, _COMPARISONS) or self.statement.has_subquery(node):
+            return None
+        kind: type[exp.Binary] = type(node)
+        here, there = node.this, node.expression
+        if self.statement.references(here) & self.left.names:
+            here, there, kind = there, here, _SWAPPED[kind]
+        if (
+            not self.statement.references(here)
+            or not self.statement.references(here) <= self.right.names
+            or not self.statement.references(there) <= self.left.names
+        ):
+            return None
+        value = self._values(self.right).column(here)
+        if self._values(self.right).kind(value) not in ("int", "float", "time"):
+            return None
+        column = self.names.fresh("value", value.missing)
+        self.right.add(value.expr.alias(column))
+        low, high = (self.names.fresh(name, value.missing) for name in ("low", "high"))
+        parts = []
+        if kind in (exp.NEQ, exp.LT, exp.LTE):
+            parts.append((col(column).min().alias(low), column_node(low)))
+        if kind in (exp.NEQ, exp.GT, exp.GTE):
+            parts.append((col(column).max().alias(high), column_node(high)))
+        grouped = self.right.frame.group_by(*self.right_keys).agg(
+            *(expr for expr, _ in parts)
+        )
+        tests = [kind(this=side, expression=there) for _, side in parts]
+        test = (
+            tests[0] if len(tests) == 1 else exp.Or(this=tests[0], expression=tests[1])
+        )
+        return grouped, test
+
+
+def _times_alike(*sides: tuple[Values, Val]) -> list[Val]:
+    """Times to join on: pandas does not merge Arrow's timestamps with its own, so
+    both become Arrow's, in the finer unit."""
+    storages = {values.dtype(x.expr).na_semantics == "arrow" for values, x in sides}
+    if len(storages) == 1:
+        return [value for _, value in sides]
+    return _as_arrow_times(*sides)
+
+
+def _as_arrow_times(*sides: tuple[Values, Val]) -> list[Val]:
+    dtypes = [values.dtype(value.expr) for values, value in sides]
+    kinds = [
+        dtype.arrow_type or pa.from_numpy_dtype(np.dtype(dtype.numpy_dtype))
+        for dtype in dtypes
+        if dtype.arrow_type is not None or dtype.numpy_dtype is not None
+    ]
+    if len(kinds) < len(sides) or any(
+        getattr(kind, "tz", None) is not None for kind in kinds
+    ):
+        raise SQLError("cannot join times with a time zone to times of another type")
+    # (a date has no unit)
+    units = [getattr(kind, "unit", "s") for kind in kinds]
+    unit = max(units, key=["s", "ms", "us", "ns"].index)
+    return [
+        Val(value.expr.cast(f"timestamp[{unit}][pyarrow]"), value.missing)
+        for _, value in sides
+    ]
+
+
+def _no_key(names: Iterable[str]) -> Expr:
+    """1 where one of the columns is missing, else 0."""
+    first, *others = names
+    missing = col(first).is_null()
+    for name in others:
+        missing = missing | col(name).is_null()
+    return missing.cast("int64")
+
+
+def _semi(
+    left: LazyDataFrame,
+    right: LazyDataFrame,
+    left_on: Sequence[str],
+    right_on: Sequence[str],
+    how: Literal["semi", "anti"],
+) -> LazyDataFrame:
+    plan = Join(
+        left._plan,
+        right._plan,
+        left_on=tuple(left_on),
+        right_on=tuple(right_on),
+        how=how,
+    )
+    return LazyDataFrame(plan, plan.resolve_schema())
+
+
+def same_rows(
+    left: LazyDataFrame, right: LazyDataFrame, how: Literal["semi", "anti"]
+) -> LazyDataFrame:
+    """INTERSECT and EXCEPT, where NULL is equal to NULL: the engine's own rule."""
+    return _semi(left, right, left.columns, right.columns, how)

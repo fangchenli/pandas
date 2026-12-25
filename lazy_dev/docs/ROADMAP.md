@@ -896,7 +896,10 @@ grouped top-k (`GroupByHead`). Remaining, roughly by value:
 - **Reshape** — `pivot` (output schema is *data-dependent*, so it needs
   materialization — awkward in a lazy plan), `explode`/`unnest` (nested
   dtypes).
-- **Niche** — `sql`, `merge_sorted`, `interpolate`, `update`, `set_sorted`,
+- **SQL** — landed (Dec 2026): `pandas.lazy.sql` and `LazyDataFrame.sql`
+  ([SQL.md](SQL.md)). Remaining: recursive `WITH`, `INTERSECT ALL` /
+  `EXCEPT ALL`, `sum(DISTINCT x)`, byte lengths.
+- **Niche** — `merge_sorted`, `interpolate`, `update`, `set_sorted`,
   `map_batches`.
 
 ### Smaller items

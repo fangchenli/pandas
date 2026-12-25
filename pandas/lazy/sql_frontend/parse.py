@@ -1,0 +1,50 @@
+"""Reads the text of a query with ``sqlglot`` and starts its translation."""
+
+from __future__ import annotations
+
+import re
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
+from pandas.lazy.sql_frontend.binder import Statement
+from pandas.lazy.sql_frontend.errors import (
+    SQLError,
+    unsupported,
+)
+from pandas.lazy.sql_frontend.names import Names
+from pandas.lazy.sql_frontend.select import (
+    labelled,
+    run_query,
+)
+from pandas.lazy.sql_frontend.tables import as_lazy
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from pandas.lazy.frame import LazyDataFrame
+
+
+def translate(query: str, tables: Mapping[str, Any], dialect: str) -> LazyDataFrame:
+    for name, table in tables.items():
+        as_lazy(table, name)
+    try:
+        statements = [s for s in sqlglot.parse(query, read=dialect) if s is not None]
+    except SqlglotError as err:
+        # (the message underlines the place for a terminal)
+        message = re.sub(r"\x1b\[\d*m", "", str(err))
+        raise SQLError(f"cannot read the query: {message}") from err
+    except ValueError as err:
+        # (an unknown dialect)
+        raise SQLError(str(err)) from err
+    if len(statements) != 1:
+        raise SQLError(f"expected one statement, got {len(statements)}")
+    (node,) = statements
+    if not isinstance(node, (exp.Query, exp.Values)):
+        raise unsupported(node, "only queries (SELECT) can be run")
+    return labelled(run_query(Statement(tables, Names()), node, {}))

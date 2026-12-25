@@ -1,0 +1,285 @@
+"""``pandas.lazy.sql``: its arguments, its errors, and results written out here.
+
+``test_sql_duckdb.py`` compares many more queries with DuckDB.
+"""
+
+import datetime
+from decimal import Decimal
+import re
+
+import numpy as np
+import pytest
+
+import pandas as pd
+import pandas._testing as tm
+from pandas.lazy import (
+    LazyDataFrame,
+    SQLError,
+    UnsupportedSQLError,
+    col,
+    sql,
+)
+
+pytest.importorskip("pyarrow")
+pytest.importorskip("sqlglot", minversion="30.41.0")
+
+NUMPY = {"i": "int64", "f": "float64", "s": "str", "b": "bool"}
+STORAGES = {
+    "numpy": NUMPY,
+    "masked": {"i": "Int64", "f": "Float64", "s": "string", "b": "boolean"},
+    "arrow": {
+        "i": "int64[pyarrow]",
+        "f": "double[pyarrow]",
+        "s": "string[pyarrow]",
+        "b": "bool[pyarrow]",
+    },
+}
+
+
+@pytest.fixture(params=STORAGES)
+def df(request):
+    frame = pd.DataFrame(
+        {
+            "i": [1, 2, 3, 4, 5],
+            "f": [1.5, None, 2.5, None, -1.0],
+            "s": ["a", "b", None, "b", None],
+            "b": [True, False, True, False, True],
+        }
+    )
+    return frame.astype(STORAGES[request.param])
+
+
+def rows(query, *args, **kwargs):
+    result = sql(query, *args, **kwargs).collect().astype(object)
+    result = result.where(result.notna(), None)
+    return [tuple(row) for row in result.itertuples(index=False)]
+
+
+class TestArguments:
+    def test_lazy_until_collect(self, df):
+        query = sql("SELECT i FROM t WHERE i > 3", t=df)
+        assert isinstance(query, LazyDataFrame)
+        result = query.with_columns((col("i") * 2).alias("twice")).collect()
+        assert result["twice"].tolist() == [8, 10]
+
+    def test_tables_by_mapping_and_keyword(self, df):
+        query = "SELECT a.i, b.i AS other FROM a JOIN b ON a.i = b.i + 3"
+        assert rows(query, {"a": df}, b=df.lazy()) == [(4, 1), (5, 2)]
+
+    def test_table_called_query(self, df):
+        result = sql("SELECT count(*) AS n FROM query", query=df).collect()
+        assert result["n"].tolist() == [5]
+
+    def test_method_calls_the_frame_self(self, df):
+        result = df.lazy().filter(col("i") > 1).sql("SELECT sum(i) AS n FROM self")
+        assert result.collect()["n"].tolist() == [14]
+        result = df.lazy().sql("SELECT u.x FROM self JOIN u ON i = x", u=_ints(4, 9))
+        assert result.collect()["x"].tolist() == [4]
+
+    def test_names_ignore_case_unless_quoted(self, df):
+        assert rows("SELECT I FROM T WHERE i = 1", t=df) == [(1,)]
+        with pytest.raises(SQLError, match="no table 'T'"):
+            sql('SELECT i FROM "T"', t=df)
+
+    def test_result_keeps_names_and_storage(self, df):
+        result = sql("SELECT s, i AS n, i FROM t", t=df).collect()
+        expected = pd.DataFrame({"s": df["s"], "n": df["i"], "i": df["i"]})
+        tm.assert_frame_equal(result, expected)
+
+    @pytest.mark.parametrize("ending", ["parquet", "csv"])
+    def test_file_by_path(self, tmp_path, ending):
+        path = tmp_path / f"data.{ending}"
+        frame = pd.DataFrame({"a": [1, 2, 2], "x": [0.5, 1.0, 2.0]})
+        getattr(frame, f"to_{ending}")(path, index=False)
+        query = f"SELECT a, sum(x) AS x FROM '{path}' GROUP BY a ORDER BY a"
+        assert rows(query) == [(1, 0.5), (2, 3.0)]
+
+    def test_dialect(self):
+        t = _ints(7)
+        assert rows("SELECT x / 2 FROM t", t=t) == [(3.5,)]
+        assert rows("SELECT x / 2 FROM t", t=t, dialect="postgres") == [(3,)]
+        assert rows("SELECT `x` FROM t", t=t, dialect="bigquery") == [(7,)]
+
+    def test_input_is_not_changed(self, df):
+        before = df.copy()
+        sql("SELECT i + 1 AS i, upper(s) AS s FROM t ORDER BY i DESC", t=df).collect()
+        tm.assert_frame_equal(df, before)
+
+
+def _ints(*values):
+    return pd.DataFrame({"x": np.array(values, dtype="int64")})
+
+
+class TestErrors:
+    @pytest.mark.parametrize(
+        "query, message",
+        [
+            ("SELECT nothing FROM t", "nothing"),
+            ("SELECT z.i FROM t", "z"),
+            ("SELECT i FROM nowhere", "no table 'nowhere'"),
+            ("SELECT i FROM t a JOIN t b ON a.i = b.i", "i"),
+            ("SELECT i, sum(f) FROM t GROUP BY s", "GROUP BY"),
+            ("SELECT i FROM t WHERE sum(i) > 1", "aggregate"),
+            ("SELEC i FROM t", "SELEC i FROM t"),
+            ("SELECT i FROM", "cannot read the query"),
+            ("SELECT i FROM t; SELECT i FROM t", "one statement, got 2"),
+            ("", "one statement, got 0"),
+            ("SELECT i FROM t UNION SELECT i, f FROM t", "column"),
+            ("SELECT s + 1 FROM t", "number"),
+            ("SELECT i FROM t WHERE s LIKE 'a!' ESCAPE '!'", "ends in its ESCAPE"),
+        ],
+    )
+    def test_not_valid(self, df, query, message):
+        with pytest.raises(SQLError, match=re.escape(message)) as info:
+            sql(query, t=df)
+        assert not isinstance(info.value, UnsupportedSQLError)
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "CREATE TABLE x AS SELECT i FROM t",
+            "INSERT INTO t VALUES (1, 2, 'a', true)",
+            "DROP TABLE t",
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) "
+            "SELECT n FROM r",
+            "SELECT i FROM t EXCEPT ALL SELECT i FROM t",
+            "SELECT sum(DISTINCT i) FROM t",
+            "SELECT i FROM t USING SAMPLE 10%",
+            "SELECT no_such_function(i) FROM t",
+        ],
+    )
+    def test_not_supported(self, df, query):
+        with pytest.raises(UnsupportedSQLError):
+            sql(query, t=df)
+
+    def test_unknown_dialect(self, df):
+        with pytest.raises(SQLError, match="klingon"):
+            sql("SELECT i FROM t", t=df, dialect="klingon")
+
+    def test_table_of_another_type(self):
+        with pytest.raises(TypeError, match="table 't' must be a DataFrame"):
+            sql("SELECT 1", t=[1, 2])
+
+
+class TestMissingValues:
+    def test_unknown_condition_keeps_no_row(self, df):
+        assert rows("SELECT i FROM t WHERE f > 0", t=df) == [(1,), (3,)]
+        assert rows("SELECT i FROM t WHERE NOT f > 0", t=df) == [(5,)]
+        assert rows("SELECT i FROM t WHERE f <> 1.5", t=df) == [(3,), (5,)]
+        assert rows("SELECT i FROM t WHERE s <> 'a'", t=df) == [(2,), (4,)]
+        assert rows("SELECT i FROM t WHERE s NOT IN ('a', NULL)", t=df) == []
+
+    def test_condition_as_a_value(self, df):
+        result = rows("SELECT f > 0, s = 'a', f > 0 OR i = 2 FROM t", t=df)
+        assert result == [
+            (True, True, True),
+            (None, False, True),
+            (True, None, True),
+            (None, False, None),
+            (False, None, False),
+        ]
+
+    def test_group_of_its_own(self, df):
+        query = "SELECT s, count(*), sum(f) FROM t GROUP BY s ORDER BY s"
+        assert rows(query, t=df) == [("a", 1, 1.5), ("b", 2, None), (None, 2, 1.5)]
+
+    def test_matches_nothing_in_a_join(self, df):
+        query = "SELECT a.i, b.i FROM t a {} JOIN t b ON a.s = b.s AND a.i <> b.i"
+        assert sorted(rows(query.format(""), t=df)) == [(2, 4), (4, 2)]
+        result = dict(rows(query.format("LEFT"), t=df))
+        assert result == {1: None, 2: 4, 3: None, 4: 2, 5: None}
+
+    def test_not_in_subquery_with_null(self, df):
+        query = "SELECT i FROM t WHERE i NOT IN (SELECT {} FROM u)"
+        u = pd.DataFrame({"x": [1.0, None]})
+        assert rows(query.format("x"), t=df, u=u) == []
+        query += " AND i < 3"
+        assert rows(query.format("coalesce(x, 5)"), t=df, u=u) == [(2,)]
+
+    def test_no_rows(self, df):
+        query = "SELECT count(*), sum(i), max(s) FROM t WHERE i > 9"
+        assert rows(query, t=df) == [(0, None, None)]
+        assert rows(query + " GROUP BY b", t=df) == []
+
+
+class TestQueries:
+    def test_clauses_together(self, df):
+        query = """
+            WITH big AS (SELECT *, i * 10 AS ten FROM t WHERE i > 1)
+            SELECT b, sum(ten) AS total, count(DISTINCT s) AS texts
+            FROM big
+            GROUP BY b
+            HAVING count(*) > 1
+            ORDER BY total DESC
+            LIMIT 1
+        """
+        assert rows(query, t=df) == [(True, 80, 0)]
+
+    def test_subqueries(self, df):
+        query = """
+            SELECT i, (SELECT max(b.i) FROM t b WHERE b.s = a.s) AS last
+            FROM t a
+            WHERE EXISTS (SELECT 1 FROM t c WHERE c.s = a.s AND c.i <> a.i)
+               OR a.i = (SELECT min(i) FROM t)
+        """
+        assert sorted(rows(query, t=df)) == [(1, 1), (2, 4), (4, 4)]
+
+    def test_windows(self, df):
+        query = """
+            SELECT i, row_number() OVER (PARTITION BY b ORDER BY i DESC) AS n,
+                   sum(i) OVER (ORDER BY i) AS running
+            FROM t ORDER BY i
+        """
+        expected = [(1, 3, 1), (2, 2, 3), (3, 2, 6), (4, 1, 10), (5, 1, 15)]
+        assert rows(query, t=df) == expected
+
+    def test_whole_numbers_divide_toward_zero(self):
+        query = "SELECT x // 2, x % 3, x // 0, -7 % x FROM t"
+        assert rows(query, t=_ints(-7, 7)) == [(-3, -1, None, 0), (3, 1, None, 0)]
+
+    def test_small_integers_do_not_wrap_around(self):
+        t = pd.DataFrame({"x": np.array([100, 120], dtype="int8")})
+        assert rows("SELECT x + x, sum(x) OVER () FROM t", t=t) == [
+            (200, 220),
+            (240, 220),
+        ]
+
+    def test_like_matches_newlines(self):
+        t = pd.DataFrame({"s": ["a\nb", "ab", "b", "a.b\n", "a%b"]})
+        query = r"SELECT s LIKE 'a%b', s LIKE 'a_b', s LIKE 'a!%b' ESCAPE '!' FROM t"
+        assert rows(query, t=t) == [
+            (True, True, False),
+            (True, False, False),
+            (False, False, False),
+            (False, False, False),
+            (True, True, True),
+        ]
+
+    def test_two_keys_that_are_one_column(self, df):
+        query = "SELECT s, coalesce(s) AS x, count(*) FROM t GROUP BY 1, 2 ORDER BY 1"
+        assert rows(query, t=df) == [("a", "a", 1), ("b", "b", 2), (None, None, 2)]
+
+    def test_constant_null(self, df):
+        query = "SELECT sum(NULL) OVER (), count(NULL) OVER (), abs(NULL) FROM t"
+        assert rows(query, t=df) == [(None, 0, None)] * 5
+
+    def test_same_table_twice_and_repeated_names(self, df):
+        result = sql("SELECT a.i, b.i FROM t a JOIN t b ON a.i = b.i", t=df)
+        assert result.collect().shape == (5, 2)
+
+
+class TestObjectColumns:
+    def test_dates(self):
+        days = [datetime.date(2020, 1, 31), None, datetime.date(2021, 5, 3)]
+        t = pd.DataFrame({"d": days, "x": [1, 2, 3]})
+        assert rows("SELECT x FROM t WHERE d > DATE '2020-06-01'", t=t) == [(3,)]
+        assert rows("SELECT year(d) FROM t WHERE x < 3", t=t) == [(2020,), (None,)]
+
+    def test_decimals(self):
+        t = pd.DataFrame({"m": [Decimal("1.50"), None, Decimal("2.25")]})
+        assert rows("SELECT sum(m), min(m) FROM t", t=t) == [(3.75, 1.5)]
+
+    def test_booleans(self):
+        t = pd.DataFrame({"b": [True, None, False], "x": [1, 2, 3]})
+        assert rows("SELECT x FROM t WHERE NOT b", t=t) == [(3,)]
+        assert rows("SELECT x FROM t WHERE b IS NULL", t=t) == [(2,)]

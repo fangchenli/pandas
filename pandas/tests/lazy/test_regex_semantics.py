@@ -48,6 +48,8 @@ TEXTS = [
 ]
 
 PATTERNS = [
+    r"(?s)a.*b",
+    r"a.*b",
     r"b$",
     r"^a",
     r"\w+",

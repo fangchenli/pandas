@@ -1,0 +1,146 @@
+"""Tables, columns and scopes of a query, and the names of the columns in its plan.
+
+Every column that a statement reads or makes has its own name in the plan
+(``Column.physical``), also when two tables use the same one, or when one table
+is read twice. A subquery can then be joined to the query around it without a
+clash, and an expression means the same wherever it is evaluated.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import (
+    dataclass,
+    field,
+)
+from functools import partial
+from typing import TYPE_CHECKING
+
+from pandas import Timestamp
+from pandas.lazy.expr import col
+from pandas.lazy.sql_frontend.errors import SQLError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from pandas.lazy.expr import Expr
+    from pandas.lazy.frame import LazyDataFrame
+    from pandas.lazy.types import LazyDtype
+
+# Whether a column may hold a missing value: known, or to be looked up when asked
+Missing = bool | Callable[[], bool]
+
+
+class Names:
+    """The names of a statement's columns, and which may hold missing values."""
+
+    def __init__(self) -> None:
+        # the time that every ``now()`` of the statement gives
+        self.now = Timestamp.now()  # noqa: TID251
+        self._missing: dict[str, Missing] = {}
+
+    def fresh(self, hint: str, missing: Missing, table: str | None = None) -> str:
+        """A name that is not in use: ``hint`` itself if it is free."""
+        name = hint
+        if name in self._missing and table:
+            name = f"{table}.{hint}"
+        base, i = name, 1
+        while name in self._missing:
+            i += 1
+            name = f"{base}_{i}"
+        self._missing[name] = missing
+        return name
+
+    def may_miss(self, name: str) -> bool:
+        known = self._missing[name]
+        if not isinstance(known, bool):
+            known = self._missing[name] = known()
+        return known
+
+    def set_missing(self, names: Iterable[str]) -> None:
+        """An outer join left rows without a value in these columns."""
+        self._missing.update(dict.fromkeys(names, True))
+
+
+@dataclass(frozen=True)
+class Column:
+    """A column as the query names it, and its name in the plan."""
+
+    table: str | None
+    name: str
+    physical: str
+    # a key of USING on the right: only found by its full name
+    hidden: bool = False
+
+
+@dataclass
+class Relation:
+    """Rows, and the columns by which a query can name their values.
+
+    ``frame`` may have more columns than ``columns`` lists: helpers, and the
+    results of subqueries joined to it.
+    """
+
+    frame: LazyDataFrame
+    columns: list[Column]
+
+    @property
+    def names(self) -> set[str]:
+        return set(self.frame.columns)
+
+    def dtype(self, name: str) -> LazyDtype:
+        return self.frame.schema[name]
+
+    def filter(self, condition: Expr) -> None:
+        self.frame = self.frame.filter(condition)
+
+    def add(self, *exprs: Expr) -> None:
+        if exprs:
+            self.frame = self.frame.with_columns(*exprs)
+
+
+@dataclass
+class Output:
+    """The result of a query: its rows, and ``(name, name in the plan)``."""
+
+    frame: LazyDataFrame
+    columns: list[tuple[str, str]]
+    # at most one row, whatever the data (an aggregate of all rows, LIMIT 1)
+    one_row: bool = False
+    # and never none
+    always_a_row: bool = False
+    # columns that are the constant NULL, which take the type of what they meet
+    untyped: set[str] = field(default_factory=set)
+    uses: int = 0
+
+    def relation(
+        self, names: Names, alias: str | None, column_names: list[str] | None = None
+    ) -> Relation:
+        """The result as a table named ``alias``."""
+        labels = [name for name, _ in self.columns]
+        if column_names:
+            if len(column_names) > len(labels):
+                raise SQLError(
+                    f"table {alias!r} has {len(labels)} columns, "
+                    f"but {len(column_names)} names are given"
+                )
+            labels[: len(column_names)] = column_names
+        physical = [name for _, name in self.columns]
+        frame = self.frame
+        self.uses += 1
+        if self.uses > 1:
+            # read again: its columns get names of their own
+            physical = [
+                names.fresh(label, partial(names.may_miss, name), alias)
+                for label, name in zip(labels, physical, strict=True)
+            ]
+            frame = frame.select(
+                *(
+                    col(old).alias(new)
+                    for (_, old), new in zip(self.columns, physical, strict=True)
+                )
+            )
+        return Relation(
+            frame,
+            [Column(alias, a, b) for a, b in zip(labels, physical, strict=True)],
+        )

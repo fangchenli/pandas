@@ -1170,6 +1170,43 @@ class LazyDataFrame:
         """
         return func(self, *args, **kwargs)
 
+    def sql(
+        self,
+        query: str,
+        /,
+        *,
+        dialect: str = "duckdb",
+        **frames: DataFrame | LazyDataFrame,
+    ) -> LazyDataFrame:
+        """
+        Run a SQL query on this frame, which the query calls ``self``.
+
+        Parameters
+        ----------
+        query : str
+            One ``SELECT`` statement.
+        dialect : str, default "duckdb"
+            The dialect the query is written in; see ``pandas.lazy.sql``.
+        **frames : DataFrame or LazyDataFrame
+            Other tables of the query, by name.
+
+        Returns
+        -------
+        LazyDataFrame
+            The query, which other lazy operations can go on with.
+
+        See Also
+        --------
+        pandas.lazy.sql : The same for any number of tables, and the rules.
+
+        Examples
+        --------
+        >>> ldf.sql("SELECT a, count(*) AS n FROM self GROUP BY a").sort("n")
+        """
+        from pandas.lazy.sql_frontend.api import sql
+
+        return sql(query, {**frames, "self": self}, dialect=dialect)
+
     def agg(self, *aggs: Expr) -> LazyDataFrame:
         """
         Aggregate the whole frame to one row.

@@ -173,15 +173,17 @@ def _regex_semantics(pattern: str, python_regex: bool) -> tuple[PythonRows | Non
     return (rows if rows.any_rows() else None), pattern_re2
 
 
+# the flag with which ``.`` also matches a newline
+_ANY_CHARACTER = "(?s)"
 _REGEX_META = frozenset(".^$*+?{}[]\\|()")
 # rows per thread task of the literal-chain search
 _CHAIN_MIN_ROWS = 65_536
 
 
 def _literal_chain(pattern: str) -> list[bytes] | None:
-    """The literals of a regex that is plain text pieces joined by ``.*``,
-    else None."""
-    pieces = pattern.split(".*")
+    """The literals of a regex that is plain text pieces joined by ``.*``
+    (after ``(?s)``: by anything, newlines included), else None."""
+    pieces = pattern.removeprefix(_ANY_CHARACTER).split(".*")
     if not 1 <= len(pieces) <= 16:
         return None
     if any(not p or _REGEX_META.intersection(p) for p in pieces):
@@ -353,7 +355,7 @@ def _contains_literal_chain(
     chunks = _string_chunks(arr)
     if chunks is None:
         return None
-    dotted = len(literals) > 1
+    dotted = len(literals) > 1 and not pattern.startswith(_ANY_CHARACTER)
     out_chunks = []
     for ch in chunks:
         n = len(ch)

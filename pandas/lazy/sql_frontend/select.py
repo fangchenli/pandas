@@ -1,0 +1,799 @@
+"""SELECT, UNION and WITH: a query as a lazy plan."""
+
+from __future__ import annotations
+
+from collections import ChainMap
+from dataclasses import dataclass
+from itertools import count
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+from sqlglot import exp
+
+from pandas.lazy.expr import (
+    col,
+)
+from pandas.lazy.frame import concat
+from pandas.lazy.ir import FieldRef
+from pandas.lazy.sql_frontend.aggregates import (
+    Aggregation,
+    aggregates_in,
+)
+from pandas.lazy.sql_frontend.binder import (
+    Binder,
+    bound_node,
+    column_node,
+    conjuncts,
+)
+from pandas.lazy.sql_frontend.errors import (
+    SQLError,
+    only,
+    text_of,
+    unsupported,
+)
+from pandas.lazy.sql_frontend.matching import same_rows
+from pandas.lazy.sql_frontend.names import (
+    Column,
+    Output,
+    Relation,
+)
+from pandas.lazy.sql_frontend.sources import Sources
+from pandas.lazy.sql_frontend.subqueries import keep_rows
+from pandas.lazy.sql_frontend.values import (
+    NULL,
+    Const,
+    Val,
+    Values,
+    null_like,
+)
+from pandas.lazy.sql_frontend.windows import (
+    SortKey,
+    Windows,
+    add_sort_keys,
+    group_columns,
+    named,
+    sort_key,
+    windows_in,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from pandas.lazy.frame import LazyDataFrame
+    from pandas.lazy.sql_frontend.binder import Statement
+    from pandas.lazy.sql_frontend.values import Value
+
+
+def run_query(
+    statement: Statement, node: exp.Expr, ctes: Mapping[str, Output]
+) -> Output:
+    """The result of a query that reads nothing of a query around it."""
+    if isinstance(node, exp.Select):
+        return SelectBuilder(statement, node, ctes).run()
+    if isinstance(node, exp.SetOperation):
+        return _set_operation(statement, node, ctes)
+    if isinstance(node, exp.Subquery):
+        only(node, "this", "with_", "order", "limit", "offset")
+        ctes = with_ctes(statement, node, ctes)
+        return _ordered(statement, run_query(statement, node.this, ctes), node)
+    if isinstance(node, exp.Values):
+        select = exp.Select(expressions=[exp.Star()], from_=exp.From(this=node))
+        return SelectBuilder(statement, select, ctes).run()
+    raise unsupported(node)
+
+
+def with_ctes(
+    statement: Statement, node: exp.Expr, ctes: Mapping[str, Output]
+) -> Mapping[str, Output]:
+    given = node.args.get("with_")
+    if given is None:
+        return ctes
+    only(given, "expressions", "recursive")
+    result: ChainMap[str, Output] = ChainMap({}, dict(ctes))
+    for cte in given.expressions:
+        only(cte, "this", "alias", "materialized")
+        name = cte.alias
+        if given.args.get("recursive") and any(
+            table.name.lower() == name.lower() for table in cte.this.find_all(exp.Table)
+        ):
+            raise unsupported(cte, "a recursive query")
+        output = run_query(statement, cte.this, result)
+        labels = [column.name for column in cte.args["alias"].args.get("columns") or []]
+        if len(labels) > len(output.columns):
+            raise SQLError(f"{name!r} has {len(output.columns)} columns")
+        output.columns = [
+            (labels[i] if i < len(labels) else label, physical)
+            for i, (label, physical) in enumerate(output.columns)
+        ]
+        result[name] = output
+    return result
+
+
+@dataclass
+class _Limit:
+    count: int | None
+    offset: int
+
+    def of(self, frame: LazyDataFrame) -> LazyDataFrame:
+        if self.offset:
+            if self.count is not None:
+                # (the engine finds the first rows of a sort without sorting all)
+                frame = frame.limit(self.offset + self.count)
+            return frame.slice(self.offset, self.count)
+        return frame if self.count is None else frame.limit(self.count)
+
+
+def _limit(node: exp.Expr) -> _Limit:
+    limit, offset = node.args.get("limit"), node.args.get("offset")
+    values: list[int | None] = [None, 0]
+    if limit is not None:
+        only(
+            limit,
+            *(
+                ("expression",)
+                if isinstance(limit, exp.Limit)
+                else ("count", "direction")
+            ),
+        )
+        given = (
+            limit.expression if isinstance(limit, exp.Limit) else limit.args["count"]
+        )
+        values[0] = _whole(given, "LIMIT")
+    if offset is not None:
+        only(offset, "expression")
+        values[1] = _whole(offset.expression, "OFFSET")
+    assert values[1] is not None
+    return _Limit(values[0], values[1])
+
+
+def _whole(node: exp.Expr, what: str) -> int:
+    if not isinstance(node, exp.Literal) or node.is_string or not node.name.isdigit():
+        raise unsupported(node, f"{what} takes a whole number")
+    return int(node.name)
+
+
+class SelectBuilder:
+    """One SELECT. Making it finds what its names mean; ``run`` makes the plan."""
+
+    def __init__(
+        self,
+        statement: Statement,
+        node: exp.Select,
+        ctes: Mapping[str, Output],
+        outer: Binder | None = None,
+    ) -> None:
+        only(
+            node,
+            *("with_", "expressions", "from_", "joins", "where", "group", "having"),
+            *("qualify", "order", "limit", "offset", "distinct", "windows"),
+        )
+        self.node = node
+        self.statement = statement
+        self.names = statement.names
+        ctes = with_ctes(statement, node, ctes)
+        self.binder = binder = Binder(statement, ctes, outer)
+        self.sources = Sources(binder, node)
+        self._name_windows(node)
+        selected = self._selected(node)
+        binder.aliases = {
+            name: expression for name, expression, is_alias in selected if is_alias
+        }
+        self.projections: list[tuple[str, exp.Expr]] = []
+        for name, expression, is_alias in selected:
+            # an alias does not stand for itself in its own expression
+            hidden = binder.aliases.pop(name, None) if is_alias else None
+            self.projections.append((name, binder.bind(expression)))
+            if hidden is not None:
+                binder.aliases[name] = hidden
+        self.where = self._conditions("where")
+        self.having = self._conditions("having")
+        self.qualify = self._conditions("qualify")
+        self.sets = self._grouping_sets(node.args.get("group"))
+        self.order = self._order_keys(node.args.get("order"))
+        self.limit = _limit(node)
+        distinct = node.args.get("distinct")
+        if distinct is not None:
+            only(distinct)
+        self.distinct = distinct is not None
+        self._parts = [
+            *(expression for _, expression in self.projections),
+            *self.having,
+            *self.qualify,
+            *(key.node for key in self.order),
+        ]
+        self.is_grouped = (
+            self.sets is not None
+            or bool(self.having)
+            or any(next(aggregates_in(part), None) is not None for part in self._parts)
+        )
+
+    @property
+    def is_plain_aggregate(self) -> bool:
+        """An aggregate of all rows, and nothing else."""
+        return (
+            self.sets is None
+            and not self.having
+            and not self.qualify
+            and not any(windows_in(part) for part in self._parts)
+            and self.limit.count != 0
+            and not self.limit.offset
+        )
+
+    @property
+    def skips_rows(self) -> bool:
+        return (
+            bool(self.qualify)
+            or bool(self.limit.offset)
+            or self.limit.count == 0
+            or any(windows_in(part) for part in self._parts)
+        )
+
+    # ----------------------------------------------------------------------
+    # names
+    # ----------------------------------------------------------------------
+
+    def _name_windows(self, node: exp.Select) -> None:
+        """Put the windows of a WINDOW clause where they are used."""
+        named_windows = {w.name.lower(): w for w in node.args.get("windows") or []}
+        for window in list(node.find_all(exp.Window)):
+            alias = window.args.get("alias")
+            if alias is None or window.parent_select is not node:
+                continue
+            if window in named_windows.values():
+                continue
+            found = named_windows.get(alias.name.lower())
+            if found is None:
+                raise SQLError(f"no window {alias.name!r}")
+            for part in ("partition_by", "order", "spec"):
+                if found.args.get(part) and not window.args.get(part):
+                    given = found.args[part]
+                    window.set(
+                        part,
+                        [item.copy() for item in given]
+                        if isinstance(given, list)
+                        else given.copy(),
+                    )
+            window.set("alias", None)
+
+    def _selected(self, node: exp.Select) -> list[tuple[str, exp.Expr, bool]]:
+        """``(name, expression, has an alias)`` of the select list, ``*`` written
+        out."""
+        result: list[tuple[str, exp.Expr, bool]] = []
+        for item in node.expressions:
+            star, table = item, None
+            if isinstance(item, exp.Column) and isinstance(item.this, exp.Star):
+                star, table = item.this, item.args.get("table")
+            if isinstance(star, exp.Star):
+                result += self._star(star, table)
+            elif isinstance(item, exp.Alias):
+                result.append((item.alias, item.this, True))
+            elif isinstance(item, exp.Column):
+                result.append((item.name, item, False))
+            else:
+                result.append((text_of(item, 200).lower(), item, False))
+        if not result:
+            raise SQLError("SELECT without columns")
+        return result
+
+    def _star(
+        self, star: exp.Star, table: exp.Expr | None
+    ) -> list[tuple[str, exp.Expr, bool]]:
+        only(star, "except_", "replace", "rename")
+        columns = [c for c in self.binder.columns if table is not None or not c.hidden]
+        if table is not None:
+            columns = self.binder.of_table(table)
+            if not columns:
+                raise SQLError(f"no table {table.name!r}")
+        elif not columns:
+            raise SQLError("SELECT * needs FROM")
+        left_out = {c.name.lower() for c in star.args.get("except_") or []}
+        replaced = {a.alias.lower(): a.this for a in star.args.get("replace") or []}
+        renamed = {a.this.name.lower(): a.alias for a in star.args.get("rename") or []}
+        known = {c.name.lower() for c in columns}
+        for name in (*left_out, *replaced, *renamed):
+            if name not in known:
+                raise SQLError(f"no column {name!r} in {text_of(star)}")
+        return [
+            (
+                renamed.get(c.name.lower(), c.name),
+                replaced.get(c.name.lower(), bound_node(c.physical)),
+                False,
+            )
+            for c in columns
+            if c.name.lower() not in left_out
+        ]
+
+    def _conditions(self, name: str) -> list[exp.Expr]:
+        clause = self.node.args.get(name)
+        if clause is None:
+            return []
+        return list(conjuncts(self.binder.bind(clause.this)))
+
+    def _by_position(self, node: exp.Expr) -> exp.Expr | None:
+        """The column of the select list that a number stands for."""
+        if not isinstance(node, exp.Literal) or node.is_string:
+            return None
+        at = int(node.name) if node.name.isdigit() else 0
+        if not 1 <= at <= len(self.projections):
+            raise SQLError(f"there is no column {node.name} in the select list")
+        return self.projections[at - 1][1]
+
+    def _group_key(self, node: exp.Expr) -> exp.Expr:
+        found = self._by_position(node)
+        return found if found is not None else self.binder.bind(node)
+
+    def _grouping_sets(self, group: exp.Group | None) -> list[list[exp.Expr]] | None:
+        """The keys of each GROUP BY to make; None without GROUP BY."""
+        if group is None:
+            return None
+        only(group, *("expressions", "rollup", "cube", "grouping_sets", "all"))
+        plain, sets = [], [[]]  # type: ignore[var-annotated]
+        special = [
+            *(group.args.get("rollup") or []),
+            *(group.args.get("cube") or []),
+            *(group.args.get("grouping_sets") or []),
+        ]
+        takes_all = bool(group.args.get("all"))
+        for node in group.expressions:
+            if isinstance(node, (exp.Rollup, exp.Cube, exp.GroupingSets)):
+                special.append(node)
+            elif (
+                isinstance(node, exp.Column)
+                and node.name.lower() == "all"
+                and self.binder.find(node.this) is None
+            ):
+                takes_all = True
+            else:
+                plain.append(self._group_key(node))
+        if takes_all:
+            plain += [
+                node
+                for _, node in self.projections
+                if next(aggregates_in(node), None) is None and not windows_in(node)
+            ]
+        for node in special:
+            each = self._sets_of(node)
+            sets = [[*a, *b] for a in sets for b in each]
+        return [list(dict.fromkeys([*plain, *more])) for more in sets]
+
+    def _sets_of(self, node: exp.Expr) -> list[list[exp.Expr]]:
+        def keys(item: exp.Expr) -> list[exp.Expr]:
+            if isinstance(item, exp.Tuple):
+                return [self._group_key(part) for part in item.expressions]
+            return [self._group_key(item.this if isinstance(item, exp.Paren) else item)]
+
+        only(node, "expressions")
+        items = [keys(item) for item in node.expressions]
+        if isinstance(node, exp.GroupingSets):
+            return items
+        if isinstance(node, exp.Rollup):
+            return [
+                [key for item in items[:n] for key in item]
+                for n in range(len(items), -1, -1)
+            ]
+        return [
+            [key for i, item in enumerate(items) if chosen & (1 << i) for key in item]
+            for chosen in range(2 ** len(items) - 1, -1, -1)
+        ]
+
+    def _order_keys(self, order: exp.Order | None) -> list[SortKey]:
+        if order is None:
+            return []
+        only(order, "expressions")
+        result = []
+        for item in order.expressions:
+            key = sort_key(item)
+            node = key.node
+            if isinstance(node, exp.Var) and node.name.upper() == "ALL":
+                result += [key._replace(node=e) for _, e in self.projections]
+                continue
+            found = self._by_position(node)
+            if found is None and isinstance(node, exp.Column) and not node.table:
+                # a name of the result comes before a column of the tables
+                alike = [
+                    e for n, e in self.projections if n.lower() == node.name.lower()
+                ]
+                found = alike[0] if alike else None
+            if found is None:
+                found = self.binder.bind(node)
+            result.append(key._replace(node=found))
+        return result
+
+    # ----------------------------------------------------------------------
+    # rows
+    # ----------------------------------------------------------------------
+
+    def rows(self) -> tuple[Relation, list[exp.Expr]]:
+        """The rows of FROM and WHERE, and the conditions on the query around this
+        one, which are not applied."""
+        around = self.binder.outer_references
+        here: list[exp.Expr] = []
+        there: list[exp.Expr] = []
+        for node in self.where:
+            reads = self.statement.references(node)
+            (there if reads & around else here).append(node)
+        return self.sources.joined(here), there
+
+    def run(self) -> Output:
+        relation, around = self.rows()
+        assert not around
+        if self.is_grouped:
+            return self._run_grouped(relation)
+        values = Values(relation, self.names, self.statement.subqueries)
+        return self._finish(values)
+
+    def _run_grouped(self, relation: Relation) -> Output:
+        sets = self.sets if self.sets is not None else [[]]
+        if len(sets) == 1:
+            values = self._grouped(relation, sets[0], self.sets is None)
+            return self._finish(values)
+        if self.order or self.limit.count is not None or self.limit.offset:
+            if any(
+                key.node not in [node for _, node in self.projections]
+                for key in self.order
+            ):
+                raise unsupported(
+                    self.node.args["order"],
+                    "with several grouping sets, ORDER BY takes selected columns",
+                )
+        every_key = list(dict.fromkeys(key for keys in sets for key in keys))
+        outputs = []
+        for keys in sets:
+            part = Relation(relation.frame, relation.columns)
+            values = self._grouped(part, keys, not keys)
+            before = Values(relation, self.names, self.statement.subqueries)
+            for key in every_key:
+                if key not in keys:
+                    value = before.column(key)
+                    values.known[key] = _TypedNull(
+                        null_like(before.dtype(value.expr)), True
+                    )
+            outputs.append(self._project(values))
+        output = _stacked(outputs, self.names)
+        if self.distinct:
+            output.frame = output.frame.distinct()
+        positions = {
+            node: name
+            for (_, node), (_, name) in zip(
+                self.projections, output.columns, strict=True
+            )
+        }
+        keys_ = [
+            key._replace(node=column_node(positions[key.node])) for key in self.order
+        ]
+        return _sorted_output(self.statement, output, keys_, self.limit)
+
+    def _grouped(
+        self, relation: Relation, keys: list[exp.Expr], always_a_row: bool
+    ) -> Values:
+        """The groups of ``relation``, with every aggregate the query uses."""
+        names = self.names
+        values = Values(relation, names, self.statement.subqueries)
+        known: dict[exp.Expr, Value] = {}
+        # name of the key in the result, its value, the columns to group by
+        columns: list[tuple[str, Val, list[str]]] = []
+        for key in keys:
+            value = values.value(key)
+            if isinstance(value, Const):
+                known[key] = value
+                continue
+            node = value.expr._ir
+            is_column = isinstance(node, FieldRef)
+            name = (
+                node.name
+                if isinstance(node, FieldRef)
+                else names.fresh(text_of(key), value.missing)
+            )
+            if any(name == seen for seen, _, _ in columns):
+                # two keys that are the same column
+                known[key] = Val(col(name), value.missing)
+                continue
+            by = group_columns(values, value) if value.missing else []
+            if not by:
+                if not is_column:
+                    relation.add(value.expr.alias(name))
+                by = [name]
+            columns.append((name, value, by))
+            known[key] = Val(col(name), value.missing)
+        if not columns and not always_a_row:
+            # keys that are constants: still no group where there is no row
+            name = names.fresh("one", False)
+            relation.add(values.expr(Const(1)).alias(name))
+            columns.append((name, Val(col(name), False), [name]))
+        aggregation = Aggregation(values, grouped=bool(columns))
+        wanted = [found for part in self._parts for found in aggregates_in(part)]
+        for node_ in wanted:
+            aggregation.add(node_)
+        # a key kept as text beside a flag has its value back from the group
+        originals = {
+            name: aggregation._leaf("first", named(values, value, "key"), _first)
+            for name, value, by in columns
+            if len(by) == 2
+            and values.kind(Val(col(by[0]), False)) != values.kind(value)
+        }
+        for name, expr in originals.items():
+            aggregation._results.append((f"{name} of group", expr))
+        by_names = [name for _, _, by in columns for name in by]
+        frame = aggregation.run(by_names)
+        final = []
+        for name, _, by in columns:
+            if by == [name]:
+                final.append(col(name))
+            elif name in originals:
+                final.append(col(f"{name} of group").alias(name))
+            else:
+                final.append(values.only_where(~col(by[1]), col(by[0])).alias(name))
+        results = [
+            name for name, _ in aggregation._results if not name.endswith(" of group")
+        ]
+        if any(len(by) == 2 for _, _, by in columns):
+            frame = frame.select(*final, *results)
+        known.update(aggregation.known)
+        groups = Relation(frame, [])
+        result = Values(groups, names, self.statement.subqueries, known)
+        self._filter(result, self.having)
+        return result
+
+    def _filter(self, values: Values, nodes: list[exp.Expr]) -> None:
+        for node in nodes:
+            if not keep_rows(values, node):
+                truth = values.holds(node)
+                if truth.expr is not True:
+                    values.relation.filter(truth.as_expr())
+
+    def _finish(self, values: Values) -> Output:
+        """Window functions, the select list, DISTINCT, ORDER BY and LIMIT."""
+        windows = [w for part in self._parts for w in windows_in(part)]
+        if windows:
+            Windows(values).add(windows)
+            self._filter(values, self.qualify)
+        elif self.qualify:
+            raise SQLError("QUALIFY needs a window function")
+        always = (
+            self.is_plain_aggregate and self.is_grouped and self.limit.count is None
+        )
+        one_row = (
+            (self.is_grouped and self.sets is None)
+            or self.limit.count == 1
+            or self.node.args.get("from_") is None
+        )
+        selected = {node for _, node in self.projections}
+        if self.distinct:
+            for key in self.order:
+                if key.node not in selected:
+                    raise SQLError(
+                        f"with DISTINCT, ORDER BY takes selected columns, "
+                        f"not {text_of(key.node)}"
+                    )
+            output = self._project(values)
+            output.frame = output.frame.distinct()
+            position = {
+                node: name
+                for (_, node), (_, name) in zip(
+                    self.projections, output.columns, strict=True
+                )
+            }
+            keys = [k._replace(node=column_node(position[k.node])) for k in self.order]
+            output = _sorted_output(self.statement, output, keys, self.limit)
+        else:
+            # what is selected and what is sorted by, once
+            made: dict[exp.Expr, Value] = {}
+            by = []
+            for key in self.order:
+                value = values.value(key.node)
+                if isinstance(value, Val):
+                    name = named(values, value, "order")
+                    value = Val(col(name), value.missing)
+                    made[key.node] = value
+                by.append((value, key.descending, key.nulls_first))
+            values.known.update(made)
+            names, descending = add_sort_keys(values, by)
+            if names:
+                needed = self._needed(values)
+                values.relation.frame = values.relation.frame.select(
+                    *dict.fromkeys([*needed, *names])
+                ).sort(*names, descending=descending)
+            values.relation.frame = self.limit.of(values.relation.frame)
+            output = self._project(values)
+        output.always_a_row = always
+        output.one_row = one_row
+        return output
+
+    def _needed(self, values: Values) -> list[str]:
+        """Make each selected value a column; their names."""
+        needed = []
+        for _, node in self.projections:
+            value = values.value(node)
+            if isinstance(value, Val):
+                name = named(values, value, "value")
+                if not isinstance(value, _TypedNull):
+                    values.known[node] = Val(col(name), value.missing)
+                needed.append(name)
+        return needed or values.relation.frame.columns[:1]
+
+    def _project(self, values: Values) -> Output:
+        """The select list."""
+        columns, exprs, untyped = [], [], set()
+        taken: set[str] = set()
+        for label, node in self.projections:
+            value = values.value(node)
+            is_null = value == NULL
+            missing = is_null or (isinstance(value, Val) and value.missing)
+            ir = value.expr._ir if isinstance(value, Val) else None
+            if isinstance(ir, FieldRef) and ir.name not in taken:
+                name = ir.name
+                exprs.append(col(name))
+            else:
+                name = self.names.fresh(label, missing)
+                exprs.append(values.expr(value).alias(name))
+            if is_null or isinstance(value, _TypedNull):
+                untyped.add(name)
+            taken.add(name)
+            columns.append((label, name))
+        return Output(values.relation.frame.select(*exprs), columns, untyped=untyped)
+
+
+class _TypedNull(Val):
+    """A key that is NULL in this grouping set."""
+
+
+def _first(expr: Any) -> Any:
+    return expr.first()
+
+
+# ----------------------------------------------------------------------
+# results
+# ----------------------------------------------------------------------
+
+
+def _set_operation(
+    statement: Statement, node: exp.SetOperation, ctes: Mapping[str, Output]
+) -> Output:
+    only(
+        node,
+        *("this", "expression", "distinct", "with_", "order", "limit", "offset"),
+        "by_name",
+    )
+    ctes = with_ctes(statement, node, ctes)
+    names = statement.names
+    left = run_query(statement, node.this, ctes)
+    right = run_query(statement, node.expression, ctes)
+    if node.args.get("by_name"):
+        raise unsupported(exp.var("UNION BY NAME"))
+    if len(left.columns) != len(right.columns):
+        raise SQLError(
+            f"{node.key.upper()} of {len(left.columns)} and "
+            f"{len(right.columns)} columns"
+        )
+    if isinstance(node, exp.Union):
+        output = _stacked([left, right], names)
+        if node.args.get("distinct"):
+            output.frame = output.frame.distinct()
+    else:
+        if not node.args.get("distinct"):
+            raise unsupported(exp.var(f"{node.key.upper()} ALL"))
+        a, b = _alike([left, right], names)
+        left_rows = a.frame.distinct()
+        if isinstance(node, exp.Intersect):
+            output = Output(same_rows(left_rows, b.frame, "semi"), a.columns)
+        else:
+            output = Output(same_rows(left_rows, b.frame, "anti"), a.columns)
+    return _ordered(statement, output, node)
+
+
+def _alike(outputs: list[Output], names: Any) -> list[Output]:
+    """The results with a NULL column typed as the others have it, and each with
+    columns of its own."""
+    result = []
+    used: set[str] = set()
+    for output in outputs:
+        exprs, columns = [], []
+        for i, (label, name) in enumerate(output.columns):
+            expr = col(name)
+            if name in output.untyped:
+                typed = next(
+                    (
+                        o.frame.schema[o.columns[i][1]]
+                        for o in outputs
+                        if o.columns[i][1] not in o.untyped
+                    ),
+                    None,
+                )
+                expr = null_like(typed)
+            new = name
+            if name in used or name in output.untyped:
+                new = names.fresh(label, lambda name=name: names.may_miss(name))
+            used.add(new)
+            exprs.append(expr.alias(new))
+            columns.append((label, new))
+        result.append(Output(output.frame.select(*exprs), columns))
+    return result
+
+
+def _stacked(outputs: list[Output], names: Any) -> Output:
+    """UNION ALL, with the names of the first."""
+    parts = _alike(outputs, names)
+    first = parts[0]
+    new = [
+        (
+            label,
+            names.fresh(
+                label,
+                lambda i=i: any(names.may_miss(part.columns[i][1]) for part in parts),
+            ),
+        )
+        for i, (label, _) in enumerate(first.columns)
+    ]
+    frames = [
+        part.frame.select(
+            *(
+                col(old).alias(name)
+                for (_, old), (_, name) in zip(part.columns, new, strict=True)
+            )
+        )
+        for part in parts
+    ]
+    untyped = {
+        name
+        for i, (_, name) in enumerate(new)
+        if all(o.columns[i][1] in o.untyped for o in outputs)
+    }
+    return Output(concat(frames), new, untyped=untyped)
+
+
+def _ordered(statement: Statement, output: Output, node: exp.Expr) -> Output:
+    """ORDER BY and LIMIT of a whole result."""
+    order = node.args.get("order")
+    keys = []
+    if order is not None:
+        only(order, "expressions")
+        binder = Binder(statement, {})
+        binder.columns = [Column(None, a, b) for a, b in output.columns]
+        for item in order.expressions:
+            key = sort_key(item)
+            if isinstance(key.node, exp.Literal) and not key.node.is_string:
+                at = int(key.node.name)
+                if not 1 <= at <= len(output.columns):
+                    raise SQLError(f"there is no column {at} in the result")
+                keys.append(key._replace(node=column_node(output.columns[at - 1][1])))
+            else:
+                keys.append(key._replace(node=binder.bind(key.node)))
+    limit = _limit(node)
+    result = _sorted_output(statement, output, keys, limit)
+    result.one_row = result.one_row or limit.count == 1
+    return result
+
+
+def _sorted_output(
+    statement: Statement, output: Output, keys: list[SortKey], limit: _Limit
+) -> Output:
+    relation = Relation(output.frame, [])
+    values = Values(relation, statement.names, statement.subqueries)
+    names, descending = add_sort_keys(
+        values, [(values.value(k.node), k.descending, k.nulls_first) for k in keys]
+    )
+    frame = relation.frame
+    if names:
+        frame = frame.sort(*names, descending=descending)
+    frame = limit.of(frame)
+    if keys:
+        frame = frame.select(*(name for _, name in output.columns))
+    return Output(frame, output.columns, output.one_row, untyped=output.untyped)
+
+
+def labelled(output: Output) -> LazyDataFrame:
+    """The result with the names the query gives; a second column of the same name
+    gets a number."""
+    taken: set[str] = set()
+    exprs = []
+    for label, physical in output.columns:
+        name = label
+        for i in count(1):
+            if name not in taken:
+                break
+            name = f"{label}_{i}"
+        taken.add(name)
+        exprs.append(col(physical).alias(name))
+    return output.frame.select(*exprs)

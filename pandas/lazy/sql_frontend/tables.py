@@ -1,0 +1,200 @@
+"""The tables a query reads: frames that the caller names, and files."""
+
+from __future__ import annotations
+
+import datetime
+import os
+from functools import partial
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+import numpy as np
+import pyarrow as pa
+
+from pandas._libs.lib import infer_dtype
+from pandas._libs.tslibs import iNaT
+from pandas.core.arrays import (
+    DatetimeArray,
+    NumpyExtensionArray,
+    TimedeltaArray,
+)
+from pandas.lazy.backends.parquet_files import arrow_schema as arrow_schema_of
+from pandas.lazy.expr import col
+from pandas.lazy.naming import renamed_column
+from pandas.lazy.plan import (
+    DataFrameSource,
+    LogicalPlan,
+    ParquetSource,
+    Project,
+)
+from pandas.lazy.scan import scan
+from pandas.lazy.sql_frontend.errors import SQLError
+from pandas.lazy.sql_frontend.names import (
+    Column,
+    Relation,
+)
+from pandas.lazy.threads import (
+    elementwise_pool,
+    thread_count,
+)
+
+# from this many rows on, a column is looked at on all threads
+_MANY_ROWS = 500_000
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from pandas import Series
+    from pandas.core.arrays import ExtensionArray
+    from pandas.lazy.frame import LazyDataFrame
+    from pandas.lazy.sql_frontend.names import Names
+
+# what an object column is read as, by what it holds
+_OBJECT_TYPES = {
+    "boolean": "boolean",
+    "integer": "Int64",
+    "floating": "float64",
+    "mixed-integer-float": "float64",
+    "decimal": "float64",
+    "datetime": "datetime64[us]",
+}
+_FILE_ENDINGS = (".parquet", ".pq", ".csv")
+
+
+def as_lazy(table: Any, name: str) -> LazyDataFrame:
+    from pandas import DataFrame
+    from pandas.lazy.frame import LazyDataFrame
+
+    if isinstance(table, LazyDataFrame):
+        return table
+    if isinstance(table, DataFrame):
+        return table.lazy()  # type: ignore[no-untyped-call]
+    raise TypeError(
+        f"table {name!r} must be a DataFrame or a LazyDataFrame, "
+        f"got {type(table).__name__}"
+    )
+
+
+def find_table(tables: Mapping[str, Any], name: str, quoted: bool) -> LazyDataFrame:
+    """The table called ``name``: a frame of the caller, else a file."""
+    if name in tables:
+        return as_lazy(tables[name], name)
+    alike = [key for key in tables if key.lower() == name.lower()]
+    if len(alike) == 1 and not quoted:
+        return as_lazy(tables[alike[0]], alike[0])
+    if name.lower().endswith(_FILE_ENDINGS) or os.path.isdir(name):
+        return scan(name)
+    known = ", ".join(map(repr, tables)) or "none"
+    raise SQLError(f"no table {name!r}; the tables given are: {known}")
+
+
+def table_relation(frame: LazyDataFrame, names: Names, alias: str) -> Relation:
+    """``frame`` as a table of the query, each column under a name of its own."""
+    frame = _typed(frame)
+    labels, plan = frame.columns, frame._plan
+    physical = [
+        names.fresh(label, partial(_may_miss, plan, label), table=alias)
+        for label in labels
+    ]
+    if physical != labels:
+        frame = frame.select(
+            *(col(a).alias(b) for a, b in zip(labels, physical, strict=True))
+        )
+    return Relation(
+        frame, [Column(alias, a, b) for a, b in zip(labels, physical, strict=True)]
+    )
+
+
+def _behind(plan: LogicalPlan, name: str) -> tuple[LogicalPlan, str]:
+    """The plan node that makes column ``name``, below those that only select it,
+    and the name that the column has there."""
+    while isinstance(plan, Project):
+        pairs = (renamed_column(expr) for expr in plan.exprs)
+        source = next((old for new, old in filter(None, pairs) if new == name), None)
+        if source is None:
+            break
+        plan, name = plan.input, source
+    return plan, name
+
+
+def _frame_column(plan: DataFrameSource, name: str) -> Series:
+    labels = [str(label) for label in plan.df.columns]
+    return plan.df.iloc[:, labels.index(name)]
+
+
+def _typed(frame: LazyDataFrame) -> LazyDataFrame:
+    """``frame`` with a type for its object columns of booleans or numbers, which
+    pandas has no other place for when some are missing."""
+    casts = []
+    for label, dtype in frame.schema.fields.items():
+        if dtype.category != "object":
+            continue
+        plan, name = _behind(frame._plan, label)
+        target = None
+        if isinstance(plan, DataFrameSource):
+            values = _frame_column(plan, name)
+            some = values.head(100).dropna()
+            if len(some) and type(some.iloc[0]) in (str, datetime.date):
+                continue
+            target = _OBJECT_TYPES.get(infer_dtype(values, skipna=True))
+        elif isinstance(plan, ParquetSource):
+            if pa.types.is_boolean(arrow_schema_of(plan._files()[0]).field(name).type):
+                target = "boolean"
+        if target is not None:
+            casts.append(col(label).cast(target).alias(label))
+    return frame.with_columns(*casts) if casts else frame
+
+
+def _has_missing(array: ExtensionArray) -> bool:
+    if isinstance(array, NumpyExtensionArray):
+        plain = array.to_numpy()
+        if plain.dtype.kind in "iub":
+            return False
+    elif isinstance(array, (DatetimeArray, TimedeltaArray)):
+        plain = array.asi8
+    else:
+        plain = None
+    if plain is None or plain.dtype.kind not in "fi" or len(plain) < _MANY_ROWS:
+        return bool(array.isna().any())
+    # The smallest value tells, without a mask: NaN is the least of floats that
+    # hold one, and NaT is the least whole number.
+    size = -(-len(plain) // thread_count())
+    parts = [plain[at : at + size] for at in range(0, len(plain), size)]
+    least = elementwise_pool().map(np.min, parts)
+    if plain.dtype.kind == "f":
+        return any(np.isnan(value) for value in least)
+    return any(value == iNaT for value in least)
+
+
+def _may_miss(plan: LogicalPlan, name: str) -> bool:
+    """Whether column ``name`` of ``plan`` may hold a missing value.
+
+    A frame in memory is looked at (about 1 ms for a million rows, and only for
+    a column where it matters); a file answers from its footer.
+    """
+    from pandas import ArrowDtype
+
+    plan, name = _behind(plan, name)
+    if isinstance(plan, DataFrameSource):
+        array = _frame_column(plan, name).array
+        if isinstance(array.dtype, ArrowDtype) and array.dtype.kind == "f":
+            # (a NaN counts as missing in the engine, and not in ``isna``)
+            return True
+        return _has_missing(array)
+    dtype = plan.resolve_schema()[name]
+    if isinstance(plan, ParquetSource):
+        stats = plan.column_statistics(name)
+        no_nulls = stats is not None and stats.null_count == 0
+        # (a footer does not count the NaN of a float column)
+        is_float = (
+            dtype.numpy_dtype is not None and np.dtype(dtype.numpy_dtype).kind == "f"
+        )
+        return not no_nulls or is_float
+    whole = (
+        dtype.numpy_dtype is not None
+        and np.dtype(dtype.numpy_dtype).kind in "iub"
+        and not dtype.nullable
+    )
+    return not whole or plan.may_hide_missing()

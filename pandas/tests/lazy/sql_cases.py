@@ -1,0 +1,677 @@
+"""Tables, queries and a generator of random queries for the tests of SQL, which
+compare the lazy engine with DuckDB."""
+
+from __future__ import annotations
+
+import datetime
+from decimal import Decimal
+import math
+
+import numpy as np
+
+import pandas as pd
+from pandas.lazy import sql
+
+NUMBERS = {"int": ["i", "j"], "float": ["f", "g"]}
+KINDS = {**NUMBERS, "text": ["s", "u"], "time": ["d"], "bool": ["b"]}
+STORAGES = ["numpy", "masked", "arrow", "parquet"]
+MASKED = {
+    "i": "Int64",
+    "j": "Int64",
+    "f": "Float64",
+    "g": "Float64",
+    "s": "string",
+    "u": "string",
+    "d": "datetime64[us]",
+    "b": "boolean",
+}
+
+
+# --------------------------------------------------------------------------
+# comparison with DuckDB
+# --------------------------------------------------------------------------
+
+
+def cell(value):
+    """A value of either engine in one form."""
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating, Decimal)):
+        number = float(value)
+        return None if math.isnan(number) else float(f"{number:.9g}") + 0.0
+    if isinstance(value, (datetime.timedelta, np.timedelta64)):
+        return pd.Timedelta(value).total_seconds()
+    if isinstance(value, (datetime.date, np.datetime64)):
+        return pd.Timestamp(value).isoformat()
+    return value
+
+
+def lazy_rows(query, tables):
+    result = sql(query, tables).collect()
+    columns = [result.iloc[:, i].astype(object) for i in range(result.shape[1])]
+    return [tuple(map(cell, row)) for row in zip(*columns, strict=True)]
+
+
+def duckdb_rows(query, tables):
+    import duckdb
+
+    with duckdb.connect() as con:
+        con.execute("SET threads = 1; SET error_on_division_by_zero = false")
+        for name, table in tables.items():
+            con.register(name, table)
+        rows = con.execute(query).fetchall()
+    return [tuple(map(cell, row)) for row in rows]
+
+
+def in_any_order(rows):
+    def key(row):
+        return tuple((value is None, type(value).__name__, str(value)) for value in row)
+
+    return sorted(rows, key=key)
+
+
+def sets_the_order(query):
+    return "order by" in query.lower().rsplit(")", 1)[-1]
+
+
+# --------------------------------------------------------------------------
+# written queries
+# --------------------------------------------------------------------------
+
+
+def written_tables():
+    times = [
+        *("2020-01-31", None, "2021-05-03 10:11:12", "2021-05-03", "2020-02-29"),
+        *("2019-12-31 23:59:59", "2021-08-15"),
+    ]
+    t = pd.DataFrame(
+        {
+            "i": [1, 2, 3, 4, 0, -7, 5],
+            "f": [1.5, np.nan, 2.0, 2.0, np.nan, -3.25, 0.0],
+            "s": ["a", None, "b", "b", None, "Abc", "a_c%d"],
+            "d": pd.to_datetime(times, format="mixed"),
+            "b": [True, False, True, True, False, False, True],
+            "k": pd.array([1, None, 3, 3, None, -7, 0], dtype="Int64"),
+            "a": pd.array([1, None, 3, 3, None, -7, 0], dtype="int64[pyarrow]"),
+            "n": np.array([1, 2, 3, 100, -100, 7, 8], dtype="int8"),
+            "ab": pd.array([True, None, False, True, None, False, True], "boolean"),
+        }
+    )
+    u = pd.DataFrame(
+        {
+            "x": [1, 2, 2, 9, 3],
+            "y": [1.5, np.nan, 2.0, 7.0, 2.0],
+            "s": ["a", "b", None, "zz", "b"],
+            "w": [10, 20, 30, 40, 50],
+        }
+    )
+    return {"t": t, "u": u}
+
+
+QUERIES = [
+    "select * from t",
+    (
+        "select s, count(*) n, sum(f), avg(f), min(s), max(d), count(f), "
+        "count(distinct f) from t group by s order by n desc, s"
+    ),
+    "select d, count(*) from t group by d",
+    "select k, sum(i) from t group by k",
+    "select a, sum(i), max(f) from t group by a",
+    "select ab, count(*) from t group by ab",
+    "select f, s, count(*) from t group by f, s",
+    "select i+1 as j from t where not (f>1.7)",
+    "select i from t where f<>2",
+    "select i from t where k<>3",
+    "select i from t where a<>3",
+    "select i from t where not (k=3 or f>1.7)",
+    "select i from t where not (k=3 and f>1.7)",
+    (
+        "select i, f>1.7, k=3, a=3, not (f>1.7), f>1.7 or k=3, f>1.7 and a=3, "
+        "s='b', s<>'b', s like '%b%', s not like 'a%' from t"
+    ),
+    "select i from t where s not in ('a','b')",
+    "select i from t where s not in ('a',null)",
+    "select i from t where s in ('a',null)",
+    (
+        "select i, s in ('a',null), s not in ('a','b'), f in (2,1.5), k in (1,3), i"
+        " in (1,2) from t"
+    ),
+    "select i from t where k between 1 and 3",
+    "select i from t where k not between 1 and 2",
+    "select i from t where f not between 1 and 1.7",
+    (
+        "select i, row_number() over (partition by s order by i desc) r, rank() "
+        "over (order by f) rk, dense_rank() over (order by f desc) dr, sum(i) over "
+        "(partition by s) si, sum(f) over (partition by s) sf, count(*) over () c "
+        "from t"
+    ),
+    (
+        "select i, sum(i) over (order by i) a, sum(f) over (order by i) b, avg(f) "
+        "over (order by i rows between 1 preceding and current row) c, min(f) over "
+        "(order by i) d, max(i) over (order by i rows 2 preceding) e, count(f) over"
+        " (order by f) g, sum(i) over (order by f) h from t"
+    ),
+    (
+        "select i, lag(i) over (order by i) a, lead(f,2,-1) over (order by i) b, "
+        "first_value(s) over (partition by b order by i) c, last_value(s) over "
+        "(partition by b order by i) e, last_value(i) over (partition by b order by"
+        " i rows between unbounded preceding and unbounded following) g, ntile(3) "
+        "over (order by i) h, percent_rank() over (order by f) p, cume_dist() over "
+        "(order by f) q from t"
+    ),
+    (
+        "select s, sum(i) si, rank() over (order by sum(i) desc) r, sum(sum(i)) "
+        "over () tot from t group by s"
+    ),
+    ("select s, i from t qualify row_number() over (partition by s order by i) = 1"),
+    (
+        "select sum(i), sum(f), min(i), max(s), avg(f), count(*), count(i), max(d),"
+        " min(b), max(k) from t where i>99"
+    ),
+    (
+        "select sum(i), sum(f), min(i), max(s), avg(f), count(*), max(d), max(k), "
+        "sum(n), stddev(f), var_pop(i), median(f), quantile_cont(i,0.25) from t"
+    ),
+    "select count(*) from t having count(*) > 100",
+    (
+        "select 1+1 as x, 'a' y, 1.5*2, 7/2, 7//2, -7//2, -7%3, 2>1, null, null is "
+        "null, 'a'||'b'"
+    ),
+    ("select i/2, i//2, i%3, i//i, i%i, i*0.5, -i, n%7, n/2, f/2 from t where i<>0"),
+    "select i/0, f/0 from t",
+    "select i//n, f%2, 10//(i+100), i//(-2), i%(-3) from t",
+    (
+        "select i from t where i in (select i+1 from t) union all select 9 order by"
+        " 1 limit 3"
+    ),
+    "select a.i,b.i from t a left join t b on a.i=b.i+1 and b.f>1.7",
+    "select a.i,b.i from t a left join t b on a.i=b.i+1 and a.f>1.7",
+    "select a.i,b.i from t a left join t b on a.i<b.i",
+    "select a.i,b.x from t a right join u b on a.i=b.x",
+    "select a.i,b.x,a.f,b.y from t a full join u b on a.i=b.x",
+    "select a.i,b.x,a.f,b.y from t a full join u b on a.f=b.y",
+    "select a.i,b.x,a.f,b.y from t a full join u b on a.i=b.x and b.w>20",
+    "select a.i,b.x,a.s from t a join u b on a.s=b.s",
+    "select a.i,b.x,a.s from t a left join u b on a.s=b.s",
+    "select a.i,b.x from t a join u b on a.f=b.y and a.i<b.w",
+    "select a.i,b.x from t a, u b where a.f=b.y and a.i<b.x",
+    "select a.i,b.x from t a cross join u b where a.i>b.x",
+    "select * from t join u using (s)",
+    "select s, i, w from t left join u using (s)",
+    "select s, i, w from t right join u using (s)",
+    "select * from u natural join t",
+    "select i from t where exists (select 1 from u where x=i)",
+    "select i from t where not exists (select 1 from u where x=i)",
+    "select i from t where not exists (select 1 from u where u.s=t.s)",
+    "select i from t where exists (select 1 from u where u.s=t.s and u.x<>t.i)",
+    ("select i from t where not exists (select 1 from u where u.s=t.s and u.x<>t.i)"),
+    ("select i from t where not exists (select 1 from u where u.s=t.s and u.y>t.f)"),
+    (
+        "select i from t where exists (select 1 from u where u.s=t.s and u.y>t.f "
+        "and u.x<t.i)"
+    ),
+    "select i from t where exists (select 1 from u where u.x<t.i)",
+    "select i from t where not exists (select 1 from u where u.x<t.i)",
+    "select i from t where exists (select 1 from u where x>100)",
+    "select i from t where i in (select x from u)",
+    "select i from t where i not in (select x from u)",
+    "select i from t where f not in (select y from u)",
+    "select i from t where f not in (select y from u where y is not null)",
+    "select i from t where f not in (select y from u where x>100)",
+    "select i from t where i in (select x from u where u.s=t.s)",
+    (
+        "select i, i in (select x from u), f in (select y from u), exists (select 1"
+        " from u where u.s=t.s), f not in (select y from u) from t"
+    ),
+    "select i from t where i=1 or exists (select 1 from u where u.s=t.s)",
+    "select i from t where i=1 or f in (select y from u)",
+    "select i from t where f > (select avg(y) from u)",
+    (
+        "select i, (select max(w) from u where u.x=t.i) m, (select count(*) from u "
+        "where u.x=t.i) c, (select sum(w)+count(*) from u where u.s=t.s) z from t"
+    ),
+    "select i from t where i < (select sum(w) from u where u.x=t.i)",
+    "select i from t where i < (select sum(w) from u where u.x<t.i)",
+    "select i, (select max(w) from u where u.x<t.i) from t",
+    "select (select w from u order by w desc limit 1) as m, i from t",
+    "select (select w from u where w>1000 limit 1) as m, i from t",
+    "select i from t where i = (select max(x) from u)",
+    "select distinct s from t order by s",
+    "select distinct s, f from t",
+    "select s from t union select s from u",
+    "select s from t intersect select s from u",
+    "select s from t except select s from u",
+    "select i, f from t except select x, y from u",
+    (
+        "with a as (select i, f from t where i>1), b(z) as (select max(i) from a) "
+        "select a.i, b.z from a, b where a.i<b.z"
+    ),
+    ("with a as (select i, s from t) select p.i, q.i from a p join a q on p.s=q.s"),
+    (
+        "select case when f>1.7 then 'hi' when f<0 then 'neg' end c, case s when "
+        "'b' then 1 else 0 end, case when i>2 then i end, case when i>2 then null "
+        "else s end, case when i>2 then f else i end from t"
+    ),
+    (
+        "select coalesce(f,i,0), coalesce(s,'none'), nullif(i,3), nullif(s,'b'), "
+        "greatest(i,f), least(i,k,2), ifnull(k,-1), if(i>2,'x','y') from t"
+    ),
+    (
+        "select upper(s), lower(s), length(s), substring(s,1,1), substr(s,2), "
+        "substring(s from 2 for 1), substr(s,-2), substr(s,0,2), left(s,1), "
+        "right(s,2), s||'x', concat(s,'x',i), replace(s,'b','zz'), strpos(s,'c'), "
+        "reverse(s), trim(' a '), trim(s) from t"
+    ),
+    (
+        "select s like 'a%', s like '_b_', s like '%c', s like '%b%c%', s ilike "
+        "'A%', s like 'a_c%d', s like 'b', starts_with(s,'a'), ends_with(s,'c'), "
+        "contains(s,'b'), regexp_matches(s,'^[ab]') from t"
+    ),
+    (
+        "select year(d), month(d), day(d), hour(d), minute(d), second(d), "
+        "quarter(d), dayofweek(d), isodow(d), dayofyear(d), extract(year from d), "
+        "date_part('month',d) from t"
+    ),
+    (
+        "select date_trunc('month',d), date_trunc('year',d), "
+        "date_trunc('quarter',d), date_trunc('week',d), date_trunc('day',d), "
+        "date_trunc('hour',d), d::date from t"
+    ),
+    (
+        "select d + interval 1 day, d - interval '2' hour, strftime(d,'%Y-%m'), "
+        "datediff('day', d, timestamp '2021-01-01'), datediff('month', timestamp "
+        "'2019-01-01', d), datediff('year', timestamp '2019-06-01', d) from t"
+    ),
+    (
+        "select i from t where d >= date '2020-02-01' and d < date '2020-02-01' + "
+        "interval '18' month"
+    ),
+    "select i from t where d >= '2020-02-01'",
+    (
+        "select date '2020-01-31' + interval 1 month, date '2020-03-01' - interval "
+        "'1' year"
+    ),
+    (
+        "select round(f,1), round(f), round(-2.5), round(2.345,2), floor(f), "
+        "ceil(f), abs(i), abs(f), sqrt(abs(i)), i^2, pow(f,2), sign(f) from t"
+    ),
+    (
+        "select cast(f as int), cast(i as varchar), cast(k as double), cast('12' as"
+        " int), cast(b as varchar), cast(b as int), cast(f as bigint), cast(n as "
+        "smallint), cast(i as decimal(10,2)) from t"
+    ),
+    "select i from t order by f desc nulls last, i",
+    "select i from t order by f nulls first, i",
+    "select i from t order by f desc nulls first, i desc",
+    "select i, s from t order by s, f, i limit 3 offset 2",
+    "select i as x from t order by x desc limit 2",
+    "select i from t order by -i",
+    "select s, count(*) from t group by all order by all",
+    "select b, s, sum(i) from t group by rollup(b, s)",
+    "select b, s, sum(i) from t group by cube(b, s) order by b, s, 3",
+    "select b, s, d, sum(i) from t group by grouping sets ((b,s),(d),())",
+    (
+        "select sum(i) filter (where f>1.7), count(*) filter (where s='b'), "
+        "count(f) filter (where b), sum(f) filter (where i>99), count_if(i>2) from "
+        "t"
+    ),
+    (
+        "select b, sum(i) filter (where f>1.7), count(*) filter (where s='b'), "
+        "sum(case when s='b' then 1 else 0 end) from t group by b"
+    ),
+    "select i % 2 as p, count(*) from t group by p",
+    "select i % 2 as p, count(*) from t group by 1 having count(*)>2",
+    "select i+1, (i+1)*2, count(*) from t group by i+1",
+    "select upper(s) q, count(*) from t group by upper(s)",
+    (
+        "select x.p, y.p from (select i p from t) x join (select i+1 p from t) y on"
+        " x.p=y.p"
+    ),
+    "select t.* exclude (d, ab), u.w from t join u on t.i=u.x",
+    "select * replace (i+1 as i) from t",
+    "select * from (values (1,'a'),(2,null)) v(p,q)",
+    "select t.i, t.i from t",
+    "select count(*), 5 from t group by 2",
+    "select i from t where ab",
+    "select i from t where not ab",
+    "select i from t where ab is null",
+    (
+        "select i, ab is true, ab is not true, ab is false, f is null, f is "
+        "distinct from 2, k is not distinct from a, i is null from t"
+    ),
+    "select i from t where b and i > 1",
+    "select i from t where s is not null and (f=1.5 or f=2) and i<4",
+    ("select bool_or(b), bool_and(b), bool_or(ab), any_value(s) is not null from t"),
+    "select corr(i,f) from t",
+    "select s, bool_or(b), min(b), max(ab) from t group by s",
+    "select x, (select count(*) from t where t.s = u.s and t.i > u.x) from u",
+    "select i from t where (i, f) in (select x, y from u)",
+    (
+        "select a.i, b.x, c.w from t a join u b on a.i=b.x left join u c on c.x=b.x"
+        " and c.w>10 where a.f>0"
+    ),
+    "select i from t semi join u on t.i=u.x",
+    "select i from t anti join u on t.i=u.x",
+    "select i from t limit 0",
+    "select sum(i) from t limit 0",
+    "select i from (select * from t order by i limit 3) z order by i desc",
+    ("select max(i) + min(i) * 2 as z, sum(i)/count(*) from t where s is not null"),
+    (
+        "select t.i from t where t.i > (select min(x) from u) and t.f < (select "
+        "max(y) from u) order by i"
+    ),
+    (
+        "select d.i from (select i, row_number() over (order by i) rn from t) d "
+        "where rn between 2 and 4"
+    ),
+    "select 'x' as l, i from t union all select s, x from u",
+    "select null as l, i from t union all select s, x from u",
+    "select sum(b::int) from t",
+    "select f from t group by f having f > 1",
+    "select s from t group by s having s is null",
+    "select s, (select max(w) from u where u.s=t.s) from t group by s",
+    "select i from t where i = any(select x from u)",
+    "select interval '1' day + d from t",
+    "select d - d from t",
+    "select count(distinct s), count(distinct k), count(distinct d) from t",
+    "select k+1, k*2, k/2, k//2, a+1, a/2, a//2, a%2, k%2 from t",
+    "select dayofweek(d) from t",
+    (
+        "select s like 'a!_c!%d' escape '!', s not like '%!%%' escape '!', s ilike "
+        "'A#_C%' escape '#', s like 'a_c%' escape '', 'a%b' like 'a!%b' escape '!', "
+        "'axb' like 'a!%b' escape '!' from t"
+    ),
+    "select i from t where s like '%b%d'",
+    "select x from u full join t on u.x = t.i where t.i is not null",
+    (
+        "select t.i, a.x from t left join u a on t.i = a.x right join u b on t.i = "
+        "b.x where t.f is not null"
+    ),
+    "select u.x from u full join t on u.x = t.i and u.y > t.f",
+    "select b, count(*) from t where s = 'b' group by b having count(*) > 0",
+    "select coalesce(i, 0) c, count(*) from t group by 1",
+]
+
+
+# --------------------------------------------------------------------------
+# random queries
+# --------------------------------------------------------------------------
+
+
+def random_table(r, share_missing):
+    """A small table with few values, so that rows match, tie and repeat."""
+    n = r.choice([0, 5, 12, 20, 20])
+    times = ["2020-01-31", "2020-02-01 10:30:00", "2021-12-31 23:59:59", "2019-03-04"]
+
+    def column(options, missing=True):
+        return [
+            None if missing and r.random() < share_missing else r.choice(options)
+            for _ in range(n)
+        ]
+
+    return {
+        "i": column(range(-3, 7)),
+        "j": column(range(5), missing=False),
+        "f": column([-1.5, 0.0, 0.5, 1.0, 2.0, 3.25]),
+        "g": column([1.0, 2.0, 2.5], missing=False),
+        "s": column(["a", "b", "ab", "", "B c"]),
+        "u": column(["a", "b", "x"], missing=False),
+        "d": column([pd.Timestamp(time) for time in times]),
+        "b": column([True, False]),
+    }
+
+
+def stored(data, storage, path):
+    """The table for DuckDB, and as ``storage`` for the lazy engine."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from pandas.lazy import scan
+
+    types = {
+        "i": pa.int64(),
+        "j": pa.int64(),
+        "f": pa.float64(),
+        "g": pa.float64(),
+        "s": pa.string(),
+        "u": pa.string(),
+        "d": pa.timestamp("us"),
+        "b": pa.bool_(),
+    }
+    table = pa.table({k: pa.array(v, types[k]) for k, v in data.items()})
+    if storage == "arrow":
+        return table, table.to_pandas(types_mapper=pd.ArrowDtype)
+    if storage == "masked":
+        columns = {k: pd.array(v, dtype=MASKED[k]) for k, v in data.items()}
+        return table, pd.DataFrame(columns)
+    if storage == "parquet":
+        pq.write_table(table, path, row_group_size=7)
+        return table, scan(str(path))
+    return table, table.to_pandas()
+
+
+class Expressions:
+    """Random expressions over the tables ``names`` (and ``around``, those of the
+    query around a subquery). ``depth`` limits how far they nest."""
+
+    def __init__(self, r, names, around=()):
+        self.r = r
+        self.names = names
+        self.around = around
+
+    def column(self, kind):
+        inside = not self.around or self.r.random() < 0.7
+        table = self.r.choice(self.names if inside else self.around)
+        return f"{table}.{self.r.choice(KINDS[kind])}"
+
+    def number(self, depth=2):
+        return self.r.choice([self.int, self.float])(depth)
+
+    def int(self, depth=2):
+        r, d = self.r, depth - 1
+        if depth <= 0 or r.random() < 0.45:
+            return self.column("int") if r.random() < 0.6 else str(r.randint(0, 5))
+        otherwise = f"else {self.int(d)}" if r.random() < 0.6 else ""
+        divisor = r.choice(["2", "3", "(-2)", self.column("int")])
+        return r.choice(
+            [
+                f"({self.int(d)} {r.choice('+-*')} {self.int(d)})",
+                f"({self.int(d)} {r.choice('+-*')} {self.int(d)})",
+                f"({self.int(d)} {r.choice(['//', '%'])} {divisor})",
+                f"case when {self.condition(d)} then {self.int(d)} {otherwise} end",
+                f"coalesce({self.int(d)}, {self.int(d)})",
+                f"nullif({self.int(d)}, {self.int(0)})",
+                f"length({self.text(d)})",
+                f"{r.choice(['year', 'month'])}({self.column('time')})",
+                f"abs({self.int(d)})",
+                f"{r.choice(['greatest', 'least'])}({self.int(d)}, {self.int(d)})",
+                f"cast({self.column('bool')} as int)",
+            ]
+        )
+
+    def float(self, depth=2):
+        r, d = self.r, depth - 1
+        if depth <= 0 or r.random() < 0.45:
+            constant = r.choice(["0.5", "1.0", "2.25"])
+            return self.column("float") if r.random() < 0.75 else constant
+        case = f"case when {self.condition(d)} then {self.float(d)}"
+        return r.choice(
+            [
+                f"({self.number(d)} {r.choice('+-*')} {self.float(d)})",
+                f"({self.number(d)} / 4)",
+                f"{case} else {self.number(d)} end",
+                f"coalesce({self.float(d)}, {self.float(d)})",
+                f"floor({self.float(d)})",
+            ]
+        )
+
+    def text(self, depth=2):
+        r, d = self.r, depth - 1
+        if depth <= 0 or r.random() < 0.5:
+            constant = r.choice(["'a'", "'b'", "''"])
+            return self.column("text") if r.random() < 0.8 else constant
+        case = f"case when {self.condition(d)} then {self.text(d)}"
+        return r.choice(
+            [
+                f"upper({self.text(d)})",
+                f"({self.text(d)} || {self.text(d)})",
+                f"substring({self.text(d)}, 1, 1)",
+                f"coalesce({self.text(d)}, 'zz')",
+                f"{case} else {self.text(d)} end",
+            ]
+        )
+
+    def any(self, depth=2):
+        if self.r.random() < 0.8:
+            return self.r.choice([self.int, self.float, self.text])(depth)
+        return self.r.choice(
+            [self.column("time"), self.column("bool"), f"({self.condition(depth - 1)})"]
+        )
+
+    def condition(self, depth=2):
+        r, d = self.r, depth - 1
+        op = r.choice(["=", "<>", "<", "<=", ">", ">="])
+        no = r.choice(["", "not "])
+        if depth > 0 and r.random() < 0.3:
+            if r.random() < 0.25:
+                return f"not ({self.condition(d)})"
+            both = r.choice(["and", "or"])
+            return f"({self.condition(d)} {both} {self.condition(d)})"
+        options = ", ".join(r.sample(["1", "2", "3", "0", "null"], r.randint(1, 3)))
+        pattern = r.choice(["%a%", "a%", "%b", "_", "a_"])
+        time = r.choice([self.column("time"), "'2020-02-01'", "date '2020-01-31'"])
+        something = r.choice([self.int, self.float, self.text])(d)
+        return r.choice(
+            [
+                f"{self.int(d)} {op} {self.number(d)}",
+                f"{self.float(d)} {op} {self.number(d)}",
+                f"{self.text(d)} {op} {self.text(d)}",
+                f"{something} is {no}null",
+                f"{self.int(d)} {no}in ({options})",
+                f"{self.text(d)} {no}like '{pattern}'",
+                f"{self.number(d)} {no}between {self.number(0)} and {self.number(0)}",
+                self.column("bool"),
+                f"{self.column('time')} {op} {time}",
+            ]
+        )
+
+    def with_subquery(self):
+        """A condition with a subquery, most of which read this query."""
+        r = self.r
+        name, table = f"q{r.randint(100, 999)}", r.choice("tuv")
+        here = Expressions(r, [name])
+        both = Expressions(r, [name], self.names).condition(1)
+        plain = f"where {here.condition(1)}" if r.random() < 0.5 else ""
+        more = f"and {here.condition(1)}" if r.random() < 0.5 else ""
+        no, op = r.choice(["", "not "]), r.choice(["<", ">", "=", "<>"])
+        key = r.choice(["i", "j", "s", "f"])
+        same = f"{name}.{key if key == 's' else r.choice('ijf')} = ?.{key}"
+        x = r.choice(self.names)
+        same = same.replace("?", x)
+        column = f"{name}.{r.choice('ijf')}"
+        total = f"{r.choice(['max', 'min', 'sum', 'avg', 'count'])}({column})"
+        found = "s" if key == "s" else r.choice("ijf")
+        rows = f"from {table} {name}"
+        other = f"{name}.i {r.choice(['<>', '<', '>', '<=', '>='])} {x}.j"
+        return r.choice(
+            [
+                f"{x}.{key} {no}in (select {name}.{found} {rows} {plain})",
+                f"{no}exists (select 1 {rows} where {same} {more})",
+                f"{no}exists (select 1 {rows} where {same} and {other} {more})",
+                f"{no}exists (select 1 {rows} where {both} {more})",
+                f"{x}.i {op} (select {total} {rows} {plain})",
+                f"{x}.i {op} (select {total} {rows} where {same} {more})",
+                f"{x}.f + 1 > (select 0.5 * {total} {rows} where {both})",
+            ]
+        )
+
+    def aggregate(self):
+        r = self.r
+        rows = f" filter (where {self.condition(1)})" if r.random() < 0.2 else ""
+        return r.choice(
+            [
+                f"count(*){rows}",
+                f"count({self.any(1)}){rows}",
+                f"sum({self.number(1)}){rows}",
+                f"avg({self.number(1)}){rows}",
+                f"min({self.any(1)}){rows}",
+                f"max({self.any(1)}){rows}",
+                f"count(distinct {self.any(1)}){rows}",
+                f"sum(case when {self.condition(1)} then 1 else 0 end)",
+                f"sum({self.int(1)}) + count(*)",
+            ]
+        )
+
+    def window(self):
+        r = self.r
+        by = f"partition by {self.any(0)} " if r.random() < 0.6 else ""
+        order = f"order by {r.choice(self.names)}.{r.choice('ijfsd')}"
+        order += r.choice(["", " desc"]) + r.choice(["", " nulls first"])
+        extreme = r.choice(["min", "max"])
+        return r.choice(
+            [
+                f"{r.choice(['rank', 'dense_rank'])}() over ({by}{order})",
+                f"count({self.any(1)}) over ({by})",
+                f"sum({self.number(1)}) over ({by})",
+                f"sum({self.number(1)}) over ({by}{order})",
+                f"count(*) over ({by}{order})",
+                f"{extreme}({self.number(1)}) over ({by}{order})",
+            ]
+        )
+
+
+def _joined(r, names):
+    """FROM with a join for each name after the first."""
+    text = f"{r.choice('tuv')} a"
+    pairs = [
+        *(("i", "i"), ("j", "i"), ("s", "s"), ("f", "i"), ("i", "f")),
+        *(("u", "s"), ("d", "d"), ("b", "b")),
+    ]
+    for at, name in enumerate(names[1:], 1):
+        how = r.choice(["", "", "left ", "left ", "right ", "full "])
+        on = [
+            f"{r.choice(names[:at])}.{x} = {name}.{y}"
+            for x, y in r.sample(pairs, r.choice([1, 1, 2]))
+        ]
+        if r.random() < 0.3:
+            on.append(Expressions(r, names[: at + 1]).condition(1))
+        text += f" {how}join {r.choice('tuv')} {name} on {' and '.join(on)}"
+    return text
+
+
+def random_query(r):
+    names = ["a", "b", "c"][: r.choice([1, 1, 2, 2, 3])]
+    some = Expressions(r, names)
+    conditions = [some.condition() for _ in range(r.choice([0, 1, 1, 2]))]
+    if r.random() < 0.35:
+        nested = some.with_subquery()
+        if r.random() < 0.25:
+            nested = f"({nested} or {some.condition(0)})"
+        conditions.append(nested)
+    rows = f"from {_joined(r, names)}"
+    if conditions:
+        rows += f" where {' and '.join(conditions)}"
+    if r.random() < 0.4:
+        # (a number would be the position of a column)
+        keys = [some.any(1) for _ in range(r.choice([0, 1, 1, 2]))]
+        keys = [key for key in keys if not key.replace(".", "").isdigit()]
+        items = [*keys, *(some.aggregate() for _ in range(r.randint(1, 3)))]
+        if keys:
+            rows += f" group by {', '.join(str(n + 1) for n in range(len(keys)))}"
+        if r.random() < 0.25:
+            rows += f" having {some.aggregate()} is not null"
+        distinct = ""
+    else:
+        items = [some.any() for _ in range(r.randint(1, 3))]
+        if r.random() < 0.25:
+            items.append(some.window())
+        if r.random() < 0.1:
+            items.append(f"({some.with_subquery()})")
+        distinct = "distinct " if r.random() < 0.15 else ""
+    selected = ", ".join(f"{item} as c{n}" for n, item in enumerate(items))
+    query = f"select {distinct}{selected} {rows}"
+    if r.random() < 0.1:
+        query = f"select c0, count(*) as n from ({query}) z group by c0"
+    return query

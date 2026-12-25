@@ -22,6 +22,11 @@ Entry Points
     >>> ldf = scan("data/*.parquet")  # Glob patterns
     >>> ldf = scan("s3://bucket/data.parquet")  # URLs
 
+**From SQL**: Use sql() to query frames and files (needs ``sqlglot``):
+
+    >>> from pandas.lazy import sql
+    >>> ldf = sql("SELECT a, sum(b) AS b FROM t GROUP BY a", t=df)
+
 Expression Building
 -------------------
 col(name)
@@ -68,13 +73,21 @@ from pandas.lazy.frame import (
     concat,
 )
 from pandas.lazy.scan import scan
+from pandas.lazy.sql_frontend.api import sql
+from pandas.lazy.sql_frontend.errors import (
+    SQLError,
+    UnsupportedSQLError,
+)
 
 __all__ = [
     "LazyDataFrame",
+    "SQLError",
+    "UnsupportedSQLError",
     "coalesce",
     "col",
     "concat",
     "lit",
     "scan",
+    "sql",
     "when",
 ]

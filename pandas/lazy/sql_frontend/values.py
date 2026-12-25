@@ -1,0 +1,992 @@
+"""SQL expressions as lazy expressions, with SQL's treatment of NULL.
+
+A pandas column has one of three ways to hold a missing value (see
+``LazyDtype.na_semantics``), and a comparison with one gives False (``!=``: True)
+in a NumPy or ``str`` column but NA in a masked or Arrow one. SQL has a third
+truth value, "unknown", which ``NOT`` leaves unknown. So a condition is
+translated for the answer that is wanted (``Values.holds``): the rows where it
+is true, or the rows where it is false, and an unknown one is in neither.
+"""
+
+from __future__ import annotations
+
+import datetime
+import math
+import operator
+import re
+from dataclasses import dataclass
+from decimal import (
+    Decimal,
+    InvalidOperation,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    TypeAlias,
+)
+
+import numpy as np
+import pyarrow as pa
+from sqlglot import exp
+
+from pandas import (
+    DateOffset,
+    Timedelta,
+    Timestamp,
+)
+from pandas.lazy.expr import (
+    Expr,
+    coalesce,
+    col,
+    lit,
+    when,
+)
+from pandas.lazy.ir import Literal
+from pandas.lazy.sql_frontend.errors import (
+    SQLError,
+    only,
+    text_of,
+    unsupported,
+)
+from pandas.lazy.type_inference import infer_expr_dtype
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Sequence,
+    )
+
+    from pandas.lazy.sql_frontend.names import (
+        Names,
+        Relation,
+    )
+    from pandas.lazy.sql_frontend.subqueries import Subquery
+    from pandas.lazy.types import LazyDtype
+
+
+@dataclass(frozen=True)
+class Interval:
+    """An INTERVAL constant."""
+
+    months: int
+    rest: Timedelta
+
+
+@dataclass(frozen=True)
+class Const:
+    """A value known when the query is read. None is NULL."""
+
+    value: Any
+
+
+@dataclass(frozen=True)
+class Val:
+    """A value for each row, and whether it may be missing."""
+
+    expr: Expr
+    missing: bool
+
+
+Value: TypeAlias = Const | Val
+
+
+@dataclass(frozen=True)
+class Truth:
+    """The rows where a condition holds.
+
+    ``exact``: an unknown row is NA, not False, so that this is the condition's
+    value and not only the rows where it is true.
+    """
+
+    expr: Expr | bool
+    exact: bool = True
+
+    def as_expr(self) -> Expr:
+        return lit(self.expr) if isinstance(self.expr, bool) else self.expr
+
+
+NULL = Const(None)
+
+_COMPARE: dict[type[exp.Expr], str] = {
+    exp.EQ: "eq",
+    exp.NEQ: "ne",
+    exp.LT: "lt",
+    exp.LTE: "le",
+    exp.GT: "gt",
+    exp.GTE: "ge",
+}
+_INVERSE = {"eq": "ne", "ne": "eq", "lt": "ge", "ge": "lt", "gt": "le", "le": "gt"}
+_SWAPPED = {"eq": "eq", "ne": "ne", "lt": "gt", "gt": "lt", "le": "ge", "ge": "le"}
+
+# Nodes that are conditions: their value is a truth value
+CONDITIONS = (
+    *_COMPARE,
+    exp.And,
+    exp.Or,
+    exp.Not,
+    exp.Is,
+    exp.In,
+    exp.Between,
+    exp.Like,
+    exp.ILike,
+    exp.Escape,
+    exp.RegexpLike,
+    exp.NullSafeEQ,
+    exp.NullSafeNEQ,
+    exp.StartsWith,
+    exp.EndsWith,
+    exp.Contains,
+    exp.Boolean,
+    exp.Exists,
+)
+
+
+def kind_of(dtype: LazyDtype) -> str:
+    """What SQL sees in a column: text, int, float, bool, time, date, duration
+    or other."""
+    arrow = dtype.arrow_type
+    if arrow is not None:
+        if pa.types.is_dictionary(arrow):
+            return "text" if dtype.is_string() else "other"
+        if pa.types.is_date(arrow):
+            return "date"
+        if pa.types.is_duration(arrow):
+            return "duration"
+        if pa.types.is_decimal(arrow):
+            return "float"
+    if dtype.is_string():
+        return "text"
+    if dtype.is_datetime():
+        return "time"
+    if dtype.is_boolean():
+        return "bool"
+    kind = np.dtype(dtype.numpy_dtype).kind if dtype.numpy_dtype is not None else "O"
+    if dtype.pandas_dtype is not None:
+        return "other"
+    # (an object column: dates as files and pandas hold them, or text)
+    return {"i": "int", "u": "int", "f": "float", "m": "duration", "M": "time"}.get(
+        kind, "object"
+    )
+
+
+def masked_name(plain: np.dtype) -> str:
+    """The masked type of a NumPy type of whole numbers or booleans."""
+    if plain.kind == "b":
+        return "boolean"
+    return plain.name.replace("int", "Int").replace("uI", "UI")
+
+
+def stored_as(like: LazyDtype, numpy: str, masked: str, arrow: str) -> str:
+    """The name of a type in the storage of a column of type ``like``."""
+    if like.na_semantics == "arrow":
+        return arrow
+    return masked if like.na_semantics == "na" else numpy
+
+
+def null_like(dtype: LazyDtype | None) -> Expr:
+    """NULL as a column that can stand beside one of type ``dtype``."""
+    if dtype is None:
+        return lit(None)
+    kind = kind_of(dtype)
+    if dtype.na_semantics == "nan" and kind in ("int", "float"):
+        return lit(float("nan"))
+    if dtype.na_semantics == "nan" and kind in ("time", "duration"):
+        never = lit(Timestamp(0) if kind == "time" else Timedelta(0))
+        return when(lit(False)).then(never).otherwise(None)
+    return lit(None, dtype=dtype.after_introducing_nulls())
+
+
+class Values:
+    """Translates expressions over the rows of ``relation``.
+
+    ``known`` maps expressions that are columns already (group keys, aggregates,
+    window functions) to them.
+    """
+
+    def __init__(
+        self,
+        relation: Relation,
+        names: Names,
+        subqueries: dict[str, Subquery],
+        known: dict[exp.Expr, Value] | None = None,
+    ) -> None:
+        self.relation = relation
+        self.names = names
+        self.subqueries = subqueries
+        self.known = known if known is not None else {}
+
+    # ----------------------------------------------------------------------
+    # values
+    # ----------------------------------------------------------------------
+
+    def value(self, node: exp.Expr) -> Value:
+        """``node`` for each row."""
+        from pandas.lazy.sql_frontend.functions import FUNCTIONS
+
+        if self.known and node in self.known:
+            return self.known[node]
+        if isinstance(node, exp.Placeholder):
+            return self.subqueries[node.name].value(self)
+        if isinstance(node, CONDITIONS):
+            return self._truth_value(node)
+        method = _VALUES.get(type(node))
+        if method is not None:
+            return method(self, node)
+        function = FUNCTIONS.get(type(node))
+        if function is not None:
+            return function(self, node)
+        if isinstance(node, exp.AggFunc):
+            raise SQLError(f"an aggregate is not allowed here: {text_of(node)}")
+        raise unsupported(node)
+
+    def dtype(self, expr: Expr) -> LazyDtype:
+        return infer_expr_dtype(expr._ir, self.relation.frame.schema)
+
+    def kind(self, value: Value) -> str:
+        if isinstance(value, Val):
+            return kind_of(self.dtype(value.expr))
+        constant = value.value
+        for types, kind in _CONSTANT_KINDS:
+            if isinstance(constant, types):
+                return kind
+        return "null"
+
+    def expr(self, value: Value, like: LazyDtype | None = None) -> Expr:
+        """``value`` as an expression, to stand beside a column of type ``like``."""
+        if isinstance(value, Val):
+            return value.expr
+        constant = value.value
+        if constant is None:
+            return null_like(like)
+        if like is not None:
+            constant = _constant_for(constant, kind_of(like))
+        if isinstance(constant, Decimal):
+            constant = float(constant)
+        if isinstance(constant, Interval):
+            if constant.months:
+                raise SQLError("an interval of months can only be added to a constant")
+            constant = constant.rest
+        return lit(constant)
+
+    def column(self, node: exp.Expr) -> Val:
+        """``node`` as a column, also when it is constant."""
+        value = self.value(node)
+        if isinstance(value, Const):
+            return Val(self.expr(value), value.value is None)
+        return value
+
+    def constant(self, node: exp.Expr | None, what: str, types: Any) -> Any:
+        """The value of an argument that must be known."""
+        value = self.value(node) if node is not None else None
+        if not isinstance(value, Const) or not isinstance(value.value, types):
+            shown = text_of(node) if node is not None else "nothing"
+            raise SQLError(f"{what} must be a constant, got {shown}")
+        return value.value
+
+    def _column_value(self, node: exp.Column) -> Value:
+        name = node.name
+        if name not in self.relation.names:
+            raise SQLError(
+                f"column {name!r} must appear in GROUP BY or be used in an aggregate"
+            )
+        return Val(col(name), self.names.may_miss(name))
+
+    def _literal(self, node: exp.Literal) -> Value:
+        if node.is_string:
+            return Const(node.this)
+        try:
+            return Const(int(node.this))
+        except ValueError:
+            pass
+        try:
+            return Const(Decimal(node.this))
+        except InvalidOperation:
+            raise unsupported(node) from None
+
+    def _interval(self, node: exp.Interval) -> Value:
+        only(node, "this", "unit")
+        amount = node.this
+        text = amount.name if isinstance(amount, exp.Literal) else None
+        if text is None and amount is not None:
+            text = str(self.constant(amount, "the length of an interval", (int, str)))
+        unit = node.args.get("unit")
+        if text is None:
+            raise unsupported(node)
+        if unit is None:
+            # INTERVAL '3 months'
+            number, _, unit_name = text.partition(" ")
+        else:
+            number, unit_name = text, unit.name
+        return Const(make_interval(number, unit_name, node))
+
+    def _negative(self, node: exp.Neg) -> Value:
+        value = self.value(node.this)
+        if isinstance(value, Const):
+            if value.value is None:
+                return value
+            if isinstance(value.value, Interval):
+                return Const(Interval(-value.value.months, -value.value.rest))
+            self._number(value, node)
+            return Const(-value.value)
+        return Val(-self._wide(value, node), value.missing)
+
+    def _number(self, value: Value, node: exp.Expr) -> Value:
+        """``value``, which must be a number."""
+        kind = self.kind(value)
+        if kind not in ("int", "float", "null", "object", "bool"):
+            raise SQLError(f"{text_of(node)} needs a number, not {kind}")
+        return value
+
+    def _wide(self, value: Value, node: exp.Expr) -> Expr:
+        """A number to compute with. Integers are 64 bits wide: a NumPy int16
+        column would wrap around in the sums SQL gives the right answer for."""
+        self._number(value, node)
+        if isinstance(value, Const):
+            return self.expr(value)
+        dtype = self.dtype(value.expr)
+        narrow = dtype.numpy_dtype is not None and (
+            np.dtype(dtype.numpy_dtype).kind in "biu"
+            and np.dtype(dtype.numpy_dtype).itemsize < 8
+        )
+        if not narrow or dtype.category == "object":
+            return value.expr
+        # (a part of a missing time is a NaN among NumPy integers)
+        plain = "Int64" if value.missing else "int64"
+        return value.expr.cast(stored_as(dtype, plain, "Int64", "int64[pyarrow]"))
+
+    def as_float(self, value: Val) -> Val:
+        dtype = self.dtype(value.expr)
+        if self.kind(value) == "float":
+            return value
+        target = stored_as(dtype, "float64", "Float64", "double[pyarrow]")
+        return Val(value.expr.cast(target), value.missing)
+
+    def _arithmetic(self, node: exp.Binary) -> Value:
+        only(node, "this", "expression", "typed", "safe")
+        left, right = self.value(node.this), self.value(node.expression)
+        kinds = self.kind(left), self.kind(right)
+        if isinstance(node, (exp.Add, exp.Sub)) and (
+            {"time", "date", "duration"} & set(kinds)
+        ):
+            return self._time_arithmetic(node, left, right)
+        op = _ARITHMETIC[type(node)]
+        if NULL in (left, right):
+            return NULL
+        if isinstance(left, Const) and isinstance(right, Const):
+            self._number(left, node)
+            self._number(right, node)
+            return Const(op(left.value, right.value))
+        missing = any(isinstance(v, Val) and v.missing for v in (left, right))
+        return Val(op(self._wide(left, node), self._wide(right, node)), missing)
+
+    def _divide(self, node: exp.Div | exp.IntDiv | exp.Mod) -> Value:
+        """``/``, and the quotient and remainder of integers, which in SQL go
+        towards zero (Python's go down). A quotient of integers by zero is NULL."""
+        only(node, "this", "expression", "typed", "safe")
+        left, right = self.value(node.this), self.value(node.expression)
+        if NULL in (left, right):
+            return NULL
+        kinds = {self.kind(left), self.kind(right)}
+        whole = isinstance(node, (exp.IntDiv, exp.Mod)) or (
+            # in some dialects 7 / 2 is 3
+            bool(node.args.get("typed")) and kinds == {"int"}
+        )
+        if isinstance(left, Const) and isinstance(right, Const):
+            self._number(left, node)
+            self._number(right, node)
+            if not right.value:
+                if not whole and left.value:
+                    return Const(math.copysign(math.inf, left.value))
+                return NULL
+            if not whole:
+                return Const(Decimal(left.value) / Decimal(right.value))
+            quotient = int(Decimal(left.value) / Decimal(right.value))
+            if isinstance(node, exp.Mod):
+                return Const(left.value - quotient * right.value)
+            return Const(quotient)
+        a, b = self._wide(left, node), self._wide(right, node)
+        if not whole:
+            # (0 / 0 is NaN, which is a missing value in pandas)
+            missing = not (isinstance(right, Const) and right.value) or (
+                isinstance(left, Val) and left.missing
+            )
+            return Val(a / b, missing)
+        missing = any(isinstance(v, Val) and v.missing for v in (left, right))
+        if isinstance(right, Const):
+            if not right.value:
+                return NULL
+            size: Expr = lit(
+                abs(right.value) if kinds == {"int"} else float(abs(right.value))
+            )
+        else:
+            missing = True
+            size = abs(self.only_where(b != 0, b))
+        if isinstance(node, exp.Mod):
+            rest = abs(a) % size
+            if len({self.dtype(expr).na_semantics for expr in (a, size)}) > 1:
+                # (a masked column and an Arrow column have no ``%`` together)
+                rest = abs(a) - abs(a) // size * size
+            if isinstance(left, Const):
+                return Val(-rest if left.value < 0 else rest, missing)
+            return Val(when(a < 0).then(-rest).otherwise(rest), missing)
+        quotient_ = abs(a) // size
+        if isinstance(left, Const):
+            negative = (b >= 0) if left.value < 0 else (b < 0)
+        elif isinstance(right, Const):
+            negative = (a >= 0) if right.value < 0 else (a < 0)
+        else:
+            negative = (a < 0) != (b < 0)
+        return Val(when(negative).then(-quotient_).otherwise(quotient_), missing)
+
+    def _time_arithmetic(
+        self, node: exp.Add | exp.Sub, left: Value, right: Value
+    ) -> Value:
+        if NULL in (left, right):
+            return NULL
+        sign = 1 if isinstance(node, exp.Add) else -1
+        if self.kind(left) == "duration" and self.kind(right) in ("time", "date"):
+            if sign < 0:
+                raise SQLError(
+                    f"cannot subtract a time from a duration: {text_of(node)}"
+                )
+            left, right = right, left
+        if isinstance(right, Const) and isinstance(right.value, Interval):
+            return self.shifted(left, right.value, sign, node)
+        if self.kind(left) == "text" or self.kind(right) == "text":
+            other = "time"
+            left, right = (
+                Const(_constant_for(v.value, other)) if isinstance(v, Const) else v
+                for v in (left, right)
+            )
+        if isinstance(left, Const) and isinstance(right, Const):
+            if sign > 0:
+                raise unsupported(node)
+            return Const(Interval(0, left.value - right.value))
+        a, b = self.moment(left), self.moment(right)
+        missing = any(isinstance(v, Val) and v.missing for v in (left, right))
+        if self.kind(right) == "int" or self.kind(left) == "int":
+            if self.kind(left) == "int":
+                raise unsupported(node)
+            days = b * Timedelta(days=1)
+            return Val(a + days if sign > 0 else a - days, missing)
+        return Val(a + b if sign > 0 else a - b, missing)
+
+    def shifted(self, value: Value, by: Interval, sign: int, node: exp.Expr) -> Value:
+        """A time plus or minus an interval."""
+        if isinstance(value, Const):
+            start = value.value
+            if isinstance(start, Interval):
+                return Const(
+                    Interval(
+                        start.months + sign * by.months, start.rest + sign * by.rest
+                    )
+                )
+            start = _constant_for(start, "time")
+            return Const(start + DateOffset(months=sign * by.months) + sign * by.rest)
+        if by.months:
+            raise unsupported(node, "adding months to a column")
+        moved = self.moment(value)
+        return Val(moved + by.rest if sign > 0 else moved - by.rest, value.missing)
+
+    def end_of_text(self, expr: Expr) -> str:
+        """The end of a text in a regular expression: Arrow's own columns go to
+        RE2, the others follow Python's ``re``."""
+        return r"\z" if self.dtype(expr).na_semantics == "arrow" else r"\Z"
+
+    def moment(self, value: Value) -> Expr:
+        """A time that arithmetic works on: dates kept as objects are timestamps
+        at midnight."""
+        if isinstance(value, Val) and self.kind(value) in ("date", "object"):
+            return value.expr.dt.floor("D")
+        return self.expr(value)
+
+    def _concat(self, node: exp.DPipe) -> Value:
+        left, right = self.text(node.this), self.text(node.expression)
+        if NULL in (left, right):
+            return NULL
+        if isinstance(left, Const) and isinstance(right, Const):
+            return Const(left.value + right.value)
+        missing = any(isinstance(v, Val) and v.missing for v in (left, right))
+        return Val(self.expr(left) + self.expr(right), missing)
+
+    def text(self, node: exp.Expr) -> Value:
+        """``node`` as text."""
+        from pandas.lazy.sql_frontend.functions import as_text
+
+        return as_text(self, self.value(node))
+
+    def _case(self, node: exp.Case) -> Value:
+        only(node, "this", "ifs", "default")
+        cases = []
+        for branch in node.args["ifs"]:
+            condition = branch.this
+            if node.this is not None:
+                condition = exp.EQ(this=node.this, expression=condition)
+            cases.append((condition, branch.args["true"]))
+        return self.choose(cases, node.args.get("default"))
+
+    def _if(self, node: exp.If) -> Value:
+        only(node, "this", "true", "false")
+        return self.choose([(node.this, node.args["true"])], node.args.get("false"))
+
+    def choose(
+        self,
+        cases: list[tuple[exp.Expr, exp.Expr]],
+        default: exp.Expr | None,
+    ) -> Value:
+        taken = [(self.definite(c), self.value(v)) for c, v in cases]
+        otherwise = self.value(default) if default is not None else NULL
+        return self.pick(taken, otherwise)
+
+    def pick(self, cases: list[tuple[Expr, Value]], otherwise: Value) -> Value:
+        """The value of the first condition that holds."""
+        possible: list[tuple[Expr, Value]] = []
+        for condition, value in cases:
+            node = condition._ir
+            if isinstance(node, Literal):
+                if not node.value:
+                    continue
+                otherwise = value
+                break
+            possible.append((condition, value))
+        cases = possible
+        if not cases:
+            return otherwise
+        values = [value for _, value in cases] + [otherwise]
+        if all(value == NULL for value in values):
+            return NULL
+        like = self.common_dtype(values)
+        exprs = [self._in_storage_of(like, self.expr(value, like)) for value in values]
+        if NULL in values:
+            exprs = [self.with_room(expr) for expr in exprs]
+        built: Any = None
+        for (condition, _), expr in zip(cases, exprs[:-1], strict=True):
+            built = (when if built is None else built.when)(condition).then(expr)
+        result = built.otherwise(None if otherwise == NULL else exprs[-1])
+        missing = any(v == NULL or (isinstance(v, Val) and v.missing) for v in values)
+        return Val(result, missing)
+
+    def _in_storage_of(self, like: LazyDtype, expr: Expr) -> Expr:
+        """Whole numbers that stand beside fractions in another storage, as
+        fractions: a masked column does not go into a NumPy one."""
+        dtype = self.dtype(expr)
+        if (
+            isinstance(expr._ir, Literal)
+            or dtype.na_semantics == like.na_semantics
+            or (kind_of(dtype), kind_of(like)) != ("int", "float")
+            or (like.arrow_type is not None and pa.types.is_decimal(like.arrow_type))
+        ):
+            return expr
+        return expr.cast(stored_as(like, "float64", "Float64", "double[pyarrow]"))
+
+    def with_room(self, expr: Expr) -> Expr:
+        """``expr`` in a type that can hold a missing value: a NumPy column of whole
+        numbers or of booleans becomes a masked one."""
+        dtype = self.dtype(expr)
+        if dtype.na_semantics != "nan" or dtype.numpy_dtype is None:
+            return expr
+        plain = np.dtype(dtype.numpy_dtype)
+        if plain.kind in "iub":
+            return expr.cast(masked_name(plain))
+        return expr
+
+    def only_where(self, condition: Expr, expr: Expr) -> Expr:
+        """``expr`` where ``condition`` is true, else missing."""
+        return when(condition).then(self.with_room(expr)).otherwise(None)
+
+    def common_dtype(self, values: Sequence[Value]) -> LazyDtype:
+        """The type of the first column among ``values``, else of a constant; they
+        must be of one kind."""
+        columns: list[Value] = [v for v in values if isinstance(v, Val)]
+        given = columns or [v for v in values if v != NULL]
+        kinds = {self.kind(v) for v in values if v != NULL}
+        for one_kind in _ALIKE:
+            if kinds <= one_kind:
+                break
+        else:
+            if len(kinds) > 1:
+                raise SQLError(f"values of different types: {', '.join(sorted(kinds))}")
+        best = next(
+            (v for v in given if self.kind(v) == "float"),
+            next((v for v in given if self.kind(v) != "text"), given[0]),
+        )
+        return self.dtype(self.expr(best))
+
+    # ----------------------------------------------------------------------
+    # conditions
+    # ----------------------------------------------------------------------
+
+    def _truth_value(self, node: exp.Expr) -> Value:
+        true = self.holds(node)
+        if true.exact:
+            if isinstance(true.expr, bool):
+                return Const(true.expr)
+            return Val(true.expr, self.dtype(true.expr).nullable)
+        false = self.holds(node, want=False)
+        if true.expr is False and false.expr is False:
+            return NULL
+        return Val(
+            when(self._never_na(true))
+            .then(True)
+            .when(self._never_na(false))
+            .then(False)
+            .otherwise(None),
+            True,
+        )
+
+    def definite(self, node: exp.Expr, want: bool = True) -> Expr:
+        """The rows where ``node`` holds, False (never NA) for the others."""
+        return self._never_na(self.holds(node, want))
+
+    def _never_na(self, truth: Truth) -> Expr:
+        expr = truth.as_expr()
+        if not isinstance(truth.expr, bool) and self.dtype(expr).nullable:
+            return expr.fill_null(False)
+        return expr
+
+    def holds(self, node: exp.Expr, want: bool = True) -> Truth:
+        """The rows where ``node`` is true (``want=False``: false)."""
+        if self.known and node in self.known:
+            return self.truth(self.known[node], want)
+        if isinstance(node, exp.Not):
+            return self.holds(node.this, not want)
+        if isinstance(node, (exp.And, exp.Or)):
+            return self._both(node, want)
+        if isinstance(node, tuple(_COMPARE)):
+            return self.compare(
+                _COMPARE[type(node)],
+                self.value(node.this),
+                self.value(node.expression),
+                want,
+            )
+        escape = None
+        if isinstance(node, exp.Escape):
+            only(node, "this", "expression")
+            escape = self.constant(node.expression, "ESCAPE", str)
+            if len(escape) > 1 or not isinstance(node.this, (exp.Like, exp.ILike)):
+                raise unsupported(node)
+            node = node.this
+        if node.args.get("negate"):
+            want = not want
+        if isinstance(node, exp.Placeholder):
+            return self.subqueries[node.name].holds(self, want)
+        if isinstance(node, exp.Boolean):
+            return Truth(bool(node.this) is want)
+        if isinstance(node, exp.Is):
+            return self._is(node, want)
+        if isinstance(node, (exp.NullSafeEQ, exp.NullSafeNEQ)):
+            same = want is isinstance(node, exp.NullSafeEQ)
+            return self.same(self.value(node.this), self.value(node.expression), same)
+        if isinstance(node, exp.In):
+            return self._in(node, want)
+        if isinstance(node, exp.Between):
+            return self._between(node, want)
+        if isinstance(node, CONDITIONS):
+            from pandas.lazy.sql_frontend.functions import text_test
+
+            return text_test(self, node, want, escape)
+        return self.truth(self.value(node), want)
+
+    def truth(self, value: Value, want: bool = True) -> Truth:
+        """A boolean value as a condition."""
+        if isinstance(value, Const):
+            if value.value is None:
+                return Truth(False, exact=False)
+            if not isinstance(value.value, bool):
+                raise SQLError(f"not a condition: {value.value!r}")
+            return Truth(value.value is want)
+        kind = self.kind(value)
+        if kind == "object":
+            return Truth(value.expr == want, exact=not value.missing)
+        if kind != "bool":
+            raise SQLError(f"a condition must be true or false, not {kind}")
+        return Truth(value.expr if want else ~value.expr)
+
+    def _both(self, node: exp.And | exp.Or, want: bool) -> Truth:
+        every = isinstance(node, exp.And) is want
+        parts = [self.holds(part, want) for part in node.flatten()]
+        exact = all(part.exact for part in parts)
+        if any(part.expr is (not every) and part.exact for part in parts):
+            return Truth(not every)
+        result: Expr | bool = every
+        for part in parts:
+            if isinstance(part.expr, bool):
+                if part.expr is not every:
+                    # an unknown one: false for AND, no help for OR
+                    if every:
+                        return Truth(False, exact=False)
+                    continue
+                if every:
+                    continue
+            if isinstance(result, bool):
+                if not every and result is True:
+                    break
+                result = part.expr
+            elif every:
+                result = result & part.as_expr()
+            else:
+                result = result | part.as_expr()
+        return Truth(result, exact)
+
+    def aligned(self, left: Value, right: Value) -> tuple[Expr, Expr]:
+        """Two values as expressions that can be compared."""
+        kinds = self.kind(left), self.kind(right)
+        if isinstance(left, Val) and isinstance(right, Val):
+            if kinds[0] != kinds[1] and {"time"} < set(kinds) <= _DATES:
+                return self.moment(left), self.moment(right)
+        if isinstance(left, Const) and isinstance(right, Val):
+            right_, left_ = self.aligned(right, left)
+            return left_, right_
+        if isinstance(left, Val) and isinstance(right, Const):
+            constant = right.value
+            if (
+                kinds[0] in ("date", "object")
+                and isinstance(constant, Timestamp)
+                and constant != constant.normalize()
+            ):
+                return self.moment(left), lit(constant)
+        if not any(set(kinds) <= alike for alike in _COMPARABLE):
+            raise SQLError(f"cannot compare {kinds[0]} with {kinds[1]}")
+        a = self.expr(left)
+        return a, self.expr(right, self.dtype(a))
+
+    def compare(self, op: str, left: Value, right: Value, want: bool = True) -> Truth:
+        if NULL in (left, right):
+            return Truth(False, exact=False)
+        if not want:
+            op = _INVERSE[op]
+        apply: Callable[[Any, Any], Any] = getattr(operator, op)
+        if isinstance(left, Const) and isinstance(right, Const):
+            a, b = left.value, right.value
+            if isinstance(a, Timestamp) or isinstance(b, Timestamp):
+                a, b = _constant_for(a, "time"), _constant_for(b, "time")
+            if isinstance(a, str) is not isinstance(b, str):
+                raise SQLError(f"cannot compare {a!r} with {b!r}")
+            return Truth(bool(apply(a, b)))
+        if isinstance(left, Const):
+            # a column on the left: what the file readers and the optimizer know
+            left, right, apply = right, left, getattr(operator, _SWAPPED[op])
+            op = _SWAPPED[op]
+        left_expr, right_expr = self.aligned(left, right)
+        result = apply(left_expr, right_expr)
+        plain = [
+            expr
+            for value, expr in ((left, left_expr), (right, right_expr))
+            if isinstance(value, Val) and value.missing and not self._keeps_na(expr)
+        ]
+        if op == "ne":
+            # (a missing value of a NumPy or str column is unequal to all others)
+            for expr in plain:
+                result = result & expr.is_not_null()
+        return Truth(result, exact=not plain)
+
+    def _keeps_na(self, expr: Expr) -> bool:
+        """Whether a test of a missing value of ``expr`` is NA, not False."""
+        return self.dtype(expr).na_semantics != "nan"
+
+    def same(self, left: Value, right: Value, want: bool = True) -> Truth:
+        """IS NOT DISTINCT FROM: equal, or both NULL."""
+        if NULL in (left, right):
+            other = right if left == NULL else left
+            return self._null_test(other, want)
+        equal = self._never_na(self.compare("eq", left, right))
+        nulls = [self._null_test(value, True).expr for value in (left, right)]
+        both = None
+        if not any(null is False for null in nulls):
+            both = nulls[0] & nulls[1]  # type: ignore[operator]
+        result: Expr = equal if both is None else equal | both  # type: ignore[operator]
+        return Truth(result if want else ~result)
+
+    def _null_test(self, value: Value, want: bool) -> Truth:
+        if isinstance(value, Const):
+            return Truth((value.value is None) is want)
+        if not value.missing:
+            return Truth(not want)
+        return Truth(value.expr.is_null() if want else value.expr.is_not_null())
+
+    def _is(self, node: exp.Is, want: bool) -> Truth:
+        only(node, "this", "expression", "negate")
+        other = node.expression
+        if isinstance(other, exp.Null):
+            return self._null_test(self.value(node.this), want)
+        if isinstance(other, exp.Boolean):
+            # never unknown
+            holds = self.definite(node.this, bool(other.this))
+            return Truth(holds if want else ~holds)
+        return self.same(self.value(node.this), self.value(other), want)
+
+    def _between(self, node: exp.Between, want: bool) -> Truth:
+        only(node, "this", "low", "high", "negate")
+        both = exp.And(
+            this=exp.GTE(this=node.this, expression=node.args["low"]),
+            expression=exp.LTE(this=node.this, expression=node.args["high"]),
+        )
+        return self.holds(both, want)
+
+    def _in(self, node: exp.In, want: bool) -> Truth:
+        only(node, "this", "expressions", "negate")
+        value = self.value(node.this)
+        others = [self.value(option) for option in node.expressions]
+        if value == NULL:
+            return Truth(False, exact=False)
+        known = [o.value for o in others if isinstance(o, Const)]
+        if isinstance(value, Const) or len(known) < len(others):
+            parts: list[exp.Expr] = [
+                exp.EQ(this=node.this, expression=option) for option in node.expressions
+            ]
+            either = parts[0]
+            for part in parts[1:]:
+                either = exp.Or(this=either, expression=part)
+            return self.holds(either, want)
+        has_null = None in known
+        self.common_dtype([value, *others])
+        kind = self.kind(value)
+        listed = [
+            float(v) if isinstance(v, Decimal) else v
+            for v in (_constant_for(o, kind) for o in known if o is not None)
+        ]
+        if not listed:
+            return Truth(False, exact=False)
+        if len(listed) == 1 and not has_null:
+            return self.compare("eq", value, Const(listed[0]), want)
+        test = value.expr.isin(listed)
+        if want:
+            return Truth(test, exact=not value.missing and not has_null)
+        if has_null:
+            return Truth(False, exact=False)
+        if value.missing:
+            return Truth(~test & value.expr.is_not_null(), exact=False)
+        return Truth(~test)
+
+    def coalesce(self, nodes: Sequence[exp.Expr]) -> Value:
+        values = [v for v in map(self.value, nodes) if v != NULL]
+        # nothing after a value that is never missing is read
+        for i, value in enumerate(values):
+            if isinstance(value, Const) or not value.missing:
+                values = values[: i + 1]
+                break
+        if not values:
+            return NULL
+        if len(values) == 1:
+            return values[0]
+        like = self.common_dtype(values)
+        exprs = [self.expr(value, like) for value in values]
+        last = values[-1]
+        return Val(coalesce(*exprs), isinstance(last, Val) and last.missing)
+
+
+_DATES = {"time", "date", "object"}
+# Kinds that one column can hold (a constant text is read as what it stands for)
+_ALIKE = (
+    {"int", "float", "bool"},
+    {"time", "date", "object", "text"},
+    {"object", "text"},
+    {"object", "int", "float", "bool"},
+)
+_COMPARABLE = (
+    {"int", "float", "bool", "object"},
+    {"text", "object"},
+    {"time", "date", "object", "text"},
+    {"duration"},
+    {"other", "text"},
+    {"bool", "text"},
+    {"int", "text"},
+    {"float", "text"},
+)
+
+_CONSTANT_KINDS: tuple[tuple[Any, str], ...] = (
+    (bool, "bool"),
+    (int, "int"),
+    ((float, Decimal), "float"),
+    (str, "text"),
+    ((Timestamp, datetime.date), "time"),
+    ((Interval, Timedelta), "duration"),
+)
+
+_ARITHMETIC: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
+    exp.Add: operator.add,
+    exp.Sub: operator.sub,
+    exp.Mul: operator.mul,
+}
+
+
+_A_DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}")
+
+
+def _constant_for(constant: Any, kind: str) -> Any:
+    """A constant as the kind of the column it meets: text is read as a time or
+    a number, a time as a date."""
+    if isinstance(constant, str) and (
+        kind in ("time", "date")
+        # (text has a type of its own, so this is a column of dates)
+        or (kind == "object" and _A_DATE.match(constant))
+    ):
+        try:
+            constant = Timestamp(constant)
+        except ValueError:
+            raise SQLError(f"not a time: {constant!r}") from None
+    elif isinstance(constant, str) and kind in ("int", "float"):
+        try:
+            number = Decimal(constant)
+        except InvalidOperation:
+            raise SQLError(f"not a number: {constant!r}") from None
+        constant = int(number) if number == int(number) else number
+    elif isinstance(constant, str) and kind == "bool":
+        if constant.lower() not in ("true", "false"):
+            raise SQLError(f"not a truth value: {constant!r}")
+        constant = constant.lower() == "true"
+    if isinstance(constant, Timestamp) and kind in ("date", "object"):
+        return constant.date()
+    if type(constant) is int and kind == "object":
+        # (Arrow does not compare a decimal with every whole number)
+        return Decimal(constant)
+    return constant
+
+
+# units of a fixed length, as Timedelta names them
+_UNITS: dict[str, Any] = {
+    "week": "W",
+    "day": "D",
+    "hour": "h",
+    "minute": "min",
+    "second": "s",
+    "millisecond": "ms",
+    "microsecond": "us",
+}
+
+
+def make_interval(number: str, unit: str, node: exp.Expr) -> Interval:
+    try:
+        amount = Decimal(number)
+    except InvalidOperation:
+        raise unsupported(node) from None
+    unit = unit.lower().rstrip("s")
+    months = {"month": 1, "mon": 1, "quarter": 3, "year": 12}.get(unit)
+    if months is not None:
+        if amount != int(amount):
+            raise unsupported(node, "a fraction of a month")
+        return Interval(int(amount) * months, Timedelta(0))
+    unit = {"min": "minute", "sec": "second"}.get(unit, unit)
+    if unit not in _UNITS:
+        raise unsupported(node, f"the unit {unit}")
+    size = Timedelta(float(amount), unit=_UNITS[unit])
+    assert isinstance(size, Timedelta)
+    return Interval(0, size)
+
+
+_VALUES: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
+    exp.Column: Values._column_value,
+    exp.Literal: Values._literal,
+    exp.Null: lambda values, node: NULL,
+    exp.Interval: Values._interval,
+    exp.Neg: Values._negative,
+    exp.Add: Values._arithmetic,
+    exp.Sub: Values._arithmetic,
+    exp.Mul: Values._arithmetic,
+    exp.Div: Values._divide,
+    exp.IntDiv: Values._divide,
+    exp.Mod: Values._divide,
+    exp.DPipe: Values._concat,
+    exp.Case: Values._case,
+    exp.If: Values._if,
+}

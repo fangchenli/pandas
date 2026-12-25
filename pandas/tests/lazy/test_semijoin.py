@@ -440,6 +440,7 @@ class TestLiteralChainContains:
 
         assert _literal_chain("special.*requests") == [b"special", b"requests"]
         assert _literal_chain("fox") == [b"fox"]
+        assert _literal_chain("(?s)a.*b") == [b"a", b"b"]
         for pattern in ["a.b", "a+", "^a", "a|b", "(a)", "a.*", ".*a", "a\\d"]:
             assert _literal_chain(pattern) is None
 

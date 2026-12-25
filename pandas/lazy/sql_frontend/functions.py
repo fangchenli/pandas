@@ -1,0 +1,850 @@
+"""SQL's row functions and casts, as lazy expressions."""
+
+from __future__ import annotations
+
+import math
+import re
+from decimal import (
+    ROUND_HALF_UP,
+    Decimal,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+import numpy as np
+from sqlglot import exp
+
+from pandas import (
+    Timedelta,
+    Timestamp,
+)
+from pandas.lazy.expr import (
+    Expr,
+    lit,
+    when,
+)
+from pandas.lazy.sql_frontend.errors import (
+    SQLError,
+    only,
+    text_of,
+    unsupported,
+)
+from pandas.lazy.sql_frontend.values import (
+    NULL,
+    Const,
+    Interval,
+    Truth,
+    Val,
+    _constant_for,
+    make_interval,
+    stored_as,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pandas.lazy.sql_frontend.values import (
+        Value,
+        Values,
+    )
+
+_DAY = Timedelta(days=1)
+
+
+# --------------------------------------------------------------------------
+# text
+# --------------------------------------------------------------------------
+
+
+def as_text(values: Values, value: Value) -> Value:
+    kind = values.kind(value)
+    if value == NULL or kind == "text":
+        return value
+    if isinstance(value, Const):
+        constant = value.value
+        if isinstance(constant, bool):
+            return Const("true" if constant else "false")
+        if isinstance(constant, (Interval, Timedelta)):
+            raise SQLError("an interval cannot be made text")
+        return Const(str(constant))
+    if kind == "bool":
+        names = when(value.expr).then(lit("true")).otherwise(lit("false"))
+        if value.missing:
+            names = when(value.expr.is_not_null()).then(names).otherwise(None)
+        return Val(names, value.missing)
+    if kind in ("duration", "other"):
+        raise SQLError(f"a column of kind {kind} cannot be made text")
+    return Val(value.expr.cast("str"), value.missing)
+
+
+def _text_arg(values: Values, node: exp.Expr) -> Value:
+    value = values.value(node)
+    if values.kind(value) not in ("text", "object", "null"):
+        raise SQLError(f"{text_of(node)} is not text")
+    return value
+
+
+def _on_text(
+    on_column: Callable[[Expr], Expr], on_constant: Callable[[str], Any]
+) -> Callable[[Values, Any], Value]:
+    """A function of one text."""
+
+    def apply(values: Values, node: Any) -> Value:
+        only(node, "this")
+        value = _text_arg(values, node.this)
+        if value == NULL:
+            return NULL
+        if isinstance(value, Const):
+            return Const(on_constant(value.value))
+        return Val(on_column(value.expr), value.missing)
+
+    return apply
+
+
+def _sliced(
+    values: Values, node: exp.Expr, start: int | None, stop: int | None
+) -> Value:
+    value = _text_arg(values, node)
+    if value == NULL:
+        return NULL
+    if isinstance(value, Const):
+        return Const(value.value[start:stop])
+    return Val(value.expr.str.slice(start, stop), value.missing)
+
+
+def _substring(values: Values, node: exp.Substring) -> Value:
+    only(node, "this", "start", "length")
+    start = values.constant(node.args.get("start"), "the start of a substring", int)
+    length = node.args.get("length")
+    count = None
+    if length is not None:
+        count = values.constant(length, "the length of a substring", int)
+        if count < 0:
+            raise unsupported(node, "a negative length")
+    if start < 0:
+        # counted from the end
+        if count is not None and start + count < 0:
+            return _sliced(values, node.this, start, start + count)
+        return _sliced(values, node.this, start, None)
+    stop = None if count is None else max(start - 1 + count, 0)
+    return _sliced(values, node.this, max(start - 1, 0), stop)
+
+
+def _left(values: Values, node: exp.Left) -> Value:
+    count = values.constant(node.expression, "the length of LEFT", int)
+    return _sliced(values, node.this, 0, count)
+
+
+def _right(values: Values, node: exp.Right) -> Value:
+    count = values.constant(node.expression, "the length of RIGHT", int)
+    if count <= 0:
+        raise unsupported(node)
+    return _sliced(values, node.this, -count, None)
+
+
+def _trim(values: Values, node: exp.Trim) -> Value:
+    only(node, "this", "position")
+    side = str(node.args.get("position") or "BOTH").upper()
+    value = _text_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    # SQL trims spaces, not all white space
+    if isinstance(value, Const):
+        name = {"BOTH": "strip", "LEADING": "lstrip", "TRAILING": "rstrip"}[side]
+        return Const(getattr(value.value, name)(" "))
+    end = values.end_of_text(value.expr)
+    pattern = {"BOTH": rf"\A +| +{end}", "LEADING": r"\A +", "TRAILING": f" +{end}"}[
+        side
+    ]
+    return Val(value.expr.str.replace(pattern, "", regex=True), value.missing)
+
+
+def _replace(values: Values, node: exp.Replace) -> Value:
+    only(node, "this", "expression", "replacement")
+    old = values.constant(node.expression, "what REPLACE looks for", str)
+    new = values.constant(node.args.get("replacement"), "what REPLACE puts", str)
+    value = _text_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    if not old:
+        return value
+    if isinstance(value, Const):
+        return Const(value.value.replace(old, new))
+    return Val(value.expr.str.replace(old, new, regex=False), value.missing)
+
+
+def _regexp_replace(values: Values, node: exp.RegexpReplace) -> Value:
+    only(node, "this", "expression", "replacement", "modifiers", "single_replace")
+    pattern = values.constant(node.expression, "a regular expression", str)
+    new = values.constant(node.args.get("replacement"), "the replacement", str)
+    flags = node.args.get("modifiers")
+    given = values.constant(flags, "the options", str) if flags is not None else ""
+    if set(given) - {"g", "i", "c"}:
+        raise unsupported(node, f"the options {given!r}")
+    if "i" in given:
+        pattern = f"(?i){pattern}"
+    value = _text_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    everywhere = "g" in given or not node.args.get("single_replace")
+    if isinstance(value, Const):
+        return Const(re.sub(pattern, new, value.value, count=0 if everywhere else 1))
+    if not everywhere and not _starts_at_the_start(pattern):
+        raise unsupported(
+            node, "replacing only the first match; add 'g' to replace them all"
+        )
+    return Val(value.expr.str.replace(pattern, new, regex=True), value.missing)
+
+
+def _starts_at_the_start(pattern: str) -> bool:
+    """Whether a pattern can match once only, at the start of the text."""
+    return pattern.startswith(("^", r"\A")) and "|" not in pattern
+
+
+def _concat(values: Values, node: exp.Concat | exp.ConcatWs) -> Value:
+    """CONCAT, which passes over missing values."""
+    only(node, "expressions", "safe", "coalesce")
+    parts = [as_text(values, values.value(part)) for part in node.expressions]
+    result: Value = Const("")
+    for part in parts:
+        if part == NULL:
+            continue
+        if isinstance(part, Val) and part.missing:
+            part = Val(part.expr.fill_null(""), False)
+        if isinstance(result, Const) and isinstance(part, Const):
+            result = Const(result.value + part.value)
+        elif result == Const(""):
+            result = part
+        elif part != Const(""):
+            result = Val(values.expr(result) + values.expr(part), False)
+    return result
+
+
+def _strpos(values: Values, node: exp.StrPosition) -> Value:
+    only(node, "this", "substr")
+    part = values.constant(node.args.get("substr"), "the text looked for", str)
+    value = _text_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    if isinstance(value, Const):
+        return Const(value.value.find(part) + 1)
+    return Val(value.expr.str.find(part) + 1, value.missing)
+
+
+def _repeat(values: Values, node: exp.Repeat) -> Value:
+    count = values.constant(node.args.get("times"), "the count of REPEAT", int)
+    value = _text_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    if isinstance(value, Const):
+        return Const(value.value * count)
+    return Val(value.expr.str.repeat(max(count, 0)), value.missing)
+
+
+def text_test(
+    values: Values, node: exp.Expr, want: bool, escape: str | None = None
+) -> Truth:
+    """LIKE, ILIKE and the other tests of a text. ``escape``: the character that
+    makes a wildcard after it an ordinary one."""
+    only(node, "this", "expression", "negate")
+    pattern = values.value(node.expression)
+    value = _text_arg(values, node.this)
+    if NULL in (pattern, value):
+        return Truth(False, exact=False)
+    if not isinstance(pattern, Const) or not isinstance(pattern.value, str):
+        raise unsupported(node, "a pattern that is not a constant text")
+    what = pattern.value
+    if isinstance(value, Const):
+        return Truth(_test_constant(node, value.value, what, escape) is want)
+    text = value.expr
+    if isinstance(node, (exp.Like, exp.ILike)):
+        pieces = _like_pieces(what, escape)
+        if isinstance(node, exp.ILike):
+            text = text.str.lower()
+            pieces = [[char and char.lower() for char in piece] for piece in pieces]
+        test = _like(text, pieces, values.end_of_text(text))
+    elif isinstance(node, exp.StartsWith):
+        test = text.str.startswith(what)
+    elif isinstance(node, exp.EndsWith):
+        test = text.str.endswith(what)
+    elif isinstance(node, exp.Contains):
+        test = text.str.contains(what, regex=False)
+    else:
+        test = text.str.contains(what, regex=True)
+    if not value.missing or values._keeps_na(value.expr):
+        return Truth(test if want else ~test)
+    if want:
+        return Truth(test, exact=False)
+    return Truth(~test & value.expr.is_not_null(), exact=False)
+
+
+def _test_constant(node: exp.Expr, text: str, what: str, escape: str | None) -> bool:
+    if isinstance(node, exp.StartsWith):
+        return text.startswith(what)
+    if isinstance(node, exp.EndsWith):
+        return text.endswith(what)
+    if isinstance(node, exp.Contains):
+        return what in text
+    if isinstance(node, exp.RegexpLike):
+        return re.search(what, text) is not None
+    flags = re.IGNORECASE if isinstance(node, exp.ILike) else 0
+    pattern = _like_pattern(_like_pieces(what, escape), r"\Z")
+    return re.search(pattern, text, flags) is not None
+
+
+def _like_pieces(pattern: str, escape: str | None) -> list[list[str | None]]:
+    """The parts of a LIKE pattern between its ``%``, each a list of characters,
+    where None is a ``_``."""
+    pieces: list[list[str | None]] = [[]]
+    chars = iter(pattern)
+    for char in chars:
+        if char == escape:
+            literal = next(chars, None)
+            if literal is None:
+                raise SQLError(f"a LIKE pattern ends in its ESCAPE: {pattern!r}")
+            pieces[-1].append(literal)
+        elif char == "%":
+            pieces.append([])
+        else:
+            pieces[-1].append(None if char == "_" else char)
+    return pieces
+
+
+def _like(text: Expr, pieces: list[list[str | None]], end: str) -> Expr:
+    """LIKE, by the cheapest test that gives the answer."""
+    if any(None in piece for piece in pieces):
+        return text.str.contains(_like_pattern(pieces, end), regex=True)
+    first, *others = ["".join(filter(None, piece)) for piece in pieces]
+    if not others:
+        return text == first
+    last = others.pop()
+    inner = [piece for piece in others if piece]
+    if not first and not last and len(inner) == 1:
+        return text.str.contains(inner[0], regex=False)
+    if first and not inner and not last:
+        return text.str.startswith(first)
+    if last and not inner and not first:
+        return text.str.endswith(last)
+    if not first and not last and inner:
+        # one text after the other: the engine has a kernel for this form
+        chain = ".*".join(map(re.escape, inner))
+        return text.str.contains(f"(?s){chain}", regex=True)
+    return text.str.contains(_like_pattern(pieces, end), regex=True)
+
+
+def _like_pattern(pieces: list[list[str | None]], end: str) -> str:
+    body = ".*".join(
+        "".join("." if char is None else re.escape(char) for char in piece)
+        for piece in pieces
+    )
+    return rf"\A(?s:{body}){end}"
+
+
+# --------------------------------------------------------------------------
+# numbers
+# --------------------------------------------------------------------------
+
+
+def _number_arg(values: Values, node: exp.Expr) -> Value:
+    return values._number(values.value(node), node)
+
+
+def _abs(values: Values, node: exp.Abs) -> Value:
+    value = _number_arg(values, node.this)
+    if isinstance(value, Const):
+        return value if value.value is None else Const(abs(value.value))
+    return Val(abs(values._wide(value, node)), value.missing)
+
+
+def _floor(values: Values, node: exp.Floor | exp.Ceil) -> Value:
+    only(node, "this")
+    value = _number_arg(values, node.this)
+    up = isinstance(node, exp.Ceil)
+    if isinstance(value, Const):
+        if value.value is None:
+            return value
+        return Const(math.ceil(value.value) if up else math.floor(value.value))
+    if values.kind(value) == "int":
+        return value
+    return Val(-((-value.expr) // 1) if up else value.expr // 1, value.missing)
+
+
+def _round(values: Values, node: exp.Round) -> Value:
+    only(node, "this", "decimals")
+    digits = 0
+    if node.args.get("decimals") is not None:
+        digits = values.constant(node.args["decimals"], "the digits of ROUND", int)
+    return rounded(values, _number_arg(values, node.this), digits)
+
+
+def rounded(values: Values, value: Value, digits: int) -> Value:
+    """To ``digits`` decimals, a half away from zero."""
+    if isinstance(value, Const):
+        if value.value is None:
+            return value
+        exact = Decimal(str(value.value))
+        return Const(exact.quantize(Decimal(1).scaleb(-digits), ROUND_HALF_UP))
+    if values.kind(value) == "int" and digits >= 0:
+        return value
+    scale = 10.0 ** abs(digits)
+    x = value.expr
+    size = abs(x) * scale if digits > 0 else abs(x) / scale if digits else abs(x)
+    whole = (size + 0.5) // 1
+    # (0.49999999999999994 + 0.5 is 1.0)
+    whole = when(whole - size > 0.5).then(whole - 1).otherwise(whole)
+    size = whole / scale if digits > 0 else whole * scale if digits else whole
+    return Val(when(x < 0).then(-size).otherwise(size), value.missing)
+
+
+def _sqrt(values: Values, node: exp.Sqrt) -> Value:
+    value = _number_arg(values, node.this)
+    if isinstance(value, Const):
+        return value if value.value is None else Const(math.sqrt(value.value))
+    return Val(values.as_float(value).expr ** 0.5, True)
+
+
+def _power(values: Values, node: exp.Pow) -> Value:
+    base, power = (
+        _number_arg(values, node.this),
+        _number_arg(values, node.expression),
+    )
+    if NULL in (base, power):
+        return NULL
+    if isinstance(base, Const) and isinstance(power, Const):
+        return Const(float(base.value) ** float(power.value))
+
+    def as_float(value: Value) -> Expr:
+        if isinstance(value, Const):
+            return lit(float(value.value))
+        dtype = values.dtype(value.expr)
+        return value.expr.cast(
+            stored_as(dtype, "float64", "Float64", "double[pyarrow]")
+        )
+
+    return Val(as_float(base) ** as_float(power), True)
+
+
+def _sign(values: Values, node: exp.Sign) -> Value:
+    value = _number_arg(values, node.this)
+    if isinstance(value, Const):
+        if value.value is None:
+            return value
+        return Const((value.value > 0) - (value.value < 0))
+    x = value.expr
+    result = when(x > 0).then(1).when(x < 0).then(-1)
+    if not value.missing:
+        return Val(result.otherwise(0), False)
+    return Val(result.when(x == 0).then(0).otherwise(None), True)
+
+
+# --------------------------------------------------------------------------
+# choices
+# --------------------------------------------------------------------------
+
+
+def _coalesce(values: Values, node: exp.Coalesce) -> Value:
+    return values.coalesce([node.this, *node.expressions])
+
+
+def _nullif(values: Values, node: exp.Nullif) -> Value:
+    value, other = values.value(node.this), values.value(node.expression)
+    equal = values.compare("eq", value, other)
+    if isinstance(equal.expr, bool):
+        return NULL if equal.expr else value
+    return values.pick([(~values._never_na(equal), value)], NULL)
+
+
+def _greatest(values: Values, node: exp.Greatest | exp.Least) -> Value:
+    """GREATEST and LEAST, which pass over missing values."""
+    only(node, "this", "expressions", "ignore_nulls")
+    ignore = node.args.get("ignore_nulls") is not False
+    op = "ge" if isinstance(node, exp.Greatest) else "le"
+    given = [values.value(arg) for arg in (node.this, *node.expressions)]
+    if not ignore and NULL in given:
+        return NULL
+    given = [value for value in given if value != NULL]
+    if not given:
+        return NULL
+    best = given[0]
+    for value in given[1:]:
+        first = values._never_na(values.compare(op, best, value))
+        for side, wins in ((value, True), (best, False)):
+            if isinstance(side, Val) and side.missing:
+                nothing = side.expr.is_null()
+                first = first | nothing if wins else first & ~nothing
+        if not ignore:
+            raise unsupported(node, "in this dialect")
+        both = all(isinstance(v, Val) and v.missing for v in (best, value))
+        best = values.pick([(first, best)], value)
+        if isinstance(best, Val):
+            best = Val(best.expr, both)
+    return best
+
+
+# --------------------------------------------------------------------------
+# times
+# --------------------------------------------------------------------------
+
+
+def _time_arg(values: Values, node: exp.Expr) -> Value:
+    value = values.value(node)
+    kind = values.kind(value)
+    if kind == "text" and isinstance(value, Const):
+        return Const(_constant_for(value.value, "time"))
+    if kind not in ("time", "date", "object", "null"):
+        raise SQLError(f"{text_of(node)} is not a time")
+    return value
+
+
+# (the expression, the same of a Timestamp)
+_PARTS: dict[str, tuple[Callable[[Expr], Expr], Callable[[Timestamp], int]]] = {
+    "year": (lambda x: x.dt.year, lambda t: t.year),
+    "month": (lambda x: x.dt.month, lambda t: t.month),
+    "day": (lambda x: x.dt.day, lambda t: t.day),
+    "hour": (lambda x: x.dt.hour, lambda t: t.hour),
+    "minute": (lambda x: x.dt.minute, lambda t: t.minute),
+    "second": (lambda x: x.dt.second, lambda t: t.second),
+    "quarter": (lambda x: x.dt.quarter, lambda t: t.quarter),
+    "doy": (lambda x: x.dt.dayofyear, lambda t: t.dayofyear),
+    "isodow": (lambda x: x.dt.weekday + 1, lambda t: t.weekday() + 1),
+    # Sunday is 0
+    "dow": (lambda x: (x.dt.weekday + 1) % 7, lambda t: (t.weekday() + 1) % 7),
+}
+_PART_NAMES = {
+    "dayofyear": "doy",
+    "dayofweek": "dow",
+    "weekday": "dow",
+    "years": "year",
+    "months": "month",
+    "days": "day",
+    "hours": "hour",
+    "minutes": "minute",
+    "seconds": "second",
+    "quarters": "quarter",
+}
+
+
+def _part(values: Values, node: exp.Expr, name: str, of: exp.Expr) -> Value:
+    name = _PART_NAMES.get(name.lower(), name.lower())
+    if name not in _PARTS:
+        raise unsupported(node, f"the part {name}")
+    value = _time_arg(values, of)
+    if value == NULL:
+        return NULL
+    on_column, on_constant = _PARTS[name]
+    if isinstance(value, Const):
+        return Const(on_constant(value.value))
+    return Val(on_column(value.expr), value.missing)
+
+
+def _extract(values: Values, node: exp.Extract) -> Value:
+    only(node, "this", "expression")
+    return _part(values, node, node.name, node.expression)
+
+
+def _part_function(name: str) -> Callable[[Values, Any], Value]:
+    return lambda values, node: _part(values, node, name, node.this)
+
+
+def _day_of_week(values: Values, node: exp.DayOfWeek) -> Value:
+    value = _part(values, node, "dow", node.this)
+    if node.args.get("zero_based") or value == NULL:
+        return value
+    if isinstance(value, Const):
+        return Const(value.value + 1)
+    return Val(value.expr + 1, value.missing)
+
+
+def _truncate(values: Values, node: exp.Expr) -> Value:
+    only(node, "this", "unit")
+    unit = node.args["unit"].name.lower().rstrip("s")
+    value = _time_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    if isinstance(value, Const):
+        periods = {"week": "W", "month": "M", "quarter": "Q", "year": "Y"}
+        if unit in periods:
+            return Const(value.value.to_period(periods[unit]).start_time)
+        if unit in _FLOORS:
+            return Const(value.value.floor(_FLOORS[unit]))
+        raise unsupported(node, f"the unit {unit}")
+    x = value.expr
+    if unit in _FLOORS:
+        return Val(x.dt.floor(_FLOORS[unit]), value.missing)
+    day = x.dt.floor("D")
+    if unit == "week":
+        start = day - x.dt.weekday * _DAY
+    elif unit == "month":
+        start = _month_start(day)
+    elif unit == "year":
+        start = day - (x.dt.dayofyear - 1) * _DAY
+    elif unit == "quarter":
+        start = _month_start(day)
+        for left in (2, 1):
+            # one month back, as often as the month is past the quarter's first
+            back = _month_start(start - _DAY)
+            start = when((x.dt.month - 1) % 3 >= 3 - left).then(back).otherwise(start)
+    else:
+        raise unsupported(node, f"the unit {unit}")
+    return Val(start, value.missing)
+
+
+_FLOORS = {"day": "D", "hour": "h", "minute": "min", "second": "s"}
+
+
+def _month_start(day: Expr) -> Expr:
+    return day - (day.dt.day - 1) * _DAY
+
+
+def _date_diff(values: Values, node: exp.DateDiff) -> Value:
+    """The number of boundaries of the unit between two times."""
+    only(node, "this", "expression", "unit", "date_part_boundary")
+    unit = (
+        node.args["unit"].name.lower().rstrip("s") if node.args.get("unit") else "day"
+    )
+    late, early = (_time_arg(values, node.this), _time_arg(values, node.expression))
+    if NULL in (late, early):
+        return NULL
+    missing = any(isinstance(v, Val) and v.missing for v in (late, early))
+    both_known = isinstance(late, Const) and isinstance(early, Const)
+
+    def read(value: Value, part: str) -> Any:
+        on_column, on_constant = _PARTS[part]
+        if isinstance(value, Const):
+            return on_constant(value.value)
+        return on_column(value.expr)
+
+    if unit in _FLOORS:
+        step, floor = Timedelta(1, unit), _FLOORS[unit]
+        a, b = (
+            v.value.floor(floor) if isinstance(v, Const) else v.expr.dt.floor(floor)
+            for v in (late, early)
+        )
+        apart = (a - b) // step
+        return Const(apart) if both_known else Val(apart, missing)
+    per_year = {"month": 12, "quarter": 4, "year": 1}.get(unit)
+    if per_year is None:
+        raise unsupported(node, f"the unit {unit}")
+    result = read(late, "year") - read(early, "year")
+    if per_year > 1:
+        result = result * per_year + (read(late, unit) - read(early, unit))
+    return Const(result) if both_known else Val(result, missing)
+
+
+def _date_add(values: Values, node: exp.DateAdd | exp.DateSub) -> Value:
+    only(node, "this", "expression", "unit")
+    sign = -1 if isinstance(node, (exp.DateSub, exp.TimestampSub)) else 1
+    amount = values.value(node.expression)
+    if isinstance(amount, Const) and isinstance(amount.value, int):
+        unit = node.args.get("unit")
+        name = unit.name if unit is not None else "day"
+        amount = Const(make_interval(str(amount.value), name, node))
+    if not isinstance(amount, Const) or not isinstance(amount.value, Interval):
+        raise unsupported(node, "an interval that is not constant")
+    value = _time_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    return values.shifted(value, amount.value, sign, node)
+
+
+def _strftime(values: Values, node: exp.TimeToStr) -> Value:
+    only(node, "this", "format")
+    pattern = values.constant(node.args.get("format"), "a time format", str)
+    value = _time_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    if isinstance(value, Const):
+        return Const(value.value.strftime(pattern))
+    return Val(values.moment(value).dt.strftime(pattern), value.missing)
+
+
+def _today(values: Values, node: exp.Expr) -> Value:
+    return Const(values.names.now.normalize())
+
+
+def _now(values: Values, node: exp.Expr) -> Value:
+    return Const(values.names.now)
+
+
+# --------------------------------------------------------------------------
+# casts
+# --------------------------------------------------------------------------
+
+_T = exp.DataType.Type
+_INTEGERS = {
+    _T.TINYINT: "int8",
+    _T.SMALLINT: "int16",
+    _T.INT: "int32",
+    _T.BIGINT: "int64",
+    _T.UTINYINT: "uint8",
+    _T.USMALLINT: "uint16",
+    _T.UINT: "uint32",
+    _T.UBIGINT: "uint64",
+}
+_FLOATS = {_T.FLOAT: "float32", _T.DOUBLE: "float64"}
+_TEXTS = {_T.TEXT, _T.VARCHAR, _T.CHAR, _T.NVARCHAR, _T.NCHAR}
+_TIMES = {_T.TIMESTAMP, _T.DATETIME, _T.TIMESTAMPNTZ}
+
+
+def _cast(values: Values, node: exp.Cast) -> Value:
+    only(node, "this", "to", "_type")
+    to = node.args["to"]
+    target = to.this
+    value = values.value(node.this)
+    if target is _T.BOOLEAN:
+        return _to_bool(values, value, node)
+    if value == NULL:
+        return NULL
+    kind = values.kind(value)
+    if target in _TEXTS:
+        if to.expressions and target in (_T.CHAR, _T.NCHAR):
+            raise unsupported(node, "CHAR(n)")
+        return as_text(values, value)
+    if target in _INTEGERS:
+        return _to_integer(values, value, _INTEGERS[target], node)
+    if target in _FLOATS:
+        return _to_float(values, value, _FLOATS[target], node)
+    if target is _T.DECIMAL:
+        # there is no decimal type in the engine: a float of so many digits
+        digits = 0
+        if len(to.expressions) > 1:
+            digits = int(to.expressions[1].name)
+        elif not to.expressions:
+            digits = 3
+        return rounded(values, _to_float(values, value, "float64", node), digits)
+    if target is _T.DATE or target in _TIMES:
+        if kind not in ("text", "time", "date", "object"):
+            raise SQLError(f"{text_of(node.this)} is not a time")
+        if isinstance(value, Const):
+            moment = _constant_for(value.value, "time")
+            return Const(moment.normalize() if target is _T.DATE else moment)
+        x = value.expr
+        if kind == "text":
+            x = x.cast("datetime64[us]")
+        if target is _T.DATE:
+            return (
+                value
+                if kind in ("date", "object")
+                else Val(x.dt.floor("D"), value.missing)
+            )
+        return Val(values.moment(Val(x, value.missing)), value.missing)
+    raise unsupported(node, f"the type {to.sql(dialect='duckdb')}")
+
+
+def _to_integer(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
+    kind = values.kind(value)
+    if isinstance(value, Const):
+        number = _constant_for(value.value, "int")
+        if isinstance(number, bool):
+            return Const(int(number))
+        if not isinstance(number, (int, float, Decimal)):
+            raise SQLError(f"{text_of(node.this)} is not a number")
+        whole = rounded(values, Const(number), 0)
+        assert isinstance(whole, Const)
+        return Const(int(whole.value))
+    if kind not in ("int", "float", "bool", "text"):
+        raise SQLError(f"{text_of(node.this)} is not a number")
+    if kind == "float":
+        value = rounded(values, value, 0)
+        assert isinstance(value, Val)
+    dtype = values.dtype(value.expr)
+    masked = name.replace("int", "Int").replace("uI", "UI")
+    plain = masked if value.missing else name
+    return Val(
+        value.expr.cast(stored_as(dtype, plain, masked, f"{name}[pyarrow]")),
+        value.missing,
+    )
+
+
+def _to_float(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
+    kind = values.kind(value)
+    if isinstance(value, Const):
+        number = _constant_for(value.value, "float")
+        if not isinstance(number, (int, float, Decimal)):
+            raise SQLError(f"{text_of(node.this)} is not a number")
+        return Const(number if name == "float64" else float(np.float32(number)))
+    if kind not in ("int", "float", "bool", "text"):
+        raise SQLError(f"{text_of(node.this)} is not a number")
+    dtype = values.dtype(value.expr)
+    arrow = {"float32": "float[pyarrow]", "float64": "double[pyarrow]"}[name]
+    if np.dtype(dtype.numpy_dtype) == name if dtype.numpy_dtype is not None else False:
+        return value
+    return Val(
+        value.expr.cast(stored_as(dtype, name, name.capitalize(), arrow)),
+        value.missing,
+    )
+
+
+def _to_bool(values: Values, value: Value, node: exp.Cast) -> Value:
+    if value == NULL:
+        return NULL
+    kind = values.kind(value)
+    if kind == "bool":
+        return value
+    if isinstance(value, Const):
+        constant = _constant_for(value.value, "bool")
+        return Const(bool(constant))
+    if kind not in ("int", "float"):
+        raise unsupported(node)
+    return values._truth_value(
+        exp.NEQ(this=node.this, expression=exp.Literal.number(0))
+    )
+
+
+FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
+    exp.Abs: _abs,
+    exp.Cast: _cast,
+    exp.Ceil: _floor,
+    exp.Coalesce: _coalesce,
+    exp.Concat: _concat,
+    exp.CurrentDate: _today,
+    exp.CurrentTimestamp: _now,
+    exp.DateAdd: _date_add,
+    exp.DateSub: _date_add,
+    exp.TimestampAdd: _date_add,
+    exp.TimestampSub: _date_add,
+    exp.DateDiff: _date_diff,
+    exp.TimestampDiff: _date_diff,
+    exp.DateTrunc: _truncate,
+    exp.TimestampTrunc: _truncate,
+    exp.DayOfWeek: _day_of_week,
+    exp.Extract: _extract,
+    exp.Floor: _floor,
+    exp.Greatest: _greatest,
+    exp.Least: _greatest,
+    exp.Left: _left,
+    exp.Length: _on_text(lambda x: x.str.len(), len),
+    exp.Lower: _on_text(lambda x: x.str.lower(), str.lower),
+    exp.Nullif: _nullif,
+    exp.Pow: _power,
+    exp.RegexpReplace: _regexp_replace,
+    exp.Repeat: _repeat,
+    exp.Replace: _replace,
+    exp.Reverse: _on_text(lambda x: x.str.reverse(), lambda text: text[::-1]),
+    exp.Right: _right,
+    exp.Round: _round,
+    exp.Sign: _sign,
+    exp.Sqrt: _sqrt,
+    exp.StrPosition: _strpos,
+    exp.Substring: _substring,
+    exp.TimeToStr: _strftime,
+    exp.Trim: _trim,
+    exp.Upper: _on_text(lambda x: x.str.upper(), str.upper),
+    **{
+        node: _part_function(name)
+        for node, name in (
+            (exp.Year, "year"),
+            (exp.Quarter, "quarter"),
+            (exp.Month, "month"),
+            (exp.Day, "day"),
+            (exp.DayOfMonth, "day"),
+            (exp.DayOfYear, "doy"),
+            (exp.DayOfWeekIso, "isodow"),
+            (exp.Hour, "hour"),
+            (exp.Minute, "minute"),
+            (exp.Second, "second"),
+        )
+    },
+}
