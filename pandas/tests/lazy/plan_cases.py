@@ -158,6 +158,9 @@ def ordered(r, p):
         [
             c.lag(r.choice([1, 2])),
             c.lead(1),
+            c.lag(1, default=0),
+            c.shift(r.choice([1, -1])),
+            c.diff(),
             c.cum_sum(),
             c.cum_max(),
             c.ffill(),
@@ -166,9 +169,7 @@ def ordered(r, p):
             c.rolling_mean(3, min_periods=1),
         ]
     )
-    if r.random() < 0.5:
-        return e.over(p + r.choice("is"))
-    return r.choice([e, c.shift(-1), c.diff()])
+    return e.over(p + r.choice("is")) if r.random() < 0.5 else e
 
 
 def random_plan(r, x, y):
@@ -196,11 +197,9 @@ def random_plan(r, x, y):
             c = r.choice([col("xf").sum(), col("xi").mean(), col("xm").max()])
             q = q.with_columns(c.over(r.choice(["xi", "xs"])).alias("w"))
         elif k == 5:
-            # (the engine cannot rank Arrow text within groups)
-            within = r.random() < 0.5
-            c = col(r.choice(["xf", "xm"] if within else ["xf", "xs", "xm"]))
+            c = col(r.choice(["xf", "xs", "xm"]))
             c = c.rank(r.choice(["min", "max", "average", "dense"]), r.random() < 0.5)
-            q = q.with_columns((c.over("xi") if within else c).alias("k"))
+            q = q.with_columns((c.over("xi") if r.random() < 0.5 else c).alias("k"))
         elif k <= 7 and "yid" not in q.columns:
             key = r.choice(["xi", "xf", "xs"])
             q = q.sort(key, "xid", descending=[r.random() < 0.5, r.random() < 0.5])
