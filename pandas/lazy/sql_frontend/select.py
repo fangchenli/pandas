@@ -951,7 +951,7 @@ def _alike(outputs: list[Output], names: Names) -> list[Output]:
             used.add(new)
             exprs.append(expr.alias(new))
             columns.append((label, new))
-        result.append(Output(output.frame.select(*exprs), columns))
+        result.append(Output(values.relation.frame.select(*exprs), columns))
     return result
 
 

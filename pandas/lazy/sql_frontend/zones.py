@@ -20,6 +20,7 @@ from pandas import (
 )
 from pandas.lazy.expr import (
     Expr,
+    col,
     when,
 )
 from pandas.lazy.sql_frontend.errors import SQLError
@@ -112,8 +113,17 @@ def read_in(values: Values, value: Value, zone: str) -> Value:
     x = values.moment(value)
     if zone == UTC:
         return Val(x.dt.tz_localize(UTC), value.may_miss)
+    x = _once(values, x)
     moments = x.dt.tz_localize(zone, ambiguous=False, nonexistent="shift_backward")
+    moments = _once(values, moments)
     return Val(moments + (x - moments.dt.tz_localize(None)), value.may_miss)
+
+
+def _once(values: Values, expr: Expr) -> Expr:
+    """``expr`` as a column, for one that is read more than once."""
+    from pandas.lazy.sql_frontend.windows import named
+
+    return col(named(values, Val(expr, True), "time"))
 
 
 def in_zone(values: Values, value: Value, zone: str) -> Value:
