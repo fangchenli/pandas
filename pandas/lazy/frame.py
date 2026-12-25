@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
+        Mapping,
     )
 
     import pyarrow as pa
@@ -1206,6 +1207,85 @@ class LazyDataFrame:
         from pandas.lazy.sql_frontend.api import sql
 
         return sql(query, {**frames, "self": self}, dialect=dialect)
+
+    def to_query(
+        self,
+        tables: Mapping[str, DataFrame | LazyDataFrame] | None = None,
+        /,
+        *,
+        dialect: str = "duckdb",
+        not_null: Literal["data"] | Mapping[str, str | list[str]] | None = None,
+        row_order: Mapping[str, str | list[str]] | None = None,
+        **frames: DataFrame | LazyDataFrame,
+    ) -> str:
+        """
+        Write this query as SQL, for a database that holds the same tables.
+
+        Nothing is run. The text gives the rows and values of ``collect()``, with
+        a missing value as NULL. A step without SQL of the same meaning raises.
+
+        Parameters
+        ----------
+        tables : mapping of str to DataFrame or LazyDataFrame, optional
+            The frames that the query was made of (or ``scan`` of a file), by the
+            name of their table in the database. A query of one frame needs none:
+            its table is called ``self``.
+        dialect : str, default "duckdb"
+            The SQL to write, as ``sqlglot`` names it (``"postgres"``,
+            ``"snowflake"``, ...). DuckDB and PostgreSQL are tested.
+        not_null : "data" or mapping of str to str or list of str, optional
+            Columns without missing values, by table. By default any column may
+            hold one, and the text says what pandas does with it, such as
+            ``COALESCE(SUM(x), 0)``. ``"data"`` looks at the frames instead: the
+            text is shorter, and right for tables that miss no other values.
+        row_order : mapping of str to str or list of str, optional
+            The columns that give the rows of a table their order. A table in a
+            database has none, so ``head``, ``shift`` or ``cum_sum`` need this, or
+            a ``sort`` before them. The columns should tell all rows apart.
+        **frames : DataFrame or LazyDataFrame
+            More tables, by keyword.
+
+        Returns
+        -------
+        str
+            One ``SELECT`` statement.
+
+        Raises
+        ------
+        pandas.lazy.SQLWriteError
+            If a step has no SQL with the same meaning, or none yet.
+
+        See Also
+        --------
+        pandas.lazy.sql : Make a lazy query from SQL.
+
+        Notes
+        -----
+        Needs the ``sqlglot`` package.
+
+        The rows come in the order of the last ``sort``, and those that tie in any
+        order. A division by zero gives NULL, where pandas gives infinity.
+
+        Examples
+        --------
+        >>> import pandas as pd
+        >>> from pandas.lazy import col
+        >>> orders = pd.DataFrame({"city": ["Rome", "Oslo"], "price": [3.0, 5.0]})
+        >>> query = orders.lazy().filter(col("price") > 3).sort("city")
+        >>> print(query.to_query(orders=orders))
+        SELECT
+          orders.city,
+          orders.price
+        FROM orders
+        WHERE
+          orders.price > 3
+        ORDER BY
+          orders.city ASC
+        """
+        from pandas.lazy.sql_writer.api import to_query
+
+        given = {**(tables or {}), **frames}
+        return to_query(self, given, dialect, not_null, row_order)
 
     def agg(self, *aggs: Expr) -> LazyDataFrame:
         """

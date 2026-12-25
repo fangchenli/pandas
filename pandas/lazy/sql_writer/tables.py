@@ -1,0 +1,110 @@
+"""The tables of the database that the sources of a plan stand for."""
+
+from __future__ import annotations
+
+import os
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+)
+
+from sqlglot import (
+    Dialect,
+    exp,
+)
+
+from pandas import DataFrame
+from pandas.lazy.plan import (
+    CSVSource,
+    DataFrameSource,
+    LogicalPlan,
+    ParquetSource,
+)
+from pandas.lazy.sql_frontend.tables import may_miss
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from pandas.lazy.frame import LazyDataFrame
+
+Source = DataFrameSource | ParquetSource | CSVSource
+
+
+def _plan_of(name: str, table: object) -> LogicalPlan | DataFrame:
+    from pandas.lazy.frame import LazyDataFrame
+
+    if isinstance(table, DataFrame):
+        return table
+    if isinstance(table, LazyDataFrame) and isinstance(table._plan, Source):
+        return table._plan
+    raise TypeError(
+        f"table {name!r} must be a DataFrame, or a lazy frame of one or of a file "
+        f"without other steps, got {type(table).__name__}"
+    )
+
+
+def _is_source(node: Source, table: LogicalPlan | DataFrame) -> bool:
+    if isinstance(node, DataFrameSource):
+        return node.df is (table.df if isinstance(table, DataFrameSource) else table)
+    return type(node) is type(table) and node.path == table.path
+
+
+def _columns(
+    given: Mapping[str, str | list[str]] | None, names: set[str], what: str
+) -> dict[str, list[str]]:
+    given = given or {}
+    unknown = set(given) - names
+    if unknown:
+        raise ValueError(f"{what} names unknown tables: {sorted(unknown)}")
+    return {k: [v] if isinstance(v, str) else list(v) for k, v in given.items()}
+
+
+class Tables:
+    """Names of tables, and what is known of their columns."""
+
+    def __init__(
+        self,
+        given: Mapping[str, DataFrame | LazyDataFrame],
+        dialect: str,
+        not_null: Literal["data"] | Mapping[str, str | list[str]] | None,
+        row_order: Mapping[str, str | list[str]] | None,
+    ) -> None:
+        self.dialect = dialect
+        self.keywords = set(Dialect.get_or_raise(dialect).tokenizer_class.KEYWORDS)
+        self.plans = {name: _plan_of(name, table) for name, table in given.items()}
+        # (``self`` is the one table without a name, as in ``LazyDataFrame.sql``)
+        names = {*given, "self"}
+        if isinstance(not_null, str) and not_null != "data":
+            raise ValueError(f"not_null must be 'data' or a mapping, got {not_null!r}")
+        self.look = not_null == "data"
+        self.not_null = _columns(
+            None if isinstance(not_null, str) else not_null, names, "not_null"
+        )
+        self.row_order = _columns(row_order, names, "row_order")
+
+    def name_of(self, node: Source) -> tuple[str, exp.Expr | None]:
+        """The name of a source, and the function that reads it if it is a file."""
+        for name, table in self.plans.items():
+            if _is_source(node, table):
+                return name, None
+        if isinstance(node, ParquetSource) and self.dialect == "duckdb":
+            path = os.fspath(node.path)
+            if not os.path.isdir(path):
+                name = os.path.basename(path).split(".")[0].replace("*", "") or "file"
+                call = exp.Anonymous(
+                    this="read_parquet", expressions=[exp.Literal.string(path)]
+                )
+                return name, call
+        if isinstance(node, DataFrameSource) and not self.plans:
+            self.plans["self"] = node.df
+            return "self", None
+        columns = ", ".join(node.resolve_schema().names[:4])
+        raise ValueError(
+            f"the query reads a table that has no name (columns {columns}, ...). "
+            "Name each one: to_query(orders=orders, customers=customers)"
+        )
+
+    def may_miss(self, node: Source, table: str, column: str) -> bool:
+        if column in self.not_null.get(table, ()):
+            return False
+        return not self.look or may_miss(node, column, {})
