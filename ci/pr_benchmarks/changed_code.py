@@ -90,6 +90,12 @@ class _Strip(ast.NodeTransformer):
             node.body = node.body[1:] or [ast.Pass()]
         return node
 
+    def visit_AnnAssign(self, node):
+        self.generic_visit(node)
+        if node.value is None:
+            return None
+        return ast.Assign(targets=[node.target], value=node.value)
+
     visit_FunctionDef = _function
     visit_AsyncFunctionDef = _function
 
@@ -548,7 +554,9 @@ class CythonSources:
 
         Python runs those without a call that the benchmark watcher can see.
         """
-        header = re.compile(r"^[ \t]*@property\s+(?:cp)?def\s+(?:\w+\s+)?(\w+)", re.M)
+        header = re.compile(
+            r"^[ \t]*@(?:property|cache_readonly)\s+(?:cp)?def\s+(?:\w+\s+)?(\w+)", re.M
+        )
         found = set()
         for path, text in self.text.items():
             hidden = {"__init__", "__cinit__", "__new__"}

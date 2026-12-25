@@ -264,14 +264,8 @@ def run_all_values(benchmark, run) -> list[int]:
     return sorted(tried)
 
 
-def run_benchmark(
-    benchmark, which: list[int] | None, watch: Watch, connection, folder: str
-) -> None:
-    """
-    Run one benchmark with some of its parameters, in a child process.
-
-    Without ``which``, it runs enough of them to use every value of every parameter.
-    """
+def prepare(benchmark, folder: str) -> None:
+    """Get ready to run a benchmark in a child process."""
     # Some benchmarks write files with the same name.
     os.chdir(folder)
     # If memory runs out, lose this process and not the one that waits for it.
@@ -283,9 +277,37 @@ def run_benchmark(
     # Benchmarks collect garbage before every run. Leave out what was there before,
     # which is all the imported modules and most of the work.
     gc.freeze()
-    found = []
     if benchmark._setup_cache is not None:
         benchmark.set_cache(benchmark.do_setup_cache())
+
+
+def find_skipped(benchmark, which: list[int], connection, folder: str) -> None:
+    """Find the parameters that a benchmark skips, in a child process."""
+    prepare(benchmark, folder)
+    skipped = []
+    for i in which:
+        if benchmark.params:
+            benchmark.set_param_idx(i)
+        # The timed runs show what is wrong with a benchmark that fails.
+        with contextlib.suppress(Exception):
+            if benchmark.do_setup():
+                skipped.append(i)
+            else:
+                benchmark.do_teardown()
+    connection.send(skipped)
+    connection.close()
+
+
+def run_benchmark(
+    benchmark, which: list[int] | None, watch: Watch, connection, folder: str
+) -> None:
+    """
+    Run one benchmark with some of its parameters, in a child process.
+
+    Without ``which``, it runs enough of them to use every value of every parameter.
+    """
+    prepare(benchmark, folder)
+    found = []
     names = full_names(benchmark)
 
     def run(i: int) -> bool:
@@ -329,7 +351,7 @@ def run_benchmark(
     connection.close()
 
 
-def watch_parts(parts: list, watch: Watch, jobs: int) -> list:
+def in_children(target, parts: list, jobs: int) -> list:
     """Run each part in a child process. The result is None if it broke."""
     context = multiprocessing.get_context("fork")
 
@@ -337,7 +359,7 @@ def watch_parts(parts: list, watch: Watch, jobs: int) -> list:
         receiver, sender = context.Pipe(duplex=False)
         with tempfile.TemporaryDirectory() as folder:
             process = context.Process(
-                target=run_benchmark, args=(*part, watch, sender, folder), daemon=True
+                target=target, args=(*part, sender, folder), daemon=True
             )
             process.start()
             sender.close()
@@ -355,20 +377,21 @@ def watch_parts(parts: list, watch: Watch, jobs: int) -> list:
 
 def watch_all(benchmarks: list, watch: Watch, jobs: int) -> tuple[int, list, list]:
     """Try a few parameters of every benchmark, then all where that found some."""
-    first = [(b, None) for b in benchmarks]
-    results = watch_parts(first, watch, jobs)
+    first = [(b, None, watch) for b in benchmarks]
+    results = in_children(run_benchmark, first, jobs)
     second = []
     for benchmark, result in zip(benchmarks, results, strict=True):
         if result and result[0]:
             rest = sorted(set(range(len(full_names(benchmark)))) - set(result[1]))
             second += [
-                (benchmark, rest[i : i + CHUNK]) for i in range(0, len(rest), CHUNK)
+                (benchmark, rest[i : i + CHUNK], watch)
+                for i in range(0, len(rest), CHUNK)
             ]
-    results += watch_parts(second, watch, jobs)
+    results += in_children(run_benchmark, second, jobs)
     found = [item for result in results for item in (result[0] if result else ())]
     lost = {
         b.name
-        for (b, _), result in zip(first + second, results, strict=True)
+        for (b, *_), result in zip(first + second, results, strict=True)
         if result is None
     }
     return sum(len(full_names(b)) for b in benchmarks), found, sorted(lost)
@@ -392,6 +415,34 @@ def choose(found: list[tuple[str, float]], limit: int) -> list[str]:
     return [name for _, _, name in order[:limit]]
 
 
+def choose_matching(benchmarks: list, pattern: str, limit: int, jobs: int):
+    """Count the timings that match, and take some that the benchmarks do not skip."""
+    places = {
+        name: (benchmark, i)
+        for benchmark in benchmarks
+        for i, name in enumerate(full_names(benchmark))
+        if re.search(pattern, name)
+    }
+    names = choose([(name, 0.0) for name in places], len(places))
+    chosen: list[str] = []
+    for start in range(0, len(names), limit):
+        some = names[start : start + limit]
+        parts: dict = {}
+        for name in some:
+            benchmark, i = places[name]
+            parts.setdefault(benchmark.name, (benchmark, []))[1].append(i)
+        results = in_children(find_skipped, list(parts.values()), jobs)
+        skipped = {
+            (name, i)
+            for name, result in zip(parts, results, strict=True)
+            for i in result or ()
+        }
+        chosen += [n for n in some if (places[n][0].name, places[n][1]) not in skipped]
+        if len(chosen) >= limit:
+            break
+    return len(names), chosen[:limit]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="clone with both commits")
@@ -410,11 +461,13 @@ def main() -> None:
     report = {"watched": 0, "related": 0, "lost": [], "chosen": []}
     report["changed"] = {}
     if args.pattern:
-        names = [n for b in find_benchmarks(root) for n in full_names(b)]
+        benchmarks = find_benchmarks(root)
+        related, chosen = choose_matching(
+            benchmarks, args.pattern, args.limit, args.jobs
+        )
+        watched = sum(len(full_names(b)) for b in benchmarks)
+        report.update(watched=watched, related=related, chosen=chosen)
         report.update(lost=failed_modules(root))
-        found = [(n, 0.0) for n in names if re.search(args.pattern, n)]
-        report.update(watched=len(names), related=len(found))
-        report["chosen"] = choose(found, args.limit)
     elif any((changed := changed_code(args.repo, args.base, args.head)).values()):
         benchmarks = find_benchmarks(root)
         watch = Watch(changed, root)

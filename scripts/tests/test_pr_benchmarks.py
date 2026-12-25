@@ -19,6 +19,7 @@ import measure
 from related import (
     Watch,
     choose,
+    choose_matching,
     failed_modules,
     run_all_values,
     run_benchmark,
@@ -33,7 +34,8 @@ from report import (
 def test_changed_python_ignores_what_does_not_run():
     old = """
     def same(x):
-        return x
+        y = x
+        return y
 
     def edited(x):
         return x
@@ -42,7 +44,8 @@ def test_changed_python_ignores_what_does_not_run():
     def same(x: int) -> int:
         '''Docs.'''
         # Comment
-        return x
+        y: int = x
+        return y
 
     def edited(x):
         return x + 1
@@ -359,6 +362,19 @@ def test_method_of_an_imported_class(tmp_path, commit, imported):
     }
 
 
+@pytest.mark.parametrize("decorator", ["property", "cache_readonly"])
+def test_changed_cython_property(tmp_path, commit, decorator):
+    source = f"""
+    cdef class Offset:
+        @{decorator}
+        def freqstr(self) -> str:
+            return "a"
+    """
+    base = commit({"pandas/_libs/a.pyx": source})
+    head = commit({"pandas/_libs/a.pyx": source.replace('"a"', '"b"')})
+    assert changed_code(str(tmp_path), base, head)["unseen"] == ["pandas._libs.a"]
+
+
 def test_changed_c_files(tmp_path, commit):
     include = "pandas/_libs/include/pandas"
     files = {
@@ -511,6 +527,29 @@ def test_benchmark_that_fails_in_changed_code_is_kept(watch, changed, found, tmp
     process.join()
 
 
+def test_pattern_leaves_out_skipped_parameters():
+    class Benchmark:
+        name = "time_a"
+        params = (["1", "2", "3", "4", "5"],)
+        _setup_cache = None
+
+        def set_param_idx(self, i):
+            self.i = i
+
+        def do_setup(self):
+            if self.i == 3:
+                raise ValueError
+            return self.i < 2
+
+        def do_teardown(self): ...
+
+    assert choose_matching([Benchmark()], "time_a", 2, 1) == (
+        5,
+        ["time_a(3)", "time_a(4)"],
+    )
+    assert choose_matching([Benchmark()], "nothing", 2, 1) == (0, [])
+
+
 def test_failed_modules(tmp_path):
     root = tmp_path / "benchmarks"
     root.mkdir()
@@ -608,6 +647,25 @@ def test_comment_names_functions_that_were_not_followed():
     assert "No benchmarks run the code that changed" in text
     assert "Cython code also calls `is_monotonic" in text
     assert "@" not in text
+
+
+def test_comment_after_running_out_of_time():
+    text = comment(("a", [1.0] * 2, [2.0] * 2), out_of_time=True, rounds=2)
+    assert "ran out of time" in text
+    text = comment(("a", [], []), out_of_time=True, rounds=0)
+    assert "did not finish. It ran out of time" in text
+
+
+@pytest.mark.parametrize(
+    "value, unit, expected",
+    [
+        (0.99996, "seconds", "1000 ms"),
+        (1010 * 2**20, "bytes", "1010 MiB"),
+        (0.0123, "seconds", "12.3 ms"),
+    ],
+)
+def test_show(value, unit, expected):
+    assert report.show(value, unit) == expected
 
 
 def test_report_command(tmp_path, monkeypatch, capsys):
