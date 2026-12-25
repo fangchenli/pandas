@@ -261,6 +261,9 @@ def _carried_codes(
 ) -> dict[str, pa.DataType]:
     """The text columns of a scan that the sort or distinct it feeds takes as
     codes (physical/text_codes.py)."""
+    if not all(map(_row_wise, pipeline.operators)):
+        # (others may join the batches, and the codes become text)
+        return {}
     node = _batch_taker(pipeline.sink)
     names = scan.output_schema.names
     if isinstance(node, PhysicalDistinct) and not node.sorted_by:

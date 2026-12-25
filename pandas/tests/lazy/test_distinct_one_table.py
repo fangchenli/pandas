@@ -296,3 +296,14 @@ class TestFileThatFits:
 )
 def test_fits_one_table(sample, coded, fits):
     assert fits_one_table(sample, ["a"], coded) == fits
+
+
+def test_after_an_expression_on_the_whole_column(tmp_path):
+    # it joins the batches, whose texts are no codes then
+    n = 5_000
+    frame = pd.DataFrame({"k": [f"t{i % 5}" for i in range(n)], "x": np.arange(n) / 2})
+    path = tmp_path / "t.parquet"
+    frame.to_parquet(path, row_group_size=300)
+    query = scan(path).with_columns((col("x") - col("x").mean()).alias("y")).distinct()
+    expected = frame.assign(y=frame["x"] - frame["x"].mean())
+    tm.assert_frame_equal(query.collect(memory_budget=60_000), expected)
