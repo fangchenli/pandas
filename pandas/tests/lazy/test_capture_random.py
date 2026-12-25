@@ -16,6 +16,7 @@ import pandas._testing as tm
 from pandas.lazy.capture import (
     capture,
 )
+from pandas.lazy.capture.rows import with_new_numbers
 from pandas.tests.lazy.capture_cases import (
     KINDS,
     capture_concat,
@@ -406,7 +407,14 @@ def test_random_programs(monkeypatch, kind, seed):
         other = other.convert_dtypes(dtype_backend=backend)
     program = _random_program(seed)
     expected = program(df, other)
-    got = capture(program)(df, other)
+    # every other pair of programs without the numbers that rows had
+    renumber = seed % 4 > 1
+    got = capture(ignore_index=renumber)(program)(df, other)
+    if renumber:
+        expected = [
+            with_new_numbers(b) if isinstance(b, (pd.DataFrame, pd.Series)) else b
+            for b in expected
+        ]
     loose = {"check_dtype": False, "check_freq": False}
     for a, b in zip(got, expected, strict=True):
         if isinstance(b, (pd.DataFrame, pd.Series)):

@@ -66,7 +66,10 @@ if TYPE_CHECKING:
     from pandas.lazy.capture.rows import Rows
     from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
-    from pandas.lazy.types import LazyDtype
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 
 _SCALARS = (
@@ -150,6 +153,13 @@ def dtype_of(rows: Rows, expr: Expr) -> LazyDtype:
     if isinstance(expr._ir, FieldRef):
         return schema[expr._ir.name]
     return infer_expr_dtype(expr._ir, schema)
+
+
+def stored_as(expr: Expr, dtype: Any, schema: Schema) -> Expr:
+    """``expr`` as values of ``dtype``, as it is if it has that type: the
+    planner knows a column that was only picked, or a count, for what it is."""
+    planned = infer_expr_dtype(expr._ir, schema).to_pandas_dtype()
+    return expr if planned == dtype else expr.cast(dtype)
 
 
 def as_names(value: object) -> list[Hashable]:

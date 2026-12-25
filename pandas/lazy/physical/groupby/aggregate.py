@@ -72,7 +72,6 @@ from pandas.lazy.physical.groupby import (
     gates,
 )
 from pandas.lazy.physical.groupby.coded import (
-    TopGroups,
     _coded_beats_acero,
     _coded_grouped_arrays,
     _is_text,
@@ -122,6 +121,7 @@ from pandas.lazy.types import (
 )
 
 if TYPE_CHECKING:
+    from pandas.lazy.physical.groupby.top_groups import TopGroups
     from collections.abc import (
         Callable,
         Iterator,
@@ -187,6 +187,13 @@ _PANDAS_AGG_NAMES = {
     "n_unique": "nunique",
     "count_distinct": "nunique",
 }
+
+
+def _has_no_missing(column: ArrayLike) -> bool:
+    """Whether a column is of a kind that shows at once that it is complete."""
+    if isinstance(column, (pa.Array, pa.ChunkedArray)):
+        return column.null_count == 0 and not pa.types.is_floating(column.type)
+    return isinstance(column, np.ndarray) and column.dtype.kind in "iub"
 
 
 @dataclass
@@ -596,7 +603,11 @@ class PhysicalHashAggregate(PhysicalPlan):
         ):
             return None
         coded = _coded_grouped_arrays(
-            input_arrays, group_cols, agg_specs, selection=selection
+            input_arrays,
+            group_cols,
+            agg_specs,
+            selection=selection,
+            top=self.top_groups,
         )
         if coded is None:
             return None
@@ -671,12 +682,19 @@ class PhysicalHashAggregate(PhysicalPlan):
             c not in input_arrays and c not in deferred for c in group_cols
         ):
             return None
+        # (a group with a missing dependent key is dropped below, so only when
+        # there can be none are the top groups known here)
+        complete = all(
+            _has_no_missing(deferred[c][0] if c in deferred else input_arrays[c])
+            for c in self.dependent_keys
+        )
         coded = _coded_grouped_arrays(
             input_arrays,
             reduced,
             agg_specs,
             selection,
             self._quantiles(),
+            top=self.top_groups if complete else None,
             arguments=self._agg_arguments(),
         )
         if coded is None:

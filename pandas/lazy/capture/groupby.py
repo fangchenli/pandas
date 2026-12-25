@@ -79,6 +79,7 @@ from pandas.lazy.capture.values import (
     numbers_only,
     share_dtype,
     split_missing,
+    stored_as,
 )
 from pandas.lazy.capture.windows import (
     CaptureRolling,
@@ -435,11 +436,13 @@ class CaptureGroupBy:
                 raise Unsupported("size with as_index=False")
             out = self._aggregate({"value": (lit(1), "count")})
             assert out._rows is not None
-            stored = out._rows.add(
-                "size", out._columns["value"].cast(self._size_dtype())
-            )
+            value = out._columns["value"]
+            schema = out._rows.reading([value]).schema
+            size = stored_as(value, self._size_dtype(), schema)
+            if size is not value:
+                size = col(out._rows.add("size", size))
             name = self._selection if self._one_column() else None
-            return CaptureSeries(self._session, name, out._rows, col(stored))
+            return CaptureSeries(self._session, name, out._rows, size)
         except REFUSALS as err:
             why = reason(err)
             return self._fallback("size", why, (), {})
@@ -825,7 +828,7 @@ class CaptureGroupBy:
         by = {**keys, **counted}
         counts = count_rows(rows, by)
         label = "proportion" if normalize else "count"
-        value = col("count").cast(self._size_dtype())
+        value = stored_as(col("count"), self._size_dtype(), counts.schema)
         if normalize:
             value = col("count") / col("count").sum().over(list(keys))
             value = value.cast(share_dtype(self._size_dtype()))

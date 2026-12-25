@@ -78,6 +78,11 @@ from pandas.lazy.physical.groupby.reduce import (
     grouped_quantiles,
 )
 from pandas.lazy.physical.groupby.sorted_keys import _sorted_key_aggs
+from pandas.lazy.physical.groupby.top_groups import (
+    GroupKeys,
+    TopGroups,
+    top_group_rows,
+)
 from pandas.lazy.physical.late import (
     LateColumn,
     with_late,
@@ -501,50 +506,6 @@ def _value_columns(
     return cols
 
 
-class TopGroups(NamedTuple):
-    """The groups a top-k or limit right above a group-by keeps
-    (``PhysicalHashAggregate.top_groups``): the ``k`` first by the aggregate
-    output ``by`` (``descending`` or not), ties by first appearance; or with
-    ``by`` None the ``k`` groups that appear first."""
-
-    by: str | None
-    descending: bool
-    k: int
-
-
-def _top_group_rows(values: ArrayDict, reps: np.ndarray, top: TopGroups) -> np.ndarray:
-    """Positions of the groups ``top`` keeps, in its order: by the
-    aggregate's values, ties by first row (the order a stable sort gives
-    groups numbered by first appearance), in O(groups). Every group in
-    first-row order when the values are not plain NumPy numbers."""
-    n_groups = len(reps)
-    k = min(top.k, n_groups)
-    v = None if top.by is None else values.get(top.by)
-    if top.by is not None and not (
-        isinstance(v, np.ndarray)
-        and (v.dtype.kind == "i" or (v.dtype.kind == "u" and v.dtype.itemsize < 8))
-    ):
-        return np.argsort(reps, kind="stable")
-    if v is None:
-        if k == n_groups:
-            return np.argsort(reps, kind="stable")
-        first = np.argpartition(reps, k - 1)[:k] if k else np.empty(0, np.intp)
-        return first[np.argsort(reps[first], kind="stable")]
-    if k == 0:
-        return np.empty(0, dtype=np.intp)
-    from pandas._libs.lazy_groupby import top_k_positions
-
-    # one pass with a heap of k (a partition of mostly tied counts is slow:
-    # 53 ms for 2M)
-    v = np.ascontiguousarray(v, dtype=np.int64)
-    firsts = np.ascontiguousarray(reps, dtype=np.int64)
-    chosen = top_k_positions(v, firsts, k, top.descending)
-    # (ranks of the values: a negated int64 may overflow)
-    ranks = np.unique(v[chosen], return_inverse=True)[1]
-    order = np.lexsort((reps[chosen], -ranks if top.descending else ranks))
-    return chosen[order]
-
-
 class _GroupIds(NamedTuple):
     """The group ids of a coded group-by (``_coded_group_ids``)."""
 
@@ -675,6 +636,7 @@ def _coded_grouped_arrays(
     With ``top`` only the groups it keeps come back, in its order; the
     groups need no numbering by first appearance then (their first rows
     break the ties)."""
+    keys = GroupKeys(input_arrays, group_cols)
     funcs = {f for _, _, f in agg_specs}
     if not agg_specs or not funcs <= _CODED_AGGS:
         return None
@@ -695,7 +657,7 @@ def _coded_grouped_arrays(
     ):
         placed = aggregates_by_place(input_arrays, group_cols, agg_specs, selection)
         if placed is not None:
-            return placed if top is None else _only_top(*placed, top)
+            return placed if top is None else _only_top(*placed, top, keys)
     cols = _value_columns(input_arrays, agg_specs, arguments)
     if cols is None:
         return None
@@ -735,7 +697,16 @@ def _coded_grouped_arrays(
     if top is not None and not cols.ordered:
         rows_of = reps if kept is None else kept[reps]
         picked = _top_groups_first(
-            cols, agg_specs, gid, valid, all_valid, reps, rows_of, one_row_groups, top
+            cols,
+            agg_specs,
+            gid,
+            valid,
+            all_valid,
+            reps,
+            rows_of,
+            one_row_groups,
+            top,
+            keys,
         )
         if picked is not None:
             return picked
@@ -754,14 +725,14 @@ def _coded_grouped_arrays(
         return None
     if kept is not None:
         reps = kept[reps]  # (rows of the input)
-    return (out, reps) if top is None else _only_top(out, reps, top)
+    return (out, reps) if top is None else _only_top(out, reps, top, keys)
 
 
 def _only_top(
-    out: ArrayDict, reps: np.ndarray, top: TopGroups
+    out: ArrayDict, reps: np.ndarray, top: TopGroups, keys: GroupKeys
 ) -> tuple[ArrayDict, np.ndarray]:
     """The groups that ``top`` keeps, in its order."""
-    rows = _top_group_rows(out, reps, top)
+    rows = top_group_rows(out, reps, top, keys)
     return take_all_columns(out, rows, late=False), reps[rows]
 
 
@@ -957,6 +928,7 @@ def _top_groups_first(
     rows_of: np.ndarray,
     one_row_groups: bool,
     top: TopGroups,
+    keys: GroupKeys,
 ) -> tuple[ArrayDict, np.ndarray] | None:
     """The groups ``top`` keeps, found before the other aggregates are
     computed: the aggregate it orders by over every group, then the rest
@@ -976,7 +948,7 @@ def _top_groups_first(
         if first is None:
             return None
         by_values = _coded_outputs(cols, by_specs, first)
-    chosen = _top_group_rows(by_values, rows_of, top)
+    chosen = top_group_rows(by_values, rows_of, top, keys)
     k = len(chosen)
     if k * 2 > n_groups:
         return None

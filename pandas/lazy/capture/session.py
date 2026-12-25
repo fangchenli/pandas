@@ -9,6 +9,7 @@ import types
 from typing import (
     TYPE_CHECKING,
     Any,
+    overload,
 )
 
 import numpy as np
@@ -48,6 +49,7 @@ from pandas.lazy.capture.rows import (
     Rows,
     Unsupported,
     reason,
+    with_new_numbers,
 )
 from pandas.lazy.capture.running import without_rows
 from pandas.lazy.capture.series import CaptureSeries
@@ -332,7 +334,29 @@ def _captured(session: Capture, value: Any) -> Any:
     return wrap(session, value)
 
 
-def capture(func: Callable[..., Any]) -> Callable[..., Any]:
+def _result(value: Any, *, ignore_index: bool) -> Any:
+    """What captured code returned, with ordinary frames and columns."""
+    if ignore_index:
+        if isinstance(value, (CaptureFrame, CaptureSeries)):
+            return value.to_pandas(ignore_index=True)
+        if kinds.is_real_frame(value) or kinds.is_real_series(value):
+            return with_new_numbers(value)
+        if type(value) in (list, tuple):
+            return type(value)(_result(item, ignore_index=True) for item in value)
+        if type(value) is dict:
+            return {k: _result(item, ignore_index=True) for k, item in value.items()}
+    return unwrap(value)
+
+
+@overload
+def capture(func: Callable[..., Any]) -> Callable[..., Any]: ...
+@overload
+def capture(
+    *, ignore_index: bool = ...
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
+def capture(
+    func: Callable[..., Any] | None = None, *, ignore_index: bool = False
+) -> Callable[..., Any]:
     """
     Decorator: run ``func`` with its DataFrame arguments captured.
 
@@ -340,6 +364,17 @@ def capture(func: Callable[..., Any]) -> Callable[..., Any]:
 
     The result is an ordinary DataFrame, Series or scalar. The ``Capture`` of
     the last call is left on ``func.last_capture``.
+
+    Parameters
+    ----------
+    func : callable
+        A function written for eager pandas.
+    ignore_index : bool, default False
+        By default a result has the index that eager pandas gives it. Rows that
+        were filtered or sorted keep the numbers they had, and to find those
+        can take longer than the query itself. True numbers the rows of each
+        result ``0, 1, ..., n - 1`` instead. Only an index of integers without a
+        name is replaced: the keys of a group-by, dates and text stay.
 
     Examples
     --------
@@ -349,7 +384,16 @@ def capture(func: Callable[..., Any]) -> Callable[..., Any]:
     ...     return df[df["v"] > 1]["v"].sum()
     >>> int(total(pd.DataFrame({"v": [1, 2, 3]})))
     5
+    >>> @capture(ignore_index=True)
+    ... def largest(df):
+    ...     return df.sort_values("v", ascending=False).head(2)
+    >>> largest(pd.DataFrame({"v": [1, 2, 3]}))
+       v
+    0  3
+    1  2
     """
+    if func is None:
+        return functools.partial(capture, ignore_index=ignore_index)
 
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -357,6 +401,6 @@ def capture(func: Callable[..., Any]) -> Callable[..., Any]:
         wrapper.last_capture = session  # type: ignore[attr-defined]
         args = tuple(_captured(session, arg) for arg in args)
         kwargs = {name: _captured(session, arg) for name, arg in kwargs.items()}
-        return unwrap(func(*args, **kwargs))
+        return _result(func(*args, **kwargs), ignore_index=ignore_index)
 
     return wrapper

@@ -690,6 +690,131 @@ def merge_text_extremes(
             best[0, g] = keep_row
 
 
+cdef inline int _rows_cmp(
+    const int64_t* offsets, const uint8_t* base, int64_t a, int64_t b
+) noexcept nogil:
+    """The texts of two rows by byte order; a row below 0 is an empty text."""
+    cdef:
+        int64_t a_lo = 0, a_len = 0, b_lo = 0, b_len = 0
+    if a >= 0:
+        a_lo = offsets[a]
+        a_len = offsets[a + 1] - a_lo
+    if b >= 0:
+        b_lo = offsets[b]
+        b_len = offsets[b + 1] - b_lo
+    return _bytes_cmp(base + a_lo, a_len, base + b_lo, b_len)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef int _check_rows(const int64_t[::1] offsets, const int64_t[::1] rows) except -1:
+    cdef:
+        Py_ssize_t i, n = offsets.shape[0] - 1
+        bint fits = True
+    with nogil:
+        for i in range(rows.shape[0]):
+            if rows[i] >= n:
+                fits = False
+                break
+    if not fits:
+        raise ValueError("rows do not fit the column")
+    return 0
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def first_texts(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    const int64_t[::1] rows,
+    Py_ssize_t k,
+):
+    """Positions in ``rows`` of ``k`` of them (or of all) whose texts come
+    first by byte order, in no order. The texts of a UTF-8 column without
+    missing values are read where they lie; a row below 0 is an empty text.
+    One pass with a heap whose root comes last of those kept. Without the GIL."""
+    cdef:
+        Py_ssize_t i, j, child, parent, size = 0, n = rows.shape[0]
+        int64_t tmp
+        const int64_t* off
+        const uint8_t* base = &data[0] if data.shape[0] else NULL
+        cnp.ndarray[int64_t, ndim=1] out_arr
+        int64_t[::1] out
+    if k < 0:
+        raise ValueError("k is negative")
+    k = min(k, n)
+    out_arr = np.empty(k, dtype=np.int64)
+    if k == 0:
+        return out_arr
+    _check_rows(offsets, rows)
+    out = out_arr
+    off = &offsets[0]
+    with nogil:
+        for i in range(n):
+            if size < k:
+                j = size
+                size += 1
+                out[j] = i
+                while j > 0:
+                    parent = (j - 1) >> 1
+                    if _rows_cmp(off, base, rows[out[parent]], rows[out[j]]) >= 0:
+                        break
+                    tmp = out[parent]
+                    out[parent] = out[j]
+                    out[j] = tmp
+                    j = parent
+            elif _rows_cmp(off, base, rows[i], rows[out[0]]) < 0:
+                out[0] = i
+                j = 0
+                while True:
+                    child = 2 * j + 1
+                    if child >= k:
+                        break
+                    if (
+                        child + 1 < k
+                        and _rows_cmp(
+                            off, base, rows[out[child + 1]], rows[out[child]]
+                        ) > 0
+                    ):
+                        child += 1
+                    if _rows_cmp(off, base, rows[out[child]], rows[out[j]]) <= 0:
+                        break
+                    tmp = out[j]
+                    out[j] = out[child]
+                    out[child] = tmp
+                    j = child
+    return out_arr
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def compare_texts(
+    const int64_t[::1] offsets,
+    const uint8_t[::1] data,
+    const int64_t[::1] rows,
+    int64_t with_row,
+    int8_t[::1] out,
+) -> None:
+    """Write whether the text of each of ``rows`` comes before that of
+    ``with_row`` (-1), equals it (0) or comes after it (1). Columns and rows as
+    for ``first_texts``. Without the GIL."""
+    cdef:
+        Py_ssize_t i, n = rows.shape[0]
+        int c
+        const int64_t* off
+        const uint8_t* base = &data[0] if data.shape[0] else NULL
+    if out.shape[0] != n or with_row >= offsets.shape[0] - 1:
+        raise ValueError("rows do not fit the column")
+    if n == 0:
+        return
+    _check_rows(offsets, rows)
+    off = &offsets[0]
+    with nogil:
+        for i in range(n):
+            c = _rows_cmp(off, base, rows[i], with_row)
+            out[i] = (c > 0) - (c < 0)
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def size_of_codes(

@@ -63,9 +63,9 @@ from pandas.lazy.physical.fused import (
 )
 from pandas.lazy.physical.fused_translate import translate
 from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
-from pandas.lazy.physical.groupby.coded import TopGroups
 from pandas.lazy.physical.groupby.reduce import _CODED_DISTINCT_AGGS
 from pandas.lazy.physical.groupby.sorted_keys import _HAVING_OPS
+from pandas.lazy.physical.groupby.top_groups import TopGroups
 from pandas.lazy.physical.join import memory as join_memory
 from pandas.lazy.physical.join.chain import PhysicalJoinChain
 from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
@@ -448,9 +448,7 @@ class PhysicalPlanner:
 
         if not isinstance(plan, PhysicalHashAggregate) or not plan.group_by:
             return plan
-        node = plan.input
-        if isinstance(node, PhysicalMaterialize):
-            node = node.input
+        node = _below_picked_columns(plan.input)
         # a semi/anti join on one int key between the join and the group
         # only drops joined rows: the fused node applies it to the join's
         # row indices (q16: suppliers without complaints)
@@ -753,10 +751,9 @@ class PhysicalPlanner:
         """Plan a TopK."""
         planned = self._plan_recursive(node.input)
         _mark_rows_dropped_above(planned)
-        if len(node.by) == 1 and isinstance(node.by[0]._ir, FieldRef):
-            _hand_top_to_aggregate(
-                planned, node.by[0]._ir.name, node.descending[0], node.k
-            )
+        by = [e._ir.name for e in node.by if isinstance(e._ir, FieldRef)]
+        if len(by) == len(node.by) and not any(node.descending[1:]):
+            _hand_top_to_aggregate(planned, by, node.descending[0], node.k)
         return PhysicalTopK(
             input=planned,
             k=node.k,
@@ -769,7 +766,7 @@ class PhysicalPlanner:
         """Plan a Limit."""
         planned = self._plan_recursive(node.input)
         if node.n is not None and node.n >= 0 and (node.offset or 0) >= 0:
-            _hand_top_to_aggregate(planned, None, False, (node.offset or 0) + node.n)
+            _hand_top_to_aggregate(planned, [], False, (node.offset or 0) + node.n)
         return PhysicalLimit(
             input=planned,
             n=node.n,
@@ -1920,10 +1917,11 @@ def _groups_text_in_place(
 ) -> bool:
     """Whether a deferred filter may hand on a sparse mask too: the
     aggregate groups by a text column and everything after the first filter
-    is a filter or plain columns (renamed or not), so the unselected rows
-    cost the pipeline nothing (the aggregate hashes the kept strings in
-    place). Group keys of the last projection may also be ``when(cond)
-    .then(text).otherwise("")`` (``_blanked_text_keys``)."""
+    is a filter, plain columns (renamed or not) or a constant (a row count
+    of captured code counts one), so the unselected rows cost the pipeline
+    nothing (the aggregate hashes the kept strings in place). Group keys of
+    the last projection may also be ``when(cond).then(text).otherwise("")``
+    (``_blanked_text_keys``)."""
     filtered = False
     blankable = _blanked_text_keys(fused, aggregate)
     last = len(fused.operations) - 1
@@ -1932,7 +1930,8 @@ def _groups_text_in_place(
             filtered = True
         elif filtered and op.op_type == "project":
             for e in op.exprs or ():
-                if renamed_column(e) is not None:
+                node = e._ir.arg if isinstance(e._ir, Alias) else e._ir
+                if renamed_column(e) is not None or isinstance(node, IRLiteral):
                     continue
                 if i == last and extract_output_name(e) in blankable:
                     continue
@@ -1947,18 +1946,59 @@ def _groups_text_in_place(
     return False
 
 
+def _below_picked_columns(plan: PhysicalPlan) -> PhysicalPlan:
+    """``plan`` without steps on top that only leave out columns."""
+    while True:
+        if isinstance(plan, PhysicalProject):
+            if not all(isinstance(expr._ir, FieldRef) for expr in plan.exprs):
+                return plan
+        elif not isinstance(plan, PhysicalMaterialize):
+            return plan
+        plan = plan.input
+
+
 def _hand_top_to_aggregate(
-    plan: PhysicalPlan, by: str | None, descending: bool, k: int
+    plan: PhysicalPlan, by: list[str], descending: bool, k: int
 ) -> None:
-    """Tell a group-by right under a top-k by one of its aggregates (or
-    under a limit: ``by`` None) which groups survive it
-    (``PhysicalHashAggregate.top_groups``). Not through a filter of the
-    groups (``having``) or onto a group key."""
+    """Tell a group-by under a top-k which groups survive it
+    (``PhysicalHashAggregate.top_groups``): the first of ``by`` is one of its
+    aggregates, the others are group keys, in ascending order. Or under a limit
+    (nothing in ``by``). Through projections that keep the columns of ``by``
+    and read no other rows, and not through a filter of the groups
+    (``having``) or onto a group key alone."""
+    while by:
+        if isinstance(plan, PhysicalProject):
+            steps = [plan.exprs]
+        elif isinstance(plan, PhysicalFusedPipeline):
+            steps = [op.exprs or () for op in reversed(plan.operations)]
+        else:
+            break
+        for exprs in steps:  # (a filter or limit has none)
+            read: dict[str, str | None] = {}
+            for expr in exprs:
+                node = expr._ir.arg if isinstance(expr._ir, Alias) else expr._ir
+                if isinstance(node, FieldRef):
+                    read[extract_output_name(expr)] = node.name
+                elif isinstance(node, IRLiteral):
+                    read[extract_output_name(expr)] = None  # settles no tie
+                elif not is_row_wise(node):
+                    return
+            if not read.keys() >= set(by):
+                return
+            if read[by[0]] is None:
+                return
+            by = [name for name in map(read.get, by) if name is not None]
+        plan = plan.input
     if not isinstance(plan, PhysicalHashAggregate) or plan.having is not None:
         return
-    if by is not None and by not in {extract_output_name(e) for e in plan.agg_exprs}:
+    first = by[0] if by else None
+    if first is not None and first not in map(extract_output_name, plan.agg_exprs):
         return
-    plan.top_groups = TopGroups(by, descending, k)
+    keys = {extract_output_name(e) for e in plan.group_by}
+    ties = tuple(itertools.takewhile(keys.__contains__, by[1:]))
+    if len(by) > 1 and not ties:
+        return
+    plan.top_groups = TopGroups(first, descending, k, ties)
 
 
 def _mark_rows_dropped_above(plan: PhysicalPlan) -> None:

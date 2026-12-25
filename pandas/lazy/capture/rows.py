@@ -23,7 +23,10 @@ the two are one plan, and pruning drops labels that nobody reads.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import (
+    dataclass,
+    replace,
+)
 import functools
 import itertools
 import operator
@@ -156,6 +159,8 @@ class RowIndex:
     # the labels of the first level in eager's order, where that is not sorted:
     # ``unstack`` puts its rows and columns in this order
     outer: tuple[Hashable, ...] = ()
+    # the labels are known to be numbers that rows once had, not data
+    from_range: bool = False
 
     @classmethod
     def of(cls, names: Iterable[Hashable], taken: Iterable[str] = ()) -> RowIndex:
@@ -193,6 +198,27 @@ class RowIndex:
 
 
 RANGE = RowIndex("range")
+
+
+def row_numbers(index: Index) -> bool:
+    """Whether labels look like the numbers of rows: integers without a name.
+
+    The keys of a group-by and other labels that are data have a name, or are
+    of another type.
+    """
+    return (
+        not isinstance(index, MultiIndex)
+        and index.name is None
+        and getattr(index.dtype, "kind", "O") in ("i", "u")
+    )
+
+
+def with_new_numbers[Result: (DataFrame, Series)](result: Result) -> Result:
+    """An eager result, numbered from 0 if its labels are ``row_numbers``."""
+    if row_numbers(result.index):
+        result = result.copy(deep=False)
+        result.index = RangeIndex(len(result))
+    return result
 
 
 def _outputs(columns: dict[Hashable, Expr]) -> list[Expr]:
@@ -638,7 +664,8 @@ class Rows:
     def _labels_index(self) -> RowIndex:
         if self.index.kind != "range":
             return self.index
-        return RowIndex.of([None], self.plain.columns)
+        index = RowIndex.of([None], self.plain.columns)
+        return replace(index, from_range=True)
 
     def with_labels(self) -> tuple[LazyDataFrame, RowIndex]:
         """The labelled plan with a default index written out as a column."""
@@ -657,6 +684,30 @@ class Rows:
                 share_statistics(self._source, data)
                 self._numbered = self._with_added(data.lazy())  # type: ignore[no-untyped-call]
         return self._numbered, index
+
+    def renumbered(self) -> Rows:
+        """These rows numbered from 0, if their labels are ``row_numbers``.
+
+        Then nothing has to find the labels that eager gives them.
+        """
+        index = self.index
+        if index.kind == "range" or len(index.columns) > 1:
+            return self
+        if self._index is not None:
+            numbers = row_numbers(self._index)
+        else:
+            numbers = index.names[0] is None and (
+                index.from_range
+                or getattr(
+                    self.labelled.schema[index.columns[0]].to_pandas_dtype(), "kind", ""
+                )
+                in ("i", "u")
+            )
+        if not numbers:
+            return self
+        rows = Rows(self.plain, self.plain, RANGE)
+        rows._members, rows._count = self._members, self._count
+        return rows
 
     # --- running ---
 
