@@ -30,6 +30,7 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
+from pandas.lazy.sql_frontend.asof import asof_join
 from pandas.lazy.sql_frontend.join_order import JoinOrder
 from pandas.lazy.sql_frontend.matching import (
     Matcher,
@@ -131,7 +132,7 @@ class Sources:
         side = str(join.args.get("side") or "").upper()
         kind = str(join.args.get("kind") or "").upper()
         method = str(join.args.get("method") or "").upper()
-        if method not in ("", "NATURAL"):
+        if method not in ("", "NATURAL", "ASOF"):
             raise unsupported(join)
         on, using = join.args.get("on"), join.args.get("using")
         if kind in ("SEMI", "ANTI"):
@@ -142,6 +143,10 @@ class Sources:
             how = side.lower() or "inner"
         else:
             raise unsupported(join)
+        if method == "ASOF":
+            if how not in ("inner", "left"):
+                raise unsupported(join)
+            how = f"asof {how}"
         plain = not (on or using or method or side or kind)
         if how in ("right", "full") and any(
             step.how == "inner" and step.conditions == [] for step in self.steps[1:]
@@ -159,6 +164,8 @@ class Sources:
             ):
                 raise unsupported(join, "a column of the query around it")
         elif using or method:
+            if method == "ASOF" and not using:
+                raise SQLError(f"an ASOF JOIN needs ON or USING: {text_of(join)}")
             names = (
                 [name.name for name in using]
                 if using
@@ -185,8 +192,10 @@ class Sources:
             right = [c for c in mine if c.name == name]
             if len(left) != 1 or len(right) != 1:
                 raise SQLError(f"column {name!r} of USING must be once in each table")
+            # (the last one of an ASOF JOIN is that of the nearest row)
+            nearest = step.how.startswith("asof") and name == names[-1]
             step.conditions.append(
-                exp.EQ(
+                (exp.GTE if nearest else exp.EQ)(
                     this=column_node(left[0].physical),
                     expression=column_node(right[0].physical),
                 )
@@ -342,7 +351,7 @@ class Sources:
                 pool += step.conditions
                 continue
             names = {name for item in items for name in item.names}
-            if step.how in ("left", "semi", "anti") and i > last_outer:
+            if step.how not in ("right", "full") and i > last_outer:
                 # conditions on the tables so far can come before this join
                 early = [
                     node
@@ -360,6 +369,10 @@ class Sources:
 
     def _outer(self, left: Relation, right: Relation, step: _Step) -> Relation:
         how, conditions = step.how, step.conditions
+        if how.startswith("asof"):
+            return asof_join(
+                self.statement, left, right, conditions, how == "asof left"
+            )
         if how == "right":
             left, right = right, left
         if how != "full":

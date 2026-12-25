@@ -151,3 +151,31 @@ def test_fraction_beside_nullable_integers_in_a_nested_when(dtype, engine):
     result = query.collect() if engine else _reference(query)
     assert result["x"].tolist() == [1, 0.5, 3]
     assert result["y"].tolist() == [1, 0.5, 0.75]
+
+
+@pytest.mark.parametrize("text", ["string", "string[python]", "large_string[pyarrow]"])
+@pytest.mark.parametrize("filled", [True, False])
+def test_not_of_a_missing_comparison_beside_a_nested_when(text, filled):
+    # text next to a column of constants is computed by pandas: missing stays missing
+    pytest.importorskip("pyarrow")
+    if "pyarrow" in text:
+        import pyarrow as pa
+
+        text = pd.ArrowDtype(pa.large_string())
+    frame = pd.DataFrame(
+        {
+            "s": pd.array([None, "a", None, "b"], text),
+            "u": pd.array(["x", "y", "z", "w"], text),
+            "i": pd.array([None, 1, 3, None], "Int64"),
+        }
+    )
+    test = ~(col("s") == "a")
+    inner = when(col("i") > 0).then(lit("i")).otherwise(lit(""))
+    lazy_frame = frame.lazy().select(
+        when(test.fill_null(False) if filled else test)
+        .then(col("u").str.slice(0, 1))
+        .otherwise(inner)
+        .alias("c")
+    )
+    for options in ({}, {"optimize": False, "use_physical_planner": False}):
+        assert lazy_frame.collect(**options)["c"].tolist() == ["", "i", "i", "w"]

@@ -37,6 +37,9 @@ the compiled parser, about four times as fast.
 - Inner, left, right, full, cross, semi, anti and natural joins, with `ON`
   conditions that are not only equalities, `USING`, tables after commas, and
   joins in parentheses.
+- `ASOF [LEFT] JOIN`: the nearest row by a number or a time (`>=`, `>`, `<=` or
+  `<`), with any number of equalities beside it. Of several right rows that are
+  equally near, SQL does not say which one is taken.
 - Subqueries as tables, as values, in `IN`, `EXISTS` and `= ANY`, also
   correlated ones. They become joins and group-bys: none runs once per row. A
   value from more than one row is an error when the query runs.
@@ -55,7 +58,7 @@ decides how the text is read: whether `7 / 2` is `3`, or where NULL sorts.
 
 A query with a part that is not supported raises `UnsupportedSQLError`; the
 translation never passes over a part. Not supported today: a full or
-right join after comma tables, `DISTINCT` in a window whose first row moves or that
+right join after comma tables, `ASOF RIGHT` and `ASOF FULL`, `DISTINCT` in a window whose first row moves or that
 looks ahead, windows by a number of months or of groups, and columns of lists, structs or maps other than to select them.
 
 ## Missing values are NULL
@@ -111,6 +114,7 @@ The package is `pandas/lazy/sql_frontend/`:
 | `names.py`, `binder.py` | one name in the plan for each column; which column a name means |
 | `values.py`, `functions.py`, `try_cast.py` | expressions and conditions |
 | `sources.py`, `join_order.py`, `matching.py` | `FROM`: the order of the joins, where conditions go |
+| `asof.py` | `ASOF JOIN` |
 | `subqueries.py` | subqueries as joins |
 | `select.py`, `aggregates.py`, `rollup.py` | the clauses of a `SELECT` |
 | `windows.py`, `frames.py` | window functions, and which rows they read |

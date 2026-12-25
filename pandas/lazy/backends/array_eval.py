@@ -63,6 +63,7 @@ from pandas.lazy.eval import (
     Evaluator,
     reads_a_column,
 )
+from pandas.lazy.expr_props import child_nodes
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -721,6 +722,29 @@ def _numpy_case_when(
     result = result.astype(object)
     result[missing] = None
     return result
+
+
+def _columns_read(node: IRNode) -> set[str] | None:
+    """The names of the columns in ``node``; None if a part of it is not known."""
+    if isinstance(node, FieldRef):
+        return {node.name}
+    names: set[str] = set()
+    children = child_nodes(node)
+    for child in () if children is None else children:
+        below = _columns_read(child)
+        if below is None:
+            return None
+        names |= below
+    return None if children is None else names
+
+
+def _decoded(arr: ArrayLike) -> ArrayLike:
+    """Text held as codes into a dictionary, as text."""
+    if isinstance(arr, (pa.Array, pa.ChunkedArray)) and pa.types.is_dictionary(
+        arr.type
+    ):
+        return arr.cast(arr.type.value_type)
+    return arr
 
 
 def _is_text_dtype(target: Dtype) -> bool:
@@ -2136,18 +2160,27 @@ class ArrayEvaluator:
     def _eager_node(self, node: Call, reason: str) -> ArrayLike:
         """Evaluate a whole IR subtree with eager pandas over the input columns.
 
-        Columns are wrapped zero-copy (no storage change); the result is taken
-        back in whatever format pandas produced.
+        Columns are wrapped in their planned type, which decides what a comparison
+        with a missing value gives; the result is taken back in whatever format
+        pandas produced.
         """
         import pandas as pd
         from pandas.api.extensions import ExtensionArray
 
         record_fallback(getattr(node, "function", type(node).__name__), reason)
-        df = pd.DataFrame(
-            {name: array_to_pandas(arr) for name, arr in self._arrays.items()},
-            copy=False,
-        )
-        result = Evaluator(df).evaluate(node)
+        fields = self._schema.fields if self._schema is not None else {}
+        read = _columns_read(node)
+        if read is None or not read & self._arrays.keys():
+            read = set(self._arrays)
+        columns = {}
+        for name, arr in self._arrays.items():
+            if name not in read:
+                continue
+            dtype = fields.get(name)
+            if dtype is not None and dtype.is_string():
+                arr = _decoded(arr)
+            columns[name] = array_to_pandas(arr, dtype)
+        result = Evaluator(pd.DataFrame(columns, copy=False)).evaluate(node)
         if isinstance(result, (pd.Series, ExtensionArray)):
             # (a lag or lead gives a bare masked array)
             return extract_array(result)

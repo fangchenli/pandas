@@ -162,6 +162,15 @@ class TestErrors:
                 "SELECT n FROM r",
                 "have 1 and 2 columns",
             ),
+            ("SELECT a.i FROM t a ASOF JOIN t b", "needs ON or USING"),
+            (
+                "SELECT a.i FROM t a ASOF JOIN t b ON a.i = b.i",
+                "needs a condition such as a.time >= b.time",
+            ),
+            (
+                "SELECT a.i FROM t a ASOF JOIN t b ON a.i > b.i AND a.f > b.f",
+                "has one inequality",
+            ),
         ],
     )
     def test_not_valid(self, df, query, message):
@@ -190,6 +199,10 @@ class TestErrors:
             "SELECT i FROM t USING SAMPLE 10%",
             "SELECT no_such_function(i) FROM t",
             "SELECT TRY_CAST(s AS UBIGINT) FROM t",
+            "SELECT a.i FROM t a ASOF RIGHT JOIN t b ON a.i > b.i",
+            "SELECT a.i FROM t a ASOF JOIN t b ON a.s > b.s",
+            "SELECT a.i FROM t a ASOF JOIN t b ON a.i > b.i AND a.f <> b.f",
+            "SELECT a.i FROM t a ASOF JOIN t b ON a.i + b.i > 3",
         ],
     )
     def test_not_supported(self, df, query):
@@ -418,6 +431,38 @@ class TestQueries:
 
 
 class TestPlans:
+    @pytest.mark.parametrize("backend", ["numpy_nullable", "pyarrow", None])
+    def test_nearest_row(self, backend):
+        trades = pd.DataFrame(
+            {
+                "id": [1, 2, 3, 4],
+                "ticker": ["x", "y", "x", None],
+                "time": pd.to_datetime(
+                    ["2020-01-02", "2020-01-01", "2020-01-05", "2020-01-05"]
+                ),
+            }
+        )
+        quotes = pd.DataFrame(
+            {
+                "ticker": ["x", "x", "y", None],
+                "time": pd.to_datetime(
+                    ["2020-01-04", None, "2020-01-03", "2020-01-01"]
+                ),
+                "price": [10, 20, 30, 40],
+            }
+        )
+        if backend is not None:
+            quotes = quotes.convert_dtypes(dtype_backend=backend)
+        query = (
+            "SELECT id, price FROM trades ASOF {} JOIN quotes USING (ticker, time) "
+            "ORDER BY id"
+        )
+        matched = sql(query.format(""), trades=trades, quotes=quotes).collect()
+        assert matched.astype("int64").to_numpy().tolist() == [[3, 10]]
+        every = sql(query.format("LEFT"), trades=trades, quotes=quotes).collect()
+        assert every["id"].tolist() == [1, 2, 3, 4]
+        assert every["price"].isna().tolist() == [True, True, False, True]
+
     def test_joins_that_leave_fewer_rows_come_first(self):
         n = 60_000
         sales = _ints(*range(n)).assign(item=lambda t: t["x"] % 500, day=1)
