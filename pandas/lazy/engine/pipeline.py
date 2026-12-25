@@ -201,7 +201,11 @@ def _streamed_aggregate(
     if isinstance(node, (PhysicalHashAggregate, PhysicalDistinct)) and budget.choice(
         node,
         "in_batches",
-        lambda: _few_groups(scan, node) or _many_rows(pipeline, scan, node, ctx),
+        lambda: (
+            _few_groups(scan, node)
+            or _few_computed_groups(pipeline, scan, node, ctx)
+            or _many_rows(pipeline, scan, node, ctx)
+        ),
     ):
         if node.ties_checked:
             # (there is room to keep their order: to find ties would mean to
@@ -335,6 +339,34 @@ def _few_groups(
     return True
 
 
+def _few_computed_groups(
+    pipeline: Pipeline,
+    scan: PhysicalParquetScan,
+    node: PhysicalHashAggregate | PhysicalDistinct,
+    ctx: ExecutionContext,
+) -> bool:
+    """``_few_groups`` for a group-by whose keys are computed on the way, such as the
+    year of a date: rows of the first row group tell."""
+    keys = _compared(node)
+    if (
+        isinstance(node, PhysicalDistinct)
+        or set(keys) <= set(scan.output_schema.names)
+        or scan.file_rows() < _COMPUTED_GROUPS_MIN_ROWS
+        or not all(map(_cheap, pipeline.operators))
+    ):
+        return False
+    found = _sampled(pipeline, scan, scan.matching_groups()[:1], ctx)
+    if found is None:
+        return False
+    sample = found[0]
+    try:
+        table = pa.table({key: pa.array(sample[key]) for key in keys})
+        groups = table.group_by(keys).aggregate([])
+    except (KeyError, TypeError, pa.ArrowException):
+        return False
+    return groups.num_rows <= _FEW_GROUPS * table.num_rows
+
+
 # A group-by or distinct takes the batches of a Parquet scan too big to read
 # whole (``MemoryBudget.too_big_to_read_whole``), and where its groups are few
 # (``_few_groups``): at most this share of a sample's rows.
@@ -342,6 +374,8 @@ _FEW_GROUPS = 0.01
 # (up to this share, more samples tell, over files of so many rows)
 _SOME_GROUPS = 0.25
 _SOME_GROUPS_MIN_ROWS = 1 << 23
+# (over fewer rows both ways take about as long where the keys are computed)
+_COMPUTED_GROUPS_MIN_ROWS = 1 << 21
 # (a whole-number key with so many values at most has few groups in any case)
 _SOME_VALUES = 1 << 17
 # (over fewer rows a distinct is done at once, in batches or not)
