@@ -1734,7 +1734,7 @@ class AsofJoin(LogicalPlan):
 
 @dataclass
 class TimeRolling(LogicalPlan):
-    """Statistics over a time window ending at each row (see
+    """Statistics over a time window of each row (see
     ``TimeRollingSpec``). One output row per input row, in the input order:
     the ``by`` columns, the time column, the statistics."""
 
@@ -1761,7 +1761,7 @@ class TimeRolling(LogicalPlan):
     def __repr__(self) -> str:
         spec = self.spec
         by = f", by={list(spec.by)}" if spec.by else ""
-        return f"TimeRolling({spec.index_column}, period={spec.period}{by})"
+        return f"TimeRolling({spec.index_column}, {spec.length}{by})"
 
 
 @dataclass

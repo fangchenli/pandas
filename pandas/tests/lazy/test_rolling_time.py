@@ -87,6 +87,63 @@ def test_matches_eager_rolling(storage, period, closed, by, func):
         tm.assert_frame_equal(query.collect(**kwargs), expected, obj=mode)
 
 
+@pytest.mark.parametrize("storage", STORAGES)
+@pytest.mark.parametrize("closed", ["right", "left", "both", "neither"])
+@pytest.mark.parametrize("by", [None, "k"])
+@pytest.mark.parametrize("far_apart", [False, True])
+def test_between_two_times(storage, closed, by, far_apart):
+    rng = np.random.default_rng(2)
+    frame = _frame()[:120]
+    # many rows of one time, in no order, and windows that may be empty or open
+    frame["t"] = frame["t"].dt.floor("2h")
+    if far_apart:
+        # (more nanoseconds than an integer of 64 bits counts)
+        frame["t"] = frame["t"].astype("datetime64[ns]")
+        frame.loc[[0, 1], "t"] = pd.to_datetime(["1700-01-01", "2250-01-01"])
+    frame = frame.sample(frac=1, random_state=3, ignore_index=True)
+    for name, low, high in (("lo", -9, 3), ("hi", -3, 9)):
+        hours = pd.to_timedelta(rng.integers(low, high, len(frame)), unit="h")
+        frame[name] = (frame["t"] + hours).where(rng.random(len(frame)) < 0.9)
+    rows = []
+    for row in frame.itertuples():
+        inside = frame if by is None else frame[frame["k"] == row.k]
+        if row.lo is not pd.NaT:
+            t = inside["t"]
+            inside = inside[t >= row.lo if closed in ("left", "both") else t > row.lo]
+        if row.hi is not pd.NaT:
+            t = inside["t"]
+            inside = inside[t <= row.hi if closed in ("right", "both") else t < row.hi]
+        v = inside["v"]
+        rows.append([v.sum(min_count=1), v.min(), v.max(), v.mean(), v.std()])
+    expected = pd.DataFrame(rows, columns=["sum", "min", "max", "mean", "std"])
+    types = dict(STORAGES[storage])
+    if storage == "arrow":
+        types |= dict.fromkeys(["t", "lo", "hi"], "timestamp[ns][pyarrow]")
+    stored = frame.astype(types)
+    windows = stored.lazy().rolling("t", between=("lo", "hi"), by=by, closed=closed)
+    query = windows.agg(*(getattr(col("v"), f)().alias(f) for f in expected))
+    for mode, kwargs in MODES.items():
+        result = query.collect(**kwargs)
+        tm.assert_series_equal(result["t"], stored["t"])
+        result = result[list(expected)].astype("float64")
+        tm.assert_frame_equal(result, expected, obj=mode)
+
+
+def test_between_without_one_end():
+    times = pd.to_datetime(["2024-01-02", "2024-01-01", "2024-01-04"])
+    frame = pd.DataFrame({"t": times, "v": [1, 2, 4]})
+    total = col("v").sum().alias("s")
+    query = frame.lazy().rolling("t", between=(None, "t")).agg(total)
+    assert "between=None and t" in query.explain()
+    assert query.collect()["s"].tolist() == [3, 2, 7]
+    query = frame.lazy().rolling("t", between=("t", None)).agg(total)
+    assert query.collect()["s"].tolist() == [5, 7, 4]
+    missing = frame.assign(t=frame["t"].where(frame["v"] > 1)).lazy()
+    query = missing.rolling("t", between=(None, None)).agg(total)
+    with pytest.raises(ValueError, match="'t' has missing values"):
+        query.collect()
+
+
 def test_inside_a_larger_query():
     frame = _frame()
     query = (
@@ -144,6 +201,14 @@ def test_invalid_arguments():
         lazy_frame.rolling("t", period="1h", closed="middle")
     with pytest.raises(KeyError, match="no columns"):
         lazy_frame.rolling("t", period="1h", by="nope")
+    with pytest.raises(ValueError, match="either 'period' or 'between'"):
+        lazy_frame.rolling("t")
+    with pytest.raises(ValueError, match="either 'period' or 'between'"):
+        lazy_frame.rolling("t", period="1h", between=("t", "t"))
+    with pytest.raises(KeyError, match="no column 'nope'"):
+        lazy_frame.rolling("t", between=("nope", "t"))
+    with pytest.raises(TypeError, match="'v' must be a datetime column"):
+        lazy_frame.rolling("t", between=("t", "v"))
     windows = lazy_frame.rolling("t", period="1h", by="k")
     with pytest.raises(ValueError, match="at least one aggregation"):
         windows.agg()

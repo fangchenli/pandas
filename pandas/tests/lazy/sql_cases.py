@@ -637,6 +637,25 @@ QUERIES = [
         "select a.i, b.k from t a asof left join t b on a.ab = b.ab and a.k = b.a "
         "and a.n >= b.n"
     ),
+    # windows of months
+    (
+        "select i, sum(i) over (order by d range interval 3 month preceding) a, "
+        "count(*) over (order by d desc range between interval 1 month preceding and "
+        "interval 1 year following) b, avg(f) over (partition by b order by d::date "
+        "range between current row and interval 2 quarter following) c from t"
+    ),
+    (
+        "select i, max(i) over (order by d range between interval 1 year preceding and "
+        "interval 1 month preceding) a, min(i) over (order by d desc range between "
+        "interval 1 month following and interval 20 month following) b, stddev(i) over "
+        "(order by d range between interval 1 year preceding and current row) c from t"
+    ),
+    (
+        "select i, sum(k) over (order by d nulls first range between unbounded "
+        "preceding and interval 5 month following) a, count(k) over (order by i range "
+        "between 5 preceding and 1 preceding) b, sum(i) over (order by i range between "
+        "unbounded preceding and 2 preceding) c from t"
+    ),
     # intervals of a length that differs by row
     "select d + interval (i) day, d - interval (k) week, interval (a) hour + d from t",
     "select d + i * interval '1' day, d - interval 2 minute * k from t",
@@ -1010,11 +1029,21 @@ class Expressions:
 
     def window_by_value(self, by):
         r = self.r
-        column, unit = r.choice([("i", "{}"), ("j", "{}"), ("d", "interval {} day")])
+        column, unit = r.choice(
+            [
+                *(("i", "{}"), ("j", "{}"), ("d", "interval {} day")),
+                *(("d", "interval {} month"), ("d", "interval {} year")),
+            ]
+        )
         order = f"order by {r.choice(self.names)}.{column}"
         order += r.choice(["", " desc"]) + r.choice(["", " nulls first"])
         function = r.choice(["sum", "count", "avg", "min", "max"])
         frame = f"range between {self.bounds(unit)}"
+        if r.random() < 0.2:
+            side = r.choice(["preceding", "following"])
+            near, far = unit.format(1), unit.format(r.randint(2, 9))
+            ends = [f"{far} {side}", f"{near} {side}"][:: -1 if side[0] == "f" else 1]
+            frame = f"range between {' and '.join(ends)}"
         return f"{function}({self.number(1)}) over ({by}{order} {frame})"
 
     def bounds(self, unit):
