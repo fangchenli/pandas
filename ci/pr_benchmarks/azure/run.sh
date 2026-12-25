@@ -66,7 +66,15 @@ until [ "$(az storage blob exists --account-name "$AZURE_STORAGE_ACCOUNT" \
     fi
     sleep 30
 done
+# Pull request code can write this file, so it can have any size.
+bytes=$(az storage blob show --account-name "$AZURE_STORAGE_ACCOUNT" \
+    --container-name results --name "$blob" --auth-mode login \
+    --query properties.contentLength --output tsv)
+if ((bytes > 20000000)); then
+    echo "::error::The results are too large: $bytes bytes."
+    exit 1
+fi
 az storage blob download --account-name "$AZURE_STORAGE_ACCOUNT" \
     --container-name results --name "$blob" --auth-mode login \
     --file results.json --output none
-echo "Received $(stat --format %s results.json) bytes"
+echo "Received $bytes bytes"

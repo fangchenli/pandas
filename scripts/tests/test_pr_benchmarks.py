@@ -3,12 +3,14 @@ from pathlib import Path
 import subprocess
 import sys
 from textwrap import dedent
+from functools import partial
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "ci" / "pr_benchmarks"))
 
 from changed_code import (
+    changed_benchmarks,
     changed_code,
     changed_cython,
     changed_python,
@@ -18,6 +20,7 @@ from related import (
     Watch,
     choose,
     failed_modules,
+    run_all_values,
     run_benchmark,
 )
 import report
@@ -107,6 +110,52 @@ class B:
     else:
         old, new = f"{old}\n{rest}", f"{new}\n{rest}"
     assert changed_python(old, new) == (changed, inherited)
+
+
+@pytest.mark.parametrize(
+    "added, changed, inherited",
+    [
+        ("_fast = True", {"A.f"}, {}),
+        ("take = other", set(), {"B": ["take"]}),
+        ("__slots__ = ()", {"B.g"}, {}),
+        ("__doc__ = 'x'", set(), {}),
+    ],
+)
+def test_new_class_attribute(added, changed, inherited):
+    old = """
+class A:
+    _fast = False
+    def f(self): return self._fast
+class B(A):
+    def g(self): pass
+"""
+    assert changed_python(old, f"{old}    {added}\n") == (changed, inherited)
+
+
+@pytest.mark.parametrize(
+    "old, new, expected",
+    [
+        ("params = [1]", "params = [1, 2]", {"A.time_a", "B.time_b"}),
+        ("params = [1]", "params = [1]\n    number = 1", {"A.time_a", "B.time_b"}),
+        ("N = 1", "N = 2", {"C.time_c"}),
+        ("time_d.unit = 1", "time_d.unit = 2", {"time_d"}),
+    ],
+)
+def test_changed_benchmark_parameters(old, new, expected):
+    text = """
+N = 1
+class A:
+    params = [1]
+    def time_a(self, n): pass
+class B(A):
+    def time_b(self, n): pass
+class C:
+    params = [N]
+    def time_c(self, n): pass
+def time_d(): pass
+time_d.unit = 1
+"""
+    assert changed_benchmarks(text, text.replace(old, new)) == expected
 
 
 @pytest.fixture
@@ -259,7 +308,11 @@ def test_def_that_only_cython_calls(tmp_path, commit):
     """
     files = {
         "pandas/_libs/a.pyx": source,
-        "pandas/core/b.py": "def f(x):\n    return a.roll_max(x)\n",
+        "pandas/core/b.py": """
+        def f(x):
+            '''Like _work.'''
+            return a.roll_max(x)  # _work
+        """,
     }
     base = commit(files)
     changed = source.replace("return x\n", "return x + 1\n")
@@ -348,6 +401,40 @@ def test_watch_marks_inherited_methods(watch, tmp_path, monkeypatch):
     assert not watched.is_changed_python(watched_example.A.other.__code__)
 
 
+def test_watch_looks_inside_partial_and_base_classes(watch):
+    class Base:
+        def __init__(self): ...
+
+    class Child(Base): ...
+
+    class Other: ...
+
+    def function(): ...
+
+    Base.__module__ = function.__module__ = "pandas._libs.a"
+    watched = watch(cython={"pandas._libs.a": ["function", "__init__"]})
+    assert watched.is_changed_cython(partial(partial(function, 1), 2))
+    assert watched.is_changed_cython(Child)
+    assert not watched.is_changed_cython(Other)
+    assert not watched.is_changed_cython(partial(len))
+
+
+def test_every_value_is_used_when_combinations_are_skipped():
+    class Benchmark:
+        params = (["a", "b"], ["x", "y", "z"])
+
+    accepted = {0, 1, 5}  # (a, x), (a, y), (b, z)
+    ran = []
+
+    def run(i):
+        ran.append(i)
+        return i in accepted
+
+    tried = run_all_values(Benchmark, run)
+    assert accepted <= set(tried)
+    assert len(ran) == len(set(ran))
+
+
 @pytest.mark.parametrize("changed, found", [(True, [("a", 1.0)]), (False, [])])
 def test_benchmark_that_fails_in_changed_code_is_kept(watch, changed, found, tmp_path):
     def fails():
@@ -374,7 +461,7 @@ def test_benchmark_that_fails_in_changed_code_is_kept(watch, changed, found, tmp
     process = context.Process(target=run_benchmark, args=args)
     process.start()
     sender.close()
-    assert receiver.recv() == found
+    assert receiver.recv() == (found, [0])
     process.join()
 
 

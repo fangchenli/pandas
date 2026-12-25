@@ -1,8 +1,9 @@
 """
 Choose the benchmarks that run the code a pull request changes.
 
-Every benchmark is run once with each of its parameters, while watching for the
-changed functions. The ones that spend the largest share of their time in those
+Every benchmark is run a few times, so that each value of each parameter is used,
+while watching for the changed functions. Where that finds some, the other sets of
+parameters are run too. The ones that spend the largest share of their time in those
 functions are kept, up to a limit. Benchmarks run side by side in here, because
 only the share matters and not the exact time.
 
@@ -15,6 +16,8 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import functools
+import gc
 import importlib
 import inspect
 import itertools
@@ -50,6 +53,7 @@ class Watch:
         self.benchmark_dir = os.path.dirname(benchmark_dir) + os.sep
         self.unseen = set(changed["unseen"])
         self.known: dict = {}
+        self.types: dict = {}
         for path, classes in changed["inherited"].items():
             self._mark_inherited(path, classes)
         self.reset()
@@ -108,23 +112,36 @@ class Watch:
         return known
 
     def is_changed_cython(self, function) -> bool:
+        while isinstance(function, functools.partial):
+            function = function.func
+        if isinstance(function, type):
+            # Calling a class runs its constructor.
+            return self.is_changed_member(function, "__init__")
+        name = getattr(function, "__name__", None)
         module = getattr(function, "__module__", None)
         if not isinstance(module, str):
             owner = getattr(function, "__objclass__", None)
             owner = owner or type(getattr(function, "__self__", None))
-            module = getattr(owner, "__module__", None)
+            return isinstance(name, str) and self.is_changed_member(owner, name)
         self.near |= module in self.unseen
         pattern = self.cython.get(module)
-        name = getattr(function, "__name__", None)
         if pattern is None or not isinstance(name, str):
             return False
-        # Calling a class runs its constructor.
-        names = (
-            ("__cinit__", "__init__", "__new__")
-            if isinstance(function, type)
-            else (name,)
-        )
-        return any(pattern.fullmatch(n) for n in names)
+        return pattern.fullmatch(name) is not None
+
+    def is_changed_member(self, owner: type, name: str) -> bool:
+        """Whether a class, or one that it inherits from, has a changed method."""
+        if (known := self.types.get((owner, name))) is None:
+            names = ("__cinit__", "__init__", "__new__")
+            names = names if name == "__init__" else (name,)
+            modules = {cls.__module__ for cls in type.mro(owner)}
+            patterns = [self.cython[m] for m in modules if m in self.cython]
+            known = self.types[owner, name] = (
+                any(pattern.fullmatch(n) for pattern in patterns for n in names),
+                not self.unseen.isdisjoint(modules),
+            )
+        self.near |= known[1]
+        return known[0]
 
     @contextlib.contextmanager
     def on(self):
@@ -221,10 +238,36 @@ def spread(benchmark) -> list[int]:
     return sorted(chosen)
 
 
+def run_all_values(benchmark, run) -> list[int]:
+    """
+    Run until every value of every parameter was used, and return what was tried.
+
+    A benchmark can skip some combinations, so a value may need several attempts.
+    """
+    sets = list(itertools.product(*(range(len(v)) for v in benchmark.params)))
+    tried, used = set(), set()
+
+    def attempt(i: int) -> None:
+        tried.add(i)
+        if run(i):
+            used.update(enumerate(sets[i]))
+
+    for i in spread(benchmark):
+        attempt(i)
+    for i, values in enumerate(sets):
+        if i not in tried and not used.issuperset(enumerate(values)):
+            attempt(i)
+    return sorted(tried)
+
+
 def run_benchmark(
-    benchmark, which: list[int], watch: Watch, connection, folder: str
+    benchmark, which: list[int] | None, watch: Watch, connection, folder: str
 ) -> None:
-    """Run one benchmark with some of its parameters, in a child process."""
+    """
+    Run one benchmark with some of its parameters, in a child process.
+
+    Without ``which``, it runs enough of them to use every value of every parameter.
+    """
     # Some benchmarks write files with the same name.
     os.chdir(folder)
     # If memory runs out, lose this process and not the one that waits for it.
@@ -233,39 +276,52 @@ def run_benchmark(
     sink = os.open(os.devnull, os.O_WRONLY)
     os.dup2(sink, 1)
     os.dup2(sink, 2)
+    # Benchmarks collect garbage before every run. Leave out what was there before,
+    # which is all the imported modules and most of the work.
+    gc.freeze()
     found = []
     if benchmark._setup_cache is not None:
         benchmark.set_cache(benchmark.do_setup_cache())
     names = full_names(benchmark)
-    for i in which:
+
+    def run(i: int) -> bool:
+        """Whether the benchmark accepts these parameters."""
         name = names[i]
         if benchmark.params:
             benchmark.set_param_idx(i)
         near = False
         watch.reset()
         try:
-            with watch.on():
-                skip = benchmark.do_setup()
-            if skip:
-                continue
+            if benchmark.do_setup():  # It skips these parameters
+                return False
             near = watch.near
             watch.reset()
-            with watch.on():
-                began = perf_counter()
-                benchmark.func(*benchmark._build_params())
-                total = perf_counter() - began
+            began = perf_counter()
+            benchmark.func(*benchmark._build_params())
+            total = perf_counter() - began
+            inside, seen = watch.inside, watch.calls or near or watch.near
             benchmark.do_teardown()
         except Exception:
             # The change may have broken it. The timed runs find that out, so put it
             # first if it got as far as the changed code.
             if watch.calls or near or watch.near:
                 found.append((name, 1.0))
-            continue
+            return True
         # A changed operator cannot be seen, so a benchmark that uses its module
         # counts as related, but comes after the ones that surely are.
-        if watch.calls or near or watch.near:
-            found.append((name, min(watch.inside / total, 1.0)))
-    connection.send(found)
+        if seen:
+            found.append((name, min(inside / total, 1.0)))
+        return True
+
+    # Once for all of them, because switching it on and off takes a while
+    with watch.on():
+        if which is None:
+            tried = run_all_values(benchmark, run)
+        else:
+            tried = which
+            for i in which:
+                run(i)
+    connection.send((found, tried))
     connection.close()
 
 
@@ -295,17 +351,17 @@ def watch_parts(parts: list, watch: Watch, jobs: int) -> list:
 
 def watch_all(benchmarks: list, watch: Watch, jobs: int) -> tuple[int, list, list]:
     """Try a few parameters of every benchmark, then all where that found some."""
-    first = [(b, spread(b)) for b in benchmarks]
+    first = [(b, None) for b in benchmarks]
     results = watch_parts(first, watch, jobs)
     second = []
-    for (benchmark, tried), result in zip(first, results, strict=True):
-        if result:
-            rest = sorted(set(range(len(full_names(benchmark)))) - set(tried))
+    for benchmark, result in zip(benchmarks, results, strict=True):
+        if result and result[0]:
+            rest = sorted(set(range(len(full_names(benchmark)))) - set(result[1]))
             second += [
                 (benchmark, rest[i : i + CHUNK]) for i in range(0, len(rest), CHUNK)
             ]
     results += watch_parts(second, watch, jobs)
-    found = [item for result in results for item in result or ()]
+    found = [item for result in results for item in (result[0] if result else ())]
     lost = {
         b.name
         for (b, _), result in zip(first + second, results, strict=True)

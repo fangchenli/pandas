@@ -33,7 +33,6 @@ jobs:
       vars.PR_BENCHMARKS == 'on' &&
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request &&
-      github.event.issue.state == 'open' &&
       startsWith(github.event.comment.body, '/benchmark')
     permissions:
       actions: write  # To cancel runs
@@ -93,6 +92,10 @@ jobs:
                 }
               }
               await answer(`Benchmark runs cancelled: ${stopped}.`);
+              return;
+            }
+            if (issue.state !== 'open') {
+              await answer('Benchmarks only run on open pull requests.');
               return;
             }
             // The benchmark machine uses Python, so let Python judge the pattern.

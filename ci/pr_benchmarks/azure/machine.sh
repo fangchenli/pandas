@@ -43,6 +43,7 @@ build() {
 }
 
 main() {
+    PS4='+ $(date +%T) '
     set -ex
     # Ubuntu updates itself in the background, which would disturb the timings and
     # can hold the lock that apt-get needs.

@@ -30,12 +30,10 @@ CYTHON_HEADER = re.compile(
 )
 
 
-def git(repo: str, *args: str, allowed: tuple[int, ...] = (0,)) -> str:
-    command = ["git", "-C", repo, *args]
-    result = subprocess.run(command, check=False, capture_output=True, text=True)
-    if result.returncode not in allowed:
-        result.check_returncode()
-    return result.stdout
+def git(repo: str, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", repo, *args], check=True, capture_output=True, text=True
+    ).stdout
 
 
 def read(repo: str, commit: str, path: str) -> str:
@@ -44,6 +42,32 @@ def read(repo: str, commit: str, path: str) -> str:
         return git(repo, "show", f"{commit}:{path}")
     except subprocess.CalledProcessError:
         return ""
+
+
+def read_all(repo: str, commit: str, folder: str) -> dict[str, str]:
+    """All source files in a folder at a commit, except the tests."""
+    suffixes = (".py", "/meson.build", *CYTHON_SUFFIXES, *C_SUFFIXES)
+    paths = [
+        path
+        for path in git(repo, "ls-tree", "-r", "--name-only", commit, folder).split(
+            "\n"
+        )
+        if path.endswith(suffixes) and "/tests/" not in path
+    ]
+    # One process for all of them, because there are hundreds
+    output = subprocess.run(
+        ["git", "-C", repo, "cat-file", "--batch"],
+        input="".join(f"{commit}:{path}\n" for path in paths).encode(),
+        check=True,
+        capture_output=True,
+    ).stdout
+    files, start = {}, 0
+    for path in paths:
+        end = output.index(b"\n", start)
+        size = int(output[start:end].split()[-1])
+        files[path] = output[end + 1 : end + 1 + size].decode()
+        start = end + size + 2
+    return files
 
 
 class _Strip(ast.NodeTransformer):
@@ -132,6 +156,20 @@ def _names(node: ast.AST) -> set[str]:
     }
 
 
+def _words(source: str) -> set[str]:
+    """All names that Python code can use to call something."""
+    tree = _Strip().visit(ast.parse(source))
+    words = _names(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            words |= {alias.name.rpartition(".")[2] for alias in node.names}
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            # For getattr, or a table of function names
+            if node.value.isidentifier():
+                words.add(node.value)
+    return words
+
+
 def changed_python(old: str, new: str) -> tuple[set[str], dict[str, list[str]]]:
     """
     The functions in ``new`` that a change can reach.
@@ -144,7 +182,33 @@ def changed_python(old: str, new: str) -> tuple[set[str], dict[str, list[str]]]:
         Classes that now inherit something else, with the names of the methods that
         this is about. An empty list stands for all methods.
     """
-    before, after = PythonParts(old), PythonParts(new)
+    changed, _, inherited = _compare_python(PythonParts(old), PythonParts(new))
+    return changed, inherited
+
+
+def changed_benchmarks(old: str, new: str) -> set[str]:
+    """
+    The functions in a benchmark file that a change can reach.
+
+    asv reads values such as ``params``, so no method has to mention them.
+    """
+    after = PythonParts(new)
+    changed, values, _ = _compare_python(PythonParts(old), after)
+    classes = {name.rpartition(".")[0] for name in values} | values
+    classes &= after.bases.keys()
+    todo = classes
+    while todo:  # Classes that inherit the value
+        named = re.compile("|".join(rf"id='{re.escape(name)}'" for name in todo))
+        todo = {k for k, v in after.bases.items() if named.search(v)} - classes
+        classes |= todo
+    methods = tuple(f"{name}." for name in classes)
+    return changed | {name for name in after.functions if name.startswith(methods)}
+
+
+def _compare_python(
+    before: PythonParts, after: PythonParts
+) -> tuple[set[str], set[str], dict[str, list[str]]]:
+    """The changed functions, changed values, and classes that inherit differently."""
     changed = {
         name
         for name, node in after.functions.items()
@@ -158,8 +222,22 @@ def changed_python(old: str, new: str) -> tuple[set[str], dict[str, list[str]]]:
         if owner in after.bases:
             inherited[owner].append(method)
 
-    # A name that is new needs no attention: what uses it has changed as well.
-    values = {k for k, v in before.values.items() if after.values.get(k) != v}
+    # A new name at the top level needs no attention: what uses it has changed as
+    # well. In a class, it can replace what the class inherited.
+    values = {
+        name
+        for name in before.values.keys() | after.values.keys()
+        if before.values.get(name) != after.values.get(name)
+        and (name in before.values or name.rpartition(".")[0] in before.bases)
+    }
+    for name in sorted(values):
+        owner, _, attribute = name.rpartition(".")
+        if owner not in after.bases or attribute == "__doc__":
+            continue
+        if attribute.startswith("__"):  # Such as __slots__
+            values.add(owner)
+        elif after.sources.get(name):  # It may be another name of a function
+            inherited[owner].append(attribute)
     for name, bases in before.bases.items():
         if name in after.bases and after.bases[name] != bases:
             values.add(name)
@@ -176,7 +254,8 @@ def changed_python(old: str, new: str) -> tuple[set[str], dict[str, list[str]]]:
     for name, node in after.functions.items():
         if name.startswith(classes) or (names and _names(node) & names):
             changed.add(name)
-    return changed, dict(inherited)
+    changed |= values & after.functions.keys()
+    return changed, values, dict(inherited)
 
 
 def _statement_names(text: str) -> list[str]:
@@ -305,32 +384,20 @@ class CythonSources:
     """The compiled sources of one commit, and which functions use which."""
 
     def __init__(self, repo: str, commit: str) -> None:
-        listing = git(repo, "ls-tree", "-r", "--name-only", commit, LIBS)
-        self.text = {
-            path: read(repo, commit, path)
-            for path in listing.splitlines()
-            if path.endswith(CYTHON_SUFFIXES)
-        }
+        files = read_all(repo, commit, "pandas/")
+        libs = {k: v for k, v in files.items() if k.startswith(LIBS)}
+        self.text = {k: v for k, v in libs.items() if k.endswith(CYTHON_SUFFIXES)}
         self.functions = {p: CythonParts(t).functions for p, t in self.text.items()}
-        self.c_text = {
-            path: read(repo, commit, path)
-            for path in listing.splitlines()
-            if path.endswith(C_SUFFIXES)
-        }
-        self.meson = {
-            path: read(repo, commit, path)
-            for path in listing.splitlines()
-            if path.endswith("/meson.build")
+        self.c_text = {k: v for k, v in libs.items() if k.endswith(C_SUFFIXES)}
+        self.meson = {k: v for k, v in libs.items() if k.endswith("/meson.build")}
+        # What the Python code of pandas mentions, to tell what it may call
+        self.python_words = {
+            word
+            for path, text in files.items()
+            if path.endswith(".py")
+            for word in _words(text)
         }
         self._modules: dict[str, set[str]] = {}
-        # Every word in the Python code of pandas, to tell what it may call
-        self.python_words = set(
-            git(
-                *(repo, "grep", "--no-color", "-hoE", r"[A-Za-z_]\w*", commit, "--"),
-                *("pandas/*.py", ":!pandas/tests", ":!pandas/_libs"),
-                allowed=(0, 1),
-            ).split()
-        )
 
     def modules(self, path: str) -> set[str]:
         """The extension modules a file is compiled into."""
@@ -525,7 +592,7 @@ def changed_code(repo: str, base: str, head: str) -> dict:
     diff = git(repo, "diff", "--name-only", "--no-renames", base, head)
     for path in diff.splitlines():
         if path.startswith("asv_bench/benchmarks/") and path.endswith(".py"):
-            names, _ = compare(path, changed_python)
+            names = compare(path, changed_benchmarks)
             if names:
                 benchmarks[path.removeprefix("asv_bench/benchmarks/")] = sorted(names)
         elif path.startswith("pandas/tests/"):
