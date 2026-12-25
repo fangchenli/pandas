@@ -27,6 +27,7 @@ Defined in `optimize/base.py`; implementations in `optimize/passes.py`.
 | 6 | `ProjectionPruning` | Drop columns not needed downstream; push column selection into file scans |
 | 7 | `LimitPushdown` | Push `Limit` through `Project`; merge consecutive limits |
 | 8 | `SortLimitToTopK` | Sort+Limit → TopK: O(n log k) instead of O(n log n) |
+| 8a | `SemiJoinReduction` (`optimize/semijoin.py`) | A group-by or distinct joined on its key to a small filtered table reads only the rows of that table's keys: a semi join is put above its input, a frame or a Parquet file. The keys are followed through inner, semi, anti and left joins, filters and distincts. Not for a file whose row groups hold ranges of the key (`ColumnStats.in_ranges`): grouping it is about as cheap as looking the keys up. TPC-H at scale 10 from Parquet: q20 2.1 to 1.2 s, q17 2.0 to 1.5 s |
 | 8b | `ConstantKeyRemoval` (`optimize/constant_keys.py`) | A constant among the keys of a group-by (`lit(1)`, not missing, beside at least one other key) → a group-by without it and a projection above that adds it, above the sort, top rows and filter that follow unless they read it (ClickBench q35) |
 | 9 | `CommonSubexpressionElimination` | Deduplicate repeated subexpressions (folding/simplification first maximize exact matches) |
 | 10 | `DeadCodeElimination` | Remove no-op nodes: `Filter(True)`, identity projections (incl. those CSE/pruning leave behind) |

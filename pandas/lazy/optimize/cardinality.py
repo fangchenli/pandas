@@ -95,6 +95,9 @@ class ColumnStats:
     # Equi-depth bucket edges (HIST_BUCKETS + 1 ascending floats), or None.
     # Used for range selectivity on skewed columns.
     histogram: np.ndarray | None = None
+    # Whether each of several row groups of a file holds a range of values of its
+    # own, as those of a sorted column do.
+    in_ranges: bool = False
 
 
 def _field_and_literal(ir: Call) -> tuple[str, object, bool] | None:
