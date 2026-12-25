@@ -536,6 +536,86 @@ QUERIES = [
         "current row), sum(i) over (order by k groups unbounded preceding) from t"
     ),
     "select i, sum(i) filter (where f > 1) over (partition by b) from t",
+    (
+        "select i, sum(f) over (order by i range between 2 preceding and 1 following) "
+        "a, count(*) over (partition by b order by i desc range 3 preceding) c, min(f) "
+        "over (order by k range between current row and 4 following) m, avg(i) over "
+        "(order by k nulls first range 1 preceding) v, stddev(i) over (order by i "
+        "range 3 preceding) e from t"
+    ),
+    (
+        "select i, sum(i) over (order by d range interval 1 year preceding) a, "
+        "count(f) over (order by d desc range between interval 40 days preceding and "
+        "interval 1 day following) c, max(i) over (order by d::date range between "
+        "current row and interval 1 day following) m from t"
+    ).replace("1 year", "365 days"),
+    (
+        "select i, sum(f) over (order by i rows between 1 preceding and 1 following) "
+        "a, avg(f) over (order by i rows between 2 preceding and 1 preceding) b, "
+        "max(i) over (order by i rows between 1 following and 2 following) c, "
+        "count(f) over (partition by b order by i rows between current row and "
+        "unbounded following) e, min(f) over (order by i rows between unbounded "
+        "preceding and 1 following) g, sum(i) over (order by i rows 0 preceding) h, "
+        "sum(i) over (order by k range between current row and unbounded following) j,"
+        " sum(i) over (order by k range between current row and current row) l from t"
+    ),
+    (
+        "select i, stddev(i) over (order by i rows 2 preceding) a, median(f) over "
+        "(order by i rows 2 preceding) b, variance(f) over (partition by b order by i)"
+        " c, max(d) over (order by i) e, min(d) over (partition by b order by i) g "
+        "from t"
+    ),
+    (
+        "select i, count(distinct f) over () a, sum(distinct f) over (partition by b) "
+        "c, avg(distinct f) over (order by i) e, count(distinct s) filter (where i > 0)"
+        " over (order by k) g, max(distinct i) over (order by i rows 1 preceding) h, "
+        "count(distinct s) over (partition by b order by i rows unbounded preceding) j"
+        " from t"
+    ),
+    (
+        "select i, first_value(i) over (order by i rows between current row and 2 "
+        "following) a, last_value(i) over (order by i rows between 1 preceding and "
+        "unbounded following) b, first_value(i) over (order by i rows between "
+        "unbounded preceding and 1 following) c from t"
+    ),
+    # a conversion of only the rows that a branch is for
+    "select i, case when s = '7' then s::int when i > 100 then 1 end from t",
+    (
+        "select case when x like '%-%' then x::date end, case when x like '%-%' then "
+        "null when x = '' then 0 else x::int end from (values ('12'), (''), (null), "
+        "('2020-01-05')) v(x)"
+    ),
+    "select case when i < 9 then i::tinyint else 0 end from (values (999), (7)) v(i)",
+    "select coalesce(case when s = 'a' then 1 end, length(s), s::int) from t",
+    "select s, strlen(s || 'é'), length(s || 'é'), strlen('né'), length('né') from t",
+    # queries that read their own rows
+    (
+        "with recursive r(n) as (select 1 union all select n + 1 from r where n < 5) "
+        "from r"
+    ),
+    (
+        "with recursive r(n, p) as (select x, s from u union all select n - 1, p || n "
+        "from r where n > 1) select n, p, count(*) over (partition by n) from r"
+    ),
+    (
+        "with recursive r as (select x as a, w as b from u union select u.x, r.b + 1 "
+        "from r join u on u.x = r.a - 1) select a, count(*), sum(b) from r group by a"
+    ),
+    "with recursive r(x) as (select 1 union select x % 4 + 1 from r) select x from r",
+    (
+        "with recursive r(d) as (select date '2020-01-30' union all select d + 1 from "
+        "r where d < date '2020-02-02') select r.d, i from r left join t on t.d = r.d"
+    ),
+    (
+        "with recursive r(n, x) as (select 1, null::int union all select n + 1, n from "
+        "r where n < 4) select a.n, b.x from r a left join r b on a.n = b.x"
+    ),
+    (
+        "with recursive a(n) as (select 1 union all select n + 1 from a where n < 3), "
+        "b(m) as (select n * 10 from a union all select m + 1 from b where m < 12) "
+        "select * from b"
+    ),
+    "with recursive r(n) as (select 1 where 1 > 2 union all from r) from r",
     # tables
     "select * from t full join u on t.i = u.x full join u v on v.x = u.x",
     "select s, t.s, u.s, w from t full join u using (s)",
@@ -826,8 +906,27 @@ class Expressions:
                 f"sum({self.number(1)}) over ({by}{order})",
                 f"count(*) over ({by}{order})",
                 f"{extreme}({self.number(1)}) over ({by}{order})",
+                f"{r.choice(['count', 'sum'])}(distinct {self.int(1)}) over ({by})",
+                f"count(distinct {self.any(1)}) over ({by}{order})",
+                self.window_by_value(by),
+                self.window_by_value(by),
             ]
         )
+
+    def window_by_value(self, by):
+        r = self.r
+        column, unit = r.choice([("i", "{}"), ("j", "{}"), ("d", "interval {} day")])
+        order = f"order by {r.choice(self.names)}.{column}"
+        order += r.choice(["", " desc"]) + r.choice(["", " nulls first"])
+        function = r.choice(["sum", "count", "avg", "min", "max"])
+        frame = f"range between {self.bounds(unit)}"
+        return f"{function}({self.number(1)}) over ({by}{order} {frame})"
+
+    def bounds(self, unit):
+        r = self.r
+        start = r.choice([f"{unit} preceding", "unbounded preceding", "current row"])
+        end = r.choice([f"{unit} following", "unbounded following", "current row"])
+        return f"{start.format(r.randint(1, 3))} and {end.format(r.randint(1, 3))}"
 
 
 def _joined(r, names):

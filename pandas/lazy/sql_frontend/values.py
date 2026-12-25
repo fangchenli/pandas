@@ -272,6 +272,9 @@ class Values:
         self.names = names
         self.subqueries = subqueries
         self.known = known if known is not None else {}
+        # the rows that need the value being made (in a branch of a CASE), or None
+        # for all: the engine computes every branch for every row
+        self.reached: Expr | None = None
 
     # ----------------------------------------------------------------------
     # values
@@ -645,9 +648,27 @@ class Values:
         cases: list[tuple[exp.Expr, exp.Expr]],
         default: exp.Expr | None,
     ) -> Value:
-        taken = [(self.definite(c), self.value(v)) for c, v in cases]
-        otherwise = self.value(default) if default is not None else NULL
+        taken = []
+        around, left = self.reached, self.reached
+        try:
+            for condition, result in cases:
+                self.reached = left
+                holds = self.definite(condition)
+                self.reached = holds if left is None else left & holds
+                taken.append((holds, self.value(result)))
+                left = ~holds if left is None else left & ~holds
+            self.reached = left
+            otherwise = self.value(default) if default is not None else NULL
+        finally:
+            self.reached = around
         return self.pick(taken, otherwise)
+
+    def where_reached(self, value: Val) -> Val:
+        """``value`` for a conversion that may fail: only in the rows that need it.
+        ``CASE WHEN x <> '' THEN CAST(x AS INTEGER) END`` converts no empty text."""
+        if self.reached is None:
+            return value
+        return Val(self.only_where(self.reached, value.expr), True)
 
     def pick(self, cases: list[tuple[Expr, Value]], otherwise: Value) -> Value:
         """The value of the first condition that holds."""
@@ -1008,7 +1029,21 @@ class Values:
         return Truth(~test)
 
     def coalesce(self, nodes: Sequence[exp.Expr]) -> Value:
-        values = [v for v in map(self.value, nodes) if v != NULL]
+        values = []
+        around = self.reached
+        try:
+            for node in nodes:
+                value = self.value(node)
+                if value == NULL:
+                    continue
+                values.append(value)
+                if isinstance(value, Val) and value.missing:
+                    # (the next one is read where this one is missing)
+                    empty = value.expr.is_null()
+                    left = self.reached
+                    self.reached = empty if left is None else left & empty
+        finally:
+            self.reached = around
         # nothing after a value that is never missing is read
         for i, value in enumerate(values):
             if isinstance(value, Const) or not value.missing:
