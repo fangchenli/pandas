@@ -144,7 +144,6 @@ jobs:
         run: ci/pr_benchmarks/azure/run.sh
         env:
           REPOSITORY: ${{ github.repository }}
-          PULL_REQUEST: ${{ github.event.issue.number }}
           BASE: ${{ needs.check.outputs.base }}
           HEAD: ${{ needs.check.outputs.head }}
           PATTERN: ${{ needs.check.outputs.pattern }}
@@ -200,7 +199,7 @@ jobs:
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 ci/pr_benchmarks/report.py received/results.json \
-            --base "$BASE" --head "$HEAD" --url "$URL" --pattern "$PATTERN" > comment.md
+            --base "$BASE" --head "$HEAD" --url "$URL" --pattern="$PATTERN" > comment.md
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
           gh pr comment "$PULL_REQUEST" --repo "$GITHUB_REPOSITORY" --body-file comment.md
 

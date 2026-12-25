@@ -20,6 +20,7 @@ from related import (
     failed_modules,
     run_benchmark,
 )
+import report
 from report import (
     compare,
     write_comment,
@@ -79,6 +80,8 @@ def test_changed_python_follows_constants():
             {"C.h"},
             {},
         ),
+        # A constant that is made from another one
+        ("y = 1\nx = y * 2", "y = 5\nx = y * 2", {"A.f", "B.g"}, {}),
         # Only for type checkers
         (
             "if TYPE_CHECKING:\n    from a import x",
@@ -179,7 +182,13 @@ cdef (int64_t, int) pair(int x):
 
 def other(int x):
     return two(x)
+
+cpdef ndarray[int64_t, ndim=1] typed(int x):
+    n = x + 1
+    return n
 """
+
+EVERYTHING = {"get", "pair", "other", "typed"}
 
 
 @pytest.mark.parametrize(
@@ -190,9 +199,18 @@ def other(int x):
         ("LIMIT = 5", "LIMIT = 50", {"LIMIT"}),
         ("int size", "long size", {"size"}),
         ("from a cimport one, two", "from a cimport one\nfrom b cimport two", {"two"}),
+        ("n = x + 1", "n = x + 2", {"typed"}),
         ("def other(int x):\n    return two(x)\n", "", {"other"}),
-        ("cdef class Table:", "cdef class Table(Base):", {"get", "pair", "other"}),
-        ("\nfrom a", "# cython: wraparound=False\nfrom a", {"get", "pair", "other"}),
+        (
+            "cdef class Table:",
+            "cdef class Table(Base):",
+            EVERYTHING,
+        ),
+        (
+            "\nfrom a",
+            "# cython: wraparound=False\nfrom a",
+            EVERYTHING,
+        ),
         ("cdef int LIMIT", "# A comment\ncdef int LIMIT", set()),
         ("cdef int LIMIT", "cdef int MORE = 1\ncdef int LIMIT", set()),
     ],
@@ -226,6 +244,28 @@ def test_cython_helper_used_through_its_module(tmp_path, commit):
     assert cython["pandas._libs.a"] == ["first"]
     assert cython["pandas._libs.b"] == ["second"]
     assert "pandas._libs.c" not in cython
+
+
+def test_def_that_only_cython_calls(tmp_path, commit):
+    source = """
+    def _work(x):
+        return x
+
+    def roll_max(x):
+        return _work(x)
+
+    def calls_it(x):
+        return roll_max(x)
+    """
+    files = {
+        "pandas/_libs/a.pyx": source,
+        "pandas/core/b.py": "def f(x):\n    return a.roll_max(x)\n",
+    }
+    base = commit(files)
+    changed = source.replace("return x\n", "return x + 1\n")
+    head = commit({"pandas/_libs/a.pyx": changed})
+    result = changed_code(str(tmp_path), base, head)
+    assert result["cython"] == {"pandas._libs.a": ["_work", "roll_max"]}
 
 
 def test_changed_c_files(tmp_path, commit):
@@ -376,7 +416,7 @@ def test_choose_takes_turns_between_benchmarks():
         # The middle value is far off, but the runs overlap
         ([1.0, 1.5, 1.6], "same"),
         ([], "failed"),
-        ([float("nan"), "1", None], "failed"),
+        ([float("nan"), "1", None, 10**400], "failed"),
         # Too few runs to tell a change from noise
         ([1.5, 1.6], "unsure"),
     ],
@@ -428,3 +468,12 @@ def test_comment_after_an_incomplete_search():
     assert "incomplete" in text
     assert "`a.b?`" in text
     assert "incomplete" not in comment()
+
+
+def test_report_command(tmp_path, monkeypatch, capsys):
+    results = tmp_path / "results.json"
+    results.write_text("[" * 200_000)
+    args = ["report.py", str(results), "--base", "b", "--head", "h", "--url", "u"]
+    monkeypatch.setattr(sys, "argv", [*args, "--pattern=-rolling|expanding$"])
+    report.main()
+    assert "did not finish" in capsys.readouterr().out

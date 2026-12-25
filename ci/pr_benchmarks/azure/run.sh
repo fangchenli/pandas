@@ -5,7 +5,7 @@
 # out or run pull request code.
 set -euo pipefail
 
-: "${REPOSITORY:?}" "${PULL_REQUEST:?}" "${BASE:?}" "${HEAD:?}" "${TOOLS:?}"
+: "${REPOSITORY:?}" "${BASE:?}" "${HEAD:?}" "${TOOLS:?}"
 : "${AZURE_RESOURCE_GROUP:?}" "${AZURE_STORAGE_ACCOUNT:?}" "${RUN_NAME:?}"
 size=${MACHINE_SIZE:-Standard_D8as_v5}
 minutes=${MINUTES:-120}
@@ -32,7 +32,7 @@ echo "::add-mask::$upload_url"
 
 {
     echo '#!/bin/bash'
-    for variable in REPOSITORY PULL_REQUEST BASE HEAD TOOLS PATTERN; do
+    for variable in REPOSITORY BASE HEAD TOOLS PATTERN; do
         printf 'export %s=%q\n' "$variable" "${!variable-}"
     done
     printf 'export UPLOAD_URL=%q MINUTES=%q LIMIT=%q MACHINE=%q\n' \

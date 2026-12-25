@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 import re
 from statistics import median
@@ -31,10 +30,7 @@ def numbers(value: object) -> list[float]:
     return [
         float(v)
         for v in value[:10]
-        if isinstance(v, (int, float))
-        and not isinstance(v, bool)
-        and math.isfinite(v)
-        and v > 0
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 1e30
     ]
 
 
@@ -126,7 +122,7 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
             lines = [f"**Found no benchmarks to run**, but the search for {commits}"]
             lines += [f"was incomplete. {link}", "", *missing]
             return "\n".join(lines)
-        what = f"match `{clean(pattern)}`" if pattern else "run the code that changed"
+        what = f"match `{pattern}`" if pattern else "run the code that changed"
         return f"No benchmarks {what} in {commits}. {link}\n"
 
     slower, faster = len(groups["slower"]), len(groups["faster"])
@@ -191,7 +187,7 @@ def main() -> None:
     if path.exists() and path.stat().st_size <= MAX_BYTES:
         try:
             results = json.loads(path.read_text())
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     if not isinstance(results, dict):
         results = {}

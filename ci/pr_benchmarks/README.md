@@ -29,7 +29,11 @@ time in them. The benchmarks that fail in changed code come first. What it canno
 
 - code compiled by Numba
 - constants that another Python file imports, if only their value changes
+- statements at the top level of a Python file other than imports and assignments, such
+  as a changed default in `cf.register_option(...)`
 - options in the build files
+- calls from Cython to a changed function that Python code calls too. It counts only the
+  calls from Python.
 - changed Cython operators and properties, for which every benchmark that uses the
   module counts as related, after all others
 

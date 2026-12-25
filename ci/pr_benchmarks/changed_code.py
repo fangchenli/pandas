@@ -26,14 +26,16 @@ FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 CYTHON_HEADER = re.compile(
     r"^(?P<indent>[ \t]*)(?:(?:cdef|cpdef)\b(?!\s+(?:class|extern|struct|enum))"
     r"(?:\s+(?:inline\s+)?\([^)]*\))?"  # A tuple as the return type
-    r"|(?:async\s+)?def\b)[^(=#]*?(?P<name>(?:\w|\{\{[^}]*\}\})+)\s*\("
+    r"|(?:async\s+)?def\b)(?:\[[^\]]*\]|[^(=#\[])*?(?P<name>(?:\w|\{\{[^}]*\}\})+)\s*\("
 )
 
 
-def git(repo: str, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", repo, *args], check=True, capture_output=True, text=True
-    ).stdout
+def git(repo: str, *args: str, allowed: tuple[int, ...] = (0,)) -> str:
+    command = ["git", "-C", repo, *args]
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    if result.returncode not in allowed:
+        result.check_returncode()
+    return result.stdout
 
 
 def read(repo: str, commit: str, path: str) -> str:
@@ -75,6 +77,8 @@ class PythonParts:
         self.functions: dict[str, ast.AST] = {}
         # Constants, imported names and class decorators
         self.values: dict[str, str] = defaultdict(str)
+        # What the value of each constant mentions
+        self.sources: dict[str, set[str]] = defaultdict(set)
         self.bases: dict[str, str] = {}
         self._walk(_Strip().visit(ast.parse(source)).body, "")
 
@@ -106,6 +110,7 @@ class PythonParts:
                     for leaf in ast.walk(target):
                         if isinstance(leaf, ast.Name):
                             self.values[prefix + leaf.id] += ast.dump(node.value)
+                            self.sources[prefix + leaf.id] |= _names(node.value)
             elif isinstance(node, (ast.If, ast.Try, ast.With)):
                 # What only type checkers import has no effect on speed.
                 if not (
@@ -159,6 +164,12 @@ def changed_python(old: str, new: str) -> tuple[set[str], dict[str, list[str]]]:
         if name in after.bases and after.bases[name] != bases:
             values.add(name)
             inherited[name] = []
+    # Constants that are made from something that changed
+    todo = values | removed | changed
+    while todo:
+        bare = {name.rpartition(".")[2] for name in todo}
+        todo = {k for k, v in after.sources.items() if v & bare} - values
+        values |= todo
     classes = tuple(f"{name}." for name in values if name in after.bases)
     names = {name.rpartition(".")[2] for name in values | removed}
     names = {name for name in names if not name.startswith("__")}
@@ -312,6 +323,14 @@ class CythonSources:
             if path.endswith("/meson.build")
         }
         self._modules: dict[str, set[str]] = {}
+        # Every word in the Python code of pandas, to tell what it may call
+        self.python_words = set(
+            git(
+                *(repo, "grep", "--no-color", "-hoE", r"[A-Za-z_]\w*", commit, "--"),
+                *("pandas/*.py", ":!pandas/tests", ":!pandas/_libs"),
+                allowed=(0, 1),
+            ).split()
+        )
 
     def modules(self, path: str) -> set[str]:
         """The extension modules a file is compiled into."""
@@ -427,7 +446,12 @@ class CythonSources:
                 found += [(path, n) for n in re.findall(r"(\w+)\s*\(", match[1])]
         return found
 
-    def is_def(self, module: str, name: str) -> bool:
+    def python_calls(self, module: str, name: str) -> bool:
+        """Whether this is a ``def`` function that Python code mentions."""
+        if name not in self.python_words and not any(
+            re.fullmatch(name, word) for word in self.python_words if "\\" in name
+        ):
+            return False
         return any(
             re.search(r"^\s*def\b", body, re.M)
             for path, functions in self.functions.items()
@@ -460,9 +484,9 @@ class CythonSources:
         while todo:
             module, name = todo.pop()
             result[module].add(name)
-            if name.startswith("__") or self.is_def(module, name):
-                # Python calls it directly, so the watcher sees the calls that
-                # matter most. Going on would mark most of the time zone code.
+            if name.startswith("__") or self.python_calls(module, name):
+                # Python calls it, so the watcher sees the calls that matter most.
+                # Going on would mark most of the time zone code.
                 continue
             uses = re.compile(rf"\b{name}\b")
             for path in self.users(module, name):
