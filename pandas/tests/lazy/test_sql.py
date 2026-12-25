@@ -139,6 +139,8 @@ class TestErrors:
             ("SELECT TIMESTAMP '10:00'", "not a time: '10:00'"),
             ("SELECT (SELECT i, f FROM t)", "has 2 columns"),
             ("SELECT sum(i) OVER (RANGE 1 PRECEDING) FROM t", "needs an ORDER BY"),
+            ("SELECT i + INTERVAL (i) DAY FROM t", "needs a time, not int"),
+            ("SELECT DATE '2020-01-01' + INTERVAL 1 DAY * s FROM t", "needs a number"),
             (
                 "SELECT sum(i) OVER (ORDER BY i, f RANGE 1 PRECEDING) FROM t",
                 "ORDER BY of one value",
@@ -190,8 +192,8 @@ class TestErrors:
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n FROM r LIMIT 3) "
             "SELECT n FROM r",
             "SELECT sum(DISTINCT i) OVER (ORDER BY i ROWS 1 PRECEDING) FROM t",
-            "SELECT sum(i) OVER (ORDER BY DATE '2020-01-01' + i RANGE INTERVAL 1 "
-            "MONTH PRECEDING) FROM t",
+            "SELECT sum(i) OVER (ORDER BY i RANGE INTERVAL 1 MONTH - INTERVAL 1 DAY "
+            "PRECEDING) FROM t",
             "SELECT rank(ORDER BY s) OVER (ORDER BY i) FROM t",
             "SELECT count(*) OVER (ORDER BY i GROUPS 1 PRECEDING) FROM t",
             "SELECT strftime(DATE '2020-01-01', '%j %U %q')",
@@ -200,6 +202,11 @@ class TestErrors:
             "SELECT no_such_function(i) FROM t",
             "SELECT TRY_CAST(s AS UBIGINT) FROM t",
             "SELECT a.i FROM t a ASOF RIGHT JOIN t b ON a.i > b.i",
+            "SELECT INTERVAL (i) MONTH FROM t",
+            "SELECT DATE '2020-01-01' + f * INTERVAL (i) DAY FROM t",
+            "SELECT INTERVAL (s) FROM t",
+            "SELECT DATE '2020-01-01' + CASE WHEN i > 1 THEN INTERVAL (i) MONTH ELSE "
+            "INTERVAL (i) DAY END FROM t",
             "SELECT a.i FROM t a ASOF JOIN t b ON a.s > b.s",
             "SELECT a.i FROM t a ASOF JOIN t b ON a.i > b.i AND a.f <> b.f",
             "SELECT a.i FROM t a ASOF JOIN t b ON a.i + b.i > 3",

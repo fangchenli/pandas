@@ -11,6 +11,9 @@ from pandas.lazy.capture import capture, Capture
 @capture                      # DataFrame arguments in, ordinary results out
 def report(orders, customers): ...
 
+@capture(ignore_index=True)   # results numbered 0, 1, 2 ... instead of eager's labels
+def top_ten(orders): ...
+
 cap = Capture()               # or by hand
 df = cap.frame(orders)        # looks like a DataFrame
 pd = cap.pandas               # pandas module functions that take captured frames
@@ -46,6 +49,13 @@ pandas does the step on the finished rows, and the report says so. Only the
 errors in `REFUSALS` count as "no plan"; any other is a mistake in capture and is
 raised.
 
+**`ignore_index=True` gives up the row labels, nothing else.** An index of whole
+numbers without a name is replaced by 0, 1, 2 and so on, in the results only: code
+that reads labels on the way still sees eager's. Group keys, dates, text, several
+levels and an index with a name stay. `to_pandas(ignore_index=True)` does the same
+for one frame. It pays where labels are costly to find, which is the top rows of a
+group-by.
+
 ## Where things are
 
 | Module | What it has |
@@ -65,6 +75,8 @@ raised.
 | `values.py`, `parse.py` | types, labels and literals; text to dates, numbers and parts |
 | `rows.py` | `Rows`: a set of rows, their index and their plans |
 | `running.py`, `top_rows.py` | running a query and keeping results; labels of top rows |
+| `later.py` | what the calling code still reads after a call, from its bytecode |
+| `columns.py` | `col`, cached, for all modules here |
 | `files.py`, `reads.py`, `lines.py` | files and workers; the report |
 | `kinds.py` | the classes, for modules that cannot import each other |
 
@@ -83,8 +95,11 @@ blocks filter pushdown. The plan with labels is made when asked for.
 
 **Results are kept.** The first query over some rows runs as one plan. The second
 one computes those rows once, only the columns it reads, and keeps them as long
-as a stand-in can use them (`Slot` in `running.py`). Two kinds are kept the first
-time, if the caller still has a frame of them: group-bys, and text made of text.
+as a stand-in can use them (`Slot` in `running.py`). Three kinds are kept the first
+time: group-bys and text made of text, if the caller still has a frame of them,
+and filtered or joined rows that its next lines read again. `later.py` tells that
+from the bytecode, and which columns they name. It decides only what is kept: a
+wrong guess costs time, not a wrong answer. In a notebook cell nothing is assumed.
 A total over rows with windows first computes the columns that are in use, or the
 windows would run again for each.
 
@@ -104,7 +119,10 @@ the same. `sum(x + c)` of int64 follows from `sum(x)` and `count(x)`, and
 **Labels of top rows are counted.** Eager's `groupby` sorts by key, and after
 `reset_index` the labels are places in that order. For a top 10 by count,
 `top_rows.py` counts how many groups come before each of the ten, by integer,
-text and time keys, from 20,000 groups on.
+text and time keys, from 20,000 groups on. These are small queries of their own, and
+most of what is left between captured and hand-written top tens; with
+`ignore_index=True` they do not run. Ties are settled by the keys inside the
+group-by (`physical/groupby/top_groups.py`), so the ten groups are one plan.
 
 **Statistics are shared.** The engine samples columns once per DataFrame object,
 and capture hands it Copy-on-Write views, so views are registered with the
@@ -346,6 +364,8 @@ over a day, so compare within a row.
 |---|---:|---:|---:|
 | TPC-H SF-1, 22 queries | 9,454 | 799 | 560 |
 | ClickBench 2M rows, 43 queries | 11,163 | 2,208 | 1,470 |
+| TPC-H, 2026-12-25 | | 755 (712 with `ignore_index`) | 573 |
+| ClickBench, 2026-12-25 | | 1,947 (1,431 with `ignore_index`) | 1,235 |
 | Typical scripts, 2K rows | 227 | 409 | |
 | Typical scripts, 20K rows | 484 | 495 | |
 | Typical scripts, 300K rows | 4,047 | 2,067 | |
@@ -378,4 +398,4 @@ as blocks, not by way of Series. Totals that differ in the last digit put rows o
 nearly equal ones in another order (`customers` and `rfm` in the typical scripts). Code that is one pass over one column after the other
 gains little from a plan; the gain there is from kernels that use all cores.
 Between captured and hand-written queries lie numbers that are needed at once, and
-joins written in an order that the optimizer keeps (TPC-H q9, q16, q20).
+joins written in an order that the optimizer keeps (TPC-H q9, q16, q21).

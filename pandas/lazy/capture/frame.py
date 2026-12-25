@@ -47,6 +47,7 @@ from pandas.lazy.capture.base import (
     unwrap,
     wrap,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.group_keys import Keys
 from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.labels import index_of
@@ -68,6 +69,7 @@ from pandas.lazy.capture.rows import (
     free_names,
     reason,
     stored_names,
+    with_new_numbers,
 )
 from pandas.lazy.capture.running import share_statistics
 from pandas.lazy.capture.series import (
@@ -103,7 +105,6 @@ from pandas.lazy.capture.windows import (
     Window,
 )
 from pandas.lazy.expr import (
-    col,
     lit,
     when,
 )
@@ -160,6 +161,10 @@ class CaptureFrame(Proxy):
 
     def _expressions(self) -> Iterable[Expr]:
         return self._columns.values()
+
+    def _named(self) -> Iterable[tuple[Hashable, Expr]]:
+        """The columns with the names that code picks them by."""
+        return self._columns.items()
 
     def _plan(self) -> tuple[Rows, dict[Hashable, Expr]]:
         """The frame as expressions over rows; starts a plan if it has none."""
@@ -230,9 +235,22 @@ class CaptureFrame(Proxy):
     # --- results ---
 
     @timed
-    def to_pandas(self) -> DataFrame:
-        """The DataFrame this stands for."""
+    def to_pandas(self, *, ignore_index: bool = False) -> DataFrame:
+        """The DataFrame this stands for.
+
+        ``ignore_index``: numbered from 0 instead of by the numbers that its
+        rows had before (see ``capture``).
+        """
         self._settle()
+        if ignore_index:
+            if self._eager is None:
+                assert self._rows is not None
+                rows = self._rows.renumbered()
+                if rows is not self._rows:
+                    out = CaptureFrame(self._session, rows, self._columns)
+                    out._columns_name = self._columns_name
+                    return out.to_pandas()
+            return with_new_numbers(self.to_pandas())
         if self._eager is None:
             assert self._rows is not None
             self._session._record("run", "DataFrame", "result needed")

@@ -11,27 +11,26 @@ from typing import (
 
 from sqlglot import exp
 
-from pandas import Timedelta
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
     only,
     unsupported,
 )
-from pandas.lazy.sql_frontend.values import Interval
+from pandas.lazy.sql_frontend.intervals import Interval
 
 if TYPE_CHECKING:
     from pandas.lazy.sql_frontend.values import Values
 
 
 # A number of rows, or a distance between two values of the order
-Distance: TypeAlias = int | Timedelta
+Distance: TypeAlias = int | Interval
 
 
 class Part(NamedTuple):
     """The rows on one side of the current one, by their distance from it."""
 
     ahead: bool
-    # None for the rows after those equal to the current one
+    # 0 with the rows equal to the current one, None without them
     near: Distance | None
     # None for all of them
     far: Distance | None
@@ -48,6 +47,16 @@ class Frame(NamedTuple):
     @property
     def is_partition(self) -> bool:
         return self.start is None and self.end is None
+
+    @property
+    def has_distance(self) -> bool:
+        """Whether an end is a distance in the order."""
+        return self.kind == "values" and bool(self.start or self.end)
+
+    @property
+    def is_between_values(self) -> bool:
+        """Whether it starts and ends, and one of the ends is such a distance."""
+        return self.has_distance and self.start is not None and self.end is not None
 
     @property
     def has_current(self) -> bool:
@@ -71,7 +80,7 @@ class Frame(NamedTuple):
 
 
 def _size(distance: Distance) -> int:
-    return distance.value if isinstance(distance, Timedelta) else distance
+    return distance.length.value if isinstance(distance, Interval) else distance
 
 
 def frame_of(values: Values, node: exp.Window) -> Frame:
@@ -109,10 +118,8 @@ def _end(values: Values, node: exp.Window, kind: str, which: str) -> Distance | 
         raise unsupported(node, "this window frame")
     types = int if kind == "ROWS" else (int, Interval)
     distance = values.constant(end, "the size of a window", types)
-    if isinstance(distance, Interval):
-        if distance.months:
-            raise unsupported(node, "a window of months, which differ in length")
-        distance = distance.rest
+    if isinstance(distance, Interval) and distance.months * distance.rest.value < 0:
+        raise unsupported(node, "a window of some months less some days")
     if not _size(distance):
         return 0
     if _size(distance) < 0:

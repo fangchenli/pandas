@@ -660,23 +660,31 @@ class LazyDataFrame:
         self,
         index_column: str,
         *,
-        period: str,
+        period: str | None = None,
+        between: tuple[str | None, str | None] | None = None,
         by: str | list[str] | None = None,
-        closed: RollingClosed = "right",
+        closed: RollingClosed | None = None,
     ) -> LazyRolling:
         """
-        For each row, a window of time ending at that row.
+        For each row, a window of time: one of a fixed length that ends at that
+        row, or one from and to any time.
 
         Parameters
         ----------
         index_column : str
-            The datetime column, sorted (within each ``by`` group).
-        period : str
+            The datetime column, sorted (within each ``by`` group) for a ``period``.
+        period : str, optional
             Length of the window, as a fixed frequency (``"1h"``, ``"7D"``).
+        between : tuple of two str or None, optional
+            Instead of a ``period``, the datetime columns with the first and the last
+            time of each row's window, for windows whose length differs, such as
+            months, or that look ahead. None, or a missing value in the column:
+            the window has no such end.
         by : str or list of str, optional
             Columns to group by: a window holds rows of its own group only.
-        closed : {"right", "left", "both", "neither"}, default "right"
-            The ends of ``(time - period, time]`` the window includes.
+        closed : {"right", "left", "both", "neither"}, optional
+            The ends the window includes: by default the right one of
+            ``(time - period, time]``, and both of ``between``.
 
         Returns
         -------
@@ -695,28 +703,40 @@ class LazyDataFrame:
         >>> ldf.rolling("time", period="7D", by="ticker").agg(
         ...     col("price").max().alias("high")
         ... )
+        >>> ldf.rolling("time", between=("month_start", "time")).agg(
+        ...     col("v").sum().alias("month_to_date")
+        ... )
         """
         from pandas import Timedelta
 
+        if (period is None) == (between is None):
+            raise ValueError("pass either 'period' or 'between'")
+        if closed is None:
+            closed = "right" if between is None else "both"
         if closed not in ("right", "left", "both", "neither"):
             raise ValueError(f"unknown closed {closed!r}")
-        if index_column not in self.columns:
-            raise KeyError(f"rolling: no column {index_column!r}")
-        if self._schema.fields[index_column].to_pandas_dtype().kind != "M":
-            raise TypeError(f"rolling: {index_column!r} must be a datetime column")
+        for name in (index_column, *(between or ())):
+            if name is None:
+                continue
+            if name not in self.columns:
+                raise KeyError(f"rolling: no column {name!r}")
+            if self._schema.fields[name].to_pandas_dtype().kind != "M":
+                raise TypeError(f"rolling: {name!r} must be a datetime column")
         keys = _names(by)
         unknown = [name for name in keys if name not in self.columns]
         if unknown:
             raise KeyError(f"rolling: no columns {unknown}")
         if index_column in keys:
             raise ValueError(f"{index_column!r} cannot also be a 'by' column")
-        try:
-            Timedelta(period)
-        except ValueError as err:
-            raise ValueError(
-                f"period must be a window of fixed length such as '1h', got {period!r}"
-            ) from err
-        return LazyRolling(self, index_column, period, keys, closed)
+        if period is not None:
+            try:
+                Timedelta(period)
+            except ValueError as err:
+                raise ValueError(
+                    "period must be a window of fixed length such as '1h', got "
+                    f"{period!r}"
+                ) from err
+        return LazyRolling(self, index_column, period, keys, closed, between)
 
     def sort(
         self,
@@ -2752,15 +2772,17 @@ class LazyRolling:
         self,
         frame: LazyDataFrame,
         index_column: str,
-        period: str,
+        period: str | None,
         by: tuple[str, ...],
         closed: RollingClosed,
+        between: tuple[str | None, str | None] | None,
     ) -> None:
         self._frame = frame
         self._index_column = index_column
         self._period = period
         self._by = by
         self._closed = closed
+        self._between = between
 
     def agg(self, *aggs: Expr) -> LazyDataFrame:
         """
@@ -2817,6 +2839,7 @@ class LazyRolling:
             aggregates=tuple(specs),
             by=self._by,
             closed=self._closed,
+            between=self._between,
         )
         new_plan = TimeRolling(self._frame._plan, spec)
         return LazyDataFrame(new_plan, new_plan.resolve_schema())

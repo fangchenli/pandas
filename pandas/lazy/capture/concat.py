@@ -24,6 +24,7 @@ from pandas.lazy.capture.base import (
     Naming,
     wrap,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.rows import (
     RANGE,
@@ -39,7 +40,6 @@ from pandas.lazy.capture.values import (
     is_label,
 )
 from pandas.lazy.expr import (
-    col,
     lit,
 )
 from pandas.lazy.frame import concat

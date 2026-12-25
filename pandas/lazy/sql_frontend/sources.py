@@ -51,9 +51,9 @@ from pandas.lazy.sql_frontend.tables import (
     table_relation,
     typed,
 )
+from pandas.lazy.sql_frontend.intervals import Interval
 from pandas.lazy.sql_frontend.values import (
     Const,
-    Interval,
     Values,
 )
 

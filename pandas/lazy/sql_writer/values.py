@@ -676,7 +676,18 @@ class Values:
         given = [is_given(key.sql) for key in keys if key.missing]
         if not given:
             return c
-        return Column(only_if(every(given), c.sql))  # a row without a key has no group
+        # a row without a key has no group: no value, and no neighbour either
+        out, fill = only_if(every(given), c.sql), self._fill(inner)
+        if fill is not None:
+            out.set("default", fill)
+        return Column(out)
+
+    def _fill(self, ir: Call) -> exp.Expr | None:
+        """What ``ir`` gives for a row without a neighbour, if not NULL."""
+        fill = ir.kwargs.get("fill_value", ir.kwargs.get("default"))
+        if fill is None:
+            return None
+        return self.column(fill if isinstance(fill, IRNode) else Literal(fill)).sql
 
     def _rank(self, ir: Call, by: Sequence[exp.Expr] = ()) -> Column:
         method = "dense"
@@ -770,10 +781,9 @@ class Values:
             x = cast(x, "INT")
         name = "LAG" if n >= 0 else "LEAD"
         args = [x, number(abs(n))]
-        fill = ir.kwargs.get("fill_value", ir.kwargs.get("default"))
+        fill = self._fill(ir)
         if fill is not None:
-            value = self.column(fill if isinstance(fill, IRNode) else Literal(fill))
-            args.append(value.sql)
+            args.append(fill)
         out = window(exp.Anonymous(this=name, expressions=args), by, order)
         if f == "diff":
             out = both(exp.Sub, x.copy(), out)

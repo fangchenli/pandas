@@ -110,9 +110,7 @@ def table_relation(
     ``origin``: the name that every use of this table has in common."""
     labels, plan = frame.columns, frame._plan
     physical = [
-        names.fresh(
-            label, partial(may_miss, plan, label, names.looked_at), table=alias
-        )
+        names.fresh(label, partial(may_miss, plan, label, names.looked_at), table=alias)
         for label in labels
     ]
     for label, name in zip(labels, physical, strict=True):

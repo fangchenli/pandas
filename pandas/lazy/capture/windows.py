@@ -22,6 +22,7 @@ from pandas.lazy.capture.base import (
     call_eager,
     wrap,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.numbered import holds_numbers
 from pandas.lazy.capture.rows import (
     REFUSALS,
@@ -33,12 +34,11 @@ from pandas.lazy.capture.rows import (
 from pandas.lazy.capture.values import (
     dtype_of,
 )
-from pandas.lazy.expr import (
-    Expr,
-    col,
-)
 
 if TYPE_CHECKING:
+    from pandas.lazy.expr import (
+        Expr,
+    )
     from collections.abc import (
         Callable,
         Hashable,

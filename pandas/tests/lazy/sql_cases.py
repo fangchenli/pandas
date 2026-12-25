@@ -637,6 +637,55 @@ QUERIES = [
         "select a.i, b.k from t a asof left join t b on a.ab = b.ab and a.k = b.a "
         "and a.n >= b.n"
     ),
+    # windows of months
+    (
+        "select i, sum(i) over (order by d range interval 3 month preceding) a, "
+        "count(*) over (order by d desc range between interval 1 month preceding and "
+        "interval 1 year following) b, avg(f) over (partition by b order by d::date "
+        "range between current row and interval 2 quarter following) c from t"
+    ),
+    (
+        "select i, max(i) over (order by d range between interval 1 year preceding and "
+        "interval 1 month preceding) a, min(i) over (order by d desc range between "
+        "interval 1 month following and interval 20 month following) b, stddev(i) over "
+        "(order by d range between interval 1 year preceding and current row) c from t"
+    ),
+    (
+        "select i, sum(k) over (order by d nulls first range between unbounded "
+        "preceding and interval 5 month following) a, count(k) over (order by i range "
+        "between 5 preceding and 1 preceding) b, sum(i) over (order by i range between "
+        "unbounded preceding and 2 preceding) c from t"
+    ),
+    # intervals of a length that differs by row
+    "select d + interval (i) day, d - interval (k) week, interval (a) hour + d from t",
+    "select d + i * interval '1' day, d - interval 2 minute * k from t",
+    "select i, interval (i) day, -interval (k) hour, to_seconds(f) from t",
+    (
+        "select d + interval (i) month, d - interval (n) month, d + interval (a) year, "
+        "d - interval (k) quarter, d + to_months(i), date_add(d, to_years(k)) from t"
+    ),
+    (
+        "select d + interval 1 month, d - interval 3 month, d + interval 2 year, "
+        "d::date + interval 13 month, d - interval 25 quarter from t"
+    ),
+    (
+        "select date '2020-01-31' + interval (x) month, timestamp '2000-02-29 12:30' - "
+        "interval (w) year, date '2020-03-01' - interval (x) day from u"
+    ),
+    (
+        "select d + (interval (i) month - interval (i) day), d - (interval 1 month + "
+        "interval (k) hour), d + -interval (i) month, d + 2 * interval (i) month from t"
+    ),
+    "select i from t where d + interval (i) month > timestamp '2020-03-01'",
+    "select a.i, b.i from t a join t b on a.d < b.d + interval (b.i) day",
+    "select d + case when i > 2 then interval (i) day else interval 1 hour end from t",
+    (
+        "select d + interval (f) day, d - interval (f) month, d + interval (f) second, "
+        "d + f * interval 1 day, d - f * interval 2 month, d + f * interval (i) year "
+        "from t"
+    ),
+    "select max(d + interval (i) month), min(d - interval (i) day) from t group by b",
+    "select interval (i) day > interval 36 hour, d + interval (null) day from t",
     # queries that read their own rows
     (
         "with recursive r(n) as (select 1 union all select n + 1 from r where n < 5) "
@@ -823,7 +872,7 @@ class Expressions:
                 f"coalesce({self.int(d)}, {self.int(d)})",
                 f"nullif({self.int(d)}, {self.int(0)})",
                 f"length({self.text(d)})",
-                f"{r.choice(['year', 'month'])}({self.column('time')})",
+                f"{r.choice(['year', 'month'])}({self.time(d)})",
                 f"abs({self.int(d)})",
                 f"{r.choice(['greatest', 'least'])}({self.int(d)}, {self.int(d)})",
                 f"cast({self.column('bool')} as int)",
@@ -862,11 +911,25 @@ class Expressions:
             ]
         )
 
+    def time(self, depth=2):
+        r = self.r
+        if depth <= 0 or r.random() < 0.6:
+            return self.column("time")
+        unit = r.choice(["year", "month", "week", "day", "day", "hour", "minute"])
+        size = r.choice(
+            [
+                f"interval ({self.int(0)}) {unit}",
+                f"{self.int(0)} * interval 2 {unit}",
+                f"interval {r.randint(1, 40)} {unit}",
+            ]
+        )
+        return f"({self.time(depth - 1)} {r.choice('+-')} {size})"
+
     def any(self, depth=2):
         if self.r.random() < 0.8:
             return self.r.choice([self.int, self.float, self.text])(depth)
         return self.r.choice(
-            [self.column("time"), self.column("bool"), f"({self.condition(depth - 1)})"]
+            [self.time(depth), self.column("bool"), f"({self.condition(depth - 1)})"]
         )
 
     def condition(self, depth=2):
@@ -892,7 +955,7 @@ class Expressions:
                 f"{self.text(d)} {no}like '{pattern}'",
                 f"{self.number(d)} {no}between {self.number(0)} and {self.number(0)}",
                 self.column("bool"),
-                f"{self.column('time')} {op} {time}",
+                f"{self.time(d)} {op} {time}",
             ]
         )
 
@@ -966,11 +1029,21 @@ class Expressions:
 
     def window_by_value(self, by):
         r = self.r
-        column, unit = r.choice([("i", "{}"), ("j", "{}"), ("d", "interval {} day")])
+        column, unit = r.choice(
+            [
+                *(("i", "{}"), ("j", "{}"), ("d", "interval {} day")),
+                *(("d", "interval {} month"), ("d", "interval {} year")),
+            ]
+        )
         order = f"order by {r.choice(self.names)}.{column}"
         order += r.choice(["", " desc"]) + r.choice(["", " nulls first"])
         function = r.choice(["sum", "count", "avg", "min", "max"])
         frame = f"range between {self.bounds(unit)}"
+        if r.random() < 0.2:
+            side = r.choice(["preceding", "following"])
+            near, far = unit.format(1), unit.format(r.randint(2, 9))
+            ends = [f"{far} {side}", f"{near} {side}"][:: -1 if side[0] == "f" else 1]
+            frame = f"range between {' and '.join(ends)}"
         return f"{function}({self.number(1)}) over ({by}{order} {frame})"
 
     def bounds(self, unit):
