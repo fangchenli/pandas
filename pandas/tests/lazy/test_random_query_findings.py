@@ -10,6 +10,7 @@ from pandas.lazy import (
     col,
     concat,
     lit,
+    scan,
     when,
 )
 
@@ -1177,3 +1178,62 @@ def test_filter_through_a_case_when_of_a_computed_column(otherwise):
             expected.reset_index(drop=True),
             check_dtype=False,
         )
+
+
+@pytest.mark.parametrize("texts", [[None] * 3, ["a", None, "b"], ["a", "b", "c"]])
+def test_count_beside_numbers_of_texts(tmp_path, texts):
+    # the count of ``i`` was taken from ``n``, which is planned as an integer
+    path = str(tmp_path / "texts.parquet")
+    frame = pd.DataFrame({"g": [1, 1, 2], "i": [1, 2, 3], "s": texts})
+    frame.astype({"s": "str"}).to_parquet(path)
+    for number in (col("s").str.len(), col("s").str.find("b")):
+        query = (
+            scan(path)
+            .with_columns(number.alias("n"))
+            .group_by("g")
+            .agg(col("i").count().alias("rows"), col("n").count().alias("texts"))
+        )
+        for physical in (True, False):
+            result = query.collect(use_physical_planner=physical).sort_values("g")
+            assert result["rows"].tolist() == [2, 1]
+            assert result["texts"].tolist() == [
+                sum(t is not None for t in texts[:2]),
+                int(texts[2] is not None),
+            ]
+
+
+@pytest.mark.parametrize("backend", ["numpy_nullable", "pyarrow"])
+def test_missing_comparison_with_a_cast_column(backend):
+    # the cast column is NumPy by its plan and in Arrow in the engine: the missing
+    # rows of the other one passed the filter
+    frame = pd.DataFrame({"i": [1, None, 0]}).convert_dtypes(dtype_backend=backend)
+    other = col("i").fill_null(0).cast("int64")
+    query = frame.lazy().filter(col("i") != other)
+    assert len(query.collect()) == 0
+    result = frame.lazy().select((col("i") != other).alias("x")).collect()
+    assert result["x"].isna().tolist() == [False, True, False]
+
+
+@pytest.mark.parametrize("right", ["string", "string[python]", "arrow"])
+@pytest.mark.parametrize("function", ["__eq__", "__ne__"])
+def test_text_types_compared(right, function):
+    # the type that keeps missing values apart decides, as in eager
+    if right == "arrow":
+        right = pd.ArrowDtype(pa.string())
+    frame = pd.DataFrame(
+        {
+            "x": pd.Series(["a", None, "b"], dtype="str"),
+            "y": pd.Series(["a", "b", None], dtype=right),
+        }
+    )
+    for x, y in ("xy", "yx"):
+        expected = getattr(frame[x], function)(frame[y])
+        result = frame.lazy().select(getattr(col(x), function)(col(y)).alias("z"))
+        tm.assert_series_equal(result.collect()["z"], expected, check_names=False)
+
+
+def test_parquet_filter_with_a_constant_on_the_left(tmp_path):
+    path = str(tmp_path / "numbers.parquet")
+    pd.DataFrame({"j": [1, 2, 3], "g": [-1.0, 2.0, 3.0]}).to_parquet(path)
+    result = scan(path).filter(col("j") - col("j") > col("g")).collect()
+    assert result["j"].tolist() == [1]

@@ -177,17 +177,24 @@ def is_value_dependent(node: IRNode, schema: Schema) -> bool:
     return children is None or any(is_value_dependent(c, schema) for c in children)
 
 
+_NUMBERS_OF_TEXT = ("str_len", "str_find", "str_rfind", "str_count")
+
+
 def may_miss_by_value(node: IRNode, schema: Schema) -> bool:
     """
     True if ``node`` divides NumPy integers by a column (or by 0): it is planned as
     an integer, and float64 with a missing value once a row has 0 // 0 or x % 0. So is
-    a number read off a time of a frame, which may be missing (the plan does not look).
+    a number read off a time or a text, which may be missing (the plan does not look).
     """
     if isinstance(node, Call) and node.function in ("floor_divide", "modulo"):
         if _depends_on_second_operand(node, schema) or _reads_a_time(node, schema):
             return True
     if isinstance(node, Call) and node.function.startswith("dt_"):
         if _reads_a_time(node, schema):
+            return True
+    if isinstance(node, Call) and node.function in _NUMBERS_OF_TEXT:
+        result = infer_expr_dtype(node, schema)
+        if _is_numpy_number(result, "iu") and not result.nullable:
             return True
     children = child_nodes(node)
     return children is None or any(may_miss_by_value(c, schema) for c in children)
@@ -1129,6 +1136,13 @@ def _grouped_aggregate_dtype(node: Call, schema: Schema) -> LazyDtype | None:
             if node.function == "std" and kind == "M":
                 spread = _temporal_arith_dtype("subtract", [temporal, temporal])
             return (spread or temporal).with_nullable(True)
+        of = in_dts[0].arrow_type if in_dts else None
+        if of is not None and pa.types.is_time(of) and node.function != "var":
+            if node.function == "mean":
+                return in_dts[0]
+            return LazyDtype(
+                "object", np.dtype(f"m8[{of.unit}]"), pa.duration(of.unit), True
+            )
         in_dt = in_dts[0].numpy_dtype if in_dts else None
         single = in_dt is not None and np.dtype(in_dt) == np.float32
         if arrow_value:
@@ -1258,9 +1272,7 @@ _CALL_DTYPE_RULES = {
         "str_replace",
         "str_slice",
     ),
-    **_by_function(
-        _dtype_string_to_int, "str_len", "str_find", "str_rfind", "str_count"
-    ),
+    **_by_function(_dtype_string_to_int, *_NUMBERS_OF_TEXT),
     **_by_function(
         _dtype_string_to_bool,
         "str_contains",

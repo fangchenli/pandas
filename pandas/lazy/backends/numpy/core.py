@@ -21,6 +21,7 @@ import numpy as np
 
 from pandas._libs.missing import NA
 from pandas._libs.tslibs import NaT
+
 from pandas.lazy.backends import (
     KernelUnavailable,
     register_kernel,
@@ -29,7 +30,10 @@ from pandas.lazy.backends._bottleneck import (
     bn,
     use_bottleneck,
 )
-from pandas.lazy.backends.numpy.distinct import distinct_count, sorted_distinct
+from pandas.lazy.backends.numpy.distinct import (
+    distinct_count,
+    sorted_distinct,
+)
 from pandas.lazy.threads import (
     LazyPool,
     elementwise_pool,
@@ -634,8 +638,9 @@ def numpy_var(arr: np.ndarray, *, ddof: int = 1) -> Any:
 def numpy_n_unique(arr: np.ndarray) -> int:
     """Count distinct values; missing ones are not counted (eager ``nunique``)."""
     if arr.dtype.kind == "O":
-        from pandas import unique
         from pandas.core.dtypes.missing import isna
+
+        from pandas import unique
 
         distinct = unique(arr)
         return int(len(distinct) - isna(distinct).sum())
@@ -750,38 +755,28 @@ def numpy_product(arr: np.ndarray) -> Any:
     return np.nanprod(arr)
 
 
+def _first_value(arr: np.ndarray) -> object:
+    """The first value that is not missing."""
+    import pandas as pd
+
+    # (most columns have one at the start: the rest is not looked at)
+    for part in (arr[:16], arr[16:]):
+        found = np.asarray(pd.notna(part))
+        if found.any():
+            return part[int(found.argmax())]
+    return _no_value(arr)
+
+
 @register_kernel("first", "numpy")
 def numpy_first(arr: np.ndarray) -> Any:
     """Get first non-null value."""
-    if len(arr) == 0:
-        return _no_value(arr)
-    # Find first non-NaN for numeric, or first non-None for object
-    if arr.dtype == object:
-        for val in arr:
-            if val is not None:
-                return val
-    else:
-        for val in arr:
-            if not np.isnan(val):
-                return val
-    return _no_value(arr)
+    return _first_value(arr)
 
 
 @register_kernel("last", "numpy")
 def numpy_last(arr: np.ndarray) -> Any:
     """Get last non-null value."""
-    if len(arr) == 0:
-        return _no_value(arr)
-    # Find last non-NaN for numeric, or last non-None for object
-    if arr.dtype == object:
-        for i in range(len(arr) - 1, -1, -1):
-            if arr[i] is not None:
-                return arr[i]
-    else:
-        for i in range(len(arr) - 1, -1, -1):
-            if not np.isnan(arr[i]):
-                return arr[i]
-    return _no_value(arr)
+    return _first_value(arr[::-1])
 
 
 # =============================================================================

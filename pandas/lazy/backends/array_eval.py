@@ -582,18 +582,27 @@ _ZERO_DIVISION_OPS = {"floor_divide": operator.floordiv, "modulo": operator.mod}
 
 
 _PANDAS_REDUCTIONS = frozenset({"any", "all", "median", "product", "quantile"})
-_TEMPORAL_KERNEL_REDUCTIONS = frozenset({"count", "n_unique"})
+_TEMPORAL_KERNEL_REDUCTIONS = frozenset(
+    {"count", "n_unique", "first", "last", "min", "max"}
+)
 
 
 def _reduces_in_pandas(func: str, values: ArrayLike) -> bool:
     """Whether a whole-column aggregate is left to pandas: one of
-    ``_PANDAS_REDUCTIONS``, or any but a count over a temporal column."""
+    ``_PANDAS_REDUCTIONS``, any but ``_TEMPORAL_KERNEL_REDUCTIONS`` of a temporal
+    column, or a sum, mean and the like of Python objects."""
+    if func == "median" and isinstance(values, (pa.Array, pa.ChunkedArray)):
+        # (Arrow's own is twice as fast)
+        of = values.type
+        return not (pa.types.is_integer(of) or pa.types.is_floating(of))
     if func in _PANDAS_REDUCTIONS:
         return True
     if func in _TEMPORAL_KERNEL_REDUCTIONS:
         return False
     if isinstance(values, np.ndarray):
-        return values.dtype.kind in "mM"
+        return values.dtype.kind in "mM" or (
+            values.dtype == object and func in ("sum", "mean", "std", "var")
+        )
     if isinstance(values, (pa.Array, pa.ChunkedArray)):
         return pa.types.is_temporal(values.type)
     return False
@@ -623,6 +632,8 @@ def _arrow_scalar(value: object) -> pa.Scalar:
 
 def _is_one_value(arg: object) -> bool:
     """Whether ``arg`` is a literal or a whole-column aggregate, not a column."""
+    if isinstance(arg, (pa.Array, pa.ChunkedArray)):
+        return False  # (``np.ndim`` would convert the column to NumPy)
     return isinstance(arg, pa.Scalar) or np.ndim(arg) == 0  # type: ignore[arg-type]
 
 
@@ -633,8 +644,17 @@ def _is_missing(value: object) -> bool:
     return value is None or value is pd.NA
 
 
+def _condition_of_rows(condition: object, n: int) -> ArrayLike:
+    """A condition of ``when`` for ``n`` rows, also a constant one."""
+    if not _is_one_value(condition):
+        return condition
+    if isinstance(condition, pa.Scalar):
+        condition = condition.as_py()
+    return np.full(n, not _is_missing(condition) and bool(condition))
+
+
 def _arrow_case_when(
-    otherwise: Any, cases: list[tuple[Any, Any]], n: int
+    otherwise: Any, cases: list[tuple[ArrayLike, object]], n: int
 ) -> pa.Array | pa.ChunkedArray:
     """``when`` of Arrow columns and constants; ``cases`` from the last to the first."""
     if not isinstance(otherwise, (pa.Array, pa.ChunkedArray)):
@@ -653,7 +673,7 @@ def _arrow_case_when(
 
 
 def _numpy_case_when(
-    otherwise: Any, cases: list[tuple[Any, Any]], known: list[Any], n: int
+    otherwise: Any, cases: list[tuple[ArrayLike, object]], known: list[Any], n: int
 ) -> ArrayLike:
     """``when`` of NumPy columns and constants; ``cases`` from the last to the first,
     ``known`` the values that are not the constant None. Rows that take None are
@@ -682,10 +702,10 @@ def _numpy_case_when(
             try:
                 # a text value by its own width (NumPy takes a
                 # Python str as weak: "positive" into <U4 is "posi")
-                common = np.result_type(
-                    result,
-                    np.asarray(value) if isinstance(value, (str, bytes)) else value,
+                own: Any = (
+                    np.asarray(value) if isinstance(value, (str, bytes)) else value
                 )
+                common = np.result_type(result, own)
             except TypeError:
                 common = result.dtype
             value = np.full(len(result), value, dtype=common)
@@ -1192,8 +1212,9 @@ class ArrayEvaluator:
 
     def _two_valued(self, node: Call) -> bool | None:
         """Whether a comparison/string predicate has eager's NumPy-bool
-        semantics (``str``, categorical), by the operands' declared dtypes;
-        None when they are not known."""
+        semantics (``str``, categorical), by the operands' declared dtypes (an
+        operand that keeps missing values apart decides for both); None when they
+        are not known."""
         from pandas.lazy.ir import Literal as IRLiteral
 
         dtypes = [
@@ -1201,7 +1222,7 @@ class ArrayEvaluator:
         ]
         if not dtypes or any(d is None for d in dtypes):
             return None
-        return any(d is not None and d.na_semantics == "nan" for d in dtypes)
+        return all(d is not None and d.na_semantics == "nan" for d in dtypes)
 
     def _refused_call(self, node: Call, err: Exception) -> ArrayLike:
         """
@@ -1968,7 +1989,10 @@ class ArrayEvaluator:
         arr_len = len(next(iter(self._arrays.values())))
 
         otherwise = self.evaluate(otherwise_node)
-        evaluated = [(self.evaluate(c), self.evaluate(v)) for c, v in reversed(cases)]
+        evaluated = [
+            (_condition_of_rows(self.evaluate(c), arr_len), self.evaluate(v))
+            for c, v in reversed(cases)
+        ]
 
         # Storage decides on the *values* (otherwise + branch values); the
         # conditions are selection vectors and adapt to the values' format.

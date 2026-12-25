@@ -17,6 +17,7 @@ from dataclasses import (
     field,
 )
 import datetime
+import decimal
 import json
 import sys
 from typing import (
@@ -35,6 +36,8 @@ import pyarrow.compute as pc
 from pandas._libs.missing import NA
 from pandas._libs.tslibs import NaT
 from pandas.errors import PerformanceWarning
+
+from pandas.core.dtypes.missing import isna
 
 from pandas.lazy.backends.types import (
     INDEX_COL_NAME,
@@ -659,6 +662,27 @@ def planned_numpy_scalar(value: object, dtype: LazyDtype | None) -> object:
     return target.type(value)
 
 
+def _for_arrow(value: object, arrow_type: pa.DataType) -> object:
+    """A scalar as Arrow takes it for ``arrow_type``: None for any missing value, a
+    duration in the type's unit, a number for a decimal and the other way round."""
+    types = pa.types
+    if isna(value):
+        # (NaN is a number of its own in Arrow: inf - inf)
+        number = isinstance(value, float) and types.is_floating(arrow_type)
+        return value if number else None
+    if types.is_duration(arrow_type):
+        if isinstance(value, datetime.timedelta):
+            return np.timedelta64(value, arrow_type.unit)
+        if isinstance(value, np.timedelta64):
+            return value.astype(f"m8[{arrow_type.unit}]")
+    if types.is_floating(arrow_type) and isinstance(value, decimal.Decimal):
+        return float(value)
+    if types.is_decimal(arrow_type) and isinstance(value, float):
+        # (cut to the digits of the type, as a cast in eager)
+        return pa.scalar(value).cast(arrow_type, safe=False).as_py()
+    return value
+
+
 def broadcast_scalar(
     value: Any, length: int, dtype: LazyDtype | None = None
 ) -> ArrayLike:
@@ -679,11 +703,13 @@ def broadcast_scalar(
         return value
     if isinstance(value, pa.Scalar):
         value = value.as_py()
+    missing = np.ndim(value) == 0 and bool(isna(value))
     if (
         dtype is not None
         and dtype.arrow_type is not None
         and dtype.na_semantics != "nan"
     ):
+        value = _for_arrow(value, dtype.arrow_type)
         # a whole-column aggregate keeps its column's storage (the output
         # contract turns the Arrow array into the planned dtype)
         try:
@@ -707,12 +733,17 @@ def broadcast_scalar(
         and dtype.category == "string"
         and dtype.arrow_type is None
         and dtype.numpy_dtype is None
-        and isinstance(value, str)
+        and (missing or isinstance(value, str))
     ):
         # a text literal planned as ``str`` (Arrow underneath): a NumPy
         # column of it would be parsed back into Arrow string by string
         # (64 ms a million rows, against 1 ms)
-        return pa.repeat(pa.scalar(value, type=pa.large_string()), length)
+        text = None if missing else value
+        return pa.repeat(pa.scalar(text, type=pa.large_string()), length)
+    if missing and dtype is not None and dtype.na_semantics == "na":
+        # a masked column (Arrow in the engine): a NumPy one would hold objects
+        if dtype.arrow_type is None and dtype.numpy_dtype is not None:
+            return pa.nulls(length, pa.from_numpy_dtype(dtype.numpy_dtype))
     if dtype is not None and dtype.arrow_type is not None:
         # an Arrow kernel's datetime/duration scalar is a Python object;
         # eager broadcasts a Timestamp/Timedelta into a datetime64 column
@@ -729,12 +760,13 @@ def broadcast_scalar(
             return np.full(length, np.timedelta64(value, unit))
     if (
         dtype is not None
-        and value is not None
         and dtype.arrow_type is None
         and dtype.na_semantics == "nan"
         and dtype.numpy_dtype is not None
-        and np.dtype(dtype.numpy_dtype).kind in "biufmM"
+        and np.dtype(dtype.numpy_dtype).kind in ("fmM" if missing else "biufmM")
     ):
+        if missing:  # (of no values; integers and booleans have no such value)
+            value = "NaT" if np.dtype(dtype.numpy_dtype).kind in "mM" else np.nan
         try:
             # (a Timestamp's own value: NumPy would read it in microseconds)
             value = getattr(value, "asm8", value)

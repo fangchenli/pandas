@@ -118,3 +118,11 @@ decision.
   midnight, and `dt.date` the dates. For a missing date numbers are `NaN` (`float64`)
   and flags such as `is_month_end` False, as for NumPy timestamps. A column with any
   other object still raises. A missing `dt.time` is `None` for a file, else `NaT`.
+- A constant `None` beside other values in `when` is missing in their type: integers
+  and booleans become a masked column (`Int64`, `boolean`), times get `NaT`. A
+  constant condition holds for every row or for none.
+- `frame.agg(...)` gives what the same aggregate gives in `select`. Without a value it is
+  missing in the planned type, not `float64`; `quantile` works on boolean columns
+  (eager raises), and `n_unique` of an Arrow column does not count `NaN`.
+- Joins match booleans and times whatever holds them: NumPy, masked or Arrow, in any
+  unit. `pd.merge` refuses a NumPy time beside an Arrow one, and `isin` finds none equal.

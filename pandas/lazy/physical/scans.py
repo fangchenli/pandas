@@ -1898,6 +1898,8 @@ class PhysicalParquetScan(PhysicalPlan):
                 right, pc.Expression
             ):
                 return None
+            if not isinstance(left, pc.Expression):
+                left = pc.scalar(left)  # (Arrow looks at the first one only)
             expr = _ARROW_COMPARISONS[func](left, right)
             nan_fields = self._nan_fields(ir)
             if nan_fields and func == "not_equal":

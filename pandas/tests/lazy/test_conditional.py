@@ -9,6 +9,7 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy import (
     col,
+    lit,
     when,
 )
 from pandas.lazy.expr import (
@@ -498,3 +499,16 @@ def test_none_beside_constants(physical):
         }
     )
     tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("backend", [None, "numpy_nullable", "pyarrow"])
+@pytest.mark.parametrize("condition", [True, False, None])
+def test_constant_condition(backend, condition):
+    frame = pd.DataFrame({"i": [1, 2]})
+    if backend is not None:
+        frame = frame.convert_dtypes(dtype_backend=backend)
+    value = when(lit(condition)).then(col("i")).otherwise(col("i") * 10)
+    query = frame.lazy().select(value.alias("x"))
+    expected = [1, 2] if condition else [10, 20]
+    assert query.collect()["x"].tolist() == expected
+    assert query.collect(optimize=False)["x"].tolist() == expected

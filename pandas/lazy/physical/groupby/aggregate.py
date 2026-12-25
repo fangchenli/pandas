@@ -15,11 +15,10 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas.lazy.backends import (
-    dispatch_kernel,
-)
+from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
     array_to_pandas,
+    broadcast_scalar,
     extract_array,
     get_array_backend,
     mask_nan_to_null,
@@ -160,9 +159,6 @@ def _with_arguments(func: str, arguments: dict[str, int]) -> Callable[..., Any]:
     aggregate.__name__ = func
     return aggregate
 
-
-# Aggregates whose NumPy kernels do not take times or objects.
-_OF_NUMBERS = frozenset({"sum", "mean", "median", "std", "var", "quantile"})
 
 # Aggregations the pandas groupby path runs, as pandas names.
 _PANDAS_AGG_NAMES = {
@@ -699,12 +695,6 @@ class PhysicalHashAggregate(PhysicalPlan):
             if output_name in quantiles:
                 q, interpolation = quantiles[output_name]
                 given = {**given, "q": q, "interpolation": interpolation}
-            # Backend must follow the column's actual array, not a single
-            # frame-wide choice: a mixed frame (NumPy numerics + Arrow strings)
-            # would otherwise route a NumPy column to an Arrow kernel (whose
-            # NaN-skip helper expects ``arr.type``).
-            arr_backend = get_array_backend(arr)
-
             if (
                 agg_func in _CODED_DISTINCT_AGGS
                 and isinstance(arr, (pa.Array, pa.ChunkedArray))
@@ -723,40 +713,15 @@ class PhysicalHashAggregate(PhysicalPlan):
                 coded = _first_appearance_key_codes(arr, False)
                 if coded is not None:
                     return self._one_arrow_row(output_name, coded[1])
-            kernel_name = agg_func  # e.g., "sum", "mean", "min", "max"
-            if arr_backend == "numpy" and not given:
-                sliced = sliced_reduce(kernel_name, arr)
+            if isinstance(arr, np.ndarray) and not given:
+                sliced = sliced_reduce(agg_func, arr)
                 if sliced is not None:
                     return np.array([sliced])
-            try:
-                if (
-                    isinstance(arr, np.ndarray)
-                    and arr.dtype.kind in "mMO"
-                    and agg_func in _OF_NUMBERS
-                ):
-                    raise NotImplementedError  # (the kernels add up numbers)
-                value = dispatch_kernel(kernel_name, arr_backend, arr, **given)
-                # Scalar results - wrap in single-element array
-                if isinstance(value, (pa.Scalar,)):
-                    value = value.as_py()
-                if arr_backend == "arrow":
-                    return self._one_arrow_row(output_name, value)
-                return np.array([value])
-            except NotImplementedError:
-                # No kernel for this storage: eager pandas reduces the column.
-                import pandas as pd
-
-                record_fallback(agg_func, f"no {arr_backend} kernel")
-                ser = pd.Series(array_to_pandas(arr), copy=False)
-                value = ser.agg(_PANDAS_AGG_NAMES.get(agg_func, agg_func), **given)
-                planned = self.schema.fields.get(output_name)
-                if planned is not None and isinstance(
-                    value, (pd.Timestamp, pd.Timedelta, type(pd.NaT))
-                ):
-                    # (a bare NaT has no unit, and no storage has a time alone)
-                    dtype = planned.to_pandas_dtype()
-                    return extract_array(pd.Series([value], dtype=dtype))
-                return extract_array(pd.Series([value]))
+            # as the same aggregate in ``select``, repeated over one row
+            call = Call(agg_func, (FieldRef(col_name),), given, is_aggregate=True)
+            evaluator = ArrayEvaluator({col_name: arr}, schema=self.input.output_schema)
+            planned = self.schema.fields.get(output_name)
+            return broadcast_scalar(evaluator.evaluate(call), 1, planned)
 
         n_rows = len(next(iter(input_arrays.values()), ()))
         if (

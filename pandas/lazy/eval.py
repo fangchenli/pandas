@@ -795,11 +795,15 @@ def _call_isin(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
 
 def _text_truth(function: str) -> Callable[..., Any]:
     def call(ev: Evaluator, node: Call, args: list[Any]) -> Any:
+        import pyarrow as pa
+
         import pandas as pd
 
         dtype = getattr(args[0], "dtype", None)
         if isinstance(dtype, pd.StringDtype) or (
-            isinstance(dtype, pd.ArrowDtype) and dtype.kind in "OSU"
+            isinstance(dtype, pd.ArrowDtype)
+            and dtype.kind in "OSU"
+            and not pa.types.is_decimal(dtype.pyarrow_dtype)
         ):
             raise TypeError(TEXT_TRUTH_MESSAGE.format(function=function))
         return getattr(args[0], function)()
