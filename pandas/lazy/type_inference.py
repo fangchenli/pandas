@@ -147,11 +147,16 @@ def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
 
     elif isinstance(node, Cast):
         target = _cast_target(node.target_dtype)
-        if target.nullable or not _is_numpy_number(target, "mM"):
+        if target.nullable or _is_numpy_number(target, "biu"):
             return target
-        # (missing times stay missing: the year of one is no integer)
+        # a missing value stays missing, as a text or a time
         source = infer_expr_dtype(node.arg, schema)
-        may_miss = source.nullable or source.category in ("object", "string")
+        may_miss = source.nullable or source.category == "object"
+        if _is_numpy_number(target, "mM"):
+            may_miss = may_miss or source.is_string()
+        else:
+            # (columns of times are not marked)
+            may_miss = may_miss or _is_numpy_number(source, "mM")
         return target.with_nullable(True) if may_miss else target
 
     elif isinstance(node, Alias):

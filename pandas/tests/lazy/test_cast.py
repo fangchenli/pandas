@@ -1,6 +1,7 @@
 """``cast``: every mode gives eager ``astype``, values and dtype, and the
 plan names that dtype; a cast eager refuses is refused everywhere."""
 
+import numpy as np
 import pytest
 
 import pandas as pd
@@ -186,3 +187,28 @@ def test_casts_to_types_held_in_arrow(column, target):
     )
     if covered:
         assert ledger.fallbacks == [], ledger.fallbacks
+
+
+@pytest.mark.parametrize("target", ["str", "string", "string[pyarrow]", "object"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        pd.array([1, None], "Int64"),
+        pd.array(["a", None], "str"),
+        pd.array(["a", None], object),
+        pd.Categorical(["a", None]),
+        pd.array([1.5, np.nan]),
+        pd.to_datetime(["2020-01-01", None]),
+        pd.to_timedelta([1, None]),
+    ],
+    ids=lambda values: str(values.dtype),
+)
+def test_text_of_a_column_with_missing_values_may_be_missing(values, target):
+    lazy = pd.DataFrame({"x": values}).lazy().select(col("x").cast(target).alias("x"))
+    assert lazy.collect()["x"].isna().tolist() == [False, True]
+    assert lazy.schema["x"].nullable
+
+
+def test_text_of_integers_is_not_missing():
+    lazy = pd.DataFrame({"x": [1, 2]}).lazy().select(col("x").cast("str").alias("x"))
+    assert not lazy.schema["x"].nullable
