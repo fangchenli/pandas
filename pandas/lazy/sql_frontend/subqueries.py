@@ -28,11 +28,13 @@ from pandas.lazy.sql_frontend.matching import (
     Matcher,
     split_condition,
 )
-from pandas.lazy.sql_frontend.values import (
+from pandas.lazy.sql_frontend.kinds import (
     NULL,
     Const,
     Truth,
     Val,
+)
+from pandas.lazy.sql_frontend.values import (
     Values,
 )
 
@@ -45,7 +47,9 @@ if TYPE_CHECKING:
         Relation,
     )
     from pandas.lazy.sql_frontend.select import SelectBuilder
-    from pandas.lazy.sql_frontend.values import Value
+    from pandas.lazy.sql_frontend.kinds import (
+        Value,
+    )
 
 
 def make_subquery(

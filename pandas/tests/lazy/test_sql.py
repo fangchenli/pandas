@@ -216,15 +216,6 @@ class TestErrors:
         with pytest.raises(UnsupportedSQLError):
             sql(query, t=df)
 
-    @pytest.mark.parametrize("dtype", ["us, UTC", "timestamp[us, tz=UTC][pyarrow]"])
-    def test_zone_is_not_dropped(self, dtype):
-        dtype = dtype if "pyarrow" in dtype else f"datetime64[{dtype}]"
-        times = pd.to_datetime(["2020-01-01"]).tz_localize("UTC")
-        t = pd.DataFrame({"d": times.astype(dtype)})
-        for target in ("TIMESTAMP", "DATE"):
-            with pytest.raises(SQLError, match="with a zone|not a time"):
-                sql(f"SELECT d::{target} FROM t", t=t)
-
     @pytest.mark.parametrize("storage", ["numpy", "numpy_nullable", "pyarrow"])
     @pytest.mark.parametrize(
         "number, target",

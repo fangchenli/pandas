@@ -25,7 +25,7 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
-from pandas.lazy.sql_frontend.values import (
+from pandas.lazy.sql_frontend.kinds import (
     NULL,
     Const,
     Val,
@@ -42,8 +42,10 @@ if TYPE_CHECKING:
     )
 
     from pandas.lazy.frame import LazyDataFrame
-    from pandas.lazy.sql_frontend.values import (
+    from pandas.lazy.sql_frontend.kinds import (
         Value,
+    )
+    from pandas.lazy.sql_frontend.values import (
         Values,
     )
     from pandas.lazy.types import LazyDtype

@@ -53,6 +53,8 @@ the compiled parser, about four times as fast.
   where the shorter month does: January 31 plus a month is the last of February.
   `INTERVAL (x) DAY` counts the whole days of a fraction, `x * INTERVAL 1 DAY` the
   fraction too, as in DuckDB.
+- Times with a time zone: `AT TIME ZONE`, `TIMESTAMPTZ`, and all that is done with
+  other times. See below.
 - `CASE`, `CAST`, `TRY_CAST`, `LIKE` / `ILIKE` with `ESCAPE`, regular expressions, and the
   common functions of numbers, texts and times.
 - Tables are the frames that the caller names, or files by their path in quotes
@@ -64,7 +66,7 @@ decides how the text is read: whether `7 / 2` is `3`, or where NULL sorts.
 A query with a part that is not supported raises `UnsupportedSQLError`; the
 translation never passes over a part. Not supported today: a full or
 right join after comma tables, `ASOF RIGHT` and `ASOF FULL`, `DISTINCT` in a window whose first row moves or that
-looks ahead, windows by a number of groups, and columns of lists, structs or maps other than to select them.
+looks ahead, windows by a number of groups, a column of text as `TIMESTAMPTZ`, and columns of lists, structs or maps other than to select them.
 An interval of months that differs by row can only be added to a time, not selected or
 compared.
 
@@ -87,12 +89,32 @@ rows where it is true, or the rows where it is false. An unknown row is in
 neither. Where a column cannot hold a missing value (a look at the frame, or the
 footer of the file), the shorter plan without these checks is made.
 
+## Times with a time zone
+
+A column keeps the zone it has. Its hours, days and text are those of the clocks
+there, and a day later is the same time on the next day, also when that day has 23 or
+25 hours. `INTERVAL 24 HOUR` is always 24 hours.
+
+DuckDB shows all of these times in one zone, that of its session. There is no session
+here, so a time that names no zone gets one from what it meets: in `z > '2021-06-01'`
+or `coalesce(z, n)` it is a time in the zone of `z`. `CAST(n AS TIMESTAMPTZ)` and
+`TIMESTAMPTZ '2021-06-01'` mean UTC; `n AT TIME ZONE 'Europe/Berlin'` says another
+zone. `now()` has the zone of this machine.
+
+Where the clocks are set back, a time that they show twice is the second one. Where
+they are set forward, 2:30 is half an hour after the change. Both are as in DuckDB,
+but these differ:
+
+- `date_trunc('hour', z)` is never after `z`. DuckDB gives the second one o'clock for
+  both hours.
+- `z - y` is the time that passed. DuckDB counts days by the calendar.
+- An interval of days that was made in a subquery counts 24 hours for each day.
+
 ## Differences from DuckDB
 
 - `//` cuts the fraction off for fractions too. DuckDB divides them plainly.
 - Decimals are computed as float64, and integers of more than 64 bits too. A sum
   of 64-bit integers that does not fit in one wraps around.
-- A time with a zone cannot be cast to one without.
 - `NaN` is NULL, so it is not equal to itself and sorts with the NULLs.
 - Text sorts and compares by its characters; collations are not known.
 - `CASE` computes every branch for every row. A `CAST` in a branch sees NULL in the
@@ -120,6 +142,8 @@ The package is `pandas/lazy/sql_frontend/`:
 | `tables.py` | frames and files as tables; which columns may hold a missing value |
 | `names.py`, `binder.py` | one name in the plan for each column; which column a name means |
 | `values.py`, `functions.py`, `try_cast.py` | expressions and conditions |
+| `kinds.py` | constants, columns and the kinds of values |
+| `zones.py` | times with a time zone |
 | `intervals.py` | intervals, and dates a number of months later |
 | `sources.py`, `join_order.py`, `matching.py` | `FROM`: the order of the joins, where conditions go |
 | `asof.py` | `ASOF JOIN` |
@@ -147,6 +171,8 @@ knowledge of SQL.
 - `pandas/tests/lazy/test_sql_duckdb.py`: written and random queries against
   DuckDB, over NumPy, masked, Arrow and Parquet tables.
   `LAZY_SQL_SEEDS=6000` runs more random ones.
+- `pandas/tests/lazy/test_sql_time_zones.py`: times with a zone against DuckDB, around
+  the hours when clocks change.
 - `lazy_dev/benchmarks/bench_sql.py`: the 22 TPC-H queries from their SQL text,
   against DuckDB's answers and the hand-written lazy queries.
 - `lazy_dev/benchmarks/bench_tpcds.py`: the 99 TPC-DS queries, against DuckDB.

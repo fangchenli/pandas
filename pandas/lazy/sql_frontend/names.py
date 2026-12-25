@@ -14,6 +14,7 @@ from dataclasses import (
     field,
     replace,
 )
+from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -41,7 +42,7 @@ class Names:
 
     def __init__(self) -> None:
         # the time that every ``now()`` of the statement gives
-        self.now = Timestamp.now()  # noqa: TID251
+        self.now = Timestamp(datetime.now().astimezone())  # noqa: TID251
         self._missing: dict[str, Missing] = {}
         # DATE columns that are kept as timestamps
         self.dates: set[str] = set()

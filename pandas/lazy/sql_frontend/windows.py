@@ -4,6 +4,7 @@ for each window, and each function is then a lazy ``over``."""
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -34,12 +35,20 @@ from pandas.lazy.sql_frontend.errors import (
 )
 from pandas.lazy.sql_frontend.frames import frame_of
 from pandas.lazy.sql_frontend.intervals import Interval
-from pandas.lazy.sql_frontend.values import (
+from pandas.lazy.sql_frontend.kinds import (
     NULL,
     Const,
     Val,
     kind_of,
     stored_as,
+)
+from pandas.lazy.sql_frontend.zones import (
+    UTC,
+    first_moment,
+    in_utc,
+    moved_to,
+    read_in,
+    zone_of,
 )
 
 if TYPE_CHECKING:
@@ -57,8 +66,10 @@ if TYPE_CHECKING:
         Missing,
         Names,
     )
-    from pandas.lazy.sql_frontend.values import (
+    from pandas.lazy.sql_frontend.kinds import (
         Value,
+    )
+    from pandas.lazy.sql_frontend.values import (
         Values,
     )
 
@@ -138,7 +149,9 @@ def group_columns(values: Values, value: Value) -> list[str]:
         kind == "text" and values.dtype(expr).categorical is not None
     ):
         expr, kind = expr.cast("str"), "text"
-    fill: Any = {"text": "", "time": Timestamp(0), "bool": False}.get(kind, 0)
+    fill: Any = {"text": "", "time": first_moment(values, value), "bool": False}.get(
+        kind, 0
+    )
     if kind == "duration":
         raise SQLError("cannot group by an interval that may be NULL")
     key = values.names.fresh("key", False)
@@ -186,7 +199,7 @@ class Windows:
                     if self._gives_dates(node.this, value):
                         self.names.held[name] = "date"
                     self.names._missing[name] = value.missing
-                    value = Val(col(name), value.may_miss, value.is_date)
+                    value = replace(value, expr=col(name))
                 self.values.known[node] = value
 
     def _gives_dates(self, function: exp.Expr, value: Val) -> bool:
@@ -514,8 +527,9 @@ class Windows:
             raise unsupported(node, "a RANGE of values in the order of a constant")
         if None in (start, end) and order.missing:
             raise unsupported(node, "this window frame where the order has a NULL")
+        zone = zone_of(values, order)
         moment, flag = self._moment(node, order, [d for d in (start, end) if d])
-        ends = [self._moved(moment, flag, d, down, node) for d in (start, end)]
+        ends = [self._moved(moment, flag, d, down, zone, node) for d in (start, end)]
         closed: Literal["both", "left", "right"] = "both"
         if not with_equal:
             closed = "right" if down else "left"
@@ -558,6 +572,10 @@ class Windows:
         values = self.values
         kind = values.kind(order)
         by_time = kind in ("time", "date")
+        if zone_of(values, order) is not None:
+            in_order = in_utc(values, order)
+            assert isinstance(in_order, Val)
+            order = in_order
         if not by_time and kind not in ("int", "float"):
             raise unsupported(node, f"a RANGE of values of kind {kind}")
         if any(by_time is not isinstance(d, Interval) for d in distances):
@@ -585,19 +603,26 @@ class Windows:
         flag: str | None,
         distance: Distance | None,
         down: bool,
+        zone: str | None,
         node: exp.Window,
     ) -> str | None:
-        """The column with the times at a distance from those of ``moment``."""
+        """The column with the times at a distance from those of ``moment``, which are
+        in UTC if they have a ``zone``."""
         if not distance:
             return None if distance is None else moment
         if not isinstance(distance, Interval):
             distance = Interval(0, Timedelta(microseconds=distance))
         x = col(moment)
-        if distance.months:
-            by = Const(distance)
-            moved = self.values.shifted(Val(x, False), by, -1 if down else 1, node)
-            assert isinstance(moved, Val)
-            x = moved.expr
+        if distance.months or (zone is not None and distance.rest != distance.clock):
+            values = self.values
+            time: Value = Val(x, False)
+            if zone is not None:
+                time = moved_to(values, read_in(values, time, UTC), zone)
+            time = values.shifted(time, Const(distance), -1 if down else 1, node)
+            if zone is not None:
+                time = in_utc(values, time)
+            assert isinstance(time, Val)
+            x = time.expr
         else:
             x = x - distance.rest if down else x + distance.rest
         if flag is not None:
@@ -652,7 +677,7 @@ class Windows:
             any_column = values.relation.frame.columns[0]
             number = self._over(col(any_column).row_number(), "nth", False, *keys)
             value = Val(values.only_where(number == 1, value.expr), True)
-        return Val(col(named(values, value, "value")), value.may_miss, value.is_date)
+        return replace(value, expr=col(named(values, value, "value")))
 
     def _whole(self, node: exp.Window, function: exp.Expr, value: Val) -> Val:
         make = _WHOLE[type(function)]
