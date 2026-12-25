@@ -283,10 +283,13 @@ and the NumPy `count` kernel counted NaT and `pd.NA`; masked `x ** 0` and
   scanned masked column is not copied.
 - **`optimize/cardinality.py` samples columns for join sizing.** This happens
   at planning time, on a sample only; it is not on the data path.
-- **tz-aware datetimes are held as object arrays** (`extract_array`), for
-  in-memory frames and scans alike. Sorting and grouping them are correct;
-  Arrow storage for them would need `na_semantics` plus the timezone in the
-  output contract.
+- **Times with a zone are held in Arrow** (`extract_array`, a timestamp type that
+  names the zone), as masked columns are; the values are the UTC times that pandas
+  stores, `NaT` is null, and the output contract makes the pandas dtype again. As
+  Python objects every operation took 20 us per row. Functions of them run in pandas
+  on arrays of its dtype; joins, sorts and group-bys in the engine. A zone that Arrow
+  has no name for (an offset with seconds, a zone of `dateutil`) still means objects
+  (`types.arrow_zone_type`).
 - **Eager's `Series.median()` and `groupby().median()` disagree on
   `float64[pyarrow]` NaN.** The lazy engine follows the group-by.
 - **The dead routing config is gone.** `filter_arrow_threshold`, the

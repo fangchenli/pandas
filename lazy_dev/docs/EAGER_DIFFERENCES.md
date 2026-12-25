@@ -128,6 +128,10 @@ decision.
   `fill_null` of a nullable integer column with a column of fractions (eager raises).
 - The `default` of `lag` / `lead` is for rows without a row before or after them. A
   missing value of that row stays missing, and integers stay integers.
+- Times in different zones, in `concat` or as the values of `when`, are the same moments
+  in the zone of the first column (eager makes a column of objects). In `when`, times in
+  different units have the finest unit, whatever the order; a constant counts only if it
+  has a fraction of the columns' unit.
 - `shift`, `diff` and `pct_change` work with `over()`: in each group what they give for
   its rows alone.
 - Joins match booleans and times whatever holds them: NumPy, masked or Arrow, in any

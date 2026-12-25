@@ -11,11 +11,14 @@ from dataclasses import (
     field,
     replace,
 )
+from datetime import timezone
+import functools
 from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
 )
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -26,12 +29,14 @@ if TYPE_CHECKING:
 
     import pyarrow as pa
 
+    from pandas._typing import DtypeObj
+
     from pandas import (
         CategoricalDtype,
         DataFrame,
+        DatetimeTZDtype,
         Index,
     )
-    from pandas._typing import DtypeObj
     from pandas.lazy.expr import Expr
 
 NASemantics = Literal["nan", "na", "arrow"]
@@ -68,8 +73,9 @@ class LazyDtype:
     nullable: bool  # Whether nulls are possible
     na_semantics: NASemantics | None = None
     # The column's pandas extension dtype when the engine has no storage of
-    # its own for it (timezone-aware datetimes, periods, intervals): the
-    # values travel as Python objects and the result gets this dtype back.
+    # its own for it (periods, intervals, times with a zone): the values travel as
+    # Python objects, times as Arrow timestamps (``arrow_zone_type``), and the
+    # result gets this dtype back.
     pandas_dtype: Any = None
     # The CategoricalDtype of a categorical column (stored as an Arrow
     # dictionary, see ``from_pandas_dtype``), for as long as an operation
@@ -196,7 +202,9 @@ class LazyDtype:
             elif pd.api.types.is_bool_dtype(dtype):
                 return cls("boolean", numpy_dtype, None, True)
             else:
-                return cls("object", np.dtype("object"), None, True, None, dtype)
+                # (as for times without a zone, missing ones are found later)
+                nulls = has_nulls or not isinstance(dtype, pd.DatetimeTZDtype)
+                return cls("object", np.dtype("object"), None, nulls, None, dtype)
 
         # Handle numpy/pandas numeric types
         if pd.api.types.is_integer_dtype(dtype):
@@ -404,6 +412,36 @@ def _lazy_dtype_of(dtype: DtypeObj, nulls: bool) -> LazyDtype:
         _LAZY_DTYPES.clear()
     _LAZY_DTYPES[key] = (dtype, lazy)
     return lazy
+
+
+@functools.lru_cache(maxsize=64)
+def arrow_zone_type(dtype: DatetimeTZDtype) -> pa.DataType | None:
+    """The Arrow type of the times of ``dtype``, or None if Arrow has no name for the
+    zone (an offset with seconds, the local zone or a file of ``dateutil``)."""
+    import pyarrow as pa
+
+    tz = dtype.tz
+    if not (isinstance(tz, (timezone, ZoneInfo)) or type(tz).__module__ == "pytz"):
+        return None
+    try:
+        return pa.timestamp(dtype.unit, pa.lib.tzinfo_to_string(tz))
+    except (ValueError, TypeError):
+        return None
+
+
+def arrow_type_of_times(dtype: LazyDtype | None) -> pa.DataType | None:
+    """The Arrow type in which the engine holds the times of ``dtype``; None for times
+    in NumPy (with a zone: if Arrow has no name for it) and for other types."""
+    import pyarrow as pa
+
+    from pandas import DatetimeTZDtype
+
+    if dtype is None:
+        return None
+    if isinstance(dtype.pandas_dtype, DatetimeTZDtype):
+        return arrow_zone_type(dtype.pandas_dtype)
+    kind = dtype.arrow_type
+    return kind if kind is not None and pa.types.is_timestamp(kind) else None
 
 
 def _column_names(columns: Index) -> list[str]:

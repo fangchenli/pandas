@@ -41,8 +41,12 @@ if TYPE_CHECKING:
         Callable,
         Iterator,
     )
+    from datetime import tzinfo
 
-    from pandas._typing import Dtype
+    from pandas._typing import (
+        Dtype,
+        TimeUnit,
+    )
 
     from pandas.lazy.ir import IRNode
     from pandas.lazy.types import Schema
@@ -408,16 +412,51 @@ def _temporal_kind(dt: LazyDtype) -> str | None:
     return "M" if dt.category == "datetime" else None
 
 
-def _temporal_unit(dt: LazyDtype) -> str:
+def _temporal_unit(dt: LazyDtype) -> TimeUnit:
     at = dt.arrow_type
     if at is not None and hasattr(at, "unit") and at.unit in ("s", "ms", "us", "ns"):
         return at.unit
     if dt.numpy_dtype is not None and dt.numpy_dtype.kind in "mM":
-        return np.datetime_data(dt.numpy_dtype)[0]
+        return np.datetime_data(dt.numpy_dtype)[0]  # type: ignore[return-value]
+    if _is_zoned(dt):
+        return dt.pandas_dtype.unit
     return "ns"
 
 
 _UNIT_RANK = {"s": 0, "ms": 1, "us": 2, "ns": 3}
+
+
+def _with_unit(dt: LazyDtype, unit: TimeUnit) -> LazyDtype:
+    """The type of times or durations ``dt`` in ``unit``."""
+    import pandas as pd
+
+    if _temporal_unit(dt) == unit:
+        return dt
+    if _is_zoned(dt):
+        return replace(dt, pandas_dtype=pd.DatetimeTZDtype(unit, dt.pandas_dtype.tz))
+    if dt.arrow_type is not None:
+        if pa.types.is_timestamp(dt.arrow_type):
+            return replace(dt, arrow_type=pa.timestamp(unit, dt.arrow_type.tz))
+        if pa.types.is_duration(dt.arrow_type):
+            return replace(dt, arrow_type=pa.duration(unit))
+        return dt
+    if dt.numpy_dtype is None:
+        return dt
+    return replace(dt, numpy_dtype=np.dtype(f"{dt.numpy_dtype.kind}8[{unit}]"))
+
+
+def _unit_of_values(result: LazyDtype, nodes: list[IRNode], schema: Schema) -> TimeUnit:
+    """The unit of times taken from ``nodes``: the finest of the columns, or of a
+    constant that has a fraction of it."""
+    finest = _temporal_unit(result)
+    for node in nodes:
+        unit = _temporal_unit(infer_expr_dtype(node, schema))
+        if _UNIT_RANK[unit] <= _UNIT_RANK[finest]:
+            continue
+        value: Any = node.value if isinstance(node, Literal) else None
+        if not hasattr(value, "as_unit") or value.as_unit(finest) != value:
+            finest = unit
+    return finest
 
 
 def _temporal_arith_dtype(func: str, dtypes: list[LazyDtype]) -> LazyDtype | None:
@@ -463,6 +502,17 @@ def _temporal_arith_dtype(func: str, dtypes: list[LazyDtype]) -> LazyDtype | Non
     return LazyDtype("object", np.dtype(f"m8[{unit}]"), None, nullable)
 
 
+def zone_of_type(dtype: LazyDtype | None) -> tzinfo | str | None:
+    """The zone of a type of times, NumPy or Arrow; None for all other types."""
+    if dtype is None:
+        return None
+    if _is_zoned(dtype):
+        return dtype.pandas_dtype.tz
+    if dtype.arrow_type is not None and pa.types.is_timestamp(dtype.arrow_type):
+        return dtype.arrow_type.tz
+    return None
+
+
 def _is_zoned(dtype: LazyDtype) -> bool:
     """Whether ``dtype`` is a timezone-aware pandas datetime."""
     import pandas as pd
@@ -473,15 +523,15 @@ def _is_zoned(dtype: LazyDtype) -> bool:
 def _zoned_arith_dtype(func: str, dtypes: list[LazyDtype]) -> LazyDtype | None:
     """Result dtype of ``+`` / ``-`` with a timezone-aware datetime
     operand: the difference of two is a timedelta, anything else keeps the
-    zoned dtype. None when no operand is zoned."""
+    zoned dtype, in the finer unit. None when no operand is zoned."""
     zoned = [d for d in dtypes if _is_zoned(d)]
     if not zoned or func not in ("add", "subtract"):
         return None
+    units = [_temporal_unit(d) for d in dtypes if _temporal_kind(d) or _is_zoned(d)]
+    unit = max(units, key=_UNIT_RANK.__getitem__)
     if func == "subtract" and len(zoned) == 2:
-        return LazyDtype(
-            "object", np.dtype(f"m8[{zoned[0].pandas_dtype.unit}]"), None, True
-        )
-    return zoned[0]
+        return LazyDtype("object", np.dtype(f"m8[{unit}]"), None, True)
+    return _with_unit(zoned[0], unit)
 
 
 _RANK_FUNCS = frozenset({"rank", "dense_rank"})
@@ -715,6 +765,8 @@ def _dtype_rounded_time(node: Call, schema: Schema) -> LazyDtype:
     ``datetime.date`` objects."""
     inner = _dtype_from_first_argument(node, schema)
     if inner.arrow_type is None and inner.numpy_dtype == np.dtype(object):
+        if _is_zoned(inner):
+            return inner
         return LazyDtype("datetime", np.dtype("datetime64[s]"), None, True)
     return inner
 
@@ -746,7 +798,8 @@ def _dtype_datetime_component(node: Call, schema: Schema) -> LazyDtype:
     inner = infer_expr_dtype(node.args[0], schema) if node.args else None
     if inner is not None and inner.arrow_type is not None:
         return LazyDtype("numeric", np.dtype("int64"), pa.int64(), True)
-    if inner is not None and not inner.nullable and inner.category != "object":
+    times = inner is not None and (inner.category != "object" or _is_zoned(inner))
+    if inner is not None and times and not inner.nullable:
         return LazyDtype("numeric", np.dtype("int32"), None, False)
     return LazyDtype("numeric", np.dtype("float64"), None, True)
 
@@ -985,7 +1038,9 @@ def _dtype_diff(node: Call, schema: Schema) -> LazyDtype:
     if not node.args:
         return _OBJECT
     inner = infer_expr_dtype(node.args[0], schema)
-    temporal = _temporal_arith_dtype("subtract", [inner, inner])
+    temporal = _zoned_arith_dtype("subtract", [inner, inner])
+    if temporal is None:
+        temporal = _temporal_arith_dtype("subtract", [inner, inner])
     # A NumPy int8 / int16 column's difference is float64, as every other
     # integer's (eager gives float32 for those two widths only).
     return _missing_in_numpy_bool(temporal or inner)
@@ -1091,6 +1146,13 @@ def _dtype_case_when(node: Call, schema: Schema) -> LazyDtype:
     # numeric values are promoted together (int and float give float,
     # ArrowDtype if any value is Arrow); otherwise the first value's type
     result_dtype = _unified_value_dtype(value_types) or value_types[0]
+    if all(_temporal_kind(d) or _is_zoned(d) for d in value_types):
+        # (a constant takes the storage and the zone of a column)
+        constant = [isinstance(node, Literal) for node in known]
+        if not all(constant):
+            result_dtype = value_types[constant.index(False)]
+        unit = _unit_of_values(result_dtype, known, schema)
+        result_dtype = _with_unit(result_dtype, unit)
     # missing where no condition holds and there is no otherwise, or where
     # the value taken may be missing
     nullable = (

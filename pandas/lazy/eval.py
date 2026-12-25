@@ -50,6 +50,7 @@ from pandas.lazy.type_inference import (
     TEXT_TRUTH_MESSAGE,
     infer_expr_dtype,
     operand_kind,
+    zone_of_type,
 )
 from pandas.lazy.types import (
     LazyDtype,
@@ -58,6 +59,7 @@ from pandas.lazy.types import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from datetime import tzinfo
 
     from pandas._libs.missing import NAType
     from pandas._typing import (
@@ -84,6 +86,17 @@ def _exact_shift_input(series: Series) -> Series:
     if isinstance(dtype, np.dtype) and dtype.kind in "iu" and dtype.itemsize == 8:
         return series.astype("Int64" if dtype.kind == "i" else "UInt64")
     return series
+
+
+def in_zone(value: Any, zone: tzinfo | str) -> Any:
+    """A time with a zone, constant or column, at the same moment in ``zone``."""
+    import pandas as pd
+
+    if isinstance(value, pd.Timestamp) and value.tz is not None:
+        return value.tz_convert(zone)
+    if isinstance(value, pd.Series) and getattr(value.array, "tz", None) is not None:
+        return value.dt.tz_convert(zone)
+    return value
 
 
 def _times_in_arrow(args: list[object]) -> list[object]:
@@ -432,6 +445,11 @@ class Evaluator:
             (self.evaluate(condition_node), self.evaluate(value_node))
             for condition_node, value_node in reversed(cases)
         ]
+        planned = self._planned(node)
+        zone = zone_of_type(planned)
+        if zone is not None:
+            otherwise_value = in_zone(otherwise_value, zone)
+            evaluated = [(c, in_zone(v, zone)) for c, v in evaluated]
         missing = [v is None or v is NA for _, v in evaluated]
         if otherwise_value is None or otherwise_value is NA or any(missing):
             # a missing value beside others is missing in their type
@@ -445,6 +463,11 @@ class Evaluator:
             result = Series([otherwise_value] * len(self._df), index=self._df.index)
         else:
             result = self._as_planned_float(node, otherwise_value.copy())
+
+        times = planned.to_pandas_dtype()
+        if times.kind == "M" and getattr(result.dtype, "kind", "O") == "M":
+            # (one unit that holds all values)
+            result = result.astype(times)
 
         # Apply cases in reverse order (last case has lowest priority)
         for condition, value in evaluated:
@@ -470,7 +493,7 @@ class Evaluator:
                 result = result.mask(condition, value)
 
         if isinstance(result.array, BaseMaskedArray):
-            if self._planned(node).na_semantics == "nan":
+            if planned.na_semantics == "nan":
                 # (a masked integer beside NaN is a float: missing is NaN)
                 return result.astype("float64")
         return result

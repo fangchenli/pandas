@@ -190,7 +190,7 @@ pass no schema and keep the engine's representation.
 
 - Timezone-aware datetimes, intervals, periods and sparse columns fall
   into `"object"`: they work through generic paths and get no fast
-  kernels.
+  kernels. Times with a zone are held in Arrow (STORAGE_DECIDES.md).
 - A dictionary type maps back to `object` in `to_pandas_dtype`; code that
   needs the categorical must look at the array.
 - `nullable` for NumPy floats is always True, so rewrites that need "no

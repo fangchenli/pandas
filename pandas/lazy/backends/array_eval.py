@@ -80,6 +80,7 @@ from pandas.lazy.threads import (
     on_elementwise_thread,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
+from pandas.lazy.types import arrow_type_of_times
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -647,6 +648,21 @@ def _is_missing(value: object) -> bool:
     import pandas as pd
 
     return value is None or value is pd.NA
+
+
+def _as_planned_time(value: Any, planned: pa.DataType) -> Any:
+    """A time, constant or Arrow column, as one of the ``planned`` type."""
+    import pandas as pd
+
+    if isinstance(value, pd.Timestamp):
+        return pa.scalar(value, type=planned)
+    if (
+        isinstance(value, (pa.Array, pa.ChunkedArray))
+        and pa.types.is_timestamp(value.type)
+        and value.type != planned
+    ):
+        return value.cast(planned)
+    return value
 
 
 def _condition_of_rows(condition: object, n: int) -> ArrayLike:
@@ -1707,8 +1723,8 @@ class ArrayEvaluator:
             d is not None and d.pandas_dtype is not None
             for d in map(self._node_dtype, node.args)
         ):
-            # a timezone-aware datetime, period or interval column travels
-            # as Python objects, which no kernel computes on
+            # periods and intervals travel as Python objects, times with a zone
+            # as Arrow timestamps: pandas computes on arrays of its own dtype
             return "extension dtype operand"
         if func in ("dt_tz_convert", "dt_tz_localize") and not isinstance(
             args[0], (pa.Array, pa.ChunkedArray)
@@ -2045,6 +2061,12 @@ class ArrayEvaluator:
             for c, v in reversed(cases)
         ]
 
+        planned = self._node_dtype(node)
+        times = arrow_type_of_times(planned)
+        if times is not None:
+            otherwise = _as_planned_time(otherwise, times)
+            evaluated = [(c, _as_planned_time(v, times)) for c, v in evaluated]
+
         # Storage decides on the *values* (otherwise + branch values); the
         # conditions are selection vectors and adapt to the values' format.
         # Values built only from scalars become a new NumPy column, as eager
@@ -2056,11 +2078,9 @@ class ArrayEvaluator:
         known = [v for v in values if not _is_missing(v)]
         if not known:
             return np.full(arr_len, None, dtype=object)
-        if value_storage == "arrow" or (
-            len(known) < len(values) and all(isinstance(v, str) for v in known)
-        ):
+        texts = len(known) < len(values) and all(isinstance(v, str) for v in known)
+        if value_storage == "arrow" or times is not None or texts:
             result = _arrow_case_when(otherwise, evaluated, arr_len)
-            planned = self._node_dtype(node)
             if (
                 planned is not None
                 and planned.na_semantics == "nan"
@@ -2077,7 +2097,6 @@ class ArrayEvaluator:
         chosen = _numpy_case_when(otherwise, evaluated, known, arr_len)
         if isinstance(chosen, np.ndarray) and chosen.dtype.kind in "mM":
             # (a constant has a unit of its own)
-            planned = self._node_dtype(node)
             if planned is not None and planned.numpy_dtype is not None:
                 return chosen.astype(planned.numpy_dtype, copy=False)
         return chosen

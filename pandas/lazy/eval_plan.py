@@ -18,6 +18,7 @@ from typing import (
 import numpy as np
 
 from pandas._libs import lib
+
 from pandas.lazy.backends.asof import asof_join_in_pandas
 from pandas.lazy.backends.convert import (
     needs_room_for_missing,
@@ -33,7 +34,10 @@ from pandas.lazy.backends.grouped import (
 )
 from pandas.lazy.backends.numpy.join import members_in_pandas
 from pandas.lazy.backends.rolling_time import rolling_in_pandas
-from pandas.lazy.eval import Evaluator
+from pandas.lazy.eval import (
+    Evaluator,
+    in_zone,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -62,6 +66,7 @@ from pandas.lazy.plan import (
     TimeRolling,
     TopK,
 )
+from pandas.lazy.type_inference import zone_of_type
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -144,8 +149,6 @@ class _PlanInterpreter:
     def _project(self, plan: Project) -> DataFrame:
         from pandas import (
             DataFrame as PdDataFrame,
-        )
-        from pandas import (
             Series,
         )
 
@@ -231,10 +234,18 @@ class _PlanInterpreter:
         import pandas as pd
 
         frames = [self.evaluate(part) for part in plan.inputs]
+        fields = plan.resolve_schema().fields
+        for name, dtype in fields.items():
+            zone = zone_of_type(dtype)
+            if zone is not None:
+                # (eager makes objects of times in different zones)
+                frames = [
+                    f.assign(**{name: in_zone(f[name], zone)}) if name in f else f
+                    for f in frames
+                ]
         result = pd.concat(frames, ignore_index=not self.preserve_index)
         # categoricals of different categories become one plain column,
         # which eager types from the values (int64 without a missing one)
-        fields = plan.resolve_schema().fields
         for name in result.columns:
             if name in fields and needs_room_for_missing(
                 result[name].dtype, fields[name]

@@ -24,6 +24,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
+    TypeGuard,
     cast,
 )
 import warnings
@@ -46,6 +47,7 @@ from pandas.lazy.backends.types import (
     is_index_col,
 )
 from pandas.lazy.threads import thread_count
+from pandas.lazy.types import arrow_zone_type
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -63,6 +65,7 @@ if TYPE_CHECKING:
         ExtensionArray,
         ExtensionDtype,
     )
+    from pandas.core.arrays import DatetimeArray
     from pandas.lazy.backends.types import (
         ArrayDict,
         ArrayLike,
@@ -593,6 +596,10 @@ def array_to_pandas(
         import pandas as pd
 
         return pd.array(arr, dtype=dtype.pandas_dtype)
+    if dtype is not None and is_zoned_timestamp(arr):
+        zoned = _as_zoned_times(arr, dtype)
+        if zoned is not None:
+            return zoned
     if dtype is not None and dtype.na_semantics != "nan":
         wrapped = _wrap_declared(arr, dtype)
         if wrapped is not None:
@@ -620,6 +627,26 @@ def array_to_pandas(
             return ArrowStringArray(arr).astype(pd.StringDtype(na_value=np.nan))
         return pd.arrays.ArrowExtensionArray(arr)
     return arr
+
+
+def is_zoned_timestamp(arr: ArrayLike) -> TypeGuard[pa.Array | pa.ChunkedArray]:
+    """Whether ``arr`` holds Arrow timestamps with a zone."""
+    return (
+        isinstance(arr, (pa.Array, pa.ChunkedArray))
+        and pa.types.is_timestamp(arr.type)
+        and arr.type.tz is not None
+    )
+
+
+def _as_zoned_times(
+    arr: pa.Array | pa.ChunkedArray, dtype: LazyDtype
+) -> ExtensionArray | None:
+    """Arrow timestamps as pandas times with a zone, if ``dtype`` is their type."""
+    import pandas as pd
+
+    if not isinstance(dtype.pandas_dtype, pd.DatetimeTZDtype):
+        return None
+    return dtype.pandas_dtype.__from_arrow__(arr)
 
 
 def _masked_array(
@@ -1048,8 +1075,17 @@ def column_array(arr: np.ndarray | ExtensionArray) -> ArrayLike:
     # is decided by the dtype, not by whether a chunk has nulls.
     if getattr(arr, "_mask", None) is not None:
         return pa.array(arr)
+    if isinstance(arr.dtype, pd.DatetimeTZDtype):
+        return _zoned_times(cast("DatetimeArray", arr))
     # NumPy-backed - convert to ndarray
     return np.asarray(arr)
+
+
+def _zoned_times(arr: DatetimeArray) -> ArrayLike:
+    """Times with a zone as an Arrow timestamp that names it; as ``Timestamp`` objects
+    if Arrow has no name for the zone (an offset with seconds, the local zone)."""
+    kind = arrow_zone_type(arr.dtype)
+    return np.asarray(arr) if kind is None else pa.array(arr._ndarray, type=kind)
 
 
 def extract_array(obj: Any) -> ArrayLike:
@@ -1441,12 +1477,16 @@ def _contract_by_storage(
         and isinstance(arr, np.ndarray)
         and arr.dtype == object
     ):
-        # a timezone-aware datetime, period or interval column, carried as
-        # Python objects: back to its own dtype
+        # periods, intervals or times with a zone, carried as Python objects:
+        # back to their own dtype
         try:
             return pd.array(arr, dtype=dt.pandas_dtype)
         except (TypeError, ValueError):
             pass
+    if dt is not None and is_zoned_timestamp(arr):
+        zoned = _as_zoned_times(arr, dt)
+        if zoned is not None:
+            return zoned
     target = _masked_target(dt)
     if target is not None:
         masked = _contract_masked(arr, target)
