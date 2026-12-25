@@ -1,11 +1,11 @@
 """
 Choose the benchmarks that run the code a pull request changes.
 
-Every benchmark is run a few times, so that each value of each parameter is used,
-while watching for the changed functions. Where that finds some, the other sets of
-parameters are run too. The ones that spend the largest share of their time in those
-functions are kept, up to a limit. Benchmarks run side by side in here, because
-only the share matters and not the exact time.
+Every benchmark is run once with each set of its parameters, while watching for the
+changed functions. Only the few that have very many sets are sampled first. The ones
+that spend the largest share of their time in those functions are kept, up to a
+limit. Benchmarks run side by side in here, because only the share matters and not
+the exact time.
 
 This runs pull request code, so it belongs on the benchmark machine.
 """
@@ -30,11 +30,16 @@ import re
 import sys
 import tempfile
 from time import perf_counter
+from typing import TYPE_CHECKING
 
 from changed_code import changed_code
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 TOOL = 3  # An id that sys.monitoring leaves free
 CHUNK = 40  # Sets of parameters that one child process runs
+MANY = 200  # Above this many sets of parameters, try some of them first
 TIMEOUT = 300  # Seconds for one child process
 
 
@@ -299,7 +304,7 @@ def find_skipped(benchmark, which: list[int], connection, folder: str) -> None:
 
 
 def run_benchmark(
-    benchmark, which: list[int] | None, watch: Watch, connection, folder: str
+    benchmark, which: Sequence[int] | None, watch: Watch, connection, folder: str
 ) -> None:
     """
     Run one benchmark with some of its parameters, in a child process.
@@ -376,17 +381,25 @@ def in_children(target, parts: list, jobs: int) -> list:
 
 
 def watch_all(benchmarks: list, watch: Watch, jobs: int) -> tuple[int, list, list]:
-    """Try a few parameters of every benchmark, then all where that found some."""
-    first = [(b, None, watch) for b in benchmarks]
+    """Run all parameters, but of the largest benchmarks only if some of them match."""
+
+    def split(benchmark, which) -> list:
+        starts = range(0, len(which), CHUNK)
+        return [(benchmark, which[i : i + CHUNK], watch) for i in starts]
+
+    first = []
+    for benchmark in benchmarks:
+        size = len(full_names(benchmark))
+        if size > MANY:
+            first.append((benchmark, None, watch))
+        else:
+            first += split(benchmark, range(size))
     results = in_children(run_benchmark, first, jobs)
     second = []
-    for benchmark, result in zip(benchmarks, results, strict=True):
-        if result and result[0]:
-            rest = sorted(set(range(len(full_names(benchmark)))) - set(result[1]))
-            second += [
-                (benchmark, rest[i : i + CHUNK], watch)
-                for i in range(0, len(rest), CHUNK)
-            ]
+    for (benchmark, which, _), result in zip(first, results, strict=True):
+        if which is None and result and result[0]:
+            rest = set(range(len(full_names(benchmark)))) - set(result[1])
+            second += split(benchmark, sorted(rest))
     results += in_children(run_benchmark, second, jobs)
     found = [item for result in results for item in (result[0] if result else ())]
     lost = {

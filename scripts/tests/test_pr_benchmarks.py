@@ -16,6 +16,7 @@ from changed_code import (
     changed_python,
 )
 import measure
+import related
 from related import (
     Watch,
     choose,
@@ -481,6 +482,40 @@ def test_watch_knows_functions_with_a_public_module(watch):
     assert watched.is_changed_cython(function)
 
 
+@pytest.mark.parametrize("many", [200, 3])
+def test_combinations_of_parameters(watch, monkeypatch, many):
+    # Only a combination that is not on the diagonal gets to the changed code.
+    monkeypatch.setattr(related, "MANY", many)
+
+    def changed(): ...
+
+    class Benchmark:
+        name = "time_a"
+        params = (["1", "2"], ["x", "y"])
+        _setup_cache = None
+
+        def set_param_idx(self, i):
+            self.i = i
+
+        def do_setup(self):
+            return False
+
+        def do_teardown(self): ...
+
+        def _build_params(self):
+            return ()
+
+        def func(self):
+            if self.i == 1:
+                changed()
+
+    watched = watch()
+    watched.known[changed.__code__] = True
+    total, found, lost = related.watch_all([Benchmark()], watched, 1)
+    assert (total, lost) == (4, [])
+    assert [name for name, _ in found] == (["time_a(1, y)"] if many == 200 else [])
+
+
 def test_every_value_is_used_when_combinations_are_skipped():
     class Benchmark:
         params = (["a", "b"], ["x", "y", "z"])
@@ -647,6 +682,15 @@ def test_comment_names_functions_that_were_not_followed():
     assert "No benchmarks run the code that changed" in text
     assert "Cython code also calls `is_monotonic" in text
     assert "@" not in text
+
+
+@pytest.mark.parametrize(
+    "share, unseen, note", [(0.014, [], True), (0.5, [], False), (0.014, ["a"], False)]
+)
+def test_comment_when_little_time_is_in_changed_code(share, unseen, note):
+    row = ("a", [1.0] * 3, [1.0] * 3)
+    text = comment(row, shares={"a": share, "b": "x"}, changed={"unseen": unseen})
+    assert ("at most 1.4% of their time" in text) == note
 
 
 def test_comment_after_running_out_of_time():

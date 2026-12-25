@@ -23,8 +23,8 @@ requests on one pull request run one after another.
 4. `azure/delete.sh` deletes the machine, and `report.py` turns the results into a comment.
 
 **Picking benchmarks.** `changed_code.py` finds the functions that differ between the
-two commits, in Python and Cython. `related.py` runs every benchmark, with
-each value of each parameter at least once, and watches for those functions. It keeps the benchmarks that spend the largest share of their
+two commits, in Python and Cython. `related.py` runs every benchmark
+and watches for those functions. It keeps the benchmarks that spend the largest share of their
 time in them. The benchmarks that fail in changed code come first. What it cannot see:
 
 - code compiled by Numba
@@ -33,6 +33,8 @@ time in them. The benchmarks that fail in changed code come first. What it canno
 - statements at the top level of a Python file other than imports and assignments, such
   as a changed default in `cf.register_option(...)`
 - options in the build files
+- some combinations of parameters, for the few benchmarks that have more than 200. Each
+  value is still tried.
 - calls from Cython to a changed `def` function, if its name also appears in Python
   code. It counts only the calls from Python. The comment names these functions.
 - changed Cython operators and properties, for which every benchmark that uses the

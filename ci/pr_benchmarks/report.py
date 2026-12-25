@@ -180,6 +180,16 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
             if len(broken) > MAX_ROWS:
                 lines.append(f"- {len(broken) - MAX_ROWS} more")
             lines.append("")
+    changed, shares = results.get("changed"), results.get("shares")
+    if isinstance(shares, dict) and isinstance(changed, dict):
+        most = max((v for x in shares.values() for v in numbers([x])), default=0)
+        # The share is not known if Python can run the changed code without a call.
+        if 0 < most < FACTOR - 1 and not changed.get("unseen"):
+            lines += [
+                f"These spend at most {most:.1%} of their time in the changed code, so "
+                "a change in its speed would not show.",
+                "",
+            ]
     lines += [late, ""] if late else []
     lines += missing
     machine = clean(results.get("machine") or "unknown machine")
