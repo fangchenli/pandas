@@ -497,7 +497,11 @@ class CaptureSeries(Proxy):
         masked = isinstance(dtypes[0].to_pandas_dtype(), BaseMaskedDtype)
         # (SQL's text pairs missing keys, so there it takes no look)
         missing_match = UNRUN.get() and not masked
-        if not missing_match and not masked and all(may_miss(dtype) for dtype in dtypes):
+        if (
+            not missing_match
+            and not masked
+            and all(may_miss(dtype) for dtype in dtypes)
+        ):
             # They match each other in eager, except in masked columns, and in
             # no join. Whether there are any takes a query.
             self._session._record("run", "Series.isin", "missing values among them?")
