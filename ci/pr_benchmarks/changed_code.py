@@ -26,7 +26,7 @@ FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 CYTHON_HEADER = re.compile(
     r"^(?P<indent>[ \t]*)(?:(?:cdef|cpdef)\b(?!\s+(?:class|extern|struct|enum))"
     r"(?:\s+(?:inline\s+)?\([^)]*\))?"  # A tuple as the return type
-    r"|(?:async\s+)?def\b)[^(=#]*?(?P<name>(?:\w|\{\{[^}]*\}\})+)\s*\("
+    r"|(?:async\s+)?def\b)(?:\[[^\]]*\]|[^(=#\[])*?(?P<name>(?:\w|\{\{[^}]*\}\})+)\s*\("
 )
 
 
@@ -42,6 +42,32 @@ def read(repo: str, commit: str, path: str) -> str:
         return git(repo, "show", f"{commit}:{path}")
     except subprocess.CalledProcessError:
         return ""
+
+
+def read_all(repo: str, commit: str, folder: str) -> dict[str, str]:
+    """All source files in a folder at a commit, except the tests."""
+    suffixes = (".py", "/meson.build", *CYTHON_SUFFIXES, *C_SUFFIXES)
+    paths = [
+        path
+        for path in git(repo, "ls-tree", "-r", "--name-only", commit, folder).split(
+            "\n"
+        )
+        if path.endswith(suffixes) and "/tests/" not in path
+    ]
+    # One process for all of them, because there are hundreds
+    output = subprocess.run(
+        ["git", "-C", repo, "cat-file", "--batch"],
+        input="".join(f"{commit}:{path}\n" for path in paths).encode(),
+        check=True,
+        capture_output=True,
+    ).stdout
+    files, start = {}, 0
+    for path in paths:
+        end = output.index(b"\n", start)
+        size = int(output[start:end].split()[-1])
+        files[path] = output[end + 1 : end + 1 + size].decode()
+        start = end + size + 2
+    return files
 
 
 class _Strip(ast.NodeTransformer):
@@ -75,6 +101,8 @@ class PythonParts:
         self.functions: dict[str, ast.AST] = {}
         # Constants, imported names and class decorators
         self.values: dict[str, str] = defaultdict(str)
+        # What the value of each constant mentions
+        self.sources: dict[str, set[str]] = defaultdict(set)
         self.bases: dict[str, str] = {}
         self._walk(_Strip().visit(ast.parse(source)).body, "")
 
@@ -106,6 +134,7 @@ class PythonParts:
                     for leaf in ast.walk(target):
                         if isinstance(leaf, ast.Name):
                             self.values[prefix + leaf.id] += ast.dump(node.value)
+                            self.sources[prefix + leaf.id] |= _names(node.value)
             elif isinstance(node, (ast.If, ast.Try, ast.With)):
                 # What only type checkers import has no effect on speed.
                 if not (
@@ -127,6 +156,20 @@ def _names(node: ast.AST) -> set[str]:
     }
 
 
+def _words(source: str) -> set[str]:
+    """All names that Python code can use to call something."""
+    tree = _Strip().visit(ast.parse(source))
+    words = _names(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            words |= {alias.name.rpartition(".")[2] for alias in node.names}
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            # For getattr, or a table of function names
+            if node.value.isidentifier():
+                words.add(node.value)
+    return words
+
+
 def changed_python(old: str, new: str) -> tuple[set[str], dict[str, list[str]]]:
     """
     The functions in ``new`` that a change can reach.
@@ -139,7 +182,33 @@ def changed_python(old: str, new: str) -> tuple[set[str], dict[str, list[str]]]:
         Classes that now inherit something else, with the names of the methods that
         this is about. An empty list stands for all methods.
     """
-    before, after = PythonParts(old), PythonParts(new)
+    changed, _, inherited = _compare_python(PythonParts(old), PythonParts(new))
+    return changed, inherited
+
+
+def changed_benchmarks(old: str, new: str) -> set[str]:
+    """
+    The functions in a benchmark file that a change can reach.
+
+    asv reads values such as ``params``, so no method has to mention them.
+    """
+    after = PythonParts(new)
+    changed, values, _ = _compare_python(PythonParts(old), after)
+    classes = {name.rpartition(".")[0] for name in values} | values
+    classes &= after.bases.keys()
+    todo = classes
+    while todo:  # Classes that inherit the value
+        named = re.compile("|".join(rf"id='{re.escape(name)}'" for name in todo))
+        todo = {k for k, v in after.bases.items() if named.search(v)} - classes
+        classes |= todo
+    methods = tuple(f"{name}." for name in classes)
+    return changed | {name for name in after.functions if name.startswith(methods)}
+
+
+def _compare_python(
+    before: PythonParts, after: PythonParts
+) -> tuple[set[str], set[str], dict[str, list[str]]]:
+    """The changed functions, changed values, and classes that inherit differently."""
     changed = {
         name
         for name, node in after.functions.items()
@@ -153,19 +222,40 @@ def changed_python(old: str, new: str) -> tuple[set[str], dict[str, list[str]]]:
         if owner in after.bases:
             inherited[owner].append(method)
 
-    # A name that is new needs no attention: what uses it has changed as well.
-    values = {k for k, v in before.values.items() if after.values.get(k) != v}
+    # A new name at the top level needs no attention: what uses it has changed as
+    # well. In a class, it can replace what the class inherited.
+    values = {
+        name
+        for name in before.values.keys() | after.values.keys()
+        if before.values.get(name) != after.values.get(name)
+        and (name in before.values or name.rpartition(".")[0] in before.bases)
+    }
+    for name in sorted(values):
+        owner, _, attribute = name.rpartition(".")
+        if owner not in after.bases or attribute == "__doc__":
+            continue
+        if attribute.startswith("__"):  # Such as __slots__
+            values.add(owner)
+        elif after.sources.get(name):  # It may be another name of a function
+            inherited[owner].append(attribute)
     for name, bases in before.bases.items():
         if name in after.bases and after.bases[name] != bases:
             values.add(name)
             inherited[name] = []
+    # Constants that are made from something that changed
+    todo = values | removed | changed
+    while todo:
+        bare = {name.rpartition(".")[2] for name in todo}
+        todo = {k for k, v in after.sources.items() if v & bare} - values
+        values |= todo
     classes = tuple(f"{name}." for name in values if name in after.bases)
     names = {name.rpartition(".")[2] for name in values | removed}
     names = {name for name in names if not name.startswith("__")}
     for name, node in after.functions.items():
         if name.startswith(classes) or (names and _names(node) & names):
             changed.add(name)
-    return changed, dict(inherited)
+    changed |= values & after.functions.keys()
+    return changed, values, dict(inherited)
 
 
 def _statement_names(text: str) -> list[str]:
@@ -182,7 +272,7 @@ def _statement_names(text: str) -> list[str]:
     if match := re.match(r"[^=(]*?(\w+)\s*(?:\"[^\"]*\"\s*)?\(", text):
         return [match[1]]
     found = []
-    for part in re.sub(r"\[[^]]*\]|=\s*\(.*", "", text, flags=re.S).split(","):
+    for part in re.sub(r"\[[^]]*\]|=\s*[({].*", "", text, flags=re.S).split(","):
         words = re.findall(r"\w+", part.split("=")[0])
         found += words[-1:]
     return [name for name in found if name not in ("cdef", "pass")]
@@ -204,7 +294,7 @@ class CythonParts:
         lines = [self._clean(line) for line in source.splitlines()]
         lines = [line for line in lines if line]
         decorators: list[str] = []
-        block = None  # The indent and name of a struct, enum or fused type
+        block = None  # The indent, name and kind of a struct, enum or fused type
         i = 0
         while i < len(lines):
             line = lines[i]
@@ -220,7 +310,7 @@ class CythonParts:
                 self.functions[match["name"]] += "\n".join(body) + "\n"
                 decorators = []
                 continue
-            while line.count("(") + line.count("[") > line.count(")") + line.count("]"):
+            while self._is_open(line):
                 if i == len(lines):
                     break
                 line += "\n" + lines[i]
@@ -230,15 +320,19 @@ class CythonParts:
                 continue
             if block and indent > block[0]:
                 self.values[block[1]] += line
+                if block[2] != "fused":
+                    # Functions can use a member without the name of the type.
+                    for name in _statement_names(line.strip()):
+                        self.values[name] += line
                 continue
             block = None
             text = line.strip()
             if match := re.match(
                 r"(?:cdef|ctypedef)\s+(?:public\s+|packed\s+)*"
-                r"(?:struct|union|enum|fused)\s+(\w+)",
+                r"(struct|union|enum|fused)\s+(\w+)",
                 text,
             ):
-                block = indent, match[1]
+                block = indent, match[2], match[1]
             self._add(text, decorators)
             decorators = []
 
@@ -247,6 +341,12 @@ class CythonParts:
         if re.match(r"#\s*(?:cython|distutils)\s*:", line):
             return line.rstrip()
         return re.sub(r"\s#.*$|^#.*$", "", line).rstrip().expandtabs()
+
+    def _is_open(self, line: str) -> bool:
+        """Whether a statement goes on in the next line."""
+        if self.is_template:
+            line = re.sub(r"\{\{|\}\}", "", line)
+        return sum(map(line.count, "([{")) > sum(map(line.count, ")]}"))
 
     @staticmethod
     def _indent(line: str) -> int:
@@ -294,22 +394,18 @@ class CythonSources:
     """The compiled sources of one commit, and which functions use which."""
 
     def __init__(self, repo: str, commit: str) -> None:
-        listing = git(repo, "ls-tree", "-r", "--name-only", commit, LIBS)
-        self.text = {
-            path: read(repo, commit, path)
-            for path in listing.splitlines()
-            if path.endswith(CYTHON_SUFFIXES)
-        }
+        files = read_all(repo, commit, "pandas/")
+        libs = {k: v for k, v in files.items() if k.startswith(LIBS)}
+        self.text = {k: v for k, v in libs.items() if k.endswith(CYTHON_SUFFIXES)}
         self.functions = {p: CythonParts(t).functions for p, t in self.text.items()}
-        self.c_text = {
-            path: read(repo, commit, path)
-            for path in listing.splitlines()
-            if path.endswith(C_SUFFIXES)
-        }
-        self.meson = {
-            path: read(repo, commit, path)
-            for path in listing.splitlines()
-            if path.endswith("/meson.build")
+        self.c_text = {k: v for k, v in libs.items() if k.endswith(C_SUFFIXES)}
+        self.meson = {k: v for k, v in libs.items() if k.endswith("/meson.build")}
+        # What the Python code of pandas mentions, to tell what it may call
+        self.python_words = {
+            word
+            for path, text in files.items()
+            if path.endswith(".py")
+            for word in _words(text)
         }
         self._modules: dict[str, set[str]] = {}
 
@@ -335,14 +431,20 @@ class CythonSources:
         return re.sub(r"\.(pyx|pxd)$", "", path).replace("/", ".")
 
     def users(self, module: str, name: str) -> list[str]:
-        """Files that may use a function: its module, and files that import it."""
+        """
+        Files that may use a function.
+
+        These are its module, files that import it, and files that import something
+        else from its module and use an attribute with this name. That can be a method
+        of an imported class.
+        """
         short = module.rsplit(".", 1)[1]
         names = re.compile(
             rf"^\s*from\s+[\w.]*\b{short}\s+c?import\s*(\([^)]*\)|[^\n]*)", re.M
         )
         whole = re.compile(
-            rf"^\s*(?:from\s+[\w.]+\s+)?cimport\s+(?:[\w.]+\.)?{short}\b"
-            r"(?:\s+as\s+(\w+))?",
+            rf"^\s*(?:from\s+[\w.]+\s+)?c?import\s*(?:[\w.]+\.{short}\b"
+            rf"|\([^)]*\b{short}\b|[^\n(]*\b{short}\b)",
             re.M,
         )
         uses = re.compile(rf"\b{name}\b")
@@ -350,10 +452,9 @@ class CythonSources:
         def imports(text: str) -> bool:
             if any(uses.search(m[1]) for m in names.finditer(text)):
                 return True
-            return any(
-                re.search(rf"\b{m[1] or short}\.{name}\b", text)
-                for m in whole.finditer(text)
-            )
+            if not names.search(text) and not whole.search(text):
+                return False
+            return re.search(rf"\.{name}\b", text) is not None
 
         return [
             path
@@ -427,7 +528,12 @@ class CythonSources:
                 found += [(path, n) for n in re.findall(r"(\w+)\s*\(", match[1])]
         return found
 
-    def is_def(self, module: str, name: str) -> bool:
+    def python_calls(self, module: str, name: str) -> bool:
+        """Whether this is a ``def`` function that Python code mentions."""
+        if name not in self.python_words and not any(
+            re.fullmatch(name, word) for word in self.python_words if "\\" in name
+        ):
+            return False
         return any(
             re.search(r"^\s*def\b", body, re.M)
             for path, functions in self.functions.items()
@@ -453,27 +559,40 @@ class CythonSources:
                     found.add(module)
         return sorted(found)
 
-    def reach(self, start: set[tuple[str, str]]) -> dict[str, set[str]]:
-        """Name patterns by module, for all functions that lead to ``start``."""
+    def reach(
+        self, start: set[tuple[str, str]], stopped: set[str]
+    ) -> dict[str, set[str]]:
+        """
+        Name patterns by module, for all functions that lead to ``start``.
+
+        ``stopped`` collects the functions whose callers in Cython are left out.
+        """
         todo, seen = list(start), set(start)
         result: dict[str, set[str]] = defaultdict(set)
         while todo:
             module, name = todo.pop()
             result[module].add(name)
-            if name.startswith("__") or self.is_def(module, name):
-                # Python calls it directly, so the watcher sees the calls that
-                # matter most. Going on would mark most of the time zone code.
+            if name.startswith("__"):
                 continue
             uses = re.compile(rf"\b{name}\b")
-            for path in self.users(module, name):
-                for other, body in self.functions[path].items():
-                    if not uses.search(body):
-                        continue
-                    for target in self.modules(path):
-                        item = (target, name_pattern(other))
-                        if item not in seen:
-                            seen.add(item)
-                            todo.append(item)
+            callers = [
+                (path, other)
+                for path in self.users(module, name)
+                for other, body in self.functions[path].items()
+                if name_pattern(other) != name and uses.search(body)
+            ]
+            if self.python_calls(module, name):
+                # Python calls it, so the watcher sees the calls that matter most.
+                # Going on would mark most of the time zone code.
+                if callers:
+                    stopped.add(name)
+                continue
+            for path, other in callers:
+                for target in self.modules(path):
+                    item = (target, name_pattern(other))
+                    if item not in seen:
+                        seen.add(item)
+                        todo.append(item)
         return result
 
 
@@ -488,7 +607,8 @@ def changed_code(repo: str, base: str, head: str) -> dict:
         ``cython`` maps modules to patterns of function names. ``inherited`` maps
         files to classes and the methods that they now get from somewhere else.
         ``unseen`` lists the modules with changed functions that Python can run
-        without calling them.
+        without calling them. ``stopped`` lists functions that Cython code calls too,
+        which is not followed.
     """
     python, benchmarks, inherited = {}, {}, {}
     start: set[tuple[str, str]] = set()
@@ -501,7 +621,7 @@ def changed_code(repo: str, base: str, head: str) -> dict:
     diff = git(repo, "diff", "--name-only", "--no-renames", base, head)
     for path in diff.splitlines():
         if path.startswith("asv_bench/benchmarks/") and path.endswith(".py"):
-            names, _ = compare(path, changed_python)
+            names = compare(path, changed_benchmarks)
             if names:
                 benchmarks[path.removeprefix("asv_bench/benchmarks/")] = sorted(names)
         elif path.startswith("pandas/tests/"):
@@ -522,7 +642,8 @@ def changed_code(repo: str, base: str, head: str) -> dict:
                 for name in compare(path, changed_cython):
                     pattern = name_pattern(name)
                     start |= {(m, pattern) for m in sources.modules(path)}
-    cython = sources.reach(start) if sources else {}
+    stopped: set[str] = set()
+    cython = sources.reach(start, stopped) if sources else {}
     for module in whole:
         cython[module].add(".*")
     return {
@@ -531,4 +652,5 @@ def changed_code(repo: str, base: str, head: str) -> dict:
         "inherited": inherited,
         "cython": {k: sorted(v) for k, v in sorted(cython.items())},
         "unseen": sources.unseen(cython) if sources else [],
+        "stopped": sorted(stopped),
     }

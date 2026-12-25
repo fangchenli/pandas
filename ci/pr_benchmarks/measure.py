@@ -164,6 +164,9 @@ def main() -> None:
         "related": related["related"],
         "chosen": len(names),
         "lost": related["lost"],
+        # Why these benchmarks were chosen
+        "changed": related["changed"],
+        "shares": related.get("shares", {}),
         "timings": [
             {
                 "name": name,

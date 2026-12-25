@@ -5,7 +5,7 @@
 # out or run pull request code.
 set -euo pipefail
 
-: "${REPOSITORY:?}" "${PULL_REQUEST:?}" "${BASE:?}" "${HEAD:?}" "${TOOLS:?}"
+: "${REPOSITORY:?}" "${BASE:?}" "${HEAD:?}" "${TOOLS:?}"
 : "${AZURE_RESOURCE_GROUP:?}" "${AZURE_STORAGE_ACCOUNT:?}" "${RUN_NAME:?}"
 size=${MACHINE_SIZE:-Standard_D8as_v5}
 minutes=${MINUTES:-120}
@@ -32,7 +32,7 @@ echo "::add-mask::$upload_url"
 
 {
     echo '#!/bin/bash'
-    for variable in REPOSITORY PULL_REQUEST BASE HEAD TOOLS PATTERN; do
+    for variable in REPOSITORY BASE HEAD TOOLS PATTERN; do
         printf 'export %s=%q\n' "$variable" "${!variable-}"
     done
     printf 'export UPLOAD_URL=%q MINUTES=%q LIMIT=%q MACHINE=%q\n' \
@@ -66,7 +66,15 @@ until [ "$(az storage blob exists --account-name "$AZURE_STORAGE_ACCOUNT" \
     fi
     sleep 30
 done
+# Pull request code can write this file, so it can have any size.
+bytes=$(az storage blob show --account-name "$AZURE_STORAGE_ACCOUNT" \
+    --container-name results --name "$blob" --auth-mode login \
+    --query properties.contentLength --output tsv)
+if ((bytes > 20000000)); then
+    echo "::error::The results are too large: $bytes bytes."
+    exit 1
+fi
 az storage blob download --account-name "$AZURE_STORAGE_ACCOUNT" \
     --container-name results --name "$blob" --auth-mode login \
     --file results.json --output none
-echo "Received $(stat --format %s results.json) bytes"
+echo "Received $bytes bytes"

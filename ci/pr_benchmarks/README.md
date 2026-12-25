@@ -23,13 +23,18 @@ requests on one pull request run one after another.
 4. `azure/delete.sh` deletes the machine, and `report.py` turns the results into a comment.
 
 **Picking benchmarks.** `changed_code.py` finds the functions that differ between the
-two commits, in Python and Cython. `related.py` runs the benchmarks once and watches
-for those functions. It keeps the benchmarks that spend the largest share of their
+two commits, in Python and Cython. `related.py` runs every benchmark, with
+each value of each parameter at least once, and watches for those functions. It keeps the benchmarks that spend the largest share of their
 time in them. The benchmarks that fail in changed code come first. What it cannot see:
 
 - code compiled by Numba
-- constants that another Python file imports, if only their value changes
+- constants and class attributes that another Python file uses, if only their value
+  changes
+- statements at the top level of a Python file other than imports and assignments, such
+  as a changed default in `cf.register_option(...)`
 - options in the build files
+- calls from Cython to a changed `def` function, if its name also appears in Python
+  code. It counts only the calls from Python. The comment names these functions.
 - changed Cython operators and properties, for which every benchmark that uses the
   module counts as related, after all others
 
@@ -40,7 +45,8 @@ in it, so these pick more benchmarks than needed.
 **Comparing.** The two versions take turns, three times each. A benchmark is reported
 only if all three runs worked in both, the middle values are more than 10% apart and
 every run of one version is slower than every run of the other. Small changes are
-therefore missed. The full timings are in the artifact of the workflow run.
+therefore missed. The full timings, and why each benchmark was chosen, are in the artifact of the
+workflow run.
 
 ## Security
 
@@ -51,12 +57,19 @@ untrusted. Keep it that way when changing these files.
 
 ## Set up
 
-You need the Azure CLI, and the Owner role on the subscription.
+You need the Azure CLI, and the Owner role on the subscription. Some subscriptions
+cannot use the machine in every region. This lists the regions where yours can:
 
 ```sh
 az login
 az account set --subscription "<subscription>"
-az group create --name pandas-benchmarks --location eastus
+az vm list-skus --size Standard_D8as_v5 --output table
+```
+
+Create everything in one of them:
+
+```sh
+az group create --name pandas-benchmarks --location westus3
 az deployment group create --resource-group pandas-benchmarks \
   --template-file ci/pr_benchmarks/azure/setup.bicep \
   --parameters repositories='["pandas-dev/pandas"]' alertEmails='["<you@example.com>"]' \
@@ -80,9 +93,10 @@ these files are on it.
 
 ## Cost
 
-A run costs about as much as the machine does for its length: $0.34 an hour in East US
-in September 2026. The budget in `setup.bicep` sends mail and does not stop anything.
-A machine that is left behind is deleted within about seven hours.
+A run costs about as much as the machine does for its length: $0.34 an hour in December
+2026. The first run timed 24 benchmarks and took 14 minutes, or about $0.08. The longest
+possible run costs about $1.20. The budget in `setup.bicep` sends mail and does not
+stop anything. A machine that is left behind is deleted within about seven hours.
 
 To remove everything, delete the resource group:
 `az group delete --name pandas-benchmarks`.
