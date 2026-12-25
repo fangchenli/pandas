@@ -234,6 +234,8 @@ cdef enum Kind:
     kind_a = 1
 
 cdef class Table:
+    __module__ = "a"
+    __rand__ = one
     cdef:
         int size
 
@@ -265,6 +267,9 @@ EVERYTHING = {"classify", "get", "pair", "other", "typed"}
         ("return one(x), LIMIT", "return one(x), 3", {"pair"}),
         ("LIMIT = 5", "LIMIT = 50", {"LIMIT"}),
         ("int size", "long size", {"size"}),
+        ("__rand__ = one", "__rand__ = two", {"__rand__"}),
+        ("__rand__ = one", "__rand__ = one\n    __ror__ = one", {"__ror__"}),
+        ('__module__ = "a"', '__module__ = "b"', set()),
         ('    "a": {"b": one},\n', "", {"names"}),
         ("    kind_a = 1", "    kind_a = 2", {"Kind", "kind_a"}),
         ("from a cimport one, two", "from a cimport one\nfrom b cimport two", {"two"}),
@@ -288,6 +293,23 @@ EVERYTHING = {"classify", "get", "pair", "other", "typed"}
 def test_changed_cython(old, new, expected):
     assert CYTHON.count(old) == 1
     assert changed_cython(CYTHON, CYTHON.replace(old, new)) == expected
+
+
+def test_changed_decorator_in_a_template():
+    text = """
+@cython.boundscheck(False)
+{{if fast}}
+def take_{{name}}(x):
+{{else}}
+def take_{{name}}(x, y):
+{{endif}}
+    return x
+
+def other_{{name}}(x):
+    return x
+"""
+    changed = changed_cython(text, text.replace("@cython.boundscheck(False)\n", ""))
+    assert changed == {"take_{{name}}", "other_{{name}}"}
 
 
 def test_cython_helper_used_through_its_module(tmp_path, commit):

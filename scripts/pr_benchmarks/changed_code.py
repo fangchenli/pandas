@@ -371,7 +371,7 @@ class CythonParts:
             self.classes[match[1]] = "\n".join([*decorators, text])
         is_import = re.match(r"(?:from\s+\S+\s+)?c?import\s", text)
         if not names or (self.is_template and not is_import):
-            self.nameless[text] += 1
+            self.nameless["\n".join([*decorators, text])] += 1
         for name in names:
             # Other names in the same import do not matter.
             origin = text.split("import", maxsplit=1)[0] if is_import else text
@@ -393,7 +393,9 @@ def changed_cython(old: str, new: str) -> set[str]:
     changed = {k for k, v in after.functions.items() if before.functions.get(k) != v}
     changed |= before.functions.keys() - after.functions.keys()
     values = {k for k, v in before.values.items() if after.values.get(k) != v}
-    return changed | {name for name in values if not name.startswith("__")}
+    # Operators can be assigned: __rand__ = __and__
+    values |= {k for k in after.values.keys() - before.values.keys() if k[:2] == "__"}
+    return changed | (values - {"__all__", "__doc__", "__module__", "__slots__"})
 
 
 def name_pattern(name: str) -> str:

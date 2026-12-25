@@ -33,6 +33,7 @@ them. The benchmarks that fail in changed code come first. What it cannot see:
   changes
 - statements at the top level of a Python file other than imports and assignments, such
   as a changed default in `cf.register_option(...)`
+- the time to import pandas, which `/benchmark package.TimeImport` measures
 - options in the build files, and the templates of `Styler`
 - some combinations of parameters, for the few benchmarks that have more than 200. Each
   value is still tried.
