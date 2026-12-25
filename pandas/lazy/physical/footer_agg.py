@@ -167,6 +167,12 @@ class PhysicalFooterAggregate(PhysicalPlan):
             except (TypeError, ValueError, OverflowError, pa.ArrowInvalid):
                 return None
 
+        # (columns of one length: any value again changes no result)
+        most = max(map(len, surrogate.values()), default=0)
+        for column, found_values in surrogate.items():
+            places = np.minimum(np.arange(most), len(found_values) - 1)
+            surrogate[column] = found_values.take(pa.array(places))
+
         context.index_is_multi = False
         context.index_names = [None]
         out: ArrayDict = {}
