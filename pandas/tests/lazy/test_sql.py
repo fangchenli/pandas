@@ -189,6 +189,13 @@ class TestMissingValues:
         result = dict(rows(query.format("LEFT"), t=df))
         assert result == {1: None, 2: 4, 3: None, 4: 2, 5: None}
 
+    def test_columns_of_two_storages(self):
+        a = pd.DataFrame({"k": [1, 2], "x": pd.array(["a", None], dtype="string")})
+        b = pd.DataFrame({"k": [1, 2], "y": pd.array(["b", "b"], dtype="str")})
+        query = "SELECT a.k, x = y FROM a JOIN b ON a.k = b.k"
+        assert rows(query, a=a, b=b) == [(1, False), (2, None)]
+        assert rows(query + " WHERE x <> y", a=a, b=b) == [(1, False)]
+
     def test_not_in_subquery_with_null(self, df):
         query = "SELECT i FROM t WHERE i NOT IN (SELECT {} FROM u)"
         u = pd.DataFrame({"x": [1.0, None]})

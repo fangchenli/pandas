@@ -38,6 +38,7 @@ from pandas.lazy.sql_frontend.values import (
     Truth,
     Val,
     _constant_for,
+    any_missing,
     as_time,
     make_interval,
     stored_as,
@@ -74,10 +75,10 @@ def as_text(values: Values, value: Value) -> Value:
         names = when(value.expr).then(lit("true")).otherwise(lit("false"))
         if value.missing:
             names = when(value.expr.is_not_null()).then(names).otherwise(None)
-        return Val(names, value.missing)
+        return Val(names, value.may_miss)
     if kind in ("duration", "other"):
         raise SQLError(f"a column of kind {kind} cannot be made text")
-    return Val(value.expr.cast("str"), value.missing)
+    return Val(value.expr.cast("str"), value.may_miss)
 
 
 def _text_arg(values: Values, node: exp.Expr) -> Value:
@@ -99,7 +100,7 @@ def _on_text(
             return NULL
         if isinstance(value, Const):
             return Const(on_constant(value.value))
-        return Val(on_column(value.expr), value.missing)
+        return Val(on_column(value.expr), value.may_miss)
 
     return apply
 
@@ -112,7 +113,7 @@ def _sliced(
         return NULL
     if isinstance(value, Const):
         return Const(value.value[start:stop])
-    return Val(value.expr.str.slice(start, stop), value.missing)
+    return Val(value.expr.str.slice(start, stop), value.may_miss)
 
 
 def _substring(values: Values, node: exp.Substring) -> Value:
@@ -159,7 +160,7 @@ def _trim(values: Values, node: exp.Trim) -> Value:
     pattern = {"BOTH": rf"\A +| +{end}", "LEADING": r"\A +", "TRAILING": f" +{end}"}[
         side
     ]
-    return Val(value.expr.str.replace(pattern, "", regex=True), value.missing)
+    return Val(value.expr.str.replace(pattern, "", regex=True), value.may_miss)
 
 
 def _replace(values: Values, node: exp.Replace) -> Value:
@@ -173,7 +174,7 @@ def _replace(values: Values, node: exp.Replace) -> Value:
         return value
     if isinstance(value, Const):
         return Const(value.value.replace(old, new))
-    return Val(value.expr.str.replace(old, new, regex=False), value.missing)
+    return Val(value.expr.str.replace(old, new, regex=False), value.may_miss)
 
 
 def _regexp_replace(values: Values, node: exp.RegexpReplace) -> Value:
@@ -196,7 +197,7 @@ def _regexp_replace(values: Values, node: exp.RegexpReplace) -> Value:
         raise unsupported(
             node, "replacing only the first match; add 'g' to replace them all"
         )
-    return Val(value.expr.str.replace(pattern, new, regex=True), value.missing)
+    return Val(value.expr.str.replace(pattern, new, regex=True), value.may_miss)
 
 
 def _starts_at_the_start(pattern: str) -> bool:
@@ -231,7 +232,7 @@ def _strpos(values: Values, node: exp.StrPosition) -> Value:
         return NULL
     if isinstance(value, Const):
         return Const(value.value.find(part) + 1)
-    return Val(value.expr.str.find(part) + 1, value.missing)
+    return Val(value.expr.str.find(part) + 1, value.may_miss)
 
 
 def _repeat(values: Values, node: exp.Repeat) -> Value:
@@ -241,7 +242,7 @@ def _repeat(values: Values, node: exp.Repeat) -> Value:
         return NULL
     if isinstance(value, Const):
         return Const(value.value * count)
-    return Val(value.expr.str.repeat(max(count, 0)), value.missing)
+    return Val(value.expr.str.repeat(max(count, 0)), value.may_miss)
 
 
 def text_test(
@@ -253,7 +254,7 @@ def text_test(
     pattern = values.value(node.expression)
     value = _text_arg(values, node.this)
     if NULL in (pattern, value):
-        return Truth(False, exact=False)
+        return Truth(False, is_exact=False)
     if not isinstance(pattern, Const) or not isinstance(pattern.value, str):
         raise unsupported(node, "a pattern that is not a constant text")
     what = pattern.value
@@ -274,11 +275,11 @@ def text_test(
         test = text.str.contains(what, regex=False)
     else:
         test = text.str.contains(what, regex=True)
-    if not value.missing or values._keeps_na(value.expr):
-        return Truth(test if want else ~test)
     if want:
-        return Truth(test, exact=False)
-    return Truth(~test & value.expr.is_not_null(), exact=False)
+        return Truth(test, lambda: values._keeps_na(value.expr) or not value.missing)
+    if values._keeps_na(value.expr) or not value.missing:
+        return Truth(~test)
+    return Truth(~test & value.expr.is_not_null(), is_exact=False)
 
 
 def _test_constant(node: exp.Expr, text: str, what: str, escape: str | None) -> bool:
@@ -356,7 +357,7 @@ def _abs(values: Values, node: exp.Abs) -> Value:
     value = _number_arg(values, node.this)
     if isinstance(value, Const):
         return value if value.value is None else Const(abs(value.value))
-    return Val(abs(values._wide(value, node)), value.missing)
+    return Val(abs(values._wide(value, node)), value.may_miss)
 
 
 def _floor(values: Values, node: exp.Floor | exp.Ceil) -> Value:
@@ -369,7 +370,7 @@ def _floor(values: Values, node: exp.Floor | exp.Ceil) -> Value:
         return Const(math.ceil(value.value) if up else math.floor(value.value))
     if values.kind(value) == "int":
         return value
-    return Val(-((-value.expr) // 1) if up else value.expr // 1, value.missing)
+    return Val(-((-value.expr) // 1) if up else value.expr // 1, value.may_miss)
 
 
 def _round(values: Values, node: exp.Round) -> Value:
@@ -396,7 +397,7 @@ def rounded(values: Values, value: Value, digits: int) -> Value:
     # (0.49999999999999994 + 0.5 is 1.0)
     whole = when(whole - size > 0.5).then(whole - 1).otherwise(whole)
     size = whole / scale if digits > 0 else whole * scale if digits else whole
-    return Val(when(x < 0).then(-size).otherwise(size), value.missing)
+    return Val(when(x < 0).then(-size).otherwise(size), value.may_miss)
 
 
 def _sqrt(values: Values, node: exp.Sqrt) -> Value:
@@ -537,7 +538,7 @@ def _part(values: Values, node: exp.Expr, name: str, of: exp.Expr) -> Value:
     on_column, on_constant = _PARTS[name]
     if isinstance(value, Const):
         return Const(on_constant(value.value))
-    return Val(on_column(value.expr), value.missing)
+    return Val(on_column(value.expr), value.may_miss)
 
 
 def _extract(values: Values, node: exp.Extract) -> Value:
@@ -555,7 +556,7 @@ def _day_of_week(values: Values, node: exp.DayOfWeek) -> Value:
         return value
     if isinstance(value, Const):
         return Const(value.value + 1)
-    return Val(value.expr + 1, value.missing)
+    return Val(value.expr + 1, value.may_miss)
 
 
 def _truncate(values: Values, node: exp.Expr) -> Value:
@@ -573,7 +574,7 @@ def _truncate(values: Values, node: exp.Expr) -> Value:
         raise unsupported(node, f"the unit {unit}")
     x = value.expr
     if unit in _FLOORS:
-        return Val(x.dt.floor(_FLOORS[unit]), value.missing)
+        return Val(x.dt.floor(_FLOORS[unit]), value.may_miss)
     day = x.dt.floor("D")
     if unit == "week":
         start = day - x.dt.weekday * _DAY
@@ -589,7 +590,7 @@ def _truncate(values: Values, node: exp.Expr) -> Value:
             start = when((x.dt.month - 1) % 3 >= 3 - left).then(back).otherwise(start)
     else:
         raise unsupported(node, f"the unit {unit}")
-    return Val(start, value.missing)
+    return Val(start, value.may_miss)
 
 
 _FLOORS = {"day": "D", "hour": "h", "minute": "min", "second": "s"}
@@ -608,7 +609,7 @@ def _date_diff(values: Values, node: exp.DateDiff) -> Value:
     late, early = (_time_arg(values, node.this), _time_arg(values, node.expression))
     if NULL in (late, early):
         return NULL
-    missing = any(isinstance(v, Val) and v.missing for v in (late, early))
+    missing = any_missing(late, early)
     both_known = isinstance(late, Const) and isinstance(early, Const)
 
     def read(value: Value, part: str) -> int | Expr:
@@ -660,7 +661,7 @@ def _strftime(values: Values, node: exp.TimeToStr) -> Value:
         return NULL
     if isinstance(value, Const):
         return Const(value.value.strftime(pattern))
-    return Val(values.moment(value).dt.strftime(pattern), value.missing)
+    return Val(values.moment(value).dt.strftime(pattern), value.may_miss)
 
 
 def _today(values: Values, node: exp.Expr) -> Value:
@@ -730,9 +731,9 @@ def _cast(values: Values, node: exp.Cast) -> Value:
             return (
                 value
                 if kind in ("date", "object")
-                else Val(x.dt.floor("D"), value.missing)
+                else Val(x.dt.floor("D"), value.may_miss)
             )
-        return Val(values.moment(Val(x, value.missing)), value.missing)
+        return Val(values.moment(Val(x, value.may_miss)), value.may_miss)
     raise unsupported(node, f"the type {to.sql(dialect='duckdb')}")
 
 
@@ -757,7 +758,7 @@ def _to_integer(values: Values, value: Value, name: str, node: exp.Cast) -> Valu
     plain = masked if value.missing else name
     return Val(
         value.expr.cast(stored_as(dtype, plain, masked, f"{name}[pyarrow]")),
-        value.missing,
+        value.may_miss,
     )
 
 
@@ -776,7 +777,7 @@ def _to_float(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
         return value
     return Val(
         value.expr.cast(stored_as(dtype, name, name.capitalize(), arrow)),
-        value.missing,
+        value.may_miss,
     )
 
 

@@ -40,7 +40,10 @@ if TYPE_CHECKING:
 
     from pandas.lazy.expr import Expr
     from pandas.lazy.sql_frontend.binder import Statement
-    from pandas.lazy.sql_frontend.names import Names
+    from pandas.lazy.sql_frontend.names import (
+        Names,
+        Table,
+    )
 
 _COMPARISONS = (exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)
 _SWAPPED = {
@@ -50,6 +53,21 @@ _SWAPPED = {
     exp.GT: exp.LT,
     exp.GTE: exp.LTE,
 }
+
+
+def _about(nodes: Sequence[exp.Expr], table: Table) -> set[exp.Expr]:
+    """Those of ``nodes`` that read ``table`` alone, in the names of its columns."""
+
+    def named(node: exp.Expr) -> exp.Expr:
+        if isinstance(node, exp.Column):
+            return column_node(table.labels[node.name])
+        return node
+
+    return {
+        node.copy().transform(named)
+        for node in nodes
+        if all(c.name in table.labels for c in node.find_all(exp.Column))
+    }
 
 
 @dataclass
@@ -113,7 +131,7 @@ class Matcher:
         if len(kinds) > 1:
             if kinds <= {"time", "date", "object"}:
                 x, y = (
-                    Val(side.moment(value), value.missing)
+                    Val(side.moment(value), value.may_miss)
                     for side, value in ((left, x), (right, y))
                 )
                 x, y = _as_arrow_times((left, x), (right, y))
@@ -127,8 +145,8 @@ class Matcher:
             x, y = _times_alike((left, x), (right, y))
         elif kinds == {"bool"}:
             # (pandas cannot merge a NumPy key with a masked one that has a NULL)
-            x = Val(left.with_room(x.expr), x.missing)
-            y = Val(right.with_room(y.expr), y.missing)
+            x = Val(left.with_room(x.expr), x.may_miss)
+            y = Val(right.with_room(y.expr), y.may_miss)
         self.left_keys.append(self._named(self.left, x, self.left_keys))
         self.right_keys.append(self._named(self.right, y, self.right_keys))
         if x.missing and y.missing:
@@ -138,7 +156,7 @@ class Matcher:
         node = value.expr._ir
         if isinstance(node, FieldRef) and node.name not in taken:
             return node.name
-        name = self.names.fresh("key", value.missing)
+        name = self.names.fresh("key", value.may_miss)
         relation.add(value.expr.alias(name))
         return name
 
@@ -228,6 +246,9 @@ class Matcher:
     def keep(self, how: Literal["semi", "anti"]) -> None:
         """Keep the left rows with (without) a right row."""
         if self.condition.rest:
+            if self._is_another_row():
+                self._keep_by_count(how)
+                return
             extreme = self._extreme()
             if extreme is not None:
                 self._join_grouped(extreme[0], "inner" if how == "semi" else "left")
@@ -287,6 +308,47 @@ class Matcher:
         if how == "left":
             self.names.set_missing(grouped.columns)
 
+    def _is_another_row(self) -> bool:
+        """Whether the condition is ``b.key = a.key AND b.x <> a.x`` where a and b
+        are the same table, and the row of a is itself among the rows of b."""
+        condition, right = self.condition, self.right
+        if len(condition.rest) != 1 or not condition.keys or not right.is_whole:
+            return False
+        node = condition.rest[0]
+        if not isinstance(node, exp.NEQ):
+            return False
+        x, y = node.this, node.expression
+        pairs = [*condition.keys, (y, x) if x.name in right.names else (x, y)]
+        if not all(isinstance(side, exp.Column) for pair in pairs for side in pair):
+            return False
+        there = right.tables[0]
+        same = [table for table in self.left.tables if table.origin == there.origin]
+        for here in same:
+            if (
+                all(
+                    here.labels.get(a.name, a) == there.labels.get(b.name)
+                    and not self.names.may_miss(a.name)
+                    for a, b in pairs
+                )
+                and _about(right.held, there) <= _about(self.left.held, here)
+                and self._values(right).kind(self._values(right).column(pairs[-1][1]))
+                in ("int", "float", "time", "text")
+            ):
+                return True
+        return False
+
+    def _keep_by_count(self, how: Literal["semi", "anti"]) -> None:
+        """Keep the rows that are not the only one of their key (or those that
+        are), as ``_is_another_row`` found."""
+        node = self.condition.rest[0]
+        x = node.this if node.this.name in self.right.names else node.expression
+        count = self.names.fresh("values", False)
+        grouped = self.right.frame.group_by(*self.right_keys).agg(
+            col(x.name).n_unique().alias(count)
+        )
+        wanted = col(count) > 1 if how == "semi" else col(count) == 1
+        self._join_grouped(grouped.filter(wanted).select(*self.right_keys), "inner")
+
     def _extreme(self) -> tuple[LazyDataFrame, exp.Expr] | None:
         """For one comparison beside the keys: the smallest and largest value of
         each key on the right, and the test of them that says whether any value
@@ -310,9 +372,9 @@ class Matcher:
         value = self._values(self.right).column(here)
         if self._values(self.right).kind(value) not in ("int", "float", "time"):
             return None
-        column = self.names.fresh("value", value.missing)
+        column = self.names.fresh("value", value.may_miss)
         self.right.add(value.expr.alias(column))
-        low, high = (self.names.fresh(name, value.missing) for name in ("low", "high"))
+        low, high = (self.names.fresh(name, value.may_miss) for name in ("low", "high"))
         parts = []
         if kind in (exp.NEQ, exp.LT, exp.LTE):
             parts.append((col(column).min().alias(low), column_node(low)))
@@ -352,7 +414,7 @@ def _as_arrow_times(*sides: tuple[Values, Val]) -> list[Val]:
     units = [getattr(kind, "unit", "s") for kind in kinds]
     unit = max(units, key=["s", "ms", "us", "ns"].index)
     return [
-        Val(value.expr.cast(f"timestamp[{unit}][pyarrow]"), value.missing)
+        Val(value.expr.cast(f"timestamp[{unit}][pyarrow]"), value.may_miss)
         for _, value in sides
     ]
 

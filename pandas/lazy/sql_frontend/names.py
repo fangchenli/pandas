@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import (
     dataclass,
     field,
+    replace,
 )
 from functools import partial
 from typing import TYPE_CHECKING
@@ -22,6 +23,8 @@ from pandas.lazy.sql_frontend.errors import SQLError
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+    from sqlglot import exp
 
     from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
@@ -73,6 +76,15 @@ class Column:
     hidden: bool = False
 
 
+@dataclass(frozen=True)
+class Table:
+    """One use of a table: which one it is, and its columns by their names in the
+    plan. Two uses of the same table have the same ``origin``."""
+
+    origin: str
+    labels: dict[str, str]
+
+
 @dataclass
 class Relation:
     """Rows, and the columns by which a query can name their values.
@@ -83,6 +95,15 @@ class Relation:
 
     frame: LazyDataFrame
     columns: list[Column]
+    # each row has a row of each of these tables in it
+    tables: list[Table] = field(default_factory=list)
+    # conditions that hold for every row
+    held: list[exp.Expr] = field(default_factory=list)
+    # all rows of the one table for which ``held`` holds, each once
+    is_whole: bool = False
+
+    def copy(self) -> Relation:
+        return replace(self, tables=list(self.tables), held=list(self.held))
 
     @property
     def names(self) -> set[str]:

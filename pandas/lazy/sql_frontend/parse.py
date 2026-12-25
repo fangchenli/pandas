@@ -21,7 +21,7 @@ from pandas.lazy.sql_frontend.select import (
     labelled,
     run_query,
 )
-from pandas.lazy.sql_frontend.tables import as_lazy
+from pandas.lazy.sql_frontend.tables import check_table
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -34,7 +34,7 @@ def translate(
     query: str, tables: Mapping[str, DataFrame | LazyDataFrame], dialect: str
 ) -> LazyDataFrame:
     for name, table in tables.items():
-        as_lazy(table, name)
+        check_table(table, name)
     try:
         statements = [s for s in sqlglot.parse(query, read=dialect) if s is not None]
     except SqlglotError as err:

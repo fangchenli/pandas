@@ -486,11 +486,11 @@ class SelectBuilder:
             name = (
                 node.name
                 if isinstance(node, FieldRef)
-                else names.fresh(text_of(key), value.missing)
+                else names.fresh(text_of(key), value.may_miss)
             )
             if any(name == seen for seen, _, _ in columns):
                 # two keys that are the same column
-                known[key] = Val(col(name), value.missing)
+                known[key] = Val(col(name), value.may_miss)
                 continue
             by = group_columns(values, value) if value.missing else []
             if not by:
@@ -498,7 +498,7 @@ class SelectBuilder:
                     relation.add(value.expr.alias(name))
                 by = [name]
             columns.append((name, value, by))
-            known[key] = Val(col(name), value.missing)
+            known[key] = Val(col(name), value.may_miss)
         if not columns and not always_a_row:
             # keys that are constants: still no group where there is no row
             name = names.fresh("one", False)
@@ -587,7 +587,7 @@ class SelectBuilder:
                 value = values.value(key.node)
                 if isinstance(value, Val):
                     name = named(values, value, "order")
-                    value = Val(col(name), value.missing)
+                    value = Val(col(name), value.may_miss)
                     made[key.node] = value
                 by.append((value, key.descending, key.nulls_first))
             values.known.update(made)
@@ -611,7 +611,7 @@ class SelectBuilder:
             if isinstance(value, Val):
                 name = named(values, value, "value")
                 if not isinstance(value, _TypedNull):
-                    values.known[node] = Val(col(name), value.missing)
+                    values.known[node] = Val(col(name), value.may_miss)
                 needed.append(name)
         return needed or values.relation.frame.columns[:1]
 

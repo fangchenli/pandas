@@ -392,6 +392,95 @@ QUERIES = [
     "select u.x from u full join t on u.x = t.i and u.y > t.f",
     "select b, count(*) from t where s = 'b' group by b having count(*) > 0",
     "select coalesce(i, 0) c, count(*) from t group by 1",
+    # another row of the same table
+    (
+        "select a.i from t a where exists (select 1 from t b where b.s = a.s and "
+        "b.i <> a.i)"
+    ),
+    (
+        "select a.i from t a where not exists (select 1 from t b where b.s = a.s "
+        "and b.i <> a.i)"
+    ),
+    (
+        "select a.x from u a where exists (select 1 from u b where b.x = a.x and "
+        "a.w <> b.w)"
+    ),
+    (
+        "select a.x from u a where not exists (select 1 from u b where b.x = a.x "
+        "and a.w <> b.w)"
+    ),
+    (
+        "select a.x, a.w from u a where exists (select 1 from u b where b.x = a.x "
+        "and a.y <> b.y)"
+    ),
+    (
+        "select a.x, a.w from u a where not exists (select 1 from u b where b.x = "
+        "a.x and a.y <> b.y)"
+    ),
+    (
+        "select a.x from u a where a.w > 20 and exists (select 1 from u b where b.x"
+        " = a.x and a.w <> b.w)"
+    ),
+    (
+        "select a.x from u a where a.w > 20 and not exists (select 1 from u b where"
+        " b.x = a.x and a.w <> b.w)"
+    ),
+    (
+        "select a.x from u a where exists (select 1 from u b where b.x = a.x and "
+        "a.w <> b.w and b.w > 20)"
+    ),
+    (
+        "select a.x from u a where not exists (select 1 from u b where b.x = a.x "
+        "and a.w <> b.w and b.w > 20)"
+    ),
+    (
+        "select a.x from u a where a.w > 20 and exists (select 1 from u b where b.x"
+        " = a.x and a.w <> b.w and b.w > 20)"
+    ),
+    (
+        "select a.x from u a where a.w > 20 and not exists (select 1 from u b where"
+        " b.x = a.x and a.w <> b.w and b.w > 20)"
+    ),
+    (
+        "select a.x from u a where a.w < 30 and exists (select 1 from u b where b.x"
+        " = a.x and a.w <> b.w and b.w > 20)"
+    ),
+    (
+        "select a.x from u a where a.w < 30 and not exists (select 1 from u b where"
+        " b.x = a.x and a.w <> b.w and b.w > 20)"
+    ),
+    (
+        "select a.x from u a left join u c on c.x = a.w where exists (select 1 from"
+        " u b where b.x = c.x and c.w <> b.w)"
+    ),
+    (
+        "select a.x from u a left join u c on c.x = a.w where not exists (select 1 "
+        "from u b where b.x = c.x and c.w <> b.w)"
+    ),
+    (
+        "select a.x, t.i from t join u a on a.w > t.i where a.w < 40 and exists "
+        "(select 1 from u b where b.x = a.x and a.w <> b.w and b.w < 40)"
+    ),
+    (
+        "select a.x, t.i from t join u a on a.w > t.i where a.w < 40 and not exists"
+        " (select 1 from u b where b.x = a.x and a.w <> b.w and b.w < 40)"
+    ),
+    (
+        "select a.x from u a where exists (select 1 from u b where b.x = a.x and "
+        "a.w <> b.x)"
+    ),
+    (
+        "select a.x from u a where not exists (select 1 from u b where b.x = a.x "
+        "and a.w <> b.x)"
+    ),
+    (
+        "select a.x from u a where exists (select 1 from u b semi join t on t.i = "
+        "b.x where b.x = a.x and a.w <> b.w)"
+    ),
+    (
+        "select a.x from u a where not exists (select 1 from u b semi join t on t.i"
+        " = b.x where b.x = a.x and a.w <> b.w)"
+    ),
 ]
 
 

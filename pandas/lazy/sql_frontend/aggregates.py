@@ -159,6 +159,10 @@ class Aggregation:
 
     def _rows(self) -> Expr:
         """COUNT(*)."""
+        for name, missing in self._inputs.values():
+            if not missing:
+                # (no other column has to be read for it)
+                return self._leaf("count", name, Expr.count)
         schema = self.values.relation.frame.schema
         for name, dtype in schema.fields.items():
             whole = dtype.arrow_type is None and dtype.numpy_dtype is not None
@@ -243,7 +247,7 @@ class Aggregation:
         holds_missing = kind in ("float", "text", "time", "date", "object", "other")
         if name in ("min", "max", "first") and holds_missing:
             return result, True, False
-        values = self._leaf("count", column, Expr.count) if missing else self._rows()
+        values = self._leaf("count", column, Expr.count)
         if kind in ("int", "bool"):
             dtype = self._dtype(column)
             plain = np.dtype("int64" if name == "sum" else dtype.numpy_dtype)

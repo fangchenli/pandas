@@ -28,7 +28,6 @@ from pandas.lazy.sql_frontend.matching import (
     Matcher,
     split_condition,
 )
-from pandas.lazy.sql_frontend.names import Relation
 from pandas.lazy.sql_frontend.values import (
     NULL,
     Const,
@@ -40,7 +39,10 @@ from pandas.lazy.sql_frontend.values import (
 if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
     from pandas.lazy.sql_frontend.binder import Binder
-    from pandas.lazy.sql_frontend.names import Output
+    from pandas.lazy.sql_frontend.names import (
+        Output,
+        Relation,
+    )
     from pandas.lazy.sql_frontend.select import SelectBuilder
     from pandas.lazy.sql_frontend.values import Value
 
@@ -115,7 +117,7 @@ class Subquery:
         each time: a matcher adds columns to both sides.)"""
         assert self.builder is not None
         inner, conditions = self.builder.rows()
-        inner = Relation(inner.frame, inner.columns)
+        inner = inner.copy()
         condition = split_condition(
             self.statement, [*conditions, *more], self.references, inner.names
         )
@@ -274,7 +276,7 @@ class In(Subquery):
         true, false = self._both(values)
         if false is None:
             return Truth(true if want else ~true)
-        return Truth(true if want else false, exact=False)
+        return Truth(true if want else false, is_exact=False)
 
     def _both(self, values: Values) -> tuple[Expr, Expr | None]:
         """Where it is true, and where it is false if that is not all the rest."""

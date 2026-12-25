@@ -189,7 +189,7 @@ class Sources:
         alias, names = _alias(node)
         name = node.name
         if isinstance(node.this, exp.Func):
-            frame = _read(node.this)
+            frame, origin = _read(node.this), None
             name = "file"
         else:
             quoted = bool(node.this.args.get("quoted"))
@@ -205,8 +205,8 @@ class Sources:
             )
             if cte is not None:
                 return cte.relation(self.statement.names, alias or name, names)
-            frame = find_table(self.statement.tables, name, quoted)
-        table = table_relation(frame, self.statement.names, alias or name)
+            frame, origin = find_table(self.statement.tables, name, quoted)
+        table = table_relation(frame, self.statement.names, alias or name, origin)
         if names:
             table.columns = [
                 replace(c, name=names[i]) if i < len(names) else c
@@ -236,7 +236,7 @@ class Sources:
             for row in rows
         ]
         frame = DataFrame(plain, columns=labels)
-        return table_relation(as_lazy(frame, alias), self.statement.names, alias)
+        return table_relation(as_lazy(frame), self.statement.names, alias)
 
     # ----------------------------------------------------------------------
     # all tables
@@ -255,7 +255,7 @@ class Sources:
         )
         for i, step in enumerate(self.steps):
             # (a copy: a query is run again for each use of a subquery)
-            relation = Relation(step.relation.frame, step.relation.columns)
+            relation = step.relation.copy()
             if step.how == "inner":
                 items.append(relation)
                 pool += step.conditions
@@ -296,6 +296,7 @@ class Sources:
         matcher = Matcher(self.statement, left, right, condition)
         if how in ("semi", "anti"):
             matcher.keep(how)  # type: ignore[arg-type]
+            left.is_whole = False
             return left
         return matcher.full_join() if how == "full" else matcher.left_join()
 
@@ -318,13 +319,6 @@ class Sources:
         rest = []
         for item in items:
             mine = [node for node, _, home in waiting if home is item]
-            if len(items) > 1:
-                mine += [
-                    implied
-                    for node, _, home in waiting
-                    if home is None
-                    and (implied := self._implied(node, item)) is not None
-                ]
             self._filter(item, mine)
         rest = [(node, read) for node, read, home in waiting if home is None]
         groups: list[Relation] = []
@@ -381,7 +375,10 @@ class Sources:
             for node, read in rest
             if not any(node is r for r in ready) or any(node is n for n in later)
         ]
-        return Matcher(self.statement, left, right, condition).pairs()
+        joined = Matcher(self.statement, left, right, condition).pairs()
+        joined.tables = [*left.tables, *right.tables]
+        joined.held = [*left.held, *right.held]
+        return joined
 
     def _filter_ready(
         self, relation: Relation, rest: list[tuple[exp.Expr, set[str]]]
@@ -401,29 +398,12 @@ class Sources:
             truth = values.holds(all_of(plain))
             if truth.expr is not True:
                 relation.filter(truth.as_expr())
+            relation.held += plain
+        if len(plain) < len(nodes):
+            relation.is_whole = False
         for node in nodes:
             if statement.has_subquery(node) and not keep_rows(values, node):
                 relation.filter(values.holds(node).as_expr())
-
-    def _implied(self, node: exp.Expr, item: Relation) -> exp.Expr | None:
-        """What ``(a AND x) OR (b AND y)`` says about one table: ``a OR b``."""
-        if not isinstance(node, exp.Or) or self.statement.has_subquery(node):
-            return None
-        names = item.names
-        parts = []
-        for branch in node.flatten():
-            mine = [
-                part
-                for part in conjuncts(branch)
-                if (read := self.statement.references(part)) and read <= names
-            ]
-            if not mine:
-                return None
-            parts.append(all_of(mine))
-        result = parts[0]
-        for part in parts[1:]:
-            result = exp.Or(this=result, expression=part)
-        return result
 
 
 def _factored(node: exp.Expr) -> exp.Expr:
@@ -451,7 +431,7 @@ def _one_row(statement: Statement) -> Relation:
     from pandas import DataFrame
 
     name = statement.names.fresh("row", False)
-    return Relation(as_lazy(DataFrame({name: [0]}), name), [])
+    return Relation(as_lazy(DataFrame({name: [0]})), [])
 
 
 def _alias(node: exp.Expr) -> tuple[str | None, list[str] | None]:

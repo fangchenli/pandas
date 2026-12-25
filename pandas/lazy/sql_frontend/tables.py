@@ -33,6 +33,7 @@ from pandas.lazy.sql_frontend.errors import SQLError
 from pandas.lazy.sql_frontend.names import (
     Column,
     Relation,
+    Table,
 )
 from pandas.lazy.threads import (
     elementwise_pool,
@@ -65,37 +66,46 @@ _OBJECT_TYPES = {
 _FILE_ENDINGS = (".parquet", ".pq", ".csv")
 
 
-def as_lazy(table: object, name: str) -> LazyDataFrame:
+def check_table(table: object, name: str) -> None:
     from pandas import DataFrame
+    from pandas.lazy.frame import LazyDataFrame
+
+    if not isinstance(table, (DataFrame, LazyDataFrame)):
+        raise TypeError(
+            f"table {name!r} must be a DataFrame or a LazyDataFrame, "
+            f"got {type(table).__name__}"
+        )
+
+
+def as_lazy(table: DataFrame | LazyDataFrame) -> LazyDataFrame:
     from pandas.lazy.frame import LazyDataFrame
 
     if isinstance(table, LazyDataFrame):
         return table
-    if isinstance(table, DataFrame):
-        return table.lazy()  # type: ignore[no-untyped-call]
-    raise TypeError(
-        f"table {name!r} must be a DataFrame or a LazyDataFrame, "
-        f"got {type(table).__name__}"
-    )
+    return table.lazy()  # type: ignore[no-untyped-call]
 
 
 def find_table(
     tables: Mapping[str, DataFrame | LazyDataFrame], name: str, quoted: bool
-) -> LazyDataFrame:
-    """The table called ``name``: a frame of the caller, else a file."""
+) -> tuple[LazyDataFrame, str]:
+    """The table called ``name``, a frame of the caller, else a file; and the name
+    that stands for it however the query writes it."""
     if name in tables:
-        return as_lazy(tables[name], name)
+        return as_lazy(tables[name]), name
     alike = [key for key in tables if key.lower() == name.lower()]
     if len(alike) == 1 and not quoted:
-        return as_lazy(tables[alike[0]], alike[0])
+        return as_lazy(tables[alike[0]]), alike[0]
     if name.lower().endswith(_FILE_ENDINGS) or os.path.isdir(name):
-        return scan(name)
+        return scan(name), name
     known = ", ".join(map(repr, tables)) or "none"
     raise SQLError(f"no table {name!r}; the tables given are: {known}")
 
 
-def table_relation(frame: LazyDataFrame, names: Names, alias: str) -> Relation:
-    """``frame`` as a table of the query, each column under a name of its own."""
+def table_relation(
+    frame: LazyDataFrame, names: Names, alias: str, origin: str | None = None
+) -> Relation:
+    """``frame`` as a table of the query, each column under a name of its own.
+    ``origin``: the name that every use of this table has in common."""
     frame = _typed(frame)
     labels, plan = frame.columns, frame._plan
     physical = [
@@ -106,9 +116,11 @@ def table_relation(frame: LazyDataFrame, names: Names, alias: str) -> Relation:
         frame = frame.select(
             *(col(a).alias(b) for a, b in zip(labels, physical, strict=True))
         )
-    return Relation(
-        frame, [Column(alias, a, b) for a, b in zip(labels, physical, strict=True)]
-    )
+    columns = [Column(alias, a, b) for a, b in zip(labels, physical, strict=True)]
+    if origin is None:
+        return Relation(frame, columns)
+    table = Table(origin, dict(zip(physical, labels, strict=True)))
+    return Relation(frame, columns, tables=[table], is_whole=True)
 
 
 def _behind(plan: LogicalPlan, name: str) -> tuple[LogicalPlan, str]:

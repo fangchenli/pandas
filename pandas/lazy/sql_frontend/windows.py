@@ -79,7 +79,7 @@ def named(values: Values, value: Val, hint: str) -> str:
     """The name of a column of the relation that holds ``value``."""
     if isinstance(value.expr._ir, FieldRef):
         return value.expr._ir.name
-    name = values.names.fresh(hint, value.missing)
+    name = values.names.fresh(hint, value.may_miss)
     values.relation.add(value.expr.alias(name))
     return name
 
@@ -151,7 +151,7 @@ class Windows:
                 if isinstance(value, Val):
                     name = named(self.values, value, "window")
                     self.names._missing[name] = value.missing
-                    value = Val(col(name), value.missing)
+                    value = Val(col(name), value.may_miss)
                 self.values.known[node] = value
 
     def _open(
@@ -384,7 +384,7 @@ class Windows:
         kind = values.kind(value)
         if isinstance(function, (exp.Sum, exp.Avg)) and kind not in ("int", "float"):
             raise SQLError(f"{text_of(function)} cannot take a column of kind {kind}")
-        return Val(col(named(values, value, "value")), value.missing)
+        return Val(col(named(values, value, "value")), value.may_miss)
 
     def _whole(self, node: exp.Window, function: exp.Expr, value: Val) -> Value:
         make = _WHOLE[type(function)]
@@ -454,13 +454,13 @@ class Windows:
                 result = self._over(moving, "extreme", value.missing, by_position=True)
                 if not value.missing:
                     result = _whole_again(self.values, result, x)
-                return Val(result, value.missing)
+                return Val(result, value.may_miss)
             running = x.cum_min() if smallest else x.cum_max()
             result = self._over(running, "extreme", value.missing)
             if value.missing:
                 # (a missing value leaves a gap in it)
                 result = self._over(result.ffill(), "extreme", True, by_position=True)
-            return Val(result, value.missing)
+            return Val(result, value.may_miss)
         raise unsupported(node, "this function with this window frame")
 
 

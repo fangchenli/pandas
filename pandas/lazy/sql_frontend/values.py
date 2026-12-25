@@ -11,6 +11,7 @@ is true, or the rows where it is false, and an unknown one is in neither.
 from __future__ import annotations
 
 import datetime
+from functools import partial
 import math
 import operator
 import re
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     )
 
     from pandas.lazy.sql_frontend.names import (
+        Missing,
         Names,
         Relation,
     )
@@ -79,33 +81,56 @@ class Const:
     value: Any
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Val:
-    """A value for each row, and whether it may be missing."""
+    """A value for each row, and whether it may be missing.
+
+    ``may_miss`` can be a function: to find out may take a look at the whole
+    column, and a filter ``x > 1`` never has to know.
+    """
 
     expr: Expr
-    missing: bool
+    may_miss: Missing
+
+    @property
+    def missing(self) -> bool:
+        return self.may_miss if isinstance(self.may_miss, bool) else self.may_miss()
 
 
 Value: TypeAlias = Const | Val
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Truth:
     """The rows where a condition holds.
 
     ``exact``: an unknown row is NA, not False, so that this is the condition's
-    value and not only the rows where it is true.
+    value and not only the rows where it is true. (``is_exact`` can be a function,
+    as ``Val.may_miss``.)
     """
 
     expr: Expr | bool
-    exact: bool = True
+    is_exact: Missing = True
+
+    @property
+    def exact(self) -> bool:
+        return self.is_exact if isinstance(self.is_exact, bool) else self.is_exact()
 
     def as_expr(self) -> Expr:
         return lit(self.expr) if isinstance(self.expr, bool) else self.expr
 
 
 NULL = Const(None)
+
+
+def any_missing(*values: Value) -> Missing:
+    """Whether one of ``values`` may be missing, found out when asked."""
+    asked = [v.may_miss for v in values if isinstance(v, Val)]
+    if NULL in values or True in asked:
+        return True
+    later = [miss for miss in asked if not isinstance(miss, bool)]
+    return (lambda: any(miss() for miss in later)) if later else False
+
 
 _COMPARE: dict[type[exp.Expr], str] = {
     exp.EQ: "eq",
@@ -291,7 +316,7 @@ class Values:
             raise SQLError(
                 f"column {name!r} must appear in GROUP BY or be used in an aggregate"
             )
-        return Val(col(name), self.names.may_miss(name))
+        return Val(col(name), partial(self.names.may_miss, name))
 
     def _literal(self, node: exp.Literal) -> Value:
         if node.is_string:
@@ -330,7 +355,7 @@ class Values:
                 return Const(Interval(-value.value.months, -value.value.rest))
             self._number(value, node)
             return Const(-value.value)
-        return Val(-self._wide(value, node), value.missing)
+        return Val(-self._wide(value, node), value.may_miss)
 
     def _number(self, value: Value, node: exp.Expr) -> Value:
         """``value``, which must be a number."""
@@ -361,7 +386,7 @@ class Values:
         if self.kind(value) == "float":
             return value
         target = stored_as(dtype, "float64", "Float64", "double[pyarrow]")
-        return Val(value.expr.cast(target), value.missing)
+        return Val(value.expr.cast(target), value.may_miss)
 
     def _arithmetic(self, node: exp.Binary) -> Value:
         only(node, "this", "expression", "typed", "safe")
@@ -378,7 +403,7 @@ class Values:
             self._number(left, node)
             self._number(right, node)
             return Const(op(left.value, right.value))
-        missing = any(isinstance(v, Val) and v.missing for v in (left, right))
+        missing = any_missing(left, right)
         return Val(op(self._wide(left, node), self._wide(right, node)), missing)
 
     def _divide(self, node: exp.Div | exp.IntDiv | exp.Mod) -> Value:
@@ -409,11 +434,9 @@ class Values:
         a, b = self._wide(left, node), self._wide(right, node)
         if not whole:
             # (0 / 0 is NaN, which is a missing value in pandas)
-            missing = not (isinstance(right, Const) and right.value) or (
-                isinstance(left, Val) and left.missing
-            )
-            return Val(a / b, missing)
-        missing = any(isinstance(v, Val) and v.missing for v in (left, right))
+            sure = isinstance(right, Const) and bool(right.value)
+            return Val(a / b, any_missing(left) if sure else True)
+        missing = any_missing(left, right)
         if isinstance(right, Const):
             if not right.value:
                 return NULL
@@ -465,7 +488,7 @@ class Values:
                 raise unsupported(node)
             return Const(Interval(0, left.value - right.value))
         a, b = self.moment(left), self.moment(right)
-        missing = any(isinstance(v, Val) and v.missing for v in (left, right))
+        missing = any_missing(left, right)
         if self.kind(right) == "int" or self.kind(left) == "int":
             if self.kind(left) == "int":
                 raise unsupported(node)
@@ -488,7 +511,7 @@ class Values:
         if by.months:
             raise unsupported(node, "adding months to a column")
         moved = self.moment(value)
-        return Val(moved + by.rest if sign > 0 else moved - by.rest, value.missing)
+        return Val(moved + by.rest if sign > 0 else moved - by.rest, value.may_miss)
 
     def end_of_text(self, expr: Expr) -> str:
         """The end of a text in a regular expression: Arrow's own columns go to
@@ -508,7 +531,7 @@ class Values:
             return NULL
         if isinstance(left, Const) and isinstance(right, Const):
             return Const(left.value + right.value)
-        missing = any(isinstance(v, Val) and v.missing for v in (left, right))
+        missing = any_missing(left, right)
         return Val(self.expr(left) + self.expr(right), missing)
 
     def text(self, node: exp.Expr) -> Value:
@@ -565,7 +588,7 @@ class Values:
         for (condition, _), expr in zip(cases, exprs[:-1], strict=True):
             built = (when if built is None else built.when)(condition).then(expr)
         result = built.otherwise(None if otherwise == NULL else exprs[-1])
-        missing = any(v == NULL or (isinstance(v, Val) and v.missing) for v in values)
+        missing = any_missing(*values)
         return Val(result, missing)
 
     def _in_storage_of(self, like: LazyDtype, expr: Expr) -> Expr:
@@ -693,13 +716,13 @@ class Values:
         """A boolean value as a condition."""
         if isinstance(value, Const):
             if value.value is None:
-                return Truth(False, exact=False)
+                return Truth(False, is_exact=False)
             if not isinstance(value.value, bool):
                 raise SQLError(f"not a condition: {value.value!r}")
             return Truth(value.value is want)
         kind = self.kind(value)
         if kind == "object":
-            return Truth(value.expr == want, exact=not value.missing)
+            return Truth(value.expr == want, is_exact=lambda: not value.missing)
         if kind != "bool":
             raise SQLError(f"a condition must be true or false, not {kind}")
         return Truth(value.expr if want else ~value.expr)
@@ -707,7 +730,6 @@ class Values:
     def _both(self, node: exp.And | exp.Or, want: bool) -> Truth:
         every = isinstance(node, exp.And) is want
         parts = [self.holds(part, want) for part in node.flatten()]
-        exact = all(part.exact for part in parts)
         if any(part.expr is (not every) and part.exact for part in parts):
             return Truth(not every)
         result: Expr | bool = every
@@ -716,7 +738,7 @@ class Values:
                 if part.expr is not every:
                     # an unknown one: false for AND, no help for OR
                     if every:
-                        return Truth(False, exact=False)
+                        return Truth(False, is_exact=False)
                     continue
                 if every:
                     continue
@@ -728,7 +750,7 @@ class Values:
                 result = result & part.as_expr()
             else:
                 result = result | part.as_expr()
-        return Truth(result, exact)
+        return Truth(result, lambda: all(part.exact for part in parts))
 
     def aligned(self, left: Value, right: Value) -> tuple[Expr, Expr]:
         """Two values as expressions that can be compared."""
@@ -754,7 +776,7 @@ class Values:
 
     def compare(self, op: str, left: Value, right: Value, want: bool = True) -> Truth:
         if NULL in (left, right):
-            return Truth(False, exact=False)
+            return Truth(False, is_exact=False)
         if not want:
             op = _INVERSE[op]
         apply: Callable[[Any, Any], Any] = getattr(operator, op)
@@ -771,16 +793,24 @@ class Values:
             op = _SWAPPED[op]
         left_expr, right_expr = self.aligned(left, right)
         result = apply(left_expr, right_expr)
-        plain = [
-            expr
+        columns = [
+            (value, expr)
             for value, expr in ((left, left_expr), (right, right_expr))
-            if isinstance(value, Val) and value.missing and not self._keeps_na(expr)
+            if isinstance(value, Val)
+        ]
+        # (of two storages, that of the result is not that of each side)
+        mixed = len({self.dtype(expr).na_semantics for _, expr in columns}) > 1
+        plain = [
+            (value, expr)
+            for value, expr in columns
+            if mixed or not self._keeps_na(expr)
         ]
         if op == "ne":
             # (a missing value of a NumPy or str column is unequal to all others)
-            for expr in plain:
-                result = result & expr.is_not_null()
-        return Truth(result, exact=not plain)
+            for value, expr in plain:
+                if value.missing:
+                    result = result & expr.is_not_null()
+        return Truth(result, lambda: not any(value.missing for value, _ in plain))
 
     def _keeps_na(self, expr: Expr) -> bool:
         """Whether a test of a missing value of ``expr`` is NA, not False."""
@@ -830,7 +860,7 @@ class Values:
         value = self.value(node.this)
         others = [self.value(option) for option in node.expressions]
         if value == NULL:
-            return Truth(False, exact=False)
+            return Truth(False, is_exact=False)
         known = [o.value for o in others if isinstance(o, Const)]
         if isinstance(value, Const) or len(known) < len(others):
             parts: list[exp.Expr] = [
@@ -848,16 +878,16 @@ class Values:
             for v in (_constant_for(o, kind) for o in known if o is not None)
         ]
         if not listed:
-            return Truth(False, exact=False)
+            return Truth(False, is_exact=False)
         if len(listed) == 1 and not has_null:
             return self.compare("eq", value, Const(listed[0]), want)
         test = value.expr.isin(listed)
         if want:
-            return Truth(test, exact=not value.missing and not has_null)
+            return Truth(test, lambda: not has_null and not value.missing)
         if has_null:
-            return Truth(False, exact=False)
+            return Truth(False, is_exact=False)
         if value.missing:
-            return Truth(~test & value.expr.is_not_null(), exact=False)
+            return Truth(~test & value.expr.is_not_null(), is_exact=False)
         return Truth(~test)
 
     def coalesce(self, nodes: Sequence[exp.Expr]) -> Value:
