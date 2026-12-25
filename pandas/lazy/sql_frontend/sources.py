@@ -64,6 +64,25 @@ if TYPE_CHECKING:
     )
 
 
+def _is_join(node: exp.Expr) -> bool:
+    """Whether what is in parentheses is a table or a join, not a query."""
+    if isinstance(node, exp.Subquery):
+        return bool(node.args.get("joins")) or _is_join(node.this)
+    return isinstance(node, exp.Table)
+
+
+def _without_parentheses(node: exp.Expr) -> exp.Expr:
+    """The first table of a FROM: joins are made from the left anyway."""
+    while (
+        isinstance(node, exp.Subquery)
+        and not node.args.get("alias")
+        and not node.args.get("joins")
+        and _is_join(node.this)
+    ):
+        node = node.this
+    return node
+
+
 @dataclass
 class _Step:
     """A table, and how it is joined to those before it."""
@@ -92,6 +111,8 @@ class Sources:
             self._add_join(join)
 
     def _add_source(self, node: exp.Expr, how: str) -> Relation:
+        if not self.steps:
+            node = _without_parentheses(node)
         relation = self._source(node)
         known = {c.table.lower() for c in self.binder.columns if c.table is not None}
         added = {c.table.lower() for c in relation.columns if c.table is not None}
@@ -206,8 +227,8 @@ class Sources:
         if isinstance(node, exp.Subquery):
             only(node, "this", "alias", "joins")
             alias, names = _alias(node)
-            if isinstance(node.this, exp.Table):
-                raise unsupported(node, "a join in parentheses")
+            if _is_join(node.this):
+                return self._in_parentheses(node.this, alias, names)
             output = run_query(self.statement, node.this, self.binder.ctes)
             return output.relation(self.statement.names, alias, names)
         if isinstance(node, exp.Values):
@@ -215,6 +236,25 @@ class Sources:
             alias, names = _alias(node)
             return self._rows(node, alias or "values", names)
         raise unsupported(node)
+
+    def _in_parentheses(
+        self, node: exp.Expr, alias: str | None, names: list[str] | None
+    ) -> Relation:
+        """(a JOIN b ON ...): the joins in it are made before those around it."""
+        binder = type(self.binder)(self.statement, self.binder.ctes, self.binder.outer)
+        inside = Sources(binder, exp.Select(from_=exp.From(this=node)))
+        relation = inside.joined([])
+        relation.columns = binder.columns
+        if alias is not None:
+            # (a key of USING is there once)
+            shown = [column for column in binder.columns if not column.hidden]
+            labels = [column.name for column in shown]
+            labels[: len(names or ())] = names or []
+            relation.columns = [
+                Column(alias, label, column.physical)
+                for label, column in zip(labels, shown, strict=True)
+            ]
+        return relation
 
     def _table(self, node: exp.Table) -> Relation:
         only(node, "this", "db", "alias", "joins")

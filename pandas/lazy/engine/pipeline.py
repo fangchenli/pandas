@@ -1369,6 +1369,7 @@ class PipelineExecutor:
         # pipeline takes its rows from)
         ctx.key_dictionaries = context.key_dictionaries
         ctx.deferred_columns = context.deferred_columns
+        ctx.table_keys = context.table_keys
         node: PhysicalPlan
 
         # M6 / streaming restoration: file-scan-sourced pipelines run
@@ -1698,6 +1699,7 @@ def execute_as_pipelines(plan: PhysicalPlan, context: ExecutionContext) -> Array
     _keep_orders(plan)
     context.key_dictionaries.clear()
     context.deferred_columns.clear()
+    context.table_keys.clear()
     graph = annotate_decisions(
         PipelineCompiler().compile(plan), order_relaxed=context.order_relaxed
     )

@@ -189,6 +189,7 @@ class TestErrors:
             "SELECT i FROM t WHERE i IN ()",
             "SELECT i FROM t USING SAMPLE 10%",
             "SELECT no_such_function(i) FROM t",
+            "SELECT TRY_CAST(s AS UBIGINT) FROM t",
         ],
     )
     def test_not_supported(self, df, query):
@@ -203,6 +204,19 @@ class TestErrors:
         for target in ("TIMESTAMP", "DATE"):
             with pytest.raises(SQLError, match="with a zone|not a time"):
                 sql(f"SELECT d::{target} FROM t", t=t)
+
+    @pytest.mark.parametrize("storage", ["numpy", "numpy_nullable", "pyarrow"])
+    @pytest.mark.parametrize(
+        "number, target",
+        [(300, "TINYINT"), (-1, "UTINYINT"), (1e10, "INTEGER"), (9.3e18, "BIGINT")],
+    )
+    def test_number_too_large_for_the_type(self, storage, number, target):
+        t = pd.DataFrame({"x": [1, number]})
+        if storage != "numpy":
+            t = t.convert_dtypes(dtype_backend=storage)
+        with pytest.raises(ValueError, match="bounds|range|truncated"):
+            sql(f"SELECT x::{target} FROM t", t=t).collect()
+        assert rows(f"SELECT TRY_CAST(x AS {target}) FROM t", t=t) == [(1,), (None,)]
 
     def test_length_in_bytes_of_a_dialect(self):
         t = pd.DataFrame({"s": ["né", None]})
