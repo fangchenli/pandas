@@ -42,6 +42,7 @@ from pandas.lazy.ir import (
     IRNode,
     Literal,
 )
+from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize.base import PlanVisitor
 from pandas.lazy.optimize.utils import (
     build_join_column_mapping,
@@ -1469,11 +1470,23 @@ class CommonSubexpressionElimination(PlanVisitor):
 # =============================================================================
 
 
-def _plain_columns(plan: LogicalPlan) -> bool:
-    """A Project that only selects input columns, unrenamed."""
-    return isinstance(plan, Project) and all(
-        isinstance(e._ir, FieldRef) and e._ir.name != "*" for e in plan.exprs
-    )
+def _sources_of_columns(plan: LogicalPlan) -> dict[str, str] | None:
+    """The column that each output of a Project holds, if it only selects and renames
+    columns; None for others."""
+    if not isinstance(plan, Project):
+        return None
+    pairs = [renamed_column(e) for e in plan.exprs]
+    if any(pair is None or "*" in pair for pair in pairs):
+        return None
+    return dict(pair for pair in pairs if pair is not None)
+
+
+def _read_from(expr: Expr, sources: dict[str, str]) -> Expr:
+    """``expr`` with its columns read from their ``sources``, under the same name."""
+    node = substitute_columns(expr._ir, sources)
+    if isinstance(node, FieldRef) and node is not expr._ir:
+        node = Alias(node, extract_output_name(expr))
+    return Expr(node)
 
 
 def _reads_no_star(exprs: tuple[Expr, ...]) -> bool:
@@ -1512,14 +1525,16 @@ class DeadCodeElimination(PlanVisitor):
         if self._is_identity_projection(plan):
             return new_input
 
-        if _plain_columns(new_input) and _reads_no_star(plan.exprs):
+        sources = _sources_of_columns(new_input)
+        if sources is not None and _reads_no_star(plan.exprs):
             # Project(exprs, Project(plain columns, X)) -> Project(exprs, X):
-            # the inner selection changes no name or value (a lift above a
-            # join leaves one); a group-by over a join chain is planned
-            # from the Project right over the chain (eager-style q10: 51 ms
-            # with both, 38 merged)
+            # the inner selection changes no value (a lift above a join leaves
+            # one); a group-by over a join chain is planned from the Project
+            # right over the chain (eager-style q10: 51 ms with both, 38 merged)
             assert isinstance(new_input, Project)
-            return Project(new_input.input, plan.exprs)
+            exprs = tuple(_read_from(e, sources) for e in plan.exprs)
+            merged = Project(new_input.input, exprs)
+            return merged.input if self._is_identity_projection(merged) else merged
 
         if new_input is not plan.input:
             return Project(new_input, plan.exprs)
@@ -1575,7 +1590,24 @@ class AggregatePushdown(PlanVisitor):
         Aggregate(Project(source, exprs), group_by, aggs)
         -> Project(Aggregate(source, group_by', aggs'), exprs')
         (when group_by and agg columns are pass-through in Project)
+
+        Filter(Project(Aggregate), test) -> Project(Filter(Aggregate, test'))
+        (the Project that the first one leaves; a test of a distinct count is part
+        of the group-by when it is right above it)
     """
+
+    def visit_filter(self, plan: Filter) -> LogicalPlan:
+        new_input = self.visit(plan.input)
+        sources = _sources_of_columns(new_input)
+        if (
+            sources is not None
+            and isinstance(new_input, Project)
+            and isinstance(new_input.input, Aggregate)
+            and _reads_no_star((plan.predicate,))
+        ):
+            test = Expr(substitute_columns(plan.predicate._ir, sources))
+            return Project(Filter(new_input.input, test), new_input.exprs)
+        return plan if new_input is plan.input else Filter(new_input, plan.predicate)
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
         new_input = self.visit(plan.input)

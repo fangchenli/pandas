@@ -57,7 +57,8 @@ def _selected_name(expr: Expr) -> str | None:
     return pair[0]
 
 
-def _selected_names(node: Project) -> tuple[str, ...] | None:
+def selected_names(node: Project) -> tuple[str, ...] | None:
+    """The columns that ``node`` selects; None if it computes or renames one."""
     names = tuple(_selected_name(e) for e in node.exprs)
     if any(n is None for n in names):
         return None
@@ -72,8 +73,8 @@ def _merged_selections(node: LogicalPlan) -> LogicalPlan:
     while (
         isinstance(node, Project)
         and isinstance(node.input, Project)
-        and _selected_names(node) is not None
-        and _selected_names(node.input) is not None
+        and selected_names(node) is not None
+        and selected_names(node.input) is not None
     ):
         node = Project(node.input.input, node.exprs)
     return node
@@ -84,7 +85,7 @@ def _plain_selection(node: LogicalPlan) -> tuple[str, ...] | None:
     (plain column references, no rename); None otherwise."""
     if not isinstance(node, Project) or not isinstance(node.input, Join):
         return None
-    return _selected_names(node)
+    return selected_names(node)
 
 
 class ProjectAboveJoin(PlanVisitor):

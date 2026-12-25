@@ -86,7 +86,7 @@ def _exact_shift_input(series: Series) -> Series:
     return series
 
 
-def _times_in_arrow(args: list[Any]) -> list[Any]:
+def _times_in_arrow(args: list[object]) -> list[object]:
     """The operands of a sum, with NumPy times beside an Arrow column in Arrow too:
     eager hands NaT to Arrow as the smallest integer, not as missing."""
     import pyarrow as pa

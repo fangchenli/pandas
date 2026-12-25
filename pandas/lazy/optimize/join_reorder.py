@@ -3,9 +3,9 @@ The order in which the tables of several inner joins are joined.
 
 Inner joins can be done in any order as long as no one sees the order of the rows
 (``row_order.joins_in_any_order``) and no column changes its name. The joins next to one
-another in a plan, also with filters between them, are taken as one block: tables (any
-subplans), and classes of columns that the joins make equal. If ``a = b`` and ``b = c``
-then ``a`` can be joined with ``c`` too.
+another in a plan, also with filters and selections of columns between them, are taken
+as one block: tables (any subplans), and classes of columns that the joins make equal.
+If ``a = b`` and ``b = c`` then ``a`` can be joined with ``c`` too.
 
 From each table one order is followed that takes, at each step, the table that leaves
 the fewest rows of those that a key ties to the ones before. Of these orders and the
@@ -32,8 +32,11 @@ from typing import (
     TypeAlias,
 )
 
+from pandas.lazy.expr import Expr
 from pandas.lazy.expr_props import is_row_wise
+from pandas.lazy.ir import FieldRef
 from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.project_lift import selected_names
 from pandas.lazy.optimize.row_order import joins_in_any_order
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.plan import (
@@ -48,7 +51,6 @@ from pandas.lazy.plan import (
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from pandas.lazy.expr import Expr
     from pandas.lazy.optimize.cardinality import ColumnStats
     from pandas.lazy.plan import LogicalPlan
 
@@ -109,6 +111,23 @@ class _Block:
                 apart.append(known)
         self.classes = [*apart, members]
         return True
+
+    def select(self, tables: Iterable[int], kept: Iterable[str]) -> None:
+        """Drop the columns of ``tables`` that are neither ``kept`` nor read by the
+        joins and filters of the block."""
+        read = {member for members in self.classes for member in members}
+        needed = set(kept).union(*map(get_referenced_columns, self.filters))
+        for i in tables:
+            names = self.names[i]
+            left = [
+                name
+                for name in self.tables[i].resolve_schema().names
+                if name in names and (name in needed or (i, name) in read)
+            ]
+            if len(left) < len(names):
+                columns = tuple(Expr(FieldRef(name)) for name in left)
+                self.tables[i] = Project(self.tables[i], columns)
+                self.names[i] = frozenset(left)
 
     def is_free(self) -> bool:
         """Whether every order gives the same columns, and keys can be joined with
@@ -325,22 +344,34 @@ class JoinReorder(PlanVisitor):
             if tree is not None and len(block.tables) > 2 and block.is_free():
                 order = _best_order(block, tree)
                 if order is not None:
-                    return _joined(block, order)
+                    return _with_columns_of(plan, _joined(block, order))
         return super().visit_join(plan)
 
     def _collect(self, plan: LogicalPlan, block: _Block) -> _Tree | None:
         """Add the tables and keys below ``plan`` to ``block``."""
         # (a join that others read as well is done once, and is a table here)
         filters: list[Expr] = []
+        kept: tuple[str, ...] | None = None
         node = plan
         while self._readers[id(node)] < 2:
             if isinstance(node, Filter) and is_row_wise(node.predicate._ir):
                 filters.append(node.predicate)
                 node = node.input
                 continue
+            if isinstance(node, Project):
+                names = selected_names(node)
+                if names is None:
+                    break
+                kept = kept or names
+                node = node.input
+                continue
             if isinstance(node, Join) and node.how == "inner":
                 block.filters.extend(filters)
-                return self._collect_join(node, block)
+                first = len(block.tables)
+                tree = self._collect_join(node, block)
+                if kept is not None:
+                    block.select(range(first, len(block.tables)), kept)
+                return tree
             break
         return block.add(self.visit(plan))
 
@@ -451,6 +482,14 @@ def _best_order(block: _Block, tree: _Tree) -> list[int] | None:
     while not isinstance(first, int):
         first = first[0]
     return order if cost < _CONFIDENCE * weighed(first, written) else None
+
+
+def _with_columns_of(plan: LogicalPlan, joined: LogicalPlan) -> LogicalPlan:
+    """``joined`` with the columns of ``plan`` in their order."""
+    names = plan.resolve_schema().names
+    if joined.resolve_schema().names == names:
+        return joined
+    return Project(joined, tuple(Expr(FieldRef(name)) for name in names))
 
 
 def _joined(block: _Block, order: list[int]) -> LogicalPlan:

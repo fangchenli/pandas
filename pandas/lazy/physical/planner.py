@@ -1407,6 +1407,22 @@ def _group_filter(node: PhysicalPlan) -> PhysicalPlan:
     return dataclasses.replace(node, input=filtered, operations=rest)
 
 
+def _below_selection_of_keys(node: PhysicalPlan) -> PhysicalPlan:
+    """The aggregate below a pipeline that only drops the aggregates' outputs, or else
+    ``node``."""
+    if not (
+        isinstance(node, PhysicalFusedPipeline)
+        and isinstance(node.input, PhysicalHashAggregate)
+        and [op.op_type for op in node.operations] == ["project"]
+        and not node.defer_selection
+        and not node.shared_selection
+    ):
+        return node
+    keys = [extract_output_name(key) for key in node.input.group_by]
+    columns = [renamed_column(e) for e in node.operations[0].projection]
+    return node.input if columns == [(key, key) for key in keys] else node
+
+
 def _push_group_filters(plan: PhysicalPlan) -> PhysicalPlan:
     """Move a filter on a distinct count into the aggregate below it
     (``_group_filter``), and tell such an aggregate that builds a side of a
@@ -1434,7 +1450,7 @@ def _push_group_filters(plan: PhysicalPlan) -> PhysicalPlan:
                 read |= set(names or ())
         bases = []
         for base in node.bases:
-            agg = _unwrap_materialize(base)
+            agg = _below_selection_of_keys(_unwrap_materialize(base))
             if (
                 isinstance(agg, PhysicalHashAggregate)
                 and agg.having is not None
