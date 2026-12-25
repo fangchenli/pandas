@@ -1538,6 +1538,20 @@ P38 in [the list of eager's gaps](upstream/P-pandas-eager-gaps.md)), and groups 
 disk could not be read when a count was a NumPy array in some batches and an Arrow
 array in others.
 
+Then all random checkers ran over CSV files, with the row thresholds of the engine
+lowered by chance. Two mistakes were in the reading of CSV files:
+
+- Times with an offset from UTC sent the file to Arrow, which read it whole and
+  failed when a later file had another type. The parser's path takes them now.
+- `sink_parquet` kept the types of the first attempt when the second one, which
+  looks at all rows, found others.
+
+Four were older and not about files: a filter with a global mean and other
+aggregates gave its columns in the wrong order; a grouped `count(i // d)` counted
+the rows in which `0 // 0` is missing; a group-by on an Arrow time of day failed from
+300,000 rows on; and `n_unique` of an Arrow column without a type gave 1, not 0
+(Arrow's grouped `count_distinct` counts the missing value of such a column).
+
 ### A warning when a join will not fit
 
 `join.memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the

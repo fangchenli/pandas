@@ -1502,7 +1502,7 @@ class PhysicalFusedFilterAgg(PhysicalPlan):
             result[oname] = np.full(
                 length, out[s_slot] / cnt if cnt else float("nan"), dtype=np.float64
             )
-        return result
+        return {name: result[name] for name in self.schema.names if name in result}
 
 
 def _kernel_column(arrays: ArrayDict, name: str) -> np.ndarray | None:

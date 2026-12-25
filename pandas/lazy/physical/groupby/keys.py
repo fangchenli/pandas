@@ -77,14 +77,20 @@ def _partition_key_arrays(
         t = chunked.type
         if not (pa.types.is_integer(t) or pa.types.is_temporal(t)):
             return None
-        # int64 view of a null-free key: hash input for partition ids
-        npv = selection_to_numpy(chunked)
-        if npv.dtype.kind == "M":
-            iv = npv.view(np.int64)
-        else:
-            iv = npv.astype(np.int64, copy=False)
-        arrays.append(iv)
+        arrays.append(_whole_numbers(chunked))
     return arrays
+
+
+def _whole_numbers(key: pa.Array) -> np.ndarray:
+    """An integer or temporal key without nulls as int64: hash input for partition
+    ids and group codes."""
+    if pa.types.is_time(key.type):
+        # (NumPy has no type for a time of day)
+        key = key.view(pa.int32() if pa.types.is_time32(key.type) else pa.int64())
+    values = selection_to_numpy(key)
+    if values.dtype.kind == "M":
+        return values.view(np.int64)
+    return values.astype(np.int64, copy=False)
 
 
 def _combine_partition_keys(key_arrays: list[np.ndarray]) -> np.ndarray:
@@ -113,10 +119,7 @@ def _hash_key_int64(chunked: pa.Array) -> list[np.ndarray] | None:
     # The returned arrays are hash inputs for group codes (selection data);
     # the key column itself stays Arrow and is attached to the output.
     if pa.types.is_integer(t) or pa.types.is_temporal(t):
-        npv = selection_to_numpy(chunked)
-        if npv.dtype.kind == "M":
-            return [np.ascontiguousarray(npv.view(np.int64))]
-        return [np.ascontiguousarray(npv.astype(np.int64, copy=False))]
+        return [np.ascontiguousarray(_whole_numbers(chunked))]
     if pa.types.is_boolean(t):
         return [np.ascontiguousarray(selection_to_numpy(chunked).astype(np.int64))]
     if pa.types.is_floating(t):

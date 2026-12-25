@@ -610,3 +610,18 @@ def test_string_hash_groupby_declines_an_empty_table():
         gb_keys._string_hash_grouped_table(table, ["k"], [("v_sum", "v", "sum")])
         is None
     )
+
+
+@pytest.mark.parametrize("keys", [[], ["k"]])
+def test_columns_in_the_order_of_the_query(keys):
+    # a mean came after the other aggregates
+    df = pd.DataFrame({"k": [1, 1, 2, 2], "x": [1.0, 2.0, 3.0, 4.0]})
+    x = col("x")
+    aggs = [x.mean().alias("a"), x.count().alias("b"), x.sum().alias("c")]
+    query = df.lazy().filter(x > 1.5)
+    query = query.group_by(*keys).agg(*aggs) if keys else query.agg(*aggs)
+    result = query.collect()
+    assert list(result.columns) == [*keys, "a", "b", "c"]
+    tm.assert_frame_equal(
+        result, query.collect(optimize=False, use_physical_planner=False)
+    )

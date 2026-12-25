@@ -6,7 +6,10 @@ This module contains groupby aggregation operations using PyArrow.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -188,7 +191,12 @@ def arrow_group_by(
             agg_specs.append((input_col, pa_func, pc.CountOptions(mode="only_valid")))
         elif agg_func in ("count_distinct", "nunique", "n_unique"):
             # count_distinct doesn't use ScalarAggregateOptions
-            agg_specs.append((input_col, pa_func))
+            if pa.types.is_null(table.schema.field(input_col).type):
+                # (of a column without a type it counts the missing value)
+                valid = pc.CountOptions(mode="only_valid")
+                agg_specs.append((input_col, "hash_count", valid))
+            else:
+                agg_specs.append((input_col, pa_func))
         elif agg_func in ("std", "var"):
             # the sample statistic, as pandas (ddof=1); acero defaults to
             # ddof=0 and ignores an options object of another class

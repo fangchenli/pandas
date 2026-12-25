@@ -60,7 +60,8 @@ Anti-pattern: pruning before pushdown (drops filter columns).
   block, and a Parquet file may have no statistics. `LogicalPlan.may_hide_missing`
   tells, and rewrites that rely on an integer or bool column having no missing
   value (`count(x)` as a count of rows, `x - x`, `x == x`, joins planned on plain
-  integer keys) ask it first.
+  integer keys) ask it first. Computed columns can hide them too: a NumPy integer
+  `//` or `%` by a column is planned as an integer, and `0 // 0` is missing.
 
 Every pass must be semantics-preserving: same values, column order, dtypes,
 and NA propagation. The main correctness machinery:

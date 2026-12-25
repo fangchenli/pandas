@@ -783,3 +783,41 @@ def test_two_ddofs_of_one_column():
         check_exact=False,
         rtol=1e-12,
     )
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("keys", [["t"], ["t", "f"]])
+def test_time_of_day_keys_on_all_threads(monkeypatch, unit, keys):
+    monkeypatch.setattr(G_gates, "PARALLEL_GROUPBY_MIN_ROWS", 100)
+    small = unit in ("s", "ms")
+    whole = pa.array(np.arange(3000) % 700, pa.int32() if small else pa.int64())
+    times = whole.cast(pa.time32(unit) if small else pa.time64(unit))
+    df = pd.DataFrame(
+        {
+            "t": pd.array(times, dtype=pd.ArrowDtype(times.type)),
+            "f": pd.array(np.arange(3000) % 4 / 2, dtype="double[pyarrow]"),
+            "v": pd.array(np.arange(3000), dtype="int64[pyarrow]"),
+        }
+    )
+    query = df.lazy().group_by(*keys).agg(col("v").sum().alias("s"))
+    expected = df.groupby(keys, sort=False)["v"].sum().reset_index(name="s")
+    tm.assert_frame_equal(query.collect(), expected)
+
+
+@pytest.mark.parametrize("keys", [[], ["a"], ["a", "b"], ["b"]])
+def test_distinct_values_of_a_column_without_a_type(keys):
+    # Arrow's grouped count_distinct counts the missing value of such a column
+    df = pd.DataFrame(
+        {
+            "a": [1, 1, 2, 2],
+            "b": pd.array(["x", "x", "y", "z"], dtype="string[pyarrow]"),
+            "v": pd.array(pa.nulls(4), dtype=pd.ArrowDtype(pa.null())),
+        }
+    )
+    aggs = [col("v").n_unique().alias("n"), col("v").count().alias("c")]
+    frame = df.lazy()
+    query = frame.group_by(*keys).agg(*aggs) if keys else frame.agg(*aggs)
+    result = query.collect()
+    assert len(result) == (len(df[keys].drop_duplicates()) if keys else 1)
+    assert (result["n"] == 0).all()
+    assert (result["c"] == 0).all()

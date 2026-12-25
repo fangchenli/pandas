@@ -227,7 +227,11 @@ def _arrow_by_codes(
         if isinstance(arr, pa.ChunkedArray):
             arr = in_one_piece(arr)
         if func in _CODED_DISTINCT_AGGS:
-            out[out_name] = selection_to_numpy(arr).astype(np.int64, copy=False)
+            if pa.types.is_null(columns[in_col].type):
+                # (where Arrow counts the missing value)
+                out[out_name] = np.zeros(n_groups, dtype=np.int64)
+            else:
+                out[out_name] = selection_to_numpy(arr).astype(np.int64, copy=False)
         elif func == "sum":
             # a group with no value sums to 0, as eager's
             total = _arrow_sum_in_eager_type(pc.fill_null(arr, 0), columns[in_col].type)
