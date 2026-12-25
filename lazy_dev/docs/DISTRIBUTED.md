@@ -210,6 +210,11 @@ The engine then runs an ordinary plan over the partition's rows plus the rows
 it got, and those are dropped afterwards. When the partitions are not runs of
 consecutive rows, a range exchange on the row positions comes first.
 
+Two cases run on one worker. A window with keys whose argument reads other rows itself
+(`(x - x.max()).sum().over("k")`, `x.shift(1).sum().over("k")`), because a worker has only
+the rows of its groups. And a function of a constant (`lit(1).sum()`), because the workers'
+results do not add up to that of one row.
+
 Not summed up, so every row goes to one worker: `rank`, `median`, `quantile`
 and `n_unique` of a whole column, running totals of text, and means of dates.
 

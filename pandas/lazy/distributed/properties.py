@@ -150,6 +150,14 @@ def _add_needs(ir: IRNode, needs: Needs) -> None:
     children = child_nodes(ir) or ()
     if ir.function == "window":
         _add_window(ir, needs)
+    elif (
+        ir.function not in ROW_WISE_FUNCTIONS
+        and children
+        and not any(map(_reads_columns, children))
+    ):
+        # of a constant: that of one row, or (``over()``) of as many as there are, and
+        # so not what the workers' own results add up to
+        needs.everything.append(ir.function)
     elif ir.is_aggregate:
         if ir.function in MERGEABLE_AGGREGATES and all(map(is_row_wise, children)):
             needs.aggregates.append(ir.function)
@@ -166,6 +174,10 @@ def _add_needs(ir: IRNode, needs: Needs) -> None:
         needs.everything.append(ir.function)
 
 
+def _reads_columns(ir: IRNode) -> bool:
+    return isinstance(ir, FieldRef) or any(map(_reads_columns, child_nodes(ir) or ()))
+
+
 def _add_window(ir: Call, needs: Needs) -> None:
     keys = ir.kwargs.get("partition_by") or ()
     if not keys:
@@ -173,20 +185,15 @@ def _add_window(ir: Call, needs: Needs) -> None:
         for arg in ir.args:
             _add_needs(arg, needs)
         return
-    if not all(isinstance(key, FieldRef) for key in keys) or any(
-        _contains_window(arg) for arg in ir.args
+    # (a worker has the rows of its groups, not the rows beside them or all of them)
+    if not all(isinstance(key, FieldRef) for key in keys) or not all(
+        is_row_wise(arg) for call in ir.args for arg in child_nodes(call) or ()
     ):
         needs.everything.append("window")
         return
     # with all rows of a group on one worker, in order, any function of the
     # group can run there
     needs.windows.append(frozenset(key.name for key in keys))
-
-
-def _contains_window(ir: IRNode) -> bool:
-    if isinstance(ir, Call) and ir.function == "window":
-        return True
-    return any(_contains_window(child) for child in child_nodes(ir) or ())
 
 
 # ---------------------------------------------------------------------------

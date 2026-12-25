@@ -12,6 +12,7 @@ from pandas.lazy import (
     col,
     concat,
     cost,
+    lit,
     scan,
     when,
 )
@@ -19,7 +20,6 @@ from pandas.lazy import (
 pa = pytest.importorskip("pyarrow")
 
 from pandas.lazy.distributed import plan_distributed
-from pandas.lazy.distributed.frames import together
 from pandas.lazy.distributed.exchange import (
     before_hash,
     by_hash,
@@ -28,11 +28,12 @@ from pandas.lazy.distributed.exchange import (
     range_ends,
     sample,
 )
+from pandas.lazy.distributed.frames import together
 from pandas.lazy.distributed.positions import carries_positions
 from pandas.lazy.distributed.simulate import simulate
 from pandas.lazy.distributed.split import split_node
-from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.distributed.tasks import Tasks
+from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.plan import (
     DataFrameSource,
     ParquetSource,
@@ -439,6 +440,27 @@ def test_missing_values_in_a_column_planned_as_integers(tmp_path, n):
         except NotImplementedError:
             continue
         tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        lit(1).sum().over("k"),
+        # the largest of all rows, or the row before: not known to a worker that has
+        # only the rows of its groups
+        col("x").max().sum().over("k"),
+        (col("x") - col("x").max()).min().over("k"),
+        col("id").shift(1).sum().over("k"),
+        # of one row, on every worker
+        lit(1).sum(),
+        lit(2).cum_sum(),
+        lit(1).sum().over(),
+    ],
+)
+def test_windows_and_constants(fact, value):
+    query = fact.with_columns(value.alias("r"))
+    whole = query.collect(use_physical_planner=True)
+    tm.assert_frame_equal(simulate(staged(query), 3), whole)
 
 
 def test_what_it_cannot_run_raises(tables, fact):
