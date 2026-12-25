@@ -7,6 +7,8 @@ the rows of the other:
 
 - integers stand for themselves; a missing one, in an Arrow column (where
   pandas' nullable integers are kept), is a number that no other row has;
+- floats, such as integers of a NumPy column with missing values, are made integers
+  first (``comparable``);
 - texts are numbered (``TextKeys``);
 - more than two keys, or two whose ranges are too wide, are packed into one
   number. Where that does not fit an int64 either, the values of a key are
@@ -77,6 +79,121 @@ def joinable(a: ArrayLike | None, b: ArrayLike | None) -> bool:
     """Whether key columns ``a`` and ``b`` can be numbered alike: both
     integers, in either storage, or both text."""
     return (is_int_key(a) and is_int_key(b)) or (is_text(a) and is_text(b))
+
+
+def is_float_key(arr: ArrayLike | None) -> TypeGuard[ArrayLike]:
+    """Whether a join key column is floats, in either storage."""
+    if isinstance(arr, np.ndarray):
+        return arr.ndim == 1 and arr.dtype in (np.float64, np.float32)
+    return arr is not None and arr.type in (pa.float64(), pa.float32())
+
+
+def comparable(
+    a: ArrayLike, b: ArrayLike, ordered: bool = False
+) -> tuple[ArrayLike, ArrayLike]:
+    """A pair of key columns, floats as integers that are equal where the numbers
+    are (and with ``ordered`` in their order, missing ones last); as they are if that
+    cannot be. A missing float gets a number that no value of the pair has."""
+    floats = is_float_key(a), is_float_key(b)
+    if not any(floats) or not all(
+        is_float or is_int_key(arr)
+        for is_float, arr in zip(floats, (a, b), strict=True)
+    ):
+        return a, b
+    pair = _whole_pair(a, b, floats)
+    if pair is not None:
+        return pair
+    if all(floats) and not ordered:
+        return _bits(a), _bits(b)
+    return a, b
+
+
+def _whole_pair(
+    a: ArrayLike, b: ArrayLike, floats: tuple[bool, bool]
+) -> tuple[ArrayLike, ArrayLike] | None:
+    """``comparable`` of floats that are whole numbers; None if some are not."""
+    from pandas._libs.lazy_join import MISSING
+
+    out = [a, b]
+    gaps = []
+    largest = _INT64.min
+    # (the shorter first: it tells sooner that there are others)
+    for i in sorted((0, 1), key=lambda i: len(out[i])):
+        if not floats[i]:
+            continue
+        found = _whole_numbers(out[i])
+        if found is None:
+            return None
+        out[i], missing, high = found
+        largest = max(largest, high)
+        if missing:
+            gaps.append(i)
+    if not gaps:
+        return out[0], out[1]
+    if not all(floats):
+        other = out[floats.index(False)]
+        high = _largest(other)
+        if not isinstance(other, np.ndarray) and other.null_count:
+            numbers = cast("np.ndarray", out[gaps[0]])
+            out[gaps[0]] = pa.array(numbers, mask=numbers == MISSING)
+            return out[0], out[1]
+        if high == _INT64.max:
+            return None
+        largest = max(largest, high)
+    for i in gaps:
+        _fill_missing(cast("np.ndarray", out[i]), largest + 1)
+    return out[0], out[1]
+
+
+def _fill_missing(numbers: np.ndarray, fill: int) -> None:
+    from pandas._libs.lazy_join import fill_missing_chunk
+
+    by_slices(len(numbers), lambda lo, hi: fill_missing_chunk(numbers[lo:hi], fill))
+
+
+def _whole_numbers(arr: ArrayLike) -> tuple[np.ndarray, int, int] | None:
+    """A column of floats as integers, how many are missing and the largest; None if
+    one is not a whole number."""
+    from pandas._libs.lazy_join import whole_numbers_chunk
+
+    values = _floats(arr)
+    first = values[:_FIRST_ROWS]
+    if whole_numbers_chunk(first, np.empty(len(first), dtype=np.int64)) is None:
+        return None
+    out = np.empty(len(values), dtype=np.int64)
+    found: list[tuple[int, int, int] | None] = []
+    by_slices(
+        len(values),
+        lambda lo, hi: found.append(whole_numbers_chunk(values[lo:hi], out[lo:hi])),
+    )
+    missing, largest = 0, _INT64.min
+    for part in found:
+        if part is None:
+            return None
+        missing += part[0]
+        largest = max(largest, part[2])
+    return out, missing, largest
+
+
+# Rows tested before the whole column is
+_FIRST_ROWS = 1024
+
+
+def _bits(arr: ArrayLike) -> ArrayLike:
+    """A column of floats as the integers of their bits, missing ones in Arrow."""
+    values = _floats(arr) + 0.0  # (-0.0 is 0.0)
+    missing = np.isnan(values)
+    bits = values.view(np.int64)
+    return pa.array(bits, mask=missing) if missing.any() else bits
+
+
+def _floats(arr: ArrayLike) -> np.ndarray:
+    """The float64 values, NaN for a missing one."""
+    if isinstance(arr, pa.ChunkedArray):
+        arr = arr.to_numpy()
+    elif isinstance(arr, pa.Array):
+        arr = arr.to_numpy(zero_copy_only=False)
+    return arr.astype(np.float64, copy=False)
 
 
 def as_i8(arr: np.ndarray) -> np.ndarray:

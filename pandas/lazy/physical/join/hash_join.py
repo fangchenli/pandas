@@ -25,7 +25,9 @@ from pandas.lazy.backends.convert import (
     with_room_for_missing,
 )
 from pandas.lazy.backends.join_keys import (
+    comparable,
     is_arrow_i64_key,
+    is_float_key,
     joinable,
     paired_keys,
     ranked_keys,
@@ -282,8 +284,9 @@ class PhysicalHashJoin(PhysicalPlan):
             lkeys = list(self.left_on or ())
             rkeys = list(self.right_on or ())
 
-        lk = {k: left_data[k] for k in lkeys}
-        rk = {k: right_data[k] for k in rkeys}
+        lk, rk = {}, {}
+        for a, b in zip(lkeys, rkeys, strict=True):
+            lk[a], rk[b] = comparable(left_data[a], right_data[b])
         paired = paired_keys([*lk.values()], [*rk.values()])
         if paired is not None:
             ask, among = paired
@@ -353,6 +356,7 @@ class PhysicalHashJoin(PhysicalPlan):
                 return None
             if ln == rn and not same_type(la, ra):
                 return None
+            la, ra = comparable(la, ra)
             larrs.append(la)
             rarrs.append(ra)
         one = _one_key(larrs, rarrs)
@@ -393,7 +397,8 @@ class PhysicalHashJoin(PhysicalPlan):
                 if isinstance(arr, np.ndarray):
                     return parallel_index(arr, right_rows)
                 # (else the driver materializes this side)
-                return take_column(arr, right_rows) if joinable(arr, arr) else None
+                taken = joinable(arr, arr) or is_float_key(arr)
+                return take_column(arr, right_rows) if taken else None
 
         resolved = self._join_key_arrays_i64(left_comp.column, right_get)
         if resolved is None:
@@ -576,15 +581,15 @@ class PhysicalHashJoin(PhysicalPlan):
         if not self.pairs_rows(left_cols, right_cols):
             return None
         pairs = self.key_pairs() or []
-        left_keys = [left_cols[a] for a, _ in pairs]
-        right_keys = [right_cols[b] for _, b in pairs]
+        ordered = not self.order_free or self.ties_checked
+        both = [comparable(left_cols[a], right_cols[b], ordered) for a, b in pairs]
+        left_keys, right_keys = [a for a, _ in both], [b for _, b in both]
         if not (
             len(left_keys[0])
             and len(right_keys[0])
             and all(map(joinable, left_keys, right_keys))
         ):
             return None
-        ordered = not self.order_free or self.ties_checked
         if ordered:
             ranks = list(map(ranked_keys, left_keys, right_keys))
             if None in ranks:

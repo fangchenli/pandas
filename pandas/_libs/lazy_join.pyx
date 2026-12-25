@@ -26,6 +26,8 @@ textbook structure; see Knuth TAOCP Vol. 3 §6.4.
 cimport cython
 from cython cimport Py_ssize_t
 from libc.stdint cimport (
+    INT64_MAX,
+    INT64_MIN,
     int32_t,
     int64_t,
     uint8_t,
@@ -636,3 +638,53 @@ def probe_unique_chunk(
                     break
                 j = <Py_ssize_t>((<uint64_t>j + 1) & mask)
     return n_out
+
+
+# What ``whole_numbers_chunk`` writes for a missing value
+MISSING = INT64_MIN
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def whole_numbers_chunk(const double[:] values, int64_t[::1] out):
+    """Floats as integers, ``MISSING`` for NaN: ``(missing, least, largest)``; None
+    when one is not a whole number below 2**53, which a float holds exactly."""
+    cdef:
+        Py_ssize_t i, n = values.shape[0]
+        int64_t missing = 0, least = INT64_MAX, largest = INT64_MIN, whole
+        double value
+        double limit = 9007199254740992.0
+        bint fits = True
+
+    with nogil:
+        for i in range(n):
+            value = values[i]
+            if value != value:
+                missing += 1
+                out[i] = INT64_MIN
+                continue
+            if not (-limit < value < limit):
+                fits = False
+                break
+            whole = <int64_t>value
+            if <double>whole != value:
+                fits = False
+                break
+            out[i] = whole
+            if whole < least:
+                least = whole
+            if whole > largest:
+                largest = whole
+    return (missing, least, largest) if fits else None
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def fill_missing_chunk(int64_t[::1] numbers, int64_t fill):
+    """Write ``fill`` over each ``MISSING``."""
+    cdef Py_ssize_t i, n = numbers.shape[0]
+
+    with nogil:
+        for i in range(n):
+            if numbers[i] == INT64_MIN:
+                numbers[i] = fill

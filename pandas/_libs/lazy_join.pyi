@@ -130,3 +130,10 @@ def region_fill(
     cursor: np.ndarray,
     group_rows: np.ndarray,
 ) -> None: ...
+
+MISSING: int
+
+def whole_numbers_chunk(
+    values: np.ndarray, out: np.ndarray
+) -> tuple[int, int, int] | None: ...
+def fill_missing_chunk(numbers: np.ndarray, fill: int) -> None: ...

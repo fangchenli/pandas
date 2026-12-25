@@ -45,6 +45,7 @@ from pandas.lazy.backends.convert import selection_to_numpy
 from pandas.lazy.backends.join_keys import (
     JoinKeys,
     as_i8,
+    comparable,
     is_i64_key,
     joinable,
     key_packing,
@@ -112,6 +113,9 @@ if TYPE_CHECKING:
     from pandas.lazy.physical.base import ProjectionLevels
     from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
     from pandas.lazy.types import Schema
+
+    # A test that no kernel runs: "expr", the condition, its columns, their types
+    _ExprTest = tuple[str, IRNode, ArrayDict, Schema | None]
 
 
 pa = import_optional_dependency("pyarrow")
@@ -267,14 +271,18 @@ def _run_test(
     if kind == "empty":
         return 0
 
+    mask = np.ascontiguousarray(_expr_mask(test, sel, lo, n), dtype=bool)
+    return lm.mask_sel(mask.view(np.uint8), sel, lo, n, out)
+
+
+def _expr_mask(test: _ExprTest, sel: np.ndarray | None, lo: int, n: int) -> np.ndarray:
+    """Which of the live rows pass a test that no kernel runs."""
     _, ir, columns, schema = test
     if sel is None:
         local = {c: a[lo : lo + n] for c, a in columns.items()}
     else:
         local = {c: a.take(sel[:n]) for c, a in columns.items()}
-    mask = selection_to_numpy(ArrayEvaluator(local, schema=schema).evaluate(ir))
-    mask = np.ascontiguousarray(mask, dtype=bool).view(np.uint8)
-    return lm.mask_sel(mask, sel, lo, n, out)
+    return selection_to_numpy(ArrayEvaluator(local, schema=schema).evaluate(ir))
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +661,12 @@ def _morsel_rows() -> int:
     return size
 
 
+def _with_python_tests(rows: int) -> int:
+    """The rows of a morsel whose tests are evaluated in Python as well: the threads
+    wait for each other there (TPC-DS q48: 170 ms, with twice the rows 125)."""
+    return rows * 2 if get_morsel_size() == cost.MORSEL_SIZE else rows
+
+
 class Lookup:
     """Key -> build row(s) of one built table."""
 
@@ -905,6 +919,11 @@ class _Edge:
         return 1.0
 
 
+# A probe known to keep at most this share of the rows runs before the tests that
+# no kernel runs.
+_SELECTIVE = 0.5
+
+
 # One morsel whose projection is evaluated later, with others:
 # (sequence number, rows, first row, selection, rows of each edge's side)
 _Pending: TypeAlias = (
@@ -960,6 +979,8 @@ class TablePipeline(MorselPipeline):
         self.tests = tests
         self.n_rows = n_rows if rows is None else len(rows)
         self.morsel_size = _morsel_rows()
+        if any(test[0] == "expr" for test in tests):
+            self.morsel_size = _with_python_tests(self.morsel_size)
         self.edges: list[_Edge] = []
         self.build_keys: list[np.ndarray] | None = None  # set on a child
         self.pack: tuple[int, int, int, int] | None = None
@@ -1182,18 +1203,28 @@ class TablePipeline(MorselPipeline):
         n = hi - lo
         sel = None if self.rows is None else self.rows[lo:hi]
         buf = None  # the scratch buffer ``sel`` lives in, if any
-        for test in self.tests:
+        edges = self.edges
+        if len(edges) > 1:
+            edges = sorted(edges, key=_Edge.rate)
+        tests, late = self.tests, []
+        if edges and edges[0].rate() <= _SELECTIVE:
+            # tests that no kernel runs cost more than a probe
+            late = [test for test in tests if test[0] == "expr"]
+            tests = [test for test in tests if test[0] != "expr"]
+        for test in tests:
             out = st.other(buf)
             n = _run_test(test, sel, lo, n, out)
             sel = buf = out
             if n == 0:
                 break
         refs: list[tuple[_Edge, np.ndarray]] = []
-        if n and self.edges:
-            edges = self.edges
-            if len(edges) > 1:
-                edges = sorted(edges, key=_Edge.rate)
+        if n and edges:
             for edge in edges:
+                if late and edge.rate() > _SELECTIVE:
+                    n, sel, buf, refs = self._run_late(late, sel, buf, lo, n, refs)
+                    late = []
+                    if n == 0:
+                        break
                 lookup = edge.child.lookup
                 assert lookup is not None
                 if n > st.cap:
@@ -1233,6 +1264,32 @@ class TablePipeline(MorselPipeline):
                 n = m
                 if n == 0:
                     break
+        if n and late:
+            n, sel, buf, refs = self._run_late(late, sel, buf, lo, n, refs)
+        return n, sel, buf, refs
+
+    def _run_late(
+        self,
+        tests: list[_ExprTest],
+        sel: np.ndarray | None,
+        buf: np.ndarray | None,
+        lo: int,
+        n: int,
+        refs: list[tuple[_Edge, np.ndarray]],
+    ) -> tuple[
+        int, np.ndarray | None, np.ndarray | None, list[tuple[_Edge, np.ndarray]]
+    ]:
+        """``_run_steps`` of tests that come after a probe."""
+        for test in tests:
+            keep = np.flatnonzero(_expr_mask(test, sel, lo, n))
+            if len(keep) == n:
+                continue
+            n = len(keep)
+            sel = keep + lo if sel is None else sel.take(keep)
+            buf = None  # (a new array, not scratch)
+            refs = [(e, r.take(keep)) for e, r in refs]
+            if n == 0:
+                break
         return n, sel, buf, refs
 
     def run_morsel(self, st: _State, seq: int, lo: int, hi: int) -> None:
@@ -1566,12 +1623,14 @@ def plan_chain(
     steps: tuple[PhysicalHashJoin, ...],
     base_arrays: list[Any],
     root: int | None = None,
+    batches: bool = False,
 ) -> tuple[Any, ...] | None:
     """The join tree of a chain as ``(datas, col_map, links, root)``;
     None when a step cannot run here. ``links[i]`` joins base ``i + 1`` to
     an earlier base: ``(earlier base, its key columns, the new base's key
     columns)``, integers or text (``_numbered_links``). The root is the
-    largest base unless ``root`` names one."""
+    largest base unless ``root`` names one. Keys that are floats are made
+    integers by what they hold, so not with ``batches`` of the root."""
 
     datas = [
         with_late({n: a for n, a in raw_items(arrays) if not is_index_col(n)})
@@ -1600,9 +1659,11 @@ def plan_chain(
                 return None
             la: Any = datas[owner].get(ln)
             ra: Any = right.get(rn)
-            if not joinable(la, ra):
+            if la is None or ra is None or (ln == rn and not same_type(la, ra)):
                 return None
-            if ln == rn and not same_type(la, ra):
+            if not batches:
+                la, ra = comparable(la, ra)
+            if not joinable(la, ra):
                 return None
             owners.add(owner)
             left_keys.append(la)
@@ -2285,7 +2346,7 @@ def run_chain(
 
     if kept is not None and kept.failed:
         return None
-    planned = plan_chain(steps, base_arrays, root=root)
+    planned = plan_chain(steps, base_arrays, root=root, batches=kept is not None)
     if planned is None:
         return None
     datas, col_map, links, root = planned
@@ -2345,6 +2406,8 @@ def run_chain(
         kept.pipelines = None  # an earlier batch's build did not finish
     top = _link_pipelines(base_arrays, datas, links, root, kept)
     top.post = post
+    if post is not None and not any(test[0] == "expr" for test in top.tests):
+        top.morsel_size = _with_python_tests(top.morsel_size)
     names_wanted = wanted
     if restore and wanted is not None and reduce is None:
         # the row indices the order is restored from
