@@ -1,7 +1,9 @@
 """``to_query(dialect="postgres")``, run by PostgreSQL, against ``collect``.
 
 python check_postgres.py tpch DIR       TPC-H over DECIMAL and DATE columns
+python check_postgres.py eager DIR      the same, for the queries as eager code
 python check_postgres.py random A B     the random plans of the tests, seeds A to B
+python check_postgres.py code A B       the random eager programs of the tests
 
 Needs psycopg2 and a server. ``PGDATABASE``, ``PGUSER`` and ``PGHOST`` say which;
 the tables are temporary.
@@ -18,8 +20,11 @@ import psycopg2
 
 import pandas as pd
 from pandas.lazy import SQLWriteError
+from pandas.lazy.capture import to_query
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "benchmarks"))
+sys.path.insert(0, str(Path(__file__).parents[1] / "capture"))
+from queries_tpch import QUERIES as EAGER
 
 
 def frame(cur):
@@ -33,7 +38,7 @@ def fill(cur, name, types, csv):
     cur.copy_expert(f"COPY {name} FROM STDIN CSV NULL 'NULL'", csv)
 
 
-def tpch(cur, data):
+def tpch(cur, data, eager):
     import bench_tpch as bench
     import duckdb
 
@@ -47,16 +52,31 @@ def tpch(cur, data):
             fill(cur, name, types, csv)
         cur.execute(f"CREATE INDEX ON {name} ({next(iter(types))})")
         cur.execute(f"ANALYZE {name}")
-    cur.execute("SET statement_timeout = '20s'")
+    # it expects far fewer groups than there are in q21, and loops for minutes
+    cur.execute("SET enable_nestloop = off")
+    cur.execute("SET statement_timeout = '60s'")
     tables, good = bench.load_tables(con), 0
     for n, (make, *_) in sorted(bench.QUERIES.items()):
         query = make(tables)
+        if eager:
+            # (nation has one row for each name, of which q20 takes the first)
+            order = {"nation": "n_nationkey"}
+            text = to_query(
+                EAGER[n],
+                tables,
+                dialect="postgres",
+                not_null="data",  # else q5 joins for minutes
+                row_order=order,
+            )
+        else:
+            text = query.to_query(tables, dialect="postgres")
         try:
-            cur.execute(query.to_query(tables, dialect="postgres"))
+            cur.execute(text)
         except psycopg2.Error as err:
             print(n, "ERROR", str(err)[:250])
             continue
         got, want = frame(cur), query.collect()
+        got.columns = want.columns
         for c in got:
             if want[c].dtype.kind in "iuf":
                 got[c] = got[c].astype(float)
@@ -107,9 +127,47 @@ def random_plans(cur, first, last):
         print(n, state)
 
 
+def random_code(cur, first, last):
+    from pandas.tests.lazy import test_capture_to_query_duckdb as cases
+
+    whole, kinds = "BIGINT", {"g": "TEXT", "v": "DOUBLE PRECISION", "t": "TIMESTAMP"}
+    count = Counter()
+    for seed in range(first, last):
+        rng, ordered = np.random.default_rng(seed), seed % 3 > 0
+        df = cases.example(rng)
+        tables = {"df": df, "other": cases.other_table(df)}
+        for name, table in tables.items():
+            csv = io.StringIO(table.to_csv(index=False, header=False, na_rep="NULL"))
+            types = {c: kinds.get(c, whole) for c in table}
+            fill(cur, name, types | ({"name": "TEXT"} if name == "other" else {}), csv)
+        code, text = cases.program(seed, ordered), ""
+        order = {"df": "row", "other": "name"} if ordered else None
+        try:
+            text = to_query(code, **tables, dialect="postgres", row_order=order)
+            cur.execute(text)
+        except SQLWriteError as err:
+            count[f"refused: {str(err).splitlines()[0][:80]}"] += 1
+            continue
+        except psycopg2.Error as err:
+            state = f"ERROR {str(err)[:120]}"
+        else:
+            result = code(*tables.values())
+            if isinstance(result, dict):
+                result = pd.DataFrame({k: [v] for k, v in result.items()})
+            same = rows_of(frame(cur)) == rows_of(cases.as_table(result))
+            state = "same" if same else "WRONG"
+        count[state] += 1
+        if state != "same" and count[state] == 1:
+            print("seed", seed, state, text, sep="\n")
+    for state, n in count.most_common():
+        print(n, state)
+
+
 connection = psycopg2.connect("")
 connection.autocommit = True
-if sys.argv[1] == "tpch":
-    tpch(connection.cursor(), Path(sys.argv[2]))
+if sys.argv[1] in ("tpch", "eager"):
+    tpch(connection.cursor(), Path(sys.argv[2]), sys.argv[1] == "eager")
+elif sys.argv[1] == "code":
+    random_code(connection.cursor(), int(sys.argv[2]), int(sys.argv[3]))
 else:
     random_plans(connection.cursor(), int(sys.argv[2]), int(sys.argv[3]))

@@ -78,6 +78,7 @@ group-by.
 | `later.py` | what the calling code still reads after a call, from its bytecode |
 | `columns.py` | `col`, cached, for all modules here |
 | `files.py`, `reads.py`, `lines.py` | files and workers; the report |
+| `writing.py`, `unrun.py`, `unrun_numpy.py` | `to_query`: the code as SQL, with nothing run (see [SQL_EXPORT.md](SQL_EXPORT.md#eager-code)) |
 | `kinds.py` | the classes, for modules that cannot import each other |
 
 Capture uses the lazy API and plan nodes. Nothing in the engine imports it.

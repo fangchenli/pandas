@@ -666,6 +666,26 @@ class Expr:
     # General transforms
     # -------------------------------------------------------------------------
 
+    def round(self, decimals: int = 0) -> Expr:
+        """
+        Round to a number of decimals; a value halfway goes to the even digit.
+
+        Parameters
+        ----------
+        decimals : int, default 0
+            Number of decimals. A negative number rounds to tens, hundreds, ...
+
+        Returns
+        -------
+        Expr
+            Expression with rounded values, of the type of the column.
+
+        Examples
+        --------
+        >>> col("price").round(2)
+        """
+        return Expr(Call("round", (self._node,), {"decimals": decimals}))
+
     def clip(self, lower: Any = None, upper: Any = None) -> Expr:
         """
         Clip (limit) values to a given range.

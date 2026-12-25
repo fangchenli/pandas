@@ -54,6 +54,10 @@ from pandas.lazy.capture.rows import (
 )
 from pandas.lazy.capture.running import without_rows
 from pandas.lazy.capture.series import CaptureSeries
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    NeedsRows,
+)
 from pandas.lazy.capture.values import check_stored
 
 if TYPE_CHECKING:
@@ -193,6 +197,9 @@ class CapturedPandas(_CapturedModule):
                 return wrap(session, pd.read_parquet(path, *args, **kwargs))
 
     def to_datetime(self, arg: Any, *args: Any, **kwargs: Any) -> Any:
+        if UNRUN.get() and isinstance(arg, CaptureSeries):
+            return _dates_unrun(arg, args, kwargs)
+
         def read(values: pd.Series) -> pd.Series | None:
             if isinstance(values.dtype, np.dtype) and values.dtype.kind in "iuf":
                 return pd.to_datetime(values, *args, **kwargs)
@@ -324,6 +331,23 @@ def _reads(kwargs: dict[str, Any], *names: str) -> bool:
     """Whether the arguments leave readable text as it is read by default."""
     errors = kwargs.get("errors", "raise")
     return kwargs.keys() <= {"errors", *names} and errors in ("raise", "coerce")
+
+
+_ISO = (None, "ISO8601", "%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S")
+
+
+def _dates_unrun(
+    text: CaptureSeries, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> CaptureSeries:
+    """``to_datetime`` as a plan: of times, or of text in ISO's format."""
+    dtype = text._dtype()
+    if args or not kwargs.keys() <= {"format"} or kwargs.get("format") not in _ISO:
+        raise NeedsRows("pandas.to_datetime with options, or not of ISO dates")
+    if dtype.is_datetime():
+        return text
+    if not dtype.is_string():
+        raise NeedsRows("pandas.to_datetime of something that is not text")
+    return text._with(text._plan()[1].cast("datetime64[us]"), text.name)
 
 
 def _captured(session: Capture, value: Any) -> Any:

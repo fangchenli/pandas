@@ -1,0 +1,224 @@
+"""DuckDB gives for the text of eager code what the code gives.
+
+``CAPTURE_SEEDS=2000`` for a long run.
+"""
+
+import os
+
+import numpy as np
+import pytest
+
+import pandas as pd
+from pandas.lazy import SQLWriteError
+from pandas.lazy.capture import to_query
+from pandas.tests.lazy.plan_cases import rows
+
+pa = pytest.importorskip("pyarrow")
+pytest.importorskip("sqlglot", minversion="30.41.0")
+duckdb = pytest.importorskip("duckdb")
+
+pytestmark = [
+    pytest.mark.allow_conversion,
+    # eager's query, where numexpr is installed
+    pytest.mark.filterwarnings("ignore:Engine has switched:RuntimeWarning"),
+]
+SEEDS = range(int(os.environ.get("CAPTURE_SEEDS", "100")))
+
+
+def run(text, tables):
+    with duckdb.connect() as con:
+        for name, df in tables.items():
+            con.register(name, pa.Table.from_pandas(df, preserve_index=False))
+        return con.execute(text).df()
+
+
+def as_table(result):
+    """What ``to_query`` promises for a result of eager code."""
+    if not isinstance(result, (pd.DataFrame, pd.Series)):
+        return pd.DataFrame({"value": [result]})
+    if isinstance(result, pd.Series):
+        result = result.to_frame("value" if result.name is None else result.name)
+    if result.index.names != [None]:
+        return result.reset_index()
+    return result
+
+
+def example(rng):
+    n = 40
+    time = pd.Timestamp("2024-01-30") + pd.to_timedelta(rng.integers(0, 90, n), "D")
+    df = pd.DataFrame(
+        {
+            "row": np.arange(n),
+            "k": rng.integers(0, 6, n),
+            "g": pd.Series(rng.choice(["x", "Y ", "z", "x-y"], n), dtype="str"),
+            "v": rng.integers(-20, 20, n) / 4,
+            "w": rng.integers(-30, 30, n),
+            "t": time.astype("datetime64[us]"),
+        }
+    )
+    if rng.random() < 0.7:
+        df.loc[rng.random(n) < 0.2, "v"] = np.nan
+        df.loc[rng.random(n) < 0.2, "g"] = np.nan
+        df.loc[rng.random(n) < 0.2, "t"] = pd.NaT
+    if rng.random() < 0.3:
+        df = df.convert_dtypes(dtype_backend="pyarrow")
+        df["t"] = df["t"].astype("timestamp[us][pyarrow]")
+    return df
+
+
+def other_table(df):
+    other = pd.DataFrame({"k": [0, 1, 2, 3, 3], "name": list("abcde")})
+    return other.astype({"k": df["k"].dtype, "name": df["g"].dtype})
+
+
+def _written_with_numpy(df, n):
+    df = df.copy()
+    small = df["w"] < n
+    if n % 2:
+        df["v"] = np.where(
+            small, df["w"], np.where(df["k"] == 2, df["w"] * 0.5, np.nan)
+        )
+    else:
+        df["g"] = np.select([small, df["w"] < n + 9], ["small", "middle"], "large")
+        df["g"] = df["g"].astype("str")
+    return df
+
+
+# steps from a frame to a frame, with columns k, g, v, w, t and row
+STEPS = [
+    lambda df, other, n: df[df["w"] > n],
+    lambda df, other, n: df[(df["v"] < n) | df["g"].isna()],
+    lambda df, other, n: df[~df["g"].isin(["x", "z"])],
+    lambda df, other, n: df[df["k"].isin(other["k"])],
+    lambda df, other, n: df[~df["k"].isin(other[other["name"] > "b"]["k"].unique())],
+    lambda df, other, n: df[df["w"] > df["w"].mean()],
+    lambda df, other, n: df[df["v"] >= 0.5 * df.loc[df["w"] > n, "v"].max()],
+    lambda df, other, n: df[df["w"] * df.shape[0] > df["w"].sum()],
+    lambda df, other, n: df.query(f"w > {n} or k == [1, 3]"),
+    lambda df, other, n: df.dropna(subset=["v"]),
+    lambda df, other, n: df.assign(v=df["v"].fillna(df["v"].median())),
+    lambda df, other, n: df.assign(v=df["w"] - df["v"] * 2),
+    lambda df, other, n: df.assign(v=(df["w"] / 7).round(2)),
+    lambda df, other, n: df.assign(v=df["v"].where(df["w"] > n)),
+    lambda df, other, n: _written_with_numpy(df, n),
+    lambda df, other, n: df.assign(v=df["v"].clip(upper=df["w"].mean())),
+    lambda df, other, n: df.assign(w=df["w"].clip(-10, 10)),
+    lambda df, other, n: df.assign(w=df["w"].abs() // 7),
+    lambda df, other, n: df.assign(g=df["g"].str.strip().str.lower()),
+    lambda df, other, n: df.assign(g=df["g"].str[:1] + "!"),
+    lambda df, other, n: df.assign(k=df["t"].dt.month.fillna(0).astype(df["k"].dtype)),
+    lambda df, other, n: df.assign(v=df.groupby("k")["v"].transform("mean")),
+    lambda df, other, n: df.assign(w=df.groupby("k")["w"].transform("max")),
+    lambda df, other, n: df.assign(w=df.groupby("k")["w"].rank("min").astype("int64")),
+    lambda df, other, n: df.drop_duplicates(),
+    lambda df, other, n: df.sort_values(["w", "row"], ascending=n > 0),
+    lambda df, other, n: df.merge(other, on="k").drop(columns="name"),
+    lambda df, other, n: (
+        df.merge(other, on="k", how="left")
+        .assign(g=lambda d: d["name"].fillna("none"))
+        .drop(columns="name")
+    ),
+    lambda df, other, n: (
+        df.merge(df.groupby("k", as_index=False).agg(top=("w", "max")), on="k")
+        .query("w == top")
+        .drop(columns="top")
+    ),
+    lambda df, other, n: df.rename(columns={"v": "x"}).rename(columns={"x": "v"}),
+    lambda df, other, n: df.reset_index(drop=True),
+]
+# those for which the rows need an order
+ORDERED_STEPS = [
+    lambda df, other, n: df.head(abs(n) + 5),
+    lambda df, other, n: df.tail(abs(n) + 5),
+    lambda df, other, n: df.iloc[3:30],
+    lambda df, other, n: df.sort_values("k", kind="stable", ascending=n > 0),
+    lambda df, other, n: df.nlargest(9, "w"),
+    lambda df, other, n: df.drop_duplicates(["k"], keep="first"),
+    lambda df, other, n: df.drop_duplicates(["k", "g"], keep="last"),
+    lambda df, other, n: df.assign(v=df.groupby("k")["v"].shift(1)),
+    lambda df, other, n: df.assign(w=df.groupby("k")["w"].cumsum()),
+    lambda df, other, n: df.assign(w=df["w"].cumsum()),
+    lambda df, other, n: df.assign(k=df.groupby("k").cumcount()),
+    lambda df, other, n: df.assign(v=df["w"].rolling(3).mean()),
+    lambda df, other, n: df.assign(v=df["v"].ffill()),
+    lambda df, other, n: df.groupby("k").head(2),
+    lambda df, other, n: df[df["row"] != df["row"].iloc[0]],
+]
+RESULTS = [
+    lambda df, n: pd.concat([df[df["w"] > n], df[df["k"] == 2]]).sort_values(
+        ["row", "g", "v", "w", "k"]
+    ),
+    lambda df, n: df,
+    lambda df, n: df[["k", "w"]].drop_duplicates(),
+    lambda df, n: df["w"].sum(),
+    lambda df, n: df["w"].max() - df["w"].min() + 1,
+    lambda df, n: df.shape[0] * 2,
+    lambda df, n: {"n": df.shape[0], "most": df["w"].max(), "mean": df["w"].mean()},
+    lambda df, n: pd.DataFrame({"part": [100.0 * df["w"].sum() / 7], "n": [n]}),
+    lambda df, n: df["v"].mean(),
+    lambda df, n: df["g"].nunique(),
+    lambda df, n: (df["w"] > n).sum(),
+    lambda df, n: df.groupby("k")["w"].sum(),
+    lambda df, n: df.groupby("g")["v"].mean(),
+    lambda df, n: df.groupby(["k", "g"])["v"].count(),
+    lambda df, n: df.groupby("k").size(),
+    lambda df, n: df.groupby("g", dropna=False)["w"].agg(["min", "sum"]),
+    lambda df, n: df.groupby("k")["v"].sum() / df.groupby("k")["v"].count().sum(),
+    lambda df, n: df.groupby("k").agg(n=("g", "nunique"), t=("t", "max")).reset_index(),
+    lambda df, n: df.groupby(["k", "g"], as_index=False)["w"].max(),
+    lambda df, n: df.groupby(df["w"] > n)["v"].median(),
+    lambda df, n: df.groupby("k")["w"].agg(lambda s: s.max() - s.min()),
+    lambda df, n: df.groupby("k").filter(lambda d: d["w"].sum() > n)[["row", "w"]],
+    lambda df, n: df.groupby("k")["w"].sum().nlargest(2) if n > 99 else df["k"],
+    lambda df, n: df.set_index("row")["w"] * 2,
+    lambda df, n: df["g"].str.len(),
+    lambda df, n: df["t"].dt.strftime("%Y-%m"),
+]
+
+
+def program(seed, ordered):
+    """Functions of the frames by a random choice, one after the other."""
+    r = np.random.default_rng(seed)
+    choices = STEPS + ORDERED_STEPS * 2 if ordered else STEPS
+    steps = [
+        (choices[i], int(r.integers(-15, 15)))
+        for i in r.integers(len(choices), size=r.integers(0, 5))
+    ]
+    last, n = RESULTS[r.integers(len(RESULTS))], int(r.integers(-15, 15))
+
+    def run_all(df, other):
+        for step, number in steps:
+            df = step(df, other, number)
+        return last(df, n)
+
+    return run_all
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_random_code(seed, ordered):
+    rng = np.random.default_rng(seed)
+    df = example(rng)
+    other = other_table(df)
+    code = program(seed, ordered)
+    order = {"df": "row", "other": "name"} if ordered else None
+    try:
+        text = to_query(
+            code,
+            df,
+            other,
+            row_order=order,
+            not_null="data" if seed % 2 else None,
+        )
+    except SQLWriteError as err:
+        pytest.skip(str(err).replace("\n", " "))
+    result = code(df, other)
+    if isinstance(result, dict):
+        result = pd.DataFrame({name: [value] for name, value in result.items()})
+    expected = as_table(result)
+    got = run(text, {"df": df, "other": other})
+    assert list(got.columns) == [str(name) for name in expected.columns]
+    got, expected = rows(got), rows(expected)
+    if not ordered:
+        got, expected = sorted(got), sorted(expected)
+    assert got == expected, text

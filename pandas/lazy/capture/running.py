@@ -33,6 +33,7 @@ from pandas.lazy.capture.labels import (
     side_by_side,
 )
 from pandas.lazy.capture.later import Calling
+from pandas.lazy.capture.unrun import check_may_run
 from pandas.lazy.capture.reads import reads
 from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.properties import may_round
@@ -207,6 +208,7 @@ def run(query: LazyDataFrame, *, of: Rows | None = None) -> DataFrame:
 
     ``of``: the query is these rows themselves, and its result will be kept.
     """
+    check_may_run("this step")
     found = tuple(reads(query._plan))
     workers = next((read.workers for read in found if read.workers), None)
     if workers is None:

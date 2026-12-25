@@ -11,5 +11,6 @@ from pandas.lazy.capture.session import (
     Capture,
     capture,
 )
+from pandas.lazy.capture.writing import to_query
 
-__all__ = ["Capture", "capture"]
+__all__ = ["Capture", "capture", "to_query"]

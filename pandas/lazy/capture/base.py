@@ -41,6 +41,10 @@ from pandas.lazy.capture.rows import (
     Unsupported,
     reason,
 )
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    RowOfTotals,
+)
 from pandas.lazy.capture.values import (
     MissingColumn,
     check_stored,
@@ -321,6 +325,10 @@ class CapturedClass:
         self.__doc__ = real.__doc__
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if UNRUN.get() and self.real is DataFrame:
+            row = RowOfTotals.of(args[0] if args else kwargs.get("data"))
+            if row is not None:
+                return row
         note_eager(self._session, self.__name__, args, kwargs)
         return call_eager(self._session, self.real, args, kwargs)
 

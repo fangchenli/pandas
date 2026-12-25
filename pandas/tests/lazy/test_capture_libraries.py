@@ -3,6 +3,8 @@ to matter when public notebooks ran through capture."""
 
 import copy
 import pickle
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -229,3 +231,9 @@ def test_unstack_keeps_the_order_of_the_keys(session, df):
 
     got = program(session.pandas, session.frame(df)).to_pandas()
     tm.assert_frame_equal(got, program(pd, df))
+
+
+def test_capture_does_not_need_sqlglot():
+    # only writing SQL does
+    code = "import sys; sys.modules['sqlglot'] = None; import pandas.lazy.capture"
+    subprocess.run([sys.executable, "-c", code], check=True)

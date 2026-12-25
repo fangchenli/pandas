@@ -49,6 +49,7 @@ from pandas.lazy.capture.rows import (
     Unsupported,
     as_output,
 )
+from pandas.lazy.capture.unrun import Unknown
 from pandas.lazy.expr import (
     lit,
     when,
@@ -88,13 +89,15 @@ class MissingColumn(KeyError):
 
 
 def is_scalar(value: object) -> bool:
+    if isinstance(value, Unknown):
+        return True
     return isinstance(value, _SCALARS) and not isna(value)
 
 
 def literal(value: object) -> Expr:
     if not is_scalar(value):
         raise Unsupported(f"value of type {type(value).__name__}")
-    return lit(value)
+    return value.expr if isinstance(value, Unknown) else lit(value)
 
 
 def count_dtype(dtype: Any) -> Any:
@@ -204,6 +207,11 @@ def fits(dtype: LazyDtype, value: object) -> bool:
     """Whether a column of this type holds ``value`` as it is."""
     if not is_scalar(value) or is_numbered(dtype.to_pandas_dtype()):
         return False
+    if isinstance(value, Unknown):
+        same = value.dtype.to_pandas_dtype() == dtype.to_pandas_dtype()
+        return same or (
+            getattr(dtype.numpy_dtype, "kind", "") == "f" and value.dtype.is_numeric()
+        )
     if isinstance(value, (bool, np.bool_)):
         return dtype.is_boolean()
     if isinstance(value, str):
