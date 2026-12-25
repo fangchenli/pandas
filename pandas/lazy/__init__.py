@@ -78,10 +78,12 @@ from pandas.lazy.sql_frontend.errors import (
     SQLError,
     UnsupportedSQLError,
 )
+from pandas.lazy.sql_writer.errors import SQLWriteError
 
 __all__ = [
     "LazyDataFrame",
     "SQLError",
+    "SQLWriteError",
     "UnsupportedSQLError",
     "coalesce",
     "col",

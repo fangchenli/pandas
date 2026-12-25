@@ -111,7 +111,7 @@ def table_relation(
     labels, plan = frame.columns, frame._plan
     physical = [
         names.fresh(
-            label, partial(_may_miss, plan, label, names.looked_at), table=alias
+            label, partial(may_miss, plan, label, names.looked_at), table=alias
         )
         for label in labels
     ]
@@ -217,7 +217,7 @@ def _has_missing(array: ArrayLike) -> bool:
     return any(value == iNaT for value in least)
 
 
-def _may_miss(
+def may_miss(
     plan: LogicalPlan, name: str, looked_at: dict[tuple[int, str], bool]
 ) -> bool:
     """Whether column ``name`` of ``plan`` may hold a missing value.
