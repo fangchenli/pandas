@@ -650,7 +650,7 @@ def _is_missing(value: object) -> bool:
     return value is None or value is pd.NA
 
 
-def _as_planned_time(value: Any, planned: pa.DataType) -> Any:
+def _as_planned_time(value: object, planned: pa.DataType) -> object:
     """A time, constant or Arrow column, as one of the ``planned`` type."""
     import pandas as pd
 

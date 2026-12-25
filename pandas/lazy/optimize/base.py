@@ -372,7 +372,7 @@ class Optimizer:
         if join_reorder_enabled:
             # After pushdown (relation sizes reflect filters) and before pruning
             # (join tree still intact). Bails to the original order on ambiguity.
-            passes += [JoinReorder(), SemiJoinsLater()]
+            passes.append(JoinReorder())
         passes += [
             # joins that only repeat the keys of a semi join's right side
             KeySets(),
@@ -386,6 +386,8 @@ class Optimizer:
             # After pruning, so the reducing side carries only the columns
             # the join already needs
             SemiJoinReduction(),
+            # After it: a small table still filters what is grouped (q20)
+            *([SemiJoinsLater()] if join_reorder_enabled else []),
             EagerCountAggregation(),
             # a constant among the keys of a group-by is no key
             ConstantKeyRemoval(),

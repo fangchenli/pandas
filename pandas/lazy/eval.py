@@ -88,7 +88,7 @@ def _exact_shift_input(series: Series) -> Series:
     return series
 
 
-def in_zone(value: Any, zone: tzinfo | str) -> Any:
+def in_zone(value: object, zone: tzinfo | str) -> object:
     """A time with a zone, constant or column, at the same moment in ``zone``."""
     import pandas as pd
 
