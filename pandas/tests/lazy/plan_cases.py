@@ -196,9 +196,11 @@ def random_plan(r, x, y):
             c = r.choice([col("xf").sum(), col("xi").mean(), col("xm").max()])
             q = q.with_columns(c.over(r.choice(["xi", "xs"])).alias("w"))
         elif k == 5:
-            c = col(r.choice(["xf", "xs", "xm"]))
+            # (the engine cannot rank Arrow text within groups)
+            within = r.random() < 0.5
+            c = col(r.choice(["xf", "xm"] if within else ["xf", "xs", "xm"]))
             c = c.rank(r.choice(["min", "max", "average", "dense"]), r.random() < 0.5)
-            q = q.with_columns((c.over("xi") if r.random() < 0.5 else c).alias("k"))
+            q = q.with_columns((c.over("xi") if within else c).alias("k"))
         elif k <= 7 and "yid" not in q.columns:
             key = r.choice(["xi", "xf", "xs"])
             q = q.sort(key, "xid", descending=[r.random() < 0.5, r.random() < 0.5])
