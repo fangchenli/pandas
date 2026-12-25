@@ -14,6 +14,7 @@ import numpy as np
 import pyarrow as pa
 
 from pandas.lazy.backends import dispatch_kernel
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import (
     get_array_backend,
     selection_to_arrow,
@@ -260,11 +261,24 @@ def take_all_columns(
         out = {}
         for name, _ in items:
             parts = pieces[name]
-            col = parts[0] if len(parts) == 1 else pa.concat_arrays(parts)
+            col = parts[0] if len(parts) == 1 else one_chunk(pa.chunked_array(parts))
             if name in chunked and isinstance(col, pa.Array):
                 col = pa.chunked_array([col])
             out[name] = col
         return out
+    if (
+        items
+        and n_idx >= _PARALLEL_INDEX_MIN_ROWS
+        and not on_pool
+        and isinstance(np_indices, np.ndarray)
+        and np_indices.dtype.kind in "iu"
+        and all(isinstance(a, np.ndarray) and not a.dtype.hasobject for _, a in items)
+        and int(np_indices.min()) >= 0
+        and int(np_indices.max()) < min(len(a) for _, a in items)
+    ):
+        # (each column in pieces)
+        taken_all = parallel_take_many([(arr, np_indices) for _, arr in items])
+        return dict(zip(input_arrays, taken_all, strict=True))
     if len(items) >= 2 and (n_idx >= PARALLEL_TAKE_MIN_ROWS or big_source or strings):
         if not on_pool:
             # leaf tasks on the shared pool (no pool per call)

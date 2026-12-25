@@ -1668,8 +1668,9 @@ class TestStringHashGroupBy:
             bucket_factorize,
             hash_int_col,
             hash_string_col,
-            partition_by_key,
         )
+
+        from pandas.lazy.physical.groupby.keys import _hashes_by_bucket
 
         rng = np.random.default_rng(13)
         n = 40_000
@@ -1684,17 +1685,18 @@ class TestStringHashGroupBy:
         acc2 = np.empty(n, np.uint64)
         hash_int_col(np.ascontiguousarray(k), acc, acc2, True, 0, n)
         hash_string_col(offs, data, acc, acc2, False, 0, n)
-        perm, off = partition_by_key(np.ascontiguousarray(acc), 8)
+        records, off = _hashes_by_bucket(acc, acc2, 8)
+        perm = records[:, 2].astype(np.int64)
         codes = np.empty(n, np.int64)
+        in_buckets = np.empty(n, np.int64)
         base = 0
         for b in range(8):
             ng, _, sizes = bucket_factorize(
-                perm, int(off[b]), int(off[b + 1]), acc, acc2, codes
+                records, int(off[b]), int(off[b + 1]), in_buckets
             )
-            local = codes[perm[off[b] : off[b + 1]]]
+            local = in_buckets[off[b] : off[b + 1]]
             tm.assert_numpy_array_equal(sizes, np.bincount(local, minlength=ng))
-            if ng and base:
-                codes[perm[off[b] : off[b + 1]]] += base
+            codes[perm[off[b] : off[b + 1]]] = local + base
             base += ng
 
         ref = pd.DataFrame({"s": s, "k": k}).groupby(["s", "k"], sort=False).ngroup()

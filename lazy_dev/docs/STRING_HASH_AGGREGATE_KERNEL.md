@@ -36,9 +36,11 @@ GIL-released-kernel + `ThreadPoolExecutor` pattern as the existing
    hash (FNV-1a over the string bytes; multiplicative mix for ints) into a
    combined `acc[lo:hi]`. The `[lo,hi)` range lets the driver hash disjoint row
    ranges on separate threads (this is the parallelism that buys the win).
-2. `partition_by_key(acc, n_buckets)` — existing counting-sort partition so each
-   group lands wholly in one bucket.
-3. `bucket_factorize(perm, lo, hi, h1, h2, codes)` — per-bucket open-addressing
+2. `scatter_hashes(h1, h2, lo, hi, shift, cur, records)` — a counting sort of
+   `(h1, h2, row)` by bucket, so each group lands wholly in one bucket and a bucket
+   is read from one place (it was `partition_by_key` and the hashes by row until
+   December 25, 2026).
+3. `bucket_factorize(records, lo, hi, codes)` — per-bucket open-addressing
    factorize keyed by the **128-bit** hash `(h1, h2)` (run per bucket on the
    ThreadPool). Writes a dense local code per row and returns each group's
    representative row; the driver offsets local codes by the bucket base and

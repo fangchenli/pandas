@@ -431,20 +431,20 @@ class TestOnePiece:
         assert got.to_pylist() == ["bb", "ccc"]
 
 
-class TestCodeBase:
-    def test_adds_to_the_listed_rows_only(self):
-        from pandas._libs.lazy_groupby import add_code_base
+class TestCodesAtRows:
+    def test_writes_the_listed_rows_only(self):
+        from pandas._libs.lazy_groupby import codes_at_rows
 
-        perm = np.array([4, 0, 2, 1, 3], dtype=np.int64)
+        records = np.zeros((5, 3), dtype=np.uint64)
+        records[:, 2] = [4, 0, 2, 1, 3]
+        of_records = np.array([9, 1, 0, 1, 9], dtype=np.int64)
+        of_groups = np.array([70, 80], dtype=np.int64)
         codes = np.array([10, 20, 30, 40, 50], dtype=np.int64)
-        add_code_base(perm, 1, 4, codes, 7)
-        tm.assert_numpy_array_equal(
-            codes, np.array([17, 27, 37, 40, 50], dtype=np.int64)
-        )
-        add_code_base(perm, 2, 2, codes, 99)
-        tm.assert_numpy_array_equal(
-            codes, np.array([17, 27, 37, 40, 50], dtype=np.int64)
-        )
+        codes_at_rows(records, 1, 4, of_records, of_groups, codes)
+        expected = np.array([80, 80, 70, 40, 50], dtype=np.int64)
+        tm.assert_numpy_array_equal(codes, expected)
+        codes_at_rows(records, 2, 2, of_records, of_groups, codes)
+        tm.assert_numpy_array_equal(codes, expected)
 
 
 def _one_row_frame(n=2000, seed=0):
@@ -585,10 +585,13 @@ class TestParallelPartition:
 
         keys = np.random.default_rng(n).integers(0, 2**63, n, dtype=np.uint64)
         keys[::3] = keys[0]  # repeated keys keep their row order
-        perm, off = physical_groupby_keys._partition_by_key(keys, n_buckets)
+        records, off = physical_groupby_keys._hashes_by_bucket(keys, ~keys, n_buckets)
         expected_perm, expected_off = partition_by_key(keys, n_buckets)
+        perm = records[:, 2].astype(np.int64)
         tm.assert_numpy_array_equal(perm, expected_perm)
         tm.assert_numpy_array_equal(off, expected_off)
+        tm.assert_numpy_array_equal(records[:, 0], keys[perm])
+        tm.assert_numpy_array_equal(records[:, 1], ~keys[perm])
 
 
 class TestDistinctCountOfWideValues:

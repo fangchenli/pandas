@@ -41,6 +41,7 @@ from libc.stdlib cimport (
 )
 from libc.math cimport isfinite
 from libc.string cimport (
+    memcmp,
     memcpy,
     memset,
 )
@@ -307,136 +308,220 @@ def splitmix_inplace(uint64_t[::1] h):
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def add_code_base(
-    const int64_t[::1] perm,
+def mark_rows(const int64_t[::1] rows, uint8_t[::1] marks):
+    """Set ``marks`` at ``rows``."""
+    cdef Py_ssize_t i
+    with nogil:
+        for i in range(rows.shape[0]):
+            marks[rows[i]] = 1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def number_marked(
+    const uint8_t[::1] marks,
     Py_ssize_t lo,
     Py_ssize_t hi,
-    int64_t[::1] codes,
-    int64_t base,
+    int64_t number,
+    int64_t[::1] numbers,
+    int64_t[::1] rows,
 ):
-    """``codes[perm[lo:hi]] += base``: one bucket's local codes of
-    ``bucket_factorize`` made global, without the GIL."""
+    """Number the rows in ``lo:hi`` that have a mark, from ``number`` on: the number
+    of a row, or of the next one with a mark, goes to ``numbers``, the row of a number
+    to ``rows``."""
     cdef Py_ssize_t i
     with nogil:
         for i in range(lo, hi):
-            codes[perm[i]] += base
+            numbers[i] = number
+            if marks[i]:
+                rows[number] = i
+                number += 1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def numbers_of_groups(
+    const int64_t[::1] firsts,
+    const int64_t[::1] counts,
+    const int64_t[::1] numbers,
+    int64_t[::1] of_groups,
+    int64_t[::1] sizes,
+):
+    """Write the number of each group, that of its first row, to ``of_groups``, and
+    how many rows it has to ``sizes``, at its number."""
+    cdef Py_ssize_t g
+    with nogil:
+        for g in range(firsts.shape[0]):
+            of_groups[g] = numbers[firsts[g]]
+            sizes[of_groups[g]] = counts[g]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def codes_at_rows(
+    const uint64_t[:, ::1] records,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    const int64_t[::1] of_records,
+    const int64_t[::1] of_groups,
+    int64_t[::1] codes,
+):
+    """Give the rows of ``records[lo:hi]`` (``scatter_hashes``) the codes
+    ``of_groups`` of their groups in the bucket (``bucket_factorize``)."""
+    cdef Py_ssize_t i
+    with nogil:
+        for i in range(lo, hi):
+            codes[<Py_ssize_t>records[i, 2]] = of_groups[of_records[i]]
+
+
+cdef extern from *:
+    """
+    #if defined(__GNUC__) || defined(__clang__)
+    #define lazy_groupby_fetch(p) __builtin_prefetch(p)
+    #else
+    #define lazy_groupby_fetch(p) ((void)(p))
+    #endif
+    """
+    void lazy_groupby_fetch(const void*) noexcept nogil
+
+cdef enum:
+    # rows whose slots are fetched before they are looked up
+    FACTORIZE_BLOCK = 64
+
+# A group of ``bucket_factorize``: its first record, from that of the bucket on,
+# and how many it has
+cdef struct HashedGroup:
+    uint32_t first
+    uint32_t size
+
+
+cdef inline uint64_t _group_slot(uint64_t h1, uint64_t number) noexcept nogil:
+    # (bits of the hash that tell neither the bucket nor the slot of most tables)
+    return ((h1 >> 28) << 32) | number
+
+
+cdef uint64_t* _slots_of_groups(
+    const uint64_t* records, const HashedGroup* groups, Py_ssize_t n, uint64_t size
+) noexcept nogil:
+    """A table of ``size`` slots, a power of two, with ``n`` groups; NULL without
+    memory."""
+    cdef:
+        Py_ssize_t g
+        uint64_t h1, at
+        uint64_t* slots = <uint64_t*>calloc(size, sizeof(uint64_t))
+    if slots != NULL:
+        for g in range(n):
+            h1 = records[3 * <Py_ssize_t>groups[g].first]
+            at = h1 & (size - 1)
+            while slots[at]:
+                at = (at + 1) & (size - 1)
+            slots[at] = _group_slot(h1, g + 1)
+    return slots
 
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def bucket_factorize(
-    const int64_t[::1] perm,
+    const uint64_t[:, ::1] records,
     Py_ssize_t lo,
     Py_ssize_t hi,
-    const uint64_t[::1] h1,
-    const uint64_t[::1] h2,
     int64_t[::1] codes,
 ):
-    """Factorize the rows ``perm[lo:hi]`` (one partition bucket) by their
-    128-bit key hash ``(h1, h2)`` using an open-addressing table.
+    """Factorize the rows of ``records[lo:hi]`` (one bucket of ``scatter_hashes``)
+    by their 128-bit key hash using an open-addressing table.
 
-    Writes a LOCAL dense code (0..ng-1) into ``codes[row]`` for each row in the
-    bucket; the caller offsets these by the bucket's global base. Returns
+    Writes a LOCAL dense code (0..ng-1) into ``codes[lo:hi]``, in the order of the
+    records (``codes_at_rows`` gives them to the rows). Returns
     (ng, rep_rows int64[ng], sizes int64[ng]) where ``rep_rows[c]`` is the
     first row seen for local code ``c`` (the caller gathers the real key
     columns there) and ``sizes[c]`` its number of rows (counted in the
     bucket's small table: a grouped count of every row needs no pass).
     Buckets are disjoint by key, so concatenating per-bucket results yields
     a global factorization with no merge.
+
+    A slot holds a part of the hash and the group's number from 1 on, so that a row
+    of a new group reads no other group.
     """
     cdef:
-        Py_ssize_t m = hi - lo
-        Py_ssize_t i, j, row, cap, mask, slot, ng = 0, g, rows_cap
-        uint64_t a, b
-        int32_t* sg = NULL
-        int32_t* grown = NULL
-        int64_t* rep = NULL
-        int64_t* sizes = NULL
-        bint oom = False
-        cnp.ndarray[int64_t, ndim=1] rep_arr, size_arr
+        Py_ssize_t m = hi - lo, i, k, size, g, n_groups = 0, room = 1024
+        uint64_t a, at, slot, n_slots = 1024
+        uint64_t* slots
+        const uint64_t* bucket
+        const uint64_t* record
+        const uint64_t* held
+        HashedGroup* groups
+        HashedGroup* grown
+        int64_t* first_rows
+        int64_t* n_rows
+        cnp.ndarray[int64_t, ndim=1] rows, sizes
 
     if m <= 0:
         return (0, np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
     if m >= 2**31:
-        # (a local group id is held in an int32 slot)
+        # (a record's place is held in 32 bits)
         raise ValueError("bucket of 2**31 rows or more")
 
-    # The groups' first rows and sizes grow with the groups, not with the
-    # rows (a bucket of 125K rows and 100 groups: kilobytes, not 2 MB).
-    # The table (slot -> local group id, -1 empty) starts at twice the
-    # rows up to 256K slots (1 MB) and grows fourfold when half full:
-    # placing the groups again reads each one's hash at its first row, a
-    # cache miss, so few growths (q33's 125K groups a bucket: none).
-    cap = 1024
-    while cap < 2 * m and cap < 1 << 18:
-        cap <<= 1
-    rows_cap = 1024
+    # The groups grow with their number, not with the rows (a bucket of 125K
+    # rows and 100 groups: kilobytes, not 4 MB). The table starts at twice the
+    # rows up to 128K slots (1 MB) and grows fourfold when half full.
+    while n_slots < 2 * <uint64_t>m and n_slots < 1 << 17:
+        n_slots <<= 1
     with nogil:
-        sg = <int32_t*>malloc(cap * sizeof(int32_t))
-        rep = <int64_t*>malloc(rows_cap * sizeof(int64_t))
-        sizes = <int64_t*>malloc(rows_cap * sizeof(int64_t))
-        if sg == NULL or rep == NULL or sizes == NULL:
-            oom = True
-        else:
-            memset(sg, 0xFF, cap * sizeof(int32_t))
-            mask = cap - 1
-            for i in range(lo, hi):
-                row = perm[i]
-                a = h1[row]
-                b = h2[row]
-                slot = <Py_ssize_t>(a & <uint64_t>mask)
-                while sg[slot] != -1:
-                    g = sg[slot]
-                    if h1[rep[g]] == a and h2[rep[g]] == b:
-                        break
-                    slot = (slot + 1) & mask
-                if sg[slot] != -1:
-                    g = sg[slot]
-                    codes[row] = g
-                    sizes[g] += 1
-                    continue
-                sg[slot] = <int32_t>ng
-                rep[ng] = row
-                sizes[ng] = 1
-                codes[row] = ng
-                ng += 1
-                if 2 * ng > cap:
-                    # four times the slots, the groups placed again by hash
-                    cap <<= 2
-                    mask = cap - 1
-                    grown = <int32_t*>malloc(cap * sizeof(int32_t))
-                    if grown == NULL:
-                        oom = True
-                        break
-                    memset(grown, 0xFF, cap * sizeof(int32_t))
-                    for j in range(ng):
-                        slot = <Py_ssize_t>(h1[rep[j]] & <uint64_t>mask)
-                        while grown[slot] != -1:
-                            slot = (slot + 1) & mask
-                        grown[slot] = <int32_t>j
-                    free(sg)
-                    sg = grown
-                    grown = NULL
-                if ng == rows_cap:
-                    rows_cap <<= 1
-                    rep = _grow_rows(rep, rows_cap)
-                    sizes = _grow_rows(sizes, rows_cap)
-                    if rep == NULL or sizes == NULL:
-                        oom = True
-                        break
-    free(sg)
-    if oom:
-        free(rep)
-        free(sizes)
-        raise MemoryError()
-    rep_arr = np.empty(ng, dtype=np.int64)
-    size_arr = np.empty(ng, dtype=np.int64)
-    if ng:
-        memcpy(&rep_arr[0], rep, ng * sizeof(int64_t))
-        memcpy(&size_arr[0], sizes, ng * sizeof(int64_t))
-    free(rep)
-    free(sizes)
-    return (ng, rep_arr, size_arr)
+        slots = _slots_of_groups(NULL, NULL, 0, n_slots)
+        groups = <HashedGroup*>malloc(room * sizeof(HashedGroup))
+        bucket = &records[lo, 0]
+        i = 0
+        while i < m and slots != NULL and groups != NULL:
+            size = min(<Py_ssize_t>FACTORIZE_BLOCK, m - i)
+            for k in range(size):
+                lazy_groupby_fetch(&slots[bucket[3 * (i + k)] & (n_slots - 1)])
+            if n_groups + size > room:
+                room *= 2
+                grown = <HashedGroup*>realloc(groups, room * sizeof(HashedGroup))
+                if grown == NULL:
+                    break
+                groups = grown
+            for k in range(size):
+                record = bucket + 3 * (i + k)
+                a = record[0]
+                at = a & (n_slots - 1)
+                g = -1
+                while slots[at]:
+                    slot = slots[at]
+                    if slot >> 32 == _group_slot(a, 0) >> 32:
+                        g = <Py_ssize_t>(slot & 0xFFFFFFFFULL) - 1
+                        held = bucket + 3 * <Py_ssize_t>groups[g].first
+                        if held[0] == a and held[1] == record[1]:
+                            break
+                        g = -1
+                    at = (at + 1) & (n_slots - 1)
+                if g < 0:
+                    g = n_groups
+                    n_groups += 1
+                    slots[at] = _group_slot(a, n_groups)
+                    groups[g].first = <uint32_t>(i + k)
+                    groups[g].size = 0
+                groups[g].size += 1
+                codes[lo + i + k] = g
+            i += size
+            if 2 * <uint64_t>n_groups > n_slots - 2 * FACTORIZE_BLOCK:
+                free(slots)
+                n_slots *= 4
+                slots = _slots_of_groups(bucket, groups, n_groups, n_slots)
+    free(slots)
+    if i < m or groups == NULL:
+        free(groups)
+        raise MemoryError
+    rows = np.empty(n_groups, dtype=np.int64)
+    sizes = np.empty(n_groups, dtype=np.int64)
+    first_rows = <int64_t*>cnp.PyArray_DATA(rows)
+    n_rows = <int64_t*>cnp.PyArray_DATA(sizes)
+    with nogil:
+        for g in range(n_groups):
+            first_rows[g] = <int64_t>bucket[3 * <Py_ssize_t>groups[g].first + 2]
+            n_rows[g] = groups[g].size
+        free(groups)
+    return (n_groups, rows, sizes)
 
 
 @cython.boundscheck(False)
@@ -523,34 +608,40 @@ def partition_counts(
     int64_t[::1] counts,
 ):
     """Add to ``counts[b]`` the rows of ``keys[lo:hi]`` that fall in bucket
-    ``b`` (``(key * GOLDEN) >> shift``, as ``partition_by_key``). Without
-    the GIL, so row chunks are counted side by side."""
+    ``b`` (``(key * GOLDEN) >> shift``, as ``partition_by_key``; a shift by 64
+    is made of two). Without the GIL, so row chunks are counted side by side."""
     cdef Py_ssize_t i
     with nogil:
         for i in range(lo, hi):
-            counts[<Py_ssize_t>((keys[i] * GOLDEN) >> shift)] += 1
+            counts[<Py_ssize_t>((keys[i] * GOLDEN) >> 1 >> (shift - 1))] += 1
 
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def partition_scatter(
-    const uint64_t[::1] keys,
+def scatter_hashes(
+    const uint64_t[::1] h1,
+    const uint64_t[::1] h2,
     Py_ssize_t lo,
     Py_ssize_t hi,
     int shift,
     int64_t[::1] cur,
-    int64_t[::1] perm,
+    uint64_t[:, ::1] records,
 ):
-    """Write the rows ``lo..hi-1`` to ``perm`` at their bucket's next slot
-    (``cur[b]``, advanced). Chunks given disjoint slots by their counts are
-    scattered side by side, without the GIL; rows keep their order within
-    a bucket."""
+    """Write ``(h1, h2, row)`` of the rows ``lo..hi-1`` to ``records`` at the next
+    slot of their bucket (``cur[b]``, advanced; the bucket is that of ``h1`` in
+    ``partition_counts``). Chunks given disjoint slots by their counts are
+    scattered side by side, without the GIL; rows keep their order within a
+    bucket."""
     cdef:
         Py_ssize_t i, b
+    if records.shape[1] != 3:
+        raise ValueError("a record is two hashes and a row")
     with nogil:
         for i in range(lo, hi):
-            b = <Py_ssize_t>((keys[i] * GOLDEN) >> shift)
-            perm[cur[b]] = i
+            b = <Py_ssize_t>((h1[i] * GOLDEN) >> 1 >> (shift - 1))
+            records[cur[b], 0] = h1[i]
+            records[cur[b], 1] = h2[i]
+            records[cur[b], 2] = <uint64_t>i
             cur[b] += 1
 
 
@@ -1016,6 +1107,112 @@ def sorted_run_starts_i8(const int64_t[::1] keys, int64_t[::1] out):
             m += keys[i] != keys[i - 1]
             bad |= keys[i] < keys[i - 1]
     return -1 if bad else m
+
+
+cdef enum:
+    RUN_BLOCK = 1024
+    MOST_KEYS = 64
+
+# A key column: whole numbers, or with ``text`` where its strings begin and end
+cdef struct KeyColumn:
+    const int64_t* whole
+    const uint8_t* text
+
+
+cdef void _mark_new_text(
+    KeyColumn column, Py_ssize_t at, Py_ssize_t first, Py_ssize_t size, uint8_t* new
+) noexcept nogil:
+    cdef:
+        Py_ssize_t k
+        int64_t begin, end, length
+    for k in range(first, size):
+        if new[k]:
+            continue
+        begin = column.whole[at + k]
+        end = column.whole[at + k + 1]
+        length = end - begin
+        if length != begin - column.whole[at + k - 1]:
+            new[k] = 1
+        elif length:
+            new[k] = memcmp(
+                column.text + begin, column.text + begin - length, length
+            ) != 0
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def key_run_starts(
+    list ints, list strings, Py_ssize_t lo, Py_ssize_t hi, int64_t[::1] out
+):
+    """Write the rows in ``lo:hi`` whose key is not that of the row before, and row
+    0, to ``out``; returns how many. The key columns are ``ints`` (int64) and
+    ``strings`` (int64 offsets, the bytes)."""
+    cdef:
+        Py_ssize_t k, first, size, at, n_found = 0
+        int c, n_ints = len(ints), n_columns = len(ints) + len(strings)
+        uint8_t[RUN_BLOCK] new
+        KeyColumn[MOST_KEYS] columns
+        const int64_t* values
+        const int64_t[::1] whole
+        const uint8_t[::1] data
+    if not 0 <= lo <= hi or out.shape[0] < hi - lo or n_columns > MOST_KEYS:
+        raise ValueError("the rows or columns do not fit")
+    if lo == hi:
+        return 0
+    # (the lists keep the arrays alive)
+    for c, whole in enumerate(ints):
+        if whole.shape[0] < hi:
+            raise ValueError("a key column is too short")
+        columns[c].whole = &whole[0]
+        columns[c].text = NULL
+    for c, (whole, data) in enumerate(strings, n_ints):
+        if whole.shape[0] <= hi:
+            raise ValueError("a key column is too short")
+        columns[c].whole = &whole[0]
+        columns[c].text = &data[0] if data.shape[0] else NULL
+    with nogil:
+        for at in range(lo, hi, 1024):  # (RUN_BLOCK)
+            size = min(<Py_ssize_t>RUN_BLOCK, hi - at)
+            memset(new, 0, size)
+            first = at == 0
+            if first:
+                new[0] = 1
+            for c in range(n_ints):
+                values = columns[c].whole + at
+                for k in range(first, size):
+                    new[k] |= values[k] != values[k - 1]
+            for c in range(n_ints, n_columns):
+                _mark_new_text(columns[c], at, first, size, new)
+            for k in range(size):
+                # (no branch: ``n_found`` is at most ``at + k - lo``)
+                out[n_found] = at + k
+                n_found += new[k]
+    return n_found
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def codes_of_runs(
+    const int64_t[::1] codes,
+    const int64_t[::1] starts,
+    Py_ssize_t lo,
+    Py_ssize_t hi,
+    int64_t[::1] out,
+):
+    """Give the rows of the runs ``lo:hi``, which begin at ``starts``, their
+    ``codes``; the last run ends with ``out``."""
+    cdef:
+        Py_ssize_t i, k, end, n = out.shape[0], n_runs = starts.shape[0]
+    if not 0 <= lo <= hi <= n_runs or codes.shape[0] != n_runs:
+        raise ValueError("no such runs")
+    with nogil:
+        for i in range(lo, hi):
+            end = starts[i + 1] if i + 1 < n_runs else n
+            if not 0 <= starts[i] <= end <= n:
+                with gil:
+                    raise ValueError("the runs do not lie in order")
+            for k in range(starts[i], end):
+                out[k] = codes[i]
 
 
 @cython.boundscheck(False)

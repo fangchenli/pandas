@@ -28,20 +28,32 @@ def hash_int_col(
 ) -> None: ...
 def splitmix_i8(vals: np.ndarray, out: np.ndarray) -> None: ...
 def splitmix_inplace(h: np.ndarray) -> None: ...
-def add_code_base(
-    perm: np.ndarray,
+def mark_rows(rows: np.ndarray, marks: np.ndarray) -> None: ...
+def number_marked(
+    marks: np.ndarray,
     lo: int,
     hi: int,
+    number: int,
+    numbers: np.ndarray,
+    rows: np.ndarray,
+) -> None: ...
+def numbers_of_groups(
+    firsts: np.ndarray,
+    counts: np.ndarray,
+    numbers: np.ndarray,
+    of_groups: np.ndarray,
+    sizes: np.ndarray,
+) -> None: ...
+def codes_at_rows(
+    records: np.ndarray,
+    lo: int,
+    hi: int,
+    of_records: np.ndarray,
+    of_groups: np.ndarray,
     codes: np.ndarray,
-    base: int,
 ) -> None: ...
 def bucket_factorize(
-    perm: np.ndarray,
-    lo: int,
-    hi: int,
-    h1: np.ndarray,
-    h2: np.ndarray,
-    codes: np.ndarray,
+    records: np.ndarray, lo: int, hi: int, codes: np.ndarray
 ) -> tuple[int, np.ndarray, np.ndarray]: ...
 def partition_by_key(
     keys: np.ndarray,
@@ -54,13 +66,14 @@ def partition_counts(
     shift: int,
     counts: np.ndarray,
 ) -> None: ...
-def partition_scatter(
-    keys: np.ndarray,
+def scatter_hashes(
+    h1: np.ndarray,
+    h2: np.ndarray,
     lo: int,
     hi: int,
     shift: int,
     cur: np.ndarray,
-    perm: np.ndarray,
+    records: np.ndarray,
 ) -> None: ...
 def first_appearance_codes(
     raw: np.ndarray,
@@ -75,6 +88,16 @@ def sorted_run_starts_i8(
     keys: np.ndarray,
     out: np.ndarray,
 ) -> int: ...
+def key_run_starts(
+    ints: list[np.ndarray],
+    strings: list[tuple[np.ndarray, np.ndarray]],
+    lo: int,
+    hi: int,
+    out: np.ndarray,
+) -> int: ...
+def codes_of_runs(
+    codes: np.ndarray, starts: np.ndarray, lo: int, hi: int, out: np.ndarray
+) -> None: ...
 def masked_run_sums(
     keys: np.ndarray,
     mask: np.ndarray,

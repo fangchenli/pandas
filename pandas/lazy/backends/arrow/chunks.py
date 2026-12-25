@@ -64,6 +64,14 @@ def one_chunk(arr: pa.ChunkedArray | pa.Array) -> pa.Array:
     return arr.combine_chunks()
 
 
+def joined_as_large(arr: pa.ChunkedArray) -> pa.Array | None:
+    """The chunks of ``string`` as one of ``large_string``, without joining them
+    first; None where that is not worth threads."""
+    if arr.num_chunks < 2 or thread_count() <= 1 or arr.nbytes < _PARALLEL_MIN_BYTES:
+        return None
+    return _joined_variable(arr, np.int32, pa.large_string())
+
+
 def _fixed_width(typ: pa.DataType) -> bool:
     return (
         pa.types.is_integer(typ)
@@ -120,14 +128,19 @@ def _validity(arr: pa.ChunkedArray, rows: list[int]) -> pa.Buffer | None:
     return pa.py_buffer(np.packbits(valid, bitorder="little"))
 
 
-def _joined_variable(arr: pa.ChunkedArray, dtype: type[np.integer]) -> pa.Array:
+def _joined_variable(
+    arr: pa.ChunkedArray, dtype: type[np.integer], large: pa.DataType | None = None
+) -> pa.Array:
+    """The strings or bytes ``arr``, whose offsets are of ``dtype``, as one array, or
+    one of the type ``large``, whose offsets are of 64 bits."""
     chunks = arr.chunks
     lengths = [len(ch) for ch in chunks]
     rows = _starts(lengths)
     sizes = [_data_size(ch, dtype) for ch in chunks]
     bytes_at = _starts(sizes)
     n = sum(lengths)
-    offsets = np.empty(n + 1, dtype=dtype)
+    out_dtype = dtype if large is None else np.int64
+    offsets = np.empty(n + 1, dtype=out_dtype)
     offsets[n] = sum(sizes)
     data = np.empty(sum(sizes), dtype=np.uint8)
 
@@ -138,7 +151,7 @@ def _joined_variable(arr: pa.ChunkedArray, dtype: type[np.integer]) -> pa.Array:
         start = int(own[0])
         np.add(
             own[:-1],
-            dtype(bytes_at[i] - start),
+            out_dtype(bytes_at[i] - start),
             out=offsets[rows[i] : rows[i] + lengths[i]],
         )
         if sizes[i]:
@@ -148,7 +161,7 @@ def _joined_variable(arr: pa.ChunkedArray, dtype: type[np.integer]) -> pa.Array:
 
     _run([(i,) for i in range(len(chunks))], copy)
     return pa.Array.from_buffers(
-        arr.type,
+        large or arr.type,
         n,
         [_validity(arr, rows), pa.py_buffer(offsets), pa.py_buffer(data)],
         null_count=arr.null_count,

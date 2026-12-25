@@ -3,6 +3,7 @@ group ids (first-appearance order), for every key storage the engine takes."""
 
 from __future__ import annotations
 
+import itertools
 import threading
 from typing import (
     TYPE_CHECKING,
@@ -17,6 +18,7 @@ import pyarrow.compute as pc
 from pandas.lazy.backends import (
     dispatch_kernel,
 )
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.convert import (
     in_one_piece,
     selection_to_numpy,
@@ -28,6 +30,7 @@ from pandas.lazy.backends.numpy.grouped_window import (
 from pandas.lazy.naming import (
     fresh_name,
 )
+from pandas.lazy.physical.gather import parallel_index
 from pandas.lazy.physical.groupby import gates
 from pandas.lazy.physical.late import (
     BlankedText,
@@ -239,46 +242,41 @@ def _combined_key_hash(
     return acc, acc2
 
 
-def _partition_by_key(
-    keys: np.ndarray, n_buckets: int
+def _hashes_by_bucket(
+    acc: np.ndarray, acc2: np.ndarray, n_buckets: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """``partition_by_key`` (rows grouped by a hash bucket of their key, in
-    row order within a bucket), counted and scattered by row chunks side by
-    side for large inputs: each chunk's rows go to slots after the earlier
-    chunks' rows of the same bucket."""
+    """The hashes of the rows and the rows, ``(acc, acc2, row)``, by a bucket of
+    ``acc``, in row order within a bucket, and where the buckets begin and end.
+    Row chunks are counted and scattered side by side: each chunk's rows go to slots
+    after the earlier chunks' rows of the same bucket."""
     from pandas._libs.lazy_groupby import (
-        partition_by_key,
         partition_counts,
-        partition_scatter,
+        scatter_hashes,
     )
 
-    n = len(keys)
-    nt = thread_count()
-    if n < gates.PARALLEL_GROUPBY_MIN_ROWS or nt <= 1 or n_buckets <= 1:
-        return partition_by_key(keys, n_buckets)
+    n = len(acc)
     shift = 64 - (n_buckets.bit_length() - 1)
-    step = (n + nt - 1) // nt
+    n_chunks = thread_count() if n >= gates.PARALLEL_GROUPBY_MIN_ROWS else 1
+    step = max(-(-n // n_chunks), 1)
     spans = [(lo, min(n, lo + step)) for lo in range(0, n, step)]
     counts = np.zeros((len(spans), n_buckets), dtype=np.int64)
-    list(
-        groupby_pool().map(
-            lambda c: partition_counts(keys, *spans[c], shift, counts[c]),
-            range(len(spans)),
-        )
-    )
+
+    def count(c: int) -> None:
+        partition_counts(acc, *spans[c], shift, counts[c])
+
+    def scatter(c: int) -> None:
+        scatter_hashes(acc, acc2, *spans[c], shift, starts[c], records)
+
+    run = groupby_pool().map if len(spans) > 1 else map
+    list(run(count, range(len(spans))))
     off = np.zeros(n_buckets + 1, dtype=np.int64)
     np.cumsum(counts.sum(axis=0), out=off[1:])
     # chunk c's first slot in bucket b: the bucket's start plus the rows
     # of b in the chunks before c
     starts = off[:-1] + np.cumsum(counts, axis=0) - counts
-    perm = np.empty(n, dtype=np.int64)
-    list(
-        groupby_pool().map(
-            lambda c: partition_scatter(keys, *spans[c], shift, starts[c], perm),
-            range(len(spans)),
-        )
-    )
-    return perm, off
+    records = np.empty((n, 3), dtype=np.uint64)
+    list(run(scatter, range(len(spans))))
+    return records, off
 
 
 def _factorize_from_classified(
@@ -286,63 +284,187 @@ def _factorize_from_classified(
     strings: list[tuple[str, tuple[np.ndarray, ...]]],
     n: int,
     rows: np.ndarray | None = None,
+    ordered: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Factorize a classified mixed key into dense int64 codes in parallel.
 
     Returns (codes int64[n], reps int64[n_groups], sizes int64[n_groups]).
-    ``reps[c]`` is a row whose key equals group ``c`` (to recover the real
+    ``reps[c]`` is the first row whose key equals group ``c`` (to recover the real
     key values), ``sizes[c]`` its number of rows. Groups are exact
-    (128-bit key hash; see lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md).
+    (128-bit key hash; see lazy_dev/docs/STRING_HASH_AGGREGATE_KERNEL.md),
+    numbered by first appearance if ``ordered``.
     With ``rows`` the ``n`` keys are those at ``rows`` (``_combined_key_hash``)
     and ``reps`` are positions in ``rows``.
     """
     from pandas._libs.lazy_groupby import (
-        add_code_base,
         bucket_factorize,
+        codes_at_rows,
+        numbers_of_groups,
     )
 
     acc, acc2 = _combined_key_hash(int_like, strings, n, parallel=True, rows=rows)
+    nb = _n_buckets(n)
+    records, off = _hashes_by_bucket(acc, acc2, nb)
+    del acc, acc2
+    spans = list(itertools.pairwise(off.tolist()))
+    of_records = np.empty(n, dtype=np.int64)
+
+    def fac(span: tuple[int, int]) -> tuple[int, np.ndarray, np.ndarray]:
+        return bucket_factorize(records, *span, of_records)
+
+    pool = groupby_pool()
+    parts = list(pool.map(fac, spans))
+    n_groups = sum(ng for ng, _, _ in parts)
+    codes = np.empty(n, dtype=np.int64)
+    if ordered:
+        reps, begins = _in_order([firsts for _, firsts, _ in parts], n)
+        sizes = np.empty(n_groups, dtype=np.int64)
+    else:
+        # (a group's number in its bucket, after the buckets before)
+        reps = np.concatenate([firsts for _, firsts, _ in parts])
+        sizes = np.concatenate([counts for _, _, counts in parts])
+        bases = np.cumsum([0, *(ng for ng, _, _ in parts)]).tolist()
+
+    def place(b: int) -> None:
+        ng, firsts, counts = parts[b]
+        if ordered:
+            of_groups = np.empty(ng, dtype=np.int64)
+            numbers_of_groups(firsts, counts, begins, of_groups, sizes)
+        else:
+            of_groups = np.arange(bases[b], bases[b + 1], dtype=np.int64)
+        codes_at_rows(records, *spans[b], of_records, of_groups, codes)
+
+    list(pool.map(place, range(nb)))
+    return codes, reps, sizes
+
+
+def _in_order(parts: list[np.ndarray], n: int) -> tuple[np.ndarray, np.ndarray]:
+    """The rows in ``parts``, each one of ``n``, ascending, and for every row how many
+    of them come before it."""
+    from pandas._libs.lazy_groupby import (
+        mark_rows,
+        number_marked,
+    )
+
+    pool = groupby_pool()
+    marks = np.zeros(n, dtype=np.uint8)
+    list(pool.map(lambda rows: mark_rows(rows, marks), parts))
+    cuts = np.linspace(0, n, thread_count() + 1).astype(np.int64).tolist()
+    spans = list(itertools.pairwise(cuts))
+    counts = pool.map(lambda span: np.count_nonzero(marks[slice(*span)]), spans)
+    before = np.cumsum([0, *counts]).tolist()
+    rows = np.empty(before[-1], dtype=np.int64)
+    numbers = np.empty(n, dtype=np.int64)
+
+    def number(i: int) -> None:
+        number_marked(marks, *spans[i], before[i], numbers, rows)
+
+    list(pool.map(number, range(len(spans))))
+    return rows, numbers
+
+
+def _n_buckets(n: int) -> int:
+    """The buckets, a power of two, that ``n`` rows are factorized in."""
+    if n >= gates.BALANCED_BUCKETS_MIN_ROWS:
+        # (small enough for their tables to stay in the cache)
+        fitting = 1 << (n // gates.BUCKET_ROWS).bit_length()
+        most = gates.MOST_FACTORIZE_BUCKETS
+        return min(max(fitting, gates.PARALLEL_GROUPBY_BUCKETS), most)
     # one bucket a thread for fewer rows: sixteen small buckets cost more in
     # hand-offs and table set-up than they gain in balance (q31's 200K kept
     # rows: 2.2 -> 1.2 ms)
-    nb = (
-        gates.PARALLEL_GROUPBY_BUCKETS
-        if n >= gates.BALANCED_BUCKETS_MIN_ROWS
-        # (a power of two: the bucket is the hash's top bits)
-        else 1
-        << (
-            max(1, min(gates.PARALLEL_GROUPBY_BUCKETS, thread_count())).bit_length() - 1
-        )
-    )
-    perm, off = _partition_by_key(np.ascontiguousarray(acc), nb)
-    codes = np.empty(n, dtype=np.int64)
+    n_threads = max(1, min(gates.PARALLEL_GROUPBY_BUCKETS, thread_count()))
+    return 1 << (n_threads.bit_length() - 1)
 
-    def fac(b: Any) -> tuple[int, np.ndarray, np.ndarray]:
-        return bucket_factorize(perm, int(off[b]), int(off[b + 1]), acc, acc2, codes)
 
-    parts = list(groupby_pool().map(fac, range(nb)))
-    # offset each bucket's local codes by its global base; concat reps in order
-    base = 0
-    reps_list = []
-    sizes_list = []
-    shifts = []
-    for b in range(nb):
-        ng, rep, size = parts[b]
-        if ng:
-            if base:
-                shifts.append((int(off[b]), int(off[b + 1]), base))
-            reps_list.append(rep)
-            sizes_list.append(size)
-            base += ng
-    if shifts:
-        list(
-            groupby_pool().map(
-                lambda s: add_code_base(perm, s[0], s[1], codes, s[2]), shifts
-            )
+# Rows with the key of the row before are not hashed again, where a sample has at
+# most this share of others
+_RUNS_PAY = 0.6
+_RUN_SAMPLES = 16
+_RUN_SAMPLE_ROWS = 1024
+
+
+def _key_runs(ints: list[np.ndarray], strings: list[Any], n: int) -> np.ndarray | None:
+    """Where the runs of equal keys among ``n`` rows start; None when they are
+    short. ``ints`` and ``strings`` (offsets, bytes) are the key columns."""
+    from pandas._libs.lazy_groupby import key_run_starts
+
+    def starts(rows: tuple[int, int]) -> np.ndarray:
+        found = np.empty(rows[1] - rows[0], dtype=np.int64)
+        return found[: key_run_starts(ints, strings, *rows, found)]
+
+    step = max(n // _RUN_SAMPLES, _RUN_SAMPLE_ROWS)
+    seen = new = 0
+    for lo in range(0, n, step):
+        hi = min(lo + _RUN_SAMPLE_ROWS, n)
+        seen += hi - lo
+        new += len(starts((lo, hi)))
+    if not n or new > _RUNS_PAY * seen:
+        return None
+    cuts = np.linspace(0, n, thread_count() + 1).astype(np.int64).tolist()
+    return np.concatenate(list(groupby_pool().map(starts, itertools.pairwise(cuts))))
+
+
+def coded_by_runs(sample: list[ArrayLike], n: int) -> bool:
+    """Whether the keys of a group-by over ``n`` rows, such as the rows ``sample``,
+    would be hashed together, a run of equal ones at once."""
+    wide = False
+    new = np.zeros(max(len(sample[0]) - 1, 0), dtype=bool)
+    for key in sample:
+        if isinstance(key, np.ndarray):
+            if key.dtype.kind not in "iu" or key.dtype == np.dtype("uint64"):
+                return False
+            least, most = min_max(key)
+            wide = wide or most - least + 1 > max(4 * n, 1 << 16)
+            new |= key[1:] != key[:-1]
+            continue
+        if key.null_count or not (
+            pa.types.is_string(key.type) or pa.types.is_large_string(key.type)
+        ):
+            return False
+        arr = one_chunk(key)
+        wide = wide or pc.sum(pc.binary_length(arr)).as_py() > len(arr)
+        differs = pc.not_equal(arr.slice(1), arr.slice(0, len(new)))
+        new |= differs.to_numpy(zero_copy_only=False)
+    return wide and bool(np.count_nonzero(new) <= _RUNS_PAY * len(new))
+
+
+def _codes_at_runs(codes: np.ndarray, starts: np.ndarray, n: int) -> np.ndarray:
+    """The ``codes`` of runs of rows, for each of the ``n`` rows."""
+    from pandas._libs.lazy_groupby import codes_of_runs
+
+    out = np.empty(n, dtype=np.int64)
+    cuts = np.linspace(0, len(starts), thread_count() + 1).astype(np.int64).tolist()
+
+    def fill(runs: tuple[int, int]) -> None:
+        codes_of_runs(codes, starts, *runs, out)
+
+    list(groupby_pool().map(fill, itertools.pairwise(cuts)))
+    return out
+
+
+def _key_codes(
+    int_like: list[tuple[str, np.ndarray]],
+    strings: list[tuple[str, tuple[np.ndarray, ...]]],
+    n: int,
+    ordered: bool,
+) -> tuple[np.ndarray, int]:
+    """Group ids of the key tuples of ``n`` rows, by first appearance if ``ordered``,
+    and how many there are. The groups' first rows are remembered
+    (``known_first_rows``)."""
+    starts = _key_runs([a for _, a in int_like], [b for _, b in strings], n)
+    if starts is None:
+        codes, reps, sizes = _factorize_from_classified(
+            int_like, strings, n, ordered=ordered
         )
-    if not reps_list:
-        return codes, np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-    return codes, np.concatenate(reps_list), np.concatenate(sizes_list)
+        _remember_groups(codes, reps, sizes)
+        return codes, len(reps)
+    m = len(starts)
+    at_runs = [(name, parallel_index(arr, starts)) for name, arr in int_like]
+    codes, reps, _ = _factorize_from_classified(at_runs, strings, m, starts, ordered)
+    out = _codes_at_runs(codes, starts, n)
+    _remember_groups(out, starts[reps], None)
+    return out, len(reps)
 
 
 def _string_hash_grouped_table(
@@ -718,6 +840,14 @@ def _parallel_factorize(
     )
 
     n = len(keys)
+    starts = _key_runs([keys], [], n)
+    if starts is not None:
+        of_runs, n_groups = _parallel_factorize(parallel_index(keys, starts), ordered)
+        reps = known_first_rows(of_runs)
+        assert reps is not None
+        codes = _codes_at_runs(of_runs, starts, n)
+        _remember_groups(codes, starts[reps], None)
+        return codes, n_groups
     nt = thread_count()
     codes = np.empty(n, dtype=np.int64)
     pool = groupby_pool()
@@ -834,10 +964,7 @@ def _hashed_string_key_codes(
     buffers = _hash_str_buffers(arr)
     if buffers is None:
         return None
-    codes, reps, _ = _factorize_from_classified([], [("key", buffers)], n)
-    if ordered:
-        return _first_appearance_remap(codes, len(reps))
-    return codes, len(reps)
+    return _key_codes([], [("key", buffers)], n, ordered)
 
 
 def hashed_text_distinct_count(arr: pa.Array | pa.ChunkedArray) -> int | None:
@@ -1047,7 +1174,8 @@ def _hashed_key_tuple_codes(
             if key.dtype.kind not in "iu" or key.dtype == np.dtype("uint64"):
                 return None
             if not wide:
-                wide = int(key.max()) - int(key.min()) + 1 > max(4 * n, 1 << 16)
+                least, most = min_max(key)
+                wide = most - least + 1 > max(4 * n, 1 << 16)
             int_like.append((name, np.ascontiguousarray(key, dtype=np.int64)))
             continue
         if not isinstance(key, (pa.Array, pa.ChunkedArray)):
@@ -1065,13 +1193,7 @@ def _hashed_key_tuple_codes(
         strings.append((name, buffers))
     if not wide:
         return None
-    codes, reps, sizes = _factorize_from_classified(int_like, strings, n)
-    if not ordered:
-        # (a bucket's rows are in row order: its first row of a group is
-        # the group's first row)
-        _remember_groups(codes, reps, sizes)
-        return codes, len(reps)
-    return _first_appearance_remap(codes, len(reps))
+    return _key_codes(int_like, strings, n, ordered)
 
 
 # The kept share of rows below which ``_selected_text_key_codes`` leaves the

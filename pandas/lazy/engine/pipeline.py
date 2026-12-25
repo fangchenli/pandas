@@ -97,6 +97,7 @@ from pandas.lazy.physical.children import with_inputs
 from pandas.lazy.physical.distinct_one_table import fits_one_table
 from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.groupby.acero_batches import takes_morsels
+from pandas.lazy.physical.groupby.keys import coded_by_runs
 from pandas.lazy.physical.groupby.over_sort import over_sorts
 from pandas.lazy.physical.groupby.partials import takes_batches
 from pandas.lazy.physical.groupby.stream import (
@@ -322,7 +323,8 @@ def _many_rows(
     A group-by needs keys and aggregates that the table takes (groupby/table.py).
     One whole-number key is faster read whole, where its values serve as places,
     and text sooner in batches, as the codes that the file stores, unless nearly
-    every row has its own.
+    every row has its own. Keys that come several times in a row are faster read
+    whole too.
     """
     if (
         _one_key(node)
@@ -358,9 +360,13 @@ def _many_rows(
                 return False
             words = max(words, needed)
         samples.append(sample)
+    keys = _compared(node)
+    if isinstance(node, PhysicalHashAggregate) and all(
+        coded_by_runs([sample[k] for k in keys], rows) for sample in samples
+    ):
+        return False
     if words == 1:
         return True
-    keys = _compared(node)
     return len(samples) == 2 and (
         batches_per_key(samples[0], samples[1], keys, share * rows)
         >= _LEAST_BATCHES_PER_KEY

@@ -1027,13 +1027,43 @@ Seconds and peak memory in GB, before, now and in Polars 2.2; 20M rows of ClickB
 A number and a text as keys take from 0.85 to 1.15 of the time of reading whole, with
 half to all of its memory. ClickBench q35, by a constant and the URL, was slower than
 q34, by the URL alone: the constant is no key now (`ConstantKeyRemoval`), and both take
-2.1 s, with 2.8 GB. Behind Polars most: a 64-bit number and a text of many values (user
-and search phrase: 1.5 s against 0.65).
+2.1 s, with 2.8 GB.
 
 Partial tables made side by side waited for each other: their sums went to one
 pool, and `np.bincount` holds the GIL for part of the time. They stay on their thread
 now, and floats are added by `lazy_groupby.grouped_float_sum` (TPC-H q1 at SF-10: 2.5
 to 2.3 s).
+
+### Group-bys where equal keys lie together
+
+The visits of one user in ClickBench lie next to each other: 20M rows by user and
+search phrase are only 5.4M runs of equal keys. Three things use that (December 25,
+2026):
+
+- **Each run is hashed once** when columns are grouped whole (`_key_runs` in
+  `groupby/keys.py`), and its rows get the group of the run. A sample must find at
+  most 0.6 runs for each row (`_RUNS_PAY`).
+- **A file whose sampled keys come in runs is read whole** where there is memory for
+  it (`coded_by_runs`). That is faster than batches there, but holds more.
+- **At a small budget each batch is grouped alone**, on the thread that reads it, if
+  the first batch shrinks to a quarter of its rows or less (`_LEAST_SHRUNK`). The
+  small results are split by key, with no table of all groups, and for this query
+  nothing goes to disk.
+
+Seconds and peak memory in GB, before, now and in Polars 2.2, 20M rows; the runs at
+500 MB write to a file:
+
+| | before | now | Polars |
+| --- | --- | --- | --- |
+| user and search phrase | 1.65 / 2.5 | 1.0 / 2.1 | 0.75 / 1.25 |
+| user and search phrase, 500 MB | 2.7 | 1.8 / 1.4 | 1.5 / 0.85 |
+| user | 0.95 | 0.6 / 1.5 | 0.27 / 0.5 |
+| search phrase | 0.9 / 1.3 | 0.8 / 1.9 | 0.32 / 0.7 |
+| counter and search phrase | 1.3 / 1.3 | 0.9 / 1.9 | 0.46 / 0.7 |
+| counter and IP address | 1.3 / 1.3 | 0.65 / 1.7 | 0.29 / 0.6 |
+
+Other keys come in fewer runs or in none, and are read as before: region
+and URL 2.8 s (Polars 1.6), part and supplier of SF-10 2.9 s (2.6).
 
 ### Sorts in the middle of a plan
 

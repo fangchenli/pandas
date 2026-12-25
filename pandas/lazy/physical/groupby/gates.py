@@ -8,8 +8,11 @@ from __future__ import annotations
 # (lazy_dev/docs/PARALLEL_GROUPBY_SCOPE.md).
 PARALLEL_GROUPBY_BUCKETS = 16
 # rows from which a parallel factorize splits the keys into all
-# ``PARALLEL_GROUPBY_BUCKETS`` buckets (fewer: one a thread)
+# ``PARALLEL_GROUPBY_BUCKETS`` buckets (fewer: one a thread), and more for this many
+# rows in each, up to so many buckets
 BALANCED_BUCKETS_MIN_ROWS = 1_000_000
+BUCKET_ROWS = 1 << 16
+MOST_FACTORIZE_BUCKETS = 256
 # Below this row count the partition + thread-spinup overhead outweighs the
 # parallel speedup; the single Arrow group_by stays faster.
 PARALLEL_GROUPBY_MIN_ROWS = 300_000

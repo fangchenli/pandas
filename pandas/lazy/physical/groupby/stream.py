@@ -159,6 +159,10 @@ _BATCHES_ADDED = 4
 # Bytes a held input row costs by the end, as a multiple of its own
 _RAW_FINISH_FACTOR = 3
 
+# Batches are made partial tables, rather than added to a table of all groups, where
+# that leaves at most this share of the rows
+_LEAST_SHRUNK = 0.25
+
 # Kept rows become a partial table when it has at most this share of them
 _REGROUP_RATIO = 4
 
@@ -247,8 +251,12 @@ class _Streamed:
             deque()
         )
         self.may_be_table = bool(plan.group_cols) and plan.partial is not None
-        # about how many groups there are, by those of the first batch
+        # about how many groups there are, by those of the first batch, and the share
+        # of its rows that these are
         self.groups = 0.0
+        self.new_share = 1.0
+        # partial tables are split by key from the first on
+        self.splits_partials = False
         # the keys are the numbers of texts, given back at the end; the groups with
         # a text that has none, apart
         self.numbers: NumberedKeys | None = None
@@ -305,6 +313,24 @@ class _Streamed:
             and not (self.may_be_dense or self.may_be_table)
         )
 
+    def take_partials(self) -> bool:
+        """Whether every batch to come is to be made a partial table, on the thread
+        that has it, by the first: few groups, or many with their rows close
+        together, as those of one visitor are."""
+        if self.has_few_groups:
+            return True
+        if (
+            not self.like
+            or self.may_be_dense
+            or self.table is not None
+            or self.plan.partial is None
+            or self.new_share > _LEAST_SHRUNK
+        ):
+            return False
+        self.may_be_table = False
+        self.splits_partials = True
+        return True
+
     def _add_rows(
         self,
         arrays: ArrayDict,
@@ -327,6 +353,7 @@ class _Streamed:
                 many = n_rows(piece) >= _MANY_GROUPS
                 self.may_be_dense = self.may_be_dense and many
                 self.groups = estimated_groups(kept, n_rows(piece))
+                self.new_share = n_rows(piece) / max(kept, 1)
                 self.may_be_table = self.may_be_table and many
             if (
                 self.n_partials == 0
@@ -650,6 +677,10 @@ class _Streamed:
     def _hold_any(self, piece: _Piece) -> None:
         if self.parts is not None:
             self._spill(piece)
+            return
+        if self.splits_partials:
+            self.pending.append(piece)
+            self._split_held()
             return
         size = arrays_nbytes(piece.arrays)
         if self.plan.merge is None:
@@ -1106,8 +1137,7 @@ def batches_per_key(
         return table.group_by(keys).aggregate([])
 
     a, b = (
-        distinct(pa.table({k: pa.array(arrays[k]) for k in keys}))
-        for arrays in (first, more)
+        distinct(pa.table({k: arrays[k] for k in keys})) for arrays in (first, more)
     )
     if not len(a) or not len(b):
         return 0.0
@@ -1324,7 +1354,7 @@ def _run_numbered(
             held.append(batch.arrays)
             if sum(map(n_rows, held)) >= rows * 3 // 4:
                 add_held()
-                if state.has_few_groups:
+                if numbers.partial is None and state.take_partials():
                     numbers.partial = functools.partial(_partial_table, state, plan)
         add_held()
         state.n_input = numbers.n_input

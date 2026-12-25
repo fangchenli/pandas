@@ -891,7 +891,9 @@ def _bincount(g: np.ndarray, n_groups: int, weights: Any = None) -> np.ndarray:
 
 def _summed(parts: Iterable[np.ndarray]) -> np.ndarray:
     """The element-wise sum of chunk results, added in chunk order."""
-    total: Any = sum(parts)
+    # Infinities of both signs add up to NaN, which is no error.
+    with np.errstate(invalid="ignore"):
+        total: Any = sum(parts)
     return total
 
 

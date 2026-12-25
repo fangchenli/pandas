@@ -31,7 +31,10 @@ from pandas.lazy.backends.array_eval import (
     ArrayEvaluator,
     arrow_nan_to_null,
 )
-from pandas.lazy.backends.arrow.chunks import one_chunk
+from pandas.lazy.backends.arrow.chunks import (
+    joined_as_large,
+    one_chunk,
+)
 from pandas.lazy.backends.convert import (
     column_array,
     concat_parts,
@@ -139,8 +142,8 @@ def _plain_values(
     column: pa.Array | pa.ChunkedArray, dt: LazyDtype | None
 ) -> np.ndarray | None:
     """The values of a scanned number or naive timestamp column that eager
-    reads as NumPy of the same layout, where they lie; None for another
-    column, one with missing values or in pieces, or memory that must not be
+    reads as NumPy of the same layout, where they lie if they are in one piece;
+    None for another column, one with missing values, or memory that must not be
     written to (kernels take writable arrays)."""
     if dt is None or dt.numpy_dtype is None or dt.arrow_type is not None:
         return None
@@ -158,10 +161,7 @@ def _plain_values(
         pa.types.is_timestamp(kind) and dtype == np.dtype(f"M8[{kind.unit}]")
     ):
         return None
-    if isinstance(column, pa.ChunkedArray):
-        if column.num_chunks != 1:
-            return None
-        column = column.chunk(0)
+    column = one_chunk(column)
     values = column.buffers()[1]
     if values is None or not values.is_mutable:
         return None
@@ -1423,6 +1423,13 @@ class PhysicalParquetScan(PhysicalPlan):
             table = self._keep_matching(table, left_over)
         if table.num_rows == 0:
             return _empty_scanned(self.schema)
+        if self.dtype_backend is None:
+            # (eager's strings have 64-bit offsets: joined and cast in one go)
+            for i, column in enumerate(table.columns):
+                if pa.types.is_string(column.type):
+                    joined = joined_as_large(column)
+                    if joined is not None:
+                        table = table.set_column(i, table.field(i).name, joined)
         arrays = _scanned_arrays(
             table,
             self.dtype_backend,

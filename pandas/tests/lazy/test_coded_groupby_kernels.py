@@ -672,9 +672,10 @@ def test_bucket_factorize_tables_grow(n_keys):
     perm = rng.permutation(n).astype(np.int64)
     lo, hi = 1_000, n - 1_000
     codes = np.full(n, -1, dtype=np.int64)
-    ng, reps, sizes = lg.bucket_factorize(perm, lo, hi, h1, h2, codes)
+    records = np.column_stack([h1[perm], h2[perm], perm.view(np.uint64)])
+    ng, reps, sizes = lg.bucket_factorize(np.ascontiguousarray(records), lo, hi, codes)
     rows = perm[lo:hi]
-    got = codes[rows]
+    got = codes[lo:hi]
     expected, uniques = pd.factorize(keys[rows])
     assert ng == len(uniques)
     # local codes number the groups in order of first appearance in the
@@ -682,7 +683,7 @@ def test_bucket_factorize_tables_grow(n_keys):
     tm.assert_numpy_array_equal(got, expected.astype(np.int64))
     tm.assert_numpy_array_equal(keys[reps], uniques)
     tm.assert_numpy_array_equal(sizes, np.bincount(got, minlength=ng))
-    assert (codes[perm[:lo]] == -1).all()
+    assert (codes[:lo] == -1).all() and (codes[hi:] == -1).all()
 
 
 def _nullable_frame(n=3_000, seed=21):

@@ -741,6 +741,15 @@ def number_keys(list keys):
                         h = _with_key(h, cols[j][k])
                     hashes[k - i] = h & LOW32
                     lazy_rows_fetch(&slots[h & mask])
+            if i:
+                # (rows with the key of the row before are not looked up again)
+                for j in range(n_keys):
+                    if cols[j][i] != cols[j][i - 1]:
+                        break
+                else:
+                    codes[i] = codes[i - 1]
+                    sizes[codes[i]] += 1
+                    continue
             h = hashes[i % AHEAD]
             at = h & mask
             number = -1
