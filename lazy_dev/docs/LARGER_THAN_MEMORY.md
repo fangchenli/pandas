@@ -1512,6 +1512,13 @@ which eager leaves as text and the lazy engine makes dates.
   MB, sort to Parquet 2.7 / 328 MB, copy 0.97 / 314 MB, window 0.61 / 202 MB. A
   join holds the columns it reads of a CSV file.
 
+Random queries over Parquet files, run for this change, found three older mistakes: a
+distinct above `x - x.mean()` failed under a small budget (the texts were no codes
+any more), nullable integers above 2**53 could be rounded (eager's cast from Arrow,
+P38 in [the list of eager's gaps](upstream/P-pandas-eager-gaps.md)), and groups on
+disk could not be read when a count was a NumPy array in some batches and an Arrow
+array in others.
+
 ### A warning when a join will not fit
 
 `join.memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the

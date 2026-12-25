@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 import functools
+import itertools
 import threading
 from typing import (
     TYPE_CHECKING,
@@ -430,6 +431,11 @@ class Partitions:
         """The rows of ``extents``."""
         file = self._file
         assert file is not None
+        if any(e.columns.keys() != extents[0].columns.keys() for e in extents):
+            # a column that is NumPy in some and Arrow in others (a count, by how the
+            # rows were grouped)
+            runs = itertools.groupby(extents, lambda e: e.columns.keys())
+            return concat_batches([self._read(list(run)) for _, run in runs], None)
         ends = np.cumsum([e.hi - e.lo for e in extents]).tolist()
         out: ArrayDict = {}
         rows = [e.hi - e.lo for e in extents]

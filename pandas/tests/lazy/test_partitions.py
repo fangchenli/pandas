@@ -313,6 +313,26 @@ def test_whole_numbers_and_floats(values, disk_after, tmp_path):
         parts.remove(i)
 
 
+@pytest.mark.parametrize("disk_after", [0, 1, 2, None])
+@pytest.mark.parametrize("arrow_in", [[0], [1], [1, 3], [0, 2]])
+def test_numpy_and_arrow_batches_of_a_column(arrow_in, disk_after, tmp_path):
+    parts = Partitions(["k"], 0, "x")
+    for i in range(4):
+        k = np.arange(i * 1_000, (i + 1) * 1_000)
+        n = pa.array(k * 3) if i in arrow_in else k * 3
+        if i == disk_after:
+            parts.to_disk(tmp_path)
+        parts.write({"k": k, "n": n})
+    keys = []
+    for i in range(64):
+        for found in (parts.read(i), *parts.batches(i, 1 << 20)):
+            if found:
+                assert np.array_equal(np.asarray(found["n"]), found["k"] * 3)
+        keys.append(parts.read(i).get("k", []))
+        parts.remove(i)
+    assert sorted(np.concatenate(keys)) == list(range(4_000))
+
+
 def test_float_hashes():
     whole = np.array([0, 1, -1, 5, 2**31, 2**53, -(2**63)])
     floats = np.array([-0.0, 0.5, np.nan, np.inf, -np.inf, 2.0**63, 1e300])
