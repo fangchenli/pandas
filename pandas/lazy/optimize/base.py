@@ -337,6 +337,7 @@ class Optimizer:
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
         from pandas.lazy.optimize.find_missing import FindMissing
         from pandas.lazy.optimize.join_reorder import JoinReorder
+        from pandas.lazy.optimize.key_sets import KeySets
         from pandas.lazy.optimize.passes import (
             AggregatePushdown,
             CommonSubexpressionElimination,
@@ -377,6 +378,8 @@ class Optimizer:
             # (join tree still intact). Bails to the original order on ambiguity.
             passes.append(JoinReorder())
         passes += [
+            # joins that only repeat the keys of a semi join's right side
+            KeySets(),
             # Phase 3: Prune and limit
             ProjectionPruning(),
             LimitPushdown(),

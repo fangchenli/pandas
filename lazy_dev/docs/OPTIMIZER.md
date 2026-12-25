@@ -24,6 +24,7 @@ Defined in `optimize/base.py`; implementations in `optimize/passes.py`.
 | 4 | `PredicatePushdown` | Move filters toward sources (through Project/Join/Concat/file sources) |
 | 5 | `AggregatePushdown` | Push aggregates through pass-through projects |
 | 5b | `ShiftedSumRewrite` (`optimize/shifted_sums.py`) | Two or more `sum(x + c)` of one `int64` expression `x` with integer constants `c` → one `sum(x)`, one `count(x)` and `sum(x) + c * count(x)` in the projection above. Not for narrower integers (they add in their own width) or floats (not exact) |
+| 5c | `KeySets` (`optimize/key_sets.py`) | The right side of a semi or anti join only matters as a set of keys: an inner join there that reads one side only and repeats its rows becomes a semi join, and the rows of a table joined with itself on `k` that have different `x` become the `k` with `min(x) < max(x)` (TPC-DS q95: 468 → 78 ms at scale 1) |
 | 6 | `ProjectionPruning` | Drop columns not needed downstream; push column selection into file scans |
 | 7 | `LimitPushdown` | Push `Limit` through `Project`; merge consecutive limits |
 | 8 | `SortLimitToTopK` | Sort+Limit → TopK: O(n log k) instead of O(n log n) |
