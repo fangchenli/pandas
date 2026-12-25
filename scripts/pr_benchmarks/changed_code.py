@@ -29,7 +29,7 @@ C_SUFFIXES = (".c", ".h", ".cpp", ".hpp")
 
 FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 CYTHON_HEADER = re.compile(
-    r"^(?P<indent>[ \t]*)(?:(?:cdef|cpdef)\b(?!\s+(?:class|extern|struct|enum))"
+    r"^(?P<indent>[ \t]*)(?:(?:cdef|cpdef)\b(?!\s+(?:class|extern|struct|enum)\b)"
     r"(?:\s+(?:inline\s+)?\([^)]*\))?"  # A tuple as the return type
     r"|(?:async\s+)?def\b)(?:\[[^\]]*\]|[^(=#\[])*?(?P<name>(?:\w|\{\{[^}]*\}\})+)\s*\("
 )

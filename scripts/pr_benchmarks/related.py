@@ -169,6 +169,11 @@ class Watch:
             if self.is_changed_python(code):
                 self.leave()
 
+        def throw(code, offset, error):
+            # Closing a generator early resumes it with an error, and unwinds it.
+            if self.is_changed_python(code):
+                self.enter()
+
         def call(code, offset, function, first):
             if self.is_changed_cython(function):
                 self.enter()
@@ -183,6 +188,7 @@ class Watch:
             events.PY_RETURN: stop,
             events.PY_YIELD: stop,
             events.PY_UNWIND: unwind,
+            events.PY_THROW: throw,
         }
         if self.cython:
             callbacks |= {
@@ -194,7 +200,7 @@ class Watch:
         for event, callback in callbacks.items():
             monitoring.register_callback(TOOL, event, callback)
         chosen = events.PY_START | events.PY_RESUME | events.PY_RETURN
-        chosen |= events.PY_YIELD | events.PY_UNWIND
+        chosen |= events.PY_YIELD | events.PY_UNWIND | events.PY_THROW
         if self.cython:
             chosen |= events.CALL
         monitoring.set_events(TOOL, chosen)

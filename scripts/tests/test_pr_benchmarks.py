@@ -3,6 +3,10 @@ import multiprocessing
 import subprocess
 import sys
 from textwrap import dedent
+from time import (
+    perf_counter,
+    sleep,
+)
 
 import pytest
 
@@ -243,12 +247,15 @@ cdef (int64_t, int) pair(int x):
 def other(int x):
     return two(x)
 
+cdef classify(int x):
+    return x * 7
+
 cpdef ndarray[int64_t, ndim=1] typed(int x):
     n = x + 1
     return n
 """
 
-EVERYTHING = {"get", "pair", "other", "typed"}
+EVERYTHING = {"classify", "get", "pair", "other", "typed"}
 
 
 @pytest.mark.parametrize(
@@ -262,6 +269,7 @@ EVERYTHING = {"get", "pair", "other", "typed"}
         ("    kind_a = 1", "    kind_a = 2", {"Kind", "kind_a"}),
         ("from a cimport one, two", "from a cimport one\nfrom b cimport two", {"two"}),
         ("n = x + 1", "n = x + 2", {"typed"}),
+        ("x * 7", "x * 8", {"classify"}),
         ("def other(int x):\n    return two(x)\n", "", {"other"}),
         (
             "cdef class Table:",
@@ -473,6 +481,24 @@ def test_watch_looks_inside_partial_and_base_classes(watch):
     assert not watched.is_changed_cython(partial(len))
 
 
+def test_watch_counts_time_after_a_generator_is_closed(watch):
+    def changed():
+        # any stops early, which closes the generator
+        any(x for x in [1, 2])
+        sleep(0.05)
+
+    watched = watch()
+    for code in (changed.__code__, *changed.__code__.co_consts):
+        if hasattr(code, "co_name"):
+            watched.known[code] = True
+    with watched.on():
+        began = perf_counter()
+        changed()
+        total = perf_counter() - began
+    assert watched.depth == 0
+    assert watched.inside > total / 2
+
+
 def test_watch_knows_functions_with_a_public_module(watch):
     def function(): ...
 
@@ -665,7 +691,7 @@ def test_comment_when_nothing_was_compared():
 
 def test_comment_counts_only_what_was_compared():
     text = comment(("a", [1.0] * 3, [1.0] * 3), ("b", [1.0], [2.0]))
-    assert "**No change in speed** in 1 timings" in text
+    assert "**No change** in 1 timings" in text
     assert "1 ran too few times" in text
 
 
@@ -692,6 +718,15 @@ def test_comment_when_little_time_is_in_changed_code(share, unseen, note):
     assert ("at most 1.4% of their time" in text) == note
     text = comment(("a", [1.0] * 3, [0.5] * 3), shares={"a": share}, changed={})
     assert "of their time" not in text
+
+
+def test_comment_about_memory():
+    row = {"name": "a", "unit": "bytes", "base": [2e8] * 3, "head": [3e8] * 3}
+    results = {"timings": [row], "rounds": 3}
+    text = write_comment(results, "b" * 40, "h" * 40, "https://url", "")
+    assert "**1 with more memory, 0 with less**, 0 same" in text
+    assert "### More memory" in text
+    assert "lower" not in text
 
 
 def test_comment_after_running_out_of_time():
