@@ -15,6 +15,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pandas.core.dtypes.missing import isna
+
 from pandas.lazy.backends.array_eval import ArrayEvaluator
 from pandas.lazy.backends.convert import (
     array_to_pandas,
@@ -720,8 +722,16 @@ class PhysicalHashAggregate(PhysicalPlan):
             # as the same aggregate in ``select``, repeated over one row
             call = Call(agg_func, (FieldRef(col_name),), given, is_aggregate=True)
             evaluator = ArrayEvaluator({col_name: arr}, schema=self.input.output_schema)
+            value = evaluator.evaluate(call)
             planned = self.schema.fields.get(output_name)
-            return broadcast_scalar(evaluator.evaluate(call), 1, planned)
+            if planned is None and isinstance(arr, (pa.Array, pa.ChunkedArray)):
+                # (of one batch, to be merged: a sum is missing if it is no number)
+                if isinstance(value, pa.Scalar):
+                    value = value.as_py()
+                if isna(value):
+                    value = float("nan") if agg_func in ("sum", "product") else None
+                return self._one_arrow_row(output_name, value)
+            return broadcast_scalar(value, 1, planned)
 
         n_rows = len(next(iter(input_arrays.values()), ()))
         if (
