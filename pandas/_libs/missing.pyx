@@ -1,4 +1,3 @@
-from decimal import Decimal
 import numbers
 from sys import maxsize
 
@@ -7,10 +6,6 @@ from cpython.datetime cimport (
     date,
     time,
     timedelta,
-)
-from cpython.object cimport (
-    PyObject_TypeCheck,
-    PyTypeObject,
 )
 from cython cimport Py_ssize_t
 
@@ -43,6 +38,13 @@ import_pandas_datetime()
 
 from pandas._libs.ops_dispatch import maybe_dispatch_ufunc_to_dunder_op
 
+
+# A C-level class, so that isinstance checks take no reference to it. A reference
+# makes threads contend at every value on the free-threaded build.
+cdef extern from *:
+    ctypedef class decimal.Decimal [object PyObject, check_size ignore]:
+        pass
+
 cdef:
     float64_t INF = <float64_t>np.inf
     float64_t NEGINF = -INF
@@ -50,8 +52,6 @@ cdef:
     int64_t NPY_NAT = util.get_nat()
 
     bint is_32bit = maxsize <= 2 ** 32
-
-    type cDecimal = Decimal  # for faster isinstance checks
 
 
 cpdef bint check_na_tuples_nonequal(object left, object right):
@@ -179,9 +179,7 @@ cdef bint is_decimal_na(object val):
     """
     Is this a decimal.Decimal object Decimal("NAN").
     """
-    # isinstance(val, cDecimal) takes a reference to cDecimal, which makes
-    # threads contend at every value on the free-threaded build.
-    return PyObject_TypeCheck(val, <PyTypeObject*>cDecimal) and val != val
+    return isinstance(val, Decimal) and val != val
 
 
 @cython.wraparound(False)
