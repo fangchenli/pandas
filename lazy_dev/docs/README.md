@@ -28,6 +28,9 @@ from pandas.lazy import sql
 
 result = sql("SELECT s, sum(a) AS total FROM t GROUP BY s", t=df).collect()
 
+# As SQL, for a database that holds the same table
+print(df.lazy().filter(col("a") > 1).to_query(t=df, dialect="postgres"))
+
 # Inspect what will run
 print(ldf.explain())  # logical plan (text | tree | json)
 print(ldf.explain(physical=True))  # physical plan with pipeline boundaries
@@ -58,6 +61,7 @@ lazy frame supports: **manipulation verbs** `rename`, `drop`, `drop_nulls`,
 | [PHYSICAL_DEFAULT.md](PHYSICAL_DEFAULT.md) | What `collect()` runs by default (the physical engine) and what it still hands to eager pandas |
 | [EAGER_CAPTURE.md](EAGER_CAPTURE.md) | Running ordinary eager pandas code through the lazy engine by tracing it |
 | [SQL.md](SQL.md) | SQL queries on the lazy engine: what is supported, the rules for missing values, how it is translated |
+| [SQL_EXPORT.md](SQL_EXPORT.md) | Writing a lazy query as SQL for a database: `to_query`, missing values, row order, what is refused |
 | [OPTIMIZER.md](OPTIMIZER.md) | Query optimizer: passes, ordering rationale, safety rules |
 | [KERNELS.md](KERNELS.md) | Kernel reference: which operations run on which backend (Arrow/NumPy/Bottleneck) and how they perform |
 | [ROADMAP.md](ROADMAP.md) | Known gaps, open questions, and future work |

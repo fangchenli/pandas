@@ -1,0 +1,640 @@
+"""The nodes of a plan, each added to the SELECT that is being put together.
+
+SQL applies the clauses of a SELECT in one order: joins, WHERE, GROUP BY, HAVING,
+windows, DISTINCT, ORDER BY, LIMIT. A step that comes too late for its clause
+makes the block so far a CTE, and starts a new block that reads it.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import re
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+from sqlglot import exp
+
+from pandas.lazy.naming import extract_output_name
+from pandas.lazy.plan import (
+    Aggregate,
+    Concat,
+    CSVSource,
+    DataFrameSource,
+    Distinct,
+    Filter,
+    GroupByHead,
+    Join,
+    Limit,
+    LogicalPlan,
+    ParquetSource,
+    Project,
+    ResetIndex,
+    Sort,
+    TopK,
+    join_merged_keys,
+)
+from pandas.lazy.sql_writer.block import (
+    Block,
+    Column,
+    names_of,
+)
+from pandas.lazy.sql_writer.errors import SQLWriteError
+from pandas.lazy.sql_writer.pieces import (
+    both,
+    coalesce,
+    conjuncts,
+    constant,
+    count_rows,
+    every,
+    fields,
+    has_window,
+    is_given,
+    is_null,
+    number,
+    order_by,
+    strip,
+    window,
+)
+from pandas.lazy.sql_writer.values import (
+    Values,
+    without_missing,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pandas.lazy.sql_writer.pieces import Order
+    from pandas.lazy.sql_writer.tables import (
+        Source,
+        Tables,
+    )
+
+# columns of a CTE that only hold the order of its rows
+_ORDER, _PLACE = _HIDDEN = ("__order_", "__place_")
+_LONG = 12  # an expression of more nodes is not written twice
+
+# databases whose joins by IS NOT DISTINCT FROM compare every pair of rows, or
+# that refuse them in a FULL JOIN
+_SLOW_NULL_SAFE = frozenset({"postgres", "redshift", "materialize", "risingwave"})
+_STAND_INS = {"i": 0, "u": 0, "f": 0, "b": False, "text": ""}
+
+
+class PlanWriter:
+    """Writes one plan."""
+
+    def __init__(self, tables: Tables) -> None:
+        self.tables = tables
+        self.dialect = tables.dialect
+        self._ctes: list[tuple[str, exp.Expr]] = []
+        # (in lower case, as most databases do not tell names apart by case)
+        self._taken = {name.lower() for name in tables.plans}
+        self._read: set[str] = set()  # names that stand in a FROM already
+        self._uses: Counter[int] = Counter()
+        self._hidden = 0  # columns made that only hold an order
+        # plan nodes that are read twice: the CTE of each, and a block over it
+        self._shared: dict[int, tuple[str, Block]] = {}
+
+    def write(self, plan: LogicalPlan) -> exp.Expr:
+        self._count(plan)
+        query = self._select(self._visit(plan), last=True)
+        self._drop_unread(query)
+        if self._ctes:
+            ctes = [
+                exp.CTE(this=body, alias=exp.TableAlias(this=self._name(name)))
+                for name, body in self._ctes
+            ]
+            query.set("with_", exp.With(expressions=ctes))
+        return query
+
+    def _drop_unread(self, query: exp.Expr) -> None:
+        """Leave out the hidden columns that nothing reads."""
+        read = {column.name for column in query.find_all(exp.Column)}
+        for _, body in reversed(self._ctes):
+            for select in body.find_all(exp.Select):
+                shown = [
+                    e
+                    for e in select.expressions
+                    if not e.alias_or_name.startswith(_HIDDEN)
+                    or e.alias_or_name in read
+                ]
+                select.set("expressions", shown)
+            read |= {column.name for column in body.find_all(exp.Column)}
+
+    def _count(self, node: LogicalPlan) -> None:
+        self._uses[id(node)] += 1
+        if self._uses[id(node)] == 1:
+            for child in node.children():
+                self._count(child)
+
+    # --- names and CTEs ---
+
+    def _name(self, name: str) -> exp.Identifier:
+        plain = re.fullmatch(r"[a-z_][a-z0-9_]*", name)
+        quoted = not plain or name.upper() in self.tables.keywords
+        return exp.to_identifier(name, quoted=quoted)
+
+    def _column(self, table: str, name: str) -> exp.Expr:
+        return exp.Column(this=self._name(name), table=self._name(table))
+
+    def _fresh(self, base: str) -> str:
+        name, n = base, 1
+        while name.lower() in self._taken:
+            n += 1
+            name = f"{base}_{n}"
+        self._taken.add(name.lower())
+        return name
+
+    def _from(self, name: str, reads: exp.Expr | None = None) -> tuple[str, exp.Expr]:
+        """The table ``name`` in a FROM, under a name of its own."""
+        alias = self._fresh(name) if name in self._read else name
+        self._read.add(name)
+        self._taken.add(name.lower())
+        source = exp.Table(this=self._name(name) if reads is None else reads)
+        if alias != name or reads is not None:
+            source.set("alias", exp.TableAlias(this=self._name(alias)))
+        return alias, source
+
+    def _over(self, name: str, block: Block) -> Block:
+        """A block that reads the CTE ``name``, whose outputs are ``block``'s."""
+        alias, source = self._from(name)
+        columns: dict[str, Column] = {}
+        order: Order = []
+        for column, c in block.columns.items():
+            if not column.startswith(_HIDDEN):
+                there = None if c.error else self._column(alias, column)
+                columns[column] = Column(there, c.missing, c.error)
+        for sql, down in block.order:
+            order.append((self._column(alias, sql.name), down))
+        places = {
+            frozenset(self._column(alias, name).sql() for name in by): self._column(
+                alias, place.name
+            )
+            for by, place in block.places.items()
+        }
+        return Block(columns, source, order=order, places=places, one_row=block.one_row)
+
+    def _close(self, block: Block, base: str = "step") -> Block:
+        """A new block over ``block``, which becomes a CTE."""
+        return self._over(*self._as_cte(block, base))
+
+    def _as_cte(self, block: Block, base: str) -> tuple[str, Block]:
+        columns = dict(block.columns)
+        order: Order = []
+        for sql, down in block.order:
+            name = next((n for n, c in columns.items() if c.is_same(sql)), None)
+            if name is None:
+                name = self._hide(columns, _ORDER, sql)
+            order.append((exp.column(name), down))
+        places = self._places_after(block, columns)
+        name = self._fresh(base)
+        block.columns = columns
+        self._ctes.append((name, self._select(block, last=False)))
+        one_row = block.one_row or block.group == [] or block.limit in (0, 1)
+        return name, Block(
+            columns, block.source, order=order, places=places, one_row=one_row
+        )
+
+    def _hide(self, columns: dict[str, Column], base: str, sql: exp.Expr) -> str:
+        self._hidden += 1
+        columns[f"{base}{self._hidden}"] = Column(sql)
+        return f"{base}{self._hidden}"
+
+    def _places_after(
+        self, block: Block, columns: dict[str, Column]
+    ) -> dict[frozenset[str], exp.Expr]:
+        """``Block.places`` of a CTE, by the names of its columns."""
+        if block.distinct or block.group is not None:
+            return {}
+        made = {
+            names_of(by): window(exp.RowNumber(), by, block.order_within(by))
+            for by in block.ordered
+        }
+        names = {c.sql.sql(): n for n, c in reversed(columns.items()) if not c.error}
+        places: dict[frozenset[str], exp.Expr] = {}
+        for by, sql in (made | block.places).items():
+            if by <= names.keys():
+                key = frozenset(names[text] for text in by)
+                places[key] = exp.column(self._hide(columns, _PLACE, sql))
+        return places
+
+    def _select(self, block: Block, last: bool) -> exp.Select:
+        shown, names = [], set()
+        for name, c in block.columns.items():
+            if c.error and not last:
+                continue  # an error where it is read, if it is
+            if name.lower() in names:
+                raise SQLWriteError(f"two columns {name!r} that differ only in case")
+            names.add(name.lower())
+            sql = c.sql
+            if not isinstance(sql, exp.Column) or sql.name != name:
+                sql = exp.Alias(this=sql, alias=self._name(name))
+            shown.append(sql)
+        if not shown:
+            shown = [exp.Alias(this=number(1), alias=self._name("one"))]
+        out = exp.Select(expressions=shown)
+        out.set("from_", exp.From(this=block.source.copy()))
+        out.set("joins", [join.copy() for join in block.joins])
+        if block.distinct:
+            out.set("distinct", exp.Distinct())
+        if block.where:
+            out.set("where", exp.Where(this=every(e.copy() for e in block.where)))
+        if block.group:
+            out.set("group", exp.Group(expressions=[e.copy() for e in block.group]))
+        if block.having:
+            out.set("having", exp.Having(this=every(e.copy() for e in block.having)))
+        if block.order and (last or block.limit is not None):
+            out.set("order", order_by(block.order))
+        if block.limit is not None:
+            out.set("limit", exp.Limit(expression=number(block.limit)))
+        if block.offset:
+            out.set("offset", exp.Offset(expression=number(block.offset)))
+        return out
+
+    # --- plan nodes ---
+
+    def _visit(self, node: LogicalPlan) -> Block:
+        if id(node) in self._shared:
+            return self._over(*self._shared[id(node)])
+        rule = _RULES.get(type(node))
+        if rule is None:
+            raise SQLWriteError(f"the step {type(node).__name__}")
+        block = rule(self, node)
+        if self._uses[id(node)] > 1 and _computes(node):
+            # Written once, and computed once: float sums of two runs may differ.
+            self._shared[id(node)] = self._as_cte(block, "shared")
+            return self._over(*self._shared[id(node)])
+        return block
+
+    def _source(self, node: Source) -> Block:
+        if not isinstance(node, DataFrameSource) and node.predicate is not None:
+            raise SQLWriteError("an optimized scan of a file")
+        if getattr(node, "limit", None) is not None or (
+            isinstance(node, CSVSource) and node.n_rows is not None
+        ):
+            raise SQLWriteError("a scan of the first rows of a file")
+        name, reads = self.tables.name_of(node)
+        alias, source = self._from(name, reads)
+        columns = {
+            c: Column(self._column(alias, c), self.tables.may_miss(node, name, c))
+            for c in node.resolve_schema().names
+        }
+        order: Order = []
+        for c in self.tables.row_order.get(name, ()):
+            if c not in columns:
+                raise ValueError(f"row_order: no column {c!r} in table {name!r}")
+            order.append((columns[c].sql, False))
+        return Block(columns, source, order=order)
+
+    def _project(self, node: Project) -> Block:
+        block = self._visit(node.input)
+        irs = {extract_output_name(e): strip(e._ir) for e in node.exprs}
+        windows = any(map(has_window, irs.values()))
+        reads = Counter(name for ir in irs.values() for name in fields(ir))
+        if (
+            not block.is_open
+            or (windows and block.windows)
+            or any(n > 1 and block.columns[c].size > _LONG for c, n in reads.items())
+        ):
+            block = self._close(block)
+        values = Values(self, block, node.input.resolve_schema())
+        block.columns = {name: values.output(ir) for name, ir in irs.items()}
+        block.windows |= windows
+        return block
+
+    def _filter(self, node: Filter) -> Block:
+        block = self._visit(node.input)
+        if block.windows or not block.is_open:
+            block = self._close(block)
+        values = Values(self, block, node.input.resolve_schema())
+        test = strip(node.predicate._ir)
+        if has_window(test):
+            # windows come after WHERE: their result is tested a step later
+            names = list(block.columns)
+            passes = self._free(block, "passes")
+            block.columns[passes] = values.column(test)
+            block.windows = True
+            block = self._close(block)
+            block.where.append(block.columns[passes].sql)
+            block.columns = {name: block.columns[name] for name in names}
+        else:
+            target = block.where if block.group is None else block.having
+            target.extend(conjuncts(values.holds(test)))
+        for name in without_missing(test):
+            block.columns[name] = block.columns[name].with_missing(False)
+        return block
+
+    @staticmethod
+    def _free(block: Block, base: str) -> str:
+        taken = {name.lower() for name in block.columns}
+        while base in taken:
+            base += "_"
+        return base
+
+    def _aggregate(self, node: Aggregate) -> Block:
+        block = self._visit(node.input)
+        if not block.is_rows:
+            block = self._close(block)
+        values = Values(self, block, node.input.resolve_schema())
+        columns, group = {}, []
+        for key in node.group_by:
+            c = values.column(strip(key._ir))
+            if c.missing:
+                block.where.append(is_given(c.sql))
+            columns[extract_output_name(key)] = c.with_missing(False)
+            if c.sql.find(exp.Column) is not None:
+                group.append(c.sql)
+        for e in node.agg_exprs:
+            columns[extract_output_name(e)] = values.aggregate(
+                strip(e._ir), may_be_empty=not node.group_by
+            )
+        block.columns, block.group, block.order = columns, group, []
+        block.places = {}
+        if node.group_by and not group:
+            # the keys are constants: no rows, no group
+            block.having.append(exp.GT(this=count_rows(), expression=number(0)))
+        return block
+
+    def _sort(self, node: Sort | TopK) -> Block:
+        block = self._visit(node.input)
+        irs = [strip(e._ir) for e in node.by]
+        plain = all(sum(1 for _ in fields(ir)) == 1 for ir in irs)
+        windows = any(map(has_window, irs))
+        if (
+            block.limit is not None
+            or (block.distinct and not plain)
+            or (windows and block.windows)
+        ):
+            block = self._close(block)
+        values = Values(self, block, node.input.resolve_schema())
+        order: Order = []
+        for ir, down in zip(irs, node.descending, strict=True):
+            sql = values.column(ir).sql
+            if sql.find(exp.Column, exp.AggFunc) is not None:  # (not a constant)
+                order.append((sql, down))
+        # a stable sort: rows that tie keep the order they had
+        known = [sql for sql, _ in order]
+        before = block.order_within(())
+        block.order = order + [o for o in before if o[0] not in known]
+        block.ordered, block.places = [], {}
+        block.windows |= windows
+        return block
+
+    def _top(self, node: TopK) -> Block:
+        return self._limited(self._sort(node), node.k, 0)
+
+    def _limit(self, node: Limit) -> Block:
+        block = self._visit(node.input)
+        if node.offset >= 0:
+            return self._limited(block, node.n, node.offset)
+        self._needs_order(block, "tail()")
+        if block.windows or not block.is_open:
+            block = self._close(block)
+        # the rows after each one, counted
+        row = window(exp.RowNumber(), order=block.order_within(()))
+        after = both(exp.Sub, window(count_rows()), row)
+        return self._places(block, after, exp.LT, node.n)
+
+    def _limited(self, block: Block, n: int, offset: int) -> Block:
+        if not (block.group == [] or block.one_row):
+            self._needs_order(block, "head()")
+        if block.limit is not None:
+            block = self._close(block)
+        if block.places:
+            block.order = block.order_within(())
+        block.limit, block.offset = n, offset
+        return block
+
+    @staticmethod
+    def _needs_order(block: Block, what: str) -> Order:
+        if not block.order:
+            raise SQLWriteError(
+                f"{what} without a sort before it: a table in a database has no row "
+                "order (row_order= names the columns that give it)"
+            )
+        return block.order
+
+    def _distinct(self, node: Distinct) -> Block:
+        block = self._visit(node.input)
+        if node.subset and set(node.subset) != set(block.columns):
+            self._needs_order(block, "distinct() by some of the columns")
+            return self._first_rows(block, list(node.subset), 1)
+        if not block.is_rows:
+            block = self._close(block)
+        block.distinct, block.order, block.places = True, [], {}
+        return block
+
+    def _group_head(self, node: GroupByHead) -> Block:
+        block = self._visit(node.input)
+        self._needs_order(block, "group_by().head()")
+        return self._first_rows(
+            block, [extract_output_name(k) for k in node.group_by], node.n, groups=True
+        )
+
+    def _first_rows(
+        self, block: Block, keys: list[str], n: int, groups: bool = False
+    ) -> Block:
+        if block.windows or not block.is_open:
+            block = self._close(block)
+        given = [k for k in keys if groups and block.columns[k].missing]
+        by = [block.columns[k].sql for k in keys]
+        row = window(exp.RowNumber(), by, block.order_within(by))
+        block = self._places(block, row, exp.LTE, n)
+        block.where += [is_given(block.columns[k].sql) for k in given]
+        return block
+
+    def _places(
+        self, block: Block, place: exp.Expr, test: type[exp.Expr], n: int
+    ) -> Block:
+        """The rows of ``block`` whose ``place``, a window, passes ``test`` of n."""
+        names = list(block.columns)
+        name = self._free(block, "place")
+        block.columns[name] = Column(place, False)
+        block.windows = True
+        block = self._close(block)
+        block.where.append(both(test, block.columns[name].sql, number(n)))
+        block.columns = {name: block.columns[name] for name in names}
+        return block
+
+    def _concat(self, node: Concat) -> Block:
+        names, missing = node.resolve_schema().names, set()
+        body: exp.Expr | None = None
+        for child in node.inputs:
+            block = self._visit(child)
+            if block.limit is not None:
+                block = self._close(block)
+            columns = {n: block.columns.get(n, Column(exp.Null())) for n in names}
+            for n, c in columns.items():
+                c.sql
+                missing |= {n} if c.missing else set()
+            if block.distinct and list(columns) != list(block.columns):
+                block = self._close(block)
+                columns = {n: block.columns.get(n, Column(exp.Null())) for n in names}
+            block.columns = columns
+            part = self._select(block, last=False)
+            body = part if body is None else exp.Union(
+                this=body, expression=part, distinct=False
+            )  # fmt: skip
+        if body is None:
+            raise SQLWriteError("concat() of nothing")
+        name = self._fresh("stacked")
+        self._ctes.append((name, body))
+        return self._over(
+            name, Block({n: Column(exp.null(), n in missing) for n in names}, body)
+        )
+
+    def _reset_index(self, node: ResetIndex) -> Block:
+        if not node.drop:
+            raise SQLWriteError("reset_index() that makes a column of row labels")
+        return self._visit(node.input)
+
+    # --- joins ---
+
+    def _join(self, node: Join) -> Block:
+        left, right = self._visit(node.left), self._visit(node.right)
+        how = node.how
+        swapped = how == "right"
+        if swapped:
+            left, right, how = right, left, "left"
+        if not left.is_rows or (how == "outer" and (left.where or not left.is_plain)):
+            left = self._close(left)
+        single = not right.joins and right.is_plain
+        fits = (
+            right.is_rows
+            and {
+                "inner": not any(join.side for join in right.joins),
+                "cross": not any(join.side for join in right.joins),
+                "left": single,
+                "outer": single and not right.where,
+                "semi": True,
+                "anti": True,
+            }[how]
+        )
+        if not fits:
+            right = self._close(right)
+        first, second = (right, left) if swapped else (left, right)
+        on = self._matches(node, first, second)
+        if how in ("semi", "anti"):
+            inside = exp.Select(expressions=[number(1)])
+            inside.set("from_", exp.From(this=right.source))
+            inside.set("joins", right.joins)
+            inside.set("where", exp.Where(this=every([*right.where, *on])))
+            found: exp.Expr = exp.Exists(this=inside)
+            left.where.append(found if how == "semi" else exp.Not(this=found))
+            return left
+        left.columns = _joined_columns(node, first, second)
+        if how in ("inner", "cross"):
+            self._add_inner(left, right, on)
+            left.where += right.where
+        else:
+            join = exp.Join(this=right.source, on=every([*on, *right.where]))
+            join.set("side", "FULL" if how == "outer" else "LEFT")
+            left.joins.append(join)
+        # rows of the left side in their order, and for each those of the right
+        in_order = left.order and how != "outer"
+        both_orders = left.order_within(()) + right.order_within(())
+        left.order, left.places = both_orders if in_order else [], {}
+        left.one_row = left.one_row and right.one_row and how != "outer"
+        return left
+
+    def _matches(self, node: Join, left: Block, right: Block) -> list[exp.Expr]:
+        on = []
+        pairs = zip(
+            node.on or node.left_on or (), node.on or node.right_on or (), strict=True
+        )
+        for left_name, right_name in pairs:
+            a, b = left.columns[left_name], right.columns[right_name]
+            if not (a.missing and b.missing):
+                on.append(both(exp.EQ, a.sql, b.sql))
+            elif self.dialect in _SLOW_NULL_SAFE:
+                # pandas joins a missing key with a missing key
+                kind = Values(self, left, node.left.resolve_schema()).kind_of(left_name)
+                if kind == "M":
+                    other = constant(_epoch())
+                elif kind in _STAND_INS:
+                    other = constant(_STAND_INS[kind])
+                else:
+                    raise SQLWriteError(f"a join by {left_name!r}, of an unknown type")
+                equal = coalesce(a.sql, other), coalesce(b.sql, other.copy())
+                on.append(both(exp.EQ, *equal))
+                on.append(both(exp.EQ, is_null(a.sql), is_null(b.sql)))
+            else:
+                on.append(both(exp.NullSafeEQ, a.sql, b.sql))
+        return on
+
+    @staticmethod
+    def _add_inner(left: Block, right: Block, on: list[exp.Expr]) -> None:
+        """Join the tables of ``right``, each condition with the last of its
+        tables."""
+        new = [exp.Join(this=right.source), *right.joins]
+        later = {join.this.alias_or_name for join in new}
+        for join in new:
+            later.discard(join.this.alias_or_name)
+            here = [e for e in on if not later & _tables_in(e)]
+            on = [e for e in on if e not in here]
+            if join.args.get("on"):
+                here = [join.args["on"], *here]
+            joined = exp.Join(this=join.this)
+            if here:
+                joined.set("on", every(here))
+            else:
+                joined.set("kind", "CROSS")
+            left.joins.append(joined)
+
+
+def _epoch() -> object:
+    from pandas import Timestamp
+
+    return Timestamp("1970-01-01")
+
+
+def _tables_in(e: exp.Expr) -> set[str]:
+    return {column.table for column in e.find_all(exp.Column)}
+
+
+def _computes(node: LogicalPlan) -> bool:
+    if isinstance(node, Project):
+        return _computes(node.input)
+    return not isinstance(node, (DataFrameSource, ParquetSource, CSVSource))
+
+
+def _joined_columns(node: Join, left: Block, right: Block) -> dict[str, Column]:
+    """The columns of a join, named as in ``Join._resolve_schema_impl``."""
+    merged = join_merged_keys(node)
+    overlap = (left.columns.keys() & right.columns.keys()) - set(merged)
+    out = {}
+    for name, c in left.columns.items():
+        if name in merged:
+            other = right.columns[name]
+            if node.how == "outer":
+                missing = c.missing and other.missing
+                out[name] = Column(coalesce(c.sql, other.sql), missing)
+            else:
+                out[name] = other if node.how == "right" else c
+            continue
+        new = name + node.suffix[0] if name in overlap else name
+        out[new] = c.with_missing(c.missing or node.how in ("right", "outer"))
+    for name, c in right.columns.items():
+        if name not in merged:
+            new = name + node.suffix[1] if name in overlap else name
+            out[new] = c.with_missing(c.missing or node.how in ("left", "outer"))
+    return out
+
+
+_RULES: dict[type[LogicalPlan], Callable[[PlanWriter, Any], Block]] = {
+    DataFrameSource: PlanWriter._source,
+    ParquetSource: PlanWriter._source,
+    CSVSource: PlanWriter._source,
+    Project: PlanWriter._project,
+    Filter: PlanWriter._filter,
+    Aggregate: PlanWriter._aggregate,
+    Sort: PlanWriter._sort,
+    TopK: PlanWriter._top,
+    Limit: PlanWriter._limit,
+    Distinct: PlanWriter._distinct,
+    GroupByHead: PlanWriter._group_head,
+    Concat: PlanWriter._concat,
+    ResetIndex: PlanWriter._reset_index,
+    Join: PlanWriter._join,
+}
