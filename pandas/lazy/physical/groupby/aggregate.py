@@ -230,6 +230,8 @@ class PhysicalHashAggregate(PhysicalPlan):
     # int codes (PhysicalJoinChain.coded); a key whose dictionary is in the
     # context after the input ran is decoded in the result.
     coded_keys: tuple[tuple[str, str], ...] = ()
+    # The number of that join chain, 0 for none
+    chain_number: int = 0
     # A filter on the aggregates' outputs that sat right above (moved here
     # by the planner): the result holds the groups that pass it. A path
     # that can skip the other groups as it goes does so
@@ -303,9 +305,9 @@ class PhysicalHashAggregate(PhysicalPlan):
     def _taken_dictionaries(self, context: ExecutionContext) -> ArrayDict:
         """The dictionaries of the keys that came as codes."""
         return {
-            key: context.key_dictionaries.pop(src)
+            key: context.key_dictionaries.pop((self.chain_number, src))
             for key, src in self.coded_keys
-            if src in context.key_dictionaries
+            if (self.chain_number, src) in context.key_dictionaries
         }
 
     def _apply_having(self, result: ArrayDict, context: ExecutionContext) -> ArrayDict:
@@ -441,9 +443,10 @@ class PhysicalHashAggregate(PhysicalPlan):
         deferred = {}
         if self.deferred_keys:
             deferred = {
-                d: context.deferred_columns.pop(d)
+                d: context.deferred_columns.pop((self.chain_number, d))
                 for d in self.dependent_keys
-                if d in context.deferred_columns and d not in input_arrays
+                if (self.chain_number, d) in context.deferred_columns
+                and d not in input_arrays
             }
         selection = None
         if SELECTION_COL in input_arrays:

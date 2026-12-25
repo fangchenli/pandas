@@ -315,14 +315,14 @@ class ExecutionContext:
     order_relaxed: bool = False
 
     # Columns a join chain left ungathered for the aggregate above it
-    # (name -> (base array, row indices or None)); see
+    # ((chain, name) -> (base array, row indices or None)); see
     # PhysicalJoinChain.deferred.
-    deferred_columns: dict[str, Any] = field(default_factory=dict)
+    deferred_columns: dict[tuple[int, str], Any] = field(default_factory=dict)
 
     # Dictionaries of the string group keys a join chain gathered as int
-    # codes for the aggregate above it (chain column -> Arrow dictionary);
+    # codes for the aggregate above it ((chain, column) -> Arrow dictionary);
     # see PhysicalJoinChain.coded.
-    key_dictionaries: dict[str, Any] = field(default_factory=dict)
+    key_dictionaries: dict[tuple[int, str], Any] = field(default_factory=dict)
 
     # Parallelism configuration
     # Number of workers for parallel execution (None = auto based on CPU count)

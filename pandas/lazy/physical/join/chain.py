@@ -149,6 +149,9 @@ class PhysicalJoinChain(PhysicalPlan):
     # the base once and gathering ints replaces gathering, then hashing, a
     # string per joined row (q9: 25 nation names for 319K rows).
     coded: tuple[str, ...] = ()
+    # The number under which that aggregate finds what the context holds for it
+    # (``PhysicalHashAggregate.chain_number``)
+    number: int = 0
     # The projections of the consumer right above (set by the planner; see
     # engine/morsel/project.py): a chain run as morsel pipelines evaluates
     # their computed outputs inside its morsels and returns the consumer's
@@ -361,7 +364,7 @@ class PhysicalJoinChain(PhysicalPlan):
     ) -> ArrayDict:
         for d in self.deferred:
             if d in acc:
-                context.deferred_columns[d] = (acc.pop(d), None)
+                context.deferred_columns[self.number, d] = (acc.pop(d), None)
         return acc
 
     def _finish_projected(
@@ -380,7 +383,9 @@ class PhysicalJoinChain(PhysicalPlan):
             # reduced for the sums-only aggregate above: its keys and
             # summed columns, nothing left to gather
             _, columns, dictionaries = projected
-            context.key_dictionaries.update(dictionaries)
+            context.key_dictionaries.update(
+                {(self.number, name): found for name, found in dictionaries.items()}
+            )
             out = Projected(columns)
             out.levels = self.projection
             return out
@@ -420,7 +425,10 @@ class PhysicalJoinChain(PhysicalPlan):
         deferred = [d for d in self.deferred if d in comp.col_map]
         for d in deferred:
             b = comp.col_map.pop(d)
-            context.deferred_columns[d] = (comp.bases[b][d], comp.indices[b])
+            context.deferred_columns[self.number, d] = (
+                comp.bases[b][d],
+                comp.indices[b],
+            )
         coded: ArrayDict = {}
         for d in self.coded:
             at = comp.col_map.get(d)
@@ -437,7 +445,7 @@ class PhysicalJoinChain(PhysicalPlan):
             res = (encode or string_codes)(arr)
             if res is None:
                 continue
-            codes, context.key_dictionaries[d] = res
+            codes, context.key_dictionaries[self.number, d] = res
             coded[d] = parallel_index(codes, idx)
             del comp.col_map[d]
         explicit = names is not None

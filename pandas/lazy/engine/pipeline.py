@@ -1365,6 +1365,10 @@ class PipelineExecutor:
         # logic (join: left wins; concat: first wins) is unchanged.
         isolated = isinstance(pipeline.sink, NodeSink) and pipeline.sink.n_slots > 1
         ctx = context.clone_for_subplan() if isolated else context
+        # (what the join chain of an input left for the aggregate that this
+        # pipeline takes its rows from)
+        ctx.key_dictionaries = context.key_dictionaries
+        ctx.deferred_columns = context.deferred_columns
         node: PhysicalPlan
 
         # M6 / streaming restoration: file-scan-sourced pipelines run

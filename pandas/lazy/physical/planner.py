@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -1455,6 +1456,10 @@ def _push_group_filters(plan: PhysicalPlan) -> PhysicalPlan:
     return rewrite(plan)
 
 
+# Numbers of the join chains that hand something to the aggregate above them
+_CHAINS = itertools.count(1)
+
+
 def _mark_deferred_key_gathers(plan: PhysicalPlan) -> None:
     """Gather an aggregate's dependent keys after grouping: for each
     ``HashAggregate(dependent_keys) <- Materialize [<- Project] <- JoinChain``
@@ -1480,8 +1485,9 @@ def _mark_deferred_key_gathers(plan: PhysicalPlan) -> None:
         if isinstance(proj, PhysicalJoinChain):
             # no projection in between
             if not proj.deferred and deps <= set(proj.schema.names):
+                node.chain_number = next(_CHAINS)
                 mat.input = dataclasses.replace(
-                    proj, deferred=tuple(node.dependent_keys)
+                    proj, deferred=tuple(node.dependent_keys), number=node.chain_number
                 )
                 node.deferred_keys = True
             continue
@@ -1505,9 +1511,12 @@ def _mark_deferred_key_gathers(plan: PhysicalPlan) -> None:
         ]
         if any(get_referenced_columns(e) & deps for e in rest):
             continue
+        node.chain_number = next(_CHAINS)
         mat.input = dataclasses.replace(
             proj,
-            input=dataclasses.replace(chain, deferred=tuple(node.dependent_keys)),
+            input=dataclasses.replace(
+                chain, deferred=tuple(node.dependent_keys), number=node.chain_number
+            ),
             exprs=tuple(rest),
             schema=Schema(
                 {n: t for n, t in proj.schema.fields.items() if n not in deps}
@@ -1602,6 +1611,9 @@ def _mark_coded_key_gathers(plan: PhysicalPlan) -> None:
             continue
         chain.coded = tuple(src for _, src in pairs)
         node.coded_keys = tuple(pairs)
+        if not chain.number:
+            chain.number = next(_CHAINS)
+        node.chain_number = chain.number
 
 
 def _mark_chain_projections(plan: PhysicalPlan) -> None:
