@@ -35,7 +35,8 @@ the compiled parser, about four times as fast.
   `LIMIT` / `OFFSET`; `WITH [RECURSIVE]`; `VALUES`; `UNION`, `INTERSECT` and `EXCEPT`, with
   `ALL` and `BY NAME`; the tables `range()` and `generate_series()`.
 - Inner, left, right, full, cross, semi, anti and natural joins, with `ON`
-  conditions that are not only equalities, `USING`, and tables after commas.
+  conditions that are not only equalities, `USING`, tables after commas, and
+  joins in parentheses.
 - Subqueries as tables, as values, in `IN`, `EXISTS` and `= ANY`, also
   correlated ones. They become joins and group-bys: none runs once per row. A
   value from more than one row is an error when the query runs.
@@ -44,7 +45,7 @@ the compiled parser, about four times as fast.
   `ntile`, aggregates over a partition (also `DISTINCT` ones), running and moving
   aggregates, by rows (`ROWS 6 PRECEDING`) or by value (`RANGE INTERVAL 7 DAY
   PRECEDING`), also ones that look ahead (`FOLLOWING`).
-- `CASE`, `CAST`, `LIKE` / `ILIKE` with `ESCAPE`, regular expressions, and the
+- `CASE`, `CAST`, `TRY_CAST`, `LIKE` / `ILIKE` with `ESCAPE`, regular expressions, and the
   common functions of numbers, texts and times.
 - Tables are the frames that the caller names, or files by their path in quotes
   (Parquet, CSV, a directory).
@@ -87,6 +88,9 @@ footer of the file), the shorter plan without these checks is made.
 - `CASE` computes every branch for every row. A `CAST` in a branch sees NULL in the
   rows that do not take the branch, so it does not fail for them. In a `WHERE` with
   `AND`, a `CAST` reads every row: put the condition and the `CAST` in a `CASE`.
+- `TRY_CAST` finds the texts that can be converted with regular expressions. It gives
+  NULL for some forms that DuckDB reads: hexadecimal numbers, years that do not have
+  four digits, `epoch` and `infinity` as times. The time `24:00` is an error.
 - The parts of a recursive query must give columns of one kind. DuckDB rounds the
   fractions of the second part where the first one gives whole numbers.
 - A recursive query runs to its end before the rest of the statement: one that
@@ -105,7 +109,7 @@ The package is `pandas/lazy/sql_frontend/`:
 | `api.py`, `parse.py` | the function, and the call of `sqlglot` |
 | `tables.py` | frames and files as tables; which columns may hold a missing value |
 | `names.py`, `binder.py` | one name in the plan for each column; which column a name means |
-| `values.py`, `functions.py` | expressions and conditions |
+| `values.py`, `functions.py`, `try_cast.py` | expressions and conditions |
 | `sources.py`, `join_order.py`, `matching.py` | `FROM`: the order of the joins, where conditions go |
 | `subqueries.py` | subqueries as joins |
 | `select.py`, `aggregates.py`, `rollup.py` | the clauses of a `SELECT` |

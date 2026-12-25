@@ -862,7 +862,7 @@ def _now(values: Values, node: exp.Expr) -> Value:
 # --------------------------------------------------------------------------
 
 _T = exp.DataType.Type
-_INTEGERS = {
+INTEGERS = {
     _T.TINYINT: "int8",
     _T.SMALLINT: "int16",
     _T.INT: "int32",
@@ -874,12 +874,12 @@ _INTEGERS = {
 }
 # What a number of a kind is cast to without an error (or to no integer at all)
 _SAFE = {"int": ("int", "int64"), "float": ("float",)}
-_FLOATS = {_T.FLOAT: "float32", _T.DOUBLE: "float64"}
-_TEXTS = {_T.TEXT, _T.VARCHAR, _T.CHAR, _T.NVARCHAR, _T.NCHAR}
-_TIMES = {_T.TIMESTAMP, _T.DATETIME, _T.TIMESTAMPNTZ}
+FLOATS = {_T.FLOAT: "float32", _T.DOUBLE: "float64"}
+TEXTS = {_T.TEXT, _T.VARCHAR, _T.CHAR, _T.NVARCHAR, _T.NCHAR}
+TIMES = {_T.TIMESTAMP, _T.DATETIME, _T.TIMESTAMPNTZ}
 
 
-def _cast(values: Values, node: exp.Cast) -> Value:
+def cast(values: Values, node: exp.Cast) -> Value:
     only(node, "this", "to", "_type")
     to = node.args["to"]
     target = to.this
@@ -890,18 +890,18 @@ def _cast(values: Values, node: exp.Cast) -> Value:
         return NULL
     kind = values.kind(value)
     if isinstance(value, Val) and (
-        (kind == "text" and target not in _TEXTS)
-        or (kind in ("int", "float") and _INTEGERS.get(target, kind) not in _SAFE[kind])
+        (kind == "text" and target not in TEXTS)
+        or (kind in ("int", "float") and INTEGERS.get(target, kind) not in _SAFE[kind])
     ):
         value = values.where_reached(value)
-    if target in _TEXTS:
+    if target in TEXTS:
         if to.expressions and target in (_T.CHAR, _T.NCHAR):
             raise unsupported(node, "CHAR(n)")
         return as_text(values, value)
-    if target in _INTEGERS:
-        return _to_integer(values, value, _INTEGERS[target], node)
-    if target in _FLOATS:
-        return _to_float(values, value, _FLOATS[target], node)
+    if target in INTEGERS:
+        return to_integer(values, value, INTEGERS[target], node)
+    if target in FLOATS:
+        return to_float(values, value, FLOATS[target], node)
     if target is _T.DECIMAL:
         # there is no decimal type in the engine: a float of so many digits
         digits = 0
@@ -910,14 +910,14 @@ def _cast(values: Values, node: exp.Cast) -> Value:
         elif not to.expressions:
             digits = 3
         if not isinstance(value, Const):
-            value = _to_float(values, value, "float64", node)
+            value = to_float(values, value, "float64", node)
         elif not isinstance(value.value, (int, Decimal)):
             number = _constant_for(value.value, "float")
             if not isinstance(number, (int, float, Decimal)):
                 raise SQLError(f"{text_of(node.this)} is not a number")
             value = Const(number)
         return rounded(values, value, digits)
-    if target is _T.DATE or target in _TIMES:
+    if target is _T.DATE or target in TIMES:
         if kind not in ("text", "time", "date", "object"):
             raise SQLError(f"{text_of(node.this)} is not a time")
         if to.expressions:
@@ -944,7 +944,7 @@ def _cast(values: Values, node: exp.Cast) -> Value:
     raise unsupported(node, f"the type {to.sql(dialect='duckdb')}")
 
 
-def _to_integer(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
+def to_integer(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
     kind = values.kind(value)
     if isinstance(value, Const):
         number = _constant_for(value.value, "int")
@@ -962,17 +962,22 @@ def _to_integer(values: Values, value: Value, name: str, node: exp.Cast) -> Valu
     if kind not in ("int", "float", "bool", "text"):
         raise SQLError(f"{text_of(node.this)} is not a number")
     if kind == "float":
-        value = _to_nearest(values, value)
+        value = to_nearest(values, value)
     dtype = values.dtype(value.expr)
     masked = name.replace("int", "Int").replace("uI", "UI")
     plain = masked if value.missing else name
+    x = value.expr
+    held = dtype.numpy_dtype
+    if kind in ("int", "float") and not (held is not None and np.can_cast(held, name)):
+        # (Arrow raises for a number that is too large, where NumPy wraps around)
+        x = x.cast(f"{name}[pyarrow]")
     return Val(
-        value.expr.cast(stored_as(dtype, plain, masked, f"{name}[pyarrow]")),
+        x.cast(stored_as(dtype, plain, masked, f"{name}[pyarrow]")),
         value.may_miss,
     )
 
 
-def _to_nearest(values: Values, value: Val) -> Val:
+def to_nearest(values: Values, value: Val) -> Val:
     """The nearest whole number, as a cast finds it: half of a float goes to the
     even one, half of a decimal away from zero."""
     arrow = values.dtype(value.expr).arrow_type
@@ -986,7 +991,7 @@ def _to_nearest(values: Values, value: Val) -> Val:
     return Val(when(half).then(towards_zero).otherwise(up), value.may_miss)
 
 
-def _to_float(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
+def to_float(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
     kind = values.kind(value)
     if isinstance(value, Const):
         number = _constant_for(value.value, "float")
@@ -1023,10 +1028,16 @@ def _to_bool(values: Values, value: Value, node: exp.Cast) -> Value:
     )
 
 
+def _try_cast(values: Values, node: exp.TryCast) -> Value:
+    from pandas.lazy.sql_frontend.try_cast import try_cast
+
+    return try_cast(values, node)
+
+
 FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.Abs: _abs,
     exp.ByteLength: _bytes,
-    exp.Cast: _cast,
+    exp.Cast: cast,
     exp.Ceil: _floor,
     exp.Coalesce: _coalesce,
     exp.Concat: _concat,
@@ -1068,6 +1079,7 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.TimeToUnix: _epoch,
     exp.Trim: _trim,
     exp.Trunc: _trunc,
+    exp.TryCast: _try_cast,
     exp.Upper: _on_text(lambda x: x.str.upper(), str.upper),
     **{
         node: _part_function(name)

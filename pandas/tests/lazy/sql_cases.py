@@ -588,6 +588,33 @@ QUERIES = [
     "select case when i < 9 then i::tinyint else 0 end from (values (999), (7)) v(i)",
     "select coalesce(case when s = 'a' then 1 end, length(s), s::int) from t",
     "select s, strlen(s || 'é'), length(s || 'é'), strlen('né'), length('né') from t",
+    # conversions that give NULL for what they cannot convert
+    (
+        "select x, try_cast(x as int), try_cast(x as bigint), try_cast(x as tinyint), "
+        "try_cast(x as double), try_cast(x as decimal(4, 1)), try_cast(x as date), "
+        "try_cast(x as timestamp), try_cast(x as boolean) from (values ('12'), (''), "
+        "(null), ('2020-1-05'), ('2021-02-29'), ('-2.5'), (' +7 '), ('1_000'), "
+        "('1e3'), ('9223372036854775807'), ('9223372036854775808'), "
+        "('-9223372036854775808'), "
+        "('2020/02/29 10:11:12.5'), ('2020-01-05 25:00'), ('yes'), ('F'), ('1__0'), "
+        "('2020-01-05T10:11Z'), ('999.96')) v(x)"
+    ),
+    (
+        "select try_cast(f as tinyint), try_cast(i * 100 as utinyint), try_cast(i * "
+        "50.0 as tinyint), try_cast(k as varchar), try_cast(f * 500 as decimal(4, 1)) "
+        "from t"
+    ),
+    (
+        "select try_cast('x' as int), try_cast('300' as tinyint), try_cast(300 as "
+        "tinyint), try_cast('2020-02-30' as date), try_cast('no' as boolean)"
+    ),
+    "select sum(try_cast(s as int)), count(*) from t where try_cast(s as date) is null",
+    # joins in parentheses
+    "select t.i, x, z.w from t left join (u join u z using (x)) on t.i = x",
+    "select i, x, s from t full join (u a left join (select 1 q) on q = x) using (s)",
+    "select * from ((t a join u on a.i = u.x) join t b on a.i = b.i)",
+    "select z.* from t join (u a cross join u b) z(m, n) on t.i = z.m",
+    ("select i, (select count(*) from (u join u z using (w)) where u.x = t.i) from t"),
     # queries that read their own rows
     (
         "with recursive r(n) as (select 1 union all select n + 1 from r where n < 5) "
@@ -936,6 +963,13 @@ def _joined(r, names):
         *(("i", "i"), ("j", "i"), ("s", "s"), ("f", "i"), ("i", "f")),
         *(("u", "s"), ("d", "d"), ("b", "b")),
     ]
+    if len(names) > 2 and r.random() < 0.2:
+        # a JOIN (b JOIN c ...) ...
+        inner = _joined(r, names[1:]).replace("a", names[1], 1)
+        on = Expressions(r, names).condition(1)
+        x, y = r.choice(pairs)
+        how = r.choice(["", "left ", "right ", "full "])
+        return f"{text} {how}join ({inner}) on a.{x} = {names[-1]}.{y} and {on}"
     for at, name in enumerate(names[1:], 1):
         how = r.choice(["", "", "left ", "left ", "right ", "full "])
         on = [
