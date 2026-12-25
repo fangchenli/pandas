@@ -286,8 +286,11 @@ and the NumPy `count` kernel counted NaT and `pd.NA`; masked `x ** 0` and
 - **Times with a zone are held in Arrow** (`extract_array`, a timestamp type that
   names the zone), as masked columns are; the values are the UTC times that pandas
   stores, `NaT` is null, and the output contract makes the pandas dtype again. As
-  Python objects every operation took 20 us per row. Functions of them run in pandas
-  on arrays of its dtype; joins, sorts and group-bys in the engine. A zone that Arrow
+  Python objects every operation took 20 us per row. Joins, sorts and group-bys run in
+  the engine. Functions of the local time (parts, rounding, `strftime`,
+  `tz_localize`) run on the local times as on a column without a zone
+  (`backends/zones.py`); pandas computes the rows whose local time comes twice or
+  never, or raises for them. Other functions run in pandas on arrays of its dtype. A zone that Arrow
   has no name for (an offset with seconds, a zone of `dateutil`) still means objects
   (`types.arrow_zone_type`).
 - **Eager's `Series.median()` and `groupby().median()` disagree on

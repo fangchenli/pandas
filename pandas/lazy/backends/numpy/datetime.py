@@ -4,6 +4,8 @@ NumPy Datetime kernel implementations.
 This module contains datetime extraction and manipulation operations.
 """
 
+import re
+
 import numpy as np
 import pyarrow as pa
 
@@ -371,16 +373,20 @@ def numpy_dt_iso_year(arr: np.ndarray) -> np.ndarray:
     return pd.DatetimeIndex(arr).isocalendar().year.to_numpy()
 
 
+# a format that reads the date alone
+DATE_FORMAT = re.compile(r"(?:[^%]|%[YymdjBbAaUWVGuw%])*")
+
+
 def texts_of_days(arr: np.ndarray, format: str) -> pa.Array | None:
-    """``strftime`` of times that are all at midnight, called on each day once; None
-    where one is not."""
+    """``strftime`` called on each day once, if ``format`` reads the date alone or all
+    times are at midnight; None otherwise."""
     import pandas as pd
 
     if arr.dtype.kind != "M" or not len(arr):
         return None
     missing = np.isnat(arr)
     days = arr.astype("datetime64[D]")
-    if (days != arr)[~missing].any():
+    if DATE_FORMAT.fullmatch(format) is None and (days != arr)[~missing].any():
         return None
     numbers = days.view(np.int64)
     if missing.any():

@@ -10,6 +10,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas.lazy.backends import register_kernel
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.types import PyArrowArray
 
 # Datetime Extraction Functions
@@ -292,6 +293,14 @@ def arrow_dt_strftime(arr: PyArrowArray, format: str) -> PyArrowArray:
     PyArrowArray
         String array of formatted datetimes.
     """
+    from pandas.lazy.backends.numpy.datetime import DATE_FORMAT
+
+    if arr.type.tz is None and DATE_FORMAT.fullmatch(format):
+        # each day once
+        days = one_chunk(arr).cast(pa.date32(), safe=False).dictionary_encode()
+        times = days.dictionary.cast(pa.timestamp("s"))
+        texts = pc.strftime(times, format=format).take(days.indices)
+        return texts if isinstance(arr, pa.Array) else pa.chunked_array([texts])
     return pc.strftime(arr, format=format)
 
 

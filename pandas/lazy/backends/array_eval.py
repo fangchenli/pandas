@@ -18,6 +18,7 @@ from dataclasses import (
     field,
 )
 import operator
+import re
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -42,9 +43,11 @@ from pandas.lazy.backends.arrow.codes import (
 )
 from pandas.lazy.backends.convert import (
     array_to_pandas,
+    arrow_times,
     broadcast_scalar,
     extract_array,
     is_arrow_backed,
+    is_zoned_timestamp,
     record_fallback,
     selection_to_arrow,
     selection_to_numpy,
@@ -80,10 +83,15 @@ from pandas.lazy.threads import (
     on_elementwise_thread,
 )
 from pandas.lazy.type_inference import infer_expr_dtype
-from pandas.lazy.types import arrow_type_of_times
+from pandas.lazy.types import (
+    LazyDtype,
+    Schema,
+    arrow_type_of_times,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from datetime import tzinfo
 
     from pandas._typing import Dtype
 
@@ -95,10 +103,6 @@ if TYPE_CHECKING:
         PyArrowArray,
     )
     from pandas.lazy.ir import IRNode
-    from pandas.lazy.types import (
-        LazyDtype,
-        Schema,
-    )
 
 
 # Minimum elements for NumExpr to be beneficial
@@ -831,6 +835,15 @@ _TIME_PARTS = frozenset(
     }
 )
 _TIME_ROUNDING_FUNCTIONS = frozenset({"dt_floor", "dt_ceil", "dt_round"})
+_ROUNDED_TIMES = _TIME_ROUNDING_FUNCTIONS | {"dt_normalize"}
+# functions of what the clock of a zone shows
+_OF_LOCAL_TIMES = (
+    _TIME_PARTS
+    | _ROUNDED_TIMES
+    | {"dt_date", "dt_time", "dt_strftime", "dt_tz_localize"}
+)
+# directives of strftime that ask for more than the clock
+_ZONE_IN_FORMAT = re.compile(r"%[^A-Za-z%]*[zZsc+]")
 
 
 def _computes_in_pandas(func: str, values: Any) -> bool:
@@ -1329,6 +1342,89 @@ class ArrayEvaluator:
             return None
         return texts_of_days(times, node.kwargs["format"])
 
+    def _of_local_times(self, node: Call, times: ArrayLike) -> ArrayLike | None:
+        """A function that reads the clock of the times' zone, computed as on times
+        without a zone; None if it has to go another way."""
+        from pandas._libs.tslibs.timezones import maybe_get_tz
+
+        from pandas.lazy.backends.zones import local_times
+
+        if node.function == "dt_tz_localize" and node.kwargs["tz"] is not None:
+            return self._moments_of_local_times(node, times)
+        planned = self._node_dtype(node.args[0])
+        if planned is None or not is_zoned_timestamp(times):
+            return None
+        if node.function == "dt_strftime" and _ZONE_IN_FORMAT.search(
+            node.kwargs["format"]
+        ):
+            return None
+        in_numpy = planned.arrow_type is None
+        tz = planned.pandas_dtype.tz if in_numpy else maybe_get_tz(times.type.tz)
+        if tz is None:
+            return None
+        shown = local_times(one_chunk(times).to_numpy(zero_copy_only=False), tz)
+        if shown is None:
+            return None
+        local: ArrayLike = shown
+        if in_numpy:
+            dtype = LazyDtype("datetime", shown.dtype, None, planned.nullable)
+        else:
+            kind = pa.timestamp(np.datetime_data(shown.dtype)[0])
+            local = pa.chunked_array([arrow_times(shown, kind)])
+            dtype = LazyDtype.from_arrow_type(local.type)
+        if node.function == "dt_tz_localize":
+            return local
+        result = ArrayEvaluator(
+            {"local": local}, schema=Schema({"local": dtype})
+        ).evaluate(Call(node.function, (FieldRef("local"),), node.kwargs))
+        if node.function not in _ROUNDED_TIMES:
+            return result
+        return self._as_moments(node, times, result, tz)
+
+    def _moments_of_local_times(self, node: Call, local: ArrayLike) -> ArrayLike | None:
+        """Times without a zone, taken as local times of the zone of ``tz_localize``."""
+        from pandas._libs.tslibs.timezones import maybe_get_tz
+
+        kind = arrow_type_of_times(self._node_dtype(node))
+        if kind is None or (
+            local.dtype.kind != "M"
+            if isinstance(local, np.ndarray)
+            else not is_arrow_backed(local)
+            or not pa.types.is_timestamp(local.type)
+            or local.type.tz is not None
+        ):
+            return None
+        return self._as_moments(node, local, local, maybe_get_tz(node.kwargs["tz"]))
+
+    def _as_moments(
+        self, node: Call, times: ArrayLike, local: ArrayLike, tz: tzinfo | None
+    ) -> ArrayLike | None:
+        """``local``, computed by ``node`` from ``times``, as Arrow timestamps with the
+        zone. Pandas computes the rows whose local time comes twice or never."""
+        from pandas.lazy.backends.zones import moments
+
+        kind = arrow_type_of_times(self._node_dtype(node))
+        if not isinstance(local, np.ndarray):
+            local = one_chunk(local).to_numpy(zero_copy_only=False)
+        if (
+            kind is None
+            or tz is None
+            or np.datetime_data(local.dtype) != (kind.unit, 1)
+        ):
+            return None
+        found = moments(local, tz)
+        if found is None:
+            return None
+        utc, rows = found
+        if len(rows):
+            few = times[rows] if isinstance(times, np.ndarray) else times.take(rows)
+            exact = self._eager_call(node, [few], "a time that comes twice or never")
+            if not is_zoned_timestamp(exact) or exact.type.unit != kind.unit:
+                return None
+            utc[rows] = one_chunk(exact).to_numpy(zero_copy_only=False)
+        moved = arrow_times(utc, kind)
+        return moved if isinstance(times, np.ndarray) else pa.chunked_array([moved])
+
     def _of_one_value(self, node: Call, args: list[object]) -> object:
         """A function of a literal or a whole-column aggregate."""
         value = self._eager_call(node, args, "a function of a single value")
@@ -1641,6 +1737,10 @@ class ArrayEvaluator:
             args = self._integers_widened_to_plan(node, args)
         if func in ("add", "subtract"):
             _reject_number_with_temporal(node, args)
+        if func in _OF_LOCAL_TIMES:
+            by_the_clock = self._of_local_times(node, args[0])
+            if by_the_clock is not None:
+                return by_the_clock
         if func == "dt_strftime":
             texts = self._texts_of_days(node, args[0])
             if texts is not None:

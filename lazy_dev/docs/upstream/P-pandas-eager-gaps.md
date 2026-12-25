@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P44) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P45) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
@@ -79,6 +79,7 @@ NumPy 2.5.3.
 | P42 | A `datetime64` column with a missing value minus a `duration[pyarrow]` column fails: `pd.Series([pd.Timestamp("2020-01-31"), pd.NaT]) - pd.Series([pd.Timedelta("1D")] * 2, dtype="duration[us][pyarrow]")` raises `ArrowInvalid: overflow`. NaT goes to Arrow as the smallest integer and not as null. With the times as `timestamp[us][pyarrow]` it works | error | 1 | not searched (found 2026-12-25 by random SQL queries) |
 | P43 | `merge_asof` with an Arrow text `by` key fails if one side is `string` and the other `large_string` (`MergeError: incompatible merge keys`), and on a key column that has no chunks (`ArrowInvalid: cannot construct ChunkedArray from empty vector`) | error | 1 | not searched (found 2026-12-25 by random SQL queries) |
 | P44 | `r = df.resample(f, on="t"); df["w"] = 1; r["w"].sum()` gives the old values if the times were in no order, and the new ones if they were sorted (`Grouper(freq=f)` too) | inconsistency | 1 | not searched |
+| P45 | `dt` functions of a `timestamp[us, tz=...][pyarrow]` column follow Arrow's zone database: no clock changes after 2037 (`dt.hour` of 2089-07-01 12:00 UTC in London is 12, a NumPy column gives 13), and the seconds of offsets before about 1900 are left out | wrong value (from Arrow) | 1 | not searched |
 
 ### Output
 
@@ -327,5 +328,6 @@ The rules the engine follows where it does not mirror eager are in
 | P40 | Does **not** mirror: masked integers are made from Arrow directly (`convert._masked_array`) |
 | P42 | Does **not** mirror: a nullable number times a Timedelta is held as `timedelta64` with NaT (`array_eval._planned_timedelta`) |
 | P43 | Does **not** mirror: Arrow text keys are made `large_string` in one chunk (`backends/asof.py`) |
+| P45 | Does **not** mirror: local times come from pandas' table for every storage (`backends/zones.py`) |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

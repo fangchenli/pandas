@@ -132,6 +132,11 @@ decision.
   in the zone of the first column (eager makes a column of objects). In `when`, times in
   different units have the finest unit, whatever the order; a constant counts only if it
   has a fraction of the columns' unit.
+- Functions of the local time (`dt.hour`, `dt.floor`, ...) of an Arrow column with a
+  zone give what they give for a NumPy column. Eager runs Arrow's functions, which know
+  no clock changes after 2037, leave out the seconds of offsets before about 1900, and
+  raise for a zone like `+05:30`, or for `days_in_month` if the month begins at a time
+  that the clock skipped.
 - The experimental option `future.distinguish_nan_and_na` is not followed: `NaN` in a
   masked or Arrow column of floats counts as missing in aggregates, `is_null` and
   ranks, as it does without the option. Eager with the option gives `NaN` for a group

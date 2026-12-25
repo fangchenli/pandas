@@ -1085,7 +1085,16 @@ def _zoned_times(arr: DatetimeArray) -> ArrayLike:
     """Times with a zone as an Arrow timestamp that names it; as ``Timestamp`` objects
     if Arrow has no name for the zone (an offset with seconds, the local zone)."""
     kind = arrow_zone_type(arr.dtype)
-    return np.asarray(arr) if kind is None else pa.array(arr._ndarray, type=kind)
+    return np.asarray(arr) if kind is None else arrow_times(arr._ndarray, kind)
+
+
+def arrow_times(times: np.ndarray, kind: pa.TimestampType) -> pa.Array:
+    """datetime64 as Arrow timestamps of ``kind`` (of the same unit), in the same
+    memory if no time is missing. (``pa.array`` always copies, on one core.)"""
+    ticks = np.ascontiguousarray(times).view(np.int64)
+    if not len(ticks) or ticks.min() == np.iinfo(np.int64).min:
+        return pa.array(times, type=kind)
+    return pa.Array.from_buffers(kind, len(ticks), [None, pa.py_buffer(ticks)])
 
 
 def extract_array(obj: Any) -> ArrayLike:
