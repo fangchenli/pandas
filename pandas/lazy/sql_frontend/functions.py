@@ -144,6 +144,17 @@ def _on_text(
     return apply
 
 
+_characters = _on_text(lambda x: x.str.len(), len)
+_bytes = _on_text(lambda x: x.str.len_bytes(), lambda text: len(text.encode()))
+
+
+def _length(values: Values, node: exp.Length) -> Value:
+    only(node, "this", "binary")
+    # (LENGTH of some dialects, such as MySQL, counts bytes)
+    count = _bytes if node.args.get("binary") else _characters
+    return count(values, exp.Length(this=node.this))
+
+
 def _sliced(
     values: Values, node: exp.Expr, start: int | None, stop: int | None
 ) -> Value:
@@ -861,6 +872,8 @@ _INTEGERS = {
     _T.UINT: "uint32",
     _T.UBIGINT: "uint64",
 }
+# What a number of a kind is cast to without an error (or to no integer at all)
+_SAFE = {"int": ("int", "int64"), "float": ("float",)}
 _FLOATS = {_T.FLOAT: "float32", _T.DOUBLE: "float64"}
 _TEXTS = {_T.TEXT, _T.VARCHAR, _T.CHAR, _T.NVARCHAR, _T.NCHAR}
 _TIMES = {_T.TIMESTAMP, _T.DATETIME, _T.TIMESTAMPNTZ}
@@ -876,6 +889,11 @@ def _cast(values: Values, node: exp.Cast) -> Value:
     if value == NULL:
         return NULL
     kind = values.kind(value)
+    if isinstance(value, Val) and (
+        (kind == "text" and target not in _TEXTS)
+        or (kind in ("int", "float") and _INTEGERS.get(target, kind) not in _SAFE[kind])
+    ):
+        value = values.where_reached(value)
     if target in _TEXTS:
         if to.expressions and target in (_T.CHAR, _T.NCHAR):
             raise unsupported(node, "CHAR(n)")
@@ -918,7 +936,8 @@ def _cast(values: Values, node: exp.Cast) -> Value:
         if target is _T.DATE:
             return (
                 value
-                if kind in ("date", "object")
+                if kind == "date"
+                # (fails when run for objects that are no dates)
                 else Val(x.dt.floor("D"), value.may_miss, is_date=True)
             )
         return Val(values.moment(Val(x, value.may_miss)), value.may_miss)
@@ -1006,6 +1025,7 @@ def _to_bool(values: Values, value: Value, node: exp.Cast) -> Value:
 
 FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.Abs: _abs,
+    exp.ByteLength: _bytes,
     exp.Cast: _cast,
     exp.Ceil: _floor,
     exp.Coalesce: _coalesce,
@@ -1028,7 +1048,7 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.Greatest: _greatest,
     exp.Least: _greatest,
     exp.Left: _left,
-    exp.Length: _on_text(lambda x: x.str.len(), len),
+    exp.Length: _length,
     exp.Lower: _on_text(lambda x: x.str.lower(), str.lower),
     exp.Nullif: _nullif,
     exp.Pad: _pad,

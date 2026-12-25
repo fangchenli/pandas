@@ -134,6 +134,8 @@ _FUNCTIONS: dict[str, Any] = {
         this=exp.var(_name_in(args[0])), expression=args[1]
     ),
     "prefix": lambda args: exp.StartsWith(this=args[0], expression=args[1]),
+    "octet_length": lambda args: exp.ByteLength(this=args[0]),
+    "strlen": lambda args: exp.ByteLength(this=args[0]),
     "suffix": lambda args: exp.EndsWith(this=args[0], expression=args[1]),
 }
 

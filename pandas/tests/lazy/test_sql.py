@@ -23,6 +23,7 @@ from pandas.lazy.plan import Join
 
 pytest.importorskip("pyarrow")
 pytest.importorskip("sqlglot", minversion="30.41.0")
+recursion = pytest.importorskip("pandas.lazy.sql_frontend.recursion")
 
 NUMPY = {"i": "int64", "f": "float64", "s": "str", "b": "bool"}
 STORAGES = {
@@ -137,6 +138,30 @@ class TestErrors:
             ("SELECT DATE '1-01-01'", "not a time: '1-01-01'"),
             ("SELECT TIMESTAMP '10:00'", "not a time: '10:00'"),
             ("SELECT (SELECT i, f FROM t)", "has 2 columns"),
+            ("SELECT sum(i) OVER (RANGE 1 PRECEDING) FROM t", "needs an ORDER BY"),
+            (
+                "SELECT sum(i) OVER (ORDER BY i, f RANGE 1 PRECEDING) FROM t",
+                "ORDER BY of one value",
+            ),
+            (
+                "SELECT sum(i) OVER (ORDER BY i RANGE INTERVAL 1 DAY PRECEDING) FROM t",
+                "must be a whole number",
+            ),
+            (
+                "SELECT sum(i) OVER (ORDER BY i ROWS BETWEEN 1 FOLLOWING AND 1 "
+                "PRECEDING) FROM t",
+                "must start before it ends",
+            ),
+            (
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 'a' FROM r) "
+                "SELECT n FROM r",
+                "column 'n' of 'r' is of kind int in the first part and text",
+            ),
+            (
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n, n FROM r) "
+                "SELECT n FROM r",
+                "have 1 and 2 columns",
+            ),
         ],
     )
     def test_not_valid(self, df, query, message):
@@ -150,9 +175,14 @@ class TestErrors:
             "CREATE TABLE x AS SELECT i FROM t",
             "INSERT INTO t VALUES (1, 2, 'a', true)",
             "DROP TABLE t",
-            "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) "
+            "WITH RECURSIVE r AS (SELECT i, n FROM r) SELECT n FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n FROM r UNION ALL "
+            "SELECT 3 FROM r) SELECT n FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n FROM r LIMIT 3) "
             "SELECT n FROM r",
-            "SELECT sum(DISTINCT i) OVER () FROM t",
+            "SELECT sum(DISTINCT i) OVER (ORDER BY i ROWS 1 PRECEDING) FROM t",
+            "SELECT sum(i) OVER (ORDER BY DATE '2020-01-01' + i RANGE INTERVAL 1 "
+            "MONTH PRECEDING) FROM t",
             "SELECT rank(ORDER BY s) OVER (ORDER BY i) FROM t",
             "SELECT count(*) OVER (ORDER BY i GROUPS 1 PRECEDING) FROM t",
             "SELECT strftime(DATE '2020-01-01', '%j %U %q')",
@@ -174,6 +204,12 @@ class TestErrors:
             with pytest.raises(SQLError, match="with a zone|not a time"):
                 sql(f"SELECT d::{target} FROM t", t=t)
 
+    def test_length_in_bytes_of_a_dialect(self):
+        t = pd.DataFrame({"s": ["né", None]})
+        query = "SELECT length(s), char_length(s) FROM t"
+        assert rows(query, t=t, dialect="mysql") == [(3, 2), (None, None)]
+        assert rows(query, t=t) == [(2, 2), (None, None)]
+
     def test_unknown_dialect(self, df):
         with pytest.raises(SQLError, match="klingon"):
             sql("SELECT i FROM t", t=df, dialect="klingon")
@@ -189,6 +225,57 @@ class TestErrors:
         assert rows(query.format(5), t=df) == [(1, None)]
         with pytest.raises(ValueError, match="more than one row from the subquery"):
             sql(query.format(3), t=df).collect()
+
+
+class TestWindows:
+    def test_by_value_of_whole_numbers_in_floats(self):
+        # (NumPy keeps whole numbers with a missing one as floats)
+        query = "SELECT sum(v) OVER (ORDER BY k RANGE 1 PRECEDING) AS s FROM t"
+        t = pd.DataFrame({"k": [1, 2, None, 4], "v": [1, 2, 4, 8]})
+        assert sorted(rows(query, t=t)) == [(1,), (3,), (4,), (8,)]
+        t["k"] = [1.0, 1.5, None, 2.5]
+        with pytest.raises(TypeError, match="cannot safely cast"):
+            sql(query, t=t).collect()
+
+
+class TestRecursion:
+    QUERY = """
+        WITH RECURSIVE r(n) AS (
+            SELECT i FROM t UNION ALL SELECT n + 1 FROM r WHERE n < 6
+        ) SELECT n FROM r
+    """
+
+    def test_runs_at_collect(self, df, monkeypatch):
+        runs = []
+        run = recursion.Recursion._run
+        monkeypatch.setattr(
+            recursion.Recursion, "_run", lambda self: runs.append(1) or run(self)
+        )
+        query = sql(self.QUERY, t=df).sort("n")
+        assert "RecursiveSource('r'" in query.explain()
+        assert not runs
+        assert len(query.collect()) == 20
+        assert runs == [1]
+
+    def test_reads_the_table_as_it_is(self):
+        t = pd.DataFrame({"i": [5]})
+        query = sql(self.QUERY, t=t)
+        first_rows = query.limit(9)
+        assert query.collect()["n"].tolist() == [5, 6]
+        assert first_rows.collect()["n"].tolist() == [5, 6]
+        t.loc[1] = [6]
+        assert query.sort("n").collect()["n"].tolist() == [5, 6, 6]
+        assert query.limit(9).collect()["n"].tolist() == [5, 6, 6]
+
+    def test_type_without_missing_values(self, df):
+        result = sql(self.QUERY, t=df).collect()
+        assert result["n"].dtype == df["i"].dtype
+
+    def test_reference_evaluator(self, df):
+        query = sql(self.QUERY, t=df).sort("n")
+        expected = query.collect()
+        result = query.collect(use_physical_planner=False)
+        tm.assert_frame_equal(result, expected)
 
 
 class TestMissingValues:

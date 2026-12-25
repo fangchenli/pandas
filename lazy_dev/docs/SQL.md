@@ -32,7 +32,7 @@ the compiled parser, about four times as fast.
 
 - `SELECT` with `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE`, `GROUPING SETS`,
   `ALL`, with `GROUPING()`), `HAVING`, `QUALIFY`, `DISTINCT [ON]`, `ORDER BY`,
-  `LIMIT` / `OFFSET`; `WITH`; `VALUES`; `UNION`, `INTERSECT` and `EXCEPT`, with
+  `LIMIT` / `OFFSET`; `WITH [RECURSIVE]`; `VALUES`; `UNION`, `INTERSECT` and `EXCEPT`, with
   `ALL` and `BY NAME`; the tables `range()` and `generate_series()`.
 - Inner, left, right, full, cross, semi, anti and natural joins, with `ON`
   conditions that are not only equalities, `USING`, and tables after commas.
@@ -41,7 +41,9 @@ the compiled parser, about four times as fast.
   value from more than one row is an error when the query runs.
 - Aggregates with `FILTER` and `DISTINCT`, quantiles, `corr`.
 - Window functions: rankings, `lag` / `lead`, `first_value` / `last_value`,
-  `ntile`, aggregates over a partition, running and moving aggregates.
+  `ntile`, aggregates over a partition (also `DISTINCT` ones), running and moving
+  aggregates, by rows (`ROWS 6 PRECEDING`) or by value (`RANGE INTERVAL 7 DAY
+  PRECEDING`), also ones that look ahead (`FOLLOWING`).
 - `CASE`, `CAST`, `LIKE` / `ILIKE` with `ESCAPE`, regular expressions, and the
   common functions of numbers, texts and times.
 - Tables are the frames that the caller names, or files by their path in quotes
@@ -51,10 +53,9 @@ the compiled parser, about four times as fast.
 decides how the text is read: whether `7 / 2` is `3`, or where NULL sorts.
 
 A query with a part that is not supported raises `UnsupportedSQLError`; the
-translation never passes over a part. Not supported today: recursive `WITH`, a
-full or right join after comma tables, the length of a text in bytes (`strlen`),
-`DISTINCT` in a window function, window frames that start or end at a value or a
-number of groups, and columns of lists, structs or maps other than to select them.
+translation never passes over a part. Not supported today: a full or
+right join after comma tables, `DISTINCT` in a window whose first row moves or that
+looks ahead, windows by a number of months or of groups, and columns of lists, structs or maps other than to select them.
 
 ## Missing values are NULL
 
@@ -83,8 +84,17 @@ footer of the file), the shorter plan without these checks is made.
 - A time with a zone cannot be cast to one without.
 - `NaN` is NULL, so it is not equal to itself and sorts with the NULLs.
 - Text sorts and compares by its characters; collations are not known.
-- `CASE` computes every branch for every row. A `CAST` of text that is not a
-  number fails also where the condition of its branch is false.
+- `CASE` computes every branch for every row. A `CAST` in a branch sees NULL in the
+  rows that do not take the branch, so it does not fail for them. In a `WHERE` with
+  `AND`, a `CAST` reads every row: put the condition and the `CAST` in a `CASE`.
+- The parts of a recursive query must give columns of one kind. DuckDB rounds the
+  fractions of the second part where the first one gives whole numbers.
+- A recursive query runs to its end before the rest of the statement: one that
+  never ends does not end with a `LIMIT` around it either.
+- A window by value needs whole numbers or times to order by. Whole numbers in a
+  column of floats are fine; a fraction there is an error when the query runs.
+- Moving sums, means and extremes by value, and moving extremes by rows, are
+  computed as float64.
 
 ## How it works
 
@@ -98,13 +108,19 @@ The package is `pandas/lazy/sql_frontend/`:
 | `values.py`, `functions.py` | expressions and conditions |
 | `sources.py`, `join_order.py`, `matching.py` | `FROM`: the order of the joins, where conditions go |
 | `subqueries.py` | subqueries as joins |
-| `select.py`, `aggregates.py`, `rollup.py`, `windows.py` | the clauses of a `SELECT` |
+| `select.py`, `aggregates.py`, `rollup.py` | the clauses of a `SELECT` |
+| `windows.py`, `frames.py` | window functions, and which rows they read |
+| `recursion.py` | `WITH RECURSIVE` |
 
 Rows have no order in SQL, so the inner joins of a query with a large table are not
 made in the order they are written: next comes the table that leaves the fewest rows,
 estimated from the rows of the tables and the distinct values of the keys. The coarser
 sets of a `ROLLUP` are made from the groups of the finer ones where the aggregates
 allow it (sums, counts, means, smallest and largest values).
+
+A recursive query is a source of rows in the plan. When the plan runs, the source
+runs the first part, and then the second part on the rows of the last step until it
+gives none (for `UNION`: no new ones).
 
 It only builds plans from the public lazy operations. The engine has no
 knowledge of SQL.
