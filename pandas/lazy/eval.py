@@ -20,6 +20,7 @@ import numpy as np
 from pandas._libs import lib
 from pandas._libs.missing import NA
 
+from pandas.core.dtypes.base import ExtensionDtype
 from pandas.core.dtypes.generic import (
     ABCExtensionArray,
     ABCSeries,
@@ -417,7 +418,7 @@ class Evaluator:
             # If otherwise is a scalar, we need to broadcast it
             result = Series([otherwise_value] * len(self._df), index=self._df.index)
         else:
-            result = otherwise_value.copy()
+            result = self._as_planned_float(node, otherwise_value.copy())
 
         # Apply cases in reverse order (last case has lowest priority)
         for condition, value in evaluated:
@@ -447,6 +448,20 @@ class Evaluator:
                 # (a masked integer beside NaN is a float: missing is NaN)
                 return result.astype("float64")
         return result
+
+    def _as_planned_float(self, node: Call, values: pd.Series) -> pd.Series:
+        """``values`` as floats if ``node``, which they are a part of, is planned as
+        floats: a nullable or Arrow column of integers takes no fraction."""
+        import pandas as pd
+
+        dtype = values.dtype
+        if not isinstance(dtype, ExtensionDtype) or dtype.kind not in "iu":
+            return values
+        planned = self._planned(node).numpy_dtype
+        if planned is None or planned.kind != "f":
+            return values
+        is_arrow = isinstance(dtype, pd.ArrowDtype)
+        return values.astype("double[pyarrow]" if is_arrow else "Float64")
 
     def _evaluate_window(self, node: Call) -> ExtensionArray | pd.Series:
         """Evaluate a window function (aggregation with .over())."""
