@@ -17,8 +17,10 @@ from pandas.lazy.expr import (
     when,
 )
 from pandas.lazy.ir import FieldRef
+from pandas.lazy.sql_frontend.binder import parts_of
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
+    UnsupportedSQLError,
     only,
     text_of,
     unsupported,
@@ -27,6 +29,7 @@ from pandas.lazy.sql_frontend.values import (
     NULL,
     Const,
     Val,
+    kind_of,
     masked_name,
     stored_as,
 )
@@ -64,8 +67,14 @@ _SIMPLE: dict[type[exp.Expr], tuple[str, tuple[str, ...] | None, Any]] = {
 }
 
 
+# which of the keys a row of GROUPING SETS is grouped by
+GROUPING = (exp.Grouping, exp.GroupingId)
+
+
 def is_aggregate(node: exp.Expr) -> bool:
-    return isinstance(node, (exp.AggFunc, exp.Filter, exp.WithinGroup))
+    return isinstance(
+        node, (exp.AggFunc, exp.Filter, exp.WithinGroup)
+    ) and not isinstance(node, GROUPING)
 
 
 def aggregates_in(node: exp.Expr) -> Iterator[exp.Expr]:
@@ -73,7 +82,10 @@ def aggregates_in(node: exp.Expr) -> Iterator[exp.Expr]:
     window is none, but its arguments may have some."""
     if isinstance(node, exp.Window):
         function = node.this
-        inner = [function.this] if isinstance(function, exp.IgnoreNulls) else [function]
+        inner = [function]
+        while isinstance(inner[0], (exp.IgnoreNulls, exp.RespectNulls, exp.Filter)):
+            # (what is around the function, and the condition of a FILTER)
+            inner[:1] = [inner[0].this, inner[0].args.get("expression")]
         for part in (*inner, *(v for k, v in node.args.items() if k != "this")):
             if isinstance(part, exp.Expr):
                 yield from _in_parts(part)
@@ -84,6 +96,12 @@ def aggregates_in(node: exp.Expr) -> Iterator[exp.Expr]:
         yield node
     else:
         yield from _in_parts(node)
+
+
+def _name_of(node: exp.Expr) -> str:
+    """What an aggregate is called in the plan, such as ``sum(price, tax)``."""
+    read = [part.name for part in parts_of(node) if isinstance(part, exp.Column)]
+    return f"{node.key}({', '.join(dict.fromkeys(read[:4]))})"
 
 
 def _in_parts(node: exp.Expr) -> Iterator[exp.Expr]:
@@ -98,15 +116,18 @@ class Aggregation:
     frame that ``run`` returns.
     """
 
-    def __init__(self, values: Values, grouped: bool) -> None:
+    def __init__(self, values: Values, keys: Sequence[str]) -> None:
         self.values = values
         self.names = values.names
-        self.grouped = grouped
+        self.keys = keys
+        self.grouped = bool(keys)
         self.known: dict[exp.Expr, Value] = {}
         # results that are 0, not NULL, for no rows at all
         self.counts: set[str] = set()
         self._inputs: dict[Any, tuple[str, bool]] = {}
         self._computed: list[Expr] = []
+        # columns with each value once in a group, and the column that has them all
+        self._once: dict[str, tuple[str, Expr]] = {}
         self._leaves: dict[tuple[str, str], tuple[str, Expr]] = {}
         self._results: list[tuple[str, Expr]] = []
 
@@ -114,18 +135,39 @@ class Aggregation:
         if node in self.known:
             return
         result, missing, is_count = self._translate(node)
-        name = self.names.fresh(text_of(node), missing)
+        name = self.names.fresh(_name_of(node), missing)
         self._results.append((name, result))
         if is_count:
             self.counts.add(name)
-        self.known[node] = Val(col(name), missing)
+        is_date, held = False, None
+        if type(node) in (exp.Min, exp.Max, exp.AnyValue):
+            argument = node.this
+            if isinstance(argument, exp.Distinct):
+                argument = argument.expressions[0]
+            value = self.values.value(argument)
+            is_date, held = value.is_date, self.values.kind(value)
+        if is_date:
+            self.names.dates.add(name)
+        if held == "date":
+            self.names.held[name] = held
+        self.known[node] = Val(col(name), missing, is_date)
 
     def run(self, keys: Sequence[str]) -> LazyDataFrame:
         frame = self.values.relation.frame
         if self._computed:
             frame = frame.with_columns(*self._computed)
-        if not self._leaves:
+        if self._once:
+            frame = frame.with_columns(
+                *(expr.alias(name) for name, (_, expr) in self._once.items())
+            )
+        if not self._leaves and keys:
             return frame.select(*keys).distinct()
+        if not self._leaves:
+            # one row, of which nothing is known but that it is there
+            name = self.names.fresh("rows", False)
+            self._results.append((name, self._rows()))
+            if self._computed:
+                frame = self.values.relation.frame.with_columns(*self._computed)
         leaves = [expr.alias(name) for name, expr in self._leaves.values()]
         frame = frame.group_by(*keys).agg(*leaves) if keys else frame.agg(*leaves)
         return frame.select(*keys, *(expr.alias(name) for name, expr in self._results))
@@ -150,9 +192,42 @@ class Aggregation:
                 self._inputs[key] = name, missing
         return self._inputs[key]
 
+    def _argument(
+        self, node: exp.Expr, where: exp.Expr | None, function: str
+    ) -> tuple[str, bool]:
+        """``_input`` for an argument that can have a DISTINCT before it."""
+        if not isinstance(node, exp.Distinct):
+            return self._input(node, where)
+        only(node, "expressions")
+        if len(node.expressions) != 1:
+            raise unsupported(node, "several columns")
+        column, missing = self._input(node.expressions[0], where)
+        if function in ("min", "max", "any", "all", "first"):
+            return column, missing
+        return self._values_once(column), missing
+
+    def _values_once(self, column: str) -> str:
+        """A column with each value of ``column`` once in a group, for DISTINCT."""
+        for name, (known, _) in self._once.items():
+            if known == column:
+                return name
+        x = col(column)
+        dtype = self._dtype(column)
+        if dtype.na_semantics == "nan" and dtype.numpy_dtype is not None:
+            plain = np.dtype(dtype.numpy_dtype)
+            if plain.kind in "iub":
+                x = x.cast(masked_name(plain))
+        first = col(column).row_number().over([*self.keys, column]) == 1
+        name = self.names.fresh("once", True)
+        self._once[name] = column, when(first).then(x).otherwise(None)
+        return name
+
     def _leaf(self, function: str, column: str, make: Callable[[Expr], Expr]) -> Expr:
         key = (function, column)
         if key not in self._leaves:
+            held = self.names.held.get(column) or kind_of(self._dtype(column))
+            if held == "nested" and function != "count":
+                raise UnsupportedSQLError(f"{function} of lists or structs")
             name = self.names.fresh(function, True)
             self._leaves[key] = name, make(col(column))
         return col(self._leaves[key][0])
@@ -179,6 +254,7 @@ class Aggregation:
         return self._leaf("count", self._inputs["rows"][0], Expr.count)
 
     def _kind(self, column: str, node: exp.Expr, kinds: tuple[str, ...] | None) -> str:
+        column = self._once[column][0] if column in self._once else column
         computed = {
             expr._ir.name: expr  # type: ignore[attr-defined]
             for expr in self._computed
@@ -226,11 +302,7 @@ class Aggregation:
         only(node, "this")
         name, kinds, make = _SIMPLE[type(node)]
         argument = node.this
-        if isinstance(argument, exp.Distinct):
-            if name not in ("min", "max", "any", "all", "first"):
-                raise unsupported(node, "DISTINCT")
-            argument = argument.expressions[0]
-        column, missing = self._input(argument, where)
+        column, missing = self._argument(argument, where, name)
         kind = self._kind(column, node, kinds)
         result = self._leaf(name, column, make)
         if name in ("mean", "std", "var", "median", "std0", "var0"):
@@ -256,6 +328,7 @@ class Aggregation:
         return when(values > 0).then(result).otherwise(None), True, False
 
     def _dtype(self, column: str) -> LazyDtype:
+        column = self._once[column][0] if column in self._once else column
         for expr in self._computed:
             if expr._ir.name == column:  # type: ignore[attr-defined]
                 return self.values.dtype(expr)
@@ -279,9 +352,7 @@ class Aggregation:
         return self._leaf("n_unique", column, Expr.n_unique), False, True
 
     def _sum(self, node: exp.Sum, where: exp.Expr | None) -> tuple[Expr, bool, bool]:
-        if isinstance(node.this, exp.Distinct):
-            raise unsupported(node, "DISTINCT")
-        column, missing = self._input(node.this, where)
+        column, missing = self._argument(node.this, where, "sum")
         kind = self._kind(column, node, _NUMBERS)
         return self._guarded(
             self._leaf("sum", column, Expr.sum), column, missing, kind, "sum"

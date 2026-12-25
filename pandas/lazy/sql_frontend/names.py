@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING
 
 from pandas import Timestamp
 from pandas.lazy.expr import col
+from pandas.lazy.expr_props import child_nodes
+from pandas.lazy.ir import FieldRef
 from pandas.lazy.sql_frontend.errors import SQLError
 
 if TYPE_CHECKING:
@@ -41,6 +43,13 @@ class Names:
         # the time that every ``now()`` of the statement gives
         self.now = Timestamp.now()  # noqa: TID251
         self._missing: dict[str, Missing] = {}
+        # DATE columns that are kept as timestamps
+        self.dates: set[str] = set()
+        # what columns of objects hold, where it is known: "date", or "nested" for
+        # lists, structs and maps, which can be selected, no more
+        self.held: dict[str, str] = {}
+        # whether a column of a frame has missing values, by the frame's id
+        self.looked_at: dict[tuple[int, str], bool] = {}
 
     def fresh(self, hint: str, missing: Missing, table: str | None = None) -> str:
         """A name that is not in use: ``hint`` itself if it is free."""
@@ -53,6 +62,26 @@ class Names:
             name = f"{base}_{i}"
         self._missing[name] = missing
         return name
+
+    def again(self, hint: str, name: str, table: str | None = None) -> str:
+        """A new name for column ``name`` as it is."""
+        new = self.fresh(hint, partial(self.may_miss, name), table)
+        if name in self.dates:
+            self.dates.add(new)
+        if name in self.held:
+            self.held[new] = self.held[name]
+        return new
+
+    def holds_dates(self, expr: Expr) -> bool:
+        """Whether an expression that gives objects gives dates: it is made of
+        columns of dates."""
+        nodes, found = [expr._ir], set()
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, FieldRef):
+                found.add(self.held.get(node.name))
+            nodes += child_nodes(node) or ()
+        return found == {"date"}
 
     def may_miss(self, name: str) -> bool:
         known = self._missing[name]
@@ -152,7 +181,7 @@ class Output:
         if self.uses > 1:
             # read again: its columns get names of their own
             physical = [
-                names.fresh(label, partial(names.may_miss, name), alias)
+                names.again(label, name, alias)
                 for label, name in zip(labels, physical, strict=True)
             ]
             frame = frame.select(

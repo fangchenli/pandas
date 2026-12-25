@@ -19,8 +19,10 @@ from pandas.lazy.expr import (
     when,
 )
 from pandas.lazy.ir import FieldRef
+from pandas.lazy.sql_frontend.binder import parts_of
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
+    UnsupportedSQLError,
     only,
     text_of,
     unsupported,
@@ -35,6 +37,10 @@ from pandas.lazy.sql_frontend.values import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from pandas.lazy.sql_frontend.names import (
+        Missing,
+        Names,
+    )
     from pandas.lazy.sql_frontend.values import (
         Value,
         Values,
@@ -65,6 +71,8 @@ def add_sort_keys(
     for value, down, nulls_first in keys:
         if isinstance(value, Const):
             continue
+        if values.kind(value) == "nested":
+            raise UnsupportedSQLError("ORDER BY lists or structs")
         if nulls_first and value.missing:
             flag = values.names.fresh("is null", False)
             values.relation.add(value.expr.is_null().alias(flag))
@@ -79,8 +87,22 @@ def named(values: Values, value: Val, hint: str) -> str:
     """The name of a column of the relation that holds ``value``."""
     if isinstance(value.expr._ir, FieldRef):
         return value.expr._ir.name
-    name = values.names.fresh(hint, value.may_miss)
+    name = named_like(values.names, hint, value, value.may_miss)
     values.relation.add(value.expr.alias(name))
+    return name
+
+
+def named_like(names: Names, hint: str, value: Value, missing: Missing) -> str:
+    """A new name for a column that holds ``value``."""
+    name = names.fresh(hint, missing)
+    if value.is_date:
+        names.dates.add(name)
+    if isinstance(value, Val):
+        ir = value.expr._ir
+        if isinstance(ir, FieldRef) and ir.name in names.held:
+            names.held[name] = names.held[ir.name]
+        elif names.holds_dates(value.expr):
+            names.held[name] = "date"
     return name
 
 
@@ -90,6 +112,8 @@ def group_columns(values: Values, value: Value) -> list[str]:
     of them."""
     if isinstance(value, Const):
         return []
+    if values.kind(value) == "nested":
+        raise UnsupportedSQLError("groups of lists or structs")
     if not value.missing:
         return [named(values, value, "key")]
     kind = values.kind(value)
@@ -110,7 +134,7 @@ def group_columns(values: Values, value: Value) -> list[str]:
 
 
 def windows_in(node: exp.Expr) -> list[exp.Window]:
-    return list(node.find_all(exp.Window))
+    return [part for part in parts_of(node) if isinstance(part, exp.Window)]
 
 
 class _Frame(NamedTuple):
@@ -151,7 +175,7 @@ class Windows:
                 if isinstance(value, Val):
                     name = named(self.values, value, "window")
                     self.names._missing[name] = value.missing
-                    value = Val(col(name), value.may_miss)
+                    value = Val(col(name), value.may_miss, value.is_date)
                 self.values.known[node] = value
 
     def _open(
@@ -241,7 +265,8 @@ class Windows:
         if from_first and end == "UNBOUNDED" and end_side == "FOLLOWING":
             return _Frame("partition")
         if from_first and to_current:
-            if kind == "RANGE":
+            if kind != "ROWS":
+                # (whole groups of equal rows, of which it takes all)
                 return _Frame("peers" if ordered else "partition")
             return _Frame("rows")
         if (
@@ -268,6 +293,7 @@ class Windows:
     # functions of the position
 
     def _rank(self, node: exp.Window, function: exp.Expr) -> Value:
+        only(function)
         number = self._row_number()
         if isinstance(function, exp.RowNumber):
             return Val(number, False)
@@ -287,10 +313,12 @@ class Windows:
         return Val(self._over(col(step).cum_sum(), "dense rank", False), False)
 
     def _cume_dist(self, node: exp.Window, function: exp.Expr) -> Value:
+        only(function)
         last = self._last_equal() if self._orders else self._size()
         return Val(last / self._size(), False)
 
     def _ntile(self, node: exp.Window, function: exp.Ntile) -> Value:
+        only(function, "this")
         count = self.values.constant(function.this, "the number of tiles", int)
         if count < 1:
             raise SQLError("NTILE needs a positive number")
@@ -382,9 +410,11 @@ class Windows:
         if isinstance(value, Const):
             value = Val(values.expr(value), False)
         kind = values.kind(value)
+        if kind == "nested":
+            raise unsupported(function, "of lists or structs")
         if isinstance(function, (exp.Sum, exp.Avg)) and kind not in ("int", "float"):
             raise SQLError(f"{text_of(function)} cannot take a column of kind {kind}")
-        return Val(col(named(values, value, "value")), value.may_miss)
+        return Val(col(named(values, value, "value")), value.may_miss, value.is_date)
 
     def _whole(self, node: exp.Window, function: exp.Expr, value: Val) -> Value:
         make = _WHOLE[type(function)]

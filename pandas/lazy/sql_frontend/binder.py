@@ -47,20 +47,46 @@ class Statement:
         self.names = names
         # by the name of the placeholder
         self.subqueries: dict[str, Subquery] = {}
+        # the caller's frames that were read so far, by their names
+        self.frames: dict[str, LazyDataFrame] = {}
+        # by the id of a bound expression: itself, its columns, its subqueries
+        self._parts: dict[int, tuple[exp.Expr, set[str], list[str]]] = {}
+
+    def _read_by(self, node: exp.Expr) -> tuple[exp.Expr, set[str], list[str]]:
+        known = self._parts.get(id(node))
+        if known is None:
+            parts = parts_of(node)
+            columns = {part.name for part in parts if isinstance(part, exp.Column)}
+            inside = [part.name for part in parts if isinstance(part, exp.Placeholder)]
+            # (with the node, so that no other one gets its id)
+            known = self._parts[id(node)] = node, columns, inside
+        return known
 
     def references(self, node: exp.Expr) -> set[str]:
         """The columns (names in the plan) that a bound expression reads, those
         that its subqueries read from around them included."""
-        found = set()
-        for part in node.walk():
-            if isinstance(part, exp.Column):
-                found.add(part.name)
-            elif isinstance(part, exp.Placeholder):
-                found |= self.subqueries[part.name].references
-        return found
+        _, columns, inside = self._read_by(node)
+        return columns.union(*(self.subqueries[name].references for name in inside))
+
+    def subqueries_in(self, node: exp.Expr) -> list[Subquery]:
+        """The subqueries of a bound expression."""
+        return [self.subqueries[name] for name in self._read_by(node)[2]]
 
     def has_subquery(self, node: exp.Expr) -> bool:
-        return node.find(exp.Placeholder) is not None
+        return bool(self._read_by(node)[2])
+
+
+def parts_of(node: exp.Expr) -> list[exp.Expr]:
+    """``node`` and all that is in it, as ``node.walk()``, which takes three times
+    as long."""
+    found = [node]
+    for part in found:  # (which grows)
+        for value in part.args.values():
+            if isinstance(value, exp.Expr):
+                found.append(value)
+            elif isinstance(value, list):
+                found += [item for item in value if isinstance(item, exp.Expr)]
+    return found
 
 
 def column_node(physical: str) -> exp.Column:
@@ -90,6 +116,12 @@ def all_of(nodes: list[exp.Expr]) -> exp.Expr:
     return result
 
 
+def _name_in(node: exp.Expr) -> str:
+    if not isinstance(node, exp.Literal):
+        raise unsupported(node, "the part of a time as a column")
+    return node.name
+
+
 # Functions the parser does not know, or knows by another name
 _FUNCTIONS: dict[str, Any] = {
     "mean": lambda args: exp.Avg(this=args[0]),
@@ -99,7 +131,7 @@ _FUNCTIONS: dict[str, Any] = {
         this=args[0], true=args[1], false=args[2] if len(args) > 2 else None
     ),
     "date_part": lambda args: exp.Extract(
-        this=exp.var(args[0].name), expression=args[1]
+        this=exp.var(_name_in(args[0])), expression=args[1]
     ),
     "prefix": lambda args: exp.StartsWith(this=args[0], expression=args[1]),
     "suffix": lambda args: exp.EndsWith(this=args[0], expression=args[1]),
@@ -126,11 +158,8 @@ class Binder:
         self._expanding: list[str] = []
 
     def bind(self, node: exp.Expr) -> exp.Expr:
-        return self._bind(node.copy())
-
-    def _bind(self, node: exp.Expr) -> exp.Expr:
         if isinstance(node, exp.Paren):
-            return self._bind(node.this)
+            return self.bind(node.this)
         if isinstance(node, exp.Column):
             return self._column(node)
         if isinstance(node, exp.Exists):
@@ -139,7 +168,7 @@ class Binder:
             return self._subquery("scalar", node)
         if isinstance(node, exp.In) and node.args.get("query") is not None:
             only(node, "this", "query", "negate")
-            inside = self._subquery("in", node.args["query"], self._bind(node.this))
+            inside = self._subquery("in", node.args["query"], self.bind(node.this))
             return exp.Not(this=inside) if node.args.get("negate") else inside
         if isinstance(node, (exp.EQ, exp.NEQ)) and isinstance(
             node.expression, (exp.Any, exp.All)
@@ -147,7 +176,7 @@ class Binder:
             is_any = isinstance(node.expression, exp.Any)
             if is_any is not isinstance(node, exp.EQ):
                 raise unsupported(node)
-            inside = self._subquery("in", node.expression.this, self._bind(node.this))
+            inside = self._subquery("in", node.expression.this, self.bind(node.this))
             return inside if is_any else exp.Not(this=inside)
         if isinstance(node, (exp.Any, exp.All, exp.Query)):
             raise unsupported(node)
@@ -158,18 +187,17 @@ class Binder:
                 raise SQLError(f"too few arguments: {text_of(node)}") from None
         if isinstance(node, exp.IgnoreNulls) and isinstance(node.this, exp.AnyValue):
             node = node.this
-        for name, value in list(node.args.items()):
+        parts: dict[str, Any] = {}
+        for name, value in node.args.items():
             if isinstance(value, exp.Expr):
-                node.set(name, self._bind(value))
+                value = self.bind(value)
             elif isinstance(value, list):
-                node.set(
-                    name,
-                    [
-                        self._bind(item) if isinstance(item, exp.Expr) else item
-                        for item in value
-                    ],
-                )
-        return node
+                value = [
+                    self.bind(item) if isinstance(item, exp.Expr) else item
+                    for item in value
+                ]
+            parts[name] = value
+        return type(node)(**parts)
 
     def _subquery(
         self, kind: str, query: exp.Expr, operand: exp.Expr | None = None

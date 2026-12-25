@@ -37,6 +37,8 @@ def translate(
         check_table(table, name)
     try:
         statements = [s for s in sqlglot.parse(query, read=dialect) if s is not None]
+        # (a comment after the last semicolon)
+        statements = [s for s in statements if not isinstance(s, exp.Semicolon)]
     except SqlglotError as err:
         # (the message underlines the place for a terminal)
         message = re.sub(r"\x1b\[\d*m", "", str(err))

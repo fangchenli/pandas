@@ -481,6 +481,102 @@ QUERIES = [
         "select a.x from u a where not exists (select 1 from u b semi join t on t.i"
         " = b.x where b.x = a.x and a.w <> b.w)"
     ),
+    # distinct values, groups
+    (
+        "select sum(distinct f), avg(distinct k), count(distinct f), stddev(distinct "
+        "i), median(distinct f) from t"
+    ),
+    (
+        "select b, sum(distinct k), avg(distinct f), max(distinct s), sum(i) from t "
+        "group by b"
+    ),
+    "select sum(distinct f) filter (where i > 1) from t",
+    "select x, (select sum(distinct i) from t where k = x) from u",
+    "select count(distinct i), sum(distinct i) from t where false",
+    "select distinct on (s) s, i from t order by s, i desc",
+    "select distinct on (b, s) b, i from t order by b, s, i limit 3",
+    "select s, b, sum(i), grouping(s), grouping(s, b) from t group by rollup(s, b)",
+    (
+        "select s, b, count(*) from t group by cube(s, b) order by grouping(s), s, b, "
+        "sum(i) * 2"
+    ),
+    (
+        "select s, sum(i), rank() over (order by sum(i)), sum(sum(i)) over () from t "
+        "group by rollup(s)"
+    ),
+    "select distinct grouping(s) from t group by rollup(s, b) order by 1",
+    (
+        "select s, count(*) from t group by grouping sets ((), (s)) having s like "
+        "'a%' or grouping(s) = 1"
+    ),
+    "select count(*), sum(i) from t where false group by grouping sets (())",
+    # windows
+    (
+        "select i, count(*) over (order by k groups between unbounded preceding and "
+        "current row), sum(i) over (order by k groups unbounded preceding) from t"
+    ),
+    "select i, sum(i) filter (where f > 1) over (partition by b) from t",
+    # tables
+    "select * from t full join u on t.i = u.x full join u v on v.x = u.x",
+    "select s, t.s, u.s, w from t full join u using (s)",
+    "select s, count(*) from t full join u using (s) group by s",
+    "select s from t intersect all select s from u",
+    "select s from t except all select s from u",
+    "select k from t except all select 3",
+    "select s, i from t union all by name select w as i, y from u",
+    "select s, i from t union by name select s, 1 as i from u",
+    "select * from range(4) r(z)",
+    "select sum(range) from range(2, 10, 3)",
+    "select g from generate_series(3, 1, -1) g",
+    (
+        "select * from range(timestamp '2020-01-01', timestamp '2020-05-01', interval "
+        "1 month)"
+    ),
+    (
+        "select * from generate_series(date '2020-01-01', date '2020-01-03', interval "
+        "1 day) r(z)"
+    ),
+    "select i, i in (select range from range(3)) from t",
+    # subqueries that happen to have one row
+    "select i from t where i > (select x from u where w = 20)",
+    "select i, (select w from u where x = 77) from t",
+    "select i from t where i = (select distinct x from u where y = 2 and s = 'b')",
+    "select (select max(i) from t group by b having b)",
+    # dates and times
+    "select i, d::date + 5, d::date - 1, (d::date)::varchar from t",
+    "select max(d::date) - min(d::date), max(d)::varchar from t",
+    (
+        "select (date '2020-03-01')::varchar, date '2020-03-01' - date '2020-02-01', "
+        "date '2020-03-01' + 1"
+    ),
+    "select i, d::varchar, epoch(d) from t",
+    "select i, (select max(d::date) from t)::varchar from t",
+    "select i from t where d + interval 1 day > timestamp '2021-05-04 05:00:00'",
+    (
+        "select interval 1 month > interval 29 days, 3 * interval 2 hours > interval "
+        "5 hours"
+    ),
+    "select '2020-01-01 10:00:00+02'::timestamp",
+    # numbers and texts
+    (
+        "select f::int, (f * 3)::int, 2.5::int, 3.5::int, (-2.5)::int, "
+        "0.5::double::int, 2.5::double::int from t"
+    ),
+    "select trunc(f), trunc(-2.7), exp(f), pow(f, 0.5) from t where f >= 0",
+    "select i from t where i",
+    "select 1 from t where 1",
+    "select 't'::boolean, 'f'::boolean, '1'::boolean, '0'::boolean",
+    "select greatest(2, '4'), least(10, '9'), greatest(i, '2') from t",
+    (
+        "select split_part(s, 'b', 1), split_part(s, 'b', 2), lpad(s, 2, '-'), "
+        "rpad(s, 4, '-') from t"
+    ),
+    "select concat_ws('-', s, i, b), concat_ws(',', 'a', null, 'b') from t",
+    "select upper(null), lpad(null, 2, '-'), round(null), concat('a', null)",
+    "select 42 having 42 > 20",
+    "select -7 // 2, -7 % 2, 7 % -2, 7.5 % 2",
+    "select (170141183460469231731687303715884105727 % 1000)::int",
+    "select i, i % 2 as i from t order by i, 1",
 ]
 
 

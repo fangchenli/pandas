@@ -31,9 +31,15 @@ duckdb = pytest.importorskip("duckdb")
 pytestmark = pytest.mark.allow_conversion
 
 
+@pytest.mark.parametrize("backend", ["as written", "pyarrow"])
 @pytest.mark.parametrize("query", QUERIES)
-def test_written_query(query):
+def test_written_query(query, backend):
     tables = written_tables()
+    if backend == "pyarrow":
+        tables = {
+            name: table.convert_dtypes(dtype_backend="pyarrow")
+            for name, table in tables.items()
+        }
     result, expected = lazy_rows(query, tables), duckdb_rows(query, tables)
     if not sets_the_order(query):
         result, expected = in_any_order(result), in_any_order(expected)

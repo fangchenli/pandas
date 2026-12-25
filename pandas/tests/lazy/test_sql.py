@@ -127,6 +127,15 @@ class TestErrors:
             ("SELECT i FROM t UNION SELECT i, f FROM t", "column"),
             ("SELECT s + 1 FROM t", "number"),
             ("SELECT i FROM t WHERE s LIKE 'a!' ESCAPE '!'", "ends in its ESCAPE"),
+            ("SELECT i FROM t UNION SELECT s FROM t", "int and text"),
+            ("SELECT i FROM t WHERE s > 1", "cannot compare"),
+            (
+                "SELECT i FROM t WHERE i = s",
+                "cannot compare a column of int with one of text",
+            ),
+            ("SELECT DATE '1-01-01'", "not a time: '1-01-01'"),
+            ("SELECT TIMESTAMP '10:00'", "not a time: '10:00'"),
+            ("SELECT (SELECT i, f FROM t)", "has 2 columns"),
         ],
     )
     def test_not_valid(self, df, query, message):
@@ -142,8 +151,11 @@ class TestErrors:
             "DROP TABLE t",
             "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) "
             "SELECT n FROM r",
-            "SELECT i FROM t EXCEPT ALL SELECT i FROM t",
-            "SELECT sum(DISTINCT i) FROM t",
+            "SELECT sum(DISTINCT i) OVER () FROM t",
+            "SELECT rank(ORDER BY s) OVER (ORDER BY i) FROM t",
+            "SELECT count(*) OVER (ORDER BY i GROUPS 1 PRECEDING) FROM t",
+            "SELECT strftime(DATE '2020-01-01', '%j %U %q')",
+            "SELECT i FROM t WHERE i IN ()",
             "SELECT i FROM t USING SAMPLE 10%",
             "SELECT no_such_function(i) FROM t",
         ],
@@ -159,6 +171,14 @@ class TestErrors:
     def test_table_of_another_type(self):
         with pytest.raises(TypeError, match="table 't' must be a DataFrame"):
             sql("SELECT 1", t=[1, 2])
+
+    def test_subquery_of_many_rows_as_a_value(self, df):
+        # known only when the query runs
+        query = "SELECT i, (SELECT i FROM t WHERE i > {}) FROM t WHERE i < 2"
+        assert rows(query.format(4), t=df) == [(1, 5)]
+        assert rows(query.format(5), t=df) == [(1, None)]
+        with pytest.raises(ValueError, match="more than one row from the subquery"):
+            sql(query.format(3), t=df).collect()
 
 
 class TestMissingValues:
@@ -281,6 +301,37 @@ class TestObjectColumns:
         t = pd.DataFrame({"d": days, "x": [1, 2, 3]})
         assert rows("SELECT x FROM t WHERE d > DATE '2020-06-01'", t=t) == [(3,)]
         assert rows("SELECT year(d) FROM t WHERE x < 3", t=t) == [(2020,), (None,)]
+
+        query = "SELECT x, d + 1, max(d) OVER () - d FROM t WHERE d IS NOT NULL"
+        assert rows(query, t=t) == [
+            (1, pd.Timestamp("2020-02-01"), 458),
+            (3, pd.Timestamp("2021-05-04"), 0),
+        ]
+        for query in (
+            "SELECT max(d) - min(d) FROM t",
+            "SELECT DISTINCT max(d) OVER () - (SELECT min(d) FROM t) FROM t",
+            "SELECT max(a.d - b.d) FROM t a, t b",
+        ):
+            assert rows(query, t=t) == [(458,)]
+
+    @pytest.mark.parametrize("backend", ["numpy", "pyarrow"])
+    def test_lists_can_only_be_selected(self, backend):
+        t = pd.DataFrame({"v": [[1, 2], None], "x": [1, 2]})
+        if backend == "pyarrow":
+            t = t.convert_dtypes(dtype_backend="pyarrow")
+        assert sql("SELECT v FROM t WHERE x = 1", t=t).collect().shape == (1, 1)
+        assert rows("SELECT count(v), count(*) FROM t", t=t) == [(1, 2)]
+        for query in (
+            "SELECT DISTINCT v FROM t",
+            "SELECT max(v) FROM t",
+            "SELECT count(DISTINCT v) FROM t",
+            "SELECT max(v) OVER () FROM t",
+            "SELECT count(*) FROM t GROUP BY v",
+            "SELECT x FROM t ORDER BY v",
+            "SELECT a.x FROM t a JOIN t b ON a.v = b.v",
+        ):
+            with pytest.raises(UnsupportedSQLError, match="lists or structs"):
+                sql(query, t=t)
 
     def test_decimals(self):
         t = pd.DataFrame({"m": [Decimal("1.50"), None, Decimal("2.25")]})

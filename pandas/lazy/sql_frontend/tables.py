@@ -14,9 +14,11 @@ import pyarrow as pa
 
 from pandas._libs.lib import infer_dtype
 from pandas._libs.tslibs import iNaT
+
+from pandas.core.dtypes.missing import isna
+
 from pandas.core.arrays import (
     DatetimeArray,
-    NumpyExtensionArray,
     TimedeltaArray,
 )
 from pandas.lazy.backends.parquet_files import arrow_schema as arrow_schema_of
@@ -44,14 +46,10 @@ from pandas.lazy.threads import (
 _MANY_ROWS = 500_000
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
-    from pandas import (
-        DataFrame,
-        Series,
-    )
-    from pandas.core.arrays import ExtensionArray
+    from pandas import DataFrame
+    from pandas._typing import ArrayLike
     from pandas.lazy.frame import LazyDataFrame
+    from pandas.lazy.sql_frontend.binder import Statement
     from pandas.lazy.sql_frontend.names import Names
 
 # what an object column is read as, by what it holds
@@ -86,17 +84,21 @@ def as_lazy(table: DataFrame | LazyDataFrame) -> LazyDataFrame:
 
 
 def find_table(
-    tables: Mapping[str, DataFrame | LazyDataFrame], name: str, quoted: bool
+    statement: Statement, name: str, quoted: bool
 ) -> tuple[LazyDataFrame, str]:
     """The table called ``name``, a frame of the caller, else a file; and the name
     that stands for it however the query writes it."""
+    tables, frames = statement.tables, statement.frames
+    if name not in tables and not quoted:
+        alike = [key for key in tables if key.lower() == name.lower()]
+        if len(alike) == 1:
+            name = alike[0]
     if name in tables:
-        return as_lazy(tables[name]), name
-    alike = [key for key in tables if key.lower() == name.lower()]
-    if len(alike) == 1 and not quoted:
-        return as_lazy(tables[alike[0]]), alike[0]
+        if name not in frames:
+            frames[name] = typed(as_lazy(tables[name]))
+        return frames[name], name
     if name.lower().endswith(_FILE_ENDINGS) or os.path.isdir(name):
-        return scan(name), name
+        return typed(scan(name)), name
     known = ", ".join(map(repr, tables)) or "none"
     raise SQLError(f"no table {name!r}; the tables given are: {known}")
 
@@ -106,12 +108,17 @@ def table_relation(
 ) -> Relation:
     """``frame`` as a table of the query, each column under a name of its own.
     ``origin``: the name that every use of this table has in common."""
-    frame = _typed(frame)
     labels, plan = frame.columns, frame._plan
     physical = [
-        names.fresh(label, partial(_may_miss, plan, label), table=alias)
+        names.fresh(
+            label, partial(_may_miss, plan, label, names.looked_at), table=alias
+        )
         for label in labels
     ]
+    for label, name in zip(labels, physical, strict=True):
+        held = _held(frame, label)
+        if held is not None:
+            names.held[name] = held
     if physical != labels:
         frame = frame.select(
             *(col(a).alias(b) for a, b in zip(labels, physical, strict=True))
@@ -135,14 +142,19 @@ def _behind(plan: LogicalPlan, name: str) -> tuple[LogicalPlan, str]:
     return plan, name
 
 
-def _frame_column(plan: DataFrameSource, name: str) -> Series:
-    labels = [str(label) for label in plan.df.columns]
-    return plan.df.iloc[:, labels.index(name)]
+def _frame_column(plan: DataFrameSource, name: str) -> ArrayLike:
+    df = plan.df
+    labels = df.columns.tolist()
+    if name not in labels:
+        labels = [str(label) for label in labels]
+    return df._get_column_array(labels.index(name))
 
 
-def _typed(frame: LazyDataFrame) -> LazyDataFrame:
+def typed(frame: LazyDataFrame) -> LazyDataFrame:
     """``frame`` with a type for its object columns of booleans or numbers, which
     pandas has no other place for when some are missing."""
+    from pandas import Series
+
     casts = []
     for label, dtype in frame.schema.fields.items():
         if dtype.category != "object":
@@ -151,7 +163,7 @@ def _typed(frame: LazyDataFrame) -> LazyDataFrame:
         target = None
         if isinstance(plan, DataFrameSource):
             values = _frame_column(plan, name)
-            some = values.head(100).dropna()
+            some = Series(values[:100]).dropna()
             if len(some) and type(some.iloc[0]) in (str, datetime.date):
                 continue
             target = _OBJECT_TYPES.get(infer_dtype(values, skipna=True))
@@ -163,17 +175,38 @@ def _typed(frame: LazyDataFrame) -> LazyDataFrame:
     return frame.with_columns(*casts) if casts else frame
 
 
-def _has_missing(array: ExtensionArray) -> bool:
-    if isinstance(array, NumpyExtensionArray):
-        plain = array.to_numpy()
+def _held(frame: LazyDataFrame, label: str) -> str | None:
+    """What a column of Python or NumPy objects holds: "nested" for lists, structs
+    and maps, "date" for dates, None for the rest and other columns."""
+    dtype = frame.schema[label]
+    if dtype.arrow_type is not None or dtype.category != "object":
+        return None
+    plan, name = _behind(frame._plan, label)
+    if isinstance(plan, ParquetSource):
+        stored = arrow_schema_of(plan._files()[0]).field(name).type
+        if pa.types.is_nested(stored):
+            return "nested"
+        return "date" if pa.types.is_date(stored) else None
+    if not isinstance(plan, DataFrameSource):
+        return None
+    known = (value for value in _frame_column(plan, name) if value is not None)
+    first = next(known, None)
+    if isinstance(first, (list, tuple, dict, np.ndarray)):
+        return "nested"
+    return "date" if type(first) is datetime.date else None
+
+
+def _has_missing(array: ArrayLike) -> bool:
+    if isinstance(array, np.ndarray):
+        plain = array
         if plain.dtype.kind in "iub":
             return False
     elif isinstance(array, (DatetimeArray, TimedeltaArray)):
         plain = array.asi8
     else:
-        plain = None
-    if plain is None or plain.dtype.kind not in "fi" or len(plain) < _MANY_ROWS:
-        return bool(array.isna().any())
+        return bool(array._hasna)
+    if plain.dtype.kind not in "fi" or len(plain) < _MANY_ROWS:
+        return bool(isna(array).any())
     # The smallest value tells, without a mask: NaN is the least of floats that
     # hold one, and NaT is the least whole number.
     size = -(-len(plain) // thread_count())
@@ -184,7 +217,9 @@ def _has_missing(array: ExtensionArray) -> bool:
     return any(value == iNaT for value in least)
 
 
-def _may_miss(plan: LogicalPlan, name: str) -> bool:
+def _may_miss(
+    plan: LogicalPlan, name: str, looked_at: dict[tuple[int, str], bool]
+) -> bool:
     """Whether column ``name`` of ``plan`` may hold a missing value.
 
     A frame in memory is looked at (about 1 ms for a million rows, and only for
@@ -194,11 +229,14 @@ def _may_miss(plan: LogicalPlan, name: str) -> bool:
 
     plan, name = _behind(plan, name)
     if isinstance(plan, DataFrameSource):
-        array = _frame_column(plan, name).array
+        array = _frame_column(plan, name)
         if isinstance(array.dtype, ArrowDtype) and array.dtype.kind == "f":
             # (a NaN counts as missing in the engine, and not in ``isna``)
             return True
-        return _has_missing(array)
+        key = id(plan), name
+        if key not in looked_at:
+            looked_at[key] = _has_missing(array)
+        return looked_at[key]
     dtype = plan.resolve_schema()[name]
     if isinstance(plan, ParquetSource):
         stats = plan.column_statistics(name)

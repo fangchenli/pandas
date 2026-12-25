@@ -7,6 +7,7 @@ import re
 from decimal import (
     ROUND_HALF_UP,
     Decimal,
+    localcontext,
 )
 from typing import (
     TYPE_CHECKING,
@@ -14,6 +15,7 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 from sqlglot import exp
 
 from pandas import (
@@ -27,6 +29,7 @@ from pandas.lazy.expr import (
 )
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
+    UnsupportedSQLError,
     only,
     text_of,
     unsupported,
@@ -38,6 +41,7 @@ from pandas.lazy.sql_frontend.values import (
     Truth,
     Val,
     _constant_for,
+    _has_zone,
     any_missing,
     as_time,
     make_interval,
@@ -70,15 +74,50 @@ def as_text(values: Values, value: Value) -> Value:
             return Const("true" if constant else "false")
         if isinstance(constant, (Interval, Timedelta)):
             raise SQLError("an interval cannot be made text")
+        if isinstance(constant, Timestamp):
+            day, time = constant.strftime("%Y-%m-%d"), constant.strftime("%H:%M:%S.%f")
+            if value.is_date:
+                return Const(day)
+            whole, _, rest = time.partition(".")
+            rest = rest.rstrip("0")
+            return Const(f"{day} {whole}.{rest}" if rest else f"{day} {whole}")
+        if isinstance(constant, Decimal):
+            return Const(f"{constant:f}")
         return Const(str(constant))
     if kind == "bool":
         names = when(value.expr).then(lit("true")).otherwise(lit("false"))
         if value.missing:
             names = when(value.expr.is_not_null()).then(names).otherwise(None)
         return Val(names, value.may_miss)
-    if kind in ("duration", "other"):
+    if kind in ("duration", "other", "nested"):
         raise SQLError(f"a column of kind {kind} cannot be made text")
+    if value.is_date or kind == "date":
+        return Val(values.moment(value).dt.strftime("%Y-%m-%d"), value.may_miss)
+    if kind == "time" and not _has_zone(values.dtype(value.expr)):
+        # (as pandas writes them depends on the other rows)
+        written = _written(values, value.expr, "%Y-%m-%d %H:%M:%S.%f")
+        written = written.str.replace(r"\.0+$", "", regex=True)
+        written = written.str.replace(r"(\.\d*[1-9])0+$", r"\1", regex=True)
+        return Val(written, value.may_miss)
     return Val(value.expr.cast("str"), value.may_miss)
+
+
+def _written(values: Values, time: Expr, pattern: str) -> Expr:
+    """A column of times as text."""
+    arrow = values.dtype(time).arrow_type
+    if arrow is not None:
+        # Arrow has no %f: its %S has as many decimals as the type
+        if "%S.%f" in pattern:
+            time, pattern = time.cast(_arrow_times("us")), pattern.replace(".%f", "")
+        elif "%S" in pattern:
+            time = time.dt.floor("s").cast(_arrow_times("s"))
+        if "%f" in pattern:
+            raise UnsupportedSQLError("%f in a time format, other than after %S.")
+    return time.dt.strftime(pattern)
+
+
+def _arrow_times(unit: str) -> str:
+    return f"timestamp[{unit}][pyarrow]"
 
 
 def _text_arg(values: Values, node: exp.Expr) -> Value:
@@ -222,6 +261,82 @@ def _concat(values: Values, node: exp.Concat | exp.ConcatWs) -> Value:
         elif part != Const(""):
             result = Val(values.expr(result) + values.expr(part), False)
     return result
+
+
+def _concat_ws(values: Values, node: exp.ConcatWs) -> Value:
+    """CONCAT_WS, which leaves out missing values and their separators."""
+    only(node, "expressions", "safe", "coalesce")
+    between = values.constant(node.expressions[0], "the separator", str)
+    parts = [as_text(values, values.value(part)) for part in node.expressions[1:]]
+    parts = [part for part in parts if part != NULL]
+    if any(isinstance(part, Val) and part.missing for part in parts):
+        # (each with a separator before it, of which the first goes)
+        joined: Value = Const("")
+        for part in parts:
+            if isinstance(part, Const):
+                part = Const(between + part.value)
+            else:
+                part = Val((lit(between) + part.expr).fill_null(""), False)
+            joined = _joined(values, joined, part)
+        assert isinstance(joined, Val)
+        return Val(joined.expr.str.slice(len(between), None), False)
+    joined = parts[0] if parts else Const("")
+    for part in parts[1:]:
+        joined = _joined(values, _joined(values, joined, Const(between)), part)
+    return joined
+
+
+def _joined(values: Values, left: Value, right: Value) -> Value:
+    if isinstance(left, Const) and isinstance(right, Const):
+        return Const(left.value + right.value)
+    if Const("") in (left, right):
+        return right if left == Const("") else left
+    return Val(values.expr(left) + values.expr(right), False)
+
+
+def _split_part(values: Values, node: exp.SplitPart) -> Value:
+    only(node, "this", "delimiter", "part_index")
+    between = values.constant(node.args["delimiter"], "the separator", str)
+    at = values.constant(node.args["part_index"], "the number of a part", int)
+    value = _text_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    if at < 1 or not between:
+        raise unsupported(node)
+    if isinstance(value, Const):
+        parts = value.value.split(between)
+        return Const(parts[at - 1] if at <= len(parts) else "")
+    # what is after the separators before it, up to the next one
+    sep = re.escape(between)
+    end = values.end_of_text(value.expr)
+    before = rf"\A(?:(?s:.*?){sep}){{{at - 1}}}"
+    there = value.expr.str.contains(before, regex=True)
+    rest = value.expr.str.replace(before, "", regex=True)
+    part = rest.str.replace(rf"(?s:{sep}.*){end}", "", regex=True)
+    result = when(values._never_na(Truth(there))).then(part).otherwise("")
+    if value.missing:
+        result = when(value.expr.is_not_null()).then(result).otherwise(None)
+    return Val(result, value.may_miss)
+
+
+def _pad(values: Values, node: exp.Pad) -> Value:
+    """LPAD and RPAD, which also cut a longer text."""
+    only(node, "this", "expression", "fill_pattern", "is_left")
+    width = values.constant(node.expression, "the length of a text", int)
+    fill = node.args.get("fill_pattern")
+    char = values.constant(fill, "the filling", str) if fill is not None else " "
+    if len(char) != 1:
+        raise unsupported(node, "a filling that is not one character")
+    value = _text_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    width, left = max(width, 0), bool(node.args.get("is_left"))
+    if isinstance(value, Const):
+        text = value.value[:width]
+        return Const(text.rjust(width, char) if left else text.ljust(width, char))
+    cut = value.expr.str.slice(0, width)
+    side = "left" if left else "right"
+    return Val(cut.str.pad(width, side=side, fillchar=char), value.may_miss)
 
 
 def _strpos(values: Values, node: exp.StrPosition) -> Value:
@@ -387,7 +502,10 @@ def rounded(values: Values, value: Value, digits: int) -> Value:
         if value.value is None:
             return value
         exact = Decimal(str(value.value))
-        return Const(exact.quantize(Decimal(1).scaleb(-digits), ROUND_HALF_UP))
+        if not exact.is_finite():
+            return value
+        with localcontext(prec=100):
+            return Const(exact.quantize(Decimal(1).scaleb(-digits), ROUND_HALF_UP))
     if values.kind(value) == "int" and digits >= 0:
         return value
     scale = 10.0 ** abs(digits)
@@ -400,10 +518,33 @@ def rounded(values: Values, value: Value, digits: int) -> Value:
     return Val(when(x < 0).then(-size).otherwise(size), value.may_miss)
 
 
+def _trunc(values: Values, node: exp.Trunc) -> Value:
+    """Without the digits after the point."""
+    only(node, "this")
+    value = _number_arg(values, node.this)
+    if isinstance(value, Const):
+        return value if value.value is None else Const(math.trunc(value.value))
+    if values.kind(value) == "int":
+        return value
+    x = value.expr
+    return Val(when(x < 0).then(-(-x // 1)).otherwise(x // 1), value.may_miss)
+
+
+def _exp(values: Values, node: exp.Exp) -> Value:
+    return _power(values, exp.Pow(this=_E, expression=node.this))
+
+
+_E = exp.Literal.number(repr(math.e))
+
+
 def _sqrt(values: Values, node: exp.Sqrt) -> Value:
     value = _number_arg(values, node.this)
     if isinstance(value, Const):
-        return value if value.value is None else Const(math.sqrt(value.value))
+        if value.value is None:
+            return value
+        if value.value < 0:
+            raise SQLError(f"the square root of {value.value}")
+        return Const(math.sqrt(value.value))
     return Val(values.as_float(value).expr ** 0.5, True)
 
 
@@ -415,7 +556,9 @@ def _power(values: Values, node: exp.Pow) -> Value:
     if NULL in (base, power):
         return NULL
     if isinstance(base, Const) and isinstance(power, Const):
-        return Const(float(base.value) ** float(power.value))
+        with np.errstate(all="ignore"):
+            result = float(np.float64(base.value) ** np.float64(power.value))
+        return NULL if math.isnan(result) else Const(result)
 
     def as_float(value: Value) -> Expr:
         if isinstance(value, Const):
@@ -469,6 +612,14 @@ def _greatest(values: Values, node: exp.Greatest | exp.Least) -> Value:
     given = [value for value in given if value != NULL]
     if not given:
         return NULL
+    kinds = {values.kind(value) for value in given} - {"text"}
+    if len(kinds) == 1:
+        # (a text among numbers is one)
+        (kind,) = kinds
+        given = [
+            Const(_constant_for(v.value, kind)) if isinstance(v, Const) else v
+            for v in given
+        ]
     best = given[0]
     for value in given[1:]:
         first = values._never_na(values.compare(op, best, value))
@@ -530,6 +681,8 @@ _PART_NAMES = {
 
 def _part(values: Values, node: exp.Expr, name: str, of: exp.Expr) -> Value:
     name = _PART_NAMES.get(name.lower(), name.lower())
+    if name == "epoch":
+        return _epoch(values, exp.TimeToUnix(this=of))
     if name not in _PARTS:
         raise unsupported(node, f"the part {name}")
     value = _time_arg(values, of)
@@ -538,7 +691,10 @@ def _part(values: Values, node: exp.Expr, name: str, of: exp.Expr) -> Value:
     on_column, on_constant = _PARTS[name]
     if isinstance(value, Const):
         return Const(on_constant(value.value))
-    return Val(on_column(value.expr), value.may_miss)
+    x = value.expr
+    if name in ("hour", "minute", "second") and values.kind(value) == "date":
+        x = values.moment(value)
+    return Val(on_column(x), value.may_miss)
 
 
 def _extract(values: Values, node: exp.Extract) -> Value:
@@ -656,16 +812,34 @@ def _date_add(values: Values, node: exp.DateAdd | exp.DateSub) -> Value:
 def _strftime(values: Values, node: exp.TimeToStr) -> Value:
     only(node, "this", "format")
     pattern = values.constant(node.args.get("format"), "a time format", str)
+    for code in re.findall(r"%-?(.)", pattern):
+        if code not in "aAbBdfHIjmMpSUwWyY%":
+            # (databases differ in the others)
+            raise unsupported(node, f"%{code} in a time format")
     value = _time_arg(values, node.this)
     if value == NULL:
         return NULL
     if isinstance(value, Const):
         return Const(value.value.strftime(pattern))
-    return Val(values.moment(value).dt.strftime(pattern), value.may_miss)
+    return Val(_written(values, values.moment(value), pattern), value.may_miss)
+
+
+def _epoch(values: Values, node: exp.TimeToUnix) -> Value:
+    """Seconds since 1970."""
+    only(node, "this")
+    value = _time_arg(values, node.this)
+    if value == NULL:
+        return NULL
+    second = Timedelta(seconds=1)
+    if isinstance(value, Const):
+        return Const((value.value - Timestamp(0)) / second)
+    if _has_zone(values.dtype(value.expr)):
+        raise unsupported(node, "a time with a time zone")
+    return Val((values.moment(value) - Timestamp(0)) / second, value.may_miss)
 
 
 def _today(values: Values, node: exp.Expr) -> Value:
-    return Const(values.names.now.normalize())
+    return Const(values.names.now.normalize(), is_date=True)
 
 
 def _now(values: Values, node: exp.Expr) -> Value:
@@ -717,13 +891,25 @@ def _cast(values: Values, node: exp.Cast) -> Value:
             digits = int(to.expressions[1].name)
         elif not to.expressions:
             digits = 3
-        return rounded(values, _to_float(values, value, "float64", node), digits)
+        if not isinstance(value, Const):
+            value = _to_float(values, value, "float64", node)
+        elif not isinstance(value.value, (int, Decimal)):
+            number = _constant_for(value.value, "float")
+            if not isinstance(number, (int, float, Decimal)):
+                raise SQLError(f"{text_of(node.this)} is not a number")
+            value = Const(number)
+        return rounded(values, value, digits)
     if target is _T.DATE or target in _TIMES:
         if kind not in ("text", "time", "date", "object"):
             raise SQLError(f"{text_of(node.this)} is not a time")
+        if to.expressions:
+            raise unsupported(node, "a number of digits of a time")
         if isinstance(value, Const):
-            moment = as_time(value.value)
-            return Const(moment.normalize() if target is _T.DATE else moment)
+            # (without a time zone that the text may name)
+            moment = as_time(value.value).tz_localize(None)
+            if target is _T.DATE:
+                return Const(moment.normalize(), is_date=True)
+            return Const(moment)
         x = value.expr
         if kind == "text":
             x = x.cast("datetime64[us]")
@@ -731,7 +917,7 @@ def _cast(values: Values, node: exp.Cast) -> Value:
             return (
                 value
                 if kind in ("date", "object")
-                else Val(x.dt.floor("D"), value.may_miss)
+                else Val(x.dt.floor("D"), value.may_miss, is_date=True)
             )
         return Val(values.moment(Val(x, value.may_miss)), value.may_miss)
     raise unsupported(node, f"the type {to.sql(dialect='duckdb')}")
@@ -745,14 +931,17 @@ def _to_integer(values: Values, value: Value, name: str, node: exp.Cast) -> Valu
             return Const(int(number))
         if not isinstance(number, (int, float, Decimal)):
             raise SQLError(f"{text_of(node.this)} is not a number")
+        if not math.isfinite(number):
+            raise SQLError(f"{text_of(node.this)} is not a whole number")
+        if isinstance(number, float):
+            return Const(round(number))
         whole = rounded(values, Const(number), 0)
         assert isinstance(whole, Const)
         return Const(int(whole.value))
     if kind not in ("int", "float", "bool", "text"):
         raise SQLError(f"{text_of(node.this)} is not a number")
     if kind == "float":
-        value = rounded(values, value, 0)
-        assert isinstance(value, Val)
+        value = _to_nearest(values, value)
     dtype = values.dtype(value.expr)
     masked = name.replace("int", "Int").replace("uI", "UI")
     plain = masked if value.missing else name
@@ -762,13 +951,29 @@ def _to_integer(values: Values, value: Value, name: str, node: exp.Cast) -> Valu
     )
 
 
+def _to_nearest(values: Values, value: Val) -> Val:
+    """The nearest whole number, as a cast finds it: half of a float goes to the
+    even one, half of a decimal away from zero."""
+    arrow = values.dtype(value.expr).arrow_type
+    whole = rounded(values, value, 0)
+    assert isinstance(whole, Val)
+    if arrow is not None and pa.types.is_decimal(arrow):
+        return whole
+    x, up = value.expr, whole.expr
+    half = (abs(up - x) == 0.5) & (abs(up) % 2 == 1)
+    towards_zero = when(x < 0).then(up + 1).otherwise(up - 1)
+    return Val(when(half).then(towards_zero).otherwise(up), value.may_miss)
+
+
 def _to_float(values: Values, value: Value, name: str, node: exp.Cast) -> Value:
     kind = values.kind(value)
     if isinstance(value, Const):
         number = _constant_for(value.value, "float")
         if not isinstance(number, (int, float, Decimal)):
             raise SQLError(f"{text_of(node.this)} is not a number")
-        return Const(number if name == "float64" else float(np.float32(number)))
+        plain = float(number if name == "float64" else np.float32(number))
+        # (NaN is a missing value in pandas)
+        return NULL if math.isnan(plain) else Const(plain)
     if kind not in ("int", "float", "bool", "text"):
         raise SQLError(f"{text_of(node.this)} is not a number")
     dtype = values.dtype(value.expr)
@@ -803,6 +1008,7 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.Ceil: _floor,
     exp.Coalesce: _coalesce,
     exp.Concat: _concat,
+    exp.ConcatWs: _concat_ws,
     exp.CurrentDate: _today,
     exp.CurrentTimestamp: _now,
     exp.DateAdd: _date_add,
@@ -814,6 +1020,7 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.DateTrunc: _truncate,
     exp.TimestampTrunc: _truncate,
     exp.DayOfWeek: _day_of_week,
+    exp.Exp: _exp,
     exp.Extract: _extract,
     exp.Floor: _floor,
     exp.Greatest: _greatest,
@@ -822,6 +1029,7 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.Length: _on_text(lambda x: x.str.len(), len),
     exp.Lower: _on_text(lambda x: x.str.lower(), str.lower),
     exp.Nullif: _nullif,
+    exp.Pad: _pad,
     exp.Pow: _power,
     exp.RegexpReplace: _regexp_replace,
     exp.Repeat: _repeat,
@@ -830,11 +1038,14 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
     exp.Right: _right,
     exp.Round: _round,
     exp.Sign: _sign,
+    exp.SplitPart: _split_part,
     exp.Sqrt: _sqrt,
     exp.StrPosition: _strpos,
     exp.Substring: _substring,
     exp.TimeToStr: _strftime,
+    exp.TimeToUnix: _epoch,
     exp.Trim: _trim,
+    exp.Trunc: _trunc,
     exp.Upper: _on_text(lambda x: x.str.upper(), str.upper),
     **{
         node: _part_function(name)
@@ -851,4 +1062,15 @@ FUNCTIONS: dict[type[exp.Expr], Callable[[Values, Any], Value]] = {
             (exp.Second, "second"),
         )
     },
+}
+
+# Functions that are NULL if an argument is
+STRICT = FUNCTIONS.keys() - {
+    exp.Cast,
+    exp.Coalesce,
+    exp.Concat,
+    exp.ConcatWs,
+    exp.Greatest,
+    exp.Least,
+    exp.Nullif,
 }
