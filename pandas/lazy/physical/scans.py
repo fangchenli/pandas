@@ -53,6 +53,7 @@ from pandas.lazy.backends.convert import (
 from pandas.lazy.backends.csv_reader import (
     ColumnType,
     CSVReader,
+    OtherTypes,
     SourceKey,
     column_names,
     source_files,
@@ -2211,33 +2212,9 @@ class PhysicalCSVScan(PhysicalPlan):
     ) -> Iterator[ArrayDict]:
         """The rows of ``reader``, a batch for each part of a file."""
 
-        fields = self.schema.fields
-
-        def engine_arrays(columns: ArrayDict) -> tuple[int, ArrayDict]:
+        def finished(columns: ArrayDict) -> tuple[int, ArrayDict]:
             n = len(next(iter(columns.values())))
-            arrays: ArrayDict = {}
-            others: dict[str, pa.Array] = {}
-            for name, values in columns.items():
-                arrays[name] = values
-                if isinstance(values, np.ndarray):
-                    if fields[name].numpy_dtype != values.dtype:
-                        # (bools of a column that has missing values)
-                        arrays[name] = values.astype(fields[name].numpy_dtype)
-                elif name in self.coded:
-                    arrays[name] = pc.dictionary_encode(values)
-                elif fields[name].arrow_type != values.type or self.dtype_backend:
-                    others[name] = values
-            if others:
-                batch = pa.RecordBatch.from_pydict(others)
-                arrays.update(
-                    _scanned_arrays(
-                        eager_csv_nulls(batch, self.dtype_backend),
-                        self.dtype_backend,
-                        0,
-                        schema=self.schema,
-                        index=False,
-                    )
-                )
+            arrays = self._engine_arrays(columns)
             if n and self.batch_ops:
                 arrays = through_operators(self.batch_ops, arrays, context)
             return n, arrays
@@ -2249,7 +2226,7 @@ class PhysicalCSVScan(PhysicalPlan):
             return
         row_offset = 0
         few = left is not None or context.stop_early
-        with closing(reader.batches(engine_arrays, few)) as batches:
+        with closing(reader.batches(finished, few)) as batches:
             for n, arrays in batches:
                 if left is not None and n > left:
                     n = left
@@ -2269,16 +2246,86 @@ class PhysicalCSVScan(PhysicalPlan):
                     if not left:
                         return
 
+    def _engine_arrays(self, columns: ArrayDict) -> ArrayDict:
+        """What the reader gave, in the types of the schema."""
+        fields = self.schema.fields
+        arrays: ArrayDict = {}
+        others: dict[str, pa.Array] = {}
+        for name, values in columns.items():
+            arrays[name] = values
+            if isinstance(values, np.ndarray):
+                if fields[name].numpy_dtype != values.dtype:
+                    # (bools of a column that has missing values)
+                    arrays[name] = values.astype(fields[name].numpy_dtype)
+            elif name in self.coded:
+                arrays[name] = pc.dictionary_encode(values)
+            elif fields[name].arrow_type != values.type or self.dtype_backend:
+                others[name] = values
+        if others:
+            batch = pa.RecordBatch.from_pydict(others)
+            arrays.update(
+                _scanned_arrays(
+                    eager_csv_nulls(batch, self.dtype_backend),
+                    self.dtype_backend,
+                    0,
+                    schema=self.schema,
+                    index=False,
+                )
+            )
+        return arrays
+
+    def in_batches(self) -> bool:
+        """Whether all rows of the files come from the parser, part by part."""
+        return self.limit is None and self.n_rows is None and self._reader() is not None
+
+    def widths(self) -> tuple[float, dict[str, float]]:
+        """The bytes of a line, and those of each column's value in memory, on average
+        over the first block."""
+        assert self.key is not None
+        format, files = self.key.format, source_files(self.key)[:1]
+
+        def measure() -> tuple[float, dict[str, float]]:
+            n_read, block = format.first_rows(files[0])
+            n = max(block.num_rows, 1)
+            names = block.schema.names
+            sizes = {
+                name: column.nbytes / n
+                for name, column in zip(names, block.columns, strict=True)
+            }
+            return max(n_read / n, 1), sizes
+
+        return kept(f"widths {format}", files, measure)
+
+    def file_rows(self) -> int:
+        """About the rows of the files, judged by the first block."""
+        assert self.key is not None
+        size = sum(map(os.path.getsize, source_files(self.key)))
+        return int(size / self.widths()[0])
+
     def decoded_size(self) -> int:
         """About the bytes the scanned columns take in memory, judged by the first
         block; 0 where Arrow reads the files."""
         if self._reader() is None:
             return 0
-        assert self.key is not None
-        files = source_files(self.key)
-        n_read, block = self.key.format.first_rows(files[0], self.columns)
-        size = sum(map(os.path.getsize, files))
-        return int(block.nbytes * size / max(n_read, 1))
+        widths = self.widths()[1]
+        row = sum(widths[name] for name in self.columns or widths)
+        return int(row * self.file_rows())
+
+    def sampled(self, then: Callable[[ArrayDict], ArrayLike]) -> list[ArrayLike]:
+        """``then`` of the rows of a few places spread over the files. (A place inside
+        of quotes gives other rows, or is left out.)"""
+        reader = self._reader()
+        assert reader is not None
+
+        def read(part: Any) -> ArrayLike | None:
+            try:
+                return then(self._engine_arrays(reader.rows(part)))
+            except (OtherTypes, ValueError):
+                return None
+
+        pool = shared_pool("lazy-sample")
+        found = pool.map(read, reader.places(_SAMPLED_GROUPS))
+        return [values for values in found if values is not None and len(values)]
 
     def codable(self, names: set[str], limit: int | None) -> dict[str, pa.DataType]:
         """The text columns of ``names`` to give as codes, by their type in the engine:

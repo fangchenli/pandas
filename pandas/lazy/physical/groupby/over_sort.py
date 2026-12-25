@@ -103,7 +103,7 @@ _CUT_RATIO = 2
 
 
 def over_sorts(plan: PhysicalPlan, context: ExecutionContext) -> PhysicalPlan:
-    """``plan`` with each group-by and distinct that is right above a sort of a Parquet
+    """``plan`` with each group-by and distinct that is right above a sort of a file
     scan too big to read whole above the scan, the sort's keys as columns."""
     from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
 

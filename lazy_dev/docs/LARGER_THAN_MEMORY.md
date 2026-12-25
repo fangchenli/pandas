@@ -1378,7 +1378,7 @@ table of a left join, both tables of an outer join in order whose keys are not
 integers or text, and windows that need the whole column or the
 rows after it: `x - x.mean()`, `.over()` without partition columns, negative
 shifts, `bfill` and `cum_mean`. So are windows over computed partition keys and
-over inputs with categorical or nested columns, and the CSV files of a join.
+over inputs with categorical or nested columns.
 
 Decimals, dates, time zones and binary columns of a file that pandas did not
 write are read as objects, as `read_parquet` does, and operators over objects
@@ -1509,8 +1509,27 @@ which eager leaves as text and the lazy engine makes dates.
   read, separators of several characters and headers of several lines.
 - **The budget** now holds for group-bys, sorts, distincts, windows, concats and
   copies to Parquet. At 200 MB, seconds / peak: distinct on two columns 0.52 / 273
-  MB, sort to Parquet 2.7 / 328 MB, copy 0.97 / 314 MB, window 0.61 / 202 MB. A
-  join holds the columns it reads of a CSV file.
+  MB, sort to Parquet 2.7 / 328 MB, copy 0.97 / 314 MB, window 0.61 / 202 MB.
+- **Joins** take CSV files as they take Parquet files: the largest table streams and
+  the others are split by key when they do not fit. What the footers of a Parquet file
+  tell is estimated from the first block (`physical/join/csv_tables.py`): the rows
+  and the bytes of a value. Nothing relies on these numbers but the choice of the way.
+  The range of a key is not known, so a semi or anti join holds the keys rather than
+  a byte for each, or splits both tables; an outer join in order takes a sample of
+  the key from places spread over the files.
+
+Joins of a file of 381 MB and 8M rows with itself at 200 MB,
+seconds / peak:
+
+| | before | now | same data in Parquet |
+|---|---|---|---|
+| with the 1% of rows a filter keeps | 0.79 / 377 | 0.78 / 140 | 0.32 / 210 |
+| with all rows | 0.82 / 543 | 1.1 / 280 | 0.59 / 316 |
+
+The first round of this work had a mistake that this one found: a filter below a chain
+of three or more tables only marks its rows, and the marks were lost as the parts of a
+CSV file were put together, so the join took all rows. `through_operators` now gives
+the rows themselves.
 
 Random queries over Parquet files, run for this change, found three older mistakes: a
 distinct above `x - x.mean()` failed under a small budget (the texts were no codes
@@ -1553,6 +1572,9 @@ memory, streamed and split; `test_text_join.py` does so for text.
 `pandas/tests/lazy/test_join_side.py` does the same for all but inner
 joins (repeated, sparse and two-part keys, empty sides, names both tables
 have, windows and limits above the join) and for joins whose order is seen.
+
+`pandas/tests/lazy/test_csv_joins.py` runs every kind of join over CSV files read in
+small parts, with other types found on the way, and checks the estimates.
 
 `pandas/tests/lazy/test_partitions.py` checks the parts themselves: values that
 outgrow `int32` in a later batch, in memory and on disk, batches in turn, and

@@ -55,10 +55,7 @@ from pandas.lazy.engine import parallel
 from pandas.lazy.engine.parallel import (
     concat_morsel_results,
 )
-from pandas.lazy.expr_props import (
-    is_cheap,
-    is_row_wise,
-)
+from pandas.lazy.expr_props import is_cheap
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.physical import (
     ExecutionContext,
@@ -94,6 +91,7 @@ from pandas.lazy.physical.batching import (
     read_ahead,
     stream_rows,
 )
+from pandas.lazy.physical.by_row import works_by_row
 from pandas.lazy.physical.children import with_inputs
 from pandas.lazy.physical.distinct_one_table import fits_one_table
 from pandas.lazy.physical.gather import take_all_columns
@@ -187,7 +185,7 @@ def _streamed_aggregate(
     scan = pipeline.source_node
     if scan is None:
         # the batches of a join or a concat
-        return node if all(map(_row_wise, pipeline.operators)) else None
+        return node if all(map(works_by_row, pipeline.operators)) else None
     if isinstance(node, PhysicalSort):
         return node
     budget = ctx.memory_budget
@@ -272,7 +270,7 @@ def _carried_codes(
 ) -> dict[str, pa.DataType]:
     """The text columns of a scan that the sort or distinct it feeds takes as
     codes (physical/text_codes.py)."""
-    if not all(map(_row_wise, pipeline.operators)):
+    if not all(map(works_by_row, pipeline.operators)):
         # (others may join the batches, and the codes become text)
         return {}
     node = _batch_taker(pipeline.sink)
@@ -482,7 +480,7 @@ _NUMBERED_ROWS = 1 << 19
 
 
 def _streams_into_join(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
-    """Whether a pipeline that reads a Parquet scan into a join hands the
+    """Whether a pipeline that reads a file scan into a join hands the
     join the scan's batches: a chain the table that streams through the
     others (physical/join/stream.py), or one that is split by key; a left,
     semi or anti join either table (physical/join/side.py)."""
@@ -498,7 +496,7 @@ def _streamed_sides(
     pipeline: Pipeline, ctx: ExecutionContext
 ) -> dict[int, join_memory.StreamedSide]:
     """The tables that the left, outer, semi or anti join which ``pipeline``, a
-    Parquet scan alone, feeds takes batch by batch."""
+    file scan alone, feeds takes batch by batch."""
     sink = pipeline.sink
     if (
         isinstance(sink, NodeSink)
@@ -517,8 +515,12 @@ def _joins_in_batches(ctx: ExecutionContext) -> bool:
 
 
 def _reads_scan_alone(pipeline: Pipeline) -> bool:
-    """Whether a pipeline is a Parquet scan and at most a choice of its
-    columns (what ``join_memory.base_scan`` looks through)."""
+    """Whether a pipeline is a file scan and only what ``join_memory.base_scan`` looks
+    through: a choice of columns, or for a CSV file what works row by row."""
+    if isinstance(pipeline.source_node, PhysicalCSVScan):
+        return pipeline.source_node.in_batches() and all(
+            map(works_by_row, pipeline.operators)
+        )
     return isinstance(pipeline.source_node, PhysicalParquetScan) and all(
         isinstance(op, PhysicalMaterialize) or join_memory.picks_columns(op)
         for op in pipeline.operators
@@ -532,7 +534,7 @@ def _takes_join_batches(pipeline: Pipeline, ctx: ExecutionContext) -> bool:
     as the table that streams through it, or to a concat."""
     if _streamed_aggregate(pipeline, ctx) is not None:
         return True
-    return all(map(_row_wise, pipeline.operators)) and (
+    return all(map(works_by_row, pipeline.operators)) and (
         _is_streamed_left(pipeline, ctx)
         or _is_streamed_base(pipeline, ctx)
         or _feeds_concat(pipeline)
@@ -619,7 +621,7 @@ def _streams_into_concat(pipeline: Pipeline) -> bool:
         and isinstance(pipeline.sink, NodeSink)
         and pipeline.sink.scans_stream
         and isinstance(pipeline.source_node, _FILE_SCANS)
-        and all(map(_row_wise, pipeline.operators))
+        and all(map(works_by_row, pipeline.operators))
     )
 
 
@@ -673,7 +675,7 @@ def _chain_split(
 
 def _chain_slot(pipeline: Pipeline, ctx: ExecutionContext) -> int | None:
     """The base that streams through the join chain that ``pipeline``, a
-    Parquet scan alone, feeds; None when it feeds none or none streams."""
+    file scan alone, feeds; None when it feeds none or none streams."""
     sink = pipeline.sink
     if (
         isinstance(sink, NodeSink)
@@ -874,7 +876,7 @@ def _streams_out(pipeline: Pipeline) -> bool:
     """Whether the last pipeline of a ``BatchSink`` graph is row-wise
     operators only, so it can take its source batch by batch."""
     return isinstance(pipeline.sink, BatchSink) and all(
-        _row_wise(op) for op in pipeline.operators
+        works_by_row(op) for op in pipeline.operators
     )
 
 
@@ -897,19 +899,6 @@ def _cheap(op: PhysicalPlan) -> bool:
             for e in (f.predicate, *(f.exprs or ()))
             if e is not None
         )
-    return False
-
-
-def _row_wise(op: PhysicalPlan) -> bool:
-    """Whether ``op`` gives the same rows run on each batch as on all."""
-    if isinstance(op, PhysicalMaterialize):
-        return True
-    if isinstance(op, PhysicalProject):
-        return all(is_row_wise(e._ir) for e in op.exprs)
-    if isinstance(op, PhysicalFilter):
-        return is_row_wise(op.predicate._ir)
-    if isinstance(op, PhysicalFusedPipeline):
-        return all(f.op_type != "limit" and f.is_row_wise for f in op.operations)
     return False
 
 
@@ -1353,13 +1342,17 @@ class PipelineExecutor:
         # read 4 files completely for 1000 rows (2,788 ms vs 137 ms).
         if _streams_into_join(pipeline, ctx):
             scan = pipeline.source_node
-            assert isinstance(scan, PhysicalParquetScan)
+            assert isinstance(scan, _FILE_SCANS)
             assert ctx.memory_budget is not None
             rows = join_memory.batch_rows(ctx.memory_budget, scan.output_schema)
-            node = dataclasses.replace(scan, stream_rows=rows)
-            for op in pipeline.operators:
-                if not isinstance(op, PhysicalMaterialize):
-                    node = with_inputs(op, [node])
+            if isinstance(scan, PhysicalCSVScan):
+                # each batch through them on the thread that parsed it
+                node = dataclasses.replace(scan, batch_ops=tuple(pipeline.operators))
+            else:
+                node = dataclasses.replace(scan, stream_rows=rows)
+                for op in pipeline.operators:
+                    if not isinstance(op, PhysicalMaterialize):
+                        node = with_inputs(op, [node])
             # batches a filter thinned out are joined back to about ``rows``
             stream = read_ahead(gathered(node.execute_batches(ctx), rows))
             morsel = Morsel({}, stream=stream)
@@ -1407,7 +1400,7 @@ class PipelineExecutor:
                 (streamed is not None or isinstance(node, PhysicalCSVScan))
                 and not ctx.source_index_read
                 and ops
-                and all(_row_wise(op) for op in ops)
+                and all(works_by_row(op) for op in ops)
             ):
                 # each batch through them on the thread that read it
                 node = dataclasses.replace(
@@ -1488,7 +1481,7 @@ class PipelineExecutor:
                     isinstance(source, NodeSink)
                     and source.streams
                     and any(isinstance(op, _CUTS_ROWS) for op in pipeline.operators)
-                    and all(map(_row_wise, pipeline.operators))
+                    and all(map(works_by_row, pipeline.operators))
                 ):
                     # filtered batch by batch, and only then joined
                     parts = source.bound().execute_batches(ctx)

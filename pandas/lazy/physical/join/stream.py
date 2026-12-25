@@ -1,7 +1,7 @@
 """
 A join chain whose largest table streams through it.
 
-When the largest base of a join chain is a Parquet scan too big to read
+When the largest base of a join chain is a file scan too big to read
 whole (``MemoryBudget.too_big_to_read_whole``), the pipeline engine hands
 the chain that scan's batches as they are read (``StreamedBatches``)
 instead of the whole table. A chain is all inner
@@ -17,7 +17,7 @@ joins as written. No chain streams that leaves columns for the aggregate above
 to gather (``deferred``): those are published once for the whole result.
 
 Which table streams, and which of the others would not fit and are split by
-key, is decided from the Parquet footers (physical/join/memory.py). A split
+key, is decided before anything is read (physical/join/memory.py). A split
 table's batches are written to disk part by part, and the chain runs once
 for each group of parts (physical/join/split.py).
 """

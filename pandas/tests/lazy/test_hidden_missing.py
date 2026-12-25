@@ -73,6 +73,8 @@ QUERIES = {
 }
 
 
+# (a join by a float holds its tables)
+@pytest.mark.filterwarnings("ignore:lazy. a join will hold")
 @pytest.mark.parametrize("budget", [None, 4_000_000])
 @pytest.mark.parametrize("name", QUERIES)
 def test_same_as_in_memory(source, table, name, budget):

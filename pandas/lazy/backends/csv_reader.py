@@ -60,6 +60,8 @@ if TYPE_CHECKING:
 PART_BYTES = 1 << 23
 _FIRST_PART_BYTES = 1 << 16
 _LAST_PART_BYTES = 1 << 20
+# What is read at a place of a sample
+_PLACE_BYTES = 1 << 16
 # Parts read beyond one per thread, so that no thread waits for the oldest
 _READ_AHEAD = 2
 
@@ -150,6 +152,10 @@ def first_types(key: SourceKey) -> dict[str, ColumnType] | None:
 def column_names(format: CSVFormat, file: str) -> list[str] | None:
     """The names of the columns of a file. None if its header is of several lines, or
     shorter than the first row (which eager pandas takes for an index)."""
+    return kept(f"names {format}", [file], lambda: _column_names(format, file))
+
+
+def _column_names(format: CSVFormat, file: str) -> list[str] | None:
     with open(file, "rb") as lines:
         start = lines.read(format.first_values(file))
         if start.count(b'"') % 2:
@@ -237,7 +243,7 @@ class CSVReader:
         pending: deque[tuple[_Part, Future[T]]] = deque()
 
         def read(part: _Part) -> T:
-            return then(self._read(part))
+            return then(self.rows(part))
 
         def upcoming() -> tuple[_Part, Future[T]] | None:
             while len(pending) < width + _READ_AHEAD:
@@ -289,6 +295,24 @@ class CSVReader:
                 for _, future in pending:
                     future.cancel()
 
+    def places(self, n: int) -> Iterator[_Part]:
+        """Short parts at ``n`` places, evenly spread over the files."""
+        starts = [self.format.first_values(file) for file in self.files]
+        ends = [os.path.getsize(file) for file in self.files]
+        size = sum(ends) - sum(starts)
+        every = max(size // n, _PLACE_BYTES)
+        for file, start, end in zip(self.files, starts, ends, strict=True):
+            with open(file, "rb") as lines:
+                for at in range(start, end, every):
+                    if at > start:
+                        lines.seek(at - 1)
+                        lines.readline()
+                        at = lines.tell()
+                    lines.seek(min(at + _PLACE_BYTES, end) - 1)
+                    lines.readline()
+                    if lines.tell() > at:
+                        yield _Part(file, at, lines.tell())
+
     def _parts(self, few: bool) -> Iterator[_Part]:
         size = _FIRST_PART_BYTES if few else PART_BYTES
         for file in self.files:
@@ -307,7 +331,8 @@ class CSVReader:
                     start = stop
                     size = min(2 * size, PART_BYTES)
 
-    def _read(self, part: _Part) -> ArrayDict:
+    def rows(self, part: _Part) -> ArrayDict:
+        """The rows of ``part``, in the types the columns are planned with."""
         names = tuple(self.names[part.file])
         idle = self._idle.setdefault(names, [])
         try:

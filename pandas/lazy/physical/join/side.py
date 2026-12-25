@@ -4,7 +4,7 @@ A left, outer, semi or anti join whose tables come batch by batch.
 Such a join gives its rows in the left table's order, each left row with its
 matches in the right table's order (or once, or not at all), so its result
 is that of the left table's batches one after the other. When the left table
-is a Parquet scan too big to read whole, or itself the result of a join that
+is a file scan too big to read whole, or itself the result of a join that
 streams, the join takes it batch by batch: the right table is held, with one
 lookup of its keys that every batch goes through (``HeldSide``). A right join
 is planned as a left one with its tables swapped.
@@ -13,7 +13,7 @@ An outer join gives its rows in the order of their keys, so it only comes in
 batches when nobody sees the order: a left join's rows, and then the right rows
 that no batch had a match for.
 
-A right table that is a Parquet scan too big to read whole is not held:
+A right table that is a file scan too big to read whole is not held:
 
 - A semi or anti join only asks whether a key is among the right table's. Its
   batches are marked in a table of one byte per value of the key's range,
