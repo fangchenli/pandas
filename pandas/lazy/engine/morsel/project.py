@@ -176,6 +176,8 @@ def concat_pieces(pieces: list[ArrayLike]) -> ArrayLike:
             chunks.append(pa.array(p))
     if len(chunks) == 1:
         return pa.chunked_array(chunks)
+    if not chunks:  # (chunked arrays of no rows)
+        return pieces[0]
     return pa.chunked_array([pa.concat_arrays(chunks)])
 
 

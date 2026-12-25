@@ -26,6 +26,7 @@ from pandas.core.dtypes.generic import (
 )
 from pandas.core.dtypes.missing import isna
 
+from pandas.core.arrays import BaseMaskedArray
 from pandas.lazy.backends import domain
 from pandas.lazy.backends.grouped import (
     ELEMENT_INTERPOLATIONS,
@@ -441,6 +442,10 @@ class Evaluator:
                 # value is a scalar
                 result = result.mask(condition, value)
 
+        if isinstance(result.array, BaseMaskedArray):
+            if self._planned(node).na_semantics == "nan":
+                # (a masked integer beside NaN is a float: missing is NaN)
+                return result.astype("float64")
         return result
 
     def _evaluate_window(self, node: Call) -> ExtensionArray | pd.Series:
@@ -469,13 +474,17 @@ class Evaluator:
             return self._global_window(node, inner_node, col_series)
         return self._partitioned_window(inner_node, col_series, partition_by)
 
+    def _planned(self, node: IRNode) -> LazyDtype:
+        """The planned type of ``node``."""
+        if self._schema is None:
+            self._schema = Schema.from_dataframe(self._df)
+        return infer_expr_dtype(node, self._schema)
+
     def _repeated(self, node: IRNode, value: object) -> pd.Series:
         """The single value of ``node`` in each row, as a column of the planned type."""
         from pandas import Series
 
-        if self._schema is None:
-            self._schema = Schema.from_dataframe(self._df)
-        dtype: Dtype = infer_expr_dtype(node, self._schema).to_pandas_dtype()
+        dtype: Dtype = self._planned(node).to_pandas_dtype()
         if dtype == "str":
             dtype = "str"  # (in the storage that pandas is set to)
         if value is None and dtype == object:

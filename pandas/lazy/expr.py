@@ -501,7 +501,9 @@ class Expr:
         a global aggregate) without a dedicated kernel: the engine computes the
         six leaf sums - n, Sx, Sy, Sxx, Syy, Sxy - and evaluates the closed
         form ``(n*Sxy - Sx*Sy) / sqrt((n*Sxx - Sx^2)(n*Syy - Sy^2))`` as a
-        post-aggregation projection.
+        post-aggregation projection. The mean of each whole column is taken off
+        first: of values near 1e9 that differ by 10 the sums of squares are the
+        same in all their digits. A side of one value has no correlation.
 
         Examples
         --------
@@ -514,14 +516,16 @@ class Expr:
         # null literal (which makes the masked column object-dtyped and breaks
         # the grouped-aggregate decomposition).
         nan = lit(float("nan"))
-        xp = when(other.is_null()).then(nan).otherwise(self)
-        yp = when(self.is_null()).then(nan).otherwise(other)
+        xp = when(other.is_null()).then(nan).otherwise(self - self.mean())
+        yp = when(self.is_null()).then(nan).otherwise(other - other.mean())
         n = xp.count()
         sx, sy = xp.sum(), yp.sum()
         sxx, syy, sxy = (xp * xp).sum(), (yp * yp).sum(), (xp * yp).sum()
         numerator = n * sxy - sx * sy
         denominator = ((n * sxx - sx * sx) * (n * syy - sy * sy)) ** 0.5
-        return numerator / denominator
+        result = (numerator / denominator).clip(-1.0, 1.0)
+        differ = (xp.min() < xp.max()) & (yp.min() < yp.max())
+        return when(differ).then(result).otherwise(nan)
 
     def first(self) -> Expr:
         """

@@ -2008,7 +2008,16 @@ class ArrayEvaluator:
         if value_storage == "arrow" or (
             len(known) < len(values) and all(isinstance(v, str) for v in known)
         ):
-            return _arrow_case_when(otherwise, evaluated, arr_len)
+            result = _arrow_case_when(otherwise, evaluated, arr_len)
+            planned = self._node_dtype(node)
+            if (
+                planned is not None
+                and planned.na_semantics == "nan"
+                and pa.types.is_floating(result.type)
+            ):
+                # (a masked integer beside NaN is a float: missing is NaN)
+                return np.asarray(result.to_numpy(zero_copy_only=False))
+            return result
         return _numpy_case_when(otherwise, evaluated, known, arr_len)
 
     def _evaluate_window(self, node: Call) -> ArrayLike:
