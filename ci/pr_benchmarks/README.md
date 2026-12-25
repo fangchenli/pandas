@@ -9,9 +9,10 @@ with the commit it started from:
 | `/benchmark rolling.Methods` | those that match a pattern |
 | `/benchmark cancel` | none: it stops the runs of this pull request |
 
-Only maintainers, meaning people with write access, can start or cancel a run. A run times at most 200 benchmarks,
-counting each set of parameters as one, and stops timing after two hours.
-Several requests on one pull request run one after another.
+The command has to be the first line of the comment. Only maintainers, meaning people
+with write access, can start or cancel a run. A run times at most 200 benchmarks,
+counting each set of parameters as one, and stops timing after two hours. Several
+requests on one pull request run one after another.
 
 ## How it works
 

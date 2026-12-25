@@ -34,8 +34,7 @@ jobs:
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request &&
       github.event.issue.state == 'open' &&
-      (github.event.comment.body == '/benchmark' ||
-       startsWith(github.event.comment.body, '/benchmark '))
+      startsWith(github.event.comment.body, '/benchmark')
     permissions:
       actions: write  # To cancel runs
       contents: read
@@ -51,6 +50,11 @@ jobs:
         with:
           script: |
             const { comment, issue } = context.payload;
+            // The command is the first line. More text may follow it.
+            const command = comment.body.split('\n')[0].trim();
+            if (!/^\/benchmark(\s|$)/.test(command)) {
+              return;
+            }
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
             const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
               ...repo, username: comment.user.login,
@@ -63,7 +67,7 @@ jobs:
             const answer = (body) => github.rest.issues.createComment({
               ...repo, issue_number: issue.number, body,
             });
-            const pattern = comment.body.slice('/benchmark'.length).trim();
+            const pattern = command.slice('/benchmark'.length).trim();
             if (pattern === 'cancel') {
               const found = new Set();
               for (const status of ['in_progress', 'queued', 'pending', 'waiting']) {
