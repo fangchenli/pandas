@@ -13,11 +13,11 @@ Unlike the DataFrame-based Evaluator, this evaluator:
 
 from __future__ import annotations
 
-import operator
 from dataclasses import (
     dataclass,
     field,
 )
+import operator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -29,11 +29,16 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pandas._config import is_nan_na
+
 from pandas.lazy.backends import (
     KernelUnavailable,
     get_kernel,
 )
-from pandas.lazy.backends.arrow.codes import coded_test_column, column_codes, spread
+from pandas.lazy.backends.arrow.codes import (
+    coded_test_column,
+    column_codes,
+    spread,
+)
 from pandas.lazy.backends.convert import (
     array_to_pandas,
     broadcast_scalar,
@@ -54,8 +59,13 @@ from pandas.lazy.backends.router import (
     decide_expr_backend,
 )
 from pandas.lazy.eval import Evaluator
-from pandas.lazy.ir import Alias, Call, Cast, FieldRef
-from pandas.lazy.ir import Literal as LiteralNode
+from pandas.lazy.ir import (
+    Alias,
+    Call,
+    Cast,
+    FieldRef,
+    Literal as LiteralNode,
+)
 from pandas.lazy.threads import (
     elementwise_pool,
     on_elementwise_thread,
@@ -65,8 +75,9 @@ from pandas.lazy.type_inference import infer_expr_dtype
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pandas import Timestamp
     from pandas._typing import Dtype
+
+    from pandas import Timestamp
     from pandas.lazy.backends.arrow.codes import CodedColumn
     from pandas.lazy.backends.types import (
         ArrayDict,
@@ -617,8 +628,9 @@ _EAGER_ERROR_CLASSES: dict[type, type] = {}
 
 def _is_text_dtype(target: Dtype) -> bool:
     """Whether ``target`` is pandas' ``str`` or ``string`` type."""
-    from pandas.core.arrays.string_ import StringDtype
     from pandas.core.dtypes.common import pandas_dtype
+
+    from pandas.core.arrays.string_ import StringDtype
 
     try:
         return isinstance(pandas_dtype(target), StringDtype)
@@ -1501,7 +1513,11 @@ class ArrayEvaluator:
             return "operands outside the kernel"
         if (func.startswith("str_") or func == "between") and node.args:
             first = self._node_dtype(node.args[0])
-            if first is not None and first.category == "object":
+            if (
+                first is not None
+                and first.category == "object"
+                and first.arrow_type != pa.date32()
+            ):
                 # text in an object column: pandas' own missing-value rules
                 return "text in an object column"
         if node.is_aggregate and args and _reduces_in_pandas(func, args[0]):

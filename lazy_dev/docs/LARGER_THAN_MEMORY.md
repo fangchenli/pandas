@@ -1494,8 +1494,9 @@ runs on 4 cores, seconds / peak memory:
 | all rows, without the dates | 0.60 / 1.6 | 0.42 / 0.9 | 0.35 / 1.1 | 0.27 / 0.9 |
 | all rows | 0.92 / 2.2 | 0.80 / 1.3 | 0.36 / 1.3 | 0.34 / 1.1 |
 
-All rows take longer than in eager pandas. Most of the difference is the date column,
-which eager leaves as text and the lazy engine makes dates.
+All rows took longer than in eager pandas mostly for the date column, which eager leaves
+as text and the lazy engine makes dates. [Dates of files](#dates-of-files) made that
+difference smaller.
 
 - **Types.** They are planned from the first block (1 MB, Arrow's inference). A part
   with a value of another type raises `OtherTypes`, and the query starts again with
@@ -1551,6 +1552,43 @@ aggregates gave its columns in the wrong order; a grouped `count(i // d)` counte
 the rows in which `0 // 0` is missing; a group-by on an Arrow time of day failed from
 300,000 rows on; and `n_unique` of an Arrow column without a type gave 1, not 0
 (Arrow's grouped `count_distinct` counts the missing value of such a column).
+
+### Dates of files
+
+A date column of a file gives `datetime.date` objects, as in eager pandas. They were
+made as the file was read. Casting the text of 8M dates takes 0.04 s on 4 cores, making
+the objects 0.26 s, and each filter, group-by and sort then compares objects. Now the
+engine holds the column as Arrow dates and makes the objects for the result only
+(`optimize/arrow_dates.py`, see [OPTIMIZER.md](OPTIMIZER.md#dates-of-files)), or none
+at all in `sink_parquet`.
+
+The same 8M rows, best of three runs, old and new in turn, seconds:
+
+| | CSV before | CSV now | Parquet before | Parquet now |
+|---|---|---|---|---|
+| all rows | 0.95 | 0.61 | 0.35 | 0.19 |
+| filter on the date | 0.81 | 0.31 | 0.12 | 0.07 |
+| latest date | 0.88 | 0.25 | (footer) | (footer) |
+| group by date | 1.18 | 0.41 | 0.56 | 0.22 |
+| latest date per number | 1.74 | 0.47 | 1.03 | 0.12 |
+| distinct dates | 1.02 | 0.46 | 0.53 | 0.20 |
+| sort by date and number | 2.15 | 1.09 | 1.61 | 0.74 |
+
+- **Objects for the result** come from a table with one object for each day between the
+  first and the last (`convert.date_objects`), in half the time Arrow takes.
+- **Sorts** by Arrow whole numbers, dates and times use the engine's radix sort of their
+  integers, not Arrow's `sort_indices`. By a date and a number in Arrow columns: 8.1 to
+  1.4 s.
+
+Three mistakes were found on the way, all older:
+
+- A filter above a distinct, as one side of a join under a budget, was ignored. The
+  filter marks its rows (`SelectedArrays`) and `concat_batches` took all of them.
+  `join/stream.materialized_batch` now takes the marked ones. **Rule:** whoever keeps or
+  joins batches calls it first.
+- `sink_parquet` lost the values of an object column written beside Arrow columns.
+- The minimum of two Parquet columns, read from the footers, failed when only one of
+  them has missing values.
 
 ### A warning when a join will not fit
 

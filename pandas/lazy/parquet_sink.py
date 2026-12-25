@@ -31,6 +31,7 @@ import pyarrow.parquet as pq
 from pandas.lazy.threads import shared_pool
 
 if TYPE_CHECKING:
+    from collections.abc import Set as AbstractSet
     from concurrent.futures import Future
     from types import TracebackType
 
@@ -331,6 +332,33 @@ def _with_room(schema: pa.Schema, later: pa.Schema) -> pa.Schema:
         for column in about["columns"]:
             column.update(changed.get(column["field_name"], {}))
         metadata[b"pandas"] = json.dumps(about).encode()
+    return pa.schema(fields, metadata)
+
+
+def with_types_of(
+    rows: pa.Schema, schema: pa.Schema, dates: AbstractSet[str]
+) -> pa.Schema:
+    """``schema``, made from a frame without rows, with the types of the columns that
+    ``rows`` has. (Objects have a type by their values.) The others among ``dates`` are
+    dates."""
+    metadata = dict(schema.metadata or {})
+    pandas_types = json.loads(metadata[b"pandas"])
+    found = json.loads((rows.metadata or {})[b"pandas"])["columns"]
+    of_rows = {column["name"]: column for column in found}
+    columns = pandas_types["columns"]
+    for i, column in enumerate(columns):
+        if column["name"] in of_rows:
+            columns[i] = of_rows[column["name"]]
+        elif column["name"] in dates:
+            column["pandas_type"] = "date"
+    metadata[b"pandas"] = json.dumps(pandas_types).encode()
+    fields = []
+    for field in schema:
+        if field.name in of_rows:
+            field = rows.field(field.name)
+        elif field.name in dates:
+            field = field.with_type(pa.date32())
+        fields.append(field)
     return pa.schema(fields, metadata)
 
 

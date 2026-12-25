@@ -38,7 +38,10 @@ if TYPE_CHECKING:
     from pandas.lazy.distributed.run import Workers
     from pandas.lazy.ir import IRNode
     from pandas.lazy.physical.base import PhysicalPlan
-    from pandas.lazy.types import Schema
+    from pandas.lazy.types import (
+        LazyDtype,
+        Schema,
+    )
 
 import glob
 from itertools import count
@@ -87,6 +90,7 @@ from pandas.lazy.ir import (
 )
 from pandas.lazy.naming import renamed_column
 from pandas.lazy.optimize import Optimizer
+from pandas.lazy.optimize.arrow_dates import with_arrow_dates
 from pandas.lazy.optimize.find_missing import WithTypes
 from pandas.lazy.physical import (
     ExecutionContext,
@@ -96,6 +100,7 @@ from pandas.lazy.physical import (
     write_physical_plan,
 )
 from pandas.lazy.physical.late import n_rows
+from pandas.lazy.physical.planner import result_schema
 from pandas.lazy.plan import (
     Aggregate,
     AsofJoin,
@@ -1873,8 +1878,11 @@ class LazyDataFrame:
         plan = self._get_optimized_plan() if optimize else self._plan
 
         keep: frozenset[int] = frozenset()
+        types: dict[str, LazyDtype] = {}
         if preserve_index:
             plan, keep = group_keys_placed(plan)
+        elif optimize:
+            plan, types = with_arrow_dates(plan)
         # Convert logical plan to physical plan
         planner = PhysicalPlanner(
             keys_as_columns=keep,
@@ -1893,6 +1901,7 @@ class LazyDataFrame:
                     order_relaxed=order_relaxed,
                     spill_config=spill_config,
                     memory_budget=memory_budget,
+                    types=types,
                 )
         except OtherTypes as error:
             other = error
@@ -1979,7 +1988,14 @@ class LazyDataFrame:
             try:
                 with _strict_scope(strict):
                     _write_parquet(
-                        plan, path, compression, row_group_size, budget, strict, types
+                        plan,
+                        path,
+                        compression,
+                        row_group_size,
+                        budget,
+                        strict,
+                        types,
+                        arrow_dates=optimize,
                     )
                 return
             except WiderTypes as wider:
@@ -2045,8 +2061,11 @@ class LazyDataFrame:
         plan = self._get_optimized_plan() if optimize else self._plan
 
         keep: frozenset[int] = frozenset()
+        types: dict[str, LazyDtype] = {}
         if preserve_index:
             plan, keep = group_keys_placed(plan)
+        elif optimize:
+            plan, types = with_arrow_dates(plan)
         # Convert logical plan to physical plan
         planner = PhysicalPlanner(keys_as_columns=keep, preserve_index=preserve_index)
         physical_plan = planner.plan(plan)
@@ -2061,7 +2080,7 @@ class LazyDataFrame:
 
         # Stream batches. The strict scope covers each batch's execution only,
         # not the caller's code between batches.
-        output_schema = physical_plan.output_schema
+        output_schema = result_schema(physical_plan, types)
         done = skip
         batches = physical_plan.execute_batches(context)
         while True:
@@ -2409,13 +2428,20 @@ def _write_parquet(
     budget: MemoryBudget | None,
     strict: bool,
     types: pa.Schema | None,
+    arrow_dates: bool,
 ) -> None:
     """Run ``plan`` and write its result to ``path`` (``sink_parquet``), in
     ``types`` or else those of its first rows."""
     import pyarrow as pa
 
-    from pandas.lazy.parquet_sink import ParquetSink
+    from pandas.lazy.parquet_sink import (
+        ParquetSink,
+        with_types_of,
+    )
 
+    eager_types: dict[str, LazyDtype] = {}
+    if arrow_dates:
+        plan, eager_types = with_arrow_dates(plan)
     physical_plan = PhysicalPlanner(memory_budget=budget).plan(plan)
     with ParquetSink(
         path,
@@ -2427,12 +2453,13 @@ def _write_parquet(
 
         def write(frame: DataFrame, coded: ArrayDict, whole: DataFrame | None) -> None:
             schema = None
-            if whole is not None:
-                schema = pa.Schema.from_pandas(whole, preserve_index=False)
-            for start in range(0, max(len(frame), 1), row_group_size):
+            n = max([len(frame), *map(len, coded.values())])
+            for start in range(0, max(n, 1), row_group_size):
                 rows = frame.iloc[start : start + row_group_size]
                 table = pa.Table.from_pandas(rows, preserve_index=False)
-                if schema is not None:
+                if whole is not None:
+                    schema = pa.Schema.from_pandas(whole, preserve_index=False)
+                    schema = with_types_of(table.schema, schema, eager_types.keys())
                     table = pa.table(
                         {
                             name: coded[name][start : start + row_group_size]
@@ -2445,7 +2472,12 @@ def _write_parquet(
 
         writes_to = os.fspath(path) if isinstance(path, (str, os.PathLike)) else ""
         write_physical_plan(
-            physical_plan, write, writes_to, strict=strict, memory_budget=budget
+            physical_plan,
+            write,
+            writes_to,
+            strict=strict,
+            memory_budget=budget,
+            types=eager_types,
         )
 
 

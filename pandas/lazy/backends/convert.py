@@ -1366,6 +1366,31 @@ def _contract_by_storage(
     return _contract_numpy(arr, dt)
 
 
+def date_objects(dates: pa.ChunkedArray) -> np.ndarray:
+    """``date32`` values as ``datetime.date`` objects, None where missing."""
+    from pandas._libs.lazy_rows import put_objects
+
+    days = pc.min_max(dates.cast(pa.int32()))
+    low, high = days["min"].as_py(), days["max"].as_py()
+    if low is None:
+        return np.full(len(dates), None, dtype=object)
+    out = np.empty(len(dates), dtype=object)
+    if high - low > max(len(dates), 1000):
+        out[:] = dates.to_pylist()
+        return out
+    # one object for each day of the range, and None after them
+    table = np.empty(high - low + 2, dtype=object)
+    table[:-1] = np.arange(low, high + 1).astype("M8[D]").astype(object)
+    start = 0
+    for chunk in dates.chunks:
+        places = chunk.view(pa.int32())
+        if places.null_count:
+            places = places.fill_null(high + 1)
+        put_objects(places.to_numpy(), low, table, out, start)
+        start += len(chunk)
+    return out
+
+
 def _contract_masked(
     arr: ArrayLike, target: ExtensionDtype
 ) -> ExtensionArray | np.ndarray | None:
@@ -1450,6 +1475,10 @@ def _contract_arrow(
         # pd.NA; to_numpy would make it float64.
         record_conversion("output", "arrow->numpy", len(chunked))
         return pd.arrays.ArrowExtensionArray(chunked).astype(object)
+    if pa.types.is_date32(atype):
+        # (optimize/arrow_dates.py)
+        record_conversion("output", "arrow->numpy", len(chunked))
+        return date_objects(chunked)
     # Otherwise the Arrow backing is an internal kernel artifact
     # (acero groupby/join); return the NumPy dtype eager would.
     # Int columns with nulls widen to float64 (eager semantics);

@@ -123,6 +123,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.spill import SpillConfig
     from pandas.lazy.backends.types import ArrayDict
     from pandas.lazy.physical.fused import FusedAggSpec
+    from pandas.lazy.types import LazyDtype
 
 
 def _unwrap_materialize(plan: PhysicalPlan) -> PhysicalPlan:
@@ -1007,6 +1008,7 @@ def execute_physical_plan(
     order_relaxed: bool = False,
     spill_config: SpillConfig | None = None,
     memory_budget: int | str | MemoryBudget | None = None,
+    types: dict[str, LazyDtype] | None = None,
 ) -> DataFrame:
     """
     Execute a physical plan and return the result.
@@ -1027,6 +1029,9 @@ def execute_physical_plan(
         When enabled, intermediate results can be spilled to disk.
     memory_budget : int, str, MemoryBudget or None, default None
         The bytes the query's operators may hold (see ``collect``).
+    types : dict of str to LazyDtype or None, default None
+        The types that the result has for columns that the plan holds in others
+        (``with_arrow_dates``).
 
     Returns
     -------
@@ -1046,7 +1051,7 @@ def execute_physical_plan(
         memory_budget=budget,
     )
     try:
-        return _execute_in(plan, context, preserve_index)
+        return _execute_in(plan, context, preserve_index, types or {})
     finally:
         if budget is not None and budget is not memory_budget:
             budget.close()
@@ -1066,6 +1071,7 @@ def write_physical_plan(
     *,
     strict: bool = False,
     memory_budget: int | str | MemoryBudget | None = None,
+    types: dict[str, LazyDtype] | None = None,
 ) -> None:
     """Run a physical plan and hand its result to ``write`` as frames, a
     batch at a time, without the row index (``LazyFrame.sink_parquet``).
@@ -1073,7 +1079,8 @@ def write_physical_plan(
 
     Text columns that a sort carried as codes (physical/text_codes.py) are
     left out of the frame and handed over beside it, as Arrow dictionaries,
-    with a frame of no rows that has all columns in their order and types."""
+    with a frame of no rows that has all columns in their order and types.
+    So are the dates that ``types`` has as objects (see ``execute_physical_plan``)."""
     budget = MemoryBudget.from_setting(memory_budget)
     context = ExecutionContext(
         strict=strict,
@@ -1081,7 +1088,7 @@ def write_physical_plan(
         memory_budget=budget,
         writes_to=writes_to,
     )
-    schema = plan.output_schema
+    schema = result_schema(plan, types or {})
 
     def as_frame(arrays: ArrayDict) -> DataFrame:
         return arrays_to_dataframe(
@@ -1097,13 +1104,21 @@ def write_physical_plan(
         coded = {
             name: arr
             for name, arr in arrays.items()
-            if isinstance(arr, pa.DictionaryArray) and _is_text(schema, name)
+            if (isinstance(arr, pa.DictionaryArray) and _is_text(schema, name))
+            or (
+                types
+                and name in types
+                and not isinstance(arr, np.ndarray)
+                and pa.types.is_date32(arr.type)
+            )
         }
         if not coded:
             write(as_frame(arrays), {}, None)
             return
         none = {
-            name: as_text(coded[name][:0]) if name in coded else arr[:0]
+            name: as_text(arr[:0])
+            if name in coded and isinstance(arr, pa.DictionaryArray)
+            else arr[:0]
             for name, arr in arrays.items()
         }
         rest = {name: arr for name, arr in arrays.items() if name not in coded}
@@ -1119,14 +1134,17 @@ def write_physical_plan(
         write_as_pipelines(plan, context, counted)
         if not written:
             # no rows: the columns still have their types
-            frame(empty_schema_arrays(schema))
+            frame(empty_schema_arrays(plan.output_schema))
     finally:
         if budget is not None and budget is not memory_budget:
             budget.close()
 
 
 def _execute_in(
-    plan: PhysicalPlan, context: ExecutionContext, preserve_index: bool
+    plan: PhysicalPlan,
+    context: ExecutionContext,
+    preserve_index: bool,
+    types: dict[str, LazyDtype],
 ) -> DataFrame:
 
     # Execute through the pipeline engine (lazy_dev/docs/ENGINE_DESIGN.md, M1):
@@ -1160,10 +1178,18 @@ def _execute_in(
         index_names=context.index_names,
         index_is_multi=context.index_is_multi,
         preserve_index=should_reconstruct_index,
-        schema=plan.output_schema,
+        schema=result_schema(plan, types),
         materialized_output=materialized_output,
         own_memory=_reads_files_once(plan),
     )
+
+
+def result_schema(plan: PhysicalPlan, types: dict[str, LazyDtype]) -> Schema:
+    """The types of the result of ``plan``, some of them given by ``types``."""
+    schema = plan.output_schema
+    if not types:
+        return schema
+    return dataclasses.replace(schema, fields={**schema.fields, **types})
 
 
 def _reads_files_once(plan: PhysicalPlan) -> bool:

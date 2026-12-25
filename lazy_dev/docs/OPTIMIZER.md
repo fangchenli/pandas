@@ -114,6 +114,24 @@ of the dependency DAG, where:
 - successive producers of the **same** output name are chained, preserving
   overwrite order (last-write-wins must stay observable).
 
+### Dates of Files
+
+After the passes, `with_arrow_dates` (`optimize/arrow_dates.py`) looks for date columns of
+CSV and Parquet files that can stay Arrow dates in the engine. A column can when every
+use of it gives the same as for `datetime.date` objects:
+
+- passed on or renamed; keys of a sort, group-by, distinct or window;
+- filters with `==`, `<`, `<=`, `>`, `>=`, `between`, `isin`, `is_null` and `is_not_null`
+  against plain `datetime.date` constants, joined by "and" and "or" (not `!=` or a negation,
+  where a missing value would count as true for objects);
+- `min`, `max`, `first`, `last`, `count`, `n_unique` of the column;
+- join keys and concats if the columns on all sides can.
+
+Any other use (a shift, a flag computed from the date, an index) makes it objects from the
+read on. `with_arrow_dates` also returns the declared types, to which the result is
+converted. It does nothing if another column's type would change, for `optimize=False`,
+a `dtype_backend`, `preserve_index` and distributed runs.
+
 ### Backends
 
 The optimizer makes no backend decisions. At execution each column runs on

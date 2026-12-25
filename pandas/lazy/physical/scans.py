@@ -224,7 +224,11 @@ def _scanned_arrays(
     }
     if dtype_backend is None and schema is not None:
         for name in batch.schema.names:
-            plain = _plain_values(batch.column(name), schema.fields.get(name))
+            dt = schema.fields.get(name)
+            plain: ArrayLike | None = _plain_values(batch.column(name), dt)
+            if dt is not None and dt.arrow_type == pa.date32():
+                # (optimize/arrow_dates.py)
+                plain = batch.column(name).cast(pa.date32())
             if plain is not None:
                 direct[name] = plain
     if direct:

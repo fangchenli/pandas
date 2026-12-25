@@ -101,3 +101,7 @@ decision.
   the first column. A column's type is planned from the first block, so
   `LazyDataFrame.schema` can differ from the result until a query has read the
   rest, and `head` gives the types of the rows it read.
+- Date columns of files hold `None` for a missing date everywhere, also in the rows
+  that an outer join did not match (eager: `NaN`), and the maximum of nothing but
+  missing dates is `None` in an object column (eager: `NaN`, `float64`). The dates are
+  Arrow dates until the result is made.
