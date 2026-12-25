@@ -395,6 +395,8 @@ class SemiJoinsLater(PlanVisitor):
     """A semi or anti join below an inner join that keeps fewer rows, above it instead.
 
     Both keep the rows of the left side in their order, so the result is the same.
+    Not a semi join whose keys are read elsewhere too: they have then filtered the other
+    side of the inner join already (semijoin.py), and it keeps no fewer rows.
     """
 
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
@@ -403,10 +405,12 @@ class SemiJoinsLater(PlanVisitor):
         return self.visit(plan)
 
     def visit_join(self, plan: Join) -> LogicalPlan:
-        shared = self._readers[id(plan.left)] > 1
+        read_twice = self._readers[id(plan.left)] > 1 or (
+            isinstance(plan.left, Join) and self._readers[id(plan.left.right)] > 1
+        )
         visited = super().visit_join(plan)
         if (
-            shared
+            read_twice
             or not isinstance(visited, Join)
             or visited.how != "inner"
             or not isinstance(visited.left, Join)

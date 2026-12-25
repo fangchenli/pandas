@@ -261,6 +261,24 @@ def test_selective_semi_join_stays_first():
     check(frame)
 
 
+def test_semi_join_that_filters_a_group_by_stays_first():
+    # (TPC-H q20) the few items also filter the sales before they are grouped
+    sales, items, _, _ = frames()
+    few = items.lazy().filter(col("kind") == 1).select("i_item")
+    sums = sales.lazy().group_by("item", "shop").agg(col("price").sum().alias("sum"))
+    frame = (
+        sales.lazy()
+        .select("item", "shop")
+        .join(few, left_on="item", right_on="i_item", how="semi")
+        .join(sums, on=["item", "shop"])
+        .filter(col("sum") > 20)
+    )
+    how = [kind for kind, _ in joins(frame)]
+    assert how.count("semi") == 2
+    assert how.index("semi") < how.index("inner")
+    check(frame)
+
+
 def test_semi_join_on_a_column_that_the_join_renames():
     sales, items, _, days = frames()
     days["item"] = 1
