@@ -246,7 +246,7 @@ and eager runs the same call on those: it adds the empty bins and gives the inde
 - `ffill`, `bfill`, `nearest` and `asfreq` put rows at the labels of bins. Eager does
   that at the call, at little cost, and a plan can start from the result.
 - Bins are of the rows as they were at `resample`, also where the frame is written to
-  later. Eager keeps them only if the times were in no order (P40). A column taken
+  later. Eager keeps them only if the times were in no order (P44). A column taken
   from a group-by is as it was then too, and a group-by without one sees what is
   written, both as in eager.
 
