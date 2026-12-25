@@ -12,11 +12,12 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    from pandas._typing import DtypeObj
+
     from pandas import (
         DataFrame,
         Timedelta,
     )
-    from pandas._typing import DtypeObj
 
 AsofStrategy: TypeAlias = Literal["backward", "forward", "nearest"]
 
@@ -66,6 +67,8 @@ def asof_join_in_pandas(
     """
     from pandas import merge_asof
 
+    left = _with_plain_text_keys(left, (spec.left_on, *spec.left_by))
+    right = _with_plain_text_keys(right, (spec.right_on, *spec.right_by))
     merged = merge_asof(
         left,
         right,
@@ -85,3 +88,27 @@ def asof_join_in_pandas(
         if name in merged.columns and merged[name].dtype != dtype
     }
     return merged.astype(casts) if casts else merged
+
+
+def _with_plain_text_keys(frame: DataFrame, keys: tuple[str, ...]) -> DataFrame:
+    """``frame`` with its Arrow keys in one chunk, and text among them as
+    ``large_string``: the engine holds some text so and some as ``string``, which
+    ``merge_asof`` takes for two types, and it fails on a column without chunks."""
+    import pyarrow as pa
+
+    from pandas import ArrowDtype
+
+    new = {}
+    for name in keys:
+        dtype = frame[name].dtype
+        if not isinstance(dtype, ArrowDtype):
+            continue
+        values = frame[name].array.__arrow_array__()
+        if pa.types.is_string(dtype.pyarrow_dtype):
+            values = values.cast(pa.large_string())
+        if isinstance(values, pa.ChunkedArray):
+            values = values.combine_chunks()
+        if isinstance(values, pa.ChunkedArray):
+            continue  # (more text than one array holds)
+        new[name] = ArrowDtype(values.type).__from_arrow__(values)
+    return frame.assign(**new) if new else frame

@@ -1,0 +1,323 @@
+"""
+The right side of a semi or anti join as a set of keys.
+
+Such a join only asks which keys the right side has, not how often or in which order.
+Two joins below it that repeat rows are not needed then:
+
+- An inner join whose columns all come from one side but for its keys is a semi join.
+- Rows of one table joined with each other on ``k``, of which those with two different
+  ``x`` are kept, give the ``k`` that have more than one ``x``: a group-by whose
+  smallest ``x`` is less than the largest.
+
+TPC-DS q95 asks for orders that were sent from two warehouses in both ways; the joins
+of the sales of an order with each other had 9 million rows for 720 thousand sales.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from pandas.compat._optional import import_optional_dependency
+
+from pandas.lazy.expr import (
+    Expr,
+    col,
+)
+from pandas.lazy.expr_props import (
+    is_row_wise,
+    split_conjuncts,
+)
+from pandas.lazy.ir import (
+    Call,
+    FieldRef,
+)
+from pandas.lazy.naming import (
+    extract_output_name,
+    fresh_names,
+    renamed_column,
+)
+from pandas.lazy.optimize.base import PlanVisitor
+from pandas.lazy.optimize.utils import (
+    build_join_column_mapping,
+    get_referenced_columns,
+)
+from pandas.lazy.plan import (
+    Aggregate,
+    DataFrameSource,
+    Distinct,
+    Filter,
+    Join,
+    ParquetSource,
+    Project,
+    Sort,
+)
+
+if TYPE_CHECKING:
+    from pandas.lazy.plan import LogicalPlan
+    from pandas.lazy.types import LazyDtype
+
+pa = import_optional_dependency("pyarrow")
+
+# A join is rewritten if a key is there about this many times on the side that is
+# not needed, or more.
+_MIN_REPEATS = 2
+
+
+class KeySets(PlanVisitor):
+    """Joins below a semi or anti join that only repeat its keys."""
+
+    def optimize(self, plan: LogicalPlan) -> LogicalPlan:
+        # (a plan that is read twice is still one after it)
+        self._sets: dict[tuple[int, frozenset[str]], LogicalPlan] = {}
+        return super().optimize(plan)
+
+    def visit_join(self, plan: Join) -> LogicalPlan:
+        visited = super().visit_join(plan)
+        if not isinstance(visited, Join) or visited.how not in ("semi", "anti"):
+            return visited
+        keys = visited.on or visited.right_on or ()
+        right = self._as_set(visited.right, frozenset(keys))
+        if right is visited.right:
+            return visited
+        return Join(
+            visited.left,
+            right,
+            on=visited.on,
+            left_on=visited.left_on,
+            right_on=visited.right_on,
+            how=visited.how,
+            suffix=visited.suffix,
+        )
+
+    def _as_set(self, plan: LogicalPlan, names: frozenset[str]) -> LogicalPlan:
+        """A plan whose columns ``names`` have the same rows as those of ``plan``, but
+        for how often and in which order; ``plan`` itself if there is none better."""
+        known = self._sets.get((id(plan), names))
+        if known is None:
+            known = self._sets[id(plan), names] = self._found(plan, names)
+        return known
+
+    def _found(self, plan: LogicalPlan, names: frozenset[str]) -> LogicalPlan:
+        if isinstance(plan, Project):
+            exprs = tuple(e for e in plan.exprs if _output(e) in names)
+            if len(exprs) != len(names) or not all(is_row_wise(e._ir) for e in exprs):
+                return plan
+            read = {name for e in exprs for name in get_referenced_columns(e)}
+            below = self._as_set(plan.input, frozenset(read))
+            return plan if below is plan.input else Project(below, exprs)
+        if isinstance(plan, Filter):
+            if not is_row_wise(plan.predicate._ir):
+                return plan
+            several = _keys_of_several(plan, names)
+            if several is not None:
+                return several
+            tested = get_referenced_columns(plan.predicate)
+            below = self._as_set(plan.input, names | tested)
+            return plan if below is plan.input else Filter(below, plan.predicate)
+        if isinstance(plan, Sort) or (
+            isinstance(plan, Distinct) and plan.subset is None
+        ):
+            below = self._as_set(plan.input, names)
+            return plan if below is plan.input else below
+        if isinstance(plan, Join) and plan.how == "inner":
+            return self._as_semi_join(plan, names) or plan
+        return plan
+
+    def _as_semi_join(self, plan: Join, names: frozenset[str]) -> LogicalPlan | None:
+        """An inner join of which only columns of one side are read."""
+        left_on = plan.on or plan.left_on or ()
+        right_on = plan.on or plan.right_on or ()
+        if not left_on:
+            return None
+        origin = build_join_column_mapping(plan)
+        if origin.left_columns.keys() & origin.right_columns.keys():
+            return None
+        sides = [
+            (plan.left, left_on, origin.left_columns),
+            (plan.right, right_on, origin.right_columns),
+        ]
+        for (side, on, here), (other, other_on, there) in (sides, sides[::-1]):
+            if not (names <= here.keys() | _keys_there(there, other_on)):
+                continue
+            exprs = _taken_from(side, on, here, other, other_on, there, names)
+            if exprs is None or not _repeats(other, other_on):
+                continue
+            keys = self._as_set(other, frozenset(other_on))
+            read = {name for e in exprs for name in get_referenced_columns(e)}
+            kept = self._as_set(side, frozenset(read) | set(on))
+            joined = Join(kept, keys, left_on=on, right_on=other_on, how="semi")
+            return Project(joined, exprs)
+        return None
+
+
+def _output(expr: Expr) -> str | None:
+    try:
+        return extract_output_name(expr)
+    except ValueError:
+        return None
+
+
+def _keys_there(columns: dict[str, str], on: tuple[str, ...]) -> set[str]:
+    return {name for name, source in columns.items() if source in on}
+
+
+def _taken_from(
+    side: LogicalPlan,
+    on: tuple[str, ...],
+    here: dict[str, str],
+    other: LogicalPlan,
+    other_on: tuple[str, ...],
+    there: dict[str, str],
+    names: frozenset[str],
+) -> tuple[Expr, ...] | None:
+    """The columns ``names`` of the join from ``side`` alone: a key of the other side
+    is the key here, if both have one type."""
+    exprs = []
+    for name in sorted(names):
+        source = here.get(name)
+        if source is None:
+            source = on[other_on.index(there[name])]
+            types = side.resolve_schema()[source], other.resolve_schema()[there[name]]
+            if types[0] != types[1]:
+                return None
+        exprs.append(col(source) if source == name else col(source).alias(name))
+    return tuple(exprs)
+
+
+def _repeats(plan: LogicalPlan, keys: tuple[str, ...]) -> bool:
+    """Whether a key is in several rows of ``plan``, by the estimates."""
+    rows = plan.estimate_row_count()
+    distinct = 1
+    for key in keys:
+        stats = plan.column_statistics(key)
+        if stats is None or not stats.ndv:
+            return False
+        distinct *= stats.ndv
+    return rows is not None and rows >= _MIN_REPEATS * distinct
+
+
+def _keys_of_several(plan: Filter, names: frozenset[str]) -> LogicalPlan | None:
+    """The keys that have several values of a column, for a filter ``x != y`` above a
+    join of a table with itself (module docstring)."""
+    join = plan.input
+    ir = plan.predicate._ir
+    if not (
+        isinstance(join, Join)
+        and join.how == "inner"
+        and isinstance(ir, Call)
+        and ir.function == "not_equal"
+        and all(isinstance(arg, FieldRef) for arg in ir.args)
+    ):
+        return None
+    left_on = join.on or join.left_on or ()
+    right_on = join.on or join.right_on or ()
+    origin = build_join_column_mapping(join)
+    left_columns, right_columns = origin.left_columns, origin.right_columns
+    x, y = (arg.name for arg in ir.args if isinstance(arg, FieldRef))
+    if x not in left_columns:
+        x, y = y, x
+    if x not in left_columns or y not in right_columns or not left_on:
+        return None
+    if left_columns.keys() & right_columns.keys():
+        return None
+    a, b = left_columns[x], right_columns[y]
+    here = _on_table(join.left, (a, *left_on))
+    there = _on_table(join.right, (b, *right_on))
+    if here is None or there is None or here[1] != there[1]:
+        return None
+    if not _same_rows(here[0], there[0]) or not _repeats(join.left, left_on):
+        return None
+    if not all(_never_missing(join.left, name) for name in (a, *left_on)):
+        return None  # (a missing value is unequal to all, and no key of a group-by)
+    if not _has_an_order(join.left.resolve_schema()[a]):
+        return None
+    source = {name: left_columns[name] for name in names if name in left_columns}
+    for name in names - source.keys():
+        if right_columns.get(name) not in right_on:
+            return None
+        source[name] = left_on[right_on.index(right_columns[name])]
+    if not set(source.values()) <= set(left_on):
+        return None
+    low, high = fresh_names(("low", "high"), left_on)
+    grouped = Aggregate(
+        join.left,
+        tuple(col(key) for key in left_on),
+        (col(a).min().alias(low), col(a).max().alias(high)),
+    )
+    several = Filter(grouped, col(low) < col(high))
+    return Project(
+        several, tuple(col(source[name]).alias(name) for name in sorted(names))
+    )
+
+
+def _on_table(
+    plan: LogicalPlan, names: tuple[str, ...]
+) -> tuple[LogicalPlan, tuple[str, ...]] | None:
+    """The plan below selections of columns, and what it calls ``names``."""
+    while isinstance(plan, Project):
+        sources = dict(filter(None, map(renamed_column, plan.exprs)))
+        if not all(name in sources for name in names):
+            return None
+        names = tuple(sources[name] for name in names)
+        plan = plan.input
+    return plan, names
+
+
+def _same_rows(a: LogicalPlan, b: LogicalPlan) -> bool:
+    """Whether two plans are the same table with the same filters."""
+    if a is b:
+        return True
+    if isinstance(a, Filter) and isinstance(b, Filter):
+        return a.predicate._ir == b.predicate._ir and _same_rows(a.input, b.input)
+    if isinstance(a, DataFrameSource) and isinstance(b, DataFrameSource):
+        return a.df is b.df
+    if isinstance(a, ParquetSource) and isinstance(b, ParquetSource):
+        # (their columns may differ)
+        same = [
+            (
+                p.path,
+                p.pieces,
+                p.limit,
+                None if p.predicate is None else p.predicate._ir,
+            )
+            for p in (a, b)
+        ]
+        return same[0] == same[1]
+    return False
+
+
+def _has_an_order(dtype: LazyDtype) -> bool:
+    """Whether the smallest of some unequal values is less than the largest."""
+    if dtype.categorical or (
+        # (an Arrow float may hold NaN, which is not missing)
+        dtype.arrow_type is not None and pa.types.is_floating(dtype.arrow_type)
+    ):
+        return False
+    return dtype.category in ("numeric", "datetime", "string")
+
+
+def _never_missing(plan: LogicalPlan, name: str) -> bool:
+    """Whether a column has no missing value: integers and booleans of NumPy, or what
+    a filter ``is_not_null`` kept."""
+    while isinstance(plan, Project):
+        sources = dict(filter(None, map(renamed_column, plan.exprs)))
+        name = sources[name]
+        plan = plan.input
+    predicate = getattr(plan, "predicate", None)
+    if predicate is not None:
+        for test in split_conjuncts(predicate._ir):
+            if (
+                isinstance(test, Call)
+                and test.function == "is_not_null"
+                and test.args == (FieldRef(name),)
+            ):
+                return True
+    dtype = plan.resolve_schema()[name]
+    return (
+        dtype.numpy_dtype is not None
+        and np.dtype(dtype.numpy_dtype).kind in "iub"
+        and not dtype.nullable
+        and not plan.may_hide_missing()
+    )

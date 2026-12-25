@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     )
 
 _COMPARISONS = (exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)
-_SWAPPED = {
+SWAPPED: dict[type[exp.Expr], type[exp.Expr]] = {
     exp.NEQ: exp.NEQ,
     exp.LT: exp.GT,
     exp.LTE: exp.GTE,
@@ -130,11 +130,11 @@ class Matcher:
         for a, b in condition.keys:
             self._add_key(a, b)
 
-    def _values(self, relation: Relation) -> Values:
+    def values(self, relation: Relation) -> Values:
         return Values(relation, self.names, self.statement.subqueries)
 
     def _add_key(self, a: exp.Expr, b: exp.Expr) -> None:
-        left, right = self._values(self.left), self._values(self.right)
+        left, right = self.values(self.left), self.values(self.right)
         x, y = left.column(a), right.column(b)
         kinds = {left.kind(x), right.kind(y)}
         if "nested" in kinds:
@@ -145,7 +145,7 @@ class Matcher:
                     Val(side.moment(value), value.may_miss)
                     for side, value in ((left, x), (right, y))
                 )
-                x, y = _as_arrow_times((left, x), (right, y))
+                x, y = as_arrow_times((left, x), (right, y))
             elif kinds == {"int", "float"}:
                 x, y = left.as_float(x), right.as_float(y)
             elif not kinds <= {"text", "object"}:
@@ -189,7 +189,7 @@ class Matcher:
             frame = self.left.frame.join(right, how="cross")
         joined = Relation(frame, [*self.left.columns, *self.right.columns])
         if self.condition.rest:
-            joined.filter(self._values(joined).definite(all_of(self.condition.rest)))
+            joined.filter(self.values(joined).definite(all_of(self.condition.rest)))
         return joined
 
     # ----------------------------------------------------------------------
@@ -263,7 +263,7 @@ class Matcher:
             extreme = self._extreme()
             if extreme is not None:
                 self._join_grouped(extreme[0], "inner" if how == "semi" else "left")
-                test = self._values(self.left).definite(extreme[1])
+                test = self.values(self.left).definite(extreme[1])
                 self.left.filter(test if how == "semi" else ~test)
                 return
             row, same_row = self._number_rows(self.left)
@@ -287,7 +287,7 @@ class Matcher:
             extreme = self._extreme()
             if extreme is not None:
                 self._join_grouped(extreme[0], "left")
-                return self._values(self.left).definite(extreme[1])
+                return self.values(self.left).definite(extreme[1])
             row, same_row = self._number_rows(self.left)
             found = self.pairs().frame.select(col(row).alias(same_row)).distinct()
             left_on, right_on = [row], [same_row]
@@ -342,7 +342,7 @@ class Matcher:
                     for a, b in pairs
                 )
                 and _about(right.held, there) <= _about(self.left.held, here)
-                and self._values(right).kind(self._values(right).column(pairs[-1][1]))
+                and self.values(right).kind(self.values(right).column(pairs[-1][1]))
                 in ("int", "float", "time", "text")
             ):
                 return True
@@ -370,18 +370,18 @@ class Matcher:
         node = self.condition.rest[0]
         if not isinstance(node, _COMPARISONS) or self.statement.has_subquery(node):
             return None
-        kind: type[exp.Binary] = type(node)
+        kind: type[exp.Expr] = type(node)
         here, there = node.this, node.expression
         if self.statement.references(here) & self.left.names:
-            here, there, kind = there, here, _SWAPPED[kind]
+            here, there, kind = there, here, SWAPPED[kind]
         if (
             not self.statement.references(here)
             or not self.statement.references(here) <= self.right.names
             or not self.statement.references(there) <= self.left.names
         ):
             return None
-        value = self._values(self.right).column(here)
-        if self._values(self.right).kind(value) not in ("int", "float", "time"):
+        value = self.values(self.right).column(here)
+        if self.values(self.right).kind(value) not in ("int", "float", "time"):
             return None
         column = self.names.fresh("value", value.may_miss)
         self.right.add(value.expr.alias(column))
@@ -407,10 +407,10 @@ def _times_alike(*sides: tuple[Values, Val]) -> list[Val]:
     storages = {values.dtype(x.expr).na_semantics == "arrow" for values, x in sides}
     if len(storages) == 1:
         return [value for _, value in sides]
-    return _as_arrow_times(*sides)
+    return as_arrow_times(*sides)
 
 
-def _as_arrow_times(*sides: tuple[Values, Val]) -> list[Val]:
+def as_arrow_times(*sides: tuple[Values, Val]) -> list[Val]:
     dtypes = [values.dtype(value.expr) for values, value in sides]
     kinds = [
         dtype.arrow_type or pa.from_numpy_dtype(np.dtype(dtype.numpy_dtype))

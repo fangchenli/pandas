@@ -57,13 +57,13 @@ if TYPE_CHECKING:
         ArrayDict,
         ArrayLike,
     )
-    from pandas.lazy.engine.morsel.project import ProjectionPlan
     from pandas.lazy.physical.base import (
         ExecutionContext,
         ProjectionLevels,
     )
     from pandas.lazy.physical.join.hash_join import PhysicalHashJoin
     from pandas.lazy.physical.join.table_keys import KeySplit
+    from pandas.lazy.physical.projection_plan import ProjectionPlan
     from pandas.lazy.types import Schema
 
 
