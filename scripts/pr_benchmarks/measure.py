@@ -137,6 +137,7 @@ def main() -> None:
     values: dict = {"base": defaultdict(list), "head": defaultdict(list)}
     unit: dict[str, str] = {}
     rounds = 0
+    out_of_time = False
     deadline = monotonic() + args.minutes * 60
     for order in ROUNDS if names else ():
         this_round = {}
@@ -148,6 +149,7 @@ def main() -> None:
                 )
         except subprocess.TimeoutExpired:
             print("Out of time")
+            out_of_time = True
             break
         unit |= units(dirs["base"]) | units(dirs["head"])
         for side, found in this_round.items():
@@ -160,6 +162,7 @@ def main() -> None:
         "head": args.head,
         "machine": args.machine,
         "rounds": rounds,
+        "out_of_time": out_of_time,
         "watched": related["watched"],
         "related": related["related"],
         "chosen": len(names),

@@ -10,7 +10,7 @@ run-name: >-
 #   /benchmark cancel             stops the runs of this pull request
 #
 # Pull request code runs only on an Azure machine that has no credentials. No job
-# in this file may check it out. See ci/pr_benchmarks/README.md.
+# in this file may check it out. See scripts/pr_benchmarks/README.md.
 on:
   # Safe because no job here runs pull request code
   issue_comment:  # zizmor: ignore[dangerous-triggers]
@@ -144,7 +144,7 @@ jobs:
           persist-credentials: false
       - name: Run the benchmarks
         id: benchmarks
-        run: ci/pr_benchmarks/azure/run.sh
+        run: scripts/pr_benchmarks/azure/run.sh
         env:
           REPOSITORY: ${{ github.repository }}
           BASE: ${{ needs.check.outputs.base }}
@@ -160,7 +160,7 @@ jobs:
           AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
       - name: Delete the machine
         if: always()
-        run: ci/pr_benchmarks/azure/delete.sh
+        run: scripts/pr_benchmarks/azure/delete.sh
         env:
           RUN_NAME: ${{ github.run_id }}-${{ github.run_attempt }}
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
@@ -201,7 +201,7 @@ jobs:
           PULL_REQUEST: ${{ github.event.issue.number }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          python3 ci/pr_benchmarks/report.py received/results.json \
+          python3 scripts/pr_benchmarks/report.py received/results.json \
             --base "$BASE" --head "$HEAD" --url "$URL" --pattern="$PATTERN" > comment.md
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
           gh pr comment "$PULL_REQUEST" --repo "$GITHUB_REPOSITORY" --body-file comment.md
@@ -219,7 +219,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/pr_benchmarks/azure/cleanup.sh
+      - run: scripts/pr_benchmarks/azure/cleanup.sh
         env:
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}

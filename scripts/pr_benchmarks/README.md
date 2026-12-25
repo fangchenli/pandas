@@ -18,21 +18,24 @@ requests on one pull request run one after another.
 
 1. `.github/workflows/pr-benchmarks.yml` checks who commented and fixes the two commits.
 2. `azure/run.sh` starts an Azure machine and waits for one results file.
-3. On the machine, `azure/machine.sh` builds both versions, `related.py` picks the
-   benchmarks, and `measure.py` times them.
-4. `azure/delete.sh` deletes the machine, and `report.py` turns the results into a comment.
+3. On the machine, `azure/machine.sh` builds both versions, `changed_code.py` and
+   `related.py` pick the benchmarks, and `measure.py` times them.
+4. `azure/delete.sh` deletes the machine, and `report.py` turns the results into a
+   comment.
 
 **Picking benchmarks.** `changed_code.py` finds the functions that differ between the
-two commits, in Python and Cython. `related.py` runs every benchmark, with
-each value of each parameter at least once, and watches for those functions. It keeps the benchmarks that spend the largest share of their
-time in them. The benchmarks that fail in changed code come first. What it cannot see:
+two commits, in Python and Cython. `related.py` runs every benchmark and watches for
+those functions. It keeps the benchmarks that spend the largest share of their time in
+them. The benchmarks that fail in changed code come first. What it cannot see:
 
 - code compiled by Numba
 - constants and class attributes that another Python file uses, if only their value
   changes
 - statements at the top level of a Python file other than imports and assignments, such
   as a changed default in `cf.register_option(...)`
-- options in the build files
+- options in the build files, and the templates of `Styler`
+- some combinations of parameters, for the few benchmarks that have more than 200. Each
+  value is still tried.
 - calls from Cython to a changed `def` function, if its name also appears in Python
   code. It counts only the calls from Python. The comment names these functions.
 - changed Cython operators and properties, for which every benchmark that uses the
@@ -71,7 +74,7 @@ Create everything in one of them:
 ```sh
 az group create --name pandas-benchmarks --location westus3
 az deployment group create --resource-group pandas-benchmarks \
-  --template-file ci/pr_benchmarks/azure/setup.bicep \
+  --template-file scripts/pr_benchmarks/azure/setup.bicep \
   --parameters repositories='["pandas-dev/pandas"]' alertEmails='["<you@example.com>"]' \
   --query properties.outputs
 ```
@@ -82,7 +85,8 @@ Then on GitHub, under Settings:
    Add the five outputs of the last command as environment **variables**. None of them
    is a secret.
 2. **Secrets and variables > Actions > Variables:** add `PR_BENCHMARKS` with the value
-   `on`. Change it to `off` to stop new runs. Machines that were left behind are then
+   `on`. Change it to `off` to stop new runs. Then `/benchmark cancel` does not work
+   either, so cancel runs on the Actions page. Machines that were left behind are then
    still deleted, which would end if you removed the variable.
 
 The variable `MACHINE_SIZE` in the environment changes the machine from the default
