@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 import sqlglot
@@ -27,10 +26,13 @@ from pandas.lazy.sql_frontend.tables import as_lazy
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from pandas import DataFrame
     from pandas.lazy.frame import LazyDataFrame
 
 
-def translate(query: str, tables: Mapping[str, Any], dialect: str) -> LazyDataFrame:
+def translate(
+    query: str, tables: Mapping[str, DataFrame | LazyDataFrame], dialect: str
+) -> LazyDataFrame:
     for name, table in tables.items():
         as_lazy(table, name)
     try:

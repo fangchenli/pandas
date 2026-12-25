@@ -7,7 +7,6 @@ import os
 from functools import partial
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 import numpy as np
@@ -46,7 +45,10 @@ _MANY_ROWS = 500_000
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from pandas import Series
+    from pandas import (
+        DataFrame,
+        Series,
+    )
     from pandas.core.arrays import ExtensionArray
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.sql_frontend.names import Names
@@ -63,7 +65,7 @@ _OBJECT_TYPES = {
 _FILE_ENDINGS = (".parquet", ".pq", ".csv")
 
 
-def as_lazy(table: Any, name: str) -> LazyDataFrame:
+def as_lazy(table: object, name: str) -> LazyDataFrame:
     from pandas import DataFrame
     from pandas.lazy.frame import LazyDataFrame
 
@@ -77,7 +79,9 @@ def as_lazy(table: Any, name: str) -> LazyDataFrame:
     )
 
 
-def find_table(tables: Mapping[str, Any], name: str, quoted: bool) -> LazyDataFrame:
+def find_table(
+    tables: Mapping[str, DataFrame | LazyDataFrame], name: str, quoted: bool
+) -> LazyDataFrame:
     """The table called ``name``: a frame of the caller, else a file."""
     if name in tables:
         return as_lazy(tables[name], name)

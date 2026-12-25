@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from collections import ChainMap
 from dataclasses import dataclass
+from functools import partial
 from itertools import count
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 from sqlglot import exp
@@ -61,8 +61,10 @@ from pandas.lazy.sql_frontend.windows import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from pandas.lazy.expr import Expr
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.sql_frontend.binder import Statement
+    from pandas.lazy.sql_frontend.names import Names
     from pandas.lazy.sql_frontend.values import Value
 
 
@@ -639,7 +641,7 @@ class _TypedNull(Val):
     """A key that is NULL in this grouping set."""
 
 
-def _first(expr: Any) -> Any:
+def _first(expr: Expr) -> Expr:
     return expr.first()
 
 
@@ -683,7 +685,7 @@ def _set_operation(
     return _ordered(statement, output, node)
 
 
-def _alike(outputs: list[Output], names: Any) -> list[Output]:
+def _alike(outputs: list[Output], names: Names) -> list[Output]:
     """The results with a NULL column typed as the others have it, and each with
     columns of its own."""
     result = []
@@ -704,7 +706,7 @@ def _alike(outputs: list[Output], names: Any) -> list[Output]:
                 expr = null_like(typed)
             new = name
             if name in used or name in output.untyped:
-                new = names.fresh(label, lambda name=name: names.may_miss(name))
+                new = names.fresh(label, partial(names.may_miss, name))
             used.add(new)
             exprs.append(expr.alias(new))
             columns.append((label, new))
@@ -712,7 +714,11 @@ def _alike(outputs: list[Output], names: Any) -> list[Output]:
     return result
 
 
-def _stacked(outputs: list[Output], names: Any) -> Output:
+def _any_misses(names: Names, columns: list[str]) -> bool:
+    return any(map(names.may_miss, columns))
+
+
+def _stacked(outputs: list[Output], names: Names) -> Output:
     """UNION ALL, with the names of the first."""
     parts = _alike(outputs, names)
     first = parts[0]
@@ -721,7 +727,7 @@ def _stacked(outputs: list[Output], names: Any) -> Output:
             label,
             names.fresh(
                 label,
-                lambda i=i: any(names.may_miss(part.columns[i][1]) for part in parts),
+                partial(_any_misses, names, [part.columns[i][1] for part in parts]),
             ),
         )
         for i, (label, _) in enumerate(first.columns)

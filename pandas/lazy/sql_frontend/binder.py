@@ -27,6 +27,8 @@ if TYPE_CHECKING:
         Mapping,
     )
 
+    from pandas import DataFrame
+    from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.sql_frontend.names import (
         Column,
         Names,
@@ -38,7 +40,9 @@ if TYPE_CHECKING:
 class Statement:
     """What all parts of one statement share."""
 
-    def __init__(self, tables: Mapping[str, Any], names: Names) -> None:
+    def __init__(
+        self, tables: Mapping[str, DataFrame | LazyDataFrame], names: Names
+    ) -> None:
         self.tables = tables
         self.names = names
         # by the name of the placeholder

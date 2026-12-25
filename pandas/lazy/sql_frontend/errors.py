@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 if TYPE_CHECKING:
@@ -41,5 +40,5 @@ def only(node: exp.Expr, *known: str) -> None:
             raise unsupported(node, f"{name.strip('_').replace('_', ' ')}")
 
 
-def _is_given(value: Any) -> bool:
+def _is_given(value: object) -> bool:
     return value is not None and value is not False and value != []

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         Value,
         Values,
     )
+    from pandas.lazy.types import LazyDtype
 
 _NUMBERS = ("int", "float", "bool", "object", "duration")
 
@@ -173,7 +174,7 @@ class Aggregation:
             self._computed.append(lit(1).alias(self._inputs["rows"][0]))
         return self._leaf("count", self._inputs["rows"][0], Expr.count)
 
-    def _kind(self, column: str, node: exp.Expr, kinds: Any) -> str:
+    def _kind(self, column: str, node: exp.Expr, kinds: tuple[str, ...] | None) -> str:
         computed = {
             expr._ir.name: expr  # type: ignore[attr-defined]
             for expr in self._computed
@@ -250,7 +251,7 @@ class Aggregation:
             result = result.cast(stored_as(dtype, masked, masked, f"{plain}[pyarrow]"))
         return when(values > 0).then(result).otherwise(None), True, False
 
-    def _dtype(self, column: str) -> Any:
+    def _dtype(self, column: str) -> LazyDtype:
         for expr in self._computed:
             if expr._ir.name == column:  # type: ignore[attr-defined]
                 return self.values.dtype(expr)

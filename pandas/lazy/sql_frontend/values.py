@@ -275,7 +275,9 @@ class Values:
             return Val(self.expr(value), value.value is None)
         return value
 
-    def constant(self, node: exp.Expr | None, what: str, types: Any) -> Any:
+    def constant(
+        self, node: exp.Expr | None, what: str, types: type | tuple[type, ...]
+    ) -> Any:
         """The value of an argument that must be known."""
         value = self.value(node) if node is not None else None
         if not isinstance(value, Const) or not isinstance(value.value, types):
@@ -481,7 +483,7 @@ class Values:
                         start.months + sign * by.months, start.rest + sign * by.rest
                     )
                 )
-            start = _constant_for(start, "time")
+            start = as_time(start)
             return Const(start + DateOffset(months=sign * by.months) + sign * by.rest)
         if by.months:
             raise unsupported(node, "adding months to a column")
@@ -913,7 +915,7 @@ _ARITHMETIC: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
 _A_DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}")
 
 
-def _constant_for(constant: Any, kind: str) -> Any:
+def _constant_for(constant: object, kind: str) -> object:
     """A constant as the kind of the column it meets: text is read as a time or
     a number, a time as a date."""
     if isinstance(constant, str) and (
@@ -941,6 +943,14 @@ def _constant_for(constant: Any, kind: str) -> Any:
         # (Arrow does not compare a decimal with every whole number)
         return Decimal(constant)
     return constant
+
+
+def as_time(constant: object) -> Timestamp:
+    """A constant, which must be a time or read as one."""
+    time = _constant_for(constant, "time")
+    if not isinstance(time, Timestamp):
+        raise SQLError(f"not a time: {constant!r}")
+    return time
 
 
 # units of a fixed length, as Timedelta names them

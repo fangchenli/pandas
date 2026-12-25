@@ -38,6 +38,7 @@ from pandas.lazy.sql_frontend.values import (
     Truth,
     Val,
     _constant_for,
+    as_time,
     make_interval,
     stored_as,
 )
@@ -87,11 +88,11 @@ def _text_arg(values: Values, node: exp.Expr) -> Value:
 
 
 def _on_text(
-    on_column: Callable[[Expr], Expr], on_constant: Callable[[str], Any]
-) -> Callable[[Values, Any], Value]:
+    on_column: Callable[[Expr], Expr], on_constant: Callable[[str], str | int]
+) -> Callable[..., Value]:
     """A function of one text."""
 
-    def apply(values: Values, node: Any) -> Value:
+    def apply(values: Values, node: exp.Expr) -> Value:
         only(node, "this")
         value = _text_arg(values, node.this)
         if value == NULL:
@@ -492,7 +493,7 @@ def _time_arg(values: Values, node: exp.Expr) -> Value:
     value = values.value(node)
     kind = values.kind(value)
     if kind == "text" and isinstance(value, Const):
-        return Const(_constant_for(value.value, "time"))
+        return Const(as_time(value.value))
     if kind not in ("time", "date", "object", "null"):
         raise SQLError(f"{text_of(node)} is not a time")
     return value
@@ -544,7 +545,7 @@ def _extract(values: Values, node: exp.Extract) -> Value:
     return _part(values, node, node.name, node.expression)
 
 
-def _part_function(name: str) -> Callable[[Values, Any], Value]:
+def _part_function(name: str) -> Callable[..., Value]:
     return lambda values, node: _part(values, node, name, node.this)
 
 
@@ -610,7 +611,7 @@ def _date_diff(values: Values, node: exp.DateDiff) -> Value:
     missing = any(isinstance(v, Val) and v.missing for v in (late, early))
     both_known = isinstance(late, Const) and isinstance(early, Const)
 
-    def read(value: Value, part: str) -> Any:
+    def read(value: Value, part: str) -> int | Expr:
         on_column, on_constant = _PARTS[part]
         if isinstance(value, Const):
             return on_constant(value.value)
@@ -630,7 +631,9 @@ def _date_diff(values: Values, node: exp.DateDiff) -> Value:
     result = read(late, "year") - read(early, "year")
     if per_year > 1:
         result = result * per_year + (read(late, unit) - read(early, unit))
-    return Const(result) if both_known else Val(result, missing)
+    if isinstance(result, int):
+        return Const(result)
+    return Val(result, missing)
 
 
 def _date_add(values: Values, node: exp.DateAdd | exp.DateSub) -> Value:
@@ -718,7 +721,7 @@ def _cast(values: Values, node: exp.Cast) -> Value:
         if kind not in ("text", "time", "date", "object"):
             raise SQLError(f"{text_of(node.this)} is not a time")
         if isinstance(value, Const):
-            moment = _constant_for(value.value, "time")
+            moment = as_time(value.value)
             return Const(moment.normalize() if target is _T.DATE else moment)
         x = value.expr
         if kind == "text":
