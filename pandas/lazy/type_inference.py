@@ -171,6 +171,18 @@ def is_value_dependent(node: IRNode, schema: Schema) -> bool:
     return children is None or any(is_value_dependent(c, schema) for c in children)
 
 
+def may_miss_by_value(node: IRNode, schema: Schema) -> bool:
+    """
+    True if ``node`` divides NumPy integers by a column (or by 0): it is planned as
+    an integer, and float64 with a missing value once a row has 0 // 0 or x % 0.
+    """
+    if isinstance(node, Call) and node.function in ("floor_divide", "modulo"):
+        if _depends_on_second_operand(node, schema):
+            return True
+    children = child_nodes(node)
+    return children is None or any(may_miss_by_value(c, schema) for c in children)
+
+
 def _is_numpy_number(dtype: LazyDtype, kinds: str) -> bool:
     return (
         dtype.arrow_type is None

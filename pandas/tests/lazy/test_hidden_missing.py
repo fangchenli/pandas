@@ -108,3 +108,32 @@ def test_columns_that_cannot_be_missing(table, tmp_path):
     source = scan(tmp_path / "t.parquet")._plan
     assert source.may_hide_missing()
     assert not replace(source, columns=("v",)).may_hide_missing()
+
+
+@pytest.mark.parametrize("operator", ["floor_divide", "modulo"])
+@pytest.mark.parametrize("keys", [["k"], ["k", "t"], []])
+def test_whole_numbers_divided_by_zero(operator, keys):
+    # planned as integers, so their count was a count of rows
+    frame = pd.DataFrame(
+        {"k": [1, 1, 2, 2], "t": list("abaa"), "i": [0, 3, 0, 4], "d": [0, 0, 2, 2]}
+    )
+    divided = (
+        col("i") // col("d") if operator == "floor_divide" else col("i") % col("d")
+    )
+    query = frame.lazy().with_columns(divided.alias("w"))
+    counts = [col("w").count().alias("n"), col("d").sum().alias("s")]
+    query = query.group_by(*keys).agg(*counts) if keys else query.agg(*counts)
+    result = query.collect()
+    expected = query.collect(optimize=False, use_physical_planner=False)
+    tm.assert_frame_equal(result, expected)
+    assert result["n"].sum() == (3 if operator == "floor_divide" else 2)
+
+
+def test_a_number_divided_by_zero_is_not_equal_to_itself():
+    frame = pd.DataFrame({"i": [0, 3, 0], "d": [0, 0, 2]})
+    divided = col("i") // col("d")
+    result = frame.lazy().select(
+        (divided == divided).alias("same"), (divided * 0).alias("zero")
+    )
+    expected = pd.DataFrame({"same": [False, True, True], "zero": [np.nan, np.nan, 0]})
+    tm.assert_frame_equal(result.collect(), expected)

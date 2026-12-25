@@ -74,6 +74,7 @@ from pandas.lazy.plan import (
 from pandas.lazy.type_inference import (
     infer_expr_dtype,
     is_value_dependent,
+    may_miss_by_value,
 )
 
 if TYPE_CHECKING:
@@ -2090,6 +2091,8 @@ class ExpressionSimplification(PlanVisitor):
 
         # Need schema context to determine dtype
         if self._current_schema is None or self._may_hide_missing:
+            return False
+        if may_miss_by_value(node, self._current_schema):
             return False
 
         try:

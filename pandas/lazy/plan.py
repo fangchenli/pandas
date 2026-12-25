@@ -78,6 +78,7 @@ from pandas.lazy.type_inference import (
     float_in_storage,
     grouped_aggregates,
     infer_expr_dtype,
+    may_miss_by_value,
 )
 from pandas.lazy.types import (
     LazyDtype,
@@ -237,9 +238,9 @@ class LogicalPlan:
         )
 
     def may_hide_missing(self) -> bool:
-        """Whether a file below may have missing values in a column that its schema
-        gives as NumPy integers or bools, which have none: such a column is float64
-        or object once a missing value is read."""
+        """Whether a column that the schema gives as NumPy integers or bools, which
+        have no missing values, may turn out to have some: one read from a file, or
+        a division by a column with zeros. Such a column is float64 or object then."""
         return any(child.may_hide_missing() for child in self.children())
 
     def children(self) -> list[LogicalPlan]:
@@ -1049,6 +1050,12 @@ class CSVSource(LogicalPlan):
         return f"CSVSource({', '.join(parts)})"
 
 
+def _may_miss_by_value(exprs: tuple[Expr, ...], plan: LogicalPlan) -> bool:
+    """Whether an integer of ``exprs`` over ``plan`` may turn out to be missing."""
+    schema = plan.resolve_schema()
+    return any(may_miss_by_value(e._ir, schema) for e in exprs)
+
+
 @dataclass
 class Project(LogicalPlan):
     """Projection (column selection/computation)."""
@@ -1063,6 +1070,9 @@ class Project(LogicalPlan):
 
         input_schema = self.input.resolve_schema()
         return Schema.from_exprs(self.exprs, input_schema)
+
+    def may_hide_missing(self) -> bool:
+        return super().may_hide_missing() or _may_miss_by_value(self.exprs, self.input)
 
     def children(self) -> list[LogicalPlan]:
         return [self.input]
@@ -1178,6 +1188,11 @@ class Aggregate(LogicalPlan):
         # The aggregate output carries a fresh RangeIndex; model it so a
         # later reset_index() reports the leading column like eager pandas.
         return Schema(columns, index_fields=_fresh_range_index_fields(set(columns)))
+
+    def may_hide_missing(self) -> bool:
+        return super().may_hide_missing() or _may_miss_by_value(
+            (*self.group_by, *self.agg_exprs), self.input
+        )
 
     def children(self) -> list[LogicalPlan]:
         return [self.input]
