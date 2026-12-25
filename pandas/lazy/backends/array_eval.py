@@ -1981,6 +1981,14 @@ class ArrayEvaluator:
         ranked = self._partitioned_rank(node)
         if ranked is not None:
             return ranked
+        inner = node.args[0]
+        if (
+            not node.kwargs.get("partition_by")
+            and isinstance(inner, Call)
+            and inner.function in ("rank", "dense_rank")
+            and isinstance(inner.args[0], FieldRef)
+        ):
+            return self.evaluate(inner)  # (in one partition of all rows)
         windowed = self._partitioned_window(node)
         if windowed is not None:
             # (a lag or lead of a NumPy column gives a masked array)
@@ -2030,13 +2038,16 @@ class ArrayEvaluator:
 
     def _column(self, node: IRNode) -> ArrayLike | None:
         """A window's column or partition key: a column as it is stored, an
-        expression evaluated to a NumPy or Arrow one; None otherwise."""
+        expression evaluated to a NumPy or Arrow one, a single value repeated;
+        None otherwise."""
         if isinstance(node, FieldRef):
             return self._arrays.get(node.name)
         found = self.evaluate(node)
         n = len(next(iter(self._arrays.values()), ()))
         if isinstance(found, (np.ndarray, pa.Array, pa.ChunkedArray)):
             return found if len(found) == n else None
+        if _is_one_value(found):  # (it is there in every row)
+            return broadcast_scalar(found, n, self._node_dtype(node))
         return None
 
     def _partitioned_rank(self, node: Call) -> ArrayLike | None:

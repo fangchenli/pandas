@@ -759,6 +759,7 @@ def _dtype_window(node: Call, schema: Schema) -> LazyDtype:
         isinstance(inner_node, Call)
         and inner_node.function in _RANK_FUNCS
         and inner_node.args
+        and node.kwargs.get("partition_by")
     ):
         # a grouped rank is float in eager, for every storage
         ranked = infer_expr_dtype(inner_node.args[0], schema)
@@ -770,6 +771,8 @@ def _dtype_window(node: Call, schema: Schema) -> LazyDtype:
             True,
             "na" if storage == "masked" else None,
         )
+    if isinstance(inner_node, Call) and inner_node.function in _RANK_FUNCS:
+        return infer_expr_dtype(inner_node, schema)
     with grouped_aggregates():
         return infer_expr_dtype(inner_node, schema)
 
@@ -1111,6 +1114,8 @@ def _grouped_aggregate_dtype(node: Call, schema: Schema) -> LazyDtype | None:
         # float64, or float32 for a float32 column; Float64/Float32 for a
         # masked one (NumPy scalars of that width outside a group-by)
         in_dts = _operand_dtypes(node, schema)
+        if not in_dts and node.args:  # (of a constant)
+            in_dts = [infer_expr_dtype(node.args[0], schema)]
         if in_dts and _is_zoned(in_dts[0]) and node.function != "var":
             if node.function == "mean":
                 return in_dts[0]

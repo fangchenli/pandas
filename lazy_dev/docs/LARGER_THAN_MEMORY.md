@@ -1610,9 +1610,6 @@ Three older mistakes came up: `r == r` was True for the year `r` of a missing ti
 flags such as `is_month_end` of an Arrow time cast to a NumPy type were missing instead
 of False, and a join that left no rows of a top-k over a filtered Parquet file raised.
 
-Left: a window over a constant, such as `lit(1).sum().over("k")`, raises. It could mean 1
-or the rows of the group.
-
 Mistakes found on the way, all older:
 
 - A filter above a distinct, as one side of a join under a budget, was ignored. The

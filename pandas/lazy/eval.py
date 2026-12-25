@@ -352,6 +352,8 @@ class Evaluator:
         text = node.function.startswith("str_") and isna(args[0])
         one = Series([args[0]], dtype="str" if text else None)
         result = rule(self, node, [one, *args[1:]])
+        if isinstance(result, ABCExtensionArray):  # (a lag or lead)
+            return result[0]
         return result.iloc[0] if isinstance(result, ABCSeries) else result
 
     def _integers_widened_to_plan(self, node: Call, args: list[object]) -> list[object]:
@@ -448,9 +450,28 @@ class Evaluator:
             # For row_number, we don't have a column
             col_series = None
 
+        if inner_node.args and np.ndim(col_series) == 0:
+            # a constant or a whole-column aggregate is there in every row of a
+            # partition, as in the rows of a group of ``group_by().agg()``
+            col_series = self._repeated(inner_node.args[0], col_series)
         if not partition_by:
-            return self._global_window(inner_node, col_series)
+            return self._global_window(node, inner_node, col_series)
         return self._partitioned_window(inner_node, col_series, partition_by)
+
+    def _repeated(self, node: IRNode, value: object) -> pd.Series:
+        """The single value of ``node`` in each row, as a column of the planned type."""
+        from pandas import Series
+
+        if self._schema is None:
+            self._schema = Schema.from_dataframe(self._df)
+        planned = infer_expr_dtype(node, self._schema).to_pandas_dtype()
+        if not (isinstance(value, str) and planned == "str"):
+            # (``str`` is in the storage that pandas is set to)
+            try:
+                return Series(value, index=self._df.index, dtype=planned)
+            except (TypeError, ValueError):  # (a missing value for a NumPy int)
+                pass
+        return Series(value, index=self._df.index)
 
     def _shifted(
         self, shifted: pd.Series, inner_node: Call, original_dtype: DtypeObj
@@ -463,7 +484,7 @@ class Evaluator:
         return _convert_series_to_nullable(shifted, original_dtype)
 
     def _global_window(
-        self, inner_node: Call, col_series: pd.Series
+        self, node: Call, inner_node: Call, col_series: pd.Series
     ) -> ExtensionArray | pd.Series:
         """A window function over the whole frame (no partition)."""
         from pandas import Series
@@ -471,7 +492,7 @@ class Evaluator:
         func_name = inner_node.function
         if func_name in _WINDOW_AGGREGATES:
             agg_value = getattr(col_series, func_name)(**_ddof_of(inner_node))
-            return Series([agg_value] * len(self._df), index=self._df.index)
+            return self._repeated(node, agg_value)
         if func_name in _WINDOW_SUMMARIES:
             # one partition of every row: the types of the partitioned form
             whole = Series(np.zeros(len(self._df), dtype=np.int8), index=self._df.index)
@@ -586,7 +607,10 @@ class Evaluator:
                 partition_cols.append(p.name if key is self._df[p.name] else key)
             else:
                 # Evaluate the expression
-                partition_cols.append(self.evaluate(p))
+                key = self.evaluate(p)
+                if np.ndim(key) == 0:
+                    key = self._repeated(p, key)
+                partition_cols.append(key)
 
         grouped = self._df.groupby(partition_cols, sort=False)
 

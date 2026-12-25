@@ -7,7 +7,10 @@ import pytest
 
 import pandas as pd
 import pandas._testing as tm
-from pandas.lazy import col
+from pandas.lazy import (
+    col,
+    lit,
+)
 from pandas.lazy.ir import Call
 
 
@@ -538,3 +541,114 @@ def test_window_of_a_window(physical, cast):
             np.array(values),
             err_msg=name,
         )
+
+
+CONSTANTS = {
+    "integer": lit(5),
+    "float": lit(0.5),
+    "bool": lit(True),
+    "text": lit("z"),
+    "time": lit(pd.Timestamp("2020-01-01")),
+    "duration": lit(pd.Timedelta(1, "h")),
+    "missing": lit(None),
+    "largest number": col("i").max(),
+    "largest text": col("s").max(),
+    "latest time": col("t").max(),
+    "condition": col("i").max() > 2,
+}
+OF_GROUPS = ["sum", "count", "min", "max", "mean", "first", "last", "n_unique"]
+
+
+@pytest.mark.parametrize("physical", [False, True])
+@pytest.mark.parametrize("arrow", [False, True])
+@pytest.mark.parametrize("constant", CONSTANTS)
+@pytest.mark.parametrize("function", OF_GROUPS)
+def test_window_over_a_constant(physical, constant, function, arrow):
+    # raised: it is there in each row of a group, as in ``group_by().agg()``
+    if (constant, function) in {
+        *(("text", "mean"), ("largest text", "mean")),
+        *(("time", "sum"), ("latest time", "sum")),
+    }:
+        pytest.skip("not defined")
+    times = pd.to_datetime(["2020", "2021", None, "2019", None])
+    df = pd.DataFrame({"k": [1, 1, 2, 1, 2], "i": range(5), "s": list("abcde")})
+    df["t"] = times
+    if arrow:
+        df = df.convert_dtypes(dtype_backend="pyarrow")
+    value = getattr(CONSTANTS[constant], function)()
+    grouped = df.lazy().group_by("k").agg(value.alias("r"))
+    expected = grouped.collect().set_index("k")["r"].reindex(df["k"].to_numpy())
+    whole = df.lazy().agg(value.alias("r")).collect()["r"]
+    result = (
+        df.lazy()
+        .select(value.over("k").alias("by"), value.over().alias("all"))
+        .collect(use_physical_planner=physical)
+    )
+    tm.assert_series_equal(
+        result["by"], expected.reset_index(drop=True), check_names=False
+    )
+    if constant != "missing":  # (typed otherwise by a frame's own ``agg``)
+        assert result["all"].tolist() == whole.tolist() * 5
+
+
+@pytest.mark.parametrize("physical", [False, True])
+def test_running_window_over_a_constant(physical):
+    df = pd.DataFrame({"k": [1, 1, 2, 1]})
+    query = {
+        "sum": lit(5).cum_sum().over("k"),
+        "rank": lit(5).rank("max").over("k"),
+        "lag": lit(5).lag(1).over("k"),
+        "all": lit(5).cum_sum().over(),
+        "share": col("k") / lit(1).sum().over("k"),
+        "constant key": lit(5).sum().over(lit(1)),
+    }
+    lazy = df.lazy().select(*(e.alias(name) for name, e in query.items()))
+    result = lazy.collect(use_physical_planner=physical)
+    expected = pd.DataFrame(
+        {
+            "sum": [5, 10, 5, 15],
+            "rank": [3.0, 3.0, 1.0, 3.0],
+            "lag": pd.array([None, 5, None, 5], dtype="Int64"),
+            "all": [5, 10, 15, 20],
+            "share": [1 / 3, 1 / 3, 2.0, 1 / 3],
+            "constant key": [20, 20, 20, 20],
+        }
+    )
+    tm.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("physical", [False, True])
+@pytest.mark.parametrize("backend", ["numpy_nullable", "pyarrow"])
+@pytest.mark.parametrize("function", ["max", "mean", "count", "rank", "std"])
+def test_window_of_all_rows_keeps_the_storage(physical, backend, function):
+    df = pd.DataFrame({"i": [1, 2, 4], "t": pd.to_datetime(["2020", "2021", None])})
+    df = df.convert_dtypes(dtype_backend=backend)
+    for name in df:
+        query = df.lazy().select(getattr(col(name), function)().over().alias("r"))
+        result = query.collect(use_physical_planner=physical)
+        assert result["r"].dtype == query.schema["r"].to_pandas_dtype()
+
+
+@pytest.mark.parametrize("physical", [False, True])
+def test_mean_of_a_constant_time(physical):
+    # a number before
+    time = pd.Timestamp("2020-01-01")
+    lazy = pd.DataFrame({"a": [1, 2]}).lazy().select(lit(time).mean().alias("r"))
+    assert lazy.collect(use_physical_planner=physical)["r"].tolist() == [time] * 2
+
+
+@pytest.mark.parametrize("physical", [False, True])
+@pytest.mark.parametrize("backend", ["numpy", "pyarrow"])
+@pytest.mark.parametrize("function", ["mean", "median", "std", "min"])
+@pytest.mark.parametrize("name", ["t", "d"])
+def test_aggregate_of_all_times(physical, backend, function, name):
+    # the kernels add up numbers only: an error before
+    times = pd.to_datetime(["2020-01-01", "2020-01-04", None])
+    df = pd.DataFrame({"t": times, "d": times - times[0]})
+    if backend == "pyarrow":
+        df = df.convert_dtypes(dtype_backend=backend)
+    query = df.lazy().agg(getattr(col(name), function)().alias("r"))
+    result = query.collect(use_physical_planner=physical)["r"]
+    assert result.tolist() == [getattr(df[name], function)()]
+    if physical:
+        assert result.dtype == query.schema["r"].to_pandas_dtype()

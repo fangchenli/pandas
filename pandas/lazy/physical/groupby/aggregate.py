@@ -161,6 +161,9 @@ def _with_arguments(func: str, arguments: dict[str, int]) -> Callable[..., Any]:
     return aggregate
 
 
+# Aggregates whose NumPy kernels do not take times or objects.
+_OF_NUMBERS = frozenset({"sum", "mean", "median", "std", "var", "quantile"})
+
 # Aggregations the pandas groupby path runs, as pandas names.
 _PANDAS_AGG_NAMES = {
     "sum": "sum",
@@ -726,6 +729,12 @@ class PhysicalHashAggregate(PhysicalPlan):
                 if sliced is not None:
                     return np.array([sliced])
             try:
+                if (
+                    isinstance(arr, np.ndarray)
+                    and arr.dtype.kind in "mMO"
+                    and agg_func in _OF_NUMBERS
+                ):
+                    raise NotImplementedError  # (the kernels add up numbers)
                 value = dispatch_kernel(kernel_name, arr_backend, arr, **given)
                 # Scalar results - wrap in single-element array
                 if isinstance(value, (pa.Scalar,)):
@@ -740,6 +749,13 @@ class PhysicalHashAggregate(PhysicalPlan):
                 record_fallback(agg_func, f"no {arr_backend} kernel")
                 ser = pd.Series(array_to_pandas(arr), copy=False)
                 value = ser.agg(_PANDAS_AGG_NAMES.get(agg_func, agg_func), **given)
+                planned = self.schema.fields.get(output_name)
+                if planned is not None and isinstance(
+                    value, (pd.Timestamp, pd.Timedelta, type(pd.NaT))
+                ):
+                    # (a bare NaT has no unit, and no storage has a time alone)
+                    dtype = planned.to_pandas_dtype()
+                    return extract_array(pd.Series([value], dtype=dtype))
                 return extract_array(pd.Series([value]))
 
         n_rows = len(next(iter(input_arrays.values()), ()))

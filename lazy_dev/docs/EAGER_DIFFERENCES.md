@@ -108,6 +108,11 @@ decision.
 - A function of a whole-column aggregate or of a literal is that of a column of one row:
   `col("a").max().fill_null(0)`, `(col("a").max() > 1).sum()` (1 or 0, not the number of
   rows). Eager has a scalar there, without such methods.
+- In a group or a window such a value is there in every row, as a column would be:
+  `lit(1).sum().over("k")` is the number of rows of the group, and so is it in
+  `group_by("k").agg(...)`. `.over()` without keys is one group of all rows, as is
+  `frame.agg(lit(1).sum())`. The maximum in `col("x").max().sum().over("k")` is that of
+  the whole column.
 - `.dt` works on a column of `datetime.date` objects, from a file or in memory (eager
   raises `AttributeError`): each function gives what it gives for the timestamp at
   midnight, and `dt.date` the dates. For a missing date numbers are `NaN` (`float64`)
