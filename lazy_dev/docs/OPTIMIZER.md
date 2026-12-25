@@ -143,6 +143,17 @@ rewrite the expressions. `with_arrow_dates` also returns the declared types, to 
 result is converted. It does nothing if another column's type would change, for
 `optimize=False`, a `dtype_backend`, `preserve_index` and distributed runs.
 
+### Files Read Once
+
+A query often names a file twice. Not a pass: at the end of physical planning
+(`physical/shared_reads.py`) Parquet scans with the same filter share a read, where one
+of them has the columns of the others and at most twice their bytes. The first to run
+reads and the last drops the columns. Only for scans that are read in one piece and fit
+a share of the memory budget; batches are not kept.
+
+TPC-H over Parquet at scale 10: q21 3.1 to 2.0 s (peak 4.4 to 3.3 GB), q17 1.4 to
+0.9 s (2.7 to 1.7 GB), q18 1.2 to 0.9 s.
+
 ### Backends
 
 The optimizer makes no backend decisions. At execution each column runs on
