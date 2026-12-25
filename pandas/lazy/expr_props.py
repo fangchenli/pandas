@@ -60,6 +60,7 @@ ROW_WISE_FUNCTIONS = frozenset(
         "abs",
         "clip",
         "round",
+        *("sqrt", "exp", "log", "log2", "log10", "log1p", "floor", "ceil"),
         # comparison / logic
         "equal",
         "not_equal",
@@ -128,6 +129,8 @@ ROW_WISE_FUNCTIONS = frozenset(
         "dt_dayofyear",
         "dt_days_in_month",
         "dt_floor",
+        "dt_truncate",
+        "dt_month_end",
         "dt_hour",
         "dt_is_leap_year",
         "dt_is_month_end",

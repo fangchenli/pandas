@@ -7,6 +7,7 @@ universal functions.
 
 from __future__ import annotations
 
+import operator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -21,12 +22,18 @@ from pandas.lazy.capture.rows import (
     reason,
 )
 from pandas.lazy.capture.unrun import (
+    OF_NUMBERS,
+    UFUNC_OPERATORS,
     ByPosition,
     NeedsRows,
+    RowOfTotals,
+    Unknown,
 )
 from pandas.lazy.capture.values import (
     dtype_of,
+    holds_numbers,
     is_missing,
+    is_scalar,
     literal,
     may_miss,
 )
@@ -59,6 +66,96 @@ class UnrunNumpy:
         if len(condlist) != len(choicelist) or len(condlist) == 0:
             raise ValueError("as many conditions as choices are needed")
         return _choose("select", condlist, choicelist, default)
+
+    def round(self, a: Any, decimals: int = 0) -> Any:
+        if _is_captured([a]) or isinstance(a, (Unknown, RowOfTotals)):
+            return a.round(decimals)
+        return np.round(a, decimals)
+
+    def sum(self, a: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._total("sum", a, args, kwargs)
+
+    def mean(self, a: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._total("mean", a, args, kwargs)
+
+    def max(self, a: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._total("max", a, args, kwargs)
+
+    def min(self, a: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._total("min", a, args, kwargs)
+
+    @staticmethod
+    def _total(name: str, a: Any, args: Any, kwargs: Any) -> Any:
+        if args or kwargs or not isinstance(a, kinds.series):
+            return getattr(np, name)(a, *args, **kwargs)
+        return getattr(a, name)()  # as NumPy calls it
+
+
+def planned_ufunc(
+    ufunc: np.ufunc, method: str, inputs: Sequence[Any], kwargs: dict[str, Any]
+) -> Any:
+    """A universal function of columns."""
+    name = ufunc.__name__
+    what = f"numpy.{name} is not written as SQL"
+    if method != "__call__" or kwargs:
+        raise NeedsRows(what)
+    if name.startswith("logical") and not all(
+        isinstance(v, kinds.series) and v._dtype().is_boolean() for v in inputs
+    ):
+        raise NeedsRows(f"{what}: of something that is not true or false")
+    if name in UFUNC_OPERATORS and len(inputs) == 2:
+        return getattr(operator, UFUNC_OPERATORS[name])(
+            *(
+                value.item() if isinstance(value, np.generic) else value
+                for value in inputs
+            )
+        )
+    if not all(isinstance(v, kinds.series) or is_scalar(v) for v in inputs):
+        raise NeedsRows(f"{what}: of something that is not a column")
+    first: Any = next(value for value in inputs if isinstance(value, kinds.series))
+    if name in ("isnan", "absolute", "negative", "logical_not", "invert"):
+        return _SIMPLE[name](first)
+    try:
+        rows, expr = first._plan()
+        for value in inputs:
+            dtype = dtype_of(rows, _operand(rows, value))
+            if not holds_numbers(dtype):
+                raise Unsupported("values that are not numbers")
+        if name in OF_NUMBERS and len(inputs) == 1:
+            return first._with(getattr(expr, name)(), first.name)
+        if name in ("maximum", "minimum"):
+            a, b = (_operand(rows, value) for value in inputs)
+            larger = when(a >= b if name == "maximum" else a <= b).then(a).otherwise(b)
+            # (NumPy hands a missing one on)
+            either = a.is_null() | b.is_null()
+            return first._with(when(either).then(lit(None)).otherwise(larger), None)
+        if name == "sign":
+            sign = when(expr > 0).then(1).when(expr < 0).then(-1).when(expr == 0)
+            return first._with(sign.then(0).otherwise(lit(None)), first.name)
+        if name == "square":
+            return first * first
+        if name == "rint":
+            return first.round()
+        raise Unsupported("no SQL is known for it")
+    except REFUSALS as err:
+        raise NeedsRows(f"{what}: {reason(err)}") from None
+
+
+def _operand(rows: Rows, value: Any) -> Expr:
+    if not isinstance(value, kinds.series):
+        return literal(value)
+    if value._rows is not rows:
+        raise Unsupported("a column of other rows")
+    return value._plan()[1]
+
+
+_SIMPLE: dict[str, Any] = {
+    "isnan": lambda s: s.isna(),
+    "absolute": lambda s: s.abs(),
+    "negative": operator.neg,
+    "logical_not": operator.invert,
+    "invert": operator.invert,
+}
 
 
 def _is_captured(values: Sequence[Any]) -> bool:

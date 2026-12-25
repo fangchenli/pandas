@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 import functools
 import operator
 from typing import (
@@ -21,6 +22,7 @@ from pandas.core.dtypes.dtypes import (
 
 from pandas import (
     NA,
+    ArrowDtype,
     CategoricalDtype,
     Index,
     Series,
@@ -75,9 +77,11 @@ from pandas.lazy.capture.rows import (
     with_new_numbers,
 )
 from pandas.lazy.capture.totals import total_of
+from pandas.lazy.capture.unique import is_unique
 from pandas.lazy.capture.unrun import (
     UNRUN,
     ListOfUnknowns,
+    RowOfTotals,
     Unknown,
 )
 from pandas.lazy.capture.values import (
@@ -113,10 +117,14 @@ from pandas.lazy.capture.windows import (
     Window,
 )
 from pandas.lazy.expr import (
+    Expr,
     lit,
     when,
 )
-from pandas.lazy.ir import FieldRef
+from pandas.lazy.ir import (
+    Call,
+    FieldRef,
+)
 
 if TYPE_CHECKING:
     import builtins
@@ -130,7 +138,6 @@ if TYPE_CHECKING:
 
     from pandas.lazy.capture.frame import CaptureFrame
     from pandas.lazy.capture.session import Capture
-    from pandas.lazy.expr import Expr
     from pandas.lazy.types import LazyDtype
 
 
@@ -140,6 +147,8 @@ class CaptureSeries(Proxy):
     _kind = "Series"
     # the rows that eager pandas made this of, one value for each
     _made_of: Rows | None = None
+    # the times and the freq, of periods that are written as text
+    _periods: tuple[CaptureSeries, builtins.str] | None = None
     _is_new_text = False  # an expression that makes text, not a column yet
     _own_rows = False  # made for this Series, which came without a plan
     # For rows sorted by group: the levels before the labels of the rows they
@@ -590,7 +599,9 @@ class CaptureSeries(Proxy):
     def describe(self) -> Any:
         return self._summed_up("describe")
 
-    def _summed_up(self, method: builtins.str, *args: object) -> CaptureSeries:
+    def _summed_up(self, method: builtins.str, *args: Any) -> Any:
+        if UNRUN.get() and method == "agg" and type(args[0]) is list:
+            return RowOfTotals({name: self.agg(name) for name in args[0]})
         planned = planned_method(kinds.frame, method)
         out = planned(self._as_frame(), *args).to_pandas()["value"]
         return CaptureSeries(self._session, self.name, eager=out)
@@ -648,6 +659,26 @@ class CaptureSeries(Proxy):
     @captured
     def mask(self, cond: Any, other: Any = None) -> Any:
         return self._choose(cond, other, keep=False)
+
+    def _looked_up(self, table: CaptureSeries) -> CaptureSeries:
+        """``map`` with a column by its labels."""
+        there, value = table._plan()
+        if there.index.kind != "columns" or len(there.index.columns) != 1:
+            raise Unsupported("a table without a column of labels")
+        rows, key = self._plan()
+        label = col(there.index.columns[0])
+        plan = there.reading([label, value]).select(
+            label.alias("key"), as_output(value, "value")
+        )
+        dtypes = plan.schema["key"], self._dtype()
+        if dtypes[0].to_pandas_dtype() != dtypes[1].to_pandas_dtype():
+            raise Unsupported("labels of another type")
+        if is_unique(plan._plan, "key"):
+            found = col(rows.add("found", rows.found_in(key, plan)))
+            return self._with(found, self.name)
+        dtype = replace(plan.schema["value"], nullable=True)
+        call = Call("lookup", (key._ir,), {"table": plan._plan, "dtype": dtype})
+        return self._with(Expr(call), self.name)
 
     def _choose(self, cond: object, other: object, *, keep: bool) -> CaptureSeries:
         """This column where ``cond`` is ``keep``, else ``other``."""
@@ -753,8 +784,10 @@ class CaptureSeries(Proxy):
                 "the categories of the values",
             )
         have = self._dtype()
-        if isinstance(self.dtype, CategoricalDtype) and (
-            dtype is str or dtype == "str"
+        if (
+            isinstance(self.dtype, CategoricalDtype)
+            and (dtype is str or dtype == "str")
+            and not UNRUN.get()
         ):
             out = self._parsed("Series.astype", categories.as_text)
             if out is not None:
@@ -786,13 +819,22 @@ class CaptureSeries(Proxy):
         old = have.to_pandas_dtype()
         if not isinstance(dtype, type) and dtype == old:
             return self
-        numbers = isinstance(old, np.dtype) and old.kind in "biuf"
+        numbers = have.categorical is None and (have.is_numeric() or have.is_boolean())
+        whole = numbers and np.dtype(have.numpy_dtype).kind in "iu"
         if dtype is str or (isinstance(dtype, str) and dtype == "str"):
+            if have.categorical is not None:
+                return self._with(self._plan()[1].cast("str"), self.name)
             if have.is_string():
                 return self
-            if not numbers or old.kind not in "iu":
+            if not whole:
                 raise Unsupported(f"text of values of type {old}")
             return self._with(self._plan()[1].cast("str"), self.name)
+        if have.categorical is not None and is_text(dtype):
+            return self._with(self._plan()[1].cast(dtype), self.name)
+        if want is not None and want.kind == "M" and have.is_datetime():
+            zone = getattr(getattr(old, "pyarrow_dtype", old), "tz", None)
+            if zone is None:
+                return self._with(self._plan()[1].cast(want), self.name)
         if want is None or want.kind not in "if" or not (numbers or have.is_string()):
             raise Unsupported(f"astype({dtype!r}) from {old}")
         return self._with(self._plan()[1].cast(want), self.name)
@@ -848,7 +890,9 @@ class CaptureSeries(Proxy):
         rows, columns = one._plan()
         return rows.unknown(columns["value"])
 
-    def _quantiles(self, places: list[float]) -> CaptureSeries:
+    def _quantiles(self, places: list[float]) -> Any:
+        if UNRUN.get():
+            return RowOfTotals({place: self.quantile(place) for place in places})
         rows, expr = self._plan()
         if self._dtype().to_pandas_dtype() not in (np.float64, np.int64):
             raise Unsupported("several quantiles of another type")
@@ -1016,6 +1060,8 @@ class CaptureSeries(Proxy):
             return self._each_value(func, (), {}, skip=na_action is not None)
         if na_action is not None:
             raise Unsupported("na_action with a table")
+        if UNRUN.get() and isinstance(func, CaptureSeries):
+            return self._looked_up(func)
         stored = self._dtype().to_pandas_dtype()
         if isinstance(func, (CaptureSeries, Series)) and len(func) <= MAX_MAPPED:
             table = unwrap(func)
@@ -1229,3 +1275,10 @@ def missing_unless(tests: list[Expr], column: CaptureSeries) -> CaptureSeries:
 kinds.series = CaptureSeries
 
 kinds.split_text = SplitText
+
+
+def is_text(dtype: object) -> bool:
+    """Whether ``dtype`` is one of the types of text."""
+    return isinstance(dtype, StringDtype) or (
+        isinstance(dtype, ArrowDtype) and dtype.type is str
+    )

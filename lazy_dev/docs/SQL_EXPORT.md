@@ -101,7 +101,10 @@ would be wrong for other rows, so the code cannot depend on it:
 
 - The total of a column, `shape[0]`, `quantile` and `iloc[0]` of a column are
   subqueries. Arithmetic with them, and comparing columns to them, adds to the text.
-- `if`, `len`, `int`, `float`, `round` and `print` of such a value raise
+- `df.agg({...})`, `df.isna().sum()` and `quantile([0.25, 0.75])` give one total for
+  each label. They can be read by label, added up, or unpacked. Totals of the same
+  rows are written as one query.
+- `if`, `len`, `int`, `float` and `print` of such a value raise
   `SQLWriteError`, as does all that capture would leave to eager pandas. The error
   names the line of the code. `except` in the code does not catch it.
 
@@ -120,15 +123,30 @@ Differences from running the code, beside those above:
 - `astype` of a missing value to an integer gives NULL, where pandas raises.
 - `iloc[0]` and `item()` of a column without rows give NULL, where pandas raises.
 
+- A logarithm of 0 or less, and a root of less than 0, give NULL, where NumPy gives
+  minus infinity or NaN.
+- A period (`dt.to_period("M")`) is its text, `2024-01`, and a bin of `cut` is its
+  label. Both sort and group as in pandas.
+- `map` with a Series raises for keys that are there twice, as pandas does. If the
+  plan shows that the keys are unique (a group-by, `drop_duplicates`) it is a left
+  join, else a subquery, which the database lets fail for a second row.
+
 `np.where` and `np.select` are written if all choices are of one kind. Their result
 can only go to the frame that it was made of. The function gets another `pd` and
 `np` for this, and so do the functions of the same module that it calls. Functions
 of other modules do not.
 
+The functions of NumPy for each value are written where SQL has them: `log`, `sqrt`,
+`exp`, `floor`, `sign`, `maximum`, `isnan`, the operators and a few more.
+
+Months are written as `dt.to_period(...)`, or as `Grouper(freq="MS")` beside another
+key. `resample`, and a `Grouper` that is the only key, are not: pandas adds a row for
+each month without rows, and a query of the table has none to give.
+
 Not written, beside what capture itself does not plan: steps whose columns depend on
 the rows (`pivot_table`, `unstack`, `get_dummies`), bins whose edges do (`cut` with a
-number, `qcut`, `resample`), `map` with a Series, and code that returns several
-frames. Four of the 32 typical scripts of `lazy_dev/capture` can be written, and all
+number, `qcut`), a row for each category that has none (`observed=False`), and code
+that returns several frames. Six of the 32 typical scripts of `lazy_dev/capture` can be written, and all
 22 TPC-H queries.
 
 ## How it works

@@ -17,8 +17,15 @@ from typing import (
 from sqlglot import exp
 
 from pandas.lazy.expr import Expr
-from pandas.lazy.expr_props import child_nodes
-from pandas.lazy.ir import Literal
+from pandas.lazy.expr_props import (
+    child_nodes,
+    with_child_nodes,
+)
+from pandas.lazy.ir import (
+    Call,
+    FieldRef,
+    Literal,
+)
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.plan import (
     Aggregate,
@@ -69,7 +76,10 @@ from pandas.lazy.sql_writer.values import (
 from pandas.lazy.types import Schema
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
     from pandas.lazy.ir import IRNode
 
@@ -86,7 +96,7 @@ _LONG = 12  # an expression of more nodes is not written twice
 # databases whose joins by IS NOT DISTINCT FROM compare every pair of rows, or
 # that refuse them in a FULL JOIN
 _SLOW_NULL_SAFE = frozenset({"postgres", "redshift", "materialize", "risingwave"})
-_STAND_INS = {"i": 0, "u": 0, "f": 0, "b": False, "text": ""}
+_STAND_INS = {"i": 0, "u": 0, "f": 0, "b": False, "text": "", "c": ""}
 
 
 class PlanWriter:
@@ -120,6 +130,9 @@ class PlanWriter:
 
     def write_row(self, values: dict[str, IRNode]) -> exp.Expr:
         """A query of one row, for expressions of ``Total``s."""
+        together = _in_one_query(values)
+        if together is not None:
+            return self.write(together)
         if len(values) == 1:
             ((name, ir),) = values.items()
             if isinstance(ir, Literal) and isinstance(ir.value, Total):
@@ -142,6 +155,18 @@ class PlanWriter:
         (column,) = block.columns.values()
         query = self._select(block, last=True)
         return Column(exp.Subquery(this=query), column.missing)
+
+    def found_by(self, key: Column, table: LogicalPlan) -> Column:
+        """The value of the row of ``table``, columns key and value, with ``key``."""
+        block = self._visit(table)
+        if not block.is_rows:
+            block = self._close(block)
+        there = block.columns["key"]
+        same = exp.NullSafeEQ if key.missing and there.missing else exp.EQ
+        block.where.append(both(same, there.sql, key.sql))
+        block.columns, block.order = {"value": block.columns["value"]}, []
+        query = self._select(block, last=True)
+        return Column(exp.Subquery(this=query), True)
 
     def _drop_unread(self, query: exp.Expr) -> None:
         """Leave out the hidden columns that nothing reads."""
@@ -169,10 +194,8 @@ class PlanWriter:
 
     def _count_in(self, ir: IRNode) -> None:
         """The plans of the totals that an expression has."""
-        if isinstance(ir, Literal) and isinstance(ir.value, Total):
-            self._count(ir.value.plan)
-        for child in child_nodes(ir) or ():
-            self._count_in(child)
+        for plan in _plans_in(ir):
+            self._count(plan)
 
     # --- names and CTEs ---
 
@@ -384,8 +407,13 @@ class PlanWriter:
             block = self._close(block)
         elif any(
             c.sql.find(exp.WithinGroup) is not None for c in block.columns.values()
+        ) or any(
+            block.columns[name].size > _LONG
+            for key in node.group_by
+            for name in fields(key._ir)
         ):
-            # a median of a column that has another in it: sqlglot confuses the two
+            # a median of a column that has another in it: sqlglot confuses the two.
+            # And a long key would be there three times.
             block = self._close(block)
         values = Values(self, block, node.input.resolve_schema())
         columns, group = {}, []
@@ -421,7 +449,7 @@ class PlanWriter:
         values = Values(self, block, node.input.resolve_schema())
         order: Order = []
         for ir, down in zip(irs, node.descending, strict=True):
-            sql = values.column(ir).sql
+            sql = values.order_of(ir)
             if sql.find(exp.Column, exp.AggFunc) is not None:  # (not a constant)
                 order.append((sql, down))
         # a stable sort: rows that tie keep the order they had
@@ -693,3 +721,77 @@ _RULES: dict[type[LogicalPlan], Callable[[PlanWriter, Any], Block]] = {
     ResetIndex: PlanWriter._reset_index,
     Join: PlanWriter._join,
 }
+
+
+def _in_one_query(values: dict[str, IRNode]) -> LogicalPlan | None:
+    """One plan for expressions of totals, if all of these are over the same rows."""
+    totals: dict[int, dict[int, tuple[LogicalPlan, IRNode]]] = {}
+
+    def find(ir: IRNode) -> None:
+        if isinstance(ir, Literal) and isinstance(ir.value, Total):
+            totals[id(ir.value)] = _over_each_input(ir.value.plan)
+        for child in child_nodes(ir) or ():
+            find(child)
+
+    for ir in values.values():
+        find(ir)
+    if not totals:
+        return None
+    first, *rest = totals.values()
+    shared = next((at for at in first if all(at in total for total in rest)), None)
+    if shared is None:
+        return None
+    aggregates: dict[object, Expr] = {}
+
+    def as_column(ir: IRNode) -> IRNode:
+        if isinstance(ir, Literal) and isinstance(ir.value, Total):
+            return as_column(totals[id(ir.value)][shared][1])
+        if not isinstance(ir, Call) or not ir.is_aggregate:
+            return with_child_nodes(ir, as_column)
+        name = f"total_{len(aggregates)}"
+        # (the text of a plan does not tell which one it is)
+        key = repr(ir), *map(id, _plans_in(ir))
+        made = aggregates.setdefault(key, Expr(ir).alias(name))
+        return FieldRef(extract_output_name(made))
+
+    exprs = [Expr(as_column(ir)).alias(name) for name, ir in values.items()]
+    rows = first[shared][0]
+    return Project(Aggregate(rows, (), (*aggregates.values(),)), tuple(exprs))
+
+
+def _plans_in(ir: IRNode) -> Iterator[LogicalPlan]:
+    """The plans of the totals and the tables that an expression reads."""
+    if isinstance(ir, Literal) and isinstance(ir.value, Total):
+        yield ir.value.plan
+    if isinstance(ir, Call) and ir.function == "lookup":
+        yield ir.kwargs["table"]
+    for child in child_nodes(ir) or ():
+        yield from _plans_in(child)
+
+
+def _over_each_input(plan: LogicalPlan) -> dict[int, tuple[LogicalPlan, IRNode]]:
+    """What ``plan``, of one row, computes: over the rows that it aggregates, and
+    over those that they are made of. By the id of the rows."""
+    ir: IRNode = FieldRef(plan.resolve_schema().names[0])
+    out: dict[int, tuple[LogicalPlan, IRNode]] = {}
+    aggregated = False
+    while isinstance(plan, Project) or (
+        isinstance(plan, Aggregate) and not plan.group_by and not aggregated
+    ):
+        exprs = plan.exprs if isinstance(plan, Project) else plan.agg_exprs
+        made = {extract_output_name(e): strip(e._ir) for e in exprs}
+        if isinstance(plan, Aggregate):
+            aggregated = True
+        elif aggregated and any(has_window(made[name]) for name in fields(ir)):
+            break
+        ir = _with_columns_made(ir, made)
+        plan = plan.input
+        if aggregated:
+            out[id(plan)] = plan, ir
+    return out
+
+
+def _with_columns_made(ir: IRNode, made: dict[str, IRNode]) -> IRNode:
+    if isinstance(ir, FieldRef):
+        return made[ir.name]
+    return with_child_nodes(ir, lambda child: _with_columns_made(child, made))

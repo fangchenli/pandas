@@ -60,7 +60,8 @@ OF_THE_ORDER = frozenset(
         *("rolling_count", "rolling_std", "rolling_var"),
     }
 )
-WINDOWS = OF_THE_ORDER | {"window", "rank", "dense_rank"}
+# (a value of another table is written like a window: once, before its use)
+WINDOWS = OF_THE_ORDER | {"window", "rank", "dense_rank", "lookup"}
 
 
 def has_window(ir: IRNode) -> bool:

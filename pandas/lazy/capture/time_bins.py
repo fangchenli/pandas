@@ -33,6 +33,7 @@ from pandas.lazy.capture.rows import (
     Unsupported,
     key_of,
 )
+from pandas.lazy.capture.unrun import UNRUN
 from pandas.lazy.capture.values import dtype_of
 from pandas.lazy.threads import (
     elementwise_pool,
@@ -54,6 +55,9 @@ if TYPE_CHECKING:
 
 # what says where the bins are, with what eager takes if it is not given
 DEFAULTS = {"closed": "left", "label": "left", "origin": "start_day", "offset": None}
+
+
+_STARTS = {"MS": "month", "QS-JAN": "quarter", "YS-JAN": "year"}
 
 
 class TimeBins:
@@ -78,7 +82,9 @@ class TimeBins:
         self._floors = usual and not zoned and _divides_a_day(grouper.freq)
         if self._floors:
             return
-        if not zoned and not isinstance(stored, np.dtype):
+        if UNRUN.get() and zoned:
+            raise Unsupported("bins of times with a time zone")
+        if not UNRUN.get() and not zoned and not isinstance(stored, np.dtype):
             raise Unsupported("bins of Arrow times")
         if grouper.origin in ("end", "end_day") and not isinstance(grouper.freq, Tick):
             raise Unsupported("bins from the end, which eager ignores for some")
@@ -90,9 +96,24 @@ class TimeBins:
     @property
     def key(self) -> Expr:
         """The bin of each row, as its label."""
+        if UNRUN.get() and not self._floors:
+            return self._calendar()
         if self._floors:
             return self.time.dt.floor(self._grouper.freq.freqstr)
         return self._found[0]
+
+    def _calendar(self) -> Expr:
+        """The label of a month, quarter or year, from the time alone."""
+        freq, time = self._grouper.freq, self.time.dt
+        usual = TimeGrouper(freq=freq)
+        if freq.n == 1 and all(
+            getattr(self._grouper, key) == getattr(usual, key) for key in DEFAULTS
+        ):
+            if freq.freqstr == "ME":
+                return time.month_end()
+            if freq.freqstr in _STARTS:
+                return time.truncate(_STARTS[freq.freqstr])
+        raise Unsupported(f"bins of time by {freq.freqstr}")
 
     @property
     def fixed(self) -> bool:

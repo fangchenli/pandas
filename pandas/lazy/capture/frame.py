@@ -81,6 +81,7 @@ from pandas.lazy.capture.totals import total_of
 from pandas.lazy.capture.unrun import (
     UNRUN,
     ByPosition,
+    RowOfTotals,
 )
 from pandas.lazy.capture.values import (
     may_miss,
@@ -887,6 +888,14 @@ class CaptureFrame(Proxy):
                 else expr
                 for label, expr in columns.items()
             }
+        if UNRUN.get():
+            func = QUANTILES.get(name, name)
+            return RowOfTotals(
+                {
+                    label: rows.unknown(reduce_by(rows, expr, func))
+                    for label, expr in columns.items()
+                }
+            )
         (values,) = self._totals([name], columns)
         index = index_of(columns, self._columns_name)
         return CaptureSeries(
@@ -913,6 +922,8 @@ class CaptureFrame(Proxy):
     def agg(self, func: Any) -> Any:
         if isinstance(func, str) and func in REDUCTIONS:
             return self._total(func, 0, False)
+        if UNRUN.get() and type(func) is dict:
+            return RowOfTotals({name: self[name].agg(f) for name, f in func.items()})
         if type(func) is not list or not all(
             isinstance(name, str) and name in REDUCTIONS for name in func
         ):

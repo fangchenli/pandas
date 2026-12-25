@@ -686,6 +686,126 @@ class Expr:
         """
         return Expr(Call("round", (self._node,), {"decimals": decimals}))
 
+    def sqrt(self) -> Expr:
+        """
+        The square root; missing for a negative value.
+
+        Returns
+        -------
+        Expr
+            Expression of floats.
+
+        Examples
+        --------
+        >>> col("a").sqrt()
+        """
+        return Expr(Call("sqrt", (self._node,)))
+
+    def exp(self) -> Expr:
+        """
+        e to the power of each value.
+
+        Returns
+        -------
+        Expr
+            Expression of floats.
+
+        Examples
+        --------
+        >>> col("a").exp()
+        """
+        return Expr(Call("exp", (self._node,)))
+
+    def log(self) -> Expr:
+        """
+        The natural logarithm; missing for a negative value.
+
+        Returns
+        -------
+        Expr
+            Expression of floats.
+
+        Examples
+        --------
+        >>> col("a").log()
+        """
+        return Expr(Call("log", (self._node,)))
+
+    def log2(self) -> Expr:
+        """
+        The logarithm to base 2.
+
+        Returns
+        -------
+        Expr
+            Expression of floats.
+
+        Examples
+        --------
+        >>> col("a").log2()
+        """
+        return Expr(Call("log2", (self._node,)))
+
+    def log10(self) -> Expr:
+        """
+        The logarithm to base 10.
+
+        Returns
+        -------
+        Expr
+            Expression of floats.
+
+        Examples
+        --------
+        >>> col("a").log10()
+        """
+        return Expr(Call("log10", (self._node,)))
+
+    def log1p(self) -> Expr:
+        """
+        The natural logarithm of 1 plus each value, exact for small ones.
+
+        Returns
+        -------
+        Expr
+            Expression of floats.
+
+        Examples
+        --------
+        >>> col("a").log1p()
+        """
+        return Expr(Call("log1p", (self._node,)))
+
+    def floor(self) -> Expr:
+        """
+        Round down to a whole number, in the type of the column.
+
+        Returns
+        -------
+        Expr
+            Expression with whole numbers.
+
+        Examples
+        --------
+        >>> col("a").floor()
+        """
+        return Expr(Call("floor", (self._node,)))
+
+    def ceil(self) -> Expr:
+        """
+        Round up to a whole number, in the type of the column.
+
+        Returns
+        -------
+        Expr
+            Expression with whole numbers.
+
+        Examples
+        --------
+        >>> col("a").ceil()
+        """
+        return Expr(Call("ceil", (self._node,)))
+
     def clip(self, lower: Any = None, upper: Any = None) -> Expr:
         """
         Clip (limit) values to a given range.
@@ -2665,6 +2785,43 @@ class ExprDatetimeAccessor:
         >>> col("timestamp").dt.floor("h")
         """
         return Expr(Call("dt_floor", (self._expr._node,), {"unit": unit}))
+
+    def truncate(self, unit: str) -> Expr:
+        """
+        The start of the month, quarter or year of each time.
+
+        Parameters
+        ----------
+        unit : {"month", "quarter", "year"}
+            For shorter units see ``floor``.
+
+        Returns
+        -------
+        Expr
+            Expression with times of the type of the column.
+
+        Examples
+        --------
+        >>> col("timestamp").dt.truncate("month")
+        """
+        if unit not in ("month", "quarter", "year"):
+            raise ValueError(f"unit must be month, quarter or year, not {unit!r}")
+        return Expr(Call("dt_truncate", (self._expr._node,), {"unit": unit}))
+
+    def month_end(self) -> Expr:
+        """
+        The start of the last day of the month of each time.
+
+        Returns
+        -------
+        Expr
+            Expression with times of the type of the column.
+
+        Examples
+        --------
+        >>> col("timestamp").dt.month_end()
+        """
+        return self._make_call("dt_month_end")
 
     def ceil(self, unit: str) -> Expr:
         """

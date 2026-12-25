@@ -54,6 +54,7 @@ from pandas.lazy.capture.rows import (
 )
 from pandas.lazy.capture.running import without_rows
 from pandas.lazy.capture.series import CaptureSeries
+from pandas.lazy.capture.unrun_cut import cut_unrun
 from pandas.lazy.capture.unrun import (
     UNRUN,
     NeedsRows,
@@ -225,6 +226,10 @@ class CapturedPandas(_CapturedModule):
 
     def _binned(self, name: str, x: Any, args: Any, kwargs: dict[str, Any]) -> Any:
         """Bins of a column, which become a column of its rows."""
+        if UNRUN.get() and isinstance(x, CaptureSeries):
+            if name != "cut":
+                raise NeedsRows("the edges that pandas.qcut finds")
+            return cut_unrun(x, *args, **kwargs)
         if not isinstance(x, CaptureSeries) or len(args) > 2:
             return super().__getattr__(name)(x, *args, **kwargs)
         args, kwargs = unwrap(args), unwrap(kwargs)

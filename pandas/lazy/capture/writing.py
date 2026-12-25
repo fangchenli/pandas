@@ -149,8 +149,11 @@ def to_query(
             query = writer.write(_outputs(result)._plan)
     except NeedsRows as err:
         raise SQLWriteError(_with_line(err)) from None
-    except UnnamedTable as err:
-        raise SQLWriteError(f"a table that the code itself makes: {err}") from None
+    except UnnamedTable:
+        raise SQLWriteError(
+            "a table that the code makes itself, or a row for each category also "
+            "where it has no rows, is not written as SQL"
+        ) from None
     finally:
         UNRUN.reset(token)
     return query.sql(dialect=dialect, pretty=True)
@@ -244,7 +247,9 @@ def _row_of(result: Any) -> dict[str, IRNode] | None:
         result = RowOfTotals.of(result)
     if result is None:
         return None
-    values = result.values_by_name
+    values = {str(label): value for label, value in result.items()}
+    if len(values) < len(result):
+        raise SQLWriteError("the result has two columns with one name")
     if not all(is_scalar(value) for value in values.values()):
         raise SQLWriteError("totals beside something that is not a single value")
     return {name: literal(value)._ir for name, value in values.items()}

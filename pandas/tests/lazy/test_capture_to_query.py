@@ -55,7 +55,7 @@ def test_a_result_that_is_one_value(orders):
         "SELECT MAX(orders.price) AS value FROM orders"
     )
     text = flat(lambda orders: orders["price"].max() - orders["price"].min(), orders)
-    assert text.startswith("SELECT ( SELECT MAX(") and text.endswith(") AS value")
+    assert text == ("SELECT MAX(orders.price) - MIN(orders.price) AS value FROM orders")
 
 
 def test_a_result_of_several_values(orders):
@@ -168,6 +168,74 @@ def test_isin_values_of_a_column(orders):
     assert "EXISTS(" in to_query(code, orders)
 
 
+def test_functions_of_numpy(orders):
+    def code(orders):
+        orders["far"] = np.sqrt(orders["price"] ** 2 + 1)
+        orders["most"] = np.maximum(orders["price"], orders["id"])
+        return orders[np.log(orders["price"]) > round(orders["price"].mean(), 1)]
+
+    text = flat(code, orders)
+    assert "SQRT(" in text and "LN(" in text and "ROUND_EVEN(" in text
+
+
+def test_map_joins_where_the_keys_are_unique(orders):
+    def names(orders, customers):
+        by_key = customers.set_index("customer")["name"]
+        return orders["customer"].map(by_key)
+
+    def spent(orders, customers):
+        return orders["customer"].map(orders.groupby("customer")["price"].sum())
+
+    customers = pd.DataFrame({"customer": [7, 8], "name": ["a", "b"]})
+    assert "LEFT JOIN" in flat(spent, orders, customers)
+    # a subquery with two rows is an error of the database, as eager raises
+    text = flat(names, orders, customers)
+    assert "JOIN" not in text and "WHERE customers.customer = orders.customer" in text
+
+
+def test_groups_of_months(orders):
+    def periods(orders):
+        return orders.groupby(orders["day"].dt.to_period("M"))["price"].sum()
+
+    def beside_a_key(orders):
+        return orders.groupby(["city", pd.Grouper(key="day", freq="MS")]).size()
+
+    text = flat(periods, orders, dialect="postgres")
+    assert "TO_CHAR(orders.day, 'YYYY-MM')" in text and "GROUP BY" in text
+    text = flat(beside_a_key, orders)
+    assert "GROUP BY orders.city, DATE_TRUNC('MONTH', orders.day)" in text
+
+
+def test_bins_sort_by_their_order(orders):
+    def code(orders):
+        size = pd.cut(orders["price"], [0, 3, 9], labels=["small", "large"])
+        return orders.assign(size=size).sort_values("size")
+
+    text = flat(code, orders)
+    assert "WHEN orders.price > 0 AND orders.price <= 3 THEN 'small'" in text
+    assert "WHEN 'small' THEN 0 WHEN 'large' THEN 1 END ASC" in text
+
+    with pytest.raises(SQLWriteError, match="< or > of categories"):
+        to_query(
+            lambda t: t[pd.cut(t["price"], [0, 3, 9], labels=["s", "l"]) > "s"], orders
+        )
+    with pytest.raises(SQLWriteError, match="each category"):
+        to_query(
+            lambda t: t.groupby(pd.cut(t["price"], [0, 3]), observed=False).size(),
+            orders,
+        )
+
+
+def test_totals_of_the_same_rows_are_one_query(orders):
+    def code(orders):
+        totals = orders.agg({"price": "sum", "id": "max"})
+        low, high = orders["price"].quantile([0.25, 0.75])
+        return {"n": orders.shape[0], "s": totals["price"], "range": high - low}
+
+    text = flat(code, orders)
+    assert text.count("FROM orders") == 1
+
+
 def test_row_order(orders):
     def code(orders):
         return orders.head(2)[["id"]]
@@ -228,7 +296,16 @@ def _to_another_frame(orders):
             "DataFrame",
             "pivot",
         ),
-        (lambda orders: round(orders["price"].sum()), "round", "round("),
+        (lambda orders: pd.cut(orders["price"], 3), "the edges", "pd.cut"),
+        (lambda orders: pd.qcut(orders["price"], 3), "the edges", "pd.qcut"),
+        (lambda orders: np.sin(orders["price"]), "numpy.sin", "np.sin"),
+        (lambda orders: np.log(orders["city"]), "not numbers", "np.log"),
+        (lambda orders: orders["day"].dt.to_period("W"), "freq 'W'", "to_period"),
+        (
+            lambda orders: orders.resample("ME", on="day")["price"].sum(),
+            r"group by dt.to_period",
+            "resample",
+        ),
         (lambda orders: f"{orders['price'].sum()}", "format", "sum()"),
     ],
 )
@@ -252,7 +329,7 @@ def test_wrong_calls(orders):
         to_query(lambda t: (t, t), orders)
     with pytest.raises(SQLWriteError, match="returns a int"):
         to_query(lambda t: 1, orders)
-    with pytest.raises(SQLWriteError, match="that the code itself makes"):
+    with pytest.raises(SQLWriteError, match="that the code makes itself"):
         to_query(lambda t: t.merge(pd.DataFrame({"id": [1]}), on="id"), orders)
 
 
