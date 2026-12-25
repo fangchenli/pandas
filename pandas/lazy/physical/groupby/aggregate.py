@@ -22,6 +22,7 @@ from pandas.lazy.backends.convert import (
     array_to_pandas,
     extract_array,
     get_array_backend,
+    mask_nan_to_null,
     record_fallback,
     selection_to_numpy,
 )
@@ -1038,8 +1039,14 @@ class PhysicalHashAggregate(PhysicalPlan):
                 "coercion" if storage == "mixed" else "coverage",
             )
         fields = self.input.output_schema.fields
+        columns = {c: input_arrays[c] for c in needed}
+        for c, arr in columns.items():
+            if c not in group_cols and isinstance(arr, (pa.Array, pa.ChunkedArray)):
+                # (NaN in an Arrow column is a missing value to every kernel here,
+                # and a number to eager pandas)
+                columns[c] = mask_nan_to_null(arr)
         df = pd.DataFrame(
-            {c: array_to_pandas(input_arrays[c], fields.get(c)) for c in needed},
+            {c: array_to_pandas(arr, fields.get(c)) for c, arr in columns.items()},
             copy=False,
         )
         named: NamedAggregates = {}

@@ -91,3 +91,19 @@ def footer(path: str) -> pq.FileMetaData:
 def arrow_schema(path: str) -> pa.Schema:
     """The schema of the file ``path``."""
     return kept("schema", [path], lambda: pq.ParquetFile(path).schema_arrow)
+
+
+def has_missing(files: list[str], name: str) -> bool:
+    """Whether the column ``name`` has a missing value, read from the ``files``."""
+
+    def read() -> bool:
+        for path in files:
+            file = pq.ParquetFile(path, metadata=footer(path))
+            if name not in file.schema_arrow.names:
+                return True
+            for batch in file.iter_batches(1 << 20, columns=[name]):
+                if batch.column(0).null_count:
+                    return True
+        return False
+
+    return kept(f"missing {name}", files, read)

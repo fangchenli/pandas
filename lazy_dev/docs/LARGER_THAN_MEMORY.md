@@ -1445,6 +1445,34 @@ and with an error put into its reads and writes. What was wrong:
 Arrow variances of a group with an infinity are missing when the keys are
 text, and `inf` or NaN otherwise; this is left.
 
+### Review of the code of December 24 and 25
+
+The code for text keys, two-word keys, runs of equal keys, short keys and Parquet
+reads was read again, and run on random queries over files of 22 column types
+(several files, empty ones, no statistics, all dtype backends) and over CSV files
+whose missing values come late. What was wrong:
+
+- **Missing values that a file does not tell of.** The type of a CSV column comes
+  from the first block, that of a Parquet column from its statistics. An integer or
+  bool column that turned out to have missing values was still taken for one
+  without: `count(x)` counted rows, and `x - x` was 0. Under a small budget a
+  distinct over such a Parquet file gave rows twice, for equal keys were integers in
+  one batch and floats in the next. See `may_hide_missing` and `FindMissing` in
+  [OPTIMIZER.md](OPTIMIZER.md).
+- **NaN beside missing values in an Arrow column.** In batches, the mean of a group
+  of NaN was 0, and the first value of a group without one was NaN, not missing.
+- **The sum of missing values only** was missing, not 0, when a distinct count came
+  with it (Arrow keys, no batches).
+- **Categorical columns** changed type from file to file (the smallest codes that hold
+  the categories, and none for a file of missing values only), so that the result was
+  text, or the query failed. All batches now have one type.
+- **A batch without rows** as the last of a join or concat stopped a group-by of text.
+- **A sample of a filtered file** failed when the file has a date column that the
+  filter does not read.
+
+Arrow leaves the codes of missing values unset in what its group-by returns, and
+`unify_dictionaries` follows them: never join the dictionaries of such tables.
+
 ### A warning when a join will not fit
 
 `join.memory.warn_of_large_joins` raises a `MemoryBudgetWarning` before the

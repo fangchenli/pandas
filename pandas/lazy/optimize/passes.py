@@ -166,6 +166,8 @@ def _counts_on_read_columns(
         read |= get_referenced_columns(e)
     if all(name in read for name in counted.values()) or _joins_below(source):
         return None
+    if source.may_hide_missing():
+        return None
     schema = source.resolve_schema()
     # (an aggregated column, not a key: a count of a join's one side is
     # pushed below the join, ``eager_agg``)
@@ -644,6 +646,7 @@ class PredicatePushdown(PlanVisitor):
                 # the file's schema is read once for the source, not again
                 # for each node rewritten from it
                 _parquet_schema=input_plan._parquet_schema,
+                _unknown=input_plan._unknown,
             )
 
         if isinstance(input_plan, CSVSource):
@@ -973,6 +976,7 @@ class ProjectionPruning(PlanVisitor):
                     dtype_backend=plan.dtype_backend,
                     pieces=plan.pieces,
                     _parquet_schema=plan._parquet_schema,
+                    _unknown=plan._unknown,
                 )
             return plan
 
@@ -1714,6 +1718,11 @@ class ExpressionSimplification(PlanVisitor):
 
     def __init__(self) -> None:
         self._current_schema: Schema | None = None
+        self._may_hide_missing = False
+
+    def optimize(self, plan: LogicalPlan) -> LogicalPlan:
+        self._may_hide_missing = plan.may_hide_missing()
+        return super().optimize(plan)
 
     def visit_project(self, plan: Project) -> LogicalPlan:
         new_input = self.visit(plan.input)
@@ -2100,7 +2109,7 @@ class ExpressionSimplification(PlanVisitor):
         """
 
         # Need schema context to determine dtype
-        if self._current_schema is None:
+        if self._current_schema is None or self._may_hide_missing:
             return False
 
         try:

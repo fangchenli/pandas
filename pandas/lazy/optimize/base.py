@@ -322,6 +322,7 @@ class Optimizer:
            increases exact matches. Uses two-stage projection to hide temps.
         10. DeadCodeElimination - After structural rewrites to remove no-ops
             introduced by earlier passes (e.g., identity projections from CSE)
+        11. FindMissing - The types of the columns that are read after all
 
         There is no backend-selection phase: storage decides which kernels
         run, so no pass inserts NumPy <-> Arrow conversions.
@@ -334,6 +335,7 @@ class Optimizer:
         from pandas.lazy.optimize.antijoin import AntiJoinRewrite
         from pandas.lazy.optimize.constant_keys import ConstantKeyRemoval
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
+        from pandas.lazy.optimize.find_missing import FindMissing
         from pandas.lazy.optimize.join_reorder import JoinReorder
         from pandas.lazy.optimize.passes import (
             AggregatePushdown,
@@ -391,6 +393,7 @@ class Optimizer:
             # Phase 4: Structural cleanups
             CommonSubexpressionElimination(),
             DeadCodeElimination(),
+            FindMissing(),
         ]
         return passes
 

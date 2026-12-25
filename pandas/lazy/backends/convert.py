@@ -474,12 +474,28 @@ def eager_source_frame(table: Any, dtype_backend: str | None = None) -> pd.DataF
     return frame
 
 
+def _one_dictionary_type(arr: pa.DictionaryArray, kind: pa.DataType) -> pa.Array:
+    """``arr``, one batch of a categorical column stored as ``kind``, in the type that
+    all batches of the column have. (pandas takes the smallest codes that hold a
+    batch's categories, and no categories have no type.)"""
+    indices, values = arr.indices, arr.dictionary
+    if pa.types.is_null(values.type) and pa.types.is_dictionary(kind):
+        text = pa.types.is_string(kind.value_type)
+        values = pa.array([], pa.large_string() if text else kind.value_type)
+    if indices.type != pa.int32():
+        indices = indices.cast(pa.int32())
+    return pa.DictionaryArray.from_arrays(indices, values, ordered=arr.type.ordered)
+
+
 def eager_source_columns(
     table: pa.RecordBatch, dtype_backend: str | None = None
 ) -> ArrayDict:
     """Scanned Arrow columns as engine arrays in eager's dtypes (``source``)."""
     df = eager_source_frame(table, dtype_backend)
     out = {name: extract_array(df[name]) for name in df.columns}
+    for name, arr in out.items():
+        if isinstance(arr, pa.DictionaryArray):
+            out[name] = _one_dictionary_type(arr, table.schema.field(name).type)
     if table.num_rows and any(isinstance(a, np.ndarray) for a in out.values()):
         # only a scan that yields NumPy columns crosses formats
         record_conversion("source", "arrow->numpy", table.num_rows)

@@ -55,6 +55,7 @@ from pandas.lazy.backends.convert import (
 from pandas.lazy.backends.parquet_files import (
     arrow_schema as arrow_schema_of,
     footer,
+    has_missing,
     kept,
 )
 from pandas.lazy.backends.types import (
@@ -227,6 +228,12 @@ class LogicalPlan:
         raise NotImplementedError(
             f"{type(self).__name__} must implement _resolve_schema_impl()"
         )
+
+    def may_hide_missing(self) -> bool:
+        """Whether a file below may have missing values in a column that its schema
+        gives as NumPy integers or bools, which have none: such a column is float64
+        or object once a missing value is read."""
+        return any(child.may_hide_missing() for child in self.children())
 
     def children(self) -> list[LogicalPlan]:
         """Return child plan nodes."""
@@ -475,20 +482,46 @@ def _eager_scan_schema(
     return Schema(fields)
 
 
-def _parquet_null_columns(files: list[str]) -> frozenset[str]:
-    """Columns with a null in any row group, from Parquet footer statistics
-    (no data is read). A column without statistics is not included."""
+def _with_missing(dtype: LazyDtype) -> LazyDtype:
+    """What eager pandas makes of NumPy integers or bools with a missing value."""
+    wide = np.dtype("object" if dtype.is_boolean() else "float64")
+    return LazyDtype.from_pandas_dtype(wide)
+
+
+def _whole_numbers_and_bools(schema: Schema) -> set[str]:
+    """The columns given as NumPy integers or bools without a missing value."""
+    return {
+        name
+        for name, dtype in schema.fields.items()
+        if dtype.arrow_type is None
+        and not dtype.nullable
+        and dtype.numpy_dtype is not None
+        and dtype.numpy_dtype.kind in "iub"
+    }
+
+
+def _parquet_null_columns(files: list[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """Columns with a null in any row group, and columns of which a file does not
+    tell, from the Parquet footers (no data is read)."""
     names: set[str] = set()
+    unknown: set[str] = set()
     for path in files:
         meta = footer(path)
+        optional = [
+            meta.schema.column(c).max_definition_level > 0
+            for c in range(meta.num_columns)
+        ]
         for rg in range(meta.num_row_groups):
             group = meta.row_group(rg)
             for c in range(group.num_columns):
                 column = group.column(c)
                 stats = column.statistics
-                if stats is not None and stats.has_null_count and stats.null_count:
-                    names.add(column.path_in_schema)
-    return frozenset(names)
+                if stats is not None and stats.has_null_count:
+                    if stats.null_count:
+                        names.add(column.path_in_schema)
+                elif optional[c] and group.num_rows:
+                    unknown.add(column.path_in_schema)
+    return frozenset(names), frozenset(unknown)
 
 
 def _parquet_statistics(
@@ -577,6 +610,8 @@ class ParquetSource(LogicalPlan):
 
     # Cached schema from Parquet metadata
     _parquet_schema: Schema | None = None
+    # The columns of which the metadata do not tell whether a value is missing
+    _unknown: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         self._cached_schema = None
@@ -597,6 +632,41 @@ class ParquetSource(LogicalPlan):
             return Schema({c: schema[c] for c in self.columns if c in schema})
         return schema
 
+    def may_hide_missing(self) -> bool:
+        columns = _whole_numbers_and_bools(self.resolve_schema())
+        return not columns.isdisjoint(self._unknown)
+
+    def with_missing_found(self) -> ParquetSource:
+        """This source with the types of the columns it reads known: those that
+        ``may_hide_missing`` is about are read first. (All batches of a column must
+        have one type, whatever they hold.)"""
+        from pandas.lazy.optimize.utils import get_referenced_columns
+
+        self.resolve_schema()
+        schema = self._parquet_schema
+        assert schema is not None
+        read = set(schema.names if self.columns is None else self.columns)
+        if self.predicate is not None:
+            read |= get_referenced_columns(self.predicate)
+        unsure = read & self._unknown & _whole_numbers_and_bools(schema)
+        if not unsure:
+            return self
+        files = self._files()
+        fields = dict(schema.fields)
+        for name in unsure:
+            if has_missing(files, name):
+                fields[name] = _with_missing(fields[name])
+        return replace(
+            self, _parquet_schema=Schema(fields), _unknown=self._unknown - unsure
+        )
+
+    def _files(self) -> list[str]:
+        if "*" in self.path:
+            return glob.glob(self.path)
+        if os.path.isdir(self.path):
+            return list(ds.dataset(self.path, format="parquet").files)
+        return [self.path]
+
     def part(self, pieces: ParquetPieces) -> ParquetSource:
         """This source restricted to some of its row groups."""
         self.resolve_schema()
@@ -605,27 +675,24 @@ class ParquetSource(LogicalPlan):
     def _read_parquet_schema(self) -> Schema:
         """Read schema from Parquet file metadata without reading data."""
         path = self.path
+        files = self._files()
         if "*" in path:
             # Glob pattern: all matching files share a schema; read the first.
-            files = glob.glob(path)
             if not files:
                 raise FileNotFoundError(f"No files match pattern: {path}")
             arrow_schema = arrow_schema_of(files[0])
         elif os.path.isdir(path):
             # Directory of parquet files: ParquetFile rejects directories, so
             # use the directory-aware Dataset API (matching physical scanning).
-            dataset = ds.dataset(path, format="parquet")
-            arrow_schema = dataset.schema
-            files = dataset.files
+            arrow_schema = ds.dataset(path, format="parquet").schema
         else:
             arrow_schema = arrow_schema_of(path)
-            files = [path]
 
-        null_columns = (
-            kept("nulls", files, lambda: _parquet_null_columns(files))
-            if self.dtype_backend is None
-            else frozenset()
-        )
+        null_columns: frozenset[str] = frozenset()
+        if self.dtype_backend is None:
+            null_columns, self._unknown = kept(
+                "nulls", files, lambda: _parquet_null_columns(files)
+            )
         schema = _eager_scan_schema(arrow_schema, self.dtype_backend, null_columns)
         # An unnamed index that pandas stored (``__index_level_0__``) is no
         # column of the scan: the engine numbers the rows itself, and leaves
@@ -774,6 +841,10 @@ class CSVSource(LogicalPlan):
         if self.columns is not None:
             return Schema({c: schema[c] for c in self.columns if c in schema})
         return schema
+
+    def may_hide_missing(self) -> bool:
+        # (only the first rows were read)
+        return bool(_whole_numbers_and_bools(self.resolve_schema()))
 
     def part(self, pieces: CSVPieces) -> CSVSource:
         """This source restricted to some parts of its files, with the types

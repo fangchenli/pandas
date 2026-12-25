@@ -106,7 +106,7 @@ def test_row_numbers(frame, tmp_path, placed):
 
 @pytest.mark.parametrize("statistics", [True, False])
 @pytest.mark.parametrize("kind", [pa.int32(), pa.float64(), pa.timestamp("us")])
-def test_missing(tmp_path, placed, statistics, kind):
+def test_missing(tmp_path, statistics, kind):
     rng = np.random.default_rng(2)
     values = pa.array(rng.integers(0, 9, N), mask=rng.random(N) < 0.2)
     if pa.types.is_timestamp(kind):
@@ -115,14 +115,7 @@ def test_missing(tmp_path, placed, statistics, kind):
     path = tmp_path / "t.parquet"
     pq.write_table(table, path, row_group_size=600, write_statistics=statistics)
     result = scan(path).collect()
-    expected = pd.read_parquet(path)
-    if statistics or kind != pa.int32():
-        tm.assert_frame_equal(result, expected)
-    else:
-        # (integers that turn out to have missing values: all read as before)
-        tm.assert_series_equal(result["y"], expected["y"])
-        assert result["x"].isna().sum() == expected["x"].isna().sum()
-        assert placed == [set()]
+    tm.assert_frame_equal(result, pd.read_parquet(path))
 
 
 def test_files_of_other_types(tmp_path, placed):

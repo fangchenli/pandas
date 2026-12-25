@@ -294,3 +294,22 @@ def test_input_in_order_of_a_key(tmp_path, ways, budget):
     result = query(scan(tmp_path / "t.parquet")).collect(memory_budget=budget)
     tm.assert_frame_equal(result, query(frame.lazy()).collect())
     assert "_text_groups" in ways or budget > 60_000
+
+
+def test_batches_without_rows(frame, path, monkeypatch):
+    # (a join may hand on such batches, also as its last)
+    with_first = groupby_stream.with_first
+
+    def with_empty(first, batches):
+        for batch in with_first(first, batches):
+            yield batch
+            yield {name: arr[:0] for name, arr in batch.items()}
+
+    monkeypatch.setattr(groupby_stream, "with_first", with_empty)
+
+    def query(table):
+        return table.group_by("many", "few").agg(col("i").sum().alias("s"))
+
+    got = query(scan(path)).collect(memory_budget=200_000)
+    expected = query(frame.lazy()).collect(optimize=False, use_physical_planner=False)
+    tm.assert_frame_equal(got, expected)

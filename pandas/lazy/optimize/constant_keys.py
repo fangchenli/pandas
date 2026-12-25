@@ -60,8 +60,9 @@ class ConstantKeyRemoval(PlanVisitor):
     """Group by the keys that are no constants."""
 
     def optimize(self, plan: LogicalPlan) -> LogicalPlan:
-        # projection above a group-by, as made here -> the constants it adds
-        self._added: dict[int, frozenset[str]] = {}
+        # id of a projection above a group-by, as made here -> the projection (held,
+        # so that no other plan gets its id) and the constants it adds
+        self._added: dict[int, tuple[Project, frozenset[str]]] = {}
         return super().optimize(plan)
 
     def visit_aggregate(self, plan: Aggregate) -> LogicalPlan:
@@ -85,9 +86,10 @@ class ConstantKeyRemoval(PlanVisitor):
         added after it."""
         assert isinstance(plan, (Filter, Sort, TopK))
         above = plan.input
-        constants = self._added.get(id(above))
-        if constants is None or not isinstance(above, Project):
+        added = self._added.get(id(above))
+        if added is None:
             return plan
+        above, constants = added
         if any(get_referenced_columns(expr) & constants for expr in read):
             return plan
         return self._project(
@@ -98,8 +100,7 @@ class ConstantKeyRemoval(PlanVisitor):
         self, plan: LogicalPlan, exprs: tuple[Expr, ...], constants: frozenset[str]
     ) -> Project:
         out = Project(plan, exprs)
-        # (the plan keeps it alive, so its id stays its own)
-        self._added[id(out)] = constants
+        self._added[id(out)] = (out, constants)
         return out
 
     def _rewrite(self, plan: Aggregate) -> Project | None:

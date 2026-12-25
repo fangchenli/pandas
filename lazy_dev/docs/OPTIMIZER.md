@@ -30,7 +30,8 @@ Defined in `optimize/base.py`; implementations in `optimize/passes.py`.
 | 8b | `ConstantKeyRemoval` (`optimize/constant_keys.py`) | A constant among the keys of a group-by (`lit(1)`, not missing, beside at least one other key) → a group-by without it and a projection above that adds it, above the sort, top rows and filter that follow unless they read it (ClickBench q35) |
 | 9 | `CommonSubexpressionElimination` | Deduplicate repeated subexpressions (folding/simplification first maximize exact matches) |
 | 10 | `DeadCodeElimination` | Remove no-op nodes: `Filter(True)`, identity projections (incl. those CSE/pruning leave behind) |
-All 10 are in the default pipeline (`Optimizer._default_passes`). The former
+| 11 | `FindMissing` (`optimize/find_missing.py`) | A Parquet file without statistics: reads the integer and bool columns that the query uses once, and types those with a missing value as eager pandas does (`float64`, object). No cost for files with statistics |
+All 11 are in the default pipeline (`Optimizer._default_passes`). The former
 `EngineSelection` / `ConversionElimination` passes and `Convert` nodes were
 removed: storage decides, so the optimizer makes no backend decisions (see
 [STORAGE_DECIDES.md](STORAGE_DECIDES.md)).
@@ -54,6 +55,12 @@ DeadCodeElimination   after CSE: removes identity/no-op nodes CSE and pruning
 Anti-pattern: pruning before pushdown (drops filter columns).
 
 ## Safety Rules
+
+- A file can hide missing values: a CSV source knows its types from the first
+  block, and a Parquet file may have no statistics. `LogicalPlan.may_hide_missing`
+  tells, and rewrites that rely on an integer or bool column having no missing
+  value (`count(x)` as a count of rows, `x - x`, `x == x`, joins planned on plain
+  integer keys) ask it first.
 
 Every pass must be semantics-preserving: same values, column order, dtypes,
 and NA propagation. The main correctness machinery:

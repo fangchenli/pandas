@@ -1428,6 +1428,9 @@ def _run_numbered(
                 add_held()
                 state.add_apart(batch.arrays)
                 continue
+            if not n_rows(batch.arrays):
+                # (as the last one of a join or concat may be)
+                continue
             held.append(batch.arrays)
             if sum(map(n_rows, held)) >= rows * 3 // 4:
                 add_held()

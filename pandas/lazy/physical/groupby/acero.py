@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from pandas.lazy.backends.types import (
         AggSpec,
         ArrayDict,
+        PyArrowArray,
     )
     from pandas.lazy.physical.base import ExecutionContext
     from pandas.lazy.physical.groupby.aggregate import PhysicalHashAggregate
@@ -139,16 +140,20 @@ def group_table(
         _grouped(table, group_cols, [*agg_specs, (first_row, first_row, "min")]),
         first_row,
     )
-    # acero's hash_sum returns null for a group whose values are all null;
-    # pandas sum (min_count=0) returns 0 there. Fill so the two agree.
-    # Infinities of both signs add up to NaN, which is missing there.
     for out_name, in_col, func in agg_specs:
-        if func == "sum":
-            result[out_name] = _arrow_sum_in_eager_type(
-                pc.fill_null(result[out_name], 0), table.schema.field(in_col).type
-            )
-        result[out_name] = mask_nan_to_null(result[out_name])
+        result[out_name] = _as_eager(
+            result[out_name], func, table.schema.field(in_col).type
+        )
     return node._place_group_keys(result, group_cols, context)
+
+
+def _as_eager(values: PyArrowArray, func: str, kind: pa.DataType) -> PyArrowArray:
+    """An aggregate made by Arrow of a column of the type ``kind``, as eager pandas
+    gives it: 0 for the sum of missing values only, and a missing value for NaN
+    (such as the sum of infinities of both signs)."""
+    if func == "sum":
+        values = _arrow_sum_in_eager_type(pc.fill_null(values, 0), kind)
+    return mask_nan_to_null(values)
 
 
 def in_first_row_order(table: pa.Table, first_row: str) -> ArrayDict:
@@ -300,8 +305,10 @@ def _with_distinct_counts(
             table = table.filter(selection_to_arrow(valid))
         grouped = dispatch_kernel("group_by", "arrow", table, [gid_name], other)
         grouped = grouped.take(pc.sort_indices(grouped.column(gid_name)))
-        for out_name, _, _ in other:
-            values[out_name] = grouped.column(out_name)
+        for out_name, col_name, func in other:
+            values[out_name] = _as_eager(
+                grouped.column(out_name), func, table.schema.field(col_name).type
+            )
 
     # the first row of each group (the last write of a repeated index wins)
     rows = np.arange(n, dtype=np.int64)

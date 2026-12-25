@@ -13,7 +13,10 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pandas.lazy.backends.convert import get_array_backend
+from pandas.lazy.backends.convert import (
+    get_array_backend,
+    mask_nan_to_null,
+)
 from pandas.lazy.ir import (
     Alias,
     Call,
@@ -175,7 +178,7 @@ def _plan(
                     floats[col] = fresh_name(f"__float_{col}__", taken)
                     taken.add(floats[col])
                 summed = floats[col]
-            partial += [(s, summed, "sum"), (c, col, "count")]
+            partial += [(s, summed, "sum"), (c, summed, "count")]
             merge += [(s, s, "sum"), (c, c, "sum")]
         else:
             p = fresh_name(f"__part_{out}__", taken)
@@ -281,6 +284,9 @@ def shaped(
                 out[name] = pa.array(out[name], mask=missing)
         else:
             out[name] = result[plan.names.get(name, name)]
+            if plan.group_cols and isinstance(out[name], (pa.Array, pa.ChunkedArray)):
+                # (such as the first value of a group without one)
+                out[name] = mask_nan_to_null(out[name])
     for name, arr in list(out.items()):
         if isinstance(arr, pa.ChunkedArray) and arr.num_chunks == 1:
             out[name] = arr.chunk(0)

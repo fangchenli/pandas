@@ -750,7 +750,17 @@ class PhysicalParquetScan(PhysicalPlan):
             )
             # (the first batch only: its pages, not the whole row group)
             batch = next(file.iter_batches(rows, [group], keys, use_threads=False))
-            groups = pa.Table.from_batches([batch]).group_by(keys).aggregate([])
+            # (Arrow joins no categories of two groups' samples: it takes the codes
+            # that it leaves unset for missing values as places)
+            plain = [
+                pa.field(
+                    f.name,
+                    f.type.value_type if pa.types.is_dictionary(f.type) else f.type,
+                )
+                for f in batch.schema
+            ]
+            sample = pa.Table.from_batches([batch]).cast(pa.schema(plain))
+            groups = sample.group_by(keys).aggregate([])
         except (pa.ArrowException, OSError, StopIteration):
             return None
         return groups, batch.num_rows
@@ -1216,9 +1226,9 @@ class PhysicalParquetScan(PhysicalPlan):
                 read = get_referenced_columns(Expr(part))
                 dates = any(pa.types.is_date(table.field(c).type) for c in read)
                 (by_arrow if dates else left).append(part)
-            days = joined(by_arrow)
-            test = self._build_arrow_filters(days)
-            if test is None:
+            days = joined(by_arrow) if by_arrow else None
+            test = None if days is None else self._build_arrow_filters(days)
+            if days is None or test is None:
                 left = parts
             else:
                 among = _narrowed(_arrow_mask(table, test, days), among)

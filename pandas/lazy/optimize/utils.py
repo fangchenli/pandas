@@ -516,4 +516,5 @@ def is_plain_int_key(plan: LogicalPlan, name: str) -> bool:
         and not dt.nullable
         and dt.numpy_dtype is not None
         and np.dtype(dt.numpy_dtype).kind in "iu"
+        and not plan.may_hide_missing()
     )
