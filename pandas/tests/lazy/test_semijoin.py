@@ -695,3 +695,70 @@ class TestAntiJoinRewrite:
             .select(col("k"))
         )
         self._check(plan, ["anti"])
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+@pytest.mark.parametrize("how", ["inner", "semi"])
+def test_reduced_by_the_right_table_of_a_semi_join(monkeypatch, how, distinct):
+    # TPC-H q20 as SQL has it: the parts are the right table of a semi join
+    rng = np.random.default_rng(0)
+    parts = pd.DataFrame({"p": np.arange(20_000), "size": np.arange(20_000) % 100})
+    stock = pd.DataFrame({"sp": np.repeat(np.arange(20_000), 2)})
+    sales = pd.DataFrame({"lp": rng.integers(0, 20_000, 400_000)})
+    sales["q"] = rng.integers(0, 50, len(sales))
+    chosen = parts[parts["size"] == 3]
+    keys = parts.lazy().filter(col("size") == 3).select("p")
+    query = (
+        stock.lazy()
+        .join(
+            keys.distinct() if distinct else keys,
+            left_on="sp",
+            right_on="p",
+            how=how,
+        )
+        .join(
+            sales.lazy().group_by("lp").agg(col("q").sum().alias("sold")),
+            left_on="sp",
+            right_on="lp",
+        )
+        .select("sp", "sold")
+    )
+    assert len(_semi_joins(query)) == (2 if how == "semi" else 1)
+    expected = stock[stock["sp"].isin(chosen["p"])].merge(
+        sales.groupby("lp", as_index=False)["q"].sum(), left_on="sp", right_on="lp"
+    )
+    expected = expected[["sp", "q"]].rename(columns={"q": "sold"})
+    _check(monkeypatch, SemiJoinReduction, query, expected, ["sp"])
+
+
+@pytest.mark.parametrize("how", ["left", "semi", "anti"])
+def test_reduced_below_other_joins(monkeypatch, how):
+    # the grouped rows come from a join that keeps every left row or fewer
+    rng = np.random.default_rng(1)
+    parts = pd.DataFrame({"p": np.arange(20_000), "size": np.arange(20_000) % 100})
+    sales = pd.DataFrame({"lp": rng.integers(0, 20_000, 400_000)})
+    sales["shop"] = rng.integers(0, 40, len(sales))
+    shops = pd.DataFrame({"s": np.arange(0, 40, 2)})
+    query = (
+        parts.lazy()
+        .filter(col("size") == 3)
+        .join(
+            sales.lazy()
+            .join(shops.lazy(), left_on="shop", right_on="s", how=how)
+            .group_by("lp")
+            .agg(col("shop").sum().alias("n")),
+            left_on="p",
+            right_on="lp",
+        )
+        .select("p", "n")
+    )
+    assert _semi_joins(query)
+    if how == "semi":
+        sales = sales[sales["shop"] % 2 == 0]
+    elif how == "anti":
+        sales = sales[sales["shop"] % 2 == 1]
+    expected = parts[parts["size"] == 3].merge(
+        sales.groupby("lp", as_index=False)["shop"].sum(), left_on="p", right_on="lp"
+    )
+    expected = expected[["p", "shop"]].rename(columns={"shop": "n"})
+    _check(monkeypatch, SemiJoinReduction, query, expected, ["p"])

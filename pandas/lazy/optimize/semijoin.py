@@ -65,13 +65,24 @@ _MAX_KEPT = 0.15
 _THROUGH_JOINS = True
 
 
+def _right_names(plan: Join) -> set[str]:
+    """The right table's columns in the result of a join: a semi or anti join has
+    the left ones alone."""
+    if plan.how in ("semi", "anti"):
+        return set()
+    return set(plan.right.resolve_schema().names)
+
+
 def _key_sources(
     plan: LogicalPlan, name: str, out: list[tuple[LogicalPlan, str]]
 ) -> None:
     """Collect (relation, column) pairs whose values bound ``plan``'s column
-    ``name``: the plan itself, and through inner joins the input it comes
-    from and the other side's equal key."""
+    ``name``: the plan itself, and through joins the input it comes from. An
+    inner or semi join also bounds a key by the other side's equal key."""
     out.append((plan, name))
+    if isinstance(plan, (Filter, Distinct)):
+        _key_sources(plan.input, name, out)
+        return
     if isinstance(plan, Project):
         for e in plan.exprs:
             f = renamed_column(e)
@@ -79,10 +90,10 @@ def _key_sources(
                 _key_sources(plan.input, f[1], out)
                 return
         return
-    if not (isinstance(plan, Join) and plan.how == "inner"):
+    if not (isinstance(plan, Join) and plan.how in ("inner", "left", "semi", "anti")):
         return
     lnames = set(plan.left.resolve_schema().names)
-    rnames = set(plan.right.resolve_schema().names)
+    rnames = _right_names(plan)
     if plan.on is not None:
         pairs = [(c, c) for c in plan.on]
     elif plan.left_on and plan.right_on:
@@ -92,10 +103,12 @@ def _key_sources(
     on = set(plan.on or ())
     if name in lnames and (name not in rnames or name in on):
         _key_sources(plan.left, name, out)
+        if plan.how in ("left", "anti"):
+            return
         for lk, rk in pairs:
             if lk == name:
                 _key_sources(plan.right, rk, out)
-    elif name in rnames and name not in lnames:
+    elif plan.how == "inner" and name in rnames and name not in lnames:
         _key_sources(plan.right, name, out)
         for lk, rk in pairs:
             if rk == name:
@@ -277,10 +290,10 @@ def _push_through_joins(
     other: Project,
     replaced: list[tuple[LogicalPlan, LogicalPlan, str]],
 ) -> LogicalPlan | None:
-    """Semi-join the table that column ``name`` of an inner-join chain comes
+    """Semi-join the table that column ``name`` of a chain of joins comes
     from to ``other``, or None when that table is small or not reached.
 
-    A filter on one side's column commutes with an inner join, and filtered
+    A filter on one side's column commutes with these joins, and filtered
     rows keep their relative order, so the chain yields exactly its rows
     whose ``name`` is in ``other``, in the same order. ``replaced`` collects
     (node, rewritten node, the key's name in it) for every node on the way
@@ -312,14 +325,15 @@ def _push_through_joins(
             return None
         inner = _push_through_joins(plan.input, below, other, replaced)
         new = None if inner is None else Project(inner, plan.exprs)
-    elif isinstance(plan, Join) and plan.how == "inner":
+    elif isinstance(plan, Join) and plan.how in ("inner", "left", "semi", "anti"):
+        # (a filter of the left table's rows commutes with each of them)
         lnames = set(plan.left.resolve_schema().names)
-        rnames = set(plan.right.resolve_schema().names)
+        rnames = _right_names(plan)
         if name in lnames and (name not in rnames or name in (plan.on or ())):
             inner = _push_through_joins(plan.left, name, other, replaced)
             left: LogicalPlan | None = inner
             right: LogicalPlan | None = plan.right
-        elif name in rnames and name not in lnames:
+        elif plan.how == "inner" and name in rnames and name not in lnames:
             inner = _push_through_joins(plan.right, name, other, replaced)
             left, right = plan.left, inner
         else:
