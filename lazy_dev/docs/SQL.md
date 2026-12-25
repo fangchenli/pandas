@@ -96,9 +96,15 @@ The package is `pandas/lazy/sql_frontend/`:
 | `tables.py` | frames and files as tables; which columns may hold a missing value |
 | `names.py`, `binder.py` | one name in the plan for each column; which column a name means |
 | `values.py`, `functions.py` | expressions and conditions |
-| `sources.py`, `matching.py` | `FROM`: the order of the joins, where conditions go |
+| `sources.py`, `join_order.py`, `matching.py` | `FROM`: the order of the joins, where conditions go |
 | `subqueries.py` | subqueries as joins |
-| `select.py`, `aggregates.py`, `windows.py` | the clauses of a `SELECT` |
+| `select.py`, `aggregates.py`, `rollup.py`, `windows.py` | the clauses of a `SELECT` |
+
+Rows have no order in SQL, so the inner joins of a query with a large table are not
+made in the order they are written: next comes the table that leaves the fewest rows,
+estimated from the rows of the tables and the distinct values of the keys. The coarser
+sets of a `ROLLUP` are made from the groups of the finer ones where the aggregates
+allow it (sums, counts, means, smallest and largest values).
 
 It only builds plans from the public lazy operations. The engine has no
 knowledge of SQL.
@@ -112,8 +118,7 @@ knowledge of SQL.
 - `lazy_dev/benchmarks/bench_sql.py`: the 22 TPC-H queries from their SQL text,
   against DuckDB's answers and the hand-written lazy queries.
 - `lazy_dev/benchmarks/bench_tpcds.py`: the 99 TPC-DS queries, against DuckDB.
-  All give its answer. At scale 1 they take about eight times as long (q72, whose
-  joins the engine does not reorder, runs out of memory at 15 GB).
+  All give its answer. At scale 1 they take about seven times as long.
 - `lazy_dev/benchmarks/sql_suites.py`: public SQL test suites (SQLite's, DuckDB's
   and DataFusion's), each query against DuckDB on the same tables. Its text says
   where to get them; they are not part of the repository.

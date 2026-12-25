@@ -10,9 +10,6 @@ Usage::
 
     python lazy_dev/benchmarks/bench_tpcds.py --make DIR --sf 1
     python lazy_dev/benchmarks/bench_tpcds.py --data DIR [--queries 1,6]
-
-At scale 1 and above, q72 needs more memory than a small machine has: the engine
-joins its two large tables before the filters.
 """
 
 from __future__ import annotations

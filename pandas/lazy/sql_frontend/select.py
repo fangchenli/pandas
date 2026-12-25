@@ -43,7 +43,14 @@ from pandas.lazy.sql_frontend.names import (
     Output,
     Relation,
 )
-from pandas.lazy.sql_frontend.sources import Sources
+from pandas.lazy.sql_frontend.rollup import (
+    Partials,
+    merged,
+)
+from pandas.lazy.sql_frontend.sources import (
+    Sources,
+    factored,
+)
 from pandas.lazy.sql_frontend.subqueries import keep_rows
 from pandas.lazy.sql_frontend.values import (
     NULL,
@@ -342,7 +349,8 @@ class SelectBuilder:
         clause = self.node.args.get(name)
         if clause is None:
             return []
-        return list(conjuncts(self.binder.bind(clause.this)))
+        nodes = conjuncts(self.binder.bind(clause.this))
+        return [part for node in nodes for part in conjuncts(factored(node))]
 
     def _by_position(self, node: exp.Expr) -> exp.Expr | None:
         """The column of the select list that a number stands for."""
@@ -471,11 +479,14 @@ class SelectBuilder:
             return self._finish(values)
         nodes: list[exp.Expr] = []
         every_key = list(dict.fromkeys(key for keys in sets for key in keys))
+        levels = self._levels(relation, sets, every_key)
         outputs = []
-        for keys in sets:
+        for i, keys in enumerate(sets):
             part = Relation(relation.frame, relation.columns)
             absent = [key for key in every_key if key not in keys]
-            values = self._grouped(part, keys, not keys, absent)
+            values = self._grouped(
+                part, keys, not keys, absent, levels[i] if levels else None
+            )
             # the same keys and aggregates are known in each set
             nodes = nodes or list(values.known)
             outputs.append(
@@ -490,20 +501,78 @@ class SelectBuilder:
         stacked = Relation(groups.frame, [])
         return self._finish(Values(stacked, names, self.statement.subqueries, found))
 
+    def _levels(
+        self,
+        relation: Relation,
+        sets: list[list[exp.Expr]],
+        every_key: list[exp.Expr],
+    ) -> list[Values] | None:
+        """The groups of each grouping set, each made from those of a finer one. None
+        if there is no finest set, or an aggregate needs the rows."""
+        finest = max(sets, key=len)
+        values = Values(relation.copy(), self.names, self.statement.subqueries)
+        partials = Partials.of(self._aggregates(), values)
+        if partials is None or not partials.parts or set(finest) != set(every_key):
+            return None
+        # by the keys of the set: its groups, and what is a column of them
+        made: dict[frozenset[exp.Expr], tuple[Output, dict[exp.Expr, exp.Expr]]] = {}
+        for keys in sorted(sets, key=len, reverse=True):
+            finer = [level for known, level in made.items() if known >= set(keys)]
+            if frozenset(keys) in made:
+                continue
+            if finer:
+                output, columns = finer[-1]
+                source = Relation(output.frame, [])
+                parts = [merged(part, columns[part]) for part in partials.parts]
+                by = [columns[key] for key in keys]
+            else:
+                source = Relation(relation.frame, relation.columns)
+                parts, by = partials.parts, keys
+            wanted = [found for part in parts for found in aggregates_in(part)]
+            groups = self._groups(source, by, not keys, wanted)
+            labels = [text_of(node) for node in (*keys, *partials.parts)]
+            output = self._project(
+                groups, list(zip(labels, (*by, *parts), strict=True))
+            )
+            columns = {
+                node: column_node(name)
+                for node, (_, name) in zip(
+                    (*keys, *partials.parts), output.columns, strict=True
+                )
+            }
+            made[frozenset(keys)] = output, columns
+        levels = []
+        for keys in sets:
+            output, columns = made[frozenset(keys)]
+            values = Values(
+                Relation(output.frame, []), self.names, self.statement.subqueries
+            )
+            values.known = {
+                node: values.value(result)
+                for node, result in (
+                    *((key, columns[key]) for key in keys),
+                    *partials.results(columns).items(),
+                )
+            }
+            levels.append(values)
+        return levels
+
+    def _aggregates(self) -> list[exp.Expr]:
+        return [found for part in self._parts for found in aggregates_in(part)]
+
     def _grouped(
         self,
         relation: Relation,
         keys: list[exp.Expr],
         always_a_row: bool,
         absent: Sequence[exp.Expr] = (),
+        groups: Values | None = None,
     ) -> Values:
         """The groups of ``relation``, with every aggregate the query uses.
-        ``absent``: the keys of other grouping sets, which are NULL in this one."""
-        names = self.names
-        values = Values(relation, names, self.statement.subqueries)
+        ``absent``: the keys of other grouping sets, which are NULL in this one.
+        ``groups``: the groups, if they are made already."""
+        values = Values(relation, self.names, self.statement.subqueries)
         known: dict[exp.Expr, Value] = {}
-        # name of the key in the result, its value, the columns to group by
-        columns: list[tuple[str, Val, list[str]]] = []
         for key in absent:
             dtype = values.dtype(values.column(key).expr)
             known[key] = _TypedNull(null_like(dtype), True)
@@ -511,6 +580,25 @@ class SelectBuilder:
             for inside in parts_of(part):
                 if isinstance(inside, GROUPING):
                     known[inside] = self._grouping(inside, keys, absent)
+        if groups is None:
+            groups = self._groups(relation, keys, always_a_row, self._aggregates())
+        groups.known = {**known, **groups.known}
+        self._filter(groups, self.having)
+        return groups
+
+    def _groups(
+        self,
+        relation: Relation,
+        keys: list[exp.Expr],
+        always_a_row: bool,
+        aggregates: list[exp.Expr],
+    ) -> Values:
+        """The groups of ``relation`` by ``keys``, with ``aggregates``."""
+        names = self.names
+        values = Values(relation, names, self.statement.subqueries)
+        known: dict[exp.Expr, Value] = {}
+        # name of the key in the result, its value, the columns to group by
+        columns: list[tuple[str, Val, list[str]]] = []
         for key in keys:
             value = values.value(key)
             if isinstance(value, Const):
@@ -543,9 +631,8 @@ class SelectBuilder:
             columns.append((name, Val(col(name), False), [name]))
         by_names = [name for _, _, by in columns for name in by]
         aggregation = Aggregation(values, by_names)
-        wanted = [found for part in self._parts for found in aggregates_in(part)]
-        for node_ in wanted:
-            aggregation.add(node_)
+        for aggregate in aggregates:
+            aggregation.add(aggregate)
         # a key kept as text beside a flag has its value back from the group
         originals = {
             name: aggregation._leaf("first", named(values, value, "key"), _first)
@@ -570,10 +657,7 @@ class SelectBuilder:
         if any(len(by) == 2 for _, _, by in columns):
             frame = frame.select(*final, *results)
         known.update(aggregation.known)
-        groups = Relation(frame, [])
-        result = Values(groups, names, self.statement.subqueries, known)
-        self._filter(result, self.having)
-        return result
+        return Values(Relation(frame, []), names, self.statement.subqueries, known)
 
     def _grouping(
         self, node: exp.Expr, keys: list[exp.Expr], absent: Sequence[exp.Expr]

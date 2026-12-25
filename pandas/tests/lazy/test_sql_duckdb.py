@@ -26,6 +26,7 @@ from pandas.tests.lazy.sql_cases import (
 pytest.importorskip("pyarrow")
 pytest.importorskip("sqlglot", minversion="30.41.0")
 duckdb = pytest.importorskip("duckdb")
+join_order = pytest.importorskip("pandas.lazy.sql_frontend.join_order")
 
 # (a join of two storages converts the key of one)
 pytestmark = pytest.mark.allow_conversion
@@ -47,7 +48,10 @@ def test_written_query(query, backend):
 
 
 @pytest.mark.parametrize("seed", range(int(os.environ.get("LAZY_SQL_SEEDS", "100"))))
-def test_random_query(seed, tmp_path):
+def test_random_query(seed, tmp_path, monkeypatch):
+    if seed % 2:
+        # the order of the joins is chosen only for large tables
+        monkeypatch.setattr(join_order, "_MANY_ROWS", 0)
     r = random.Random(seed)
     # one table in five queries is stored unlike the others
     storage = STORAGES[seed % 4] if seed % 5 else None

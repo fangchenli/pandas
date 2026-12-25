@@ -30,6 +30,7 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
+from pandas.lazy.sql_frontend.join_order import JoinOrder
 from pandas.lazy.sql_frontend.matching import (
     Matcher,
     split_condition,
@@ -285,7 +286,6 @@ class Sources:
 
     def joined(self, where: list[exp.Expr]) -> Relation:
         """The rows of all tables for which every condition of ``where`` holds."""
-        where = [part for node in where for part in conjuncts(_factored(node))]
         for node in where:
             mark_required(self.statement.subqueries, node)
         items: list[Relation] = []
@@ -368,12 +368,13 @@ class Sources:
             mine = [node for node, _, home in waiting if home is item]
             self._filter(item, mine)
         rest = [(node, read) for node, read, home in waiting if home is None]
+        order = JoinOrder(statement, items)
         groups: list[Relation] = []
         left = list(items)
         while left:
             current = left.pop(0)
             while True:
-                following = self._next(current, left, rest)
+                following = order.next(current, left, [node for node, _ in rest])
                 if following is None:
                     break
                 left.remove(following)
@@ -388,19 +389,6 @@ class Sources:
         # conditions that read no column
         self._filter(current, [*(node for node, _ in rest), *late])
         return current
-
-    def _next(
-        self,
-        current: Relation,
-        others: list[Relation],
-        rest: list[tuple[exp.Expr, set[str]]],
-    ) -> Relation | None:
-        """The first table that an equality ties to those joined so far."""
-        for other in others:
-            nodes = [node for node, _ in rest]
-            if split_condition(self.statement, nodes, current.names, other.names).keys:
-                return other
-        return None
 
     def _inner(
         self,
@@ -453,7 +441,7 @@ class Sources:
                 relation.filter(values.holds(node).as_expr())
 
 
-def _factored(node: exp.Expr) -> exp.Expr:
+def factored(node: exp.Expr) -> exp.Expr:
     """``(k AND a) OR (k AND b)`` as ``k AND (a OR b)``: a join key that every
     branch repeats (TPC-H q19) is one."""
     if not isinstance(node, exp.Or):

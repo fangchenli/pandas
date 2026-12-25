@@ -510,6 +510,26 @@ QUERIES = [
         "'a%' or grouping(s) = 1"
     ),
     "select count(*), sum(i) from t where false group by grouping sets (())",
+    "select b, k, avg(i), avg(f), count(f), min(s), max(d) from t group by cube(b, k)",
+    (
+        "select s, k, sum(f) filter (where i > 1), avg(k), count(*) filter (where b) "
+        "from t group by rollup(s, k)"
+    ),
+    "select s, k, sum(distinct f), stddev(i), sum(i) from t group by rollup(s, k)",
+    (
+        "select s, count(*), count(k), avg(i), sum(f), min(i) from t where i > 99 "
+        "group by rollup(s)"
+    ),
+    "select s, b, sum(i) from t group by grouping sets ((s), (b), (s, b), (s, b), ())",
+    "select d::date, max(d::date)::varchar, sum(i) from t group by rollup(1)",
+    (
+        "select t.i, u.w from t, u where (t.i = u.x and u.w > 15) or (t.i = u.x and "
+        "t.f < 2)"
+    ),
+    (
+        "select i, (select count(*) from u where (u.x = t.i and w > 15) or (u.x = t.i "
+        "and y < 2)) from t"
+    ),
     # windows
     (
         "select i, count(*) over (order by k groups between unbounded preceding and "

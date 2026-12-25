@@ -19,6 +19,7 @@ from pandas.lazy import (
     col,
     sql,
 )
+from pandas.lazy.plan import Join
 
 pytest.importorskip("pyarrow")
 pytest.importorskip("sqlglot", minversion="30.41.0")
@@ -313,6 +314,38 @@ class TestQueries:
     def test_same_table_twice_and_repeated_names(self, df):
         result = sql("SELECT a.i, b.i FROM t a JOIN t b ON a.i = b.i", t=df)
         assert result.collect().shape == (5, 2)
+
+
+class TestPlans:
+    def test_joins_that_leave_fewer_rows_come_first(self):
+        n = 60_000
+        sales = _ints(*range(n)).assign(item=lambda t: t["x"] % 500, day=1)
+        sales["day"] = sales["x"] % 90
+        stock = pd.DataFrame({"item": np.arange(5000) % 500, "place": 1})
+        days = pd.DataFrame({"day": np.arange(90), "month": np.arange(90) // 30})
+        query = """
+            SELECT count(*), sum(place) FROM sales
+            JOIN stock ON sales.item = stock.item
+            JOIN days ON sales.day = days.day
+            WHERE month = 1
+        """
+        result = sql(query, sales=sales, stock=stock, days=days)
+        node, joins = result._plan, []
+        while node.children():
+            if isinstance(node, Join):
+                joins.append(node.left_on)
+            node = node.children()[0]
+        # (from the last to the first)
+        assert joins == [("item",), ("day",)]
+        kept = int((sales["day"] // 30 == 1).sum()) * 10
+        assert rows(query, sales=sales, stock=stock, days=days) == [(kept, kept)]
+
+    @pytest.mark.parametrize("function, times", [("avg", 3), ("stddev", 1)])
+    def test_rollup_takes_groups_from_groups(self, function, times):
+        t = pd.DataFrame({"a": [1, 1, 2], "b": [1, 2, 2], "x": [1.0, 2.0, None]})
+        query = f"SELECT a, b, {function}(x) FROM t GROUP BY ROLLUP (a, b)"
+        # below each of the three sets, but for a deviation, which needs the rows
+        assert sql(query, t=t).explain().count("group_by=['a', 'b']") == times
 
 
 class TestObjectColumns:
