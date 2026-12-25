@@ -80,6 +80,7 @@ footer of the file), the shorter plan without these checks is made.
 - `//` cuts the fraction off for fractions too. DuckDB divides them plainly.
 - Decimals are computed as float64, and integers of more than 64 bits too. A sum
   of 64-bit integers that does not fit in one wraps around.
+- A time with a zone cannot be cast to one without.
 - `NaN` is NULL, so it is not equal to itself and sorts with the NULLs.
 - Text sorts and compares by its characters; collations are not known.
 - `CASE` computes every branch for every row. A `CAST` of text that is not a
@@ -111,6 +112,8 @@ knowledge of SQL.
 - `lazy_dev/benchmarks/bench_sql.py`: the 22 TPC-H queries from their SQL text,
   against DuckDB's answers and the hand-written lazy queries.
 - `lazy_dev/benchmarks/bench_tpcds.py`: the 99 TPC-DS queries, against DuckDB.
+  All give its answer. At scale 1 they take about eight times as long (q72, whose
+  joins the engine does not reorder, runs out of memory at 15 GB).
 - `lazy_dev/benchmarks/sql_suites.py`: public SQL test suites (SQLite's, DuckDB's
   and DataFusion's), each query against DuckDB on the same tables. Its text says
   where to get them; they are not part of the repository.

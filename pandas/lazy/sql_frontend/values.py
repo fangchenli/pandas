@@ -82,7 +82,7 @@ class Interval:
         """To compare by: a month is 30 days, as in other databases."""
         return self.rest + self.months * Timedelta(days=30)
 
-    def times(self, number: Any, node: exp.Expr) -> Interval:
+    def times(self, number: int | float | Decimal, node: exp.Expr) -> Interval:
         if self.months and number != int(number):
             raise unsupported(node, "a fraction of a month")
         return Interval(self.months * int(number), self.rest * float(number))
@@ -427,6 +427,22 @@ class Values:
         plain = "Int64" if value.missing else "int64"
         return value.expr.cast(stored_as(dtype, plain, "Int64", "int64[pyarrow]"))
 
+    def as_double(self, value: Value) -> Value:
+        """Fractions of 32 bits in 64, for sums that they are too short for."""
+        if not isinstance(value, Val):
+            return value
+        dtype = self.dtype(value.expr)
+        if dtype.arrow_type is not None:
+            is_short = pa.types.is_float32(dtype.arrow_type)
+        else:
+            is_short = dtype.numpy_dtype is not None and (
+                np.dtype(dtype.numpy_dtype) == np.dtype("float32")
+            )
+        if not is_short:
+            return value
+        target = stored_as(dtype, "float64", "Float64", "double[pyarrow]")
+        return Val(value.expr.cast(target), value.may_miss)
+
     def as_float(self, value: Val) -> Val:
         dtype = self.dtype(value.expr)
         if self.kind(value) == "float":
@@ -651,9 +667,19 @@ class Values:
         if all(value == NULL for value in values):
             return NULL
         like = self.common_dtype(values)
-        exprs = [self._in_storage_of(like, self.expr(value, like)) for value in values]
+        exprs = [
+            self._in_storage_of(like, self.expr(value, like))
+            for value in values
+            if value != NULL
+        ]
         if NULL in values:
             exprs = [self.with_room(expr) for expr in exprs]
+            # (NULL in the type that they have now, not in the one of ``like``)
+            types = [self.dtype(expr) for expr in exprs]
+            kind = kind_of(like)
+            null = null_like(next((t for t in types if kind_of(t) == kind), types[0]))
+            known = iter(exprs)
+            exprs = [null if value == NULL else next(known) for value in values]
         built: Any = None
         for (condition, _), expr in zip(cases, exprs[:-1], strict=True):
             built = (when if built is None else built.when)(condition).then(expr)

@@ -911,6 +911,8 @@ def _cast(values: Values, node: exp.Cast) -> Value:
                 return Const(moment.normalize(), is_date=True)
             return Const(moment)
         x = value.expr
+        if kind == "time" and _has_zone(values.dtype(x)):
+            raise unsupported(node, "a time with a zone, without the zone")
         if kind == "text":
             x = x.cast("datetime64[us]")
         if target is _T.DATE:

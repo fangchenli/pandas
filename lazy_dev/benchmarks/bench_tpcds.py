@@ -10,6 +10,9 @@ Usage::
 
     python lazy_dev/benchmarks/bench_tpcds.py --make DIR --sf 1
     python lazy_dev/benchmarks/bench_tpcds.py --data DIR [--queries 1,6]
+
+At scale 1 and above, q72 needs more memory than a small machine has: the engine
+joins its two large tables before the filters.
 """
 
 from __future__ import annotations
@@ -55,9 +58,14 @@ def make(directory: Path, sf: float, extension: str) -> None:
     (directory / "queries.json").write_text(json.dumps(queries))
 
 
+def rounded(row):
+    # (long sums of floats differ in their last digits)
+    return tuple(float(f"{v:.7g}") if isinstance(v, float) else v for v in row)
+
+
 def outcome(query, con, tables):
     start = time.perf_counter()
-    expected = [tuple(map(cell, row)) for row in con.execute(query).fetchall()]
+    expected = [rounded(map(cell, row)) for row in con.execute(query).fetchall()]
     theirs = time.perf_counter() - start
     start = time.perf_counter()
     try:
@@ -68,7 +76,7 @@ def outcome(query, con, tables):
         return f"ERROR {type(err).__name__}: {err}", theirs, 0
     ours = time.perf_counter() - start
     columns = [result.iloc[:, i].astype(object) for i in range(result.shape[1])]
-    got = [tuple(map(cell, row)) for row in zip(*columns, strict=True)]
+    got = [rounded(map(cell, row)) for row in zip(*columns, strict=True)]
     if got == expected:
         return "yes", theirs, ours
     if in_any_order(got) == in_any_order(expected):

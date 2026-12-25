@@ -48,6 +48,8 @@ if TYPE_CHECKING:
     )
     from pandas.lazy.types import LazyDtype
 
+# aggregates that add numbers up
+_ADDING_UP = ("sum", "mean", "std", "var", "std0", "var0")
 _NUMBERS = ("int", "float", "bool", "object", "duration")
 
 # name, the kinds it takes (None: all), the expression
@@ -174,11 +176,16 @@ class Aggregation:
 
     # the parts of an aggregate
 
-    def _input(self, node: exp.Expr, where: exp.Expr | None) -> tuple[str, bool]:
+    def _input(
+        self, node: exp.Expr, where: exp.Expr | None, function: str = ""
+    ) -> tuple[str, bool]:
         """The column that holds an argument, and whether it may be missing."""
-        key = (node, where)
+        adds_up = function in _ADDING_UP
+        key = (node, where, adds_up)
         if key not in self._inputs:
             value = self.values.value(node)
+            if adds_up:
+                value = self.values.as_double(value)
             if where is not None and value != NULL:
                 value = self.values.pick([(self.values.definite(where), value)], NULL)
             missing = value == NULL or (isinstance(value, Val) and value.missing)
@@ -197,11 +204,11 @@ class Aggregation:
     ) -> tuple[str, bool]:
         """``_input`` for an argument that can have a DISTINCT before it."""
         if not isinstance(node, exp.Distinct):
-            return self._input(node, where)
+            return self._input(node, where, function)
         only(node, "expressions")
         if len(node.expressions) != 1:
             raise unsupported(node, "several columns")
-        column, missing = self._input(node.expressions[0], where)
+        column, missing = self._input(node.expressions[0], where, function)
         if function in ("min", "max", "any", "all", "first"):
             return column, missing
         return self._values_once(column), missing

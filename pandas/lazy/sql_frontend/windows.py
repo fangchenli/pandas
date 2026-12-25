@@ -174,9 +174,19 @@ class Windows:
                 value = self._function(node)
                 if isinstance(value, Val):
                     name = named(self.values, value, "window")
+                    if self._gives_dates(node.this, value):
+                        self.names.held[name] = "date"
                     self.names._missing[name] = value.missing
                     value = Val(col(name), value.may_miss, value.is_date)
                 self.values.known[node] = value
+
+    def _gives_dates(self, function: exp.Expr, value: Val) -> bool:
+        """Whether a window function that gives objects gives dates: its argument."""
+        if self.values.kind(value) != "object":
+            return False
+        while isinstance(function, (exp.Filter, exp.IgnoreNulls, exp.RespectNulls)):
+            function = function.this
+        return self.values.kind(self.values.value(function.this)) == "date"
 
     def _open(
         self, partition_by: tuple[exp.Expr, ...], order: exp.Order | None
@@ -403,6 +413,8 @@ class Windows:
         if isinstance(argument, exp.Distinct):
             raise unsupported(function, "DISTINCT in a window function")
         value: Value = values.value(argument)
+        if isinstance(function, (exp.Sum, exp.Avg)):
+            value = values.as_double(value)
         if where is not None:
             value = values.pick([(values.definite(where), value)], NULL)
         if value == NULL:

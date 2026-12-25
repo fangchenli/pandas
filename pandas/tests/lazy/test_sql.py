@@ -164,6 +164,15 @@ class TestErrors:
         with pytest.raises(UnsupportedSQLError):
             sql(query, t=df)
 
+    @pytest.mark.parametrize("dtype", ["us, UTC", "timestamp[us, tz=UTC][pyarrow]"])
+    def test_zone_is_not_dropped(self, dtype):
+        dtype = dtype if "pyarrow" in dtype else f"datetime64[{dtype}]"
+        times = pd.to_datetime(["2020-01-01"]).tz_localize("UTC")
+        t = pd.DataFrame({"d": times.astype(dtype)})
+        for target in ("TIMESTAMP", "DATE"):
+            with pytest.raises(SQLError, match="with a zone|not a time"):
+                sql(f"SELECT d::{target} FROM t", t=t)
+
     def test_unknown_dialect(self, df):
         with pytest.raises(SQLError, match="klingon"):
             sql("SELECT i FROM t", t=df, dialect="klingon")
@@ -270,6 +279,17 @@ class TestQueries:
             (200, 220),
             (240, 220),
         ]
+
+    @pytest.mark.parametrize("dtype", ["float32", "Float32", "float[pyarrow]"])
+    def test_sums_of_float32_are_float64(self, dtype):
+        t = pd.DataFrame({"x": [3e38, 3e38, -1.5], "g": [1, 1, 1]})
+        t["x"] = t["x"].astype("float32").astype(dtype)
+        total = 2 * float(np.float32(3e38))
+        query = "SELECT sum(x), avg(x) FROM t"
+        for more in ("", " GROUP BY g"):
+            ((first, second),) = rows(query + more, t=t)
+            assert (first, second * 3) == (total, pytest.approx(total))
+        assert rows("SELECT sum(x) OVER () FROM t", t=t) == [(total,)] * 3
 
     def test_like_matches_newlines(self):
         t = pd.DataFrame({"s": ["a\nb", "ab", "b", "a.b\n", "a%b"]})
