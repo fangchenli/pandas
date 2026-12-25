@@ -454,7 +454,11 @@ class Values:
         return Span(months, rest, missing)
 
     def _times_length(
-        self, size: Timedelta | Expr, times: int | float | Expr, is_whole: bool, node: exp.Expr
+        self,
+        size: Timedelta | Expr,
+        times: int | float | Expr,
+        is_whole: bool,
+        node: exp.Expr,
     ) -> Expr:
         if not is_whole and not isinstance(size, Timedelta):
             raise unsupported(node, "a fraction of an interval that differs by row")
