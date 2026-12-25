@@ -454,12 +454,14 @@ class Values:
         return Span(months, rest, missing)
 
     def _times_length(
-        self, size: Timedelta | Expr, times: Any, is_whole: bool, node: exp.Expr
+        self, size: Timedelta | Expr, times: int | float | Expr, is_whole: bool, node: exp.Expr
     ) -> Expr:
         if not is_whole and not isinstance(size, Timedelta):
             raise unsupported(node, "a fraction of an interval that differs by row")
         if not isinstance(times, Expr) or self.dtype(times).arrow_type is None:
-            return times * size
+            product = times * size
+            assert isinstance(product, Expr)
+            return product
         # Arrow has no product of a fraction and a duration
         if is_whole:
             return times.cast("int64[pyarrow]") * size
