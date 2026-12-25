@@ -126,7 +126,9 @@ use of it gives the same as for `datetime.date` objects:
   smallest, largest, first and last, also running or over a window. Other values among
   them must be plain `datetime.date` constants or such columns;
 - comparisons, `between`, `isin`, `is_null` and `is_not_null` with such values, `count`,
-  `n_unique`, `rank`, and casts to timestamps or text.
+  `n_unique`, `rank`, and casts to timestamps or text;
+- the functions under `.dt`: `dt.date` gives the dates, any other works on a cast to
+  `datetime64[s]`, the timestamp at midnight.
 
 **A missing date** is where the two differ: `missing != day` is True for objects and
 missing for Arrow. A filter takes a missing result for False, so `==`, `<`, `<=`, `>`, `>=`

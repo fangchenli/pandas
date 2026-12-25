@@ -395,3 +395,99 @@ def test_dates_as_other_types(target):
     column = pd.Series(pd.array(dates, dtype=pd.ArrowDtype(dates.type)), name="d")
     result = column.to_frame().lazy().select(col("d").cast(target).alias("d"))
     tm.assert_series_equal(result.collect()["d"], column.astype(target))
+
+
+PARTS = [
+    *("year", "month", "day", "hour", "minute", "second", "weekday", "dayofyear"),
+    *("quarter", "days_in_month", "is_month_start", "is_month_end"),
+    *("is_year_start", "is_year_end", "time"),
+]
+TIMES = {
+    **{name: lambda t, name=name: getattr(t.dt, name) for name in PARTS},
+    "floor": lambda t: t.dt.floor("D"),
+    "ceil": lambda t: t.dt.ceil("h"),
+    "round": lambda t: t.dt.round("D"),
+    "normalize": lambda t: t.dt.normalize(),
+    "text": lambda t: t.dt.strftime("%Y-%m"),
+    "names": lambda t: t.dt.strftime("%A %j, %H:%M"),
+}
+
+
+@pytest.mark.parametrize("where", ["memory", "reference", "file"])
+@pytest.mark.parametrize("column", ["d", "e"])
+@pytest.mark.parametrize("name", TIMES)
+def test_parts_of_a_date(files, name, column, where):
+    # as for the timestamp at midnight (``d`` has missing values)
+    paths, frames = files
+    query = TIMES[name](col(column)).alias("r")
+    times = frames[0][column].astype("datetime64[s]")
+    name = {"weekday": "day_of_week", "dayofyear": "day_of_year"}.get(name, name)
+    expected = TIMES[name](times) if name in TIMES else getattr(times.dt, name)
+    if where == "file":
+        lazy = scan(paths[0]).select(query)
+        assert _held(lazy) == [column]
+        result = lazy.collect()
+    else:
+        ways = {"optimize": False, "use_physical_planner": False}
+        lazy = frames[0].lazy().select(query)
+        result = lazy.collect(**(ways if where == "reference" else {}))
+    if name == "time":  # (a missing time of day is None from a file, else NaT)
+        assert result["r"].isna().equals(expected.isna())
+        result, expected = result.dropna(), expected.dropna()
+    tm.assert_series_equal(result["r"], expected, check_names=False)
+
+
+def test_date_of_a_date(files):
+    paths, frames = files
+    for lazy in (scan(paths[0]), frames[0].lazy()):
+        result = lazy.select(col("d").dt.date.alias("d")).collect()
+        tm.assert_frame_equal(result, frames[0][["d"]])
+
+
+@pytest.mark.parametrize("name", ["year", "is_month_end", "text"])
+def test_groups_by_a_part_of_a_date(files, name, monkeypatch):
+    # (a few groups by a computed key are put together while reading)
+    monkeypatch.setattr("pandas.lazy.engine.pipeline._COMPUTED_GROUPS_MIN_ROWS", 0)
+    paths, frames = files
+    key = TIMES[name](col("d")).alias("r")
+    query = [col("x").sum().alias("s"), col("e").dt.month.max().alias("m")]
+    result, expected = (
+        lazy.group_by(key).agg(*query).sort("r").collect()
+        for lazy in (scan(paths[0]), frames[0].lazy())
+    )
+    tm.assert_frame_equal(result, expected)
+
+
+def test_no_parts_of_other_objects():
+    frame = pd.DataFrame({"d": [DAY, "text"], "n": [None, None]}, dtype=object)
+    with pytest.raises(AttributeError, match="dt accessor"):
+        frame.lazy().select(col("d").dt.year.alias("r")).collect()
+    result = frame.lazy().select(col("n").dt.year.alias("r")).collect()
+    assert result["r"].isna().all()
+
+
+@pytest.mark.parametrize("unit", ["s", "ns"])
+def test_text_of_times_not_at_midnight(unit):
+    times = pd.Series(pd.to_datetime(["2020-01-31 00:00", None, "2020-02-29 12:30"]))
+    frame = times.astype(f"datetime64[{unit}]").to_frame("t")
+    query = [col("t").dt.strftime("%m %H:%M").alias("a")]
+    for rows in (frame, frame[:2], frame[1:2]):
+        result = rows.lazy().select(*query).collect()["a"]
+        expected = rows["t"].dt.strftime("%m %H:%M").reset_index(drop=True)
+        tm.assert_series_equal(result, expected, check_names=False, check_dtype=False)
+
+
+@pytest.mark.parametrize("in_file", [False, True])
+def test_a_missing_time_has_no_year(in_file, tmp_path):
+    # planned as an integer, and so ``r == r`` counted as true in every row
+    frame = pd.DataFrame({"t": pd.to_datetime(["2000-01-31", None])})
+    lazy = frame.lazy()
+    if in_file:
+        frame.to_parquet(tmp_path / "a.parquet")
+        lazy = scan(tmp_path / "a.parquet")
+    for year in (col("t").dt.year, col("t").cast("datetime64[s]").dt.year):
+        query = lazy.select(year.alias("r")).filter(col("r") == col("r"))
+        assert query.collect()["r"].tolist() == [2000]
+    flags = pd.DataFrame({"t": frame["t"].astype("timestamp[s][pyarrow]")}).lazy()
+    ends = flags.select(col("t").cast("datetime64[s]").dt.is_month_end.alias("r"))
+    assert ends.collect()["r"].tolist() == [True, False]

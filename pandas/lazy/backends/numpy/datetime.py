@@ -5,8 +5,10 @@ This module contains datetime extraction and manipulation operations.
 """
 
 import numpy as np
+import pyarrow as pa
 
 from pandas.lazy.backends import register_kernel
+from pandas.lazy.backends.arrow.coded_text import texts_of
 from pandas.lazy.threads import (
     elementwise_pool,
     on_engine_thread,
@@ -369,6 +371,34 @@ def numpy_dt_iso_year(arr: np.ndarray) -> np.ndarray:
     return pd.DatetimeIndex(arr).isocalendar().year.to_numpy()
 
 
+def texts_of_days(arr: np.ndarray, format: str) -> pa.Array | None:
+    """``strftime`` of times that are all at midnight, called on each day once; None
+    where one is not."""
+    import pandas as pd
+
+    if arr.dtype.kind != "M" or not len(arr):
+        return None
+    missing = np.isnat(arr)
+    days = arr.astype("datetime64[D]")
+    if (days != arr)[~missing].any():
+        return None
+    numbers = days.view(np.int64)
+    if missing.any():
+        numbers = np.where(missing, numbers[np.argmin(missing)], numbers)
+        if missing.all():
+            numbers[:] = 0
+    first, last = int(numbers.min()), int(numbers.max())
+    if last - first < len(arr):
+        each = np.arange(first, last + 1)
+        codes = numbers - first
+    else:
+        each, codes = np.unique(numbers, return_inverse=True)
+    times = pd.DatetimeIndex(each.view("datetime64[D]").astype("datetime64[s]"))
+    texts = pa.array(times.strftime(format).to_numpy(), pa.large_string())
+    places = pa.array(codes.astype(np.int32), mask=missing)
+    return texts_of([pa.DictionaryArray.from_arrays(places, texts)])
+
+
 @register_kernel("dt_strftime", "numpy")
 def numpy_dt_strftime(arr: np.ndarray, format: str) -> np.ndarray:
     """
@@ -454,6 +484,7 @@ def _fixed_step(arr: np.ndarray, unit: str) -> int | None:
     if arr.dtype.kind != "M" or arr.ndim != 1:
         return None
     from pandas._libs.tslibs import Timedelta
+
     from pandas.tseries.frequencies import to_offset
 
     try:

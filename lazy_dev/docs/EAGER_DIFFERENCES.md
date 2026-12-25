@@ -108,3 +108,8 @@ decision.
 - A function of a whole-column aggregate or of a literal is that of a column of one row:
   `col("a").max().fill_null(0)`, `(col("a").max() > 1).sum()` (1 or 0, not the number of
   rows). Eager has a scalar there, without such methods.
+- `.dt` works on a column of `datetime.date` objects, from a file or in memory (eager
+  raises `AttributeError`): each function gives what it gives for the timestamp at
+  midnight, and `dt.date` the dates. For a missing date numbers are `NaN` (`float64`)
+  and flags such as `is_month_end` False, as for NumPy timestamps. A column with any
+  other object still raises. A missing `dt.time` is `None` for a file, else `NaT`.

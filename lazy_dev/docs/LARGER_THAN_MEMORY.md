@@ -1158,6 +1158,8 @@ the time went into that. Now (December 25, 2026):
 - **More files are read in batches** (`_few_groups` in `engine/pipeline.py`), from 8M
   rows: a whole-number key with at most 2**17 possible values, by the statistics of
   the file, and keys of which two other row groups show no new values.
+- **Computed keys too** (`_few_computed_groups`), such as a date's year or `k % 5`, from
+  2M rows of Parquet: when a sample of the first row group shows few groups.
 
 A partial table and a table of all groups must not take the rows of one group each:
 no table is begun once batches come as partial tables.
@@ -1591,6 +1593,25 @@ Computed from the date, with objects and now:
 - **Sorts** by Arrow whole numbers, dates and times use the engine's radix sort of their
   integers, not Arrow's `sort_indices`. By a date and a number in Arrow columns: 8.1 to
   1.4 s.
+
+**Parts of a date** (`.dt`) work on such columns too, without a cast. Seconds:
+
+| | CSV | Parquet |
+|---|---|---|
+| sum by year | 0.45 | 0.10 (0.25 before) |
+| sum by year and month | 0.49 | 0.13 (0.54 to 0.70 before) |
+| sum by weekday | 0.37 | 0.11 |
+| rows at the end of a month | 0.52 | 0.20 |
+| `strftime` | 0.61 | 0.34 (3.4 before) |
+
+Group-bys by a computed key now run in batches ("Group-bys with few groups"), and
+`strftime` formats each day once when all times are at midnight (`texts_of_days`).
+Three older mistakes came up: `r == r` was True for the year `r` of a missing time,
+flags such as `is_month_end` of an Arrow time cast to a NumPy type were missing instead
+of False, and a join that left no rows of a top-k over a filtered Parquet file raised.
+
+Left: a window over a constant, such as `lit(1).sum().over("k")`, raises. It could mean 1
+or the rows of the group.
 
 Mistakes found on the way, all older:
 

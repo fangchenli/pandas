@@ -364,11 +364,11 @@ class _Uses:
             values = [value for _, value in cases]
             if node.kwargs.get("otherwise") is not None:
                 values.append(node.kwargs["otherwise"])
-            dates = _NONE.union(*(found.get(id(v), _NONE) for v in values))
-            if not dates:
+            origins = _NONE.union(*(found.get(id(v), _NONE) for v in values))
+            if not origins:
                 return new, _NONE, None
             if alike(values, missing=True):
-                return new, dates, None
+                return new, origins, None
         elif function in _DATES:
             fill = node.kwargs.get("fill_value")
             if alike(node.args, missing=function == "coalesce") and (
@@ -377,6 +377,17 @@ class _Uses:
                 return new, origins, None
         elif function in _COUNTS and one:
             return new, _NONE, (lambda x: Cast(x, "int64")) if held else None
+        elif function == "dt_date" and one:
+            dates = new.args[0]
+            return new, origins, (lambda _: dates) if held else None
+        elif function.startswith("dt_") and one:
+            # (as for objects: the parts of a timestamp at midnight)
+            times = Cast(new.args[0], "datetime64[s]")
+            if function == "dt_normalize":
+                return new, _NONE, (lambda _: times) if held else None
+            if held:
+                new = dataclasses.replace(new, args=(times,))
+            return new, _NONE, None
         elif function == "rank" and one:
             return new, _NONE, (lambda x: Cast(x, "float64")) if held else None
         self._as_objects([origins])

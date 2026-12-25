@@ -34,6 +34,7 @@ from pandas.lazy.backends import (
     KernelUnavailable,
     get_kernel,
 )
+from pandas.lazy.backends.arrow.chunks import one_chunk
 from pandas.lazy.backends.arrow.codes import (
     coded_test_column,
     column_codes,
@@ -695,6 +696,15 @@ _WIDE_NUMBER_FUNCTIONS = frozenset(
     {"diff", "pct_change", "cum_sum", "cum_prod", "cum_min", "cum_max", "cum_mean"}
 )
 _FILL_FUNCTIONS = frozenset({"ffill", "bfill"})
+# numbers and flags read off a time
+_TIME_PARTS = frozenset(
+    {
+        *("dt_year", "dt_month", "dt_day", "dt_hour", "dt_minute", "dt_second"),
+        *("dt_weekday", "dt_dayofyear", "dt_quarter", "dt_days_in_month"),
+        *("dt_is_month_start", "dt_is_month_end"),
+        *("dt_is_year_start", "dt_is_year_end"),
+    }
+)
 _TIME_ROUNDING_FUNCTIONS = frozenset({"dt_floor", "dt_ceil", "dt_round"})
 
 
@@ -1005,6 +1015,8 @@ class ArrayEvaluator:
                 result = self._evaluate_call(node)
             except _KERNEL_REFUSALS as err:
                 result = self._refused_call(node, err)
+            if node.function in _TIME_PARTS and not isinstance(result, np.ndarray):
+                result = self._part_of_numpy_time(node, result)
             if (
                 node.function in _MISSING_IS_FALSE
                 and isinstance(result, (pa.Array, pa.ChunkedArray))
@@ -1144,6 +1156,36 @@ class ArrayEvaluator:
             raise err
         args = [self.evaluate(arg) for arg in node.args]
         return self._eager_call(node, args, f"kernel refused: {type(err).__name__}")
+
+    def _part_of_numpy_time(self, node: Call, part: ArrayLike) -> ArrayLike:
+        """The year of a time and the like as pandas has it for a NumPy column that is
+        in Arrow here: a flag is False where the time is missing, and a number makes
+        the column ``float64``."""
+        planned = self._node_dtype(node.args[0])
+        if (
+            planned is None
+            or planned.arrow_type is not None
+            or not isinstance(part, (pa.Array, pa.ChunkedArray))
+        ):
+            return part
+        if node.function.startswith("dt_is_"):
+            return selection_to_numpy(part)
+        # (numbers just made for a NumPy column: no conversion of the user's data)
+        numbers = part if part.null_count else part.cast(pa.int32())
+        return numbers.to_numpy(zero_copy_only=False)
+
+    def _texts_of_days(self, node: Call, times: ArrayLike) -> pa.Array | None:
+        """``strftime`` of a NumPy column of days (which may be in Arrow here)."""
+        from pandas.lazy.backends.numpy.datetime import texts_of_days
+
+        planned = self._node_dtype(node.args[0])
+        if planned is None or planned.arrow_type is not None:
+            return None
+        if not isinstance(times, np.ndarray) and is_arrow_backed(times):
+            times = one_chunk(times).to_numpy(zero_copy_only=False)
+        if not isinstance(times, np.ndarray) or times.ndim != 1:
+            return None
+        return texts_of_days(times, node.kwargs["format"])
 
     def _of_one_value(self, node: Call, args: list[object]) -> object:
         """A function of a literal or a whole-column aggregate."""
@@ -1455,6 +1497,10 @@ class ArrayEvaluator:
             args = self._integers_widened_to_plan(node, args)
         if func in ("add", "subtract"):
             _reject_number_with_temporal(node, args)
+        if func == "dt_strftime":
+            texts = self._texts_of_days(node, args[0])
+            if texts is not None:
+                return texts
         reason = self._computed_by_pandas(node, args)
         if reason is not None:
             return self._eager_call(node, args, reason)

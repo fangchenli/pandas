@@ -139,7 +139,13 @@ def _infer_expr_dtype(node: IRNode, schema: Schema) -> LazyDtype:
         return _infer_call_dtype(node, schema)
 
     elif isinstance(node, Cast):
-        return _cast_target(node.target_dtype)
+        target = _cast_target(node.target_dtype)
+        if target.nullable or not _is_numpy_number(target, "mM"):
+            return target
+        # (missing times stay missing: the year of one is no integer)
+        source = infer_expr_dtype(node.arg, schema)
+        may_miss = source.nullable or source.category in ("object", "string")
+        return target.with_nullable(True) if may_miss else target
 
     elif isinstance(node, Alias):
         return infer_expr_dtype(node.arg, schema)
@@ -174,13 +180,22 @@ def is_value_dependent(node: IRNode, schema: Schema) -> bool:
 def may_miss_by_value(node: IRNode, schema: Schema) -> bool:
     """
     True if ``node`` divides NumPy integers by a column (or by 0): it is planned as
-    an integer, and float64 with a missing value once a row has 0 // 0 or x % 0.
+    an integer, and float64 with a missing value once a row has 0 // 0 or x % 0. So is
+    a number read off a time of a frame, which may be missing (the plan does not look).
     """
     if isinstance(node, Call) and node.function in ("floor_divide", "modulo"):
-        if _depends_on_second_operand(node, schema):
+        if _depends_on_second_operand(node, schema) or _reads_a_time(node, schema):
+            return True
+    if isinstance(node, Call) and node.function.startswith("dt_"):
+        if _reads_a_time(node, schema):
             return True
     children = child_nodes(node)
     return children is None or any(may_miss_by_value(c, schema) for c in children)
+
+
+def _reads_a_time(node: Call, schema: Schema) -> bool:
+    first = infer_expr_dtype(node.args[0], schema)
+    return _is_numpy_number(first, "mM")
 
 
 def _is_numpy_number(dtype: LazyDtype, kinds: str) -> bool:
@@ -679,13 +694,22 @@ def _dtype_string_to_bool(node: Call, schema: Schema) -> LazyDtype:
     return _NUMPY_BOOL
 
 
+def _dtype_rounded_time(node: Call, schema: Schema) -> LazyDtype:
+    """floor, ceil, round, normalize: the type of the times, and timestamps for
+    ``datetime.date`` objects."""
+    inner = _dtype_from_first_argument(node, schema)
+    if inner.arrow_type is None and inner.numpy_dtype == np.dtype(object):
+        return LazyDtype("datetime", np.dtype("datetime64[s]"), None, True)
+    return inner
+
+
 def _dtype_datetime_component(node: Call, schema: Schema) -> LazyDtype:
     """year, month, ...: int64[pyarrow] for an Arrow timestamp, else NumPy
     int32 (float64 when the column holds NaT)."""
     inner = infer_expr_dtype(node.args[0], schema) if node.args else None
     if inner is not None and inner.arrow_type is not None:
         return LazyDtype("numeric", np.dtype("int64"), pa.int64(), True)
-    if inner is not None and not inner.nullable:
+    if inner is not None and not inner.nullable and inner.category != "object":
         return LazyDtype("numeric", np.dtype("int32"), None, False)
     return LazyDtype("numeric", np.dtype("float64"), None, True)
 
@@ -1272,6 +1296,9 @@ _CALL_DTYPE_RULES = {
         "dt_is_year_end",
     ),
     "dt_date": _dtype_date,
+    **_by_function(
+        _dtype_rounded_time, "dt_floor", "dt_ceil", "dt_round", "dt_normalize"
+    ),
     **_by_function(_dtype_fill, "fill_null", "coalesce"),
     "window": _dtype_window,
     **_by_function(_dtype_rank, *_RANK_FUNCS),

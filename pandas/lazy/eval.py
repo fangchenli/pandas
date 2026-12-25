@@ -17,6 +17,8 @@ from typing import (
 
 import numpy as np
 
+from pandas._libs import lib
+
 from pandas.core.dtypes.generic import (
     ABCExtensionArray,
     ABCSeries,
@@ -321,6 +323,11 @@ class Evaluator:
         rule = _CALLS.get(node.function)
         if rule is None:
             raise NotImplementedError(f"Function not implemented: {node.function}")
+        if node.function.startswith("dt_") and _holds_dates(args[0]):
+            # (eager has no ``.dt`` for them)
+            if node.function == "dt_date":
+                return args[0]
+            args = [args[0].astype("datetime64[s]"), *args[1:]]
         if args and np.ndim(args[0]) == 0 and reads_a_column(node.function):
             return self._of_one_value(rule, node, args)
         result = rule(self, node, args)
@@ -1179,6 +1186,13 @@ def _call_rolling_rank(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
 
 def _call_rolling_quantile(ev: Evaluator, node: Call, args: list[Any]) -> pd.Series:
     return _rolling(node, args).quantile(node.kwargs["quantile"])
+
+
+def _holds_dates(column: object) -> bool:
+    """Whether an object column has ``datetime.date`` objects only, or no value."""
+    if getattr(column, "dtype", None) != object:
+        return False
+    return lib.infer_dtype(column, skipna=True) in ("date", "empty")
 
 
 def _numpy_int_width(value: object) -> int:
