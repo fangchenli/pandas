@@ -131,6 +131,8 @@ class ParquetRows:
                     columns=names, use_threads=arrow_use_threads()
                 )
             )
+        if not parts:  # (no rows are left: the types are still asked for)
+            parts.append(self.groups[0].fragment.head(0, columns=names))
         table = parts[0] if len(parts) == 1 else pa.concat_tables(parts)
         table = take_sorted(table, local).take(pa.array(inverse))
         stats["gathered"] += len(names)

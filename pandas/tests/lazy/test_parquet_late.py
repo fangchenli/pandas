@@ -244,6 +244,12 @@ class TestRows:
         tm.assert_numpy_array_equal(got["id"], frame["id"].to_numpy()[wanted])
         tm.assert_numpy_array_equal(got["value"], frame["value"].to_numpy()[wanted])
 
+    def test_no_rows(self, one_file, frame):
+        # what a join above a top-k may leave: an error before
+        got = self._rows(one_file).read(["text", "id"], np.empty(0, dtype=np.intp))
+        assert got["id"].dtype == "int64"
+        assert len(got["id"]) == len(got["text"]) == 0
+
     def test_compose_shares_rows(self, one_file):
         rows = self._rows(one_file)
         base = np.arange(10, dtype=np.intp)
