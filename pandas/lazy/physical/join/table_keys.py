@@ -18,10 +18,6 @@ import numpy as np
 
 from pandas.compat._optional import import_optional_dependency
 
-from pandas.lazy.engine.morsel.project import (
-    passed_through,
-    plan_projection,
-)
 from pandas.lazy.naming import extract_output_name
 from pandas.lazy.physical.base import PrecomputedInput
 from pandas.lazy.physical.fused import (
@@ -44,6 +40,10 @@ from pandas.lazy.physical.late import (
     with_late,
 )
 from pandas.lazy.physical.project_filter import PhysicalProject
+from pandas.lazy.physical.projection_plan import (
+    passed_through,
+    plan_projection,
+)
 
 if TYPE_CHECKING:
     from pandas.lazy.backends.types import (
