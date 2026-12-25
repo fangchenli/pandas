@@ -43,6 +43,10 @@ from pandas.lazy.sql_frontend.names import (
     Output,
     Relation,
 )
+from pandas.lazy.sql_frontend.recursion import (
+    reads_itself,
+    recursive_query,
+)
 from pandas.lazy.sql_frontend.rollup import (
     Partials,
     merged,
@@ -112,14 +116,11 @@ def with_ctes(
     for cte in given.expressions:
         only(cte, "this", "alias", "materialized")
         name = cte.alias
-        if given.args.get("recursive") and any(
-            part.name.lower() == name.lower()
-            for part in parts_of(cte.this)
-            if isinstance(part, exp.Table)
-        ):
-            raise unsupported(cte, "a recursive query")
-        output = run_query(statement, cte.this, result)
         labels = [column.name for column in cte.args["alias"].args.get("columns") or []]
+        if given.args.get("recursive") and reads_itself(cte.this, name):
+            result[name] = recursive_query(statement, cte, labels, result, run_query)
+            continue
+        output = run_query(statement, cte.this, result)
         if len(labels) > len(output.columns):
             raise SQLError(f"{name!r} has {len(output.columns)} columns")
         output.columns = [

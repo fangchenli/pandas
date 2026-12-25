@@ -3,15 +3,20 @@ for each window, and each function is then a lazy ``over``."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     NamedTuple,
 )
 
 from sqlglot import exp
 
-from pandas import Timestamp
+from pandas import (
+    Timedelta,
+    Timestamp,
+)
 from pandas.lazy.expr import (
     Expr,
     col,
@@ -27,16 +32,26 @@ from pandas.lazy.sql_frontend.errors import (
     text_of,
     unsupported,
 )
+from pandas.lazy.sql_frontend.frames import frame_of
 from pandas.lazy.sql_frontend.values import (
     NULL,
     Const,
     Val,
     kind_of,
+    stored_as,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
 
+    from pandas.lazy.sql_frontend.frames import (
+        Distance,
+        Frame,
+        Part,
+    )
     from pandas.lazy.sql_frontend.names import (
         Missing,
         Names,
@@ -137,15 +152,6 @@ def windows_in(node: exp.Expr) -> list[exp.Window]:
     return [part for part in parts_of(node) if isinstance(part, exp.Window)]
 
 
-class _Frame(NamedTuple):
-    """Which rows of the partition a function reads."""
-
-    # "partition", "peers" (up to the last row equal in the order) or "rows"
-    kind: str
-    # for "rows": how many before the current one; None for all
-    before: int | None = None
-
-
 class Windows:
     """Adds window functions to the rows of ``values.relation``."""
 
@@ -154,6 +160,8 @@ class Windows:
         self.names = values.names
         self._partitions: list[str] = []
         self._orders: list[str] = []
+        # what the window is ordered by, and whether downwards
+        self._by: list[tuple[Value, bool]] = []
         self._position: str | None = None
         self._last_peer: str | None = None
 
@@ -197,12 +205,13 @@ class Windows:
             for node in partition_by
             for name in group_columns(values, values.value(node))
         ]
-        self._orders = []
+        self._orders, self._by = [], []
         self._position = self._last_peer = None
         if order is None:
             return
         keys = [sort_key(node) for node in order.expressions]
         by = [(values.value(k.node), k.descending, k.nulls_first) for k in keys]
+        self._by = [(value, down) for value, down, _ in by]
         self._orders = [
             name for value, *_ in by for name in group_columns(values, value)
         ]
@@ -257,37 +266,6 @@ class Windows:
         name = self.names.fresh("picked", True)
         self.values.relation.add(picked.alias(name))
         return Val(self._over(col(name).first(), "value", True, *more), True)
-
-    def _frame(self, node: exp.Window) -> _Frame:
-        spec = node.args.get("spec")
-        ordered = node.args.get("order") is not None
-        if spec is None:
-            return _Frame("peers" if ordered else "partition")
-        only(spec, "kind", "start", "start_side", "end", "end_side")
-        kind, start, start_side, end, end_side = (
-            part.upper() if isinstance(part, str) else part
-            for part in map(
-                spec.args.get, ("kind", "start", "start_side", "end", "end_side")
-            )
-        )
-        from_first = start == "UNBOUNDED" and start_side == "PRECEDING"
-        to_current = end == "CURRENT ROW" or end is None
-        if from_first and end == "UNBOUNDED" and end_side == "FOLLOWING":
-            return _Frame("partition")
-        if from_first and to_current:
-            if kind != "ROWS":
-                # (whole groups of equal rows, of which it takes all)
-                return _Frame("peers" if ordered else "partition")
-            return _Frame("rows")
-        if (
-            kind == "ROWS"
-            and to_current
-            and start_side == "PRECEDING"
-            and isinstance(start, exp.Expr)
-        ):
-            before = self.values.constant(start, "the size of a window", int)
-            return _Frame("rows", before)
-        raise unsupported(node, "this window frame")
 
     def _function(self, node: exp.Window) -> Value:
         function = node.this
@@ -362,17 +340,24 @@ class Windows:
         """FIRST_VALUE and LAST_VALUE."""
         only(function, "this")
         value = self.values.column(function.this)
-        frame = self._frame(node)
+        frame = frame_of(self.values, node)
         number = self._row_number()
+        by_row = frame.kind == "rows"
         if isinstance(function, exp.FirstValue):
-            if frame.before is not None:
-                raise unsupported(node, "this window frame")
-            return self._at(value, number == 1)
-        if frame.kind == "partition" or not self._orders:
+            if by_row and frame.start == 0:
+                return value
+            if frame.start is None and frame.has_current:
+                return self._at(value, number == 1)
+        elif not frame.has_current:
+            # (the frame may have no rows)
+            pass
+        elif frame.end is None:
             return self._at(value, number == self._size())
-        if frame.kind == "rows":
-            return value
-        return self._at(value, number == self._last_equal(), *self._orders)
+        elif frame.end == 0:
+            if by_row:
+                return value
+            return self._at(value, number == self._last_equal(), *self._orders)
+        raise unsupported(node, "this window frame")
 
     # aggregates
 
@@ -380,26 +365,213 @@ class Windows:
         where = None
         if isinstance(function, exp.Filter):
             where, function = function.expression.this, function.this
-        frame = self._frame(node)
-        value = self._argument(function, where)
+        frame = frame_of(self.values, node)
+        value = self._argument(node, function, where, frame)
         if isinstance(value, Const):
             return Const(0) if isinstance(function, exp.Count) else NULL
-        if frame.kind == "partition":
+        if frame.is_partition:
             return self._whole(node, function, value)
-        result = self._running(node, function, value, frame.before)
-        if frame.kind == "rows" or not self._orders:
-            return result
-        # rows that are equal in the order all have the value of the last of them
-        assert isinstance(result, Val)
-        at_last = self._row_number() == self._last_equal()
-        last = self._at(result, at_last, *self._orders)
-        return (
-            Val(last.expr, result.missing)
-            if result.missing
-            else Val(_whole_again(self.values, last.expr, result.expr), False)
-        )
+        parts = frame.parts()
+        if len(parts) == 1:
+            return self._part(node, function, value, frame.kind, parts[0])
+        if isinstance(function, exp.Avg):
+            total, count = (
+                self._both(node, one, value, frame.kind, parts)
+                for one in (exp.Sum(), exp.Count())
+            )
+            some = self.values.only_where(count.expr > 0, count.expr)
+            return Val(total.expr / some, value.missing)
+        return self._both(node, function, value, frame.kind, parts)
 
-    def _argument(self, function: exp.Expr, where: exp.Expr | None) -> Value:
+    def _both(
+        self,
+        node: exp.Window,
+        function: exp.Expr,
+        value: Val,
+        kind: str,
+        parts: list[Part],
+    ) -> Val:
+        """An aggregate of the rows before the current one and those after it."""
+        if type(function) not in (exp.Sum, exp.Count, exp.Min, exp.Max):
+            raise unsupported(node, "this function with this window frame")
+        before, after = (
+            self._part(node, function, value, kind, part) for part in parts
+        )
+        x, y = before.expr, after.expr
+        if isinstance(function, exp.Count):
+            return Val(x + y, False)
+        if isinstance(function, exp.Sum):
+            both = x + y
+        else:
+            smallest = isinstance(function, exp.Min)
+            both = when(x <= y if smallest else x >= y).then(x).otherwise(y)
+        # (one of them may have no rows, or only missing values)
+        result = when(y.is_null()).then(x).otherwise(both)
+        if before.missing:
+            result = when(x.is_null()).then(y).otherwise(result)
+        return Val(col(named(self.values, Val(result, True), "both")), before.missing)
+
+    def _part(
+        self, node: exp.Window, function: exp.Expr, value: Val, kind: str, part: Part
+    ) -> Val:
+        """An aggregate of the rows on one side of the current one."""
+        if part.ahead:
+            with self._backwards():
+                return self._part(
+                    node, function, value, kind, part._replace(ahead=False)
+                )
+        if kind == "rows":
+            assert isinstance(part.near, int)
+            assert not isinstance(part.far, Timedelta)
+            if part.near:
+                moved = self._over(value.expr.lag(part.near), "moved", True)
+                value = Val(moved, True)
+            before = None if part.far is None else part.far - part.near
+            return self._running(node, function, value, before)
+        if part.far is None and part.near == 0:
+            result = self._running(node, function, value, None)
+            if not self._orders:
+                return result
+            # rows that are equal in the order all have the value of the last of them
+            at_last = self._row_number() == self._last_equal()
+            last = self._at(result, at_last, *self._orders)
+            if result.missing:
+                return last
+            return Val(_whole_again(self.values, last.expr, result.expr), False)
+        if part.far == 0:
+            # the rows equal to the current one
+            around = self._partitions
+            self._partitions = [*around, *self._orders]
+            try:
+                return self._whole(node, function, value)
+            finally:
+                self._partitions = around
+        if part.far is None and part.near is None:
+            # all rows before the first of those equal to the current one
+            result = self._running(node, function, value, None)
+            earlier = col(named(self.values, result, "running")).lag(1)
+            earlier = self._over(earlier, "earlier", True)
+            number = self._row_number()
+            first = self._over(number.min(), "first", False, *self._orders)
+            result = self._at(Val(earlier, True), number == first, *self._orders)
+            if isinstance(function, exp.Count):
+                return Val(result.expr.fill_null(0).cast("int64"), False)
+            return result
+        if part.far is None or part.near not in (None, 0):
+            raise unsupported(node, "this window frame")
+        return self._by_value(node, function, value, part)
+
+    @contextmanager
+    def _backwards(self) -> Iterator[None]:
+        """The rows of each partition in the opposite order for a while."""
+        relation = self.values.relation
+        self._row_number()
+        position = self._position
+        assert position is not None
+        state = position, self._last_peer, self._by
+        relation.frame = relation.frame.sort(
+            *self._partitions,
+            position,
+            descending=[False] * len(self._partitions) + [True],
+        )
+        self._position = self._last_peer = None
+        self._by = [(value, not down) for value, down in self._by]
+        try:
+            yield
+        finally:
+            relation.frame = relation.frame.sort(*self._partitions, position)
+            self._position, self._last_peer, self._by = state
+
+    def _by_value(
+        self, node: exp.Window, function: exp.Expr, value: Val, part: Part
+    ) -> Val:
+        """An aggregate of the rows whose value in the order is at most ``part.far``
+        before that of the current row: a rolling window of time."""
+        relation, names = self.values.relation, self.names
+        name = _ROLLING.get(type(function))
+        if name is None or kind_of(self.values.dtype(value.expr)) not in (
+            "int",
+            "float",
+        ):
+            raise unsupported(node, "this function with this window frame")
+        assert part.far is not None
+        moment, flag = self._moment(node, part.far)
+        by = [*self._partitions, *([flag] if flag else [])]
+        number = names.fresh("row", False)
+        matching = names.fresh("row", False)
+        rolled = names.fresh("window", True)
+        # in nanoseconds; a whole number is so many microseconds
+        length = part.far.value if isinstance(part.far, Timedelta) else part.far * 1000
+        # (without the rows equal to the current one where they are in the other part)
+        closed: Literal["both", "left"] = "both" if part.near is not None else "left"
+        x = named(self.values, value, "value")
+        windows = (
+            relation.frame.select(*dict.fromkeys((*by, moment, x)))
+            .rolling(moment, period=f"{length}ns", by=by or None, closed=closed)
+            .agg(getattr(col(x), name)().alias(rolled))
+        )
+        # one row for each row, in their order
+        relation.add(col(moment).row_number().alias(number))
+        relation.frame = relation.frame.join(
+            windows.select(col(rolled), col(moment).row_number().alias(matching)),
+            left_on=number,
+            right_on=matching,
+            how="left",
+        )
+        result = Val(col(rolled), True)
+        if part.near is not None and self._orders:
+            at_last = self._row_number() == self._last_equal()
+            result = self._at(result, at_last, *self._orders)
+        if isinstance(function, exp.Count):
+            return Val(result.expr.fill_null(0).cast("int64"), False)
+        if type(function) in (exp.Sum, exp.Min, exp.Max):
+            dtype = self.values.dtype(value.expr)
+            if kind_of(dtype) == "int":
+                whole = stored_as(dtype, "Int64", "Int64", "int64[pyarrow]")
+                return Val(result.expr.cast(whole), True)
+        return result
+
+    def _moment(self, node: exp.Window, length: Distance) -> tuple[str, str | None]:
+        """The column a window by value is ordered by, as a time that increases, and
+        a column that tells its missing values."""
+        if len(self._by) != 1:
+            raise SQLError("a RANGE of values needs an ORDER BY of one value")
+        values, (value, down) = self.values, self._by[0]
+        kind = values.kind(value)
+        by_time = kind in ("time", "date")
+        if not by_time and kind not in ("int", "float"):
+            raise unsupported(node, f"a RANGE of values of kind {kind}")
+        if by_time is not isinstance(length, Timedelta):
+            wanted = "an INTERVAL" if by_time else "a whole number"
+            raise SQLError(f"the RANGE of this window must be {wanted}")
+        assert isinstance(value, Val)
+        flag = None
+        start = lit(Timestamp(0))
+        x = values.moment(value) if by_time else value.expr
+        if value.missing:
+            flag = self.names.fresh("is null", False)
+            values.relation.add(value.expr.is_null().alias(flag))
+            x = x.fill_null(start if by_time else 0)
+        if by_time:
+            x = start - (x - start) if down else x
+        else:
+            # whole numbers as microseconds
+            if kind == "float":
+                # (whole numbers with missing ones; a fraction fails when run)
+                x = x.cast("Int64")
+            x = x.cast("int64")
+            x = (-x if down else x).cast("datetime64[us]")
+        moment = self.names.fresh("moment", False)
+        values.relation.add(x.alias(moment))
+        return moment, flag
+
+    def _argument(
+        self,
+        node: exp.Window,
+        function: exp.Expr,
+        where: exp.Expr | None,
+        frame: Frame,
+    ) -> Value:
         """The argument of an aggregate as a column of its own, or NULL."""
         values = self.values
         argument = function.this
@@ -410,8 +582,11 @@ class Windows:
         if type(function) not in _WHOLE:
             raise unsupported(function, "as a window function")
         only(function, "this", "big_int")
-        if isinstance(argument, exp.Distinct):
-            raise unsupported(function, "DISTINCT in a window function")
+        distinct = isinstance(argument, exp.Distinct)
+        if distinct:
+            if len(argument.expressions) != 1 or argument.args.get("on") is not None:
+                raise unsupported(function, "DISTINCT of several values")
+            argument = argument.expressions[0]
         value: Value = values.value(argument)
         if isinstance(function, (exp.Sum, exp.Avg)):
             value = values.as_double(value)
@@ -424,13 +599,22 @@ class Windows:
         kind = values.kind(value)
         if kind == "nested":
             raise unsupported(function, "of lists or structs")
-        if isinstance(function, (exp.Sum, exp.Avg)) and kind not in ("int", "float"):
+        takes_all = isinstance(function, (exp.Count, exp.Min, exp.Max))
+        if not takes_all and kind not in ("int", "float"):
             raise SQLError(f"{text_of(function)} cannot take a column of kind {kind}")
+        if distinct and not isinstance(function, (exp.Min, exp.Max)):
+            if frame.start is not None or frame.end not in (None, 0):
+                raise unsupported(node, "DISTINCT with this window frame")
+            # only the first row of the partition with each value counts
+            keys = group_columns(values, value)
+            any_column = values.relation.frame.columns[0]
+            number = self._over(col(any_column).row_number(), "nth", False, *keys)
+            value = Val(values.only_where(number == 1, value.expr), True)
         return Val(col(named(values, value, "value")), value.may_miss, value.is_date)
 
-    def _whole(self, node: exp.Window, function: exp.Expr, value: Val) -> Value:
+    def _whole(self, node: exp.Window, function: exp.Expr, value: Val) -> Val:
         make = _WHOLE[type(function)]
-        spread = isinstance(function, (exp.Stddev, exp.StddevSamp, exp.Variance))
+        spread = isinstance(function, _SPREADS)
         result = self._over(make(value.expr), "window", value.missing or spread)
         if isinstance(function, exp.Count):
             return Val(result, False)
@@ -445,7 +629,7 @@ class Windows:
         function: exp.Expr,
         value: Val,
         before: int | None,
-    ) -> Value:
+    ) -> Val:
         """An aggregate of the rows up to the current one, of the ``before`` rows
         before it or of all."""
         relation, x = self.values.relation, value.expr
@@ -455,10 +639,15 @@ class Windows:
                 return self._over(expr.cum_sum(), hint, False)
             name = self.names.fresh(hint, False)
             relation.add(expr.alias(name))
-            summed = self._over(
+            if kind_of(self.values.dtype(expr)) == "int":
+                # (exact, which floats are not)
+                sums = self._over(expr.cum_sum(), hint, False)
+                earlier = self._over(sums.lag(before + 1), hint, True)
+                kept = sums - earlier.fill_null(0)
+                return column(_whole_again(self.values, kept, expr), hint)
+            return self._over(
                 col(name).rolling_sum(before + 1, 1), hint, False, by_position=True
             )
-            return _whole_again(self.values, summed, expr)
 
         def column(expr: Expr, hint: str) -> Expr:
             name = self.names.fresh(hint, False)
@@ -488,7 +677,8 @@ class Windows:
             return Val(self.values.only_where(count > 0, result), True)
         if isinstance(function, (exp.Min, exp.Max)):
             smallest = isinstance(function, exp.Min)
-            if kind_of(self.values.dtype(x)) not in ("int", "float"):
+            kinds = ("int", "float", *(("time",) if before is None else ()))
+            if kind_of(self.values.dtype(x)) not in kinds:
                 raise unsupported(node, "a running extreme of a column of this type")
             if before is not None:
                 size = before + 1
@@ -503,6 +693,15 @@ class Windows:
                 # (a missing value leaves a gap in it)
                 result = self._over(result.ffill(), "extreme", True, by_position=True)
             return Val(result, value.may_miss)
+        if isinstance(function, (*_SPREADS, exp.Median)) and before != 0:
+            size = _EVERY_ROW if before is None else before + 1
+            if isinstance(function, exp.Median):
+                moving = x.rolling_median(size, 1)
+            elif isinstance(function, exp.Variance):
+                moving = x.rolling_var(size, 2)
+            else:
+                moving = x.rolling_std(size, 2)
+            return Val(self._over(moving, "moving", True, by_position=True), True)
         raise unsupported(node, "this function with this window frame")
 
 
@@ -515,6 +714,9 @@ def _whole_again(values: Values, result: Expr, like: Expr) -> Expr:
     return result
 
 
+# A window longer than any table
+_EVERY_ROW = 2**40
+_SPREADS = (exp.Stddev, exp.StddevSamp, exp.Variance)
 _WHOLE: dict[type[exp.Expr], Callable[[Expr], Expr]] = {
     exp.Sum: Expr.sum,
     exp.Avg: Expr.mean,
@@ -525,6 +727,19 @@ _WHOLE: dict[type[exp.Expr], Callable[[Expr], Expr]] = {
     exp.StddevSamp: Expr.std,
     exp.Variance: Expr.var,
     exp.Median: Expr.median,
+}
+
+# The names of the statistics of ``LazyDataFrame.rolling``
+_ROLLING: dict[type[exp.Expr], str] = {
+    exp.Sum: "sum",
+    exp.Avg: "mean",
+    exp.Min: "min",
+    exp.Max: "max",
+    exp.Count: "count",
+    exp.Stddev: "std",
+    exp.StddevSamp: "std",
+    exp.Variance: "var",
+    exp.Median: "median",
 }
 
 _SPECIAL: dict[type[exp.Expr], Callable[..., Value]] = {
