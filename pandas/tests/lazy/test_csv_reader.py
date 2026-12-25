@@ -64,6 +64,12 @@ LATE = {
     "parts of seconds": late(
         lambda i: f"2020-01-02 03:04:{i % 60:02}", "2020-01-02 03:04:05.5"
     ),
+    "a fraction among times with an offset": late(
+        lambda i: f"2020-01-02 03:04:{i % 60:02}+01:00", "2020-01-02 03:04:05.5Z"
+    ),
+    "a time without its offset": late(
+        lambda i: f"2020-01-02 03:04:{i % 60:02}Z", "2020-01-02 03:04:05"
+    ),
     "a time of day missing": late(lambda i: f"03:04:{i % 60:02}", None),
     "a text among times of day": late(lambda i: f"03:04:{i % 60:02}", "x"),
     "numbers after missing values": late(lambda i: None, 3, 4),
@@ -126,6 +132,23 @@ def test_a_file_object_is_not_written_twice(tmp_path, small_parts):
     with open(tmp_path / "out.parquet", "wb") as file:
         with pytest.raises(ValueError, match="later rows of .*t.csv do not have"):
             scan(path).sink_parquet(file)
+
+
+def test_other_types_after_wider_ones_in_the_file(tmp_path, small_parts, monkeypatch):
+    # the first attempt ends as a time follows missing values, the next one at a date
+    monkeypatch.setattr(csv_reader, "PART_BYTES", 1)
+    n = 200
+    frame = pd.DataFrame(
+        {
+            "time": [None] * 3 + ["03:04:05"] * (n - 3),
+            "date": [None] * (n - 1) + ["2020-01-02"],
+        }
+    )
+    path = tmp_path / "a.csv"
+    frame.to_csv(path, index=False)
+    scan(path).sink_parquet(tmp_path / "a.parquet")
+    result = pd.read_parquet(tmp_path / "a.parquet")
+    tm.assert_frame_equal(result, pd.read_csv(path, engine="pyarrow"))
 
 
 def test_many_columns_with_other_types_later(tmp_path, small_parts, monkeypatch):

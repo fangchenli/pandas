@@ -1996,6 +1996,7 @@ class LazyDataFrame:
                     ) from error
                 query = query._with_types_of(error)
                 plan = query._get_optimized_plan() if optimize else query._plan
+                types = None
             finally:
                 if budget is not None and budget is not memory_budget:
                     budget.close()

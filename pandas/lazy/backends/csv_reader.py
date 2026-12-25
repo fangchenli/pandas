@@ -77,6 +77,9 @@ _IN_TEXT = (
     _TIME,
     pa.timestamp("s"),
     pa.timestamp("ns"),
+    # (with an offset from UTC)
+    pa.timestamp("s", "UTC"),
+    pa.timestamp("ns", "UTC"),
 )
 
 
@@ -583,6 +586,7 @@ def _for_both(one: ColumnType, other: ColumnType) -> ColumnType:
     if types <= {pa.int64(), pa.float64()}:
         return ColumnType(pa.float64(), missing)
     dates = {pa.date32(), pa.timestamp("s"), pa.timestamp("ns")}
-    if types <= dates:
+    in_utc = {pa.timestamp("s", "UTC"), pa.timestamp("ns", "UTC")}
+    if types <= dates or types <= in_utc:
         return ColumnType(max(types, key=_IN_TEXT.index), missing)
     return ColumnType(pa.string(), missing)
