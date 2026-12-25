@@ -385,6 +385,9 @@ the sketch above:
   array, an uncleared position array validated against the build key, or
   a hash table) that its parent probes. Probes that only filter are
   ordered by their measured pass rate; fan-out probes keep plan order.
+  A filter that no kernel runs (an `OR` of conditions, say) is evaluated in
+  Python: it comes after the probes that keep at most half of the rows, and
+  a morsel then has twice the rows (TPC-DS q48: 170 to 125 ms).
 - **Scheduler.** One pool; a pipeline exposes a claim cursor and workers
   take morsels themselves; the worker that finishes a pipeline's last
   morsel finalizes it and activates the parent; `fork` lets a finalize

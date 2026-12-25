@@ -1,7 +1,7 @@
 # Record: eager pandas gaps found by comparing the lazy engine with eager
 
 **For:** a fresh agent or the maintainer. Read `README.md` first. **Target
-projects:** `pandas-dev/pandas` (P1 to P38) and `apache/arrow` (A21, A22; A23 has its own file).
+projects:** `pandas-dev/pandas` (P1 to P41) and `apache/arrow` (A21, A22; A23 has its own file).
 
 This is a **record, not a set of filed issues**. Nothing here has been posted
 anywhere from this record (P2 and P3 are covered by the maintainer's own
@@ -72,9 +72,10 @@ NumPy 2.5.3.
 | P35 | A `NaT` scalar broadcast into a column is nanoseconds whatever the unit: `DataFrame({"r": np.datetime64("NaT", "s")}, index=range(2))` is `datetime64[ns]`, while `np.datetime64("2020-01-01", "s")` gives `datetime64[s]`; so `Series(['NaT','NaT'], dtype='M8[s]').quantile(.5)` assigned back changes the unit | type | 1 | not searched (found 2026-12-22 by the capture thread) |
 | P36 | `Series.str.split(sep).str[i]` (and `.str.get`) gives an object column, or float64 if every value is missing, where `str.split(sep, expand=True)[i]` and every other text method of a `str` column give `str`: `pd.Series(["a-b", None]).str.split("-").str[0].dtype` | inconsistent type | 1 | not checked for an open issue |
 | P37 | `groupby(level=[...])` with several levels reads a level by its position with `get_level_values(i)`, which takes `i` for a name if a level has that name: `df.set_index(["k", "g"]).rename_axis([1, "b"]).groupby(level=["b", 0]).sum()` gives the values of `k` for both | wrong value | 1 | not searched (found 2026-12-22 by the capture thread) |
-| P38 | `ArrowExtensionArray` of integers with a missing value, cast to a masked integer, can round values above 2**53: `pd.Series([2**53, 2**53 + 1, None], dtype="int64[pyarrow]").astype("Int64")` gives `2**53` twice (also `convert_dtypes(dtype_backend="numpy_nullable")`). `_coerce_to_data_and_mask` goes through float64 and compares only the largest value with the original | wrong value | 1 | not searched (found 2026-12-25 by random queries) |
 | P38 | `df.groupby(k).resample(freq, on="t")` takes the labels of the rows for their positions: with an index of other integers it raises `IndexError: indices are out-of-bounds` or gives the bins of other rows (a repeated label counts one row several times), and with text labels it raises `ValueError` | wrong value | 1 | not searched (found 2026-12-23 by the capture thread) |
 | P39 | `groupby(k).sum(numeric_only=True)` and `df.sum(numeric_only=True)` leave out a `bool[pyarrow]` column and keep `bool` and `boolean` ones | inconsistency | 1 | not searched |
+| P40 | `ArrowExtensionArray` of integers with a missing value, cast to a masked integer, can round values above 2**53: `pd.Series([2**53, 2**53 + 1, None], dtype="int64[pyarrow]").astype("Int64")` gives `2**53` twice (also `convert_dtypes(dtype_backend="numpy_nullable")`). `_coerce_to_data_and_mask` goes through float64 and compares only the largest value with the original | wrong value | 1 | not searched (found 2026-12-25 by random queries) |
+| P41 | A `dictionary[pyarrow]` column with a missing value cannot be sorted together with other columns or made categorical: `pd.DataFrame({"a": pd.array(["x", None], dtype=pd.ArrowDtype(pa.dictionary(pa.int8(), pa.string()))), "b": [1, 2]}).sort_values(["a", "b"])` raises `ArrowInvalid: Needed to copy 1 chunks`. `Categorical.__init__` calls `arr.indices.to_numpy()`, which has no way to give a missing code | error | 1 | not searched (found 2026-12-25 by random queries) |
 | P40 | `r = df.resample(f, on="t"); df["w"] = 1; r["w"].sum()` gives the old values if the times were in no order, and the new ones if they were sorted (`Grouper(freq=f)` too) | inconsistency | 1 | not searched |
 
 ### Output
@@ -321,6 +322,6 @@ The rules the engine follows where it does not mirror eager are in
 | P35 | Does **not** mirror: the default evaluator broadcasts a datetime / timedelta scalar as an array of its own unit (`eval_plan._project`) |
 | P36 | Does **not** mirror (capture): the parts are text |
 | P37 | Does **not** mirror (capture): a level is found by name first and then by position |
-| P38 | Does **not** mirror: masked integers are made from Arrow directly (`convert._masked_array`) |
+| P40 | Does **not** mirror: masked integers are made from Arrow directly (`convert._masked_array`) |
 | A21 | Fixed in the engine (`VarianceOptions(ddof=1)`) |
 | A22 | Falls back to pandas for those types |

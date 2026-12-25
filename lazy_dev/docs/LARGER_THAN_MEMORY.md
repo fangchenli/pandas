@@ -1537,7 +1537,7 @@ the rows themselves.
 Random queries over Parquet files, run for this change, found three older mistakes: a
 distinct above `x - x.mean()` failed under a small budget (the texts were no codes
 any more), nullable integers above 2**53 could be rounded (eager's cast from Arrow,
-P38 in [the list of eager's gaps](upstream/P-pandas-eager-gaps.md)), and groups on
+P40 in [the list of eager's gaps](upstream/P-pandas-eager-gaps.md)), and groups on
 disk could not be read when a count was a NumPy array in some batches and an Arrow
 array in others.
 

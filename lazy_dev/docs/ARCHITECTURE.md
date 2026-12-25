@@ -237,7 +237,10 @@ evaluator and every optimizer pass already knows them.
   memory, and all but cross joins batch by batch
   (see LARGER_THAN_MEMORY.md). A right join is planned as a left join with its
   tables swapped (`as_left_join`), unless the row index is kept, which comes
-  from the left table. Semi and anti joins on other keys
+  from the left table. Keys that are floats, such as the integers of a NumPy
+  column with missing values, are made integers first (`join_keys.comparable`):
+  whole numbers as they are, others by their bits. Integers beside floats that
+  are not all whole numbers go to `pd.merge`. Semi and anti joins on other keys
   use pandas' `hashtable.ismember` or Arrow's semi join, whichever has the
   keys' storage (the `semi_join` kernels).
 - **Grace hash join (size-triggered, out-of-core)** — used *only* when
