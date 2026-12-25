@@ -45,6 +45,7 @@ from pandas.lazy.capture.base import (
     unwrap,
     wrap,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.labels import table
 from pandas.lazy.capture.numbered import (
@@ -68,6 +69,7 @@ from pandas.lazy.capture.rows import (
     as_output,
     free_names,
     reason,
+    with_new_numbers,
 )
 from pandas.lazy.capture.totals import total_of
 from pandas.lazy.capture.values import (
@@ -94,6 +96,7 @@ from pandas.lazy.capture.values import (
     replacements,
     share_dtype,
     split_missing,
+    stored_as,
     with_every_category,
 )
 from pandas.lazy.capture.windows import (
@@ -101,7 +104,6 @@ from pandas.lazy.capture.windows import (
     Window,
 )
 from pandas.lazy.expr import (
-    col,
     lit,
     when,
 )
@@ -176,6 +178,10 @@ class CaptureSeries(Proxy):
     def _expressions(self) -> Iterable[Expr]:
         return () if self._expr is None else (self._expr,)
 
+    def _named(self) -> Iterable[tuple[None, Expr]]:
+        """As of a frame; the column is used whatever its name is."""
+        return ((None, expr) for expr in self._expressions())
+
     def _parsed(
         self,
         what: builtins.str,
@@ -245,9 +251,21 @@ class CaptureSeries(Proxy):
     # --- results ---
 
     @timed
-    def to_pandas(self) -> Series:
-        """The Series this stands for."""
+    def to_pandas(self, *, ignore_index: bool = False) -> Series:
+        """The Series this stands for.
+
+        ``ignore_index``: numbered from 0 instead of by the numbers that its
+        rows had before (see ``capture``).
+        """
         self._settle()
+        if ignore_index:
+            if self._eager is None:
+                rows, expr = self._plan()
+                numbered = rows.renumbered()
+                if numbered is not rows:
+                    out = CaptureSeries(self._session, self.name, numbered, expr)
+                    return out.to_pandas()
+            return with_new_numbers(self.to_pandas())
         if self._eager is None:
             rows, expr = self._plan()
             self._session._record("run", "Series", "result needed")
@@ -602,7 +620,11 @@ class CaptureSeries(Proxy):
             raise Unsupported("a replacement of another type")
         first, second = (expr, value) if keep else (value, expr)
         chosen = when(test).then(first).otherwise(second)
-        return self._with(chosen.cast(dtype.to_pandas_dtype()), self.name)
+        stored = dtype.to_pandas_dtype()
+        if dtype.is_string():
+            schema = rows.reading([chosen]).schema
+            return self._with(stored_as(chosen, stored, schema), self.name)
+        return self._with(chosen.cast(stored), self.name)
 
     @captured
     def drop_duplicates(
@@ -882,7 +904,10 @@ class CaptureSeries(Proxy):
         planned = self._dtype().to_pandas_dtype()
         if isinstance(planned, CategoricalDtype):
             counts = with_every_category(counts, index.columns[0], planned)
-        name, count = "count", col("count").cast(count_dtype(self.dtype))
+        name, count = (
+            "count",
+            stored_as(col("count"), count_dtype(self.dtype), counts.schema),
+        )
         if normalize:
             name, count = "proportion", col("count") / col("count").sum()
             count = count.cast(share_dtype(count_dtype(self.dtype)))

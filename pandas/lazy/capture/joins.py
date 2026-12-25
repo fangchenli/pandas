@@ -9,6 +9,7 @@ from typing import (
 )
 
 from pandas.lazy.capture import kinds
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.rows import (
     Rows,
     Unsupported,
@@ -21,7 +22,6 @@ from pandas.lazy.capture.values import (
     dtype_of,
     is_label,
 )
-from pandas.lazy.expr import col
 
 if TYPE_CHECKING:
     from collections.abc import Hashable

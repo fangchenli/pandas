@@ -28,6 +28,7 @@ from pandas.lazy.capture import (
     time_bins,
 )
 from pandas.lazy.capture.base import unwrap
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.rows import (
     Unsupported,
     free_names,
@@ -38,7 +39,6 @@ from pandas.lazy.capture.values import (
     is_scalar,
     level_number,
 )
-from pandas.lazy.expr import col
 
 if TYPE_CHECKING:
     from pandas.lazy.capture.frame import CaptureFrame

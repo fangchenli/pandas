@@ -32,6 +32,7 @@ from typing import (
 import numpy as np
 
 from pandas import Series
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.group_columns import (
     REDUCED,
     Column,
@@ -70,7 +71,6 @@ from pandas.lazy.capture.ways import (
 )
 from pandas.lazy.expr import (
     Expr,
-    col,
     lit,
     when,
 )

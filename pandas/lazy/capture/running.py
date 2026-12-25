@@ -17,6 +17,7 @@ import functools
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
 )
 import warnings
 import weakref
@@ -31,9 +32,8 @@ from pandas.lazy.capture.labels import (
     select,
     side_by_side,
 )
-from pandas.lazy.capture.reads import (
-    reads,
-)
+from pandas.lazy.capture.later import Calling
+from pandas.lazy.capture.reads import reads
 from pandas.lazy.distributed.kept import KeptSource
 from pandas.lazy.distributed.properties import may_round
 from pandas.lazy.distributed.run import keep_on
@@ -57,6 +57,7 @@ from pandas.lazy.plan import (
     Aggregate,
     DataFrameSource,
     Filter,
+    Join,
     LogicalPlan,
     Project,
     Sort,
@@ -79,6 +80,10 @@ if TYPE_CHECKING:
     from pandas.lazy.types import Schema
 
 _SLOT = "_capture_slot"
+
+# What a query needs of rows: the values of all of them, to go through all of
+# them (a filter may leave few), or maybe only some
+Need = Literal["all", "a look", "some"]
 
 
 def share_statistics(original: DataFrame, view: DataFrame) -> None:
@@ -107,19 +112,21 @@ class Slot:
     """
 
     runs: int = 0
+    is_running: bool = False  # the query that computes the rows to keep
     columns: set[str] = field(default_factory=set)  # those of ``kept``
     # the rows this is the plan of, to see whether the caller still has them
     owners: list[weakref.ref[Rows]] = field(default_factory=list)
     _kept: DataFrame | Kept | Callable[[], DataFrame] | None = None
     _source: DataFrameSource | None = None  # made of it
 
-    def in_use(self, node: LogicalPlan) -> set[str]:
-        """The columns that the caller still has, if this is of ``node``."""
+    def in_use(self, node: LogicalPlan, done: frozenset[int] = frozenset()) -> set[str]:
+        """The columns that the caller still has, if this is of ``node``. Not
+        those of stand-ins that are ``done`` (see ``later``)."""
         found: set[str] = set()
         for ref in self.owners:
             rows = ref()
             if rows is not None:
-                found |= rows.in_use(node)
+                found |= rows.in_use(node, done)
         return found
 
     @property
@@ -328,33 +335,36 @@ def slot_of(plan: LogicalPlan) -> Slot | None:
 def _reuse(root: LogicalPlan, of: Rows | None) -> LogicalPlan:
     """``root`` reading kept rows where an earlier query needed the same."""
     own = (None, None) if of is None else (of.plain._plan, of.labelled._plan)
+    calling = Calling()
 
-    def seen_before(slot: Slot, node: LogicalPlan, whole: bool) -> bool:
+    def seen_before(slot: Slot, node: LogicalPlan, need: Need) -> bool:
         slot.runs += 1
         if node is own[0] or node is own[1]:
             return slot.runs > 1 or bool(slot.columns)
-        return slot.runs > 1 or _is_kept(slot, node, whole)
+        return slot.runs > 1 or _is_kept(slot, node, need, calling)
 
     return _on_kept_rows(root, seen_before)
 
 
-def _is_kept(slot: Slot, node: LogicalPlan, whole: bool) -> bool:
-    return bool(slot.columns) or _is_wanted_later(slot, node, whole)
+def _is_kept(slot: Slot, node: LogicalPlan, need: Need, calling: Calling) -> bool:
+    return bool(slot.columns) or _is_wanted_later(slot, node, need, calling)
 
 
-def _is_wanted_later(slot: Slot, node: LogicalPlan, whole: bool) -> bool:
+def _is_wanted_later(
+    slot: Slot, node: LogicalPlan, need: Need, calling: Calling
+) -> bool:
     """Whether to keep rows the first time: the caller still has them, and they
-    cost more to compute than to keep. ``whole``: this query needs all rows."""
-    in_use = slot.in_use(node)
+    cost more to compute than to keep. ``need``: what this query needs of them."""
+    if need != "some" and _read_later(node, calling):
+        return True
+    later = calling.later
+    in_use = slot.in_use(node, frozenset() if later is None else later.done)
     if not in_use:
         return False
-    below = node
-    while isinstance(below, (Project, Sort)):
-        below = below.input
-    if isinstance(below, Aggregate):
+    if _are_groups(node):
         return True
     return (
-        whole
+        need == "all"
         and isinstance(node, Project)
         and any(
             _makes_text(expr._ir)
@@ -362,6 +372,73 @@ def _is_wanted_later(slot: Slot, node: LogicalPlan, whole: bool) -> bool:
             if extract_output_name(expr) in in_use
         )
     )
+
+
+def _are_groups(node: LogicalPlan) -> bool:
+    while isinstance(node, (Project, Sort)):
+        node = node.input
+    return isinstance(node, Aggregate)
+
+
+def _read_later(node: LogicalPlan, calling: Calling) -> set[str]:
+    """The columns of ``node`` that the caller's next lines are likely to need.
+
+    None of rows that are little more than those of a source.
+    """
+    if not _takes_work(node):
+        return set()
+    later = calling.later
+    found: set[str] = set()
+    for proxy in () if later is None else later.live:
+        if proxy._rows is None or proxy._eager is not None:
+            continue
+        plan = proxy._rows.plain._plan
+        if plan is node:
+            for label, expr in proxy._named():
+                if label is None or label in later.words:
+                    found |= get_referenced_columns(expr)
+        elif _contains(plan, node):
+            read = set().union(*map(get_referenced_columns, proxy._expressions()))
+            found |= _columns_read(plan, read, node)
+    return found
+
+
+def _takes_work(node: LogicalPlan) -> bool:
+    """Whether rows are filtered, joined, or anything but columns of a source."""
+    while isinstance(node, (Project, Beside)):
+        node = node.input
+    return bool(node.children())
+
+
+def _contains(plan: LogicalPlan, node: LogicalPlan) -> bool:
+    """Whether ``plan`` would compute ``node``: not if it starts from rows
+    above it that are kept, or are about to be."""
+    if plan is node:
+        return True
+    slot = slot_of(plan)
+    if slot is not None and (slot.columns or slot.is_running):
+        return False
+    return any(_contains(child, node) for child in plan.children())
+
+
+def _columns_read(plan: LogicalPlan, read: set[str], node: LogicalPlan) -> set[str]:
+    """The columns of ``node`` that ``plan`` reads for its columns ``read``."""
+    stand_in = without_rows(node)
+
+    def visit(each: LogicalPlan) -> LogicalPlan:
+        return stand_in if each is node else with_inputs(each, visit)
+
+    names = [name for name in plan.resolve_schema().names if name in read]
+    if not names:
+        return set()
+    query = LazyDataFrame(plan, plan.resolve_schema()).select(*names)
+    pruned = Optimizer([ProjectionPruning()]).optimize(visit(query._plan))
+    return {
+        name
+        for source, columns in _sources(pruned, None)
+        if source.df is stand_in.df
+        for name in columns
+    }
 
 
 def has_windows(node: LogicalPlan) -> bool:
@@ -390,15 +467,16 @@ _TEXT_FUNCTIONS = frozenset(
 )
 
 
-def _needs_whole(node: LogicalPlan, whole: bool) -> bool:
-    """Whether a plan needs every row of what is below it, when it is needed
-    ``whole`` itself."""
+def _need_below(node: LogicalPlan, need: Need) -> Need:
+    """What a plan needs of the rows below it, for what is needed of its own."""
     if isinstance(node, Aggregate):
-        return True
-    return whole and isinstance(node, (Project, Sort))
+        return "all"
+    if isinstance(node, (Project, Sort)):
+        return need
+    return "a look" if need != "some" and isinstance(node, (Filter, Join)) else "some"
 
 
-def _kept_or_rounds(slot: Slot, node: LogicalPlan, _: bool) -> bool:
+def _kept_or_rounds(slot: Slot, node: LogicalPlan, _: Need) -> bool:
     return bool(slot.columns) or bool(_rounded(node))
 
 
@@ -439,7 +517,7 @@ def _expressions(node: LogicalPlan) -> Iterator[Expr]:
 
 def _on_kept_rows(
     root: LogicalPlan,
-    wanted: Callable[[Slot, LogicalPlan, bool], bool],
+    wanted: Callable[[Slot, LogicalPlan, Need], bool],
     workers: Workers | None = None,
     asked: tuple[Read, ...] = (),
 ) -> LogicalPlan:
@@ -450,10 +528,10 @@ def _on_kept_rows(
     nodes: dict[int, LogicalPlan] = {}  # id of the stand-in's frame -> node
     seen: dict[int, LogicalPlan] = {}
 
-    def visit(node: LogicalPlan, whole: bool) -> LogicalPlan:
+    def visit(node: LogicalPlan, need: Need) -> LogicalPlan:
         if id(node) not in seen:
             slot = slot_of(node)
-            if slot is not None and wanted(slot, node, whole):
+            if slot is not None and wanted(slot, node, need):
                 ready = slot.as_source(node)
                 if ready is not None:
                     seen[id(node)] = ready
@@ -462,11 +540,11 @@ def _on_kept_rows(
                 nodes[id(stand_in.df)] = node
                 seen[id(node)] = stand_in
             else:
-                below = functools.partial(visit, whole=_needs_whole(node, whole))
+                below = functools.partial(visit, need=_need_below(node, need))
                 seen[id(node)] = with_inputs(node, below)
         return seen[id(node)]
 
-    plan = visit(root, True)
+    plan = visit(root, "all")
     if not nodes:
         return plan
     plan = Optimizer([ProjectionPruning()]).optimize(plan)
@@ -501,6 +579,7 @@ def keep_columns(
     """The rows of ``node``, computed unless they are kept; at least ``read``."""
     slot = slot_of(node)
     assert slot is not None
+    calling = Calling()
     names = node.resolve_schema().names
     have = slot.columns
     if not have or not read <= have:
@@ -509,6 +588,10 @@ def keep_columns(
         if workers is None and has_windows(node):
             # one column at a time would compute the windows again for each
             read = read | slot.in_use(node)
+        elif workers is None:
+            read = read | _read_later(node, calling)
+            if _are_groups(node):  # all of these at once cost little more
+                read |= slot.in_use(node)
         wanted = [name for name in names if name in read - have] or names[:1]
         if workers is not None and not have:
             # The others could not be computed later in the same places. The
@@ -517,8 +600,16 @@ def keep_columns(
             wanted = [name for name in names if name in {*wanted, *more}]
         below = node.input if isinstance(node, Beside) else _unslotted(node)
         query = LazyDataFrame(below, below.resolve_schema()).select(*wanted)
-        reusable = _is_kept if workers is None else _kept_or_rounds
-        plan = _on_kept_rows(query._plan, reusable, workers, asked)
+        reusable = (
+            functools.partial(_is_kept, calling=calling)
+            if workers is None
+            else _kept_or_rounds
+        )
+        slot.is_running = True
+        try:
+            plan = _on_kept_rows(query._plan, reusable, workers, asked)
+        finally:
+            slot.is_running = False
         query = LazyDataFrame(plan, plan.resolve_schema())
         old = slot.kept
         if workers is not None and old is None:

@@ -7,7 +7,10 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from pandas._libs import lazy_groupby as lg
+from pandas._libs import (
+    lazy_groupby as lg,
+    lazy_string as ls,
+)
 
 import pandas as pd
 import pandas._testing as tm
@@ -18,6 +21,7 @@ from pandas.lazy.physical.groupby import (
     gates as G_gates,
     keys as G_keys,
     reduce as G_reduce,
+    top_groups as G_top,
 )
 
 INT_DTYPES = ["int64", "int32", "int16", "int8", "uint32", "uint16", "uint8"]
@@ -621,10 +625,10 @@ def test_top_groups_of_unnumbered_groups(monkeypatch, wide):
         }
     )
     unnumbered = []
-    real = G_coded._top_group_rows
+    real = G_coded.top_group_rows
     monkeypatch.setattr(
         G_coded,
-        "_top_group_rows",
+        "top_group_rows",
         lambda *a: unnumbered.append(1) or real(*a),
     )
     kept_first = []
@@ -658,6 +662,99 @@ def test_top_groups_of_unnumbered_groups(monkeypatch, wide):
             tm.assert_frame_equal(got, expected, check_dtype=False, obj=name)
     assert unnumbered
     assert any(r is not None for r in kept_first)
+
+
+@pytest.mark.parametrize("storage", ["numpy", "arrow"])
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_top_groups_with_ties_by_key(monkeypatch, storage, missing, parallel):
+    # ties of a top-k go by the group keys: only groups that can be in the
+    # result are built, whatever the types of the keys
+    monkeypatch.setattr(G_top, "_KEYS_A_THREAD", 8)
+    if parallel:
+        monkeypatch.setattr(G_gates, "PARALLEL_FACTORIZE_MIN_ROWS", 0)
+        monkeypatch.setattr(G_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
+    rng = np.random.default_rng(17)
+    n = 3_000
+    keys = rng.integers(0, 900, n)
+    texts = np.array(["", "a", "ab", "b\0", "b", "\u00e9", "\U0001f600", "zz" * 9])
+    frame = pd.DataFrame(
+        {
+            "i": (keys % 11 - 5) * 10**12,
+            "s": pd.array(texts[keys % 8], dtype="str"),
+            "t": pd.array([f"{v:03d}" for v in keys], dtype="str"),
+            "d": pd.Timestamp("2020-01-01") + pd.to_timedelta(keys % 13, unit="D"),
+            "f": keys % 5 - 2.5,
+            "one": 7,
+            "x": rng.integers(0, 3, n),
+            "y": rng.integers(-2, 3, n) / 4,
+        }
+    )
+    if missing:
+        frame.loc[keys % 10 == 0, "s"] = None
+        frame.loc[keys % 7 == 0, ["d", "f"]] = None
+    if storage == "arrow":
+        frame = frame.convert_dtypes(dtype_backend="pyarrow")
+    kept = []
+    real = G_coded.top_group_rows
+
+    def counted(values, reps, *rest):
+        rows = real(values, reps, *rest)
+        kept.append((len(rows), len(reps)))
+        return rows
+
+    monkeypatch.setattr(G_coded, "top_group_rows", counted)
+    lf = frame.lazy()
+    for by in (["t"], ["i", "s"], ["one", "t", "i"], ["d", "s"], ["f", "t"]):
+        grouped = lf.group_by(*by).agg(
+            col("x").count().alias("n"),
+            col("x").sum().alias("total"),
+            col("y").sum().alias("sum"),
+        )
+        for value in ("n", "sum"):
+            for descending in (True, False):
+                order = [descending] + [False] * len(by)
+                for k in (1, 10, 5_000):
+                    top = grouped.sort(value, *by, descending=order).head(k)
+                    # through steps that pick and rename
+                    renamed = (
+                        grouped.select(
+                            *(col(b).alias(b + "2") for b in reversed(by)),
+                            col(value).alias("v"),
+                        )
+                        .sort("v", *(b + "2" for b in by), descending=order)
+                        .head(k)
+                    )
+                    for query in (top, renamed):
+                        with pd.option_context("compute.lazy.threads", 4):
+                            got = query.collect()
+                        expected = query.collect(use_physical_planner=False)
+                        tm.assert_frame_equal(got, expected, check_dtype=False)
+    # (Acero groups a small Arrow table)
+    if parallel or storage == "numpy":
+        assert any(rows == 10 < groups for rows, groups in kept)
+
+
+@pytest.mark.parametrize("n", [0, 1, 5, 500])
+def test_first_texts(n):
+    rng = np.random.default_rng(n)
+    words = [b"", b"a", b"a\0", b"ab", b"b", b"\xc3\xa9", b"long" * 5]
+    held = [words[i] for i in rng.integers(0, len(words), 50)]
+    offsets = np.cumsum([0, *map(len, held)], dtype=np.int64)
+    data = np.frombuffer(b"".join(held), dtype=np.uint8)
+    rows = rng.integers(-1, 50, n)
+    texts = [held[r] if r >= 0 else b"" for r in rows]
+    for k in (0, 1, 3, n, n + 2):
+        got = ls.first_texts(offsets, data, rows, k)
+        assert len(set(got.tolist())) == min(k, n)
+        assert sorted(texts[i] for i in got) == sorted(texts)[:k]
+    side = np.empty(n, dtype=np.int8)
+    ls.compare_texts(offsets, data, rows, 7, side)
+    assert side.tolist() == [(t > held[7]) - (t < held[7]) for t in texts]
+    with pytest.raises(ValueError, match="do not fit"):
+        ls.first_texts(offsets, data, np.array([50]), 1)
+    with pytest.raises(ValueError, match="do not fit"):
+        ls.compare_texts(offsets, data, rows, 50, side)
 
 
 @pytest.mark.parametrize("n_keys", [1, 700, 5_000, 300_000])
@@ -835,3 +932,27 @@ def test_a_count_of_nan_beside_missing_values(monkeypatch):
     frame["x"] = pd.arrays.ArrowExtensionArray(values)
     query = frame.lazy().group_by("t").agg(col("x").count().alias("n"))
     assert query.collect()["n"].tolist() == [1, 2]
+
+
+def test_group_by_above_a_join_through_picked_columns():
+    # only the keys and values are gathered from the joined rows, also where a
+    # projection of plain columns is in between
+    rng = np.random.default_rng(5)
+    n = 4_000
+    left = pd.DataFrame({"k": rng.integers(0, 300, n), "v": rng.integers(0, 50, n)})
+    right = pd.DataFrame({"r": np.arange(300), "x": 1.5})
+    right["name"] = pd.array([f"n{i % 17}" for i in range(300)], dtype="str")
+    joined = left.lazy().join(right.lazy(), left_on="k", right_on="r")
+    count = col("v").n_unique().alias("n")
+    for rows, fused in (
+        (joined, True),
+        (joined.select("name", "v"), True),
+        (joined.select("name", (col("v") + col("x")).alias("v")), False),
+    ):
+        query = rows.group_by("name").agg(count).sort("name")
+        assert ("PhysicalFusedJoinAgg" in query.explain(physical=True)) == fused
+        tm.assert_frame_equal(
+            query.collect(),
+            query.collect(use_physical_planner=False),
+            check_dtype=False,
+        )

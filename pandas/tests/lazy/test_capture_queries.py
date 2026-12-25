@@ -9,6 +9,7 @@ import pandas as pd
 import pandas._testing as tm
 from pandas.lazy.capture import (
     Capture,
+    capture,
 )
 from pandas.lazy.plan import Join
 from pandas.tests.lazy.capture_cases import (
@@ -581,3 +582,58 @@ def test_top_of_groups(monkeypatch, keys, storage, top, few):
     # keys as labels: no numbers to find, one sort all the same
     got, session = run_captured(lambda *args: program(*args, as_index=True), df, None)
     tm.assert_frame_equal(got, program(df, None, as_index=True), check_dtype=False)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_results_numbered_anew(kind):
+    df = example(kind).rename_axis(None)
+    dated = df.set_axis(pd.date_range("2020", periods=len(df)))
+    named = df.rename_axis("row")
+
+    def program(df, dated, named):
+        some = df[df["w"] > 0]
+        return {
+            "rows": some,
+            "column": some["w"],
+            "sorted": [df.sort_values("w", ascending=False).head(3)],
+            "numbered": df.head(3),
+            "alone": (some[["k"]].tail(2), len(some)),
+            # labels that are data stay
+            "keys": df.groupby("k")["w"].sum(),
+            "both": df.groupby(["k", "g"], observed=True)["w"].sum(),
+            "totals": df[["w", "k"]].sum(),
+            "dates": dated[dated["w"] > 0],
+            "named": named[named["w"] > 0],
+        }
+
+    got = capture(ignore_index=True)(program)(df, dated, named)
+    expected = program(df, dated, named)
+    for name in ("rows", "column", "numbered"):
+        expected[name] = expected[name].reset_index(drop=True)
+    expected["sorted"][0] = expected["sorted"][0].reset_index(drop=True)
+    alone, n = expected["alone"]
+    expected["alone"] = alone.reset_index(drop=True), n
+    assert got.pop("alone")[1] == expected.pop("alone")[1]
+    (one,), (other,) = got.pop("sorted"), expected.pop("sorted")
+    tm.assert_frame_equal(one, other, check_dtype=False)
+    for name, value in expected.items():
+        tm.assert_equal(got[name], value, check_dtype=False, check_freq=False)
+
+
+def test_no_query_looks_for_labels_that_are_ignored(monkeypatch):
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({"a": rng.integers(0, 40_000, 90_000), "v": 1})
+
+    def program(df):
+        sizes = df.groupby("a").size().reset_index(name="n")
+        return sizes.sort_values("n", ascending=False, kind="stable").head(10)
+
+    queries = count_queries(monkeypatch)
+    got = capture(ignore_index=True)(program)(df)
+    assert len(queries) == 1
+    tm.assert_frame_equal(got, program(df).reset_index(drop=True))
+    # the result itself keeps them, for whoever asks without the option
+    top = program(Capture().frame(df))
+    tm.assert_frame_equal(top.to_pandas(ignore_index=True), got)
+    tm.assert_frame_equal(top.to_pandas(), program(df))
+    tm.assert_frame_equal(top.to_pandas(ignore_index=True), got)
