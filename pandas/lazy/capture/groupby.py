@@ -32,6 +32,7 @@ from pandas.lazy.capture.base import (
     unwrap,
     wrap,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.frame import CaptureFrame
 from pandas.lazy.capture.numbered import holds_numbers
 from pandas.lazy.capture.reductions import (
@@ -88,7 +89,6 @@ from pandas.lazy.capture.windows import (
 )
 from pandas.lazy.expr import (
     Expr,
-    col,
     lit,
     when,
 )

@@ -31,13 +31,13 @@ from pandas.core.arrays import (
     DatetimeArray,
     TimedeltaArray,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.reads import workers_of
 from pandas.lazy.capture.running import (
     collect,
     keep_columns,
     mark,
 )
-from pandas.lazy.expr import col
 from pandas.lazy.frame import LazyDataFrame
 from pandas.lazy.optimize.utils import get_referenced_columns
 from pandas.lazy.plan import DataFrameSource

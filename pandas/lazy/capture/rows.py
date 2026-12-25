@@ -48,6 +48,7 @@ from pandas import (
     Series,
     isna,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.labels import (
     index_of,
     select,
@@ -79,7 +80,6 @@ from pandas.lazy.capture.top_rows import (
 )
 from pandas.lazy.expr import (
     Expr,
-    col,
     lit,
 )
 from pandas.lazy.expr_props import (
@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.ir import IRNode
     from pandas.lazy.plan import LogicalPlan
+    from pandas.lazy.types import LazyDtype
 
 INDEX_PREFIX = "__capture_index_"
 _MEMBER_PREFIX = "__capture_member_"
@@ -269,6 +270,8 @@ class Rows:
         # columns added to the plans, in order
         self._added: list[Expr | DataFrame] = []
         self._stored: dict[tuple[object, ...], str] = {}  # what ``as_column`` added
+        # the types of expressions over the rows, by id (see ``dtype_of``)
+        self.dtypes: dict[int, tuple[Expr, LazyDtype]] = {}
         # bins of time: what they are of -> the bin of each row, and all labels
         self.time_bins: dict[Any, tuple[Expr, DatetimeIndex]] = {}
         # the rows these were filtered from, and the filter: enough to count them
@@ -305,15 +308,15 @@ class Rows:
         """``proxy`` is a frame or a column of these rows, for now."""
         self._holders[id(proxy)] = weakref.ref(proxy)
 
-    def in_use(self, plan: LogicalPlan) -> set[str]:
+    def in_use(self, plan: LogicalPlan, done: frozenset[int] = frozenset()) -> set[str]:
         """The columns of ``plan`` that frames and columns still around have,
-        if it is the plan of these rows."""
+        if it is the plan of these rows. Not those whose ids are ``done``."""
         if self._plain._plan is not plan:
             return set()
         found: set[str] = set()
         for holder in self._holders.values():
             proxy = holder()
-            if proxy is not None and proxy._rows is self:
+            if proxy is not None and proxy._rows is self and id(proxy) not in done:
                 for expr in proxy._expressions():
                     found |= get_referenced_columns(expr)
         return found
@@ -340,9 +343,10 @@ class Rows:
     @classmethod
     def of_frame(cls, df: DataFrame) -> tuple[Rows, dict[Hashable, Expr]]:
         """The rows of a DataFrame, and its columns as expressions."""
-        columns = stored_names(df.columns)
+        labels = list(df.columns)
+        columns = stored_names(labels)
         names = list(columns.values())
-        if names == list(df.columns):
+        if names == labels:
             data = df.copy(deep=False)
         else:
             data = df.set_axis(names, axis=1)

@@ -35,6 +35,7 @@ from pandas.lazy.capture.categories import (
     CapturedCategorical,
     get_dummies,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.concat import stack_rows
 from pandas.lazy.capture.files import read_parquet
 from pandas.lazy.capture.frame import CaptureFrame
@@ -54,7 +55,6 @@ from pandas.lazy.capture.rows import (
 from pandas.lazy.capture.running import without_rows
 from pandas.lazy.capture.series import CaptureSeries
 from pandas.lazy.capture.values import check_stored
-from pandas.lazy.expr import col
 
 if TYPE_CHECKING:
     from collections.abc import Callable

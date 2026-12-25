@@ -47,6 +47,7 @@ from pandas.lazy.capture.base import (
     unwrap,
     wrap,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.group_keys import Keys
 from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.labels import index_of
@@ -104,7 +105,6 @@ from pandas.lazy.capture.windows import (
     Window,
 )
 from pandas.lazy.expr import (
-    col,
     lit,
     when,
 )
@@ -161,6 +161,10 @@ class CaptureFrame(Proxy):
 
     def _expressions(self) -> Iterable[Expr]:
         return self._columns.values()
+
+    def _named(self) -> Iterable[tuple[Hashable, Expr]]:
+        """The columns with the names that code picks them by."""
+        return self._columns.items()
 
     def _plan(self) -> tuple[Rows, dict[Hashable, Expr]]:
         """The frame as expressions over rows; starts a plan if it has none."""

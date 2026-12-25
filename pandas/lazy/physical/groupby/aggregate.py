@@ -190,10 +190,14 @@ _PANDAS_AGG_NAMES = {
 
 
 def _has_no_missing(column: ArrayLike) -> bool:
-    """Whether a column is of a kind that shows at once that it is complete."""
+    """Whether a column is known to be complete, after a look at floats."""
     if isinstance(column, (pa.Array, pa.ChunkedArray)):
         return column.null_count == 0 and not pa.types.is_floating(column.type)
-    return isinstance(column, np.ndarray) and column.dtype.kind in "iub"
+    if not isinstance(column, np.ndarray):
+        return False
+    return column.dtype.kind in "iub" or (
+        column.dtype.kind == "f" and not np.isnan(column).any()
+    )
 
 
 @dataclass

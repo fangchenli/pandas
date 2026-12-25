@@ -45,6 +45,7 @@ from pandas.lazy.capture.base import (
     unwrap,
     wrap,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.indexing import Indexer
 from pandas.lazy.capture.labels import table
 from pandas.lazy.capture.numbered import (
@@ -103,7 +104,6 @@ from pandas.lazy.capture.windows import (
     Window,
 )
 from pandas.lazy.expr import (
-    col,
     lit,
     when,
 )
@@ -177,6 +177,10 @@ class CaptureSeries(Proxy):
 
     def _expressions(self) -> Iterable[Expr]:
         return () if self._expr is None else (self._expr,)
+
+    def _named(self) -> Iterable[tuple[None, Expr]]:
+        """As of a frame; the column is used whatever its name is."""
+        return ((None, expr) for expr in self._expressions())
 
     def _parsed(
         self,

@@ -932,3 +932,27 @@ def test_a_count_of_nan_beside_missing_values(monkeypatch):
     frame["x"] = pd.arrays.ArrowExtensionArray(values)
     query = frame.lazy().group_by("t").agg(col("x").count().alias("n"))
     assert query.collect()["n"].tolist() == [1, 2]
+
+
+def test_group_by_above_a_join_through_picked_columns():
+    # only the keys and values are gathered from the joined rows, also where a
+    # projection of plain columns is in between
+    rng = np.random.default_rng(5)
+    n = 4_000
+    left = pd.DataFrame({"k": rng.integers(0, 300, n), "v": rng.integers(0, 50, n)})
+    right = pd.DataFrame({"r": np.arange(300), "x": 1.5})
+    right["name"] = pd.array([f"n{i % 17}" for i in range(300)], dtype="str")
+    joined = left.lazy().join(right.lazy(), left_on="k", right_on="r")
+    count = col("v").n_unique().alias("n")
+    for rows, fused in (
+        (joined, True),
+        (joined.select("name", "v"), True),
+        (joined.select("name", (col("v") + col("x")).alias("v")), False),
+    ):
+        query = rows.group_by("name").agg(count).sort("name")
+        assert ("PhysicalFusedJoinAgg" in query.explain(physical=True)) == fused
+        tm.assert_frame_equal(
+            query.collect(),
+            query.collect(use_physical_planner=False),
+            check_dtype=False,
+        )

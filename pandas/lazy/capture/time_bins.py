@@ -27,13 +27,13 @@ from pandas import (
 from pandas.core.groupby.ops import BinGrouper
 from pandas.core.resample import TimeGrouper
 from pandas.lazy.capture import kinds
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.rows import (
     Rows,
     Unsupported,
     key_of,
 )
 from pandas.lazy.capture.values import dtype_of
-from pandas.lazy.expr import col
 from pandas.lazy.threads import (
     elementwise_pool,
     thread_count,

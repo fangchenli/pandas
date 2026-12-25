@@ -34,6 +34,7 @@ from pandas.api.types import (
     is_number,
     pandas_dtype,
 )
+from pandas.lazy.capture.columns import col
 from pandas.lazy.capture.labels import (
     table,
     types_of,
@@ -49,7 +50,6 @@ from pandas.lazy.capture.rows import (
     as_output,
 )
 from pandas.lazy.expr import (
-    col,
     lit,
     when,
 )
@@ -149,10 +149,16 @@ def check_number(dtype: LazyDtype, value: object) -> None:
 
 
 def dtype_of(rows: Rows, expr: Expr) -> LazyDtype:
-    schema = rows.reading([expr]).schema
-    if isinstance(expr._ir, FieldRef):
-        return schema[expr._ir.name]
-    return infer_expr_dtype(expr._ir, schema)
+    known = rows.dtypes.get(id(expr))
+    if known is None:
+        schema = rows.reading([expr]).schema
+        if isinstance(expr._ir, FieldRef):
+            dtype = schema[expr._ir.name]
+        else:
+            dtype = infer_expr_dtype(expr._ir, schema)
+        # (the expression too, or another one could get its id)
+        known = rows.dtypes[id(expr)] = expr, dtype
+    return known[1]
 
 
 def stored_as(expr: Expr, dtype: Any, schema: Schema) -> Expr:
