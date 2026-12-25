@@ -821,3 +821,17 @@ def test_distinct_values_of_a_column_without_a_type(keys):
     assert len(result) == (len(df[keys].drop_duplicates()) if keys else 1)
     assert (result["n"] == 0).all()
     assert (result["c"] == 0).all()
+
+
+def test_a_count_of_nan_beside_missing_values(monkeypatch):
+    # NaN in an Arrow column is a missing value, also where others are null
+    monkeypatch.setattr(G_gates, "PARALLEL_GROUPBY_MIN_ROWS", 0)
+    values = pa.array([1.0, np.nan, None, 2.0, np.nan, 3.0], from_pandas=False)
+    frame = pd.DataFrame(
+        {
+            "t": pd.array(["a", "a", "a", "b", "b", "b"], dtype="string[pyarrow]"),
+        }
+    )
+    frame["x"] = pd.arrays.ArrowExtensionArray(values)
+    query = frame.lazy().group_by("t").agg(col("x").count().alias("n"))
+    assert query.collect()["n"].tolist() == [1, 2]

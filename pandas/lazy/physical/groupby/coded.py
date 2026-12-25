@@ -177,9 +177,9 @@ def _arrow_number_for_sum(v: pa.Array | pa.ChunkedArray) -> np.ndarray | None:
 
 
 def _validity_as_float(v: pa.Array | pa.ChunkedArray) -> np.ndarray:
-    """0.0 for a row with a value, NaN for a missing one: counted like a
-    float column."""
-    missing = v.is_null().to_numpy(zero_copy_only=False)
+    """0.0 for a row with a value, NaN for a missing one (NaN is one too):
+    counted like a float column."""
+    missing = v.is_null(nan_is_null=True).to_numpy(zero_copy_only=False)
     return np.where(missing, np.nan, 0.0)
 
 
