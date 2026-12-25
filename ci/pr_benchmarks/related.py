@@ -15,13 +15,17 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import importlib
+import inspect
 import itertools
 import json
 import multiprocessing
+from operator import attrgetter
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from time import perf_counter
 
 from changed_code import changed_code
@@ -46,7 +50,31 @@ class Watch:
         self.benchmark_dir = os.path.dirname(benchmark_dir) + os.sep
         self.unseen = set(changed["unseen"])
         self.known: dict = {}
+        for path, classes in changed["inherited"].items():
+            self._mark_inherited(path, classes)
         self.reset()
+
+    def _mark_inherited(self, path: str, classes: dict[str, list[str]]) -> None:
+        """Mark the methods that classes now get from another class."""
+        try:
+            name = path.removesuffix(".py").removesuffix("/__init__")
+            module = importlib.import_module(name.replace("/", "."))
+        except Exception:
+            # The benchmarks cannot import it either, and that is reported.
+            return
+        for qualified, methods in classes.items():
+            try:
+                owner = attrgetter(qualified)(module)
+            except AttributeError:
+                continue
+            for method in methods or dir(owner):
+                found = inspect.getattr_static(owner, method, None)
+                # Look inside properties, class methods and decorators.
+                for field in (None, "fget", "fset", "func", "__func__", "__wrapped__"):
+                    inner = getattr(found, field, None) if field else found
+                    code = getattr(inner, "__code__", None)
+                    if code is not None and "/pandas/" in code.co_filename:
+                        self.known[code] = True
 
     def reset(self) -> None:
         self.depth = 0
@@ -159,6 +187,15 @@ def find_benchmarks(root: str) -> list:
     return list(disc_benchmarks(root, ignore_import_errors=True))
 
 
+def failed_modules(root: str) -> list[str]:
+    """The benchmark files that could not be imported."""
+    names = []
+    for path in sorted(Path(root).rglob("*.py")):
+        parts = path.relative_to(Path(root).parent).with_suffix("").parts
+        names.append(".".join(parts).removesuffix(".__init__"))
+    return [name for name in names if name not in sys.modules]
+
+
 def full_names(benchmark) -> list[str]:
     """The name with each set of parameters, as asv matches it with --bench."""
     if not benchmark.params:
@@ -184,8 +221,12 @@ def spread(benchmark) -> list[int]:
     return sorted(chosen)
 
 
-def run_benchmark(benchmark, which: list[int], watch: Watch, connection) -> None:
+def run_benchmark(
+    benchmark, which: list[int], watch: Watch, connection, folder: str
+) -> None:
     """Run one benchmark with some of its parameters, in a child process."""
+    # Some benchmarks write files with the same name.
+    os.chdir(folder)
     # If memory runs out, lose this process and not the one that waits for it.
     with contextlib.suppress(OSError):
         Path("/proc/self/oom_score_adj").write_text("1000")
@@ -200,8 +241,9 @@ def run_benchmark(benchmark, which: list[int], watch: Watch, connection) -> None
         name = names[i]
         if benchmark.params:
             benchmark.set_param_idx(i)
+        near = False
+        watch.reset()
         try:
-            watch.reset()
             with watch.on():
                 skip = benchmark.do_setup()
             if skip:
@@ -214,7 +256,10 @@ def run_benchmark(benchmark, which: list[int], watch: Watch, connection) -> None
                 total = perf_counter() - began
             benchmark.do_teardown()
         except Exception:
-            # It fails in the timed runs as well, which is where it is reported.
+            # The change may have broken it. The timed runs find that out, so put it
+            # first if it got as far as the changed code.
+            if watch.calls or near or watch.near:
+                found.append((name, 1.0))
             continue
         # A changed operator cannot be seen, so a benchmark that uses its module
         # counts as related, but comes after the ones that surely are.
@@ -230,18 +275,19 @@ def watch_parts(parts: list, watch: Watch, jobs: int) -> list:
 
     def one(part):
         receiver, sender = context.Pipe(duplex=False)
-        process = context.Process(
-            target=run_benchmark, args=(*part, watch, sender), daemon=True
-        )
-        process.start()
-        sender.close()
-        try:
-            return receiver.recv() if receiver.poll(TIMEOUT) else None
-        except EOFError:
-            return None
-        finally:
-            process.kill()
-            process.join()
+        with tempfile.TemporaryDirectory() as folder:
+            process = context.Process(
+                target=run_benchmark, args=(*part, watch, sender, folder), daemon=True
+            )
+            process.start()
+            sender.close()
+            try:
+                return receiver.recv() if receiver.poll(TIMEOUT) else None
+            except EOFError:
+                return None
+            finally:
+                process.kill()
+                process.join()
 
     with ThreadPoolExecutor(jobs) as pool:
         return list(pool.map(one, parts))
@@ -302,14 +348,18 @@ def main() -> None:
     root = str(Path(args.repo).resolve() / "asv_bench" / "benchmarks")
     sys.path.insert(0, os.path.dirname(root))
     report = {"watched": 0, "related": 0, "lost": [], "chosen": []}
+    report["changed"] = {}
     if args.pattern:
         names = [n for b in find_benchmarks(root) for n in full_names(b)]
+        report.update(lost=failed_modules(root))
         found = [(n, 0.0) for n in names if re.search(args.pattern, n)]
         report.update(watched=len(names), related=len(found))
         report["chosen"] = choose(found, args.limit)
     elif any((changed := changed_code(args.repo, args.base, args.head)).values()):
+        benchmarks = find_benchmarks(root)
         watch = Watch(changed, root)
-        total, found, lost = watch_all(find_benchmarks(root), watch, args.jobs)
+        total, found, lost = watch_all(benchmarks, watch, args.jobs)
+        lost += failed_modules(root)
         report.update(watched=total, related=len(found), lost=lost, changed=changed)
         report.update(chosen=choose(found, args.limit), shares=dict(found))
     Path(args.out).write_text(json.dumps(report, indent=1))

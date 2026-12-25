@@ -44,11 +44,19 @@ build() {
 
 main() {
     set -ex
-    apt-get update -q
-    DEBIAN_FRONTEND=noninteractive apt-get install -qy git curl ca-certificates
-    # Ubuntu updates itself in the background, which would disturb the timings.
-    systemctl disable --now unattended-upgrades apt-daily.timer \
-        apt-daily-upgrade.timer || true
+    # Ubuntu updates itself in the background, which would disturb the timings and
+    # can hold the lock that apt-get needs.
+    systemctl disable --now apt-daily.timer apt-daily-upgrade.timer \
+        unattended-upgrades || true
+    systemctl stop apt-daily.service apt-daily-upgrade.service || true
+    export DEBIAN_FRONTEND=noninteractive
+    for attempt in {1..10}; do
+        if apt-get update -q && apt-get install -qy git curl ca-certificates; then
+            break
+        fi
+        [ "$attempt" -lt 10 ]
+        sleep 15
+    done
     if ! command -v pixi; then
         curl -fsSL https://pixi.sh/install.sh |
             PIXI_VERSION=v0.82.1 PIXI_HOME=/usr/local PIXI_NO_PATH_UPDATE=1 bash
@@ -57,7 +65,8 @@ main() {
     git clone --quiet "https://github.com/$REPOSITORY" clone
     # The version number comes from the tags, which a fork may not have.
     git -C clone fetch --quiet --tags https://github.com/pandas-dev/pandas
-    git -C clone fetch --quiet origin "refs/pull/$PULL_REQUEST/head"
+    # The commit itself, because the author may have pushed again since.
+    git -C clone fetch --quiet origin "$HEAD"
     for tree in tools:"$TOOLS" base:"$BASE" head:"$HEAD"; do
         git -C clone worktree add --quiet --detach "$WORK/${tree%%:*}" "${tree#*:}"
     done
@@ -70,10 +79,23 @@ main() {
     python=.pixi/envs/asv/bin/python
     "head/$python" tools/ci/pr_benchmarks/related.py --repo clone \
         --base "$BASE" --head "$HEAD" --pattern "${PATTERN:-}" --out related.json
+    # What is left of the time limit, less a few minutes to stop and upload.
+    left=$((LIMIT - SECONDS / 60 - 5))
     "head/$python" tools/ci/pr_benchmarks/measure.py --related related.json \
         --bench-dir clone/asv_bench --base "$BASE" --head "$HEAD" \
         --base-python "base/$python" --head-python "head/$python" \
-        --minutes "$MINUTES" --machine "$MACHINE" --out results.json
+        --minutes "$((left < MINUTES ? left : MINUTES))" --machine "$MACHINE" --out results.json
 }
-# A subshell, so that a failure still reaches send_results.
-(main) >log.txt 2>&1
+# A separate process group, so that everything in it can be stopped at the limit and
+# a failure still reaches send_results.
+set -m
+(main) >log.txt 2>&1 &
+job=$!
+(
+    sleep "$((LIMIT * 60))"
+    echo "Stopped after $LIMIT minutes" >>log.txt
+    kill -- "-$job"
+) &
+timer=$!
+wait "$job"
+kill -- "-$timer" || true

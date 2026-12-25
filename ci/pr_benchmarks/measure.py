@@ -24,6 +24,42 @@ from time import monotonic
 # Neither version always goes first.
 ROUNDS = (("base", "head"), ("head", "base"), ("base", "head"))
 
+# Print the benchmark files that this version of pandas cannot import.
+FIND_BROKEN = """
+import importlib, pathlib, sys
+sys.path.insert(0, ".")
+for path in sorted(pathlib.Path("benchmarks").rglob("*.py")):
+    if path.name != "__init__.py":
+        try:
+            importlib.import_module(".".join(path.with_suffix("").parts))
+        except Exception:
+            print("BROKEN", path)
+"""
+
+
+def copy_benchmarks(python: str, bench_dir: Path, side: str) -> Path:
+    """
+    Copy the benchmarks, without the files that this version cannot import.
+
+    The files come from the pull request, so they may import something that the old
+    version does not have. One such file would stop asv from running any of them.
+    """
+    copy = bench_dir.with_name(f"{bench_dir.name}_{side}")
+    shutil.rmtree(copy, ignore_errors=True)
+    shutil.copytree(bench_dir, copy)
+    output = subprocess.run(
+        [python, "-P", "-c", FIND_BROKEN],
+        cwd=copy,
+        check=False,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout
+    for line in output.splitlines():
+        if line.startswith("BROKEN "):
+            print(f"{side}: {line}")
+            (copy / line.removeprefix("BROKEN ")).unlink()
+    return copy
+
 
 def run_once(
     python: str, commit: str, bench_dir: Path, names: list[str], seconds: float
@@ -50,7 +86,10 @@ def run_once(
     command += [f"--bench=^{re.escape(name)}$" for name in names]
     # asv exits with an error when any benchmark fails, so the file decides.
     subprocess.run(command, timeout=seconds, check=False, **options)
-    (path,) = (results / "here").glob(f"{commit[:8]}-*.json")
+    path = next((results / "here").glob(f"{commit[:8]}-*.json"), None)
+    if path is None:
+        print("asv wrote no results")
+        return {}
     data = json.loads(path.read_text())
     values = {}
     for name, row in data["results"].items():
@@ -65,7 +104,8 @@ def run_once(
 
 
 def units(bench_dir: Path) -> dict[str, str]:
-    data = json.loads((bench_dir / "results" / "benchmarks.json").read_text())
+    path = bench_dir / "results" / "benchmarks.json"
+    data = json.loads(path.read_text()) if path.exists() else {}
     return {k: v.get("unit", "") for k, v in data.items() if isinstance(v, dict)}
 
 
@@ -90,6 +130,9 @@ def main() -> None:
         "base": os.path.abspath(args.base_python),
         "head": os.path.abspath(args.head_python),
     }
+    dirs = {}
+    if names:
+        dirs = {s: copy_benchmarks(p, bench_dir, s) for s, p in pythons.items()}
     commits = {"base": args.base, "head": args.head}
     values: dict = {"base": defaultdict(list), "head": defaultdict(list)}
     unit: dict[str, str] = {}
@@ -101,12 +144,12 @@ def main() -> None:
             for side in order:
                 left = max(deadline - monotonic(), 1)
                 this_round[side] = run_once(
-                    pythons[side], commits[side], bench_dir, names, left
+                    pythons[side], commits[side], dirs[side], names, left
                 )
         except subprocess.TimeoutExpired:
             print("Out of time")
             break
-        unit = unit or units(bench_dir)
+        unit |= units(dirs["base"]) | units(dirs["head"])
         for side, found in this_round.items():
             for name, value in found.items():
                 values[side][name].append(value)

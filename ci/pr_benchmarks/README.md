@@ -10,6 +10,7 @@ with the commit it started from:
 
 Only people with write access can start a run. A run times at most 200 benchmarks,
 counting each set of parameters as one, and stops timing after two hours.
+Several requests on one pull request run one after another.
 
 ## How it works
 
@@ -22,16 +23,22 @@ counting each set of parameters as one, and stops timing after two hours.
 **Picking benchmarks.** `changed_code.py` finds the functions that differ between the
 two commits, in Python and Cython. `related.py` runs the benchmarks once and watches
 for those functions. It keeps the benchmarks that spend the largest share of their
-time in them. Two things it cannot see:
+time in them. The benchmarks that fail in changed code come first. What it cannot see:
 
 - code compiled by Numba
+- constants that another Python file imports, if only their value changes
+- options in the build files
 - changed Cython operators and properties, for which every benchmark that uses the
   module counts as related, after all others
 
+Some changes cannot be traced to single functions. A changed C file counts for all
+functions that its header declares, and a changed Cython template for all functions
+in it, so these pick more benchmarks than needed.
+
 **Comparing.** The two versions take turns, three times each. A benchmark is reported
-only if the middle values are more than 10% apart and every run of one version is
-slower than every run of the other. Small changes are therefore missed. The full
-timings are in the artifact of the workflow run.
+only if all three runs worked in both, the middle values are more than 10% apart and
+every run of one version is slower than every run of the other. Small changes are
+therefore missed. The full timings are in the artifact of the workflow run.
 
 ## Security
 
@@ -60,7 +67,8 @@ Then on GitHub, under Settings:
    Add the five outputs of the last command as environment **variables**. None of them
    is a secret.
 2. **Secrets and variables > Actions > Variables:** add `PR_BENCHMARKS` with the value
-   `on`. Delete it to turn everything off.
+   `on`. Change it to `off` to stop new runs. Machines that were left behind are then
+   still deleted, which would end if you removed the variable.
 
 The variable `MACHINE_SIZE` in the environment changes the machine from the default
 `Standard_D8as_v5`. A new subscription may need a quota increase for its size.

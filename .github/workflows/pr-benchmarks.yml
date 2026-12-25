@@ -58,17 +58,22 @@ jobs:
               ...repo, issue_number: issue.number, body,
             });
             const pattern = comment.body.slice('/benchmark'.length).trim();
-            if (!/^[\w.*|^$()\[\]+?-]{0,200}$/.test(pattern)) {
+            // The benchmark machine uses Python, so let Python judge the pattern.
+            const { status } = require('child_process').spawnSync(
+              'python3', ['-c', 'import re, sys; re.compile(sys.argv[1])', pattern],
+            );
+            if (!/^[\w.*|^$()\[\]+?-]{0,200}$/.test(pattern) || status !== 0) {
               await answer('That is not a benchmark name or pattern. Example: `/benchmark rolling.Methods`');
               return;
             }
             const { data: pull } = await github.rest.pulls.get({
               ...repo, pull_number: issue.number,
             });
-            // Compare with the commit the pull request started from, so that
-            // later changes on main do not count.
+            // Compare with the last commit of the target branch that the pull
+            // request has, so that other changes on that branch do not count.
+            // pull.base.sha can be older than that.
             const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
-              ...repo, basehead: `${pull.base.sha}...${pull.head.sha}`, per_page: 1,
+              ...repo, basehead: `${pull.base.ref}...${pull.head.sha}`, per_page: 1,
             });
             await github.rest.reactions.createForIssueComment({
               ...repo, comment_id: comment.id, content: 'eyes',
@@ -83,11 +88,13 @@ jobs:
     needs: check
     if: needs.check.outputs.allowed == 'yes'
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 210
     # Azure trusts only this environment, and it accepts only the main branch.
     environment: azure-benchmarks
     concurrency:
       group: pr-benchmarks-${{ github.event.issue.number }}
+      # Otherwise a third request would cancel the second
+      queue: max
     permissions:
       contents: read
       id-token: write
@@ -150,7 +157,8 @@ jobs:
 
   cleanup:
     name: Delete machines left behind
-    if: vars.PR_BENCHMARKS == 'on' && github.event_name == 'schedule'
+    # Also when it is "off", so that turning it off leaves no machine running
+    if: vars.PR_BENCHMARKS != '' && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     environment: azure-benchmarks
     permissions:

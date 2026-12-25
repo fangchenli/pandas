@@ -1,3 +1,4 @@
+import multiprocessing
 from pathlib import Path
 import subprocess
 import sys
@@ -9,9 +10,16 @@ sys.path.insert(0, str(Path(__file__).parents[2] / "ci" / "pr_benchmarks"))
 
 from changed_code import (
     changed_code,
+    changed_cython,
     changed_python,
 )
-from related import choose
+import measure
+from related import (
+    Watch,
+    choose,
+    failed_modules,
+    run_benchmark,
+)
 from report import (
     compare,
     write_comment,
@@ -35,12 +43,67 @@ def test_changed_python_ignores_what_does_not_run():
     def edited(x):
         return x + 1
     """
-    assert changed_python(dedent(old), dedent(new)) == {"edited"}
+    assert changed_python(dedent(old), dedent(new)) == ({"edited"}, {})
 
 
 def test_changed_python_follows_constants():
     old = "LIMIT = 1\ndef uses():\n    return LIMIT\ndef other():\n    return 2\n"
-    assert changed_python(old, old.replace("= 1", "= 5")) == {"uses"}
+    assert changed_python(old, old.replace("= 1", "= 5")) == ({"uses"}, {})
+
+
+@pytest.mark.parametrize(
+    "old, new, changed, inherited",
+    [
+        # A constant that another class has too
+        ("class B:\n    x = 1", "class B:\n    x = 9", {"A.f", "B.g"}, {}),
+        # An import from somewhere else
+        ("from a import x", "from b import x", {"A.f", "B.g"}, {}),
+        # A method that now comes from the parent class
+        (
+            "class C(A):\n    def f(self): pass",
+            "class C(A):\n    pass",
+            set(),
+            {"C": ["f"]},
+        ),
+        # Another parent class
+        (
+            "class C(A):\n    def h(self): pass",
+            "class C(B):\n    def h(self): pass",
+            {"C.h"},
+            {"C": []},
+        ),
+        # A decorator of a class
+        (
+            "class C:\n    def h(self): pass",
+            "@fast\nclass C:\n    def h(self): pass",
+            {"C.h"},
+            {},
+        ),
+        # Only for type checkers
+        (
+            "if TYPE_CHECKING:\n    from a import x",
+            "if TYPE_CHECKING:\n    from b import x",
+            set(),
+            {},
+        ),
+    ],
+)
+def test_changed_python_outside_functions(old, new, changed, inherited):
+    rest = """
+class A:
+    x = 1
+    def f(self): return self.x
+
+class B:
+    x = 2
+    def g(self): return self.x
+"""
+    if old.startswith("class B"):
+        # Replace the class in place
+        old, new = (rest.replace("x = 1", f"x = {v[-1]}") for v in (old, new))
+    else:
+        old, new = f"{old}\n{rest}", f"{new}\n{rest}"
+    assert changed_python(old, new) == (changed, inherited)
 
 
 @pytest.fixture
@@ -98,10 +161,208 @@ def test_changed_cython_reaches_what_python_calls(tmp_path, commit):
     }
 
 
+CYTHON = """
+from a cimport one, two
+
+cdef int LIMIT = 5
+
+cdef class Table:
+    cdef:
+        int size
+
+    def get(self):
+        return self.size
+
+@cython.boundscheck(False)
+cdef (int64_t, int) pair(int x):
+    return one(x), LIMIT
+
+def other(int x):
+    return two(x)
+"""
+
+
+@pytest.mark.parametrize(
+    "old, new, expected",
+    [
+        ("@cython.boundscheck(False)\n", "", {"pair"}),
+        ("return one(x), LIMIT", "return one(x), 3", {"pair"}),
+        ("LIMIT = 5", "LIMIT = 50", {"LIMIT"}),
+        ("int size", "long size", {"size"}),
+        ("from a cimport one, two", "from a cimport one\nfrom b cimport two", {"two"}),
+        ("def other(int x):\n    return two(x)\n", "", {"other"}),
+        ("cdef class Table:", "cdef class Table(Base):", {"get", "pair", "other"}),
+        ("\nfrom a", "# cython: wraparound=False\nfrom a", {"get", "pair", "other"}),
+        ("cdef int LIMIT", "# A comment\ncdef int LIMIT", set()),
+        ("cdef int LIMIT", "cdef int MORE = 1\ncdef int LIMIT", set()),
+    ],
+)
+def test_changed_cython(old, new, expected):
+    assert CYTHON.count(old) == 1
+    assert changed_cython(CYTHON, CYTHON.replace(old, new)) == expected
+
+
+def test_cython_helper_used_through_its_module(tmp_path, commit):
+    files = {
+        "pandas/_libs/util.pxd": "cdef inline bint is_nan(object x):\n    return 0\n",
+        "pandas/_libs/a.pyx": """
+        from pandas._libs cimport util
+        def first(x):
+            return util.is_nan(x)
+        """,
+        "pandas/_libs/b.pyx": """
+        cimport pandas._libs.util as u
+        def second(x):
+            return u.is_nan(x)
+        """,
+        "pandas/_libs/c.pyx": """
+        def third(is_nan):
+            return is_nan(1)
+        """,
+    }
+    base = commit(files)
+    head = commit({"pandas/_libs/util.pxd": files["pandas/_libs/util.pxd"] + "    0\n"})
+    cython = changed_code(str(tmp_path), base, head)["cython"]
+    assert cython["pandas._libs.a"] == ["first"]
+    assert cython["pandas._libs.b"] == ["second"]
+    assert "pandas._libs.c" not in cython
+
+
+def test_changed_c_files(tmp_path, commit):
+    include = "pandas/_libs/include/pandas"
+    files = {
+        "pandas/_libs/meson.build": """
+        libs = {
+            'json': {
+                'sources': ['src/json.c', 'src/encode.c'],
+            },
+            'user': {'sources': ['user.pyx']},
+        }
+        """,
+        "pandas/_libs/src/json.c": "int json;\n",
+        "pandas/_libs/src/encode.c": "int encode;\n",
+        f"{include}/inner.h": "int inner(int);\n",
+        f"{include}/outer.h": '#include "pandas/inner.h"\n',
+        "pandas/_libs/src/inner_sse2.c": '#include "pandas/inner.h"\n',
+        "pandas/_libs/user.pyx": """
+        cdef extern from "pandas/outer.h":
+            int inner(int x) nogil
+
+        def uses(x):
+            return inner(x)
+
+        def unrelated(x):
+            return x
+        """,
+    }
+    base = commit(files)
+    middle = commit({"pandas/_libs/src/encode.c": "int faster;\n"})
+    result = changed_code(str(tmp_path), base, middle)
+    assert result["cython"] == {"pandas._libs.json": [".*"]}
+    text = files["pandas/_libs/src/inner_sse2.c"] + "int x;\n"
+    head = commit({"pandas/_libs/src/inner_sse2.c": text})
+    result = changed_code(str(tmp_path), middle, head)
+    assert result["cython"] == {"pandas._libs.user": ["inner", "uses"]}
+
+
+def test_changed_binary_file(tmp_path, commit):
+    base = commit({"pandas/a.py": "x = 1\n"})
+    path = tmp_path / "pandas" / "tests" / "data.xlsx"
+    path.parent.mkdir()
+    path.write_bytes(b"\xa7\xff\x00")
+    head = commit({"pandas/a.py": "def f(): pass\n"})
+    assert changed_code(str(tmp_path), base, head)["python"] == {"pandas/a.py": ["f"]}
+
+
 def test_changed_tests_and_docs_need_no_benchmarks(tmp_path, commit):
     base = commit({"pandas/a.py": "x = 1\n"})
     head = commit({"pandas/tests/test_a.py": "def test(): pass\n", "doc/a.rst": "a"})
     assert not any(changed_code(str(tmp_path), base, head).values())
+
+
+@pytest.fixture
+def watch():
+    if sys.version_info < (3, 12):
+        pytest.skip("needs sys.monitoring")
+
+    def watch(**changed):
+        empty = {"python": {}, "benchmarks": {}, "cython": {}}
+        empty |= {"inherited": {}, "unseen": []}
+        return Watch(empty | changed, "/repo/asv_bench/benchmarks")
+
+    return watch
+
+
+def test_watch_marks_inherited_methods(watch, tmp_path, monkeypatch):
+    path = tmp_path / "pandas" / "watched_example.py"
+    path.parent.mkdir()
+    path.write_text(
+        "class A:\n"
+        "    def take(self): pass\n"
+        "    def other(self): pass\n"
+        "class B(A): pass\n"
+    )
+    monkeypatch.syspath_prepend(str(path.parent))
+    import watched_example
+
+    inherited = {"watched_example.py": {"B": ["take"], "Gone": ["x"]}}
+    watched = watch(inherited=inherited)
+    assert watched.is_changed_python(watched_example.A.take.__code__)
+    assert not watched.is_changed_python(watched_example.A.other.__code__)
+
+
+@pytest.mark.parametrize("changed, found", [(True, [("a", 1.0)]), (False, [])])
+def test_benchmark_that_fails_in_changed_code_is_kept(watch, changed, found, tmp_path):
+    def fails():
+        raise TypeError
+
+    class Benchmark:
+        name = "a"
+        params = ()
+        _setup_cache = None
+        func = staticmethod(fails)
+
+        def do_setup(self):
+            return False
+
+        def _build_params(self):
+            return ()
+
+    watched = watch()
+    watched.known[fails.__code__] = changed
+    # In a child process, because run_benchmark closes the output
+    context = multiprocessing.get_context("fork")
+    receiver, sender = context.Pipe(duplex=False)
+    args = (Benchmark(), [0], watched, sender, str(tmp_path))
+    process = context.Process(target=run_benchmark, args=args)
+    process.start()
+    sender.close()
+    assert receiver.recv() == found
+    process.join()
+
+
+def test_failed_modules(tmp_path):
+    root = tmp_path / "benchmarks"
+    root.mkdir()
+    (root / "broken.py").write_text("import nothing_like_this\n")
+    assert failed_modules(str(root)) == ["benchmarks.broken"]
+
+
+def test_benchmarks_that_the_old_version_cannot_import(tmp_path):
+    bench = tmp_path / "asv_bench"
+    (bench / "benchmarks").mkdir(parents=True)
+    for name, text in (("good", "x = 1"), ("new", "import nothing_like_this")):
+        (bench / "benchmarks" / f"{name}.py").write_text(text)
+    copy = measure.copy_benchmarks(sys.executable, bench, "base")
+    assert (copy / "benchmarks" / "good.py").exists()
+    assert not (copy / "benchmarks" / "new.py").exists()
+    assert (bench / "benchmarks" / "new.py").exists()
+
+
+def test_asv_without_results(tmp_path, monkeypatch):
+    monkeypatch.setattr(measure.subprocess, "run", lambda *args, **kwargs: None)
+    assert measure.run_once(sys.executable, "a" * 40, tmp_path, ["a"], 1) == {}
+    assert measure.units(tmp_path) == {}
 
 
 def test_choose_takes_turns_between_benchmarks():
@@ -119,6 +380,8 @@ def test_choose_takes_turns_between_benchmarks():
         ([1.0, 1.5, 1.6], "same"),
         ([], "failed"),
         ([float("nan"), "1", None], "failed"),
+        # Too few runs to tell a change from noise
+        ([1.5, 1.6], "unsure"),
     ],
 )
 def test_compare(head, group):
@@ -128,8 +391,8 @@ def test_compare(head, group):
 
 def test_comment_is_safe():
     name = "a`|\n@everyone <img src=x> [x](https://example.com)"
-    timing = {"name": name, "unit": "seconds", "base": [1.0], "head": [2.0]}
-    results = {"timings": [timing], "rounds": 1, "machine": "`@someone"}
+    timing = {"name": name, "unit": "seconds", "base": [1.0] * 3, "head": [2.0] * 3}
+    results = {"timings": [timing], "rounds": 3, "machine": "`@someone"}
     comment = write_comment(results, "b" * 40, "h" * 40, "https://url", "")
     (row,) = (line for line in comment.splitlines() if "a?" in line)
     assert row.count("`") == 2
@@ -142,3 +405,29 @@ def test_comment_is_safe():
 )
 def test_comment_without_results(results):
     assert write_comment(results, "b" * 40, "h" * 40, "https://url", "")
+
+
+def comment(*timings, **results):
+    rows = [dict(zip(("name", "base", "head"), row, strict=True)) for row in timings]
+    results = {"timings": rows, "rounds": 3, **results}
+    return write_comment(results, "b" * 40, "h" * 40, "https://url", "")
+
+
+def test_comment_when_nothing_was_compared():
+    text = comment(("broken", [1.0] * 3, []))
+    assert "No change" not in text
+    assert "Nothing could be compared" in text
+    assert "### Failed after the change\n\n- `broken`" in text
+
+
+def test_comment_counts_only_what_was_compared():
+    text = comment(("a", [1.0] * 3, [1.0] * 3), ("b", [1.0], [2.0]))
+    assert "**No change in speed** in 1 timings" in text
+    assert "1 ran too few times" in text
+
+
+def test_comment_after_an_incomplete_search():
+    text = comment(lost=["a.b`"])
+    assert "incomplete" in text
+    assert "`a.b?`" in text
+    assert "incomplete" not in comment()

@@ -16,7 +16,9 @@ from statistics import median
 
 MAX_BYTES = 20_000_000
 MAX_ROWS = 30
+MAX_NAMES = 10
 FACTOR = 1.1
+MIN_RUNS = 3  # With fewer, noise often looks like a change
 SCALES = {
     "seconds": ((1, "s"), (1e-3, "ms"), (1e-6, "μs"), (1e-9, "ns")),
     "bytes": ((2**30, "GiB"), (2**20, "MiB"), (2**10, "KiB"), (1, "B")),
@@ -55,13 +57,15 @@ def show(value: float, unit: object) -> str:
 
 def compare(timings: object) -> dict[str, list]:
     """
-    Sort the timings into slower, faster, same and failed.
+    Sort the timings into slower, faster, same, failed and unsure.
 
     A difference counts only if the middle values are 10% apart and every run of
     one version was slower than every run of the other. In a test of one build
     against itself, that removed all the false alarms.
     """
-    groups: dict[str, list] = {"slower": [], "faster": [], "same": [], "failed": []}
+    groups: dict[str, list] = {
+        name: [] for name in ("slower", "faster", "same", "failed", "unsure")
+    }
     for timing in timings if isinstance(timings, list) else ():
         if not isinstance(timing, dict):
             continue
@@ -70,6 +74,9 @@ def compare(timings: object) -> dict[str, list]:
         if not base or not head:
             # A benchmark that is new or that the old version cannot run.
             groups["failed"].append((name, bool(base), bool(head)))
+            continue
+        if min(len(base), len(head)) < MIN_RUNS:
+            groups["unsure"].append(name)
             continue
         ratio = median(head) / median(base)
         row = (ratio, name, median(base), median(head), timing.get("unit"))
@@ -107,16 +114,30 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
     if "timings" not in results or (total and not rounds):
         return f"The benchmark run for {commits} did not finish. {link}\n"
     related = count(results.get("related"))
+    lost = results.get("lost")
+    lost = [clean(name) for name in lost] if isinstance(lost, list) else []
+    missing = []
+    if lost:
+        shown = ", ".join(f"`{name}`" for name in lost[:MAX_NAMES])
+        more = f" and {len(lost) - MAX_NAMES} more" if len(lost) > MAX_NAMES else ""
+        missing = [f"Could not be checked: {shown}{more}.", ""]
     if not total:
+        if lost:
+            lines = [f"**Found no benchmarks to run**, but the search for {commits}"]
+            lines += [f"was incomplete. {link}", "", *missing]
+            return "\n".join(lines)
         what = f"match `{clean(pattern)}`" if pattern else "run the code that changed"
         return f"No benchmarks {what} in {commits}. {link}\n"
 
     slower, faster = len(groups["slower"]), len(groups["faster"])
-    if slower or faster:
+    compared = slower + faster + len(groups["same"])
+    if not compared:
+        summary = "**Nothing could be compared**"
+    elif slower or faster:
         summary = f"**{slower} slower, {faster} faster**, {len(groups['same'])} same"
     else:
         summary = "**No change in speed**"
-    chosen = f"{total} timings"
+    chosen = f"{compared or total} timings"
     if related > total:
         chosen += f" out of {related} that "
         chosen += "match" if pattern else "run the changed code"
@@ -125,7 +146,7 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
     lines = [f"{summary} in {chosen}: {commits}.", ""]
     lines += table("Slower", groups["slower"])
     lines += table("Faster", groups["faster"])
-    if groups["failed"]:
+    if groups["failed"] or groups["unsure"]:
         only_head = sum(head and not base for _, base, head in groups["failed"])
         only_base = sum(base and not head for _, base, head in groups["failed"])
         neither = len(groups["failed"]) - only_head - only_base
@@ -135,10 +156,19 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
                 (only_base, "worked only before the change"),
                 (only_head, "worked only after the change"),
                 (neither, "did not work in either version"),
+                (len(groups["unsure"]), "ran too few times"),
             )
             if n
         ]
         lines += [f"Not compared: {', '.join(parts)}.", ""]
+        broken = [name for name, base, head in groups["failed"] if base and not head]
+        if broken:
+            lines += ["### Failed after the change", ""]
+            lines += [f"- `{name}`" for name in broken[:MAX_ROWS]]
+            if len(broken) > MAX_ROWS:
+                lines.append(f"- {len(broken) - MAX_ROWS} more")
+            lines.append("")
+    lines += missing
     machine = clean(results.get("machine") or "unknown machine")
     lines.append(
         f"<sub>Both versions took turns on one `{machine}`, {rounds} runs each. "
