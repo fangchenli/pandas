@@ -28,6 +28,7 @@ from pandas.core.dtypes.generic import (
 from pandas.core.dtypes.missing import isna
 
 from pandas.core.arrays import BaseMaskedArray
+from pandas.lazy import row_functions
 from pandas.lazy.backends import domain
 from pandas.lazy.backends.grouped import (
     ELEMENT_INTERPOLATIONS,
@@ -1448,6 +1449,10 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "dt_date": lambda ev, node, args: args[0].dt.date,
     "dt_time": lambda ev, node, args: args[0].dt.time,
     "dt_days_in_month": lambda ev, node, args: args[0].dt.days_in_month,
+    "dt_truncate": lambda ev, node, args: row_functions.truncate(
+        args[0], node.kwargs["unit"]
+    ),
+    "dt_month_end": lambda ev, node, args: row_functions.month_end(args[0]),
     "dt_floor": lambda ev, node, args: args[0].dt.floor(node.kwargs["unit"]),
     "dt_ceil": lambda ev, node, args: args[0].dt.ceil(node.kwargs["unit"]),
     "dt_round": lambda ev, node, args: args[0].dt.round(node.kwargs["unit"]),
@@ -1476,6 +1481,12 @@ _CALLS: dict[str, Callable[..., Any]] = {
     "lead": _call_lag,
     "shift": _call_shift,
     "clip": _call_clip,
+    **{
+        name: lambda ev, node, args: row_functions.number_function(
+            node.function, args[0]
+        )
+        for name in ("sqrt", "exp", "log", "log2", "log10", "log1p", "floor", "ceil")
+    },
     "round": lambda ev, node, args: args[0].round(node.kwargs["decimals"]),
     "diff": _call_diff,
     "pct_change": _call_pct_change,

@@ -295,6 +295,8 @@ class Rows:
         self._computed: dict[object, object] = {}
         # tests of membership in other rows' values: flag -> (key, values)
         self._members: dict[str, tuple[Expr, LazyDataFrame]] = {}
+        # the same for ``found_in``: values beside keys
+        self._tables: set[str] = set()
         if given is None and not callable(labelled):
             mark(labelled)
 
@@ -461,13 +463,25 @@ class Rows:
         self._members[flag] = key, values
         return col(flag).is_not_null()
 
+    def found_in(self, key: Expr, table: LazyDataFrame) -> Expr:
+        """The value beside ``key`` in ``table``, of columns key and value, in which
+        no key is twice."""
+        flag = f"{_MEMBER_PREFIX}{len(self._members)}"
+        self._members[flag] = key, table
+        self._tables.add(flag)
+        return col(flag)
+
     def _flag(self, ir: IRNode) -> str | None:
         """The flag ``ir`` tests, if it is an expression of ``member``."""
         if isinstance(ir, Cast):  # to another storage of true and false
             ir = ir.arg
         if isinstance(ir, Call) and ir.function == "is_not_null":
             (arg,) = ir.args
-            if isinstance(arg, FieldRef) and arg.name in self._members:
+            if (
+                isinstance(arg, FieldRef)
+                and arg.name in self._members
+                and arg.name not in self._tables
+            ):
                 return arg.name
         return None
 
@@ -480,8 +494,11 @@ class Rows:
             key, values = self._members[flag]
             ldf, on = self._key_column(ldf, flag, key)
             name = f"{flag}_value"  # not a name that ``ldf`` has
-            values = values.select(col(values.columns[0]).alias(name))
-            unique = values.distinct().with_columns(lit(1).alias(flag))
+            if flag in self._tables:
+                unique = values.select(col("key").alias(name), col("value").alias(flag))
+            else:
+                values = values.select(col(values.columns[0]).alias(name))
+                unique = values.distinct().with_columns(lit(1).alias(flag))
             columns = [col(c) for c in ldf.columns]
             ldf = ldf.join(unique, left_on=on, right_on=name, how="left")
             ldf = ldf.select(*columns, col(flag))
@@ -717,6 +734,7 @@ class Rows:
             return self
         rows = Rows(self.plain, self.plain, RANGE)
         rows._members, rows._count = self._members, self._count
+        rows._tables = self._tables
         return rows
 
     # --- running ---
@@ -927,9 +945,7 @@ class Rows:
         return Unknown(Constant(Total(ldf._plan), dtype), dtype)
 
     def unknown_count(self) -> Unknown:
-        one = f"{INDEX_PREFIX}one"
-        ldf = self.plain.with_columns(lit(1).alias(one))
-        ldf = ldf.agg(col(one).count().alias("value"))
+        ldf = self.plain.agg(lit(1).count().alias("value"))
         dtype = ldf.schema["value"]
         return Unknown(Constant(Total(ldf._plan), dtype), dtype)
 

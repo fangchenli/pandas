@@ -686,6 +686,10 @@ class Proxy:
     def __array_ufunc__(
         self, ufunc: np.ufunc, method: str, *inputs: object, **kwargs: object
     ) -> Any:
+        if UNRUN.get():
+            from pandas.lazy.capture.unrun_numpy import planned_ufunc
+
+            return planned_ufunc(ufunc, method, inputs, kwargs)
         kind, why = "fallback", "not captured"
         series = [value for value in inputs if isinstance(value, Proxy)]
         for value in series:

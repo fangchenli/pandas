@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import re
 from typing import (
     TYPE_CHECKING,
@@ -9,8 +10,13 @@ from typing import (
 )
 
 import numpy as np
+import pyarrow as pa
 from sqlglot import exp
 
+from pandas import (
+    StringDtype,
+    Timedelta,
+)
 from pandas.lazy.ir import (
     Call,
     Cast,
@@ -122,6 +128,25 @@ def without_missing(ir: IRNode) -> Iterator[str]:
                 yield arg.name
 
 
+def _as_time(c: Column) -> Column:
+    sql = c.sql
+    if isinstance(sql, exp.Cast) and sql.to.is_type("DATE"):
+        sql = sql.this
+    return Column(cast(sql, "TIMESTAMP"), c.missing)
+
+
+def _texts_of(ir: IRNode) -> set[object]:
+    """All texts that ``when / then`` of constants can give, or something that is
+    no category."""
+    ir = strip(ir)
+    if isinstance(ir, Literal):
+        return set() if ir.value is None else {ir.value}
+    if isinstance(ir, Call) and ir.function == "case_when":
+        chosen = [value for _, value in ir.kwargs["cases"]]
+        return set().union(*map(_texts_of, [*chosen, ir.kwargs["otherwise"]]))
+    return {None}
+
+
 class Values:
     """Expressions over the columns of a block."""
 
@@ -137,12 +162,23 @@ class Values:
         return infer_expr_dtype(ir, self.schema)
 
     def _kind(self, ir: IRNode) -> str:
-        """The NumPy kind of a value ("i", "u", "f", "b", "M", "m", "O") or "text"."""
+        """The NumPy kind of a value ("i", "u", "f", "b", "M", "m", "O") or "text".
+
+        "c" is text of known categories, which sorts by their order.
+        """
         dtype = self._dtype(ir)
+        if dtype.categorical is not None:
+            if not isinstance(dtype.categorical.categories.dtype, StringDtype):
+                raise SQLWriteError("categories that are not text")
+            return "c"
+        if dtype.arrow_type is not None and pa.types.is_dictionary(dtype.arrow_type):
+            raise SQLWriteError("categories that are not known")
         if dtype.is_string():
             return "text"
         if dtype.is_datetime():
             return "M"
+        if dtype.arrow_type is not None and pa.types.is_duration(dtype.arrow_type):
+            return "m"
         if dtype.numpy_dtype is None:
             return "O"
         kind = np.dtype(dtype.numpy_dtype).kind
@@ -240,13 +276,43 @@ class Values:
             if ir.function != "add" or kinds != ["text", "text"]:
                 raise SQLWriteError(f"{ir.function} of text")
             return Column(both(exp.DPipe, a.sql, b.sql), missing)
+        if ir.function == "subtract" and kinds == ["M", "M"]:
+            # (DATE values give a number of days)
+            a, b = _as_time(a), _as_time(b)
         return Column(both(_ARITHMETIC[ir.function], a.sql, b.sql), missing)
+
+    def _lengths(self, ir: Call) -> tuple[exp.Expr, bool] | None:
+        """How often a length of time, the constant that is divided by, is in the
+        lengths of a column. None if they are numbers."""
+        a, b = ir.args[0], strip(ir.args[1])
+        if self._kind(a) != "m":
+            return None
+        if not isinstance(b, Literal) or not isinstance(
+            b.value, (datetime.timedelta, np.timedelta64)
+        ):
+            raise SQLWriteError("a length of time divided by something else")
+        c = self.column(a)
+        seconds = exp.Extract(this=exp.Var(this="EPOCH"), expression=c.sql)
+        unit = float(Timedelta(b.value).total_seconds())
+        out = cast(seconds, "DOUBLE")
+        if unit != 1:
+            whole = int(unit) if unit.is_integer() else unit
+            out = both(exp.Div, out, number(whole))
+        return out, c.missing
+
+    def _lookup(self, ir: Call) -> Column:
+        """The value beside a key in another table: a subquery for each row. The
+        database raises if there are two, as pandas does."""
+        key, table = self.column(ir.args[0]), ir.kwargs["table"]
+        return self.writer.found_by(key, table)
 
     def _comparison(self, ir: Call) -> Column:
         a, b = (self.column(arg) for arg in ir.args)
         kinds = [self._kind(arg) for arg in ir.args]
         if "b" in kinds and kinds != ["b", "b"]:
             (a, b), _ = self._numbers(ir)
+        if "c" in kinds and ir.function not in ("equal", "not_equal"):
+            raise SQLWriteError("< or > of categories")
         test = both(_COMPARE[ir.function], a.sql, b.sql)
         return self._answer(ir, test, a.missing or b.missing)
 
@@ -271,6 +337,35 @@ class Values:
         (c,), _ = self._numbers(ir)
         return Column(exp.Abs(this=c.sql), c.missing)
 
+    def _number_function(self, ir: Call) -> Column:
+        """NULL where there is no answer, for which databases raise. That is also
+        so for the logarithm of 0, where pandas has minus infinity."""
+        (c,), (kind,) = self._numbers(ir)
+        x, f = c.sql, ir.function
+        if f in ("floor", "ceil"):
+            if kind in "iu":
+                return c
+            return Column((exp.Floor if f == "floor" else exp.Ceil)(this=x), c.missing)
+        x = cast(x, "DOUBLE") if kind in "iu" else x
+        if f == "exp":
+            return Column(exp.Exp(this=x), c.missing)
+        if f == "sqrt":
+            root = only_if(both(exp.GTE, x, number(0)), exp.Sqrt(this=x.copy()))
+            return Column(root, True)
+        x = both(exp.Add, x, number(1)) if f == "log1p" else x
+        log = self._logarithm(f, x.copy())
+        return Column(only_if(both(exp.GT, x, number(0)), log), True)
+
+    def _logarithm(self, f: str, x: exp.Expr) -> exp.Expr:
+        if f == "log10" and self.dialect in ("duckdb", "postgres"):
+            return exp.Anonymous(this="LOG10", expressions=[x])
+        if f == "log2" and self.dialect == "duckdb":
+            return exp.Anonymous(this="LOG2", expressions=[x])
+        base = {"log2": 2, "log10": 10}.get(f)
+        if base is None:
+            return exp.Ln(this=x)
+        return both(exp.Div, exp.Ln(this=x), exp.Ln(this=number(base)))
+
     def _divisor(self, ir: Call, b: Column) -> Column:
         """NULL for zero. Databases raise, or give NULL or infinity (as pandas)."""
         divisor = strip(ir.args[1])
@@ -283,6 +378,9 @@ class Values:
         return Column(exp.Nullif(this=b.sql, expression=number(0)), True)
 
     def _divide(self, ir: Call) -> Column:
+        lengths = self._lengths(ir)
+        if lengths is not None:
+            return Column(*lengths)
         (a, b), kinds = self._numbers(ir)
         b = self._divisor(ir, b)
         left = a.sql
@@ -324,6 +422,10 @@ class Values:
         return Column(out, a.missing or b.missing)
 
     def _floor_divide(self, ir: Call) -> Column:
+        lengths = self._lengths(ir)
+        if lengths is not None:
+            share, missing = lengths
+            return Column(cast(exp.Floor(this=share), "BIGINT"), missing)
         a, b, whole = self._by(ir)
         if whole:
             # rounded down, where SQL cuts off: so divide what divides exactly
@@ -433,7 +535,7 @@ class Values:
 
     def _format(self, ir: Call) -> Column:
         c, form = self.column(ir.args[0]), ir.kwargs["format"]
-        if re.sub("%[YmdHMS]", "", form).count("%"):
+        if re.sub("%[YmdHMSABaby]", "", form).count("%"):
             raise SQLWriteError(f"dt.strftime({form!r})")
         return Column(exp.TimeToStr(this=c.sql, format=string(form)), c.missing)
 
@@ -555,9 +657,50 @@ class Values:
         out = exp.TimestampTrunc(this=c.sql, unit=exp.Var(this=unit))
         return Column(out, c.missing)
 
+    def _truncate(self, ir: Call) -> Column:
+        c = self.column(ir.args[0])
+        unit = exp.Var(this=ir.kwargs["unit"].upper())
+        return Column(exp.TimestampTrunc(this=c.sql, unit=unit), c.missing)
+
+    def _month_end(self, ir: Call) -> Column:
+        c = self.column(ir.args[0])
+        start = exp.TimestampTrunc(this=c.sql, unit=exp.Var(this="MONTH"))
+        month, day = (
+            exp.Interval(this=string("1"), unit=exp.Var(this=unit))
+            for unit in ("MONTH", "DAY")
+        )
+        return Column(both(exp.Sub, both(exp.Add, start, month), day), c.missing)
+
+    def order_of(self, ir: IRNode) -> exp.Expr:
+        """What sorts as the values of ``ir`` do."""
+        sql = self.column(ir).sql
+        categorical = self._dtype(ir).categorical
+        if categorical is None or self._kind(ir) != "c":
+            return sql
+        names = categorical.categories.tolist()
+        if names == sorted(names):
+            return sql
+        places = [
+            exp.If(this=string(name), true=number(at)) for at, name in enumerate(names)
+        ]
+        return exp.Case(this=sql, ifs=places)
+
+    def _as_category(self, ir: Cast, c: Column) -> Column:
+        """A text that is no category becomes a missing value."""
+        known = {*self._dtype(ir).categorical.categories}  # type: ignore[union-attr]
+        if _texts_of(ir.arg) <= known:
+            return c
+        names = [string(name) for name in sorted(known)]
+        test = exp.In(this=c.sql.copy(), expressions=names)
+        return Column(only_if(test, c.sql), True)
+
     def _cast(self, ir: Cast) -> Column:
         c, before, dtype = self.column(ir.arg), self._kind(ir.arg), self._dtype(ir)
         after = self._kind(ir)
+        if after == "c" and before in ("text", "c"):
+            return self._as_category(ir, c)
+        if after == "text" and before == "c":
+            return c
         if isinstance(c.sql, exp.Null) and after in _TYPES:
             return Column(cast(c.sql, _TYPES[after]), True)
         width = 0
@@ -580,7 +723,10 @@ class Values:
         if before == "O" and str(ir.target_dtype) == "boolean":
             # (true, false and None in a NumPy column)
             return Column(cast(c.sql, "BOOLEAN"), c.missing)
-        if after == "text" and before in ("i", "u"):
+        arg = strip(ir.arg)
+        part_of_time = isinstance(arg, Call) and arg.function.startswith("dt_")
+        # (the year of a time that may be missing is a float in pandas)
+        if after == "text" and (before in ("i", "u") or part_of_time):
             return Column(cast(c.sql, "TEXT"), c.missing)
         raise SQLWriteError(f"a cast to {ir.target_dtype} of values of kind {before}")
 
@@ -601,6 +747,8 @@ class Values:
             return e if over is None else window(e, over)
 
         c, kind = self.column(arg), self._kind(arg)
+        if kind == "c" and f not in ("count", "n_unique", "first", "last"):
+            raise SQLWriteError(f"{f}() of categories")
         empty = c.missing or may_be_empty  # no value may be left to aggregate
         x = c.sql
         if f == "count":
@@ -730,7 +878,7 @@ class Values:
         if ir.function == "rank":
             method = ir.kwargs.get("method", "min")
         c = self.column(ir.args[0])
-        order = [(c.sql, not ir.kwargs.get("ascending", True))]
+        order = [(self.order_of(ir.args[0]), not ir.kwargs.get("ascending", True))]
         name = "DENSE_RANK" if method == "dense" else "RANK"
         out = window(exp.Anonymous(this=name), by, order)
         if method in ("average", "max"):
@@ -847,6 +995,13 @@ _RULES: dict[str, Callable[[Values, Call], Column]] = {
     "between": Values._between,
     "clip": Values._clip,
     "round": Values._round,
+    **dict.fromkeys(
+        ("sqrt", "exp", "log", "log2", "log10", "log1p", "floor", "ceil"),
+        Values._number_function,
+    ),
+    "lookup": Values._lookup,
+    "dt_truncate": Values._truncate,
+    "dt_month_end": Values._month_end,
     "case_when": Values._case_when,
     "str_startswith": Values._affix,
     "str_endswith": Values._affix,

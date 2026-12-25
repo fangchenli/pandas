@@ -14,6 +14,7 @@ from typing import (
 import numpy as np
 
 from pandas import (
+    ArrowDtype,
     CategoricalDtype,
     DataFrame,
     DatetimeTZDtype,
@@ -29,7 +30,10 @@ from pandas.lazy.capture.base import (
     wrap,
 )
 from pandas.lazy.capture.rows import Unsupported
-from pandas.lazy.capture.unrun import UNRUN
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    NeedsRows,
+)
 from pandas.lazy.capture.values import (
     dtype_of,
 )
@@ -56,6 +60,8 @@ class Accessor:
 
     def __getattr__(self, name: str) -> Any:
         series = self._series
+        if self._kind == "dt" and getattr(series, "_periods", None) is not None:
+            return _of_periods(series, name)
         if series._expr is None:
             with contextlib.suppress(Unsupported):
                 series._plan()
@@ -75,6 +81,11 @@ class Accessor:
                 return lambda date_format: series._with(
                     times.strftime(date_format), series.name
                 )
+            if UNRUN.get() and name in _NAMES and dtype.is_datetime():
+                named = series._expr.dt.strftime(_NAMES[name])
+                return lambda: series._with(named, series.name)
+            if UNRUN.get() and name == "to_period" and dtype.is_datetime():
+                return functools.partial(_periods_unrun, series)
             if name in ("strftime", "day_name", "month_name") and dtype.is_datetime():
                 return functools.partial(self._as_text, name)
             if name == "to_period" and dtype.is_datetime():
@@ -207,12 +218,55 @@ class Accessor:
         return self._eager("__getitem__")(key)
 
 
+_NAMES = {"day_name": "%A", "month_name": "%B"}
+_UNITS = {"M": "month", "Q": "quarter", "Y": "year"}
+
+
+def _periods_unrun(series: CaptureSeries, freq: Any = None) -> CaptureSeries:
+    """``dt.to_period`` in code that is not run: the text of the periods, which
+    sorts, groups and joins as they do."""
+    times = series._plan()[1].dt
+    if freq == "Q":
+        text = times.year.cast("str") + lit("Q") + times.quarter.cast("str")
+    elif freq in ("M", "Y", "D"):
+        text = times.strftime({"M": "%Y-%m", "Y": "%Y", "D": "%Y-%m-%d"}[freq])
+    else:
+        raise NeedsRows(f"periods of freq {freq!r} are not written as SQL")
+    out = series._with(text, series.name)
+    out._periods = series, freq
+    return out
+
+
+def _of_periods(periods: CaptureSeries, name: str) -> Any:
+    """``.dt`` of what ``_periods_unrun`` gives."""
+    assert periods._periods is not None
+    series, freq = periods._periods
+    times = series._plan()[1].dt
+    start = times.floor("D") if freq == "D" else times.truncate(_UNITS[freq])
+    starts = series._with(start, series.name)
+    if name == "start_time":
+        return starts
+    if name == "to_timestamp":
+
+        def to_timestamp(freq: Any = None, how: Any = "start") -> CaptureSeries:
+            if freq is not None or how not in ("s", "start"):
+                raise NeedsRows("the ends of periods are not written as SQL")
+            return starts
+
+        return to_timestamp
+    if name in ("year", "quarter", "month", "day") and freq != "Q":
+        return getattr(Accessor(starts, "dt"), name)
+    raise NeedsRows(f"``dt.{name}`` of periods is not written as SQL")
+
+
 _LENGTHS_OF_TIME = ("days", "total_seconds")
 
 
 def _length_of_time(name: str, value: Expr, dtype: LazyDtype) -> Expr | None:
     """An attribute of times between times; None if they are not NumPy's."""
     stored = dtype.to_pandas_dtype()
+    if UNRUN.get() and isinstance(stored, ArrowDtype) and stored.kind == "m":
+        stored = stored.numpy_dtype
     if not isinstance(stored, np.dtype) or stored.kind != "m":
         return None
     unit = cast("Any", np.datetime_data(stored)[0])
@@ -222,6 +276,8 @@ def _length_of_time(name: str, value: Expr, dtype: LazyDtype) -> Expr | None:
     second = lit(Timedelta(seconds=1).as_unit(unit))
     if name == "days":
         return value // day
+    if UNRUN.get():
+        return value / second
     if unit == "ns":
         return None  # eager's ``%`` rounds long ones where a value is missing
     # Whole seconds and the rest each on their own, as eager does: one division

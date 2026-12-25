@@ -39,8 +39,14 @@ def as_table(result):
     if isinstance(result, pd.Series):
         result = result.to_frame("value" if result.name is None else result.name)
     if result.index.names != [None]:
-        return result.reset_index()
-    return result
+        result = result.reset_index()
+    texts = {
+        name: "str"
+        for name, dtype in result.dtypes.items()
+        if isinstance(dtype, (pd.PeriodDtype, pd.CategoricalDtype))
+    }
+    missing = result.isna()
+    return result.astype(texts).mask(missing) if texts else result
 
 
 def example(rng):
@@ -84,6 +90,34 @@ def _written_with_numpy(df, n):
     return df
 
 
+def _periods(times, freq):
+    return times.astype("datetime64[us]").dt.to_period(freq)  # Arrow's have none
+
+
+def _map_of_unique_keys(df, other, n):
+    names = other.drop_duplicates("k").set_index("k")["name"]
+    return df.assign(g=df["k"].map(names))
+
+
+def _map_of_group_totals(df, other, n):
+    return df.assign(v=df["g"].map(df.groupby("g")["w"].mean()))
+
+
+def _within_quartiles(df, other, n):
+    low, high = df["w"].quantile([0.25, 0.75])
+    return df[df["w"].between(low - 1, high + (high - low) * 0.5)]
+
+
+def _share_of_totals(df, other, n):
+    totals = df.agg({"w": "max", "k": "count"})
+    return df.assign(v=df["w"] / (totals["w"] + 50) + totals["k"])
+
+
+def _binned(df, other, n):
+    size = pd.cut(df["w"], [-20, n - 0.5, 16, 40], labels=["low", "mid", "high"])
+    return df.assign(g=size.astype(df["g"].dtype))
+
+
 # steps from a frame to a frame, with columns k, g, v, w, t and row
 STEPS = [
     lambda df, other, n: df[df["w"] > n],
@@ -125,6 +159,22 @@ STEPS = [
     ),
     lambda df, other, n: df.rename(columns={"v": "x"}).rename(columns={"x": "v"}),
     lambda df, other, n: df.reset_index(drop=True),
+    lambda df, other, n: df.assign(v=np.log(df["w"].abs() + 1)),
+    lambda df, other, n: df.assign(v=np.sqrt(df["v"] ** 2 + n**2)),
+    lambda df, other, n: df.assign(v=np.maximum(df["v"], n)),
+    lambda df, other, n: df.assign(w=np.minimum(df["w"], df["k"])),
+    lambda df, other, n: df.assign(v=np.sign(df["w"]) * np.floor(df["w"] / 3)),
+    lambda df, other, n: df[np.logical_or(df["w"] > n, df["k"] == 2)],
+    lambda df, other, n: df.assign(v=(df["t"].max() - df["t"]).dt.days * 1.0),
+    lambda df, other, n: df.assign(t=_periods(df["t"], "M").dt.to_timestamp()),
+    lambda df, other, n: df.assign(
+        v=pd.cut(df["w"], [-30, n, 15, 29], labels=False, include_lowest=True)
+    ),
+    _map_of_unique_keys,
+    _map_of_group_totals,
+    _within_quartiles,
+    _share_of_totals,
+    _binned,
 ]
 # those for which the rows need an order
 ORDERED_STEPS = [
@@ -173,6 +223,24 @@ RESULTS = [
     lambda df, n: df.set_index("row")["w"] * 2,
     lambda df, n: df["g"].str.len(),
     lambda df, n: df["t"].dt.strftime("%Y-%m"),
+    lambda df, n: df.groupby(_periods(df["t"], "M" if n > 0 else "Q"))["w"].sum(),
+    lambda df, n: _periods(df["t"], "M").astype(str),
+    lambda df, n: df.groupby([_periods(df["t"], "M"), "k"])["v"].count(),
+    lambda df, n: df.groupby(["k", pd.Grouper(key="t", freq="MS")])["w"].sum(),
+    lambda df, n: df.groupby(["g", pd.Grouper(key="t", freq="QS")])["w"].max(),
+    lambda df, n: df["t"].dt.day_name(),
+    lambda df, n: (df["t"] - pd.Timestamp("2024-02-01")).dt.days,
+    lambda df, n: (df["t"] - pd.Timestamp("2024-02-01")) / pd.Timedelta(days=7),
+    lambda df, n: df.groupby(
+        pd.cut(df["w"], [-30, n, 15, 29], labels=["low", "mid", "high"]), observed=True
+    )["v"].agg(["count", "max"]),
+    lambda df, n: df.groupby(pd.cut(df["w"], [-30, n, 15]), observed=True).size(),
+    lambda df, n: df.assign(
+        size=pd.cut(df["w"], [-20, n, 16], right=False, labels=["s", "b"])
+    ).sort_values(["size", "row"]),
+    lambda df, n: np.round(df["w"].mean(), 2),
+    lambda df, n: round(np.sqrt((df["w"] ** 2).mean()), 3),
+    lambda df, n: {"n": len(df["w"].unique()) if n > 99 else 1, "v": df["v"].min()},
 ]
 
 

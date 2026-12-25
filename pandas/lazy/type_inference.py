@@ -760,6 +760,14 @@ def _dtype_string_to_bool(node: Call, schema: Schema) -> LazyDtype:
     return _NUMPY_BOOL
 
 
+def _dtype_of_logarithm(node: Call, schema: Schema) -> LazyDtype:
+    """Roots, logarithms: floats as wide as they were, and float64 of others."""
+    inner = _dtype_from_first_argument(node, schema)
+    if inner.numpy_dtype is not None and inner.numpy_dtype.kind == "f":
+        return replace(inner, nullable=True)
+    return _dtype_divide(node, schema)
+
+
 def _dtype_rounded_time(node: Call, schema: Schema) -> LazyDtype:
     """floor, ceil, round, normalize: the type of the times, and timestamps for
     ``datetime.date`` objects."""
@@ -1423,6 +1431,9 @@ _CALL_DTYPE_RULES = {
     **_by_function(
         _dtype_rounded_time, "dt_floor", "dt_ceil", "dt_round", "dt_normalize"
     ),
+    **_by_function(_dtype_rounded_time, "dt_truncate", "dt_month_end"),
+    **_by_function(_dtype_of_logarithm, "sqrt", "exp", "log", "log2", "log10", "log1p"),
+    **_by_function(_dtype_from_first_argument, "floor", "ceil"),
     **_by_function(_dtype_zone_changed, "dt_tz_convert", "dt_tz_localize"),
     **_by_function(_dtype_fill, "fill_null", "coalesce"),
     "window": _dtype_window,
@@ -1454,6 +1465,8 @@ _CALL_DTYPE_RULES = {
     **_by_function(_dtype_split, "str_split", "str_rsplit"),
     "dt_strftime": _dtype_strftime,
     "clip": _dtype_clip,
+    # a value of another table, which only ``sql_writer`` knows
+    "lookup": lambda node, schema: node.kwargs["dtype"],
     "round": lambda node, schema: infer_expr_dtype(node.args[0], schema),
     "diff": _dtype_diff,
     "pct_change": _dtype_pct_change,

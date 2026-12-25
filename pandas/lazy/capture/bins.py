@@ -37,6 +37,10 @@ from pandas.lazy.capture.time_bins import (
     times_of,
 )
 from pandas.lazy.capture.udf import CALLED
+from pandas.lazy.capture.unrun import (
+    UNRUN,
+    NeedsRows,
+)
 from pandas.lazy.capture.values import dtype_of
 
 if TYPE_CHECKING:
@@ -325,6 +329,7 @@ def resample(
     options: dict[str, Any],
 ) -> CaptureBins:
     """``source.resample(rule, **options)``; ``frame`` has the same rows."""
+    _refuse_unrun()
     on, given = _options(options)
     source, frame = _as_now(source, frame)
     rows, columns = frame._plan()
@@ -354,9 +359,20 @@ def _as_now(source: Any, frame: CaptureFrame) -> tuple[Any, CaptureFrame]:
     return (now if source is frame else source.copy()), now
 
 
+def _refuse_unrun() -> None:
+    """In code that is not run: the result has a row for each bin between the
+    first and the last, also for those without rows."""
+    if UNRUN.get():
+        raise NeedsRows(
+            "bins of time without rows are part of the result, which is not written "
+            "as SQL (group by dt.to_period(...) or dt.floor(...) to leave them out)"
+        )
+
+
 def grouped_by_time(frame: CaptureFrame, grouper: Any, by: Any) -> CaptureBins:
     """``frame.groupby(by)``, which is ``grouper`` or a list of it."""
     check_grouper(grouper)
+    _refuse_unrun()
     _, frame = _as_now(frame, frame)
     rows, columns = frame._plan()
     name, time = times_of(rows, columns, grouper.key)
@@ -377,6 +393,7 @@ def resample_groups(
     grouped: CaptureGroupBy, rule: Any, options: dict[str, Any]
 ) -> CaptureBins:
     """``frame.groupby(by).resample(rule, **options)``"""
+    _refuse_unrun()
     on, given = _options(options)
     frame = grouped._frame
     rows, columns = grouped._plan()

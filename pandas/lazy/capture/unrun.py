@@ -9,6 +9,7 @@ needs rows raises ``NeedsRows`` here, and a total is an ``Unknown``.
 from __future__ import annotations
 
 from contextvars import ContextVar
+import functools
 import numbers
 import operator
 from typing import (
@@ -19,6 +20,8 @@ from typing import (
 
 import numpy as np
 
+from pandas import Timedelta
+
 from pandas.lazy.capture import kinds
 from pandas.lazy.expr import (
     Expr,
@@ -26,7 +29,12 @@ from pandas.lazy.expr import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import (
+        Callable,
+        Hashable,
+        ItemsView,
+        Iterator,
+    )
 
     from pandas.lazy.capture.rows import Rows
     from pandas.lazy.ir import IRNode
@@ -68,7 +76,7 @@ class Unknown:
         return Expr(self.ir)
 
     def _with(self, op: Callable[..., Expr], other: object, swapped: bool) -> object:
-        if isinstance(other, (kinds.frame, kinds.series)):
+        if isinstance(other, (kinds.frame, kinds.series, RowOfTotals)):
             return NotImplemented  # which knows what to do with a value
         if isinstance(other, Unknown):
             right = other.expr
@@ -91,10 +99,27 @@ class Unknown:
     def item(self) -> object:
         return self
 
+    @property
+    def days(self) -> object:
+        """Of a length of time."""
+        if self.dtype.numpy_dtype is None or self.dtype.numpy_dtype.kind != "m":
+            _refuse("``days``")
+        return self // Timedelta(days=1)  # type: ignore[operator]
+
+    def __round__(self, decimals: int | None = None) -> object:
+        if decimals is None:  # which gives an integer
+            _refuse("``round``")
+        return Unknown(self.expr.round(decimals)._ir, self.dtype)
+
+    round = __round__
+
     def __array_ufunc__(
         self, ufunc: np.ufunc, method: str, *inputs: object, **kwargs: object
     ) -> object:
-        name = _UFUNCS.get(ufunc.__name__)
+        if ufunc.__name__ in OF_NUMBERS and method == "__call__" and not kwargs:
+            expr = getattr(self.expr, ufunc.__name__)()
+            return Unknown(expr._ir, _dtype_of(expr))
+        name = UFUNC_OPERATORS.get(ufunc.__name__)
         if method != "__call__" or kwargs or name is None or len(inputs) != 2:
             _refuse(f"numpy.{ufunc.__name__}")
         left, right = inputs
@@ -116,13 +141,15 @@ class Unknown:
 
 
 class RowOfTotals:
-    """``pd.DataFrame({"total": [x]})`` of values that only the database knows.
+    """Several values that only the database knows, by their labels.
 
-    It can be returned, and nothing else can be done with it.
+    What the total of each column is, or ``agg`` with several names, and
+    ``pd.DataFrame({"total": [x]})``. As a result it is a table of one row. The code
+    can take a value out, and compute with all of them.
     """
 
-    def __init__(self, values: dict[str, object]) -> None:
-        self.values_by_name = values
+    def __init__(self, values: dict[Hashable, object]) -> None:
+        self.by_label = values
 
     @classmethod
     def of(cls, data: object) -> RowOfTotals | None:
@@ -134,13 +161,70 @@ class RowOfTotals:
             return None
         if any(len(items) != 1 for items in lists):
             raise NeedsRows("a table of several rows of totals is not written as SQL")
-        names = map(str, data)
-        return cls({name: items[0] for name, items in zip(names, lists, strict=True)})
+        return cls({name: items[0] for name, items in zip(data, lists, strict=True)})
+
+    def __getitem__(self, label: Hashable) -> object:
+        if isinstance(label, (list, slice)):
+            raise NeedsRows("part of several totals is not written as SQL")
+        return self.by_label[label]
+
+    @property
+    def loc(self) -> RowOfTotals:
+        return self
+
+    @property
+    def iloc(self) -> list[object]:
+        return [*self.by_label.values()]
+
+    @property
+    def index(self) -> list[Hashable]:
+        return [*self.by_label]
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(self.by_label.values())
+
+    def __len__(self) -> int:
+        return len(self.by_label)
+
+    def items(self) -> ItemsView[Hashable, object]:
+        return self.by_label.items()
+
+    def round(self, decimals: int = 0) -> RowOfTotals:
+        return self._each(lambda value: round(value, decimals))
+
+    def sum(self) -> object:
+        parts = [
+            Unknown(value.expr.fill_null(0)._ir, value.dtype)
+            if isinstance(value, Unknown)
+            else value
+            for value in self.by_label.values()
+        ]
+        return functools.reduce(operator.add, parts)
+
+    def _each(self, func: Callable[[Any], object]) -> RowOfTotals:
+        return RowOfTotals({label: func(v) for label, v in self.by_label.items()})
+
+    def _with(self, op: Callable[..., object], other: Any, swapped: bool) -> object:
+        others = dict.fromkeys(self.by_label, other)
+        if isinstance(other, RowOfTotals):
+            others = other.by_label
+            if others.keys() != self.by_label.keys():
+                raise NeedsRows("totals of other columns side by side are no SQL")
+        elif not isinstance(other, Unknown) and np.ndim(other) != 0:
+            raise NeedsRows("totals beside something that is not a single value")
+        return RowOfTotals(
+            {
+                label: op(others[label], value) if swapped else op(value, others[label])
+                for label, value in self.by_label.items()
+            }
+        )
 
     def __getattr__(self, name: str) -> object:
         if name.startswith("__"):
             raise AttributeError(name)
-        raise NeedsRows(f"``.{name}`` of a table of totals is not written as SQL")
+        if name in self.by_label:
+            return self.by_label[name]
+        raise NeedsRows(f"``.{name}`` of totals is not written as SQL")
 
 
 class ListOfUnknowns:
@@ -185,7 +269,9 @@ def _dtype_of(expr: Expr) -> LazyDtype:
     return infer_expr_dtype(expr._ir, Schema({}))
 
 
-_UFUNCS = {
+# functions of NumPy that expressions have by the same name
+OF_NUMBERS = ("sqrt", "exp", "log", "log2", "log10", "log1p", "floor", "ceil")
+UFUNC_OPERATORS = {
     "add": "add",
     "subtract": "sub",
     "multiply": "mul",
@@ -198,13 +284,18 @@ _UFUNCS = {
     "greater_equal": "ge",
     "equal": "eq",
     "not_equal": "ne",
+    "power": "pow",
+    "logical_and": "and_",
+    "logical_or": "or_",
+    "bitwise_and": "and_",
+    "bitwise_or": "or_",
 }
 
 
-def _operator(name: str, swapped: bool) -> Callable[[Unknown, object], object]:
+def _operator(name: str, swapped: bool) -> Callable[[Any, object], object]:
     op = getattr(operator, name)
 
-    def method(self: Unknown, other: object) -> object:
+    def method(self: Unknown | RowOfTotals, other: object) -> object:
         return self._with(op, other, swapped)
 
     return method
@@ -220,14 +311,20 @@ def _refusal(name: str) -> Callable[..., object]:
 for _name in ("add", "sub", "mul", "truediv", "floordiv", "mod", "pow"):
     setattr(Unknown, f"__{_name}__", _operator(_name, False))
     setattr(Unknown, f"__r{_name}__", _operator(_name, True))
+    if _name != "pow":
+        setattr(RowOfTotals, f"__{_name}__", _operator(_name, False))
+        setattr(RowOfTotals, f"__r{_name}__", _operator(_name, True))
 for _name in ("lt", "le", "gt", "ge", "eq", "ne"):
     setattr(Unknown, f"__{_name}__", _operator(_name, False))
 for _name in (
-    *("__bool__", "__float__", "__int__", "__index__", "__complex__", "__round__"),
+    *("__bool__", "__float__", "__int__", "__index__", "__complex__"),
     *("__floor__", "__ceil__", "__trunc__", "__str__", "__format__", "__array__"),
     *("__len__", "__iter__", "__divmod__", "__rdivmod__", "__contains__"),
 ):
     setattr(Unknown, _name, _refusal(_name))
+
+for _name in ("bool", "array", "float", "str", "contains"):
+    setattr(RowOfTotals, f"__{_name}__", _refusal(f"__{_name}__"))
 
 # pandas asks so whether a value is a number
 numbers.Number.register(Unknown)
