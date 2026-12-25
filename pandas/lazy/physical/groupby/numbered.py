@@ -72,7 +72,8 @@ class NumberedBatch:
 class NumberedKeys:
     """The numbers of the text columns ``kinds`` (name -> the type of the text).
     ``coded`` are the columns that come as codes. ``reserve`` is asked for the
-    bytes of the texts, ``most`` at most, and ``release`` gives them back.
+    bytes of the texts, ``most`` at most, and ``release`` gives them back; before
+    there is no memory for them, ``make_room`` is to find some.
     ``apart`` gets the rows with a text that has no number, and their input rows
     (``INPUT_ROW``), on the thread that numbers the batch."""
 
@@ -83,6 +84,7 @@ class NumberedKeys:
         most: int | None,
         reserve: Callable[[int], bool],
         release: Callable[[int], None],
+        make_room: Callable[[], None],
         apart: Callable[[ArrayDict], ArrayDict],
     ) -> None:
         self.kinds = kinds
@@ -90,6 +92,7 @@ class NumberedKeys:
         self._most = most
         self._reserve = reserve
         self._release = release
+        self._make_room = make_room
         self._apart = apart
         # makes the partial table of the rows of a batch, with their input rows, on
         # the thread that numbers it; None: the caller takes the rows
@@ -125,7 +128,11 @@ class NumberedKeys:
         more = sum(ids.nbytes for ids in self._ids.values()) - self.nbytes
         if more > 0:
             fits = self._most is None or self.nbytes + more <= self._most
-            if fits and self._reserve(more):
+            took = fits and self._reserve(more)
+            if fits and not took:
+                self._make_room()
+                took = self._reserve(more)
+            if took:
                 self.nbytes += more
             else:
                 self._closed = True

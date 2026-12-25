@@ -244,3 +244,49 @@ def test_whole_numbers_and_floats(tmp_path, frame):
     for budget in ("1GB", 300_000):
         result = query(scan(tmp_path / "t.parquet")).collect(memory_budget=budget)
         tm.assert_frame_equal(result, query(data.lazy()).collect())
+
+
+def test_texts_need_the_memory(tmp_path, monkeypatch):
+    # new texts to the end, and more groups than texts: what is held goes to disk
+    # before a text has to do without a number
+    rng = np.random.default_rng(0)
+    texts = np.arange(4 * N) // 40 - rng.integers(0, 90, 4 * N)
+    frame = pd.DataFrame({"many": pd.Series([f"text {i}" for i in texts], dtype="str")})
+    frame["a"] = rng.integers(-(2**62), 2**62, 30)[rng.integers(0, 30, 4 * N)]
+    frame["v"] = rng.integers(0, 99, 4 * N) / 4
+    frame["i"] = np.arange(4 * N)
+    frame.to_parquet(tmp_path / "t.parquet", index=False, row_group_size=1_500)
+    keys = []
+    make_room = groupby_stream._Streamed._make_room
+
+    def noted(self):
+        make_room(self)
+        assert self.table is None and not self.held
+        keys.append(self.numbers)
+
+    monkeypatch.setattr(groupby_stream._Streamed, "_make_room", noted)
+    memory = MemoryBudget(1_000_000)
+    result = QUERIES["integer"](scan(tmp_path / "t.parquet")).collect(
+        memory_budget=memory
+    )
+    expected = QUERIES["integer"](frame.lazy()).collect(memory_budget="4GB")
+    tm.assert_frame_equal(result, expected, rtol=1e-12)
+    assert keys and not keys[0]._closed
+    assert memory.used == 0
+
+
+@pytest.mark.parametrize("budget", [30_000, 60_000, 200_000])
+def test_input_in_order_of_a_key(tmp_path, ways, budget):
+    # a batch has several row groups, each with a dictionary of its own: the groups
+    # of texts without a number still have one row each
+    frame = pd.DataFrame({"a": np.arange(N) // 70, "v": np.arange(N) % 50})
+    frame["many"] = "text " + (frame["a"] % 500).astype("str")
+    frame.loc[::20, "many"] = None
+    frame.to_parquet(tmp_path / "t.parquet", index=False, row_group_size=400)
+
+    def query(table):
+        return table.group_by("a", "many").agg(col("v").sum().alias("s"))
+
+    result = query(scan(tmp_path / "t.parquet")).collect(memory_budget=budget)
+    tm.assert_frame_equal(result, query(frame.lazy()).collect())
+    assert "_text_groups" in ways or budget > 60_000

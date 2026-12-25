@@ -22,6 +22,7 @@ from pandas.lazy.physical.seen_keys import (
     NO_KEY,
     pack_plan,
     packed,
+    without_key,
 )
 from pandas.lazy.physical.text_codes import (
     codes_at,
@@ -120,7 +121,8 @@ class TestNumberedKeys:
         columns = pack_plan({"k": first}, ["k"], numbered=True)
         keys = packed({"k": first}, columns)
         other = packed({"k": then}, columns)
-        return (np.isin(other, keys) & (other != NO_KEY)).tolist()
+        known = set(map(tuple, keys.tolist()))
+        return [k[0] != NO_KEY and k in known for k in map(tuple, other.tolist())]
 
     @pytest.mark.parametrize(
         "first, then, same",
@@ -165,12 +167,17 @@ class TestNumberedKeys:
         )
         frame["c"] = wide[rng.integers(0, 50, 9_000)]
         arrays = {name: frame[name].to_numpy() for name in frame}
+        # (one has a word of its own, but not two)
         assert pack_plan(arrays, ["a", "b", "c"]) is None
         columns = pack_plan(arrays, ["a", "b", "c"], numbered=True)
         keys = packed(arrays, columns)
-        assert not (keys == NO_KEY).any()
+        assert not without_key(keys).any()
+        assert [c.alone for c in columns].count(True) == 1
+        assert [c.ids is not None for c in columns].count(True) == 1
         codes = frame.groupby(["a", "b", "c"], sort=False).ngroup().to_numpy()
-        tm.assert_numpy_array_equal(pd.factorize(keys)[0], codes)
+        tm.assert_numpy_array_equal(
+            pd.DataFrame(keys).groupby([0, 1], sort=False).ngroup().to_numpy(), codes
+        )
 
     def test_too_many_columns(self):
         texts = pa.array([f"t{i}" for i in range(seen_keys._MAX_TEXTS + 1)])
@@ -185,7 +192,7 @@ class TestNumberedKeys:
         columns = pack_plan({"k": texts}, ["k"], numbered=True)
         columns = [seen_keys.replace(columns[0], width=999)]
         keys = packed({"k": texts}, columns)
-        assert 0 < (keys == NO_KEY).sum() < 5_000
+        assert 0 < without_key(keys).sum() < 5_000
 
 
 @pytest.mark.parametrize("chunked", [False, True])

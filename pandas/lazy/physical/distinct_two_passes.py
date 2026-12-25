@@ -32,10 +32,11 @@ from pandas.lazy.physical.partitions import (
     bounded_map,
 )
 from pandas.lazy.physical.seen_keys import (
-    NO_KEY,
     KeyTable,
+    key_words,
     pack_plan,
     packed,
+    without_key,
 )
 
 if TYPE_CHECKING:
@@ -111,9 +112,10 @@ def distinct_in_two_passes(
     if columns is None:
         return None
     memory = Memory(budget)
+    words = key_words(columns)
     # Of twice the rows twice the share repeats, if the keys come at random
     share = min(repeats * again.rows / max(n_rows(first), 1), 1)
-    if not memory.fits(KeyTable.size_for(int(share * again.rows))):
+    if not memory.fits(KeyTable.size_for(int(share * again.rows), words)):
         return None
     try:
         bits = _bits(again.rows, memory)
@@ -122,7 +124,7 @@ def distinct_in_two_passes(
         repeated, n_keys = _repeated(first, rest, columns, bits, memory)
         memory.give(bits.nbytes)
         del bits
-        if not memory.take(KeyTable.size_for(n_keys)):
+        if not memory.take(KeyTable.size_for(n_keys, words)):
             raise _TooManyRepeat
     except _TooManyRepeat:
         memory.give()
@@ -159,18 +161,18 @@ def _repeated(
 
     def mark(arrays: ArrayDict) -> int:
         keys = packed(arrays, columns)
-        if (keys == NO_KEY).any():  # (it could not be told from others)
+        if without_key(keys).any():  # (it could not be told from others)
             raise _TooManyRepeat
         rows = np.empty(len(keys), dtype=np.int64)
-        keys = keys[rows[: set_key_bits(keys, bits, rows)]]
+        keys = keys.take(rows[: set_key_bits(keys, bits, rows)], axis=0)
         set_key_bits(keys, found, rows)
         return len(keys)
 
-    total = 0
+    total, words = 0, key_words(columns)
     for n in _side_by_side(with_first(first, rest), mark, memory):
         total += n
         # (the bits held now are given back before the table is made)
-        if not memory.fits(KeyTable.size_for(total) - bits.nbytes):
+        if not memory.fits(KeyTable.size_for(total, words) - bits.nbytes):
             raise _TooManyRepeat
     return found, total
 
@@ -185,13 +187,13 @@ def _first_rows(
     """The rows of ``batches`` whose key has not its bits in ``repeated``, and
     the first row of each of the other keys; before them an empty batch, by which
     it has the ``memory`` to give back."""
-    came = KeyTable(n_keys)
+    came = KeyTable(n_keys, key_words(columns))
 
     def look_up(arrays: ArrayDict) -> tuple[ArrayDict, np.ndarray, np.ndarray]:
         keys = packed(arrays, columns)
         rows = np.empty(len(keys), dtype=np.int64)
         rows = rows[: rows_with_bits(keys, repeated, rows)]
-        return arrays, rows, keys[rows]
+        return arrays, rows, keys.take(rows, axis=0)
 
     def chosen() -> Iterator[tuple[int, Callable[[], ArrayDict]]]:
         nonlocal came

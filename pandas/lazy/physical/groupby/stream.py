@@ -96,7 +96,10 @@ from pandas.lazy.physical.partitions import (
     bounded_map,
     grouped,
 )
-from pandas.lazy.physical.seen_keys import pack_plan
+from pandas.lazy.physical.seen_keys import (
+    key_words,
+    pack_plan,
+)
 from pandas.lazy.physical.text_codes import (
     rows_at,
     text_codes,
@@ -520,7 +523,8 @@ class _Streamed:
 
     def _end_table(self) -> None:
         """The batches to come cannot be added to the table (floats, where the
-        others had whole numbers): its groups are partial tables from now on."""
+        others had whole numbers), or the texts of the keys need its memory: its
+        groups are partial tables from now on."""
         while self.adding:
             self._added()
         table, plan = self.table, self.table_plan
@@ -670,7 +674,11 @@ class _Streamed:
             return
         # split by key hash from now on: each part is finished on its own,
         # so the rows held cost about their own size by the end
-        held, self.pending = [*self.pending, piece], []
+        self.pending.append(piece)
+        self._split_held()
+
+    def _split_held(self) -> None:
+        held, self.pending = self.pending, []
         self._free()
         self.parts = Partitions(self.plan.group_cols, 0, f"g{id(self):x}")
         for p in held:
@@ -776,15 +784,30 @@ class _Streamed:
             if self._fits(size) or (self._compact() and self._fits(size)):
                 parts.append(placed)
                 return
-            assert self.budget is not None
-            folder = self.budget.spill_dir()
-            self.budget.spilled_bytes += parts.to_disk(folder)
-            if self.compacted is not None:
-                self.budget.spilled_bytes += self.compacted.to_disk(folder)
-            self._free()
+            self._parts_to_disk()
         written = parts.append(placed)
         if self.budget is not None:
             self.budget.spilled_bytes += written
+
+    def _parts_to_disk(self) -> None:
+        assert self.budget is not None and self.parts is not None
+        folder = self.budget.spill_dir()
+        self.budget.spilled_bytes += self.parts.to_disk(folder)
+        if self.compacted is not None:
+            self.budget.spilled_bytes += self.compacted.to_disk(folder)
+        self._free()
+
+    def _make_room(self) -> None:
+        """Put what is held on disk, but for groups that have a place each: the
+        texts of the keys need the memory more."""
+        if self.table is not None:
+            self._end_table()
+        self.placing.finish()
+        if self.pending and self.run is None and self.dense is None:
+            self._split_held()
+            self.placing.finish()
+        if self.parts is not None and self.parts.in_memory:
+            self._parts_to_disk()
 
     def _merge(
         self, pieces: list[ArrayDict], context: ExecutionContext | None = None
@@ -1047,28 +1070,49 @@ def _addable(specs: list[AggSpec], arrays: ArrayDict) -> bool:
     )
 
 
-def fits_table(node: PhysicalHashAggregate, sample: ArrayDict) -> bool:
-    """Whether a ``GroupTable`` or ``DenseGroups`` takes the groups of ``node``, by
-    the numbers of its texts, judged by a ``sample`` of its input; not where nearly
-    every row has texts of its own."""
+def table_key_words(node: PhysicalHashAggregate, sample: ArrayDict) -> int:
+    """The words of a key in the ``GroupTable`` that takes the groups of ``node``, by
+    the numbers of its texts, judged by a ``sample`` of its input; 0 if none does, or
+    nearly every row has texts of its own."""
     group_cols, specs = node._keys_and_specs()
     texts = text_keys(sample, group_cols, specs, {})
     if texts:
         if node.dependent_keys:
-            return False
+            return 0
         if not _texts_repeat([sample[name] for name in texts]):
-            return False
+            return 0
         # (as if there were many of each)
         numbers = np.linspace(0, _MANY_TEXTS, n_rows(sample), dtype=np.int64)
         sample = {**sample, **dict.fromkeys(texts, numbers)}
     plan = _plan(node, group_cols, specs, sample)
     if plan is None or plan.partial is None:
-        return False
+        return 0
     # (the rows' numbers come with each batch)
     specs = [spec for spec in plan.partial if spec[0] != plan.first_row]
-    return pack_plan(sample, plan.group_cols) is not None and _addable(
-        specs, _with_floats(sample, plan.floats)
+    columns = pack_plan(sample, plan.group_cols)
+    if columns is None or not _addable(specs, _with_floats(sample, plan.floats)):
+        return 0
+    return key_words(columns)
+
+
+def batches_per_key(
+    first: ArrayDict, more: ArrayDict, keys: list[str], rows: float
+) -> float:
+    """About how often a key comes in ``rows`` rows, by the keys that two samples from
+    different places share. Rows with the same key close together count once: they
+    are in one batch."""
+
+    def distinct(table: pa.Table) -> pa.Table:
+        return table.group_by(keys).aggregate([])
+
+    a, b = (
+        distinct(pa.table({k: pa.array(arrays[k]) for k in keys}))
+        for arrays in (first, more)
     )
+    if not len(a) or not len(b):
+        return 0.0
+    shared = len(a) + len(b) - len(distinct(pa.concat_tables([a, b])))
+    return shared / len(b) * rows / n_rows(first)
 
 
 def _texts_repeat(columns: list[ArrayLike]) -> bool:
@@ -1250,6 +1294,7 @@ def _run_numbered(
         most,
         state._reserve,
         state._release,
+        state._make_room,
         functools.partial(_text_groups, others, kinds, coded),
     )
     state.numbers = numbers
@@ -1316,10 +1361,11 @@ def _text_groups(
     for name in kinds:
         arr = arrays[name]
         assert not isinstance(arr, np.ndarray)
+        # (one dictionary: a text has one code, and a group one row)
+        arr = one_chunk(arr)
         if not pa.types.is_dictionary(arr.type):
             arr = arr.dictionary_encode()
-        chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
-        values[name] = pa.chunked_array([chunk.dictionary for chunk in chunks])
+        values[name] = arr.dictionary
         arrays[name] = text_codes(arr)
     out = _partial_table(state, plan, arrays)
     for name, kind in kinds.items():

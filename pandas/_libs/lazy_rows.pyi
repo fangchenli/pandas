@@ -90,5 +90,13 @@ def rows_by_region(
     out: np.ndarray,
 ) -> np.ndarray: ...
 def move_groups(
-    region: np.ndarray, size: int, into: np.ndarray, new_size: int, width: int
+    region: np.ndarray,
+    size: int,
+    into: np.ndarray,
+    new_size: int,
+    width: int,
+    words: int = ...,
+) -> None: ...
+def read_field(
+    region: np.ndarray, width: int, offset: int, at: np.ndarray, out: np.ndarray
 ) -> None: ...

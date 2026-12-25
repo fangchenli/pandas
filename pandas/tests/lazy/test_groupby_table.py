@@ -11,6 +11,7 @@ import pytest
 from pandas._libs.lazy_rows import (
     add_to_groups,
     move_groups,
+    read_field,
     rows_by_region,
 )
 
@@ -35,6 +36,7 @@ from pandas.lazy.physical.seen_keys import (
     pack_plan,
     packed,
     unpacked,
+    without_key,
 )
 
 N = 40_000
@@ -51,14 +53,19 @@ class TestKernels:
         sizes = np.full(n_regions, size)
         return regions, sizes, counts, np.full(n_regions, size - 1)
 
+    @pytest.mark.parametrize("words", [1, 2])
     @pytest.mark.parametrize("n_keys", [5, 700])
-    def test_every_step(self, n_keys):
+    def test_every_step(self, n_keys, words):
         rng = np.random.default_rng(n_keys)
         n = 5_000
         keys = rng.integers(1, n_keys + 1, n).astype(np.uint64)
         x = np.where(rng.random(n) < 0.1, np.nan, rng.normal(size=n))
         i = rng.integers(-(2**40), 2**40, n)
-        width = 8 + 6 * 8 + 4 * 4
+        # (the last word tells the keys apart, and comes just before the values)
+        start = 8 * (words - 1)
+        width = start + 8 + 6 * 8 + 4 * 4
+        packed_keys = np.ones((n, words), dtype=np.uint64)
+        packed_keys[:, -1] = keys
         steps = [
             (0, 8, x),
             (4, 16, x),
@@ -71,16 +78,18 @@ class TestKernels:
             (9, 64, np.full(n, 3)),
             (10, 68, np.arange(n) + 7),
         ]
+        steps = [(kind, start + at, values) for kind, at, values in steps]
         table = self._table(900, width)
         out = np.empty(n, dtype=np.int64)
-        assert add_to_groups(keys, None, *table, 0, 2, width, steps, out) == 0
+        n_left = add_to_groups(packed_keys, None, *table, 0, 2, width, steps, out)
+        assert n_left == 0
         # (to larger regions and back out)
         held = []
         for region in table[0]:
             into = _words(1_500, width)
-            move_groups(region, 900, into, 1_500, width)
+            move_groups(region, 900, into, 1_500, width, words)
             rows = into[: 1_500 * width // 4].reshape(1_500, -1)
-            held.append(rows[rows[:, 0] > 0])
+            held.append(rows[rows[:, 0] > 0, start // 4 :])
         held = np.concatenate(held)
         held = held[np.argsort(held[:, 0])]
         frame = pd.DataFrame({"k": keys.astype("int64"), "x": x, "i": i})
@@ -109,7 +118,7 @@ class TestKernels:
 
     def test_no_room(self):
         # a region takes no new key past its number, and goes on with the others
-        keys = np.array([*range(1, 60), 5, NO_KEY, 0, 6, 59], dtype=np.uint64)
+        keys = np.array([[*range(1, 60), 5, NO_KEY, 0, 6, 59]], dtype=np.uint64).T
         table = self._table(16, 12)
         table[3][:] = 8
         out = np.empty(len(keys), dtype=np.int64)
@@ -119,14 +128,14 @@ class TestKernels:
         left = out[:n]
         assert (np.diff(left) > 0).all()
         assert {60, 61} < set(left)
-        assert set(keys[left]).isdisjoint(np.delete(keys, left))
+        assert not np.isin(keys[left], np.delete(keys, left)).any()
         again = add_to_groups(keys, left.copy(), *table, 0, 2, 12, steps, out)
         tm.assert_numpy_array_equal(out[:again], left)
 
     @pytest.mark.parametrize("some", [False, True])
     def test_threads_have_all_rows(self, some):
         rng = np.random.default_rng(1)
-        keys = rng.integers(0, 2**60, 3_000).astype(np.uint64)
+        keys = rng.integers(0, 2**60, (3_000, 1)).astype(np.uint64)
         keys[::50] = NO_KEY
         chosen = np.flatnonzero(rng.random(3_000) < 0.4) + 100 if some else None
         cuts = np.array([0, 3, 4, 8])
@@ -135,7 +144,7 @@ class TestKernels:
         expected = np.arange(3_000) + 100 if chosen is None else chosen
         tm.assert_numpy_array_equal(np.sort(rows), expected)
         assert ends[-1] == len(rows)
-        whole = np.concatenate([np.ones(100, dtype=np.uint64), keys])
+        whole = np.concatenate([np.ones((100, 1), dtype=np.uint64), keys])
         regions, sizes, counts, most = self._table(5_000, 8, n_regions=8)
         out = np.empty(len(rows), dtype=np.int64)
         for i, mine in enumerate(np.split(rows, ends[:-1])):
@@ -150,7 +159,7 @@ class TestKernels:
         assert counts.sum() == len(np.unique(whole[rows])) - 1
 
     def test_checks(self):
-        keys = np.arange(1, 4, dtype=np.uint64)
+        keys = np.arange(1, 4, dtype=np.uint64)[:, None]
         out = np.empty(3, dtype=np.int64)
         regions, sizes, counts, most = self._table(16, 12)
 
@@ -175,6 +184,10 @@ class TestKernels:
             add(chosen=np.array([0, 3]))
         with pytest.raises(ValueError, match="do not fit"):
             add(width=10)
+        with pytest.raises(ValueError, match="do not fit"):
+            read_field(regions[0], 12, 8, np.arange(2), np.empty(2, np.uint64))
+        with pytest.raises(ValueError, match="past the last"):
+            read_field(regions[0], 12, 8, np.array([99]), np.empty(1, np.uint32))
         with pytest.raises(ValueError, match="do not fit"):
             move_groups(regions[0], 16, _words(16, 12), 16, 12)
         with pytest.raises(ValueError, match="cuts"):
@@ -202,8 +215,8 @@ def test_values_of_keys():
         columns = pack_plan(arrays, names)
         keys = packed(arrays, columns, missing_has_key=False)
         has = frame[names].notna().all(axis=1).to_numpy()
-        assert ((keys != NO_KEY) == has).all()
-        values = unpacked(keys[has], columns, arrays)
+        assert (without_key(keys) != has).all()
+        values = unpacked([keys[has, 0]], columns, arrays)
         for name in names:
             got, like = values[name], arrays[name]
             assert getattr(got, "type", got.dtype if name not in "tn" else 0) == (
@@ -237,11 +250,20 @@ def frame():
             + pd.to_timedelta(rng.integers(0, 20, N), unit="D"),
             "v": rng.normal(size=N).round(3),
             "i": rng.integers(-99, 99, N),
+            # numbers that take a word of the key each
+            "id": (some := rng.integers(-(2**62), 2**62, 700))[
+                ids := rng.integers(0, 700, N)
+            ],
+            "f": (some / 2.0**63)[ids],
+            "near": np.sort(rng.integers(-(2**62), 2**62, N))[np.arange(N) // 9 * 9],
             "one": np.where(np.arange(N) < N // 2, 1, rng.integers(0, 3, N)),
         }
     )
     frame.loc[rng.random(N) < 0.05, "v"] = np.nan
     frame.loc[rng.random(N) < 0.02, "x"] = np.nan
+    frame.loc[rng.random(N) < 0.02, "f"] = np.nan
+    frame.loc[rng.random(N) < 0.02, "f"] = -0.0
+    frame.loc[rng.random(N) < 0.02, "f"] = 0.0
     return frame
 
 
@@ -290,7 +312,19 @@ AGGS = [
 
 @pytest.mark.parametrize("budget", [300_000, 900_000, 10**8])
 @pytest.mark.parametrize(
-    "keys", [["a", "b"], ["b", "a"], ["a", "t"], ["a", "day"], ["b", "x"], ["a"]]
+    "keys",
+    [
+        ["a", "b"],
+        ["b", "a"],
+        ["a", "t"],
+        ["a", "day"],
+        ["b", "x"],
+        ["a"],
+        ["id", "b"],
+        ["t", "b", "id"],
+        ["f", "t"],
+        ["b", "near"],
+    ],
 )
 @pytest.mark.parametrize("some", [False, True])
 def test_same_groups(frame, path, tables, keys, budget, some):
@@ -404,11 +438,26 @@ class TestFileThatFits:
                 True,
             ),
             (lambda q: q.group_by("a", "t").agg(*AGGS), True),
+            # a wide number: where the keys come back through the whole file
+            (lambda q: q.group_by("id", "b").agg(*AGGS), True),
+            (lambda q: q.group_by("id", "t").agg(*AGGS), True),
+            (lambda q: q.group_by("near", "b").agg(*AGGS), False),
             # one key, an aggregate that no table holds
             (lambda q: q.group_by("a").agg(*AGGS), False),
             (lambda q: q.group_by("a", "b").agg(col("v").median().alias("m")), False),
         ],
-        ids=["plain", "filter", "few_left", "computed", "text", "one_key", "median"],
+        ids=[
+            "plain",
+            "filter",
+            "few_left",
+            "computed",
+            "text",
+            "wide",
+            "wide_text",
+            "wide_near",
+            "one_key",
+            "median",
+        ],
     )
     def test_when(self, frame, path, tables, query, taken):
         result = query(scan(path)).collect()

@@ -6,8 +6,8 @@ A key that comes a few times in the whole input hardly comes twice in a batch, s
 nothing is gained by grouping a batch alone, and to bring its rows together by
 splitting them moves every row, over and over, past the budget also to disk.
 Here a row is added to its group where it is. The keys are packed into one 64-bit
-number (physical/seen_keys.py), the table is cut into regions by a hash of it, and
-each thread takes the rows of its regions, so they share nothing.
+number, or two (physical/seen_keys.py), the table is cut into regions by a hash of
+them, and each thread takes the rows of its regions, so they share nothing.
 
 When the budget has no room for more groups, a region lets no new one in: rows of
 the groups it has are added, the others go the way of a group-by without this
@@ -28,16 +28,17 @@ import numpy as np
 from pandas._libs.lazy_rows import (
     add_to_groups,
     move_groups,
+    read_field,
     rows_by_region,
 )
 
-from pandas.lazy.backends.numpy.core import _argsort
 from pandas.lazy.physical.groupby.dense import (
     is_float,
     is_whole,
 )
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.seen_keys import (
+    key_words,
     pack_plan,
     packed,
     unpacked,
@@ -153,11 +154,8 @@ class GroupTable:
             out: func != "count" and is_float(arrays[col]) for out, col, func in specs
         }
         self.fields: dict[str, tuple[int, str]] = {}
-        self.width = 8
-        for out, _, func in specs:
-            held = "<u4" if out == first_row else _STEPS[func, self.floats[out]][2]
-            self.fields[out] = (self.width, held)
-            self.width += int(held[2])
+        # the words of a key, and the bytes of a record
+        self.words = self.width = 0
 
     def __len__(self) -> int:
         return int(self.counts.sum())
@@ -170,6 +168,13 @@ class GroupTable:
         if columns is None:
             return False
         self.columns = columns
+        self.words = key_words(columns)
+        self.width = 8 * self.words
+        for out, _, func in self.specs:
+            floats = self.floats[out]
+            held = "<u4" if out == self.first_row else _STEPS[func, floats][2]
+            self.fields[out] = (self.width, held)
+            self.width += int(held[2])
         # (for no more than there may be soon: the table can grow)
         needed = self._records(groups)
         first = min(needed, self._records(16 * rows_seen))
@@ -290,7 +295,7 @@ class GroupTable:
                 more = self.expected
             if self._reserve(self._bytes_of(more)):
                 new = self._region(more)
-                move_groups(old, records, new, more, self.width)
+                move_groups(old, records, new, more, self.width, self.words)
                 self.regions[i] = new
                 self.sizes[i] = more
                 self.most[i] = int(more * _FULL)
@@ -308,30 +313,22 @@ class GroupTable:
         ]
 
     def _read(self, i: int) -> ArrayDict:
-        record = np.dtype(
-            {
-                "names": ["key", *(f"f{j}" for j in range(len(self.specs)))],
-                "formats": ["<u8", *(kind for _, kind in self.fields.values())],
-                "offsets": [0, *(offset for offset, _ in self.fields.values())],
-                "itemsize": self.width,
-            }
-        )
-        region = self.regions[i]
-        records = region[: int(self.sizes[i]) * self.width // 4]
-        table = records.view(record)
-        held = table["key"]
-        at = np.flatnonzero(held)
-        if self.first_row is not None:
-            # (the pieces are put together in that order)
-            names = [name for name, _, _ in self.specs]
-            first = table[f"f{names.index(self.first_row)}"][at]
-            at = at[_argsort(np.ascontiguousarray(first))]
-        out = unpacked(held[at], self.columns, self.like)
-        for j, (name, _, _) in enumerate(self.specs):
+        region, size, width = self.regions[i], int(self.sizes[i]), self.width
+        # (a byte for each record, 0 where it is free)
+        in_use = region.view(np.uint8)[size * width : size * (width + 1)]
+        at = np.flatnonzero(in_use)
+
+        def field(offset: int, dtype: np.dtype) -> np.ndarray:
+            out = np.empty(len(at), dtype=f"<u{dtype.itemsize}")
+            read_field(region, width, offset, at, out)
+            return out.view(dtype)
+
+        keys = [field(8 * word, np.dtype(np.uint64)) for word in range(self.words)]
+        out = unpacked(keys, self.columns, self.like)
+        for name, (offset, held) in self.fields.items():
             like = self.like[name]
             assert isinstance(like, np.ndarray)
-            out[name] = table[f"f{j}"][at].astype(like.dtype, copy=False)
-        del table, held, records
+            out[name] = field(offset, np.dtype(held)).astype(like.dtype, copy=False)
         self._give_back(i)
         return out
 
@@ -361,7 +358,7 @@ class AddedRows:
         self.chosen = chosen
         self.steps = steps
         n = n_rows(arrays)
-        self.keys = np.empty(n, dtype=np.uint64)
+        self.keys = np.empty((n, table.words), dtype=np.uint64)
         self._columns = {c.name: arrays[c.name] for c in table.columns}
         n_lanes = len(table.lanes)
         # the rows by lane, in pieces of the batch

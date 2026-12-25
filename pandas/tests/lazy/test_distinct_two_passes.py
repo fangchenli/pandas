@@ -33,27 +33,31 @@ N = 40_000
 
 
 class TestBits:
+    @pytest.mark.parametrize("wide", [False, True])
     @pytest.mark.parametrize("words", [1, 40, 5_000])
-    def test_repeats_are_found(self, words):
+    def test_repeats_are_found(self, words, wide):
         rng = np.random.default_rng(0)
-        keys = rng.integers(1, 30_000, 20_000).astype(np.uint64)
+        # (what tells them apart is the last word)
+        keys = np.ones((20_000, 1 + wide), dtype=np.uint64)
+        keys[:, -1] = rng.integers(1, 30_000, 20_000)
         bits = np.zeros(words, dtype=np.uint64)
         out = np.empty(len(keys), dtype=np.int64)
         rows = out[: set_key_bits(keys, bits, out)].copy()
         assert (np.diff(rows) > 0).all()
         # all but the first row of each key, and few others with many bits
-        repeats = np.flatnonzero(pd.Series(keys).duplicated())
+        repeats = np.flatnonzero(pd.Series(keys[:, -1]).duplicated())
         assert np.isin(repeats, rows).all()
         if words == 5_000:
             assert len(rows) < len(repeats) + 300
         rows = out[: rows_with_bits(keys, bits, out)]
         assert len(rows) == len(keys)
-        others = np.arange(30_000, 50_000, dtype=np.uint64)
+        others = keys.copy()
+        others[:, -1] = np.arange(30_000, 50_000)
         n = rows_with_bits(others, bits, out)
         assert n < 1_000 if words == 5_000 else n > 19_000
 
     def test_checks(self):
-        keys = np.ones(3, dtype=np.uint64)
+        keys = np.ones((3, 1), dtype=np.uint64)
         for kernel in (set_key_bits, rows_with_bits):
             with pytest.raises(ValueError, match="do not fit"):
                 kernel(keys, np.zeros(4, np.uint64), np.empty(2, np.int64))
@@ -61,9 +65,11 @@ class TestBits:
                 kernel(keys, np.zeros(0, np.uint64), np.empty(3, np.int64))
 
 
-def test_a_larger_table():
-    keys = np.arange(1, 5_000, dtype=np.uint64)
-    table = KeyTable(100)
+@pytest.mark.parametrize("words", [1, 2])
+def test_a_larger_table(words):
+    keys = np.ones((4_999, words), dtype=np.uint64)
+    keys[:, -1] = np.arange(1, 5_000)
+    table = KeyTable(100, words)
     assert not table.enter(keys)
     while not table.enter(keys):
         size = table.nbytes
@@ -103,10 +109,15 @@ def frame():
             "x": rng.integers(0, 90_000, N) / 100,
             "day": days,
             "t": pd.Series(rng.choice(["one", "two", None], N), dtype="str"),
+            # (take a word of the key each)
+            "id": rng.integers(-(2**62), 2**62, N),
+            "f": rng.normal(size=N),
             "row": np.arange(N),
         }
     )
     frame.loc[rng.random(N) < 0.01, "x"] = np.nan
+    frame.loc[rng.random(N) < 0.01, "f"] = np.nan
+    frame.loc[rng.random(N) < 0.001, "f"] = -0.0
     # some rows again, far from the first and next to it
     at = np.arange(N)
     again = rng.integers(0, N, N // 50)
@@ -129,6 +140,8 @@ QUERIES = {
     "subset": lambda t: t.distinct("a", "b", "x"),
     "days": lambda t: t.select("a", "b", "day").distinct(),
     "text": lambda t: t.distinct("a", "t", "x"),
+    "wide": lambda t: t.distinct("id", "t"),
+    "floats": lambda t: t.select("f", "b").distinct(),
     "computed": lambda t: (
         t.filter(col("row") % 7 > 0)
         .select((col("a") * 2).alias("a"), (col("b") + 1).alias("c"), "x")

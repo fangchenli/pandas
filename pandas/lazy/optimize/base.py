@@ -332,6 +332,7 @@ class Optimizer:
         # (see join_reorder.py).
         from pandas import get_option
         from pandas.lazy.optimize.antijoin import AntiJoinRewrite
+        from pandas.lazy.optimize.constant_keys import ConstantKeyRemoval
         from pandas.lazy.optimize.eager_agg import EagerCountAggregation
         from pandas.lazy.optimize.join_reorder import JoinReorder
         from pandas.lazy.optimize.passes import (
@@ -385,6 +386,8 @@ class Optimizer:
             # the join already needs
             SemiJoinReduction(),
             EagerCountAggregation(),
+            # a constant among the keys of a group-by is no key
+            ConstantKeyRemoval(),
             # Phase 4: Structural cleanups
             CommonSubexpressionElimination(),
             DeadCodeElimination(),

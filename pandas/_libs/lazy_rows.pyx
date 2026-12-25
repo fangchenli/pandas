@@ -62,9 +62,10 @@ cdef extern from *:
     }
     #else
     #define lazy_rows_fetch(p) __builtin_prefetch(p)
-    /* (a slot of a table that another thread adds to) */
-    #define lazy_rows_load(p) __atomic_load_n((p), __ATOMIC_RELAXED)
-    #define lazy_rows_store(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+    /* (a slot of a table that another thread adds to: who sees it sees what was
+       written before it) */
+    #define lazy_rows_load(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+    #define lazy_rows_store(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
     #define lazy_rows_set_bits(p, bits) __atomic_fetch_or((p), (bits), __ATOMIC_RELAXED)
     #endif
     /* Eight bytes, the first the lowest, and the place of the lowest set bit */
@@ -1004,7 +1005,8 @@ def add_at_keys(
 
 
 # --------------------------------------------------------------------------
-# A table of the keys seen
+# A table of the keys seen. A key is a row of one or two words, the first of which
+# is neither of the two below but for a row without one
 
 cdef enum:
     # the table is cut into regions by the upper bits of a hash
@@ -1013,6 +1015,23 @@ cdef enum:
 # A free slot, and the key of a row that cannot be one
 cdef uint64_t NO_KEY = 0
 cdef uint64_t NOT_SEEN = 0xFFFFFFFFFFFFFFFFULL
+
+cdef inline uint64_t _hash_of(const uint64_t* key, int words) noexcept nogil:
+    return _mix(key[0] ^ _mix(key[1])) if words == 2 else _mix(key[0])
+
+
+cdef inline bint _same_key(
+    const uint64_t* a, const uint64_t* b, int words
+) noexcept nogil:
+    return a[0] == b[0] and (words == 1 or a[1] == b[1])
+
+
+cdef int _words_of(const uint64_t[:, ::1] keys) except -1:
+    """The words of each of ``keys``."""
+    if not 1 <= keys.shape[1] <= 2:
+        raise ValueError("a key has one word or two")
+    return <int>keys.shape[1]
+
 
 ctypedef fused packed_t:
     int32_t
@@ -1033,10 +1052,10 @@ def pack_column(
     int64_t low,
     uint64_t width,
     uint64_t step,
-    uint64_t[::1] keys,
+    uint64_t[:, ::1] keys,
 ):
-    """Add ``step`` times a code of each of ``values`` to its row of ``keys``
-    (1 for the first column): 0 for a missing value, else ``1 + (value * scale -
+    """Add ``step`` times a code of each of ``values`` to the first word of its row
+    of ``keys`` (1 for the first column): 0 for a missing value, else ``1 + (value * scale -
     low) / unit``. Where that is not a whole number below ``width``, the row's
     key is the largest of all, which no table holds."""
     cdef:
@@ -1063,7 +1082,7 @@ def pack_column(
             if packed_t is float or packed_t is double:
                 if value != value:
                     if not nan_is_missing:
-                        keys[i] = NOT_SEEN
+                        keys[i, 0] = NOT_SEEN
                     continue
                 real = <double>value * <double>scale
                 # (beyond these, floats are not whole numbers one by one)
@@ -1084,10 +1103,10 @@ def pack_column(
             if unit != 1:
                 ok = ok and code % <uint64_t>unit == 0
                 code //= <uint64_t>unit
-            if ok and whole >= low and code < width and keys[i] != NOT_SEEN:
-                keys[i] += (code + 1) * step
+            if ok and whole >= low and code < width and keys[i, 0] != NOT_SEEN:
+                keys[i, 0] += (code + 1) * step
             else:
-                keys[i] = NOT_SEEN
+                keys[i, 0] = NOT_SEEN
 
 
 cdef inline uint64_t _slot_of(uint64_t h, uint64_t size) noexcept nogil:
@@ -1098,7 +1117,7 @@ cdef inline uint64_t _slot_of(uint64_t h, uint64_t size) noexcept nogil:
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def unseen_rows(
-    const uint64_t[::1] keys, const uint64_t[::1] slots, int64_t[::1] out
+    const uint64_t[:, ::1] keys, const uint64_t[:, ::1] slots, int64_t[::1] out
 ):
     """Put the rows of ``keys`` that ``slots`` does not hold in ``out``,
     ascending; how many there are. Another thread may add keys meanwhile."""
@@ -1106,25 +1125,31 @@ def unseen_rows(
         Py_ssize_t n = keys.shape[0], i = 0, j, m, found = 0
         uint64_t size = slots.shape[0] // REGIONS
         uint64_t h, key, at, held
+        const uint64_t* row
         const uint64_t* region[BLOCK]
         uint64_t places[BLOCK]
-    if out.shape[0] < n or size < 1:
+        int words = _words_of(keys)
+    if out.shape[0] < n or size < 1 or slots.shape[1] != words:
         raise ValueError("out or slots do not fit")
     with nogil:
         while i < n:
             m = min(<Py_ssize_t>BLOCK, n - i)
             for j in range(m):
-                h = _mix(keys[i + j])
-                region[j] = &slots[0] + (h >> 58) * size
+                h = _hash_of(&keys[i + j, 0], words)
+                region[j] = &slots[0, 0] + (h >> 58) * size * words
                 places[j] = _slot_of(h, size)
-                lazy_rows_fetch(region[j] + places[j])
+                lazy_rows_fetch(region[j] + places[j] * words)
             for j in range(m):
-                key = keys[i + j]
+                row = &keys[i + j, 0]
+                key = row[0]
                 at = places[j]
                 # (a region always has a free slot)
                 while True:
-                    held = lazy_rows_load(region[j] + at)
-                    if held == key or held == NO_KEY:
+                    held = lazy_rows_load(region[j] + at * words)
+                    if held == NO_KEY or (
+                        held == key
+                        and (words == 1 or region[j][at * 2 + 1] == row[1])
+                    ):
                         break
                     at += 1
                     if at == size:
@@ -1139,8 +1164,8 @@ def unseen_rows(
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def enter_keys(
-    const uint64_t[::1] keys,
-    uint64_t[::1] slots,
+    const uint64_t[:, ::1] keys,
+    uint64_t[:, ::1] slots,
     int64_t[::1] counts,
     int lo,
     int hi,
@@ -1154,55 +1179,69 @@ def enter_keys(
         Py_ssize_t n = keys.shape[0], i = 0, j, m
         uint64_t size = slots.shape[0] // REGIONS
         int64_t most = size - size // 4 - 1
-        uint64_t h, key, at
+        uint64_t h, at
+        const uint64_t* key
         uint64_t* region
+        uint64_t* slot
         uint64_t hashes[BLOCK]
-        uint64_t todo[BLOCK]
         Py_ssize_t rows[BLOCK]
         uint8_t* mark = NULL
-        int part
+        int part, words = _words_of(keys)
         bint full = False
     if added is not None:
         if added.shape[0] != n:
             raise ValueError("keys and added do not have as many rows")
         mark = &added[0] if n else NULL
-    if counts.shape[0] != REGIONS or not 0 <= lo <= hi <= REGIONS or most < 1:
+    if (
+        counts.shape[0] != REGIONS
+        or not 0 <= lo <= hi <= REGIONS
+        or most < 1
+        or slots.shape[1] != words
+    ):
         raise ValueError("counts, slots or regions do not fit")
     with nogil:
         while i < n:
             m = 0
             while i < n and m < BLOCK:
-                key = keys[i]
-                h = _mix(key)
+                key = &keys[i, 0]
+                h = _hash_of(key, words)
                 part = <int>(h >> 58)
                 if (
                     lo <= part
                     and part < hi
-                    and key != NO_KEY
-                    and key != NOT_SEEN
+                    and key[0] != NO_KEY
+                    and key[0] != NOT_SEEN
                 ):
-                    lazy_rows_fetch(&slots[0] + part * size + _slot_of(h, size))
+                    lazy_rows_fetch(
+                        &slots[0, 0] + (part * size + _slot_of(h, size)) * words
+                    )
                     hashes[m] = h
-                    todo[m] = key
                     rows[m] = i
                     m += 1
                 i += 1
             for j in range(m):
                 h = hashes[j]
-                key = todo[j]
+                key = &keys[rows[j], 0]
                 part = <int>(h >> 58)
-                region = &slots[0] + part * size
+                region = &slots[0, 0] + part * size * words
                 at = _slot_of(h, size)
-                while region[at] != NO_KEY and region[at] != key:
+                while True:
+                    slot = region + at * words
+                    if slot[0] == NO_KEY or (
+                        slot[0] == key[0] and (words == 1 or slot[1] == key[1])
+                    ):
+                        break
                     at += 1
                     if at == size:
                         at = 0
-                if region[at] == key:
+                if slot[0] != NO_KEY:
                     continue
                 if counts[part] >= most:
                     full = True
                     continue
-                lazy_rows_store(region + at, key)
+                if words == 2:
+                    slot[1] = key[1]
+                lazy_rows_store(slot, key[0])
                 counts[part] += 1
                 if mark != NULL:
                     mark[rows[j]] = 1
@@ -1225,7 +1264,9 @@ cdef inline uint64_t _bits_of(uint64_t h) noexcept nogil:
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def set_key_bits(const uint64_t[::1] keys, uint64_t[::1] bits, int64_t[::1] out):
+def set_key_bits(
+    const uint64_t[:, ::1] keys, uint64_t[::1] bits, int64_t[::1] out
+):
     """Set three bits of a word of ``bits`` for each of ``keys``, and put the
     rows whose bits were all set before in ``out``, ascending; how many there
     are. Of the rows with one key, on any thread, all but one are among them;
@@ -1234,22 +1275,23 @@ def set_key_bits(const uint64_t[::1] keys, uint64_t[::1] bits, int64_t[::1] out)
     cdef:
         Py_ssize_t n = keys.shape[0], i = 0, j, m, found = 0
         uint64_t size = bits.shape[0], h, mask
-        uint64_t words[BLOCK]
+        uint64_t places[BLOCK]
         uint64_t masks[BLOCK]
+        int words = _words_of(keys)
     if out.shape[0] < n or not 0 < size <= LOW32:
         raise ValueError("out or bits do not fit")
     with nogil:
         while i < n:
             m = min(<Py_ssize_t>BLOCK, n - i)
             for j in range(m):
-                h = _mix(keys[i + j])
-                words[j] = _word_of(h, size)
+                h = _hash_of(&keys[i + j, 0], words)
+                places[j] = _word_of(h, size)
                 masks[j] = _bits_of(h)
-                lazy_rows_fetch(&bits[words[j]])
+                lazy_rows_fetch(&bits[places[j]])
             for j in range(m):
                 mask = masks[j]
                 out[found] = i + j
-                found += lazy_rows_set_bits(&bits[words[j]], mask) & mask == mask
+                found += lazy_rows_set_bits(&bits[places[j]], mask) & mask == mask
             i += m
     return found
 
@@ -1257,28 +1299,29 @@ def set_key_bits(const uint64_t[::1] keys, uint64_t[::1] bits, int64_t[::1] out)
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def rows_with_bits(
-    const uint64_t[::1] keys, const uint64_t[::1] bits, int64_t[::1] out
+    const uint64_t[:, ::1] keys, const uint64_t[::1] bits, int64_t[::1] out
 ):
     """Put the rows of ``keys`` whose bits ``set_key_bits`` set in ``bits`` in
     ``out``, ascending; how many there are."""
     cdef:
         Py_ssize_t n = keys.shape[0], i = 0, j, m, found = 0
         uint64_t size = bits.shape[0], h
-        uint64_t words[BLOCK]
+        uint64_t places[BLOCK]
         uint64_t masks[BLOCK]
+        int words = _words_of(keys)
     if out.shape[0] < n or not 0 < size <= LOW32:
         raise ValueError("out or bits do not fit")
     with nogil:
         while i < n:
             m = min(<Py_ssize_t>BLOCK, n - i)
             for j in range(m):
-                h = _mix(keys[i + j])
-                words[j] = _word_of(h, size)
+                h = _hash_of(&keys[i + j, 0], words)
+                places[j] = _word_of(h, size)
                 masks[j] = _bits_of(h)
-                lazy_rows_fetch(&bits[words[j]])
+                lazy_rows_fetch(&bits[places[j]])
             for j in range(m):
                 out[found] = i + j
-                found += bits[words[j]] & masks[j] == masks[j]
+                found += bits[places[j]] & masks[j] == masks[j]
             i += m
     return found
 
@@ -1311,11 +1354,16 @@ cdef uint64_t EACH = 0x0101010101010101ULL
 cdef uint64_t HIGH = 0x8080808080808080ULL
 
 
-cdef inline uint64_t _key_at(const char* p) noexcept nogil:
+cdef inline bint _has_key(
+    const char* record, const uint64_t* key, int words
+) noexcept nogil:
     # (records lie at multiples of 4 bytes)
-    cdef uint64_t key
-    memcpy(&key, p, 8)
-    return key
+    cdef uint64_t held
+    memcpy(&held, record, 8)
+    if words == 1 or held != key[0]:
+        return held == key[0]
+    memcpy(&held, record + 8, 8)
+    return held == key[1]
 
 
 cdef inline uint64_t _tag_of(uint64_t h) noexcept nogil:
@@ -1352,7 +1400,12 @@ cdef inline char* _likely(
 
 
 cdef char* _find(
-    const Region* region, Py_ssize_t width, uint64_t h, uint64_t key, bint* there
+    const Region* region,
+    Py_ssize_t width,
+    uint64_t h,
+    const uint64_t* key,
+    int words,
+    bint* there,
 ) noexcept nogil:
     """The record of ``key``, or the free one that it can have."""
     cdef:
@@ -1366,7 +1419,7 @@ cdef char* _find(
         while x:
             i = at + (lazy_rows_lowest(x) >> 3)
             p = region.records + (i if i < region.size else i - region.size) * width
-            if _key_at(p) == key:
+            if _has_key(p, key, words):
                 there[0] = True
                 return p
             x &= x - 1
@@ -1393,7 +1446,7 @@ cdef inline void _tagged(
 
 
 cdef inline void _start(
-    char* record, uint64_t key, const Field* fields, int n
+    char* record, const uint64_t* key, int words, const Field* fields, int n
 ) noexcept nogil:
     """Make a record of zeros that of ``key``, without rows."""
     cdef:
@@ -1401,7 +1454,7 @@ cdef inline void _start(
         double nan = NAN
         int64_t most = 0x7FFFFFFFFFFFFFFFLL, least = -most - 1
         uint32_t last = 0xFFFFFFFFUL
-    memcpy(record, &key, 8)
+    memcpy(record, key, 8 * words)
     for f in range(n):
         if fields[f].kind == MIN_FLOAT or fields[f].kind == MAX_FLOAT:
             memcpy(record + fields[f].offset, &nan, 8)
@@ -1484,7 +1537,7 @@ cdef void _add_field(
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def add_to_groups(
-    const uint64_t[::1] keys,
+    const uint64_t[:, ::1] keys,
     const int64_t[::1] chosen,
     list regions,
     const int64_t[::1] sizes,
@@ -1509,18 +1562,24 @@ def add_to_groups(
     without a number: it is left to region 0. ``chosen``: the rows to look at,
     ascending; None for all."""
     cdef:
-        Py_ssize_t i = 0, j, m, k, row, end, found = 0
+        Py_ssize_t i = 0, j, m, k, n_keys, row, end, found = 0
         Py_ssize_t n = keys.shape[0] if chosen is None else chosen.shape[0]
         int f, part, shift = 64, n_fields = len(steps), n_regions = len(regions)
-        bint every = chosen is None, there = False
-        uint64_t h, key
+        bint every = chosen is None, there = False, mine = False
+        uint64_t h
+        const uint64_t* key
+        const uint64_t* before
+        int words = _words_of(keys)
+        # the keys of a block, one for equal ones in a row, and which each row has
         uint64_t hashes[PLACE_BLOCK]
-        uint64_t todo[PLACE_BLOCK]
+        const uint64_t* todo[PLACE_BLOCK]
+        char* places[PLACE_BLOCK]
+        Py_ssize_t which[PLACE_BLOCK]
         Py_ssize_t rows[PLACE_BLOCK]
         char* records[PLACE_BLOCK]
         Region table[1024]
         Field fields[MAX_COLUMNS]
-        uint32_t[::1] words
+        uint32_t[::1] memory
         const double[::1] real
         const int64_t[::1] whole
     if (
@@ -1531,20 +1590,20 @@ def add_to_groups(
         or sizes.shape[0] != n_regions
         or most.shape[0] != n_regions
         or n_fields > MAX_COLUMNS
-        or width < 8
+        or width < 8 * words
         or width % 4
     ):
         raise ValueError("the regions or steps do not fit")
     while n_regions >> (64 - shift) > 1:
         shift -= 1
     for part in range(lo, hi):
-        words = regions[part]
-        table[part] = _region(words, sizes[part], width)
+        memory = regions[part]
+        table[part] = _region(memory, sizes[part], width)
         if most[part] >= sizes[part]:
             raise ValueError("a region without a free record")
     for f, (kind, offset, values) in enumerate(steps):
         k = 4 if kind in (COUNT_ROWS, COUNT_FLOAT, ADD_COUNTS, MIN_ROW) else 8
-        if not 0 <= kind <= MIN_ROW or not 8 <= offset <= width - k:
+        if not 0 <= kind <= MIN_ROW or not 8 * words <= offset <= width - k:
             raise ValueError(f"no step {kind} at {offset}")
         if (values is None) != (kind == COUNT_ROWS):
             raise ValueError("rows are counted without values, only")
@@ -1566,57 +1625,62 @@ def add_to_groups(
         raise ValueError("a row past the last")
     with nogil:
         while i < n:
-            m = 0
+            m = n_keys = 0
+            before = NULL
             end = min(i + PLACE_BLOCK, n)
-            # (branch-free: which rows are this thread's follows no pattern)
             while i < end:
                 row = i if every else chosen[i]
                 i += 1
-                key = keys[row]
-                h = _mix(key)
-                part = <int>(h >> shift)
-                if key == NOT_SEEN or key == NO_KEY:
-                    part = 0
-                hashes[m] = h
-                todo[m] = key
+                key = &keys[row, 0]
+                if before == NULL or not _same_key(key, before, words):
+                    before = key
+                    h = _hash_of(key, words)
+                    part = <int>(h >> shift)
+                    if key[0] == NOT_SEEN or key[0] == NO_KEY:
+                        part = 0
+                    mine = (part >= lo) & (part < hi)
+                    hashes[n_keys] = h
+                    todo[n_keys] = key
+                    n_keys += mine
+                # (branch-free: which rows are this thread's follows no pattern)
+                which[m] = n_keys - 1
                 rows[m] = row
-                m += (part >= lo) & (part < hi)
+                m += mine
             # the tags are asked of memory first, then the record they lead to
-            for j in range(m):
+            for j in range(n_keys):
                 part = <int>(hashes[j] >> shift)
                 if part >= lo and part < hi:
                     lazy_rows_fetch(
                         table[part].tags + _slot_of(hashes[j], table[part].size)
                     )
-            for j in range(m):
-                if todo[j] == NOT_SEEN or todo[j] == NO_KEY:
-                    records[j] = NULL
+            for j in range(n_keys):
+                if todo[j][0] == NOT_SEEN or todo[j][0] == NO_KEY:
+                    places[j] = NULL
                     continue
-                records[j] = _likely(&table[hashes[j] >> shift], width, hashes[j])
-                lazy_rows_fetch(records[j])
-                lazy_rows_fetch(records[j] + width - 1)
+                places[j] = _likely(&table[hashes[j] >> shift], width, hashes[j])
+                lazy_rows_fetch(places[j])
+                lazy_rows_fetch(places[j] + width - 1)
+            for j in range(n_keys):
+                if places[j] == NULL or _has_key(places[j], todo[j], words):
+                    continue
+                h = hashes[j]
+                part = <int>(h >> shift)
+                places[j] = _find(&table[part], width, h, todo[j], words, &there)
+                if not there:
+                    if counts[part] >= most[part]:
+                        places[j] = NULL
+                        continue
+                    counts[part] += 1
+                    _tagged(&table[part], width, places[j], h)
+                    _start(places[j], todo[j], words, fields, n_fields)
             k = 0
             for j in range(m):
-                row = rows[j]
-                if records[j] == NULL:
-                    out[found] = row
+                if places[which[j]] == NULL:
+                    out[found] = rows[j]
                     found += 1
                     continue
-                key = todo[j]
-                records[k] = records[j]
-                if _key_at(records[j]) != key:
-                    h = hashes[j]
-                    part = <int>(h >> shift)
-                    records[k] = _find(&table[part], width, h, key, &there)
-                    if not there:
-                        if counts[part] >= most[part]:
-                            out[found] = row
-                            found += 1
-                            continue
-                        counts[part] += 1
-                        _tagged(&table[part], width, records[k], h)
-                        _start(records[k], key, fields, n_fields)
-                rows[k] = row
+                records[k] = places[which[j]]
+                rows[k] = rows[j]
                 k += 1
             for f in range(n_fields):
                 _add_field(&fields[f], records, rows, k)
@@ -1626,7 +1690,7 @@ def add_to_groups(
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def rows_by_region(
-    const uint64_t[::1] keys,
+    const uint64_t[:, ::1] keys,
     const int64_t[::1] chosen,
     Py_ssize_t start,
     const int64_t[::1] cuts,
@@ -1640,10 +1704,12 @@ def rows_by_region(
         Py_ssize_t i, row, n = keys.shape[0] if chosen is None else chosen.shape[0]
         Py_ssize_t n_threads = cuts.shape[0] - 1
         int64_t n_regions = cuts[n_threads] if n_threads > 0 else 0
-        int64_t region, thread
+        int64_t region = 0, thread
         int shift = 64
         bint every = chosen is None
-        uint64_t key
+        const uint64_t* key
+        const uint64_t* before = NULL
+        int words = _words_of(keys)
         int64_t[::1] ends = np.zeros(max(n_threads, 0) + 2, dtype=np.int64)
         int64_t[::1] thread_of
     if (
@@ -1666,15 +1732,22 @@ def rows_by_region(
     with nogil:
         # (the rows without a number are left to region 0)
         for i in range(n):
-            key = keys[i if every else chosen[i] - start]
-            region = <int64_t>(_mix(key) >> shift) * (key != NOT_SEEN)
+            key = &keys[i if every else chosen[i] - start, 0]
+            if before == NULL or not _same_key(key, before, words):
+                before = key
+                region = <int64_t>(_hash_of(key, words) >> shift)
+                region *= key[0] != NOT_SEEN
             ends[thread_of[region] + 2] += 1
         for thread in range(1, n_threads + 1):
             ends[thread + 1] += ends[thread]
+        before = NULL
         for i in range(n):
             row = i if every else chosen[i] - start
-            key = keys[row]
-            region = <int64_t>(_mix(key) >> shift) * (key != NOT_SEEN)
+            key = &keys[row, 0]
+            if before == NULL or not _same_key(key, before, words):
+                before = key
+                region = <int64_t>(_hash_of(key, words) >> shift)
+                region *= key[0] != NOT_SEEN
             thread = thread_of[region] + 1
             out[ends[thread]] = row + start
             ends[thread] += 1
@@ -1689,17 +1762,19 @@ def move_groups(
     uint32_t[::1] into,
     int64_t new_size,
     Py_ssize_t width,
+    int words=1,
 ):
     """Put the records of ``region`` (``size``) in the larger ``into``, which has
-    none."""
+    none. A key has ``words``."""
     cdef:
         int64_t i
-        uint64_t key, h
+        uint64_t key[2]
+        uint64_t h
         Region old, new
         const char* p
         char* to
         bint there
-    if width < 8 or width % 4 or new_size <= size:
+    if not 1 <= words <= 2 or width < 8 * words or width % 4 or new_size <= size:
         raise ValueError("the regions do not fit")
     old = _region(region, size, width)
     new = _region(into, new_size, width)
@@ -1707,9 +1782,52 @@ def move_groups(
         p = old.records
         for i in range(size):
             if old.tags[i]:
-                key = _key_at(p)
-                h = _mix(key)
-                to = _find(&new, width, h, key, &there)
+                memcpy(key, p, 8 * words)
+                h = _hash_of(key, words)
+                to = _find(&new, width, h, key, words, &there)
                 memcpy(to, p, width)
                 _tagged(&new, width, to, h)
             p += width
+
+
+ctypedef fused word_t:
+    uint32_t
+    uint64_t
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def read_field(
+    const uint32_t[::1] region,
+    Py_ssize_t width,
+    Py_ssize_t offset,
+    const int64_t[::1] at,
+    word_t[::1] out,
+):
+    """The 4 or 8 bytes at ``offset`` of the records ``at`` of a region of
+    ``add_to_groups``, each of ``width`` bytes."""
+    cdef:
+        Py_ssize_t i, n = at.shape[0], size = sizeof(word_t)
+        int64_t row, last
+        const char* records
+        bint bad = False
+    if (
+        width < 8
+        or width % 4
+        or not 0 <= offset <= width - size
+        or out.shape[0] != n
+    ):
+        raise ValueError("the field or rows do not fit")
+    if n == 0:
+        return
+    last = region.shape[0] * 4 // width
+    records = <const char*>&region[0] + offset
+    with nogil:
+        for i in range(n):
+            row = at[i]
+            if not 0 <= row < last:
+                bad = True
+                break
+            memcpy(&out[i], records + row * width, size)
+    if bad:
+        raise ValueError("a row past the last")

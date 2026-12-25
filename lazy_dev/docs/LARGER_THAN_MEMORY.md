@@ -923,10 +923,10 @@ The rows were split by key into 64 parts, for the most part on disk, and each pa
 was grouped twice. Now every batch is added to one table of all groups
 (`groupby/table.py`, December 24, 2026).
 
-- **One record per group**: its key, packed into 64 bits as in "Distinct rows that
-  repeat", and its sums, counts, minima, maxima and first row, 20 bytes for one
-  sum. A byte for each record with 7 bits of the key's hash leads to the right one
-  of eight at once (`lazy_rows.add_to_groups`).
+- **One record per group**: its key, packed into one or two 64-bit words as in
+  "Distinct rows that repeat", and its sums, counts, minima, maxima and first row,
+  20 bytes for one sum. A byte for each record with 7 bits of the key's hash leads to
+  the right one of eight at once (`lazy_rows.add_to_groups`).
 - **Threads share nothing and do not wait.** The table has 64 regions by the hash,
   and a thread takes the rows of its regions, one batch after the other, whether or
   not the others are done with them.
@@ -955,7 +955,20 @@ groups that can match the predicate, go through the query's filters and computed
 columns, and tell how many rows will reach the group-by, whether the keys pack and
 whether text keys have few values. This takes 20 to 50 ms, or 6 to 30 where one row
 group is enough to say no. Reading whole is still faster for fewer rows (6M: 0.8 s
-against 1.1) and for one whole-number key. Text keys are next.
+against 1.1) and for one whole-number key.
+
+Where the key takes two words, batches are faster only if the keys come back through
+the whole file, not if the rows of a group lie close together (the visits of one user
+in ClickBench). Two samples from different row groups tell: they share keys only in
+the first case (`batches_per_key`, from 1.5 on). 30M rows, a random 64-bit number
+beside a text of 5 values, or beside a digit; read whole, in batches, and Polars:
+
+| | default budget | 500 MB, to a file |
+| --- | --- | --- |
+| 1.5M groups, by the text | 2.35 s / 3.3 GB, 1.7 / 1.3, 1.6 / 1.7 | 1.5 s / 1.1 GB, Polars 2.7 / 0.9 |
+| 3M groups, by the digit | 2.35 s / 3.3 GB, 1.6 / 1.7, 1.25 / 1.2 | 1.6 s / 1.0 GB, Polars 2.0 / 1.0 |
+
+ClickBench by user and URL stays whole: 3.0 s against 4.3 in batches.
 
 SF-10 `lineitem` (60M rows), default budget:
 
@@ -986,6 +999,9 @@ batches:
 - **Read as codes** where the file stores a dictionary: a value is numbered once per
   batch, however many rows have it.
 - **With few groups** the thread that numbers a batch makes its partial table too.
+- **Texts come before groups.** When there is no memory for more texts, the table of
+  groups and the rows held go to disk first (December 25, 2026; 20M rows by user and
+  search phrase at 500 MB: 4.1 s to 2.8).
 - **When the texts have used up their share of the budget** (0.6 of the group-by's),
   no new text gets a number. A row with one is grouped with the others of its batch
   by the codes, and goes on with its texts, split by key as before. A text has its
@@ -1009,9 +1025,10 @@ Seconds and peak memory in GB, before, now and in Polars 2.2; 20M rows of ClickB
 | ship mode (60M rows) | 1.8, 0.8 | |
 
 A number and a text as keys take from 0.85 to 1.15 of the time of reading whole, with
-half to all of its memory. ClickBench q35, by a constant and the URL, is slower: 2.4 s
-against 1.9, with 2.5 GB against 5.1. Behind Polars most: a 64-bit number and a text
-of many values, which do not fit one key together.
+half to all of its memory. ClickBench q35, by a constant and the URL, was slower than
+q34, by the URL alone: the constant is no key now (`ConstantKeyRemoval`), and both take
+2.1 s, with 2.8 GB. Behind Polars most: a 64-bit number and a text of many values (user
+and search phrase: 1.5 s against 0.65).
 
 Partial tables made side by side waited for each other: their sums went to one
 pool, and `np.bincount` holds the GIL for part of the time. They stay on their thread
@@ -1061,12 +1078,14 @@ once more each time the parts outgrew their share: nine times for two scans of
 (`physical/seen_keys.py`) leaves out the rows that repeat as a batch is read,
 before they are put anywhere (December 24, 2026).
 
-- **One number per key.** The key columns of a row are packed into 64 bits, each
+- **One number per key, or two.** The key columns of a row are packed into 64 bits, each
   value less the least one seen, with room on both sides for values to come.
   Floats are packed where they are whole numbers or amounts in cents, text while
   a column has at most 4,096 values. The table holds these numbers alone and
   tells keys apart exactly. A row that has no such number (out of the range, a new
-  text) stays and is compared in its part, as before.
+  text) stays and is compared in its part, as before. One column too wide for this, such
+  as a hash or a price in fractions of a cent, has a second word of its own, with the
+  bits of its values (December 25, 2026).
 - **Looked up on all threads, added in turn.** Keys are added when their batch
   is taken, in the order of the batches, so the table never holds the key of a
   later row, and the first row of each key is the one kept.
@@ -1119,8 +1138,8 @@ row was split by its key. Now (December 24, 2026):
 
 - **A number for each text.** `TextIds` (`_libs/lazy_text_join.pyx`) keeps one copy
   of every text seen and numbers it, on all threads: 64 tables by hash, each with
-  its lock. The number goes into the 64-bit key like a whole number. Numbers too
-  wide to pack (64-bit hashes, prices in fractions of a cent) are numbered too.
+  its lock. The number goes into the 64-bit key like a whole number. Where two
+  columns are too wide to pack, one gets the second word and the other is numbered.
 - **Read as codes.** Where the Parquet file stores a text as a dictionary, it is read
   as one, of any size: each value is numbered once per batch, and only the rows kept
   are turned into text. Arrow falls back to plain text where a column chunk
@@ -1142,8 +1161,17 @@ then SF-10 TPC-H. The runs at 500 MB write to a file.
 | order comments (15M) | 4.9, 3.2, 1.75 | 6.7, 5.7, 5.1 |
 | line comments (60M) | 24.2, 7.4, 6.5 | |
 
-The line comments took 7.2 GB before and take 5.6 GB now, as Polars does. Behind
-Polars most: keys of a number and a text at 500 MB.
+The line comments took 7.2 GB before and take 5.6 GB now, as Polars does.
+
+**A number of 64 bits** beside other columns was numbered like a text until December 25,
+2026. With a word of its own (20M rows of `hits`; before, now, Polars):
+
+| | default budget | 500 MB, to a file |
+| --- | --- | --- |
+| user and IP | 1.2, 0.65, 0.25 | 1.6, 1.35, 0.35 |
+| user and search phrase | 1.3, 1.2, 0.7 | 2.85, 2.6, 1.3 |
+| user and URL | 2.75, 2.8, 2.2 | 9.9, 10.2, 8.3 |
+| visit and search phrase, all distinct | 2.9, 1.9, 1.3 | 4.3, 4.1, 2.7 |
 
 ### Distinct rows that hardly repeat
 
@@ -1152,7 +1180,7 @@ disk by its key, and once more to have it in the order of the input, to find a f
 rows that go. Now it reads its input twice and writes nothing but the result
 (`physical/distinct_two_passes.py`, December 24, 2026).
 
-- **The first pass** reads only the key columns, packed into one number as above,
+- **The first pass** reads only the key columns, packed into one number or two as above,
   and sets three bits for each key in one word of a table of bits (6 to 16 bits a
   row, as memory allows). The threads set them at once, atomically, so of the rows
   of one key all but one find their bits set. Those keys, and a few that share

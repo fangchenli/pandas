@@ -138,7 +138,8 @@ def test_running(tmp_path, function, zeros):
     [
         lambda t: t.group_by("k", "row").agg(col("v").sum().alias("v")),
         lambda t: t.group_by("t").agg(col("v").median().alias("v")),
-        lambda t: t.distinct("row", "v"),
+        # (two such columns do not fit the table of keys seen)
+        lambda t: t.with_columns((col("v") / 3).alias("w")).distinct("row", "v", "w"),
         lambda t: t.with_columns(col("row").max().over("t").alias("m")),
         lambda t: t.sort("row").group_by("k").agg(col("v").first().alias("v")),
     ],

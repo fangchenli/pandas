@@ -28,12 +28,13 @@ from pandas.lazy.physical.distinct_two_passes import Memory
 from pandas.lazy.physical.late import n_rows
 from pandas.lazy.physical.partitions import bounded_map
 from pandas.lazy.physical.seen_keys import (
-    NO_KEY,
     PAYS,
     TRIAL_ROWS,
     KeyTable,
+    key_words,
     pack_plan,
     packed,
+    without_key,
 )
 from pandas.lazy.physical.text_codes import rows_at
 from pandas.lazy.threads import shared_pool
@@ -111,7 +112,7 @@ class OneTable:
         self.left: list[ArrayDict] = []
         # each with the first of its input rows, and which of them it has
         self.pieces: list[tuple[int, np.ndarray, Future[ArrayDict]]] = []
-        self.table = KeyTable(n_keys)
+        self.table = KeyTable(n_keys, key_words(columns))
         self.numbered = [c.ids for c in columns if c.ids is not None]
         self.numbered_bytes = 0
         # whether the table has the keys of the first ``total`` rows, and no other
@@ -178,10 +179,10 @@ class OneTable:
     def _look_up(self, arrays: ArrayDict) -> _LookedUp:
         keys = packed(arrays, self.columns)
         rows = np.empty(len(keys), dtype=np.int64)
-        if (keys == NO_KEY).any():
+        if without_key(keys).any():
             return _LookedUp(arrays, rows[:0], None)
         rows = rows[: unseen_rows(keys, self.table.slots, rows)]
-        return _LookedUp(arrays, rows, keys[rows])
+        return _LookedUp(arrays, rows, keys.take(rows, axis=0))
 
     def _add(self, found: _LookedUp) -> bool:
         """Keep the rows whose keys did not come before; False, and none of them,
@@ -250,11 +251,12 @@ class OneTable:
 
     def _larger(self, n_keys: int) -> bool:
         """Move to a table for ``n_keys``; False when that cannot be."""
-        old, size = self.table, KeyTable.size_for(n_keys)
+        old = self.table
+        size = KeyTable.size_for(n_keys, old.words)
         # (one no larger does not help where the hashes crowd one region)
         if size <= old.nbytes or not self.memory.take(size):
             return False
-        table = KeyTable(n_keys)
+        table = KeyTable(n_keys, old.words)
         if not table.enter_all(old):
             self.memory.give(size)
             return False

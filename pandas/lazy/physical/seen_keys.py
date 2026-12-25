@@ -5,8 +5,9 @@ LARGER_THAN_MEMORY.md).
 A row whose key came before never counts. Where many rows repeat, finding
 them as a batch is read saves putting them in parts and comparing them there.
 The keys of a row are packed into one 64-bit number, which tells them apart
-exactly, so the table is that and nothing else (``lazy_rows.enter_keys``). Texts,
-and numbers too wide to pack, can be numbered first (``pack_plan``'s ``numbered``).
+exactly, so the table is that and nothing else (``lazy_rows.enter_keys``). A number
+too wide to be packed with the others has a second word to itself. Texts, and more
+such numbers, can be numbered first (``pack_plan``'s ``numbered``).
 What does not fit a number is not in the table: such a row stays and is compared
 later, with the rest of its part. A row may always stay.
 """
@@ -69,6 +70,9 @@ _MOST = (1 << 64) - 2
 _INT64 = np.iinfo(np.int64)
 # Fewer keys are added by one thread
 _PARALLEL_KEYS = 1 << 17
+# How many times the range of the values seen a number has room for, or else it has a
+# word of its own
+_ROOM_TO_COME = 4
 # (the largest of all: NOT_SEEN there)
 NO_KEY = np.iinfo(np.uint64).max
 # The table goes when, over this many rows, fewer than this share were in it
@@ -76,12 +80,19 @@ TRIAL_ROWS = 1 << 22
 PAYS = 0.1
 
 
+# Values, where they are missing, and whether a NaN is (``_plain``)
+type _Plain = tuple[np.ndarray, np.ndarray | None, bool]
+
+
 @dataclass(frozen=True)
 class PackedColumn:
     """How a key column is packed: a code, 0 for a missing value or else
     ``1 + (value * scale - low) / unit``, below ``width + 1``, times ``step``.
     The value of a text is its place in ``texts``, or its number in ``ids``, which
-    has the bytes of numbers of type ``dtype`` too."""
+    has the bytes of numbers of type ``dtype`` too.
+
+    If ``alone``, its value, of ``dtype``, is the second word of the key as it is,
+    and the code says only whether there is one."""
 
     name: str
     family: object
@@ -93,6 +104,7 @@ class PackedColumn:
     texts: pa.Array | None = None
     ids: TextIds | None = None
     dtype: np.dtype | None = None
+    alone: bool = False
 
 
 def _family(arr: ArrayLike) -> object:
@@ -156,10 +168,8 @@ def text_numbers(
 
 
 def _value_numbers(
-    plain: tuple[np.ndarray, np.ndarray | None, bool],
-    ids: TextIds,
-    dtype: np.dtype | None,
-) -> tuple[np.ndarray, np.ndarray | None, bool] | None:
+    plain: _Plain, ids: TextIds, dtype: np.dtype | None
+) -> _Plain | None:
     """As ``_plain``, with the numbers in ``ids`` of the values; None when they are
     not of type ``dtype``."""
     values, missing, nan_is_missing = plain
@@ -198,9 +208,7 @@ def _places(
     return at[codes.to_numpy(zero_copy_only=False)], missing
 
 
-def _plain(
-    arr: ArrayLike,
-) -> tuple[np.ndarray, np.ndarray | None, bool] | None:
+def _plain(arr: ArrayLike) -> _Plain | None:
     """``arr`` as int32, int64, uint64, float32 or float64, where it is
     missing, and whether a NaN is; None for a type that has no such form."""
     missing = None
@@ -258,7 +266,9 @@ def _range(values: np.ndarray, missing: np.ndarray | None) -> tuple[int, int, in
     if not len(values):
         return scale, 0, 0
     low, high = values.min().item(), values.max().item()
-    if not -(2**63) < low <= high < 2**63:  # (an infinity, a large uint64)
+    # (beyond 2**53 floats are not whole numbers one by one)
+    limit = 2**53 // scale if values.dtype.kind == "f" else 2**63
+    if not -limit < low <= high < limit:  # (an infinity, a large uint64)
         return 0, 0, 0
     return scale, round(low * scale), round(high * scale)
 
@@ -278,15 +288,28 @@ def _unit(values: np.ndarray, missing: np.ndarray | None, low: int) -> int:
     return max(int(unit), 1)
 
 
+def _alone(name: str, family: object, values: np.ndarray) -> PackedColumn:
+    """A column of values such as ``values``, each in a word of its own."""
+    dtype = _wide(values).dtype
+    return PackedColumn(name, family, 1, 1, 0, 1, 1, dtype=dtype, alone=True)
+
+
+def _wide(values: np.ndarray) -> np.ndarray:
+    """``values`` (of ``_plain``) in 64 bits, equal ones with equal bits."""
+    if values.dtype.kind == "f":
+        return values.astype(np.float64) + 0.0  # (-0.0 is 0.0)
+    return values.astype(np.int64) if values.dtype.kind == "i" else values
+
+
 def pack_plan(
     arrays: ArrayDict, keys: list[str], numbered: bool = False
 ) -> list[PackedColumn] | None:
     """How ``keys`` are packed, by the values they have in ``arrays``; None
-    when one has no code or 64 bits are too few. If ``numbered``, a text column is
+    when one has no code or there are too few bits. If ``numbered``, a text column is
     packed as the numbers of its values (``TextIds``), and so are others that would
     not fit: that takes any values to come, and holds all of them."""
     columns: list[PackedColumn] = []
-    plains: list[tuple[np.ndarray, np.ndarray | None, bool] | None] = []
+    plains: list[_Plain | None] = []
     for name in keys:
         arr = arrays[name]
         family = _family(arr)
@@ -305,6 +328,9 @@ def pack_plan(
             column = PackedColumn(name, family, scale, 1, low, high - low + 1, 1)
             columns.append(column)
             plains.append(plain)
+        elif not any(column.alone for column in columns):
+            columns.append(_alone(name, family, plain[0]))
+            plains.append(None)
         elif numbered:
             columns.append(_numbered(name, family, plain[0]))
             plains.append(None)
@@ -318,6 +344,8 @@ def pack_plan(
                 columns[i] = replace(column, unit=unit, width=width)
             elif column.dtype is None and column.ids is not None:
                 columns[i] = _text_column(column.name, _few_texts(arrays[column.name]))
+    if _ROOM_TO_COME * _space(columns) > _MOST:
+        _set_alone(columns, plains)
     if numbered and not _numbers_fit(columns, plains):
         return None
     space = _space(columns)
@@ -339,6 +367,21 @@ def pack_plan(
     return columns
 
 
+def _set_alone(columns: list[PackedColumn], plains: list[_Plain | None]) -> None:
+    """Give the widest of ``columns``, if one is wide, a word of its own."""
+    wide = [
+        (column.width, i)
+        for i, (column, plain) in enumerate(zip(columns, plains, strict=True))
+        if plain is not None and column.width > _NUMBERS
+    ]
+    if wide and not any(column.alone for column in columns):
+        _, i = max(wide)
+        plain = plains[i]
+        assert plain is not None
+        columns[i] = _alone(columns[i].name, columns[i].family, plain[0])
+        plains[i] = None
+
+
 def _text_column(name: str, texts: pa.Array | None) -> PackedColumn:
     if texts is None:
         return PackedColumn(name, "text", 1, 1, 0, _NUMBERS, 1, ids=TextIds())
@@ -351,10 +394,7 @@ def _numbered(name: str, family: object, values: np.ndarray) -> PackedColumn:
     return PackedColumn(name, family, 1, 1, 0, _NUMBERS, 1, ids=ids, dtype=dtype)
 
 
-def _numbers_fit(
-    columns: list[PackedColumn],
-    plains: list[tuple[np.ndarray, np.ndarray | None, bool] | None],
-) -> bool:
+def _numbers_fit(columns: list[PackedColumn], plains: list[_Plain | None]) -> bool:
     """Make ``columns`` fit 64 bits: with fewer numbers for those that have them,
     and numbers for the widest that have none; False when that cannot be."""
     while True:
@@ -385,12 +425,23 @@ def _space(columns: list[PackedColumn]) -> int:
     return math.prod(column.width + 1 for column in columns)
 
 
+def key_words(columns: list[PackedColumn]) -> int:
+    """How many words a key has."""
+    return 2 if any(column.alone for column in columns) else 1
+
+
+def without_key(keys: np.ndarray) -> np.ndarray:
+    """Which of the rows of ``packed`` have none."""
+    return np.asarray(keys[:, 0] == NO_KEY)
+
+
 def packed(
     arrays: ArrayDict, columns: list[PackedColumn], missing_has_key: bool = True
 ) -> np.ndarray:
-    """The key of each row, ``NO_KEY`` where it has none, or where a value is
-    missing if not ``missing_has_key``."""
-    keys = np.ones(n_rows(arrays), dtype=np.uint64)
+    """The key of each row, one or two words; the first is ``NO_KEY`` where it has
+    none, or where a value is missing if not ``missing_has_key``."""
+    n = n_rows(arrays)
+    keys = np.ones((n, key_words(columns)), dtype=np.uint64)
     for column in columns:
         arr = arrays[column.name]
         if _family(arr) != column.family:
@@ -404,8 +455,10 @@ def packed(
             plain = _plain(arr)
             if plain is not None and column.ids is not None:
                 plain = _value_numbers(plain, column.ids, column.dtype)
+            elif plain is not None and column.alone:
+                plain = _second_word(plain, column.dtype, keys)
         if plain is None:
-            keys[:] = NO_KEY
+            keys[:, 0] = NO_KEY
             return keys
         values, missing, nan_is_missing = plain
         pack_column(
@@ -420,19 +473,43 @@ def packed(
             keys,
         )
         if missing is not None and not missing_has_key:
-            keys[missing != 0] = NO_KEY
+            keys[missing != 0, 0] = NO_KEY
     return keys
 
 
+def _second_word(
+    plain: _Plain, dtype: np.dtype | None, keys: np.ndarray
+) -> _Plain | None:
+    """Put the values into the second word of ``keys``; what is left to pack is
+    whether there is one. None when they are not of type ``dtype``."""
+    values, missing, nan_is_missing = plain
+    values = _wide(values)
+    if values.dtype != dtype:
+        return None
+    keys[:, 1] = values.view(np.uint64)
+    codes = np.zeros(len(values), dtype=np.int32)
+    if values.dtype.kind == "f":
+        nans = np.isnan(values)
+        if nans.any():
+            keys[nans, 1] = 0
+            codes[nans] = -1  # (no code, if it is not a missing value)
+            if nan_is_missing:
+                missing = nans.view(np.uint8)
+    if missing is not None:
+        keys[missing != 0, 1] = 0
+    return codes, missing, nan_is_missing
+
+
 def unpacked(
-    keys: np.ndarray, columns: list[PackedColumn], like: ArrayDict
+    words: list[np.ndarray], columns: list[PackedColumn], like: ArrayDict
 ) -> ArrayDict:
-    """The values that ``packed`` made ``keys`` of, none missing, in the types
-    of ``like``."""
+    """The values that ``packed`` made keys of, none missing, in the types of
+    ``like``. ``words``: the first word of each key, and the second if they have
+    two."""
     out: ArrayDict = {}
-    keys = keys - np.uint64(1)
+    first = words[0] - np.uint64(1)
     for column in columns:
-        codes = keys // np.uint64(column.step) % np.uint64(column.width + 1)
+        codes = first // np.uint64(column.step) % np.uint64(column.width + 1)
         at = (codes - np.uint64(1)).astype(np.int64)
         arr = like[column.name]
         if column.texts is not None:
@@ -440,6 +517,9 @@ def unpacked(
             out[column.name] = column.texts.take(pa.array(at)).cast(arr.type)
             continue
         values: np.ndarray = at * column.unit + column.low
+        if column.alone:
+            assert column.dtype is not None
+            values = words[1].view(column.dtype)
         if column.scale != 1:
             values = values / column.scale
         if isinstance(arr, np.ndarray):
@@ -458,23 +538,24 @@ def unpacked(
 
 
 class KeyTable:
-    """A set of packed keys, with room for about ``n_keys`` of them."""
+    """A set of packed keys of ``words``, with room for about ``n_keys`` of them."""
 
-    def __init__(self, n_keys: int) -> None:
+    def __init__(self, n_keys: int, words: int = 1) -> None:
         self.per_region = max(int(n_keys * _ROOM) // _REGIONS, _MIN_SLOTS)
-        self.slots = np.zeros(self.per_region * _REGIONS, dtype=np.uint64)
+        self.words = words
+        self.slots = np.zeros((self.per_region * _REGIONS, words), dtype=np.uint64)
         self.counts = np.zeros(_REGIONS, dtype=np.int64)
 
     @staticmethod
-    def size_for(n_keys: int) -> int:
+    def size_for(n_keys: int, words: int = 1) -> int:
         """The bytes a table for ``n_keys`` keys takes."""
-        return 8 * _REGIONS * max(int(n_keys * _ROOM) // _REGIONS, _MIN_SLOTS)
+        return 8 * words * _REGIONS * max(int(n_keys * _ROOM) // _REGIONS, _MIN_SLOTS)
 
     def larger(self) -> KeyTable:
         """The keys in a table twice the size."""
         n_keys = int(2 * len(self.slots) / _ROOM) + 1
         while True:
-            out = KeyTable(n_keys)
+            out = KeyTable(n_keys, self.words)
             if out.enter_all(self):
                 return out
             n_keys *= 2
@@ -526,6 +607,7 @@ class SeenKeys:
         make_room: Callable[[], bool],
     ) -> None:
         self.columns = columns
+        self.words = key_words(columns)
         self._make_room = make_room
         self._reserve = reserve
         self._release = release
@@ -581,7 +663,7 @@ class SeenKeys:
         rows = rows[: unseen_rows(keys, table.slots, rows)]
         if len(rows) == len(keys):
             return arrays, keys
-        return dict(take_all_columns(arrays, rows, late=False)), keys[rows]
+        return dict(take_all_columns(arrays, rows, late=False)), keys.take(rows, axis=0)
 
     def add(self, keys: np.ndarray, n_before: int) -> bool:
         """Add ``keys``, those left of ``n_before`` rows; False when the table
@@ -611,11 +693,11 @@ class SeenKeys:
     def _resize(self, n_keys: int) -> bool:
         """Move to a table with room for ``n_keys``; False when there is no
         memory for it."""
-        old, nbytes = self._table, KeyTable.size_for(n_keys)
+        old, nbytes = self._table, KeyTable.size_for(n_keys, self.words)
         # (no larger: the hashes of the keys crowd one region)
         if (old is not None and nbytes <= old.nbytes) or not self._reserve(nbytes):
             return False
-        table = KeyTable(n_keys)
+        table = KeyTable(n_keys, self.words)
         if old is not None and not table.enter_all(old):
             self._release(nbytes)
             return False

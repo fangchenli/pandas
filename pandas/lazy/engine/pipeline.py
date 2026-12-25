@@ -99,7 +99,10 @@ from pandas.lazy.physical.gather import take_all_columns
 from pandas.lazy.physical.groupby.acero_batches import takes_morsels
 from pandas.lazy.physical.groupby.over_sort import over_sorts
 from pandas.lazy.physical.groupby.partials import takes_batches
-from pandas.lazy.physical.groupby.stream import fits_table
+from pandas.lazy.physical.groupby.stream import (
+    batches_per_key,
+    table_key_words,
+)
 from pandas.lazy.physical.join import (
     memory as join_memory,
     stream as join_stream,
@@ -334,11 +337,54 @@ def _many_rows(
         return False
     # One row group is mostly enough to say no; a yes takes more of them
     spread = groups[:: max(len(groups) // _SAMPLED_ROW_GROUPS, 1)]
-    return all(
-        _many_in_sample(pipeline, scan, node, some, rows, ctx)
-        for some in (groups[:1], spread[1 : _SAMPLED_ROW_GROUPS + 1])
-        if some
+    samples = []
+    words = 1
+    for some in (groups[:1], spread[1 : _SAMPLED_ROW_GROUPS + 1]):
+        if not some:
+            continue
+        found = _sampled(pipeline, scan, some, ctx)
+        if found is None:
+            return False
+        sample, share = found
+        if share * rows < _least_rows(node):
+            return False
+        if isinstance(node, PhysicalDistinct):
+            coded = _carried_codes(pipeline, scan, ctx).keys()
+            if not fits_one_table(sample, _compared(node), coded):
+                return False
+        else:
+            needed = table_key_words(node, sample)
+            if not needed:
+                return False
+            words = max(words, needed)
+        samples.append(sample)
+    if words == 1:
+        return True
+    keys = _compared(node)
+    return len(samples) == 2 and (
+        batches_per_key(samples[0], samples[1], keys, share * rows)
+        >= _LEAST_BATCHES_PER_KEY
     )
+
+
+def _sampled(
+    pipeline: Pipeline,
+    scan: PhysicalParquetScan,
+    groups: list[tuple[ds.ParquetFileFragment, int, int]],
+    ctx: ExecutionContext,
+) -> tuple[ArrayDict, float] | None:
+    """Rows of the row groups ``groups`` as they reach the sink of ``pipeline``, and
+    the share of the scan's rows that do."""
+    found = scan.sample_rows(groups, _GROUP_SAMPLE_ROWS // _SAMPLED_ROW_GROUPS)
+    if found is None:
+        return None
+    sample, n_read = found
+    sub = ctx.clone_for_subplan()
+    batch = next(_through(pipeline.operators, iter([sample]), sub))
+    selection = batch.get(SELECTION_COL)
+    if selection is not None:
+        batch = take_all_columns(batch, np.flatnonzero(selection))
+    return batch, n_rows(batch) / n_read
 
 
 def _one_key(node: PhysicalHashAggregate | PhysicalDistinct) -> bool:
@@ -377,39 +423,13 @@ def _compared(node: PhysicalHashAggregate | PhysicalDistinct) -> list[str]:
     return list(node.subset or node.output_schema.names)
 
 
-def _many_in_sample(
-    pipeline: Pipeline,
-    scan: PhysicalParquetScan,
-    node: PhysicalHashAggregate | PhysicalDistinct,
-    groups: list[tuple[ds.ParquetFileFragment, int, int]],
-    rows: int,
-    ctx: ExecutionContext,
-) -> bool:
-    """``_many_rows`` judged by the row groups ``groups``; the scan has ``rows``
-    rows."""
-    found = scan.sample_rows(groups, _GROUP_SAMPLE_ROWS // _SAMPLED_ROW_GROUPS)
-    if found is None:
-        return False
-    sample, n_read = found
-    sub = ctx.clone_for_subplan()
-    batch = next(_through(pipeline.operators, iter([sample]), sub))
-    selection = batch.get(SELECTION_COL)
-    if selection is not None:
-        batch = take_all_columns(batch, np.flatnonzero(selection))
-    kept = n_rows(batch)
-    if kept / n_read * rows < _least_rows(node):
-        return False
-    if isinstance(node, PhysicalDistinct):
-        coded = _carried_codes(pipeline, scan, ctx).keys()
-        return fits_one_table(batch, _compared(node), coded)
-    return fits_table(node, batch)
-
-
 # (at 12M rows both ways took as long, at 24M batches 0.5 to 0.9 of the time)
 _TABLE_MIN_ROWS = 1 << 24
 # (at 5M rows a little slower than whole, at 20M 0.3 to 0.95 of the time)
 _TEXT_GROUPS_MIN_ROWS = 1 << 23
 _SAMPLED_ROW_GROUPS = 4
+# Where the table's keys have two words
+_LEAST_BATCHES_PER_KEY = 1.5
 
 # The rows of a batch whose text keys are to be numbered
 _NUMBERED_ROWS = 1 << 19
