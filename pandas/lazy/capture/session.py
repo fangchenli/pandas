@@ -339,7 +339,9 @@ def _result(value: Any, *, ignore_index: bool) -> Any:
     if ignore_index:
         if isinstance(value, (CaptureFrame, CaptureSeries)):
             return value.to_pandas(ignore_index=True)
-        if kinds.is_real_frame(value) or kinds.is_real_series(value):
+        if kinds.is_real_frame(value):
+            return with_new_numbers(value)
+        if kinds.is_real_series(value):
             return with_new_numbers(value)
         if type(value) in (list, tuple):
             return type(value)(_result(item, ignore_index=True) for item in value)
