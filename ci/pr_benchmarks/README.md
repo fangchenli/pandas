@@ -51,12 +51,17 @@ untrusted. Keep it that way when changing these files.
 
 ## Set up
 
-You need the Azure CLI, and the Owner role on the subscription.
+You need the Azure CLI, and the Owner role on the subscription. Some subscriptions
+cannot use the machine in every region. This lists the regions where yours can:
+
+```sh
+az vm list-skus --all --size Standard_D8as_v5 --output table
+```
 
 ```sh
 az login
 az account set --subscription "<subscription>"
-az group create --name pandas-benchmarks --location eastus
+az group create --name pandas-benchmarks --location westus3
 az deployment group create --resource-group pandas-benchmarks \
   --template-file ci/pr_benchmarks/azure/setup.bicep \
   --parameters repositories='["pandas-dev/pandas"]' alertEmails='["<you@example.com>"]' \
@@ -80,9 +85,10 @@ these files are on it.
 
 ## Cost
 
-A run costs about as much as the machine does for its length: $0.34 an hour in East US
-in September 2026. The budget in `setup.bicep` sends mail and does not stop anything.
-A machine that is left behind is deleted within about seven hours.
+A run costs about as much as the machine does for its length: $0.34 an hour in December
+2026. The first run timed 24 benchmarks and took 14 minutes, or about $0.08. The longest
+possible run costs about $1.20. The budget in `setup.bicep` sends mail and does not
+stop anything. A machine that is left behind is deleted within about seven hours.
 
 To remove everything, delete the resource group:
 `az group delete --name pandas-benchmarks`.

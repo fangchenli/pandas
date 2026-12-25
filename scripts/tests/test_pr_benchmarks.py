@@ -282,9 +282,6 @@ def test_changed_tests_and_docs_need_no_benchmarks(tmp_path, commit):
 
 @pytest.fixture
 def watch():
-    if sys.version_info < (3, 12):
-        pytest.skip("needs sys.monitoring")
-
     def watch(**changed):
         empty = {"python": {}, "benchmarks": {}, "cython": {}}
         empty |= {"inherited": {}, "unseen": []}
