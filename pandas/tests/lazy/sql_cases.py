@@ -24,6 +24,7 @@ MASKED = {
     "u": "string",
     "d": "datetime64[us]",
     "b": "boolean",
+    "n": "Int64",
 }
 
 
@@ -615,6 +616,27 @@ QUERIES = [
     "select * from ((t a join u on a.i = u.x) join t b on a.i = b.i)",
     "select z.* from t join (u a cross join u b) z(m, n) on t.i = z.m",
     ("select i, (select count(*) from (u join u z using (w)) where u.x = t.i) from t"),
+    # the nearest row
+    "select * from t asof join u on t.i * 10 >= u.w",
+    "select * from t asof left join u on t.s = u.s and t.i * 10 > u.w",
+    "select * from t asof left join u on u.w >= t.i * 10 and t.s = u.s",
+    "select t.i, w from t asof left join u on t.i * 10 < u.w and u.s = 'b'",
+    "select t.i, w from t asof left join u on t.i * 10 <= u.w and t.i > 2",
+    "select i, a.f, b.f from t a asof join (select i + 1 i, f from t) b using (i)",
+    (
+        "select s, i, a.f, b.f from t a asof left join (select s, i - 1 i, f from t) b "
+        "using (s, i) where b.f is null or a.i > 1"
+    ),
+    "select a.i, b.i from t a asof join t b on a.d > b.d + interval 1 hour",
+    "select a.i, b.i, w from t a asof left join t b on a.f + 0.1 >= b.i, u",
+    (
+        "select a.i, b.i, c.w from t a asof join t b on a.i > b.i left join u c "
+        "on c.x = b.i where a.i < 4 and b.i > 0"
+    ),
+    (
+        "select a.i, b.k from t a asof left join t b on a.ab = b.ab and a.k = b.a "
+        "and a.n >= b.n"
+    ),
     # queries that read their own rows
     (
         "with recursive r(n) as (select 1 union all select n + 1 from r where n < 5) "
@@ -735,6 +757,7 @@ def random_table(r, share_missing):
         "u": column(["a", "b", "x"], missing=False),
         "d": column([pd.Timestamp(time) for time in times]),
         "b": column([True, False]),
+        "n": r.sample(range(-3, 20), n),
     }
 
 
@@ -754,6 +777,7 @@ def stored(data, storage, path):
         "u": pa.string(),
         "d": pa.timestamp("us"),
         "b": pa.bool_(),
+        "n": pa.int64(),
     }
     table = pa.table({k: pa.array(v, types[k]) for k, v in data.items()})
     if storage == "arrow":
@@ -971,6 +995,20 @@ def _joined(r, names):
         how = r.choice(["", "left ", "right ", "full "])
         return f"{text} {how}join ({inner}) on a.{x} = {names[-1]}.{y} and {on}"
     for at, name in enumerate(names[1:], 1):
+        if r.random() < 0.15:
+            # (n is unlike in all rows, so only one is the nearest)
+            other = r.choice(names[:at])
+            nearest = r.choice(["i >= {}.n", "j > {}.n", "f <= {}.n", "n < {}.n"])
+            on = f"{other}.{nearest.format(name)}"
+            if r.random() < 0.6:
+                x, y = r.choice(
+                    [("i", "j"), ("s", "u"), ("b", "b"), ("f", "i"), ("s", "s")]
+                )
+                on += f" and {other}.{x} = {name}.{y}"
+            text += (
+                f" asof {r.choice(['', 'left '])}join {r.choice('tuv')} {name} on {on}"
+            )
+            continue
         how = r.choice(["", "", "left ", "left ", "right ", "full "])
         on = [
             f"{r.choice(names[:at])}.{x} = {name}.{y}"
