@@ -150,6 +150,22 @@ class Watch:
         self.near |= known[1]
         return known[0]
 
+    def uses_unseen(self, values) -> bool:
+        """Whether any of these objects has a changed operator or property."""
+        if not self.unseen:
+            return False
+        inside = []
+        for value in values:
+            if isinstance(value, dict):
+                inside += value.values()
+            elif isinstance(value, (list, tuple)):
+                inside += value
+        return any(
+            cls.__module__ in self.unseen
+            for kind in {type(value) for value in [*values, *inside]}
+            for cls in type.mro(kind)
+        )
+
     @contextlib.contextmanager
     def on(self):
         monitoring = sys.monitoring
@@ -329,7 +345,8 @@ def run_benchmark(
         try:
             if benchmark.do_setup():  # It skips these parameters
                 return False
-            near = watch.near
+            # The objects can also come from the parameters or from setup_cache.
+            near = watch.near or watch.uses_unseen(benchmark._build_params())
             watch.reset()
             began = perf_counter()
             benchmark.func(*benchmark._build_params())
@@ -438,7 +455,7 @@ def choose_matching(benchmarks: list, pattern: str, limit: int, jobs: int):
         name: (benchmark, i)
         for benchmark in benchmarks
         for i, name in enumerate(full_names(benchmark))
-        if re.search(pattern, name)
+        if re.search(pattern, name) or pattern in name
     }
     names = choose([(name, 0.0) for name in places], len(places))
     chosen: list[str] = []

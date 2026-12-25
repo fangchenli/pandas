@@ -102,7 +102,7 @@ jobs:
             const { status } = require('child_process').spawnSync(
               'python3', ['-c', 'import re, sys; re.compile(sys.argv[1])', pattern],
             );
-            if (!/^[\w.*|^$()\[\]+?-]{0,200}$/.test(pattern) || status !== 0) {
+            if (!/^[\w.*|^$()\[\]{}<>:=,'" +?-]{0,300}$/.test(pattern) || status !== 0) {
               await answer('That is not a benchmark name or pattern. Example: `/benchmark rolling.Methods`');
               return;
             }

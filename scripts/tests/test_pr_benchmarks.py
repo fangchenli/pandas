@@ -499,6 +499,20 @@ def test_watch_counts_time_after_a_generator_is_closed(watch):
     assert watched.inside > total / 2
 
 
+def test_watch_looks_at_parameters(watch):
+    class Offset: ...
+
+    class Child(Offset): ...
+
+    Offset.__module__ = "pandas._libs.a"
+    watched = watch(unseen=["pandas._libs.a"])
+    assert watched.uses_unseen((1, Child()))
+    assert watched.uses_unseen(({"a": Child()},))
+    assert watched.uses_unseen(([Child()],))
+    assert not watched.uses_unseen((1, "a", [2], Offset))
+    assert not watch().uses_unseen((Child(),))
+
+
 def test_watch_knows_functions_with_a_public_module(watch):
     def function(): ...
 
@@ -608,6 +622,8 @@ def test_pattern_leaves_out_skipped_parameters():
         ["time_a(3)", "time_a(4)"],
     )
     assert choose_matching([Benchmark()], "nothing", 2, 1) == (0, [])
+    # A full name, which does not match itself as a regular expression
+    assert choose_matching([Benchmark()], "time_a(5)", 2, 1) == (1, ["time_a(5)"])
 
 
 def test_failed_modules(tmp_path):
@@ -718,6 +734,12 @@ def test_comment_when_little_time_is_in_changed_code(share, unseen, note):
     assert ("at most 1.4% of their time" in text) == note
     text = comment(("a", [1.0] * 3, [0.5] * 3), shares={"a": share}, changed={})
     assert "of their time" not in text
+
+
+def test_comment_when_only_the_module_is_known():
+    row = ("a", [1.0] * 3, [1.0] * 3)
+    assert "timings that may run the changed" in comment(row, changed={"unseen": ["a"]})
+    assert "timings that run the changed" in comment(row, changed={"unseen": []})
 
 
 def test_comment_about_memory():

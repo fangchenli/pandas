@@ -163,11 +163,15 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
     else:
         summary = "**No change**"
     chosen = f"{compared or total} timings"
+    runs = "run the changed code"
+    if isinstance(changed, dict) and changed.get("unseen"):
+        # A changed operator or property: only its module is known to be used.
+        runs = "may run the changed code"
     if related > total:
         chosen += f" out of {related} that "
-        chosen += "match" if pattern else "run the changed code"
+        chosen += "match" if pattern else runs
     elif not pattern:
-        chosen += " that run the changed code"
+        chosen += f" that {runs}"
     lines = [f"{summary} in {chosen}: {commits}.", ""]
     lines += table("Slower", speed["slower"])
     lines += table("Faster", speed["faster"])
@@ -195,7 +199,7 @@ def write_comment(results: dict, base: str, head: str, url: str, pattern: str) -
             if len(broken) > MAX_ROWS:
                 lines.append(f"- {len(broken) - MAX_ROWS} more")
             lines.append("")
-    changed, shares = results.get("changed"), results.get("shares")
+    shares = results.get("shares")
     known = isinstance(shares, dict) and isinstance(changed, dict)
     if known and not differ:
         most = max((v for x in shares.values() for v in numbers([x])), default=0)
