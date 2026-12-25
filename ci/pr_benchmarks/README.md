@@ -7,8 +7,9 @@ with the commit it started from:
 | --- | --- |
 | `/benchmark` | those that run the code the pull request changes |
 | `/benchmark rolling.Methods` | those that match a pattern |
+| `/benchmark cancel` | none: it stops the runs of this pull request |
 
-Only people with write access can start a run. A run times at most 200 benchmarks,
+Only maintainers, meaning people with write access, can start or cancel a run. A run times at most 200 benchmarks,
 counting each set of parameters as one, and stops timing after two hours.
 Several requests on one pull request run one after another.
 
@@ -18,7 +19,7 @@ Several requests on one pull request run one after another.
 2. `azure/run.sh` starts an Azure machine and waits for one results file.
 3. On the machine, `azure/machine.sh` builds both versions, `related.py` picks the
    benchmarks, and `measure.py` times them.
-4. The machine is deleted, and `report.py` turns the results into a comment.
+4. `azure/delete.sh` deletes the machine, and `report.py` turns the results into a comment.
 
 **Picking benchmarks.** `changed_code.py` finds the functions that differ between the
 two commits, in Python and Cython. `related.py` runs the benchmarks once and watches

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start a machine, wait for its results, and delete it.
+# Start a machine and wait for its results. delete.sh deletes it.
 #
 # This runs on a GitHub runner that is signed in to Azure. It must never check
 # out or run pull request code.
@@ -17,15 +17,9 @@ here=$(dirname "$(readlink -f "$0")")
 source "$here/login.sh"
 
 work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 name="bench-$RUN_NAME"
 blob="$RUN_NAME.json"
-
-delete_machine() {
-    azure_login || true
-    az vm delete --resource-group "$AZURE_RESOURCE_GROUP" --name "$name" --yes ||
-        echo "::warning::Could not delete $name. The scheduled cleanup will."
-    rm -rf "$work"
-}
 
 azure_login
 
@@ -47,7 +41,6 @@ echo "::add-mask::$upload_url"
 } >"$work/script"
 ssh-keygen -q -t ed25519 -N '' -f "$work/key"
 
-trap delete_machine EXIT
 az deployment group create --resource-group "$AZURE_RESOURCE_GROUP" --name "$name" \
     --template-file "$here/machine.bicep" --output none --parameters \
     name="$name" size="$size" publicKey="$(cat "$work/key.pub")" \
