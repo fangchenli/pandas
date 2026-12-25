@@ -1,0 +1,534 @@
+"""
+Find the functions that differ between two commits of pandas.
+
+Python files are compared by syntax tree, so edits to comments, docstrings and
+annotations do not count. Cython and C files have no parser here, so they are
+compared by text, and a changed function also marks the functions that use it,
+up to the ones Python can call.
+"""
+
+from __future__ import annotations
+
+import ast
+from collections import (
+    Counter,
+    defaultdict,
+)
+from pathlib import PurePosixPath
+import re
+import subprocess
+
+LIBS = "pandas/_libs/"
+CYTHON_SUFFIXES = (".pyx", ".pxd", ".pxi", ".pxi.in")
+C_SUFFIXES = (".c", ".h", ".cpp", ".hpp")
+
+FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+CYTHON_HEADER = re.compile(
+    r"^(?P<indent>[ \t]*)(?:(?:cdef|cpdef)\b(?!\s+(?:class|extern|struct|enum))"
+    r"(?:\s+(?:inline\s+)?\([^)]*\))?"  # A tuple as the return type
+    r"|(?:async\s+)?def\b)[^(=#]*?(?P<name>(?:\w|\{\{[^}]*\}\})+)\s*\("
+)
+
+
+def git(repo: str, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", repo, *args], check=True, capture_output=True, text=True
+    ).stdout
+
+
+def read(repo: str, commit: str, path: str) -> str:
+    """The file at a commit, or an empty string if it is not there."""
+    try:
+        return git(repo, "show", f"{commit}:{path}")
+    except subprocess.CalledProcessError:
+        return ""
+
+
+class _Strip(ast.NodeTransformer):
+    """Drop what has no effect on speed: docstrings and annotations."""
+
+    def _function(self, node):
+        self.generic_visit(node)
+        node.returns = None
+        args = node.args
+        for arg in (
+            *args.posonlyargs,
+            *args.args,
+            *args.kwonlyargs,
+            args.vararg,
+            args.kwarg,
+        ):
+            if arg is not None:
+                arg.annotation = None
+        if ast.get_docstring(node, clean=False) is not None:
+            node.body = node.body[1:] or [ast.Pass()]
+        return node
+
+    visit_FunctionDef = _function
+    visit_AsyncFunctionDef = _function
+
+
+class PythonParts:
+    """What a Python file defines, by qualified name."""
+
+    def __init__(self, source: str) -> None:
+        self.functions: dict[str, ast.AST] = {}
+        # Constants, imported names and class decorators
+        self.values: dict[str, str] = defaultdict(str)
+        self.bases: dict[str, str] = {}
+        self._walk(_Strip().visit(ast.parse(source)).body, "")
+
+    def _walk(self, body: list[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, FUNCTION_NODES):
+                # Overloads and property setters share a name: keep them all.
+                name = prefix + node.name
+                if name in self.functions:
+                    both = [self.functions[name], node]
+                    node = ast.Module(body=both, type_ignores=[])
+                self.functions[name] = node
+            elif isinstance(node, ast.ClassDef):
+                name = prefix + node.name
+                self.bases[name] = ast.dump(
+                    ast.Call(ast.Name("class"), node.bases, node.keywords)
+                )
+                self.values[name] += ast.dump(ast.Tuple(node.decorator_list))
+                self._walk(node.body, f"{name}.")
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                origin = f"{node.level}{node.module}" if hasattr(node, "level") else ""
+                for alias in node.names:
+                    name = alias.asname or alias.name.split(".")[0]
+                    self.values[prefix + name] += f"{origin} {alias.name};"
+            elif isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                if node.value is None:
+                    continue
+                for target in getattr(node, "targets", None) or [node.target]:
+                    for leaf in ast.walk(target):
+                        if isinstance(leaf, ast.Name):
+                            self.values[prefix + leaf.id] += ast.dump(node.value)
+            elif isinstance(node, (ast.If, ast.Try, ast.With)):
+                # What only type checkers import has no effect on speed.
+                if not (
+                    isinstance(node, ast.If) and "TYPE_CHECKING" in _names(node.test)
+                ):
+                    self._walk(node.body, prefix)
+                for handler in getattr(node, "handlers", ()):
+                    self._walk(handler.body, prefix)
+                self._walk(getattr(node, "orelse", []), prefix)
+                self._walk(getattr(node, "finalbody", []), prefix)
+
+
+def _names(node: ast.AST) -> set[str]:
+    """All names and attributes that a piece of code mentions."""
+    return {
+        leaf.id if isinstance(leaf, ast.Name) else leaf.attr
+        for leaf in ast.walk(node)
+        if isinstance(leaf, (ast.Name, ast.Attribute))
+    }
+
+
+def changed_python(old: str, new: str) -> tuple[set[str], dict[str, list[str]]]:
+    """
+    The functions in ``new`` that a change can reach.
+
+    Returns
+    -------
+    set
+        Qualified names of functions in this file.
+    dict
+        Classes that now inherit something else, with the names of the methods that
+        this is about. An empty list stands for all methods.
+    """
+    before, after = PythonParts(old), PythonParts(new)
+    changed = {
+        name
+        for name, node in after.functions.items()
+        if name not in before.functions
+        or ast.dump(node) != ast.dump(before.functions[name])
+    }
+    removed = before.functions.keys() - after.functions.keys()
+    inherited: dict[str, list[str]] = defaultdict(list)
+    for name in sorted(removed):
+        owner, _, method = name.rpartition(".")
+        if owner in after.bases:
+            inherited[owner].append(method)
+
+    # A name that is new needs no attention: what uses it has changed as well.
+    values = {k for k, v in before.values.items() if after.values.get(k) != v}
+    for name, bases in before.bases.items():
+        if name in after.bases and after.bases[name] != bases:
+            values.add(name)
+            inherited[name] = []
+    classes = tuple(f"{name}." for name in values if name in after.bases)
+    names = {name.rpartition(".")[2] for name in values | removed}
+    names = {name for name in names if not name.startswith("__")}
+    for name, node in after.functions.items():
+        if name.startswith(classes) or (names and _names(node) & names):
+            changed.add(name)
+    return changed, dict(inherited)
+
+
+def _statement_names(text: str) -> list[str]:
+    """The names that a Cython statement outside a function declares."""
+    if match := re.match(r"(?:from\s+\S+\s+)?c?import\s+(.*)", text, re.S):
+        parts = re.sub(r"[()]", " ", match[1]).split(",")
+        return [part.split()[-1].split(".")[0] for part in parts if part.strip()]
+    if match := re.match(r"(?:cdef\s+)?class\s+(\w+)", text):
+        return [match[1]]
+    if text.startswith(("cdef extern", "@", "#", "if ", "else", "elif ", "try")):
+        return []
+    if match := re.match(r"[^=(]*\(\s*\*\s*(\w+)", text):  # A function pointer
+        return [match[1]]
+    if match := re.match(r"[^=(]*?(\w+)\s*(?:\"[^\"]*\"\s*)?\(", text):
+        return [match[1]]
+    found = []
+    for part in re.sub(r"\[[^]]*\]|=\s*\(.*", "", text, flags=re.S).split(","):
+        words = re.findall(r"\w+", part.split("=")[0])
+        found += words[-1:]
+    return [name for name in found if name not in ("cdef", "pass")]
+
+
+class CythonParts:
+    """What a Cython file defines, without comments and docstrings."""
+
+    def __init__(self, source: str) -> None:
+        self.functions: dict[str, str] = defaultdict(str)
+        # Other statements, by the names they declare
+        self.values: dict[str, str] = defaultdict(str)
+        self.classes: dict[str, str] = {}
+        self.nameless: Counter[str] = Counter()
+        self.is_template = "{{" in source
+
+        # Docstrings do not change speed, and their text can start at any column.
+        source = re.sub(r'("""|\'\'\').*?\1', '""', source, flags=re.DOTALL)
+        lines = [self._clean(line) for line in source.splitlines()]
+        lines = [line for line in lines if line]
+        decorators: list[str] = []
+        block = None  # The indent and name of a struct, enum or fused type
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            i += 1
+            indent = self._indent(line)
+            if match := CYTHON_HEADER.match(line):
+                body = [*decorators, line]
+                while i < len(lines) and (
+                    self._indent(lines[i]) > indent or lines[i].lstrip()[0] in ")#{"
+                ):
+                    body.append(lines[i])
+                    i += 1
+                self.functions[match["name"]] += "\n".join(body) + "\n"
+                decorators = []
+                continue
+            while line.count("(") + line.count("[") > line.count(")") + line.count("]"):
+                if i == len(lines):
+                    break
+                line += "\n" + lines[i]
+                i += 1
+            if line.lstrip().startswith("@"):
+                decorators.append(line)
+                continue
+            if block and indent > block[0]:
+                self.values[block[1]] += line
+                continue
+            block = None
+            text = line.strip()
+            if match := re.match(
+                r"(?:cdef|ctypedef)\s+(?:public\s+|packed\s+)*"
+                r"(?:struct|union|enum|fused)\s+(\w+)",
+                text,
+            ):
+                block = indent, match[1]
+            self._add(text, decorators)
+            decorators = []
+
+    @staticmethod
+    def _clean(line: str) -> str:
+        if re.match(r"#\s*(?:cython|distutils)\s*:", line):
+            return line.rstrip()
+        return re.sub(r"\s#.*$|^#.*$", "", line).rstrip().expandtabs()
+
+    @staticmethod
+    def _indent(line: str) -> int:
+        return len(line) - len(line.lstrip())
+
+    def _add(self, text: str, decorators: list[str]) -> None:
+        if not re.search(r"\w", text):
+            return
+        names = _statement_names(text)
+        if match := re.match(r"(?:cdef\s+)?class\s+(\w+)", text):
+            self.classes[match[1]] = "\n".join([*decorators, text])
+        is_import = re.match(r"(?:from\s+\S+\s+)?c?import\s", text)
+        if not names or (self.is_template and not is_import):
+            self.nameless[text] += 1
+        for name in names:
+            # Other names in the same import do not matter.
+            origin = text.split("import", maxsplit=1)[0] if is_import else text
+            self.values[name] += origin + "\n"
+
+
+def changed_cython(old: str, new: str) -> set[str]:
+    """Names that a change to a Cython file affects, before looking at their users."""
+    before, after = CythonParts(old), CythonParts(new)
+    lost = before.nameless - after.nameless
+    added = after.nameless - before.nameless
+    if (
+        lost
+        or any(before.is_template or text.startswith("#") for text in added)
+        or any(after.classes.get(k, v) != v for k, v in before.classes.items())
+    ):
+        # It cannot be told what this affects, so it is everything in the file.
+        return set(after.functions)
+    changed = {k for k, v in after.functions.items() if before.functions.get(k) != v}
+    changed |= before.functions.keys() - after.functions.keys()
+    values = {k for k, v in before.values.items() if after.values.get(k) != v}
+    return changed | {name for name in values if not name.startswith("__")}
+
+
+def name_pattern(name: str) -> str:
+    """A pattern for a function name, with template fields as wildcards."""
+    return re.sub(r"\{\{[^}]*\}\}", r"\\w*", name)
+
+
+class CythonSources:
+    """The compiled sources of one commit, and which functions use which."""
+
+    def __init__(self, repo: str, commit: str) -> None:
+        listing = git(repo, "ls-tree", "-r", "--name-only", commit, LIBS)
+        self.text = {
+            path: read(repo, commit, path)
+            for path in listing.splitlines()
+            if path.endswith(CYTHON_SUFFIXES)
+        }
+        self.functions = {p: CythonParts(t).functions for p, t in self.text.items()}
+        self.c_text = {
+            path: read(repo, commit, path)
+            for path in listing.splitlines()
+            if path.endswith(C_SUFFIXES)
+        }
+        self.meson = {
+            path: read(repo, commit, path)
+            for path in listing.splitlines()
+            if path.endswith("/meson.build")
+        }
+        self._modules: dict[str, set[str]] = {}
+
+    def modules(self, path: str) -> set[str]:
+        """The extension modules a file is compiled into."""
+        if path not in self._modules:
+            self._modules[path] = self._find_modules(path)
+        return self._modules[path]
+
+    def _find_modules(self, path: str) -> set[str]:
+        name = PurePosixPath(path).name.removesuffix(".in")
+        if name.endswith(".pxi"):
+            including = re.compile(rf'^\s*include\s+"{re.escape(name)}"', re.M)
+            return {
+                self.module(p)
+                for p, text in self.text.items()
+                if including.search(text)
+            }
+        return {self.module(path)}
+
+    @staticmethod
+    def module(path: str) -> str:
+        return re.sub(r"\.(pyx|pxd)$", "", path).replace("/", ".")
+
+    def users(self, module: str, name: str) -> list[str]:
+        """Files that may use a function: its module, and files that import it."""
+        short = module.rsplit(".", 1)[1]
+        names = re.compile(
+            rf"^\s*from\s+[\w.]*\b{short}\s+c?import\s*(\([^)]*\)|[^\n]*)", re.M
+        )
+        whole = re.compile(
+            rf"^\s*(?:from\s+[\w.]+\s+)?cimport\s+(?:[\w.]+\.)?{short}\b"
+            r"(?:\s+as\s+(\w+))?",
+            re.M,
+        )
+        uses = re.compile(rf"\b{name}\b")
+
+        def imports(text: str) -> bool:
+            if any(uses.search(m[1]) for m in names.finditer(text)):
+                return True
+            return any(
+                re.search(rf"\b{m[1] or short}\.{name}\b", text)
+                for m in whole.finditer(text)
+            )
+
+        return [
+            path
+            for path, text in self.text.items()
+            if module in self.modules(path) or imports(text)
+        ]
+
+    def affected_c(self, path: str) -> set[str]:
+        """The C files that a changed C file is a part of or is used by."""
+        includes = {
+            p: set(re.findall(r'^\s*#\s*include\s+"(?:[^"]*/)?([^"/]+)"', text, re.M))
+            for p, text in self.c_text.items()
+        }
+        seen, todo = {path}, [path]
+        while todo:
+            file = PurePosixPath(todo.pop())
+            for other in self.c_text.keys() - seen:
+                header = PurePosixPath(other)
+                # moments_sse2.cpp has what moments.h declares.
+                declares = (
+                    file.suffix in (".c", ".cpp")
+                    and header.suffix in (".h", ".hpp")
+                    and file.stem.startswith(header.stem)
+                    and header.name in includes.get(str(file), ())
+                )
+                if declares or file.name in includes[other]:
+                    seen.add(other)
+                    todo.append(other)
+        return seen
+
+    def c_users(self, path: str) -> tuple[set[tuple[str, str]], set[str]]:
+        """Cython names that lead to a C file, and modules that are built from it."""
+        files = self.affected_c(path)
+        for attempt in range(2):
+            names = {
+                (module, name)
+                for file in files
+                if file.endswith((".h", ".hpp"))
+                for user, name in self.externs(PurePosixPath(file).name)
+                for module in self.modules(user)
+            }
+            built = self._built_from({PurePosixPath(file).name for file in files})
+            if names or built or attempt:
+                break
+            # Nothing declares it, so it is a helper of the files next to it.
+            folder = PurePosixPath(path).parent
+            near = {p for p in self.c_text if PurePosixPath(p).parent == folder}
+            files = set().union(files, *(self.affected_c(p) for p in near))
+        return names, built
+
+    def _built_from(self, files: set[str]) -> set[str]:
+        entry = re.compile(r"'(\w+)':\s*\{\s*'sources':\s*\[([^\]]*)\]")
+        return {
+            f"{path.removesuffix('/meson.build')}/{match[1]}".replace("/", ".")
+            for path, text in self.meson.items()
+            for match in entry.finditer(text)
+            if files
+            & {PurePosixPath(f).name for f in re.findall(r"'([^']+)'", match[2])}
+        }
+
+    def externs(self, header: str) -> list[tuple[str, str]]:
+        """Names each file declares from a C header with this file name."""
+        found = []
+        block = re.compile(
+            rf'^cdef extern from "(?:[^"]*/)?{re.escape(header)}"[^\n]*\n'
+            r"((?:[ \t]+[^\n]*\n|\s*\n)*)",
+            re.M,
+        )
+        for path, text in self.text.items():
+            for match in block.finditer(text):
+                found += [(path, n) for n in re.findall(r"(\w+)\s*\(", match[1])]
+        return found
+
+    def is_def(self, module: str, name: str) -> bool:
+        return any(
+            re.search(r"^\s*def\b", body, re.M)
+            for path, functions in self.functions.items()
+            if module in self.modules(path)
+            for other, body in functions.items()
+            if re.fullmatch(name, other)
+        )
+
+    def unseen(self, reached: dict[str, set[str]]) -> list[str]:
+        """
+        Modules with a changed operator or property.
+
+        Python runs those without a call that the benchmark watcher can see.
+        """
+        header = re.compile(r"^[ \t]*@property\s+(?:cp)?def\s+(?:\w+\s+)?(\w+)", re.M)
+        found = set()
+        for path, text in self.text.items():
+            hidden = {"__init__", "__cinit__", "__new__"}
+            properties = set(header.findall(text))
+            for module in self.modules(path):
+                names = reached.get(module, set()) - hidden
+                if names & properties or any(n.startswith("__") for n in names):
+                    found.add(module)
+        return sorted(found)
+
+    def reach(self, start: set[tuple[str, str]]) -> dict[str, set[str]]:
+        """Name patterns by module, for all functions that lead to ``start``."""
+        todo, seen = list(start), set(start)
+        result: dict[str, set[str]] = defaultdict(set)
+        while todo:
+            module, name = todo.pop()
+            result[module].add(name)
+            if name.startswith("__") or self.is_def(module, name):
+                # Python calls it directly, so the watcher sees the calls that
+                # matter most. Going on would mark most of the time zone code.
+                continue
+            uses = re.compile(rf"\b{name}\b")
+            for path in self.users(module, name):
+                for other, body in self.functions[path].items():
+                    if not uses.search(body):
+                        continue
+                    for target in self.modules(path):
+                        item = (target, name_pattern(other))
+                        if item not in seen:
+                            seen.add(item)
+                            todo.append(item)
+        return result
+
+
+def changed_code(repo: str, base: str, head: str) -> dict:
+    """
+    The functions changed between two commits.
+
+    Returns
+    -------
+    dict
+        ``python`` and ``benchmarks`` map files to qualified function names, and
+        ``cython`` maps modules to patterns of function names. ``inherited`` maps
+        files to classes and the methods that they now get from somewhere else.
+        ``unseen`` lists the modules with changed functions that Python can run
+        without calling them.
+    """
+    python, benchmarks, inherited = {}, {}, {}
+    start: set[tuple[str, str]] = set()
+    whole: set[str] = set()
+    sources = None
+
+    def compare(path: str, function):
+        return function(read(repo, base, path), read(repo, head, path))
+
+    diff = git(repo, "diff", "--name-only", "--no-renames", base, head)
+    for path in diff.splitlines():
+        if path.startswith("asv_bench/benchmarks/") and path.endswith(".py"):
+            names, _ = compare(path, changed_python)
+            if names:
+                benchmarks[path.removeprefix("asv_bench/benchmarks/")] = sorted(names)
+        elif path.startswith("pandas/tests/"):
+            continue
+        elif path.startswith("pandas/") and path.endswith(".py"):
+            names, classes = compare(path, changed_python)
+            if names:
+                python[path] = sorted(names)
+            if classes:
+                inherited[path] = classes
+        elif path.startswith(LIBS) and path.endswith(CYTHON_SUFFIXES + C_SUFFIXES):
+            sources = sources or CythonSources(repo, head)
+            if path.endswith(C_SUFFIXES):
+                names, built = sources.c_users(path)
+                start |= names
+                whole |= built
+            else:
+                for name in compare(path, changed_cython):
+                    pattern = name_pattern(name)
+                    start |= {(m, pattern) for m in sources.modules(path)}
+    cython = sources.reach(start) if sources else {}
+    for module in whole:
+        cython[module].add(".*")
+    return {
+        "python": python,
+        "benchmarks": benchmarks,
+        "inherited": inherited,
+        "cython": {k: sorted(v) for k, v in sorted(cython.items())},
+        "unseen": sources.unseen(cython) if sources else [],
+    }
