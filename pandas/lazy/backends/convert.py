@@ -560,6 +560,18 @@ def array_to_pandas(
     return arr
 
 
+def _masked_array(
+    arr: pa.ChunkedArray, dtype: np.dtype | ExtensionDtype
+) -> ExtensionArray | np.ndarray:
+    """``arr`` as masked ``dtype``. (For integers with a missing value,
+    ``ArrowExtensionArray.astype`` can round those above 2**53.)"""
+    import pandas as pd
+
+    if pa.types.is_integer(arr.type) and getattr(dtype, "kind", "") in ("i", "u"):
+        return dtype.__from_arrow__(arr)  # type: ignore[union-attr]
+    return pd.arrays.ArrowExtensionArray(arr).astype(dtype)
+
+
 def _wrap_declared(
     arr: ArrayLike, dtype: LazyDtype
 ) -> ExtensionArray | np.ndarray | None:
@@ -582,9 +594,7 @@ def _wrap_declared(
         if (
             pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_boolean(t)
         ) and (dtype.is_numeric() or dtype.is_boolean()):
-            return pd.arrays.ArrowExtensionArray(chunked).astype(
-                dtype.to_pandas_dtype()
-            )
+            return _masked_array(chunked, dtype.to_pandas_dtype())
     elif dtype.is_string() and isinstance(arr, np.ndarray) and arr.dtype == object:
         return pd.array(arr, dtype=dtype.to_pandas_dtype())
     return None
@@ -1371,10 +1381,9 @@ def _contract_masked(
         else:
             # Build the masked array straight from Arrow. to_numpy()
             # would widen an int64/uint64+null column to float64 and
-            # lose integer precision above 2**53; going through
-            # ArrowExtensionArray keeps the values exact.
+            # lose integer precision above 2**53.
             try:
-                return pd.arrays.ArrowExtensionArray(chunked).astype(target)
+                return _masked_array(chunked, target)
             except OverflowError:
                 # an integer divided by a masked zero is inf: eager's
                 # result is Float64 where the plan said an integer

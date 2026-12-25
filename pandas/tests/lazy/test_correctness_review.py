@@ -821,3 +821,28 @@ def test_extremes_of_times_with_a_time_zone(physical):
         for name, expected in {"lo": frame["t"].min(), "hi": frame["t"].max()}.items():
             value = got[name].iloc[0]
             assert value is pd.NaT if expected is pd.NaT else value == expected
+
+
+@pytest.mark.parametrize("dtype", ["Int64", "UInt64"])
+@pytest.mark.parametrize("how", ["min", "max", "sum", "last"])
+def test_masked_integers_beyond_2_53_stay_exact(dtype, how):
+    # eager's cast from Arrow to a masked array rounds some of them
+    values = [2**53, None, 2**53 + 1, 2**53 + 2, None, 5]
+    keys = [0, 1, 2, 3, 3, 4]
+    frame = pd.DataFrame({"k": keys, "v": pd.array(values, dtype=dtype), "f": 0.5})
+    if how != "sum":
+        # (a group without a value stays missing)
+        expected = [2**53, None, 2**53 + 1, 2**53 + 2, 5]
+    else:
+        expected = [2**53, 0, 2**53 + 1, 2**53 + 2, 5]
+    result = (
+        frame.lazy()
+        .group_by("k")
+        .agg(getattr(col("v"), how)().alias("v"), col("f").first().alias("f"))
+        .sort("k")
+        .collect()
+    )
+    tm.assert_extension_array_equal(
+        result["v"].array, pd.array(expected, dtype=dtype), check_dtype=False
+    )
+    tm.assert_series_equal(frame.lazy().sort("k").collect()["v"], frame["v"])
