@@ -38,6 +38,7 @@ from pandas.lazy.sql_frontend.values import (
 
 if TYPE_CHECKING:
     from pandas.lazy.expr import Expr
+    from pandas.lazy.frame import LazyDataFrame
     from pandas.lazy.sql_frontend.binder import Binder
     from pandas.lazy.sql_frontend.names import (
         Output,
@@ -307,12 +308,6 @@ class Scalar(Subquery):
         )
         if width != 1:
             raise SQLError(f"a subquery used as a value has {width} columns")
-        if output is not None and not output.one_row:
-            raise unsupported(
-                query,
-                "a subquery used as a value must have one row for certain: an "
-                "aggregate without GROUP BY, or LIMIT 1",
-            )
         # (set by a comparison: rows without a value are dropped anyway)
         self.required = False
 
@@ -333,15 +328,27 @@ class Scalar(Subquery):
         if self.output is not None:
             inner = self.output.relation(names, None)
             (column,) = inner.columns
-            result = names.fresh("value", lambda: names.may_miss(column.physical))
+            result = names.again("value", column.physical)
             frame = inner.frame.select(col(column.physical).alias(result))
-            if not self.output.always_a_row:
+            if not self.output.one_row:
+                frame = self._checked(frame, result)
+                names.set_missing([result])
+            elif not self.output.always_a_row:
                 # no row is NULL
                 frame = frame.agg(col(result).first().alias(result))
                 names.set_missing([result])
             relation.frame = relation.frame.join(frame, how="cross")
-            return Val(col(result), names.may_miss(result))
+            return Val(col(result), names.may_miss(result), result in names.dates)
         return self._for_each_row(values)
+
+    def _checked(self, frame: LazyDataFrame, result: str) -> LazyDataFrame:
+        """The only value of ``result``, NULL without a row. More rows are an error,
+        known only when the query runs: a text that is not a number says so."""
+        rows = self.statement.names.fresh("rows", False)
+        problem = f"more than one row from the subquery ({text_of(self.query)})"
+        frame = frame.agg(col(result).first().alias(result), lit(1).sum().alias(rows))
+        is_one = when(col(rows) > 1).then(lit(problem)).otherwise(lit("1"))
+        return frame.filter(is_one.cast("int64") == 1).select(col(result))
 
     def _for_each_row(self, values: Values) -> Value:
         """An aggregate of the rows that go with each row around it."""
@@ -367,7 +374,7 @@ class Scalar(Subquery):
             inner = matcher.right
             left_on, right_on = matcher.left_keys, matcher.right_keys
         aggregation = Aggregation(
-            Values(inner, names, self.statement.subqueries), grouped=True
+            Values(inner, names, self.statement.subqueries), list(right_on)
         )
         for aggregate in aggregates:
             aggregation.add(aggregate)
@@ -385,7 +392,7 @@ class Scalar(Subquery):
             if name in aggregation.counts:
                 known[aggregate] = Val(value.expr.fill_null(0).cast("int64"), False)
             else:
-                known[aggregate] = Val(value.expr, True)
+                known[aggregate] = Val(value.expr, True, value.is_date)
         return Values(relation, names, self.statement.subqueries, known).value(node)
 
 

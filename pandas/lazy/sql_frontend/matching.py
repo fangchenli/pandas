@@ -23,8 +23,13 @@ from pandas.lazy.plan import Join
 from pandas.lazy.sql_frontend.binder import (
     all_of,
     column_node,
+    parts_of,
 )
-from pandas.lazy.sql_frontend.errors import SQLError
+from pandas.lazy.sql_frontend.errors import (
+    SQLError,
+    UnsupportedSQLError,
+    text_of,
+)
 from pandas.lazy.sql_frontend.names import Relation
 from pandas.lazy.sql_frontend.values import (
     Val,
@@ -66,7 +71,11 @@ def _about(nodes: Sequence[exp.Expr], table: Table) -> set[exp.Expr]:
     return {
         node.copy().transform(named)
         for node in nodes
-        if all(c.name in table.labels for c in node.find_all(exp.Column))
+        if all(
+            part.name in table.labels
+            for part in parts_of(node)
+            if isinstance(part, exp.Column)
+        )
     }
 
 
@@ -128,6 +137,8 @@ class Matcher:
         left, right = self._values(self.left), self._values(self.right)
         x, y = left.column(a), right.column(b)
         kinds = {left.kind(x), right.kind(y)}
+        if "nested" in kinds:
+            raise UnsupportedSQLError(f"a join on lists or structs: {text_of(a)}")
         if len(kinds) > 1:
             if kinds <= {"time", "date", "object"}:
                 x, y = (

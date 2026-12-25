@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from decimal import (
     Decimal,
     InvalidOperation,
+    localcontext,
 )
 from typing import (
     TYPE_CHECKING,
@@ -42,7 +43,10 @@ from pandas.lazy.expr import (
     lit,
     when,
 )
-from pandas.lazy.ir import Literal
+from pandas.lazy.ir import (
+    FieldRef,
+    Literal,
+)
 from pandas.lazy.sql_frontend.errors import (
     SQLError,
     only,
@@ -73,12 +77,26 @@ class Interval:
     months: int
     rest: Timedelta
 
+    @property
+    def length(self) -> Timedelta:
+        """To compare by: a month is 30 days, as in other databases."""
+        return self.rest + self.months * Timedelta(days=30)
+
+    def times(self, number: int | float | Decimal, node: exp.Expr) -> Interval:
+        if self.months and number != int(number):
+            raise unsupported(node, "a fraction of a month")
+        return Interval(self.months * int(number), self.rest * float(number))
+
 
 @dataclass(frozen=True)
 class Const:
-    """A value known when the query is read. None is NULL."""
+    """A value known when the query is read. None is NULL.
+
+    ``is_date``: a DATE, which is kept as a timestamp at midnight.
+    """
 
     value: Any
+    is_date: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -86,11 +104,13 @@ class Val:
     """A value for each row, and whether it may be missing.
 
     ``may_miss`` can be a function: to find out may take a look at the whole
-    column, and a filter ``x > 1`` never has to know.
+    column, and a filter ``x > 1`` never has to know. ``is_date``: a DATE that is
+    kept as timestamps at midnight.
     """
 
     expr: Expr
     may_miss: Missing
+    is_date: bool = False
 
     @property
     def missing(self) -> bool:
@@ -173,6 +193,8 @@ def kind_of(dtype: LazyDtype) -> str:
     if arrow is not None:
         if pa.types.is_dictionary(arrow):
             return "text" if dtype.is_string() else "other"
+        if pa.types.is_nested(arrow):
+            return "nested"
         if pa.types.is_date(arrow):
             return "date"
         if pa.types.is_duration(arrow):
@@ -192,6 +214,17 @@ def kind_of(dtype: LazyDtype) -> str:
     return {"i": "int", "u": "int", "f": "float", "m": "duration", "M": "time"}.get(
         kind, "object"
     )
+
+
+def _is_null(node: exp.Expr) -> bool:
+    while type(node) is exp.Cast:
+        node = node.this
+    return isinstance(node, exp.Null)
+
+
+def _has_zone(dtype: LazyDtype) -> bool:
+    given = dtype.arrow_type if dtype.arrow_type is not None else dtype.pandas_dtype
+    return getattr(given, "tz", None) is not None
 
 
 def masked_name(plain: np.dtype) -> str:
@@ -246,7 +279,10 @@ class Values:
 
     def value(self, node: exp.Expr) -> Value:
         """``node`` for each row."""
-        from pandas.lazy.sql_frontend.functions import FUNCTIONS
+        from pandas.lazy.sql_frontend.functions import (
+            FUNCTIONS,
+            STRICT,
+        )
 
         if self.known and node in self.known:
             return self.known[node]
@@ -259,6 +295,8 @@ class Values:
             return method(self, node)
         function = FUNCTIONS.get(type(node))
         if function is not None:
+            if type(node) in STRICT and any(map(_is_null, node.iter_expressions())):
+                return NULL
             return function(self, node)
         if isinstance(node, exp.AggFunc):
             raise SQLError(f"an aggregate is not allowed here: {text_of(node)}")
@@ -269,7 +307,14 @@ class Values:
 
     def kind(self, value: Value) -> str:
         if isinstance(value, Val):
-            return kind_of(self.dtype(value.expr))
+            kind = kind_of(self.dtype(value.expr))
+            if kind == "object":
+                ir = value.expr._ir
+                if isinstance(ir, FieldRef) and ir.name in self.names.held:
+                    return self.names.held[ir.name]
+                if self.names.holds_dates(value.expr):
+                    return "date"
+            return kind
         constant = value.value
         for types, kind in _CONSTANT_KINDS:
             if isinstance(constant, types):
@@ -316,7 +361,8 @@ class Values:
             raise SQLError(
                 f"column {name!r} must appear in GROUP BY or be used in an aggregate"
             )
-        return Val(col(name), partial(self.names.may_miss, name))
+        missing = partial(self.names.may_miss, name)
+        return Val(col(name), missing, name in self.names.dates)
 
     def _literal(self, node: exp.Literal) -> Value:
         if node.is_string:
@@ -381,6 +427,22 @@ class Values:
         plain = "Int64" if value.missing else "int64"
         return value.expr.cast(stored_as(dtype, plain, "Int64", "int64[pyarrow]"))
 
+    def as_double(self, value: Value) -> Value:
+        """Fractions of 32 bits in 64, for sums that they are too short for."""
+        if not isinstance(value, Val):
+            return value
+        dtype = self.dtype(value.expr)
+        if dtype.arrow_type is not None:
+            is_short = pa.types.is_float32(dtype.arrow_type)
+        else:
+            is_short = dtype.numpy_dtype is not None and (
+                np.dtype(dtype.numpy_dtype) == np.dtype("float32")
+            )
+        if not is_short:
+            return value
+        target = stored_as(dtype, "float64", "Float64", "double[pyarrow]")
+        return Val(value.expr.cast(target), value.may_miss)
+
     def as_float(self, value: Val) -> Val:
         dtype = self.dtype(value.expr)
         if self.kind(value) == "float":
@@ -400,8 +462,15 @@ class Values:
         if NULL in (left, right):
             return NULL
         if isinstance(left, Const) and isinstance(right, Const):
+            if isinstance(node, exp.Mul) and "duration" in kinds:
+                if kinds[0] != "duration":
+                    left, right = right, left
+                self._number(right, node)
+                return Const(left.value.times(right.value, node))
             self._number(left, node)
             self._number(right, node)
+            if float in (type(left.value), type(right.value)):
+                return Const(op(float(left.value), float(right.value)))
             return Const(op(left.value, right.value))
         missing = any_missing(left, right)
         return Val(op(self._wide(left, node), self._wide(right, node)), missing)
@@ -427,10 +496,13 @@ class Values:
                 return NULL
             if not whole:
                 return Const(Decimal(left.value) / Decimal(right.value))
-            quotient = int(Decimal(left.value) / Decimal(right.value))
-            if isinstance(node, exp.Mod):
-                return Const(left.value - quotient * right.value)
-            return Const(quotient)
+            x, y = Decimal(left.value), Decimal(right.value)
+            if not x.is_finite() or not y.is_finite():
+                raise unsupported(node, "of an infinite number")
+            with localcontext(prec=_MANY_DIGITS):
+                result = x % y if isinstance(node, exp.Mod) else x // y
+            is_whole = isinstance(node, exp.IntDiv) or kinds == {"int"}
+            return Const(int(result) if is_whole else result)
         a, b = self._wide(left, node), self._wide(right, node)
         if not whole:
             # (0 / 0 is NaN, which is a missing value in pandas)
@@ -483,18 +555,27 @@ class Values:
                 Const(_constant_for(v.value, other)) if isinstance(v, Const) else v
                 for v in (left, right)
             )
+        dates = self._is_date(left), self._is_date(right)
         if isinstance(left, Const) and isinstance(right, Const):
-            if sign > 0:
+            if isinstance(left.value, Timestamp) and type(right.value) is int:
+                return Const(left.value + sign * Timedelta(days=right.value), dates[0])
+            if sign > 0 or isinstance(left.value, int):
                 raise unsupported(node)
-            return Const(Interval(0, left.value - right.value))
+            apart = left.value - right.value
+            return Const(apart.days) if all(dates) else Const(Interval(0, apart))
         a, b = self.moment(left), self.moment(right)
         missing = any_missing(left, right)
+        if all(dates) and sign < 0:
+            return Val((a - b) // Timedelta(days=1), missing)
         if self.kind(right) == "int" or self.kind(left) == "int":
             if self.kind(left) == "int":
                 raise unsupported(node)
             days = b * Timedelta(days=1)
-            return Val(a + days if sign > 0 else a - days, missing)
+            return Val(a + days if sign > 0 else a - days, missing, dates[0])
         return Val(a + b if sign > 0 else a - b, missing)
+
+    def _is_date(self, value: Value) -> bool:
+        return value.is_date or self.kind(value) == "date"
 
     def shifted(self, value: Value, by: Interval, sign: int, node: exp.Expr) -> Value:
         """A time plus or minus an interval."""
@@ -510,6 +591,11 @@ class Values:
             return Const(start + DateOffset(months=sign * by.months) + sign * by.rest)
         if by.months:
             raise unsupported(node, "adding months to a column")
+        if by.rest % Timedelta(days=1) == Timedelta(0) and _has_zone(
+            self.dtype(value.expr)
+        ):
+            # (a day there can have 23 or 25 hours)
+            raise unsupported(node, "adding days to a time with a time zone")
         moved = self.moment(value)
         return Val(moved + by.rest if sign > 0 else moved - by.rest, value.may_miss)
 
@@ -581,9 +667,19 @@ class Values:
         if all(value == NULL for value in values):
             return NULL
         like = self.common_dtype(values)
-        exprs = [self._in_storage_of(like, self.expr(value, like)) for value in values]
+        exprs = [
+            self._in_storage_of(like, self.expr(value, like))
+            for value in values
+            if value != NULL
+        ]
         if NULL in values:
             exprs = [self.with_room(expr) for expr in exprs]
+            # (NULL in the type that they have now, not in the one of ``like``)
+            types = [self.dtype(expr) for expr in exprs]
+            kind = kind_of(like)
+            null = null_like(next((t for t in types if kind_of(t) == kind), types[0]))
+            known = iter(exprs)
+            exprs = [null if value == NULL else next(known) for value in values]
         built: Any = None
         for (condition, _), expr in zip(cases, exprs[:-1], strict=True):
             built = (when if built is None else built.when)(condition).then(expr)
@@ -717,12 +813,15 @@ class Values:
         if isinstance(value, Const):
             if value.value is None:
                 return Truth(False, is_exact=False)
-            if not isinstance(value.value, bool):
+            constant = _constant_for(value.value, "bool")
+            if not isinstance(constant, (bool, int, float, Decimal)):
                 raise SQLError(f"not a condition: {value.value!r}")
-            return Truth(value.value is want)
+            return Truth(bool(constant) is want)
         kind = self.kind(value)
         if kind == "object":
             return Truth(value.expr == want, is_exact=lambda: not value.missing)
+        if kind in ("int", "float"):
+            return self.compare("ne", value, Const(0), want)
         if kind != "bool":
             raise SQLError(f"a condition must be true or false, not {kind}")
         return Truth(value.expr if want else ~value.expr)
@@ -758,11 +857,21 @@ class Values:
         if isinstance(left, Val) and isinstance(right, Val):
             if kinds[0] != kinds[1] and {"time"} < set(kinds) <= _DATES:
                 return self.moment(left), self.moment(right)
+            if "text" in kinds and not set(kinds) <= {"text", "object", "other"}:
+                raise SQLError(
+                    f"cannot compare a column of {kinds[0]} with one of {kinds[1]}; "
+                    "cast one of them"
+                )
         if isinstance(left, Const) and isinstance(right, Val):
             right_, left_ = self.aligned(right, left)
             return left_, right_
         if isinstance(left, Val) and isinstance(right, Const):
             constant = right.value
+            if kinds[0] == "text" and kinds[1] not in ("text", "object"):
+                raise SQLError(
+                    f"cannot compare a column of text with {constant!r}; "
+                    "cast one of them"
+                )
             if (
                 kinds[0] in ("date", "object")
                 and isinstance(constant, Timestamp)
@@ -785,8 +894,14 @@ class Values:
             if isinstance(a, Timestamp) or isinstance(b, Timestamp):
                 a, b = _constant_for(a, "time"), _constant_for(b, "time")
             if isinstance(a, str) is not isinstance(b, str):
-                raise SQLError(f"cannot compare {a!r} with {b!r}")
-            return Truth(bool(apply(a, b)))
+                a = _constant_for(a, self.kind(right))
+                b = _constant_for(b, self.kind(left))
+            if isinstance(a, Interval) and isinstance(b, Interval):
+                a, b = a.length, b.length
+            try:
+                return Truth(bool(apply(a, b)))
+            except TypeError:
+                raise SQLError(f"cannot compare {a!r} with {b!r}") from None
         if isinstance(left, Const):
             # a column on the left: what the file readers and the optimizer know
             left, right, apply = right, left, getattr(operator, _SWAPPED[op])
@@ -859,6 +974,8 @@ class Values:
         only(node, "this", "expressions", "negate")
         value = self.value(node.this)
         others = [self.value(option) for option in node.expressions]
+        if not others:
+            raise unsupported(node, "a list without values")
         if value == NULL:
             return Truth(False, is_exact=False)
         known = [o.value for o in others if isinstance(o, Const)]
@@ -942,7 +1059,9 @@ _ARITHMETIC: dict[type[exp.Expr], Callable[[Any, Any], Any]] = {
 }
 
 
-_A_DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}")
+_A_DATE = re.compile(r"\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}")
+# enough for the largest integers of any database
+_MANY_DIGITS = 100
 
 
 def _constant_for(constant: object, kind: str) -> object:
@@ -954,6 +1073,9 @@ def _constant_for(constant: object, kind: str) -> object:
         or (kind == "object" and _A_DATE.match(constant))
     ):
         try:
+            # (pandas reads '1-01-01' as a day of 2001, and '10:00' as one of today)
+            if not _A_DATE.match(constant):
+                raise ValueError
             constant = Timestamp(constant)
         except ValueError:
             raise SQLError(f"not a time: {constant!r}") from None
@@ -962,11 +1084,13 @@ def _constant_for(constant: object, kind: str) -> object:
             number = Decimal(constant)
         except InvalidOperation:
             raise SQLError(f"not a number: {constant!r}") from None
+        if not number.is_finite():
+            return float(number)
         constant = int(number) if number == int(number) else number
     elif isinstance(constant, str) and kind == "bool":
-        if constant.lower() not in ("true", "false"):
+        if constant.lower() not in ("true", "false", "t", "f", "1", "0"):
             raise SQLError(f"not a truth value: {constant!r}")
-        constant = constant.lower() == "true"
+        constant = constant.lower() in ("true", "t", "1")
     if isinstance(constant, Timestamp) and kind in ("date", "object"):
         return constant.date()
     if type(constant) is int and kind == "object":

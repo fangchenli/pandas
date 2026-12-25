@@ -25,18 +25,21 @@ orders.lazy().sql("SELECT count(*) AS n FROM self")
 
 `sqlglot` (30.41.0 or newer) parses the text. It is an optional dependency, and
 it is imported on the first call. Older versions give some functions another
-meaning without an error, so they are refused.
+meaning without an error, so they are refused. `pip install "sqlglot[c]"` gives
+the compiled parser, about four times as fast.
 
 ## What is supported
 
 - `SELECT` with `WHERE`, `GROUP BY` (also `ROLLUP`, `CUBE`, `GROUPING SETS`,
-  `ALL`), `HAVING`, `QUALIFY`, `DISTINCT`, `ORDER BY`, `LIMIT` / `OFFSET`;
-  `WITH`; `VALUES`; `UNION [ALL]`, `INTERSECT`, `EXCEPT`.
+  `ALL`, with `GROUPING()`), `HAVING`, `QUALIFY`, `DISTINCT [ON]`, `ORDER BY`,
+  `LIMIT` / `OFFSET`; `WITH`; `VALUES`; `UNION`, `INTERSECT` and `EXCEPT`, with
+  `ALL` and `BY NAME`; the tables `range()` and `generate_series()`.
 - Inner, left, right, full, cross, semi, anti and natural joins, with `ON`
   conditions that are not only equalities, `USING`, and tables after commas.
 - Subqueries as tables, as values, in `IN`, `EXISTS` and `= ANY`, also
-  correlated ones. They become joins and group-bys: none runs once per row.
-- Aggregates with `FILTER`, `count(DISTINCT x)`, quantiles, `corr`.
+  correlated ones. They become joins and group-bys: none runs once per row. A
+  value from more than one row is an error when the query runs.
+- Aggregates with `FILTER` and `DISTINCT`, quantiles, `corr`.
 - Window functions: rankings, `lag` / `lead`, `first_value` / `last_value`,
   `ntile`, aggregates over a partition, running and moving aggregates.
 - `CASE`, `CAST`, `LIKE` / `ILIKE` with `ESCAPE`, regular expressions, and the
@@ -48,11 +51,10 @@ meaning without an error, so they are refused.
 decides how the text is read: whether `7 / 2` is `3`, or where NULL sorts.
 
 A query with a part that is not supported raises `UnsupportedSQLError`; the
-translation never passes over a part. Not supported today: recursive `WITH`,
-`INTERSECT ALL` / `EXCEPT ALL`, `UNION BY NAME`, `FULL JOIN ... USING`, a full
-or right join after comma tables, `sum(DISTINCT x)`, the length of a text in
-bytes (`strlen`), and a subquery used as a value that is not certain to give at
-most one row.
+translation never passes over a part. Not supported today: recursive `WITH`, a
+full or right join after comma tables, the length of a text in bytes (`strlen`),
+`DISTINCT` in a window function, window frames that start or end at a value or a
+number of groups, and columns of lists, structs or maps other than to select them.
 
 ## Missing values are NULL
 
@@ -75,10 +77,14 @@ footer of the file), the shorter plan without these checks is made.
 
 ## Differences from DuckDB
 
-- A date minus a date is an interval, also for columns without a time of day,
-  where DuckDB gives a number of days.
 - `//` cuts the fraction off for fractions too. DuckDB divides them plainly.
-- Decimals are computed as float64.
+- Decimals are computed as float64, and integers of more than 64 bits too. A sum
+  of 64-bit integers that does not fit in one wraps around.
+- A time with a zone cannot be cast to one without.
+- `NaN` is NULL, so it is not equal to itself and sorts with the NULLs.
+- Text sorts and compares by its characters; collations are not known.
+- `CASE` computes every branch for every row. A `CAST` of text that is not a
+  number fails also where the condition of its branch is false.
 
 ## How it works
 
@@ -105,3 +111,9 @@ knowledge of SQL.
   `LAZY_SQL_SEEDS=6000` runs more random ones.
 - `lazy_dev/benchmarks/bench_sql.py`: the 22 TPC-H queries from their SQL text,
   against DuckDB's answers and the hand-written lazy queries.
+- `lazy_dev/benchmarks/bench_tpcds.py`: the 99 TPC-DS queries, against DuckDB.
+  All give its answer. At scale 1 they take about eight times as long (q72, whose
+  joins the engine does not reorder, runs out of memory at 15 GB).
+- `lazy_dev/benchmarks/sql_suites.py`: public SQL test suites (SQLite's, DuckDB's
+  and DataFusion's), each query against DuckDB on the same tables. Its text says
+  where to get them; they are not part of the repository.

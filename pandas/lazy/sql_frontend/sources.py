@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from dataclasses import (
     dataclass,
+    field,
     replace,
 )
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+import numpy as np
 from sqlglot import exp
 
+from pandas import (
+    DateOffset,
+    Timedelta,
+    Timestamp,
+)
 from pandas.lazy.scan import scan
 from pandas.lazy.sql_frontend.binder import (
     all_of,
@@ -29,6 +36,7 @@ from pandas.lazy.sql_frontend.matching import (
 )
 from pandas.lazy.sql_frontend.names import (
     Column,
+    Names,
     Relation,
 )
 from pandas.lazy.sql_frontend.subqueries import (
@@ -39,8 +47,13 @@ from pandas.lazy.sql_frontend.tables import (
     as_lazy,
     find_table,
     table_relation,
+    typed,
 )
-from pandas.lazy.sql_frontend.values import Values
+from pandas.lazy.sql_frontend.values import (
+    Const,
+    Interval,
+    Values,
+)
 
 if TYPE_CHECKING:
     from pandas.lazy.frame import LazyDataFrame
@@ -57,6 +70,8 @@ class _Step:
     relation: Relation
     how: str
     conditions: list[exp.Expr]
+    # keys of a FULL JOIN with USING: a new column, that of the left, of the right
+    merged: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 class Sources:
@@ -142,8 +157,6 @@ class Sources:
 
     def _use(self, step: _Step, names: list[str], before: list[Column]) -> None:
         """USING: the key is one column of the result."""
-        if step.how == "full":
-            raise unsupported(exp.var("FULL JOIN ... USING"))
         mine = step.relation.columns
         for name in names:
             left = [c for c in before if c.name == name and not c.hidden]
@@ -156,11 +169,29 @@ class Sources:
                     expression=column_node(right[0].physical),
                 )
             )
+            if step.how == "full":
+                self._merge(step, left[0], right[0])
+                continue
             # the side of which no row goes missing gives the value
             lost = left[0] if step.how == "right" else right[0]
             self.binder.columns = [
                 replace(c, hidden=True) if c == lost else c for c in self.binder.columns
             ]
+
+    def _merge(self, step: _Step, left: Column, right: Column) -> None:
+        """A key of which either side may have the value."""
+        key = self.statement.names.fresh(left.name, True)
+        step.merged.append((key, left.physical, right.physical))
+        columns = self.binder.columns
+        at = columns.index(left)
+        columns = [
+            replace(c, hidden=True) if c in (left, right) else c for c in columns
+        ]
+        self.binder.columns = [
+            *columns[:at],
+            Column(None, left.name, key),
+            *columns[at:],
+        ]
 
     # ----------------------------------------------------------------------
     # one table
@@ -177,7 +208,7 @@ class Sources:
             if isinstance(node.this, exp.Table):
                 raise unsupported(node, "a join in parentheses")
             output = run_query(self.statement, node.this, self.binder.ctes)
-            return output.relation(self.statement.names, alias or "subquery", names)
+            return output.relation(self.statement.names, alias, names)
         if isinstance(node, exp.Values):
             only(node, "expressions", "alias")
             alias, names = _alias(node)
@@ -191,6 +222,12 @@ class Sources:
         if isinstance(node.this, exp.Func):
             frame, origin = _read(node.this), None
             name = "file"
+            if isinstance(node.this, exp.GenerateSeries):
+                exclusive = node.this.args.get("is_end_exclusive")
+                name = "range" if exclusive else "generate_series"
+                if alias is not None and names is None:
+                    # (as in DuckDB, the alias of a series is its column's name too)
+                    names = [alias]
         else:
             quoted = bool(node.this.args.get("quoted"))
             if node.args.get("db") is not None:
@@ -205,7 +242,7 @@ class Sources:
             )
             if cte is not None:
                 return cte.relation(self.statement.names, alias or name, names)
-            frame, origin = find_table(self.statement.tables, name, quoted)
+            frame, origin = find_table(self.statement, name, quoted)
         table = table_relation(frame, self.statement.names, alias or name, origin)
         if names:
             table.columns = [
@@ -226,6 +263,10 @@ class Sources:
             ]
             for row in node.expressions
         ]
+        for column in zip(*rows, strict=False):
+            kinds = {one.kind(Const(cell)) for cell in column if cell is not None}
+            if len(kinds) > 1 and kinds != {"int", "float"}:
+                raise SQLError(f"values of different types: {', '.join(sorted(kinds))}")
         width = len(rows[0])
         if any(len(row) != width for row in rows):
             raise SQLError(f"rows of different lengths: {text_of(node)}")
@@ -236,7 +277,7 @@ class Sources:
             for row in rows
         ]
         frame = DataFrame(plain, columns=labels)
-        return table_relation(as_lazy(frame), self.statement.names, alias)
+        return table_relation(typed(as_lazy(frame)), self.statement.names, alias)
 
     # ----------------------------------------------------------------------
     # all tables
@@ -298,7 +339,14 @@ class Sources:
             matcher.keep(how)  # type: ignore[arg-type]
             left.is_whole = False
             return left
-        return matcher.full_join() if how == "full" else matcher.left_join()
+        if how != "full":
+            return matcher.left_join()
+        joined = matcher.full_join()
+        values = Values(joined, self.statement.names, {})
+        for key, *sides in step.merged:
+            value = values.coalesce([column_node(name) for name in sides])
+            joined.add(values.expr(value).alias(key))
+        return joined
 
     def _combine(self, items: list[Relation], pool: list[exp.Expr]) -> Relation:
         """Inner joins of ``items`` on the conditions of ``pool``."""
@@ -307,8 +355,7 @@ class Sources:
         late = []
         for node in pool:
             if len(items) > 1 and any(
-                not statement.subqueries[part.name].is_plain_join
-                for part in node.find_all(exp.Placeholder)
+                not subquery.is_plain_join for subquery in statement.subqueries_in(node)
             ):
                 # work for each row: better on the rows that the joins leave
                 late.append(node)
@@ -443,7 +490,9 @@ def _alias(node: exp.Expr) -> tuple[str | None, list[str] | None]:
 
 
 def _read(node: exp.Expr) -> LazyDataFrame:
-    """``read_parquet('path')`` or ``read_csv('path')``."""
+    """``read_parquet('path')``, ``read_csv('path')`` or ``range(10)``."""
+    if isinstance(node, exp.GenerateSeries):
+        return _series(node)
     if isinstance(node, exp.ReadCSV):
         only(node, "this")
         return scan(_path(node, node.this), format="csv")
@@ -457,6 +506,45 @@ def _read(node: exp.Expr) -> LazyDataFrame:
         path = _path(node, node.expressions[0])
         return scan(path, format="csv" if is_csv else "parquet")
     raise unsupported(node)
+
+
+def _series(node: exp.GenerateSeries) -> LazyDataFrame:
+    """``range(start, stop, step)`` and ``generate_series``, which has the end too."""
+    from pandas import (
+        DataFrame,
+        date_range,
+    )
+
+    only(node, "start", "end", "step", "is_end_exclusive")
+    values = Values(Relation(as_lazy(DataFrame({"row": [0]})), []), Names(), {})
+    given = {
+        name: values.constant(part, "a bound of a series", (int, Timestamp, Interval))
+        for name in ("start", "end", "step")
+        if (part := node.args.get(name)) is not None
+    }
+    exclusive = bool(node.args.get("is_end_exclusive"))
+    start, end, step = given["start"], given["end"], given.get("step", 1)
+    label = "range" if exclusive else "generate_series"
+    if all(type(value) is int for value in (start, end, step)):
+        if step == 0:
+            raise SQLError(f"a series cannot have steps of 0: {text_of(node)}")
+        if not exclusive:
+            end += 1 if step > 0 else -1
+        return as_lazy(DataFrame({label: np.arange(start, end, step, dtype="int64")}))
+    if not (
+        isinstance(start, Timestamp)
+        and isinstance(end, Timestamp)
+        and isinstance(step, Interval)
+        and step.length > Timedelta(0)
+    ):
+        raise unsupported(node)
+    if step.months and (step.rest or start.day > 28):
+        raise unsupported(node, "steps of months from the end of a month")
+    by = DateOffset(months=step.months) if step.months else step.rest
+    times = date_range(
+        start, end, freq=by, inclusive="left" if exclusive else "both", unit="us"
+    )
+    return as_lazy(DataFrame({label: times}))
 
 
 def _path(node: exp.Expr, path: exp.Expr) -> str:
